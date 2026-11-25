@@ -15,9 +15,11 @@
 -- where the link to the default profile is
 -- (@use-xdg-base-directories@), the prompt of a @develop@ shell
 -- (@bash-prompt@ and its prefix and suffix), which experimental features
--- are on (@experimental-features@), and who may connect to the daemon and
+-- are on (@experimental-features@), who may connect to the daemon and
 -- what it lets them do (@trusted-users@, @allowed-users@,
--- @build-users-group@, @trusted-substituters@).
+-- @build-users-group@, @trusted-substituters@), and how many times a
+-- download or upload is tried (@filetransfer-retry-attempts@, also
+-- named @download-attempts@).
 --
 -- == The format
 --
@@ -155,6 +157,7 @@ import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, noFeatures, parseFeatures, replaceFeatures)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
+import Nix.Http (defaultDownloadAttempts)
 import System.OsPath (OsChar, OsPath, OsString, (</>))
 import qualified System.OsPath as OP
 
@@ -248,7 +251,10 @@ data NixConfig = NixConfig
     ncAllowedUsers :: ![ByteString],
     -- | Upstream's @trusted-substituters@: substituters a client the
     -- daemon does not trust may ask for.
-    ncTrustedSubstituters :: ![Text]
+    ncTrustedSubstituters :: ![Text],
+    -- | Upstream's @filetransfer-retry-attempts@: how many times one
+    -- download or upload is tried before it fails.
+    ncDownloadAttempts :: !Word32
   }
   deriving (Eq, Show)
 
@@ -274,8 +280,8 @@ data DefaultUse = KeepsDefault | ReplacesDefault
 -- derivation allowed and not traced, upstream's sandbox settings,
 -- those whose defaults take the platform or IO unset or kept for the
 -- caller, the default profile's link in the home, the three prompt
--- settings empty, as upstream's are, and nothing kept of a build that
--- fails.  The empty
+-- settings empty, as upstream's are, nothing kept of a build that
+-- fails, and upstream's number of download attempts.  The empty
 -- substituter list is nova-nix's existing default (nothing is substituted
 -- unless configured), a deliberate divergence from upstream's
 -- cache.nixos.org default: turning a cache on for every machine is the
@@ -314,7 +320,8 @@ defaultNixConfig =
       ncExperimentalFeatures = noFeatures,
       ncTrustedUsers = ["root"],
       ncAllowedUsers = ["*"],
-      ncTrustedSubstituters = []
+      ncTrustedSubstituters = [],
+      ncDownloadAttempts = defaultDownloadAttempts
     }
 
 -- ---------------------------------------------------------------------------
@@ -688,7 +695,8 @@ unitBase = 1024
 -- @trusted-binary-caches@ -> @trusted-substituters@,
 -- @build-fallback@ -> @fallback@, @build-cores@ -> @cores@,
 -- @build-use-chroot@ and @build-use-sandbox@ -> @sandbox@,
--- @build-chroot-dirs@ and @build-sandbox-paths@ -> @sandbox-paths@) and the
+-- @build-chroot-dirs@ and @build-sandbox-paths@ -> @sandbox-paths@,
+-- @download-attempts@ -> @filetransfer-retry-attempts@) and the
 -- @extra-@ prefix (append rather than replace, list and path-set settings
 -- only).  A name
 -- outside the known set is ignored, not an error: upstream warns and
@@ -777,6 +785,7 @@ resolveName name =
       | n == traceImportFromDerivationKey = Just (BoolSetting TraceImportFromDerivationField)
       | n == maxCallDepthKey = Just (ScalarSetting MaxCallDepthField)
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
+      | n == downloadAttemptsKey || n == downloadAttemptsAlias = Just (ScalarSetting DownloadAttemptsField)
       | n == sandboxKey || n `elem` sandboxAliases = Just ModeSetting
       | n == sandboxFallbackKey = Just (BoolSetting SandboxFallbackField)
       | n == sandboxPathsKey || n `elem` sandboxPathsAliases = Just (PathSetSetting SandboxPathsField)
@@ -855,7 +864,7 @@ data BytesField
   deriving (Eq, Show)
 
 -- | The scalar settings, which only ever replace.
-data ScalarField = MaxCallDepthField | CoresField
+data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField
   deriving (Eq, Show)
 
 -- | Whether an assignment replaces the accumulated value or appends to it.
@@ -891,10 +900,12 @@ listFieldKey TrustedSubstitutersField = trustedSubstitutersKey
 setScalar :: ScalarField -> Word32 -> NixConfig -> NixConfig
 setScalar MaxCallDepthField v config = config {ncMaxCallDepth = v}
 setScalar CoresField v config = config {ncCores = Just v}
+setScalar DownloadAttemptsField v config = config {ncDownloadAttempts = v}
 
 scalarFieldKey :: ScalarField -> ByteString
 scalarFieldKey MaxCallDepthField = maxCallDepthKey
 scalarFieldKey CoresField = coresKey
+scalarFieldKey DownloadAttemptsField = downloadAttemptsKey
 
 boolFieldKey :: BoolField -> ByteString
 boolFieldKey FallbackField = fallbackKey
@@ -998,6 +1009,10 @@ fallbackAlias = "build-fallback"
 coresKey, coresAlias :: ByteString
 coresKey = "cores"
 coresAlias = "build-cores"
+
+downloadAttemptsKey, downloadAttemptsAlias :: ByteString
+downloadAttemptsKey = "filetransfer-retry-attempts"
+downloadAttemptsAlias = "download-attempts"
 
 allowImportFromDerivationKey, allowedUrisKey, alwaysAllowSubstitutesKey, maxCallDepthKey, pureEvalKey, restrictEvalKey, traceImportFromDerivationKey, traceVerboseKey :: ByteString
 allowImportFromDerivationKey = "allow-import-from-derivation"

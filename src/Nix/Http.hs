@@ -1,15 +1,15 @@
--- | The HTTP transfer layer nova-nix's own HTTP client goes through
--- (@builtin:fetchurl@, the substituter and push; the evaluator's
--- @builtins.fetchurl@ and @builtins.fetchTarball@ run @curl@ instead):
--- the User-Agent each request carries, and upstream's retry policy with
--- the classification that decides what a retry can outlive.
+-- | The HTTP transfer layer nova-nix's own HTTP client goes through, for
+-- every download it makes (@builtin:fetchurl@, the substituter, push, and
+-- the evaluator's @builtins.fetchurl@ and @builtins.fetchTarball@): the
+-- User-Agent each request carries, one request's download, and upstream's
+-- retry policy with the classification that decides what a retry can
+-- outlive.
 --
--- Upstream serves every download, a fetcher's and a substituter's alike,
--- through one @FileTransfer@ (@libstore/filetransfer.cc@ at 2.24.9), with
--- one @download-attempts@ setting, one backoff and one table of the
--- failures that are never retried.  @builtin:fetchurl@ ("Nix.Builder")
--- and the substituter ("Nix.Substituter") share this module for the same
--- reason: a source tarball, a narinfo and a NAR fail and retry alike.
+-- Upstream serves every transfer, a fetcher's and a substituter's alike,
+-- through one transfer layer, with one attempts setting, one backoff and
+-- one table of the failures that are never retried.  Every caller shares
+-- this module for the same reason: a source tarball, a narinfo and a NAR
+-- fail and retry alike.
 module Nix.Http
   ( -- * Identity
     userAgent,
@@ -20,8 +20,12 @@ module Nix.Http
     attemptFailureMessage,
     catchSync,
 
+    -- * Download
+    downloadUrlWith,
+
     -- * Retry policy
     FetchRetryPolicy (..),
+    defaultDownloadAttempts,
     defaultFetchRetryPolicy,
     RetryEffects (..),
     ioRetryEffects,
@@ -38,16 +42,19 @@ module Nix.Http
     fetchExceptionFailure,
     exceptionFailure,
     fetchWriteFailure,
+    fileUrlFailure,
   )
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (Handler (..), IOException, SomeAsyncException (..), SomeException, catch, displayException, fromException, throwIO)
+import Control.Exception (Handler (..), IOException, SomeAsyncException (..), SomeException, catch, catches, displayException, fromException, throwIO)
 import qualified Data.ByteString.Char8 as BS8
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (showVersion)
+import Data.Word (Word32)
 import qualified Network.HTTP.Client as HTTP
+import qualified Network.HTTP.Client.TLS as HTTPS
 import Network.HTTP.Types.Header (hUserAgent)
 import qualified Network.HTTP.Types.Status as HTTP
 import Nix.Logger (Logger, logWarning)
@@ -116,49 +123,71 @@ catchSync action handler = action `catch` classify
       | otherwise = handler someErr
 
 -- ---------------------------------------------------------------------------
+-- Download
+-- ---------------------------------------------------------------------------
+
+-- | Request a URL with nova-nix's own linked HTTP client, on the
+-- process's one TLS manager so connections are pooled, and hand the body
+-- of a success to the consumer.  A status other than 200, or a failure of
+-- the transfer or of the consumer's writes, becomes a 'Left' carrying its
+-- retry class ('transferFailureHandlers'); an asynchronous exception
+-- propagates.  One call is one attempt: 'retryTransient' makes the
+-- retries.
+downloadUrlWith :: Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure a)
+downloadUrlWith url consume =
+  fetch `catches` transferFailureHandlers url
+  where
+    fetch = do
+      manager <- HTTPS.getGlobalManager
+      request <- withUserAgent <$> HTTP.parseRequest (T.unpack url)
+      withTransfer request manager $ \response -> do
+        let status = HTTP.responseStatus response
+        if status == HTTP.status200
+          then consume (HTTP.responseBody response)
+          else pure (Left (fetchStatusFailure url status))
+
+-- ---------------------------------------------------------------------------
 -- Retry policy
 -- ---------------------------------------------------------------------------
 
--- | How many times one download is tried before it fails: upstream's
--- @download-attempts@ default (@libstore/filetransfer.hh@ at 2.24.9,
--- @Setting<unsigned int> tries{this, 5, "download-attempts", ...}@).
-downloadAttempts :: Int
-downloadAttempts = 5
+-- | How many times one download is tried before it fails, unless
+-- @download-attempts@ says otherwise: upstream's default.
+defaultDownloadAttempts :: Word32
+defaultDownloadAttempts = 5
 
 -- | The delay before the first retry, in milliseconds; every later retry
--- doubles it (@FileTransferRequest::baseRetryTimeMs = 250@ in the same
--- header).
+-- doubles it.
 retryBaseDelayMs :: Int
 retryBaseDelayMs = 250
 
--- | The spread upstream adds to the backoff exponent so that clients
--- which failed together do not retry together: a uniform draw from
--- @[0, 0.5)@ (@TransferItem::finish@ in @filetransfer.cc@ at 2.24.9).
+-- | The spread added to the backoff exponent so that clients which failed
+-- together do not retry together: a uniform draw from @[0, 0.5)@.
 retryJitterCeiling :: Double
 retryJitterCeiling = 0.5
 
 microsPerMilli :: Int
 microsPerMilli = 1000
 
--- | How often one download is tried and how long to wait between tries.
--- 'defaultFetchRetryPolicy' is upstream's; tests shrink the delay.
+-- | How often one download is tried and how long to wait between tries:
+-- 'defaultFetchRetryPolicy', with the attempts @download-attempts@ sets,
+-- and in tests a shorter delay.
 data FetchRetryPolicy = FetchRetryPolicy
-  { frpAttempts :: !Int,
+  { frpAttempts :: !Word32,
     frpBaseDelayMs :: !Int
   }
   deriving (Eq, Show)
 
--- | Upstream's policy: five attempts, 250 ms before the first retry.
+-- | The default policy: 'defaultDownloadAttempts' attempts, 250 ms before
+-- the first retry.
 defaultFetchRetryPolicy :: FetchRetryPolicy
-defaultFetchRetryPolicy = FetchRetryPolicy {frpAttempts = downloadAttempts, frpBaseDelayMs = retryBaseDelayMs}
+defaultFetchRetryPolicy = FetchRetryPolicy {frpAttempts = defaultDownloadAttempts, frpBaseDelayMs = retryBaseDelayMs}
 
 -- | The delay before retry number @retry@ (counting from one), given the
--- jitter drawn for it: upstream's @baseRetryTimeMs * 2 ^ (attempt - 1 +
--- jitter)@ (@TransferItem::finish@ in @filetransfer.cc@ at 2.24.9),
--- truncated to whole milliseconds as its assignment to an @int@ truncates.
-retryDelayMs :: FetchRetryPolicy -> Int -> Double -> Int
+-- jitter drawn for it: the base delay times @2 ^ (retry - 1 + jitter)@,
+-- truncated to whole milliseconds.
+retryDelayMs :: FetchRetryPolicy -> Word32 -> Double -> Int
 retryDelayMs policy retry jitter =
-  truncate (fromIntegral (frpBaseDelayMs policy) * 2 ** (fromIntegral (retry - 1) + jitter) :: Double)
+  truncate (fromIntegral (frpBaseDelayMs policy) * 2 ** (fromIntegral retry - 1 + jitter) :: Double)
 
 -- | What the retry loop needs from the outside world, injected so the
 -- policy is testable with no clock, no entropy and no network.
@@ -239,12 +268,10 @@ transferFailureHandlers url =
     Handler (pure . Left . fetchWriteFailure url)
   ]
 
--- | Upstream's verdict on a response that is not a success
--- (@FileTransfer::Error@, @filetransfer.hh@ at 2.24.9, whose
--- @Interrupted@ is an asynchronous exception here, never a value).  Only
+-- | The verdict on a response that is not a success.  An interrupted
+-- transfer is an asynchronous exception here, never a value.  Only
 -- 'Transient' is retried.  A binary cache store reads 'NotFound' and
--- 'Forbidden' alike as the file not being in that cache
--- (@fileExists@ and @getFile@ in @http-binary-cache-store.cc@), since an S3
+-- 'Forbidden' alike as the file not being in that cache, since an S3
 -- bucket that cannot be listed answers a missing key with 403.
 data TransferError
   = -- | 404 or 410: the file is not there.
@@ -257,13 +284,12 @@ data TransferError
     Transient
   deriving (Eq, Show)
 
--- | Classify a response status the way upstream's transfer layer does,
--- in its order (@TransferItem::finish@ in @filetransfer.cc@ at 2.24.9): 404
--- and 410 are 'NotFound'; 401, 403 and 407 are 'Forbidden'; every other 4xx
--- except 408 and 429 (the server timed out waiting for the request, or asked
--- for a slower pace) is 'Misc', as are 501, 505 and 511 (the server cannot
--- speak this protocol, or a captive portal is in the way).  Everything else
--- is 'Transient', the remaining 5xx included.
+-- | Classify a response status, in this order: 404 and 410 are
+-- 'NotFound'; 401, 403 and 407 are 'Forbidden'; every other 4xx except 408
+-- and 429 (the server timed out waiting for the request, or asked for a
+-- slower pace) is 'Misc', as are 501, 505 and 511 (the server cannot speak
+-- this protocol, or a captive portal is in the way).  Everything else is
+-- 'Transient', the remaining 5xx included.
 statusError :: HTTP.Status -> TransferError
 statusError status
   | status `elem` [HTTP.status404, HTTP.status410] = NotFound
@@ -283,19 +309,19 @@ fetchStatusFailure url status = case statusError status of
   where
     message = "HTTP " <> T.pack (show (HTTP.statusCode status)) <> " fetching " <> url
 
--- | Classify a failure of the HTTP client, by upstream's list of curl
--- results that are not retried (@TransferItem::finish@ in @filetransfer.cc@
--- at 2.24.9).  A URL the client cannot parse (@CURLE_URL_MALFORMAT@) is an
--- 'HTTP.InvalidUrlException' from the parser, except for an empty host, which
--- the parser accepts and the connection lookup rejects as
--- 'HTTP.InvalidDestinationHost' on every attempt.  A scheme the client does
--- not speak (@CURLE_UNSUPPORTED_PROTOCOL@) is an 'HTTP.InvalidUrlException'
--- too, or 'HTTP.TlsNotSupported' when the manager has no TLS.  A redirect
--- loop (@CURLE_TOO_MANY_REDIRECTS@) completes the deterministic set.  Every
--- other transport failure is transient, name resolution and TLS included, as
--- upstream has it.  The message names the URL and the failure only: the
--- client's own rendering prints the whole request record over a dozen lines,
--- and a retry would repeat it.
+-- | Classify a failure of the HTTP client: one no retry can change is
+-- fatal, and every other is transient.  A URL the client cannot parse
+-- (@CURLE_URL_MALFORMAT@) is an 'HTTP.InvalidUrlException' from the
+-- parser, except for an empty host, which the parser accepts and the
+-- connection lookup rejects as 'HTTP.InvalidDestinationHost' on every
+-- attempt.  A scheme the client does not speak
+-- (@CURLE_UNSUPPORTED_PROTOCOL@) is an 'HTTP.InvalidUrlException' too, or
+-- 'HTTP.TlsNotSupported' when the manager has no TLS.  A redirect loop
+-- (@CURLE_TOO_MANY_REDIRECTS@) completes the set.  Every other transport
+-- failure is transient, name resolution, TLS and a timeout included.  The
+-- message names the URL and the failure only: the client's own rendering
+-- prints the whole request record over a dozen lines, and a retry would
+-- repeat it.
 fetchExceptionFailure :: Text -> HTTP.HttpException -> AttemptFailure
 fetchExceptionFailure url = exceptionFailure (describeFailure url)
 
@@ -318,6 +344,13 @@ exceptionFailure describe err = case err of
 -- connection as an 'HTTP.HttpException'.
 fetchWriteFailure :: Text -> IOException -> AttemptFailure
 fetchWriteFailure url err = FatalFailure (describeFailure url (displayException err))
+
+-- | A @file://@ URL whose file cannot be read, or that names no file here,
+-- with the detail: never retried, since the same URL fails the same way
+-- every time, as upstream's transfer reads a file it cannot open as not
+-- being there.
+fileUrlFailure :: Text -> String -> AttemptFailure
+fileUrlFailure url detail = FatalFailure (describeFailure url detail)
 
 describeFailure :: Text -> String -> Text
 describeFailure url detail = "download error fetching " <> url <> ": " <> T.pack detail

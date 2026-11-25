@@ -1546,6 +1546,14 @@ class (MonadCData m) => MonadEval m where
   -- | Run an external process: @(command, args, stdin) -> (exitCode, stdout, stderr)@.
   runProcess :: Text -> [Text] -> Text -> m (Int, Text, Text)
 
+  -- | Download a URL to a file, replacing whatever the file held: an
+  -- @http@ or @https@ URL through the transfer layer every download goes
+  -- through ("Nix.Http"), a transient failure retried as the session's
+  -- policy says, and a @file://@ URL by reading the file it names
+  -- ('Nix.Eval.Policy.fileUrlPath').  'Left' carries why the last attempt
+  -- failed.
+  downloadToFile :: Text -> Text -> m (Either Text ())
+
   -- | Create a fetcher scratch directory under the system temp dir: the
   -- given name prefix plus an unpredictable suffix, exclusively created.
   -- A fixed scratch name in the shared temp dir gives any other local
@@ -1833,6 +1841,7 @@ instance MonadEval PureEval where
   -- No filesystem, so no symlinks: a path resolves to itself.
   resolveSymlinks = pure
   runProcess _ _ _ = throwEvalError "runProcess: not available in pure evaluation"
+  downloadToFile _ _ = throwEvalError "downloadToFile: not available in pure evaluation"
   createScratchDir _ = throwEvalError "createScratchDir: not available in pure evaluation"
   removeScratchDir _ = pure ()
   copyPathToStore _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
