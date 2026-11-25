@@ -3827,10 +3827,9 @@ tarballSourceName = "source"
 
 -- | Download a tarball, extract it, verify the optional sha256 pin, and
 -- copy the tree to its content-addressed store path.  The pin is the
--- recursive NAR hash of the EXTRACTED tree, as upstream.  Download and
--- extraction share one shell pipeline to avoid binary-as-text encoding
--- issues.  The scratch dir is exclusively created with an unpredictable
--- name ('createScratchDir') and removed once the tree reaches the store.
+-- recursive NAR hash of the EXTRACTED tree, as upstream.  Each scratch dir
+-- is exclusively created with an unpredictable name ('createScratchDir')
+-- and removed once the tree reaches the store.
 fetchAndExtractTarball :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
 fetchAndExtractTarball url pin name = do
   checkUri url
@@ -3842,21 +3841,10 @@ fetchAndExtractTarball url pin name = do
 -- store does not hold already.
 downloadAndExtractTarball :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
 downloadAndExtractTarball url pin name = do
-  toolUrl <- localFileUrl url
   extractDir <- createScratchDir "nova-nix-tarball-"
-  -- The -- separator prevents argument injection from the URL.
-  (code, _, errOut) <-
-    runProcess
-      "sh"
-      [ "-c",
-        "curl -sSfL -- \"$1\" | tar -xz -C \"$2\" --strip-components=1",
-        "--",
-        toolUrl,
-        extractDir
-      ]
-      ""
-  case code of
-    0 -> do
+  extracted <- withScratchDir "nova-nix-tarball-download-" (unpackTarball url extractDir) `onEvalError` removeScratchDir extractDir
+  case extracted of
+    Right () -> do
       storePath <-
         copyPathToStore
           Fetched
@@ -3866,9 +3854,33 @@ downloadAndExtractTarball url pin name = do
           `onEvalError` removeScratchDir extractDir
       removeScratchDir extractDir
       pure (storePathString storePath)
-    _ -> do
+    Left err -> do
       removeScratchDir extractDir
-      throwEvalError ("builtins.fetchTarball: " <> errOut)
+      throwEvalError ("builtins.fetchTarball: " <> err)
+
+-- | Download a tarball into a scratch directory and extract it into
+-- another, dropping each entry's first component as a source tarball's
+-- one top directory is dropped.  'Left' carries why the download or tar
+-- failed.  The archive is a file the evaluator wrote, so tar reads it
+-- from disk, never a pipe.
+unpackTarball :: (MonadEval m) => Text -> Text -> Text -> m (Either Text ())
+unpackTarball url extractDir downloadDir = do
+  let archive = downloadDir <> "/" <> downloadFileName
+  fetched <- downloadToFile url archive
+  case fetched of
+    Left err -> pure (Left err)
+    Right () -> do
+      (code, _, errOut) <- runProcess "tar" ["-xzf", archive, "-C", extractDir, "--strip-components=1"] ""
+      pure (if code == 0 then Right () else Left errOut)
+
+-- | Run an action with a scratch directory ('createScratchDir') that is
+-- removed once the action ends, by returning or by any evaluation failure.
+withScratchDir :: (MonadEval m) => Text -> (Text -> m a) -> m a
+withScratchDir prefix action = do
+  dir <- createScratchDir prefix
+  result <- action dir `onEvalError` removeScratchDir dir
+  removeScratchDir dir
+  pure result
 
 -- | Transports 'builtinFetchGit' accepts.  Also spelled into the
 -- clone's @protocol.*.allow@ config, so git enforces the same set
@@ -4508,14 +4520,11 @@ fetchUrlSimple url pin given = do
   case held of
     Just storePath -> pure (storePathString storePath)
     Nothing -> do
-      -- Download to a file, not through the text-mode stdout pipe (which
-      -- mangles binary), read the raw bytes, verify the pin if one was
-      -- given, then store at the canonical fixed-output path.  The file
-      -- lives in an exclusively created scratch directory
-      -- ('createScratchDir'), removed once read.
-      scratch <- createScratchDir "nova-nix-fetchurl-"
-      bytes <- downloadInto scratch url `onEvalError` removeScratchDir scratch
-      removeScratchDir scratch
+      -- The download lands in a scratch directory, removed once its bytes
+      -- are read.  The pin, when one was given, is checked against the
+      -- whole download, which is never retried for a mismatch, before the
+      -- bytes are stored at the canonical fixed-output path.
+      bytes <- withScratchDir "nova-nix-fetchurl-" (`downloadInto` url)
       forM_ pin $ \expected ->
         let got = sha256Digest bytes
          in when (expected /= got) $ throwEvalError (fetchHashMismatch url expected got)
@@ -4543,19 +4552,16 @@ heldPinnedPath name method (Just pin) = do
 downloadInto :: (MonadEval m) => Text -> Text -> m BS.ByteString
 downloadInto scratch url = do
   let tmpFile = scratch <> "/" <> downloadFileName
-  toolUrl <- localFileUrl url
-  (code, _, stderr) <- runProcess "curl" ["-sSfL", "-o", tmpFile, "--", toolUrl] ""
-  if code /= 0
-    then throwEvalError ("builtins.fetchurl: fetch failed: " <> stderr)
-    else readFileBytes tmpFile
+  fetched <- downloadToFile url tmpFile
+  either (throwEvalError . ("builtins.fetchurl: fetch failed: " <>)) (const (readFileBytes tmpFile)) fetched
 
 -- | The downloaded file's name inside its scratch directory.
 downloadFileName :: Text
 downloadFileName = "download"
 
--- | The URL a fetch hands its tool: a @file://@ URL's path named on the
--- drive the evaluator reads it on ('qualifyPath'), so the tool reads the
--- file 'checkUri' checked rather than one on its own current drive.  A
+-- | The URL @builtins.fetchGit@ hands git: a @file://@ URL's path named on
+-- the drive the evaluator reads it on ('qualifyPath'), so git reads the
+-- repository 'checkUri' checked rather than one on its own current drive.  A
 -- drive it gains is spelled @file://C:/...@, the form 'checkUri' reads as
 -- that drive's path.  Any other URL is handed over as given.
 localFileUrl :: (MonadEval m) => Text -> m Text

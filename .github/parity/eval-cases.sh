@@ -647,6 +647,7 @@ echo "== what a fetcher returns =="
 # upstream's first fetch of the tarball prints "unpacking '<url>' into the Git
 # cache..." on stderr at 2.24.9, 2.34.9 and 2.35.4.
 printf 'fetched\n' >"$fixture/parity-fetched"
+printf 'spaced\n' >"$fixture/parity spaced"
 mkdir -p "$fixture/tarball/tree"
 printf 'in a tarball\n' >"$fixture/tarball/tree/f"
 tar -C "$fixture/tarball" -czf "$fixture/parity.tar.gz" tree
@@ -665,6 +666,10 @@ fetchedRepo="(builtins.fetchGit { url = \"$fixture/repo\"; }).outPath"
 withNovaStore checkValue "what fetchurl returns" "$fetchedFile"
 withNovaStore checkValue "the type of what fetchurl returns" "builtins.typeOf ($fetchedFile)"
 withNovaStore checkValue "fetchurl names the file by its name attribute" "builtins.fetchurl { url = \"file://$fixture/parity-fetched\"; name = \"renamed\"; }"
+# A file URL's path is percent-decoded, and its authority may name this
+# machine, as curl reads one for upstream's transfer layer.
+withNovaStore checkValue "fetchurl of a file URL whose path is percent-encoded" "builtins.fetchurl { url = \"file://$fixture/parity%20spaced\"; name = \"spaced\"; }"
+withNovaStore checkValue "fetchurl of a file URL naming localhost" "builtins.fetchurl \"file://localhost$fixture/parity-fetched\""
 withNovaStore checkValue "what fetchTarball returns" "$fetchedTarball"
 withNovaStore checkValue "the type of what fetchTarball returns" "builtins.typeOf ($fetchedTarball)"
 withNovaStore checkValue "fetchGit's outPath" "$fetchedRepo"

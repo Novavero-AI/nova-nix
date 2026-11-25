@@ -40,6 +40,7 @@ module Nix.Eval.IO
         esBaseDir,
         esStoreDir,
         esCallDepth,
+        esFetchRetry,
         esAllowedPaths
       ),
     SourceCopy (..),
@@ -84,6 +85,7 @@ import Foreign.C.Error (Errno (..), eACCES, ePERM)
 import Foreign.Ptr (castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (ioe_errno)
+import qualified Network.HTTP.Client as HTTP
 import Nix.Builtins (builtinEnv, builtinEnvWithScope, parseNixPath, rootScopeNames)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
@@ -100,13 +102,14 @@ import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthun
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPath, canonPathValue)
 import Nix.Eval.Context (contextRequest)
-import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), SymlinkResolution (..), WalkStop (..), allowPathIn, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, joinComponents, linkTarget, noAllowedPaths, pathComponents, pathsRestricted, storeRootPrefix, uriAccess, walkPath)
+import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, joinComponents, linkTarget, noAllowedPaths, pathComponents, pathsRestricted, storeRootPrefix, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (SourceAccess (..), sourceErrorMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, sha256Digest)
+import Nix.Http (AttemptFailure, FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, downloadUrlWith, fileUrlFailure, ioRetryEffects, retryTransient)
 import Nix.Logger (Logger (..))
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
 import Nix.Store (UpstreamHazard (..), canonicalizeMetadata, unpackNarEntry, upstreamManagedRefusal)
@@ -119,6 +122,7 @@ import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.Exit (ExitCode (..))
 import System.FilePath (isRelative, takeDirectory, (</>))
+import System.IO (IOMode (..), withBinaryFile)
 import System.IO.Error (ioeGetErrorString, isUserError)
 import qualified System.Process as Proc
 
@@ -256,6 +260,10 @@ data EvalState = EvalState
     -- through a frame leaves the count it found, upstream's RAII guard
     -- with nothing to restore.
     esCallDepth :: !CallDepth,
+    -- | How a fetcher's download is tried ('downloadToFile'): upstream's
+    -- default unless the caller replaces it with what
+    -- @download-attempts@ says.
+    esFetchRetry :: !FetchRetryPolicy,
     -- | What this evaluation may reach: upstream's @restrict-eval@ and
     -- @pure-eval@ settings and the @allowed-uris@ list, and its
     -- @trace-verbose@ setting.  Unrestricted unless the caller says
@@ -368,8 +376,9 @@ nixPathValue =
 
 -- | The state of a session, made in the session already open: what
 -- 'withEvalSession' makes for a new one, and a caller already inside one
--- can make another with.  The call-depth ceiling starts at upstream's
--- default; a caller with a configured one replaces 'esCallDepth'.
+-- can make another with.  The call-depth ceiling and the download retry
+-- policy start at upstream's defaults; a caller with configured ones
+-- replaces 'esCallDepth' and 'esFetchRetry'.
 --
 -- Under a restricting policy, the roots it should admit are seeded with
 -- 'allowEvalPath' before evaluation starts, as upstream's constructor
@@ -405,6 +414,7 @@ newEvalStateWith logger policy searchPaths store storeDir baseDir = do
         esTimestamp = now,
         esSearchPaths = searchPaths,
         esCallDepth = topLevelCallDepth defaultMaxCallDepth,
+        esFetchRetry = defaultFetchRetryPolicy,
         esPolicy = policy,
         esRegions = regions,
         esAllowedPaths = allowedPaths,
@@ -825,12 +835,16 @@ instance MonadEval EvalIO where
           ExitFailure n -> n
     pure (code, T.pack stdoutStr, T.pack stderrStr)
 
+  downloadToFile url target = do
+    st <- EvalIO ask
+    wrapIO (first attemptFailureMessage <$> retryTransient (esFetchRetry st) (ioRetryEffects (esLogger st)) (downloadAttempt (esStoreDir st) url (T.unpack target)))
+
   createScratchDir prefix = do
     dir <- wrapIO $ do
       tmpBase <- Dir.getTemporaryDirectory
       suffix <- getRandomBytes scratchSuffixBytes
-      -- Forward-slash join: the scratch path feeds sh pipelines (tar -C)
-      -- and store copies, both of which accept '/' on every host.
+      -- Forward-slash join: the scratch path is handed to tar and to store
+      -- copies, both of which accept '/' on every host.
       let dir = tmpBase <> "/" <> T.unpack (prefix <> bytesToHexText suffix)
       -- createDirectory is exclusive: an already-existing path fails the
       -- fetch rather than being silently adopted.
@@ -1714,6 +1728,37 @@ runEvalIOTraced st (EvalIO action) = do
       | Just (NixEvalError _ failure) <- fromException err -> pure (Left failure)
       | Just (NixAbortError failure) <- fromException err -> pure (Left failure)
       | otherwise -> pure (Left (untracedFailure (exceptionText err)))
+
+-- ---------------------------------------------------------------------------
+-- Downloads
+-- ---------------------------------------------------------------------------
+
+-- | One attempt at a fetcher's download of a URL to a file: a @file://@
+-- URL copies the file it names ('fileUrlPath'), and any other goes
+-- through the transfer layer ('downloadUrlWith'), the body streamed to
+-- the file.  Every failure of a file URL is fatal, as upstream's transfer
+-- never retries a file it cannot read.
+downloadAttempt :: SP.StoreDir -> Text -> FilePath -> IO (Either AttemptFailure ())
+downloadAttempt storeDir url target = case fileUrlPath storeDir url of
+  Just (Left reason) -> pure (Left (fileUrlFailure url (T.unpack reason)))
+  Just (Right path) ->
+    either (Left . fileUrlFailure url . displayException) Right
+      <$> (try (withBinaryFile (T.unpack path) ReadMode (copyTo target . BS.hGetSome)) :: IO (Either IOException ()))
+  Nothing -> downloadUrlWith url (fmap Right . copyTo target . const . HTTP.brRead)
+
+-- | Write what a reader yields, chunk by chunk until it yields nothing, to
+-- the file, replacing what the file held.
+copyTo :: FilePath -> (Int -> IO BS.ByteString) -> IO ()
+copyTo target readChunk =
+  withBinaryFile target WriteMode $ \handle ->
+    let loop = do
+          chunk <- readChunk copyChunkBytes
+          unless (BS.null chunk) (BS.hPut handle chunk >> loop)
+     in loop
+
+-- | How much of a file URL's file is read at a time.
+copyChunkBytes :: Int
+copyChunkBytes = 65536
 
 -- ---------------------------------------------------------------------------
 -- Store copy helpers

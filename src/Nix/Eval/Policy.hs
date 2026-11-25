@@ -56,18 +56,24 @@ module Nix.Eval.Policy
     isAllowedUri,
     uriAccess,
     fileUrlPrefix,
+    fileUrlPath,
   )
 where
 
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
 import Data.List (inits, isPrefixOf)
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.ExperimentalFeature (FeatureSet, noFeatures)
-import Nix.Store.Path (StoreDir, defaultStoreDirText, qualifyPathText)
+import Nix.Store.Path (StoreDir, defaultStoreDirText, qualifyPathText, storeDirDrive)
+import Numeric (readHex)
 import qualified System.Info
 
 -- ---------------------------------------------------------------------------
@@ -229,11 +235,13 @@ driveDesignatorLength = 2
 -- ('Nix.Store.Path.qualifyPathText'), which the gates check and the
 -- reads open.
 isAbsolutePath :: Text -> Bool
-isAbsolutePath path = T.isPrefixOf "/" path || hasDrive
-  where
-    hasDrive = case T.unpack (T.take (driveDesignatorLength + 1) path) of
-      [letter, ':', '/'] -> isAsciiLetter letter
-      _ -> False
+isAbsolutePath path = T.isPrefixOf "/" path || leadsWithDrive path
+
+-- | Whether a path's text begins with a drive designator and a @/@.
+leadsWithDrive :: Text -> Bool
+leadsWithDrive path = case T.unpack (T.take (driveDesignatorLength + 1) path) of
+  [letter, ':', '/'] -> isAsciiLetter letter
+  _ -> False
 
 -- | An ASCII letter, as a drive designator's is.
 isAsciiLetter :: Char -> Bool
@@ -402,23 +410,25 @@ isValidSchemeName scheme = case T.uncons scheme of
 schemePunctuation :: [Char]
 schemePunctuation = "+.-"
 
--- | Upstream @EvalState::checkURI@: nothing is checked unless
--- @restrict-eval@ is on; an allowed URI passes; a URI that is a path, or
--- a @file://@ URL, is checked against the allowed paths instead
--- (upstream passes the remainder through @CanonPath@, so a rootless
--- remainder is rooted, and one that spells a drive, @file://C:/...@, is
--- rooted already); anything else is refused.  The path is checked on the
--- drive the given store directory puts it on ('qualifyPathText'), the
--- one the fetch reads it from.
+-- | Whether restricted evaluation lets a fetch reach a URI, as upstream
+-- decides it: nothing is checked unless @restrict-eval@ is on; an allowed
+-- URI passes; a URI that is a path is checked against the allowed paths
+-- instead, and so is a @file://@ URL upstream's URL parser takes
+-- ('fileUrlParses'), by its percent-decoded path, which is the path a
+-- fetch of it reads ('fileUrlPath').  Any other @file://@ URL is refused,
+-- as is anything else.  The path is checked on the drive the given store
+-- directory puts it on ('qualifyPathText'), the one the fetch reads it
+-- from.
 uriAccess :: StoreDir -> EvalPolicy -> AllowedPaths -> Text -> Either Text ()
 uriAccess storeDir policy allowed uri
   | not (epRestrictEval policy) = Right ()
   | isAllowedUri (epAllowedUris policy) uri = Right ()
   | T.isPrefixOf "/" uri = pathAccess uri
-  | Just rest <- T.stripPrefix fileUrlPrefix uri = pathAccess (rooted rest)
+  | Just located <- fileUrlPath storeDir uri = case located of
+      Right path | fileUrlParses storeDir uri -> pathAccess path
+      _ -> Left (forbiddenUriMessage uri)
   | otherwise = Left (forbiddenUriMessage uri)
   where
-    rooted rest = if isAbsolutePath rest then rest else "/" <> rest
     pathAccess path =
       let canonical = qualifyPathText storeDir (canonPathValue path)
        in if isAllowedPath allowed canonical then Right () else Left (forbiddenPathMessage policy canonical)
@@ -427,6 +437,116 @@ uriAccess storeDir policy allowed uri
 fileUrlPrefix :: Text
 fileUrlPrefix = "file://"
 
--- | Upstream's refusal from @checkURI@.
+-- | The file a @file://@ URL names, as the transfer under upstream's
+-- fetchers reads one: 'Nothing' for a URL of any other scheme, and a
+-- 'Left' saying why for one that names no file here.  The query and the
+-- fragment are not part of the path.  The authority is empty, or names
+-- this machine (@localhost@ in any case, or @127.0.0.1@); on a Windows
+-- store a drive may stand in its place (@file://C:/...@), as curl reads a
+-- file URL on Windows.  The path is percent-decoded, refused when it
+-- decodes to a NUL or to bytes that are not UTF-8, and canonicalized
+-- lexically, so a dot segment, encoded or not, never steps past what the
+-- restricted-mode gate checks ('uriAccess').  A path with no drive is
+-- named on the store's drive ('qualifyPathText').
+fileUrlPath :: StoreDir -> Text -> Maybe (Either Text Text)
+fileUrlPath storeDir url = located . T.takeWhile (`notElem` urlPathEnds) <$> T.stripPrefix fileUrlPrefix url
+  where
+    located spelled = do
+      encoded <- localPart spelled
+      decoded <- percentDecoded encoded
+      if T.null decoded
+        then Left "the URL names no file"
+        else Right (qualifyPathText storeDir (canonPathValue decoded))
+    localPart spelled
+      | isJust (storeDirDrive storeDir) && leadsWithDrive spelled = Right spelled
+      | otherwise = case T.break (== '/') spelled of
+          (authority, path)
+            | T.null authority || T.toLower authority == localHostName || authority == loopbackAddress -> Right path
+            | otherwise -> Left ("the URL names the host '" <> authority <> "', not this machine")
+
+-- | Whether upstream's URL parser takes a @file://@ URL as naming a local
+-- path, which upstream's restricted evaluation requires before it checks
+-- the path: an empty authority, a path, query and fragment spelled in the
+-- characters RFC 3986 allows in each or in escapes of two hex digits, and
+-- no path segment that decodes to a @/@ or a NUL.  On a Windows store a
+-- drive in the authority's place is that drive's path, as 'fileUrlPath'
+-- reads it.  The transfer that reads the file is laxer on all three, so a
+-- URL this refuses may still be fetched where evaluation is not
+-- restricted.
+fileUrlParses :: StoreDir -> Text -> Bool
+fileUrlParses storeDir url = maybe False parses (T.stripPrefix fileUrlPrefix url)
+  where
+    parses rest =
+      let (beforeFragment, fragment) = T.break (== fragmentStart) rest
+          (spelled, query) = T.break (== queryStart) beforeFragment
+       in maybe False (all (spelledIn pathChar segmentRefusedBytes) . T.splitOn "/") (pathOf spelled)
+            && spelledIn queryChar [] (T.drop 1 query)
+            && spelledIn queryChar [] (T.drop 1 fragment)
+    pathOf spelled
+      | isJust (storeDirDrive storeDir) && leadsWithDrive spelled = Just spelled
+      | otherwise = case T.break (== '/') spelled of
+          (authority, path) | T.null authority -> Just path
+          _ -> Nothing
+    pathChar char = isAsciiLower char || isAsciiUpper char || isDigit char || char `elem` urlPathPunctuation
+    queryChar char = pathChar char || char `elem` urlQueryPunctuation
+
+-- | Whether a URL component is spelled in the characters it may hold and
+-- in escapes of two hex digits, none of which decodes to one of the given
+-- bytes.
+spelledIn :: (Char -> Bool) -> [Int] -> Text -> Bool
+spelledIn allowed refused = go . T.unpack
+  where
+    go chars = case chars of
+      '%' : high : low : rest | [(value, "")] <- readHex [high, low] -> value `notElem` refused && go rest
+      '%' : _ -> False
+      char : rest -> allowed char && go rest
+      [] -> True
+
+-- | What a path segment may not decode to: a separator, or a NUL.
+segmentRefusedBytes :: [Int]
+segmentRefusedBytes = [ord '/', 0]
+
+-- | The punctuation RFC 3986 allows in a path segment as it is: the
+-- unreserved marks, the sub-delimiters, a colon and an at sign.
+urlPathPunctuation :: [Char]
+urlPathPunctuation = "-._~!$&'()*+,;=:@"
+
+-- | What a query or a fragment may hold beyond a path segment's
+-- characters.
+urlQueryPunctuation :: [Char]
+urlQueryPunctuation = "/?"
+
+-- | Where a URL's query and fragment start.
+queryStart, fragmentStart :: Char
+queryStart = '?'
+fragmentStart = '#'
+
+-- | Where a URL's path ends: at its query or its fragment.
+urlPathEnds :: [Char]
+urlPathEnds = [queryStart, fragmentStart]
+
+-- | The names of this machine a @file://@ URL's authority may give.
+localHostName, loopbackAddress :: Text
+localHostName = "localhost"
+loopbackAddress = "127.0.0.1"
+
+-- | A URL path with each @%XX@ escape decoded to its byte, read as UTF-8.
+-- A @%@ not followed by two hex digits stands for itself.  A NUL, or bytes
+-- that are not UTF-8, name no file this layer can open.
+percentDecoded :: Text -> Either Text Text
+percentDecoded encoded
+  | BS.elem 0 bytes = Left "the URL's path decodes to a NUL byte"
+  | otherwise = either (const (Left "the URL's path does not decode to UTF-8")) Right (TE.decodeUtf8' bytes)
+  where
+    -- Each byte as the Latin-1 character of its value, so an escape is
+    -- matched on characters and every other byte passes through as it is.
+    bytes = BS.pack (decode (BS8.unpack (TE.encodeUtf8 encoded)))
+    decode chars = case chars of
+      '%' : high : low : rest | [(value, "")] <- readHex [high, low] -> value : decode rest
+      char : rest -> fromIntegral (ord char) : decode rest
+      [] -> []
+
+-- | Upstream's refusal of a URI restricted evaluation does not let a fetch
+-- reach.
 forbiddenUriMessage :: Text -> Text
 forbiddenUriMessage uri = "access to URI '" <> uri <> "' is forbidden in restricted mode"

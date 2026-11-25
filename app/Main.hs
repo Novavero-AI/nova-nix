@@ -74,7 +74,7 @@ import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
-import Nix.Http (defaultFetchRetryPolicy)
+import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
 import Nix.Logger (Logger, escapeFilterFor, handleLogger, logWarning)
@@ -230,7 +230,7 @@ main = do
     CmdDevelop target attrPath developArgs -> developCommand config opts storeDir dataDir target attrPath developArgs
     CmdPrintDevEnv target attrPath format layout -> printDevEnvCommand config opts storeDir dataDir target attrPath format layout
     CmdTrust target attrPath format layout -> trustCommand config opts storeDir dataDir target attrPath format layout
-    CmdPush pushArgs -> pushCommand storeDir pushArgs
+    CmdPush pushArgs -> pushCommand config storeDir pushArgs
     CmdStoreDelete paths -> storeDeleteCommand storeDir paths
     CmdStoreGc printRoots -> storeGcCommand storeDir printRoots
     CmdProfileAdd target attrPath selection priority -> profileAddCommand config opts storeDir dataDir target attrPath selection priority
@@ -405,7 +405,7 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
         | otherwise = mergeSearchPaths (optNixPaths opts) dataDir nixPath
   logger <- cliLogger
   withEvalSession (SessionSettings policy searchPath storeDir baseDir regions store logger) $ \st0 -> do
-    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config)}
+    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = fetchRetryFor config}
     allowSearchPathRoots st
     action st
   where
@@ -796,6 +796,7 @@ buildConfigFor config opts storeDir = do
       { bcCaches = resolveCaches config (optSubstituter opts) (optTrustedKey opts),
         bcFallback = fallbackFor opts config,
         bcSubstitutes = substitutesFor config,
+        bcFetchRetry = fetchRetryFor config,
         bcCores = cores,
         bcExecWrappers = wrappers,
         bcSandbox = sandbox,
@@ -897,7 +898,8 @@ fetchAndScan config opts store inputs = do
       (defaultBuildConfig (stDir store))
         { bcCaches = resolveCaches config (optSubstituter opts) (optTrustedKey opts),
           bcFallback = fallbackFor opts config,
-          bcSubstitutes = substitutesFor config
+          bcSubstitutes = substitutesFor config,
+          bcFetchRetry = fetchRetryFor config
         }
     fetch node = do
       result <- buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node)
@@ -1021,6 +1023,12 @@ configToCaches config =
       }
   | url <- nubOrd (ncSubstituters config)
   ]
+
+-- | How each download and upload of this run is tried: the default policy
+-- with the attempts @download-attempts@ gives, as upstream's one setting
+-- governs every transfer.
+fetchRetryFor :: NixConfig -> FetchRetryPolicy
+fetchRetryFor config = defaultFetchRetryPolicy {frpAttempts = ncDownloadAttempts config}
 
 -- | What a failed substitute leads to on this run.  The flag only turns
 -- fallback on, as upstream's does, so it adds to the config's setting.
@@ -1537,8 +1545,8 @@ outputObject path = do
 
 -- | Push the closure of the selected store paths to a binary cache: a
 -- nova-cache server, or a directory.
-pushCommand :: StoreDir -> PushArgs -> IO ()
-pushCommand storeDir pushArgs = do
+pushCommand :: NixConfig -> StoreDir -> PushArgs -> IO ()
+pushCommand config storeDir pushArgs = do
   url <- maybe (failWith "push: --cache URL is required") pure (paCacheUrl pushArgs)
   target <- either (failWith . ("push: " <>)) pure (pushTarget url (paKeyFile pushArgs) (paSecretKeyFile pushArgs))
   case (paAll pushArgs, paPaths pushArgs) of
@@ -1558,7 +1566,7 @@ pushCommand storeDir pushArgs = do
               pcApiKey = apiKey,
               pcCompression = compression,
               pcPartSize = defaultPartSize,
-              pcRetry = defaultFetchRetryPolicy
+              pcRetry = fetchRetryFor config
             }
     DirectoryTarget dir secretKeyFile -> do
       secretKey <- loadSecretKeyFile secretKeyFile >>= either failWith pure

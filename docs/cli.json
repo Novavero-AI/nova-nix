@@ -841,6 +841,11 @@
         "name": "max-call-depth"
       },
       {
+        "description": "How many times a download or upload is tried, a failure a retry could outlive being tried again; also named `download-attempts` (default 5)",
+        "flag": null,
+        "name": "filetransfer-retry-attempts"
+      },
+      {
         "description": "Turn on restricted evaluation",
         "flag": "--restrict-eval",
         "name": "restrict-eval"

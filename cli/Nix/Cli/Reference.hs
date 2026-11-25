@@ -77,6 +77,7 @@ import qualified Data.Text as T
 import qualified Nix.Config as Config
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.HostPath (hostPathText)
+import Nix.Http (defaultDownloadAttempts)
 import Nix.Json (Json (..), renderJson)
 import Nix.Push (pushCompressionValues)
 import qualified System.FilePath.Posix as Posix
@@ -863,6 +864,7 @@ configuration =
                Setting "always-allow-substitutes" "Substitute a derivation whose `allowSubstitutes` attribute is false" Nothing,
                Setting "cores" "The `NIX_BUILD_CORES` a builder is given, `0` asking it to use every core (default: the CPU limit of the process's cgroup on Linux, otherwise the hardware threads)" Nothing,
                Setting "max-call-depth" ("How many function calls may be active around a new one before evaluation refuses it (default " <> T.pack (show defaultMaxCallDepth) <> ")") Nothing,
+               Setting "filetransfer-retry-attempts" ("How many times a download or upload is tried, a failure a retry could outlive being tried again; also named `download-attempts` (default " <> T.pack (show defaultDownloadAttempts) <> ")") Nothing,
                Setting "restrict-eval" "Turn on restricted evaluation" (Just RestrictEvalFlag),
                Setting "pure-eval" "Turn on pure evaluation" (Just PureEvalFlag),
                Setting "allowed-uris" "URI prefixes a fetch may reach under `restrict-eval`" Nothing,

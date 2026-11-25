@@ -136,6 +136,7 @@ module Test.Eval
     testEvalPolicyRules,
     testEvalPolicyIO,
     testDrivelessPathsIO,
+    testFetchRetryIO,
   )
 where
 
@@ -170,6 +171,7 @@ import Foreign.C.Error (Errno (..), eACCES, eISDIR, eNOENT, eNOTDIR)
 import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
+import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import Nix.Builder (BuildResult (..), BuildStop (..))
 import Nix.Builtins (builtinEnv, isNixPathPseudoUrl, parseNixPath, rootScopeNames, splitNixPath)
 import qualified Nix.Cli.Args as Cli
@@ -200,7 +202,7 @@ import qualified Nix.Eval.Context as Context
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..))
 import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, runEvalIO, runEvalIOTraced, sourceCopies)
 import Nix.Eval.Operator (evalUpdate)
-import Nix.Eval.Policy (ImportFromDerivation (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, forbiddenPathMessage, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
+import Nix.Eval.Policy (ImportFromDerivation (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, findFileRefusalMessage, planRealisation, referenceClosure)
@@ -214,6 +216,7 @@ import qualified Nix.Eval.Types as EvalTypes
 import Nix.Expr.Types
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
+import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Parser (parseNix, parseNixWithScope, parsedExpr)
 import qualified Nix.Profile.Manifest as Manifest
 import qualified Nix.Realise as Realise
@@ -8295,7 +8298,7 @@ testRealiseContextIO = do
           -- Input::fetchToStore in fetchers.cc at 2.24.9), so a read-only
           -- evaluation reads it through its context.
           if SI.os == "mingw32"
-            then runTest "a read-only session imports a fetchTarball result through its context (skipped: fetchTarball extracts through sh, which nova-nix does not assume on Windows)" Pass
+            then runTest "a read-only session imports a fetchTarball result through its context (skipped: fetchTarball extracts with the system's tar, which nova-nix does not assume on Windows)" Pass
             else runTestM "a read-only session imports a fetchTarball result through its context" $ do
               (tarCode, _, tarErr) <- Proc.readCreateProcessWithExitCode tarProcess ""
               case tarCode of
@@ -9826,7 +9829,7 @@ testEmptyHashIO = do
             Proc.env = Just (("COPYFILE_DISABLE", "1") : environment)
           }
       tarballCase
-        | SI.os == "mingw32" = runTest (tarballLabel <> " (skipped: fetchTarball extracts through sh, which nova-nix does not assume on Windows)") Pass
+        | SI.os == "mingw32" = runTest (tarballLabel <> " (skipped: fetchTarball extracts with the system's tar, which nova-nix does not assume on Windows)") Pass
         | otherwise = do
             (code, _, err) <- Proc.readCreateProcessWithExitCode tarProcess ""
             case code of
@@ -9996,6 +9999,7 @@ instance MonadEval StubStoreEval where
   readFileBytes _ = throwEvalError "readFile: not available in the stub evaluator"
   getFileType _ = throwEvalError "readFileType: not available in the stub evaluator"
   runProcess _ _ _ = throwEvalError "runProcess: not available in the stub evaluator"
+  downloadToFile _ _ = throwEvalError "downloadToFile: not available in the stub evaluator"
   createScratchDir _ = throwEvalError "createScratchDir: not available in the stub evaluator"
   removeScratchDir _ = pure ()
   copyPathToStore _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
@@ -10830,20 +10834,69 @@ testEvalPolicyRules = do
       runTest "a path URI is checked against the allowed paths" $
         assertEqual "allowed" (Right ()) (uriAccess defaultStoreDir restrictedPolicy oneRoot "/a/b/f")
           `andThen` assertEqual "refused" (Left "access to absolute path '/etc/passwd' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy oneRoot "/etc/passwd"),
-      runTest "a file URL is checked as its path, rooted" $
+      runTest "a file URL is checked as the path a fetch of it reads" $
         assertEqual "allowed" (Right ()) (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///a/b/f")
-          `andThen` assertEqual "rooted" (Left "access to absolute path '/etc/passwd' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy oneRoot "file://etc/passwd"),
-      runTest "a file URL with a drive is checked as that drive's path" $
-        assertEqual "allowed" (Right ()) (uriAccess defaultStoreDir restrictedPolicy driveRoot "file://C:/a/b/f")
-          `andThen` assertEqual "refused" (Left "access to absolute path 'C:/a/c' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy driveRoot "file://C:/a/c"),
+          `andThen` assertEqual "query" (Right ()) (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///a/b/f?x=/etc")
+          `andThen` assertEqual "fragment" (Right ()) (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///a/b/f#/etc")
+          `andThen` assertEqual "refused" (Left "access to absolute path '/etc/passwd' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///etc/passwd"),
+      -- The read decodes the path, so the gate does, and an encoded dot
+      -- segment is the read's, not one component the prefix holds.
+      runTest "a file URL is checked percent-decoded" $
+        assertEqual "space" (Right ()) (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///a/b/f%20g")
+          `andThen` assertEqual "dots" (Left "access to absolute path '/etc/passwd' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///a/b/%2E%2E/%2E%2E/etc/passwd"),
+      -- Upstream checks a file URL's path only once its URL parser takes
+      -- the URL, and refuses the URL itself otherwise.
+      runTest "a file URL upstream's URL parser refuses is refused as a URI" $
+        let refusedUri url = assertEqual url (Left ("access to URI '" <> url <> "' is forbidden in restricted mode")) (uriAccess defaultStoreDir restrictedPolicy oneRoot url)
+         in refusedUri "file://localhost/a/b/f"
+              `andThen` refusedUri "file://127.0.0.1/a/b/f"
+              `andThen` refusedUri "file://etc/passwd"
+              `andThen` refusedUri "file:///a/b/..%2F..%2F..%2Fetc%2Fpasswd"
+              `andThen` refusedUri "file:///a/b/f%00"
+              `andThen` refusedUri "file:///a/b/%zz"
+              `andThen` refusedUri "file:///a/b/f g"
+              `andThen` refusedUri "file:///a/b/f?q=%"
+              `andThen` assertEqual "posix-drive" (Left "access to URI 'file://C:/a/b/f' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy driveRoot "file://C:/a/b/f"),
+      runTest "a file URL with a drive is checked as that drive's path on a Windows store" $
+        assertEqual "allowed" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file://C:/a/b/f")
+          `andThen` assertEqual "refused" (Left "access to absolute path 'C:/a/c' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file://C:/a/c"),
       -- The path a file URL names with no drive is checked on the store's
       -- drive, where the fetch reads it, not on the current one.
       runTest "a path or file URL with no drive is checked on the store's drive" $
         assertEqual "path" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "/a/b/f")
           `andThen` assertEqual "url" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///a/b/f")
-          `andThen` assertEqual "rootless" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file://a/b/f")
           `andThen` assertEqual "named" (Left "access to absolute path 'C:/etc/passwd' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///etc/passwd")
           `andThen` assertEqual "other-drive" (Left "access to absolute path 'D:/a/b/f' is forbidden in restricted mode") (uriAccess (StoreDir "D:\\s") restrictedPolicy driveRoot "/a/b/f"),
+      -- What curl, the reader under upstream's fetchers, makes of a file
+      -- URL (curl 8.7.1): the query and fragment dropped, a local
+      -- authority, the path percent-decoded with a NUL refused and a bare
+      -- % kept; here the path is also canonicalized and put on the store's
+      -- drive.
+      runTest "a file URL names the file curl reads for it" $
+        let at = fileUrlPath defaultStoreDir
+            onWindows = fileUrlPath windowsStoreDir
+         in assertEqual "plain" (Just (Right "/a/b")) (at "file:///a/b")
+              `andThen` assertEqual "space" (Just (Right "/a b/f")) (at "file:///a%20b/f")
+              `andThen` assertEqual "letter" (Just (Right "/A")) (at "file:///%41")
+              `andThen` assertEqual "separator" (Just (Right "/sub/x")) (at "file:///sub%2fx")
+              `andThen` assertEqual "percent" (Just (Right "/%41")) (at "file:///%2541")
+              `andThen` assertEqual "bare-percent" (Just (Right "/%zz")) (at "file:///%zz")
+              `andThen` assertEqual "utf8" (Just (Right "/\233")) (at "file:///%C3%A9")
+              `andThen` assertEqual "localhost" (Just (Right "/p")) (at "file://localhost/p")
+              `andThen` assertEqual "localhost-case" (Just (Right "/p")) (at "file://LOCALHOST/p")
+              `andThen` assertEqual "loopback" (Just (Right "/p")) (at "file://127.0.0.1/p")
+              `andThen` assertEqual "query" (Just (Right "/p")) (at "file:///p?x=1")
+              `andThen` assertEqual "fragment" (Just (Right "/p")) (at "file:///p#frag")
+              `andThen` assertEqual "dots" (Just (Right "/p")) (at "file:///none/../p")
+              `andThen` assertEqual "encoded-dots" (Just (Right "/p")) (at "file:///none/%2E%2E/p")
+              `andThen` assertEqual "host" (Just (Left "the URL names the host 'other', not this machine")) (at "file://other/p")
+              `andThen` assertEqual "nul" (Just (Left "the URL's path decodes to a NUL byte")) (at "file:///p%00")
+              `andThen` assertEqual "latin1" (Just (Left "the URL's path does not decode to UTF-8")) (at "file:///%E9")
+              `andThen` assertEqual "empty" (Just (Left "the URL names no file")) (at "file://localhost")
+              `andThen` assertEqual "posix-drive" (Just (Left "the URL names the host 'C:', not this machine")) (at "file://C:/x")
+              `andThen` assertEqual "windows-drive" (Just (Right "D:/x")) (onWindows "file://D:/x")
+              `andThen` assertEqual "windows-driveless" (Just (Right "C:/x")) (onWindows "file:///x")
+              `andThen` assertEqual "other-scheme" Nothing (at "https://h/x"),
       runTest "the path refusal names pure mode when it is on" $
         assertEqual "pure" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy "/etc")
           `andThen` assertEqual "both" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy {epRestrictEval = True} "/etc"),
@@ -10867,8 +10920,8 @@ testEvalPolicyRules = do
         assertEqual "git" "git://h/r?exportIgnore=1" (gitInputUrl (gitInput "git://h/r")),
       runTest "a path is percent-encoded as upstream encodes it" $
         assertEqual "space" "git+file:///p/my%20repo?exportIgnore=1" (gitInputUrl (gitInput "/p/my repo")),
-      -- What a fetch hands curl and git: a local path on the drive the
-      -- evaluator reads it on, in the file://C:/ form the URI gate reads.
+      -- What fetchGit hands git: a local path on the drive the evaluator
+      -- reads it on, in the file://C:/ form the URI gate reads.
       runTest "a file URL with no drive reaches the tool on the store's drive" $
         assertEqual "file" (Right "file://C:/probe/f.txt") (onWindowsStore (localFileUrl "file:///probe/f.txt"))
           `andThen` assertEqual "drive" (Right "file://D:/probe/f.txt") (onWindowsStore (localFileUrl "file://D:/probe/f.txt"))
@@ -11181,3 +11234,108 @@ testDrivelessPathsIO = do
         readsUnder "a root allowed with no drive admits its drive-qualified spelling" [driveless] ("builtins.readFile " <> quoted (qualified <> "/f.txt")),
         readsUnder "a root allowed with its drive admits the drive-less spelling" [qualified] ("builtins.readFile " <> str "f.txt")
       ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: the fetchers' downloads
+-- ---------------------------------------------------------------------------
+
+-- | The evaluator's downloads over loopback HTTP ('downloadToFile'), each
+-- session's retry policy given a 1 ms base delay: a transient failure is
+-- tried again until an attempt succeeds, the attempts can be spent, and
+-- neither a 404 nor a hash mismatch is tried twice.  Each failure keeps
+-- the fetcher's own prefix, and the mismatch its upstream wording.
+testFetchRetryIO :: IO [Bool]
+testFetchRetryIO = do
+  putStrLn "eval/fetch-retry"
+  tmpBase <- getTemporaryDirectory
+  environment <- getEnvironment
+  let root = tmpBase </> "nova-nix-test-fetch-retry"
+      storeDir = StoreDir (root </> "store")
+      stage = root </> "stage"
+      tarball = root </> "tree.tar.gz"
+      served = "served\n" :: BS.ByteString
+      otherPin = sha256Digest "other\n"
+      quickRetry attempts = defaultFetchRetryPolicy {frpAttempts = attempts, frpBaseDelayMs = 1}
+      fetchWith policy source = do
+        (ops, _) <- fakeRealiseStore (const False) Nothing
+        st <- newEvalStateWith testLogger unrestrictedPolicy [] (readOnlyOver ops) storeDir root
+        either (Left . failureMessage) Right <$> evalTracedIn st {esFetchRetry = policy} root source
+      fetchurlOf url = "builtins.fetchurl " <> nixString url
+      pinnedTo pin url = "{ url = " <> nixString url <> "; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }"
+      nixString text = "\"" <> T.replace "\"" "\\\"" text <> "\""
+      mismatch url got =
+        "hash mismatch in file downloaded from '"
+          <> url
+          <> "':\n  specified: sha256:"
+          <> Nix32.encode otherPin
+          <> "\n  got:       sha256:"
+          <> Nix32.encode got
+      flatPath name = either (fail . show) pure (makeFixedOutputPath name "sha256" FlatIngestion (sha256Digest served))
+      tarProcess =
+        (Proc.proc "tar" ["-czf", tarball, "-C", stage, "top"])
+          { Proc.env = Just (("COPYFILE_DISABLE", "1") : environment)
+          }
+      route tarBytes path earlier = case path of
+        "/flaky" | earlier == 0 -> Send (httpResponse "503 Service Unavailable" "busy")
+        "/flaky" -> Send (httpResponse "200 OK" served)
+        "/down" -> Send (httpResponse "503 Service Unavailable" "busy")
+        "/missing" -> Send (httpResponse "404 Not Found" "missing")
+        "/good" -> Send (httpResponse "200 OK" served)
+        "/dropped.tar.gz" | earlier == 0 -> Drop
+        "/dropped.tar.gz" -> Send (httpResponse "200 OK" tarBytes)
+        "/tree.tar.gz" -> Send (httpResponse "200 OK" tarBytes)
+        _ -> Send (httpResponse "500 Internal Server Error" "unexpected")
+      -- What a fetch answered and every request the server saw.
+      answeredWith policy source base requests = do
+        answer <- fetchWith policy (source base)
+        seen <- requests
+        pure (answer, seen)
+  bracket_
+    (forceRemoveIfExists root >> createDirectoryIfMissing True (stage </> "top") >> BS.writeFile (stage </> "top" </> "f") "in a tarball\n")
+    (forceRemoveIfExists root)
+    $ do
+      (tarCode, _, tarErr) <- Proc.readCreateProcessWithExitCode tarProcess ""
+      tarBytes <- case tarCode of
+        ExitSuccess -> BS.readFile tarball
+        ExitFailure _ -> pure BS.empty
+      let tarballCase label check
+            | SI.os == "mingw32" = runTest (label <> " (skipped: fetchTarball extracts with the system's tar, which nova-nix does not assume on Windows)") Pass
+            | ExitFailure n <- tarCode = runTest label (Fail ("tar exited " <> T.pack (show n) <> ": " <> T.pack tarErr))
+            | otherwise = runTestM label check
+      sequence
+        [ runTestM "a transient failure is tried again, and the next attempt's download is the result" $
+            withHttpServer (route tarBytes) $ \base requests _ -> do
+              expected <- flatPath "flaky"
+              (answer, seen) <- answeredWith (quickRetry 5) (\b -> fetchurlOf (b <> "/flaky")) base requests
+              pure $ case answer of
+                Right val | fetchedStorePath val == Just expected, seen == ["/flaky", "/flaky"] -> Pass
+                unexpected -> Fail ("expected the second attempt's file, got: " <> T.pack (show (unexpected, seen))),
+          runTestM "a transient failure on every attempt spends the attempts and fails as the last one did" $
+            withHttpServer (route tarBytes) $ \base requests _ -> do
+              (answer, seen) <- answeredWith (quickRetry 3) (\b -> fetchurlOf (b <> "/down")) base requests
+              pure (assertEqual "spent" (Left ("builtins.fetchurl: fetch failed: HTTP 503 fetching " <> base <> "/down"), replicate 3 "/down") (answer, seen)),
+          runTestM "a 404 is not tried again" $
+            withHttpServer (route tarBytes) $ \base requests _ -> do
+              (answer, seen) <- answeredWith (quickRetry 5) (\b -> fetchurlOf (b <> "/missing")) base requests
+              pure (assertEqual "once" (Left ("builtins.fetchurl: fetch failed: HTTP 404 fetching " <> base <> "/missing"), ["/missing"]) (answer, seen)),
+          runTestM "a hash mismatch is not tried again, and is refused in upstream's words" $
+            withHttpServer (route tarBytes) $ \base requests _ -> do
+              (answer, seen) <- answeredWith (quickRetry 5) (\b -> "builtins.fetchurl " <> pinnedTo otherPin (b <> "/good")) base requests
+              pure (assertEqual "once" (Left (mismatch (base <> "/good") (sha256Digest served)), ["/good"]) (answer, seen)),
+          tarballCase "a tarball whose first attempt is cut off is downloaded again and extracted" $
+            withHttpServer (route tarBytes) $ \base requests _ -> do
+              (answer, seen) <- answeredWith (quickRetry 5) (\b -> "builtins.fetchTarball " <> nixString (b <> "/dropped.tar.gz")) base requests
+              case answer of
+                Right val
+                  | Just sp <- fetchedStorePath val,
+                    seen == ["/dropped.tar.gz", "/dropped.tar.gz"] -> do
+                      extracted <- BS.readFile (storePathToFilePath storeDir sp </> "f")
+                      pure (assertEqual "extracted" "in a tarball\n" extracted)
+                unexpected -> pure (Fail ("expected the tree from the second attempt, got: " <> T.pack (show (unexpected, seen)))),
+          tarballCase "a tarball whose tree has another hash than its pin is not downloaded again" $
+            withHttpServer (route tarBytes) $ \base requests _ -> do
+              (answer, seen) <- answeredWith (quickRetry 5) (\b -> "builtins.fetchTarball " <> pinnedTo otherPin (b <> "/tree.tar.gz")) base requests
+              pure $ case answer of
+                Left message | ("hash mismatch in file downloaded from '" <> base <> "/tree.tar.gz'") `T.isPrefixOf` message, seen == ["/tree.tar.gz"] -> Pass
+                unexpected -> Fail ("expected one download refused for its hash, got: " <> T.pack (show (unexpected, seen)))
+        ]

@@ -24,6 +24,7 @@ module Test.Cli
     testCliReference,
     testNixConfig,
     testEvalPolicyCLI,
+    testFetchRetryCLI,
     testResultPrinterCLI,
     testConfigBytesCLI,
     testNixConfigHomeCLI,
@@ -2866,6 +2867,7 @@ testNixConfig = do
       depthOf value = depth ["max-call-depth = " <> value]
       refused = either (const True) (const False) . depthOf
       cores = fmap ncCores . resolveTexts
+      attempts = fmap ncDownloadAttempts . resolveTexts
       -- Bytes with no UTF-8 reading (0xE9, Latin-1's e-acute).  They are
       -- a host path on POSIX and none on Windows, whose paths are UTF-16,
       -- so the cases holding them branch on whether they spell one.
@@ -2985,6 +2987,15 @@ testNixConfig = do
           (cores ["cores = all"], cores ["build-cores = -1"]),
       runTest "extra-cores and extra-build-cores are unknown names, not appends" $
         assertEqual "cores-extra" (Right Nothing) (cores ["extra-cores = 4", "extra-build-cores = 4"]),
+      -- filetransfer-retry-attempts: a scalar under the same grammar, whose
+      -- older name download-attempts is its alias.
+      runTest "the download attempts are upstream's 5 until a source sets them by either name, 0 included" $
+        assertEqual
+          "attempts-set"
+          (Right [5, 3, 1, 0, 2])
+          (traverse attempts [[], ["download-attempts = 3"], ["filetransfer-retry-attempts = 1"], ["download-attempts = 0"], ["filetransfer-retry-attempts = 9", "download-attempts = 2"]]),
+      runTest "an invalid download-attempts is refused in upstream's words, which name the setting and not the alias" $
+        assertEqual "attempts-invalid" (Left "setting 'filetransfer-retry-attempts' has invalid value 'many'") (attempts ["download-attempts = many"]),
       -- Includes.
       runTest "an include is spliced in at its line, resolved against the including file's directory" $
         let files =
@@ -3129,6 +3140,50 @@ testNixConfig = do
     ]
   where
     rejects = ["-1", "1.5", "0x10", "5X", "", "5 6"]
+
+-- ---------------------------------------------------------------------------
+-- Tests: download attempts
+-- ---------------------------------------------------------------------------
+
+-- | A fetch through the binary is tried as often as nix.conf says: once
+-- under @download-attempts = 1@, so a server that fails the first request
+-- fails the fetch, and under upstream's default otherwise, so the second
+-- request is made and its file is the result.
+testFetchRetryCLI :: IO [Bool]
+testFetchRetryCLI = do
+  putStrLn "cli/fetch-retry"
+  tmpBase <- getTemporaryDirectory
+  ambient <- getEnvironment
+  let root = tmpBase </> "nova-nix-test-cli-fetch-retry"
+      isolate extraConfig =
+        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> extraConfig)
+          : ("XDG_CONFIG_HOME", root </> "config")
+          : ("XDG_CACHE_HOME", root </> "cache")
+          : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) ambient
+      fetchUnder extraConfig url =
+        Proc.readCreateProcessWithExitCode
+          ((Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "eval", "--store", root </> "store", "--expr", "builtins.fetchurl \"" <> T.unpack url <> "\""]) {Proc.env = Just (isolate extraConfig)})
+          ""
+      -- Each path fails its first request and serves the file after.
+      route _ earlier
+        | earlier == 0 = Send (httpResponse "503 Service Unavailable" "busy")
+        | otherwise = Send (httpResponse "200 OK" "served\n")
+  expected <- either (fail . show) pure (makeFixedOutputPath "twice" "sha256" FlatIngestion (sha256Digest "served\n"))
+  bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+    withHttpServer route $ \base requests _ -> do
+      (onceCode, _, onceErr) <- fetchUnder "download-attempts = 1\n" (base <> "/once")
+      (twiceCode, twiceOut, twiceErr) <- fetchUnder "" (base <> "/twice")
+      seen <- requests
+      sequence
+        [ runTest "download-attempts = 1 makes one attempt, and its failure is the fetch's" $
+            case onceCode of
+              ExitFailure _ | ("HTTP 503 fetching " <> T.unpack base <> "/once") `isInfixOf` onceErr, length (filter (== "/once") seen) == 1 -> Pass
+              _ -> Fail ("expected one failed attempt, got: " <> T.pack (show (onceCode, onceErr, seen))),
+          runTest "with no setting a failed first attempt is tried again" $
+            case twiceCode of
+              ExitSuccess | T.strip (T.pack twiceOut) == "\"" <> storePathToText defaultStoreDir expected <> "\"", length (filter (== "/twice") seen) == 2 -> Pass
+              _ -> Fail ("expected the second attempt's file, got: " <> T.pack (show (twiceCode, twiceOut, twiceErr, seen)))
+        ]
 
 -- ---------------------------------------------------------------------------
 -- Tests: evaluation policy - restricted and pure modes

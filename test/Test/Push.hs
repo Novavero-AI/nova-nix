@@ -381,7 +381,7 @@ testPushMultipart = do
           runTestM "a part whose response is always lost fails the push after the retry policy's attempts" $ do
             outcome@(result, _) <- pushTo (always (Part 1) DropResponse) partSize
             pure $
-              assertEqual "sends of part 1" (frpAttempts retry) (countOf (Part 1) outcome)
+              assertEqual "sends of part 1" (fromIntegral (frpAttempts retry)) (countOf (Part 1) outcome)
                 `andThen` failsWith ["/1 failed: "] result,
           runTestM "a narinfo refused after every completion fails the push after three uploads, naming both answers" $ do
             outcome@(result, _) <- pushTo (always Complete (Refuse "502 Bad Gateway")) partSize

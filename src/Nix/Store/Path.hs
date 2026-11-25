@@ -49,6 +49,7 @@ module Nix.Store.Path
     isInStoreText,
     storeTextToFilePath,
     qualifyPathText,
+    storeDirDrive,
     parseStorePath,
     parseStorePathPrefix,
     parseStorePathBaseName,
