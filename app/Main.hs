@@ -81,6 +81,7 @@ import Nix.Profile.Tree (buildEnvFailureText)
 import Nix.Push (PushCompression (..), PushConfig (..), PushSummary (..), defaultPartSize, isDerivationPath, loadKeyFile, outputPathsOnly, parsePushCompression, pushPaths, storePathBasename)
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), loadSecretKeyFile, pushTarget, pushToDirectory)
 import Nix.Realise (BuildMode (..), ClosureOutcome (..), Fallback (..), SubstitutesSetting (..))
+import Nix.Signals (interruptOnTermination)
 import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, queryAllValidPaths, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
 import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText)
@@ -191,6 +192,7 @@ mergeSearchPaths extraPaths dataDir nixPath = do
 main :: IO ()
 main = do
   useStoreFileMask
+  interruptOnTermination
   hSetBuffering stdout LineBuffering
   -- UTF-8 on both output handles regardless of the console code page:
   -- locale encodings THROW on any character they cannot represent, so a
@@ -208,7 +210,8 @@ main = do
   opts <- either (failWith . T.pack) pure (parseArgs args)
   config <- loadNixConfig >>= withCommandLineFeatures opts
   storeDir <- chosenStoreDir opts
-  -- SIGINT reaches the main thread as UserInterrupt, which uncaught ends
+  -- SIGINT reaches the main thread as UserInterrupt, as SIGTERM and SIGHUP
+  -- do on POSIX ('interruptOnTermination'), which uncaught ends
   -- the process by the signal with nothing said, and an I/O failure no
   -- command handles, or a walk of a tree on disk that failed to read an
   -- entry, reaches GHC's default handler, which prints an "Uncaught
