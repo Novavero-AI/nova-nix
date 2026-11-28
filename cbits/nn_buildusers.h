@@ -27,8 +27,11 @@ enum nn_spawn_step {
  * NULL-terminated, in the directory CWD, reading INPUT_FD and writing
  * OUTPUT_FD as both its standard output and its standard error, as the
  * user UID with the group GID and the GROUP_COUNT supplementary groups
- * GROUPS, leading a session of its own, with no core dumps, the default
- * disposition for every signal and every other descriptor closed.
+ * GROUPS, leading a session of its own, with upstream's limit on core
+ * dumps (a soft limit of 0 and no hard limit, which a caller that is not
+ * root is refused where its hard limit is finite, keeping its soft limit,
+ * as upstream's is), the default disposition for every signal and every
+ * other descriptor closed.
  * Answers 0 with the child's process id in *PID once the program has
  * replaced the child, or the errno of the step that failed, named in
  * *STEP, with no child left behind; EINVAL for uid 0, which is no build

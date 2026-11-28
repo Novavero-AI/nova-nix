@@ -51,9 +51,10 @@
 -- == Outside the sandbox
 --
 -- On Linux and macOS an unsandboxed builder, a build user's or not, is
--- started and ended as upstream's is: in a session of its own, reading
--- @\/dev\/null@, with no core dumps, and with every process left in its
--- process group killed once its log ends ("Nix.Builder.BuildUser").
+-- started and ended as upstream's is: in a session of its own, with
+-- @\/dev\/null@ as its standard input and upstream's core limit, and with
+-- every process left in its process group killed once its log ends
+-- ("Nix.Builder.BuildUser").
 --
 -- == On Windows
 --
