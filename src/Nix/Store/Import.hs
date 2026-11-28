@@ -43,7 +43,7 @@ import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, c
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, inputAddressedModulo)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, hexToBytes, makeFixedOutputPath, makeStorePath, makeTextPath, sha256Digest)
 import Nix.Logger (logWarning)
-import Nix.Store (NarStreamFailure (..), PathRegistration (..), Store (..), UpstreamHazard (..), canonicalizeMetadata, finishNarUnpack, isValid, newNarUnpackSink, registerPath, registrationFor, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), PathRegistration (..), Store (..), UpstreamHazard (..), canonicalizeMetadata, finishNarUnpack, isValid, newNarUnpackSink, registerPath, registrationFor, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir, StorePath (spName), badStorePathText, defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Substituter (checkContentAddress)
@@ -79,8 +79,13 @@ data SignatureRequirement
 -- warns of it.  A path already valid is left as it is and the source is
 -- not read.  Otherwise, under the path's lock and with the path still not
 -- valid, the NAR is unpacked at the path from the source, a chunk at a
--- time until it gives an empty one, which it gives where the archive
--- ends; then the archive's hash and size are held to the claim, the tree
+-- time, up to its root node's close, and no chunk is pulled after that
+-- close: upstream's daemon reads an imported NAR the same way and leaves
+-- what follows it to the stream it came on, which drains the rest of a
+-- frame or skips to the claimed size.  Bytes of the last chunk past the
+-- close are not the archive's, so a caller that needs them gives a
+-- source that ends where they begin.  Then the archive's hash and size,
+-- over the bytes read to that close, are held to the claim, the tree
 -- as it lies on disk to the hash, the tree to the address it states, the
 -- address to the path, and a derivation to its outputs.  A refusal
 -- removes the tree.  What passes is registered as the claim states it.  A
@@ -106,7 +111,7 @@ importNar store requirement claim source = runExceptT $ do
     caseHack = volumeCaseHack (stCaseSensitivity store)
     restoreAndCheck narHash = do
       sink <- liftIO (newNarUnpackSink (stCaseSensitivity store) dest)
-      (digest, size) <- withExceptT streamFailure (ExceptT (sinkNarStream sink source))
+      (digest, size) <- withExceptT streamFailure (ExceptT (sinkNarStream AtRootClose sink source))
       liftEither (heldToClaim narHash digest size)
       ExceptT (finishNarUnpack sink)
       liftIO (canonicalizeMetadata dest)
