@@ -116,7 +116,7 @@ import Nix.Store (UpstreamHazard (..), canonicalizeMetadata, unpackNarEntry, ups
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Ops (BuildStop (..), EvalObjects (..), StoreOps (..), StoreQueries (..), nothingToAdd)
+import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), nothingToAdd, stopReported)
 import qualified Nix.Store.Path as SP
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
@@ -1224,7 +1224,7 @@ realisePlan store queries plan = runExceptT $ do
     realiseThrough build =
       unless (null (planBuilds plan)) $
         ExceptT (first stopped <$> wrapIO (build (planBuilds plan)))
-    stopped (BuildStop message _) = RealisationFailed message
+    stopped = RealisationFailed . fst . stopReported
 
 -- | Add to a read-write session's store what evaluation has made and not
 -- yet added there, references first ('soAddEvalObjects').  A store that

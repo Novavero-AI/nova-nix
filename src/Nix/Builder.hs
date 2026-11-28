@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Derivation builder - executes build recipes.
@@ -72,10 +73,15 @@ module Nix.Builder
   ( -- * Build execution
     BuildResult (..),
     BuildStop (..),
+    stopReported,
     buildDerivation,
     checkDerivation,
     buildWithDeps,
     buildRequests,
+    buildRequestsEach,
+    readDrvFromStore,
+    planMissingPaths,
+    substitutablePaths,
     realiseWithoutWriting,
     checkStored,
     substitutePaths,
@@ -120,6 +126,7 @@ import Data.Bifunctor (bimap, first)
 import qualified Data.ByteString as BS
 import Data.Char (isAscii, isSpace, toLower, toUpper)
 import Data.Foldable (for_)
+import Data.Functor ((<&>))
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortOn, uncons)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -152,13 +159,13 @@ import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hash
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
 import Nix.Logger (ActivityStart (..), Logger, logMessage, withActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), Fallback (..), FetchOutcome (..), Offer (QueryFailed), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), checkedOutputPath, noWriteAccessMessage, realise, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), RequestOutcome, SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, checkedOutputPath, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
-import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, SubstResult (..), Substitute, emptyCacheMemo, fetchSubstituteWith, narStreamFailure, queryNextOfferWith, queryReferencesWith, substituteCache, substitutePath, withXzAttempt)
+import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, SubstResult (..), Substitute, emptyCacheMemo, fetchSubstituteWith, narStreamFailure, queryNextOfferWith, queryReferencesWith, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -460,14 +467,31 @@ buildDerivation :: BuildConfig -> Store -> Derivation -> StorePath -> IO BuildRe
 buildDerivation config store drv drvPath =
   either stoppedResult BuildSuccess <$> buildOutputs config store drv drvPath
 
--- | Why a build stopped short of what it was for: the message and exit
--- code a 'BuildFailure' reports.
-data BuildStop = BuildStop !Text !Int
+-- | Why a build stopped short of what it was for.
+data BuildStop
+  = -- | With the message and exit code a 'BuildFailure' reports.
+    BuildStop !Text !Int
+  | -- | A fixed-output derivation's output was refused, having other
+    -- contents than the derivation fixes or referencing a store path,
+    -- with the message: upstream's @HashMismatch@.  It exits as a build
+    -- that stops otherwise does ('stopReported').
+    FixedOutputRefused !Text
   deriving (Eq, Show)
+
+-- | The message and exit code a stopped build reports.
+stopReported :: BuildStop -> (Text, Int)
+stopReported = \case
+  BuildStop message code -> (message, code)
+  FixedOutputRefused message -> (message, refusedOutputStatus)
+
+-- | The exit code of a build whose fixed output was refused, as of one
+-- that stops any other way.
+refusedOutputStatus :: Int
+refusedOutputStatus = 1
 
 -- | The build result a stopped build reports.
 stoppedResult :: BuildStop -> BuildResult
-stoppedResult (BuildStop message code) = BuildFailure message code
+stoppedResult = uncurry BuildFailure . stopReported
 
 -- | A build's synchronous exception as the stop it reports.  An
 -- asynchronous one propagates ('catchSync').
@@ -2258,7 +2282,7 @@ registerOutputs ::
 registerOutputs store drv drvPath inputPaths plans written commit = runExceptT $ do
   scanned <- withExceptT scanStop (traverse (scanOutput store scan written) (zip (drvOutputs drv) plans))
   ordered <- liftEither (orderScanned drvPath (siblingsReferenced (drvOutputs drv)) scanned)
-  regs <- withExceptT scanStop (traverse (ExceptT . placeOutput store drvPath deriver . snd) ordered)
+  regs <- withExceptT FixedOutputRefused (traverse (ExceptT . placeOutput store drvPath deriver . snd) ordered)
   liftIO (commit (registerPaths (stDB store) (catMaybes regs)))
   case drvOutputs drv of
     (firstOut : _) -> pure (doPath firstOut)
@@ -2521,7 +2545,7 @@ compareOutput :: NAR.CaseHack -> StorePath -> (BuiltOutput, Text) -> IO (Either 
 compareOutput caseHack drvPath (built, recorded) = do
   fixedCheck <- verifyFixedOutput caseHack drvPath (boOutput built) (boReferences built) (boDir built)
   case fixedCheck of
-    Left err -> pure (Left (scanStop err))
+    Left err -> pure (Left (FixedOutputRefused err))
     Right () -> do
       rebuilt <- Hash.formatNixHash <$> ExecBit.narHashOfPath caseHack (boDir built)
       pure (Right (if narHashMatches recorded rebuilt then Nothing else Just built))
@@ -2530,7 +2554,8 @@ compareOutput caseHack drvPath (built, recorded) = do
 -- content, returning its t'PathRegistration'; @Nothing@ for an output
 -- registered before the build.  The output is ultimately trusted, as
 -- upstream marks an output it built, and a fixed output has the content
--- address it was checked against ('fixedOutputAddress').
+-- address it was checked against ('fixedOutputAddress').  'Left' is why a
+-- fixed output was refused.
 placeOutput :: Store -> StorePath -> Maybe Text -> ScannedOutput -> IO (Either Text (Maybe PathRegistration))
 placeOutput store drvPath deriver scanned = case scanned of
   AlreadyRegistered -> pure (Right Nothing)
@@ -2802,6 +2827,22 @@ buildRequests config store requests = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
   maybe (realiseRequestsWith config (realiseEffects config store) requests) (\reason -> pure (Left (BuildStop reason 1))) refusal
 
+-- | Realise several derivations the store holds as 'buildRequests' does,
+-- or under 'BuildCheck' check each, and say how each one asked for ended
+-- ("Nix.Realise"'s 'realiseEach'): one left unrealised when another
+-- failed is not there.  A store upstream Nix's database may also manage,
+-- a @.drv@ that cannot be read, a cycle and a failure that ends the call
+-- stop it, as they stop 'buildRequests'.
+buildRequestsEach :: BuildConfig -> BuildMode -> Store -> [(StorePath, Set Text)] -> IO (Either BuildStop (Map StorePath RequestOutcome))
+buildRequestsEach config mode store requests = do
+  refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
+  maybe realiseIn (\reason -> pure (Left (BuildStop reason 1))) refusal
+  where
+    realiseIn = do
+      graph <- acyclicGraph <$> buildDepGraphFrom (readDrvFromStore config) (map fst requests)
+      either (pure . Left) (\depGraph -> first stopOf <$> evalStateT (realiseEach (realiseSettings config) mode (realiseEffects config store) depGraph requests) emptyCacheMemo) graph
+    stopOf failure = BuildStop (realiseFailureMessage (bcStoreDir config) failure) (realiseFailureStatus failure)
+
 -- | Realise requests as 'buildRequests' does where nothing may be written:
 -- in a store upstream Nix's database also manages, for an evaluation that
 -- runs read-only.  A path is valid as the answer given says, every
@@ -2824,7 +2865,7 @@ realiseWithoutWriting logger config valid reason = realiseRequestsWith config ef
                 seNextOffer = const . refused,
                 seFetch = \_ batch -> pure (NotFetched (fmap (\(path, _) -> (path, DeliveryFailed)) batch))
               },
-          reBuild = \_ _ _ -> pure (Left reason),
+          reBuild = \_ _ _ -> pure (Left (BuilderStopped reason)),
           reCheck = \_ _ -> pure (Left reason),
           reReport = \status drv -> liftIO (logRealised logger status drv)
         }
@@ -2920,6 +2961,32 @@ substEffects config store =
       seFetch = \registration -> liftIO . substitutePaths config store registration . fmap snd
     }
 
+-- | Work out what realising some paths would take ("Nix.Realise"'s
+-- 'planMissing'), asking 'bcCaches' as a build asks them and reading each
+-- derivation from the store.
+planMissingPaths :: BuildConfig -> Store -> [Wanted] -> IO (Either Text MissingPaths)
+planMissingPaths config store wanted = evalStateT (planMissing (bcSubstitutes config) effects wanted) emptyCacheMemo
+  where
+    substituting = substEffects config store
+    effects =
+      MissingEffects
+        { meValid = seValid substituting,
+          meDerivation = liftIO . readDrvFromStore config,
+          meOffer = seReferences substituting,
+          meSizes = substituteSizes
+        }
+
+-- | Which of the paths a cache in 'bcCaches' offers, or why one could not
+-- be asked.
+substitutablePaths :: BuildConfig -> Store -> [StorePath] -> IO (Either Text (Set StorePath))
+substitutablePaths config store paths = evalStateT (fmap (Set.fromList . catMaybes) . sequence <$> traverse offered paths) emptyCacheMemo
+  where
+    offered path =
+      seReferences (substEffects config store) path <&> \case
+        Offered _ _ -> Right (Just path)
+        NotOffered -> Right Nothing
+        QueryFailed why -> Left why
+
 -- | Substitute paths from 'bcCaches' with everything they reference,
 -- references first ('substituteClosure'), as a build substitutes a
 -- derivation's outputs, and build nothing.  The paths are one batch: when
@@ -2933,14 +3000,19 @@ substituteFromCaches config store paths =
   evalStateT (substituteClosure (substEffects config store) paths) emptyCacheMemo
 
 -- | Build one derivation, naming it in any failure.
-buildReporting :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either Text ())
-buildReporting config store drv drvPath =
-  bimap (stopReport drv) (const ()) <$> buildOutputs config store drv drvPath
+buildReporting :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either FailedBuild ())
+buildReporting config store drv drvPath = bimap failure (const ()) <$> buildOutputs config store drv drvPath
+  where
+    failure stop = case stop of
+      FixedOutputRefused _ -> FixedOutputMismatch (stopReport drv stop)
+      BuildStop _ _ -> BuilderStopped (stopReport drv stop)
 
 -- | A stopped build as the realisation reports it, naming the derivation.
 stopReport :: Derivation -> BuildStop -> Text
-stopReport drv (BuildStop message code) =
+stopReport drv stop =
   "building " <> formatDrvName drv <> " failed: exit " <> T.pack (show code) <> ": " <> message
+  where
+    (message, code) = stopReported stop
 
 -- | Format a status tag for display.
 statusTag :: Realised -> Text

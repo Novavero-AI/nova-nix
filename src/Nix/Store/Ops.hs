@@ -27,6 +27,7 @@ module Nix.Store.Ops
     EvalObjects (..),
     nothingToAdd,
     BuildStop (..),
+    stopReported,
 
     -- * The local store
     withLocalStore,
@@ -47,7 +48,7 @@ import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
-import Nix.Builder (BuildConfig (..), BuildStop (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting)
+import Nix.Builder (BuildConfig (..), BuildStop (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
 import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
 import Nix.Store.Access (checkStateDirectory)

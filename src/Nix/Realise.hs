@@ -1,3 +1,6 @@
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE TupleSections #-}
+
 -- | Deciding how to realise a derivation graph: what to substitute, what to
 -- build, and in what order, root first.
 --
@@ -66,6 +69,7 @@ module Nix.Realise
     checkedOutputPath,
     Realised (..),
     RealiseFailure (..),
+    FailedBuild (..),
     realiseFailureMessage,
     realiseFailureStatus,
     realise,
@@ -75,14 +79,25 @@ module Nix.Realise
     requestsFailureMessage,
     requestsFailureStatus,
     realiseRequests,
+    RequestOutcome (..),
+    realiseEach,
+
+    -- * What realising would take
+    Wanted (..),
+    OutputSelection (..),
+    MissingEffects (..),
+    MissingPaths (..),
+    planMissing,
   )
 where
 
-import Control.Monad (filterM, void)
+import Control.Monad (filterM)
 import Control.Monad.Except (ExceptT (..), runExceptT)
-import Data.Bifunctor (first)
+import Data.Bifunctor (bimap, first)
+import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Functor ((<&>))
 import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
@@ -93,6 +108,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Word (Word64)
 import Nix.DependencyGraph (DepGraph (..), DepNode (..))
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
 import Nix.Derivation.StructuredAttrs (structuredAttrsKey)
@@ -582,6 +598,18 @@ data RealiseFailure
   | -- | A dependent asked this derivation for outputs it does not have,
     -- named in order.
     MissingOutputs !StorePath !(NonEmpty Text)
+  | -- | A fixed-output derivation's output was refused, with the
+    -- builder's report: upstream's @HashMismatch@.
+    FixedOutputRejected !Text
+  deriving (Eq, Show)
+
+-- | How a derivation's build failed ('reBuild').
+data FailedBuild
+  = -- | The builder failed, or what it left was refused, with the report.
+    BuilderStopped !Text
+  | -- | A fixed output had other contents than the derivation fixes, or
+    -- referenced a store path, with the report.
+    FixedOutputMismatch !Text
   deriving (Eq, Show)
 
 -- | A failure as the build reports it, given the directory the store's
@@ -601,6 +629,7 @@ data RealiseFailure
 realiseFailureMessage :: StoreDir -> RealiseFailure -> Text
 realiseFailureMessage realDir failure = case failure of
   BuildFailed report -> report
+  FixedOutputRejected report -> report
   CacheQueryFailed queryFailure -> queryFailure
   InvalidDerivation problem -> problem
   SubstitutesFailed drvPath ->
@@ -647,6 +676,7 @@ realiseFailureStatus :: RealiseFailure -> Int
 realiseFailureStatus failure = case failure of
   NotDeterministic {} -> checkMismatchStatus
   BuildFailed _ -> failureStatus
+  FixedOutputRejected _ -> failureStatus
   CacheQueryFailed _ -> failureStatus
   SubstitutesFailed _ -> failureStatus
   InvalidDerivation _ -> failureStatus
@@ -701,7 +731,7 @@ data RealiseEffects s m = RealiseEffects
     -- path and the outputs the request that led to the build asks of it.
     -- A build makes every output, so the store's builder leaves those
     -- unread; they say what the build was for.
-    reBuild :: !(Derivation -> StorePath -> Set Text -> m (Either Text ())),
+    reBuild :: !(Derivation -> StorePath -> Set Text -> m (Either FailedBuild ())),
     -- | Build one derivation, whose outputs are valid and whose inputs are
     -- realised, again beside those outputs, given its @.drv@ path, and
     -- compare what comes out with what the store holds.  It registers
@@ -730,14 +760,34 @@ data RealiseEffects s m = RealiseEffects
 -- The graph has to be acyclic ('Nix.DependencyGraph.topoSort' decides that).
 realise :: (Monad m) => RealiseSettings -> BuildMode -> RealiseEffects s m -> DepGraph -> StorePath -> m (Either RealiseFailure ())
 realise settings mode effects graph root = case mode of
-  BuildNormal -> void <$> realiseNode settings effects graph Map.empty (root, everyOutput)
-  BuildCheck -> checkRoot settings effects graph root
+  BuildNormal -> bimap stoppedFailure (const ()) <$> realiseNode settings effects graph nothingRealised (root, everyOutput)
+  BuildCheck -> first stoppedFailure <$> checkRoot settings effects graph root
   where
     everyOutput = maybe Set.empty (outputNames . dnDerivation) (Map.lookup root (unDepGraph graph))
 
--- | The outputs of each derivation realised so far: those a request for
--- them found valid or substituted, and every output of one that was built.
-type RealisedOutputs = Map StorePath (Set Text)
+-- | What has been realised so far: the outputs of each derivation, those
+-- a request for them found valid or substituted and every output of one
+-- that was built, and how each derivation was last realised.
+data RealisedOutputs = RealisedOutputs
+  { roOutputs :: !(Map StorePath (Set Text)),
+    roStatuses :: !(Map StorePath Realised)
+  }
+
+-- | Nothing realised yet.
+nothingRealised :: RealisedOutputs
+nothingRealised = RealisedOutputs Map.empty Map.empty
+
+-- | Record outputs of a derivation as realised.
+withOutputs :: StorePath -> Set Text -> RealisedOutputs -> RealisedOutputs
+withOutputs node outputs realised = realised {roOutputs = Map.insertWith Set.union node outputs (roOutputs realised)}
+
+-- | Where realising stopped: the derivation whose own realisation
+-- failed, why, and what had been realised by then.
+data Stopped = Stopped !StorePath !RealiseFailure !RealisedOutputs
+
+-- | Why realising stopped.
+stoppedFailure :: Stopped -> RealiseFailure
+stoppedFailure (Stopped _ failure _) = failure
 
 -- | The names of a derivation's outputs.
 outputNames :: Derivation -> Set Text
@@ -773,14 +823,15 @@ allValid effects = fmap and . traverse (seValid (reSubst effects))
 -- A root the graph does not hold fails the check, where 'realiseNode' has
 -- nothing to realise for such a node: a check that compared nothing has
 -- not passed.
-checkRoot :: (Monad m) => RealiseSettings -> RealiseEffects s m -> DepGraph -> StorePath -> m (Either RealiseFailure ())
+checkRoot :: (Monad m) => RealiseSettings -> RealiseEffects s m -> DepGraph -> StorePath -> m (Either Stopped ())
 checkRoot settings effects graph root = case Map.lookup root (unDepGraph graph) of
-  Nothing -> pure (Left (MissingDerivation root))
+  Nothing -> pure (rootFailed (MissingDerivation root))
   Just depNode ->
     let drv = dnDerivation depNode
-     in either (pure . Left . InvalidDerivation) (checkAllowed depNode) $
+     in either (pure . rootFailed . InvalidDerivation) (checkAllowed depNode) $
           derivationAttrs root drv >>= substitutesAllowed (rsSubstitutes settings) root
   where
+    rootFailed failure = Left (Stopped root failure nothingRealised)
     checkAllowed depNode allowed = do
       let drv = dnDerivation depNode
           outputs = map doPath (drvOutputs drv)
@@ -791,16 +842,16 @@ checkRoot settings effects graph root = case Map.lookup root (unDepGraph graph) 
           substituted <- outputsFromCaches effects allowed outputs
           case (substituted, substitutionStop (rsFallback settings) root substituted) of
             (ClosureComplete, _) -> reReport effects Substituted drv *> rebuild depNode
-            (_, Just failure) -> pure (Left failure)
-            (_, Nothing) -> pure (Left (OutputsNotValid root))
+            (_, Just failure) -> pure (rootFailed failure)
+            (_, Nothing) -> pure (rootFailed (OutputsNotValid root))
     rebuild depNode = do
       let drv = dnDerivation depNode
-      inputs <- realiseAll settings effects graph (Map.singleton root (outputNames drv)) (Map.toList (dnDeps depNode))
+      inputs <- realiseAll settings effects graph (withOutputs root (outputNames drv) nothingRealised) (Map.toList (dnDeps depNode))
       case inputs of
-        Left err -> pure (Left err)
-        Right _ -> reCheck effects drv root >>= either (pure . Left . BuildFailed) (checked drv)
+        Left stopped -> pure (Left stopped)
+        Right _ -> reCheck effects drv root >>= either (pure . rootFailed . BuildFailed) (checked drv)
     checked drv OutputsMatch = Right () <$ reReport effects Checked drv
-    checked _ (OutputDiffers output differing) = pure (Left (NotDeterministic root output differing))
+    checked _ (OutputDiffers output differing) = pure (rootFailed (NotDeterministic root output differing))
 
 -- | Substitute outputs of a derivation, if it may be substituted.  One
 -- that must build asks no cache, which leaves it where one that no cache
@@ -839,7 +890,7 @@ assess ::
 assess settings effects graph realised (node, wanted) = case Map.lookup node (unDepGraph graph) of
   Nothing -> pure (Right NothingToRealise)
   Just depNode
-    | wanted `Set.isSubsetOf` Map.findWithDefault Set.empty node realised -> pure (Right NothingToRealise)
+    | wanted `Set.isSubsetOf` Map.findWithDefault Set.empty node (roOutputs realised) -> pure (Right NothingToRealise)
     | otherwise -> either (pure . Left . InvalidDerivation) (parsed depNode) (derivationAttrs node (dnDerivation depNode))
   where
     parsed depNode attrs = case NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)) of
@@ -870,13 +921,14 @@ realiseNode ::
   DepGraph ->
   RealisedOutputs ->
   (StorePath, Set Text) ->
-  m (Either RealiseFailure RealisedOutputs)
+  m (Either Stopped RealisedOutputs)
 realiseNode settings effects graph realised request@(node, wanted) =
-  assess settings effects graph realised request >>= either (pure . Left) realiseAssessed
+  assess settings effects graph realised request >>= either (pure . failedWith realised) realiseAssessed
   where
-    seen = Map.insertWith Set.union node wanted realised
+    failedWith done failure = Left (Stopped node failure done)
+    seen = withOutputs node wanted realised
     stopFor = substitutionStop (rsFallback settings) node
-    reported status drv done = Right done <$ reReport effects status drv
+    reported status drv done = Right done {roStatuses = Map.insert node status (roStatuses done)} <$ reReport effects status drv
     realiseAssessed NothingToRealise = pure (Right realised)
     realiseAssessed (OutputsValid depNode) = reported AlreadyValid (dnDerivation depNode) seen
     realiseAssessed (OutputsWanted depNode outputs allowed) = substituteOrBuild depNode outputs allowed
@@ -885,13 +937,13 @@ realiseNode settings effects graph realised request@(node, wanted) =
       firstTry <- substituteOutputs
       case (firstTry, stopFor firstTry) of
         (ClosureComplete, _) -> reported Substituted (dnDerivation depNode) seen
-        (_, Just failure) -> pure (Left failure)
+        (_, Just failure) -> pure (failedWith realised failure)
         (_, Nothing) -> buildFromInputs substituteOutputs firstTry depNode
     buildFromInputs substituteOutputs firstTry depNode = do
       let drv = dnDerivation depNode
       inputs <- realiseAll settings effects graph seen (Map.toList (dnDeps depNode))
       case inputs of
-        Left err -> pure (Left err)
+        Left stopped -> pure (Left stopped)
         Right done -> do
           -- The inputs may have supplied what the closure lacked, and then
           -- the substitute is still good (upstream's retrySubstitution).
@@ -900,12 +952,13 @@ realiseNode settings effects graph realised request@(node, wanted) =
             other -> pure other
           case (retried, stopFor retried) of
             (ClosureComplete, _) -> reported Substituted drv done
-            (_, Just failure) -> pure (Left failure)
+            (_, Just failure) -> pure (failedWith done failure)
             (_, Nothing) -> do
               built <- reBuild effects drv node wanted
               case built of
-                Left err -> pure (Left (BuildFailed err))
-                Right () -> reported Built drv (Map.insert node (outputNames drv) done)
+                Left (BuilderStopped report) -> pure (failedWith done (BuildFailed report))
+                Left (FixedOutputMismatch report) -> pure (failedWith done (FixedOutputRejected report))
+                Right () -> reported Built drv done {roOutputs = Map.insert node (outputNames drv) (roOutputs done)}
 
 -- | The failure a substitution attempt for a derivation stops the build
 -- with, if it stops it: a failed query always, and a failed substitute
@@ -931,12 +984,12 @@ realiseAll ::
   DepGraph ->
   RealisedOutputs ->
   [(StorePath, Set Text)] ->
-  m (Either RealiseFailure RealisedOutputs)
+  m (Either Stopped RealisedOutputs)
 realiseAll _ _ _ realised [] = pure (Right realised)
 realiseAll settings effects graph realised (request : rest) = do
   outcome <- realiseNode settings effects graph realised request
   case outcome of
-    Left err -> pure (Left err)
+    Left stopped -> pure (Left stopped)
     Right deeper -> realiseAll settings effects graph deeper rest
 
 -- ---------------------------------------------------------------------------
@@ -1005,6 +1058,7 @@ data FailureReach
 failureReach :: RealiseFailure -> FailureReach
 failureReach failure = case failure of
   BuildFailed _ -> EndsRequest
+  FixedOutputRejected _ -> EndsRequest
   SubstitutesFailed _ -> EndsRequest
   NotDeterministic {} -> EndsRequest
   MissingDerivation _ -> EndsRequest
@@ -1060,23 +1114,216 @@ realiseRequests ::
   DepGraph ->
   [(StorePath, Set Text)] ->
   m (Either RequestsFailure ())
-realiseRequests settings effects graph requests = do
-  firstPass <- runExceptT (traverse assessRequest (sortOn goalOrder (Map.toList (Map.fromListWith Set.union requests))))
+realiseRequests settings effects graph requests = maybe (Right ()) Left . runStop <$> realiseRun settings effects graph requests
+
+-- | How a request ended.
+data RequestOutcome
+  = -- | Its outputs were realised, as this says.
+    RequestRealised !Realised
+  | -- | It failed with this.
+    RequestFailed !RealiseFailure
+  | -- | The derivation at this path, one it needs and no request asked
+    -- for, failed with this, so it was not realised.
+    RequestDependencyFailed !StorePath !RealiseFailure
+  deriving (Eq, Show)
+
+-- | Realise several requests as 'realiseRequests' does, and say how each
+-- derivation asked for ended, as upstream's results for them say: realised,
+-- as the last of its realisations in the call says, which for one built
+-- as another's input is built; failed; or not realised because a
+-- derivation it needs failed.  Under 'BuildCheck' each derivation is
+-- checked instead, every output of it, as 'realise' checks one, in the
+-- order the requests are realised in.  A request left unrealised when
+-- another failed is not there, as upstream leaves out of its results a
+-- goal that never finished, and neither is one that needs a derivation
+-- another request asked for that failed.  A failure that ends the whole
+-- call, as one upstream's goals throw does, is the answer itself.
+realiseEach ::
+  (Monad m) =>
+  RealiseSettings ->
+  BuildMode ->
+  RealiseEffects s m ->
+  DepGraph ->
+  [(StorePath, Set Text)] ->
+  m (Either RealiseFailure (Map StorePath RequestOutcome))
+realiseEach settings mode effects graph requests = case mode of
+  BuildNormal -> outcomesOf <$> realiseRun settings effects graph requests
+  BuildCheck -> checkInTurn Map.empty (sortOn goalOrder (Set.toList (Set.fromList (map fst requests))))
+  where
+    outcomesOf run = case runStop run of
+      Just (FailedWith failure) | EndsCall <- failureReach failure -> Left failure
+      _ -> Right (runOutcomes run)
+    checkInTurn outcomes [] = pure (Right outcomes)
+    checkInTurn outcomes (root : rest) =
+      checkRoot settings effects graph root >>= \case
+        Left (Stopped failedAt failure _)
+          | EndsCall <- failureReach failure -> pure (Left failure)
+          | failedAt == root -> pure (Right (Map.insert root (RequestFailed failure) outcomes))
+          | otherwise -> pure (Right (Map.insert root (RequestDependencyFailed failedAt failure) outcomes))
+        Right () -> checkInTurn (Map.insert root (RequestRealised Checked) outcomes) rest
+
+-- | The order upstream's worker takes derivations' goals in: by the
+-- derivation's name, then its path.
+goalOrder :: StorePath -> (Text, StorePath)
+goalOrder drvPath = (spName drvPath, drvPath)
+
+-- | What realising several requests came to: how each derivation asked
+-- for that ended did, and the failure that stopped the call, if one did.
+data RequestsRun = RequestsRun
+  { runOutcomes :: !(Map StorePath RequestOutcome),
+    runStop :: !(Maybe RequestsFailure)
+  }
+
+-- | Realise several requests ('realiseRequests'), keeping how each ended.
+realiseRun ::
+  (Monad m) =>
+  RealiseSettings ->
+  RealiseEffects s m ->
+  DepGraph ->
+  [(StorePath, Set Text)] ->
+  m RequestsRun
+realiseRun settings effects graph requests = do
+  firstPass <- runExceptT (traverse assessRequest (sortOn (goalOrder . fst) (Map.toList (Map.fromListWith Set.union requests))))
   case firstPass of
-    Left failure -> pure (Left (FailedWith failure))
+    Left (node, failure) -> pure (RequestsRun (Map.singleton node (RequestFailed failure)) (Just (FailedWith failure)))
     Right assessments -> do
-      mapM_ (reReport effects AlreadyValid . dnDerivation) [depNode | (_, OutputsValid depNode) <- assessments]
+      let valid = [(request, depNode) | (request, OutputsValid depNode) <- assessments]
+      mapM_ (reReport effects AlreadyValid . dnDerivation . snd) valid
       inTurn
-        (Map.fromList [request | (request, OutputsValid _) <- assessments])
+        (RealisedOutputs (Map.fromList (map fst valid)) (Map.fromList [(node, AlreadyValid) | ((node, _), _) <- valid]))
+        (Map.fromList [(node, RequestRealised AlreadyValid) | ((node, _), _) <- valid])
         [(request, outputs) | (request, OutputsWanted _ outputs _) <- assessments]
   where
-    assessRequest request = (,) request <$> ExceptT (assess settings effects graph Map.empty request)
-    goalOrder (drvPath, _) = (spName drvPath, drvPath)
-    inTurn _ [] = pure (Right ())
-    inTurn realised ((request, _) : rest) =
-      realiseNode settings effects graph realised request >>= either (fmap Left . stoppedAt request rest) (`inTurn` rest)
+    assessRequest request@(node, _) = (,) request <$> ExceptT (first (node,) <$> assess settings effects graph nothingRealised request)
+    asked = Set.fromList (map fst requests)
+    inTurn _ outcomes [] = pure (RequestsRun outcomes Nothing)
+    inTurn realised outcomes ((request@(node, _), _) : rest) =
+      realiseNode settings effects graph realised request >>= \case
+        Left (Stopped failedAt failure progress) -> RequestsRun (failedOutcome node failedAt failure (finishedAmong progress rest outcomes)) . Just <$> stoppedAt request rest failure
+        Right advanced -> inTurn advanced (Map.insert node (RequestRealised (statusOf node advanced)) outcomes) rest
+    -- A failure is the request's whose own derivation failed: this one's,
+    -- or an input's another request asked for, which leaves this one
+    -- unfinished, as upstream's worker stops once a requested goal fails;
+    -- an input no request asked for leaves this one not realised.
+    failedOutcome node failedAt failure
+      | failedAt == node || failedAt `Set.member` asked = Map.insert failedAt (RequestFailed failure)
+      | otherwise = Map.insert node (RequestDependencyFailed failedAt failure)
+    -- A request with nothing to realise has its outputs valid already.
+    statusOf node = Map.findWithDefault AlreadyValid node . roStatuses
+    -- The requests after a failure whose outputs were realised already,
+    -- as inputs of earlier ones or of the one that failed, which
+    -- upstream's goals for them finished.
+    finishedAmong realised rest outcomes =
+      foldr
+        (\((node, wanted), _) -> if wanted `Set.isSubsetOf` Map.findWithDefault Set.empty node (roOutputs realised) then Map.insert node (RequestRealised (statusOf node realised)) else id)
+        outcomes
+        rest
     stoppedAt (node, _) rest failure = case failureReach failure of
       EndsCall -> pure (FailedWith failure)
       EndsRequest -> do
         unrealised <- filterM (fmap not . allValid effects . snd) rest
         pure (maybe (FailedWith failure) (FailedLeaving failure node) (NE.nonEmpty (map (fst . fst) unrealised)))
+
+-- ---------------------------------------------------------------------------
+-- What realising would take
+-- ---------------------------------------------------------------------------
+
+-- | Something to realise: a store path as it is, or outputs of the
+-- derivation at a path.
+data Wanted
+  = WantedPath !StorePath
+  | WantedOutputs !StorePath !OutputSelection
+  deriving (Eq, Ord, Show)
+
+-- | Which outputs of a derivation.
+data OutputSelection
+  = EveryOutput
+  | TheseOutputs !(Set Text)
+  deriving (Eq, Ord, Show)
+
+-- | What working out what realising would take asks: whether a path is
+-- valid, the derivation at a path the store holds, the first offer of a
+-- path a cache makes ('seReferences'), and how many bytes a substitute
+-- downloads and unpacks.
+data MissingEffects s m = MissingEffects
+  { meValid :: !(StorePath -> m Bool),
+    meDerivation :: !(StorePath -> m (Either Text Derivation)),
+    meOffer :: !(StorePath -> m (Offer s)),
+    meSizes :: !(s -> (Word64, Word64))
+  }
+
+-- | What realising some paths would take: the derivations to build, the
+-- paths to substitute, and those neither valid nor offered, with the
+-- bytes substituting downloads and unpacks.
+data MissingPaths = MissingPaths
+  { mpBuild :: !(Set StorePath),
+    mpSubstitute :: !(Set StorePath),
+    mpUnknown :: !(Set StorePath),
+    mpDownloadSize :: !Word64,
+    mpNarSize :: !Word64
+  }
+  deriving (Eq, Show)
+
+-- | Work out what realising some paths would take, as upstream's
+-- @queryMissing@ does, over the closure of what each needs.  A valid path
+-- needs nothing; another one a cache offers is substituted, and what it
+-- references is needed too; one no cache offers is unknown.  A
+-- derivation's outputs need nothing when the wanted ones are valid, and
+-- are substituted when a cache offers every one that is not and the
+-- derivation allows substitutes ('substitutesAllowed'); otherwise the
+-- derivation is built, and the outputs of the derivations it takes as
+-- inputs are needed.  A derivation the store does not hold is unknown.
+-- A cache that could not be asked, or a derivation or its attributes
+-- that cannot be read, stops the work with why.
+planMissing :: (Monad m) => SubstitutesSetting -> MissingEffects s m -> [Wanted] -> m (Either Text MissingPaths)
+planMissing setting effects = runExceptT . walk Set.empty (MissingPaths Set.empty Set.empty Set.empty 0 0)
+  where
+    walk _ plan [] = pure plan
+    walk visited plan (wanted : rest)
+      | wanted `Set.member` visited = walk visited plan rest
+      | otherwise = step plan wanted >>= \(advanced, needed) -> walk (Set.insert wanted visited) advanced (needed ++ rest)
+    valid = ExceptT . fmap Right . meValid effects
+    step plan = \case
+      WantedPath path ->
+        valid path >>= \case
+          True -> pure (plan, [])
+          False ->
+            offered path >>= \case
+              Nothing -> pure (plan {mpUnknown = Set.insert path (mpUnknown plan)}, [])
+              Just (substitute, references) ->
+                let (download, unpacked) = meSizes effects substitute
+                 in pure
+                      ( plan
+                          { mpSubstitute = Set.insert path (mpSubstitute plan),
+                            mpDownloadSize = mpDownloadSize plan + download,
+                            mpNarSize = mpNarSize plan + unpacked
+                          },
+                        map WantedPath references
+                      )
+      WantedOutputs drvPath selection ->
+        valid drvPath >>= \case
+          False -> pure (plan {mpUnknown = Set.insert drvPath (mpUnknown plan)}, [])
+          True -> do
+            drv <- ExceptT (meDerivation effects drvPath)
+            invalid <- filterM (fmap not . valid) [doPath output | output <- drvOutputs drv, selected selection (doName output)]
+            let build = pure (plan {mpBuild = Set.insert drvPath (mpBuild plan)}, [WantedOutputs input (TheseOutputs (Set.fromList outputs)) | (input, outputs) <- Map.toList (drvInputDrvs drv)])
+            case invalid of
+              [] -> pure (plan, [])
+              _ ->
+                ExceptT (pure (derivationAttrs drvPath drv >>= substitutesAllowed setting drvPath)) >>= \case
+                  MustBuild -> build
+                  MaySubstitute -> allOffered invalid >>= bool build (pure (plan, map WantedPath invalid))
+    selected EveryOutput _ = True
+    selected (TheseOutputs names) name = name `Set.member` names
+    offered path =
+      ExceptT
+        ( meOffer effects path <&> \case
+            Offered substitute references -> Right (Just (substitute, references))
+            NotOffered -> Right Nothing
+            QueryFailed why -> Left why
+        )
+    -- Stops at the first output no cache offers, as upstream stops
+    -- asking once one is not substitutable.
+    allOffered = \case
+      [] -> pure True
+      path : rest -> offered path >>= maybe (pure False) (const (allOffered rest))

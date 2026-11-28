@@ -35,7 +35,7 @@ import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, substituteFromCaches)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop, SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, stopReported, substituteFromCaches)
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
@@ -770,7 +770,8 @@ reportStop stop = case stop of
     exitWith (ExitFailure 1)
   -- The status printed is the status exited with: 1, or upstream's 104
   -- for a check that found an output different.
-  BuildStopped (BuildStop msg code) -> do
+  BuildStopped stopped -> do
+    let (msg, code) = stopReported stopped
     TIO.hPutStrLn stderr ("build failed (exit " <> T.pack (show code) <> "): " <> msg)
     exitWith (ExitFailure code)
   LinkRefused err -> failWith ("build: " <> err)
@@ -1428,7 +1429,8 @@ daemonCommand config storeDir trust socketPathArg = do
   auth <- authSettingsFor config
   logger <- cliLogger
   bracket (openStore logger storeDir) closeStore $ \store -> do
-    served <- newServedStore store
+    defaults <- machineDefaults readKernelFile
+    served <- newServedStore defaults store
     let server =
           ServerConfig
             { scStoreDir = stDir store,

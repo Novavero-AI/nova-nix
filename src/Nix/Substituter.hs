@@ -88,6 +88,7 @@ module Nix.Substituter
     Substitute,
     substitutePath,
     substituteCache,
+    substituteSizes,
     CacheMemo,
     emptyCacheMemo,
     queryReferencesWith,
@@ -286,6 +287,12 @@ data Substitute = Substitute !StorePath !OpenedCache !NarInfo.NarInfo ![OpenedCa
 -- | The path a t'Substitute' fetches.
 substitutePath :: Substitute -> StorePath
 substitutePath (Substitute sp _ _ _) = sp
+
+-- | How many bytes a t'Substitute' downloads and unpacks, as its narinfo
+-- states them: its @FileSize@, none when it states none, and its
+-- @NarSize@.
+substituteSizes :: Substitute -> (Word64, Word64)
+substituteSizes (Substitute _ _ narInfo _) = (maybe 0 fromInteger (NarInfo.niFileSize narInfo), fromInteger (NarInfo.niNarSize narInfo))
 
 -- | The cache a t'Substitute' comes from, with the priority it was asked
 -- at.

@@ -158,8 +158,9 @@ so the output differs from upstream's at the same store path.
 Each `nova-nix` command opens the store itself, so whoever builds needs write
 access to the store directory. On Linux and macOS, `nova-nix daemon` serves the
 store to other users' clients over a Unix socket, as `nix daemon` does, in
-upstream Nix's protocol: it answers their queries of the store and keeps their
-roots, and does not yet build, substitute or add paths for them.
+upstream Nix's protocol: it answers their queries of the store, keeps their
+roots, and builds and substitutes what the store's derivations name, and does
+not yet add paths for them, so a client cannot yet hand it a derivation.
 
 **Linux.** The store is `/nix/store`, which nova-nix creates when `/nix` is
 yours. The installer gives you `/nix`; by hand:
