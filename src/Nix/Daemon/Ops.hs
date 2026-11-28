@@ -56,6 +56,8 @@ module Nix.Daemon.Ops
     DaemonStore (..),
     Work (..),
     LogEvent (..),
+    logVerbosity,
+    storeActivity,
     Intake (..),
     DumpUpload (..),
     daemonError,
@@ -82,13 +84,13 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64)
 import Nix.Config (ConfigAssignment (..), NixConfig (..), applyAssignment)
 import Nix.Daemon.Protocol
-  ( Activity,
-    ActivityId,
+  ( Activity (..),
+    ActivityId (..),
     BuildMode (..),
     ContentAddressMethod,
     DaemonError (..),
     DerivedPath,
-    Field,
+    Field (..),
     GCAction (..),
     GCPaths (..),
     GCResult,
@@ -103,6 +105,8 @@ import Nix.Daemon.Protocol
     Verbosity (..),
     Version (..),
     VersionNumber (..),
+    actBuild,
+    actSubstitute,
     defaultExitStatus,
     errorVerbosity,
     featureDeleteDeadSpecificReferrers,
@@ -124,7 +128,8 @@ import Nix.Daemon.Protocol
     putValidPathInfo,
   )
 import Nix.Daemon.Wire (Decoder, getBool, getBytes, getList, getWord32, getWord64, malformed, putBool, putBytes, putNum)
-import Nix.Store.Path (StoreDir, StorePath)
+import Nix.Logger (ActivityStart (..), Level (..))
+import Nix.Store.Path (StoreDir, StorePath, storePathToText)
 
 -- ---------------------------------------------------------------------------
 -- Requests
@@ -838,6 +843,28 @@ data LogEvent
     -- log line, for one, is a result of its build's activity.
     ActivityResult !ActivityId !ResultType ![Field]
   deriving (Eq, Show)
+
+-- | The verbosity upstream gives a message of a level.
+logVerbosity :: Level -> Verbosity
+logVerbosity = \case
+  LevelWarn -> Verbosity 1
+  LevelInfo -> Verbosity 3
+
+-- | The activity upstream's daemon sends its client for one of the
+-- store's, by its number: a build or a check as upstream's derivation
+-- goal starts one, at the info level, naming the derivation, no machine
+-- and round 1 of 1, and a substitution as its substitution goal starts
+-- one, at the error level with no text, naming the path and the cache.
+storeActivity :: StoreDir -> ActivityId -> ActivityStart -> Activity
+storeActivity storeDir number = \case
+  Building drv -> derivationActivity "building '" drv
+  Checking drv -> derivationActivity "checking outputs of '" drv
+  Substituting path cache -> Activity number errorVerbosity actSubstitute BS.empty [FieldString (spelled path), FieldString (TE.encodeUtf8 cache)] noParent
+  where
+    spelled = TE.encodeUtf8 . storePathToText storeDir
+    derivationActivity verb drv =
+      Activity number (logVerbosity LevelInfo) actBuild (verb <> spelled drv <> "'") [FieldString (spelled drv), FieldString BS.empty, FieldInt 1, FieldInt 1] noParent
+    noParent = ActivityId 0
 
 -- | What the store is given for an operation's work: where it reports,
 -- and the connection's settings.  The report is the operation's for as

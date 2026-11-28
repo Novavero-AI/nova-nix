@@ -72,6 +72,7 @@ module Test.Harness
     offeredThenFetched,
     offeredSubstitute,
     servedPaths,
+    servedNar,
     narInfoRequest,
     narRequest,
     sessionClosure,

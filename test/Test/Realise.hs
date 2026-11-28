@@ -7,7 +7,7 @@ module Test.Realise
 where
 
 import Control.Exception (evaluate)
-import Control.Monad.State.Strict (State, get, gets, modify', runState)
+import Control.Monad.State.Strict (State, evalState, get, gets, modify', runState)
 import qualified Data.ByteString as BS
 import Data.Either (isLeft, isRight)
 import Data.Functor.Identity (Identity (..))
@@ -143,7 +143,7 @@ fakeRealiseEffects failing =
       Realise.reBuild = \drv _ wanted -> do
         let name = fakeDrvName drv
         if Set.member name failing
-          then pure (Left ("building " <> name <> " failed"))
+          then pure (Left (Realise.BuilderStopped ("building " <> name <> " failed")))
           else do
             fakeEvent (EvBuilt name)
             modify' (\world -> world {fwValid = fwValid world <> Set.fromList (map doPath (drvOutputs drv)), fwBuiltFor = (name, wanted) : fwBuiltFor world})
@@ -283,6 +283,22 @@ runRequests world failing nodes requests =
           )
           world
    in (result, reverse (fwEvents final), final)
+
+-- | Run 'Realise.realiseEach' under 'Realise.NoFallback' over a graph,
+-- the builds of the derivations whose first outputs are named failing,
+-- each request a node's name for its one output, in a world with nothing
+-- valid and nothing cached.
+runEach :: [Text] -> [(StorePath, DepGraph.DepNode)] -> [Text] -> (Either Realise.RealiseFailure (Map.Map StorePath Realise.RequestOutcome), FakeWorld)
+runEach failing nodes requests =
+  runState
+    ( Realise.realiseEach
+        (Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes)
+        Realise.BuildNormal
+        (fakeRealiseEffects (Set.fromList failing))
+        (DepGraph.DepGraph (Map.fromList nodes))
+        [(fakePath (name <> ".drv"), Set.singleton (name <> "-out")) | name <- requests]
+    )
+    (fakeWorld [] [])
 
 -- | Only the fetches, builds and checks of a run, the part that costs
 -- anything.
@@ -1319,6 +1335,77 @@ testRealise = do
             world = (fakeWorld [] []) {fwUnreachable = Set.fromList [out, dev]}
             (result, _) = runState (Realise.realiseRequests settings (fakeRealiseEffects Set.empty) (DepGraph.DepGraph (Map.singleton drvPath twoOutputs)) [(drvPath, Set.fromList ["dev", "out"])]) world
          in assertEqual "requests" (Left (Realise.FailedWith (Realise.CacheQueryFailed (fakeQueryFailure out)))) result,
+      -- In name order: b builds z as its input, c is valid, e comes from
+      -- the cache, x fails, and y is left; z, asked after x, was realised
+      -- before x failed.
+      runTest "each request says how it ended, one built as another's input built, and one left after a failure is not there" $
+        let nodes = [fakeNode "b" ["b-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] [], fakeNode "c" ["c-out"] [], fakeNode "e" ["e-out"] [], fakeNode "x" ["x-out"] [], fakeNode "y" ["y-out"] []]
+            settings = Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes
+            requests = [(fakePath (name <> ".drv"), Set.singleton (name <> "-out")) | name <- ["b", "z", "c", "e", "x", "y"]]
+            (outcomes, _) = runState (Realise.realiseEach settings Realise.BuildNormal (fakeRealiseEffects (Set.singleton "x-out")) (DepGraph.DepGraph (Map.fromList nodes)) requests) (fakeWorld [("e-out", [])] ["c-out"])
+         in assertEqual
+              "outcomes"
+              ( Right . Map.fromList $
+                  [ (fakePath "b.drv", Realise.RequestRealised Realise.Built),
+                    (fakePath "c.drv", Realise.RequestRealised Realise.AlreadyValid),
+                    (fakePath "e.drv", Realise.RequestRealised Realise.Substituted),
+                    (fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed "building x-out failed")),
+                    (fakePath "z.drv", Realise.RequestRealised Realise.Built)
+                  ]
+              )
+              outcomes,
+      runTest "a request built as the input of one that then failed is reported built" $
+        let (outcomes, _) = runEach ["x-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x", "z"]
+         in assertEqual "outcomes" (Right (Map.fromList [(fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed "building x-out failed")), (fakePath "z.drv", Realise.RequestRealised Realise.Built)])) outcomes,
+      runTest "an input that fails is the failure of its own request, and the request that needed it is not reported" $
+        let (outcomes, _) = runEach ["z-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x", "z"]
+         in assertEqual "outcomes" (Right (Map.singleton (fakePath "z.drv") (Realise.RequestFailed (Realise.BuildFailed "building z-out failed")))) outcomes,
+      runTest "an input no request asked for that fails leaves the request that needed it not realised" $
+        let (outcomes, _) = runEach ["z-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x"]
+         in assertEqual "outcomes" (Right (Map.singleton (fakePath "x.drv") (Realise.RequestDependencyFailed (fakePath "z.drv") (Realise.BuildFailed "building z-out failed")))) outcomes,
+      runTest "a cache that cannot be asked ends the call, as upstream's goal throws then" $
+        let settings = Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes
+            world = (fakeWorld [] []) {fwUnreachable = Set.singleton (fakePath "x-out")}
+            (outcomes, _) = runState (Realise.realiseEach settings Realise.BuildNormal (fakeRealiseEffects Set.empty) (DepGraph.DepGraph (Map.fromList [fakeNode "x" ["x-out"] []])) [(fakePath "x.drv", Set.singleton "x-out")]) world
+         in assertEqual "outcome" (Left (Realise.CacheQueryFailed (fakeQueryFailure (fakePath "x-out")))) outcomes,
+      runTest "each request checked says it was checked, until one fails" $
+        let nodes = [fakeNode "a" ["a-out"] [], fakeNode "b" ["b-out"] [], fakeNode "c" ["c-out"] []]
+            settings = Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes
+            requests = [(fakePath (name <> ".drv"), Set.singleton (name <> "-out")) | name <- ["c", "b", "a"]]
+            (outcomes, _) = runState (Realise.realiseEach settings Realise.BuildCheck (fakeRealiseEffects (Set.singleton "b-out")) (DepGraph.DepGraph (Map.fromList nodes)) requests) (fakeWorld [] ["a-out", "b-out", "c-out"])
+         in assertEqual
+              "outcomes"
+              (Right (Map.fromList [(fakePath "a.drv", Realise.RequestRealised Realise.Checked), (fakePath "b.drv", Realise.RequestFailed (Realise.BuildFailed "building b-out failed"))]))
+              outcomes,
+      runTest "what realising would take: nothing for a valid path, a substitute with what it references, a build with its inputs, and the rest unknown" $
+        let (_, topNode) = fakeNode "top" ["top-out"] []
+            (_, libNode) = fakeNode "lib" ["lib-out"] []
+            top = (DepGraph.dnDerivation topNode) {drvInputDrvs = Map.singleton (fakePath "lib.drv") ["lib-out"]}
+            derivations = Map.fromList [(fakePath "top.drv", top), (fakePath "lib.drv", DepGraph.dnDerivation libNode)]
+            effects =
+              Realise.MissingEffects
+                { Realise.meValid = Realise.seValid fakeSubst,
+                  Realise.meDerivation = \path -> pure (maybe (Left ("no derivation at " <> spName path)) Right (Map.lookup path derivations)),
+                  Realise.meOffer = Realise.seReferences fakeSubst,
+                  Realise.meSizes = const (10, 20)
+                }
+            wanted = [Realise.WantedOutputs (fakePath "top.drv") Realise.EveryOutput, Realise.WantedPath (fakePath "here"), Realise.WantedPath (fakePath "ghost"), Realise.WantedOutputs (fakePath "absent.drv") Realise.EveryOutput]
+            world = fakeWorld [("lib-out", ["dep-out"]), ("dep-out", [])] ["top.drv", "lib.drv", "here"]
+            (planned, _) = runState (Realise.planMissing Realise.HeedAllowSubstitutes effects wanted) world
+         in assertEqual
+              "plan"
+              (Right (Realise.MissingPaths (Set.singleton (fakePath "top.drv")) (Set.fromList [fakePath "lib-out", fakePath "dep-out"]) (Set.fromList [fakePath "ghost", fakePath "absent.drv"]) 20 40))
+              planned,
+      runTest "what realising would take stops at a cache that cannot be asked" $
+        let effects =
+              Realise.MissingEffects
+                { Realise.meValid = Realise.seValid fakeSubst,
+                  Realise.meDerivation = \path -> pure (Left ("no derivation at " <> spName path)),
+                  Realise.meOffer = Realise.seReferences fakeSubst,
+                  Realise.meSizes = const (0, 0)
+                }
+            world = (fakeWorld [] []) {fwUnreachable = Set.singleton (fakePath "far")}
+         in assertEqual "plan" (Left (fakeQueryFailure (fakePath "far"))) (evalState (Realise.planMissing Realise.HeedAllowSubstitutes effects [Realise.WantedPath (fakePath "far")]) world),
       runTest "a call exits with its one failure's status, however it is reported" $
         let differs = Realise.NotDeterministic helloDrv helloOut Realise.RebuildDiscarded
          in assertEqual

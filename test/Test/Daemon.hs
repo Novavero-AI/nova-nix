@@ -10,12 +10,13 @@ module Test.Daemon
     testDaemonServer,
     testDaemonAuth,
     testDaemonSocketIO,
+    testDaemonBuilds,
   )
 where
 
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (bracket, finally, onException)
+import Control.Exception (IOException, bracket, finally, onException, try)
 import Control.Monad (replicateM, void, when)
 import Control.Monad.State.Strict (State, gets, modify', runState, state)
 import Data.Bits (shiftR)
@@ -28,6 +29,7 @@ import Data.Functor.Identity (Identity, runIdentity)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (isSuffixOf, sort)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
@@ -37,6 +39,11 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word64, Word8)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
 import Network.Socket.ByteString (recv, sendAll)
+import Nix.Builder (BuildConfig (..))
+import Nix.Builder.BuildUser (ProcessPrivilege (..))
+import Nix.Builder.Sandbox (SandboxMode (..))
+import Nix.Builder.Settings (MachineDefaults (..), settingsBuildConfig)
+import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
 import Nix.Config (NixConfig (..), defaultNixConfig)
 import qualified Nix.Daemon.Auth as Auth
 import qualified Nix.Daemon.Connection as Conn
@@ -45,14 +52,17 @@ import Nix.Daemon.LocalStore (ServedStore, newServedStore, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.Daemon.Wire as Wire
+import Nix.Derivation (Derivation (..), DerivationOutput (..), toATerm)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.Logger (Logger, plainLogger)
+import Nix.Http (FetchRetryPolicy (..), defaultDownloadAttempts)
+import Nix.Logger (ActivityStart (..), Logger, plainLogger)
 import Nix.Push (storePathBasename)
-import Nix.Store (Store (..), closeStore, openStore)
-import Nix.Store.DB (PathRegistration (..), Ultimate (..), registerPath)
-import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathHashLen, storePathToText)
+import qualified Nix.Realise as Realise
+import Nix.Store (Store (..), closeStore, isValid, openStore)
+import Nix.Store.DB (PathRegistration (..), StoreDB, Ultimate (..), registerPath)
+import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base32 as Nix32
@@ -60,8 +70,9 @@ import qualified NovaCache.Base64 as B64
 import qualified System.Directory as Dir
 import System.Environment (lookupEnv)
 import System.FilePath ((</>))
+import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, genContentAddress, genSignatures, runTest, runTestM)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, genContentAddress, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, signedTestNarInfo)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1906,7 +1917,7 @@ withServedStore body = do
   let logger = plainLogger (\_ message -> atomicModifyIORef' logged (\messages -> (message : messages, ()))) (const (pure ()))
   result <- bracket (openStore logger (StoreDir (root </> "store"))) closeStore $ \store -> do
     registerPath (stDB store) (PathRegistration fooPath (Hash.formatNixHash (Hash.hashBytes (narOf fooPath))) (BS.length (narOf fooPath)) Nothing [] NotUltimate Set.empty Nothing)
-    served <- newServedStore store
+    served <- newServedStore testDefaults store
     body root store served logger (reverse <$> readIORef logged)
   forceRemoveIfExists root
   pure result
@@ -2084,3 +2095,251 @@ testDaemonSocketIO = do
     winfoSized nar = wstr "" <> wstr (BS.replicate 64 0x30) <> wpaths [] <> le64 0 <> le64 (fromIntegral (BS.length nar)) <> le64 0 <> wstrs [] <> wstr ""
     rootsHeldBy dir holder = msgLast <> le64 1 <> wstr ("{temp:" <> BS8.pack (show (holder :: Int)) <> "}") <> wstr (pathAt dir fooPath)
     rootsWithNone = msgLast <> le64 0
+
+-- ---------------------------------------------------------------------------
+-- Tests: builds and substitution through the daemon
+-- ---------------------------------------------------------------------------
+
+testDaemonBuilds :: IO [Bool]
+testDaemonBuilds = do
+  putStrLn "daemon/builds"
+  basics <-
+    sequence
+      [ runTest "a build is the activity upstream's derivation goal starts, and a check says it checks" $
+          assertEqual
+            "activities"
+            [ Proto.Activity (Proto.ActivityId 7) (Proto.Verbosity 3) Proto.actBuild ("building '" <> spelled builtDrvPath <> "'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0),
+              Proto.Activity (Proto.ActivityId 8) (Proto.Verbosity 3) Proto.actBuild ("checking outputs of '" <> spelled builtDrvPath <> "'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0)
+            ]
+            [ Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) (Building builtDrvPath),
+              Ops.storeActivity defaultStoreDir (Proto.ActivityId 8) (Checking builtDrvPath)
+            ],
+        runTest "a substitution is the activity upstream's substitution goal starts, with no text, naming the path and the cache" $
+          assertEqual
+            "activity"
+            (Proto.Activity (Proto.ActivityId 9) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString (spelled builtPath), Proto.FieldString "https://cache.example"] (Proto.ActivityId 0))
+            (Ops.storeActivity defaultStoreDir (Proto.ActivityId 9) (Substituting builtPath "https://cache.example")),
+        runTest "a connection's download-attempts sets how many times each of its downloads is tried, upstream's number when it sets none" $
+          let attempts config = frpAttempts (bcFetchRetry (settingsBuildConfig testDefaults config defaultStoreDir))
+           in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
+                `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2})
+      ]
+  served <- case Listen.daemonUnavailable of
+    Just reason -> [] <$ putStrLn ("  SKIP  " ++ T.unpack reason)
+    Nothing ->
+      sequence
+        [ runTestM "a build through the daemon is an activity the client is sent, its builder's line a result of it, and its output is valid after" $
+            withBuildable $ \store serve -> do
+              let dir = stDir store
+              (ended, reply) <- serve [le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
+              valid <- isValid store builtPath
+              pure $
+                assertEqual "ended" Conn.ClientClosed ended
+                  `andThen` assertEqual "valid" True valid
+                  `andThen` assertEqual
+                    "reported, then answered"
+                    (Right ([builtStart dir, Proto.StderrResult (Proto.ActivityId 1) Proto.resBuildLogLine [Proto.FieldString "hi"], Proto.StderrStopActivity (Proto.ActivityId 1)], True))
+                    (decodeWhole (workThenReply Wire.getBool) reply),
+          runTestM "a build with results says it was built, and where its output is" $
+            withBuildable $ \store serve -> do
+              let dir = stDir store
+                  requested = Proto.DerivedBuilt builtDrvPath Proto.AllOutputs
+                  outputs = Map.singleton (Proto.OutputName "out") (Proto.UnkeyedRealisation builtPath Set.empty)
+              (_, reply) <- serve [le64 46 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
+              pure $
+                assertEqual
+                  "results"
+                  (Right [Proto.KeyedBuildResult requested (Proto.BuildResult (Proto.Succeeded (Proto.Success Proto.Built outputs)) 1 0 0 Nothing Nothing)])
+                  (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults dir builtVersion)) reply),
+          runTestM "what realising a derivation and a path would take: a build of the one, and the other unknown" $
+            withBuildable $ \store serve -> do
+              let dir = stDir store
+              (_, reply) <- serve [le64 40 <> wstrs [pathAt dir builtDrvPath <> "!*", pathAt dir missingPath]]
+              pure $
+                assertEqual
+                  "missing"
+                  (Right (Proto.Missing (Set.singleton builtDrvPath) Set.empty (Set.singleton missingPath) 0 0))
+                  (snd <$> decodeWhole (workThenReply (Proto.getMissing dir)) reply),
+          runTestM "a derivation the store does not hold and no cache gives fails its request, in upstream's words" $
+            withServedStore $ \_ store served _ _ -> do
+              let dir = stDir store
+                  message = "failed to obtain derivation of '" <> pathAt dir builtDrvPath <> "'"
+                  serve request = do
+                    (transport, written) <- memoryTransport [clientHello 38, request]
+                    _ <- serveLocal served (servedConfig store buildableConfig) Proto.Trusted transport
+                    BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+              withResults <- serve (le64 46 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0)
+              built <- serve (le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0)
+              pure $
+                assertEqual
+                  "results"
+                  (Right [Proto.KeyedBuildResult (Proto.DerivedBuilt builtDrvPath Proto.AllOutputs) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.DependencyFailed message False)) 0 0 0 Nothing Nothing)])
+                  (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults dir builtVersion)) withResults)
+                  `andThen` assertEqual "built" (msgError message) built,
+          runTestM "a fixed output with other contents than its derivation fixes is rejected, as upstream reports a hash mismatch" $
+            withServedStore $ \_ store served _ _ -> do
+              let dir = stDir store
+                  fixed = (mkTestBuildDrv "/bin/sh" builtPath "printf other > $out") {drvOutputs = [DerivationOutput "out" builtPath "sha256" (T.replicate 64 "0")]}
+              holdDerivation (stDB store) dir builtDrvPath fixed
+              (transport, written) <- memoryTransport [clientHello 38, le64 46 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
+              _ <- serveLocal served (servedConfig store buildableConfig) Proto.Trusted transport
+              reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+              pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults dir builtVersion)) reply of
+                Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.OutputRejected message _)) _ _ _ _ _)]
+                  | "hash mismatch" `BS.isInfixOf` message -> Pass
+                other -> Fail ("expected the output rejected for its hash, got " <> T.pack (show other)),
+          runTestM "results asked for an output a derivation does not have are refused, as upstream's goal throws" $
+            withBuildable $ \store serve -> do
+              let dir = stDir store
+                  refusal = Realise.realiseFailureMessage dir (Realise.MissingOutputs builtDrvPath ("absent" :| []))
+              (_, reply) <- serve [le64 46 <> wstrs [pathAt dir builtDrvPath <> "!absent"] <> le64 0]
+              pure (assertEqual "refused" (msgError (TE.encodeUtf8 refusal)) reply),
+          runTestM "a repair is refused before anything is substituted or built" $
+            withBuildable $ \store serve -> do
+              let dir = stDir store
+              (_, reply) <- serve [le64 9 <> wstrs [pathAt dir missingPath] <> le64 1]
+              pure (assertEqual "refused" (msgError "repairing is not available in nova-nix") reply),
+          runTestM "a path no cache holds has no substituter in the results, in upstream's words" $
+            withBuildable $ \store serve -> do
+              let dir = stDir store
+                  message = "path '" <> pathAt dir missingPath <> "' is required, but there is no substituter that can build it"
+              (_, reply) <- serve [le64 46 <> wstrs [pathAt dir missingPath] <> le64 0]
+              pure $
+                assertEqual
+                  "results"
+                  (Right [Proto.KeyedBuildResult (Proto.DerivedOpaque missingPath) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.NoSubstituters message False)) 0 0 0 Nothing Nothing)])
+                  (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults dir builtVersion)) reply),
+          -- Every send after the request has been read fails, as one to a
+          -- client that went away does: the build's reports are dropped,
+          -- and the build still makes its output.
+          runTestM "a build whose client can no longer be sent anything still builds" $
+            withServedStore $ \_ store served _ _ -> do
+              let dir = stDir store
+              holdDerivation (stDB store) dir builtDrvPath (mkTestBuildDrv "/bin/sh" builtPath "echo hi; echo built > $out")
+              transport <- goneAfterInput [clientHello 38, le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
+              _ <- try (serveLocal served (servedConfig store buildableConfig) Proto.Trusted transport) :: IO (Either IOException Conn.ConnectionEnd)
+              assertEqual "built" True <$> isValid store builtPath,
+          runTestM
+            "a path no cache holds cannot be ensured, in upstream's words, and the connection goes on"
+            $ withBuildable
+            $ \store serve -> do
+              let dir = stDir store
+              (_, reply) <- serve [reqPathAt dir 10 missingPath, reqPathAt dir 1 missingPath]
+              pure $
+                assertEqual
+                  "refused, then answered"
+                  (msgError ("path '" <> pathAt dir missingPath <> "' is required, but there is no substituter that can build it") <> msgLast <> le64 0)
+                  reply,
+          runTestM "a path a file:// cache holds is ensured through the daemon, as a substitution activity naming the path and the cache, and is valid after with the cache's NAR hash" $
+            withServedStore $ \root store served _ _ -> do
+              let dir = stDir store
+                  cache = root </> "cache"
+                  url = directoryUrl cache
+              holdInFileCache cache cachedPath >>= \case
+                Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+                Right publicKey -> do
+                  let config = buildableConfig {ncSubstituters = [url], ncTrustedPublicKeys = [publicKey]}
+                      substituted = Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString (pathAt dir cachedPath), Proto.FieldString (TE.encodeUtf8 url)] (Proto.ActivityId 0)
+                      infoReply = Wire.getBool >>= \found -> if found then Just . Proto.narHashDigest . Proto.upiNarHash <$> Proto.getUnkeyedValidPathInfo dir builtVersion else pure Nothing
+                  (transport, written) <- memoryTransport [clientHello 38, reqPathAt dir 10 cachedPath, reqPathAt dir 26 cachedPath]
+                  _ <- serveLocal served (servedConfig store config) Proto.Trusted transport
+                  reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+                  pure $
+                    assertEqual
+                      "substituted, then its info"
+                      (Right (([Proto.StderrStartActivity substituted, Proto.StderrStopActivity (Proto.ActivityId 1)], True), ([], Just (sha256Digest (servedNar cachedPath)))))
+                      (decodeWhole ((,) <$> workThenReply Wire.getBool <*> workThenReply infoReply) reply)
+        ]
+  pure (basics ++ served)
+  where
+    spelled = TE.encodeUtf8 . storePathToText defaultStoreDir
+    builtVersion = Proto.Version Proto.latestVersionNumber (Set.fromList (map Proto.Feature serverFeatures))
+    builtStart dir =
+      Proto.StderrStartActivity
+        (Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity 3) Proto.actBuild ("building '" <> pathAt dir builtDrvPath <> "'") [Proto.FieldString (pathAt dir builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0))
+    -- The work's reports other than its lines, then the reply.
+    workThenReply reply = go []
+      where
+        go seen =
+          Proto.getStderrMessage builtVersion >>= \case
+            Proto.StderrLast -> (,) (reverse seen) <$> reply
+            Proto.StderrNext _ -> go seen
+            message -> go (message : seen)
+
+-- | Write a derivation into a store and register it, as a client's
+-- AddToStore would leave it.
+holdDerivation :: StoreDB -> StoreDir -> StorePath -> Derivation -> IO ()
+holdDerivation db dir path drv = do
+  let aterm = toATerm drv
+  BS.writeFile (storePathToFilePath dir path) aterm
+  registerPath db (PathRegistration path (Hash.formatNixHash (Hash.hashBytes aterm)) (BS.length aterm) Nothing [] NotUltimate Set.empty Nothing)
+
+-- | A transport over input given whose sends fail once the last of the
+-- input has been read, as they do to a client that went away.
+goneAfterInput :: [BS.ByteString] -> IO (Conn.Transport IO)
+goneAfterInput input = do
+  pending <- newIORef (filter (not . BS.null) input)
+  let receive = atomicModifyIORef' pending (\case [] -> ([], Nothing); chunk : rest -> (rest, Just chunk))
+      send _ =
+        readIORef pending >>= \case
+          [] -> ioError (mkIOError resourceVanishedErrorType "the client went away" Nothing Nothing)
+          _ -> pure ()
+  pure (Conn.Transport receive send)
+
+-- | The settings a daemon test's builds run under: unsandboxed, and with
+-- no cache to ask.
+buildableConfig :: NixConfig
+buildableConfig = defaultNixConfig {ncSandbox = Just SandboxDisabled, ncSubstituters = []}
+
+-- | A served store holding a derivation whose builder writes one line,
+-- and a way to serve a trusted client at 1.38 that sends requests: how
+-- its connection ended and what it was sent after the handshake.  Builds
+-- run unsandboxed and nothing is substituted, so the test asks no cache.
+withBuildable :: (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
+withBuildable body =
+  withServedStore $ \_ store served _ _ -> do
+    holdDerivation (stDB store) (stDir store) builtDrvPath (mkTestBuildDrv "/bin/sh" builtPath "echo hi; echo built > $out")
+    let config = buildableConfig
+        serve requests = do
+          (transport, written) <- memoryTransport (clientHello 38 : requests)
+          ended <- serveLocal served (servedConfig store config) Proto.Trusted transport
+          (,) ended . BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+    body store serve
+
+-- | The derivation a daemon test builds, and its output.
+builtDrvPath, builtPath :: StorePath
+builtDrvPath = StorePath "0000000000000000000000000000000b" "built.drv"
+builtPath = StorePath "0000000000000000000000000000000c" "built"
+
+-- | The path a daemon test substitutes from a file:// cache.
+cachedPath :: StorePath
+cachedPath = StorePath "0000000000000000000000000000000d" "cached"
+
+-- | Write a file:// cache holding a path, uncompressed, as the NAR
+-- 'servedNar' gives it, with its narinfo signed by 'sigTestKeyText': the
+-- public key that verifies it, or why it could not be signed.
+holdInFileCache :: FilePath -> StorePath -> IO (Either String Text)
+holdInFileCache cache path = case signedTestNarInfo path [] (T.pack narFile) (servedNar path) of
+  Left err -> pure (Left err)
+  Right (publicKey, narInfo) -> do
+    Dir.createDirectoryIfMissing True (cache </> "nar")
+    BS.writeFile (cache </> cacheInfoFileName) cacheInfoText
+    BS.writeFile (cache </> T.unpack (spHash path) <> ".narinfo") (TE.encodeUtf8 narInfo)
+    BS.writeFile (cache </> narFile) (servedNar path)
+    pure (Right publicKey)
+  where
+    narFile = "nar/" <> T.unpack (spName path) <> ".nar"
+
+-- | Machine defaults a served store's builds fall back on, the same on
+-- every machine: one core, no sandbox helper or bundled shell, not root,
+-- so no build users, and no certificate bundle.
+testDefaults :: MachineDefaults
+testDefaults =
+  MachineDefaults
+    { mdCores = 1,
+      mdSandboxHelper = Nothing,
+      mdSandboxShell = Set.empty,
+      mdPrivilege = RunsUnprivileged,
+      mdUserPool = "/nix/var/nix/userpool",
+      mdCaFile = Nothing
+    }

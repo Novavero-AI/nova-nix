@@ -1,5 +1,6 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | The local store as a daemon serves it: each connection's
 -- t'DaemonStore' over the daemon's one open t'Store'.
@@ -11,11 +12,18 @@
 -- which a listing of roots shows with every other connection's and which
 -- go with it.
 --
+-- Each operation builds and substitutes under the configuration its
+-- connection's settings give ("Nix.Builder.Settings"), on the defaults
+-- the daemon found for the machine as it started, and its store reports
+-- to the client: each message as a line at its level, and each build,
+-- check and substitution as an activity, as upstream's derivation and
+-- substitution goals start theirs ('storeActivity'), each line its
+-- builder writes a result of it.
+--
 -- What the store does not do through a daemon yet is refused, with the
--- client told so: building, substituting, adding paths, adding
--- signatures and collecting garbage, and optimising and verifying the
--- store, which nova-nix does not do at all.  A query a substitution
--- would answer is served as far as it needs none.
+-- client told so: adding paths, adding signatures, collecting garbage
+-- and repairing, and optimising and verifying the store, which nova-nix
+-- does not do at all.
 module Nix.Daemon.LocalStore
   ( ServedStore,
     newServedStore,
@@ -24,10 +32,14 @@ module Nix.Daemon.LocalStore
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Control.Exception (Handler (..), IOException, bracket, catches, displayException)
+import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, uninterruptibleMask_)
 import Control.Monad (filterM)
+import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.Foldable (foldlM, traverse_)
+import Data.Functor ((<&>))
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -36,9 +48,12 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
+import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEach, checkStored, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
+import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Daemon.Connection (ConnectionEnd, ServerConfig, Transport, serveConnection)
-import Nix.Daemon.Ops (DaemonStore (..), Intake (..), RootCensoring (..), Substitute (..), daemonError)
+import Nix.Daemon.Ops (ClientSettings (..), ConnectionSettings (..), DaemonStore (..), Intake (..), LogEvent (..), RootCensoring (..), Substitute (..), Work (..), daemonError, logVerbosity, storeActivity)
 import Nix.Daemon.Protocol
   ( DaemonError,
     OutputName (..),
@@ -46,14 +61,18 @@ import Nix.Daemon.Protocol
     UnkeyedValidPathInfo (..),
     narHashFromDigest,
   )
-import Nix.Derivation (DerivationOutput (..), drvOutputs, fromATerm)
+import qualified Nix.Daemon.Protocol as Proto
+import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, fromATerm)
 import Nix.HostPath (hostPathBytes)
+import Nix.Logger (Level (..), Logger (..), logWarning)
+import Nix.Realise (ClosureOutcome (..), MissingPaths (..), OutputSelection (..), RequestOutcome (..), Wanted (..), realiseFailureMessage)
+import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), isValid)
 import Nix.Store.CaseSensitive (volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), Ultimate (..), closeStoreDB, openStoreDB, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (GcRoot (..), addIndirectRoot, findRoots)
-import Nix.Store.Path (StorePath, parseStorePath, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StorePath (spName), parseStorePath, storePathToFilePath, storePathToText)
 import NovaCache.Hash (NixHash (..), parseNixHash)
 import qualified System.OsPath as OP
 
@@ -61,18 +80,26 @@ import qualified System.OsPath as OP
 -- The store
 -- ---------------------------------------------------------------------------
 
--- | The store a daemon serves, and every connection's temporary roots,
--- by the connection's number.
+-- | The store a daemon serves, the machine's defaults its builds fall
+-- back on, every connection's temporary roots, by the connection's
+-- number, and the number the next activity of any connection takes.
 data ServedStore = ServedStore
   { ssStore :: !Store,
+    ssDefaults :: !MachineDefaults,
     ssTempRoots :: !(MVar (Map Int (Set StorePath))),
-    ssNextConnection :: !(MVar Int)
+    ssNextConnection :: !(MVar Int),
+    ssNextActivity :: !(IORef Word64)
   }
 
 -- | Serve an open store, which the caller keeps open for as long as it
--- serves.
-newServedStore :: Store -> IO ServedStore
-newServedStore store = ServedStore store <$> newMVar Map.empty <*> newMVar 0
+-- serves, its builds on the machine defaults given.
+newServedStore :: MachineDefaults -> Store -> IO ServedStore
+newServedStore defaults store = ServedStore store defaults <$> newMVar Map.empty <*> newMVar 0 <*> newIORef firstActivity
+
+-- | The number of the daemon's first activity: 0 is an activity's parent
+-- when it has none.
+firstActivity :: Word64
+firstActivity = 1
 
 -- | Serve one connection over the store, its temporary roots dropped and
 -- its database connection closed as it ends.
@@ -85,7 +112,9 @@ serveLocal served config trust transport =
     register = do
       number <- modifyMVar (ssNextConnection served) (\next -> pure (next + 1, next))
       number <$ modifyMVar_ (ssTempRoots served) (pure . Map.insert number Set.empty)
-    release number = modifyMVar_ (ssTempRoots served) (pure . Map.delete number)
+    -- The release cannot be cut short: a hangup the watcher sees as the
+    -- connection ends would otherwise leave the connection's roots held.
+    release number = uninterruptibleMask_ (modifyMVar_ (ssTempRoots served) (pure . Map.delete number))
 
 -- ---------------------------------------------------------------------------
 -- One connection's view
@@ -97,20 +126,20 @@ connectionStore :: ServedStore -> Store -> Int -> DaemonStore IO
 connectionStore served store number =
   DaemonStore
     { dsIsValidPath = \_ path -> reading (isValid store path),
-      dsQueryValidPaths = \_ substitute paths -> reading (filterM (isValid store) (Set.toAscList paths)) >>= either (pure . Left) (validAmong substitute paths),
-      dsQuerySubstitutablePaths = \_ _ -> pure (Left substitutingRefusal),
+      dsQueryValidPaths = queryValid . working,
+      dsQuerySubstitutablePaths = \w paths -> let Working config opStore = working w in (>>= first daemonError) <$> reading (substitutablePaths config opStore (Set.toAscList paths)),
       dsQueryReferrers = \_ path -> (>>= storePaths) <$> reading (queryReferrers (stDB store) path),
       dsQueryValidDerivers = \_ path -> (>>= storePaths) <$> reading (queryValidDerivers (stDB store) path),
       dsQueryDerivationOutputMap = \_ path -> outputMap path,
       dsQueryAllValidPaths = \_ -> (>>= storePaths) <$> reading (queryAllValidPaths (stDB store)),
       dsQueryPathInfo = \_ path -> pathInfo path,
-      dsQueryMissing = \_ _ -> pure (Left substitutingRefusal),
+      dsQueryMissing = \w targets -> let Working config opStore = working w in (>>= bimap daemonError protocolMissing) <$> reading (planMissingPaths config opStore (map wantedFor targets)),
       dsAddToStore = \_ _ -> pure (Taken (Left addingRefusal)),
       dsAddToStoreNar = \_ _ _ _ -> pure (Taken (Left addingRefusal)),
-      dsBuildPaths = \_ _ _ -> pure (Left buildingRefusal),
-      dsBuildPathsWithResults = \_ _ _ -> pure (Left buildingRefusal),
-      dsEnsurePath = \_ path -> (>>= \valid -> if valid then Right () else Left substitutingRefusal) <$> reading (isValid store path),
-      dsAddTempRoot = \_ path -> reading (modifyMVar_ (ssTempRoots served) (pure . Map.adjust (Set.insert path) number)),
+      dsBuildPaths = buildPaths . working,
+      dsBuildPathsWithResults = buildPathsWithResults . working,
+      dsEnsurePath = \w path -> addTempRoot path >>= either (pure . Left) (const (ensurePath (working w) path)),
+      dsAddTempRoot = \_ path -> addTempRoot path,
       dsAddIndirectRoot = \_ link -> reading (addIndirectRoot store link),
       dsFindRoots = \_ censoring -> roots censoring,
       dsCollectGarbage = \_ _ -> pure (Left (daemonError "the nova-nix daemon does not collect garbage yet")),
@@ -120,9 +149,8 @@ connectionStore served store number =
       dsNarFromPath = narFromPath
     }
   where
-    validAmong substitute asked valid
-      | Substitute <- substitute, length valid /= Set.size asked = pure (Left substitutingRefusal)
-      | otherwise = pure (Right (Set.fromList valid))
+    addTempRoot path = reading (modifyMVar_ (ssTempRoots served) (pure . Map.adjust (Set.insert path) number))
+    working = operationStore served store
     pathInfo path =
       reading ((,) <$> queryPathInfo (stDB store) path <*> queryReferences (stDB store) path) >>= \case
         Left err -> pure (Left err)
@@ -160,6 +188,250 @@ connectionStore served store number =
     storePath spelled = maybe (Left (daemonError ("the store's database names '" <> spelled <> "', which is not a path in it"))) Right (parseStorePath (stDir store) spelled)
     -- Upstream's refusal of a path that is not valid.
     notValid path = daemonError ("path '" <> storePathToText (stDir store) path <> "' is not valid")
+
+-- ---------------------------------------------------------------------------
+-- An operation's store
+-- ---------------------------------------------------------------------------
+
+-- | What an operation builds and substitutes under, and the store it does
+-- so in.
+data Working = Working !BuildConfig !Store
+
+-- | The store as an operation uses it: reporting to the client, and
+-- building under the configuration the connection's settings give, with
+-- no cache when the client said not to substitute, as upstream's worker
+-- has none then.
+operationStore :: ServedStore -> Store -> Work IO -> Working
+operationStore served store w = Working config store {stLogger = tunnelLogger served (workReport w)}
+  where
+    settings = workSettings w
+    configured = settingsBuildConfig (ssDefaults served) (connConfig settings) (stDir store)
+    config
+      | maybe True csUseSubstitutes (connClient settings) = configured
+      | otherwise = configured {bcCaches = []}
+
+-- | A logger that reports to a client: a message as a line at its level,
+-- and an activity under a number no other activity of the daemon has,
+-- each line its builder writes a result of it.  A line outside any
+-- activity goes as an info-level line.  A report the client cannot be
+-- sent is dropped, as a logger drops a line it cannot deliver and as
+-- upstream's daemon stops sending to a client that has gone, so the work
+-- for a client that hung up stops for the hangup rather than going on
+-- past a failed write.
+tunnelLogger :: ServedStore -> (LogEvent -> IO ()) -> Logger
+tunnelLogger served send =
+  Logger
+    { logAt = \level -> report . LogLine (logVerbosity level) . TE.encodeUtf8,
+      logBuildLine = report . LogLine (logVerbosity LevelInfo),
+      logActivity = \start -> do
+        activity <- atomicModifyIORef' (ssNextActivity served) (\next -> (next + 1, Proto.ActivityId next))
+        report (ActivityStarted (storeActivity (stDir (ssStore served)) activity start))
+        pure (report . ActivityResult activity Proto.resBuildLogLine . pure . Proto.FieldString, report (ActivityStopped activity))
+    }
+  where
+    report event = send event `catch` \(_ :: IOException) -> pure ()
+
+-- ---------------------------------------------------------------------------
+-- Building and substituting
+-- ---------------------------------------------------------------------------
+
+-- | The valid paths among those asked, after substituting those a cache
+-- offers when asked to, as upstream's daemon substitutes them: what
+-- realising them would take is worked out first, a derivation's own
+-- path left out, and a substitution that fails is a warning.
+queryValid :: Working -> Substitute -> Set StorePath -> IO (Either DaemonError (Set StorePath))
+queryValid (Working config store) substitute paths = case substitute of
+  NoSubstitute -> valid
+  Substitute ->
+    reading (planMissingPaths config store [WantedPath path | path <- Set.toAscList paths, not (".drv" `T.isSuffixOf` spName path)]) >>= \case
+      Left err -> pure (Left err)
+      Right (Left why) -> pure (Left (daemonError why))
+      Right (Right plan) -> traverse_ substituteOne (Set.toAscList (mpSubstitute plan)) *> valid
+  where
+    valid = fmap Set.fromList <$> reading (filterM (isValid store) (Set.toAscList paths))
+    substituteOne path =
+      reading (substituteFromCaches config store [path]) >>= \case
+        Right ClosureComplete -> pure ()
+        _ -> logWarning (stLogger store) (requiredMessage store path)
+
+-- | Make a path valid: one that is already valid is, and another is
+-- substituted with what it references, or fails in upstream's words.
+ensurePath :: Working -> StorePath -> IO (Either DaemonError ())
+ensurePath working path = (>>= either (Left . daemonError . snd) (const (Right ()))) <$> pathOutcome working path
+
+-- | How making a path valid ends, as upstream's goal for substituting it
+-- ends: valid already, or substituted; or failed, with the kind of
+-- failure and upstream's message, no cache holding the path or something
+-- it references.  A cache that cannot be asked ends the whole call, as
+-- upstream's goal throws then.
+pathOutcome :: Working -> StorePath -> IO (Either DaemonError (Either (Proto.FailureStatus, Text) Proto.SuccessStatus))
+pathOutcome (Working config store) path =
+  reading (isValid store path) >>= \case
+    Left err -> pure (Left err)
+    Right True -> pure (Right (Right Proto.AlreadyValid))
+    Right False ->
+      reading (substituteFromCaches config store [path]) <&> \case
+        Left err -> Left err
+        Right ClosureComplete -> Right (Right Proto.Substituted)
+        Right (ClosureQueryFailed why) -> Left (daemonError why)
+        Right ClosureIncomplete -> Right (Left (Proto.DependencyFailed, "some references of path '" <> spelled <> "' could not be realised"))
+        Right ClosureUnavailable -> Right (Left (Proto.NoSubstituters, requiredMessage store path))
+        Right ClosureFailed -> Right (Left (Proto.NoSubstituters, requiredMessage store path))
+  where
+    spelled = storePathToText (stDir store) path
+
+-- | Upstream's report of a path no cache could substitute.
+requiredMessage :: Store -> StorePath -> Text
+requiredMessage store path = "path '" <> storePathToText (stDir store) path <> "' is required, but there is no substituter that can build it"
+
+-- | Realise derived paths as upstream's daemon builds them: each store
+-- path as it is made valid ('ensurePath'), and the outputs of each
+-- derivation asked for built, or under 'Proto.BuildCheck' checked.  The
+-- first failure stops the call with the status the build gives, and a
+-- derivation that cannot be obtained stops it before anything is done.
+buildPaths :: Working -> [Proto.DerivedPath] -> Proto.BuildMode -> IO (Either DaemonError ())
+buildPaths working@(Working config store) targets = \case
+  Proto.BuildRepair -> pure (Left repairingRefusal)
+  Proto.BuildNormal -> realised (\requests -> (>>= stopped) <$> reading (buildRequests config store requests))
+  Proto.BuildCheck -> realised (foldlM (\done (drvPath, _) -> either (pure . Left) (const ((>>= stopped) <$> reading (checkStored config store drvPath))) done) (Right ()))
+  where
+    realised build =
+      requestsFor working targets >>= \case
+        Left err -> pure (Left err)
+        Right (Requested _ _ _ (unobtained : _)) -> pure (Left (daemonError (unobtainedMessage store unobtained)))
+        Right (Requested opaque requests _ []) ->
+          foldlM (\done path -> either (pure . Left) (const (ensurePath working path)) done) (Right ()) opaque >>= either (pure . Left) (const (build requests))
+    stopped = \case
+      Left stop -> Left (stoppedWith stop)
+      Right () -> Right ()
+
+-- | Realise derived paths as 'buildPaths' does, and say how each ended,
+-- in the order asked, leaving out one left unrealised when another failed
+-- as upstream leaves out a goal that never finished.  A derivation that
+-- cannot be obtained fails its request, and nothing else is realised, as
+-- upstream's worker stops once a requested goal fails.
+buildPathsWithResults :: Working -> [Proto.DerivedPath] -> Proto.BuildMode -> IO (Either DaemonError [Proto.KeyedBuildResult])
+buildPathsWithResults working@(Working config store) targets mode = case mode of
+  Proto.BuildRepair -> pure (Left repairingRefusal)
+  Proto.BuildNormal -> realised Realise.BuildNormal
+  Proto.BuildCheck -> realised Realise.BuildCheck
+  where
+    realised realiseMode =
+      requestsFor working targets >>= \case
+        Left err -> pure (Left err)
+        Right (Requested _ _ _ unobtained@(_ : _)) ->
+          pure (Right [Proto.KeyedBuildResult target (failedAs Proto.DependencyFailed (TE.encodeUtf8 (unobtainedMessage store drvPath))) | target@(Proto.DerivedBuilt drvPath _) <- targets, drvPath `elem` unobtained])
+        Right (Requested opaque requests derivations []) -> do
+          ensuring <- traverse (\path -> fmap (path,) <$> pathOutcome working path) opaque
+          case Map.fromList <$> sequence ensuring of
+            Left err -> pure (Left err)
+            Right ensured -> (>>= either stoppedCall (Right . keyedResults derivations ensured)) <$> reading (buildRequestsEach config realiseMode store requests)
+    stoppedCall = Left . stoppedWith
+    keyedResults derivations ensured outcomes = [Proto.KeyedBuildResult target result | target <- targets, Just result <- [resultFor derivations ensured outcomes target]]
+    resultFor derivations ensured outcomes = \case
+      Proto.DerivedOpaque path -> either (\(status, message) -> failedAs status (TE.encodeUtf8 message)) (`succeededWith` Map.empty) <$> Map.lookup path ensured
+      Proto.DerivedBuilt drvPath spec -> outcomeResult drvPath (Map.lookup drvPath derivations) spec <$> Map.lookup drvPath outcomes
+    outcomeResult drvPath drv spec = \case
+      RequestRealised Realise.AlreadyValid -> succeededWith Proto.AlreadyValid outputs
+      RequestRealised Realise.Substituted -> succeededWith Proto.Substituted outputs
+      RequestRealised Realise.Built -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
+      RequestRealised Realise.Checked -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
+      RequestFailed failure -> failedAs (failureKind failure) (TE.encodeUtf8 (realiseFailureMessage (stDir store) failure))
+      RequestDependencyFailed _ _ -> failedAs Proto.DependencyFailed (TE.encodeUtf8 (dependencyFailedMessage store drvPath drv))
+      where
+        outputs = foldMap (realisations spec) drv
+    failedAs status message = noTimes (Proto.Failed (Proto.Failure status message False))
+    succeededWith status outputs = noTimes (Proto.Succeeded (Proto.Success status outputs))
+    noTimes outcome = Proto.BuildResult outcome 0 0 0 Nothing Nothing
+    -- The outputs a target asks of a derivation, each where the
+    -- derivation puts it.
+    realisations spec drv =
+      Map.fromList
+        [ (OutputName (doName output), Proto.UnkeyedRealisation (doPath output) Set.empty)
+        | output <- drvOutputs drv,
+          maybe True (Set.member (OutputName (doName output))) (Proto.outputsSpecNames spec)
+        ]
+
+-- | Upstream's report of a derivation not built because one it needs
+-- failed, with the paths of its outputs.
+dependencyFailedMessage :: Store -> StorePath -> Maybe Derivation -> Text
+dependencyFailedMessage store drvPath drv =
+  "Cannot build '" <> spelled drvPath <> "'.\nReason: 1 dependency failed." <> foldMap outputPaths drv
+  where
+    spelled = storePathToText (stDir store)
+    outputPaths built = case Set.toAscList (Set.fromList (map doPath (drvOutputs built))) of
+      [] -> ""
+      paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
+
+-- | The error a stopped build is sent as, with the status it exits with.
+stoppedWith :: BuildStop -> DaemonError
+stoppedWith stop = (daemonError message) {Proto.errExitStatus = fromIntegral status}
+  where
+    (message, status) = stopReported stop
+
+-- | Which of upstream's kinds of failure a realisation's failure is.
+failureKind :: Realise.RealiseFailure -> Proto.FailureStatus
+failureKind = \case
+  Realise.BuildFailed _ -> Proto.PermanentFailure
+  Realise.FixedOutputRejected _ -> Proto.OutputRejected
+  Realise.NotDeterministic {} -> Proto.NotDeterministic
+  Realise.SubstitutesFailed _ -> Proto.TransientFailure
+  Realise.CacheQueryFailed _ -> Proto.MiscFailure
+  Realise.InvalidDerivation _ -> Proto.MiscFailure
+  Realise.OutputsNotValid _ -> Proto.MiscFailure
+  Realise.MissingDerivation _ -> Proto.MiscFailure
+  Realise.MissingOutputs _ _ -> Proto.MiscFailure
+
+-- | What realising some derived paths asks for: the store paths to make
+-- valid, each derivation with the outputs asked of it, each derivation as
+-- the store holds it, and the derivations that could not be obtained.
+data Requested = Requested ![StorePath] ![(StorePath, Set Text)] !(Map StorePath Derivation) ![StorePath]
+
+-- | One derived path as realising it asks for it.
+data RequestedPath
+  = OpaqueTarget !StorePath
+  | DerivationTarget !StorePath !(Set Text) !Derivation
+  | UnobtainedTarget !StorePath
+
+-- | The derived paths as what realising them asks for.  A derivation the
+-- store does not hold is substituted first, as upstream's goal obtains
+-- one before it builds it, and one no cache gives is not obtained; one
+-- it holds is read, which names every output where all are asked for.
+requestsFor :: Working -> [Proto.DerivedPath] -> IO (Either DaemonError Requested)
+requestsFor working@(Working config _) targets = fmap gather . sequence <$> traverse request targets
+  where
+    request = \case
+      Proto.DerivedOpaque path -> pure (Right (OpaqueTarget path))
+      Proto.DerivedBuilt drvPath spec ->
+        pathOutcome working drvPath >>= \case
+          Left err -> pure (Left err)
+          Right (Left _) -> pure (Right (UnobtainedTarget drvPath))
+          Right (Right _) -> bimap daemonError (\drv -> DerivationTarget drvPath (outputsAsked spec drv) drv) <$> readDrvFromStore config drvPath
+    outputsAsked spec drv = maybe (Set.fromList (map doName (drvOutputs drv))) (Set.map outputNameText) (Proto.outputsSpecNames spec)
+    gather chosen =
+      Requested
+        [path | OpaqueTarget path <- chosen]
+        [(drvPath, names) | DerivationTarget drvPath names _ <- chosen]
+        (Map.fromList [(drvPath, drv) | DerivationTarget drvPath _ drv <- chosen])
+        [drvPath | UnobtainedTarget drvPath <- chosen]
+
+-- | Upstream's report of a derivation it could not obtain to build.
+unobtainedMessage :: Store -> StorePath -> Text
+unobtainedMessage store drvPath = "failed to obtain derivation of '" <> storePathToText (stDir store) drvPath <> "'"
+
+-- | What realising a derived path asks for, as the planner takes it.
+wantedFor :: Proto.DerivedPath -> Wanted
+wantedFor = \case
+  Proto.DerivedOpaque path -> WantedPath path
+  Proto.DerivedBuilt drvPath spec -> WantedOutputs drvPath (maybe EveryOutput (TheseOutputs . Set.map outputNameText) (Proto.outputsSpecNames spec))
+
+-- | An output's name as text.
+outputNameText :: OutputName -> Text
+outputNameText (OutputName name) = name
+
+-- | What realising some paths would take, as the protocol says it.
+protocolMissing :: MissingPaths -> Proto.Missing
+protocolMissing plan = Proto.Missing (mpBuild plan) (mpSubstitute plan) (mpUnknown plan) (mpDownloadSize plan) (mpNarSize plan)
 
 -- | How a connection's temporary root is listed: by the connection that
 -- holds it, where upstream names the process that holds one, which for
@@ -204,7 +476,6 @@ reading action =
               ]
 
 -- | What the daemon does not do yet.
-buildingRefusal, substitutingRefusal, addingRefusal :: DaemonError
-buildingRefusal = daemonError "the nova-nix daemon does not build yet"
-substitutingRefusal = daemonError "the nova-nix daemon does not substitute yet"
+addingRefusal, repairingRefusal :: DaemonError
 addingRefusal = daemonError "the nova-nix daemon does not add paths yet"
+repairingRefusal = daemonError "repairing is not available in nova-nix"
