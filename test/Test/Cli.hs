@@ -12,6 +12,7 @@ module Test.Cli
     testCheckCLI,
     testDevelopCLI,
     testBuildUmaskCLI,
+    testTerminationCLI,
     testSandboxSessionsCLI,
     testBuildCoresCLI,
     testTargetArgsCLI,
@@ -32,12 +33,12 @@ where
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, try)
-import Control.Monad (filterM, forM_)
+import Control.Monad (filterM, forM_, void, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper)
-import Data.Foldable (toList, traverse_)
+import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
 import Data.List (findIndex, inits, intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub, sort, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -79,11 +80,12 @@ import qualified System.Directory as Dir
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.FilePath (searchPathSeparator, takeDirectory, takeFileName, (</>))
-import System.IO (hClose, hSetBinaryMode)
+import System.IO (IOMode (WriteMode), hClose, hSetBinaryMode, withBinaryFile)
 import System.IO.Error (ioeGetErrorString)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
+import Test.Builder (waitUntil)
 import Test.Harness (TestResult (..), andThen, asciiOsPath, assertEqual, assertLeft, assertRight, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarFile, testLogger, throwawayKey, trustPe)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
@@ -1789,6 +1791,61 @@ testBuildUmaskCLI = do
               (ExitSuccess, Just path) -> Right . T.strip <$> TIO.readFile path
               _ -> pure (Left ("exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err))
             sequence [runTest "a builder the CLI runs gets upstream's file-creation mask, whatever the CLI was started with" (assertEqual "umask" (Right "0022") seen)]
+        )
+
+-- | SIGTERM to the CLI mid-build is an interrupt, as upstream takes
+-- SIGINT, SIGTERM and SIGHUP alike: the build ends every process of its
+-- builder's group, and the CLI exits 1 saying it was interrupted.  POSIX
+-- only: Windows has no SIGTERM.
+testTerminationCLI :: IO [Bool]
+testTerminationCLI = do
+  putStrLn "cli/termination"
+  if SI.os == "mingw32"
+    then do
+      putStrLn "  SKIP  POSIX only"
+      pure []
+    else do
+      tmpBase <- getTemporaryDirectory
+      ambient <- getEnvironment
+      let root = tmpBase </> "nova-nix-test-cli-termination"
+          pidFile = root </> "descendant"
+          errFile = root </> "stderr"
+          configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"]
+          -- The builder records the process it starts whole, through a
+          -- rename, then waits for it.
+          script = "/bin/sleep 100 & echo $! > " <> pidFile <> ".new && /bin/mv " <> pidFile <> ".new " <> pidFile <> "; wait"
+          expression = "derivation { name = \"termination-cli\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"" <> script <> "\" ]; }"
+          isolated = ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nsandbox = false\n") : ("NIX_CONF_DIR", root </> "system") : ("NIX_USER_CONF_FILES", "") : filter ((`notElem` configVars) . fst) ambient
+          alive pid = (\(code, _, _) -> code == ExitSuccess) <$> Proc.readProcessWithExitCode "/bin/kill" ["-0", pid] ""
+          descendantOf = do
+            recorded <- waitUntil (Dir.doesFileExist pidFile)
+            if recorded then Just . BS8.unpack . BS8.strip <$> BS.readFile pidFile else pure Nothing
+          -- Whatever the CLI did, the process the builder started does not
+          -- outlive the test.
+          killLeft = Dir.doesFileExist pidFile >>= \present -> when present (BS.readFile pidFile >>= \pid -> void (Proc.readProcessWithExitCode "/bin/kill" ["-9", BS8.unpack (BS8.strip pid)] ""))
+      bracket_
+        (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+        (killLeft >> forceRemoveIfExists root)
+        ( do
+            -- Built, if it is not, with the ambient environment cabal needs,
+            -- then run by its path, so the signal reaches the CLI itself.
+            _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
+            (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+            let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+            (code, descendant) <- withBinaryFile errFile WriteMode $ \errHandle ->
+              Proc.withCreateProcess ((Proc.proc exe ["build", "--expr", expression, "--store", root </> "store", "--no-out-link"]) {Proc.env = Just isolated, Proc.std_err = Proc.UseHandle errHandle}) $ \_ _ _ cli -> do
+                descendant <- descendantOf
+                cliPid <- Proc.getPid cli
+                for_ cliPid $ \pid -> Proc.readProcessWithExitCode "/bin/kill" ["-TERM", show pid] ""
+                (,) <$> Proc.waitForProcess cli <*> pure descendant
+            gone <- maybe (pure False) (\pid -> waitUntil (not <$> alive pid)) descendant
+            said <- BS8.lines <$> BS.readFile errFile
+            sequence
+              [ runTest "SIGTERM to the CLI mid-build ends its builder's group, and the CLI says it was interrupted and exits 1" $
+                  assertEqual "the builder's process, recorded and gone" True gone
+                    `andThen` assertEqual "exit" (ExitFailure 1) code
+                    `andThen` assertEqual "said" True ("error: interrupted by the user" `elem` said)
+              ]
         )
 
 -- | Every session the CLI makes builds under the sandbox settings, an

@@ -159,6 +159,7 @@ library
     Nix.Json
     Nix.Key
     Nix.Logger
+    Nix.Signals
 
   autogen-modules:  Paths_nova_nix
   other-modules:
