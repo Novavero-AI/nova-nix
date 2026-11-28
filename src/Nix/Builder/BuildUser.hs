@@ -81,11 +81,14 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Logger (Logger (..))
 import System.Exit (ExitCode (..))
 import qualified System.FilePath.Posix as PosixPath
 
-#if !defined(mingw32_HOST_OS)
+#if defined(mingw32_HOST_OS)
+
+import Nix.Logger (Logger)
+
+#else
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, displayException, finally, mask, onException, try, uninterruptibleMask_)
@@ -106,6 +109,7 @@ import GHC.IO.FD (fdFD)
 import GHC.IO.Handle.FD (handleToFd)
 import Nix.Builder.Log (openLogPipe, streamBuildLog)
 import Nix.Builder.Sandbox (errnoSuffix, setupContext)
+import Nix.Logger (Logger, logBuildLine, logMessage)
 import System.Directory (createDirectoryIfMissing)
 import System.FileLock (FileLock, SharedExclusive (Exclusive), tryLockFile, unlockFile)
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, (</>))

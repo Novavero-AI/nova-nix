@@ -36,7 +36,6 @@ import Nix.Daemon.Auth (AuthSettings (..))
 import Nix.Daemon.Connection (ConnectionEnd (..), Transport (..))
 import Nix.Daemon.Protocol (Trust (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Logger (Logger (..))
 #if !defined(mingw32_HOST_OS)
 import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread, myThreadId)
 import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
@@ -55,6 +54,7 @@ import Network.Socket.ByteString (recv)
 import qualified Network.Socket.ByteString.Lazy as SocketLazy
 import qualified Nix.Daemon.Auth as Auth
 import Nix.HostPath (hostPathFromBytes)
+import Nix.Logger (Logger, logMessage)
 import qualified System.Directory.OsPath as OsDir
 import System.IO.Error (isDoesNotExistError)
 import qualified System.OsPath as OP
@@ -63,6 +63,7 @@ import qualified System.Posix.User.ByteString as Posix
 #endif
 #if defined(mingw32_HOST_OS)
 import Data.Void (Void, absurd)
+import Nix.Logger (Logger)
 #endif
 #if defined(darwin_HOST_OS)
 import Foreign.C.Types (CInt (..), CUInt (..))

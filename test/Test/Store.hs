@@ -65,7 +65,7 @@ import Nix.Hash (FileIngestionMethod (..), compressHash, makeFixedOutputPath, ma
 import qualified Nix.Hash as Hash
 import Nix.HostPath (hostPathBytes, hostPathFromBytes)
 import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
-import Nix.Logger (Logger (..))
+import Nix.Logger (plainLogger)
 import Nix.Push (computeClosure)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
@@ -3330,11 +3330,7 @@ spellingOf path = maybe (Left ("'" <> T.pack path <> "' has no spelling as bytes
 withLogged :: Store -> (Store -> IO a) -> IO (a, [Text])
 withLogged store act = do
   recorded <- newIORef []
-  let recording =
-        Logger
-          { logMessage = \message -> modifyIORef' recorded (message :),
-            logBuildLine = const (pure ())
-          }
+  let recording = plainLogger (\_ message -> modifyIORef' recorded (message :)) (const (pure ()))
   result <- act store {stLogger = recording}
   (,) result . reverse <$> readIORef recorded
 

@@ -3,14 +3,24 @@
 -- An operation with something to say as it runs (a wait on a lock, a
 -- step of a collection, a warning, a line its builder wrote) says it to
 -- the t'Logger' it was given and never writes to standard error itself,
--- so the program running it decides where each report goes.
--- 'handleLogger' writes them to a handle, a build line filtered for the
--- terminal as upstream's default logger filters one ('filterLogLine').
+-- so the program running it decides where each report goes.  A message
+-- has a level, and a build or a substitution is an activity
+-- ('withActivity'), so a daemon can pass each on to its client as
+-- upstream's daemon passes on its logger's calls.  'handleLogger'
+-- writes them to a handle, a build line filtered for the terminal as
+-- upstream's default logger filters one ('filterLogLine').
 module Nix.Logger
   ( -- * Loggers
     Logger (..),
+    Level (..),
+    logMessage,
     logWarning,
+    plainLogger,
     handleLogger,
+
+    -- * Activities
+    ActivityStart (..),
+    withActivity,
 
     -- * Terminal filter
     EscapeFilter (..),
@@ -19,7 +29,7 @@ module Nix.Logger
   )
 where
 
-import Control.Exception (IOException, catch)
+import Control.Exception (IOException, bracket, catch)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -29,6 +39,7 @@ import Data.Text (Text)
 import qualified Data.Text.IO as TIO
 import Data.Word (Word8)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.Store.Path (StorePath)
 import System.IO (Handle, hIsTerminalDevice)
 
 -- ---------------------------------------------------------------------------
@@ -37,36 +48,79 @@ import System.IO (Handle, hIsTerminalDevice)
 
 -- | What an operation reports through.
 data Logger = Logger
-  { -- | A message for the user, one line without its line feed: a wait
-    -- on a lock, a step of a collection, a warning ('logWarning').
-    logMessage :: !(Text -> IO ()),
+  { -- | A message for the user at a level, one line without its line
+    -- feed: a wait on a lock, a step of a collection, a warning
+    -- ('logMessage', 'logWarning').
+    logAt :: !(Level -> Text -> IO ()),
     -- | A line a builder wrote, as the line completed: its bytes,
-    -- unfiltered, without the line feed ("Nix.Builder.Log").  A logger
-    -- drops a line it cannot deliver rather than throw, since a build is
-    -- not to fail over its log.
-    logBuildLine :: !(BS.ByteString -> IO ())
+    -- unfiltered, without the line feed ("Nix.Builder.Log"), for the
+    -- activity this logger reports for.  A logger drops a line it cannot
+    -- deliver rather than throw, since a build is not to fail over its
+    -- log.
+    logBuildLine :: !(BS.ByteString -> IO ()),
+    -- | Start an activity: where its builder's lines go, and how to stop
+    -- it ('withActivity').
+    logActivity :: !(ActivityStart -> IO (BS.ByteString -> IO (), IO ()))
   }
+
+-- | How much a message matters, as upstream's levels rank it.
+data Level
+  = -- | Upstream's @lvlWarn@.
+    LevelWarn
+  | -- | Upstream's @lvlInfo@, which its command line shows by default.
+    LevelInfo
+  deriving (Eq, Show)
+
+-- | Report a message every reader is shown.
+logMessage :: Logger -> Text -> IO ()
+logMessage logger = logAt logger LevelInfo
 
 -- | Report a warning: the message after upstream's @warning: @ prefix.
 logWarning :: Logger -> Text -> IO ()
-logWarning logger = logMessage logger . ("warning: " <>)
+logWarning logger = logAt logger LevelWarn . ("warning: " <>)
+
+-- | A logger over a message sink and a build-line sink, whose activities
+-- send their builders' lines to that sink and start and stop with
+-- nothing to say.
+plainLogger :: (Level -> Text -> IO ()) -> (BS.ByteString -> IO ()) -> Logger
+plainLogger message line = Logger {logAt = message, logBuildLine = line, logActivity = const (pure (line, pure ()))}
 
 -- | A logger writing each message and each build line to a handle, on a
--- line of its own.  A build line is filtered ('filterLogLine') and goes
--- out in one write, as upstream's default logger writes one to standard
--- error, and one the handle fails to take is dropped, as upstream's
--- logger ignores a failing write, so a reader that went away does not
--- fail the build.  A message is written as it is.  The command line
--- passes standard error, with the filter 'escapeFilterFor' finds for it.
+-- line of its own.  A
+-- build line is filtered ('filterLogLine') and goes out in one write, as
+-- upstream's default logger writes one to standard error, and one the
+-- handle fails to take is dropped, as upstream's logger ignores a
+-- failing write, so a reader that went away does not fail the build.  A
+-- message is written as it is, and an activity's start and stop write
+-- nothing.  The command line passes standard error, with the filter
+-- 'escapeFilterFor' finds for it.
 handleLogger :: EscapeFilter -> Handle -> Logger
-handleLogger escapes handle =
-  Logger
-    { logMessage = TIO.hPutStrLn handle,
-      logBuildLine = \line -> BS.hPut handle (BS8.snoc (filterLogLine escapes line) '\n') `catch` dropLine
-    }
+handleLogger escapes handle = plainLogger (const (TIO.hPutStrLn handle)) line
   where
+    line bytes = BS.hPut handle (BS8.snoc (filterLogLine escapes bytes) '\n') `catch` dropLine
     dropLine :: IOException -> IO ()
     dropLine _ = pure ()
+
+-- ---------------------------------------------------------------------------
+-- Activities
+-- ---------------------------------------------------------------------------
+
+-- | What an activity is.
+data ActivityStart
+  = -- | A derivation's build.
+    Building !StorePath
+  | -- | A derivation built again, its outputs compared with those the
+    -- store holds.
+    Checking !StorePath
+  | -- | A path substituted from the cache at a URL.
+    Substituting !StorePath !Text
+  deriving (Eq, Show)
+
+-- | Run an action as an activity: it reports through the logger it is
+-- given, which takes its builder's lines as the activity's, and the
+-- activity stops as the action ends, however it ends.
+withActivity :: Logger -> ActivityStart -> (Logger -> IO a) -> IO a
+withActivity logger start action = bracket (logActivity logger start) snd (\(line, _) -> action logger {logBuildLine = line})
 
 -- ---------------------------------------------------------------------------
 -- Terminal filter

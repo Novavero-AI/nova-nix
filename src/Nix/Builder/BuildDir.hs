@@ -79,7 +79,7 @@ where
 
 import Control.Exception (IOException, catch, displayException, mask, onException, throwIO)
 import qualified Data.Text as T
-import Nix.Logger (Logger (..), logWarning)
+import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Store.Access (DirAccess (OwnerAccess), createDirectoryWith)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Path (StoreDir (..), StorePath (spHash))

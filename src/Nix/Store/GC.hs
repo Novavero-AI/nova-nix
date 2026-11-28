@@ -192,7 +192,7 @@ import qualified Data.Text.Encoding as TE
 import GHC.IO.Exception (IOErrorType (InappropriateType))
 import Nix.Hash (sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
-import Nix.Logger (Logger (..))
+import Nix.Logger (Logger, logMessage)
 import Nix.Store.DB (UnregisterResult (..), isValidPath, metaDirName, queryAllReferences, queryAllValidPaths, queryReferences, queryReferrers, unregisterPathRow, unregisterPathRows)
 import Nix.Store.Handle (Store (..), withCollectorLock)
 import Nix.Store.Lock (lockFileSuffix, lockedPathOf, withLockFile)

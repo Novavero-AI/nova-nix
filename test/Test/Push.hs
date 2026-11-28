@@ -34,7 +34,7 @@ import qualified Nix.Cli.Args as Cli
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy)
-import Nix.Logger (Logger (..))
+import Nix.Logger (plainLogger)
 import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushSummary (..), checkRecordedNarHash, computeClosure, defaultPartSize, isDerivationPath, loadKeyFile, mkNarInfo, mkPartSize, mkPushArtifact, narFileName, narHashMatches, outputPathsOnly, parsePushCompression, partSizeBytes, planMissing, preparePath, pushPaths, splitParts, storePathBasename, stripHashPrefix)
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), ed25519SeedBytes, loadSecretKeyFile, pushTarget, pushToDirectory, signNarInfo)
 import qualified Nix.Realise as Realise
@@ -726,7 +726,7 @@ testPushDirectory = do
     -- the query's failure, with the warnings the run gave its logger.
     queried fallback caches paths = do
       messages <- newIORef []
-      let logger = Logger {logMessage = \message -> modifyIORef' messages (++ [message]), logBuildLine = const (pure ())}
+      let logger = plainLogger (\_ message -> modifyIORef' messages (++ [message])) (const (pure ()))
       offers <- evalStateT (traverse (Subst.queryReferencesWith logger defaultFetchRetryPolicy quietEffects fallback caches) paths) Subst.emptyCacheMemo
       (,) (map offeredBy offers) . mapMaybe (T.stripPrefix "warning: ") <$> readIORef messages
     offeredBy offer = case offer of

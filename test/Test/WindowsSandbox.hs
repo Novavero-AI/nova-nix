@@ -62,7 +62,7 @@ import Foreign.Storable (peek)
 import GHC.IO.Handle (hDuplicateTo)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
-import Nix.Logger (Logger (..))
+import Nix.Logger (Logger, plainLogger)
 import Nix.Store (canonicalizeMetadata)
 import Nix.Store.Access (Sid, createStoreDirectory, sidFromText, sidText)
 import Nix.Store.CaseSensitive (processCaseHack)
@@ -792,11 +792,7 @@ runCommand fixture slot change command = do
 capturingBuildLog :: (Logger -> IO a) -> IO (a, BS.ByteString)
 capturingBuildLog action = do
   kept <- newIORef []
-  let logger =
-        Logger
-          { logMessage = TIO.putStrLn,
-            logBuildLine = \line -> atomicModifyIORef' kept (\earlier -> (line : earlier, ()))
-          }
+  let logger = plainLogger (const TIO.putStrLn) (\line -> atomicModifyIORef' kept (\earlier -> (line : earlier, ())))
   result <- action logger
   delivered <- readIORef kept
   pure (result, BS.concat [line <> "\n" | line <- reverse delivered])

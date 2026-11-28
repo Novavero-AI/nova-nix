@@ -48,7 +48,7 @@ import qualified Nix.Daemon.Wire as Wire
 import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.Logger (Logger (..))
+import Nix.Logger (Logger, plainLogger)
 import Nix.Push (storePathBasename)
 import Nix.Store (Store (..), closeStore, openStore)
 import Nix.Store.DB (PathRegistration (..), Ultimate (..), registerPath)
@@ -1903,7 +1903,7 @@ withServedStore body = do
   forceRemoveIfExists root
   Dir.createDirectoryIfMissing True (root </> "store")
   logged <- newIORef []
-  let logger = Logger (\message -> atomicModifyIORef' logged (\messages -> (message : messages, ()))) (const (pure ()))
+  let logger = plainLogger (\_ message -> atomicModifyIORef' logged (\messages -> (message : messages, ()))) (const (pure ()))
   result <- bracket (openStore logger (StoreDir (root </> "store"))) closeStore $ \store -> do
     registerPath (stDB store) (PathRegistration fooPath (Hash.formatNixHash (Hash.hashBytes (narOf fooPath))) (BS.length (narOf fooPath)) Nothing [] NotUltimate Set.empty Nothing)
     served <- newServedStore store
