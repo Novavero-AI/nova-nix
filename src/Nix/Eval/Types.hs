@@ -181,6 +181,7 @@ import Nix.Eval.RealiseContext (ContextRefusal, PendingOrigin)
 import Nix.Eval.SourcePos (PosIdx, noPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolIntern, symbolText)
 import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
+import Nix.Fetch.Archive (FetchFailure)
 import Nix.Parser (ParsedSource)
 import Nix.Store.Path (BadStorePath, StorePath, badStorePathText)
 import Nix.Store.Path.Internal (StorePath (StorePath))
@@ -1546,14 +1547,6 @@ class (MonadCData m) => MonadEval m where
   -- | Run an external process: @(command, args, stdin) -> (exitCode, stdout, stderr)@.
   runProcess :: Text -> [Text] -> Text -> m (Int, Text, Text)
 
-  -- | Download a URL to a file, replacing whatever the file held: an
-  -- @http@ or @https@ URL through the transfer layer every download goes
-  -- through ("Nix.Http"), a transient failure retried as the session's
-  -- policy says, and a @file://@ URL by reading the file it names
-  -- ('Nix.Eval.Policy.fileUrlPath').  'Left' carries why the last attempt
-  -- failed.
-  downloadToFile :: Text -> Text -> m (Either Text ())
-
   -- | Create a fetcher scratch directory under the system temp dir: the
   -- given name prefix plus an unpredictable suffix, exclusively created.
   -- A fixed scratch name in the shared temp dir gives any other local
@@ -1636,6 +1629,19 @@ class (MonadCData m) => MonadEval m where
   -- cacheable.  The origin says whether a fetcher or @builtins.path@
   -- wrote them.
   addFixedOutputFile :: PendingOrigin -> Text -> ByteString -> m Text
+
+  -- | A URL's body, whole: a @file:\/\/@ URL's file as it is on disk
+  -- ('Nix.Eval.Policy.fileUrlPath'), any other URL through the transfer
+  -- layer every download goes through ("Nix.Http"), a transient failure
+  -- retried as the session's policy says, or why it could not be read.
+  fetchUrlBytes :: Text -> m (Either Text ByteString)
+
+  -- | The archive a URL serves, unpacked as upstream's tarball fetcher
+  -- unpacks one and added to the store under the name, as its store
+  -- path.  The tree's NAR is held to the pin, when there is one, before
+  -- anything is written; one that differs fails with the message the
+  -- given function makes of the digest it has.
+  fetchArchiveToStore :: Text -> Text -> Maybe (ByteString, ByteString -> Text) -> m (Either FetchFailure Text)
 
   -- | Report a trace/warning message.
   -- IO evaluators tell their session's logger; pure evaluators silently
@@ -1842,7 +1848,6 @@ instance MonadEval PureEval where
   -- No filesystem, so no symlinks: a path resolves to itself.
   resolveSymlinks = pure
   runProcess _ _ _ = throwEvalError "runProcess: not available in pure evaluation"
-  downloadToFile _ _ = throwEvalError "downloadToFile: not available in pure evaluation"
   createScratchDir _ = throwEvalError "createScratchDir: not available in pure evaluation"
   removeScratchDir _ = pure ()
   copyPathToStore _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
@@ -1856,6 +1861,8 @@ instance MonadEval PureEval where
   readSymlinkTarget _ = throwEvalError "builtins.path: not available in pure evaluation"
   addSourceNar _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
+  fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
+  fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in pure evaluation"
   traceMessage _ = pure ()
   lookupDrvHash _ = pure Nothing
   cacheDrvHash _ _ = pure ()
