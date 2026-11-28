@@ -140,6 +140,9 @@ module Test.Eval
   )
 where
 
+import qualified Codec.Archive.Tar as Tar
+import qualified Codec.Archive.Tar.Entry as TarEntry
+import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, evaluate, finally, try)
 import Control.Monad (filterM, foldM, forM_, replicateM, replicateM_, void, when, zipWithM)
 import DaemonLink (isolatedStoreEnvironment)
@@ -235,7 +238,7 @@ import qualified NovaCache.Base64 as B64
 import qualified NovaCache.NAR as NAR
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, removeDirectoryRecursive)
 import qualified System.Directory as Dir
-import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
+import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (dropDrive, makeRelative, takeDirectory, takeFileName, (</>))
 import qualified System.Info as SI
@@ -8105,7 +8108,6 @@ testRealiseContextIO :: IO [Bool]
 testRealiseContextIO = do
   putStrLn "eval/realise-context-io"
   tmpBase <- getTemporaryDirectory
-  environment <- getEnvironment
   let root = tmpBase </> "nova-nix-test-realise-context"
       storeDir = StoreDir (root </> "store")
       twoOutputs = "(derivation { name = \"two\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputs = [ \"out\" \"dev\" ]; })"
@@ -8179,20 +8181,15 @@ testRealiseContextIO = do
           ("builtins.filterSource", "builtins.filterSource (p: t: true) " <> outOfTwo)
         ]
       emptyDatabaseStore = StoreDir (root </> "empty-database-store")
-      stage = root </> "stage"
       tarball = root </> "fetched.tar.gz"
       fetchedFile = root </> "fetched.txt"
       repo = root </> "repo"
       gitFetch rev = "builtins.fetchGit { url = " <> nixString (T.pack repo) <> ";" <> maybe "" (\pinned -> " rev = \"" <> pinned <> "\";") rev <> " }"
-      tarProcess =
-        (Proc.proc "tar" ["-czf", tarball, "-C", stage, "top"])
-          { Proc.env = Just (("COPYFILE_DISABLE", "1") : environment)
-          }
   forceRemoveIfExists root
-  createDirectoryIfMissing True (stage </> "top")
   createDirectoryIfMissing True (root </> "filtered")
   BS.writeFile (root </> "filtered" </> "child") "child\n"
-  BS.writeFile (stage </> "top" </> "default.nix") "{ v = \"from a tarball\"; }\n"
+  BL.writeFile tarball . GZip.compress . Tar.write
+    =<< either (ioError . userError) (\path -> pure [TarEntry.fileEntry path "{ v = \"from a tarball\"; }\n"]) (TarEntry.toTarPath False "top/default.nix")
   BS.writeFile fetchedFile "fetched bytes\n"
   createDirectoryIfMissing True (unStoreDir emptyDatabaseStore </> metaDirName)
   BS.writeFile (unStoreDir emptyDatabaseStore </> metaDirName </> dbFileName) ""
@@ -8332,13 +8329,8 @@ testRealiseContextIO = do
           -- (fetch in fetchTree.cc, downloadFile in tarball.cc and
           -- Input::fetchToStore in fetchers.cc at 2.24.9), so a read-only
           -- evaluation reads it through its context.
-          if SI.os == "mingw32"
-            then runTest "a read-only session imports a fetchTarball result through its context (skipped: fetchTarball extracts with the system's tar, which nova-nix does not assume on Windows)" Pass
-            else runTestM "a read-only session imports a fetchTarball result through its context" $ do
-              (tarCode, _, tarErr) <- Proc.readCreateProcessWithExitCode tarProcess ""
-              case tarCode of
-                ExitFailure n -> pure (Fail ("tar exited " <> T.pack (show n) <> ": " <> T.pack tarErr))
-                ExitSuccess -> readsAs "from a tarball" ("(import \"${builtins.fetchTarball " <> nixString (fileUrl tarball) <> "}/default.nix\").v"),
+          runTestM "a read-only session imports a fetchTarball result through its context" $
+            readsAs "from a tarball" ("(import \"${builtins.fetchTarball " <> nixString (fileUrl tarball) <> "}/default.nix\").v"),
           -- nix-instantiate --eval computes these paths without writing
           -- them (prim_toFile and addPath in primops.cc).
           runTestM "a read-only session computes the path of a toFile result and writes nothing" $
@@ -8415,6 +8407,19 @@ testRealiseContextIO = do
             pure $ case answer of
               Right _ ->
                 assertEqual "writes handed over" [FlatWrite "fetched.txt" "fetched bytes\n"] [write | FakeWritten write <- asked]
+                  `andThen` assertEqual "store directory made" False made
+              Left failure -> Fail ("expected the fetch to succeed, got: " <> failureMessage failure),
+          runTestM "a read-only session over a store that adds as made hands a fetchTarball tree to it as its NAR, and writes nothing in the store directory" $ do
+            let dir = root </> "fetching-tarball-made-store"
+                tarballNar = NAR.serialise (NAR.NarDirectory [("default.nix", NAR.NarRegular False "{ v = \"from a tarball\"; }\n")])
+            forceRemoveIfExists dir
+            (ops, calls) <- fakeMakingStore (const False)
+            answer <- evalAt dir (readOnlyOver ops) ("builtins.fetchTarball " <> nixString (fileUrl tarball))
+            asked <- calls
+            made <- Dir.doesPathExist dir
+            pure $ case answer of
+              Right _ ->
+                assertEqual "writes handed over" [NarWrite "source" tarballNar] [write | FakeWritten write <- asked]
                   `andThen` assertEqual "store directory made" False made
               Left failure -> Fail ("expected the fetch to succeed, got: " <> failureMessage failure),
           runTestM "a cached fetch in such a store is adopted when the store holds it, asked of the store and not of the disk" $ do
@@ -9920,17 +9925,15 @@ testFirstArgumentOrderIO = do
     ]
 
 -- | An empty hash is the all-zero digest of the algorithm its context
--- gives, which upstream warns of on stderr as it reads the hash
--- (newHashAllowEmpty in hash.cc): a fixed-output derivation's, and
--- the sha256 pin of fetchurl, fetchTarball and builtins.path, whose
--- copy then fails as upstream's does on a pin it does not match
--- (@fetch@ in fetchTree.cc, @addPath@ in primops.cc).  Each expected
--- stream is read from upstream's source at 2.24.9.
+-- gives, which upstream warns of on stderr as it reads the hash: a
+-- fixed-output derivation's, and the sha256 pin of fetchurl, fetchTarball
+-- and builtins.path, whose copy then fails as upstream's does on a pin it
+-- does not match.  The fetchTarball case unpacks the archive in process,
+-- and its failure names the NAR hash of the unpacked tree.
 testEmptyHashIO :: IO [Bool]
 testEmptyHashIO = do
   putStrLn "eval/empty-hash-io"
   tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
-  environment <- getEnvironment
   let root = tmpBase </> "nova-nix-test-empty-hash"
       file = root </> "data.txt"
       tree = root </> "tree"
@@ -9947,32 +9950,30 @@ testEmptyHashIO = do
           "  got:       sha256:" <> Nix32.encode got
         ]
       pathMismatch = "error: store path mismatch in (possibly filtered) path added from '" <> pathText tree <> "'"
-      tarballLabel = "an empty fetchTarball pin warns, then the extracted tree's hash is reported"
-      -- Written from the fixture root, so tar is given no drive letter.
-      tarProcess =
-        (Proc.proc "tar" ["-czf", "tree.tar.gz", "-C", "stage", "top"])
-          { Proc.cwd = Just root,
-            Proc.env = Just (("COPYFILE_DISABLE", "1") : environment)
-          }
-      tarballCase
-        | SI.os == "mingw32" = runTest (tarballLabel <> " (skipped: fetchTarball extracts with the system's tar, which nova-nix does not assume on Windows)") Pass
-        | otherwise = do
-            (code, _, err) <- Proc.readCreateProcessWithExitCode tarProcess ""
-            case code of
-              ExitFailure n -> runTest tarballLabel (Fail ("tar exited " <> T.pack (show n) <> ": " <> T.pack err))
-              ExitSuccess ->
-                emits
-                  tarballLabel
-                  ("builtins.fetchTarball { url = \"" <> fileUrl (root </> "tree.tar.gz") <> "\"; sha256 = \"\"; }")
-                  (sha256Warning : fetchMismatch (fileUrl (root </> "tree.tar.gz")) (sha256Digest (NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False tarballData)]))))
+      tarballUrl = fileUrl (root </> "tree.tar.gz")
+      tarballOf topDir topData = GZip.compress (Tar.write [TarEntry.directoryEntry topDir, TarEntry.fileEntry topData (BL.fromStrict tarballData)])
+      zeroSri = "sha256-" <> T.replicate 43 "A" <> "="
+      -- Upstream names the input by its URL with the pin as a parameter,
+      -- the parameter's "=" percent-encoded; a Windows path's URL, which
+      -- its parser refuses, is named as it was given.
+      tarballInput
+        | SI.os == "mingw32" = tarballUrl
+        | otherwise = tarballUrl <> "?narHash=sha256-" <> T.replicate 43 "A" <> "%3D"
+      tarballCase =
+        emits
+          "an empty fetchTarball pin warns, then the unpacked tree's hash is reported in 2.36.0's words"
+          ("builtins.fetchTarball { url = \"" <> tarballUrl <> "\"; sha256 = \"\"; }")
+          [ sha256Warning,
+            "error: NAR hash mismatch in input '" <> tarballInput <> "', expected '" <> zeroSri <> "' but got 'sha256-" <> B64.encode (sha256Digest (NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False tarballData)]))) <> "'"
+          ]
   bracket_
     ( do
         forceRemoveIfExists root
         createDirectoryIfMissing True tree
-        createDirectoryIfMissing True (root </> "stage" </> "top")
         BS.writeFile file payload
         BS.writeFile (tree </> "f") "tree\n"
-        BS.writeFile (root </> "stage" </> "top" </> "data") tarballData
+        archive <- either (ioError . userError) pure (tarballOf <$> TarEntry.toTarPath True "top" <*> TarEntry.toTarPath False "top/data")
+        BL.writeFile (root </> "tree.tar.gz") archive
     )
     (forceRemoveIfExists root)
     $ sequence
@@ -10125,7 +10126,6 @@ instance MonadEval StubStoreEval where
   readFileBytes _ = throwEvalError "readFile: not available in the stub evaluator"
   getFileType _ = throwEvalError "readFileType: not available in the stub evaluator"
   runProcess _ _ _ = throwEvalError "runProcess: not available in the stub evaluator"
-  downloadToFile _ _ = throwEvalError "downloadToFile: not available in the stub evaluator"
   createScratchDir _ = throwEvalError "createScratchDir: not available in the stub evaluator"
   removeScratchDir _ = pure ()
   copyPathToStore _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
@@ -10139,6 +10139,8 @@ instance MonadEval StubStoreEval where
   resolveSymlinks = pure
   addSourceNar _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
+  fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
+  fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in the stub evaluator"
   pinnedFetchHeld _ = pure False
   traceMessage _ = pure ()
   lookupDrvHash _ = pure Nothing
@@ -11365,20 +11367,18 @@ testDrivelessPathsIO = do
 -- Tests: the fetchers' downloads
 -- ---------------------------------------------------------------------------
 
--- | The evaluator's downloads over loopback HTTP ('downloadToFile'), each
--- session's retry policy given a 1 ms base delay: a transient failure is
--- tried again until an attempt succeeds, the attempts can be spent, and
--- neither a 404 nor a hash mismatch is tried twice.  Each failure keeps
--- the fetcher's own prefix, and the mismatch its upstream wording.
+-- | The evaluator's downloads over loopback HTTP ('fetchUrlBytes' and
+-- 'fetchArchiveToStore'), each session's retry policy given a 1 ms base
+-- delay: a transient failure is tried again until an attempt succeeds, the
+-- attempts can be spent, and neither a 404 nor a hash mismatch is tried
+-- twice.  Each failure keeps the fetcher's own prefix, and the mismatch its
+-- upstream wording.
 testFetchRetryIO :: IO [Bool]
 testFetchRetryIO = do
   putStrLn "eval/fetch-retry"
   tmpBase <- getTemporaryDirectory
-  environment <- getEnvironment
   let root = tmpBase </> "nova-nix-test-fetch-retry"
       storeDir = StoreDir (root </> "store")
-      stage = root </> "stage"
-      tarball = root </> "tree.tar.gz"
       served = "served\n" :: BS.ByteString
       otherPin = sha256Digest "other\n"
       quickRetry attempts = defaultFetchRetryPolicy {frpAttempts = attempts, frpBaseDelayMs = 1}
@@ -11397,10 +11397,6 @@ testFetchRetryIO = do
           <> "\n  got:       sha256:"
           <> Nix32.encode got
       flatPath name = either (fail . show) pure (makeFixedOutputPath name "sha256" FlatIngestion (sha256Digest served))
-      tarProcess =
-        (Proc.proc "tar" ["-czf", tarball, "-C", stage, "top"])
-          { Proc.env = Just (("COPYFILE_DISABLE", "1") : environment)
-          }
       route tarBytes path earlier = case path of
         "/flaky" | earlier == 0 -> Send (httpResponse "503 Service Unavailable" "busy")
         "/flaky" -> Send (httpResponse "200 OK" served)
@@ -11416,18 +11412,16 @@ testFetchRetryIO = do
         answer <- fetchWith policy (source base)
         seen <- requests
         pure (answer, seen)
+  tarBytes <-
+    either (ioError . userError) (pure . BL.toStrict . GZip.compress . Tar.write) $
+      sequence
+        [ TarEntry.directoryEntry <$> TarEntry.toTarPath True "top",
+          (`TarEntry.fileEntry` "in a tarball\n") <$> TarEntry.toTarPath False "top/f"
+        ]
   bracket_
-    (forceRemoveIfExists root >> createDirectoryIfMissing True (stage </> "top") >> BS.writeFile (stage </> "top" </> "f") "in a tarball\n")
+    (forceRemoveIfExists root)
     (forceRemoveIfExists root)
     $ do
-      (tarCode, _, tarErr) <- Proc.readCreateProcessWithExitCode tarProcess ""
-      tarBytes <- case tarCode of
-        ExitSuccess -> BS.readFile tarball
-        ExitFailure _ -> pure BS.empty
-      let tarballCase label check
-            | SI.os == "mingw32" = runTest (label <> " (skipped: fetchTarball extracts with the system's tar, which nova-nix does not assume on Windows)") Pass
-            | ExitFailure n <- tarCode = runTest label (Fail ("tar exited " <> T.pack (show n) <> ": " <> T.pack tarErr))
-            | otherwise = runTestM label check
       sequence
         [ runTestM "a transient failure is tried again, and the next attempt's download is the result" $
             withHttpServer (route tarBytes) $ \base requests _ -> do
@@ -11448,7 +11442,7 @@ testFetchRetryIO = do
             withHttpServer (route tarBytes) $ \base requests _ -> do
               (answer, seen) <- answeredWith (quickRetry 5) (\b -> "builtins.fetchurl " <> pinnedTo otherPin (b <> "/good")) base requests
               pure (assertEqual "once" (Left (mismatch (base <> "/good") (sha256Digest served)), ["/good"]) (answer, seen)),
-          tarballCase "a tarball whose first attempt is cut off is downloaded again and extracted" $
+          runTestM "a tarball whose first attempt is cut off is downloaded again and extracted" $
             withHttpServer (route tarBytes) $ \base requests _ -> do
               (answer, seen) <- answeredWith (quickRetry 5) (\b -> "builtins.fetchTarball " <> nixString (b <> "/dropped.tar.gz")) base requests
               case answer of
@@ -11458,10 +11452,10 @@ testFetchRetryIO = do
                       extracted <- BS.readFile (storePathToFilePath storeDir sp </> "f")
                       pure (assertEqual "extracted" "in a tarball\n" extracted)
                 unexpected -> pure (Fail ("expected the tree from the second attempt, got: " <> T.pack (show (unexpected, seen)))),
-          tarballCase "a tarball whose tree has another hash than its pin is not downloaded again" $
+          runTestM "a tarball whose tree has another hash than its pin is not downloaded again" $
             withHttpServer (route tarBytes) $ \base requests _ -> do
               (answer, seen) <- answeredWith (quickRetry 5) (\b -> "builtins.fetchTarball " <> pinnedTo otherPin (b <> "/tree.tar.gz")) base requests
               pure $ case answer of
-                Left message | ("hash mismatch in file downloaded from '" <> base <> "/tree.tar.gz'") `T.isPrefixOf` message, seen == ["/tree.tar.gz"] -> Pass
+                Left message | ("NAR hash mismatch in input '" <> base <> "/tree.tar.gz") `T.isPrefixOf` message, seen == ["/tree.tar.gz"] -> Pass
                 unexpected -> Fail ("expected one download refused for its hash, got: " <> T.pack (show (unexpected, seen)))
         ]

@@ -497,10 +497,7 @@ testProfileCLI = do
 
 -- | A tree holding a reserved device stem, a colon and a trailing dot,
 -- names POSIX holds and Windows does not, in the order a sorted listing
--- gives them.  The colon follows more than one letter: bsdtar, which
--- fetchTarball's extraction runs on macOS, drops a one-letter prefix
--- such as @a:@ as a drive letter once @--strip-components@ has exposed
--- it.
+-- gives them.
 reservedNameFiles :: [(FilePath, BS.ByteString)]
 reservedNameFiles = [("aux.c", "device\n"), ("dot.", "dot\n"), ("key:value", "colon\n")]
 

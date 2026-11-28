@@ -58,7 +58,7 @@ module Nix.Eval.IO
   )
 where
 
-import Control.Exception (Exception, IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catchJust, displayException, fromException, onException, throwIO, toException, try, tryJust)
+import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catchJust, catches, displayException, fromException, onException, throwIO, toException, try, tryJust)
 import Control.Monad (mfilter, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -86,7 +86,6 @@ import Foreign.C.Error (Errno (..), eACCES, ePERM)
 import Foreign.Ptr (castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (ioe_errno)
-import qualified Network.HTTP.Client as HTTP
 import Nix.Builtins (builtinEnv, builtinEnvWithScope, parseNixPath, rootScopeNames)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
@@ -109,21 +108,24 @@ import Nix.Eval.SourceError (SourceAccess (..), sourceErrorMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
+import Nix.Fetch.Archive (FetchFailure (..), unpackArchive)
+import Nix.Fetch.Download (DownloadSource (..), downloadBytes, withUrlBody)
+import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, sha256Digest)
-import Nix.Http (AttemptFailure, FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, downloadUrlWith, fileUrlFailure, ioRetryEffects, retryTransient)
+import Nix.Http (FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
-import Nix.Store (UpstreamHazard (..), canonicalizeMetadata, unpackNarEntry, upstreamManagedRefusal)
+import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, newNarUnpackSink, sinkNarStream, unpackNarEntry, upstreamManagedRefusal)
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, nothingToAdd, stopReported)
 import qualified Nix.Store.Path as SP
+import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.Exit (ExitCode (..))
 import System.FilePath (isRelative, takeDirectory, (</>))
-import System.IO (IOMode (..), withBinaryFile)
 import System.IO.Error (ioeGetErrorString, isUserError)
 import qualified System.Process as Proc
 
@@ -261,9 +263,9 @@ data EvalState = EvalState
     -- through a frame leaves the count it found, upstream's RAII guard
     -- with nothing to restore.
     esCallDepth :: !CallDepth,
-    -- | How a fetcher's download is tried ('downloadToFile'): upstream's
-    -- default unless the caller replaces it with what
-    -- @download-attempts@ says.
+    -- | How a fetcher's download is tried ('fetchUrlBytes' and
+    -- 'fetchArchiveToStore'): upstream's default unless the caller
+    -- replaces it with what @download-attempts@ says.
     esFetchRetry :: !FetchRetryPolicy,
     -- | What this evaluation may reach: upstream's @restrict-eval@ and
     -- @pure-eval@ settings and the @allowed-uris@ list, and its
@@ -773,7 +775,7 @@ instance MonadEval EvalIO where
     -- longer match the hash that named the path).
     sp <- storePathOrThrow (makeTextPath name (sha256Digest contents) refs)
     let storePath = canonicalStorePathText sp
-    writtenFor Computed sp (TextWrite name (Set.fromList refs) contents) $ do
+    writtenFor Computed sp (pure (TextWrite name (Set.fromList refs) contents)) $ do
       filePath <- evalFilePath sp
       wrapIO $ do
         -- Adopt an existing file only when its bytes are these bytes: an
@@ -841,21 +843,8 @@ instance MonadEval EvalIO where
           ExitFailure n -> n
     pure (code, T.pack stdoutStr, T.pack stderrStr)
 
-  downloadToFile url target = do
-    st <- EvalIO ask
-    wrapIO (first attemptFailureMessage <$> retryTransient (esFetchRetry st) (ioRetryEffects (esLogger st)) (downloadAttempt (esStoreDir st) url (T.unpack target)))
-
   createScratchDir prefix = do
-    dir <- wrapIO $ do
-      tmpBase <- Dir.getTemporaryDirectory
-      suffix <- getRandomBytes scratchSuffixBytes
-      -- Forward-slash join: the scratch path is handed to tar and to store
-      -- copies, both of which accept '/' on every host.
-      let dir = tmpBase <> "/" <> T.unpack (prefix <> bytesToHexText suffix)
-      -- createDirectory is exclusive: an already-existing path fails the
-      -- fetch rather than being silently adopted.
-      Dir.createDirectory dir
-      pure (T.pack dir)
+    dir <- T.pack <$> wrapIO (newScratchDirectory prefix)
     -- The evaluator's own scratch area, not ambient filesystem: what a
     -- fetch lands there is read back under the same rule that makes a
     -- fetched store path readable afterwards.  Allowed under its resolved
@@ -893,7 +882,7 @@ instance MonadEval EvalIO where
     -- Restored from the entry just hashed, not copied from the source:
     -- the store's volume may fold a pair the source's keeps apart, and
     -- the tree that lands is exactly the one the address names.
-    writtenFor origin sp (NarWrite name nar) $ do
+    writtenFor origin sp (pure (NarWrite name nar)) $ do
       destFilePath <- evalFilePath sp
       wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
     recordStoreWrite origin destPath [] SP.WriteRecursive
@@ -982,7 +971,7 @@ instance MonadEval EvalIO where
       Right entry -> do
         sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion (sha256Digest narBytes))
         let destPath = canonicalStorePathText sp
-        writtenFor Computed sp (NarWrite name narBytes) $ do
+        writtenFor Computed sp (pure (NarWrite name narBytes)) $ do
           destFilePath <- evalFilePath sp
           wrapIO (unpackToStoreVerified destFilePath entry (sha256Digest narBytes)) >>= either throwEvalError pure
         recordStoreWrite Computed destPath [] SP.WriteRecursive
@@ -994,7 +983,7 @@ instance MonadEval EvalIO where
     -- store path C++ Nix computes, so it stays reproducible and cache-compatible.
     sp <- storePathOrThrow (makeFixedOutputPath name "sha256" FlatIngestion (sha256Digest bytes))
     let storePath = canonicalStorePathText sp
-    writtenFor origin sp (FlatWrite name bytes) $ do
+    writtenFor origin sp (pure (FlatWrite name bytes)) $ do
       filePath <- evalFilePath sp
       wrapIO $ do
         -- Same verified adoption as the other writers: an unconditional
@@ -1010,6 +999,28 @@ instance MonadEval EvalIO where
     recordStoreWrite origin storePath [] SP.WriteFlat
     allowPath storePath
     pure storePath
+
+  fetchUrlBytes url = do
+    st <- EvalIO ask
+    case downloadSourceOf (esStoreDir st) url of
+      Left refusal -> pure (Left refusal)
+      Right source -> wrapIO (downloadBytes (esLogger st) (esFetchRetry st) url source)
+
+  fetchArchiveToStore url name pin = do
+    st <- EvalIO ask
+    case downloadSourceOf (esStoreDir st) url of
+      Left refusal -> pure (Left (FetchFailure [] refusal))
+      Right source -> do
+        refusal <- wrapIO (localArchiveRefusal source)
+        case refusal of
+          Just failure -> pure (Left failure)
+          Nothing -> withScratchDirectory tarballScratchPrefix $ \scratch -> do
+            downloaded <- wrapIO (withUrlBody (esLogger st) (esFetchRetry st) url source (unpackArchive scratch))
+            case downloaded of
+              Left message -> pure (Left (FetchFailure [] message))
+              Right (warnings, unpacked) -> do
+                mapM_ warnMessage warnings
+                either (pure . Left) (storeArchive scratch name pin) unpacked
 
   traceMessage msg = do
     logger <- EvalIO (asks esLogger)
@@ -1458,24 +1469,27 @@ storeFilePath = SP.storePathToFilePath
 -- only named so far, so a read-write session adds what evaluation has
 -- made and not added first, as a realisation adds it.  A read-only
 -- session adds nothing of its own, so a reference the store does not hold
--- is the store's to refuse.
-writtenFor :: PendingOrigin -> SP.StorePath -> EvalWrite -> EvalIO () -> EvalIO ()
-writtenFor origin sp write inDirectory = do
+-- is the store's to refuse.  The t'EvalWrite' is made only for a store
+-- that takes it, so a tree that is written from its own pieces is never
+-- held whole for a store whose directory evaluation writes.
+writtenFor :: PendingOrigin -> SP.StorePath -> EvalIO EvalWrite -> EvalIO () -> EvalIO ()
+writtenFor origin sp makeWrite inDirectory = do
   st <- EvalIO ask
   case (esStore st, origin) of
     (ReadOnlySession _ _, Computed) -> pure ()
-    (ReadOnlySession _ ops, Fetched) -> placed st ops (pure ())
+    (ReadOnlySession _ ops, Fetched) -> placed st ops (const (pure ()))
     (ReadWriteSession ops, _) -> placed st ops (addReferencedFirst ops)
   where
-    placed :: EvalState -> StoreOps IO -> EvalIO () -> EvalIO ()
+    placed :: EvalState -> StoreOps IO -> (EvalWrite -> EvalIO ()) -> EvalIO ()
     placed st ops beforeAdding = case soEvalWrites ops of
       WrittenInDirectory -> inDirectory
       AddedAsMade made -> do
-        beforeAdding
+        write <- makeWrite
+        beforeAdding write
         stored <- wrapIO (moAdd made write) >>= either throwEvalError pure
         when (stored /= sp) $ throwEvalError (madeAnotherPath stored sp)
         EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert (canonicalStorePathText sp))))
-    addReferencedFirst ops = case write of
+    addReferencedFirst ops write = case write of
       TextWrite _ refs _ | not (Set.null refs) -> addMade ops >>= either (throwEvalError . contextRefusalMessage) pure
       _ -> pure ()
 
@@ -1800,36 +1814,119 @@ runEvalIOTraced st (EvalIO action) = do
 -- Downloads
 -- ---------------------------------------------------------------------------
 
--- | One attempt at a fetcher's download of a URL to a file: a @file://@
--- URL copies the file it names ('fileUrlPath'), and any other goes
--- through the transfer layer ('downloadUrlWith'), the body streamed to
--- the file.  Every failure of a file URL is fatal, as upstream's transfer
--- never retries a file it cannot read.
-downloadAttempt :: SP.StoreDir -> Text -> FilePath -> IO (Either AttemptFailure ())
-downloadAttempt storeDir url target = case fileUrlPath storeDir url of
-  Just (Left reason) -> pure (Left (fileUrlFailure url (T.unpack reason)))
-  Just (Right path) ->
-    either (Left . fileUrlFailure url . displayException) Right
-      <$> (try (withBinaryFile (T.unpack path) ReadMode (copyTo target . BS.hGetSome)) :: IO (Either IOException ()))
-  Nothing -> downloadUrlWith url (fmap Right . copyTo target . const . HTTP.brRead)
+-- | Where a fetch reads a URL from: the file a @file:\/\/@ URL names, as
+-- 'fileUrlPath' reads it (the same path restricted evaluation checks), or
+-- the HTTP client for any other URL.  A @file:\/\/@ URL that names no file
+-- here is refused in the words a failed download of it takes.
+downloadSourceOf :: SP.StoreDir -> Text -> Either Text DownloadSource
+downloadSourceOf storeDir url = case fileUrlPath storeDir url of
+  Just (Right path) -> Right (LocalFile (T.unpack path))
+  Just (Left reason) -> Left (attemptFailureMessage (fileUrlFailure url (T.unpack reason)))
+  Nothing -> Right (RemoteUrl url)
 
--- | Write what a reader yields, chunk by chunk until it yields nothing, to
--- the file, replacing what the file held.
-copyTo :: FilePath -> (Int -> IO BS.ByteString) -> IO ()
-copyTo target readChunk =
-  withBinaryFile target WriteMode $ \handle ->
-    let loop = do
-          chunk <- readChunk copyChunkBytes
-          unless (BS.null chunk) (BS.hPut handle chunk >> loop)
-     in loop
-
--- | How much of a file URL's file is read at a time.
-copyChunkBytes :: Int
-copyChunkBytes = 65536
+-- | What a tarball fetch refuses of a local file before reading it: a
+-- path with nothing there, and a directory, named as a repository when it
+-- holds Git's or Mercurial's metadata.
+localArchiveRefusal :: DownloadSource -> IO (Maybe FetchFailure)
+localArchiveRefusal source = case source of
+  RemoteUrl _ -> pure Nothing
+  LocalFile path -> do
+    there <- Dir.doesPathExist path
+    directory <- Dir.doesDirectoryExist path
+    git <- Dir.doesPathExist (path </> ".git")
+    hg <- Dir.doesPathExist (path </> ".hg")
+    let quoted = "\"" <> T.pack path <> "\""
+        repository scheme = refused ("tarball " <> quoted <> " is a repository, not a tarball. Please use `" <> scheme <> "` as the scheme.")
+    pure $ case (there, directory) of
+      (False, _) -> refused ("tarball " <> quoted <> " does not exist.")
+      (True, True)
+        | git -> repository "git+file"
+        | hg -> repository "hg+file"
+        | otherwise -> refused ("tarball " <> quoted <> " is a directory, not a file.")
+      (True, False) -> Nothing
+  where
+    refused = Just . FetchFailure []
 
 -- ---------------------------------------------------------------------------
 -- Store copy helpers
 -- ---------------------------------------------------------------------------
+
+-- | A new scratch directory under the system temp dir: the prefix and an
+-- unpredictable suffix, created exclusively, so an existing path fails the
+-- fetch rather than being adopted.  The join is a forward slash, which git
+-- and the store's copies accept on every host.
+newScratchDirectory :: Text -> IO FilePath
+newScratchDirectory prefix = do
+  tmpBase <- Dir.getTemporaryDirectory
+  suffix <- getRandomBytes scratchSuffixBytes
+  let dir = tmpBase <> "/" <> T.unpack (prefix <> bytesToHexText suffix)
+  dir <$ Dir.createDirectory dir
+
+-- | The prefix of a tarball fetch's scratch directory.
+tarballScratchPrefix :: Text
+tarballScratchPrefix = "nova-nix-tarball-"
+
+-- | Run an action with a scratch directory of its own ('newScratchDirectory'),
+-- removed however the action ends.
+withScratchDirectory :: Text -> (FilePath -> EvalIO a) -> EvalIO a
+withScratchDirectory prefix use = EvalIO $ do
+  st <- ask
+  liftIO (bracket (newScratchDirectory prefix) Dir.removePathForcibly (\dir -> let EvalIO action = use dir in runReaderT action st))
+
+-- | Hash a fetched tree's NAR, hold it to the pin, and restore it at the
+-- store path its name and hash give, as a fetch result.  The tree's files
+-- are read from the scratch directory the fetch wrote them to.
+storeArchive :: FilePath -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> Tree Blob -> EvalIO (Either FetchFailure Text)
+storeArchive scratch name pin tree = do
+  Hash.NixHash digest <- wrapIO (treeNarHash scratch tree)
+  case pin of
+    Just (expected, mismatch) | expected /= digest -> pure (Left (FetchFailure [] (mismatch digest)))
+    _ -> do
+      sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion digest)
+      let destPath = canonicalStorePathText sp
+      writtenFor Fetched sp (NarWrite name <$> wrapIO (treeNarBytes scratch tree)) $ do
+        dest <- evalFilePath sp
+        wrapIO (restoreFetchedTree scratch dest tree (Hash.NixHash digest)) >>= either throwEvalError pure
+      recordStoreWrite Fetched destPath [] SP.WriteRecursive
+      allowPath destPath
+      pure (Right destPath)
+
+-- | Restore a fetched tree at its content-addressed destination from its
+-- NAR, streamed into the store's unpack sink so its names are spelled for
+-- the volume, and make its metadata canonical.  A tree already there whose
+-- NAR is the one the address names is kept, as 'unpackToStoreVerified'
+-- keeps one; anything else there is cleared first, and a restore that
+-- fails leaves nothing.  The tree's files are read from the scratch
+-- directory the fetch wrote them to.
+restoreFetchedTree :: FilePath -> FilePath -> Tree Blob -> Hash.NixHash -> IO (Either Text ())
+restoreFetchedTree scratch dest tree digest = do
+  sensitivity <- probeCaseSensitivity (takeDirectory dest)
+  held <- heldTree (volumeCaseHack sensitivity)
+  if held
+    then Right () <$ canonicalizeMetadata dest
+    else do
+      Dir.removePathForcibly dest
+      outcome <- restore sensitivity `onException` Dir.removePathForcibly dest
+      either (\reason -> Left reason <$ Dir.removePathForcibly dest) (\() -> Right () <$ canonicalizeMetadata dest) outcome
+  where
+    heldTree caseHack = do
+      there <- Dir.doesPathExist dest
+      if not there
+        then pure False
+        else
+          ((== digest) <$> ExecBit.narHashOfPath caseHack dest)
+            `catches` [Handler (\(_ :: IOException) -> pure False), Handler (\(_ :: NAR.NarWalkError) -> pure False)]
+    restore sensitivity = do
+      sink <- newNarUnpackSink sensitivity dest
+      streamed <- withTreeNarSource scratch tree (sinkNarStream AtEndOfInput sink)
+      case streamed of
+        Left (NarStreamRefused reason) -> pure (Left reason)
+        Left (NarStreamMalformed reason) -> pure (Left ("the fetched tree's NAR does not parse: " <> reason))
+        Right (written, _)
+          | written /= digest -> do
+              abortNarUnpack sink
+              pure (Left "the fetched tree changed while it was written to the store")
+          | otherwise -> finishNarUnpack sink
 
 -- | Unpack a NAR entry at its content-addressed destination and make the
 -- tree's metadata canonical ('canonicalizeMetadata'), as upstream's
