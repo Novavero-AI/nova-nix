@@ -37,10 +37,11 @@ import Nix.Daemon.Connection (ConnectionEnd (..), Transport (..))
 import Nix.Daemon.Protocol (Trust (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 #if !defined(mingw32_HOST_OS)
-import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread, myThreadId)
+import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId, throwTo)
 import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
-import Control.Exception (IOException, catch, displayException, finally, mask_, onException, try)
-import Control.Monad (forever, unless)
+import Control.Exception (Exception (..), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, displayException, finally, mask, mask_, onException, try)
+import Control.Monad (forever, unless, when)
+import Foreign.C.Types (CInt (..))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
@@ -49,7 +50,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), accept, bind, close, defaultProtocol, getPeerCredential, listen, socket)
+import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), accept, bind, close, defaultProtocol, getPeerCredential, listen, socket, withFdSocket)
 import Network.Socket.ByteString (recv)
 import qualified Network.Socket.ByteString.Lazy as SocketLazy
 import qualified Nix.Daemon.Auth as Auth
@@ -59,6 +60,7 @@ import qualified System.Directory.OsPath as OsDir
 import System.IO.Error (isDoesNotExistError)
 import qualified System.OsPath as OP
 import System.Posix.Files.ByteString (removeLink, setFileMode)
+import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, setFdOption)
 import qualified System.Posix.User.ByteString as Posix
 #endif
 #if defined(mingw32_HOST_OS)
@@ -66,7 +68,7 @@ import Data.Void (Void, absurd)
 import Nix.Logger (Logger)
 #endif
 #if defined(darwin_HOST_OS)
-import Foreign.C.Types (CInt (..), CUInt (..))
+import Foreign.C.Types (CUInt (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
@@ -262,11 +264,55 @@ serveClient logger options conn = do
     Auth.Refused reason -> logMessage logger ("error: while processing connection: " <> reason)
     Auth.Admitted trust _ -> do
       logMessage logger (Auth.acceptedMessage peer admission)
-      ended <- try (doServe options trust (socketTransport conn))
+      ended <- try (try (watchingHangup conn (doServe options trust (socketTransport conn))))
       case ended of
         Left (err :: IOException) -> logMessage logger ("error: " <> T.pack (displayException err))
-        Right (HandshakeFailed reason) -> logMessage logger ("error: " <> reason)
-        Right _ -> pure ()
+        Right (Left ClientHungUp) -> pure ()
+        Right (Right (HandshakeFailed reason)) -> logMessage logger ("error: " <> reason)
+        Right (Right _) -> pure ()
+
+-- | The client of the connection being served hung up.  It is thrown to
+-- the connection's thread as an interrupt is, so the work it was doing
+-- for the client stops and every resource it held is released, as
+-- upstream's daemon stops a client's work when the client goes.
+data ClientHungUp = ClientHungUp
+  deriving (Show)
+
+instance Exception ClientHungUp where
+  toException = asyncExceptionToException
+  fromException = asyncExceptionFromException
+
+-- | Run an action while a thread watches the socket for its client to
+-- hang up ("nn_hangup.h"), which stops the action with t'ClientHungUp'.
+-- The watch ends as the action does: closing the pipe's write end wakes
+-- the watcher, which is waited for, so no hangup is thrown once this
+-- returns.  Both ends of the pipe are closed on exec, so a builder does
+-- not hold the end whose closing stops the watch.
+watchingHangup :: Socket -> IO a -> IO a
+watchingHangup conn action = do
+  serving <- myThreadId
+  watched <- newEmptyMVar
+  bracket createPipe (closeFd . fst) $ \(notifyEnd, stopEnd) ->
+    mask $ \restore -> do
+      let started = do
+            setFdOption notifyEnd CloseOnExec True
+            setFdOption stopEnd CloseOnExec True
+            forkIO (watch serving notifyEnd `finally` putMVar watched ())
+      _ <- started `onException` closeFd stopEnd
+      restore action `finally` (closeFd stopEnd *> awaitWatch watched)
+  where
+    watch serving notifyEnd = do
+      outcome <- withFdSocket conn (\fd -> c_wait_hangup fd (fromIntegral notifyEnd))
+      when (outcome == hungUp) (throwTo serving ClientHungUp)
+    -- A hangup the watcher saw as the action ended arrives here, and the
+    -- connection is ending anyway.
+    awaitWatch watched = takeMVar watched `catch` \ClientHungUp -> awaitWatch watched
+
+-- | What 'c_wait_hangup' answers for a hangup.
+hungUp :: CInt
+hungUp = 1
+
+foreign import ccall safe "nn_hangup.h nn_wait_hangup" c_wait_hangup :: CInt -> CInt -> IO CInt
 
 -- | What the socket says of its peer.
 peerOf :: Socket -> IO Auth.Peer
