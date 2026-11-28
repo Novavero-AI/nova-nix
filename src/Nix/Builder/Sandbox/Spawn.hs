@@ -78,7 +78,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Log (openLogPipe, streamBuildLog)
-import Nix.Logger (Logger (..))
+import Nix.Logger (Logger, logMessage)
 import System.Exit (ExitCode (..))
 import System.IO (hClose, hFlush)
 import System.IO.Unsafe (unsafePerformIO)

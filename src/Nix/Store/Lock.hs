@@ -77,7 +77,7 @@ import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
 import Control.Exception (bracket)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Nix.Logger (Logger (..))
+import Nix.Logger (Logger, logMessage)
 import Nix.Store.Path (StoreDir, StorePath, parseStorePathBaseName, storePathToFilePath)
 import System.FileLock (FileLock, SharedExclusive (..), lockFile, tryLockFile, unlockFile)
 

@@ -56,7 +56,7 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import qualified Nix.Builder as Builder
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
-import Nix.Logger (Logger (..))
+import Nix.Logger (plainLogger)
 import Nix.Store (Store (..), closeStore, openStore)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -396,12 +396,12 @@ rootChecks helper busybox root group = do
           logged <- newIORef []
           let drvText = storePathToText defaultStoreDir testDrvPath
               logger =
-                Logger
-                  { logMessage = \message -> do
+                plainLogger
+                  ( \_ message -> do
                       modifyIORef' logged (message :)
-                      when (message == waitingForBuildUserMessage drvText) (void (tryPutMVar waiting ())),
-                    logBuildLine = const (pure ())
-                  }
+                      when (message == waitingForBuildUserMessage drvText) (void (tryPutMVar waiting ()))
+                  )
+                  (const (pure ()))
               sp = outPath 'g' "waited"
           -- A build that ends before it waits ends the check, rather than
           -- leaving it waiting for a line that never comes.

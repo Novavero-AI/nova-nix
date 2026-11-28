@@ -127,7 +127,7 @@ import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath,
 import qualified Nix.Hash as Hash
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), TransferError (..), defaultFetchRetryPolicy, fetchExceptionFailure, fetchStatusFailure, ioRetryEffects, retryDelayMs, retryTransient, statusError, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
-import Nix.Logger (EscapeFilter (..), Logger (..), filterLogLine, handleLogger)
+import Nix.Logger (ActivityStart (..), EscapeFilter (..), Logger (..), filterLogLine, handleLogger, logMessage, logWarning, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listing (..), Node (..), Package (..), ReadFailure (..), Tree, TreeReader (..), Warning (..), buildEnvFailureText, buildProfile, propagatedTokens, warningText)
@@ -153,7 +153,7 @@ import qualified System.Directory.OsPath as OsDir
 import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath (takeDirectory, takeFileName, (</>))
-import System.IO (Handle, IOMode (..), hClose, hFlush, hGetLine, hPutStrLn, stderr, stdout, withBinaryFile)
+import System.IO (Handle, IOMode (..), hClose, hFlush, hGetLine, hPutStrLn, openTempFile, stderr, stdout, withBinaryFile)
 import System.IO.Error (isAlreadyExistsError, mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import System.OsPath (OsPath)
@@ -3458,11 +3458,7 @@ testBuildLogIO = do
         reports <- newIORef []
         firstMessage <- newEmptyMVar
         let record report = atomicModifyIORef' reports (\earlier -> (report : earlier, ()))
-            capturing =
-              Logger
-                { logMessage = \message -> record (ReportedMessage message) *> void (tryPutMVar firstMessage ()),
-                  logBuildLine = record . ReportedLine
-                }
+            capturing = plainLogger (\_ message -> record (ReportedMessage message) *> void (tryPutMVar firstMessage ())) (record . ReportedLine)
             contend store =
               bracket (acquirePathLock testLogger (stDir store) outPath) releasePathLock $ \holder ->
                 withAsync (buildDerivation (defaultBuildConfig (stDir store)) store nativeDrv testDrvPath) $ \build -> do
@@ -3481,6 +3477,41 @@ testBuildLogIO = do
                 [ReportedMessage (waitingForLockMessage lockFile), ReportedLine "one", ReportedLine "two", ReportedLine "three"]
                 reported
           BuildFailure msg code -> Fail ("build failed (exit " <> T.pack (show code) <> "): " <> msg),
+      runTestM "a realised build is an activity of the store's logger, its builder's lines inside it" $ do
+        forceRemoveIfExists tmpStore
+        reports <- newIORef []
+        let record report = atomicModifyIORef' reports (\earlier -> (report : earlier, ()))
+            capturing =
+              (plainLogger (\_ message -> record (ReportedMessage message)) (record . ReportedLine))
+                { logActivity = \start -> (record . ReportedLine, record ReportedStop) <$ record (ReportedStart start)
+                }
+            realiseIn store = buildWithDeps (defaultBuildConfig (stDir store)) store nativeDrv testDrvPath
+        result <- bracket (openStore capturing (StoreDir tmpStore)) closeStore realiseIn `finally` forceRemoveIfExists tmpStore
+        reported <- reverse <$> readIORef reports
+        pure $ case result of
+          BuildSuccess _ ->
+            assertEqual
+              "the build's reports, its messages aside"
+              [ReportedStart (Building testDrvPath), ReportedLine "one", ReportedLine "two", ReportedLine "three", ReportedStop]
+              [report | report <- reported, not (isMessage report)]
+          BuildFailure msg code -> Fail ("build failed (exit " <> T.pack (show code) <> "): " <> msg),
+      runTestM "a handle's logger writes a warning after upstream's prefix and a message as it is" $ do
+        (messagesFile, messagesHandle) <- openTempFile tmpBase "nova-nix-test-logger"
+        let logger = handleLogger DropEscapes messagesHandle
+        logWarning logger "careful"
+        logMessage logger "said"
+        hClose messagesHandle
+        written <- BS.readFile messagesFile <* Dir.removeFile messagesFile
+        pure (assertEqual "written" "warning: careful\nsaid\n" (BS8.filter (/= '\r') written)),
+      runTestM "an activity stops when the action in it throws" $ do
+        reports <- newIORef []
+        let record report = atomicModifyIORef' reports (\earlier -> (report : earlier, ()))
+            logger = (plainLogger (\_ _ -> pure ()) (const (pure ()))) {logActivity = \start -> (const (pure ()), record ReportedStop) <$ record (ReportedStart start)}
+        thrown <- try (withActivity logger (Checking testDrvPath) (\_ -> ioError (userError "stopped")))
+        reported <- reverse <$> readIORef reports
+        pure $ case thrown of
+          Left (_ :: IOException) -> assertEqual "reports" [ReportedStart (Checking testDrvPath), ReportedStop] reported
+          Right () -> Fail "the action's failure did not reach the caller",
       -- A handle open only for reading refuses every write, as a standard
       -- error whose reader has gone does.
       runTestM "a build log that refuses its lines does not fail the build" $ do
@@ -3520,7 +3551,7 @@ testBuildLogIO = do
 -- | The store, its builds writing their lines to a handle, as a build log
 -- with every escape dropped, and its other reports going where they went.
 buildLogTo :: Handle -> Store -> Store
-buildLogTo handle store = store {stLogger = (stLogger store) {logBuildLine = logBuildLine (handleLogger DropEscapes handle)}}
+buildLogTo handle store = store {stLogger = plainLogger (logAt (stLogger store)) (logBuildLine (handleLogger DropEscapes handle))}
 
 -- | What a build told its store's logger.
 data Reported
@@ -3528,7 +3559,17 @@ data Reported
     ReportedMessage !Text
   | -- | A line its builder wrote.
     ReportedLine !BS.ByteString
+  | -- | An activity started.
+    ReportedStart !ActivityStart
+  | -- | The activity stopped.
+    ReportedStop
   deriving (Eq, Show)
+
+-- | Whether a report is a message.
+isMessage :: Reported -> Bool
+isMessage = \case
+  ReportedMessage _ -> True
+  _ -> False
 
 -- | The lines a builder's output makes when it is read in the chunks
 -- given.

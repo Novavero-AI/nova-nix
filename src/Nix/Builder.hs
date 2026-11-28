@@ -150,7 +150,7 @@ import Nix.Derivation.StructuredAttrs (decodeStructuredAttrs, renderAttrsJson, r
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, rawHashWithAlgo, sha256Digest)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
-import Nix.Logger (Logger (..))
+import Nix.Logger (ActivityStart (..), Logger, logMessage, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), Fallback (..), FetchOutcome (..), Offer (QueryFailed), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), checkedOutputPath, noWriteAccessMessage, realise, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
@@ -158,7 +158,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
-import Nix.Substituter (CacheConfig, CacheMemo, SubstResult (..), Substitute, emptyCacheMemo, fetchSubstituteWith, narStreamFailure, queryNextOfferWith, queryReferencesWith, substitutePath, withXzAttempt)
+import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, SubstResult (..), Substitute, emptyCacheMemo, fetchSubstituteWith, narStreamFailure, queryNextOfferWith, queryReferencesWith, substituteCache, substitutePath, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -2889,15 +2889,18 @@ readDrvFromStore config sp = do
 -- so each cache is opened once and asked about each path once.
 type Realising = StateT CacheMemo IO
 
--- | The store, caches and builder that "Nix.Realise" drives.
+-- | The store, caches and builder that "Nix.Realise" drives, each build
+-- and check an activity of the store's logger.
 realiseEffects :: BuildConfig -> Store -> RealiseEffects Substitute Realising
 realiseEffects config store =
   RealiseEffects
     { reSubst = substEffects config store,
-      reBuild = \drv drvPath _ -> liftIO (buildReporting config store drv drvPath),
-      reCheck = \drv drvPath -> liftIO (checkDerivation config store drv drvPath),
+      reBuild = \drv drvPath _ -> liftIO (asActivity (Building drvPath) (\reporting -> buildReporting config reporting drv drvPath)),
+      reCheck = \drv drvPath -> liftIO (asActivity (Checking drvPath) (\reporting -> checkDerivation config reporting drv drvPath)),
       reReport = \status drv -> liftIO (logRealised (stLogger store) status drv)
     }
+  where
+    asActivity start action = withActivity (stLogger store) start (\logger -> action store {stLogger = logger})
 
 -- | The store and caches a substitution uses: 'bcCaches' asked under
 -- 'bcFallback' and 'bcFetchRetry', and what arrives registered in the
@@ -3005,7 +3008,9 @@ substitutePaths config store registration offered = do
     -- finally owns it even when a later path's attempt fails or throws.
     substituteOne heldLocks substitute = do
       let sp = substitutePath substitute
-      result <- fetchSubstituteWith (bcFetchRetry config) (ioRetryEffects (stLogger store)) store substitute
+      result <-
+        withActivity (stLogger store) (Substituting sp (ccUrl (substituteCache substitute))) $ \logger ->
+          fetchSubstituteWith (bcFetchRetry config) (ioRetryEffects logger) store {stLogger = logger} substitute
       case result of
         SubstSuccess _ lock -> atomicModifyIORef' heldLocks (\locks -> (lock : locks, ()))
         SubstError err -> logMessage (stLogger store) ("  [subst] " <> spName sp <> ": " <> err)

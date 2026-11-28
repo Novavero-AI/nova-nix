@@ -129,7 +129,7 @@ import qualified Network.HTTP.Client.TLS as HTTPS
 import qualified Network.HTTP.Types as HTTP
 import Nix.Compression (compressionNameNone, compressionNameZstd)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, exceptionFailure, ioRetryEffects, retryTransient, statusError, withTransfer, withUserAgent)
-import Nix.Logger (Logger (..))
+import Nix.Logger (Logger, logMessage)
 import Nix.Store (Store (..), queryDeriver, queryPathInfo, queryReferences, volumeCaseHack)
 import qualified Nix.Store.DB as DB
 import qualified Nix.Store.ExecBit as ExecBit
