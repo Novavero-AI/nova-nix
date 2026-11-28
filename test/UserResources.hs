@@ -65,8 +65,7 @@ foreign import ccall unsafe "unistd.h getsid"
 -- | Run an action with this process's soft limit on core dumps raised to
 -- its hard limit, which a process it starts would inherit, and put the
 -- limit back afterwards, answering what the action did; or run nothing
--- and answer 'Nothing' where the hard limit allows no core, or is not
--- known.
+-- and answer 'Nothing' where the hard limit is not unlimited.
 withCoreDumpsAllowed :: IO a -> IO (Maybe a)
 #if defined(mingw32_HOST_OS)
 withCoreDumpsAllowed _ = pure Nothing
@@ -74,9 +73,8 @@ withCoreDumpsAllowed _ = pure Nothing
 withCoreDumpsAllowed action = do
   limits <- getResourceLimit ResourceCoreFileSize
   case hardLimit limits of
-    ResourceLimit 0 -> pure Nothing
-    ResourceLimitUnknown -> pure Nothing
-    hard -> Just <$> Exception.bracket_ (setResourceLimit ResourceCoreFileSize limits {softLimit = hard}) (setResourceLimit ResourceCoreFileSize limits) action
+    ResourceLimitInfinity -> Just <$> Exception.bracket_ (setResourceLimit ResourceCoreFileSize limits {softLimit = ResourceLimitInfinity}) (setResourceLimit ResourceCoreFileSize limits) action
+    _ -> pure Nothing
 #endif
 
 -- | Run an action given the name of a pseudo-terminal's device, which is

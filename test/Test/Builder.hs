@@ -307,9 +307,12 @@ testBuildOrchestrator = do
         forceRemoveIfExists tmpStore
         -- Builder will fail (nonexistent) but the graph should resolve
         -- correctly: the failure must come from SPAWNING THE BUILDER, not
-        -- from graph resolution or drv reading upstream of it.
+        -- from graph resolution or drv reading upstream of it.  On POSIX
+        -- the builder fails with exit code 1, why in its log, as upstream's
+        -- does; on Windows the spawn's failure names it.
         pure $ case result of
           BuildFailure msg _
+            | SI.os /= "mingw32", "exit 1: builder failed" `T.isSuffixOf` msg -> Pass
             | "nonexistent-builder" `T.isInfixOf` msg -> Pass
             | otherwise -> Fail ("failed before reaching the builder: " <> msg)
           BuildSuccess _ -> Fail "expected build failure for nonexistent builder",
@@ -3045,8 +3048,10 @@ descendantDelaySeconds :: Int
 descendantDelaySeconds = 2
 
 -- | How an unsandboxed POSIX builder starts and ends, as upstream's child
--- does: with no core dumps, in a session of its own, and with what it
--- started ended by an interrupt.
+-- does: with no core dumps where its hard limit allows none to be kept,
+-- its base name as its first argument, in a session of its own, with a
+-- program that cannot be executed reported in the build log, and with
+-- what it started ended once its log ends or an interrupt comes.
 testBuilderStartIO :: IO [Bool]
 testBuilderStartIO = do
   putStrLn "builder/start"
@@ -3083,11 +3088,19 @@ testBuilderStartIO = do
                 "echo $! > \"" <> T.pack pidFile <> ".new\" && /bin/mv \"" <> T.pack pidFile <> ".new\" \"" <> T.pack pidFile <> "\"; wait"
               ]
           alive pid = (\(code, _, _) -> code == ExitSuccess) <$> Proc.readProcessWithExitCode "/bin/kill" ["-0", pid] ""
+          -- A script that starts a process that outlives the builder unless
+          -- killed, and records its process id whole, through a rename.
+          leaving = "/bin/sleep 100 >/dev/null 2>&1 & echo $! > \"" <> T.pack pidFile <> ".new\" && /bin/mv \"" <> T.pack pidFile <> ".new\" \"" <> T.pack pidFile <> "\"; "
+          recordedDescendant = do
+            recorded <- waitUntil (Dir.doesFileExist pidFile)
+            if recorded then Just . BS8.unpack . BS8.strip <$> BS.readFile pidFile else pure Nothing
+          inMarkerDir = bracket_ (forceRemoveIfExists markerDir *> createDirectoryIfMissing True markerDir) (forceRemoveIfExists markerDir)
+          logFile = markerDir </> "build.log"
       sequence
-        [ runTestM "a builder dumps no core, its soft limit for one 0 whatever nova-nix's is" $ do
+        [ runTestM "where the hard core limit is unlimited, a builder's soft limit is 0, whatever nova-nix's is" $ do
             raised <- withCoreDumpsAllowed (build (mkTestBuildDrv shell (outAt '1') "ulimit -c > $out"))
             case raised of
-              Nothing -> Pass <$ putStrLn "  SKIP  the hard limit allows no core"
+              Nothing -> Pass <$ putStrLn "  SKIP  the hard core limit is finite here, which a builder keeps its soft limit under, as upstream's does"
               Just (BuildSuccess sp) -> assertEqual "its limit" "0" . BS8.strip <$> BS.readFile (storePathToFilePath (stDir store) sp)
               Just (BuildFailure msg code) -> pure (failed msg code),
           runTestM "a builder leads a session of its own" $ do
@@ -3099,6 +3112,39 @@ testBuilderStartIO = do
                   [pid, sid] -> assertEqual "its process id, and its session's" pid sid
                   _ -> Fail ("unreadable: " <> bytesText written)
               BuildFailure msg code -> pure (failed msg code),
+          runTestM "a builder's first argument is its program's base name" $ do
+            -- The command after ps keeps the shell from executing ps in its
+            -- own place.
+            result <- build (mkTestBuildDrv shell (outAt '4') "/bin/ps -o args= -p $$ > $out; :")
+            case result of
+              BuildSuccess sp -> do
+                written <- BS.readFile (storePathToFilePath (stDir store) sp)
+                pure (assertEqual "its first argument" (Just (BS8.pack (takeFileName (T.unpack shell)))) (listToMaybe (BS8.words written)))
+              BuildFailure msg code -> pure (failed msg code),
+          runTestM "a builder that cannot be executed fails with exit code 1, saying why as the build log's last line" $
+            inMarkerDir $ do
+              let missing = markerDir </> "no-such-builder"
+                  drv = (mkTestBuildDrv shell (outAt '5') "") {drvBuilder = BS8.pack missing, drvArgs = []}
+              result <- withBinaryFile logFile WriteMode $ \logHandle -> buildDerivation (defaultBuildConfig (stDir store)) (buildLogTo logHandle store) drv testDrvPath
+              logged <- BS8.lines <$> BS.readFile logFile
+              pure $ case result of
+                BuildFailure _ code ->
+                  assertEqual "exit code" 1 code
+                    `andThen` assertEqual "the log's last line" (Just (BS8.pack ("executing '" <> missing <> "': No such file or directory"))) (listToMaybe (reverse logged))
+                BuildSuccess _ -> Fail "a builder that does not exist built",
+          runTestM "a build whose builder leaves a process running succeeds, and the process is ended" $
+            inMarkerDir $ do
+              result <- build (mkTestBuildDrv shell (outAt '6') (leaving <> "echo built > $out"))
+              descendant <- recordedDescendant
+              gone <- maybe (pure False) (\pid -> waitUntil (not <$> alive pid)) descendant
+              pure $ case result of
+                BuildSuccess _ -> assertEqual "the process it left, recorded and gone" True gone
+                BuildFailure msg code -> failed msg code,
+          runTestM "a builder that closes its log and runs on fails on SIGKILL" $ do
+            result <- build (mkTestBuildDrv shell (outAt '7') "exec >/dev/null 2>&1; /bin/sleep 100")
+            pure $ case result of
+              BuildFailure _ code -> assertEqual "how it ended" (negate 9) code
+              BuildSuccess _ -> Fail "a builder that ran on after closing its log built",
           runTestM "an interrupt ends what the builder started, before it can write its marker" $
             bracket_ (forceRemoveIfExists markerDir *> createDirectoryIfMissing True markerDir) (forceRemoveIfExists markerDir) $
               withAsync (build (mkTestBuildDrv shell (outAt '3') descendantScript)) $ \running -> do

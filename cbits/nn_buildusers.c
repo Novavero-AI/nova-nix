@@ -104,6 +104,19 @@ static void default_signals(void) {
   }
 }
 
+/* Make FD the descriptor TARGET, open across the exec.  dup2 of a
+ * descriptor onto itself changes nothing, so one that is already TARGET,
+ * as it is when this process had TARGET closed, has its close-on-exec flag
+ * cleared instead. */
+static int move_descriptor(int fd, int target) {
+  int flags;
+  if (fd != target) {
+    return dup2(fd, target);
+  }
+  flags = fcntl(fd, F_GETFD);
+  return flags < 0 ? -1 : fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
+}
+
 /* Tell the parent which step failed, then end. */
 static void child_fail(int report, int step) {
   struct spawn_failure failure;
@@ -121,27 +134,25 @@ static void child_fail(int report, int step) {
 static void child_run(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
                       int output_fd, const struct build_ids *ids, int report, int top) {
   sigset_t none;
-  struct rlimit core;
+  /* No core dumps, with upstream's own call, whose failure it ignores: a
+   * hard limit already finite, which only root may raise again, leaves
+   * the call refused and the soft limit as it was. */
+  struct rlimit core = {0, RLIM_INFINITY};
 
   /* No controlling terminal, and no terminal signals, as upstream's child
    * makes a session of its own. */
   if (setsid() < 0) {
     child_fail(report, NN_SPAWN_SESSION);
   }
-  if (dup2(input_fd, STDIN_FILENO) < 0) {
+  if (move_descriptor(input_fd, STDIN_FILENO) < 0) {
     child_fail(report, NN_SPAWN_INPUT);
   }
-  if (dup2(output_fd, STDOUT_FILENO) < 0 || dup2(output_fd, STDERR_FILENO) < 0) {
+  if (move_descriptor(output_fd, STDOUT_FILENO) < 0 || move_descriptor(output_fd, STDERR_FILENO) < 0) {
     child_fail(report, NN_SPAWN_OUTPUT);
   }
   close_descriptors(report, top);
 
-  /* No core dumps, as upstream's child sets; the hard limit is left as it
-   * is. */
-  if (getrlimit(RLIMIT_CORE, &core) == 0) {
-    core.rlim_cur = 0;
-    setrlimit(RLIMIT_CORE, &core);
-  }
+  setrlimit(RLIMIT_CORE, &core);
 
   if (chdir(cwd) < 0) {
     child_fail(report, NN_SPAWN_CHDIR);

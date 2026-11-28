@@ -91,6 +91,7 @@ import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, displayException, finally, mask, onException, try, uninterruptibleMask_)
 import Control.Monad (unless, void)
 import Data.Bits (complement, (.&.))
+import Data.List (dropWhileEnd)
 import Foreign.C.Error (Errno (..), eINVAL, ePERM)
 import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
@@ -110,9 +111,10 @@ import System.FileLock (FileLock, SharedExclusive (Exclusive), tryLockFile, unlo
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, (</>))
 import System.IO (hClose)
 import System.Posix.Files (fileGroup, fileMode, fileOwner, fileTypeModes, getFileStatus, getSymbolicLinkStatus, otherWriteMode, setFileMode, setOwnerAndGroup)
-import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadOnly, WriteOnly), closeFd, defaultFileFlags, openFd)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (ReadWrite, WriteOnly), closeFd, defaultFileFlags, openFd)
 import System.Posix.Process (ProcessStatus (..), getProcessStatus)
-import System.IO.Error (catchIOError, isPermissionError)
+import qualified System.Info
+import System.IO.Error (catchIOError, ioeGetErrorString, isPermissionError)
 import System.Posix.Signals (sigKILL, signalProcessGroup)
 import System.Posix.Types (Fd (..), ProcessID)
 import qualified System.Posix.User.ByteString as User
@@ -327,17 +329,22 @@ runAsBuildUser :: Logger -> BuildUser -> FilePath -> [String] -> [ByteString] ->
 
 -- | Run a builder outside any sandbox as the user nova-nix runs as, given
 -- what 'runAsBuildUser' is given but the user, as upstream runs one.  The
--- program is executed by its path, with no search of @PATH@.  It leads a
--- session of its own, so it has no controlling terminal and its process
--- group holds what it starts; it reads @\/dev\/null@ and writes its
--- standard output and error to one pipe, the build log, with every other
--- descriptor of this process closed; and it dumps no core, its soft limit
--- for one being 0.  Once the log ends, or when an interrupt comes, every
--- process left in its group is sent SIGKILL and the builder is reaped, as
--- upstream takes a builder's status, so a builder that closed its log and
--- ran on ends on SIGKILL.  Answers how it exited, a signal as the process
--- library reports one (the signal's number, negated), or why it could not
--- start, in upstream's words for each step.  Linux and macOS only.
+-- program is executed by its path, with no search of @PATH@, and gets its
+-- base name as its first argument.  It leads a session of its own, so it
+-- has no controlling terminal and its process group holds what it starts;
+-- it has @\/dev\/null@, open to read and write, as its standard input,
+-- and writes its standard output and error to one pipe, the build log,
+-- with every other descriptor of this process closed; and its core limit
+-- is set as upstream's child sets it, a soft limit of 0 and no hard limit,
+-- which a process that is not root is refused where its hard limit is
+-- finite, keeping its soft limit.  Once the log ends, or when an
+-- interrupt comes, every process left in its group is sent SIGKILL and
+-- the builder is reaped, as upstream takes a builder's status, so a
+-- builder that closed its log and ran on ends on SIGKILL.  Answers how it
+-- exited, a signal as the process library reports one (the signal's
+-- number, negated), or why its setup failed, in upstream's words for each
+-- step; a program that could not be executed is, as upstream's, a line in
+-- the build log and an exit of 1.  Linux and macOS only.
 runAsInvoker :: Logger -> FilePath -> [String] -> [ByteString] -> FilePath -> IO (Either Text ExitCode)
 
 -- | Open a store's directory to the build users, as upstream opens it
@@ -467,20 +474,31 @@ runAsBuildUser logger user program arguments environment workDir =
 runAsInvoker logger program arguments environment workDir =
   runStarted logger (spawnAsInvoker program arguments environment workDir)
 
+-- | Why a builder did not start: a step of its setup failed, given in
+-- upstream's words for the build's failure, or its program could not be
+-- executed, given as the line upstream's child writes to the build log.
+data StartFailure
+  = SetupFailed !Text
+  | ExecFailed !Text
+
 -- | Run the builder a start begins, given its standard input and its log,
 -- to its end, as 'runAsInvoker' says.
-runStarted :: Logger -> (Fd -> Fd -> IO (Either Text ProcessID)) -> IO (Either Text ExitCode)
+runStarted :: Logger -> (Fd -> Fd -> IO (Either StartFailure ProcessID)) -> IO (Either Text ExitCode)
 runStarted logger start =
   bracket openLogPipe closePipe $ \(fromBuilder, toLog) ->
-    bracket (openFd nullDevice ReadOnly defaultFileFlags {cloexec = True}) closeFd $ \input -> do
+    bracket (openFd nullDevice ReadWrite defaultFileFlags {cloexec = True}) closeFd $ \input -> do
       output <- Fd . fdFD <$> handleToFd toLog
-      -- The builder is reaped only once nothing can interrupt the reap:
-      -- until then its process id names it alone, and names its process
-      -- group, so a kill of the group can reach no other process.
+      -- Until the builder is reaped its process id names it alone, and
+      -- names its process group, so a kill of the group can reach no other
+      -- process; the reap runs where no interrupt can cut it short, once
+      -- the group has been sent SIGKILL.
       mask $ \restore -> do
         spawned <- start input output
         case spawned of
-          Left reason -> pure (Left reason)
+          Left (SetupFailed reason) -> pure (Left reason)
+          -- Upstream's child writes why its exec failed to the build log
+          -- and exits 1.
+          Left (ExecFailed line) -> Right (ExitFailure 1) <$ logBuildLine logger (TE.encodeUtf8 line)
           Right pid -> do
             let reap = getProcessStatus True False pid
                 -- An interrupt may come once the group has ended, which
@@ -490,8 +508,8 @@ runStarted logger start =
                 -- The builder's tree holds the only write ends once this
                 -- process closes its own, so the tree's end ends the log.
                 follow = hClose toLog *> streamBuildLog fromBuilder logger
-            (restore follow *> endGroup pid) `onException` stop
-            Right . exitOf <$> reap
+            (restore follow *> endGroup logger pid) `onException` stop
+            Right . exitOf <$> uninterruptibleMask_ reap
   where
     closePipe (fromBuilder, toLog) = hClose fromBuilder *> hClose toLog
     nullDevice = "/dev/null"
@@ -502,11 +520,15 @@ runStarted logger start =
       Nothing -> ExitFailure 1
 
 -- | Send SIGKILL to what is left of a builder's process group once its log
--- has ended.  macOS refuses the signal to a group whose only process is
--- the builder, ended and not yet reaped (EPERM), which upstream passes
--- over too.
-endGroup :: ProcessID -> IO ()
-endGroup pid = signalProcessGroup sigKILL pid `catchIOError` \err -> unless (isPermissionError err) (ioError err)
+-- has ended.  A kill that fails is logged, as upstream logs it, and the
+-- builder is still reaped for its own status; but macOS refuses the
+-- signal to a group whose only process is the builder, ended and not yet
+-- reaped (EPERM), which upstream passes over.
+endGroup :: Logger -> ProcessID -> IO ()
+endGroup logger pid = signalProcessGroup sigKILL pid `catchIOError` \err -> unless (zombieGroup err) (logMessage logger (killFailure err))
+  where
+    zombieGroup err = isPermissionError err && System.Info.os == "darwin"
+    killFailure err = "error: killing process " <> T.pack (show pid) <> ": " <> T.pack (ioeGetErrorString err)
 
 openStoreToBuildUsers storeDir user = do
   status <- getFileStatus storeDir
@@ -534,20 +556,21 @@ invokingUserIds = (\uid gid -> (fromIntegral uid, fromIntegral gid)) <$> User.ge
 -- output and error are, every other descriptor closed.  Answers its
 -- process id once the program has replaced the child, or why it could
 -- not, in upstream's words for each step.
-spawnAsBuildUser :: BuildUser -> FilePath -> [String] -> [ByteString] -> FilePath -> Fd -> Fd -> IO (Either Text ProcessID)
+spawnAsBuildUser :: BuildUser -> FilePath -> [String] -> [ByteString] -> FilePath -> Fd -> Fd -> IO (Either StartFailure ProcessID)
 spawnAsBuildUser user = spawnWith $ \cProgram argv envp cWorkDir input output pidPtr stepPtr ->
   withArrayLen (map fromIntegral (buSupplementaryGids user)) $ \groupCount groups ->
     c_nn_spawn_as_user cProgram argv envp cWorkDir input output (fromIntegral (buUid user)) (fromIntegral (buGid user)) (fromIntegral groupCount) groups pidPtr stepPtr
 
 -- | Start a builder as the user nova-nix runs as, given what
 -- 'spawnAsBuildUser' is given but the user.
-spawnAsInvoker :: FilePath -> [String] -> [ByteString] -> FilePath -> Fd -> Fd -> IO (Either Text ProcessID)
+spawnAsInvoker :: FilePath -> [String] -> [ByteString] -> FilePath -> Fd -> Fd -> IO (Either StartFailure ProcessID)
 spawnAsInvoker = spawnWith c_nn_spawn_as_invoker
 
 -- | Start a builder through the shim's call given, which takes the
 -- program, its argument and environment vectors, its directory, its
 -- input and output descriptors, and where to put its process id and the
--- step that failed.
+-- step that failed.  Its first argument is the program's base name, as
+-- upstream passes it.
 spawnWith ::
   (CString -> Ptr CString -> Ptr CString -> CString -> CInt -> CInt -> Ptr CInt -> Ptr CInt -> IO CInt) ->
   FilePath ->
@@ -556,12 +579,12 @@ spawnWith ::
   FilePath ->
   Fd ->
   Fd ->
-  IO (Either Text ProcessID)
+  IO (Either StartFailure ProcessID)
 spawnWith spawn program arguments environment workDir (Fd input) (Fd output) = do
   encoding <- getFileSystemEncoding
   let withPath = GHC.withCString encoding
   withPath program $ \cProgram ->
-    withMany withPath (program : arguments) $ \cArguments ->
+    withMany withPath (baseName program : arguments) $ \cArguments ->
       withArray0 nullPtr cArguments $ \argv ->
         withMany BS.useAsCString environment $ \cEnvironment ->
           withArray0 nullPtr cEnvironment $ \envp ->
@@ -571,9 +594,17 @@ spawnWith spawn program arguments environment workDir (Fd input) (Fd output) = d
                   failure <- spawn cProgram argv envp cWorkDir input output pidPtr stepPtr
                   if failure == 0
                     then Right . fromIntegral <$> peek pidPtr
-                    else Left . stepMessage failure <$> peek stepPtr
+                    else Left . startFailure failure <$> peek stepPtr
   where
-    stepMessage failure step = setupContext <> stepText step <> errnoSuffix (fromIntegral failure)
+    startFailure failure step
+      | step == execStep = ExecFailed (stepText step <> errnoSuffix (fromIntegral failure))
+      | otherwise = SetupFailed (setupContext <> stepText step <> errnoSuffix (fromIntegral failure))
+    -- NN_SPAWN_EXEC in nn_buildusers.h.
+    execStep = 10
+    -- The base name upstream takes of a path: what follows its last slash,
+    -- trailing slashes aside.
+    baseName path = case break (== '/') (reverse (dropWhileEnd (== '/') path)) of
+      (name, _) -> reverse name
     -- The values of nn_spawn_step in nn_buildusers.h.
     stepText :: CInt -> Text
     stepText step = case step of
