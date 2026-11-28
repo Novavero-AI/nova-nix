@@ -238,7 +238,8 @@ runHelper logger helper plan workDir command =
           Proc.env = Just [],
           Proc.std_in = Proc.CreatePipe,
           Proc.std_out = Proc.CreatePipe,
-          Proc.std_err = Proc.UseHandle toLog
+          Proc.std_err = Proc.UseHandle toLog,
+          Proc.close_fds = closesInheritedDescriptors
         }
     closePipe (fromBuilder, toLog) = hClose fromBuilder *> hClose toLog
     -- A helper that ends before it reads the plan closes the pipe under
@@ -252,6 +253,22 @@ runHelper logger helper plan workDir command =
     -- Closing a pipe whose reader is gone can fail on the flush; the run
     -- is over either way.
     hCloseQuietly handle = hClose handle `E.catch` \(_ :: IOException) -> pure ()
+
+-- | Whether the helper closes every descriptor past its standard ones as
+-- it starts.  The builder it runs closes them before its exec, as
+-- upstream's child does, but the helper itself runs for the whole build,
+-- and a descriptor it held would keep what it names open: a daemon
+-- client's socket, which its client would then not see closed when the
+-- daemon closes its end, or another build's log, which would not end
+-- when that build's builder does.  On Windows the process library
+-- closes them only when the standard handles are inherited, which the
+-- helper's are not.
+closesInheritedDescriptors :: Bool
+#if defined(mingw32_HOST_OS)
+closesInheritedDescriptors = False
+#else
+closesInheritedDescriptors = True
+#endif
 
 -- | The helper's verbs: run a builder, and check that this system can
 -- make the sandbox.

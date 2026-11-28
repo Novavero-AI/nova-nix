@@ -118,7 +118,7 @@ module Nix.Builder
 where
 
 import Control.Exception (IOException, bracket, displayException, finally, onException, try, uninterruptibleMask_)
-import Control.Monad (filterM, foldM, unless, when)
+import Control.Monad (filterM, foldM, unless, void, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT)
@@ -1875,8 +1875,11 @@ runBuilder logger invocation = do
         -- the end runs on in a job with the limit in place.
         dieOnUnhandledException process
         for_ stdinEnd System.IO.hClose
-        streamBuildLog fromBuilder logger
-        Proc.waitForProcess process
+        -- A build that is stopped ends the builder's job, and with it the
+        -- whole tree, and unwinds only once the tree has ended, as
+        -- 'runAsInvoker' reaps its builder before it unwinds.
+        (streamBuildLog fromBuilder logger *> Proc.waitForProcess process)
+          `onException` uninterruptibleMask_ (Proc.terminateProcess process *> void (Proc.waitForProcess process))
   pure $ case exitCode of
     ExitSuccess -> Right ()
     ExitFailure code -> Left (BuilderExited code)

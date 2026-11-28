@@ -37,6 +37,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64, Word8)
+import Foreign.C.Types (CInt (..))
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
 import Network.Socket.ByteString (recv, sendAll)
 import Nix.Builder (BuildConfig (..))
@@ -61,7 +62,7 @@ import Nix.Logger (ActivityStart (..), Logger, plainLogger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, isValid, openStore)
-import Nix.Store.DB (PathRegistration (..), StoreDB, Ultimate (..), registerPath)
+import Nix.Store.DB (PathRegistration (..), StoreDB, Ultimate (..), closeStoreDB, openStoreDB, registerPath)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import NodeStatus (NodeStatus (..), nodeStatus)
@@ -2219,6 +2220,24 @@ testDaemonBuilds = do
               transport <- goneAfterInput [clientHello 38, le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
               _ <- try (serveLocal served (servedConfig store buildableConfig) Proto.Trusted transport) :: IO (Either IOException Conn.ConnectionEnd)
               assertEqual "built" True <$> isValid store builtPath,
+          -- The builder says which process it started in the background,
+          -- and the test waits for that process to end once it hangs up.
+          runTestM "a client that hangs up during a build has the build stopped, and every process its builder started killed" $
+            withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"], ncSandbox = Just SandboxDisabled, ncSubstituters = []}) $ \dir socketPath _ -> do
+              bracket (openStoreDB dir) closeStoreDB $ \db -> holdDerivation db dir builtDrvPath (mkTestBuildDrv "/bin/sh" builtPath "sleep 1000 & echo \"started $!\"; wait")
+              bracket (connectDaemon socketPath) close $ \sock -> do
+                hello <- helloOver sock Proto.Trusted
+                sendAll sock (le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0)
+                started <- receiveResultLine sock startedPrefix
+                case BS8.readInt =<< BS.stripPrefix startedPrefix =<< started of
+                  Nothing -> pure (Fail ("the builder did not say which process it started: " <> T.pack (show started)))
+                  Just (background, _) -> do
+                    close sock
+                    ended <- c_await_exit (fromIntegral background) (fromIntegral killWaitMillis)
+                    pure $ case ended of
+                      0 -> hello
+                      1 -> Fail "a process the builder started outlived the client's hangup"
+                      _ -> Fail "the process the builder started could not be watched",
           runTestM
             "a path no cache holds cannot be ensured, in upstream's words, and the connection goes on"
             $ withBuildable
@@ -2265,6 +2284,35 @@ testDaemonBuilds = do
             Proto.StderrLast -> (,) (reverse seen) <$> reply
             Proto.StderrNext _ -> go seen
             message -> go (message : seen)
+
+-- | Read a daemon's messages from a socket until a build's line that
+-- starts with the bytes arrives: that line, or 'Nothing' when the input
+-- ends or does not read as messages first.
+receiveResultLine :: Socket -> BS.ByteString -> IO (Maybe BS.ByteString)
+receiveResultLine sock prefix = go BS.empty
+  where
+    version = Proto.Version Proto.latestVersionNumber (Set.fromList (map Proto.Feature serverFeatures))
+    go arrived = case Wire.runDecoder (Proto.getStderrMessage version) arrived of
+      Right (Proto.StderrResult _ kind [Proto.FieldString line], _)
+        | kind == Proto.resBuildLogLine && prefix `BS.isPrefixOf` line -> pure (Just line)
+      Right (_, rest) -> go rest
+      Left Wire.InputEnded -> recv sock receiveSize >>= \chunk -> if BS.null chunk then pure Nothing else go (arrived <> chunk)
+      Left (Wire.Malformed _) -> pure Nothing
+    receiveSize = 4096
+
+-- | What the hangup test's builder says before the process it started.
+startedPrefix :: BS.ByteString
+startedPrefix = "started "
+
+-- | How long a hangup test waits for the process a builder started to be
+-- gone, within the time the whole socket test has.
+killWaitMillis :: Int
+killWaitMillis = socketTestMicros `div` 2000
+
+-- | Wait up to the milliseconds given for a process to end, not only a
+-- child ("process_wait.c"): 0 once it has, 1 when it still runs, -1 on
+-- failure.
+foreign import ccall safe "nova_test_await_exit" c_await_exit :: CInt -> CInt -> IO CInt
 
 -- | Write a derivation into a store and register it, as a client's
 -- AddToStore would leave it.
