@@ -1561,7 +1561,21 @@ testStoreImports = do
       onDisk sp = Dir.doesPathExist (storePathToFilePath dir sp)
   linked <- symlinksAvailable
   sequence
-    [ runTestM "an unsigned NAR of an input-addressed path is refused, and nothing is written" $
+    [ -- Upstream's daemon reads an imported NAR to its root node's close
+      -- and leaves what follows to the stream it came on, so the path is
+      -- the archive's, under its hash and size, and the source's next
+      -- chunk is still there for the stream's next reader.
+      runTestM "a NAR is read to its root's close: what follows it is not the archive's, and the next chunk is left unread" $
+        inStore $ \store -> do
+          let sp = at "c" "followed"
+              nar = narOf "contents"
+          pulls <- chunkReader [nar <> "after the archive", "the next message"]
+          outcome <- importNar store SignaturesNotRequired (claimFor sp nar) pulls
+          next <- pulls
+          contents <- traverse (const (BS.readFile (storePathToFilePath dir sp))) outcome
+          valid <- isValid store sp
+          pure (assertEqual "the imported file, the next chunk, valid" (Right "contents", "the next message", True) (contents, next, valid)),
+      runTestM "an unsigned NAR of an input-addressed path is refused, and nothing is written" $
         inStore $ \store -> do
           let sp = at "a" "unsigned"
               nar = narOf "contents"
