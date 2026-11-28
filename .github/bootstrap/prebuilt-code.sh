@@ -72,6 +72,13 @@ $groups[0] as $groups
   "\($inputs | length) fixed-output inputs, \([$inputs[] | select(.class == "runAsBuilder")] | length) of them run as builders; \($found | length) files of prebuilt code in the others, \([$found[] | select(.copy)] | length) of them copies of an input run as a builder and \($listed | length) on the list"
 '
 
-lines=$(jq -r --arg seed "$seed" --argjson version "$REPORT_VERSION" --slurpfile groups "$list" "$FILTER" "$report")
+# Git Bash's MSYS runtime rewrites an argument that looks like a POSIX path
+# into a Windows one when it starts a native program, as jq is there, which
+# would make the seed's /nix/store path one below Git's own directory.  It
+# leaves alone an argument beginning with a prefix MSYS2_ARG_CONV_EXCL
+# names, and the seed is the one argument here that must reach jq as it
+# is; the files' paths still need the rewrite.  Elsewhere the variable is
+# nothing.
+lines=$(MSYS2_ARG_CONV_EXCL="$seed" jq -r --arg seed "$seed" --argjson version "$REPORT_VERSION" --slurpfile groups "$list" "$FILTER" "$report")
 printf '%s\n' "$lines"
 ! grep -q '^::error::' <<<"$lines"
