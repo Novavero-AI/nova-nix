@@ -129,6 +129,7 @@ library
     Nix.Builder.Log
     Nix.Builder.Sandbox
     Nix.Builder.Sandbox.Spawn
+    Nix.Builder.Settings
     Nix.Builder.Unpack
     Nix.CacheDirectory
     Nix.Compression

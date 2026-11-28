@@ -12,14 +12,13 @@ module Main (main) where
 
 import Control.Applicative ((<|>))
 import Control.Exception (AsyncException (UserInterrupt), bracket, bracketOnError, displayException, finally, handle, handleJust, try)
-import Control.Monad (filterM, foldM_, mfilter, void, when, (>=>))
+import Control.Monad (foldM_, mfilter, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isDigit)
-import Data.Containers.ListUtils (nubOrd)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (readIORef)
 import Data.Int (Int32)
@@ -32,21 +31,18 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Version (showVersion)
 import Data.Void (absurd)
-import Data.Word (Word32, Word64)
+import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, substituteFromCaches)
-import Nix.Builder.BuildDir (FailedBuilds (..))
-import Nix.Builder.BuildUser (BuildUsers, buildUsersFor, defaultBuildUsersGroup, processPrivilege, userPoolDir)
 import Nix.Builder.Buildenv (Activity (..))
-import qualified Nix.Builder.Cores as Cores
-import Nix.Builder.Sandbox (DropGroups (..), SandboxConfig (..), SandboxFallback (..), SandboxMode (..), ViolationLog (..), darwinImpureHostPrefixes, darwinSandboxPaths, parseSandboxPaths)
-import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes, processIsRoot)
+import Nix.Builder.Sandbox.Spawn (filePathBytes)
+import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
 import Nix.Builtins (isNixPathPseudoUrl, parseNixPath, rootScopeNames, searchPathRoots)
 import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), Target (..), TrustFormat (..), outLinkFor, parseArgs)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
-import Nix.Config (DefaultUse (..), NixConfig (..), PathSetValue (..))
+import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Connection (ServerConfig (..))
 import Nix.Daemon.Listen (DaemonOptions (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, daemonUnavailable, openListener, serveListener)
@@ -74,7 +70,6 @@ import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
-import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
 import Nix.Logger (Logger, escapeFilterFor, handleLogger, logWarning)
@@ -84,16 +79,15 @@ import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), Fla
 import Nix.Profile.Tree (buildEnvFailureText)
 import Nix.Push (PushCompression (..), PushConfig (..), PushSummary (..), defaultPartSize, isDerivationPath, loadKeyFile, outputPathsOnly, parsePushCompression, pushPaths, storePathBasename)
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), loadSecretKeyFile, pushTarget, pushToDirectory)
-import Nix.Realise (BuildMode (..), ClosureOutcome (..), Fallback (..), SubstitutesSetting (..))
+import Nix.Realise (BuildMode (..), ClosureOutcome (..))
 import Nix.Signals (interruptOnTermination)
 import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, queryAllValidPaths, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
 import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText)
-import Nix.Substituter (CacheConfig (..))
 import Nix.Trust (ContentFacts, fetchedByBuiltin, fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Scan (scanFetched)
 import qualified NovaCache.NAR as NAR
-import Paths_nova_nix (getBinDir, getDataDir, version)
+import Paths_nova_nix (getDataDir, version)
 import System.Directory (Permissions (executable), canonicalizePath, doesDirectoryExist, doesFileExist, findExecutable, getCurrentDirectory, getFileSize, getPermissions, makeAbsolute, pathIsSymbolicLink)
 import qualified System.Directory.OsPath as OsDir
 import System.Environment (getArgs, getExecutablePath, lookupEnv)
@@ -102,7 +96,6 @@ import qualified System.File.OsPath as OsFile
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO (BufferMode (..), hFlush, hIsTerminalDevice, hPutStrLn, hSetBinaryMode, hSetBuffering, hSetEncoding, stderr, stdin, stdout, utf8)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
-import qualified System.Info
 import System.Mem (performMajorGC)
 import System.OsPath (OsPath)
 import qualified System.OsPath as OP
@@ -405,7 +398,7 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
         | otherwise = mergeSearchPaths (optNixPaths opts) dataDir nixPath
   logger <- cliLogger
   withEvalSession (SessionSettings policy searchPath storeDir baseDir regions store logger) $ \st0 -> do
-    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = fetchRetryFor config}
+    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config}
     allowSearchPathRoots st
     action st
   where
@@ -782,40 +775,14 @@ reportStop stop = case stop of
     exitWith (ExitFailure code)
   LinkRefused err -> failWith ("build: " <> err)
 
--- | The configuration a command's builds run under: the caches, fallback,
--- substitution setting, cores, launchers, sandbox, build users and what a
--- failed build keeps that its options and nix.conf give.
+-- | The configuration a command's builds run under: what its settings
+-- give ('cliSettings'), on this machine, with the launchers its options
+-- name.
 buildConfigFor :: NixConfig -> CliOpts -> StoreDir -> IO BuildConfig
 buildConfigFor config opts storeDir = do
   wrappers <- either failWith pure (execWrapperConfig (optExecWrappers opts)) >>= checkExecWrappers
-  cores <- buildCoresFor config
-  sandbox <- sandboxConfigFor config opts
-  buildUsers <- buildUsersConfigFor config
-  pure
-    (defaultBuildConfig storeDir)
-      { bcCaches = resolveCaches config (optSubstituter opts) (optTrustedKey opts),
-        bcFallback = fallbackFor opts config,
-        bcSubstitutes = substitutesFor config,
-        bcFetchRetry = fetchRetryFor config,
-        bcCores = cores,
-        bcExecWrappers = wrappers,
-        bcSandbox = sandbox,
-        bcBuildUsers = buildUsers,
-        bcFailedBuilds = failedBuildsFor opts config
-      }
-
--- | Whom this run's builds run as: the members of @build-users-group@ for
--- root, the setting defaulting to @nixbld@ there as upstream's does, with
--- the user pool in upstream's state directory, @NIX_STATE_DIR@ when it is
--- set and not empty; otherwise the user nova-nix runs as.
-buildUsersConfigFor :: NixConfig -> IO BuildUsers
-buildUsersConfigFor config = do
-  privilege <- processPrivilege
-  stateDir <- lookupEnvBytes "NIX_STATE_DIR"
-  pool <- case stateDir of
-    EnvValue bytes | not (BS.null bytes) -> userPoolDir . Just <$> bytesFilePath bytes
-    _ -> pure (userPoolDir Nothing)
-  pure (buildUsersFor privilege pool (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config)))
+  defaults <- machineDefaults readKernelFile
+  pure (settingsBuildConfig defaults (cliSettings opts config) storeDir) {bcExecWrappers = wrappers}
 
 -- | Run an action with a read-only session's store for the store in a
 -- directory, as @nix-instantiate --eval@ runs read-only
@@ -894,12 +861,13 @@ fetchAndScan config opts store inputs = do
   Map.fromList . catMaybes <$> traverse scan inputs
   where
     (fetched, others) = partition (fetchedByBuiltin . dnDerivation . fst) inputs
+    settings = cliSettings opts config
     buildConfig =
       (defaultBuildConfig (stDir store))
-        { bcCaches = resolveCaches config (optSubstituter opts) (optTrustedKey opts),
-          bcFallback = fallbackFor opts config,
-          bcSubstitutes = substitutesFor config,
-          bcFetchRetry = fetchRetryFor config
+        { bcCaches = configToCaches settings,
+          bcFallback = settingsFallback settings,
+          bcSubstitutes = settingsSubstitutes settings,
+          bcFetchRetry = settingsFetchRetry settings
         }
     fetch node = do
       result <- buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node)
@@ -992,65 +960,21 @@ recordedDerivation drvClosure = either (failWith . ("error: " <>)) pure . record
 chosenStoreDir :: CliOpts -> IO StoreDir
 chosenStoreDir opts = canonicalStoreDir (maybe platformStoreDir StoreDir (optStore opts))
 
--- | The priority a config- or CLI-configured HTTP substituter is asked at
--- (cache.nixos.org is 40).  A @file:\/\/@ one is asked at the priority its
--- @nix-cache-info@ states ("Nix.Substituter").
-substituterPriority :: Int
-substituterPriority = 50
-
--- | Turn resolved settings into the cache list.  One 'CacheConfig' per
--- substituter, by its URL as configured, each carrying the whole
--- trusted-key set: upstream's keys are not bound to a substituter, so a
--- narinfo from any cache is accepted by any trusted key.  A substituter
--- with no trusted key anywhere is not refused here (it simply accepts
--- nothing at the signature gate), matching upstream, where @substituters@
--- and @trusted-public-keys@ are independent.
---
--- A substituter listed again is dropped and the first listing keeps its
--- place, as upstream drops one it already has before it opens them, so a
--- cache is not asked a second time for a path it failed to deliver.  Two
--- listings are one when they are spelled alike.  Upstream compares them
--- once parsed, so spellings that differ only in percent-escapes, the
--- order of a query's parameters, a fragment or a port's leading zeros are
--- one substituter there and two here; one with a trailing slash and one
--- without are two in both.
-configToCaches :: NixConfig -> [CacheConfig]
-configToCaches config =
-  [ CacheConfig
-      { ccUrl = url,
-        ccPublicKeys = ncTrustedPublicKeys config,
-        ccPriority = substituterPriority
-      }
-  | url <- nubOrd (ncSubstituters config)
-  ]
-
--- | How each download and upload of this run is tried: the default policy
--- with the attempts @download-attempts@ gives, as upstream's one setting
--- governs every transfer.
-fetchRetryFor :: NixConfig -> FetchRetryPolicy
-fetchRetryFor config = defaultFetchRetryPolicy {frpAttempts = ncDownloadAttempts config}
-
--- | What a failed substitute leads to on this run.  The flag only turns
--- fallback on, as upstream's does, so it adds to the config's setting.
-fallbackFor :: CliOpts -> NixConfig -> Fallback
-fallbackFor opts config
-  | optFallback opts || ncFallback config = BuildFromSource
-  | otherwise = NoFallback
-
--- | What a build that fails keeps on this run.  The flag only turns
--- keep-failed on, as nix-build's @-K@ does, so it adds to the config's
--- setting.
-failedBuildsFor :: CliOpts -> NixConfig -> FailedBuilds
-failedBuildsFor opts config
-  | optKeepFailed opts || ncKeepFailed config = KeepFailed
-  | otherwise = RemoveFailed
-
--- | Whether a derivation's @allowSubstitutes@ attribute is heeded on this
--- run: the config's @always-allow-substitutes@.
-substitutesFor :: NixConfig -> SubstitutesSetting
-substitutesFor config
-  | ncAlwaysAllowSubstitutes config = AlwaysAllowSubstitutes
-  | otherwise = HeedAllowSubstitutes
+-- | The settings a command's builds run under: nix.conf's, with the
+-- flags that set one applied over them, as upstream's flags set
+-- settings.  @--substituter@ and @--trusted-key@ append to theirs, so a
+-- flag adds to the configured set rather than being overridden by it;
+-- @--fallback@ and @--keep-failed@ only turn theirs on; and a sandbox
+-- flag replaces @sandbox@.
+cliSettings :: CliOpts -> NixConfig -> NixConfig
+cliSettings opts config =
+  config
+    { ncSubstituters = ncSubstituters config ++ maybe [] (\url -> [T.pack url]) (optSubstituter opts),
+      ncTrustedPublicKeys = ncTrustedPublicKeys config ++ maybe [] (\key -> [T.pack key]) (optTrustedKey opts),
+      ncFallback = optFallback opts || ncFallback config,
+      ncKeepFailed = optKeepFailed opts || ncKeepFailed config,
+      ncSandbox = optSandbox opts <|> ncSandbox config
+    }
 
 -- | What this run does with the derivation it is asked for: with
 -- @--check@ it checks it, as @nix-build --check@ selects upstream's
@@ -1059,152 +983,6 @@ buildModeFor :: CliOpts -> BuildMode
 buildModeFor opts
   | optCheck opts = BuildCheck
   | otherwise = BuildNormal
-
--- | How builds are sandboxed on this run: nix.conf's settings under the
--- sandbox flag, with upstream's defaults where a setting is unset that
--- take the platform or IO to find.  @sandbox@ is on by default on Linux
--- alone (@sandboxMode@ in globals.hh at 2.24.9, local-settings.hh from
--- 2.34.9).  @sandbox-paths@ keeps a release archive's bundled shell as
--- @\/bin\/sh@ on Linux, and macOS's system paths there
--- ('darwinSandboxPaths'), unless a plain assignment replaces it, as
--- upstream's default names the shell a package was built with and those
--- paths (the @Settings@ constructor in globals.cc);
--- @allowed-impure-host-deps@ keeps upstream's macOS prefixes the same
--- way.  @require-drop-supplementary-groups@ is on for root
--- (@requireDropSupplementaryGroups@ in globals.hh at 2.24.9,
--- local-settings.hh from 2.34.9).  @ssl-cert-file@ comes from
--- @NIX_SSL_CERT_FILE@, else @SSL_CERT_FILE@, else the first bundle that
--- exists (the @Settings@ constructor and @Settings::getDefaultSSLCertFile@ in
--- globals.cc at 2.24.9, the @FileTransferSettings@ ones in filetransfer.cc
--- from 2.34.9).  The helper is beside the executable, as a release archive
--- and a @cabal install@ put it, or in Cabal's install directory.
-sandboxConfigFor :: NixConfig -> CliOpts -> IO SandboxConfig
-sandboxConfigFor config opts = do
-  exeDir <- takeDirectory <$> getExecutablePath
-  binDir <- getBinDir
-  helper <- listToMaybe <$> filterM doesFileExist [exeDir </> sandboxHelperName, binDir </> sandboxHelperName]
-  shell <- bundledSandboxShell exeDir
-  root <- processIsRoot
-  caFile <- maybe defaultSslCertFile (pure . Just) (ncSslCertFile config)
-  let withDefault defaults setting = case psvDefault setting of
-        KeepsDefault -> Set.union defaults (psvPaths setting)
-        ReplacesDefault -> psvPaths setting
-  pure
-    SandboxConfig
-      { scMode = fromMaybe platformSandboxMode (optSandbox opts <|> ncSandbox config),
-        scFallback = fallbackSetting (ncSandboxFallback config),
-        scPaths = parseSandboxPaths (withDefault (Set.union shell platformSandboxPaths) (ncSandboxPaths config)),
-        scBuildDir = ncSandboxBuildDir config,
-        scDevShmSize = ncSandboxDevShmSize config,
-        scDropGroups = dropGroupsSetting (fromMaybe root (ncRequireDropSupplementaryGroups config)),
-        scAllowedImpureHostDeps = withDefault platformImpureHostPrefixes (ncAllowedImpureHostDeps config),
-        scViolationLog = violationLogSetting (ncDarwinLogSandboxViolations config),
-        scCaFile = caFile,
-        scHelper = helper
-      }
-  where
-    fallbackSetting True = FallBackUnsandboxed
-    fallbackSetting False = RefuseUnsandboxed
-    dropGroupsSetting True = RequireDropGroups
-    dropGroupsSetting False = TolerateKeptGroups
-    violationLogSetting True = ViolationsLogged
-    violationLogSetting False = ViolationsUnlogged
-
--- | Upstream's default for @sandbox@ on this platform.
-platformSandboxMode :: SandboxMode
-platformSandboxMode
-  | System.Info.os == "linux" = SandboxEnabled
-  | otherwise = SandboxDisabled
-
--- | The @sandbox-paths@ default beside a sandbox shell: on macOS the
--- system paths a build reads ('darwinSandboxPaths'), and elsewhere
--- nothing.
-platformSandboxPaths :: Set.Set BS.ByteString
-platformSandboxPaths
-  | System.Info.os == "darwin" = darwinSandboxPaths
-  | otherwise = Set.empty
-
--- | Upstream's @allowed-impure-host-deps@ default: on macOS, the prefixes
--- a derivation's @__impureHostDeps@ may name a path beneath
--- ('darwinImpureHostPrefixes'), and elsewhere none.
-platformImpureHostPrefixes :: Set.Set BS.ByteString
-platformImpureHostPrefixes
-  | System.Info.os == "darwin" = darwinImpureHostPrefixes
-  | otherwise = Set.empty
-
--- | The sandbox helper's file name.
-sandboxHelperName :: FilePath
-sandboxHelperName = "nova-nix-sandbox"
-
--- | Where a release archive keeps the shell a sandboxed build sees as
--- @\/bin\/sh@, relative to the directory holding @bin@.
-bundledShellSubpath :: FilePath
-bundledShellSubpath = "libexec" </> "nova-nix" </> "sh"
-
--- | The @sandbox-paths@ default: a release archive's bundled shell as
--- @\/bin\/sh@ on Linux, where the archive carries one, and otherwise
--- nothing, upstream's default for a Nix built without a sandbox shell.
-bundledSandboxShell :: FilePath -> IO (Set.Set BS.ByteString)
-bundledSandboxShell exeDir
-  | System.Info.os /= "linux" = pure Set.empty
-  | otherwise = do
-      let shell = takeDirectory exeDir </> bundledShellSubpath
-      present <- doesFileExist shell
-      Set.fromList <$> traverse (fmap ("/bin/sh=" <>) . filePathBytes) [shell | present]
-
--- | Upstream's @ssl-cert-file@ default: @NIX_SSL_CERT_FILE@ when it is
--- set, else @SSL_CERT_FILE@, when the value is not empty; else the first
--- of upstream's bundle paths that exists.
-defaultSslCertFile :: IO (Maybe BS.ByteString)
-defaultSslCertFile = do
-  nixVariable <- lookupEnvBytes "NIX_SSL_CERT_FILE"
-  plainVariable <- lookupEnvBytes "SSL_CERT_FILE"
-  case (variableValue nixVariable, variableValue plainVariable) of
-    (Just named, _) | not (BS.null named) -> pure (Just named)
-    (Just _, _) -> firstBundle
-    (Nothing, Just named) | not (BS.null named) -> pure (Just named)
-    _ -> firstBundle
-  where
-    variableValue found = case found of
-      EnvValue value -> Just value
-      _ -> Nothing
-    firstBundle = do
-      present <- filterM doesFileExist sslCertFileDefaults
-      traverse filePathBytes (listToMaybe present)
-
--- | Upstream's bundle paths, in the order it tries them
--- (@Settings::getDefaultSSLCertFile@ in globals.cc at 2.24.9,
--- @FileTransferSettings::getDefaultSSLCertFile@ in filetransfer.cc from
--- 2.34.9).
-sslCertFileDefaults :: [FilePath]
-sslCertFileDefaults = ["/etc/ssl/certs/ca-certificates.crt", "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt"]
-
--- | The cores a builder is told of on this run: nix.conf's @cores@, or
--- when nothing sets it, upstream's default on this machine.
-buildCoresFor :: NixConfig -> IO Word32
-buildCoresFor config = maybe machineCores pure (ncCores config)
-
--- | Upstream's default for @cores@ on this machine ('Cores.defaultCores'):
--- the limit of the process's cgroup, which upstream reads on Linux
--- alone, else the hardware thread count ('Cores.hardwareConcurrency').
-machineCores :: IO Word32
-machineCores = Cores.defaultCores <$> cgroupLimit <*> Cores.hardwareConcurrency
-  where
-    cgroupLimit
-      | System.Info.os == "linux" = Cores.cgroupCoreLimit readKernelFile
-      | otherwise = pure Nothing
-
--- | The caches from the resolved config plus the CLI flags.  The CLI
--- @--substituter@ and @--trusted-key@ append on top, the highest
--- precedence, so a flag adds to the configured set rather than being
--- overridden by it.
-resolveCaches :: NixConfig -> Maybe String -> Maybe String -> [CacheConfig]
-resolveCaches base mUrl mKey =
-  configToCaches
-    base
-      { ncSubstituters = ncSubstituters base ++ maybe [] (\url -> [T.pack url]) mUrl,
-        ncTrustedPublicKeys = ncTrustedPublicKeys base ++ maybe [] (\key -> [T.pack key]) mKey
-      }
 
 -- | Resolve nix.conf from the system file, the user-file cascade and
 -- @NIX_CONFIG@, the file locations coming from the environment and the
@@ -1566,7 +1344,7 @@ pushCommand config storeDir pushArgs = do
               pcApiKey = apiKey,
               pcCompression = compression,
               pcPartSize = defaultPartSize,
-              pcRetry = fetchRetryFor config
+              pcRetry = settingsFetchRetry config
             }
     DirectoryTarget dir secretKeyFile -> do
       secretKey <- loadSecretKeyFile secretKeyFile >>= either failWith pure
