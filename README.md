@@ -32,16 +32,16 @@ nova-nix is experimental; [Status](#status) says what it does not do.
 
 ## Install
 
-Linux and macOS:
-
-```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
-```
-
 Windows, in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.ps1 | iex
+```
+
+macOS and Linux:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/Novavero-AI/install-nova-nix/v1/install.sh | sh
 ```
 
 The [installer](https://github.com/Novavero-AI/install-nova-nix) checks the
@@ -54,10 +54,10 @@ $ nova-nix eval --expr '1 + 2'
 3
 ```
 
-The macOS executable needs macOS 26 or newer on Apple silicon. The Linux
+The Windows executable is x64, and runs under emulation on Windows 11 on
+Arm. The macOS executable needs macOS 26 or newer on Apple silicon. The Linux
 executable needs glibc 2.38 or newer, and the GMP and zlib libraries
-(`libgmp.so.10` and `libz.so.1`). On Windows 11 on Arm, the x64 executable
-runs under emulation.
+(`libgmp.so.10` and `libz.so.1`).
 
 ### By hand
 
@@ -128,11 +128,11 @@ $ nova-nix eval --expr '1 + 2'
 ```
 
 The [action](https://github.com/Novavero-AI/install-nova-nix) installs the
-latest release, or the one its `version` input names, on x64 Linux, arm64
-macOS and x64 Windows runners, puts `nova-nix` on `PATH` and sets up
+latest release, or the one its `version` input names, on x64 Windows, arm64
+macOS and x64 Linux runners, puts `nova-nix` on `PATH` and sets up
 [the store](#the-store) as the installer does, so no command needs `--store`.
-A Linux or macOS runner has to meet the requirements above, as `ubuntu-latest`
-and `macos-latest` do.
+A macOS or Linux runner has to meet the requirements above, as `macos-latest`
+and `ubuntu-latest` do.
 
 ## Set up
 
@@ -162,6 +162,25 @@ upstream Nix's protocol: it answers their queries of the store, keeps their
 roots, and builds and substitutes what the store's derivations name, and does
 not yet add paths for them, so a client cannot yet hand it a derivation.
 
+**Windows.** The store is `C:\nix\store`. The installer creates `C:\nix` so
+that only you, SYSTEM and Administrators can change it, and nova-nix creates a
+store directory with the same permissions. A `C:\nix` that nova-nix creates
+itself grants other users nothing; the installer accepts it and gives it its
+own permissions. nova-nix refuses a store when the store directory, or a
+directory on the way to it below the drive root, is owned by another account or
+lets one change it, and the error names the directory to move aside.
+Turn on Developer Mode (Settings, For developers): nova-nix makes native
+symlinks, inside store paths and for the `result` link a build makes, and
+Windows allows them only in Developer Mode or an elevated shell. Without
+either, building or downloading a path that holds a symlink fails, and so does
+a build's `result` link, unless `--no-out-link` is given.
+
+Expressions see store paths as `/nix/store/...` on Windows too, so a
+derivation has the same store path whichever platform evaluates it; a build
+prints the path under `C:\nix\store`. A path with a root but no drive, such as
+`/src/default.nix`, names that path on the store's drive: `C:` for the default
+store, or the drive of the directory `--store` names.
+
 **Linux.** The store is `/nix/store`, which nova-nix creates when `/nix` is
 yours. The installer gives you `/nix`; by hand:
 
@@ -184,31 +203,12 @@ error: /nix: createDirectory: permission denied (Read-only file system)
 In that case, give those commands a store in your home directory,
 `--store ~/nix/store`, as the examples below do.
 
-**Windows.** The store is `C:\nix\store`. The installer creates `C:\nix` so
-that only you, SYSTEM and Administrators can change it, and nova-nix creates a
-store directory with the same permissions. A `C:\nix` that nova-nix creates
-itself grants other users nothing; the installer accepts it and gives it its
-own permissions. nova-nix refuses a store when the store directory, or a
-directory on the way to it below the drive root, is owned by another account or
-lets one change it, and the error names the directory to move aside.
-Turn on Developer Mode (Settings, For developers): nova-nix makes native
-symlinks, inside store paths and for the `result` link a build makes, and
-Windows allows them only in Developer Mode or an elevated shell. Without
-either, building or downloading a path that holds a symlink fails, and so does
-a build's `result` link, unless `--no-out-link` is given.
-
-Expressions see store paths as `/nix/store/...` on Windows too, so a
-derivation has the same store path whichever platform evaluates it; a build
-prints the path under `C:\nix\store`. A path with a root but no drive, such as
-`/src/default.nix`, names that path on the store's drive: `C:` for the default
-store, or the drive of the directory `--store` names.
-
 ### Configuration
 
 nova-nix reads `nix.conf` from a system file, a user file and the
-`NIX_CONFIG` environment variable, as upstream Nix does. On macOS and Linux the
-files are `/etc/nix/nix.conf` and `~/.config/nix/nix.conf`; on Windows they
-are `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`. `nova-nix --help`
+`NIX_CONFIG` environment variable, as upstream Nix does. On Windows the files
+are `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`; on macOS and
+Linux they are `/etc/nix/nix.conf` and `~/.config/nix/nix.conf`. `nova-nix --help`
 lists the order they apply in, the settings it reads and the variables that
 move these files.
 
@@ -216,16 +216,8 @@ nova-nix has no default binary cache (upstream Nix defaults to
 cache.nixos.org), so unless `substituters` or `--substituter` names one, every
 derivation is built locally.
 
-To use cache.nixos.org on macOS or Linux (this replaces an existing user
-file):
-
-```sh
-mkdir -p ~/.config/nix
-printf '%s\n' 'substituters = https://cache.nixos.org' 'trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=' > ~/.config/nix/nix.conf
-```
-
 On Windows, for [cache.novavero.ai](https://cache.novavero.ai), which holds the
-Windows packages CI builds (this also replaces an existing file):
+Windows packages CI builds (this replaces an existing user file):
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:APPDATA\nix" | Out-Null
@@ -236,6 +228,14 @@ Write the file as UTF-8 without a byte-order mark, as `Set-Content` does for
 these lines. After a byte-order mark nova-nix ignores the first setting, or
 refuses the file when its first line is a comment. Windows PowerShell 5.1's
 `>` writes UTF-16, which nova-nix refuses as a syntax error.
+
+To use cache.nixos.org on macOS or Linux (this also replaces an existing
+file):
+
+```sh
+mkdir -p ~/.config/nix
+printf '%s\n' 'substituters = https://cache.nixos.org' 'trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=' > ~/.config/nix/nix.conf
+```
 
 `NIX_CONFIG` holds the same lines and applies over the files, here for one
 shell:
@@ -271,22 +271,6 @@ $ nova-nix eval greet.nix
 "Hello, world!"
 ```
 
-### Build a derivation on macOS or Linux
-
-```console
-$ nova-nix build --store ~/nix/store --expr 'derivation { name = "greeting"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo hello > $out" ]; }'
-  [build]  greeting
-/Users/me/nix/store/gs1rwhzwrg6p0vf3pk8lxv35d7z2dfiz-greeting
-$ cat result
-hello
-```
-
-`build` prints the output's path on stdout and its progress on stderr, and
-links the output from `./result`, a root that `nova-nix store gc` keeps, unless
-`--no-out-link` is given. The collector does not keep the `.drv` behind a
-rooted output, or a path a running program has open.
-On Linux with `/nix` set up, leave out `--store`.
-
 ### Build GNU Hello on Windows
 
 From the directory the release unpacked to, with cache.novavero.ai as the
@@ -311,6 +295,22 @@ ladder's 1,623-byte seed, which takes hours, and then Hello with it.
 Build scripts run in busybox-w32's sh, which the ladder builds too, so
 nothing else needs installing. `pkgs\windows\default.nix` is the whole
 Windows package set, and `-A` selects one of its packages.
+
+### Build a derivation on macOS or Linux
+
+```console
+$ nova-nix build --store ~/nix/store --expr 'derivation { name = "greeting"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo hello > $out" ]; }'
+  [build]  greeting
+/Users/me/nix/store/gs1rwhzwrg6p0vf3pk8lxv35d7z2dfiz-greeting
+$ cat result
+hello
+```
+
+`build` prints the output's path on stdout and its progress on stderr, and
+links the output from `./result`, a root that `nova-nix store gc` keeps, unless
+`--no-out-link` is given. The collector does not keep the `.drv` behind a
+rooted output, or a path a running program has open.
+On Linux with `/nix` set up, leave out `--store`.
 
 ### Get a package from cache.nixos.org on macOS or Linux
 
