@@ -28,8 +28,13 @@ permissions:
   contents: read
 
 jobs:
+  # A called workflow's jobs get no more of the token than the call grants,
+  # and ci.yml's Merge queue verdict reads the runs of its commit.
   ci:
     name: CI
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/ci.yml
 
   ladder:
