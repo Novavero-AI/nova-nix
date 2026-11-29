@@ -136,7 +136,12 @@ describes.
   profiles, and where `develop` and the daemon fit.
 - [Windows](windows.md): the store's location and access, links and
   Developer Mode, path spellings, case sensitivity, how a build runs, the
-  bootstrap from the seed, and the planned service and sandbox.
+  Windows package set, and the planned service and sandbox.
+- [The Windows bootstrap](windows-bootstrap.md): the seed ladder from
+  stage0-pe32's seed to the stdenv, what is trusted and how
+  `nova-nix trust` reports it, how a rung's derivation is written and
+  where its sources come from, the GNU target, reproducibility across
+  x64 and ARM64, the process audit, how CI runs the ladder, and bash.
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
 [hackage]: https://hackage.haskell.org/package/nova-nix

@@ -3,7 +3,8 @@
 On Windows nova-nix is a native x64 program with no POSIX layer under it,
 and on Windows on Arm the same executable runs under x64 emulation. The
 evaluator, the store and the builder are the code they are on Linux and
-macOS. This page says where Windows changes how they work, and how
+macOS. This page says where Windows changes how they work, and
+[The Windows bootstrap](windows-bootstrap.md) how
 [`pkgs/windows`](../../pkgs/windows) builds a toolchain on Windows itself
 from a seed. The README's [Set up](../../README.md#set-up) section says
 what a user needs to do.
@@ -129,7 +130,10 @@ builder is spawned through the process library, which calls
 - The builder's whole process tree runs in a Win32 job object that kills
   it when closed, so an interrupt ends the builder's descendants too, and
   the build waits until every process in the tree has exited, not only
-  the builder.
+  the builder. The job also ends a process that meets an unhandled
+  exception without starting Windows Error Reporting
+  ([The Windows bootstrap](windows-bootstrap.md#the-process-audit) says
+  why).
 - Its environment holds, besides the build's variables, `SystemRoot`,
   `SystemDrive` and `windir` from nova-nix's own environment, `COMSPEC`
   made from `SystemRoot`, and `PATHEXT` fixed at `.COM;.EXE;.BAT;.CMD`
@@ -163,81 +167,23 @@ built from the seed:
   not provide, beside them. [`hello.nix`](../../pkgs/windows/hello.nix)
   and the set's other packages build with it.
 - `seedStdenv`, the seed stdenv ([`pkgs/windows/seed-stdenv`]):
-  busybox-w32's `sh` and applets, GNU make and TinyCC. The ladder's rungs
-  from binutils on build with it, as `i686-windows` derivations.
+  busybox-w32's `sh` and applets, GNU make and TinyCC. binutils,
+  MinGW-w64's headers and runtimes, and the ladder's GCC rungs but
+  `gcc46` build with it, as `i686-windows` derivations
+  ([how a rung is written](windows-bootstrap.md#how-a-rung-is-written)).
 
-Sources are fetched by `builtin:fetchurl`, which runs inside nova-nix.
-The archives stage0-pe32's chain reads are unpacked by `builtin:unpack`,
-inside nova-nix too: nothing in the store can unpack an archive before
-the ladder has built a tool that can, and the system's `tar.exe` is not
-pinned ([`src/Nix/Builder/Unpack.hs`]). From Mes on, each rung unpacks
-its source with tools the rungs below it built.
+Sources are fixed-output fetches, and the first archives are unpacked
+inside nova-nix; [The Windows bootstrap](windows-bootstrap.md#sources)
+says how.
 
 ## The bootstrap from the seed
 
-The seed ladder builds a toolchain on Windows itself, each rung by the
-rungs below it, from [stage0-pe32]'s 1,623-byte seed, `hex0-seed.exe`, and
-follows nixpkgs' minimal bootstrap rung for rung where it has one. Its
-stages, grouped here from the ten lists
-[`pkgs/windows/rungs.nix`](../../pkgs/windows/rungs.nix) gives CI:
-
-1. **stage0** ([`stage0-pe32`][stage0]). The seed assembles `hex0`, which is
-   fixed-output to the seed's own hash, so it must reproduce the seed
-   byte for byte. Then come `hex1`, `hex2`, `catm`, `M0`, `cc_x86`,
-   M2-Planet, `M1`, `hex2-new` and `kaem`, each step one command of
-   stage0-pe32's `mescc-tools-mini.cmd`, and mescc-tools-extra. These are
-   32-bit programs that reach Windows through ntdll. Nothing else runs:
-   no `cmd.exe`, and no shell but `kaem`.
-2. **Mes** ([`mes`][mes]). GNU Mes 0.28, from a fork that carries a Windows
-   port: `mes-m2` built by the stage0 tools, the Mes C library compiled by
-   MesCC on it, and `mes.exe`.
-3. **TinyCC** ([`tinycc`][tinycc]). janneke's bootstrappable TinyCC
-   compiled by MesCC, then by each round's `tcc` into the next, writing PE
-   from the first round. Then upstream TinyCC's source, and then
-   `tinycc-native`, a native Windows `tcc` that links against
-   `msvcrt.dll` and `kernel32.dll`, compiled twice so that the second
-   build is the first compiling itself; CI checks the two are the same
-   bytes. GNU make 4.4.1 and busybox-w32, built by it, complete the seed
-   stdenv.
-4. **GCC 4.6.4.** binutils 2.41 and GCC 4.6.4's C compiler, built by
-   TinyCC, with MinGW-w64 8.0.3's headers; MinGW-w64's runtime and libgcc,
-   built by that GCC; then GCC 4.6.4 with C++, built by its C compiler.
-5. **GCC 10.4.0** with C and C++, built by GCC 4.6.4, with MinGW-w64
-   14.0.0's headers and the runtime it compiles; then **GCC 16.2.0**,
-   built by GCC 10.
-6. **x86_64.** Everything so far runs as i686 and writes i686. binutils
-   2.46, GCC 16.2.0 and the MinGW-w64 runtime for `x86_64-w64-mingw32`
-   follow as a cross toolchain running on i686, and then, built by it,
-   binutils and GCC 16.2.0 that run on x86_64 and write x86_64.
-7. **Stdenv.** The compiler and linker wrappers of the set's `stdenv`
-   over that native toolchain.
-
-Every rung is an ordinary derivation.
-
-CI builds the ladder as one job per stage, each starting from the paths
-the stage before built
-([`seed-ladder.yml`](../../.github/workflows/seed-ladder.yml),
-[`ladder.yml`](../../.github/workflows/ladder.yml)). A pull request ready
-for review that changes more than documentation, or a push to main, builds it on x64
-Windows, taking from the public cache each rung the cache holds, and a
-push to main publishes what it holds. The
-daily run, a release and a dispatched run build every rung from the seed
-on x64 Windows and on ARM64 Windows, where the i686 programs run under
-Windows' x86 emulation. An intermittent failure of the GCC 4.6.4 C++ rung
-on ARM64 is [#698].
-
-Among what remains toward [#453], a Windows stdenv bootstrapped from
-source that builds unmodified nixpkgs:
-
-- a bash built from source, since nixpkgs' `setup.sh` needs bash and
-  busybox-w32's `sh` is not one ([#697]);
-- packages from an unpatched nixpkgs on that stdenv ([#454]);
-- every rung rebuilding to the same bytes, across rebuilds and across x64
-  and ARM64 hosts;
-- showing, with `nova-nix trust`, that the seed is the only prebuilt input
-  in the stdenv's closure, and that no rung runs a program from outside
-  the store;
-- an outsider reproducing it from written instructions.
+The seed ladder builds the set's toolchains on Windows itself from
+[stage0-pe32]'s 1,623-byte seed, each rung an ordinary derivation built
+by the rungs below it, through GNU Mes, TinyCC and GCC 4.6.4, 10 and 16
+to the native x86_64 GCC the `stdenv` wraps.
+[The Windows bootstrap](windows-bootstrap.md) says how it is written,
+run and checked, and what remains.
 
 ## Planned: the service and the sandbox
 
@@ -266,19 +212,12 @@ Neither is built. Each is designed in its issue, and this is the design.
 [stage0-pe32]: https://github.com/Novavero-AI/stage0-pe32
 [#194]: https://github.com/Novavero-AI/nova-nix/issues/194
 [#430]: https://github.com/Novavero-AI/nova-nix/issues/430
-[#453]: https://github.com/Novavero-AI/nova-nix/issues/453
-[#454]: https://github.com/Novavero-AI/nova-nix/issues/454
 [#633]: https://github.com/Novavero-AI/nova-nix/issues/633
 [#634]: https://github.com/Novavero-AI/nova-nix/issues/634
 [#660]: https://github.com/Novavero-AI/nova-nix/issues/660
-[#697]: https://github.com/Novavero-AI/nova-nix/issues/697
-[#698]: https://github.com/Novavero-AI/nova-nix/issues/698
 [builder]: ../../src/Nix/Builder.hs
 [path]: ../../src/Nix/Store/Path.hs
 [store]: ../../src/Nix/Store.hs
-[stage0]: ../../pkgs/windows/by-name/st/stage0-pe32/package.nix
-[mes]: ../../pkgs/windows/by-name/me/mes/package.nix
-[tinycc]: ../../pkgs/windows/by-name/ti/tinycc/package.nix
 [`cbits/nn_winfs.c`]: ../../cbits/nn_winfs.c
 [`pkgs/windows/seed-stdenv`]: ../../pkgs/windows/seed-stdenv
 [`pkgs/windows/stdenv`]: ../../pkgs/windows/stdenv
