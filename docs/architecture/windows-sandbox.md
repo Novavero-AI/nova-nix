@@ -415,8 +415,7 @@ Not designed:
   design covers an output whose registration fails, not an entry found
   at an output's path before the build that is to write it.
 
-Not yet shown, besides what the sandbox's and the network rule's designs
-list as unverified:
+Not yet shown, among others:
 
 - why a new console fails under a build token;
 - that the user's processes at Medium integrity are refused by their
