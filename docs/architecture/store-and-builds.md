@@ -369,7 +369,9 @@ its pieces are in the library.
   opens the store itself, so whoever builds needs write access to it. The
   daemon is to own the store and build for clients in upstream's worker
   protocol, whose framing and values [`src/Nix/Daemon/`] reads and
-  writes; nothing serves it yet. `eval`, `build` and the profile commands
+  writes; `nova-nix daemon` serves it over a Unix socket on Linux and
+  macOS, building and substituting for its clients, though it does not
+  yet add a path a client sends. `eval`, `build` and the profile commands
   run over [`StoreOps`][ops], a record of what they ask of a store, so a
   store reached through a daemon could take the local one's place there.
   `push`, `store gc`, `store delete` and `trust`'s fetches open the store

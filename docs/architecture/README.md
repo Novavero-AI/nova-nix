@@ -116,9 +116,13 @@ it. `store gc` and `store delete` run the garbage collector
 
 ## Not built yet
 
-Each `nova-nix` process opens the store itself. There is no daemon yet
-([#512], and on Windows [#633]), so whoever builds needs write access to
-the store. `nix-shell` ([#690]) and flakes ([#514]) have no command, and
+Each `nova-nix` process opens the store itself. `nova-nix daemon` serves
+a store to clients of upstream's worker protocol over a Unix socket on
+Linux and macOS, building and substituting for them, but no command
+connects to it yet and it does not yet add a path a client sends
+([#512]); on Windows it refuses to start ([#633]). So whoever builds
+needs write access to the store. `nix-shell` ([#690]) and flakes ([#514])
+have no command, and
 `develop` none on Windows. Some of the pieces the daemon rests on are in
 the library, as
 [The store and builds](store-and-builds.md#profiles-develop-and-the-daemon)
