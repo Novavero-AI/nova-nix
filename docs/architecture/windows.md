@@ -41,8 +41,11 @@ another user could control is [#660].
 When a path is added, each file and directory in it gets the read-only
 attribute and one modification time ([`src/Nix/Store/Metadata.hs`]). On a
 directory the attribute does not stop entries being added or removed;
-only an access list could, which the planned sandbox's store layout gives
-([below](#planned-the-service-and-the-sandbox)).
+only an access list can. Registration gives each node one that no build
+account may change, and where the machine has a local `nixbld` group the
+store directory's list is laid out for build accounts in place of the
+table's
+([The Windows sandbox](windows-sandbox.md#the-stores-access-lists)).
 
 ## Links and Developer Mode
 
@@ -150,7 +153,8 @@ builder is spawned through the process library, which calls
 
 Nothing else contains a build: a builder can read and write whatever the
 user can and reach the network. Which builds may reach the network is
-[#634], and the sandbox is planned below.
+[#634], and the sandbox it is to run in is
+[below](#the-service-and-the-sandbox).
 
 ## The Windows package set
 
@@ -185,28 +189,21 @@ to the native x86_64 GCC the `stdenv` wraps.
 [The Windows bootstrap](windows-bootstrap.md) says how it is written,
 run and checked, and what remains.
 
-## Planned: the service and the sandbox
+## The service and the sandbox
 
-Neither is built. Each is designed in its issue, and this is the design.
-
-- **The service** ([#633]). `nova-nix daemon` is to run as a Windows
-  service under the virtual account `NT SERVICE\nova-nix`, which the
-  store's access list would grant modify in place of the installing user.
-  Clients would connect over the named pipe `\\.\pipe\nova-nix-daemon`,
-  and the daemon would name a client by impersonating it and match its
-  user and group SIDs against `trusted-users` and `allowed-users`. A user
-  who cannot write the store would then build into it through the
-  service.
+- **The service** ([#633]) is not built: `nova-nix daemon` refuses on
+  Windows ([`src/Nix/Daemon/Listen.hs`]). It is designed to run as a
+  Windows service under the virtual account `NT SERVICE\nova-nix`, which
+  would keep the store in place of the installing user. Clients would
+  connect over the named pipe `\\.\pipe\nova-nix-daemon`, and the daemon
+  would name a client by impersonating it and match its user and group
+  SIDs against `trusted-users` and `allowed-users`. A user who cannot
+  write the store would then build into it through the service.
 - **The sandbox** ([#194]). Builds are to run as local build accounts, one
-  per build slot, which the service starts through a Windows backend of
-  `nova-nix-sandbox`, the helper Linux builds already run through. Each
-  build would run on the window station of its slot's logon, with a
-  pseudoconsole and a job with a per-process memory cap that no process
-  can leave, and every process of its slot would be ended before and
-  after it. The store directory would let build accounts create entries
-  and nothing else, and registering an output would make the service its
-  owner and the output read and execute for builds. The issue records
-  why restricted, write-restricted and AppContainer tokens are not used.
+  per build slot, which the service logs on and starts through
+  `nova-nix-sandbox`'s Windows backend.
+  [The Windows sandbox](windows-sandbox.md) says how it works, why, and
+  which of it is built.
 
 [install-nova-nix]: https://github.com/Novavero-AI/install-nova-nix
 [stage0-pe32]: https://github.com/Novavero-AI/stage0-pe32
@@ -222,6 +219,7 @@ Neither is built. Each is designed in its issue, and this is the design.
 [`pkgs/windows/seed-stdenv`]: ../../pkgs/windows/seed-stdenv
 [`pkgs/windows/stdenv`]: ../../pkgs/windows/stdenv
 [`src/Nix/Builder/Unpack.hs`]: ../../src/Nix/Builder/Unpack.hs
+[`src/Nix/Daemon/Listen.hs`]: ../../src/Nix/Daemon/Listen.hs
 [`src/Nix/Environment.hs`]: ../../src/Nix/Environment.hs
 [`src/Nix/Profile/Generation.hs`]: ../../src/Nix/Profile/Generation.hs
 [`src/Nix/Store.hs`]: ../../src/Nix/Store.hs

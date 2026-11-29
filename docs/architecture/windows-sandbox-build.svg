@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="850" viewBox="0 0 640 850">
+  <style>
+    .title { fill: #f0f6fc; font-size: 16px; font-weight: bold; }
+    .text { fill: #f0f6fc; font-size: 15px; }
+    .muted { fill: #9198a1; font-size: 15px; }
+    .process { fill: #151b23; stroke: #3d444d; stroke-width: 1.5; }
+    .logon { fill: none; stroke: #9198a1; stroke-width: 1.5; stroke-dasharray: 8 6; }
+    .job { fill: none; stroke: #9198a1; stroke-width: 1.5; }
+    .main { fill: none; stroke: #7ea8f8; stroke-width: 2; }
+    .edge { fill: none; stroke: #9198a1; stroke-width: 1.5; }
+    .console { fill: none; stroke: #9198a1; stroke-width: 1.5; stroke-dasharray: 2 4; }
+    .sweep { fill: none; stroke: #7ea8f8; stroke-width: 1.5; stroke-dasharray: 6 5; }
+    .mainhead { fill: #7ea8f8; }
+    .edgehead { fill: #9198a1; }
+  </style>
+  <defs>
+    <marker id="mainarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path class="mainhead" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+    <marker id="edgearrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path class="edgehead" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="640" height="850" fill="#0d1117"/>
+  <g font-family="sans-serif">
+    <!-- The service -->
+    <rect class="process" x="60" y="20" width="340" height="60" rx="6"/>
+    <text class="title" x="76" y="45">the service (designed)</text>
+    <text class="muted" x="76" y="67">as NT SERVICE\nova-nix (#633)</text>
+
+    <path class="main" d="M100,80 L100,138" marker-end="url(#mainarrow)"/>
+    <text class="muted" x="112" y="104">logs the slot on and starts</text>
+    <text class="muted" x="112" y="122">the helper with its token</text>
+
+    <!-- The helper -->
+    <rect class="process" x="60" y="140" width="340" height="60" rx="6"/>
+    <text class="title" x="76" y="165">nova-nix-sandbox run</text>
+    <text class="muted" x="76" y="187">as NT SERVICE\nova-nix</text>
+
+    <!-- The pseudoconsole's host -->
+    <path class="edge" d="M400,170 L526,170 L526,426" marker-end="url(#edgearrow)"/>
+    <text class="muted" x="408" y="160">CreatePseudoConsole</text>
+    <rect class="process" x="420" y="428" width="212" height="106" rx="6"/>
+    <text class="title" x="434" y="453">conhost</text>
+    <text class="muted" x="434" y="475">the pseudoconsole's host,</text>
+    <text class="muted" x="434" y="495">as the service, outside</text>
+    <text class="muted" x="434" y="515">the job and the logon</text>
+
+    <!-- The slot's logon and its window station -->
+    <rect class="logon" x="28" y="276" width="372" height="342" rx="8"/>
+    <text class="text" x="112" y="300">the slot's logon, on window station</text>
+    <text class="text" x="112" y="318">Service-0x&lt;high&gt;-&lt;low&gt;$\Default</text>
+
+    <!-- The build's job -->
+    <rect class="job" x="44" y="332" width="340" height="270" rx="6"/>
+    <text class="title" x="112" y="356">the build's job</text>
+    <text class="muted" x="112" y="374">kill on close, a memory cap per</text>
+    <text class="muted" x="112" y="392">process, death at an unhandled</text>
+    <text class="muted" x="112" y="410">exception, no breakaway</text>
+
+    <path class="main" d="M100,200 L100,426" marker-end="url(#mainarrow)"/>
+    <text class="muted" x="112" y="224">CreateProcessAsUserW as the slot,</text>
+    <text class="muted" x="112" y="242">started suspended, put in</text>
+    <text class="muted" x="112" y="260">the job, then resumed</text>
+
+    <rect class="process" x="60" y="428" width="308" height="60" rx="6"/>
+    <text class="title" x="76" y="453">the builder</text>
+    <text class="muted" x="76" y="475">as nixbld1</text>
+
+    <path class="console" d="M368,458 L420,458"/>
+
+    <path class="edge" d="M214,488 L214,520" marker-end="url(#edgearrow)"/>
+    <rect class="process" x="60" y="522" width="308" height="60" rx="6"/>
+    <text class="title" x="76" y="547">the processes it starts</text>
+    <text class="muted" x="76" y="569">as nixbld1, sharing its console</text>
+
+    <!-- A process WMI starts for the build -->
+    <path class="edge" d="M300,582 L300,668" marker-end="url(#edgearrow)"/>
+    <text class="muted" x="312" y="646">WMI's Win32_Process.Create</text>
+    <rect class="process" x="60" y="670" width="308" height="80" rx="6"/>
+    <text class="title" x="76" y="695">a process WMI starts</text>
+    <text class="muted" x="76" y="717">as nixbld1 in session 0, in no job;</text>
+    <text class="muted" x="76" y="737">its logon and station not recorded</text>
+
+    <!-- The sweep -->
+    <path class="sweep" d="M60,186 L14,186 L14,700 L58,700" marker-end="url(#mainarrow)"/>
+    <path class="sweep" d="M14,458 L58,458" marker-end="url(#mainarrow)"/>
+    <path class="sweep" d="M14,552 L58,552" marker-end="url(#mainarrow)"/>
+
+    <!-- Legend -->
+    <path class="sweep" d="M24,786 L56,786"/>
+    <text class="text" x="68" y="791">the sweep: the helper ends every process</text>
+    <text class="text" x="68" y="811">running as nixbld1, before the build</text>
+    <text class="text" x="68" y="831">and after it</text>
+  </g>
+</svg>

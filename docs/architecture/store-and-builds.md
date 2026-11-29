@@ -293,7 +293,8 @@ nova-nix running as root on Linux or macOS builds as the members of
 Differences from upstream's Linux sandbox are open issues, among them its
 seccomp filter ([#678]) and the personality it sets for the derivation's
 system ([#712]). Windows builds run in a job object and nothing more
-([Windows](windows.md#how-a-build-runs)).
+([Windows](windows.md#how-a-build-runs)); the sandbox they are to run in
+is [The Windows sandbox](windows-sandbox.md).
 
 ## Garbage collection and roots
 

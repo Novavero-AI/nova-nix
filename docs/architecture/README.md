@@ -122,7 +122,8 @@ the store. `nix-shell` ([#690]) and flakes ([#514]) have no command, and
 `develop` none on Windows. Some of the pieces the daemon rests on are in
 the library, as
 [The store and builds](store-and-builds.md#profiles-develop-and-the-daemon)
-describes.
+describes. Windows builds do not run in a sandbox yet;
+[The Windows sandbox](windows-sandbox.md) says which of it is built.
 
 ## The pages
 
@@ -136,12 +137,16 @@ describes.
   profiles, and where `develop` and the daemon fit.
 - [Windows](windows.md): the store's location and access, links and
   Developer Mode, path spellings, case sensitivity, how a build runs, the
-  Windows package set, and the planned service and sandbox.
+  Windows package set, and the service and the sandbox.
 - [The Windows bootstrap](windows-bootstrap.md): the seed ladder from
   stage0-pe32's seed to the stdenv, what is trusted and how
   `nova-nix trust` reports it, how a rung's derivation is written and
   where its sources come from, the GNU target, reproducibility across
   x64 and ARM64, the process audit, how CI runs the ladder, and bash.
+- [The Windows sandbox](windows-sandbox.md): what a sandboxed Windows
+  build may reach, why it runs as a build account, its logon and window
+  station, job, pseudoconsole and sweep, the store's access lists, the
+  network rule, and what is open.
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
 [hackage]: https://hackage.haskell.org/package/nova-nix
