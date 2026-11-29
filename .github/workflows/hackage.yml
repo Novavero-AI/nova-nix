@@ -65,8 +65,10 @@ jobs:
       # This workflow runs on its own, so it restates here the ordering a
       # `needs: [package]` would give inside publish.yml: the reversible half
       # of a release goes first, so a version whose binaries never built
-      # cannot be spent on Hackage.
-      - name: Its release exists, with every asset attached
+      # cannot be spent on Hackage.  publish.yml takes a release out of
+      # draft only once every asset is attached, so a published release is
+      # one whose binaries built, and its asset list has that one owner.
+      - name: Its release is published
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -78,11 +80,6 @@ jobs:
           fi
           if [ "$(cat draft.txt)" = "true" ]; then
             echo "release v${VERSION} is still a draft" >&2
-            exit 1
-          fi
-          count=$(gh release view "v${VERSION}" --json assets --jq '.assets | length')
-          if [ "$count" -ne 4 ]; then
-            echo "expected 4 assets on v${VERSION} (3 archives + SHA256SUMS), found ${count}" >&2
             exit 1
           fi
 
