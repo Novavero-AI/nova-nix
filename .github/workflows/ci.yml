@@ -67,6 +67,14 @@ jobs:
   # of their own (seed-ladder.yml, public-cache.yml) and run on every push
   # to main.
   #
+  # On such a push one job runs instead, merge-queue-verdict: it passes or
+  # fails with the merge group's run of the same commit.  GitHub's status
+  # badge passes over a run whose jobs all skipped, so without it the
+  # README's badge shows the last run on main that ran its jobs, however
+  # the merges since have fared.  It waits for that run to finish rather
+  # than reading it at once, since the queue merges once the required
+  # checks pass and the sandboxed builds are not required.
+  #
   # A draft pull request runs no job until it is marked ready for review,
   # which runs every job.  A draft is pushed to again before it merges,
   # often rebased once the pull request it stacks on merges, so its runs
@@ -79,6 +87,27 @@ jobs:
   #
   # Each job states both conditions, rather than leaving them to a skipped
   # need, so that they hold whatever the job comes to need.
+  merge-queue-verdict:
+    name: Merge queue verdict
+    if: ${{ github.event_name == 'push' && github.actor == 'github-merge-queue[bot]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: The merge group's run of this commit passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          run=$(gh run list --workflow ci.yml --event merge_group --commit "$COMMIT" \
+            --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -z "$run" ]; then
+            echo "::error::No merge group run of ci.yml tested $COMMIT"
+            exit 1
+          fi
+          gh run watch "$run" --interval 60 --exit-status
+
   ascii:
     name: ASCII source
     if: ${{ !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
