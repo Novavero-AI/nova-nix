@@ -66,9 +66,9 @@ archive per platform:
 
 | Platform | Archive |
 | --- | --- |
-| Linux x86_64 | [`nova-nix-linux-x64.tar.gz`](https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-linux-x64.tar.gz) |
-| macOS arm64 | [`nova-nix-macos-arm64.tar.gz`](https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-macos-arm64.tar.gz) |
 | Windows x86_64 | [`nova-nix-windows-x64.zip`](https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-windows-x64.zip) |
+| macOS arm64 | [`nova-nix-macos-arm64.tar.gz`](https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-macos-arm64.tar.gz) |
+| Linux x86_64 | [`nova-nix-linux-x64.tar.gz`](https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-linux-x64.tar.gz) |
 
 An archive unpacks to one directory named after it, holding `bin/`,
 `share/nova-nix/`, `pkgs/`, this README and the license files. The executable
@@ -76,26 +76,6 @@ finds the Nix expressions it bundles in `share/nova-nix/` from its own
 location, so keep the directory together and put its `bin/` on `PATH`. `pkgs/`
 holds the Windows package recipes. `SHA256SUMS`, attached to the same release,
 lists each archive's checksum.
-
-#### macOS and Linux
-
-```sh
-curl -fsSLO https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-macos-arm64.tar.gz
-curl -fsSLO https://github.com/Novavero-AI/nova-nix/releases/latest/download/SHA256SUMS
-shasum -a 256 --ignore-missing -c SHA256SUMS
-tar -xzf nova-nix-macos-arm64.tar.gz -C "$HOME"
-export PATH="$HOME/nova-nix-macos-arm64/bin:$PATH"
-```
-
-On Linux, the archive is `nova-nix-linux-x64.tar.gz`, its `bin/` is
-`$HOME/nova-nix-linux-x64/bin`, and `sha256sum` checks it in place of
-`shasum -a 256`. Add the `export` line to your shell's startup file
-(`~/.zshrc` or `~/.bashrc`) so that new shells find `nova-nix`.
-
-```console
-$ nova-nix eval --expr '1 + 2'
-3
-```
 
 #### Windows
 
@@ -117,6 +97,26 @@ Settings (search for "environment variables").
 
 ```console
 > nova-nix eval --expr '1 + 2'
+3
+```
+
+#### macOS and Linux
+
+```sh
+curl -fsSLO https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-macos-arm64.tar.gz
+curl -fsSLO https://github.com/Novavero-AI/nova-nix/releases/latest/download/SHA256SUMS
+shasum -a 256 --ignore-missing -c SHA256SUMS
+tar -xzf nova-nix-macos-arm64.tar.gz -C "$HOME"
+export PATH="$HOME/nova-nix-macos-arm64/bin:$PATH"
+```
+
+On Linux, the archive is `nova-nix-linux-x64.tar.gz`, its `bin/` is
+`$HOME/nova-nix-linux-x64/bin`, and `sha256sum` checks it in place of
+`shasum -a 256`. Add the `export` line to your shell's startup file
+(`~/.zshrc` or `~/.bashrc`) so that new shells find `nova-nix`.
+
+```console
+$ nova-nix eval --expr '1 + 2'
 3
 ```
 
