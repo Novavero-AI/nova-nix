@@ -28,7 +28,7 @@
 #
 # pkgs/windows/rungs.nix lists each stage's rungs.
 #
-# Usage: substitute-rungs.sh NOVA_NIX STAGE LACKING [ARGUMENT ...]
+# Usage: substitute-rungs.sh NOVA_NIX STAGE LACKING
 #   NOVA_NIX   the nova-nix executable
 #   STAGE      the stage whose rungs to realise, an attribute of rungs.nix
 #   LACKING    what a rung the cache lacks is: build, one the change alters,
@@ -37,8 +37,6 @@
 #              which the ladder builds: then no rung is realised and
 #              held=false goes to GITHUB_OUTPUT, and with none lacking,
 #              held=true goes there and every rung is realised as with fail
-#   ARGUMENT   passed to each `nova-nix eval` and `nova-nix build`, as
-#              --store DIR is
 # Required environment:
 #   CACHE_URL    the cache's address, for the narinfo queries
 #   NIX_CONFIG   nix.conf settings naming the cache as a substituter and the
@@ -51,7 +49,6 @@ set -euo pipefail
 nova_nix=${1:?the nova-nix executable}
 stage=${2:?the stage whose rungs to realise}
 lacking=${3:?what a rung the cache lacks is, build, fail or defer}
-shift 3
 : "${CACHE_URL:?}" "${NIX_CONFIG:?}"
 case $lacking in
   build | fail) ;;
@@ -80,22 +77,19 @@ fail() {
 # What `nova-nix eval` prints for an expression, less a string's quotes and
 # the carriage return the executable ends a line with on Windows.
 evaluate() {
-  local expr=$1
-  shift
-  "$nova_nix" eval --expr "$expr" "$@" | tr -d '"\r'
+  "$nova_nix" eval --expr "$1" | tr -d '"\r'
 }
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
-# realise ATTR [ARGUMENT ...]: build a rung, and set `realised` to how
+# realise ATTR: build a rung, and set `realised` to how
 # nova-nix says it came to be valid.  The build's stdout is the out path.
 # Its stderr is the builders' output and a line for each derivation saying
 # how it was realised: shown as it comes, and kept to be read.
 realise() {
   local attr=$1 start=$SECONDS
-  shift
-  "$nova_nix" build pkgs/windows/default.nix -A "$attr" "$@" 2>&1 > /dev/null | tee "$log" >&2
+  "$nova_nix" build pkgs/windows/default.nix -A "$attr" 2>&1 > /dev/null | tee "$log" >&2
   if grep -q -F '[build]' "$log"; then
     realised=built
   elif grep -q -F '[subst]' "$log"; then
@@ -108,7 +102,7 @@ realise() {
   echo "== $attr: $realised in $((SECONDS - start)) s"
 }
 
-count=$(evaluate "builtins.length ($RUNGS)" "$@")
+count=$(evaluate "builtins.length ($RUNGS)")
 # An empty list would pass having checked nothing.
 [ "$count" -gt 0 ] || fail "rungs.nix lists no rung for the $stage stage"
 # The rungs the cache holds, each as ATTR=HASH, and those it lacks, each
@@ -118,8 +112,8 @@ held_count=0
 lacked=
 
 for ((index = 0; index < count; index++)); do
-  attr=$(evaluate "builtins.elemAt ($RUNGS) $index" "$@")
-  out=$(evaluate "($PACKAGES).$attr.outPath" "$@")
+  attr=$(evaluate "builtins.elemAt ($RUNGS) $index")
+  out=$(evaluate "($PACKAGES).$attr.outPath")
   name=${out##*/}
   hash=${name%%-*}
   # A hash misread here would name a narinfo the cache lacks, and the rung
@@ -158,10 +152,10 @@ fi
 
 for entry in $held; do
   attr=${entry%%=*}
-  realise "$attr" "$@"
+  realise "$attr"
   [ "$realised" != built ] || fail "$attr was built, and the cache holds it: $CACHE_URL/${entry#*=}.narinfo"
 done
 
 for attr in $lacked; do
-  realise "$attr" "$@"
+  realise "$attr"
 done

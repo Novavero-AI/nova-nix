@@ -46,9 +46,9 @@ name: Ladder
 # (.github/bootstrap/process-audit.sh).
 #
 # Each stage records its rungs with the NAR hash its handoff's narinfo
-# states for each, in mode and on each leg, and uploads the record, which
-# Ladder (NAR hashes) in seed-ladder.yml compares across the legs when
-# both build from the seed.
+# states for each, which also checks that the handoff holds every rung.
+# In seed mode it uploads the record, which Ladder (NAR hashes) in
+# seed-ladder.yml compares across the legs.
 #
 # With publish set, each stage publishes what it holds to the public cache
 # once its checks pass, with that token.  GitHub refuses a job that
@@ -314,9 +314,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" mes "$LEG" "$RUNNER_TEMP/rung-hashes/mes-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-mes-${{ inputs.os }}
@@ -1041,9 +1043,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" tinycc "$LEG" "$RUNNER_TEMP/rung-hashes/tinycc-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-tinycc-${{ inputs.os }}
@@ -1381,9 +1385,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" gcc46 "$LEG" "$RUNNER_TEMP/rung-hashes/gcc46-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-gcc46-${{ inputs.os }}
@@ -1630,9 +1636,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" gcc46-cxx "$LEG" "$RUNNER_TEMP/rung-hashes/gcc46-cxx-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-gcc46-cxx-${{ inputs.os }}
@@ -1937,9 +1945,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" gcc10 "$LEG" "$RUNNER_TEMP/rung-hashes/gcc10-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-gcc10-${{ inputs.os }}
@@ -2197,9 +2207,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" gcc-latest "$LEG" "$RUNNER_TEMP/rung-hashes/gcc-latest-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-gcc-latest-${{ inputs.os }}
@@ -2533,9 +2545,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" x86_64 "$LEG" "$RUNNER_TEMP/rung-hashes/x86_64-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-x86_64-${{ inputs.os }}
@@ -2773,9 +2787,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" gcc-x86_64 "$LEG" "$RUNNER_TEMP/rung-hashes/gcc-x86_64-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-gcc-x86_64-${{ inputs.os }}
@@ -3062,9 +3078,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" native-x86_64 "$LEG" "$RUNNER_TEMP/rung-hashes/native-x86_64-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-native-x86_64-${{ inputs.os }}
@@ -3458,9 +3476,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" stdenv "$LEG" "$RUNNER_TEMP/rung-hashes/stdenv-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-stdenv-${{ inputs.os }}
@@ -3688,9 +3708,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rung-hashes"
           CACHE_URL=$HANDOFF_URL bash .github/cache/rung-hashes.sh "$RUNNER_TEMP/bin/nova-nix.exe" bash "$LEG" "$RUNNER_TEMP/rung-hashes/bash-$LEG"
 
-      # Kept for the 30 days a run can be re-run in: a re-run of Ladder
-      # (NAR hashes) alone reads every stage's record.
+      # Only a seed run's records are compared.  Kept for the 30 days a run
+      # can be re-run in: a re-run of Ladder (NAR hashes) alone reads every
+      # stage's record.
       - name: Upload the stage's NAR hashes
+        if: inputs.mode == 'seed'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rung-hashes-bash-${{ inputs.os }}
