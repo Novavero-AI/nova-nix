@@ -9,8 +9,10 @@ name: Seed
 # longer builds from the seed, under a builder change or a newer runner
 # image, the one that runs the ladder on ARM64, and the one that compares
 # each rung's NAR hash across the legs.  GitHub sends a scheduled run's
-# notifications to whoever last changed its cron line.  A from-seed run on
-# demand is seed-ladder.yml dispatched, on any branch.
+# notifications to whoever last changed its cron line.  Dispatched, it runs
+# as the schedule does, on the ref it is dispatched on: the way to check a
+# change to this file, which no pull request runs.  A from-seed ladder alone
+# on demand is seed-ladder.yml dispatched.
 #
 # Its own workflow rather than a schedule in ci.yml or seed-ladder.yml:
 # GitHub disables a public repository's scheduled workflows after 60 days
@@ -22,6 +24,7 @@ on:
     # Off the hour: GitHub delays scheduled runs at the start of every
     # hour, its busiest time.
     - cron: "37 3 * * *"
+  workflow_dispatch:
 
 # Drop the default GITHUB_TOKEN to read-only; nothing here writes via it.
 permissions:
