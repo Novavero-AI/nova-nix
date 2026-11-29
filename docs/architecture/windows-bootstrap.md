@@ -13,14 +13,14 @@ section describes the two stdenvs the ladder ends in.
 
 ## What is trusted
 
-The goal, set in [#453], is a Windows stdenv bootstrapped from source on
-Windows itself, with no prebuilt toolchain and no Cygwin or MSYS2
-runtime, WSL or Wine, that builds unmodified nixpkgs. Two things stay
-trusted. One is Windows itself: its kernel and its own DLLs, which #453
-names as `ntdll.dll`, `kernel32.dll` and `msvcrt.dll`, and of which the
-rungs also import others, such as `user32.dll` and `advapi32.dll`. The
-other is the nova-nix executable, which evaluates the recipes, starts
-every builder, and runs two builders itself: `builtin:fetchurl`, which
+The goal is a Windows stdenv bootstrapped from source on Windows itself,
+with no prebuilt toolchain and no Cygwin or MSYS2 runtime, WSL or Wine,
+that builds unmodified nixpkgs. Two things stay trusted. One is Windows
+itself: its kernel and its own DLLs, which the goal names as
+`ntdll.dll`, `kernel32.dll` and `msvcrt.dll`, and of which the rungs
+also import others, such as `user32.dll` and `advapi32.dll`. The other
+is the nova-nix executable, which evaluates the recipes, starts every
+builder, and runs two builders itself: `builtin:fetchurl`, which
 downloads a source, and `builtin:unpack`, which unpacks the first
 archives. Every other program a build runs is to be built from source,
 starting from the seed.
@@ -351,16 +351,16 @@ MinGW-w64 provides what GCC needs to write Windows programs: the C
 library's and the Windows API's headers, startup objects, and import
 libraries for Windows' own DLLs. A program it links imports those DLLs
 directly, `msvcrt.dll` for its C library and `kernel32.dll` among them,
-which #453 trusts as part of Windows. The ladder builds MinGW-w64 from
+which are trusted as part of Windows. The ladder builds MinGW-w64 from
 source: v8.0.3, the newest whose runtime GCC 4.6.4 can compile, and
 v14.0.0, whose i686 runtime GCC 10 compiles and whose x86_64 runtime the
 x86_64 stage's GCC 16 C compiler compiles. Its headers configure and
 install with no compiler.
 
 Cygwin and MSYS2 would put a POSIX emulation layer under every program:
-`cygwin1.dll`, or MSYS2's fork of it, `msys-2.0.dll`. #453 rules that
-runtime out, and [#697] records why one built from source on the ladder
-is not used either.
+`cygwin1.dll`, or MSYS2's fork of it, `msys-2.0.dll`. The goal rules
+that runtime out, and one built from source on the ladder is still that
+runtime, so it is not used either.
 
 GCC is the compiler because it can be bootstrapped from the seed.
 TinyCC compiles GCC 4.6.4, which is written in C; GCC 4.6.4 compiles its
@@ -516,32 +516,25 @@ the seed rather than name the cache.
 ## bash
 
 Both stdenvs run busybox-w32's `sh`, which is not bash, and nixpkgs'
-`setup.sh` needs bash 5. A native bash, with no POSIX emulation layer,
-is [#697]'s design, and its first part, the bash rung, is PR [#769].
+`setup.sh` needs bash 5. No rung builds bash yet: a native bash, with
+no POSIX emulation layer, is designed, and its first part is the bash
+rung.
 
 ## What is open
 
-[#453]'s remaining boxes include:
+What remains of the goal includes:
 
 - Packages from a pinned, unpatched nixpkgs building natively on the
-  stdenv, in CI on x64 and ARM64 ([#454]). nixpkgs' stdenv needs bash
-  ([#697]).
+  stdenv, in CI on x64 and ARM64. nixpkgs' stdenv needs bash
+  ([above](#bash)).
 - Every rung rebuilding to the same bytes, across rebuilds and across
-  x64 and ARM64 hosts ([#460]).
+  x64 and ARM64 hosts.
 - An outsider reproducing the ladder from written instructions.
 
-The GCC 4.6.4 C++ rung fails intermittently on the ARM64 leg ([#698]).
-#453 also surveys earlier work on Nix on Windows and on bootstraps from
-a seed, and says which claims hold once its boxes are done.
+The GCC 4.6.4 C++ rung fails intermittently on the ARM64 leg.
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
 [stage0-pe32]: https://github.com/Novavero-AI/stage0-pe32
-[#453]: https://github.com/Novavero-AI/nova-nix/issues/453
-[#454]: https://github.com/Novavero-AI/nova-nix/issues/454
-[#460]: https://github.com/Novavero-AI/nova-nix/issues/460
-[#697]: https://github.com/Novavero-AI/nova-nix/issues/697
-[#698]: https://github.com/Novavero-AI/nova-nix/issues/698
-[#769]: https://github.com/Novavero-AI/nova-nix/pull/769
 [`pkgs/windows`]: ../../pkgs/windows
 [audit]: ../../.github/bootstrap/process-audit.sh
 [builddir]: ../../src/Nix/Builder/BuildDir.hs

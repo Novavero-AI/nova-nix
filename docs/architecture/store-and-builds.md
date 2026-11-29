@@ -179,8 +179,8 @@ A failure or an interrupt before registration removes what the builder
 wrote, and the build directory is removed however the build ends.
 
 `builtin:fetchurl`, `builtin:unpack` and `builtin:buildenv` run in
-nova-nix's own process; running the first two in the sandbox, as upstream
-runs its builtins, is [#682]. Any other builder is a program, spawned with:
+nova-nix's own process; the first two do not yet run in the sandbox, as
+upstream runs its builtins. Any other builder is a program, spawned with:
 
 - the derivation's environment, its store paths rewritten to the store's
   real directory where that is not `/nix/store`, and its output
@@ -203,7 +203,7 @@ directly on `x86_64` Linux and Windows. A build in a store away from its
 platform's directory writes that directory into its output, so its bytes
 depend on where the store is. Upstream builds in such a store only inside
 its Linux sandbox, which shows the store at its logical directory, and
-refuses elsewhere; refusing such a build is [#432].
+refuses elsewhere; nova-nix does not refuse such a build yet.
 
 ## The sandbox
 
@@ -290,9 +290,9 @@ nova-nix running as root on Linux or macOS builds as the members of
   holds a node another user owns, fails the build. A passing output is
   made root's and read-only.
 
-Differences from upstream's Linux sandbox are open issues, among them its
-seccomp filter ([#678]) and the personality it sets for the derivation's
-system ([#712]). Windows builds run in a job object and nothing more
+Parts of upstream's Linux sandbox are not built yet, among them its
+seccomp filter and the personality it sets for the derivation's system.
+Windows builds run in a job object and nothing more
 ([Windows](windows.md#how-a-build-runs)); the sandbox they are to run in
 is [The Windows sandbox](windows-sandbox.md).
 
@@ -332,9 +332,9 @@ committed; the store-wide lock covers the rest, such as the time between
 an input's registration and the build that uses it.
 
 Upstream's runtime roots, which keep what running programs have open, are
-[#341]. Its `keep-derivations`, which keeps a live output's `.drv`, is
-[#635], and until then a `.drv` stays only while something refers to it.
-Nothing collects on its own ([#476]).
+not built yet. Nor is its `keep-derivations`, which keeps a live output's
+`.drv`, so a `.drv` stays only while something refers to it. Nothing
+collects on its own yet.
 
 ## Profiles, develop and the daemon
 
@@ -364,31 +364,21 @@ its pieces are in the library.
   functions as JSON. [`src/Nix/Develop/Environment.hs`] reads that
   document and renders the script that sets them again; `develop` starts
   `bash` with it, and `print-dev-env` prints it. Windows refuses both, and
-  `nix-shell` ([#690]) has no command.
-- **The daemon** ([#512], and on Windows [#633]). Each `nova-nix` process
-  opens the store itself, so whoever builds needs write access to it. The
-  daemon is to own the store and build for clients in upstream's worker
-  protocol, whose framing and values [`src/Nix/Daemon/`] reads and
-  writes; `nova-nix daemon` serves it over a Unix socket on Linux and
-  macOS, building and substituting for its clients, though it does not
-  yet add a path a client sends. `eval`, `build` and the profile commands
-  run over [`StoreOps`][ops], a record of what they ask of a store, so a
-  store reached through a daemon could take the local one's place there.
-  `push`, `store gc`, `store delete` and `trust`'s fetches open the store
+  `nix-shell` has no command yet.
+- **The daemon.** Each `nova-nix` process opens the store itself, so
+  whoever builds needs write access to it. The daemon is to own the store
+  and build for clients in upstream's worker protocol, whose framing and
+  values [`src/Nix/Daemon/`] reads and writes; `nova-nix daemon` serves it
+  over a Unix socket on Linux and macOS, building and substituting for its
+  clients, though it does not yet add a path a client sends, and on
+  Windows refuses to start. `eval`, `build` and the profile commands run
+  over [`StoreOps`][ops], a record of what they ask of a store, so a store
+  reached through a daemon could take the local one's place there. `push`,
+  `store gc`, `store delete` and `trust`'s fetches open the store
   directly.
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
 [nova-cache]: https://github.com/Novavero-AI/nova-cache
-[#341]: https://github.com/Novavero-AI/nova-nix/issues/341
-[#432]: https://github.com/Novavero-AI/nova-nix/issues/432
-[#476]: https://github.com/Novavero-AI/nova-nix/issues/476
-[#512]: https://github.com/Novavero-AI/nova-nix/issues/512
-[#633]: https://github.com/Novavero-AI/nova-nix/issues/633
-[#635]: https://github.com/Novavero-AI/nova-nix/issues/635
-[#678]: https://github.com/Novavero-AI/nova-nix/issues/678
-[#682]: https://github.com/Novavero-AI/nova-nix/issues/682
-[#690]: https://github.com/Novavero-AI/nova-nix/issues/690
-[#712]: https://github.com/Novavero-AI/nova-nix/issues/712
 [builder]: ../../src/Nix/Builder.hs
 [derivation]: ../../src/Nix/Derivation.hs
 [handle]: ../../src/Nix/Store/Handle.hs

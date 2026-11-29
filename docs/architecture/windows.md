@@ -35,8 +35,8 @@ protected access list, which inherits nothing, in the same
 The user is the one nova-nix runs as, and every grant is inherited by
 what is made below. [install-nova-nix] gives `C:\nix` the same list as
 the store's, and accepts a `C:\nix` nova-nix made. A directory that
-already exists keeps the list it has; refusing an existing `C:\nix` that
-another user could control is [#660].
+already exists keeps the list it has, and is refused when any account
+but the user, SYSTEM and Administrators can change it.
 
 When a path is added, each file and directory in it gets the read-only
 attribute and one modification time ([`src/Nix/Store/Metadata.hs`]). On a
@@ -120,7 +120,7 @@ nova-nix keeps the bit as an NTFS alternate data stream, `nova.exec`,
 whose presence is the bit, set before a path is made read-only and
 carried across copies ([`src/Nix/Store/ExecBit.hs`]). A file `tar.exe`
 unpacks or `git` checks out has no stream, so an executable among them
-hashes as a plain file when evaluation copies it to the store ([#430]).
+hashes as a plain file when evaluation copies it to the store.
 
 ## How a build runs
 
@@ -152,8 +152,8 @@ builder is spawned through the process library, which calls
   WoW64.
 
 Nothing else contains a build: a builder can read and write whatever the
-user can and reach the network. Which builds may reach the network is
-[#634], and the sandbox it is to run in is
+user can and reach the network. No rule decides yet which builds may
+reach the network, and the sandbox a build is to run in is
 [below](#the-service-and-the-sandbox).
 
 ## The Windows package set
@@ -191,27 +191,22 @@ run and checked, and what remains.
 
 ## The service and the sandbox
 
-- **The service** ([#633]) is not built: `nova-nix daemon` refuses on
-  Windows ([`src/Nix/Daemon/Listen.hs`]). It is designed to run as a
-  Windows service under the virtual account `NT SERVICE\nova-nix`, which
-  would keep the store in place of the installing user. Clients would
+- **The service** is not built: `nova-nix daemon` refuses on Windows
+  ([`src/Nix/Daemon/Listen.hs`]). It is designed to run as a Windows
+  service under the virtual account `NT SERVICE\nova-nix`, which would
+  keep the store in place of the installing user. Clients would
   connect over the named pipe `\\.\pipe\nova-nix-daemon`, and the daemon
   would name a client by impersonating it and match its user and group
   SIDs against `trusted-users` and `allowed-users`. A user who cannot
   write the store would then build into it through the service.
-- **The sandbox** ([#194]). Builds are to run as local build accounts, one
-  per build slot, which the service logs on and starts through
+- **The sandbox.** Builds are to run as local build accounts, one per
+  build slot, which the service logs on and starts through
   `nova-nix-sandbox`'s Windows backend.
   [The Windows sandbox](windows-sandbox.md) says how it works, why, and
   which of it is built.
 
 [install-nova-nix]: https://github.com/Novavero-AI/install-nova-nix
 [stage0-pe32]: https://github.com/Novavero-AI/stage0-pe32
-[#194]: https://github.com/Novavero-AI/nova-nix/issues/194
-[#430]: https://github.com/Novavero-AI/nova-nix/issues/430
-[#633]: https://github.com/Novavero-AI/nova-nix/issues/633
-[#634]: https://github.com/Novavero-AI/nova-nix/issues/634
-[#660]: https://github.com/Novavero-AI/nova-nix/issues/660
 [builder]: ../../src/Nix/Builder.hs
 [path]: ../../src/Nix/Store/Path.hs
 [store]: ../../src/Nix/Store.hs

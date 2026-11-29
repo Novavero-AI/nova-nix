@@ -214,8 +214,7 @@ runs regions as a census instead when `NOVA_NIX_REGION_STATS` names a
 file, which frees nothing and reports what collectors freeing at each
 close would hold, and runs none when `NOVA_NIX_C_STATS` names one, to
 report everything the evaluation allocated ([command-line
-reference][cli]). Bringing evaluation's peak memory down to upstream's is
-[#466].
+reference][cli]). Evaluation's peak memory is not yet down to upstream's.
 
 ## String context
 
@@ -343,7 +342,6 @@ or recorded, and the store adds all of it, references first, before any
 realisation and once evaluation ends ([`soAddEvalObjects`][ops]).
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
-[#466]: https://github.com/Novavero-AI/nova-nix/issues/466
 [CONTRIBUTING.md]: ../../CONTRIBUTING.md
 [parser]: ../../src/Nix/Parser.hs
 [eval]: ../../src/Nix/Eval.hs

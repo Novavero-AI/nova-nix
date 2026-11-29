@@ -9,7 +9,7 @@ which of it is built.
 
 On main the sandbox helper's Windows backend ([`sandbox/windows.c`]) is
 built, and Windows CI runs it through a test service the way the service
-of [#633] is to run it, but no `nova-nix` build runs through it:
+is to run it, but no `nova-nix` build runs through it:
 [`hostSandboxBackend`][sandbox-hs] names no Windows backend, so under
 `sandbox = true` a Windows build runs after a warning as
 [Windows](windows.md#how-a-build-runs) describes, in a job object as the
@@ -45,14 +45,14 @@ What it may not reach, and what keeps it out:
 | open another build's window station | each logon having a station of its own ([The slot's logon](#the-slots-logon-and-its-window-station)) |
 | leave a process running once it ends | the job, and the sweep of the slot's processes, within its limit ([The sweep](#the-sweep)) |
 | reach the network, unless it is fixed-output | filters on the `nixbld` group (designed, [The network rule](#the-network-rule)) |
-| create directories at the system drive's root or in ProgramData, or files in Public or `Windows\Temp` | deny entries for the build accounts' groups (designed, [#194]) |
+| create directories at the system drive's root or in ProgramData, or files in Public or `Windows\Temp` | deny entries for the build accounts' groups (designed) |
 
 The user is whoever asked for the build. The first five rows are pinned
 by the Windows account checks, which a builder runs as a slot account
 against the CI runner's own user ([How a build runs](#how-a-build-runs)
 says how CI runs them); the user's processes only at High integrity
 ([What is open](#what-is-open)). Until the deny entries exist, a build
-account may do what the last row names: [#194]'s design records a build
+account may do what the last row names: the design records a build
 account creating directories at the system drive's root and in
 ProgramData and files in Public and `Windows\Temp`.
 
@@ -62,7 +62,7 @@ Windows decides what a process may open by its token. A build needs a
 token that starts processes, loads the system's DLLs and writes the store,
 and reaches nothing of the user's. Each token Windows can derive from the
 user's own fails one of those, as runs on Windows Server 2025 and Windows
-11 measured ([#194]'s design records them):
+11 measured:
 
 - **A restricted token**, with RESTRICTED (S-1-5-12) and a per-build SID
   as its restricting SIDs, starts no process. `CreateProcessW` fails with
@@ -118,11 +118,11 @@ a pseudoconsole ([The pseudoconsole](#the-pseudoconsole)).
 
 ![The processes of one sandboxed build, as designed. The service, designed to run as NT SERVICE\nova-nix and played in CI by a test service, logs the build slot on and starts nova-nix-sandbox run as itself, handing it the slot's token. The helper starts conhost, the pseudoconsole's host, which runs as the service outside the build's job and the slot's logon. It starts the builder as the slot, nixbld1 in the design's naming, inside the slot's logon, on its window station, and inside the build's job; the builder and the processes it starts share the pseudoconsole. A process WMI starts for the build runs as the slot in session 0, in no job. The helper's sweep ends every process running as the slot, the builder, the processes it starts and the one WMI started, before the build and after it.](windows-sandbox-build.svg)
 
-The service is to run as the virtual account `NT SERVICE\nova-nix`
-([#633]). As [#194]'s design has it, the service takes a free slot for
-each build, logs it on and starts the helper, `nova-nix-sandbox run`, as
-itself, handing it the slot's token as an inherited handle and closing
-its own copy after the build. The helper makes the sandbox and runs the
+The service is to run as the virtual account `NT SERVICE\nova-nix`. As
+the design has it, the service takes a free slot for each build, logs it
+on and starts the helper, `nova-nix-sandbox run`, as itself, handing it
+the slot's token as an inherited handle and closing its own copy after
+the build. The helper makes the sandbox and runs the
 builder in it, and keeps nothing between builds. Making the sandbox in
 the helper keeps it where every platform's is
 ([The sandbox](store-and-builds.md#the-sandbox)), which is why the
@@ -285,7 +285,8 @@ the machine has one, the account nova-nix runs as is the service that
 keeps the store, and a store directory nova-nix creates is laid out for
 build accounts ([`StoreAccounts`][access]). Every registered path gets a
 valid path's owner and list on either kind of machine. The lists name
-`nixbld` alone; `nixfod` is the network rule's ([#634]). The descriptors
+`nixbld` alone; `nixfod` is the network rule's
+([The network rule](#the-network-rule)). The descriptors
 are golden SDDL strings in [`test/Test/Store.hs`][store-tests].
 
 ### The store directory
@@ -307,14 +308,14 @@ there shows a group's entry standing for its members'.
 
 What a build creates in the store directory takes nothing from it, so it
 gets the default access list of the build's token, and what the build
-makes inside it gets the same. [#194]'s design has the service set that
+makes inside it gets the same. The design has the service set that
 default to full control for itself and SYSTEM and read, write, execute and
 delete for the slot; CI's checks give full control to SYSTEM, the service
 and the slot. No other slot is granted, so another build can neither
 read, add to nor delete an output while it is built.
 
 Nothing makes a slot's build directory yet. nova-nix's build directory is
-the user's alone ([`OwnerAccess`][access]), and [#194]'s design says only
+the user's alone ([`OwnerAccess`][access]), and the design says only
 that a build's TEMP and TMP are its build directory. CI's checks give
 each slot a directory of its own, whose list grants SYSTEM,
 Administrators, the service and that slot full control, and another
@@ -343,19 +344,18 @@ gives it, and holds no take-ownership or restore privilege. A build can
 lock its output against it by giving a node a list that grants the slot
 alone. The service then cannot list it, and registration fails, naming
 the node, rather than passing it over with the access its build gave it.
-The slot that owns the output can still remove it, and [#194]'s design
-has the service remove it as that slot. Holding
-`SeTakeOwnershipPrivilege` or `SeRestorePrivilege` would let the service
-take such a node, but would serve only a build that had already locked
-its output against it.
+The slot that owns the output can still remove it, and the design has
+the service remove it as that slot. Holding `SeTakeOwnershipPrivilege`
+or `SeRestorePrivilege` would let the service take such a node, but
+would serve only a build that had already locked its output against it.
 
 The check of a locked output passes when registration either takes it or
-fails naming a node of it; on Windows CI it fails, as [#194]'s design
+fails naming a node of it; on Windows CI it fails, as the design
 records.
 
 ## The network rule
 
-The rule is designed in [#634] and not built. Upstream gives a build the
+The rule is designed and not built. Upstream gives a build the
 network only when it is fixed-output, as the Linux sandbox does here
 ([The sandbox](store-and-builds.md#the-sandbox)). On Windows nothing
 decides it: a build account reaches the network, loopback included, as
@@ -401,11 +401,10 @@ Rejected:
 
 ## What is open
 
-Not built, each with its checklist in its issue: the service and its
-install ([#633], [#194]'s fourth PR); the probe that the service
-and its slots are there, the pool a build's kind names, and a Windows test
-that pins the fallback ([#194]); a `pkgs/windows` build in the sandbox
-([#194]); and the network rule ([#634]).
+Not built: the service and its install; the probe that the service and
+its slots are there; the pool a build's kind names; a Windows test that
+pins the fallback; a `pkgs/windows` build in the sandbox; and the network
+rule.
 
 Not designed:
 
@@ -414,23 +413,20 @@ Not designed:
   create-only right lets a build create an entry at the path another
   derivation's output will have, and lock it against the service. The
   design covers an output whose registration fails, not an entry found
-  at an output's path before the build that is to write it ([#194]).
+  at an output's path before the build that is to write it.
 
-Not yet shown, besides what [#194]'s and [#634]'s designs list as
-unverified:
+Not yet shown, besides what the sandbox's and the network rule's designs
+list as unverified:
 
 - why a new console fails under a build token;
 - that the user's processes at Medium integrity are refused by their
   access lists, since the process CI's checks try runs elevated, at High
   integrity, which refuses a build before its access list does;
 - which account could end a process that grants the service nothing:
-  [#194]'s design names `SeDebugPrivilege`, and the owner's own rights,
+  the design names `SeDebugPrivilege`, and the owner's own rights,
   acting as the slot with its password and `SeTakeOwnershipPrivilege` are
   untried.
 
-[#194]: https://github.com/Novavero-AI/nova-nix/issues/194#issuecomment-7115892419
-[#633]: https://github.com/Novavero-AI/nova-nix/issues/633
-[#634]: https://github.com/Novavero-AI/nova-nix/issues/634
 [access]: ../../src/Nix/Store/Access.hs
 [builder]: ../../src/Nix/Builder.hs
 [checks]: ../../test/Test/WindowsSandbox.hs

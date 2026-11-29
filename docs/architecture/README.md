@@ -9,8 +9,10 @@ says how to install and use nova-nix.
 ## The parts
 
 nova-nix is a Haskell library with a C data layer under its evaluator,
-the `nova-nix` executable over that library, and on Linux and macOS a
-small C program, `nova-nix-sandbox`, that sandboxed builds run through.
+the `nova-nix` executable over that library, and a small C program,
+`nova-nix-sandbox`, that sandboxed builds run through on Linux and
+macOS. Its Windows backend is built and tested, but no Windows build
+runs through it yet ([The Windows sandbox](windows-sandbox.md)).
 
 - **The command line.** [`app/Main.hs`] reads the arguments
   ([`cli/Nix/Cli/Args.hs`]), the `nix.conf` files
@@ -119,15 +121,15 @@ it. `store gc` and `store delete` run the garbage collector
 Each `nova-nix` process opens the store itself. `nova-nix daemon` serves
 a store to clients of upstream's worker protocol over a Unix socket on
 Linux and macOS, building and substituting for them, but no command
-connects to it yet and it does not yet add a path a client sends
-([#512]); on Windows it refuses to start ([#633]). So whoever builds
-needs write access to the store. `nix-shell` ([#690]) and flakes ([#514])
-have no command, and
-`develop` none on Windows. Some of the pieces the daemon rests on are in
-the library, as
+connects to it yet and it does not yet add a path a client sends; on
+Windows it refuses to start. So whoever builds needs write access to the
+store. `nix-shell` and flakes have no command, and `develop` none on
+Windows. Some of the pieces the daemon rests on are in the library, as
 [The store and builds](store-and-builds.md#profiles-develop-and-the-daemon)
 describes. Windows builds do not run in a sandbox yet;
-[The Windows sandbox](windows-sandbox.md) says which of it is built.
+[The Windows sandbox](windows-sandbox.md) says which of it is built. The
+[Nova ecosystem roadmap][roadmap] tracks this work and the rest that is
+open.
 
 ## The pages
 
@@ -156,10 +158,7 @@ describes. Windows builds do not run in a sandbox yet;
 [hackage]: https://hackage.haskell.org/package/nova-nix
 [nova-cache]: https://github.com/Novavero-AI/nova-cache
 [install-nova-nix]: https://github.com/Novavero-AI/install-nova-nix
-[#512]: https://github.com/Novavero-AI/nova-nix/issues/512
-[#514]: https://github.com/Novavero-AI/nova-nix/issues/514
-[#633]: https://github.com/Novavero-AI/nova-nix/issues/633
-[#690]: https://github.com/Novavero-AI/nova-nix/issues/690
+[roadmap]: https://github.com/orgs/Novavero-AI/projects/1
 [evalio]: ../../src/Nix/Eval/IO.hs
 [ops]: ../../src/Nix/Store/Ops.hs
 [`app/Main.hs`]: ../../app/Main.hs
