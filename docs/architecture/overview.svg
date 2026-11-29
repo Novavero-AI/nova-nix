@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="752" viewBox="0 0 640 752">
+  <style>
+    .title { fill: #f0f6fc; font-size: 16px; font-weight: bold; }
+    .muted { fill: #9198a1; font-size: 15px; }
+    .part { fill: #151b23; stroke: #3d444d; stroke-width: 1.5; }
+    .hub { fill: #151b23; stroke: #7ea8f8; stroke-width: 2; }
+    .outside { fill: none; stroke: #9198a1; stroke-width: 1.5; stroke-dasharray: 8 6; }
+    .flow { fill: none; stroke: #7ea8f8; stroke-width: 2; }
+    .edge { fill: none; stroke: #9198a1; stroke-width: 1.5; }
+    .flowhead { fill: #7ea8f8; }
+    .edgehead { fill: #9198a1; }
+  </style>
+  <defs>
+    <marker id="flowarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path class="flowhead" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+    <marker id="edgearrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path class="edgehead" d="M0,0 L10,5 L0,10 z"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="640" height="752" fill="#0d1117"/>
+  <g font-family="sans-serif">
+    <!-- Evaluation, top to bottom -->
+    <rect class="part" x="40" y="24" width="300" height="60" rx="6"/>
+    <text class="title" x="56" y="49">command line</text>
+    <text class="muted" x="56" y="71">nova-nix build -A hello</text>
+
+    <path class="flow" d="M190,84 L190,122" marker-end="url(#flowarrow)"/>
+    <text class="muted" x="202" y="108">source</text>
+
+    <rect class="part" x="40" y="124" width="300" height="60" rx="6"/>
+    <text class="title" x="56" y="149">parser</text>
+    <text class="muted" x="56" y="171">binds variables, resolves paths</text>
+
+    <path class="flow" d="M190,184 L190,222" marker-end="url(#flowarrow)"/>
+    <text class="muted" x="202" y="208">expression tree</text>
+
+    <rect class="part" x="40" y="224" width="300" height="60" rx="6"/>
+    <text class="title" x="56" y="249">evaluator</text>
+    <text class="muted" x="56" y="271">bytecode, run lazily</text>
+
+    <path class="edge" d="M340,254 L380,254"/>
+    <rect class="part" x="380" y="224" width="236" height="60" rx="6"/>
+    <text class="title" x="396" y="249">C data layer</text>
+    <text class="muted" x="396" y="271">every value it makes</text>
+
+    <path class="flow" d="M190,284 L190,322" marker-end="url(#flowarrow)"/>
+    <text class="muted" x="202" y="308">derivationStrict</text>
+
+    <rect class="part" x="40" y="324" width="300" height="60" rx="6"/>
+    <text class="title" x="56" y="349">derivations</text>
+    <text class="muted" x="56" y="371">.drv files and output paths</text>
+
+    <path class="flow" d="M190,384 L190,422" marker-end="url(#flowarrow)"/>
+    <text class="muted" x="202" y="408">added once evaluation ends</text>
+
+    <!-- The store -->
+    <rect class="hub" x="40" y="424" width="576" height="64" rx="6"/>
+    <text class="title" x="56" y="450">store</text>
+    <text class="muted" x="56" y="473">immutable paths and a SQLite database of the valid ones</text>
+
+    <!-- Realisation, bottom to top -->
+    <path class="flow" d="M100,548 L100,490" marker-end="url(#flowarrow)"/>
+    <text class="muted" x="112" y="524">outputs a cache holds</text>
+
+    <path class="flow" d="M440,548 L440,490" marker-end="url(#flowarrow)"/>
+    <text class="muted" x="452" y="524">the rest</text>
+
+    <rect class="part" x="40" y="548" width="300" height="60" rx="6"/>
+    <text class="title" x="56" y="573">substituter</text>
+    <text class="muted" x="56" y="595">checks signatures and hashes</text>
+
+    <rect class="part" x="380" y="548" width="236" height="60" rx="6"/>
+    <text class="title" x="396" y="573">builder</text>
+    <text class="muted" x="396" y="595">runs a derivation's builder</text>
+
+    <path class="flow" d="M100,668 L100,610" marker-end="url(#flowarrow)"/>
+    <text class="muted" x="112" y="644">NARs</text>
+
+    <path class="edge" d="M440,608 L440,666" marker-end="url(#edgearrow)"/>
+    <text class="muted" x="452" y="644">when sandboxed</text>
+
+    <rect class="outside" x="40" y="668" width="300" height="60" rx="6"/>
+    <text class="title" x="56" y="693">binary caches</text>
+    <text class="muted" x="56" y="715">narinfo and NAR files</text>
+
+    <rect class="part" x="380" y="668" width="236" height="60" rx="6"/>
+    <text class="title" x="396" y="693">nova-nix-sandbox</text>
+    <text class="muted" x="396" y="715">isolates the build</text>
+  </g>
+</svg>

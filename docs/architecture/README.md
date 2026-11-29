@@ -1,187 +1,163 @@
 # Architecture
 
-These pages say how nova-nix works: what its parts are, how a command
-passes through them, and which modules to open for each. What each
-command and flag does is in the [command-line reference][cli], the
-library's API is on [Hackage][hackage], and [the README](../../README.md)
-says how to install and use nova-nix.
+nova-nix is an implementation of Nix for Windows that also runs on Linux
+and macOS. It evaluates the same expressions as the C++ Nix most people
+run, computes the same derivations and store paths, and downloads from
+binary caches in the same format. The difference is inside: a Haskell
+program whose evaluator keeps its values in C, and on Windows a native
+program with a toolchain bootstrapped from source.
 
-## The parts
+Upstream Nix is the specification for everything a user can observe. CI
+evaluates [packages from pinned nixpkgs trees and a NixOS
+system](../../.github/parity/drvpath-cases.txt) with both programs, and
+fails unless their derivation paths match byte for byte.
 
-nova-nix is a Haskell library with a C data layer under its evaluator,
-the `nova-nix` executable over that library, and a small C program,
-`nova-nix-sandbox`, that sandboxed builds run through on Linux and
-macOS. Its Windows backend is built and tested, but no Windows build
-runs through it yet ([The Windows sandbox](windows-sandbox.md)).
+## A build, end to end
 
-- **The command line.** [`app/Main.hs`] reads the arguments
-  ([`cli/Nix/Cli/Args.hs`]), the `nix.conf` files
-  ([`src/Nix/Config.hs`]) and the store directory, and runs one command.
-  Every command and flag is described once, in
-  [`cli/Nix/Cli/Reference.hs`], which `--help` prints.
-- **The parser.** [`src/Nix/Parser.hs`] and [`src/Nix/Parser/`] turn a
-  file's bytes into an expression tree, and [`src/Nix/Expr/`] binds its
-  variables and makes its relative paths absolute. Parsing is pure.
-- **The compiler and the evaluator.** [`src/Nix/Eval/Compile.hs`]
-  flattens the tree into bytecode, and [`src/Nix/Eval.hs`] runs the
-  bytecode lazily, over thunks. The evaluator reaches files, processes
-  and the store only through the `MonadEval` class, whose real instance
-  is [`src/Nix/Eval/IO.hs`].
-- **The C data layer.** [`cbits/`] holds every value an evaluation makes:
-  thunks, environments, attribute sets, lists, lambdas, strings, interned
-  names and the bytecode. Its region collector frees memory as evaluation
-  goes, at the ends of thunks' evaluations, marking only what those
-  evaluations allocated rather than the whole graph.
-- **Derivations.** `builtins.derivationStrict`, in `src/Nix/Eval.hs`,
-  turns a derivation's attributes into a `.drv` file
-  ([`src/Nix/Derivation.hs`]) and its outputs' paths, hashed as upstream
-  Nix hashes them ([`src/Nix/Hash.hs`]).
-- **The store.** A directory of immutable paths and, inside it, a SQLite
-  database of the valid ones and their references, their locks, the
-  garbage collector's roots and the build directories
-  ([`src/Nix/Store.hs`], [`src/Nix/Store/`]).
-- **Realisation.** [`src/Nix/Realise.hs`] decides, for each derivation a
-  build needs, whether to download its outputs or build it.
-  [`src/Nix/Substituter.hs`] downloads from binary caches, and
-  [`src/Nix/Builder.hs`] runs builders, in a sandbox on Linux, and on
-  macOS when `sandbox` is on ([`src/Nix/Builder/Sandbox.hs`],
-  [`sandbox/`]).
-- **Profiles.** [`src/Nix/Profile/`] keeps a user's profiles:
-  generations of packages linked into one tree, each a garbage-collector
-  root.
-- **Pushing and reports.** [`src/Nix/Push.hs`] uploads store paths to a
-  nova-cache server or writes a binary cache to a directory, and
-  [`src/Nix/Trust.hs`] reports what a closure relies on.
+Every part takes a turn in `nova-nix build ./default.nix -A hello`.
 
-Two projects of their own stand beside it. [nova-cache] is the Haskell
-library nova-nix reads and writes NARs, narinfos and their Ed25519
-signatures with, and the cache server `push` uploads to.
-[install-nova-nix] downloads a release, puts it on `PATH`, and sets up
-`/nix`, or `C:\nix` on Windows, in which nova-nix creates the store the
-first time it opens it.
+![The parts of nova-nix and the path of one build through them. The
+command line hands the source to the parser, the parser hands an
+expression tree to the evaluator, which runs over the C data layer, and
+derivationStrict turns what it evaluates into derivations, which are
+added to the store once evaluation ends. Below the store, the
+substituter adds the outputs a binary cache holds, from its narinfo and
+NAR files, and the builder adds the rest, running a sandboxed build
+through nova-nix-sandbox.](overview.svg)
 
-## How a build passes through them
+*Evaluation puts derivations into the store; realisation fills in their
+outputs, from a binary cache where one holds them and by building the
+rest.*
 
-`nova-nix build ./default.nix -A hello` uses every part:
+## The command line
 
-1. `main` reads the arguments and the configuration and settles the
-   store directory: `/nix/store`, `C:\nix\store` on Windows, or the one
-   `--store` names. A directory upstream Nix's database also manages is
-   refused before anything is evaluated.
-2. The store's operations are made available as one record,
-   [`StoreOps`][ops], over a store that opens the first time an operation
-   needs it. One open handle serves the evaluation and the build.
-3. An evaluation session starts ([`withEvalSession`][evalio]): the C data
-   layer's arena is set up, the region collector starts, and the base
-   environment of builtins and the search path is built.
-4. The target is read, parsed, compiled to bytecode and evaluated.
-   `-A hello` selects the attribute, and its `drvPath` is forced.
-5. Forcing `drvPath` runs `derivationStrict`, which renders the `.drv`
-   file, computes its path and its outputs' paths, and records the file's
-   bytes in the session. Each derivation it depends on that this
-   evaluation computes was recorded the same way first, since its paths
-   were needed; one an earlier run evaluated, named only through a
-   string's context, is read from the store instead. Importing a path
-   that a derivation builds (import from derivation) builds it then,
-   through the same store operations.
-6. The session ends and the arena is torn down, freeing every value.
-   What the build needs was read out first: the `.drv` path, the output's
-   name, and what evaluation made for the store (the sources it copied,
-   the files it wrote and the `.drv` files it recorded).
-7. The store adds those, references first, and registers them.
-8. The build reads the `.drv` graph back from the store and realises it.
-   A derivation's outputs are downloaded from a configured binary cache
-   when one holds them, before anything they were built from is
-   considered, and what no cache holds is built, its inputs first.
-9. Each built output is scanned for references, made read-only and
-   registered. The `./result` link is made and registered as a garbage
-   collector root, and the output's path is printed.
+`nova-nix` runs one command per process. It reads its arguments and
+`nix.conf`, settles on a store directory, and runs the parts the command
+needs: `eval` stops at a value, and `build` goes on to realise it. The
+[command-line reference](https://novavero.ai/docs/nova-nix/cli)
+describes every command and flag, and `--help` prints the same text.
 
-`nova-nix eval` settles the store directory, starts a session, evaluates
-its target and prints the value. Its session is read-only by default, as
-`nix-instantiate --eval` is: it computes the paths of what evaluation
-makes without writing them, refuses every substitution, and writes only
-what a fetcher downloads and what an import from derivation builds, which
-is an output that may not be substituted.
+## The parser
 
-`trust` evaluates read-only too, then fetches the closure's fixed-output
-inputs that a builtin fetches, downloads the others from the configured
-caches, builds none of them, and scans what the store holds to report on
-them. `profile add` builds what it adds as `build` does, or takes a path
-already in the store, and it and `profile remove` make the profile's next
-generation. `develop` builds a copy of its target's derivation that
-records the build environment, then starts `bash` in that environment,
-and `print-dev-env` prints it. `push` reads a closure from the store's
-database and uploads
-it. `store gc` and `store delete` run the garbage collector
-([`src/Nix/Store/GC.hs`]).
+The [parser](evaluator.md#parsing) is hand-written recursive descent
+over a lexer that reads the source as bytes. It binds each variable it
+can to a position before anything is evaluated, so a name nothing binds
+fails at once.
 
-## Not built yet
+Parsing is pure, and that is one place nova-nix differs inside while
+matching outside. Upstream's parser expands a `~/` path itself, so it
+reads `HOME` mid-parse and must guard that read in pure evaluation mode.
+nova-nix leaves the path for the evaluator to expand.
 
-Each `nova-nix` process opens the store itself. `nova-nix daemon` serves
-a store to clients of upstream's worker protocol over a Unix socket on
-Linux and macOS, building and substituting for them, but no command
-connects to it yet and it does not yet add a path a client sends; on
-Windows it refuses to start. So whoever builds needs write access to the
-store. `nix-shell` and flakes have no command, and `develop` none on
-Windows. Some of the pieces the daemon rests on are in the library, as
-[The store and builds](store-and-builds.md#profiles-develop-and-the-daemon)
-describes. Windows builds do not run in a sandbox yet;
-[The Windows sandbox](windows-sandbox.md) says which of it is built. The
-[Nova ecosystem roadmap][roadmap] tracks this work and the rest that is
-open.
+## The evaluator
 
-## The pages
+Evaluation is lazy, as in any Nix. A binding, an attribute, a list
+element or a function argument becomes a thunk. A thunk runs its code
+the first time its value is needed, which is called forcing it, and
+keeps the value from then on. nova-nix compiles the expression tree into
+bytecode, 16-byte instructions in C memory, for the
+[evaluator](evaluator.md) to run.
+That is what lets thunks live in C: a pending thunk is an instruction's
+index and an environment's address, so code waiting to run takes nothing
+on GHC's heap.
 
-- [The evaluator](evaluator.md): parsing, compilation to bytecode,
-  evaluation over thunks, the C data layer and its region collector,
-  string context, derivations, `import` and the search path, pure and
-  restricted evaluation, and how builtins reach the store.
-- [The store and builds](store-and-builds.md): the store's layout and
-  database, store paths and their hashes, realisation, substitution, how
-  a derivation is built, the sandbox on each OS, garbage collection,
-  profiles, and where `develop` and the daemon fit.
-- [Windows](windows.md): the store's location and access, links and
-  Developer Mode, path spellings, case sensitivity, how a build runs, the
-  Windows package set, and the service and the sandbox.
-- [The Windows bootstrap](windows-bootstrap.md): the seed ladder from
-  stage0-pe32's seed to the stdenv, what is trusted and how
-  `nova-nix trust` reports it, how a rung's derivation is written and
-  where its sources come from, the GNU target, reproducibility across
-  x64 and ARM64, the process audit, how CI runs the ladder, and bash.
-- [The Windows sandbox](windows-sandbox.md): what a sandboxed Windows
-  build may reach, why it runs as a build account, its logon and window
-  station, job, pseudoconsole and sweep, the store's access lists, the
-  network rule, and what is open.
+The evaluator reaches files, processes and the store only through
+`MonadEval`, a class of the effects it needs, so the tests run the same
+evaluator with no filesystem at all.
 
-[cli]: https://novavero.ai/docs/nova-nix/cli
-[hackage]: https://hackage.haskell.org/package/nova-nix
-[nova-cache]: https://github.com/Novavero-AI/nova-cache
-[install-nova-nix]: https://github.com/Novavero-AI/install-nova-nix
-[roadmap]: https://github.com/orgs/Novavero-AI/projects/1
-[evalio]: ../../src/Nix/Eval/IO.hs
-[ops]: ../../src/Nix/Store/Ops.hs
-[`app/Main.hs`]: ../../app/Main.hs
-[`cbits/`]: ../../cbits
-[`cli/Nix/Cli/Args.hs`]: ../../cli/Nix/Cli/Args.hs
-[`cli/Nix/Cli/Reference.hs`]: ../../cli/Nix/Cli/Reference.hs
-[`sandbox/`]: ../../sandbox
-[`src/Nix/Builder.hs`]: ../../src/Nix/Builder.hs
-[`src/Nix/Builder/Sandbox.hs`]: ../../src/Nix/Builder/Sandbox.hs
-[`src/Nix/Config.hs`]: ../../src/Nix/Config.hs
-[`src/Nix/Derivation.hs`]: ../../src/Nix/Derivation.hs
-[`src/Nix/Eval.hs`]: ../../src/Nix/Eval.hs
-[`src/Nix/Eval/Compile.hs`]: ../../src/Nix/Eval/Compile.hs
-[`src/Nix/Eval/IO.hs`]: ../../src/Nix/Eval/IO.hs
-[`src/Nix/Expr/`]: ../../src/Nix/Expr
-[`src/Nix/Hash.hs`]: ../../src/Nix/Hash.hs
-[`src/Nix/Parser.hs`]: ../../src/Nix/Parser.hs
-[`src/Nix/Parser/`]: ../../src/Nix/Parser
-[`src/Nix/Profile/`]: ../../src/Nix/Profile
-[`src/Nix/Push.hs`]: ../../src/Nix/Push.hs
-[`src/Nix/Realise.hs`]: ../../src/Nix/Realise.hs
-[`src/Nix/Store.hs`]: ../../src/Nix/Store.hs
-[`src/Nix/Store/`]: ../../src/Nix/Store
-[`src/Nix/Store/GC.hs`]: ../../src/Nix/Store/GC.hs
-[`src/Nix/Substituter.hs`]: ../../src/Nix/Substituter.hs
-[`src/Nix/Trust.hs`]: ../../src/Nix/Trust.hs
+## The C data layer
+
+Everything evaluation makes lives in C: thunks, environments, attribute
+sets, lists, lambdas and strings. GHC's garbage collector never sees
+this graph, and C packs it tighter: a list is an array of 8-byte
+pointers, where a Haskell list spends about 48 bytes on each element.
+
+An evaluation session frees its whole arena when it ends, and `build`
+ends its session before the build starts. Until then the
+[region collector](evaluator.md#regions) frees garbage as evaluation
+goes. A region is everything one force of a thunk allocates. When the
+force returns, the region can be reached only through pointers the force
+wrote into older objects, or through roots it registered. The collector
+keeps a record of both, as a generational collector records pointers
+from old objects into young ones. At the end of a large enough force, it
+marks from those records and frees garbage the force made. The mark
+stops at older objects, so its cost follows what the force allocated,
+not the size of the heap.
+
+## Derivations
+
+A derivation is a build recipe: the builder to run, its arguments and
+environment, and what it needs. `builtins.derivationStrict` renders one
+as a `.drv` file and computes its
+[store paths](store-and-builds.md#store-paths), hashing exactly as C++
+Nix does. Each derivation's paths depend on the hashes of its inputs, so
+one matching derivation path checks a whole closure.
+
+## The store
+
+The [store](store-and-builds.md) is a directory of immutable paths and a
+SQLite database of the valid ones and their references. The database
+has upstream's tables, but it lives inside the store directory, in
+`.nova-nix/`, so a store is one self-contained directory. nova-nix has
+no rows for the paths upstream Nix registers and would take them for
+debris, so it will not add or remove paths in a store that upstream's
+database also manages. Every command opens the store itself, with no
+daemon in between, so a user who builds must be able to write to it.
+
+## Realisation
+
+To realise a derivation is to make its outputs valid in the store.
+nova-nix asks about a derivation's outputs before its inputs, so a
+package a cache holds never pulls in what it was built from.
+
+The [substituter](store-and-builds.md#substitution-and-trust) accepts a
+narinfo when a key in `trusted-public-keys` verifies its signature, then
+streams the NAR into the store, checking its hash and size as it
+unpacks. The formats and signatures come from the
+[nova-cache](https://novavero.ai/docs/nova-cache/) library. No cache is
+configured by default: unlike upstream, nova-nix leaves the choice of
+cache to each machine's configuration.
+
+## Builds and the sandbox
+
+What no cache holds is built. The builder runs the derivation's builder,
+then scans each output for references to other store paths, makes it
+read-only and registers it.
+
+Builds are [sandboxed](store-and-builds.md#the-sandbox) by default on
+Linux, and on macOS when `sandbox = true`, as upstream's are. On Linux a
+build gets its own namespaces and a chroot holding its inputs, and it
+reaches the host's network only when it is fixed-output, as a download
+is. On macOS a profile of macOS's sandbox confines it. A small C
+program, `nova-nix-sandbox`, sets either up and starts the builder,
+because the setup has to run in the builder's process before the
+builder starts, where GHC's process library runs no code of ours.
+
+## Windows
+
+On Windows nova-nix is a [native program](windows.md) with no POSIX
+layer under it. Its store is `C:\nix\store`, but paths are hashed as
+`/nix/store/...`, so a derivation has the same paths there as anywhere.
+A builder runs as the user in a Win32 job object, unsandboxed;
+[the Windows sandbox](windows-sandbox.md) is designed, and its part of
+the helper is built and tested in CI.
+
+nova-nix also [builds its own toolchain](windows-bootstrap.md) on
+Windows, in the manner of nixpkgs' minimal bootstrap: from stage0-pe32's
+1,623-byte seed, through GNU Mes and TinyCC, to GCC with C++, each rung
+an ordinary derivation. CI checks with `nova-nix trust` that no build in
+the ladder runs prebuilt code but the seed.
+
+## Where to read more
+
+The other pages take each part further: [the evaluator](evaluator.md),
+[the store and builds](store-and-builds.md), and for Windows
+[how nova-nix runs there](windows.md),
+[its bootstrap](windows-bootstrap.md) and
+[its sandbox](windows-sandbox.md). The
+[command-line reference](https://novavero.ai/docs/nova-nix/cli) has
+every command and flag, the
+[API reference](https://novavero.ai/docs/nova-nix/reference/) the
+library's modules and types, and the
+[roadmap](https://github.com/orgs/Novavero-AI/projects/1) what is not
+built yet.
