@@ -147,7 +147,7 @@ jobs:
           HACKAGE_TOKEN: ${{ secrets.HACKAGE_TOKEN }}
           VERSION: ${{ inputs.version }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           STATUS=$(curl --request PUT --silent --show-error \
             --output response.txt --write-out "%{http_code}" \
             --config - \

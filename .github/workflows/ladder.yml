@@ -191,7 +191,7 @@ jobs:
       - name: mes-m2 prints its version
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/mes-m2-version.log"
           code=0
           "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/mes.nix -A mes-m2 > /dev/null 2> "$log" || code=$?
@@ -215,7 +215,7 @@ jobs:
       - name: mes prints its version
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/mes-version.log"
           code=0
           "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/mes.nix -A mes > /dev/null 2> "$log" || code=$?
@@ -231,7 +231,7 @@ jobs:
       - name: A program MesCC builds runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/mes.nix -A hello | tail -n 1); then
             echo "::error::hello did not build"
             exit 1
@@ -487,7 +487,7 @@ jobs:
       - name: tcc prints its version
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/tcc-version.log"
           want='tcc version 0.9.28-unstable-2024-07-07 (i386 Windows)'
           code=0
@@ -526,7 +526,7 @@ jobs:
       - name: A program tcc builds runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/tinycc.nix -A hello | tail -n 1); then
             echo "::error::hello did not build"
             exit 1
@@ -567,7 +567,7 @@ jobs:
       - name: tinycc-bootstrappable prints its version
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/bootstrappable-version.log"
           want='tcc version 0.9.28-unstable-2024-07-07 (i386 Windows)'
           code=0
@@ -584,7 +584,7 @@ jobs:
       - name: Programs tinycc-bootstrappable builds run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           build() {
             "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/tinycc.nix -A "$1" | tail -n 1
           }
@@ -632,7 +632,7 @@ jobs:
       - name: tinycc-mes prints its version
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/mes-version.log"
           want='tcc version 0.9.28-unstable-2025-12-03 (i386 Windows)'
           code=0
@@ -650,7 +650,7 @@ jobs:
       - name: Programs tinycc-mes builds run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           build() {
             "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/tinycc.nix -A "$1" | tail -n 1
           }
@@ -710,7 +710,7 @@ jobs:
       - name: tinycc-native reproduces itself
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if ! prev=$("$RUNNER_TEMP/bin/nova-nix.exe" build pkgs/windows/default.nix -A tinycc-native.prev.compiler | tail -n 1) ||
             ! final=$("$RUNNER_TEMP/bin/nova-nix.exe" build pkgs/windows/default.nix -A tinycc-native.compiler | tail -n 1); then
             echo "::error::tinycc-native.prev or tinycc-native did not build"
@@ -734,7 +734,7 @@ jobs:
       - name: tinycc-native prints its version and searches no system directory
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/native-version.log"
           want='tcc version 0.9.28-unstable-2025-12-03 (i386 Windows)'
           code=0
@@ -776,7 +776,7 @@ jobs:
       - name: Programs tinycc-native builds run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           build() {
             "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/tinycc.nix -A "$1" | tail -n 1
           }
@@ -833,7 +833,7 @@ jobs:
       - name: No TinyCC round's tcc.exe names the store or its build directory
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for round in tinycc.boot-mes tinycc.boot0 tinycc.boot1 tinycc.boot2 tinycc.boot3 tinycc.bootstrappable tinycc-mes.prev tinycc-mes tinycc-native.prev tinycc-native; do
             if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build pkgs/windows/default.nix -A "$round.compiler" | tail -n 1); then
@@ -860,7 +860,7 @@ jobs:
       - name: GNU make runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/make-version.log"
           want='GNU Make 4.4.1'
           code=0
@@ -900,7 +900,7 @@ jobs:
       - name: busybox-w32 runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/busybox-version.log"
           want='BusyBox v1.39.0.git-6354-g5f09fb446 ()'
           code=0
@@ -970,7 +970,7 @@ jobs:
       - name: GNU Hello built with the seed stdenv runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/seed-stdenv.nix -A hello | tail -n 1); then
             echo "::error::hello did not build"
             exit 1
@@ -1012,7 +1012,7 @@ jobs:
       - name: GNU Hello built with the seed stdenv names no store or build directory
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/seed-stdenv.nix -A hello | tail -n 1); then
             echo "::error::hello did not build"
             exit 1
@@ -1232,7 +1232,7 @@ jobs:
       - name: binutils runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/ld-version.log"
           want='GNU ld (GNU Binutils) 2.41'
           code=0
@@ -1291,7 +1291,7 @@ jobs:
       - name: gcc-core runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/gcc-version.log"
           want='i686-w64-mingw32-gcc.exe (GCC) 4.6.4'
           code=0
@@ -1339,7 +1339,7 @@ jobs:
       - name: gcc46 links a program that runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in crt hello; do
             expected=test/data/gcc46-$check-answer.txt
@@ -1569,7 +1569,7 @@ jobs:
       - name: gcc46-cxx links a C++ program that runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           expected=test/data/gcc46-cxx-hello-answer.txt
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/gcc46-cxx.nix -A hello | tail -n 1); then
             echo "::error::busybox sh did not run hello's script"
@@ -1593,7 +1593,7 @@ jobs:
       - name: No program gcc46-cxx installs carries the time it was built
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           expected=test/data/gcc46-cxx-stamps-answer.txt
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/gcc46-cxx.nix -A stamps | tail -n 1); then
             echo "::error::busybox sh did not run stamps' script"
@@ -1825,7 +1825,7 @@ jobs:
       - name: gcc10 links a C and a C++ program that run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in hello-c hello-cxx; do
             expected=test/data/gcc10-$check-answer.txt
@@ -1853,7 +1853,7 @@ jobs:
       - name: No program gcc10 installs carries the time it was built
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           expected=test/data/gcc10-stamps-answer.txt
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/gcc10.nix -A stamps | tail -n 1); then
             echo "::error::busybox sh did not run stamps' script"
@@ -1895,7 +1895,7 @@ jobs:
       - name: gcc10 links a program against the current MinGW-w64
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in crt hello; do
             expected=test/data/mingw-w64-latest-$check-answer.txt
@@ -2132,7 +2132,7 @@ jobs:
       - name: gcc-latest links a C and a C++ program that run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in hello-c hello-cxx; do
             expected=test/data/gcc-latest-$check-answer.txt
@@ -2160,7 +2160,7 @@ jobs:
       - name: No program gcc-latest installs carries the time it was built
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           expected=test/data/gcc-latest-stamps-answer.txt
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/gcc-latest.nix -A stamps | tail -n 1); then
             echo "::error::busybox sh did not run stamps' script"
@@ -2398,7 +2398,7 @@ jobs:
       - name: binutils-x86_64 links an x86_64 and an i386 program that run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in link stamps; do
             expected=test/data/binutils-x86_64-$check-answer.txt
@@ -2446,7 +2446,7 @@ jobs:
       - name: gcc-core-x86_64 links a program that runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in link stamps; do
             expected=test/data/gcc-core-x86_64-$check-answer.txt
@@ -2491,7 +2491,7 @@ jobs:
       - name: gcc-core-x86_64 links a program against the x86_64 runtime
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in crt hello; do
             expected=test/data/mingw-w64-x86_64-$check-answer.txt
@@ -2731,7 +2731,7 @@ jobs:
       - name: gcc-x86_64 links a C and a C++ program that run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in hello-c hello-cxx stamps; do
             expected=test/data/gcc-x86_64-$check-answer.txt
@@ -2971,7 +2971,7 @@ jobs:
       - name: binutils-native-x86_64 links an x86_64 and an i386 program that run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in link stamps; do
             expected=test/data/binutils-native-x86_64-$check-answer.txt
@@ -3020,7 +3020,7 @@ jobs:
       - name: gcc-native-x86_64 links a C and a C++ program that run
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           status=0
           for check in hello-c hello-cxx stamps; do
             expected=test/data/gcc-native-x86_64-$check-answer.txt
@@ -3259,7 +3259,7 @@ jobs:
       - name: GNU Hello built with the stdenv runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/stdenv.nix -A hello | tail -n 1); then
             echo "::error::hello did not build"
             exit 1
@@ -3301,7 +3301,7 @@ jobs:
       - name: GNU Hello built with the stdenv names no store or build directory
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/stdenv.nix -A hello | tail -n 1); then
             echo "::error::hello did not build"
             exit 1
@@ -3337,7 +3337,7 @@ jobs:
       - name: The stdenv's compilers take C at gnu17, link with no time stamp and search no directory from the environment
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           expected=test/data/stdenv-flags-answer.txt
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/stdenv.nix -A flags | tail -n 1); then
             echo "::error::flags did not build"
@@ -3380,7 +3380,7 @@ jobs:
       - name: The set's other packages built with the stdenv work
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           shopt -s lastpipe
           status=0
           outputOf() {
@@ -3627,7 +3627,7 @@ jobs:
       - name: bash prints its version
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build pkgs/windows/default.nix -A bash | tail -n 1); then
             echo "::error::bash did not build"
             exit 1
@@ -3651,7 +3651,7 @@ jobs:
       - name: bash runs functions, arrays and namerefs, and programs and scripts on a drive-letter PATH
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           expected=test/data/bash-checks-answer.txt
           if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/bash.nix -A checks | tail -n 1); then
             echo "::error::checks did not build"
