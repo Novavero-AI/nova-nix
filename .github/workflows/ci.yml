@@ -146,6 +146,15 @@ jobs:
             | tar xz actionlint
           ./actionlint -color
 
+      # GitHub checks a called workflow's permissions against its caller's
+      # only when the caller's run starts, which for seed.yml and publish.yml
+      # is after the change merges, and actionlint does not check them.
+      - name: Called workflows ask for no more than their callers grant
+        run: |
+          set -euo pipefail
+          bash .github/lint/called-permissions-cases.sh
+          bash .github/lint/called-permissions.sh
+
   # Fragments are pasted into CHANGELOG.md verbatim at release, so a malformed
   # one is only noticed while cutting the release, which is the worst time.
   changelog:
