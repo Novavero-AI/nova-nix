@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 1498" width="640" height="1498" font-family="sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 1596" width="640" height="1596" font-family="sans-serif">
 <style>
   .label { fill: #f0f6fc; font-size: 16px; }
   .sub { fill: #9198a1; font-size: 15px; }
@@ -19,7 +19,7 @@
 <marker id="accent-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="accenttip"/></marker>
 <marker id="muted-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" class="mutedtip"/></marker>
 </defs>
-<rect x="0" y="0" width="640" height="1498" fill="#0d1117"/>
+<rect x="0" y="0" width="640" height="1596" fill="#0d1117"/>
 <text x="620" y="22" class="stage" text-anchor="end">Mes: stage0 and GNU Mes</text>
 <line x1="20" y1="176" x2="620" y2="176" class="rule"/>
 <text x="620" y="198" class="stage" text-anchor="end">TinyCC</text>
@@ -39,6 +39,8 @@
 <text x="620" y="1196" class="stage" text-anchor="end">Native x86_64</text>
 <line x1="20" y1="1272" x2="620" y2="1272" class="rule"/>
 <text x="620" y="1294" class="stage" text-anchor="end">Stdenv</text>
+<line x1="20" y1="1370" x2="620" y2="1370" class="rule"/>
+<text x="620" y="1392" class="stage" text-anchor="end">Bash</text>
 <rect x="52" y="360" width="410" height="64" rx="8" class="group"/>
 <text x="472" y="388" class="groupname" text-anchor="start">the seed</text>
 <text x="472" y="406" class="groupname" text-anchor="start">stdenv</text>
@@ -73,6 +75,7 @@
 <path d="M200,1160 L314.2,1210" class="side" marker-end="url(#muted-tip)"/>
 <path d="M120,1258 L119,1308" class="partspine" marker-end="url(#accent-tip)"/>
 <path d="M314.2,1258 L275,1308" class="part" marker-end="url(#muted-tip)"/>
+<path d="M170,1356 L170,1406" class="side" marker-end="url(#muted-tip)"/>
 <rect x="20" y="36" width="192" height="48" rx="6" class="spinebox"/>
 <text x="116" y="56" class="label" text-anchor="middle">hex0-seed.exe</text>
 <text x="116" y="75" class="sub" text-anchor="middle">the seed, 1,623 bytes</text>
@@ -157,12 +160,15 @@
 <rect x="20" y="1308" width="300" height="48" rx="6" class="spinebox"/>
 <text x="170" y="1328" class="label" text-anchor="middle">stdenv</text>
 <text x="170" y="1347" class="sub" text-anchor="middle">wrappers over the native toolchain</text>
-<rect x="20" y="1388" width="30" height="16" rx="4" class="spinebox"/>
-<text x="62" y="1401" class="sub" text-anchor="start">the compiler line, from the seed to the stdenv</text>
-<rect x="20" y="1414" width="30" height="16" rx="4" class="box"/>
-<text x="62" y="1427" class="sub" text-anchor="start">the tools and runtimes beside it</text>
-<path d="M20,1448 L50,1448" class="side" marker-end="url(#muted-tip)"/>
-<text x="62" y="1453" class="sub" text-anchor="start">builds the rung it points to</text>
-<path d="M20,1474 L50,1474" class="part" marker-end="url(#muted-tip)"/>
-<text x="62" y="1479" class="sub" text-anchor="start">is part of it: in gcc46's prefix, or wrapped</text>
+<rect x="70" y="1406" width="200" height="48" rx="6" class="box"/>
+<text x="170" y="1426" class="label" text-anchor="middle">bash</text>
+<text x="170" y="1445" class="sub" text-anchor="middle">GNU Bash 5.3</text>
+<rect x="20" y="1486" width="30" height="16" rx="4" class="spinebox"/>
+<text x="62" y="1499" class="sub" text-anchor="start">the compiler line, from the seed to the stdenv</text>
+<rect x="20" y="1512" width="30" height="16" rx="4" class="box"/>
+<text x="62" y="1525" class="sub" text-anchor="start">the tools and runtimes beside it</text>
+<path d="M20,1546 L50,1546" class="side" marker-end="url(#muted-tip)"/>
+<text x="62" y="1551" class="sub" text-anchor="start">builds the rung it points to</text>
+<path d="M20,1572 L50,1572" class="part" marker-end="url(#muted-tip)"/>
+<text x="62" y="1577" class="sub" text-anchor="start">is part of it: in gcc46's prefix, or wrapped</text>
 </svg>

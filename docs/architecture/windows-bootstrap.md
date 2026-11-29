@@ -77,15 +77,16 @@ from outside the store, CI checks as the builds run
 
 ## The rungs
 
-![The seed ladder's rungs in the ten stages of rungs.nix, from the
+![The seed ladder's rungs in the eleven stages of rungs.nix, from the
 1,623-byte seed through stage0, GNU Mes, TinyCC, GCC 4.6.4, 10 and 16
-and the x86_64 cross and native toolchains to the stdenv, with an arrow
-from what builds each rung to the rung](windows-bootstrap-ladder.svg)
+and the x86_64 cross and native toolchains to the stdenv and the bash it
+builds, with an arrow from what builds each rung to the
+rung](windows-bootstrap-ladder.svg)
 
 The ladder follows nixpkgs' minimal bootstrap rung for rung where it has
 one, and a rung's comment names the nixpkgs recipe it follows, where
-there is one, and says where it differs. Its stages are the ten lists of
-[`pkgs/windows/rungs.nix`][rungs], one CI job each:
+there is one, and says where it differs. Its stages are the eleven
+lists of [`pkgs/windows/rungs.nix`][rungs], one CI job each:
 
 1. **Mes.** [stage0-pe32][stage0]: the seed assembles hex0
    ([below](#the-seed-and-hex0)), then come hex1, hex2, catm, M0, cc_x86,
@@ -131,6 +132,7 @@ there is one, and says where it differs. Its stages are the ten lists of
 10. **Stdenv.** The stdenv's compiler and linker wrappers over that
     toolchain, with the seed stdenv's shell, applets and make
     ([`pkgs/windows/stdenv`][stdenv]).
+11. **Bash.** GNU Bash 5.3, built by the stdenv ([below](#bash)).
 
 Each stage's job also builds checks that run what it built (a
 `--version`, C and C++ programs linked and run, GNU Hello on each
@@ -516,17 +518,25 @@ the seed rather than name the cache.
 ## bash
 
 Both stdenvs run busybox-w32's `sh`, which is not bash, and nixpkgs'
-`setup.sh` needs bash 5. No rung builds bash yet: a native bash, with
-no POSIX emulation layer, is designed, and its first part is the bash
-rung.
+`setup.sh` needs bash 5. The Bash stage builds GNU Bash 5.3 for x86_64
+Windows with the stdenv. It runs on msvcrt, with no Cygwin or MSYS2
+runtime under it ([`bash`][bash]).
+
+Windows has no fork. Where bash would fork and exec a program, this
+bash starts the program as a new process, with the descriptors a forked
+child would keep. A program runs with its pipes and redirections, and
+so does a `#!` script. A subshell, a command substitution or a pipeline
+holding a builtin needs a copy of the running shell, and fails with
+"fork: Function not implemented". `setup.sh` uses command substitution
+throughout, so the stdenvs keep busybox's `sh`.
 
 ## What is open
 
 What remains of the goal includes:
 
 - Packages from a pinned, unpatched nixpkgs building natively on the
-  stdenv, in CI on x64 and ARM64. nixpkgs' stdenv needs bash
-  ([above](#bash)).
+  stdenv, in CI on x64 and ARM64. nixpkgs' stdenv needs a bash that
+  runs subshells and command substitutions ([above](#bash)).
 - Every rung rebuilding to the same bytes, across rebuilds and across
   x64 and ARM64 hosts.
 - An outsider reproducing the ladder from written instructions.
@@ -537,6 +547,7 @@ The GCC 4.6.4 C++ rung fails intermittently on the ARM64 leg.
 [stage0-pe32]: https://github.com/Novavero-AI/stage0-pe32
 [`pkgs/windows`]: ../../pkgs/windows
 [audit]: ../../.github/bootstrap/process-audit.sh
+[bash]: ../../pkgs/windows/by-name/ba/bash/package.nix
 [builddir]: ../../src/Nix/Builder/BuildDir.hs
 [builder]: ../../src/Nix/Builder.hs
 [by-name]: ../../pkgs/windows/by-name
