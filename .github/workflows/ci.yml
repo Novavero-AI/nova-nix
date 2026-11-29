@@ -498,9 +498,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           cabal haddock nova-nix:lib:nova-nix 2>&1 | tee haddock.log
-          [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
           coverage=$(grep -E '^ *[0-9]+% \( *[0-9]+ / *[0-9]+\) in ' haddock.log || true)
           if [ -z "$coverage" ]; then
             echo "::error::haddock printed no coverage report to check"
@@ -600,10 +599,10 @@ jobs:
         timeout-minutes: 15
         shell: bash
         run: |
-          set -u
+          set -euo pipefail
           suite=$(cabal list-bin test:nova-nix-test)
-          "$suite"
-          status=$?
+          status=0
+          "$suite" || status=$?
           if [ "$status" -gt 128 ]; then
             echo "::error::the test suite was killed by signal $((status - 128))"
           fi
@@ -927,7 +926,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           set -m
           exe=$(cabal list-bin exe:nova-nix)
           "$exe" eval --expr 'builtins.length (builtins.genericClosure { startSet = [ { key = 0; } ]; operator = item: [ { key = item.key + 1; } ]; })' 2>interrupt.txt &
@@ -1631,7 +1630,7 @@ jobs:
       - name: mescc-tools-extra runs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           declare -A tool
           while read -r name path; do tool[$name]=$path; done < "$RUNNER_TEMP/extra.txt"
           run() { local name=$1; shift; "${tool[$name]}" "$@"; }
@@ -1664,8 +1663,9 @@ jobs:
           cd "$work" || exit 1
           hello=1aa502522f8046e4c671fcff6da0e9bb3bbac2526fd653d93a71f98dd389b6ab
 
-          got=$(run sha256sum hello.txt)
-          if [ "$got" = "$hello  hello.txt" ]; then pass "sha256sum: $got"; else fail "sha256sum printed: $got"; fi
+          code=0
+          got=$(run sha256sum hello.txt) || code=$?
+          if [ "$code" = 0 ] && [ "$got" = "$hello  hello.txt" ]; then pass "sha256sum: $got"; else fail "sha256sum exited $code and printed: $got"; fi
           printf '%s  hello.txt\n' "$hello" > hello.sha256
           expect_exit 0 sha256sum -c hello.sha256
           printf '%064d  hello.txt\n' 0 > wrong.sha256
@@ -1730,7 +1730,7 @@ jobs:
       - name: Each bin directory holds its programs
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           declare -A store
           while read -r attr path; do store[$attr]=$path; done < "$RUNNER_TEMP/links.txt"
           while read -r name path; do store[mescc-tools-extra.$name]=$path; done < "$RUNNER_TEMP/extra.txt"
@@ -1818,7 +1818,7 @@ jobs:
       - name: A failing command fails runCommand
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           log="$RUNNER_TEMP/fails.log"
           code=0
           "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/run-command.nix -A fails > /dev/null 2> "$log" || code=$?
