@@ -52,6 +52,7 @@ module Nix.Daemon.Protocol
     putHandshakeInfo,
 
     -- * Store paths
+    grammarText,
     getStorePath,
     putStorePath,
     getOptionalStorePath,

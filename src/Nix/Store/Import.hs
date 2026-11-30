@@ -1,56 +1,100 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TupleSections #-}
 
--- | Paths a store takes from elsewhere with what they claim of themselves
--- already stated: a NAR with its path's info ('importNar'), or a text with
--- the references it names ('addTextToStore'), each held to upstream's
--- checks before it becomes valid, and refused in upstream's words.
+-- | Paths a store takes from elsewhere: a NAR with what its path claims of
+-- itself ('importNar'), a dump made into the path its content address
+-- makes ('beginDumpAdd'), or a text with the references it names
+-- ('addTextToStore'), each held to upstream's checks before it becomes
+-- valid, and refused in upstream's words.
 --
 -- A NAR is taken when one of the caller's keys signed its path's info, or
 -- when its content address and references make exactly its path, which
 -- its bytes then have to reproduce.  Its hash and size are held to the
--- bytes that arrive.  A derivation, by either route, is taken only when
--- each of its outputs is the path its inputs make ('checkDerivationOutputs').
+-- bytes that arrive.  A derivation, by any route, is taken only when each
+-- of its outputs is the path its inputs make ('checkDerivationOutputs').
+--
+-- A NAR and a dump arrive a chunk at a time, each step taking the next
+-- chunk, so a daemon can feed them as its client sends them.  What they
+-- write goes to a staging directory in the store until it has been
+-- checked, and is moved to its path under the path's lock, so giving
+-- one up never touches a store path.
 module Nix.Store.Import
   ( -- * Importing a NAR
     SignatureRequirement (..),
+    AdmittedNar,
+    admitNar,
+    NarImportStart (..),
+    NarImport,
+    beginNarImport,
+    NarImportStep (..),
+    feedNarImport,
+    endNarImport,
+    abandonNarImport,
     importNar,
+
+    -- * Adding a dump
+    DumpAdd,
+    beginDumpAdd,
+    feedDumpAdd,
+    EndedDump,
+    endDumpAdd,
+    endedDumpPath,
+    placeDump,
+    abandonDumpAdd,
 
     -- * Adding a text
     addTextToStore,
 
     -- * The checks
+    AddressedPath (..),
     addressMakesPath,
     checkDerivationOutputs,
+
+    -- * Writing a path (exposed for testing)
+    replacePath,
   )
 where
 
-import Control.Exception (IOException, displayException, onException, try)
-import Control.Monad (unless, when)
+import Control.Exception (IOException, catch, displayException, finally, mask, onException, try, tryJust)
+import Control.Monad (guard, unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT, gets, modify')
+import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
+import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Word (Word64)
+import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, inputAddressedModulo)
-import Nix.Hash (FileIngestionMethod (..), bytesToHexText, hexToBytes, makeFixedOutputPath, makeStorePath, makeTextPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest, unknownHashAlgo)
 import Nix.Logger (logWarning)
-import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), PathRegistration (..), Store (..), UpstreamHazard (..), canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, newNarUnpackSink, registerPath, registrationFor, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store.Access (DirAccess (OwnerAccess), createDirectoryWith)
+import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Path (StoreDir, StorePath (spName), badStorePathText, defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
+import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
 import Nix.Substituter (checkContentAddress)
 import qualified NovaCache.Hash as Hash
+import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
+import Numeric (showHex)
 import qualified System.Directory as Dir
+import System.FilePath ((</>))
+import System.IO (Handle, hClose)
+import System.IO.Error (ioeGetErrorString, isAlreadyExistsError, isUserError)
+import qualified System.OsPath as OP
+import System.Random (randomIO)
 
 -- ---------------------------------------------------------------------------
 -- Importing a NAR
@@ -66,72 +110,442 @@ data SignatureRequirement
     -- trusts that asks it not to check.
     SignaturesNotRequired
 
--- | Import a path from its NAR, given what the path claims of itself as
--- a registration: its NAR hash and size, its references and deriver, its
--- content address, its signatures and whether it is ultimately trusted.
--- Upstream's local store adds a path it is handed a NAR for the same way.
---
--- A path that must be signed and is neither signed by one of the keys nor
--- content-addressed is refused before anything is read.  A stated
--- address that does not make the path is warned of there, when
--- signatures are required, and again when it is refused, as upstream
--- warns of it.  A path already valid is left as it is and the source is
--- not read.  Otherwise, under the path's lock and with the path still not
--- valid, the NAR is unpacked at the path from the source, a chunk at a
--- time, up to its root node's close, and no chunk is pulled after that
--- close: upstream's daemon reads an imported NAR the same way and leaves
--- what follows it to the stream it came on, which drains the rest of a
--- frame or skips to the claimed size.  Bytes of the last chunk past the
--- close are not the archive's, so a caller that needs them gives a
--- source that ends where they begin.  Then the archive's hash and size,
--- over the bytes read to that close, are held to the claim, the tree
--- as it lies on disk to the hash, the tree to the address it states, the
--- address to the path, and a derivation to its outputs.  A refusal
--- removes the tree.  What passes is registered as the claim states it.  A
--- store upstream Nix's database may also manage is refused before
--- anything is read ("Nix.Store.Upstream").
-importNar :: Store -> SignatureRequirement -> PathRegistration -> IO BS.ByteString -> IO (Either Text ())
-importNar store requirement claim source = runExceptT $ do
+-- | A path admitted to be imported from its NAR: the store, what the path
+-- claims of itself, and the NAR hash it claims.
+data AdmittedNar = AdmittedNar !Store !PathRegistration !Hash.NixHash
+
+-- | Admit a path to be imported from its NAR, given what it claims of
+-- itself as a registration: its NAR hash and size, its references and
+-- deriver, its content address, its signatures and whether it is
+-- ultimately trusted.  Nothing is read yet.  Where signatures are
+-- required, the path's signatures are counted as upstream's store counts
+-- them for one it is handed a NAR for: a path whose stated address makes
+-- it needs none; an address that makes another path is warned of, as
+-- upstream warns each time it tests one ('notContentAddressed'), and the
+-- path needs a signature; an address that makes no path is refused
+-- ('MakesNoPath'); and a path neither content-addressed nor signed by one
+-- of the keys is refused.  A store
+-- upstream Nix's database may also manage is refused
+-- ("Nix.Store.Upstream").
+admitNar :: Store -> SignatureRequirement -> PathRegistration -> IO (Either Text AdmittedNar)
+admitNar store requirement claim = runExceptT $ do
   narHash <- liftEither (claimedNarHash claim)
-  when (requiresSignature requirement && maybe False (not . addressMakesPath sp (prReferences claim)) (prContentAddress claim)) $
-    liftIO (logWarning (stLogger store) (notContentAddressed sp))
-  unless (trusted requirement claim narHash) $
-    throwError ("cannot add path '" <> logical <> "' because it lacks a signature by a trusted key")
+  case requirement of
+    SignaturesNotRequired -> pure ()
+    RequireSignature keys -> case addressMakesPath sp (prReferences claim) <$> prContentAddress claim of
+      Just MakesItsPath -> pure ()
+      Just (MakesNoPath refusal) -> throwError refusal
+      Just MakesAnotherPath -> liftIO (logWarning (stLogger store) (notContentAddressed sp)) >> signedOrRefused keys narHash
+      Nothing -> signedOrRefused keys narHash
   refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
   traverse_ throwError refusal
-  ExceptT $ withPathLock (stLogger store) dir sp $ \_ -> do
-    valid <- isValid store sp
-    if valid then pure (Right ()) else replacing dest (restoreAndCheck narHash)
+  pure (AdmittedNar store claim narHash)
   where
     sp = prPath claim
-    dir = stDir store
-    dest = storePathToFilePath dir sp
-    logical = storePathToText defaultStoreDir sp
-    caseHack = volumeCaseHack (stCaseSensitivity store)
-    restoreAndCheck narHash = do
-      sink <- liftIO (newNarUnpackSink (stCaseSensitivity store) dest)
-      (digest, size) <- withExceptT streamFailure (ExceptT (sinkNarStream AtRootClose sink source))
-      liftEither (heldToClaim narHash digest size)
-      ExceptT (finishNarUnpack sink)
-      liftIO (canonicalizeMetadata dest)
-      onDisk <- liftIO (ExecBit.narHashOfPath caseHack dest)
-      liftEither (heldToClaim narHash onDisk size)
-      for_ (prContentAddress claim) (ExceptT . checkContentAddress caseHack defaultStoreDir sp dest)
-      ExceptT (registrable store claim)
-      liftIO (registerPath (stDB store) claim)
-    streamFailure failure = case failure of
-      NarStreamRefused reason -> reason
-      NarStreamMalformed reason -> reason
-    heldToClaim narHash got size = checkNarClaim logical narHash (toInteger (prNarSize claim)) got (toInteger size)
+    signedOrRefused :: [Signing.PublicKey] -> Hash.NixHash -> ExceptT Text IO ()
+    signedOrRefused keys narHash =
+      unless (signedByOneOf keys claim narHash) $
+        throwError ("cannot add path '" <> storePathToText defaultStoreDir sp <> "' because it lacks a signature by a trusted key")
 
--- | Run a write of a path that leaves it only when it succeeds: what was
--- at the path is cleared first, and the path is cleared again on a
--- refusal or an exception.
-replacing :: FilePath -> ExceptT Text IO () -> IO (Either Text ())
-replacing dest write = do
+-- | How an import begins.
+data NarImportStart
+  = -- | The path is valid already, so its NAR is not read.
+    NarAlreadyValid
+  | -- | Its NAR is to be read.
+    NarImportBegun !NarImport
+
+-- | A NAR being imported: the path admitted, the staging directory its
+-- tree is unpacked in, and the archive read so far.
+data NarImport = NarImport !AdmittedNar !Staging !NarUnpackSink !NarFeed
+
+-- | Begin importing an admitted path.  One already valid is left as it is.
+-- For another, a staging directory is made in the store, where the NAR is
+-- unpacked as it arrives ('feedNarImport'), so nothing is written at the
+-- path until the archive has been held to the claim.  The import begun
+-- holds that directory until it ends or is given up
+-- ('abandonNarImport'), so a caller begins it with asynchronous
+-- exceptions masked, as 'importNar' does.
+beginNarImport :: AdmittedNar -> IO NarImportStart
+beginNarImport admitted@(AdmittedNar store claim _) = do
+  valid <- isValid store (prPath claim)
+  if valid
+    then pure NarAlreadyValid
+    else do
+      staging <- createStaging (stDir store)
+      sink <- newNarUnpackSink (stCaseSensitivity store) (stagedTree staging) `onException` removeStaging staging
+      pure (NarImportBegun (NarImport admitted staging sink (startNarFeed AtRootClose)))
+
+-- | What feeding an import a chunk comes to.
+data NarImportStep
+  = -- | Its archive goes on, and is fed next here.
+    NarImportGoesOn !NarImport
+  | -- | The path is valid: registered from the archive, or by another
+    -- writer while the archive was read.
+    NarImported
+
+-- | Feed an import the next chunk of its NAR.  The archive is unpacked up
+-- to its root node's close, and the bytes of the chunk past that close
+-- are not the archive's: upstream's daemon reads an imported NAR the same
+-- way and leaves what follows it to the stream it came on, which drains
+-- the rest of a frame or skips to the claimed size.  Once the archive
+-- ends ('settleNar'), or is refused, the staging directory is gone; an
+-- exception removes it too.
+feedNarImport :: NarImport -> BS.ByteString -> IO (Either Text NarImportStep)
+feedNarImport begun@(NarImport admitted staging sink feed) chunk =
+  stepped `onException` abandonNarImport begun
+  where
+    stepped =
+      feedNar sink feed chunk >>= \case
+        Left failure -> Left (streamFailure failure) <$ removeStaging staging
+        Right (NarGoesOn next) -> pure (Right (NarImportGoesOn (NarImport admitted staging sink next)))
+        Right (NarEnded digest size _) -> (NarImported <$) <$> (settleNar admitted staging sink digest size `finally` removeStaging staging)
+
+-- | Tell an import that its NAR's bytes ended: an archive that had not
+-- ended by then is refused as the truncated archive it is.  The staging
+-- directory is gone after, however it ends.
+endNarImport :: NarImport -> IO (Either Text ())
+endNarImport begun@(NarImport admitted staging sink feed) =
+  ended `onException` abandonNarImport begun
+  where
+    ended =
+      endNar sink feed >>= \case
+        Left failure -> Left (streamFailure failure) <$ removeStaging staging
+        Right (digest, size) -> settleNar admitted staging sink digest size `finally` removeStaging staging
+
+-- | Give up an import, removing what it unpacked.  It releases what the
+-- import held from its beginning, the same at every step, and never
+-- touches the path itself, so it may be called on the import as it began,
+-- and after the import has ended.
+abandonNarImport :: NarImport -> IO ()
+abandonNarImport (NarImport _ staging sink _) = abortNarUnpack sink >> removeStaging staging
+
+-- | Make a path valid from its archive, read and unpacked in a staging
+-- directory: the archive's hash and size, over the bytes read to its root
+-- node's close, are held to the claim, and then, under the path's lock
+-- and with the path still not valid, the tree is moved to the path, the
+-- links it records made there, its metadata made canonical, and the tree
+-- as it lies there held to the hash, the tree to the address it states,
+-- the address to the path, and a derivation to its outputs.  A refusal
+-- removes the tree.  What passes is registered as the claim states it.
+settleNar :: AdmittedNar -> Staging -> NarUnpackSink -> Hash.NixHash -> Int -> IO (Either Text ())
+settleNar (AdmittedNar store claim narHash) staging sink digest size = runExceptT $ do
+  liftEither (heldToClaim digest)
+  links <- ExceptT (closeNarUnpack sink)
+  ExceptT $ placeStaged store sp staging (Just links) $ \dest -> do
+    liftIO (canonicalizeMetadata dest)
+    onDisk <- liftIO (ExecBit.narHashOfPath caseHack dest)
+    liftEither (heldToClaim onDisk)
+    for_ (prContentAddress claim) (ExceptT . checkContentAddress caseHack defaultStoreDir sp dest)
+    ExceptT (registrable store claim)
+    ExceptT (registered store claim)
+  where
+    sp = prPath claim
+    caseHack = volumeCaseHack (stCaseSensitivity store)
+    heldToClaim got = checkNarClaim (storePathToText defaultStoreDir sp) narHash (toInteger (prNarSize claim)) got (toInteger size)
+
+-- | Import a path from its NAR, pulled from a chunk source, as upstream's
+-- local store adds a path it is handed a NAR for: the path is admitted
+-- ('admitNar'), a path already valid is left as it is with the source not
+-- read, and otherwise the NAR is read up to its root node's close
+-- ('feedNarImport') and the path made valid from it ('settleNar').  No
+-- chunk is pulled after that close, so a caller that needs the bytes of
+-- the last chunk past it gives a source that ends where they begin.  The
+-- import is given up on an exception from its beginning on.
+importNar :: Store -> SignatureRequirement -> PathRegistration -> IO BS.ByteString -> IO (Either Text ())
+importNar store requirement claim source = runExceptT $ do
+  admitted <- ExceptT (admitNar store requirement claim)
+  ExceptT $ mask $ \restore ->
+    beginNarImport admitted >>= \case
+      NarAlreadyValid -> pure (Right ())
+      NarImportBegun begun -> restore (pumped begun) `onException` abandonNarImport begun
+  where
+    pumped begun =
+      source >>= feedNarImport begun >>= \case
+        Left reason -> pure (Left reason)
+        Right (NarImportGoesOn next) -> pumped next
+        Right NarImported -> pure (Right ())
+
+-- | What a refused archive is refused with.
+streamFailure :: NarStreamFailure -> Text
+streamFailure failure = case failure of
+  NarStreamRefused reason -> reason
+  NarStreamMalformed reason -> reason
+
+-- ---------------------------------------------------------------------------
+-- Adding a dump
+-- ---------------------------------------------------------------------------
+
+-- | A dump being added as the path its content address makes: what the
+-- path is made from, the staging directory its contents are written in,
+-- how its bytes are being taken, and their hash so far under the
+-- address's algorithm.
+data DumpAdd = DumpAdd
+  { daStore :: !Store,
+    daName :: !Text,
+    daMethod :: !ContentAddressMethod,
+    daAlgo :: !Text,
+    daReferences :: !(Set StorePath),
+    daStaging :: !Staging,
+    daReading :: !DumpReading,
+    daHash :: !IncrementalHash
+  }
+
+-- | How a dump's bytes are being taken.
+data DumpReading
+  = -- | A NAR, unpacked as it arrives.
+    ReadingArchive !NarUnpackSink !NarFeed
+  | -- | A NAR whose root node has closed, with its SHA-256; no byte may
+    -- follow.
+    ArchiveRead !NarUnpackSink !Hash.NixHash
+  | -- | A file's contents, written as they arrive.
+    ReadingFile !Handle
+
+-- | Begin adding a dump, given the name, the method and the algorithm of
+-- the content address its path is made from, and the paths it refers to,
+-- as upstream's store adds a dump a client sends: a NAR for the
+-- recursive method, and a file's contents for the flat and text methods.
+-- What the address cannot make is refused before anything is read
+-- ('addressAdmits').  A store upstream Nix's database may also manage is
+-- refused too ("Nix.Store.Upstream").  Otherwise a staging directory is
+-- made in the store, where the dump is written as it arrives
+-- ('feedDumpAdd').  The add begun holds that directory until it ends or
+-- is given up ('abandonDumpAdd'), so a caller begins it with asynchronous
+-- exceptions masked.
+beginDumpAdd :: Store -> Text -> ContentAddressMethod -> Text -> Set StorePath -> IO (Either Text DumpAdd)
+beginDumpAdd store name method algo refs = runExceptT $ do
+  hashing <- maybe (throwError (unknownHashAlgo algo)) pure (hashInitWithAlgo algo)
+  liftEither (addressAdmits name method algo refs)
+  refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
+  traverse_ throwError refusal
+  liftIO $ do
+    staging <- createStaging (stDir store)
+    reading <- startReading staging `onException` removeStaging staging
+    pure (DumpAdd store name method algo refs staging reading hashing)
+  where
+    startReading staging = case method of
+      FixedMethod NarIngestion -> (\sink -> ReadingArchive sink (startNarFeed AtRootClose)) <$> newNarUnpackSink (stCaseSensitivity store) (stagedTree staging)
+      FixedMethod FlatIngestion -> ReadingFile <$> (OP.encodeFS (stagedTree staging) >>= openNewBinaryFile)
+      TextMethod -> ReadingFile <$> (OP.encodeFS (stagedTree staging) >>= openNewBinaryFile)
+
+-- | Whether a content address can make a path with these references, or
+-- why not.  Only a NAR's SHA-256 address may come with references, as
+-- upstream makes a path from an address, and the others are refused in
+-- its words.  A text's path is made from its SHA-256 alone, and upstream
+-- has no words for another algorithm: its store stops on an assertion.
+addressAdmits :: Text -> ContentAddressMethod -> Text -> Set StorePath -> Either Text ()
+addressAdmits name method algo refs = case method of
+  TextMethod
+    | algo /= sha256Algo -> Left ("cannot add '" <> name <> "' as a text hashed with " <> algo <> ": a text's content address is its " <> sha256Algo <> " hash")
+  FixedMethod ingestion
+    | not (Set.null refs) && not (ingestion == NarIngestion && algo == sha256Algo) ->
+        Left (fixedReferencesRefusal name)
+  _ -> Right ()
+
+-- | Upstream's refusal to make a path, of the name given, from a fixed
+-- content address other than a NAR's SHA-256 that comes with references.
+fixedReferencesRefusal :: Text -> Text
+fixedReferencesRefusal name =
+  "fixed output derivation '"
+    <> name
+    <> "' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+
+-- | Write the next chunk of a dump, an empty chunk writing nothing: the
+-- dump's end is 'endDumpAdd'.  A NAR is unpacked up to its root node's
+-- close, and a byte after that close is refused, as a dump is all
+-- archive.  Once a chunk is refused the staging directory is gone; an
+-- exception removes it too.
+feedDumpAdd :: DumpAdd -> BS.ByteString -> IO (Either Text DumpAdd)
+feedDumpAdd add chunk
+  | BS.null chunk = pure (Right add)
+  | otherwise = (fmap (\reading -> add {daReading = reading, daHash = hashUpdateChunk (daHash add) chunk}) <$> taken) `onException` abandonDumpAdd add
+  where
+    taken = case daReading add of
+      ReadingArchive sink feed ->
+        feedNar sink feed chunk >>= \case
+          Left failure -> Left (streamFailure failure) <$ removeStaging (daStaging add)
+          Right (NarGoesOn next) -> pure (Right (ReadingArchive sink next))
+          Right (NarEnded digest _ after)
+            | BS.null after -> pure (Right (ArchiveRead sink digest))
+            | otherwise -> trailing
+      ArchiveRead {} -> trailing
+      ReadingFile handle -> Right (ReadingFile handle) <$ BS.hPut handle chunk
+    trailing = Left trailingBytesRefusal <$ abandonDumpAdd add
+
+-- | The refusal of a dump that goes on past its archive's end, in the
+-- words nova-cache's parser refuses an archive's trailing bytes with.
+trailingBytesRefusal :: Text
+trailingBytesRefusal = "trailing bytes after NAR root node"
+
+-- | A dump read to its end: the add, the path its address makes, the
+-- address, and for a NAR what was read of it.
+data EndedDump = EndedDump !DumpAdd !StorePath !ContentAddress !(Maybe ReadArchive)
+
+-- | A dump's archive as it was read: its SHA-256, and the links it
+-- records, which are made once its tree lies at its path.
+data ReadArchive = ReadArchive !Hash.NixHash !NarLinks
+
+-- | The path an ended dump's address makes.
+endedDumpPath :: EndedDump -> StorePath
+endedDumpPath (EndedDump _ sp _ _) = sp
+
+-- | End a dump: a NAR must have ended with its bytes, every node of it
+-- closed, and a file is closed.  The path its address makes is worked
+-- out from its hash, a name the store cannot hold refused in upstream's
+-- words.  A refusal or an exception removes the staging directory.
+endDumpAdd :: DumpAdd -> IO (Either Text EndedDump)
+endDumpAdd add = (runExceptT ending >>= either (\reason -> Left reason <$ abandonDumpAdd add) (pure . Right)) `onException` abandonDumpAdd add
+  where
+    ending = do
+      archive <- case daReading add of
+        ReadingArchive sink feed -> do
+          (digest, _) <- withExceptT streamFailure (ExceptT (endNar sink feed))
+          Just . ReadArchive digest <$> ExceptT (closeNarUnpack sink)
+        ArchiveRead sink digest -> Just . ReadArchive digest <$> ExceptT (closeNarUnpack sink)
+        ReadingFile handle -> Nothing <$ liftIO (hClose handle)
+      let digest = hashFinalizeBytes (daHash add)
+      sp <- liftEither (first badStorePathText (dumpPath add digest))
+      address <- maybe (throwError (unknownHashAlgo (daAlgo add))) pure (contentAddressFromParts (daMethod add) (daAlgo add) digest)
+      pure (EndedDump add sp address archive)
+
+-- | The path a dump's address makes, given the dump's hash.
+dumpPath :: DumpAdd -> BS.ByteString -> Either BadStorePath StorePath
+dumpPath add digest = case daMethod add of
+  TextMethod -> makeTextPath name digest (Set.toAscList (daReferences add))
+  FixedMethod NarIngestion
+    | daAlgo add == sha256Algo -> makeSourcePath name digest (daReferences add)
+  FixedMethod ingestion -> makeFixedOutputPath name (daAlgo add) ingestion digest
+  where
+    name = daName add
+
+-- | Make an ended dump's path valid, under the path's lock, unless it is
+-- valid by then: the contents are moved to the path, the links a NAR
+-- records made there, their metadata made canonical, and the path
+-- registered with its NAR hash and size, the references given and its
+-- content address, as upstream registers a dump it adds.  A NAR is held
+-- to the hash it was read with once it lies at the path, since the
+-- volume decides the final spelling of every name, and a derivation to
+-- its outputs; a refusal removes it.  The staging directory is gone
+-- after, however it ends.
+placeDump :: EndedDump -> IO (Either Text ())
+placeDump (EndedDump add sp address archive) =
+  placeStaged store sp (daStaging add) ((\(ReadArchive _ links) -> links) <$> archive) settle `finally` removeStaging (daStaging add)
+  where
+    store = daStore add
+    settle dest = do
+      liftIO (canonicalizeMetadata dest)
+      (narHash, narSize) <- liftIO (narOfPath (volumeCaseHack (stCaseSensitivity store)) dest)
+      for_ archive $ \(ReadArchive digest _) ->
+        unless (narHash == digest) $
+          throwError (storePathToText defaultStoreDir sp <> ": the unpacked tree does not serialise to the NAR it was unpacked from")
+      let registration = PathRegistration sp (Hash.formatNixHash narHash) narSize Nothing (Set.toAscList (daReferences add)) NotUltimate Set.empty (Just address)
+      ExceptT (registrable store registration)
+      ExceptT (registered store registration)
+
+-- | Give up adding a dump, removing what was written of it.  It releases
+-- what the add held from its beginning, the same at every step, so it may
+-- be called on the add as it began, and after the add has ended.
+abandonDumpAdd :: DumpAdd -> IO ()
+abandonDumpAdd add = closeReading (daReading add) >> removeStaging (daStaging add)
+  where
+    closeReading = \case
+      ReadingArchive sink _ -> abortNarUnpack sink
+      ArchiveRead sink _ -> abortNarUnpack sink
+      -- The file is about to be removed, so a failure to flush what was
+      -- written to it is no failure of the add; closing is what lets
+      -- Windows remove it.
+      ReadingFile handle -> hClose handle `catch` \(_ :: IOException) -> pure ()
+
+-- | The SHA-256 and size of a path's NAR, read as it streams.
+narOfPath :: NAR.CaseHack -> FilePath -> IO (Hash.NixHash, Int)
+narOfPath caseHack path = ExecBit.withNarSource caseHack path (absorb Hash.hashInit 0)
+  where
+    absorb !hashing !size pull = do
+      chunk <- pull
+      if BS.null chunk
+        then pure (Hash.hashFinalize hashing, size)
+        else absorb (Hash.hashUpdate hashing chunk) (size + BS.length chunk) pull
+
+-- ---------------------------------------------------------------------------
+-- Staging
+-- ---------------------------------------------------------------------------
+
+-- | A directory in the store that a path's contents are written in before
+-- they are moved to the path ('stagedTree'), so a path is never seen
+-- half written and what a refusal leaves is not at a store path.  Its
+-- name, upstream's prefix for its own and a random number, is no store
+-- path's, so a collection sweeps one a stopped process left.
+newtype Staging = Staging FilePath
+
+-- | The prefix of a staging directory's name: upstream's for the
+-- directories its store stages a path in.
+stagingPrefix :: FilePath
+stagingPrefix = "tmp-"
+
+-- | Make a staging directory in the store, open to the user nova-nix
+-- runs as alone, under a name nothing else has.
+createStaging :: StoreDir -> IO Staging
+createStaging dir = do
+  number <- randomIO :: IO Word64
+  let path = unStoreDir dir </> stagingPrefix <> showHex number ""
+  created <- tryJust (guard . isAlreadyExistsError) (createDirectoryWith OwnerAccess path)
+  either (const (createStaging dir)) (const (pure (Staging path))) created
+
+-- | Where in a staging directory the contents are written.
+stagedTree :: Staging -> FilePath
+stagedTree (Staging dir) = dir </> "x"
+
+-- | Remove a staging directory and what is left in it.
+removeStaging :: Staging -> IO ()
+removeStaging (Staging dir) = Dir.removePathForcibly dir
+
+-- | Move staged contents to their path and register them there, under the
+-- path's lock: a path valid by then is left as it is, and otherwise the
+-- contents are moved to the path, with the links an archive they were
+-- unpacked from records made there ('moveNarUnpack'), and the path given
+-- to the registration ('replacePath').
+placeStaged :: Store -> StorePath -> Staging -> Maybe NarLinks -> (FilePath -> ExceptT Text IO ()) -> IO (Either Text ())
+placeStaged store sp staging archived register =
+  withPathLock (stLogger store) (stDir store) sp $ \_ -> do
+    valid <- isValid store sp
+    if valid then pure (Right ()) else replacePath store sp (moved >> register dest)
+  where
+    dest = storePathToFilePath (stDir store) sp
+    moved = case archived of
+      Nothing -> liftIO (moveOutput (stagedTree staging) dest)
+      Just links -> ExceptT (moveNarUnpack (stagedTree staging) dest links)
+
+-- | Run a write of a path that registers it, the caller holding the
+-- path's lock, leaving what it wrote only where the path ends valid: what
+-- was at the path is cleared first, and cleared again on a refusal, or on
+-- an exception unless the path is valid by then.  An asynchronous
+-- exception that arrives while the registration commits is raised once it
+-- has committed, as the database's transaction masks its commit, so the
+-- path is valid and its tree stays.  Where its validity cannot be read
+-- the tree stays too: a tree at a path that is not valid is garbage a
+-- collection removes, and one removed from a valid path is a store that
+-- no longer holds what its database says.
+replacePath :: Store -> StorePath -> ExceptT Text IO () -> IO (Either Text ())
+replacePath store sp write = do
   Dir.removePathForcibly dest
-  outcome <- runExceptT write `onException` Dir.removePathForcibly dest
+  outcome <- runExceptT write `onException` clearUnlessValid
   either (\reason -> Left reason <$ Dir.removePathForcibly dest) (pure . Right) outcome
+  where
+    dest = storePathToFilePath (stDir store) sp
+    clearUnlessValid =
+      try (isValid store sp) >>= \case
+        Right False -> Dir.removePathForcibly dest
+        Right True -> pure ()
+        Left (_ :: SQLError) -> pure ()
+
+-- | Register a path, refused in upstream's words where the database
+-- refuses it: a reference that is not valid, or a derivation that does
+-- not parse, which it raises as a user error.
+registered :: Store -> PathRegistration -> IO (Either Text ())
+registered store registration = tryJust refusal (registerPath (stDB store) registration)
+  where
+    refusal err
+      | isUserError err = Just (T.pack (ioeGetErrorString err))
+      | otherwise = Nothing
 
 -- | The NAR hash a claim states, which must be a SHA-256 hash in the
 -- store's spelling.
@@ -139,21 +553,11 @@ claimedNarHash :: PathRegistration -> Either Text Hash.NixHash
 claimedNarHash claim =
   either (const (Left ("cannot add path '" <> storePathToText defaultStoreDir (prPath claim) <> "': its NAR hash '" <> prNarHash claim <> "' is not a SHA-256 hash in nix-base32"))) Right (Hash.parseNixHash (prNarHash claim))
 
--- | Whether a requirement asks for a signature at all.
-requiresSignature :: SignatureRequirement -> Bool
-requiresSignature (RequireSignature _) = True
-requiresSignature SignaturesNotRequired = False
-
--- | Whether a claim may be imported as far as its signatures go, as
--- upstream counts a path's signatures: a path whose content address
--- makes it needs none, and any other needs one a key given verifies over
--- its fingerprint.
-trusted :: SignatureRequirement -> PathRegistration -> Hash.NixHash -> Bool
-trusted requirement claim narHash = case requirement of
-  SignaturesNotRequired -> True
-  RequireSignature keys ->
-    maybe False (addressMakesPath (prPath claim) (prReferences claim)) (prContentAddress claim)
-      || any (\sig -> any (\key -> either (const False) (Signing.verify key fingerprinted) (TE.decodeUtf8' (renderSignature sig))) keys) (Set.toList (prSignatures claim))
+-- | Whether one of the keys given verifies one of a claim's signatures
+-- over its fingerprint, given the NAR hash it claims.
+signedByOneOf :: [Signing.PublicKey] -> PathRegistration -> Hash.NixHash -> Bool
+signedByOneOf keys claim narHash =
+  any (\sig -> any (\key -> either (const False) (Signing.verify key fingerprinted) (TE.decodeUtf8' (renderSignature sig))) keys) (Set.toList (prSignatures claim))
   where
     -- The fields a path's fingerprint is made of, which is what its
     -- signatures sign; a narinfo's transport fields, which no signature
@@ -174,14 +578,15 @@ trusted requirement claim narHash = case requirement of
         }
 
 -- | Whether a claim may be registered as it lies on disk: its content
--- address, if it states one, makes its path, or upstream's warning and
--- refusal, and a derivation's outputs are the paths its inputs make.
+-- address, if it states one, makes its path, or upstream's refusal, with
+-- its warning where the address makes another path; and a derivation's
+-- outputs are the paths its inputs make.
 registrable :: Store -> PathRegistration -> IO (Either Text ())
-registrable store claim = case prContentAddress claim of
-  Just address
-    | not (addressMakesPath sp (prReferences claim) address) -> do
-        logWarning (stLogger store) (notContentAddressed sp)
-        pure (Left ("cannot add path '" <> logical <> "' to the Nix store because it claims to be content-addressed but isn't"))
+registrable store claim = case addressMakesPath sp (prReferences claim) <$> prContentAddress claim of
+  Just (MakesNoPath refusal) -> pure (Left refusal)
+  Just MakesAnotherPath -> do
+    logWarning (stLogger store) (notContentAddressed sp)
+    pure (Left ("cannot add path '" <> logical <> "' to the Nix store because it claims to be content-addressed but isn't"))
   _
     | isDerivation sp -> either (pure . Left) (checkDerivationOutputs dir sp) =<< readDerivationAt dir sp
     | otherwise -> pure (Right ())
@@ -196,18 +601,36 @@ registrable store claim = case prContentAddress claim of
 notContentAddressed :: StorePath -> Text
 notContentAddressed sp = "path '" <> storePathToText defaultStoreDir sp <> "' claims to be content-addressed but isn't"
 
--- | Whether a content address and the references it is stated with make
--- exactly a path, as upstream makes a path from a content address: a
--- text by its SHA-256 with its references; a NAR by its SHA-256 as a
--- @source@ path with its references, and @self@ when it references
--- itself; any other fixed address with no references at all.
-addressMakesPath :: StorePath -> [StorePath] -> ContentAddress -> Bool
+-- | What a content address and the references it is stated with make of
+-- the path they are stated for ('addressMakesPath').
+data AddressedPath
+  = -- | Exactly the path.
+    MakesItsPath
+  | -- | Another path.
+    MakesAnotherPath
+  | -- | No path: a fixed address other than a NAR's SHA-256 with
+    -- references, its own path among them or not, refused in upstream's
+    -- words as upstream refuses to make a path from it.
+    MakesNoPath !Text
+  deriving (Eq, Show)
+
+-- | What a content address and the references it is stated with make of
+-- a path, as upstream makes a path from a content address: a text by its
+-- SHA-256 with its references; a NAR by its SHA-256 as a @source@ path
+-- with its references, and @self@ when it references itself; any other
+-- fixed address only with no references at all.
+addressMakesPath :: StorePath -> [StorePath] -> ContentAddress -> AddressedPath
 addressMakesPath sp refs address = case caMethod address of
-  TextMethod -> caAlgo address == sha256Algo && makeTextPath name digest refs == Right sp
+  TextMethod -> madeIf (caAlgo address == sha256Algo && makeTextPath name digest refs == Right sp)
   FixedMethod NarIngestion
-    | caAlgo address == sha256Algo -> makeStorePath defaultStoreDir sourceType digest name == Right sp
-  FixedMethod method -> null others && not self && makeFixedOutputPath name (caAlgo address) method digest == Right sp
+    | caAlgo address == sha256Algo -> madeIf (makeStorePath defaultStoreDir sourceType digest name == Right sp)
+  FixedMethod method
+    | not (null refs) -> MakesNoPath (fixedReferencesRefusal name)
+    | otherwise -> madeIf (makeFixedOutputPath name (caAlgo address) method digest == Right sp)
   where
+    madeIf made
+      | made = MakesItsPath
+      | otherwise = MakesAnotherPath
     name = spName sp
     digest = caDigest address
     self = sp `elem` refs
@@ -237,7 +660,7 @@ addTextToStore store name contents refs = runExceptT $ do
     valid <- isValid store sp
     if valid
       then pure (Right ())
-      else replacing dest $ do
+      else replacePath store sp $ do
         liftIO (BS.writeFile dest contents)
         liftIO (canonicalizeMetadata dest)
         when (isDerivation sp) $ do

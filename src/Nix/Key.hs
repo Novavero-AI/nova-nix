@@ -1,5 +1,6 @@
 -- | Signing keys as upstream spells, reads and makes them, for
--- @key generate-secret@ and @key convert-secret-to-public@.
+-- @key generate-secret@ and @key convert-secret-to-public@, and the
+-- public keys a store trusts.
 --
 -- A key, like a signature, is spelled as a name, a colon and the base64 of
 -- its bytes ('parseColonBase64').  An Ed25519 secret key is 64 bytes: the
@@ -23,6 +24,7 @@ module Nix.Key
     KeyRefusal (..),
     keyRefusalMessage,
     parseSecretKey,
+    parsePublicKey,
     generateSecretKey,
     renderSecretKey,
     renderPublicKey,
@@ -128,6 +130,8 @@ data KeyRefusal
     KeyUnreadable !ColonBase64Refusal
   | -- | Its bytes are not 64.
     SecretKeyNotValid
+  | -- | A public key's bytes are not 32.
+    PublicKeyNotValid
   deriving (Eq, Show)
 
 -- | A refused secret key as upstream's command reports it on standard
@@ -149,6 +153,7 @@ keyRefusalMessage refusal = case refusal of
         indentation <> errorPrefix <> unreadableMessage unreadable
       ]
   SecretKeyNotValid -> errorPrefix <> "secret key is not valid"
+  PublicKeyNotValid -> errorPrefix <> "public key is not valid"
   where
     indentation = BS.replicate (BS.length errorPrefix) spaceByte
     unreadableMessage unreadable = case unreadable of
@@ -179,6 +184,15 @@ parseSecretKey spelled = do
   if BS.length bytes == ed25519SecretKeyBytes
     then Right (SecretKey name bytes)
     else Left SecretKeyNotValid
+
+-- | A public key's name and bytes from its spelling, as upstream reads
+-- one: 'parseColonBase64', then 32 bytes.
+parsePublicKey :: ByteString -> Either KeyRefusal (ByteString, ByteString)
+parsePublicKey spelled = do
+  (name, bytes) <- first KeyUnreadable (parseColonBase64 spelled)
+  if BS.length bytes == ed25519PublicKeyBytes
+    then Right (name, bytes)
+    else Left PublicKeyNotValid
 
 -- | A new secret key with the given name: a seed from the system's source
 -- of randomness and the public key of that seed, as libsodium's

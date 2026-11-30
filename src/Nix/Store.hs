@@ -1,4 +1,6 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE ExistentialQuantification #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | The Nix store: content-addressed, immutable package storage.
@@ -78,9 +80,17 @@ module Nix.Store
     newNarUnpackSink,
     sinkNarEvent,
     finishNarUnpack,
+    NarLinks,
+    closeNarUnpack,
+    moveNarUnpack,
     abortNarUnpack,
     NarStreamFailure (..),
     ArchiveEnd (..),
+    NarFeed,
+    NarFed (..),
+    startNarFeed,
+    feedNar,
+    endNar,
     sinkNarStream,
     checkNarClaim,
     narHashMismatch,
@@ -113,7 +123,7 @@ import Data.Bool (bool)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (toUpper)
-import Data.Foldable (traverse_)
+import Data.Foldable (fold, traverse_)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (inits, stripPrefix)
 import Data.Map.Strict (Map)
@@ -962,26 +972,48 @@ createSymlink linkPath target = do
 -- Streaming NAR unpacking
 -- ---------------------------------------------------------------------------
 
--- | One open directory in the streaming unpack: its on-disk path and
--- the sibling names materialized so far, keyed by their on-disk
--- identity ('onDiskNameKey') for collision handling.
+-- | Where a node of an archive lies under the destination it unpacks at.
+data UnpackPlace
+  = -- | The destination itself.
+    UnpackRoot
+  | -- | A path below the destination, relative to it.
+    BelowRoot !OsPath
+
+-- | A place as a path under a destination.
+placedUnder :: OsPath -> UnpackPlace -> OsPath
+placedUnder root = \case
+  UnpackRoot -> root
+  BelowRoot relative -> root OP.</> relative
+
+-- | The place of an entry of the directory at a place.
+entryPlace :: UnpackPlace -> OsPath -> UnpackPlace
+entryPlace place component = BelowRoot $ case place of
+  UnpackRoot -> component
+  BelowRoot relative -> relative OP.</> component
+
+-- | One open directory in the streaming unpack: its place and the
+-- sibling names materialized so far, keyed by their on-disk identity
+-- ('onDiskNameKey') for collision handling.
 data UnpackFrame = UnpackFrame
-  { ufPath :: !OsPath,
+  { ufPlace :: !UnpackPlace,
     ufSeen :: !(Map BS.ByteString Int)
   }
 
 -- | Mutable state behind a t'NarUnpackSink' - the same deliberate IO
 -- boundary as the store's other materializers.  'nusTargets' is the
--- stack of on-disk paths the NEXT node materializes at: the
--- destination at the root, plus one pushed per open directory entry.
+-- stack of places the NEXT node materializes at: the destination at the
+-- root, plus one pushed per open directory entry.  A symlink is recorded
+-- by its place, so it can be made under the destination or wherever the
+-- tree is moved ('moveNarUnpack').
 data NarUnpackState = NarUnpackState
   { -- | The destination volume's case sensitivity, keying sibling
     -- names exactly as the strict path does.
     nusCaseSensitivity :: !CaseSensitivity,
+    nusRoot :: !OsPath,
     nusFrames :: ![UnpackFrame],
-    nusTargets :: ![OsPath],
+    nusTargets :: ![UnpackPlace],
     nusOpen :: !(Maybe (Handle, OsPath, Bool)),
-    nusLinks :: ![(OsPath, OsPath)]
+    nusLinks :: ![(UnpackPlace, OsPath)]
   }
 
 -- | A push sink materializing 'Stream.NarEvent's under a destination
@@ -1004,7 +1036,7 @@ newtype NarUnpackSink = NarUnpackSink (IORef NarUnpackState)
 newNarUnpackSink :: CaseSensitivity -> FilePath -> IO NarUnpackSink
 newNarUnpackSink sensitivity destPath = do
   root <- OP.encodeFS destPath
-  NarUnpackSink <$> newIORef (NarUnpackState sensitivity [] [root] Nothing [])
+  NarUnpackSink <$> newIORef (NarUnpackState sensitivity root [] [UnpackRoot] Nothing [])
 
 -- | Feed one event.  On 'Left' the partial tree stays for the caller
 -- to remove - 'abortNarUnpack' first, so no handle stays open on it.
@@ -1023,7 +1055,7 @@ sinkNarEvent (NarUnpackSink ref) event = do
 -- mismatch arms guard sink-state desync, not archive syntax.
 applyNarEvent :: NarUnpackState -> Stream.NarEvent -> IO (Either Text NarUnpackState)
 applyNarEvent narState event = case event of
-  Stream.EventRegularBegin isExec _declaredSize -> withNodeTarget narState $ \path -> do
+  Stream.EventRegularBegin isExec _declaredSize -> withNodeTarget narState $ \_ path -> do
     OsDir.createDirectoryIfMissing True (OP.takeDirectory path)
     opened <- openNewTreeFile path
     pure (fmap (\fileHandle -> narState {nusOpen = Just (fileHandle, path, isExec)}) opened)
@@ -1038,12 +1070,12 @@ applyNarEvent narState event = case event of
       hClose fileHandle
       when isExec (ExecBit.markExecutableOsPath path)
       pure (Right narState {nusOpen = Nothing})
-  Stream.EventSymlink targetBytes -> withNodeTarget narState $ \path ->
-    fmap (\target -> narState {nusLinks = (path, target) : nusLinks narState})
+  Stream.EventSymlink targetBytes -> withNodeTarget narState $ \place _ ->
+    fmap (\target -> narState {nusLinks = (place, target) : nusLinks narState})
       <$> linkTargetPath targetBytes
-  Stream.EventDirectoryBegin -> withNodeTarget narState $ \path -> do
+  Stream.EventDirectoryBegin -> withNodeTarget narState $ \place path -> do
     created <- createTreeDirectory path
-    pure (narState {nusFrames = UnpackFrame path Map.empty : nusFrames narState} <$ created)
+    pure (narState {nusFrames = UnpackFrame place Map.empty : nusFrames narState} <$ created)
   Stream.EventEntryBegin name -> case nusFrames narState of
     [] -> pure (Left "NAR stream sink: entry outside a directory")
     (frame : outer) -> case admitEntryName (nusCaseSensitivity narState) name of
@@ -1061,10 +1093,11 @@ applyNarEvent narState event = case event of
         pure $
           fmap
             ( \component ->
-                narState
-                  { nusFrames = updatedFrame : outer,
-                    nusTargets = (ufPath frame OP.</> component) : nusTargets narState
-                  }
+                let !place = entryPlace (ufPlace frame) component
+                 in narState
+                      { nusFrames = updatedFrame : outer,
+                        nusTargets = place : nusTargets narState
+                      }
             )
             spelled
   Stream.EventEntryEnd -> case nusTargets narState of
@@ -1075,22 +1108,54 @@ applyNarEvent narState event = case event of
     [] -> pure (Left "NAR stream sink: directory close without an open directory")
     (_ : outer) -> pure (Right narState {nusFrames = outer})
 
--- | Run an action on the path the next node materializes at.
-withNodeTarget :: NarUnpackState -> (OsPath -> IO (Either Text NarUnpackState)) -> IO (Either Text NarUnpackState)
+-- | Run an action on the place the next node materializes at, and its
+-- path under the destination.
+withNodeTarget :: NarUnpackState -> (UnpackPlace -> OsPath -> IO (Either Text NarUnpackState)) -> IO (Either Text NarUnpackState)
 withNodeTarget narState act = case nusTargets narState of
-  (path : _) -> act path
+  (place : _) -> act place (placedUnder (nusRoot narState) place)
   [] -> pure (Left "NAR stream sink: node with no destination")
 
--- | Finish after 'Stream.NarDone': every node must be closed, then
--- the recorded symlinks are created - the same dependency ordering
--- and flavor probing as the strict path's second pass.
-finishNarUnpack :: NarUnpackSink -> IO (Either Text ())
-finishNarUnpack (NarUnpackSink ref) = do
+-- | The symlinks an unpack recorded, in archive order: where each lies
+-- under the destination the archive unpacked at, and its target.  A
+-- link's Windows flavour is read off what its target reaches from where
+-- the link is made, so they are made once the tree lies where it stays
+-- ('moveNarUnpack').
+newtype NarLinks = NarLinks [(UnpackPlace, OsPath)]
+
+-- | Close an unpack after 'Stream.NarDone': every node must be closed.
+-- The symlinks it recorded are answered, not made.
+closeNarUnpack :: NarUnpackSink -> IO (Either Text NarLinks)
+closeNarUnpack (NarUnpackSink ref) = do
   narState <- readIORef ref
-  case (nusOpen narState, nusFrames narState) of
-    (Just _, _) -> pure (Left "NAR stream sink: stream ended inside a file")
-    (Nothing, _ : _) -> pure (Left "NAR stream sink: stream ended inside a directory")
-    (Nothing, []) -> createSymlinks (reverse (nusLinks narState))
+  pure $ case (nusOpen narState, nusFrames narState) of
+    (Just _, _) -> Left "NAR stream sink: stream ended inside a file"
+    (Nothing, _ : _) -> Left "NAR stream sink: stream ended inside a directory"
+    (Nothing, []) -> Right (NarLinks (reverse (nusLinks narState)))
+
+-- | Move a tree an archive unpacked from the destination it unpacked at
+-- to the path given ('moveOutput'), and make the symlinks it records
+-- there, each where it lies in the tree, in the dependency order and with
+-- the flavour probing of the strict path's second pass
+-- ('createSymlinks').  An archive that is a symlink leaves nothing at its
+-- destination to move, and its link is made at the path.
+moveNarUnpack :: FilePath -> FilePath -> NarLinks -> IO (Either Text ())
+moveNarUnpack from to links@(NarLinks recorded) = do
+  case [target | (UnpackRoot, target) <- recorded] of
+    [] -> moveOutput from to
+    _ : _ -> pure ()
+  OP.encodeFS to >>= \root -> createLinksUnder root links
+
+-- | Make an unpack's symlinks under a destination.
+createLinksUnder :: OsPath -> NarLinks -> IO (Either Text ())
+createLinksUnder root (NarLinks links) = createSymlinks [(placedUnder root place, target) | (place, target) <- links]
+
+-- | Finish after 'Stream.NarDone' where the archive unpacked: every node
+-- must be closed ('closeNarUnpack'), then the recorded symlinks are made
+-- at the sink's own destination.
+finishNarUnpack :: NarUnpackSink -> IO (Either Text ())
+finishNarUnpack sink@(NarUnpackSink ref) = do
+  root <- nusRoot <$> readIORef ref
+  closeNarUnpack sink >>= either (pure . Left) (createLinksUnder root)
 
 -- | Close any open handle so the caller can remove the partial tree;
 -- Windows will not delete a file a handle still holds open.
@@ -1124,35 +1189,79 @@ data ArchiveEnd
     AtRootClose
   deriving (Eq, Show)
 
--- | Feed a chunk source through the streaming NAR parser into a sink,
--- hashing and counting exactly the bytes the parser consumes, and
--- return the archive's SHA-256 and size once it ends where the
--- 'ArchiveEnd' says it does.  The recorded symlinks are not created yet
--- ('finishNarUnpack'), so a caller checks the digest before any link
--- exists.  On a failure the sink is already aborted.
-sinkNarStream :: ArchiveEnd -> NarUnpackSink -> IO BS.ByteString -> IO (Either NarStreamFailure (Hash.NixHash, Int))
-sinkNarStream end sink source = case end of
-  AtEndOfInput -> drive Stream.narStream (const BS.empty)
-  AtRootClose -> drive Stream.narPrefix id
+-- | An archive being unpacked into a sink as its chunks arrive, ending
+-- where an 'ArchiveEnd' says: the parser's state, and the SHA-256 and
+-- size of the bytes it has consumed.  The last chunk fed is held back
+-- from the digest until the parser asks for another or finishes, since
+-- the input after the root node's close is a suffix of that chunk and
+-- not the archive's.  The result type is the parser's, which only says
+-- what input follows the archive's end.
+data NarFeed = forall r. NarFeed !(r -> BS.ByteString) !Hash.HashContext !Int !BS.ByteString !(Stream.NarStep r)
+
+-- | What feeding an archive a chunk comes to.
+data NarFed
+  = -- | The archive goes on past what has been fed, and is fed next here.
+    NarGoesOn !NarFeed
+  | -- | The archive ended: its SHA-256, its size, and the bytes of the
+    -- last chunk fed that follow its end.
+    NarEnded !Hash.NixHash !Int !BS.ByteString
+
+-- | An archive's parser before its first byte, ending where the
+-- 'ArchiveEnd' says.
+startNarFeed :: ArchiveEnd -> NarFeed
+startNarFeed = \case
+  AtEndOfInput -> NarFeed (const BS.empty) Hash.hashInit 0 BS.empty Stream.narStream
+  AtRootClose -> NarFeed id Hash.hashInit 0 BS.empty Stream.narPrefix
+
+-- | Feed an archive its next chunk, the empty chunk for the end of its
+-- input, each event that completes going to the sink.  The recorded
+-- symlinks are not created yet ('finishNarUnpack'), so a caller checks
+-- the digest before any link exists.  On a failure the sink is already
+-- aborted.
+feedNar :: NarUnpackSink -> NarFeed -> BS.ByteString -> IO (Either NarStreamFailure NarFed)
+feedNar sink (NarFeed unconsumed context count held step) chunk =
+  advance (Just chunk) context count held step `onException` abortNarUnpack sink
   where
-    -- The last chunk fed is held back from the digest until the parser
-    -- asks for another or finishes, since the input after the root
-    -- node's close is a suffix of that chunk and not the archive's.
-    drive :: Stream.NarStep r -> (r -> BS.ByteString) -> IO (Either NarStreamFailure (Hash.NixHash, Int))
-    drive start unconsumed = go Hash.hashInit 0 BS.empty start `onException` abortNarUnpack sink
-      where
-        go !ctx !count held step = case step of
-          Stream.NarAwait continue -> do
-            chunk <- source
-            go (Hash.hashUpdate ctx held) (count + BS.length held) chunk (continue chunk)
-          Stream.NarYield event next -> do
-            sunk <- sinkNarEvent sink event
-            either (stopWith . NarStreamRefused) (const (go ctx count held next)) sunk
-          Stream.NarFail msg -> stopWith (NarStreamMalformed (T.pack msg))
-          Stream.NarDone result ->
-            let consumed = BS.take (BS.length held - BS.length (unconsumed result)) held
-             in pure (Right (Hash.hashFinalize (Hash.hashUpdate ctx consumed), count + BS.length consumed))
+    -- The chunk given is pending until the parser first asks for input;
+    -- once it has it, the parser is run up to its next request.
+    advance pending !hashing !consumed kept current = case current of
+      Stream.NarAwait continue -> case pending of
+        Just next -> advance Nothing (Hash.hashUpdate hashing kept) (consumed + BS.length kept) next (continue next)
+        Nothing -> pure (Right (NarGoesOn (NarFeed unconsumed hashing consumed kept current)))
+      Stream.NarYield event next -> do
+        sunk <- sinkNarEvent sink event
+        either (stopWith . NarStreamRefused) (const (advance pending hashing consumed kept next)) sunk
+      Stream.NarFail msg -> stopWith (NarStreamMalformed (T.pack msg))
+      Stream.NarDone result ->
+        let after = unconsumed result
+            archived = BS.take (BS.length kept - BS.length after) kept
+         in pure (Right (NarEnded (Hash.hashFinalize (Hash.hashUpdate hashing archived)) (consumed + BS.length archived) (after <> fold pending)))
     stopWith failure = Left failure <$ abortNarUnpack sink
+
+-- | Tell an archive its input has ended, and take its SHA-256 and size
+-- where it ends there.  A parser that still asks for input is refused as
+-- one that does not end does; nova-cache's never asks after the end.  On
+-- a failure the sink is already aborted.
+endNar :: NarUnpackSink -> NarFeed -> IO (Either NarStreamFailure (Hash.NixHash, Int))
+endNar sink feed =
+  feedNar sink feed BS.empty >>= \case
+    Left failure -> pure (Left failure)
+    Right (NarEnded digest size _) -> pure (Right (digest, size))
+    Right (NarGoesOn _) -> Left (NarStreamMalformed "the archive goes on past the end of its input") <$ abortNarUnpack sink
+
+-- | Feed a chunk source through the streaming NAR parser into a sink
+-- ('feedNar'), hashing and counting exactly the bytes the parser
+-- consumes, and return the archive's SHA-256 and size once it ends where
+-- the 'ArchiveEnd' says it does.  No chunk is pulled after the archive
+-- ends.  On a failure the sink is already aborted.
+sinkNarStream :: ArchiveEnd -> NarUnpackSink -> IO BS.ByteString -> IO (Either NarStreamFailure (Hash.NixHash, Int))
+sinkNarStream end sink source = pull (startNarFeed end) `onException` abortNarUnpack sink
+  where
+    pull feed =
+      source >>= feedNar sink feed >>= \case
+        Left failure -> pure (Left failure)
+        Right (NarGoesOn next) -> pull next
+        Right (NarEnded digest size _) -> pure (Right (digest, size))
 
 -- | Hold an archive's hash and size, as read, to what its path's info
 -- claims: the hash first, then the size, as upstream's import of a NAR

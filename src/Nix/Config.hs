@@ -282,11 +282,11 @@ data DefaultUse = KeepsDefault | ReplacesDefault
 -- caller, the default profile's link in the home, the three prompt
 -- settings empty, as upstream's are, nothing kept of a build that
 -- fails, and upstream's number of download attempts.  The empty
--- substituter list is nova-nix's existing default (nothing is substituted
--- unless configured), a deliberate divergence from upstream's
--- cache.nixos.org default: turning a cache on for every machine is the
--- operator's decision to make in a config file, not a built-in.  The
--- other defaults are upstream's own.
+-- substituter list and the empty trusted-key list diverge from upstream,
+-- whose defaults name cache.nixos.org and its key: turning a cache on for
+-- every machine, and trusting what its key signed, is the operator's
+-- decision to make in a config file, not a built-in.  The other defaults
+-- are upstream's own.
 defaultNixConfig :: NixConfig
 defaultNixConfig =
   NixConfig

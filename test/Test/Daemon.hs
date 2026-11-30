@@ -2,7 +2,8 @@
 
 -- | Tests of the daemon's wire format, its protocol, its side of a
 -- connection, scripted byte by byte against a store in memory, who may
--- connect to it, and the daemon itself on a socket over a store on disk.
+-- connect to it, the daemon itself on a socket over a store on disk, and
+-- what a client adds to a store on disk through it.
 module Test.Daemon
   ( testDaemonWire,
     testDaemonProtocol,
@@ -11,14 +12,16 @@ module Test.Daemon
     testDaemonAuth,
     testDaemonSocketIO,
     testDaemonBuilds,
+    testDaemonAdds,
   )
 where
 
 import Control.Concurrent (forkFinally, killThread)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (IOException, bracket, finally, onException, try)
 import Control.Monad (replicateM, void, when)
 import Control.Monad.State.Strict (State, gets, modify', runState, state)
+import qualified Data.Bifunctor as Bifunctor
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -28,10 +31,10 @@ import Data.Foldable (traverse_)
 import Data.Functor.Identity (Identity, runIdentity)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
-import Data.List (isSuffixOf, sort)
+import Data.List (isPrefixOf, isSuffixOf, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -53,27 +56,32 @@ import Nix.Daemon.LocalStore (ServedStore, newServedStore, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.Daemon.Wire as Wire
-import Nix.Derivation (Derivation (..), DerivationOutput (..), toATerm)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Platform (..), drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Environment (argumentBytes)
-import Nix.Hash (FileIngestionMethod (..), sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), defaultDownloadAttempts)
 import Nix.Logger (ActivityStart (..), Logger, plainLogger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, isValid, openStore)
-import Nix.Store.DB (PathRegistration (..), StoreDB, Ultimate (..), closeStoreDB, openStoreDB, registerPath)
-import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathHashLen, storePathToFilePath, storePathToText)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), StoreDB, Ultimate (..), closeStoreDB, openStoreDB, queryPathInfo, queryReferences, registerPath)
+import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
+import qualified NovaCache.Hash as CHash
+import qualified NovaCache.NAR as NAR
+import qualified NovaCache.NarInfo as NarInfo
+import qualified NovaCache.Signing as Signing
 import qualified System.Directory as Dir
 import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, genContentAddress, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, signedTestNarInfo)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, genContentAddress, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, signedTestNarInfo, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -2391,3 +2399,580 @@ testDefaults =
       mdUserPool = "/nix/var/nix/userpool",
       mdCaFile = Nothing
     }
+
+-- ---------------------------------------------------------------------------
+-- Tests: adding paths through the daemon
+-- ---------------------------------------------------------------------------
+
+-- | Derivations, dumps and NARs a client adds to a served store through
+-- the daemon, over a transport in memory: each is valid after with what
+-- it was added with, or refused in upstream's words with nothing left
+-- behind.  They skip where the daemon does not run, as its socket and
+-- build tests do.
+testDaemonAdds :: IO [Bool]
+testDaemonAdds = do
+  putStrLn "daemon/adds"
+  maybe servedAdds (\reason -> [] <$ putStrLn ("  SKIP  " ++ T.unpack reason)) Listen.daemonUnavailable
+
+-- | The adds 'testDaemonAdds' runs where the daemon does.
+servedAdds :: IO [Bool]
+servedAdds = do
+  linked <- symlinksAvailable
+  sequence
+    [ runTestM "a client the daemon does not trust adds a derivation as a text, and is answered upstream's path for it" $
+        withServedStore $ \_ store served _ _ -> case upstreamDrv of
+          Left err -> pure (Fail err)
+          Right (aterm, drvFile)
+            | drvFile /= StorePath "wwk71dy0w17kn5spjd8hbsrk6520xs11" "d.drv" -> pure (Fail ("the derivation's own path is not upstream's: " <> T.pack (show drvFile)))
+            | otherwise -> do
+                let dir = stDir store
+                    expected = addedFrom drvFile (regularNar aterm) [] (textAddress aterm)
+                (ended, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [dumpRequest dir "d.drv" "text:sha256" [] <> framedIn 7 aterm]
+                held <- addedAs store drvFile
+                contents <- BS.readFile (storePathToFilePath dir drvFile)
+                pure $
+                  assertEqual "ended" Conn.ClientClosed ended
+                    `andThen` assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                    `andThen` assertEqual "registered" (Just expected) held
+                    `andThen` assertEqual "contents" aterm contents,
+      runTestM "a source tree is added as a recursive dump, arriving in frames that split its archive anywhere, with the paths it references" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar =
+                NAR.serialise
+                  ( NAR.NarDirectory
+                      [ ("bin", NAR.NarDirectory [("run", NAR.NarRegular True "#!/bin/sh\n")]),
+                        ("data", NAR.NarRegular False ("refers to " <> pathAt dir fooPath))
+                      ]
+                  )
+          case makeSourcePath "source" (sha256Digest nar) (Set.singleton fooPath) of
+            Left err -> pure (Fail (T.pack (show err)))
+            Right sourcePath -> do
+              let expected = addedFrom sourcePath nar [fooPath] (Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (sha256Digest nar))
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [dumpRequest dir "source" "fixed:r:sha256" [fooPath] <> framedIn 13 nar]
+              held <- addedAs store sourcePath
+              executable <- ExecBit.isExecutable (storePathToFilePath dir sourcePath </> "bin" </> "run")
+              staged <- stagingLeft store
+              pure $
+                assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                  `andThen` assertEqual "registered" (Just expected) held
+                  `andThen` assertEqual "executable" True executable
+                  `andThen` assertEqual "staging left" [] staged,
+      runTestM "a fixed output is added from a flat dump hashed with the algorithm it names" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              contents = "hello\n"
+          case Hash.rawHashWithAlgo "sha1" contents of
+            Nothing -> pure (Fail "no SHA-1")
+            Just digest -> case makeFixedOutputPath "hello.txt" "sha1" FlatIngestion digest of
+              Left err -> pure (Fail (T.pack (show err)))
+              Right flatPath -> do
+                let expected = addedFrom flatPath (regularNar contents) [] (Proto.contentAddressFromParts (Proto.FixedMethod FlatIngestion) "sha1" digest)
+                (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [dumpRequest dir "hello.txt" "fixed:sha1" [] <> framedIn 4 contents]
+                held <- addedAs store flatPath
+                onDisk <- BS.readFile (storePathToFilePath dir flatPath)
+                pure $
+                  assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                    `andThen` assertEqual "registered" (Just expected) held
+                    `andThen` assertEqual "contents" contents onDisk,
+      runTestM "what a dump's address cannot make is refused in upstream's words, the dump read past, and the connection goes on" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+          (ended, reply) <-
+            serveAdding
+              store
+              served
+              defaultNixConfig
+              Proto.NotTrusted
+              [ dumpRequest dir "refused" "fixed:sha256" [fooPath] <> framedIn 4 "contents",
+                dumpRequest dir "refused" "text:sha1" [] <> framedIn 4 "contents",
+                reqPathAt dir 1 fooPath
+              ]
+          staged <- stagingLeft store
+          pure $
+            assertEqual "ended" Conn.ClientClosed ended
+              `andThen` assertEqual
+                "refused, then answered"
+                ( msgError "fixed output derivation 'refused' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+                    <> msgError "cannot add 'refused' as a text hashed with sha1: a text's content address is its sha256 hash"
+                    <> msgLast
+                    <> le64 1
+                )
+                reply
+              `andThen` assertEqual "staging left" [] staged,
+      runTestM "a dump whose archive goes on past its end is refused, and nothing is left of it" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+          (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [dumpRequest dir "trailing" "fixed:r:sha256" [] <> framedIn 16 (regularNar "contents" <> "more")]
+          staged <- stagingLeft store
+          pure (assertEqual "refused" (msgError "trailing bytes after NAR root node") reply `andThen` assertEqual "staging left" [] staged),
+      runTestM "the git-hashing method is refused as upstream refuses it without the experimental feature, before the dump is read" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+          (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [dumpRequest dir "git" "fixed:git:sha1" [], reqPathAt dir 1 fooPath]
+          pure (assertEqual "refused, then answered" (msgError "experimental Nix feature 'git-hashing' is disabled; add '--extra-experimental-features git-hashing' to enable it" <> msgLast <> le64 1) reply),
+      runTestM "a NAR a trusted client sends unchecked is imported with its deriver, references and signatures, and its path is a root of the connection" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "imported"
+          case (narInfoOf nar [fooPath] (Just builtDrvPath), Proto.parseSignature ("other-key:" <> TE.encodeUtf8 (B64.encode (BS.replicate 64 7)))) of
+            (Just info, Right sig) -> do
+              let sent = info {Proto.upiSignatures = Set.singleton sig, Proto.upiUltimate = True}
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir importedPath sent NoCheck <> framedIn 9 nar, le64 14]
+              held <- addedAs store importedPath
+              row <- queryPathInfo (stDB store) importedPath
+              pure $
+                assertEqual
+                  "imported, then the roots"
+                  (Right (Right (), Right [(importedPath, ["{temp:0}"])]))
+                  (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (rootsListed <$> Proto.getRoots dir)) reply)
+                  `andThen` assertEqual "registered" (Just (addedFrom importedPath nar [fooPath] Nothing)) held
+                  `andThen` assertEqual
+                    "deriver, signatures, ultimate"
+                    (Just (Just (T.pack (storePathToFilePath dir builtDrvPath)), Set.singleton sig, Ultimate))
+                    ((\found -> (piDeriver found, piSignatures found, piUltimate found)) <$> row)
+            other -> pure (Fail ("no info to send: " <> T.pack (show other))),
+      runTestM "a NAR signed by a key trusted-public-keys names is imported from a client the daemon does not trust, which cannot ask that it not be checked" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "signed"
+          case (narInfoOf nar [fooPath] Nothing, testPublicKey) of
+            (Just info, Right publicKey) -> case signedFor signedPath info of
+              Left err -> pure (Fail (T.pack err))
+              Right sig -> do
+                let sent = info {Proto.upiSignatures = Set.singleton sig}
+                (_, reply) <- serveAdding store served defaultNixConfig {ncTrustedPublicKeys = [publicKey]} Proto.NotTrusted [narRequest dir signedPath sent NoCheck <> framedIn 64 nar]
+                held <- addedAs store signedPath
+                row <- queryPathInfo (stDB store) signedPath
+                pure $
+                  assertEqual "imported" msgLast reply
+                    `andThen` assertEqual "registered" (Just (addedFrom signedPath nar [fooPath] Nothing)) held
+                    `andThen` assertEqual "signatures" (Just (Set.singleton sig)) (piSignatures <$> row)
+            other -> pure (Fail ("no info or key: " <> T.pack (show other))),
+      runTestM "an unsigned NAR of a path that is not content-addressed is refused a client the daemon does not trust, in upstream's words, and nothing of it is kept" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "unsigned"
+          case narInfoOf nar [] Nothing of
+            Nothing -> pure (Fail "no info to send")
+            Just info -> do
+              (ended, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [narRequest dir unsignedPath info NoCheck <> framedIn 8 nar, le64 14, reqPathAt dir 1 unsignedPath]
+              written <- Dir.doesPathExist (storePathToFilePath dir unsignedPath)
+              staged <- stagingLeft store
+              pure $
+                assertEqual "ended" Conn.ClientClosed ended
+                  `andThen` assertEqual
+                    "refused, no root kept for it, and not valid"
+                    (msgError ("cannot add path '" <> pathOnWire unsignedPath <> "' because it lacks a signature by a trusted key") <> msgLast <> le64 0 <> msgLast <> le64 0)
+                    reply
+                  `andThen` assertEqual "written" False written
+                  `andThen` assertEqual "staging left" [] staged,
+      runTestM "a NAR whose hash or size is not its info's is refused in upstream's words, and nothing of it is kept" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "mismatch"
+              sri bytes = "sha256-" <> TE.encodeUtf8 (B64.encode bytes)
+          case (narInfoOf nar [] Nothing, Proto.narHashFromDigest (sha256Digest "not the nar")) of
+            (Just info, Just otherHash) -> do
+              let wrongHash = info {Proto.upiNarHash = otherHash}
+                  wrongSize = info {Proto.upiNarSize = Proto.upiNarSize info + 8}
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir mismatchPath wrongHash NoCheck <> framedIn 16 nar, narRequest dir mismatchPath wrongSize NoCheck <> framedIn 16 nar]
+              written <- Dir.doesPathExist (storePathToFilePath dir mismatchPath)
+              valid <- isValid store mismatchPath
+              staged <- stagingLeft store
+              let spelled = pathOnWire mismatchPath
+              pure $
+                assertEqual
+                  "refused"
+                  ( msgError ("hash mismatch importing path '" <> spelled <> "';\n  specified: " <> sri (sha256Digest "not the nar") <> "\n  got:       " <> sri (sha256Digest nar))
+                      <> msgError ("size mismatch importing path '" <> spelled <> "';\n  specified: " <> BS8.pack (show (BS.length nar + 8)) <> "\n  got:       " <> BS8.pack (show (BS.length nar)))
+                  )
+                  reply
+                  `andThen` assertEqual "written, valid" (False, False) (written, valid)
+                  `andThen` assertEqual "staging left" [] staged
+            other -> pure (Fail ("no info to send: " <> T.pack (show other))),
+      -- The daemon reads a NAR to the size its info states, where upstream
+      -- reads it to its root node's close and then holds it to that size.
+      runTestM "a NAR longer than the size its info states is refused as an archive cut short there, and nothing of it is kept" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "longer"
+          case narInfoOf nar [] Nothing of
+            Nothing -> pure (Fail "no info to send")
+            Just info -> do
+              (ended, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir mismatchPath info {Proto.upiNarSize = Proto.upiNarSize info - 8} NoCheck <> framedIn 16 nar, reqPathAt dir 1 mismatchPath]
+              written <- Dir.doesPathExist (storePathToFilePath dir mismatchPath)
+              staged <- stagingLeft store
+              pure $
+                assertEqual "ended" Conn.ClientClosed ended
+                  `andThen` assertEqual "refused, then not valid" (msgError "unexpected end of NAR: node closing" <> msgLast <> le64 0) reply
+                  `andThen` assertEqual "written, staging left" (False, []) (written, staged),
+      runTestM "a path already valid is answered as added without its NAR or dump being written, and its registration is kept" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              otherNar = regularNar "other contents"
+              contents = "flat\n"
+          case (narInfoOf otherNar [] Nothing, makeFixedOutputPath "kept" "sha256" FlatIngestion (sha256Digest contents)) of
+            (Just info, Right keptPath) -> do
+              -- Registered with a NAR that is not its dump's, which the
+              -- answer names only if it comes from the registration.
+              let registeredNar = regularNar "what was there"
+              BS.writeFile (storePathToFilePath dir keptPath) "what was there"
+              registerPath (stDB store) (PathRegistration keptPath (Hash.formatNixHash (Hash.hashBytes registeredNar)) (BS.length registeredNar) Nothing [] NotUltimate Set.empty Nothing)
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir fooPath info NoCheck <> framedIn 8 otherNar, dumpRequest dir "kept" "fixed:sha256" [] <> framedIn 8 contents]
+              fooWritten <- Dir.doesPathExist (storePathToFilePath dir fooPath)
+              fooHeld <- addedAs store fooPath
+              keptContents <- BS.readFile (storePathToFilePath dir keptPath)
+              pure $
+                assertEqual
+                  "answered, the dump from its registration"
+                  (Right (Right (), Right (addedFrom keptPath registeredNar [] Nothing)))
+                  (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                  `andThen` assertEqual "foo written" False fooWritten
+                  `andThen` assertEqual "foo kept" (Just (addedFrom fooPath (narOf fooPath) [] Nothing)) fooHeld
+                  `andThen` assertEqual "kept contents" "what was there" keptContents
+            other -> pure (Fail ("no info to send: " <> T.pack (show other))),
+      runTestM "several NARs sent together are each imported, one already valid passed over" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              fooNar = narOf fooPath
+              newNar = NAR.serialise (NAR.NarDirectory [("file", NAR.NarRegular False "new")])
+          case (narInfoOf fooNar [] Nothing, narInfoOf newNar [fooPath] Nothing) of
+            (Just fooSent, Just newSent) -> do
+              let upload = le64 2 <> uploadInfoAt dir fooPath fooSent <> fooNar <> uploadInfoAt dir importedPath newSent <> newNar
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [le64 44 <> le64 0 <> le64 1 <> framedIn 24 upload, reqPathAt dir 1 importedPath]
+              held <- addedAs store importedPath
+              pure $
+                assertEqual "imported, then valid" (msgLast <> msgLast <> le64 1) reply
+                  `andThen` assertEqual "registered" (Just (addedFrom importedPath newNar [fooPath] Nothing)) held
+            other -> pure (Fail ("no info to send: " <> T.pack (show other))),
+      runTestM "a trusted key that does not read refuses a checked import in upstream's words" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "keyed"
+              importWith keys = case narInfoOf nar [] Nothing of
+                Nothing -> pure (Left "no info to send")
+                Just info -> do
+                  (_, reply) <- serveAdding store served defaultNixConfig {ncTrustedPublicKeys = keys} Proto.NotTrusted [narRequest dir signedPath info Check <> framedIn 8 nar]
+                  pure (decodeWhole (answerOf (pure ())) reply)
+              refusal message traces = Right (Left ((Ops.daemonError message) {Proto.errTraces = traces}))
+          corrupt <- importWith ["not a key"]
+          short <- importWith ["k:AAAA"]
+          pure $
+            assertEqual "corrupt" (refusal "key is corrupt" ["while decoding key named '' with raw value 'not a key'"]) corrupt
+              `andThen` assertEqual "short" (refusal "public key is not valid" []) short,
+      runTestM "an upload that breaks off, or whose client is stopped between two of its chunks, leaves nothing behind" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = NAR.serialise (NAR.NarDirectory [("a", NAR.NarRegular False (BS.replicate 64 1)), ("b", NAR.NarRegular False "b")])
+              opening = dumpRequest dir "cut" "fixed:r:sha256" [] <> wframe (BS.take 100 nar)
+          (transport, written) <- memoryTransport [clientHello 38, opening]
+          broken <- serveLocal served (servedConfig store defaultNixConfig) Proto.Trusted transport
+          told <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+          brokenLeft <- stagingLeft store
+          reached <- newEmptyMVar
+          stopped <- newEmptyMVar
+          block <- newEmptyMVar
+          stalling <- stallingTransport [clientHello 38, opening] (putMVar reached ()) block
+          thread <- forkFinally (serveLocal served (servedConfig store defaultNixConfig) Proto.Trusted stalling) (\_ -> putMVar stopped ())
+          takeMVar reached
+          stalledLeft <- stagingLeft store
+          killThread thread
+          takeMVar stopped
+          putMVar block ()
+          killedLeft <- stagingLeft store
+          pure $
+            assertEqual "broken off" (Conn.ClientClosed, msgError "unexpected end-of-file") (broken, told)
+              `andThen` assertEqual "left once broken off" [] brokenLeft
+              `andThen` assertEqual "staged while it stalls" 1 (length stalledLeft)
+              `andThen` assertEqual "left once stopped" [] killedLeft,
+      runTestM "a NAR whose root is a symlink is imported where the host makes links" $
+        if not linked
+          then Pass <$ putStrLn "  SKIP  this host does not make symlinks"
+          else withServedStore $ \_ store served _ _ -> do
+            let dir = stDir store
+                nar = NAR.serialise (NAR.NarSymlink "target")
+            case narInfoOf nar [] Nothing of
+              Nothing -> pure (Fail "no info to send")
+              Just info -> do
+                (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir importedPath info NoCheck <> framedIn 8 nar]
+                target <- Dir.getSymbolicLinkTarget (storePathToFilePath dir importedPath)
+                held <- addedAs store importedPath
+                pure (assertEqual "imported" msgLast reply `andThen` assertEqual "target" "target" target `andThen` assertEqual "registered" (Just (addedFrom importedPath nar [] Nothing)) held),
+      -- A link's Windows flavour is read off what its target reaches from
+      -- where the link is made, so a link made before its tree is moved
+      -- to its path reaches one directory too deep.
+      runTestM "a link that an imported NAR or a recursive dump makes to a directory of a sibling path reaches it as a directory" $
+        if not linked
+          then Pass <$ putStrLn "  SKIP  this host does not make symlinks"
+          else withServedStore $ \_ store served _ _ -> do
+            let dir = stDir store
+                depLib = storePathToFilePath dir siblingPath </> "lib"
+                nar = NAR.serialise (NAR.NarDirectory [("lib", NAR.NarSymlink ("../" <> TE.encodeUtf8 (storePathBasename siblingPath) <> "/lib"))])
+                digest = sha256Digest nar
+            Dir.createDirectoryIfMissing True depLib
+            BS.writeFile (depLib </> "hello") "hello"
+            case (narInfoOf nar [] Nothing, makeSourcePath "linked" digest Set.empty) of
+              (Just info, Right dumpedPath) -> do
+                (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir importedPath info NoCheck <> framedIn 16 nar, dumpRequest dir "linked" "fixed:r:sha256" [] <> framedIn 16 nar]
+                reached <- traverse (\path -> let lib = storePathToFilePath dir path </> "lib" in (,) <$> Dir.doesDirectoryExist lib <*> Dir.doesFileExist (lib </> "hello")) [importedPath, dumpedPath]
+                pure $
+                  assertEqual
+                    "imported, then added"
+                    (Right (Right (), Right (addedFrom dumpedPath nar [] (Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" digest))))
+                    (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                    `andThen` assertEqual "a directory, and its file, through each link" [(True, True), (True, True)] reached
+              other -> pure (Fail ("no info to send: " <> T.pack (show other))),
+      runTestM "an unsigned NAR whose content address makes its path is imported from a client the daemon does not trust" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = NAR.serialise (NAR.NarDirectory [("file", NAR.NarRegular False ("refers to " <> pathAt dir fooPath))])
+              digest = sha256Digest nar
+              address = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" digest
+          case (narInfoOf nar [fooPath] Nothing, makeSourcePath "addressed" digest (Set.singleton fooPath)) of
+            (Just info, Right addressedPath) -> do
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [narRequest dir addressedPath info {Proto.upiContentAddress = address} Check <> framedIn 16 nar]
+              held <- addedAs store addressedPath
+              pure (assertEqual "imported" msgLast reply `andThen` assertEqual "registered" (Just (addedFrom addressedPath nar [fooPath] address)) held)
+            other -> pure (Fail ("no info to send: " <> T.pack (show other))),
+      -- Upstream refuses to make a path from such an address, which it
+      -- does while it counts a path's signatures, before it reads the NAR,
+      -- and again as it registers the path.
+      runTestM "a fixed address other than a NAR's SHA-256 stated with references is refused in upstream's words: before the NAR is read where signatures are checked, and as the path is registered where they are not" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              contents = "fixed contents"
+              nar = regularNar contents
+              digest = sha256Digest contents
+              refusal = msgError "fixed output derivation 'fixed' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+          case (narInfoOf nar [fooPath] Nothing, makeFixedOutputPath "fixed" "sha256" FlatIngestion digest) of
+            (Just info, Right fixedPath) -> do
+              let sent = info {Proto.upiContentAddress = Proto.contentAddressFromParts (Proto.FixedMethod FlatIngestion) "sha256" digest}
+                  -- Bytes no archive begins with, which a read would
+                  -- refuse in other words.
+                  notArchive = BS.replicate (BS.length nar) 0
+              (_, checked) <- serveAdding store served defaultNixConfig Proto.NotTrusted [narRequest dir fixedPath sent Check <> framedIn 16 notArchive, reqPathAt dir 1 fixedPath]
+              checkedStaged <- stagingLeft store
+              (_, unchecked) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir fixedPath sent NoCheck <> framedIn 16 nar, reqPathAt dir 1 fixedPath]
+              written <- Dir.doesPathExist (storePathToFilePath dir fixedPath)
+              staged <- stagingLeft store
+              pure $
+                assertEqual "checked, then not valid" (refusal <> msgLast <> le64 0) checked
+                  `andThen` assertEqual "staged where checked" [] checkedStaged
+                  `andThen` assertEqual "unchecked, then not valid" (refusal <> msgLast <> le64 0) unchecked
+                  `andThen` assertEqual "written, staging left" (False, []) (written, staged)
+            other -> pure (Fail ("no info to send: " <> T.pack (show other))),
+      runTestM "a reference that is not valid is refused in upstream's words, a NAR's or a dump's, and nothing of either is kept" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "refers"
+              dumped = regularNar "dumped"
+              refusedReference = msgError ("path '" <> pathOnWire missingPath <> "' is not valid")
+          case (narInfoOf nar [missingPath] Nothing, makeSourcePath "dumped" (sha256Digest dumped) (Set.singleton missingPath)) of
+            (Just info, Right dumpedPath) -> do
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir importedPath info NoCheck <> framedIn 16 nar, dumpRequest dir "dumped" "fixed:r:sha256" [missingPath] <> framedIn 16 dumped]
+              written <- traverse (Dir.doesPathExist . storePathToFilePath dir) [importedPath, dumpedPath]
+              valid <- traverse (isValid store) [importedPath, dumpedPath]
+              staged <- stagingLeft store
+              pure $
+                assertEqual "refused" (refusedReference <> refusedReference) reply
+                  `andThen` assertEqual "written, valid" ([False, False], [False, False]) (written, valid)
+                  `andThen` assertEqual "staging left" [] staged
+            other -> pure (Fail ("no info to send: " <> T.pack (show other))),
+      runTestM "a derivation sent as a text whose output is not the path its inputs make is refused in upstream's words, and nothing of it is kept" $
+        withServedStore $ \_ store served _ _ -> case upstreamMade of
+          Left err -> pure (Fail err)
+          Right made -> case drvOutputs (drvFileDerivation made) of
+            [out] -> do
+              let dir = stDir store
+                  wrongOut = StorePath (T.replicate 32 "1") "d"
+                  wrongDrv = (drvFileDerivation made) {drvOutputs = [out {doPath = wrongOut}], drvEnv = Map.insert "out" (pathOnWire wrongOut) (drvEnv (drvFileDerivation made))}
+                  aterm = toATerm wrongDrv
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [dumpRequest dir "d.drv" "text:sha256" [] <> framedIn 7 aterm]
+              left <- filter (".drv" `isSuffixOf`) <$> Dir.listDirectory (unStoreDir dir)
+              staged <- stagingLeft store
+              pure $
+                assertEqual "refused" (msgError ("derivation has incorrect output '" <> pathOnWire wrongOut <> "', should be '" <> pathOnWire (doPath out) <> "'")) reply
+                  `andThen` assertEqual "derivations, staging left" ([], []) (left, staged)
+            outputs -> pure (Fail ("expected one output, got: " <> T.pack (show outputs)))
+    ]
+  where
+    rootsListed = map (fmap Set.toList) . Map.toList
+
+-- | Paths the add tests import, and a path beside them that one links to.
+importedPath, signedPath, unsignedPath, mismatchPath, siblingPath :: StorePath
+importedPath = StorePath "0000000000000000000000000000000f" "imported"
+signedPath = StorePath "0000000000000000000000000000000g" "signed"
+unsignedPath = StorePath "0000000000000000000000000000000h" "unsigned"
+mismatchPath = StorePath "0000000000000000000000000000000i" "mismatch"
+siblingPath = StorePath "0000000000000000000000000000000j" "dep"
+
+-- | The derivation upstream writes for
+-- @derivation { name = "d"; system = "x"; builder = "/bin/sh"; }@, whose
+-- path the evaluator's tests hold to upstream's: its file's contents and
+-- its path.
+upstreamDrv :: Either Text (BS.ByteString, StorePath)
+upstreamDrv = (\made -> (drvFileATerm made, drvFilePath made)) <$> upstreamMade
+
+-- | That derivation as made from its inputs.
+upstreamMade :: Either Text DrvFile
+upstreamMade = Bifunctor.first (T.pack . show) (inputAddressed "d" [] drv)
+  where
+    drv =
+      Derivation
+        { drvOutputs = [DerivationOutput "out" (StorePath (T.replicate 32 "0") "d") "" ""],
+          drvInputDrvs = Map.empty,
+          drvInputSrcs = [],
+          drvPlatform = OtherPlatform "x",
+          drvBuilder = "/bin/sh",
+          drvArgs = [],
+          drvEnv = Map.fromList [("builder", "/bin/sh"), ("name", "d"), ("system", "x")]
+        }
+
+-- | The version an add test's client and the daemon agree, a client at
+-- 1.38 sending the features 'clientHello' sends.
+addVersion :: Proto.Version
+addVersion = Proto.Version Proto.latestVersionNumber (Set.fromList (map Proto.Feature serverFeatures))
+
+-- | Serve one connection over a served store, under the settings given,
+-- to a client at 1.38 sending the requests: how it ended, and what it was
+-- sent after the handshake.
+serveAdding :: Store -> ServedStore -> NixConfig -> Proto.Trust -> [BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)
+serveAdding store served config trust requests = do
+  (transport, written) <- memoryTransport (clientHello 38 : requests)
+  ended <- serveLocal served (servedConfig store config) trust transport
+  (,) ended . BS.drop (BS.length (serverHello 38 trust)) <$> written
+
+-- | A transport over a client's input, given in chunks, that once it has
+-- given them signals, then waits on the variable given, as one whose
+-- client went quiet mid-upload; what is sent to it is dropped.
+stallingTransport :: [BS.ByteString] -> IO () -> MVar () -> IO (Conn.Transport IO)
+stallingTransport input signal block = do
+  pending <- newIORef (filter (not . BS.null) input)
+  let receive =
+        atomicModifyIORef' pending (\case [] -> ([], Nothing); chunk : rest -> (rest, Just chunk)) >>= \case
+          Just chunk -> pure (Just chunk)
+          Nothing -> signal >> takeMVar block >> pure Nothing
+  pure (Conn.Transport receive (const (pure ())))
+
+-- | The staging directories a store holds, by name.
+stagingLeft :: Store -> IO [FilePath]
+stagingLeft store = filter ("tmp-" `isPrefixOf`) <$> Dir.listDirectory (unStoreDir (stDir store))
+
+-- | An operation's answer: its reply once its work ends, or the error that
+-- ended it, what it reports on the way passed over.
+answerOf :: Wire.Decoder a -> Wire.Decoder (Either Proto.DaemonError a)
+answerOf reply =
+  Proto.getStderrMessage addVersion >>= \case
+    Proto.StderrLast -> Right <$> reply
+    Proto.StderrError err -> pure (Left err)
+    _ -> answerOf reply
+
+-- | Bytes as an upload sends them: in frames of at most the size given,
+-- then the frame that ends the upload.
+framedIn :: Int -> BS.ByteString -> BS.ByteString
+framedIn size bytes
+  | BS.null bytes = frameEnd
+  | otherwise = wframe (BS.take size bytes) <> framedIn size (BS.drop size bytes)
+
+-- | A dump's request under a store directory, not repairing: its name,
+-- its method and algorithm, and the paths it refers to.  The dump
+-- follows.
+dumpRequest :: StoreDir -> BS.ByteString -> BS.ByteString -> [StorePath] -> BS.ByteString
+dumpRequest dir name method refs = le64 7 <> wstr name <> wstr method <> wstrs (map (pathAt dir) refs) <> le64 0
+
+-- | Whether an import asks that its signatures be checked.
+data Checking = Check | NoCheck
+
+-- | An import of a path from its NAR under a store directory, not
+-- repairing.  The NAR follows.
+narRequest :: StoreDir -> StorePath -> Proto.UnkeyedValidPathInfo -> Checking -> BS.ByteString
+narRequest dir path info checking = le64 39 <> uploadInfoAt dir path info <> le64 0 <> le64 (case checking of Check -> 0; NoCheck -> 1)
+
+-- | A path's info as an upload sends it under a store directory, its
+-- content address with it.
+uploadInfoAt :: StoreDir -> StorePath -> Proto.UnkeyedValidPathInfo -> BS.ByteString
+uploadInfoAt dir path info =
+  wstr (pathAt dir path)
+    <> wstr (maybe "" (pathAt dir) (Proto.upiDeriver info))
+    <> wstr (TE.encodeUtf8 (Hash.bytesToHexText (Proto.narHashDigest (Proto.upiNarHash info))))
+    <> wstrs (map (pathAt dir) (Set.toAscList (Proto.upiReferences info)))
+    <> le64 (fromIntegral (Proto.upiRegistrationTime info))
+    <> le64 (Proto.upiNarSize info)
+    <> le64 (if Proto.upiUltimate info then 1 else 0)
+    <> wstrs (map sigBytes (Set.toAscList (Proto.upiSignatures info)))
+    <> wstr (maybe "" (TE.encodeUtf8 . Proto.renderContentAddress) (Proto.upiContentAddress info))
+
+-- | The info a NAR is sent with: its hash and size, the references and
+-- deriver given, unsigned, not ultimate, with no content address.
+narInfoOf :: BS.ByteString -> [StorePath] -> Maybe StorePath -> Maybe Proto.UnkeyedValidPathInfo
+narInfoOf nar references deriver =
+  (\narHash -> Proto.UnkeyedValidPathInfo deriver narHash (Set.fromList references) 0 (fromIntegral (BS.length nar)) False Set.empty Nothing)
+    <$> Proto.narHashFromDigest (sha256Digest nar)
+
+-- | The public key 'sigTestKeyText' makes, as @trusted-public-keys@
+-- spells it.
+testPublicKey :: Either String Text
+testPublicKey = Signing.renderPublicKey <$> (Signing.parseSecretKey sigTestKeyText >>= Signing.toPublicKey)
+
+-- | A signature by 'sigTestKeyText' of a path's info: of the fingerprint
+-- upstream signs, its path under the logical store directory.
+signedFor :: StorePath -> Proto.UnkeyedValidPathInfo -> Either String Proto.Signature
+signedFor path info = do
+  secretKey <- Signing.parseSecretKey sigTestKeyText
+  sig <- Signing.sign secretKey fingerprinted
+  either (Left . T.unpack) Right (Proto.parseSignature (TE.encodeUtf8 sig))
+  where
+    fingerprinted =
+      NarInfo.NarInfo
+        { NarInfo.niStorePath = storePathToText defaultStoreDir path,
+          NarInfo.niUrl = "",
+          NarInfo.niCompression = "",
+          NarInfo.niFileHash = Nothing,
+          NarInfo.niFileSize = Nothing,
+          NarInfo.niNarHash = Hash.formatNixHash (CHash.NixHash (Proto.narHashDigest (Proto.upiNarHash info))),
+          NarInfo.niNarSize = toInteger (Proto.upiNarSize info),
+          NarInfo.niReferences = map storePathBasename (Set.toAscList (Proto.upiReferences info)),
+          NarInfo.niDeriver = Nothing,
+          NarInfo.niSigs = [],
+          NarInfo.niCA = Nothing
+        }
+
+-- | The NAR of a regular file that is not executable.
+regularNar :: BS.ByteString -> BS.ByteString
+regularNar contents = NAR.serialise (NAR.NarRegular False contents)
+
+-- | A text's content address.
+textAddress :: BS.ByteString -> Maybe Proto.ContentAddress
+textAddress contents = Proto.contentAddressFromParts Proto.TextMethod "sha256" (sha256Digest contents)
+
+-- | What an add test holds a path's info to: the path, its NAR's hash and
+-- size, its references and its content address.
+data Added = Added !StorePath !(Maybe Proto.NarHash) !Word64 ![StorePath] !(Maybe Proto.ContentAddress)
+  deriving (Eq, Show)
+
+-- | A path added from a NAR, with the references and the address given.
+addedFrom :: StorePath -> BS.ByteString -> [StorePath] -> Maybe Proto.ContentAddress -> Added
+addedFrom path nar = Added path (Proto.narHashFromDigest (sha256Digest nar)) (fromIntegral (BS.length nar))
+
+-- | An answered path's info, as an add test holds it.
+answeredAs :: Proto.ValidPathInfo -> Added
+answeredAs (Proto.ValidPathInfo path info) =
+  Added path (Just (Proto.upiNarHash info)) (Proto.upiNarSize info) (Set.toAscList (Proto.upiReferences info)) (Proto.upiContentAddress info)
+
+-- | A path's registration, as an add test holds it, if the path is valid.
+-- A reference the store spells as no path is left out, which a test sees
+-- as a reference missing.
+addedAs :: Store -> StorePath -> IO (Maybe Added)
+addedAs store path = do
+  row <- queryPathInfo (stDB store) path
+  references <- queryReferences (stDB store) path
+  pure (registered references <$> row)
+  where
+    registered references row =
+      Added
+        path
+        (either (const Nothing) (\(CHash.NixHash digest) -> Proto.narHashFromDigest digest) (CHash.parseNixHash (piNarHash row)))
+        (fromIntegral (piNarSize row))
+        (mapMaybe (parseStorePath (stDir store)) references)
+        (piContentAddress row)
