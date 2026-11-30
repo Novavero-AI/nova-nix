@@ -34,8 +34,9 @@ module Test.Store
 where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Exception (IOException, SomeException, bracket, bracket_, evaluate, finally, throwIO, try)
+import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, bracket_, evaluate, finally, throwIO, try)
 import Control.Monad (filterM, forM, join, when)
+import Control.Monad.IO.Class (liftIO)
 import Data.Bits (complement, popCount, shiftR, xor, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import Data.Char (isDigit)
@@ -74,7 +75,7 @@ import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, proc
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, isValidPath, metaDirName, openStoreDB, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Import (SignatureRequirement (..), addTextToStore, importNar)
+import Nix.Store.Import (SignatureRequirement (..), addTextToStore, importNar, replacePath)
 import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), Ownership (..), canonicalPermissions, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
 import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
@@ -1694,6 +1695,29 @@ testStoreImports = do
               (Right _, Right _) -> Pass
               other -> Fail ("expected both taken, got: " <> T.pack (show other))
           other -> pure (Fail ("evaluation failed: " <> T.pack (show other))),
+      -- A database transaction masks its commit, so an asynchronous
+      -- exception that arrives while a registration commits is raised once
+      -- it has: the write throws after its path is valid.
+      runTestM "an exception after a write has registered its path leaves the path's tree, and one before removes it" $
+        inStore $ \store -> do
+          let registeredFirst = at "t" "registered-first"
+              thrownFirst = at "u" "thrown-first"
+              writeThenThrow sp registering = liftIO $ do
+                BS.writeFile (storePathToFilePath dir sp) "contents"
+                case registering of
+                  Registers -> registerPath (stDB store) (registration sp [])
+                  ThrowsFirst -> pure ()
+                throwIO ThreadKilled
+              thrown :: IO (Either Text ()) -> IO (Either AsyncException (Either Text ()))
+              thrown = try
+          afterRegistering <- thrown (replacePath store registeredFirst (writeThenThrow registeredFirst Registers))
+          beforeRegistering <- thrown (replacePath store thrownFirst (writeThenThrow thrownFirst ThrowsFirst))
+          kept <- (,) <$> isValid store registeredFirst <*> onDisk registeredFirst
+          removed <- (,) <$> isValid store thrownFirst <*> onDisk thrownFirst
+          pure $
+            assertEqual "raised" (Left ThreadKilled, Left ThreadKilled) (afterRegistering, beforeRegistering)
+              `andThen` assertEqual "registered first: valid, on disk" (True, True) kept
+              `andThen` assertEqual "thrown first: valid, on disk" (False, False) removed,
       runTestM "a referrer and its referent named together delete in either order" $
         inStore $ \store -> do
           -- Path order puts the referrer first in one pair, last in the
@@ -1774,6 +1798,9 @@ testStoreImports = do
         result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genEdges ordered)
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     ]
+
+-- | Whether a write a test throws out of registers its path first.
+data Registering = Registers | ThrowsFirst
 
 -- | The schema an earlier nova-nix made a store's database with, before it
 -- held the trust columns and DerivationOutputs.

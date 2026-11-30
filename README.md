@@ -159,8 +159,12 @@ Each `nova-nix` command opens the store itself, so whoever builds needs write
 access to the store directory. On Linux and macOS, `nova-nix daemon` serves the
 store to other users' clients over a Unix socket, as `nix daemon` does, in
 upstream Nix's protocol: it answers their queries of the store, keeps their
-roots, and builds and substitutes what the store's derivations name, and does
-not yet add paths for them, so a client cannot yet hand it a derivation.
+roots, adds the derivations, sources and paths that clients of protocol 1.25
+or later send, and builds and substitutes what the store's derivations name.
+A path that a client it does not trust copies in must be content-addressed or
+signed by a key in `trusted-public-keys`. That list is empty unless nix.conf
+sets it, where upstream's default holds the key of cache.nixos.org, and
+nova-nix reads neither `require-sigs` nor `secret-key-files`.
 
 **Windows.** The store is `C:\nix\store`. The installer creates `C:\nix` so
 that only you, SYSTEM and Administrators can change it, and nova-nix creates a

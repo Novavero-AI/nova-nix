@@ -369,13 +369,12 @@ daemon is to serve them to users who cannot write the store.
   whoever builds needs write access to it. The daemon is to own the store
   and build for clients in upstream's worker protocol, whose framing and
   values [`src/Nix/Daemon/`] reads and writes; `nova-nix daemon` serves it
-  over a Unix socket on Linux and macOS, building and substituting for its
-  clients, though it does not yet add a path a client sends, and on
-  Windows refuses to start. `eval`, `build` and the profile commands run
-  over [`StoreOps`][ops], a record of what they ask of a store, so a store
-  reached through a daemon could take the local one's place there. `push`,
-  `store gc`, `store delete` and `trust`'s fetches open the store
-  directly.
+  over a Unix socket on Linux and macOS, adding, building and substituting
+  paths for its clients, and on Windows refuses to start. `eval`, `build`
+  and the profile commands run over [`StoreOps`][ops], a record of what
+  they ask of a store, so a store reached through a daemon could take the
+  local one's place there. `push`, `store gc`, `store delete` and
+  `trust`'s fetches open the store directly.
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
 [nova-cache]: https://github.com/Novavero-AI/nova-cache

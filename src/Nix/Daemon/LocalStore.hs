@@ -20,10 +20,20 @@
 -- substitution goals start theirs ('storeActivity'), each line its
 -- builder writes a result of it.
 --
+-- A client adds paths as upstream's daemon adds them for its clients: a
+-- dump made into the path its content address makes, and a NAR with what
+-- its path claims of itself, held to the signatures the connection's
+-- @trusted-public-keys@ make where the client's trust says so
+-- ("Nix.Store.Import").  An upload is written to a staging directory as
+-- it arrives and moved to its path once it has been checked; what one
+-- holds between two of its chunks is released when it ends, or when the
+-- connection does.  Each path added, or found valid, is a temporary root
+-- of the connection, as upstream's store roots the paths it adds.
+--
 -- What the store does not do through a daemon yet is refused, with the
--- client told so: adding paths, adding signatures, collecting garbage
--- and repairing, and optimising and verifying the store, which nova-nix
--- does not do at all.
+-- client told so: adding signatures, collecting garbage and repairing,
+-- and optimising and verifying the store, which nova-nix does not do at
+-- all.
 module Nix.Daemon.LocalStore
   ( ServedStore,
     newServedStore,
@@ -32,9 +42,10 @@ module Nix.Daemon.LocalStore
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, uninterruptibleMask_)
-import Control.Monad (filterM)
+import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, finally, mask_, uninterruptibleMask_)
+import Control.Monad (filterM, join)
 import Data.Bifunctor (bimap, first)
+import Data.Bits (toIntegralSized)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (foldlM, traverse_)
@@ -43,6 +54,7 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (catMaybes)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -52,28 +64,35 @@ import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
 import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEach, checkStored, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
+import Nix.Config (NixConfig (..))
 import Nix.Daemon.Connection (ConnectionEnd, ServerConfig, Transport, serveConnection)
-import Nix.Daemon.Ops (ClientSettings (..), ConnectionSettings (..), DaemonStore (..), Intake (..), LogEvent (..), RootCensoring (..), Substitute (..), Work (..), daemonError, logVerbosity, storeActivity)
+import Nix.Daemon.Ops (CheckSigs (..), ClientSettings (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, logVerbosity, storeActivity)
 import Nix.Daemon.Protocol
   ( DaemonError,
     OutputName (..),
     Trust,
     UnkeyedValidPathInfo (..),
+    ValidPathInfo (..),
+    grammarText,
+    narHashDigest,
     narHashFromDigest,
   )
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, fromATerm)
 import Nix.HostPath (hostPathBytes)
+import Nix.Key (KeyRefusal (..), colonBase64Message, parsePublicKey)
 import Nix.Logger (Level (..), Logger (..), logWarning)
 import Nix.Realise (ClosureOutcome (..), MissingPaths (..), OutputSelection (..), RequestOutcome (..), Wanted (..), realiseFailureMessage)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), isValid)
 import Nix.Store.CaseSensitive (volumeCaseHack)
-import Nix.Store.DB (PathInfo (..), Ultimate (..), closeStoreDB, openStoreDB, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), closeStoreDB, openStoreDB, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (GcRoot (..), addIndirectRoot, findRoots)
+import Nix.Store.Import (NarImportStart (..), NarImportStep (..), SignatureRequirement (..), abandonDumpAdd, abandonNarImport, admitNar, beginDumpAdd, beginNarImport, endDumpAdd, endNarImport, endedDumpPath, feedDumpAdd, feedNarImport, placeDump)
 import Nix.Store.Path (StorePath (spName), parseStorePath, storePathToFilePath, storePathToText)
-import NovaCache.Hash (NixHash (..), parseNixHash)
+import NovaCache.Hash (NixHash (..), formatNixHash, parseNixHash)
+import qualified NovaCache.Signing as Signing
 import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
@@ -106,15 +125,43 @@ firstActivity = 1
 serveLocal :: ServedStore -> ServerConfig -> Trust -> Transport IO -> IO ConnectionEnd
 serveLocal served config trust transport =
   bracket (openStoreDB (stDir (ssStore served))) closeStoreDB $ \db ->
-    bracket register release $ \number ->
-      serveConnection config trust (connectionStore served (ssStore served) {stDB = db} number) transport
+    bracket register release $ \(number, hold) ->
+      serveConnection config trust (connectionStore served (ssStore served) {stDB = db} number hold) transport
   where
     register = do
       number <- modifyMVar (ssNextConnection served) (\next -> pure (next + 1, next))
-      number <$ modifyMVar_ (ssTempRoots served) (pure . Map.insert number Set.empty)
+      hold <- UploadHold <$> newIORef (pure ())
+      (number, hold) <$ modifyMVar_ (ssTempRoots served) (pure . Map.insert number Set.empty)
     -- The release cannot be cut short: a hangup the watcher sees as the
-    -- connection ends would otherwise leave the connection's roots held.
-    release number = uninterruptibleMask_ (modifyMVar_ (ssTempRoots served) (pure . Map.delete number))
+    -- connection ends would otherwise leave the connection's roots held,
+    -- or an upload's staging behind.
+    release (number, hold) = uninterruptibleMask_ (releaseUpload hold `finally` modifyMVar_ (ssTempRoots served) (pure . Map.delete number))
+
+-- ---------------------------------------------------------------------------
+-- Uploads
+-- ---------------------------------------------------------------------------
+
+-- | What the upload a connection is taking in holds between two of its
+-- chunks, as the action that releases it.  The store gives an upload up
+-- itself when it fails or ends; the connection, which can be stopped
+-- between two chunks, as a client that hangs up stops it, releases what
+-- is held as it ends.  Releasing twice is harmless, since giving up an
+-- upload never touches a store path ("Nix.Store.Import").
+newtype UploadHold = UploadHold (IORef (IO ()))
+
+-- | Hold what an upload begun holds, given what releases it, releasing
+-- what an earlier upload still held.  It is called with asynchronous
+-- exceptions masked around the upload's beginning, so nothing begun goes
+-- unheld.
+holdUpload :: UploadHold -> IO () -> IO ()
+holdUpload (UploadHold cell) release = uninterruptibleMask_ (join (atomicModifyIORef' cell (release,)))
+
+-- | Release what the connection's upload holds, if anything, and hold
+-- nothing after.  The release is taken and run with asynchronous
+-- exceptions held off, so none comes between the two or cuts the release
+-- short, leaving what it removes behind.
+releaseUpload :: UploadHold -> IO ()
+releaseUpload (UploadHold cell) = uninterruptibleMask_ (join (atomicModifyIORef' cell (pure (),)))
 
 -- ---------------------------------------------------------------------------
 -- One connection's view
@@ -122,8 +169,8 @@ serveLocal served config trust transport =
 
 -- | The store as one connection sees it, reading through its own handle
 -- on the database.
-connectionStore :: ServedStore -> Store -> Int -> DaemonStore IO
-connectionStore served store number =
+connectionStore :: ServedStore -> Store -> Int -> UploadHold -> DaemonStore IO
+connectionStore served store number hold =
   DaemonStore
     { dsIsValidPath = \_ path -> reading (isValid store path),
       dsQueryValidPaths = queryValid . working,
@@ -134,8 +181,8 @@ connectionStore served store number =
       dsQueryAllValidPaths = \_ -> (>>= storePaths) <$> reading (queryAllValidPaths (stDB store)),
       dsQueryPathInfo = \_ path -> pathInfo path,
       dsQueryMissing = \w targets -> let Working config opStore = working w in (>>= bimap daemonError protocolMissing) <$> reading (planMissingPaths config opStore (map wantedFor targets)),
-      dsAddToStore = \_ _ -> pure (Taken (Left addingRefusal)),
-      dsAddToStoreNar = \_ _ _ _ -> pure (Taken (Left addingRefusal)),
+      dsAddToStore = addDump . reporting,
+      dsAddToStoreNar = \w -> addNar (connConfig (workSettings w)) (reporting w),
       dsBuildPaths = buildPaths . working,
       dsBuildPathsWithResults = buildPathsWithResults . working,
       dsEnsurePath = \w path -> addTempRoot path >>= either (pure . Left) (const (ensurePath (working w) path)),
@@ -188,6 +235,78 @@ connectionStore served store number =
     storePath spelled = maybe (Left (daemonError ("the store's database names '" <> spelled <> "', which is not a path in it"))) Right (parseStorePath (stDir store) spelled)
     -- Upstream's refusal of a path that is not valid.
     notValid path = daemonError ("path '" <> storePathToText (stDir store) path <> "' is not valid")
+    -- The store as an add uses it, telling the client what it says.
+    reporting w = let Working _ opStore = working w in opStore
+    -- A NAR with what its path claims of itself, as upstream's store adds
+    -- one: admitted by its signatures or its content address, its path a
+    -- temporary root, a path already valid not read, and another
+    -- imported from its NAR as it arrives.
+    addNar config opStore (ValidPathInfo path info) repair checkSigs = case repair of
+      Repair -> pure (Taken (Left repairingRefusal))
+      NoRepair -> case (,) <$> signatureRequirement config checkSigs <*> registrationClaim store path info of
+        Left err -> pure (Taken (Left err))
+        Right (requirement, claim) ->
+          refusedOr (admitNar opStore requirement claim) $ \admitted ->
+            addTempRoot path >>= \case
+              Left err -> pure (Taken (Left err))
+              Right () ->
+                beginHeld (beginNarImport admitted) heldImport >>= \case
+                  Left err -> pure (Taken (Left err))
+                  Right NarAlreadyValid -> pure (Taken (Right ()))
+                  Right (NarImportBegun begun) -> pure (importing begun)
+    heldImport = \case
+      NarImportBegun begun -> holdUpload hold (abandonNarImport begun)
+      NarAlreadyValid -> pure ()
+    importing begun = Taking (feedImport begun) (ending (refusedValue (endNarImport begun) (pure . Right))) (abandoning (abandonNarImport begun))
+    feedImport begun chunk =
+      reading (feedNarImport begun chunk) >>= \case
+        Left err -> settled (Left err)
+        Right (Left refusal) -> settled (Left (daemonError refusal))
+        Right (Right (NarImportGoesOn next)) -> pure (importing next)
+        Right (Right NarImported) -> settled (Right ())
+    -- A dump made into the path its content address makes, as upstream's
+    -- store adds one: written as it arrives, then, once it ends, its path
+    -- a temporary root and the path made valid from it unless it is
+    -- already, and the path's info answered.
+    addDump opStore upload = case duRepair upload of
+      Repair -> pure (Taken (Left repairingRefusal))
+      NoRepair ->
+        beginHeld (beginDumpAdd opStore (grammarText (duName upload)) (duMethod upload) (duAlgo upload) (duReferences upload)) (traverse_ (holdUpload hold . abandonDumpAdd)) >>= \case
+          Left err -> pure (Taken (Left err))
+          Right (Left refusal) -> pure (Taken (Left (daemonError refusal)))
+          Right (Right add) -> pure (dumping add)
+    dumping add = Taking (feedDump add) (ending (endDump add)) (abandoning (abandonDumpAdd add))
+    feedDump add chunk =
+      reading (feedDumpAdd add chunk) >>= \case
+        Left err -> settled (Left err)
+        Right (Left refusal) -> settled (Left (daemonError refusal))
+        Right (Right next) -> pure (dumping next)
+    endDump add =
+      refusedValue (endDumpAdd add) $ \ended ->
+        let path = endedDumpPath ended
+         in addTempRoot path >>= \case
+              Left err -> pure (Left err)
+              Right () -> refusedValue (placeDump ended) $ \() -> fmap (ValidPathInfo path) <$> (pathInfo path <&> (>>= maybe (Left (notValid path)) Right))
+    -- A store call's refusal as the client is sent it, or what follows
+    -- from its value; a failure to read the disk or the database is sent
+    -- as the error it is.
+    refusedOr call continue =
+      reading call >>= \case
+        Left err -> pure (Taken (Left err))
+        Right (Left refusal) -> pure (Taken (Left (daemonError refusal)))
+        Right (Right value) -> continue value
+    refusedValue call continue =
+      reading call >>= \case
+        Left err -> pure (Left err)
+        Right (Left refusal) -> pure (Left (daemonError refusal))
+        Right (Right value) -> continue value
+    -- Begin an upload with what it then holds held, no exception coming
+    -- between the two.
+    beginHeld begin holding = mask_ (reading begin >>= \begun -> begun <$ traverse_ holding begun)
+    -- An upload that has ended, its store having given up what it held.
+    settled outcome = Taken outcome <$ releaseUpload hold
+    ending end = end <* releaseUpload hold
+    abandoning abandon = abandon >> releaseUpload hold
 
 -- ---------------------------------------------------------------------------
 -- An operation's store
@@ -476,6 +595,55 @@ reading action =
               ]
 
 -- | What the daemon does not do yet.
-addingRefusal, repairingRefusal :: DaemonError
-addingRefusal = daemonError "the nova-nix daemon does not add paths yet"
+repairingRefusal :: DaemonError
 repairingRefusal = daemonError "repairing is not available in nova-nix"
+
+-- ---------------------------------------------------------------------------
+-- Adding paths
+-- ---------------------------------------------------------------------------
+
+-- | What an import holds its path to: the signatures the connection's
+-- trusted keys make, unless the client may and does ask that they not be
+-- checked ('Nix.Daemon.Ops.authorize' has held an untrusted client to
+-- them).  A key that does not read is refused in upstream's words,
+-- whatever the path, as upstream reads every trusted key before it
+-- counts a path's signatures.  A key whose name is not UTF-8 is left
+-- out: no signature is read as one by a key so named, so it verifies
+-- nothing ("Nix.Store.Import").
+signatureRequirement :: NixConfig -> CheckSigs -> Either DaemonError SignatureRequirement
+signatureRequirement config = \case
+  NoCheckSigs -> Right SignaturesNotRequired
+  CheckSigs -> RequireSignature . catMaybes <$> traverse trustedKey (ncTrustedPublicKeys config)
+  where
+    trustedKey spelled = case parsePublicKey (TE.encodeUtf8 spelled) of
+      Left refusal -> Left (keyRefusal spelled refusal)
+      Right (name, bytes) -> Right ((`Signing.PublicKey` bytes) <$> either (const Nothing) Just (TE.decodeUtf8' name))
+
+-- | Upstream's refusal of a trusted key that does not read: one that is
+-- not a name, a colon and base64 with the trace upstream adds as it
+-- decodes a key, which names the key it has not yet read, so the name is
+-- always empty, and one of the wrong size on its own.
+keyRefusal :: Text -> KeyRefusal -> DaemonError
+keyRefusal spelled = \case
+  KeyUnreadable unreadable -> (daemonError (colonBase64Message "key" unreadable)) {Proto.errTraces = ["while decoding key named '' with raw value '" <> TE.encodeUtf8 spelled <> "'"]}
+  SecretKeyNotValid -> daemonError "secret key is not valid"
+  PublicKeyNotValid -> daemonError "public key is not valid"
+
+-- | What a path an upload names claims of itself, as the store registers
+-- it: its deriver spelled as the database spells a path.  A NAR size this
+-- platform cannot count to is refused before anything is read.
+registrationClaim :: Store -> StorePath -> UnkeyedValidPathInfo -> Either DaemonError PathRegistration
+registrationClaim store path info = case toIntegralSized (upiNarSize info) of
+  Nothing -> Left (daemonError ("cannot add path '" <> storePathToText (stDir store) path <> "': its NAR size " <> T.pack (show (upiNarSize info)) <> " is more than this platform can count"))
+  Just size ->
+    Right
+      PathRegistration
+        { prPath = path,
+          prNarHash = formatNixHash (NixHash (narHashDigest (upiNarHash info))),
+          prNarSize = size,
+          prDeriver = T.pack . storePathToFilePath (stDir store) <$> upiDeriver info,
+          prReferences = Set.toAscList (upiReferences info),
+          prUltimate = if upiUltimate info then Ultimate else NotUltimate,
+          prSignatures = upiSignatures info,
+          prContentAddress = upiContentAddress info
+        }
