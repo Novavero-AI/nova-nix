@@ -21,7 +21,8 @@
 -- When Nix SUBSTITUTES (downloads from a binary cache):
 --
 -- 1. Fetch @\<hash\>.narinfo@ from cache - contains NAR hash, size, refs
--- 2. Fetch the @.nar.xz@ file
+-- 2. Fetch the NAR file the narinfo's @URL@ names, compressed with xz,
+--    zstd or bzip2, or not at all
 -- 3. Decompress and unpack NAR into store path, checking its NAR hash
 --    and size against the narinfo as it streams
 -- 4. Make its files' modes and times canonical, as a build's
