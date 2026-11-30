@@ -1,68 +1,41 @@
 # Contributing to nova-nix
 
-nova-nix is a project of Novavero AI Inc. Thanks for your interest. Issues
-and pull requests are welcome.
+nova-nix is a project of Novavero AI Inc. Issues and pull requests are
+welcome.
 
 ## Ground rules
 
-- Keep PRs focused; one change per PR.
-- Code must build warning-clean and pass the test suite. CI runs
-  `cabal build --enable-tests --ghc-options="-Werror"`, then the test suite
-  (`cabal test` locally).
-- A draft pull request runs no CI. Marking it ready for review runs all
-  of it.
-- Match the existing style: ormolu 0.9.0.0 and hlint 3.10, the versions CI
-  pins.
-- Source is ASCII only: CI rejects any other byte in a tracked `.hs`, `.c`,
-  `.h`, `.nix`, `.sh`, `.cabal` or `.md` file.
-- C in `cbits/` compiles under `gcc -std=c99 -Wall -Wextra -pedantic
-  -Werror`, and CI also runs the test suite with it built under ASan and
-  UBSan.
-- The README says what nova-nix is and how to use it, and links to what
-  owns each detail rather than repeating it: Haddock for the library,
-  `nova-nix --help` for the CLI, the parity case lists for what CI checks.
-- The CLI's commands, flags and nix.conf settings are documented once, in
-  `cli/Nix/Cli/Reference.hs`. `--help` prints that reference, and
-  `docs/cli.json` holds it as JSON for the project's site, which renders
-  it as the command-line reference. The test suite fails while
-  `docs/cli.json` differs from the reference; regenerate it from the
-  repository root with
+- One change per pull request.
+- CI runs `cabal build --enable-tests --ghc-options="-Werror"`, then
+  `cabal test`. Run both before you push.
+- A draft pull request runs no CI until it is marked ready for review.
+- Format with ormolu 0.9.0.0 and lint with hlint 3.10.
+- Source and docs files are ASCII only.
+- C in `cbits/` builds with `gcc -std=c99 -Wall -Wextra -pedantic -Werror`,
+  and CI runs the tests with it under ASan and UBSan.
+- Commands, flags and nix.conf settings are documented in
+  `cli/Nix/Cli/Reference.hs`. After changing them, regenerate
+  `docs/cli.json` with
   `cabal run --enable-tests -v0 nova-nix-test -- --write-cli-json`.
 
 ## Commit messages
 
-- The subject is `Area: summary`, such as `Eval:`, `Store:`, `Parser:`,
-  `Builder:`, `Pkgs:`, `CI:` or `Toolchain:`.
-- The body says why, not what. What changed is in the diff; the message is for
-  whoever reads `git log` later asking why a line looks the way it does.
+The subject is `Area: summary`, such as `Eval:`, `Store:` or `CI:`. The body
+says why.
 
 ## Changelog
 
-User-visible changes get a bullet in a new file under `changelog.d/`, named
-after the change (`changelog.d/fetchgit-pinned-rev.md`): a bold lead sentence,
-then why, in full sentences, as the entries in `CHANGELOG.md` do. A change to
-the library API gets a second bullet in the same file, led by
-`**Library API:**`, saying what a library user has to change.
+A user-visible change gets a file in `changelog.d/`, named after it, with one
+bullet: a bold lead sentence, then why. A library API change adds a second
+bullet led by `**Library API:**`.
 
-## Writing docs
+## Docs
 
-Reference is generated, never restated: Haddock for the library,
-`cli/Nix/Cli/Reference.hs` for the command line. The pages under
-`docs/architecture/` explain how nova-nix works and why, in short pages
-that link into the reference. They say what is true on main, with no
-history, issue numbers or line numbers.
+Docs say what is true on main, link to the reference instead of repeating
+it, and carry no history, issue numbers or line numbers.
 
-## Licensing of contributions
+## License
 
-nova-nix is licensed under Apache-2.0. Per Section 5 of the license, any
-contribution intentionally submitted for inclusion in this project is licensed
-under Apache-2.0, without additional terms or conditions. You keep the
-copyright to your work. Submit only work you have the right to license.
-
-This is the standard inbound=outbound arrangement: you contribute under the
-same terms you received the project under, nothing more.
-
-Tooling does not change this. AI-assisted work is fine here, and noting it in
-a commit is optional; you are responsible for what you submit either way.
-Code is judged on review, and how it was written is not evidence in either
-direction.
+Contributions are licensed under Apache-2.0, as the project is (Section 5 of
+the license). You keep the copyright to your work. AI-assisted work is
+welcome; you are responsible for what you submit.
