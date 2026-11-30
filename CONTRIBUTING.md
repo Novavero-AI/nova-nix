@@ -21,7 +21,6 @@ and pull requests are welcome.
 - The README says what nova-nix is and how to use it, and links to what
   owns each detail rather than repeating it: Haddock for the library,
   `nova-nix --help` for the CLI, the parity case lists for what CI checks.
-  A copy drifts from its source; a link cannot.
 - The CLI's commands, flags and nix.conf settings are documented once, in
   `cli/Nix/Cli/Reference.hs`. `--help` prints that reference, and
   `docs/cli.json` holds it as JSON for the project's site, which renders
@@ -41,59 +40,17 @@ and pull requests are welcome.
 
 User-visible changes get a bullet in a new file under `changelog.d/`, named
 after the change (`changelog.d/fetchgit-pinned-rev.md`): a bold lead sentence,
-then the why (the upstream behavior matched, the hazard closed, the reason the
-obvious approach does not work) in full sentences.
-
-The bold lead is what someone scanning a release reads. Everything after it is
-for whoever needs the reasoning, and it is worth the space. Match the entries
-already in `CHANGELOG.md`; they are the specification. A change to the
-library API gets a second bullet in the same file, led by `**Library API:**`,
-naming what a library user has to change.
-
-One file per entry rather than one shared section, because every branch
-appending to the same section collides there and nowhere else. Two branches
-adding entries touch two different files, so they cannot conflict.
-
-`CHANGELOG.md` stays the record of what shipped. At release,
-`scripts/assemble-changelog.sh` prints the fragments in the order they were
-added, they go under the new version heading, and the fragments are deleted,
-so nothing is written twice.
+then why, in full sentences, as the entries in `CHANGELOG.md` do. A change to
+the library API gets a second bullet in the same file, led by
+`**Library API:**`, saying what a library user has to change.
 
 ## Writing docs
 
-Reference is generated and never restated in prose: Haddock for the
-library, `cli/Nix/Cli/Reference.hs` for the command line. The pages under
-`docs/architecture/` explain how nova-nix works and why, for an engineer
-new to the code: few pages, each short, linking down into the reference
-with the term itself as the link text. A module tour, a file list, a test
-list or a flag table in prose does not belong there.
-
-- Open with what the thing is and why it exists, in two or three plain
-  sentences. Never describe the page itself.
-- Where there is structure to show, follow with one diagram of the parts
-  and how work flows through them, right after the paragraph that needs
-  it, with a one-line caption that states its point.
-- Then a section per part: what it does, the one or two decisions that
-  shape it, and why, with the alternative it beat. Stop when the reader
-  understands; no summary.
-- Name the standard term first and gloss it in plain words where it first
-  appears. Name upstream Nix where matching it explains a choice, once.
-- Short, active, present-tense sentences, one idea each. Prose by
-  default, bullets only for a real list. Say a fact once and link to the
-  page that owns it.
-- No history ("first", "used to", "now"), no issue or pull request
-  numbers, no run ids, commit hashes or line numbers, no hedging and no
-  superlatives.
-- A link earns its place: the module a reader would open next, or the
-  page that owns a fact. API details link to the API reference on
-  novavero.ai and command details to its command-line reference.
-- A diagram is an SVG beside its page with its own dark background
-  (`#0d1117` canvas, `#151b23` boxes, `#3d444d` lines, `#f0f6fc` labels,
-  `#9198a1` secondary text, `#7ea8f8` accent), at most about 640 wide,
-  with labels of at least 15px, and plain shapes and text only: no
-  scripts, links or embedded objects.
-- Every claim is checked against the code on main; a fact that cannot be
-  checked does not go in.
+Reference is generated, never restated: Haddock for the library,
+`cli/Nix/Cli/Reference.hs` for the command line. The pages under
+`docs/architecture/` explain how nova-nix works and why, in short pages
+that link into the reference. They say what is true on main, with no
+history, issue numbers or line numbers.
 
 ## Licensing of contributions
 
