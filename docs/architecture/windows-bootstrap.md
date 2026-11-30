@@ -4,12 +4,13 @@ nova-nix builds a C and C++ toolchain for Windows, and a stdenv on it,
 on Windows itself, from the 1,623-byte seed of [stage0-pe32]. The
 recipes are [`pkgs/windows`]: each rung of the ladder is an ordinary
 derivation that nova-nix builds with the seed or with programs earlier
-rungs built, so that a build in the stdenv's closure runs no program
-the ladder did not build but the seed. This page says how the ladder is
-written and run, why it targets what it does, how CI checks it, and
-what is still open. [Windows](windows.md) says how nova-nix itself runs
-on Windows, and its [package set](windows.md#the-windows-package-set)
-section describes the two stdenvs the ladder ends in.
+rungs built, so that beyond Windows and nova-nix itself, a build in the
+stdenv's closure runs no program the ladder did not build but the seed.
+This page says how the ladder is written and run, why it targets what
+it does, how CI checks it, and what is still open. [Windows](windows.md)
+says how nova-nix itself runs on Windows, and its
+[package set](windows.md#the-windows-package-set) section describes the
+two stdenvs the ladder ends in.
 
 ## What is trusted
 
@@ -334,7 +335,7 @@ executable runs under emulation. It is the system upstream Nix gives
 itself when built for Windows, its `NIX_LOCAL_SYSTEM` being the CPU and
 Meson's host system, and the double nixpkgs makes of a `*-w64-mingw32`
 triple, whose `mingw32` its `lib/systems/parse.nix` reads as the kernel
-`windows`. Every rung but the stdenv's wrappers is an `i686-windows`
+`windows`. Every rung before the Stdenv stage is an `i686-windows`
 derivation, the native x86_64 toolchain included, since the seed
 stdenv's 32-bit tools build it, and x64 Windows runs those through
 WoW64. The stdenv's wrappers, and what the stdenv builds, are

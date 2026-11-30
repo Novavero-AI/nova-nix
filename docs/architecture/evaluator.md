@@ -136,10 +136,11 @@ which is Nix source over the `derivationStrict` primop, as upstream's is.
 
 ## The C data layer
 
-Every value lives in C ([`cbits/`]) and Haskell holds only pointers into
-it, so the value graph takes nothing on GHC's heap and GHC's collector
-never walks it. The layer is strict C99, held to warnings as errors and
-run under AddressSanitizer and UndefinedBehaviorSanitizer in CI
+Every value lives in C ([`cbits/`]). Haskell holds pointers into it and
+copies out only what it reads, such as a string's bytes, so the value
+graph takes nothing on GHC's heap and GHC's collector never walks it.
+The layer is strict C99, held to warnings as errors and run under
+AddressSanitizer and UndefinedBehaviorSanitizer in CI
 ([CONTRIBUTING.md]).
 
 ### Sessions

@@ -338,12 +338,12 @@ collects on its own yet.
 
 ## Profiles, develop and the daemon
 
-Profiles and `develop` are built on the store and builder above. The
-daemon is to serve them to users who cannot write the store, and some of
-its pieces are in the library.
+Profiles and `develop` are built on the store and builder above, and the
+daemon is to serve them to users who cannot write the store.
 
 - **Profiles.** `profile add`, `profile remove` and `profile list` keep a
-  profile of generations as upstream's `nix profile` does
+  profile of generations, and `profile rollback` switches it back to an
+  earlier one, as upstream's `nix profile` does
   ([`src/Nix/Profile/Generation.hs`], [`src/Nix/Profile/Manifest.hs`]). A
   generation is no derivation. The active packages' files are linked into
   one tree by priority ([`src/Nix/Profile/Tree.hs`]), a `manifest.json` is
