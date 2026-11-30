@@ -1040,14 +1040,14 @@ instance MonadEval EvalIO where
   resolvePathLiteral path = do
     baseDir <- EvalIO (asks esBaseDir)
     policy <- EvalIO (asks esPolicy)
-    -- ~/x resolves against the home directory (upstream lexes HPATH and
-    -- expands it at eval); everything else relative joins the base dir.
-    -- Both end at the producer gate ('canonPathValue'): the value is
-    -- absolute, lexically canonical, and slash-spelled regardless of
-    -- the base dir's native spelling - platform separators exist only
-    -- at the filesystem boundary.  Under pure-eval the home directory is
-    -- ambient state, and upstream's parser refuses the literal outright
-    -- (parser.y, the HPATH rule); the same refusal lands here, where the
+    -- ~/x resolves against the home directory here, at eval, while
+    -- upstream's parser expands it as it reads the literal; everything
+    -- else relative joins the base dir.  Both end at the producer gate
+    -- ('canonPathValue'): the value is absolute, lexically canonical, and
+    -- slash-spelled regardless of the base dir's native spelling -
+    -- platform separators exist only at the filesystem boundary.  Under
+    -- pure-eval the home directory is ambient state, and upstream's parser
+    -- refuses the literal outright; the same refusal lands here, where the
     -- expansion is.
     expanded <- case T.stripPrefix "~/" path of
       Just below
