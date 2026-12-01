@@ -2236,13 +2236,22 @@ testDaemonBuilds = do
           let attempts config = frpAttempts (bcFetchRetry (settingsBuildConfig testDefaults config defaultStoreDir))
            in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
                 `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2}),
+        runTest "settings give a build the cores they name, and the machine's count where cores is 0 or nothing sets it" $
+          let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = 5} defaultNixConfig {ncCores = cores} defaultStoreDir)
+           in assertEqual "unset" 5 (buildCores Nothing)
+                `andThen` assertEqual "zero" 5 (buildCores (Just 0))
+                `andThen` assertEqual "set" 3 (buildCores (Just 3)),
+        runTestM "for any machine count, 0 and nothing give it and a positive count is the build's" $
+          codecProperty $ \machine (QC.Positive count) ->
+            let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = machine} defaultNixConfig {ncCores = cores} defaultStoreDir)
+             in QC.conjoin [buildCores Nothing QC.=== machine, buildCores (Just 0) QC.=== machine, buildCores (Just count) QC.=== count],
         runTest "a client's cores of 0 replaces the daemon's own count, so a build takes the machine's default as upstream's does, and a count it sends is the build's" $
           let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncCores = Just 6} Nothing
               client cores = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True cores True Map.empty
               buildCores cores =
                 let (applied, _) = Ops.applyClientSettings Proto.Trusted (client cores) current
                  in bcCores (settingsBuildConfig testDefaults {mdCores = 5} (Ops.connConfig applied) defaultStoreDir)
-           in assertEqual "unset" 5 (buildCores Ops.unsetCores)
+           in assertEqual "zero" 5 (buildCores Ops.unsetCores)
                 `andThen` assertEqual "set" 3 (buildCores 3)
       ]
   shell <- findTestShell

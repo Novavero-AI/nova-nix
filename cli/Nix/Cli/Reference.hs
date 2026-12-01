@@ -864,7 +864,7 @@ configuration =
                Setting "fallback" "Build from source when a substitute fails" (Just FallbackFlag),
                Setting "keep-failed" "Keep the directory of a build that fails, and the rebuild of an output `--check` finds different as `PATH.check` (default `false`)" (Just KeepFailedFlag),
                Setting "always-allow-substitutes" "Substitute a derivation whose `allowSubstitutes` attribute is false" Nothing,
-               Setting "cores" "The `NIX_BUILD_CORES` a builder is given, `0` asking it to use every core (default: the CPU limit of the process's cgroup on Linux, otherwise the hardware threads)" Nothing,
+               Setting "cores" "The `NIX_BUILD_CORES` a builder is given, `0` giving the default count: the CPU limit of the process's cgroup on Linux, otherwise the hardware threads (default `0`)" Nothing,
                Setting "max-call-depth" ("How many function calls may be active around a new one before evaluation refuses it (default " <> T.pack (show defaultMaxCallDepth) <> ")") Nothing,
                Setting "filetransfer-retry-attempts" ("How many times a download or upload is tried, a failure a retry could outlive being tried again; also named `download-attempts` (default " <> T.pack (show defaultDownloadAttempts) <> ")") Nothing,
                Setting "restrict-eval" "Turn on restricted evaluation" (Just RestrictEvalFlag),

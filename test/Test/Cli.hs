@@ -1918,7 +1918,8 @@ testSandboxSessionsCLI = do
     )
 
 -- | nix.conf's cores reaches a builder the CLI runs, and with nothing
--- setting it the builder is told the machine's count, a positive number.
+-- setting it, or a cores of 0, the builder is told the machine's count, a
+-- positive number.
 testBuildCoresCLI :: IO [Bool]
 testBuildCoresCLI = do
   putStrLn "cli/build-cores"
@@ -1956,6 +1957,7 @@ testBuildCoresCLI = do
     ( do
         configured <- buildWith "cores = 3\n" "configured" >>= echoed
         unset <- buildWith "" "unset" >>= echoed
+        zero <- buildWith "cores = 0\n" "zero" >>= echoed
         hardware <- Cores.hardwareConcurrency
         sequence
           [ runTest "nix.conf's cores is a CLI build's NIX_BUILD_CORES" $
@@ -1969,7 +1971,9 @@ testBuildCoresCLI = do
                     count > 0,
                     SI.os == "linux" || count == Cores.defaultCores Nothing hardware ->
                       Pass
-                other -> Fail ("unset: " <> T.pack (show other) <> "; hardware count " <> T.pack (show hardware))
+                other -> Fail ("unset: " <> T.pack (show other) <> "; hardware count " <> T.pack (show hardware)),
+            runTest "a cores of 0 is told the same count as nothing setting it" $
+              assertEqual "zero" unset zero
           ]
     )
 

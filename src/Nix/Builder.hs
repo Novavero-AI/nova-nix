@@ -348,11 +348,13 @@ data BuildConfig = BuildConfig
     -- upstream's build mode, which @nix-build --check@ sets.  Nothing
     -- else reads it, and 'buildDerivation' never checks.
     bcMode :: !BuildMode,
-    -- | What a builder's @NIX_BUILD_CORES@ says: upstream's @cores@, 0
-    -- meaning every core.  Where a derivation's attributes reach the
-    -- environment, which they do not under @__structuredAttrs@, an
-    -- attribute of that name wins, as upstream sets the variable before it
-    -- copies the derivation's environment (@LocalDerivationGoal::initEnv@).
+    -- | What a builder's @NIX_BUILD_CORES@ says, passed on as it is: the
+    -- count upstream's @cores@ gives once a 0 has become the machine's
+    -- default, which settings do when they make this configuration.  Where
+    -- a derivation's attributes reach the environment, which they do not
+    -- under @__structuredAttrs@, an attribute of that name wins, as
+    -- upstream sets the variable before it copies the derivation's
+    -- environment.
     bcCores :: !Word32,
     -- | Extraction budget for @builtin:unpack@ builds.
     bcUnpackLimits :: !UnpackLimits,

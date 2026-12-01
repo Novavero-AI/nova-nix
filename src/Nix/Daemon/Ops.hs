@@ -716,11 +716,10 @@ data ConnectionSettings = ConnectionSettings
 -- warning-level line carries.
 --
 -- The client's verbosity, keep-failed, fallback and cores apply
--- whatever its trust.  Cores of 'unsetCores' leave the daemon's
--- configuration without a count, so a build takes the default of the
--- machine it runs on, as upstream's builder takes its default for 0
--- whatever the daemon's own @cores@ says.  Then each other setting, in
--- name order: an obsolete one is ignored, as are experimental features
+-- whatever its trust.  The client's cores replace the daemon's own, a 0
+-- included: a build reads a 0 as the default count of the machine it
+-- runs on, whatever the daemon's own @cores@ says.  Then each other
+-- setting, in name order: an obsolete one is ignored, as are experimental features
 -- (nova-nix knows none, so a client's list always reads as the daemon's
 -- own, and upstream's note that it differs never fires), and @plugin-files@ is
 -- ignored with upstream's warning.  A trusted client's setting applies as
@@ -750,7 +749,7 @@ applyClientSettings trust client current =
       (connConfig current)
         { ncKeepFailed = csKeepFailed client,
           ncFallback = csTryFallback client,
-          ncCores = if csBuildCores client == unsetCores then Nothing else Just (csBuildCores client)
+          ncCores = Just (csBuildCores client)
         }
     (configured, warnings) = foldl' override (fixed, []) (Map.toAscList (csOverrides client))
     override (config, said) (name, value)

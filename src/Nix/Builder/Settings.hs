@@ -57,9 +57,9 @@ import qualified System.Info
 -- | The defaults a build's settings fall back on that only the machine
 -- can tell.
 data MachineDefaults = MachineDefaults
-  { -- | Upstream's default for @cores@: the limit of the process's
-    -- cgroup, which upstream reads on Linux alone, else the hardware
-    -- thread count.
+  { -- | Upstream's default for @cores@, which a @cores@ of 0 gives as
+    -- well: the limit of the process's cgroup, which upstream reads on
+    -- Linux alone, else the hardware thread count.
     mdCores :: !Word32,
     -- | The sandbox helper: beside the executable, as a release archive
     -- and a @cabal install@ put it, or in Cabal's install directory.
@@ -111,13 +111,21 @@ settingsBuildConfig defaults config storeDir =
       bcFallback = settingsFallback config,
       bcSubstitutes = settingsSubstitutes config,
       bcFetchRetry = settingsFetchRetry config,
-      bcCores = fromMaybe (mdCores defaults) (ncCores config),
+      bcCores = settingsCores defaults config,
       bcSandbox = sandboxConfig defaults config,
       bcBuildUsers = buildUsersFor privilege (mdUserPool defaults) (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config)),
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed
     }
   where
     privilege = mdPrivilege defaults
+
+-- | The cores a builder is told of: the configured @cores@, or the
+-- machine's default where it is 0 or nothing sets it, as upstream's
+-- builder reads a 0 when it builds.
+settingsCores :: MachineDefaults -> NixConfig -> Word32
+settingsCores defaults config
+  | Just count <- ncCores config, count > 0 = count
+  | otherwise = mdCores defaults
 
 -- | What a failed substitute leads to: a build from source under
 -- @fallback@.
