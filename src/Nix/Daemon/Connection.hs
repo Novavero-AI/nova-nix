@@ -115,7 +115,9 @@ data Transport m = Transport
 
 -- | What a daemon tells and gives every connection.
 data ServerConfig = ServerConfig
-  { -- | The store directory paths are named under on the wire.
+  { -- | The store directory paths are named under on the wire: the one
+    -- they are computed under, which need not be where the store keeps
+    -- its files.
     scStoreDir :: !StoreDir,
     -- | The protocol version this daemon offers: its number, and the
     -- features it lists for a client to share.

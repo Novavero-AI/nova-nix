@@ -223,19 +223,24 @@ library
   -- create one as the IOError base raises (Nix.Store.Access), a
   -- registered path's modes, times and owner (Nix.Store.Metadata), on
   -- POSIX a develop shell's temporary files, environment and exec
-  -- (Nix.Develop.Shell), and a build user's lookup, lock file and files
-  -- (Nix.Builder.BuildUser).
+  -- (Nix.Develop.Shell), a build user's lookup, lock file and files
+  -- (Nix.Builder.BuildUser), and on Windows the daemon's named pipe and
+  -- the accounts its clients are named by (Nix.Daemon.Pipe).
   -- Win32 2.12 is the first whose setFileTime leaves a time it is not
   -- given as it is; unix 2.8 is the first whose openFd takes creat and
-  -- cloexec in its flags.  advapi32 holds the token and
-  -- security-descriptor calls cbits/nn_winfs.c makes.
+  -- cloexec in its flags.  advapi32 holds the token, account and
+  -- security-descriptor calls cbits/nn_winfs.c makes, and authz the
+  -- groups it computes for an account.
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
+    exposed-modules:
+        Nix.Daemon.Pipe
     other-modules:
         Nix.Store.Win32Path
     extra-libraries:
         advapi32
+        authz
   else
     build-depends:
         unix              >= 2.8 && < 2.9
@@ -390,6 +395,7 @@ test-suite nova-nix-test
   hs-source-dirs:   test
   other-modules:
     CacheFixture
+    DaemonLink
     DirDacl
     HttpFixture
     NodeStatus
@@ -399,6 +405,7 @@ test-suite nova-nix-test
     Test.Cli
     Test.Daemon
     Test.DaemonClient
+    Test.DaemonPipe
     Test.Derivation
     Test.Eval
     Test.Exceptions
@@ -458,15 +465,17 @@ test-suite nova-nix-test
     , zstd                >= 0.1 && < 0.2
 
   -- On Windows the store access tests read a directory's DACL back
-  -- through advapi32 (DirDacl), and the sandbox tests make build accounts
-  -- through netapi32 and advapi32, their passwords through bcrypt, and a
-  -- test service through advapi32, and read and open window stations
-  -- through user32; elsewhere the store metadata tests
-  -- read lstat (NodeStatus): a node's group and other bits, and a
-  -- symlink's own time.
+  -- through advapi32 (DirDacl), the daemon's pipe tests make tokens and
+  -- pipes with the owners they name through advapi32 (Test.DaemonPipe),
+  -- and the sandbox tests make build accounts through netapi32 and
+  -- advapi32, their passwords through bcrypt, and a test service through
+  -- advapi32, and read and open window stations through user32;
+  -- elsewhere the store metadata tests read lstat (NodeStatus): a node's
+  -- group and other bits, and a symlink's own time.
   if os(windows)
     c-sources:
         test/cbits/nn_test_dacl.c
+        test/cbits/nn_test_pipe_owner.c
     cc-options:       -std=c99 -Wall -Wextra -pedantic
     extra-libraries:
         advapi32

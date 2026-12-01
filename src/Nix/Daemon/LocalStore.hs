@@ -34,6 +34,10 @@
 -- client told so: adding signatures, collecting garbage and repairing,
 -- and optimising and verifying the store, which nova-nix does not do at
 -- all.
+--
+-- What the daemon tells a client names a path under @\/nix\/store@, the
+-- directory every store path is computed under, as the wire does,
+-- wherever the store keeps its files.
 module Nix.Daemon.LocalStore
   ( ServedStore,
     newServedStore,
@@ -90,7 +94,7 @@ import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), closeS
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (GcRoot (..), addIndirectRoot, findRoots)
 import Nix.Store.Import (NarImportStart (..), NarImportStep (..), abandonDumpAdd, abandonNarImport, admitNar, beginDumpAdd, beginNarImport, endDumpAdd, endNarImport, endedDumpPath, feedDumpAdd, feedNarImport, placeDump)
-import Nix.Store.Path (StorePath (spName), parseStorePath, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StorePath (spName), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import NovaCache.Hash (NixHash (..), formatNixHash, parseNixHash)
 import qualified System.OsPath as OP
 
@@ -233,7 +237,7 @@ connectionStore served daemonConfig store number hold =
     storePaths = fmap Set.fromList . traverse storePath
     storePath spelled = maybe (Left (daemonError ("the store's database names '" <> spelled <> "', which is not a path in it"))) Right (parseStorePath (stDir store) spelled)
     -- Upstream's refusal of a path that is not valid.
-    notValid path = daemonError ("path '" <> storePathToText (stDir store) path <> "' is not valid")
+    notValid path = daemonError ("path '" <> storePathToText defaultStoreDir path <> "' is not valid")
     -- The store as an add uses it, telling the client what it says.
     reporting w = let Working _ opStore = working w in opStore
     -- A NAR with what its path claims of itself, as upstream's store adds
@@ -351,7 +355,7 @@ tunnelLogger served send =
       logBuildLine = report . LogLine (logVerbosity LevelInfo),
       logActivity = \start -> do
         activity <- atomicModifyIORef' (ssNextActivity served) (\next -> (next + 1, Proto.ActivityId next))
-        report (ActivityStarted (storeActivity (stDir (ssStore served)) activity start))
+        report (ActivityStarted (storeActivity defaultStoreDir activity start))
         pure (report . ActivityResult activity Proto.resBuildLogLine . pure . Proto.FieldString, report (ActivityStopped activity))
     }
   where
@@ -378,7 +382,7 @@ queryValid (Working config store) substitute paths = case substitute of
     substituteOne path =
       reading (substituteFromCaches config store [path]) >>= \case
         Right ClosureComplete -> pure ()
-        _ -> logWarning (stLogger store) (requiredMessage store path)
+        _ -> logWarning (stLogger store) (requiredMessage path)
 
 -- | Make a path valid: one that is already valid is, and another is
 -- substituted with what it references, or fails in upstream's words.
@@ -401,14 +405,14 @@ pathOutcome (Working config store) path =
         Right ClosureComplete -> Right (Right Proto.Substituted)
         Right (ClosureQueryFailed why) -> Left (daemonError why)
         Right ClosureIncomplete -> Right (Left (Proto.DependencyFailed, "some references of path '" <> spelled <> "' could not be realised"))
-        Right ClosureUnavailable -> Right (Left (Proto.NoSubstituters, requiredMessage store path))
-        Right ClosureFailed -> Right (Left (Proto.NoSubstituters, requiredMessage store path))
+        Right ClosureUnavailable -> Right (Left (Proto.NoSubstituters, requiredMessage path))
+        Right ClosureFailed -> Right (Left (Proto.NoSubstituters, requiredMessage path))
   where
-    spelled = storePathToText (stDir store) path
+    spelled = storePathToText defaultStoreDir path
 
 -- | Upstream's report of a path no cache could substitute.
-requiredMessage :: Store -> StorePath -> Text
-requiredMessage store path = "path '" <> storePathToText (stDir store) path <> "' is required, but there is no substituter that can build it"
+requiredMessage :: StorePath -> Text
+requiredMessage path = "path '" <> storePathToText defaultStoreDir path <> "' is required, but there is no substituter that can build it"
 
 -- | Realise derived paths as upstream's daemon builds them: each store
 -- path as it is made valid ('ensurePath'), and the outputs of each
@@ -424,7 +428,7 @@ buildPaths working@(Working config store) targets = \case
     realised build =
       requestsFor working targets >>= \case
         Left err -> pure (Left err)
-        Right (Requested _ _ _ (unobtained : _)) -> pure (Left (daemonError (unobtainedMessage store unobtained)))
+        Right (Requested _ _ _ (unobtained : _)) -> pure (Left (daemonError (unobtainedMessage unobtained)))
         Right (Requested opaque requests _ []) ->
           foldlM (\done path -> either (pure . Left) (const (ensurePath working path)) done) (Right ()) opaque >>= either (pure . Left) (const (build requests))
     stopped = \case
@@ -446,7 +450,7 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
       requestsFor working targets >>= \case
         Left err -> pure (Left err)
         Right (Requested _ _ _ unobtained@(_ : _)) ->
-          pure (Right [Proto.KeyedBuildResult target (failedAs Proto.DependencyFailed (TE.encodeUtf8 (unobtainedMessage store drvPath))) | target@(Proto.DerivedBuilt drvPath _) <- targets, drvPath `elem` unobtained])
+          pure (Right [Proto.KeyedBuildResult target (failedAs Proto.DependencyFailed (TE.encodeUtf8 (unobtainedMessage drvPath))) | target@(Proto.DerivedBuilt drvPath _) <- targets, drvPath `elem` unobtained])
         Right (Requested opaque requests derivations []) -> do
           ensuring <- traverse (\path -> fmap (path,) <$> pathOutcome working path) opaque
           case Map.fromList <$> sequence ensuring of
@@ -463,7 +467,7 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
       RequestRealised Realise.Built -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
       RequestRealised Realise.Checked -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
       RequestFailed failure -> failedAs (failureKind failure) (TE.encodeUtf8 (realiseFailureMessage (stDir store) failure))
-      RequestDependencyFailed _ _ -> failedAs Proto.DependencyFailed (TE.encodeUtf8 (dependencyFailedMessage store drvPath drv))
+      RequestDependencyFailed _ _ -> failedAs Proto.DependencyFailed (TE.encodeUtf8 (dependencyFailedMessage drvPath drv))
       where
         outputs = foldMap (realisations spec) drv
     failedAs status message = noTimes (Proto.Failed (Proto.Failure status message False))
@@ -480,11 +484,11 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
 
 -- | Upstream's report of a derivation not built because one it needs
 -- failed, with the paths of its outputs.
-dependencyFailedMessage :: Store -> StorePath -> Maybe Derivation -> Text
-dependencyFailedMessage store drvPath drv =
+dependencyFailedMessage :: StorePath -> Maybe Derivation -> Text
+dependencyFailedMessage drvPath drv =
   "Cannot build '" <> spelled drvPath <> "'.\nReason: 1 dependency failed." <> foldMap outputPaths drv
   where
-    spelled = storePathToText (stDir store)
+    spelled = storePathToText defaultStoreDir
     outputPaths built = case Set.toAscList (Set.fromList (map doPath (drvOutputs built))) of
       [] -> ""
       paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
@@ -542,8 +546,8 @@ requestsFor working@(Working config _) targets = fmap gather . sequence <$> trav
         [drvPath | UnobtainedTarget drvPath <- chosen]
 
 -- | Upstream's report of a derivation it could not obtain to build.
-unobtainedMessage :: Store -> StorePath -> Text
-unobtainedMessage store drvPath = "failed to obtain derivation of '" <> storePathToText (stDir store) drvPath <> "'"
+unobtainedMessage :: StorePath -> Text
+unobtainedMessage drvPath = "failed to obtain derivation of '" <> storePathToText defaultStoreDir drvPath <> "'"
 
 -- | What realising a derived path asks for, as the planner takes it.
 wantedFor :: Proto.DerivedPath -> Wanted
@@ -652,7 +656,7 @@ keyRefusal source refusal = case refusal of
 -- platform cannot count to is refused before anything is read.
 registrationClaim :: Store -> StorePath -> UnkeyedValidPathInfo -> Either DaemonError PathRegistration
 registrationClaim store path info = case toIntegralSized (upiNarSize info) of
-  Nothing -> Left (daemonError ("cannot add path '" <> storePathToText (stDir store) path <> "': its NAR size " <> T.pack (show (upiNarSize info)) <> " is more than this platform can count"))
+  Nothing -> Left (daemonError ("cannot add path '" <> storePathToText defaultStoreDir path <> "': its NAR size " <> T.pack (show (upiNarSize info)) <> " is more than this platform can count"))
   Just size ->
     Right
       PathRegistration

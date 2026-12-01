@@ -260,8 +260,9 @@ jobs:
       # sandbox/windows.c build on Windows alone, and sandbox/darwin.c on
       # macOS alone, against headers this runner does not have.  The macOS
       # build checks sandbox/darwin.c, and the Windows build
-      # sandbox/windows.c and test/cbits/nn_test_sandbox_windows.c, which
-      # builds here as the stubs it holds for every other OS.
+      # sandbox/windows.c, the Windows body of cbits/nn_winfs.c, and
+      # test/cbits/nn_test_sandbox_windows.c, which builds here as the stubs
+      # it holds for every other OS.
       - name: Compile C99 with strict warnings
         run: |
           for f in cbits/*.c sandbox/*.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/nn_test_sandbox_windows.c; do
@@ -343,8 +344,8 @@ jobs:
   # thunk, bytecode, ...) fail CI instead of lurking.  Linux is the host:
   # sanitizer support under mingw is unreliable, and the eval C layer is
   # platform-independent, so Linux execution is real coverage.  The
-  # Windows-only nn_winfs body is compiled by the Windows build alone: the
-  # strict job's Linux gcc compiles its stub.
+  # Windows-only nn_winfs body is compiled by the Windows build, which
+  # checks it as strict C99; the strict job's Linux gcc compiles its stub.
   # ---------------------------------------------------------------------------
 
   sanitizers:
@@ -544,20 +545,22 @@ jobs:
         if: runner.os == 'macOS'
         run: cc -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only -Icbits -Isandbox sandbox/darwin.c
 
-      # The Windows sandbox backend, and the Windows calls its tests make,
-      # build against Windows' headers alone, so the C99 Strict job, on
-      # Linux, leaves them to this step, which compiles each as the build
-      # does, with GHC's own C compiler, and fails on any warning.
-      - name: Compile the Windows sandbox backend as C99 with strict warnings (Windows)
+      # The Windows sandbox backend, the library's Windows calls
+      # (cbits/nn_winfs.c), and the Windows calls the sandbox tests and the
+      # daemon's pipe tests make build against Windows' headers alone, so
+      # the C99 Strict job, on Linux, leaves them to this step, which
+      # compiles each as the build does, with GHC's own C compiler, and
+      # fails on any warning.
+      - name: Compile the Windows C as C99 with strict warnings (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/c99-strict"
           mkdir -p "$out"
-          for f in sandbox/windows.c test/cbits/nn_test_sandbox_windows.c; do
+          for f in sandbox/windows.c cbits/nn_winfs.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_pipe_owner.c; do
             echo "Checking $f ..."
-            ghc -c "$f" -Isandbox -optc-std=c99 -optc-Wall -optc-Wextra -optc-pedantic -optc-Werror -o "$out/$(basename "$f" .c).o"
+            ghc -c "$f" -Isandbox -Icbits -optc-std=c99 -optc-Wall -optc-Wextra -optc-pedantic -optc-Werror -o "$out/$(basename "$f" .c).o"
           done
 
       # The suite's macOS and Windows sandbox groups run the helper this job
@@ -648,10 +651,29 @@ jobs:
           }
           exit $result
 
+      # The daemon's named pipe, used by accounts other than the daemon's.
+      # The suite, run as the runner's administrator, makes the build
+      # accounts' group, nixbld, an account in it and one outside it, and
+      # checks that the daemon admits the one outside the group and
+      # refuses the one in it without a byte read from it, and that the
+      # one outside may not add an instance to the pipe or open it to
+      # rewrite its DACL; it removes the accounts and the group however
+      # the checks end.
+      - name: The daemon's pipe is used by other accounts (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suite = cabal list-bin test:nova-nix-test
+          & $suite --daemon-pipe-accounts
+          exit $LASTEXITCODE
+
       # The account checks remove the accounts, the group and the test
       # service they make, and their rights; this removes any a run that
       # ended early left, by the name prefixes the checks give them
-      # (test/Test/WindowsSandbox.hs) and the group's name, and leaves such
+      # (test/Test/WindowsSandbox.hs, which the daemon pipe's checks use
+      # too) and the group's name, and leaves such
       # an account's or service's rights on its SID, which the discarded
       # runner takes with it.  Windows PowerShell carries the LocalAccounts
       # module itself, where PowerShell 7 loads it through a compatibility

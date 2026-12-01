@@ -2956,6 +2956,11 @@ testNixConfig = do
           "users"
           (Right ["root", "caf\xE9", "@wheel"])
           (Config.ncTrustedUsers <$> Config.resolveConfig [Config.ConfigAssignment "trusted-users" "root caf\xE9", Config.ConfigAssignment "extra-trusted-users" "@wheel"]),
+      runTest "trusted-users defaults to root, and on Windows, which has no root, to the machine's administrators by their SID" $
+        assertEqual
+          "trusted-users"
+          (Right (if SI.os == "mingw32" then ["@S-1-5-32-544"] else ["root"]))
+          (Config.ncTrustedUsers <$> Config.resolveConfig []),
       runTest "a Boolean or integer setting holding such a byte is upstream's invalid-value error" $
         assertEqual
           "scalar-bytes"

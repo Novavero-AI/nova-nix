@@ -31,6 +31,15 @@ module Test.WindowsSandbox
     windowsSandboxAccounts,
     windowsSandboxBuilderFlag,
     windowsSandboxBuilder,
+
+    -- * Accounts the administrator's runs make
+    SlotAccount (..),
+    accountPrefix,
+    withBuildersGroup,
+    withAccount,
+    makeAccount,
+    removeAccount,
+    withLogon,
   )
 where
 

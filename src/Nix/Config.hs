@@ -68,7 +68,8 @@
 -- @XDG_CONFIG_DIRS@ entry, applied back to front so the first listed wins;
 -- then @NIX_CONFIG@.  'configFilePaths' computes that order from the
 -- environment and the platform's directories, which the caller looks up
--- (this module holds no platform literal), and 'loadConfig' reads and
+-- (the one platform choice this module makes is the default of
+-- @trusted-users@), and 'loadConfig' reads and
 -- folds it.
 --
 -- == Precedence
@@ -158,6 +159,7 @@ import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, noFeatures, parseFeatures, replaceFeatures)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Http (defaultDownloadAttempts)
+import qualified System.Info
 import System.OsPath (OsChar, OsPath, OsString, (</>))
 import qualified System.OsPath as OP
 
@@ -250,7 +252,9 @@ data NixConfig = NixConfig
     -- gave, which the caller reports.
     ncExperimentalFeatures :: !FeatureSet,
     -- | Upstream's @trusted-users@: the users, and with @\@@ the groups,
-    -- the daemon trusts, as bytes, as the system names them.
+    -- the daemon trusts, as bytes, as the system names them.  Its default
+    -- is upstream's @root@, and on Windows, which has no root, the
+    -- machine's administrators.
     ncTrustedUsers :: ![ByteString],
     -- | Upstream's @allowed-users@: the users, and with @\@@ the groups,
     -- who may connect to the daemon, @*@ for everyone, as bytes.
@@ -327,11 +331,21 @@ defaultNixConfig =
       ncDarwinLogSandboxViolations = False,
       ncKeepFailed = False,
       ncExperimentalFeatures = noFeatures,
-      ncTrustedUsers = ["root"],
+      ncTrustedUsers = defaultTrustedUsers,
       ncAllowedUsers = ["*"],
       ncTrustedSubstituters = [],
       ncDownloadAttempts = defaultDownloadAttempts
     }
+
+-- | The default of @trusted-users@: upstream's @root@, and on Windows,
+-- which has no root, the machine's administrators, the group of SID
+-- @S-1-5-32-544@ that only an elevated administrator's token enables.
+-- The group is named by its SID, which no name a domain or a user could
+-- take stands in for.
+defaultTrustedUsers :: [ByteString]
+defaultTrustedUsers = case System.Info.os of
+  "mingw32" -> ["@S-1-5-32-544"]
+  _ -> ["root"]
 
 -- ---------------------------------------------------------------------------
 -- Where the files are

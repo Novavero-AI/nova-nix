@@ -2,8 +2,9 @@
 
 -- | Tests of the daemon's wire format, its protocol, its side of a
 -- connection, scripted byte by byte against a store in memory, who may
--- connect to it, the daemon itself on a socket over a store on disk, and
--- what a client adds to a store on disk through it.
+-- connect to it, the daemon itself on a socket, or on Windows its pipe,
+-- over a store on disk, and what a client adds to a store on disk
+-- through it.
 module Test.Daemon
   ( testDaemonWire,
     testDaemonProtocol,
@@ -13,14 +14,22 @@ module Test.Daemon
     testDaemonSocketIO,
     testDaemonBuilds,
     testDaemonAdds,
+
+    -- * A daemon on disk, for the pipe's tests
+    withSocketDaemon,
+    socketTestMicros,
+    helloOver,
+    defaultStoreDir,
+    fooPath,
   )
 where
 
 import Control.Concurrent (forkFinally, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (IOException, bracket, finally, onException, try)
+import Control.Exception (IOException, bracket, onException, try)
 import Control.Monad (replicateM, void, when)
 import Control.Monad.State.Strict (State, gets, modify', runState, state)
+import DaemonLink (DaemonLink (..), connectDaemon, daemonAddress, listenerOpenToUsers)
 import qualified Data.Bifunctor as Bifunctor
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
@@ -40,10 +49,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import Data.Word (Word64, Word8)
+import Data.Word (Word32, Word64, Word8)
 import Foreign.C.Types (CInt (..))
-import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
-import Network.Socket.ByteString (recv, sendAll)
 import Nix.Builder (BuildConfig (..))
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
@@ -66,11 +73,11 @@ import Nix.Logger (ActivityStart (..), Logger, plainLogger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, isValid, openStore)
+import Nix.Store.Access (Sid, novaNixServiceSid, serviceSid, sidFromText, sidText)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), StoreDB, Ultimate (..), closeStoreDB, openStoreDB, queryPathInfo, queryReferences, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
-import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as CHash
@@ -81,8 +88,9 @@ import qualified System.Directory as Dir
 import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
+import qualified System.Info as SI
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, genContentAddress, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, genContentAddress, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1899,10 +1907,114 @@ testDaemonAuth = do
               `andThen` assertEqual "a peer with no user" (Auth.Admitted Proto.NotTrusted Nothing) (admit [] ["*"] "" Auth.unknownPeer)
               `andThen` assertEqual "a peer with no user, not allowed" (notAllowed "<unknown>") (admit [] ["alice"] "" Auth.unknownPeer)
               `andThen` assertEqual "the build users' group, trusted or not" (notAllowed "alice") (admit ["*"] ["*"] "users" alice),
+      runTest "a Windows account is trusted and admitted by SID: its user's, or a group's its token holds, named by SID or by a name the system resolves, or everyone" $
+        case traverse sidFromText ["S-1-5-21-1-2-3-1000", "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-3000", "S-1-5-32-545", "S-1-5-21-1-2-3-2000"] of
+          Just [alice, bob, unnamed, users, builders] ->
+            let userNames = [("alice", alice), ("HOST\\alice", alice), ("bob", bob)]
+                groupNames = [("Users", users), ("nixbld", builders)]
+                accounts = windowsAccounts userNames groupNames [(alice, [users]), (bob, [builders])]
+                admit trusted allowed buildGroup peer = runIdentity (Auth.admitAccount accounts (Auth.AuthSettings trusted allowed buildGroup) peer)
+                asAlice = Auth.AccountPeer (Just 7) alice [users]
+             in assertEqual "allowed" (Auth.Admitted Proto.NotTrusted (Just "alice")) (admit ["root"] ["*"] "" asAlice)
+                  `andThen` assertEqual "by name" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["alice"] [] "" asAlice)
+                  `andThen` assertEqual "by domain and name" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["HOST\\alice"] [] "" asAlice)
+                  `andThen` assertEqual "by SID" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["S-1-5-21-1-2-3-1000"] [] "" asAlice)
+                  `andThen` assertEqual "everyone" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["*"] [] "" asAlice)
+                  `andThen` assertEqual "a group the token holds, by SID" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["@S-1-5-32-545"] [] "" asAlice)
+                  `andThen` assertEqual "a group the token holds, by name" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["@Users"] [] "" asAlice)
+                  `andThen` assertEqual "a group the token does not hold" (Auth.Admitted Proto.NotTrusted (Just "alice")) (admit ["@nixbld"] ["*"] "" asAlice)
+                  `andThen` assertEqual "a group's SID names no user" (notAllowed "alice") (admit ["S-1-5-32-545"] [] "" asAlice)
+                  `andThen` assertEqual "a group's name is no user's" (Auth.Admitted Proto.NotTrusted (Just "alice")) (admit ["Users"] ["*"] "" asAlice)
+                  `andThen` assertEqual "another user" (notAllowed "alice") (admit ["bob"] ["@nosuch"] "" asAlice)
+                  `andThen` assertEqual "an account with no name is its SID" (Auth.Admitted Proto.NotTrusted (Just "S-1-5-21-1-2-3-3000")) (admit [] ["*"] "" (Auth.AccountPeer Nothing unnamed []))
+                  `andThen` assertEqual "the build users' group, by the account's groups, whatever the token shows" (notAllowed "bob") (admit ["*"] ["*"] "nixbld" (Auth.AccountPeer Nothing bob []))
+                  `andThen` assertEqual "the build users' group, trusted or not" (notAllowed "bob") (admit ["*"] ["*"] "nixbld" (Auth.AccountPeer Nothing bob [builders]))
+                  `andThen` assertEqual "a group the token shows is not the account's" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["*"] [] "nixbld" (Auth.AccountPeer (Just 7) alice [builders]))
+                  `andThen` assertEqual "the build users' group, not held" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["*"] [] "nixbld" asAlice)
+                  `andThen` assertEqual "a build users' group no account has holds no one" (Auth.Admitted Proto.Trusted (Just "alice")) (admit ["*"] [] "nosuchgroup" asAlice)
+          _ -> Fail "the tests' SIDs do not read as SIDs",
+      runTest "a client the daemon cannot place in the build users' group is refused, and an entry it cannot look up only withholds trust" $
+        case traverse sidFromText ["S-1-5-21-1-2-3-1000", "S-1-5-32-545", "S-1-5-21-1-2-3-2000"] of
+          Just [alice, users, builders] ->
+            let healthy = windowsAccounts [("alice", alice)] [("Users", users), ("nixbld", builders)] [(alice, [users])]
+                groupsFail = healthy {Auth.adAccountGroups = const (pure (Left "the groups cannot be read"))}
+                groupLookupFails = healthy {Auth.adAccountSid = \kind name -> if kind == Auth.GroupAccount && name == "nixbld" then pure (Left "the lookup failed") else Auth.adAccountSid healthy kind name}
+                entryLookupFails = healthy {Auth.adAccountSid = \kind name -> if kind == Auth.UserAccount && name == "carol" then pure (Left "the lookup failed") else Auth.adAccountSid healthy kind name}
+                admit db trusted buildGroup = runIdentity (Auth.admitAccount db (Auth.AuthSettings trusted ["*"] buildGroup) (Auth.AccountPeer (Just 7) alice [users]))
+             in assertEqual "healthy" (Auth.Admitted Proto.NotTrusted (Just "alice")) (admit healthy [] "nixbld")
+                  `andThen` assertEqual "the account's groups cannot be read" (Auth.Refused "user 'alice' is not allowed to connect to the Nix daemon: cannot tell the groups of the account: the groups cannot be read") (admit groupsFail [] "nixbld")
+                  `andThen` assertEqual "the group cannot be looked up" (Auth.Refused "user 'alice' is not allowed to connect to the Nix daemon: cannot look up build-users-group 'nixbld': the lookup failed") (admit groupLookupFails [] "nixbld")
+                  `andThen` assertEqual "no build users' group, no question" (Auth.Admitted Proto.NotTrusted (Just "alice")) (admit groupsFail [] "")
+                  `andThen` assertEqual "a trusted-users entry that cannot be looked up trusts no one" (Auth.Admitted Proto.NotTrusted (Just "alice")) (admit entryLookupFails ["carol"] "")
+          _ -> Fail "the tests' SIDs do not read as SIDs",
+      runTest "a service's SID is derived from its name as Windows derives it" $
+        assertEqual "TrustedInstaller" (sidFromText "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") (Just (serviceSid "TrustedInstaller"))
+          `andThen` assertEqual "ALG" (sidFromText "S-1-5-80-2387347252-3645287876-2469496166-3824418187-3586569773") (Just (serviceSid "ALG"))
+          `andThen` assertEqual "nova-nix" (sidFromText "S-1-5-80-3559003300-525236055-3252912499-3879747958-1619201019") (Just novaNixServiceSid)
+          `andThen` assertEqual "the name's case does not matter" (serviceSid "Nova-Nix") (serviceSid "NOVA-NIX"),
+      runTest "a client trusts a pipe its own account, SYSTEM, Administrators or the nova-nix service owns, and no other account" $
+        case traverse sidFromText [clientSid, otherUserSid, "S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544", "S-1-5-32-545", "S-1-1-0", "S-1-5-11", "S-1-5-80-0", "S-1-5-80-1-2", trustedInstallerSid] of
+          Just [client, other, system, localService, networkService, administrators, users, everyone, authenticated, allServices, shortService, trustedInstaller] ->
+            let trusts = Auth.trustsPipeOwner client
+             in assertEqual "its own account" True (trusts client)
+                  `andThen` assertEqual "SYSTEM" True (trusts system)
+                  `andThen` assertEqual "Administrators, the owner of what an elevated administrator makes" True (trusts administrators)
+                  `andThen` assertEqual "the nova-nix service" True (trusts novaNixServiceSid)
+                  `andThen` assertEqual "LOCAL SERVICE, which other services share" False (trusts localService)
+                  `andThen` assertEqual "NETWORK SERVICE, which other services share" False (trusts networkService)
+                  `andThen` assertEqual "another service's SID" False (trusts trustedInstaller)
+                  `andThen` assertEqual "another user, an administrator that is not elevated among them, whose pipes it owns as itself" False (trusts other)
+                  `andThen` assertEqual "the Users group" False (trusts users)
+                  `andThen` assertEqual "Everyone" False (trusts everyone)
+                  `andThen` assertEqual "Authenticated Users" False (trusts authenticated)
+                  `andThen` assertEqual "ALL SERVICES, a group every service's token holds" False (trusts allServices)
+                  `andThen` assertEqual "a SID that only starts as a service's does" False (trusts shortService)
+                  `andThen` assertEqual "any other client trusts its own account too" True (Auth.trustsPipeOwner other other)
+          _ -> Fail "the tests' SIDs do not read as SIDs",
+      runTestM "a client trusts a pipe's owner exactly when it is its own account, among the accounts of users" $
+        codecProperty $
+          QC.forAll genUserSidText $ \(clientText, ownerText) ->
+            case (sidFromText clientText, sidFromText ownerText) of
+              (Just client, Just owner) -> Auth.trustsPipeOwner client owner QC.=== (client == owner) QC..&&. Auth.trustsPipeOwner client client QC.=== True
+              _ -> QC.counterexample "a generated SID does not read as one" False,
+      runTestM "a service's SID reads as a SID of five subauthorities after S-1-5-80, whatever its name" $
+        codecProperty $
+          QC.forAll (QC.listOf1 (QC.elements (['A' .. 'Z'] <> ['a' .. 'z'] <> ['0' .. '9'] <> "-_"))) $ \name ->
+            case T.splitOn "-" (sidText (serviceSid (T.pack name))) of
+              "S" : "1" : "5" : "80" : rest -> QC.counterexample (show rest) (length rest == 5)
+              other -> QC.counterexample (show other) False,
       runTest "an admitted connection is logged as upstream's daemon logs it" $
-        assertEqual "trusted" "accepted connection from pid 7, user alice (trusted)" (Auth.acceptedMessage (Auth.Peer (Just 7) (Just 1000) Nothing) (Auth.Admitted Proto.Trusted (Just "alice")))
-          `andThen` assertEqual "not trusted, nothing known" "accepted connection from pid <unknown>, user <unknown>" (Auth.acceptedMessage Auth.unknownPeer (Auth.Admitted Proto.NotTrusted Nothing))
+        assertEqual "trusted" "accepted connection from pid 7, user alice (trusted)" (Auth.acceptedMessage (Just 7) (Auth.Admitted Proto.Trusted (Just "alice")))
+          `andThen` assertEqual "not trusted, nothing known" "accepted connection from pid <unknown>, user <unknown>" (Auth.acceptedMessage Nothing (Auth.Admitted Proto.NotTrusted Nothing))
     ]
+
+-- | The SIDs of the client in the pipe-owner tests and of another user,
+-- and a service's SID, as Windows writes the one of TrustedInstaller.
+clientSid, otherUserSid, trustedInstallerSid :: Text
+clientSid = "S-1-5-21-1-2-3-1000"
+otherUserSid = "S-1-5-21-1-2-3-1001"
+trustedInstallerSid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+
+-- | Windows' accounts as a test supplies them: the users and the groups
+-- by name, and the groups each account belongs to.  A name with no account
+-- is found to have none, and an account with no entry has no groups.
+windowsAccounts :: [(BS.ByteString, Sid)] -> [(BS.ByteString, Sid)] -> [(Sid, [Sid])] -> Auth.AccountDatabase Identity
+windowsAccounts users groups memberships =
+  Auth.AccountDatabase
+    { Auth.adAccountSid = \kind name -> pure (Right (lookup name (case kind of Auth.UserAccount -> users; Auth.GroupAccount -> groups))),
+      Auth.adAccountName = \sid -> pure (lookup sid [(named, spelled) | (spelled, named) <- users <> groups]),
+      Auth.adAccountGroups = \sid -> pure (Right (fromMaybe [] (lookup sid memberships)))
+    }
+
+-- | Two SIDs of the accounts of users, a machine's or a domain's, which
+-- Windows numbers @S-1-5-21@, three subauthorities that name the machine
+-- or domain, and the account's RID.  Drawn from a few values, so a pair is
+-- often equal as well as different.
+genUserSidText :: QC.Gen (Text, Text)
+genUserSidText = (,) <$> userSid <*> userSid
+  where
+    userSid = (\machine rid -> "S-1-5-21-" <> T.pack (show machine) <> "-2-3-" <> T.pack (show rid)) <$> few <*> few
+    few = QC.elements [1, 2, 1000, 1001 :: Word32]
 
 -- ---------------------------------------------------------------------------
 -- Tests: the daemon on a socket
@@ -1933,27 +2045,37 @@ withServedStore body = do
   pure result
 
 -- | The scripts' daemon configuration, for a store a test serves.
-servedConfig :: Store -> NixConfig -> Conn.ServerConfig
-servedConfig store config = serverConfig {Conn.scStoreDir = stDir store, Conn.scConfig = config}
+servedConfig :: NixConfig -> Conn.ServerConfig
+servedConfig config = serverConfig {Conn.scConfig = config}
 
--- | A daemon serving a store of its own on a socket beside it, on a
--- thread stopped once the test is done, with what it logged.
-withSocketDaemon :: Listen.TrustOverride -> (NixConfig -> NixConfig) -> (StoreDir -> FilePath -> IO [Text] -> IO TestResult) -> IO TestResult
+-- | A daemon serving a store of its own, on a socket beside it or on
+-- Windows a pipe of its own ("DaemonLink"), on a thread stopped once the
+-- test is done, with what it logged.  The test is given the directory the
+-- store keeps its files in and the address the daemon listens at.  A
+-- daemon that does not stop is a failure, as a stop that waits forever
+-- would otherwise hang the suite.
+withSocketDaemon :: Listen.TrustOverride -> (NixConfig -> NixConfig) -> (StoreDir -> BS.ByteString -> IO [Text] -> IO TestResult) -> IO TestResult
 withSocketDaemon trust configure body =
   withServedStore $ \root store served logger logged -> do
-    let socketPath = root </> "socket"
-        config = configure defaultNixConfig
+    let config = configure defaultNixConfig
     auth <- Listen.authSettingsFor config
-    spelled <- argumentBytes socketPath
-    opened <- maybe (pure (Left "the socket path has no spelling as bytes")) Listen.openListener spelled
-    case opened of
-      Left refusal -> pure (Fail refusal)
-      Right listener -> do
-        stopped <- newEmptyMVar
-        let options = Listen.DaemonOptions trust auth (serveLocal served (servedConfig store config))
-        thread <- forkFinally (Listen.serveListener logger options listener) (\_ -> putMVar stopped ())
-        ran <- timeout socketTestMicros (body (stDir store) socketPath logged) `finally` (killThread thread >> takeMVar stopped >> Listen.closeListener listener)
-        pure (fromMaybe (Fail "the daemon stopped answering") ran)
+    daemonAddress root >>= \case
+      Nothing -> pure (Fail "the socket path has no spelling as bytes")
+      Just address ->
+        Listen.openListener address >>= \case
+          Left refusal -> pure (Fail refusal)
+          Right listener -> do
+            stopped <- newEmptyMVar
+            let options = Listen.DaemonOptions trust auth (serveLocal served (servedConfig config))
+            thread <- forkFinally (Listen.serveListener logger options listener) (\_ -> putMVar stopped ())
+            ran <- timeout socketTestMicros (body (stDir store) address logged) `onException` stop thread stopped listener
+            stoppedInTime <- stop thread stopped listener
+            pure $ case (ran, stoppedInTime) of
+              (Nothing, _) -> Fail "the daemon stopped answering"
+              (_, Nothing) -> Fail "the daemon did not stop"
+              (Just result, Just ()) -> result
+  where
+    stop thread stopped listener = timeout socketTestMicros (killThread thread >> takeMVar stopped) <* Listen.closeListener listener
 
 -- | A transport over a client's input, given in chunks, and what the
 -- daemon wrote to it.
@@ -1965,145 +2087,126 @@ memoryTransport input = do
       send bytes = atomicModifyIORef' written (\chunks -> (builtBytes bytes : chunks, ()))
   pure (Conn.Transport receive send, BS.concat . reverse <$> readIORef written)
 
--- | A path as the wire names it under a store's directory, and a request
--- naming one.
-pathAt :: StoreDir -> StorePath -> BS.ByteString
-pathAt dir = TE.encodeUtf8 . storePathToText dir
-
-reqPathAt :: StoreDir -> Word64 -> StorePath -> BS.ByteString
-reqPathAt dir code path = le64 code <> wstr (pathAt dir path)
-
--- | A client's connection to the daemon's socket.
-connectDaemon :: FilePath -> IO Socket
-connectDaemon path = do
-  sock <- socket AF_UNIX Stream defaultProtocol
-  connect sock (SockAddrUnix path) `onException` close sock
-  pure sock
-
 -- | Send bytes, and read back as many as are expected, or what the
 -- daemon wrote before it closed the connection.
-exchange :: Socket -> BS.ByteString -> Int -> IO BS.ByteString
-exchange sock request count = sendAll sock request >> receiveCount sock count
+exchange :: DaemonLink -> BS.ByteString -> Int -> IO BS.ByteString
+exchange link request count = linkSend link request >> receiveCount link count
 
-receiveCount :: Socket -> Int -> IO BS.ByteString
-receiveCount sock count = go [] 0
+receiveCount :: DaemonLink -> Int -> IO BS.ByteString
+receiveCount link count = go [] 0
   where
     go chunks got
       | got >= count = pure (BS.concat (reverse chunks))
       | otherwise =
-          recv sock (count - got) >>= \chunk ->
+          linkReceive link (count - got) >>= \chunk ->
             if BS.null chunk then pure (BS.concat (reverse chunks)) else go (chunk : chunks) (got + BS.length chunk)
 
 -- | Everything the daemon writes until it closes the connection.
-receiveToEnd :: Socket -> IO BS.ByteString
-receiveToEnd sock = go []
+receiveToEnd :: DaemonLink -> IO BS.ByteString
+receiveToEnd link = go []
   where
     go chunks =
-      recv sock receiveSize >>= \chunk ->
+      linkReceive link receiveSize >>= \chunk ->
         if BS.null chunk then pure (BS.concat (reverse chunks)) else go (chunk : chunks)
     receiveSize = 4096
 
 -- | A client's opening, and what the daemon answers it with.
-helloOver :: Socket -> Proto.Trust -> IO TestResult
-helloOver sock trust =
-  assertEqual "handshake" (serverHello 38 trust) <$> exchange sock (clientHello 38) (BS.length (serverHello 38 trust))
+helloOver :: DaemonLink -> Proto.Trust -> IO TestResult
+helloOver link trust =
+  assertEqual "handshake" (serverHello 38 trust) <$> exchange link (clientHello 38) (BS.length (serverHello 38 trust))
 
--- | The daemon's socket tests: a client served over it, two at once, an
--- untrusted one refused what it may not ask, and one refused outright.
+-- | The daemon's socket tests, which on Windows run over its pipe: a
+-- client served over it, two at once, an untrusted one refused what it
+-- may not ask, and one refused outright.
 testDaemonSocketIO :: IO [Bool]
 testDaemonSocketIO = do
   putStrLn "daemon/socket"
-  case Listen.daemonUnavailable of
-    Just reason -> do
-      putStrLn ("  SKIP  " ++ T.unpack reason)
-      pure []
-    Nothing ->
-      sequence
-        [ runTestM "a client is served over a socket every user may write, its paths' info read from the store" $
-            withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"]}) $ \dir socketPath logged ->
-              bracket (connectDaemon socketPath) close $ \sock -> do
-                mode <- nodeStatus socketPath
-                hello <- helloOver sock Proto.Trusted
-                valid <- exchange sock (reqPathAt dir 1 fooPath <> reqPathAt dir 1 missingPath) (2 * BS.length (msgLast <> le64 1))
-                info <- exchange sock (reqPathAt dir 26 fooPath) infoReplySize
-                messages <- logged
-                pure $
-                  assertEqual "mode" (Just 0o666) (nsPermissions <$> mode)
-                    `andThen` hello
-                    `andThen` assertEqual "valid" (msgLast <> le64 1 <> msgLast <> le64 0) valid
-                    `andThen` assertEqual
-                      "info"
-                      (Right (Just (fromIntegral (BS.length (narOf fooPath)), False, Proto.narHashFromDigest (sha256Digest (narOf fooPath)))))
-                      (fmap (\i -> (Proto.upiNarSize i, Proto.upiUltimate i, Just (Proto.upiNarHash i))) <$> decodeWhole (pathInfoReply dir) info)
-                    `andThen` assertEqual "logged" [True] (map (\message -> "accepted connection from pid " `T.isPrefixOf` message && " (trusted)" `T.isSuffixOf` message) messages),
-          runTestM "two clients are served at once, one shown the temporary root the other holds" $
-            withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"]}) $ \dir socketPath _ ->
-              bracket (connectDaemon socketPath) close $ \first -> do
-                firstHello <- helloOver first Proto.Trusted
-                rooted <- exchange first (reqPathAt dir 11 fooPath) (BS.length (msgLast <> le64 1))
-                bracket (connectDaemon socketPath) close $ \second -> do
-                  secondHello <- helloOver second Proto.Trusted
-                  shown <- exchange second (le64 14) (BS.length (rootsHeldBy dir 0))
-                  firstValid <- exchange first (reqPathAt dir 1 fooPath) (BS.length (msgLast <> le64 1))
-                  pure $
-                    firstHello
-                      `andThen` assertEqual "rooted" (msgLast <> le64 1) rooted
-                      `andThen` secondHello
-                      `andThen` assertEqual "the first's root, shown to the second" (rootsHeldBy dir 0) shown
-                      `andThen` assertEqual "the first, served after the second" (msgLast <> le64 1) firstValid,
-          runTestM "a connection's temporary roots go with it, and a client the daemon does not trust is not told who holds one" $
-            withServedStore $ \_ store served _ _ -> do
-              let serveOne trust input = do
-                    (transport, written) <- memoryTransport input
-                    ended <- serveLocal served (servedConfig store defaultNixConfig) trust transport
-                    (,) ended <$> written
-              first <- serveOne Proto.Trusted [clientHello 38, reqPathAt (stDir store) 11 fooPath, le64 14]
-              second <- serveOne Proto.NotTrusted [clientHello 38, le64 14]
+  sequence
+    [ runTestM "a client is served over a socket every user may write, or a pipe Users may read and write, its paths' info read from the store" $
+        withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"]}) $ \_ address logged ->
+          bracket (connectDaemon address) linkClose $ \link -> do
+            hello <- helloOver link Proto.Trusted
+            valid <- exchange link (reqPath 1 fooPath <> reqPath 1 missingPath) (2 * BS.length (msgLast <> le64 1))
+            info <- exchange link (reqPath 26 fooPath) infoReplySize
+            messages <- logged
+            open <- listenerOpenToUsers address
+            pure $
+              open
+                `andThen` hello
+                `andThen` assertEqual "valid" (msgLast <> le64 1 <> msgLast <> le64 0) valid
+                `andThen` assertEqual
+                  "info"
+                  (Right (Just (fromIntegral (BS.length (narOf fooPath)), False, Proto.narHashFromDigest (sha256Digest (narOf fooPath)))))
+                  (fmap (\i -> (Proto.upiNarSize i, Proto.upiUltimate i, Just (Proto.upiNarHash i))) <$> decodeWhole pathInfoReply info)
+                `andThen` assertEqual "logged" [True] (map (\message -> "accepted connection from pid " `T.isPrefixOf` message && " (trusted)" `T.isSuffixOf` message) messages),
+      runTestM "two clients are served at once, one shown the temporary root the other holds" $
+        withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"]}) $ \_ address _ ->
+          bracket (connectDaemon address) linkClose $ \first -> do
+            firstHello <- helloOver first Proto.Trusted
+            rooted <- exchange first (reqPath 11 fooPath) (BS.length (msgLast <> le64 1))
+            bracket (connectDaemon address) linkClose $ \second -> do
+              secondHello <- helloOver second Proto.Trusted
+              shown <- exchange second (le64 14) (BS.length (rootsHeldBy 0))
+              firstValid <- exchange first (reqPath 1 fooPath) (BS.length (msgLast <> le64 1))
               pure $
-                assertEqual "first" (Conn.ClientClosed, serverHello 38 Proto.Trusted <> msgLast <> le64 1 <> rootsHeldBy (stDir store) 0) first
-                  `andThen` assertEqual "second" (Conn.ClientClosed, serverHello 38 Proto.NotTrusted <> rootsWithNone) second,
-          runTestM "a client trusted-users does not name is not trusted, and is refused a repair as upstream's daemon refuses it" $
-            withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = []}) $ \dir socketPath logged ->
-              bracket (connectDaemon socketPath) close $ \sock -> do
-                hello <- helloOver sock Proto.NotTrusted
-                sendAll sock (le64 9 <> wstrs [pathAt dir drvPath <> "!out"] <> le64 1)
-                refused <- receiveToEnd sock
-                messages <- logged
-                let message = "repairing is not allowed because you are not in 'trusted-users'"
-                pure $
-                  hello
-                    `andThen` assertEqual "refused" (msgError message <> msgError message) refused
-                    `andThen` assertEqual "logged" [False] (map (" (trusted)" `T.isSuffixOf`) messages),
-          runTestM "a client allowed-users does not name is sent nothing and the connection closed, and the daemon says why" $
-            withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = [], ncAllowedUsers = []}) $ \_ socketPath logged ->
-              bracket (connectDaemon socketPath) close $ \sock -> do
-                written <- receiveToEnd sock
-                messages <- logged
-                pure $
-                  assertEqual "written" "" written
-                    `andThen` assertEqual
-                      "logged"
-                      [True]
-                      (map (\message -> "error: while processing connection: user '" `T.isPrefixOf` message && "' is not allowed to connect to the Nix daemon" `T.isSuffixOf` message) messages),
-          runTestM "a daemon told to trust every client trusts one no setting names, without asking who it is" $
-            withSocketDaemon Listen.ForceTrusted (\config -> config {ncTrustedUsers = [], ncAllowedUsers = []}) $ \_ socketPath logged ->
-              bracket (connectDaemon socketPath) close $ \sock -> do
-                hello <- helloOver sock Proto.Trusted
-                messages <- logged
-                pure (hello `andThen` assertEqual "logged" ["accepted connection from pid <unknown>, user <unknown> (trusted)"] messages)
-        ]
+                firstHello
+                  `andThen` assertEqual "rooted" (msgLast <> le64 1) rooted
+                  `andThen` secondHello
+                  `andThen` assertEqual "the first's root, shown to the second" (rootsHeldBy 0) shown
+                  `andThen` assertEqual "the first, served after the second" (msgLast <> le64 1) firstValid,
+      runTestM "a connection's temporary roots go with it, and a client the daemon does not trust is not told who holds one" $
+        withServedStore $ \_ _ served _ _ -> do
+          let serveOne trust input = do
+                (transport, written) <- memoryTransport input
+                ended <- serveLocal served (servedConfig defaultNixConfig) trust transport
+                (,) ended <$> written
+          first <- serveOne Proto.Trusted [clientHello 38, reqPath 11 fooPath, le64 14]
+          second <- serveOne Proto.NotTrusted [clientHello 38, le64 14]
+          pure $
+            assertEqual "first" (Conn.ClientClosed, serverHello 38 Proto.Trusted <> msgLast <> le64 1 <> rootsHeldBy 0) first
+              `andThen` assertEqual "second" (Conn.ClientClosed, serverHello 38 Proto.NotTrusted <> rootsWithNone) second,
+      runTestM "a client trusted-users does not name is not trusted, and is refused a repair as upstream's daemon refuses it" $
+        withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = []}) $ \_ address logged ->
+          bracket (connectDaemon address) linkClose $ \link -> do
+            hello <- helloOver link Proto.NotTrusted
+            linkSend link (le64 9 <> wstrs [pathOnWire drvPath <> "!out"] <> le64 1)
+            refused <- receiveToEnd link
+            messages <- logged
+            let message = "repairing is not allowed because you are not in 'trusted-users'"
+            pure $
+              hello
+                `andThen` assertEqual "refused" (msgError message <> msgError message) refused
+                `andThen` assertEqual "logged" [False] (map (" (trusted)" `T.isSuffixOf`) messages),
+      runTestM "a client allowed-users does not name is sent nothing and the connection closed, and the daemon says why" $
+        withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = [], ncAllowedUsers = []}) $ \_ address logged ->
+          bracket (connectDaemon address) linkClose $ \link -> do
+            written <- receiveToEnd link
+            messages <- logged
+            pure $
+              assertEqual "written" "" written
+                `andThen` assertEqual
+                  "logged"
+                  [True]
+                  (map (\message -> "error: while processing connection: user '" `T.isPrefixOf` message && "' is not allowed to connect to the Nix daemon" `T.isSuffixOf` message) messages),
+      runTestM "a daemon told to trust every client trusts one no setting names, without asking who it is" $
+        withSocketDaemon Listen.ForceTrusted (\config -> config {ncTrustedUsers = [], ncAllowedUsers = []}) $ \_ address logged ->
+          bracket (connectDaemon address) linkClose $ \link -> do
+            hello <- helloOver link Proto.Trusted
+            messages <- logged
+            pure (hello `andThen` assertEqual "logged" ["accepted connection from pid <unknown>, user <unknown> (trusted)"] messages)
+    ]
   where
     -- A path's info, answered: the end of the work, the flag, the info.
-    pathInfoReply dir =
+    pathInfoReply =
       Proto.getStderrMessage replyVersion >>= \case
-        Proto.StderrLast -> Wire.getBool >>= \found -> if found then Just <$> Proto.getUnkeyedValidPathInfo dir replyVersion else pure Nothing
+        Proto.StderrLast -> Wire.getBool >>= \found -> if found then Just <$> Proto.getUnkeyedValidPathInfo defaultStoreDir replyVersion else pure Nothing
         other -> Wire.malformed ("expected the end of the work, got " <> T.pack (show other))
     replyVersion = Proto.Version Proto.latestVersionNumber (Set.fromList (map Proto.Feature serverFeatures))
     infoReplySize = BS.length (msgLast <> le64 1) + BS.length (winfoSized (narOf fooPath))
     -- A path's info with no deriver, references or signatures: its size
     -- on the wire, whatever its registration time.
     winfoSized nar = wstr "" <> wstr (BS.replicate 64 0x30) <> wpaths [] <> le64 0 <> le64 (fromIntegral (BS.length nar)) <> le64 0 <> wstrs [] <> wstr ""
-    rootsHeldBy dir holder = msgLast <> le64 1 <> wstr ("{temp:" <> BS8.pack (show (holder :: Int)) <> "}") <> wstr (pathAt dir fooPath)
+    rootsHeldBy holder = msgLast <> le64 1 <> wstr ("{temp:" <> BS8.pack (show (holder :: Int)) <> "}") <> wstr (pathOnWire fooPath)
     rootsWithNone = msgLast <> le64 0
 
 -- ---------------------------------------------------------------------------
@@ -2134,183 +2237,174 @@ testDaemonBuilds = do
            in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
                 `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2})
       ]
-  served <- case Listen.daemonUnavailable of
-    Just reason -> [] <$ putStrLn ("  SKIP  " ++ T.unpack reason)
-    Nothing ->
-      sequence
-        [ runTestM "a build through the daemon is an activity the client is sent, its builder's line a result of it, and its output is valid after" $
-            withBuildable $ \store serve -> do
-              let dir = stDir store
-              (ended, reply) <- serve [le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
-              valid <- isValid store builtPath
-              pure $
-                assertEqual "ended" Conn.ClientClosed ended
-                  `andThen` assertEqual "valid" True valid
-                  `andThen` assertEqual
-                    "reported, then answered"
-                    (Right ([builtStart dir, Proto.StderrResult (Proto.ActivityId 1) Proto.resBuildLogLine [Proto.FieldString "hi"], Proto.StderrStopActivity (Proto.ActivityId 1)], True))
-                    (decodeWhole (workThenReply Wire.getBool) reply),
-          runTestM "a build with results says it was built, and where its output is" $
-            withBuildable $ \store serve -> do
-              let dir = stDir store
-                  requested = Proto.DerivedBuilt builtDrvPath Proto.AllOutputs
-                  outputs = Map.singleton (Proto.OutputName "out") (Proto.UnkeyedRealisation builtPath Set.empty)
-              (_, reply) <- serve [le64 46 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
-              pure $
-                assertEqual
-                  "results"
-                  (Right [Proto.KeyedBuildResult requested (Proto.BuildResult (Proto.Succeeded (Proto.Success Proto.Built outputs)) 1 0 0 Nothing Nothing)])
-                  (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults dir builtVersion)) reply),
-          runTestM "what realising a derivation and a path would take: a build of the one, and the other unknown" $
-            withBuildable $ \store serve -> do
-              let dir = stDir store
-              (_, reply) <- serve [le64 40 <> wstrs [pathAt dir builtDrvPath <> "!*", pathAt dir missingPath]]
-              pure $
-                assertEqual
-                  "missing"
-                  (Right (Proto.Missing (Set.singleton builtDrvPath) Set.empty (Set.singleton missingPath) 0 0))
-                  (snd <$> decodeWhole (workThenReply (Proto.getMissing dir)) reply),
-          runTestM "a derivation the store does not hold and no cache gives fails its request, in upstream's words" $
-            withServedStore $ \_ store served _ _ -> do
-              let dir = stDir store
-                  message = "failed to obtain derivation of '" <> pathAt dir builtDrvPath <> "'"
-                  serve request = do
-                    (transport, written) <- memoryTransport [clientHello 38, request]
-                    _ <- serveLocal served (servedConfig store buildableConfig) Proto.Trusted transport
-                    BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
-              withResults <- serve (le64 46 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0)
-              built <- serve (le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0)
-              pure $
-                assertEqual
-                  "results"
-                  (Right [Proto.KeyedBuildResult (Proto.DerivedBuilt builtDrvPath Proto.AllOutputs) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.DependencyFailed message False)) 0 0 0 Nothing Nothing)])
-                  (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults dir builtVersion)) withResults)
-                  `andThen` assertEqual "built" (msgError message) built,
-          runTestM "a fixed output with other contents than its derivation fixes is rejected, as upstream reports a hash mismatch" $
-            withServedStore $ \_ store served _ _ -> do
-              let dir = stDir store
-                  fixed = (mkTestBuildDrv "/bin/sh" builtPath "printf other > $out") {drvOutputs = [DerivationOutput "out" builtPath "sha256" (T.replicate 64 "0")]}
-              holdDerivation (stDB store) dir builtDrvPath fixed
-              (transport, written) <- memoryTransport [clientHello 38, le64 46 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
-              _ <- serveLocal served (servedConfig store buildableConfig) Proto.Trusted transport
-              reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
-              pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults dir builtVersion)) reply of
-                Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.OutputRejected message _)) _ _ _ _ _)]
-                  | "hash mismatch" `BS.isInfixOf` message -> Pass
-                other -> Fail ("expected the output rejected for its hash, got " <> T.pack (show other)),
-          runTestM "results asked for an output a derivation does not have are refused, as upstream's goal throws" $
-            withBuildable $ \store serve -> do
-              let dir = stDir store
-                  refusal = Realise.realiseFailureMessage dir (Realise.MissingOutputs builtDrvPath ("absent" :| []))
-              (_, reply) <- serve [le64 46 <> wstrs [pathAt dir builtDrvPath <> "!absent"] <> le64 0]
-              pure (assertEqual "refused" (msgError (TE.encodeUtf8 refusal)) reply),
-          runTestM "a repair is refused before anything is substituted or built" $
-            withBuildable $ \store serve -> do
-              let dir = stDir store
-              (_, reply) <- serve [le64 9 <> wstrs [pathAt dir missingPath] <> le64 1]
-              pure (assertEqual "refused" (msgError "repairing is not available in nova-nix") reply),
-          runTestM "a path no cache holds has no substituter in the results, in upstream's words" $
-            withBuildable $ \store serve -> do
-              let dir = stDir store
-                  message = "path '" <> pathAt dir missingPath <> "' is required, but there is no substituter that can build it"
-              (_, reply) <- serve [le64 46 <> wstrs [pathAt dir missingPath] <> le64 0]
-              pure $
-                assertEqual
-                  "results"
-                  (Right [Proto.KeyedBuildResult (Proto.DerivedOpaque missingPath) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.NoSubstituters message False)) 0 0 0 Nothing Nothing)])
-                  (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults dir builtVersion)) reply),
-          -- Every send after the request has been read fails, as one to a
-          -- client that went away does: the build's reports are dropped,
-          -- and the build still makes its output.
-          runTestM "a build whose client can no longer be sent anything still builds" $
-            withServedStore $ \_ store served _ _ -> do
-              let dir = stDir store
-              holdDerivation (stDB store) dir builtDrvPath (mkTestBuildDrv "/bin/sh" builtPath "echo hi; echo built > $out")
-              transport <- goneAfterInput [clientHello 38, le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0]
-              _ <- try (serveLocal served (servedConfig store buildableConfig) Proto.Trusted transport) :: IO (Either IOException Conn.ConnectionEnd)
-              assertEqual "built" True <$> isValid store builtPath,
-          -- The builder says which process it started in the background,
-          -- and the test waits for that process to end once it hangs up.
-          runTestM "a client that hangs up during a build has the build stopped, and every process its builder started killed" $
-            withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"], ncSandbox = Just SandboxDisabled, ncSubstituters = []}) $ \dir socketPath _ -> do
-              bracket (openStoreDB dir) closeStoreDB $ \db -> holdDerivation db dir builtDrvPath (mkTestBuildDrv "/bin/sh" builtPath "sleep 1000 & echo \"started $!\"; wait")
-              bracket (connectDaemon socketPath) close $ \sock -> do
-                hello <- helloOver sock Proto.Trusted
-                sendAll sock (le64 9 <> wstrs [pathAt dir builtDrvPath <> "!*"] <> le64 0)
-                started <- receiveResultLine sock startedPrefix
+  shell <- findTestShell
+  served <-
+    sequence
+      [ runTestM "a build through the daemon is an activity the client is sent, its builder's line a result of it, and its output is valid after" $
+          withBuildable shell $ \store serve -> do
+            (ended, reply) <- serve [le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+            valid <- isValid store builtPath
+            pure $
+              assertEqual "ended" Conn.ClientClosed ended
+                `andThen` assertEqual "valid" True valid
+                `andThen` assertEqual
+                  "reported, then answered"
+                  (Right ([builtStart, Proto.StderrResult (Proto.ActivityId 1) Proto.resBuildLogLine [Proto.FieldString "hi"], Proto.StderrStopActivity (Proto.ActivityId 1)], True))
+                  (decodeWhole (workThenReply Wire.getBool) reply),
+        runTestM "a build with results says it was built, and where its output is" $
+          withBuildable shell $ \_ serve -> do
+            let requested = Proto.DerivedBuilt builtDrvPath Proto.AllOutputs
+                outputs = Map.singleton (Proto.OutputName "out") (Proto.UnkeyedRealisation builtPath Set.empty)
+            (_, reply) <- serve [le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+            pure $
+              assertEqual
+                "results"
+                (Right [Proto.KeyedBuildResult requested (Proto.BuildResult (Proto.Succeeded (Proto.Success Proto.Built outputs)) 1 0 0 Nothing Nothing)])
+                (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply),
+        runTestM "what realising a derivation and a path would take: a build of the one, and the other unknown" $
+          withBuildable shell $ \_ serve -> do
+            (_, reply) <- serve [le64 40 <> wstrs [pathOnWire builtDrvPath <> "!*", pathOnWire missingPath]]
+            pure $
+              assertEqual
+                "missing"
+                (Right (Proto.Missing (Set.singleton builtDrvPath) Set.empty (Set.singleton missingPath) 0 0))
+                (snd <$> decodeWhole (workThenReply (Proto.getMissing defaultStoreDir)) reply),
+        runTestM "a derivation the store does not hold and no cache gives fails its request, in upstream's words" $
+          withServedStore $ \_ _ served _ _ -> do
+            let message = "failed to obtain derivation of '" <> pathOnWire builtDrvPath <> "'"
+                serve request = do
+                  (transport, written) <- memoryTransport [clientHello 38, request]
+                  _ <- serveLocal served (servedConfig buildableConfig) Proto.Trusted transport
+                  BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+            withResults <- serve (le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0)
+            built <- serve (le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0)
+            pure $
+              assertEqual
+                "results"
+                (Right [Proto.KeyedBuildResult (Proto.DerivedBuilt builtDrvPath Proto.AllOutputs) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.DependencyFailed message False)) 0 0 0 Nothing Nothing)])
+                (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) withResults)
+                `andThen` assertEqual "built" (msgError message) built,
+        runTestM "a fixed output with other contents than its derivation fixes is rejected, as upstream reports a hash mismatch" $
+          withServedStore $ \_ store served _ _ -> do
+            let dir = stDir store
+                fixed = (mkTestBuildDrv shell builtPath "printf other > $out") {drvOutputs = [DerivationOutput "out" builtPath "sha256" (T.replicate 64 "0")]}
+            holdDerivation (stDB store) dir builtDrvPath fixed
+            (transport, written) <- memoryTransport [clientHello 38, le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+            _ <- serveLocal served (servedConfig buildableConfig) Proto.Trusted transport
+            reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+            pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+              Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.OutputRejected message _)) _ _ _ _ _)]
+                | "hash mismatch" `BS.isInfixOf` message -> Pass
+              other -> Fail ("expected the output rejected for its hash, got " <> T.pack (show other)),
+        runTestM "results asked for an output a derivation does not have are refused, as upstream's goal throws" $
+          withBuildable shell $ \store serve -> do
+            let dir = stDir store
+                refusal = Realise.realiseFailureMessage dir (Realise.MissingOutputs builtDrvPath ("absent" :| []))
+            (_, reply) <- serve [le64 46 <> wstrs [pathOnWire builtDrvPath <> "!absent"] <> le64 0]
+            pure (assertEqual "refused" (msgError (TE.encodeUtf8 refusal)) reply),
+        runTestM "a repair is refused before anything is substituted or built" $
+          withBuildable shell $ \_ serve -> do
+            (_, reply) <- serve [le64 9 <> wstrs [pathOnWire missingPath] <> le64 1]
+            pure (assertEqual "refused" (msgError "repairing is not available in nova-nix") reply),
+        runTestM "a path no cache holds has no substituter in the results, in upstream's words" $
+          withBuildable shell $ \_ serve -> do
+            let message = "path '" <> pathOnWire missingPath <> "' is required, but there is no substituter that can build it"
+            (_, reply) <- serve [le64 46 <> wstrs [pathOnWire missingPath] <> le64 0]
+            pure $
+              assertEqual
+                "results"
+                (Right [Proto.KeyedBuildResult (Proto.DerivedOpaque missingPath) (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.NoSubstituters message False)) 0 0 0 Nothing Nothing)])
+                (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply),
+        -- Every send after the request has been read fails, as one to a
+        -- client that went away does: the build's reports are dropped,
+        -- and the build still makes its output.
+        runTestM "a build whose client can no longer be sent anything still builds" $
+          withServedStore $ \_ store served _ _ -> do
+            let dir = stDir store
+            holdDerivation (stDB store) dir builtDrvPath (mkTestBuildDrv shell builtPath "echo hi; echo built > $out")
+            transport <- goneAfterInput [clientHello 38, le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+            _ <- try (serveLocal served (servedConfig buildableConfig) Proto.Trusted transport) :: IO (Either IOException Conn.ConnectionEnd)
+            assertEqual "built" True <$> isValid store builtPath,
+        -- The builder says which process it started in the background,
+        -- and the test waits for that process to end once it hangs up.
+        runTestM "a client that hangs up during a build has the build stopped, and every process its builder started killed" $
+          if SI.os == "mingw32"
+            then Pass <$ putStrLn "  SKIP  the daemon does not watch a Windows client for its hangup"
+            else withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"], ncSandbox = Just SandboxDisabled, ncSubstituters = []}) $ \dir address _ -> do
+              bracket (openStoreDB dir) closeStoreDB $ \db -> holdDerivation db dir builtDrvPath (mkTestBuildDrv shell builtPath "sleep 1000 & echo \"started $!\"; wait")
+              bracket (connectDaemon address) linkClose $ \link -> do
+                hello <- helloOver link Proto.Trusted
+                linkSend link (le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0)
+                started <- receiveResultLine link startedPrefix
                 case BS8.readInt =<< BS.stripPrefix startedPrefix =<< started of
                   Nothing -> pure (Fail ("the builder did not say which process it started: " <> T.pack (show started)))
                   Just (background, _) -> do
-                    close sock
+                    linkClose link
                     ended <- c_await_exit (fromIntegral background) (fromIntegral killWaitMillis)
                     pure $ case ended of
                       0 -> hello
                       1 -> Fail "a process the builder started outlived the client's hangup"
                       _ -> Fail "the process the builder started could not be watched",
-          runTestM
-            "a path no cache holds cannot be ensured, in upstream's words, and the connection goes on"
-            $ withBuildable
-            $ \store serve -> do
-              let dir = stDir store
-              (_, reply) <- serve [reqPathAt dir 10 missingPath, reqPathAt dir 1 missingPath]
-              pure $
-                assertEqual
-                  "refused, then answered"
-                  (msgError ("path '" <> pathAt dir missingPath <> "' is required, but there is no substituter that can build it") <> msgLast <> le64 0)
-                  reply,
-          runTestM "a path a file:// cache holds is ensured through the daemon, as a substitution activity naming the path and the cache, and is valid after with the cache's NAR hash" $
-            withServedStore $ \root store served _ _ -> do
-              let dir = stDir store
-                  cache = root </> "cache"
-                  url = directoryUrl cache
-              holdInFileCache cache cachedPath >>= \case
-                Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
-                Right publicKey -> do
-                  let config = buildableConfig {ncSubstituters = [url], ncTrustedPublicKeys = [publicKey]}
-                      substituted = Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString (pathAt dir cachedPath), Proto.FieldString (TE.encodeUtf8 url)] (Proto.ActivityId 0)
-                      infoReply = Wire.getBool >>= \found -> if found then Just . Proto.narHashDigest . Proto.upiNarHash <$> Proto.getUnkeyedValidPathInfo dir builtVersion else pure Nothing
-                  (transport, written) <- memoryTransport [clientHello 38, reqPathAt dir 10 cachedPath, reqPathAt dir 26 cachedPath]
-                  _ <- serveLocal served (servedConfig store config) Proto.Trusted transport
-                  reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
-                  pure $
-                    assertEqual
-                      "substituted, then its info"
-                      (Right (([Proto.StderrStartActivity substituted, Proto.StderrStopActivity (Proto.ActivityId 1)], True), ([], Just (sha256Digest (servedNar cachedPath)))))
-                      (decodeWhole ((,) <$> workThenReply Wire.getBool <*> workThenReply infoReply) reply),
-          -- Upstream's store reads require-sigs as it opens, before a
-          -- client's settings arrive, so the daemon's setting holds a
-          -- substitution to a signature whatever a trusted client sets.
-          runTestM "a trusted client that turns require-sigs off does not have a path substituted that no key the daemon trusts signed" $
-            withServedStore $ \root store served _ _ -> do
-              let dir = stDir store
-                  cache = root </> "cache"
-                  config = buildableConfig {ncSubstituters = [directoryUrl cache]}
-                  refusal = msgError ("path '" <> pathAt dir cachedPath <> "' is required, but there is no substituter that can build it")
-              holdInFileCache cache cachedPath >>= \case
-                Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
-                Right _ -> do
-                  (_, reply) <- serveAdding store served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "false")], reqPathAt dir 10 cachedPath]
-                  valid <- isValid store cachedPath
-                  pure (assertEqual "valid" False valid `andThen` assertEqual "refused" refusal (BS.takeEnd (BS.length refusal) reply)),
-          runTestM "a trusted client that turns require-sigs on does not have a path refused that the daemon takes unsigned by any key it trusts" $
-            withServedStore $ \root store served _ _ -> do
-              let dir = stDir store
-                  cache = root </> "cache"
-                  config = buildableConfig {ncSubstituters = [directoryUrl cache], ncRequireSigs = False}
-              holdInFileCache cache cachedPath >>= \case
-                Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
-                Right _ -> do
-                  (_, reply) <- serveAdding store served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "true")], reqPathAt dir 10 cachedPath]
-                  valid <- isValid store cachedPath
-                  pure (assertEqual "valid" True valid `andThen` assertEqual "answered" (le64 1) (BS.takeEnd 8 reply))
-        ]
+        runTestM
+          "a path no cache holds cannot be ensured, in upstream's words, and the connection goes on"
+          $ withBuildable shell
+          $ \_ serve -> do
+            (_, reply) <- serve [reqPath 10 missingPath, reqPath 1 missingPath]
+            pure $
+              assertEqual
+                "refused, then answered"
+                (msgError ("path '" <> pathOnWire missingPath <> "' is required, but there is no substituter that can build it") <> msgLast <> le64 0)
+                reply,
+        runTestM "a path a file:// cache holds is ensured through the daemon, as a substitution activity naming the path and the cache, and is valid after with the cache's NAR hash" $
+          withServedStore $ \root _ served _ _ -> do
+            let cache = root </> "cache"
+                url = directoryUrl cache
+            holdInFileCache cache cachedPath >>= \case
+              Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+              Right publicKey -> do
+                let config = buildableConfig {ncSubstituters = [url], ncTrustedPublicKeys = [publicKey]}
+                    substituted = Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString (pathOnWire cachedPath), Proto.FieldString (TE.encodeUtf8 url)] (Proto.ActivityId 0)
+                    infoReply = Wire.getBool >>= \found -> if found then Just . Proto.narHashDigest . Proto.upiNarHash <$> Proto.getUnkeyedValidPathInfo defaultStoreDir builtVersion else pure Nothing
+                (transport, written) <- memoryTransport [clientHello 38, reqPath 10 cachedPath, reqPath 26 cachedPath]
+                _ <- serveLocal served (servedConfig config) Proto.Trusted transport
+                reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+                pure $
+                  assertEqual
+                    "substituted, then its info"
+                    (Right (([Proto.StderrStartActivity substituted, Proto.StderrStopActivity (Proto.ActivityId 1)], True), ([], Just (sha256Digest (servedNar cachedPath)))))
+                    (decodeWhole ((,) <$> workThenReply Wire.getBool <*> workThenReply infoReply) reply),
+        -- Upstream's store reads require-sigs as it opens, before a
+        -- client's settings arrive, so the daemon's setting holds a
+        -- substitution to a signature whatever a trusted client sets.
+        runTestM "a trusted client that turns require-sigs off does not have a path substituted that no key the daemon trusts signed" $
+          withServedStore $ \root store served _ _ -> do
+            let cache = root </> "cache"
+                config = buildableConfig {ncSubstituters = [directoryUrl cache]}
+                refusal = msgError ("path '" <> pathOnWire cachedPath <> "' is required, but there is no substituter that can build it")
+            holdInFileCache cache cachedPath >>= \case
+              Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+              Right _ -> do
+                (_, reply) <- serveAdding served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "false")], reqPath 10 cachedPath]
+                valid <- isValid store cachedPath
+                pure (assertEqual "valid" False valid `andThen` assertEqual "refused" refusal (BS.takeEnd (BS.length refusal) reply)),
+        runTestM "a trusted client that turns require-sigs on does not have a path refused that the daemon takes unsigned by any key it trusts" $
+          withServedStore $ \root store served _ _ -> do
+            let cache = root </> "cache"
+                config = buildableConfig {ncSubstituters = [directoryUrl cache], ncRequireSigs = False}
+            holdInFileCache cache cachedPath >>= \case
+              Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+              Right _ -> do
+                (_, reply) <- serveAdding served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "true")], reqPath 10 cachedPath]
+                valid <- isValid store cachedPath
+                pure (assertEqual "valid" True valid `andThen` assertEqual "answered" (le64 1) (BS.takeEnd 8 reply))
+      ]
   pure (basics ++ served)
   where
     spelled = TE.encodeUtf8 . storePathToText defaultStoreDir
     builtVersion = Proto.Version Proto.latestVersionNumber (Set.fromList (map Proto.Feature serverFeatures))
-    builtStart dir =
+    builtStart =
       Proto.StderrStartActivity
-        (Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity 3) Proto.actBuild ("building '" <> pathAt dir builtDrvPath <> "'") [Proto.FieldString (pathAt dir builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0))
+        (Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity 3) Proto.actBuild ("building '" <> pathOnWire builtDrvPath <> "'") [Proto.FieldString (pathOnWire builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1] (Proto.ActivityId 0))
     -- The work's reports other than its lines, then the reply.
     workThenReply reply = go []
       where
@@ -2323,15 +2417,15 @@ testDaemonBuilds = do
 -- | Read a daemon's messages from a socket until a build's line that
 -- starts with the bytes arrives: that line, or 'Nothing' when the input
 -- ends or does not read as messages first.
-receiveResultLine :: Socket -> BS.ByteString -> IO (Maybe BS.ByteString)
-receiveResultLine sock prefix = go BS.empty
+receiveResultLine :: DaemonLink -> BS.ByteString -> IO (Maybe BS.ByteString)
+receiveResultLine link prefix = go BS.empty
   where
     version = Proto.Version Proto.latestVersionNumber (Set.fromList (map Proto.Feature serverFeatures))
     go arrived = case Wire.runDecoder (Proto.getStderrMessage version) arrived of
       Right (Proto.StderrResult _ kind [Proto.FieldString line], _)
         | kind == Proto.resBuildLogLine && prefix `BS.isPrefixOf` line -> pure (Just line)
       Right (_, rest) -> go rest
-      Left Wire.InputEnded -> recv sock receiveSize >>= \chunk -> if BS.null chunk then pure Nothing else go (arrived <> chunk)
+      Left Wire.InputEnded -> linkReceive link receiveSize >>= \chunk -> if BS.null chunk then pure Nothing else go (arrived <> chunk)
       Left (Wire.Malformed _) -> pure Nothing
     receiveSize = 4096
 
@@ -2374,18 +2468,18 @@ goneAfterInput input = do
 buildableConfig :: NixConfig
 buildableConfig = defaultNixConfig {ncSandbox = Just SandboxDisabled, ncSubstituters = []}
 
--- | A served store holding a derivation whose builder writes one line,
--- and a way to serve a trusted client at 1.38 that sends requests: how
+-- | A served store holding a derivation whose builder, run by the shell
+-- given, writes one line, and a way to serve a trusted client at 1.38 that sends requests: how
 -- its connection ended and what it was sent after the handshake.  Builds
 -- run unsandboxed and nothing is substituted, so the test asks no cache.
-withBuildable :: (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
-withBuildable body =
+withBuildable :: Text -> (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
+withBuildable shell body =
   withServedStore $ \_ store served _ _ -> do
-    holdDerivation (stDB store) (stDir store) builtDrvPath (mkTestBuildDrv "/bin/sh" builtPath "echo hi; echo built > $out")
+    holdDerivation (stDB store) (stDir store) builtDrvPath (mkTestBuildDrv shell builtPath "echo hi; echo built > $out")
     let config = buildableConfig
         serve requests = do
           (transport, written) <- memoryTransport (clientHello 38 : requests)
-          ended <- serveLocal served (servedConfig store config) Proto.Trusted transport
+          ended <- serveLocal served (servedConfig config) Proto.Trusted transport
           (,) ended . BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
     body store serve
 
@@ -2432,18 +2526,12 @@ testDefaults =
 -- ---------------------------------------------------------------------------
 
 -- | Derivations, dumps and NARs a client adds to a served store through
--- the daemon, over a transport in memory: each is valid after with what
--- it was added with, or refused in upstream's words with nothing left
--- behind.  They skip where the daemon does not run, as its socket and
--- build tests do.
+-- the daemon, over a transport in memory, so they run wherever the store
+-- does: each is valid after with what it was added with, or refused in
+-- upstream's words with nothing left behind.
 testDaemonAdds :: IO [Bool]
 testDaemonAdds = do
   putStrLn "daemon/adds"
-  maybe servedAdds (\reason -> [] <$ putStrLn ("  SKIP  " ++ T.unpack reason)) Listen.daemonUnavailable
-
--- | The adds 'testDaemonAdds' runs where the daemon does.
-servedAdds :: IO [Bool]
-servedAdds = do
   linked <- symlinksAvailable
   sequence
     [ runTestM "a client the daemon does not trust adds a derivation as a text, and is answered upstream's path for it" $
@@ -2454,12 +2542,12 @@ servedAdds = do
             | otherwise -> do
                 let dir = stDir store
                     expected = addedFrom drvFile (regularNar aterm) [] (textAddress aterm)
-                (ended, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [dumpRequest dir "d.drv" "text:sha256" [] <> framedIn 7 aterm]
+                (ended, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [dumpRequest "d.drv" "text:sha256" [] <> framedIn 7 aterm]
                 held <- addedAs store drvFile
                 contents <- BS.readFile (storePathToFilePath dir drvFile)
                 pure $
                   assertEqual "ended" Conn.ClientClosed ended
-                    `andThen` assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                    `andThen` assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo defaultStoreDir addVersion)) reply)
                     `andThen` assertEqual "registered" (Just expected) held
                     `andThen` assertEqual "contents" aterm contents,
       runTestM "a source tree is added as a recursive dump, arriving in frames that split its archive anywhere, with the paths it references" $
@@ -2469,19 +2557,19 @@ servedAdds = do
                 NAR.serialise
                   ( NAR.NarDirectory
                       [ ("bin", NAR.NarDirectory [("run", NAR.NarRegular True "#!/bin/sh\n")]),
-                        ("data", NAR.NarRegular False ("refers to " <> pathAt dir fooPath))
+                        ("data", NAR.NarRegular False ("refers to " <> pathOnWire fooPath))
                       ]
                   )
           case makeSourcePath "source" (sha256Digest nar) (Set.singleton fooPath) of
             Left err -> pure (Fail (T.pack (show err)))
             Right sourcePath -> do
               let expected = addedFrom sourcePath nar [fooPath] (Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (sha256Digest nar))
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [dumpRequest dir "source" "fixed:r:sha256" [fooPath] <> framedIn 13 nar]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [dumpRequest "source" "fixed:r:sha256" [fooPath] <> framedIn 13 nar]
               held <- addedAs store sourcePath
               executable <- ExecBit.isExecutable (storePathToFilePath dir sourcePath </> "bin" </> "run")
               staged <- stagingLeft store
               pure $
-                assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo defaultStoreDir addVersion)) reply)
                   `andThen` assertEqual "registered" (Just expected) held
                   `andThen` assertEqual "executable" True executable
                   `andThen` assertEqual "staging left" [] staged,
@@ -2495,25 +2583,23 @@ servedAdds = do
               Left err -> pure (Fail (T.pack (show err)))
               Right flatPath -> do
                 let expected = addedFrom flatPath (regularNar contents) [] (Proto.contentAddressFromParts (Proto.FixedMethod FlatIngestion) "sha1" digest)
-                (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [dumpRequest dir "hello.txt" "fixed:sha1" [] <> framedIn 4 contents]
+                (_, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [dumpRequest "hello.txt" "fixed:sha1" [] <> framedIn 4 contents]
                 held <- addedAs store flatPath
                 onDisk <- BS.readFile (storePathToFilePath dir flatPath)
                 pure $
-                  assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                  assertEqual "answered" (Right (Right expected)) (decodeWhole (answerOf (answeredAs <$> Proto.getValidPathInfo defaultStoreDir addVersion)) reply)
                     `andThen` assertEqual "registered" (Just expected) held
                     `andThen` assertEqual "contents" contents onDisk,
       runTestM "what a dump's address cannot make is refused in upstream's words, the dump read past, and the connection goes on" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
           (ended, reply) <-
             serveAdding
-              store
               served
               defaultNixConfig
               Proto.NotTrusted
-              [ dumpRequest dir "refused" "fixed:sha256" [fooPath] <> framedIn 4 "contents",
-                dumpRequest dir "refused" "text:sha1" [] <> framedIn 4 "contents",
-                reqPathAt dir 1 fooPath
+              [ dumpRequest "refused" "fixed:sha256" [fooPath] <> framedIn 4 "contents",
+                dumpRequest "refused" "text:sha1" [] <> framedIn 4 "contents",
+                reqPath 1 fooPath
               ]
           staged <- stagingLeft store
           pure $
@@ -2529,14 +2615,12 @@ servedAdds = do
               `andThen` assertEqual "staging left" [] staged,
       runTestM "a dump whose archive goes on past its end is refused, and nothing is left of it" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-          (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [dumpRequest dir "trailing" "fixed:r:sha256" [] <> framedIn 16 (regularNar "contents" <> "more")]
+          (_, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [dumpRequest "trailing" "fixed:r:sha256" [] <> framedIn 16 (regularNar "contents" <> "more")]
           staged <- stagingLeft store
           pure (assertEqual "refused" (msgError "trailing bytes after NAR root node") reply `andThen` assertEqual "staging left" [] staged),
       runTestM "the git-hashing method is refused as upstream refuses it without the experimental feature, before the dump is read" $
-        withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-          (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [dumpRequest dir "git" "fixed:git:sha1" [], reqPathAt dir 1 fooPath]
+        withServedStore $ \_ _ served _ _ -> do
+          (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [dumpRequest "git" "fixed:git:sha1" [], reqPath 1 fooPath]
           pure (assertEqual "refused, then answered" (msgError "experimental Nix feature 'git-hashing' is disabled; add '--extra-experimental-features git-hashing' to enable it" <> msgLast <> le64 1) reply),
       runTestM "a NAR a trusted client sends unchecked is imported with its deriver, references and signatures, and its path is a root of the connection" $
         withServedStore $ \_ store served _ _ -> do
@@ -2545,14 +2629,14 @@ servedAdds = do
           case (narInfoOf nar [fooPath] (Just builtDrvPath), Proto.parseSignature ("other-key:" <> TE.encodeUtf8 (B64.encode (BS.replicate 64 7)))) of
             (Just info, Right sig) -> do
               let sent = info {Proto.upiSignatures = Set.singleton sig, Proto.upiUltimate = True}
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir importedPath sent NoCheck <> framedIn 9 nar, le64 14]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest importedPath sent NoCheck <> framedIn 9 nar, le64 14]
               held <- addedAs store importedPath
               row <- queryPathInfo (stDB store) importedPath
               pure $
                 assertEqual
                   "imported, then the roots"
                   (Right (Right (), Right [(importedPath, ["{temp:0}"])]))
-                  (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (rootsListed <$> Proto.getRoots dir)) reply)
+                  (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (rootsListed <$> Proto.getRoots defaultStoreDir)) reply)
                   `andThen` assertEqual "registered" (Just (addedFrom importedPath nar [fooPath] Nothing)) held
                   `andThen` assertEqual
                     "deriver, signatures, ultimate"
@@ -2561,14 +2645,13 @@ servedAdds = do
             other -> pure (Fail ("no info to send: " <> T.pack (show other))),
       runTestM "a NAR signed by a key trusted-public-keys names is imported from a client the daemon does not trust, which cannot ask that it not be checked" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              nar = regularNar "signed"
+          let nar = regularNar "signed"
           case (narInfoOf nar [fooPath] Nothing, testPublicKey) of
             (Just info, Right publicKey) -> case signedFor signedPath info of
               Left err -> pure (Fail (T.pack err))
               Right sig -> do
                 let sent = info {Proto.upiSignatures = Set.singleton sig}
-                (_, reply) <- serveAdding store served defaultNixConfig {ncTrustedPublicKeys = [publicKey]} Proto.NotTrusted [narRequest dir signedPath sent NoCheck <> framedIn 64 nar]
+                (_, reply) <- serveAdding served defaultNixConfig {ncTrustedPublicKeys = [publicKey]} Proto.NotTrusted [narRequest signedPath sent NoCheck <> framedIn 64 nar]
                 held <- addedAs store signedPath
                 row <- queryPathInfo (stDB store) signedPath
                 pure $
@@ -2583,7 +2666,7 @@ servedAdds = do
           case narInfoOf nar [] Nothing of
             Nothing -> pure (Fail "no info to send")
             Just info -> do
-              (ended, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [narRequest dir unsignedPath info NoCheck <> framedIn 8 nar, le64 14, reqPathAt dir 1 unsignedPath]
+              (ended, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [narRequest unsignedPath info NoCheck <> framedIn 8 nar, le64 14, reqPath 1 unsignedPath]
               written <- Dir.doesPathExist (storePathToFilePath dir unsignedPath)
               staged <- stagingLeft store
               pure $
@@ -2603,7 +2686,7 @@ servedAdds = do
             (Just info, Just otherHash) -> do
               let wrongHash = info {Proto.upiNarHash = otherHash}
                   wrongSize = info {Proto.upiNarSize = Proto.upiNarSize info + 8}
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir mismatchPath wrongHash NoCheck <> framedIn 16 nar, narRequest dir mismatchPath wrongSize NoCheck <> framedIn 16 nar]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest mismatchPath wrongHash NoCheck <> framedIn 16 nar, narRequest mismatchPath wrongSize NoCheck <> framedIn 16 nar]
               written <- Dir.doesPathExist (storePathToFilePath dir mismatchPath)
               valid <- isValid store mismatchPath
               staged <- stagingLeft store
@@ -2627,7 +2710,7 @@ servedAdds = do
           case narInfoOf nar [] Nothing of
             Nothing -> pure (Fail "no info to send")
             Just info -> do
-              (ended, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir mismatchPath info {Proto.upiNarSize = Proto.upiNarSize info - 8} NoCheck <> framedIn 16 nar, reqPathAt dir 1 mismatchPath]
+              (ended, reply) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest mismatchPath info {Proto.upiNarSize = Proto.upiNarSize info - 8} NoCheck <> framedIn 16 nar, reqPath 1 mismatchPath]
               written <- Dir.doesPathExist (storePathToFilePath dir mismatchPath)
               staged <- stagingLeft store
               pure $
@@ -2646,7 +2729,7 @@ servedAdds = do
               let registeredNar = regularNar "what was there"
               BS.writeFile (storePathToFilePath dir keptPath) "what was there"
               registerPath (stDB store) (PathRegistration keptPath (Hash.formatNixHash (Hash.hashBytes registeredNar)) (BS.length registeredNar) Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir fooPath info NoCheck <> framedIn 8 otherNar, dumpRequest dir "kept" "fixed:sha256" [] <> framedIn 8 contents]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest fooPath info NoCheck <> framedIn 8 otherNar, dumpRequest "kept" "fixed:sha256" [] <> framedIn 8 contents]
               fooWritten <- Dir.doesPathExist (storePathToFilePath dir fooPath)
               fooHeld <- addedAs store fooPath
               keptContents <- BS.readFile (storePathToFilePath dir keptPath)
@@ -2654,33 +2737,31 @@ servedAdds = do
                 assertEqual
                   "answered, the dump from its registration"
                   (Right (Right (), Right (addedFrom keptPath registeredNar [] Nothing)))
-                  (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                  (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (answeredAs <$> Proto.getValidPathInfo defaultStoreDir addVersion)) reply)
                   `andThen` assertEqual "foo written" False fooWritten
                   `andThen` assertEqual "foo kept" (Just (addedFrom fooPath (narOf fooPath) [] Nothing)) fooHeld
                   `andThen` assertEqual "kept contents" "what was there" keptContents
             other -> pure (Fail ("no info to send: " <> T.pack (show other))),
       runTestM "several NARs sent together are each imported, one already valid passed over" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              fooNar = narOf fooPath
+          let fooNar = narOf fooPath
               newNar = NAR.serialise (NAR.NarDirectory [("file", NAR.NarRegular False "new")])
           case (narInfoOf fooNar [] Nothing, narInfoOf newNar [fooPath] Nothing) of
             (Just fooSent, Just newSent) -> do
-              let upload = le64 2 <> uploadInfoAt dir fooPath fooSent <> fooNar <> uploadInfoAt dir importedPath newSent <> newNar
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [le64 44 <> le64 0 <> le64 1 <> framedIn 24 upload, reqPathAt dir 1 importedPath]
+              let upload = le64 2 <> addressedUploadInfo fooPath fooSent <> fooNar <> addressedUploadInfo importedPath newSent <> newNar
+              (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [le64 44 <> le64 0 <> le64 1 <> framedIn 24 upload, reqPath 1 importedPath]
               held <- addedAs store importedPath
               pure $
                 assertEqual "imported, then valid" (msgLast <> msgLast <> le64 1) reply
                   `andThen` assertEqual "registered" (Just (addedFrom importedPath newNar [fooPath] Nothing)) held
             other -> pure (Fail ("no info to send: " <> T.pack (show other))),
       runTestM "a trusted key that does not read refuses a checked import in upstream's words" $
-        withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              nar = regularNar "keyed"
+        withServedStore $ \_ _ served _ _ -> do
+          let nar = regularNar "keyed"
               importWith keys = case narInfoOf nar [] Nothing of
                 Nothing -> pure (Left "no info to send")
                 Just info -> do
-                  (_, reply) <- serveAdding store served defaultNixConfig {ncTrustedPublicKeys = keys} Proto.NotTrusted [narRequest dir signedPath info Check <> framedIn 8 nar]
+                  (_, reply) <- serveAdding served defaultNixConfig {ncTrustedPublicKeys = keys} Proto.NotTrusted [narRequest signedPath info Check <> framedIn 8 nar]
                   pure (decodeWhole (answerOf (pure ())) reply)
               refusal message traces = Right (Left ((Ops.daemonError message) {Proto.errTraces = traces}))
           corrupt <- importWith ["not a key"]
@@ -2689,9 +2770,8 @@ servedAdds = do
             assertEqual "corrupt" (refusal "key is corrupt" ["while decoding key named '' with raw value 'not a key'"]) corrupt
               `andThen` assertEqual "short" (refusal "public key is not valid" []) short,
       runTestM "a secret key file that does not read refuses a checked import in upstream's words, which keep its contents out of the trace" $
-        withServedStore $ \root store served _ _ -> do
-          let dir = stDir store
-              nar = regularNar "keyed"
+        withServedStore $ \root _ served _ _ -> do
+          let nar = regularNar "keyed"
               keyFile = root </> "corrupt-key"
           BS.writeFile keyFile "not a key\n"
           spelled <- argumentBytes keyFile
@@ -2699,12 +2779,11 @@ servedAdds = do
             (Nothing, _) -> pure (Fail "no info to send")
             (_, Nothing) -> pure (Fail "the key file's path has no spelling as bytes")
             (Just info, Just file) -> do
-              (_, reply) <- serveAdding store served defaultNixConfig {ncSecretKeyFiles = [file]} Proto.NotTrusted [narRequest dir signedPath info Check <> framedIn 8 nar]
+              (_, reply) <- serveAdding served defaultNixConfig {ncSecretKeyFiles = [file]} Proto.NotTrusted [narRequest signedPath info Check <> framedIn 8 nar]
               pure (assertEqual "refused" (Right (Left ((Ops.daemonError "key is corrupt") {Proto.errTraces = ["while decoding key named ''"]}))) (decodeWhole (answerOf (pure ())) reply)),
       runTestM "a NAR signed by the key in a file secret-key-files names is imported from a client the daemon does not trust, and a file that cannot be read is passed over" $
         withServedStore $ \root store served _ _ -> do
-          let dir = stDir store
-              nar = regularNar "signed by a secret key"
+          let nar = regularNar "signed by a secret key"
               keyFile = root </> "secret-key"
           case (narInfoOf nar [] Nothing, sigTestSecretKeyFile) of
             (Just info, Right keyBytes) -> case signedFor signedPath info of
@@ -2715,30 +2794,28 @@ servedAdds = do
                 case spelled of
                   Nothing -> pure (Fail "a key file's path has no spelling as bytes")
                   Just files -> do
-                    (_, reply) <- serveAdding store served defaultNixConfig {ncSecretKeyFiles = files} Proto.NotTrusted [narRequest dir signedPath info {Proto.upiSignatures = Set.singleton sig} Check <> framedIn 16 nar]
+                    (_, reply) <- serveAdding served defaultNixConfig {ncSecretKeyFiles = files} Proto.NotTrusted [narRequest signedPath info {Proto.upiSignatures = Set.singleton sig} Check <> framedIn 16 nar]
                     held <- addedAs store signedPath
                     pure (assertEqual "imported" msgLast reply `andThen` assertEqual "registered" (Just (addedFrom signedPath nar [] Nothing)) held)
             other -> pure (Fail ("no info or key: " <> T.pack (show other))),
       runTestM "under require-sigs off an unsigned NAR is imported from a client the daemon does not trust, and no key is read" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              nar = regularNar "unsigned, unchecked"
+          let nar = regularNar "unsigned, unchecked"
           case narInfoOf nar [] Nothing of
             Nothing -> pure (Fail "no info to send")
             Just info -> do
-              (_, reply) <- serveAdding store served defaultNixConfig {ncRequireSigs = False, ncTrustedPublicKeys = ["not a key"]} Proto.NotTrusted [narRequest dir unsignedPath info Check <> framedIn 16 nar]
+              (_, reply) <- serveAdding served defaultNixConfig {ncRequireSigs = False, ncTrustedPublicKeys = ["not a key"]} Proto.NotTrusted [narRequest unsignedPath info Check <> framedIn 16 nar]
               held <- addedAs store unsignedPath
               pure (assertEqual "imported" msgLast reply `andThen` assertEqual "registered" (Just (addedFrom unsignedPath nar [] Nothing)) held),
       -- Upstream's store reads require-sigs as it opens, before a client's
       -- settings arrive.
       runTestM "a trusted client that turns require-sigs off still has a checked import held to the daemon's" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              nar = regularNar "checked anyway"
+          let nar = regularNar "checked anyway"
           case narInfoOf nar [] Nothing of
             Nothing -> pure (Fail "no info to send")
             Just info -> do
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [setOptionsAt 3 [("require-sigs", "false")], narRequest dir unsignedPath info Check <> framedIn 16 nar]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [setOptionsAt 3 [("require-sigs", "false")], narRequest unsignedPath info Check <> framedIn 16 nar]
               valid <- isValid store unsignedPath
               pure $
                 assertEqual "refused" (msgLast <> msgError ("cannot add path '" <> pathOnWire unsignedPath <> "' because it lacks a signature by a trusted key")) reply
@@ -2746,15 +2823,14 @@ servedAdds = do
       -- Upstream prints the warning at its error level, so a client that
       -- asks to hear errors alone hears it.
       runTestM "a content address that does not make its path is warned of at the error level, which a client hearing only errors is sent" $
-        withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              nar = regularNar "misaddressed"
+        withServedStore $ \_ _ served _ _ -> do
+          let nar = regularNar "misaddressed"
           case narInfoOf nar [] Nothing of
             Nothing -> pure (Fail "no info to send")
             Just info -> do
               let claimed = info {Proto.upiContentAddress = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (sha256Digest nar)}
                   spelled = pathOnWire unsignedPath
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [setOptionsAt 0 [], narRequest dir unsignedPath claimed Check <> framedIn 16 nar]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [setOptionsAt 0 [], narRequest unsignedPath claimed Check <> framedIn 16 nar]
               pure $
                 assertEqual
                   "warned, then refused"
@@ -2765,24 +2841,22 @@ servedAdds = do
                   reply,
       runTestM "a NAR's path is registered at the time its info states, sent alone or with others, and at the time of its import where its info states 0" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              stated = 1234567890
+          let stated = 1234567890
               aloneNar = regularNar "stated alone"
               togetherNar = regularNar "stated together"
               unstatedNar = regularNar "unstated"
           case (narInfoOf aloneNar [] Nothing, narInfoOf togetherNar [] Nothing, narInfoOf unstatedNar [] Nothing) of
             (Just alone, Just together, Just unstated) -> do
-              let upload = le64 1 <> uploadInfoAt dir signedPath together {Proto.upiRegistrationTime = stated} <> togetherNar
+              let upload = le64 1 <> addressedUploadInfo signedPath together {Proto.upiRegistrationTime = stated} <> togetherNar
               before <- floor <$> getPOSIXTime
               (_, reply) <-
                 serveAdding
-                  store
                   served
                   defaultNixConfig
                   Proto.Trusted
-                  [ narRequest dir importedPath alone {Proto.upiRegistrationTime = stated} NoCheck <> framedIn 16 aloneNar,
+                  [ narRequest importedPath alone {Proto.upiRegistrationTime = stated} NoCheck <> framedIn 16 aloneNar,
                     le64 44 <> le64 0 <> le64 1 <> framedIn 24 upload,
-                    narRequest dir unsignedPath unstated NoCheck <> framedIn 16 unstatedNar
+                    narRequest unsignedPath unstated NoCheck <> framedIn 16 unstatedNar
                   ]
               after <- ceiling <$> getPOSIXTime
               times <- traverse (fmap (fmap piRegTime) . queryPathInfo (stDB store)) [importedPath, signedPath, unsignedPath]
@@ -2795,18 +2869,17 @@ servedAdds = do
             other -> pure (Fail ("no info to send: " <> T.pack (show other))),
       runTestM "an upload that breaks off, or whose client is stopped between two of its chunks, leaves nothing behind" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              nar = NAR.serialise (NAR.NarDirectory [("a", NAR.NarRegular False (BS.replicate 64 1)), ("b", NAR.NarRegular False "b")])
-              opening = dumpRequest dir "cut" "fixed:r:sha256" [] <> wframe (BS.take 100 nar)
+          let nar = NAR.serialise (NAR.NarDirectory [("a", NAR.NarRegular False (BS.replicate 64 1)), ("b", NAR.NarRegular False "b")])
+              opening = dumpRequest "cut" "fixed:r:sha256" [] <> wframe (BS.take 100 nar)
           (transport, written) <- memoryTransport [clientHello 38, opening]
-          broken <- serveLocal served (servedConfig store defaultNixConfig) Proto.Trusted transport
+          broken <- serveLocal served (servedConfig defaultNixConfig) Proto.Trusted transport
           told <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
           brokenLeft <- stagingLeft store
           reached <- newEmptyMVar
           stopped <- newEmptyMVar
           block <- newEmptyMVar
           stalling <- stallingTransport [clientHello 38, opening] (putMVar reached ()) block
-          thread <- forkFinally (serveLocal served (servedConfig store defaultNixConfig) Proto.Trusted stalling) (\_ -> putMVar stopped ())
+          thread <- forkFinally (serveLocal served (servedConfig defaultNixConfig) Proto.Trusted stalling) (\_ -> putMVar stopped ())
           takeMVar reached
           stalledLeft <- stagingLeft store
           killThread thread
@@ -2827,7 +2900,7 @@ servedAdds = do
             case narInfoOf nar [] Nothing of
               Nothing -> pure (Fail "no info to send")
               Just info -> do
-                (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir importedPath info NoCheck <> framedIn 8 nar]
+                (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest importedPath info NoCheck <> framedIn 8 nar]
                 target <- Dir.getSymbolicLinkTarget (storePathToFilePath dir importedPath)
                 held <- addedAs store importedPath
                 pure (assertEqual "imported" msgLast reply `andThen` assertEqual "target" "target" target `andThen` assertEqual "registered" (Just (addedFrom importedPath nar [] Nothing)) held),
@@ -2846,24 +2919,23 @@ servedAdds = do
             BS.writeFile (depLib </> "hello") "hello"
             case (narInfoOf nar [] Nothing, makeSourcePath "linked" digest Set.empty) of
               (Just info, Right dumpedPath) -> do
-                (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir importedPath info NoCheck <> framedIn 16 nar, dumpRequest dir "linked" "fixed:r:sha256" [] <> framedIn 16 nar]
+                (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest importedPath info NoCheck <> framedIn 16 nar, dumpRequest "linked" "fixed:r:sha256" [] <> framedIn 16 nar]
                 reached <- traverse (\path -> let lib = storePathToFilePath dir path </> "lib" in (,) <$> Dir.doesDirectoryExist lib <*> Dir.doesFileExist (lib </> "hello")) [importedPath, dumpedPath]
                 pure $
                   assertEqual
                     "imported, then added"
                     (Right (Right (), Right (addedFrom dumpedPath nar [] (Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" digest))))
-                    (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (answeredAs <$> Proto.getValidPathInfo dir addVersion)) reply)
+                    (decodeWhole ((,) <$> answerOf (pure ()) <*> answerOf (answeredAs <$> Proto.getValidPathInfo defaultStoreDir addVersion)) reply)
                     `andThen` assertEqual "a directory, and its file, through each link" [(True, True), (True, True)] reached
               other -> pure (Fail ("no info to send: " <> T.pack (show other))),
       runTestM "an unsigned NAR whose content address makes its path is imported from a client the daemon does not trust" $
         withServedStore $ \_ store served _ _ -> do
-          let dir = stDir store
-              nar = NAR.serialise (NAR.NarDirectory [("file", NAR.NarRegular False ("refers to " <> pathAt dir fooPath))])
+          let nar = NAR.serialise (NAR.NarDirectory [("file", NAR.NarRegular False ("refers to " <> pathOnWire fooPath))])
               digest = sha256Digest nar
               address = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" digest
           case (narInfoOf nar [fooPath] Nothing, makeSourcePath "addressed" digest (Set.singleton fooPath)) of
             (Just info, Right addressedPath) -> do
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [narRequest dir addressedPath info {Proto.upiContentAddress = address} Check <> framedIn 16 nar]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [narRequest addressedPath info {Proto.upiContentAddress = address} Check <> framedIn 16 nar]
               held <- addedAs store addressedPath
               pure (assertEqual "imported" msgLast reply `andThen` assertEqual "registered" (Just (addedFrom addressedPath nar [fooPath] address)) held)
             other -> pure (Fail ("no info to send: " <> T.pack (show other))),
@@ -2883,9 +2955,9 @@ servedAdds = do
                   -- Bytes no archive begins with, which a read would
                   -- refuse in other words.
                   notArchive = BS.replicate (BS.length nar) 0
-              (_, checked) <- serveAdding store served defaultNixConfig Proto.NotTrusted [narRequest dir fixedPath sent Check <> framedIn 16 notArchive, reqPathAt dir 1 fixedPath]
+              (_, checked) <- serveAdding served defaultNixConfig Proto.NotTrusted [narRequest fixedPath sent Check <> framedIn 16 notArchive, reqPath 1 fixedPath]
               checkedStaged <- stagingLeft store
-              (_, unchecked) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir fixedPath sent NoCheck <> framedIn 16 nar, reqPathAt dir 1 fixedPath]
+              (_, unchecked) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest fixedPath sent NoCheck <> framedIn 16 nar, reqPath 1 fixedPath]
               written <- Dir.doesPathExist (storePathToFilePath dir fixedPath)
               staged <- stagingLeft store
               pure $
@@ -2902,7 +2974,7 @@ servedAdds = do
               refusedReference = msgError ("path '" <> pathOnWire missingPath <> "' is not valid")
           case (narInfoOf nar [missingPath] Nothing, makeSourcePath "dumped" (sha256Digest dumped) (Set.singleton missingPath)) of
             (Just info, Right dumpedPath) -> do
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir importedPath info NoCheck <> framedIn 16 nar, dumpRequest dir "dumped" "fixed:r:sha256" [missingPath] <> framedIn 16 dumped]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest importedPath info NoCheck <> framedIn 16 nar, dumpRequest "dumped" "fixed:r:sha256" [missingPath] <> framedIn 16 dumped]
               written <- traverse (Dir.doesPathExist . storePathToFilePath dir) [importedPath, dumpedPath]
               valid <- traverse (isValid store) [importedPath, dumpedPath]
               staged <- stagingLeft store
@@ -2920,7 +2992,7 @@ servedAdds = do
                   wrongOut = StorePath (T.replicate 32 "1") "d"
                   wrongDrv = (drvFileDerivation made) {drvOutputs = [out {doPath = wrongOut}], drvEnv = Map.insert "out" (pathOnWire wrongOut) (drvEnv (drvFileDerivation made))}
                   aterm = toATerm wrongDrv
-              (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [dumpRequest dir "d.drv" "text:sha256" [] <> framedIn 7 aterm]
+              (_, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [dumpRequest "d.drv" "text:sha256" [] <> framedIn 7 aterm]
               left <- filter (".drv" `isSuffixOf`) <$> Dir.listDirectory (unStoreDir dir)
               staged <- stagingLeft store
               pure $
@@ -2969,10 +3041,10 @@ addVersion = Proto.Version Proto.latestVersionNumber (Set.fromList (map Proto.Fe
 -- | Serve one connection over a served store, under the settings given,
 -- to a client at 1.38 sending the requests: how it ended, and what it was
 -- sent after the handshake.
-serveAdding :: Store -> ServedStore -> NixConfig -> Proto.Trust -> [BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)
-serveAdding store served config trust requests = do
+serveAdding :: ServedStore -> NixConfig -> Proto.Trust -> [BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)
+serveAdding served config trust requests = do
   (transport, written) <- memoryTransport (clientHello 38 : requests)
-  ended <- serveLocal served (servedConfig store config) trust transport
+  ended <- serveLocal served (servedConfig config) trust transport
   (,) ended . BS.drop (BS.length (serverHello 38 trust)) <$> written
 
 -- | A transport over a client's input, given in chunks, that once it has
@@ -3007,28 +3079,25 @@ framedIn size bytes
   | BS.null bytes = frameEnd
   | otherwise = wframe (BS.take size bytes) <> framedIn size (BS.drop size bytes)
 
--- | A dump's request under a store directory, not repairing: its name,
--- its method and algorithm, and the paths it refers to.  The dump
--- follows.
-dumpRequest :: StoreDir -> BS.ByteString -> BS.ByteString -> [StorePath] -> BS.ByteString
-dumpRequest dir name method refs = le64 7 <> wstr name <> wstr method <> wstrs (map (pathAt dir) refs) <> le64 0
+-- | A dump's request, not repairing: its name, its method and algorithm,
+-- and the paths it refers to.  The dump follows.
+dumpRequest :: BS.ByteString -> BS.ByteString -> [StorePath] -> BS.ByteString
+dumpRequest name method refs = le64 7 <> wstr name <> wstr method <> wstrs (map pathOnWire refs) <> le64 0
 
 -- | Whether an import asks that its signatures be checked.
 data Checking = Check | NoCheck
 
--- | An import of a path from its NAR under a store directory, not
--- repairing.  The NAR follows.
-narRequest :: StoreDir -> StorePath -> Proto.UnkeyedValidPathInfo -> Checking -> BS.ByteString
-narRequest dir path info checking = le64 39 <> uploadInfoAt dir path info <> le64 0 <> le64 (case checking of Check -> 0; NoCheck -> 1)
+-- | An import of a path from its NAR, not repairing.  The NAR follows.
+narRequest :: StorePath -> Proto.UnkeyedValidPathInfo -> Checking -> BS.ByteString
+narRequest path info checking = le64 39 <> addressedUploadInfo path info <> le64 0 <> le64 (case checking of Check -> 0; NoCheck -> 1)
 
--- | A path's info as an upload sends it under a store directory, its
--- content address with it.
-uploadInfoAt :: StoreDir -> StorePath -> Proto.UnkeyedValidPathInfo -> BS.ByteString
-uploadInfoAt dir path info =
-  wstr (pathAt dir path)
-    <> wstr (maybe "" (pathAt dir) (Proto.upiDeriver info))
+-- | A path's info as an upload sends it, its content address with it.
+addressedUploadInfo :: StorePath -> Proto.UnkeyedValidPathInfo -> BS.ByteString
+addressedUploadInfo path info =
+  wstr (pathOnWire path)
+    <> wstr (maybe "" pathOnWire (Proto.upiDeriver info))
     <> wstr (TE.encodeUtf8 (Hash.bytesToHexText (Proto.narHashDigest (Proto.upiNarHash info))))
-    <> wstrs (map (pathAt dir) (Set.toAscList (Proto.upiReferences info)))
+    <> wstrs (map pathOnWire (Set.toAscList (Proto.upiReferences info)))
     <> le64 (fromIntegral (Proto.upiRegistrationTime info))
     <> le64 (Proto.upiNarSize info)
     <> le64 (if Proto.upiUltimate info then 1 else 0)

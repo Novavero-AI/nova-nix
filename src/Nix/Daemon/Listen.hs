@@ -11,13 +11,17 @@
 -- trust or not trust every client.  The listener stops the connections it
 -- serves as it stops, and waits for them.
 --
--- Windows has no listener yet: a named pipe and identity by account
--- would make the same t'Listener', and until then 'openListener' refuses
--- with the reason 'daemonUnavailable' gives.
+-- On Windows the daemon listens on a named pipe ("Nix.Daemon.Pipe"),
+-- each client connecting to an instance of its own, and the next
+-- instance made as one connects.  The client is named by the account it
+-- connected as, which the pipe gives as the client connects, so a client
+-- is judged before anything is read from it, and one the daemon refuses
+-- holds neither its instance nor its thread.  The daemon does not watch a
+-- Windows client for its hangup: the work for a client that has gone
+-- stops when the daemon next fails to send to it.
 module Nix.Daemon.Listen
   ( TrustOverride (..),
     DaemonOptions (..),
-    daemonUnavailable,
     daemonSocketPath,
     authSettingsFor,
     Listener,
@@ -27,35 +31,35 @@ module Nix.Daemon.Listen
   )
 where
 
+import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
 import Data.ByteString (ByteString)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Nix.Builder.BuildUser (defaultBuildUsersGroup, processPrivilege)
 import Nix.Config (NixConfig (..))
 import Nix.Daemon.Auth (AuthSettings (..))
+import qualified Nix.Daemon.Auth as Auth
 import Nix.Daemon.Connection (ConnectionEnd (..), Transport (..))
 import Nix.Daemon.Protocol (Trust (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.Logger (Logger, logMessage)
 #if !defined(mingw32_HOST_OS)
 import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId, throwTo)
-import Control.Concurrent.MVar (MVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
 import Control.Exception (Exception (..), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, displayException, finally, mask, mask_, onException, try)
 import Control.Monad (forever, unless, when)
 import Foreign.C.Types (CInt (..))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
-import Data.Map.Strict (Map)
-import qualified Data.Map.Strict as Map
-import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), accept, bind, close, defaultProtocol, getPeerCredential, listen, socket, withFdSocket)
 import Network.Socket.ByteString (recv)
 import qualified Network.Socket.ByteString.Lazy as SocketLazy
-import qualified Nix.Daemon.Auth as Auth
 import Nix.HostPath (hostPathFromBytes)
-import Nix.Logger (Logger, logMessage)
 import qualified System.Directory.OsPath as OsDir
 import System.IO.Error (isDoesNotExistError)
 import qualified System.OsPath as OP
@@ -64,8 +68,10 @@ import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, setFdOption
 import qualified System.Posix.User.ByteString as Posix
 #endif
 #if defined(mingw32_HOST_OS)
-import Data.Void (Void, absurd)
-import Nix.Logger (Logger)
+import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread, myThreadId, threadDelay)
+import Control.Exception (IOException, displayException, finally, mask_, onException, try)
+import Data.Foldable (traverse_)
+import qualified Nix.Daemon.Pipe as Pipe
 #endif
 #if defined(darwin_HOST_OS)
 import Foreign.C.Types (CUInt (..))
@@ -103,15 +109,21 @@ data DaemonOptions = DaemonOptions
 -- upstream's names it for the local store: @NIX_DAEMON_SOCKET_PATH@ when
 -- it is set and not empty, and otherwise @daemon-socket\/socket@ in the
 -- state directory, @NIX_STATE_DIR@ when that is set and not empty and
--- @\/nix\/var\/nix@ otherwise.
+-- @\/nix\/var\/nix@ otherwise.  On Windows it is a named pipe:
+-- @NIX_DAEMON_SOCKET_PATH@ when it is set and not empty, and otherwise
+-- @\\\\.\\pipe\\nova-nix-daemon@.
 daemonSocketPath :: IO ByteString
 daemonSocketPath =
   lookupEnvBytes "NIX_DAEMON_SOCKET_PATH" >>= \case
     EnvValue path | path /= "" -> pure path
+#if defined(mingw32_HOST_OS)
+    _ -> pure Pipe.defaultPipePath
+#else
     _ ->
       lookupEnvBytes "NIX_STATE_DIR" >>= \case
         EnvValue dir | dir /= "" -> pure (dir <> "/" <> socketBelowStateDir)
         _ -> pure (defaultStateDir <> "/" <> socketBelowStateDir)
+#endif
 
 -- | The admission settings a daemon's configuration gives, the build
 -- users' group, where none is set, @nixbld@ for a daemon run as root and
@@ -121,48 +133,46 @@ authSettingsFor config = AuthSettings (ncTrustedUsers config) (ncAllowedUsers co
   where
     buildUsersGroup privilege = fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config)
 
+#if !defined(mingw32_HOST_OS)
 -- | Upstream's state directory, and where the socket is beneath it.
 defaultStateDir, socketBelowStateDir :: ByteString
 defaultStateDir = "/nix/var/nix"
 socketBelowStateDir = "daemon-socket/socket"
+#endif
 
 -- ---------------------------------------------------------------------------
 -- Serving
 -- ---------------------------------------------------------------------------
 
--- | Why this system has no daemon, or 'Nothing' where it has one.
-daemonUnavailable :: Maybe Text
+-- | A socket a daemon listens on, or on Windows a named pipe: the
+-- instance waiting for the next client, until the listener is closed.
 #if defined(mingw32_HOST_OS)
-daemonUnavailable = Just windowsRefusal
-
--- | Why Windows has no daemon.
-windowsRefusal :: Text
-windowsRefusal = "the daemon is not available on Windows yet"
-#else
-daemonUnavailable = Nothing
-#endif
-
--- | A socket a daemon listens on.
-#if defined(mingw32_HOST_OS)
-newtype Listener = Listener Void
+newtype Listener = Listener (MVar (Maybe Pipe.PipeInstance))
 #else
 newtype Listener = Listener Socket
 #endif
 
 -- | Make the socket at a path and listen on it, or say why it cannot be
--- made.
+-- made.  On Windows the path is a named pipe's, @\\\\.\\pipe\\NAME@,
+-- and a pipe some process already has is refused.
 openListener :: ByteString -> IO (Either Text Listener)
 #if defined(mingw32_HOST_OS)
-openListener _ = pure (Left windowsRefusal)
+openListener path = case Pipe.pipePath path of
+  Left reason -> pure (Left (refused reason))
+  Right pipe -> Pipe.listenPipe pipe >>= either (pure . Left . refused) (fmap (Right . Listener) . newMVar . Just)
+  where
+    refused reason = "cannot listen on '" <> TE.decodeUtf8Lenient path <> "': " <> reason
 #else
 openListener path = fmap Listener <$> listenAt path
 #endif
 
--- | Stop listening.  The socket's file stays, as upstream's daemon leaves
--- it.
+-- | Stop listening, once the thread serving the listener has stopped.  The
+-- socket's file stays, as upstream's daemon leaves it.  On Windows the
+-- pipe's waiting instance is closed, and the pipe goes once its last
+-- connection does.
 closeListener :: Listener -> IO ()
 #if defined(mingw32_HOST_OS)
-closeListener (Listener none) = absurd none
+closeListener (Listener waiting) = modifyMVar_ waiting (\held -> Nothing <$ traverse_ Pipe.closeInstance held)
 #else
 closeListener (Listener sock) = close sock
 #endif
@@ -173,7 +183,37 @@ closeListener (Listener sock) = close sock
 -- is refused or fails its handshake, go to the logger.
 serveListener :: Logger -> DaemonOptions -> Listener -> IO a
 #if defined(mingw32_HOST_OS)
-serveListener _ _ (Listener none) = absurd none
+serveListener logger options (Listener waiting) = withConnections (`acceptFrom` 0)
+  where
+    -- A closed listener has no instance to wait on, which ends the loop.
+    -- A failure to take one client is said and the loop waits, so a pipe
+    -- that keeps failing is not spun on, and goes on; one that fails
+    -- 'acceptFailureLimit' times in a row has failed for good, which ends
+    -- the loop.
+    acceptFrom spawn failures =
+      readMVar waiting >>= \case
+        Nothing -> ioError (userError "the listener is closed")
+        Just inst ->
+          try (Pipe.awaitClient inst >> handOver spawn inst) >>= \case
+            Right () -> acceptFrom spawn (0 :: Int)
+            Left (err :: IOException) -> do
+              logMessage logger ("error: while processing connection: accepting connection: " <> T.pack (displayException err))
+              if failures + 1 >= acceptFailureLimit
+                then ioError (userError ("accepting connections failed " <> show acceptFailureLimit <> " times in a row, the last with: " <> displayException err))
+                else threadDelay acceptRetryMicros >> acceptFrom spawn (failures + 1)
+    -- The next instance is made before the connected one is handed to
+    -- its thread, so the pipe always has an instance of the daemon's and
+    -- no other process can make it anew.  Where none can be made, the
+    -- client is let go and its instance waits again.
+    handOver spawn connected =
+      mask_ $
+        Pipe.nextInstance connected >>= \case
+          Left reason -> do
+            Pipe.dropClient connected
+            logMessage logger ("error: while processing connection: accepting connection: " <> reason)
+          Right fresh -> do
+            modifyMVar_ waiting (\_ -> pure (Just fresh))
+            spawn (serveClient logger options connected `finally` Pipe.closeInstance connected) `onException` Pipe.closeInstance connected
 #else
 serveListener logger options (Listener sock) = withConnections (forever . acceptOne)
   where
@@ -185,7 +225,56 @@ serveListener logger options (Listener sock) = withConnections (forever . accept
         `catch` \(err :: IOException) -> logMessage logger ("error: while processing connection: accepting connection: " <> T.pack (displayException err))
 #endif
 
-#if !defined(mingw32_HOST_OS)
+-- | Run the accept loop with what it spawns each connection's thread by,
+-- and on the way out stop every connection still being served and wait
+-- for each to finish.
+withConnections :: ((IO () -> IO ()) -> IO a) -> IO a
+withConnections body = do
+  live <- newMVar Map.empty
+  body (spawn live) `finally` stopAll live
+  where
+    spawn :: MVar (Map ThreadId (MVar ())) -> IO () -> IO ()
+    spawn live action = mask_ $ modifyMVar_ live $ \running -> do
+      done <- newEmptyMVar
+      thread <- forkIOWithUnmask (\unmask -> unmask action `finally` finished live done)
+      pure (Map.insert thread done running)
+    finished live done = do
+      me <- myThreadId
+      modifyMVar_ live (pure . Map.delete me)
+      putMVar done ()
+    stopAll live = do
+      running <- readMVar live
+      mapM_ killThread (Map.keys running)
+      mapM_ takeMVar (Map.elems running)
+
+#if defined(mingw32_HOST_OS)
+-- | Serve one client of the pipe: read who it is, which the pipe gives as
+-- the client connects, admit the client, say so, and serve it, or say why
+-- not.  A client that is refused is closed without a byte read from it.
+serveClient :: Logger -> DaemonOptions -> Pipe.PipeInstance -> IO ()
+serveClient logger options conn = case doTrust options of
+  ForceTrusted -> serveAdmitted Nothing (Auth.Admitted Trusted Nothing)
+  ForceUntrusted -> serveAdmitted Nothing (Auth.Admitted NotTrusted Nothing)
+  DefaultTrust ->
+    Pipe.clientAccount conn >>= \case
+      Left reason -> logMessage logger ("error: while processing connection: " <> reason)
+      Right peer -> Auth.admitAccount Pipe.systemAccounts (doAuth options) peer >>= serveAdmitted (Auth.accountProcess peer)
+  where
+    serveAdmitted process admission = case admission of
+      Auth.Refused reason -> logMessage logger ("error: while processing connection: " <> reason)
+      Auth.Admitted trust _ -> do
+        logMessage logger (Auth.acceptedMessage process admission)
+        try (doServe options trust (Pipe.instanceTransport conn)) >>= \case
+          Left (err :: IOException) -> logMessage logger ("error: " <> T.pack (displayException err))
+          Right (HandshakeFailed reason) -> logMessage logger ("error: " <> reason)
+          Right _ -> pure ()
+
+-- | How many accepts that fail in a row end the daemon's accept loop, and
+-- how long, in microseconds, it waits after each one that fails.
+acceptFailureLimit, acceptRetryMicros :: Int
+acceptFailureLimit = 10
+acceptRetryMicros = 500 * 1000
+#else
 -- | The size of a socket address's path on this system, its terminating
 -- NUL included: 104 bytes on macOS, 108 on Linux.
 sunPathSize :: Int
@@ -229,28 +318,6 @@ listenAt path
     andThen step next = step >>= either (pure . Left) next
     stepping what action = either (\(err :: IOException) -> Left (what <> ": " <> T.pack (displayException err))) Right <$> try action
 
--- | Run the accept loop with what it spawns each connection's thread by,
--- and on the way out stop every connection still being served and wait
--- for each to finish.
-withConnections :: ((IO () -> IO ()) -> IO a) -> IO a
-withConnections body = do
-  live <- newMVar Map.empty
-  body (spawn live) `finally` stopAll live
-  where
-    spawn :: MVar (Map ThreadId (MVar ())) -> IO () -> IO ()
-    spawn live action = mask_ $ modifyMVar_ live $ \running -> do
-      done <- newEmptyMVar
-      thread <- forkIOWithUnmask (\unmask -> unmask action `finally` finished live done)
-      pure (Map.insert thread done running)
-    finished live done = do
-      me <- myThreadId
-      modifyMVar_ live (pure . Map.delete me)
-      putMVar done ()
-    stopAll live = do
-      running <- readMVar live
-      mapM_ killThread (Map.keys running)
-      mapM_ takeMVar (Map.elems running)
-
 -- | Serve one client: admit it, say so, and serve it, or say why not.
 serveClient :: Logger -> DaemonOptions -> Socket -> IO ()
 serveClient logger options conn = do
@@ -263,7 +330,7 @@ serveClient logger options conn = do
   case admission of
     Auth.Refused reason -> logMessage logger ("error: while processing connection: " <> reason)
     Auth.Admitted trust _ -> do
-      logMessage logger (Auth.acceptedMessage peer admission)
+      logMessage logger (Auth.acceptedMessage (Auth.peerProcess peer) admission)
       ended <- try (try (watchingHangup conn (doServe options trust (socketTransport conn))))
       case ended of
         Left (err :: IOException) -> logMessage logger ("error: " <> T.pack (displayException err))

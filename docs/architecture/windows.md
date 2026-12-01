@@ -191,14 +191,39 @@ run and checked, and what remains.
 
 ## The service and the sandbox
 
-- **The service** is not built: `nova-nix daemon` refuses on Windows
-  ([`src/Nix/Daemon/Listen.hs`]). It is designed to run as a Windows
-  service under the virtual account `NT SERVICE\nova-nix`, which would
-  keep the store in place of the installing user. Clients would
-  connect over the named pipe `\\.\pipe\nova-nix-daemon`, and the daemon
-  would name a client by impersonating it and match its user and group
-  SIDs against `trusted-users` and `allowed-users`. A user who cannot
-  write the store would then build into it through the service.
+- **The daemon** listens on the named pipe `\\.\pipe\nova-nix-daemon`
+  ([`src/Nix/Daemon/Pipe.hs`]). It creates the pipe's first instance, so
+  it does not start where another process already has the pipe; the
+  pipe refuses clients on other machines, and its DACL gives SYSTEM and
+  Administrators full control and Users the right to read and write
+  data, not to create an instance. A daemon whose token holds
+  Administrators enabled owns the pipe as Administrators and names no
+  entry for its own account, so a process of that account that is not
+  elevated cannot create an instance or rewrite the DACL; any other
+  daemon owns the pipe as its account, which may create the next
+  instance and no more. The daemon names a client by impersonating it as
+  it connects, before reading from it, and matches the user and group
+  SIDs of the client's token against `trusted-users` and `allowed-users`
+  ([`src/Nix/Daemon/Auth.hs`]); a client is refused for
+  `build-users-group` by the groups Windows holds for its account, not
+  by the token it presents. A bare name in those settings is an account
+  of the machine, and `trusted-users` defaults to the machine's
+  administrators, by SID. Where no daemon has the pipe any user can make
+  it, so a client reads the pipe's owner and integrity label before it
+  sends anything and refuses a pipe that its own account, SYSTEM,
+  Administrators or `NT SERVICE\nova-nix` does not own, or that a
+  process below Medium integrity made. A process owns a pipe it makes as
+  its own account, or as Administrators when its token holds that group
+  enabled, as an elevated administrator's does, and as no other account
+  unless it holds the restore privilege, which an elevated
+  administrator's token also holds. So another user who is not
+  elevated cannot make a pipe a client trusts, and any user can check a
+  daemon that is elevated or a service.
+- **The service** is not built: the daemon runs as whoever starts it. It
+  is designed to run as a Windows service under the virtual account
+  `NT SERVICE\nova-nix`, which would keep the store in place of the
+  installing user, so that a user who cannot write the store builds into
+  it through the service.
 - **The sandbox.** Builds are to run as local build accounts, one per
   build slot, which the service logs on and starts through
   `nova-nix-sandbox`'s Windows backend.
@@ -214,7 +239,8 @@ run and checked, and what remains.
 [`pkgs/windows/seed-stdenv`]: ../../pkgs/windows/seed-stdenv
 [`pkgs/windows/stdenv`]: ../../pkgs/windows/stdenv
 [`src/Nix/Builder/Unpack.hs`]: ../../src/Nix/Builder/Unpack.hs
-[`src/Nix/Daemon/Listen.hs`]: ../../src/Nix/Daemon/Listen.hs
+[`src/Nix/Daemon/Auth.hs`]: ../../src/Nix/Daemon/Auth.hs
+[`src/Nix/Daemon/Pipe.hs`]: ../../src/Nix/Daemon/Pipe.hs
 [`src/Nix/Environment.hs`]: ../../src/Nix/Environment.hs
 [`src/Nix/Profile/Generation.hs`]: ../../src/Nix/Profile/Generation.hs
 [`src/Nix/Store.hs`]: ../../src/Nix/Store.hs
