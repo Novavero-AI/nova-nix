@@ -173,6 +173,12 @@ import qualified System.OsPath as OP
 data NixConfig = NixConfig
   { ncSubstituters :: ![Text],
     ncTrustedPublicKeys :: ![Text],
+    -- | Upstream's @secret-key-files@: files of secret keys, whose public
+    -- halves are trusted beside @trusted-public-keys@, as bytes.
+    ncSecretKeyFiles :: ![ByteString],
+    -- | Upstream's @require-sigs@: a path copied into the store that is
+    -- not content-addressed must be signed by a trusted key.
+    ncRequireSigs :: !Bool,
     -- | Upstream @fallback@: build from source when a substitute fails.
     ncFallback :: !Bool,
     -- | Upstream @always-allow-substitutes@: substitute a derivation
@@ -274,7 +280,8 @@ data DefaultUse = KeepsDefault | ReplacesDefault
   deriving (Eq, Show)
 
 -- | The baseline the fold starts from: no substituters, no trusted keys,
--- no fallback, @allowSubstitutes@ heeded, @cores@ unset so that the
+-- no secret key files, signatures required, no fallback,
+-- @allowSubstitutes@ heeded, @cores@ unset so that the
 -- machine's default applies, upstream's call-depth ceiling, no allowed
 -- URIs, both evaluation modes off, @trace-verbose@ off, an import from
 -- derivation allowed and not traced, upstream's sandbox settings,
@@ -292,6 +299,8 @@ defaultNixConfig =
   NixConfig
     { ncSubstituters = [],
       ncTrustedPublicKeys = [],
+      ncSecretKeyFiles = [],
+      ncRequireSigs = True,
       ncFallback = False,
       ncAlwaysAllowSubstitutes = False,
       ncCores = Nothing,
@@ -772,6 +781,8 @@ resolveName name =
     baseSetting n
       | n == substitutersKey || n == substitutersAlias = Just (ListSetting SubstitutersField)
       | n == trustedKeysKey || n == trustedKeysAlias = Just (ListSetting TrustedKeysField)
+      | n == secretKeyFilesKey = Just (WordsSetting SecretKeyFilesField)
+      | n == requireSigsKey = Just (BoolSetting RequireSigsField)
       | n == trustedUsersKey = Just (WordsSetting TrustedUsersField)
       | n == allowedUsersKey = Just (WordsSetting AllowedUsersField)
       | n == trustedSubstitutersKey || n == trustedSubstitutersAlias = Just (ListSetting TrustedSubstitutersField)
@@ -832,8 +843,9 @@ data ListField
   deriving (Eq, Show)
 
 -- | The settings whose value is a list of tokens kept as bytes: user and
--- group names, which the system spells in bytes.
-data WordsField = TrustedUsersField | AllowedUsersField
+-- group names, which the system spells in bytes, and the files of secret
+-- keys.
+data WordsField = TrustedUsersField | AllowedUsersField | SecretKeyFilesField
   deriving (Eq, Show)
 
 -- | The Boolean settings.
@@ -850,6 +862,7 @@ data BoolField
   | UseXdgBaseDirectoriesField
   | DarwinLogSandboxViolationsField
   | KeepFailedField
+  | RequireSigsField
   deriving (Eq, Show)
 
 -- | The settings whose value is a string, kept as bytes.
@@ -886,10 +899,12 @@ setList TrustedSubstitutersField v config = config {ncTrustedSubstituters = v}
 getWords :: WordsField -> NixConfig -> [ByteString]
 getWords TrustedUsersField = ncTrustedUsers
 getWords AllowedUsersField = ncAllowedUsers
+getWords SecretKeyFilesField = ncSecretKeyFiles
 
 setWords :: WordsField -> [ByteString] -> NixConfig -> NixConfig
 setWords TrustedUsersField v config = config {ncTrustedUsers = v}
 setWords AllowedUsersField v config = config {ncAllowedUsers = v}
+setWords SecretKeyFilesField v config = config {ncSecretKeyFiles = v}
 
 listFieldKey :: ListField -> ByteString
 listFieldKey SubstitutersField = substitutersKey
@@ -920,6 +935,7 @@ boolFieldKey RequireDropGroupsField = requireDropGroupsKey
 boolFieldKey UseXdgBaseDirectoriesField = useXdgBaseDirectoriesKey
 boolFieldKey DarwinLogSandboxViolationsField = darwinLogSandboxViolationsKey
 boolFieldKey KeepFailedField = keepFailedKey
+boolFieldKey RequireSigsField = requireSigsKey
 
 setBool :: BoolField -> Bool -> NixConfig -> NixConfig
 setBool FallbackField v config = config {ncFallback = v}
@@ -934,6 +950,7 @@ setBool RequireDropGroupsField v config = config {ncRequireDropSupplementaryGrou
 setBool UseXdgBaseDirectoriesField v config = config {ncUseXdgBaseDirectories = v}
 setBool DarwinLogSandboxViolationsField v config = config {ncDarwinLogSandboxViolations = v}
 setBool KeepFailedField v config = config {ncKeepFailed = v}
+setBool RequireSigsField v config = config {ncRequireSigs = v}
 
 getPathSet :: PathSetField -> NixConfig -> PathSetValue
 getPathSet SandboxPathsField = ncSandboxPaths
@@ -1001,6 +1018,12 @@ substitutersAlias = "binary-caches"
 trustedKeysKey, trustedKeysAlias :: ByteString
 trustedKeysKey = "trusted-public-keys"
 trustedKeysAlias = "binary-cache-public-keys"
+
+-- | The settings that decide what a path copied into the store must be
+-- signed by, beside @trusted-public-keys@.
+secretKeyFilesKey, requireSigsKey :: ByteString
+secretKeyFilesKey = "secret-key-files"
+requireSigsKey = "require-sigs"
 
 fallbackKey, fallbackAlias :: ByteString
 fallbackKey = "fallback"

@@ -39,6 +39,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word64, Word8)
 import Foreign.C.Types (CInt (..))
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
@@ -65,7 +66,7 @@ import Nix.Logger (ActivityStart (..), Logger, plainLogger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, isValid, openStore)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), StoreDB, Ultimate (..), closeStoreDB, openStoreDB, queryPathInfo, queryReferences, registerPath)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), StoreDB, Ultimate (..), closeStoreDB, openStoreDB, queryPathInfo, queryReferences, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -81,7 +82,7 @@ import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, genContentAddress, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, signedTestNarInfo, symlinksAvailable)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, forceRemoveIfExists, genContentAddress, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1925,7 +1926,7 @@ withServedStore body = do
   logged <- newIORef []
   let logger = plainLogger (\_ message -> atomicModifyIORef' logged (\messages -> (message : messages, ()))) (const (pure ()))
   result <- bracket (openStore logger (StoreDir (root </> "store"))) closeStore $ \store -> do
-    registerPath (stDB store) (PathRegistration fooPath (Hash.formatNixHash (Hash.hashBytes (narOf fooPath))) (BS.length (narOf fooPath)) Nothing [] NotUltimate Set.empty Nothing)
+    registerPath (stDB store) (PathRegistration fooPath (Hash.formatNixHash (Hash.hashBytes (narOf fooPath))) (BS.length (narOf fooPath)) Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
     served <- newServedStore testDefaults store
     body root store served logger (reverse <$> readIORef logged)
   forceRemoveIfExists root
@@ -2275,7 +2276,33 @@ testDaemonBuilds = do
                     assertEqual
                       "substituted, then its info"
                       (Right (([Proto.StderrStartActivity substituted, Proto.StderrStopActivity (Proto.ActivityId 1)], True), ([], Just (sha256Digest (servedNar cachedPath)))))
-                      (decodeWhole ((,) <$> workThenReply Wire.getBool <*> workThenReply infoReply) reply)
+                      (decodeWhole ((,) <$> workThenReply Wire.getBool <*> workThenReply infoReply) reply),
+          -- Upstream's store reads require-sigs as it opens, before a
+          -- client's settings arrive, so the daemon's setting holds a
+          -- substitution to a signature whatever a trusted client sets.
+          runTestM "a trusted client that turns require-sigs off does not have a path substituted that no key the daemon trusts signed" $
+            withServedStore $ \root store served _ _ -> do
+              let dir = stDir store
+                  cache = root </> "cache"
+                  config = buildableConfig {ncSubstituters = [directoryUrl cache]}
+                  refusal = msgError ("path '" <> pathAt dir cachedPath <> "' is required, but there is no substituter that can build it")
+              holdInFileCache cache cachedPath >>= \case
+                Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+                Right _ -> do
+                  (_, reply) <- serveAdding store served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "false")], reqPathAt dir 10 cachedPath]
+                  valid <- isValid store cachedPath
+                  pure (assertEqual "valid" False valid `andThen` assertEqual "refused" refusal (BS.takeEnd (BS.length refusal) reply)),
+          runTestM "a trusted client that turns require-sigs on does not have a path refused that the daemon takes unsigned by any key it trusts" $
+            withServedStore $ \root store served _ _ -> do
+              let dir = stDir store
+                  cache = root </> "cache"
+                  config = buildableConfig {ncSubstituters = [directoryUrl cache], ncRequireSigs = False}
+              holdInFileCache cache cachedPath >>= \case
+                Left err -> pure (Fail ("the cache could not be written: " <> T.pack err))
+                Right _ -> do
+                  (_, reply) <- serveAdding store served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "true")], reqPathAt dir 10 cachedPath]
+                  valid <- isValid store cachedPath
+                  pure (assertEqual "valid" True valid `andThen` assertEqual "answered" (le64 1) (BS.takeEnd 8 reply))
         ]
   pure (basics ++ served)
   where
@@ -2328,7 +2355,7 @@ holdDerivation :: StoreDB -> StoreDir -> StorePath -> Derivation -> IO ()
 holdDerivation db dir path drv = do
   let aterm = toATerm drv
   BS.writeFile (storePathToFilePath dir path) aterm
-  registerPath db (PathRegistration path (Hash.formatNixHash (Hash.hashBytes aterm)) (BS.length aterm) Nothing [] NotUltimate Set.empty Nothing)
+  registerPath db (PathRegistration path (Hash.formatNixHash (Hash.hashBytes aterm)) (BS.length aterm) Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
 
 -- | A transport over input given whose sends fail once the last of the
 -- input has been read, as they do to a client that went away.
@@ -2618,7 +2645,7 @@ servedAdds = do
               -- answer names only if it comes from the registration.
               let registeredNar = regularNar "what was there"
               BS.writeFile (storePathToFilePath dir keptPath) "what was there"
-              registerPath (stDB store) (PathRegistration keptPath (Hash.formatNixHash (Hash.hashBytes registeredNar)) (BS.length registeredNar) Nothing [] NotUltimate Set.empty Nothing)
+              registerPath (stDB store) (PathRegistration keptPath (Hash.formatNixHash (Hash.hashBytes registeredNar)) (BS.length registeredNar) Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
               (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [narRequest dir fooPath info NoCheck <> framedIn 8 otherNar, dumpRequest dir "kept" "fixed:sha256" [] <> framedIn 8 contents]
               fooWritten <- Dir.doesPathExist (storePathToFilePath dir fooPath)
               fooHeld <- addedAs store fooPath
@@ -2661,6 +2688,111 @@ servedAdds = do
           pure $
             assertEqual "corrupt" (refusal "key is corrupt" ["while decoding key named '' with raw value 'not a key'"]) corrupt
               `andThen` assertEqual "short" (refusal "public key is not valid" []) short,
+      runTestM "a secret key file that does not read refuses a checked import in upstream's words, which keep its contents out of the trace" $
+        withServedStore $ \root store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "keyed"
+              keyFile = root </> "corrupt-key"
+          BS.writeFile keyFile "not a key\n"
+          spelled <- argumentBytes keyFile
+          case (narInfoOf nar [] Nothing, spelled) of
+            (Nothing, _) -> pure (Fail "no info to send")
+            (_, Nothing) -> pure (Fail "the key file's path has no spelling as bytes")
+            (Just info, Just file) -> do
+              (_, reply) <- serveAdding store served defaultNixConfig {ncSecretKeyFiles = [file]} Proto.NotTrusted [narRequest dir signedPath info Check <> framedIn 8 nar]
+              pure (assertEqual "refused" (Right (Left ((Ops.daemonError "key is corrupt") {Proto.errTraces = ["while decoding key named ''"]}))) (decodeWhole (answerOf (pure ())) reply)),
+      runTestM "a NAR signed by the key in a file secret-key-files names is imported from a client the daemon does not trust, and a file that cannot be read is passed over" $
+        withServedStore $ \root store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "signed by a secret key"
+              keyFile = root </> "secret-key"
+          case (narInfoOf nar [] Nothing, sigTestSecretKeyFile) of
+            (Just info, Right keyBytes) -> case signedFor signedPath info of
+              Left err -> pure (Fail (T.pack err))
+              Right sig -> do
+                BS.writeFile keyFile keyBytes
+                spelled <- sequence <$> traverse argumentBytes [root </> "missing-key", keyFile]
+                case spelled of
+                  Nothing -> pure (Fail "a key file's path has no spelling as bytes")
+                  Just files -> do
+                    (_, reply) <- serveAdding store served defaultNixConfig {ncSecretKeyFiles = files} Proto.NotTrusted [narRequest dir signedPath info {Proto.upiSignatures = Set.singleton sig} Check <> framedIn 16 nar]
+                    held <- addedAs store signedPath
+                    pure (assertEqual "imported" msgLast reply `andThen` assertEqual "registered" (Just (addedFrom signedPath nar [] Nothing)) held)
+            other -> pure (Fail ("no info or key: " <> T.pack (show other))),
+      runTestM "under require-sigs off an unsigned NAR is imported from a client the daemon does not trust, and no key is read" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "unsigned, unchecked"
+          case narInfoOf nar [] Nothing of
+            Nothing -> pure (Fail "no info to send")
+            Just info -> do
+              (_, reply) <- serveAdding store served defaultNixConfig {ncRequireSigs = False, ncTrustedPublicKeys = ["not a key"]} Proto.NotTrusted [narRequest dir unsignedPath info Check <> framedIn 16 nar]
+              held <- addedAs store unsignedPath
+              pure (assertEqual "imported" msgLast reply `andThen` assertEqual "registered" (Just (addedFrom unsignedPath nar [] Nothing)) held),
+      -- Upstream's store reads require-sigs as it opens, before a client's
+      -- settings arrive.
+      runTestM "a trusted client that turns require-sigs off still has a checked import held to the daemon's" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "checked anyway"
+          case narInfoOf nar [] Nothing of
+            Nothing -> pure (Fail "no info to send")
+            Just info -> do
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.Trusted [setOptionsAt 3 [("require-sigs", "false")], narRequest dir unsignedPath info Check <> framedIn 16 nar]
+              valid <- isValid store unsignedPath
+              pure $
+                assertEqual "refused" (msgLast <> msgError ("cannot add path '" <> pathOnWire unsignedPath <> "' because it lacks a signature by a trusted key")) reply
+                  `andThen` assertEqual "valid" False valid,
+      -- Upstream prints the warning at its error level, so a client that
+      -- asks to hear errors alone hears it.
+      runTestM "a content address that does not make its path is warned of at the error level, which a client hearing only errors is sent" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              nar = regularNar "misaddressed"
+          case narInfoOf nar [] Nothing of
+            Nothing -> pure (Fail "no info to send")
+            Just info -> do
+              let claimed = info {Proto.upiContentAddress = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (sha256Digest nar)}
+                  spelled = pathOnWire unsignedPath
+              (_, reply) <- serveAdding store served defaultNixConfig Proto.NotTrusted [setOptionsAt 0 [], narRequest dir unsignedPath claimed Check <> framedIn 16 nar]
+              pure $
+                assertEqual
+                  "warned, then refused"
+                  ( msgLast
+                      <> msgNext ("warning: path '" <> spelled <> "' claims to be content-addressed but isn't\n")
+                      <> msgError ("cannot add path '" <> spelled <> "' because it lacks a signature by a trusted key")
+                  )
+                  reply,
+      runTestM "a NAR's path is registered at the time its info states, sent alone or with others, and at the time of its import where its info states 0" $
+        withServedStore $ \_ store served _ _ -> do
+          let dir = stDir store
+              stated = 1234567890
+              aloneNar = regularNar "stated alone"
+              togetherNar = regularNar "stated together"
+              unstatedNar = regularNar "unstated"
+          case (narInfoOf aloneNar [] Nothing, narInfoOf togetherNar [] Nothing, narInfoOf unstatedNar [] Nothing) of
+            (Just alone, Just together, Just unstated) -> do
+              let upload = le64 1 <> uploadInfoAt dir signedPath together {Proto.upiRegistrationTime = stated} <> togetherNar
+              before <- floor <$> getPOSIXTime
+              (_, reply) <-
+                serveAdding
+                  store
+                  served
+                  defaultNixConfig
+                  Proto.Trusted
+                  [ narRequest dir importedPath alone {Proto.upiRegistrationTime = stated} NoCheck <> framedIn 16 aloneNar,
+                    le64 44 <> le64 0 <> le64 1 <> framedIn 24 upload,
+                    narRequest dir unsignedPath unstated NoCheck <> framedIn 16 unstatedNar
+                  ]
+              after <- ceiling <$> getPOSIXTime
+              times <- traverse (fmap (fmap piRegTime) . queryPathInfo (stDB store)) [importedPath, signedPath, unsignedPath]
+              pure $
+                assertEqual "imported" (msgLast <> msgLast <> msgLast) reply
+                  `andThen` case times of
+                    [Just aloneTime, Just togetherTime, Just importTime]
+                      | (aloneTime, togetherTime) == (fromIntegral stated, fromIntegral stated) && before <= importTime && importTime <= after -> Pass
+                    other -> Fail ("registration times: " <> T.pack (show other) <> ", imported between " <> T.pack (show (before :: Int, after)))
+            other -> pure (Fail ("no info to send: " <> T.pack (show other))),
       runTestM "an upload that breaks off, or whose client is stopped between two of its chunks, leaves nothing behind" $
         withServedStore $ \_ store served _ _ -> do
           let dir = stDir store

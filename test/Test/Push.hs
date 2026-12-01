@@ -39,8 +39,8 @@ import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushS
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), ed25519SeedBytes, loadSecretKeyFile, pushTarget, pushToDirectory, signNarInfo)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), addToStore, closeStore, openStore, releasePathLock, writeDrv)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), queryReferences, registerPaths)
-import Nix.Store.Path (StoreDir (..), parseStorePath, storePathToFilePath)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), queryReferences, registerPaths)
+import Nix.Store.Path (StoreDir (..), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
@@ -233,7 +233,8 @@ testPushClosureIO = do
               prReferences = refs,
               prUltimate = NotUltimate,
               prSignatures = Set.empty,
-              prContentAddress = Nothing
+              prContentAddress = Nothing,
+              prRegistrationTime = RegisteredNow
             }
     registerPaths (stDB store) [regFor spTop [spMid], regFor spMid [spLeaf], regFor spLeaf []]
     fromTop <- computeClosure store [spTop]
@@ -542,7 +543,7 @@ testPushDirectory = do
                 drvArgs = ["-c", "exit 1"],
                 drvEnv = Map.singleton "name" "top"
               }
-          config = (defaultBuildConfig dest) {bcCaches = [Subst.CacheConfig base [Signing.renderPublicKey publicKey] 40]}
+          config = (defaultBuildConfig dest) {bcCaches = [Subst.CacheConfig base [Signing.renderPublicKey publicKey] [] Subst.RequireSigs 40]}
       bracket (openStore testLogger dest) closeStore $ \store -> do
         writeDrv store drv drvSP
         result <- buildWithDeps config store drv drvSP
@@ -738,7 +739,7 @@ testPushDirectory = do
     quietEffects = RetryEffects {reSleepMs = const (pure ()), reJitter = pure 0, reWarn = const (pure ())}
     -- A cache by its file:// URL, trusting the key, at the configured
     -- priority its nix-cache-info replaces.
-    fileCache key cache = Subst.CacheConfig (directoryUrl cache) [Signing.renderPublicKey key] 50
+    fileCache key cache = Subst.CacheConfig (directoryUrl cache) [Signing.renderPublicKey key] [] Subst.RequireSigs 50
     -- Fetch top as a build does, from the first of the caches to offer it,
     -- into a fresh store.
     fetchedInto root label caches =
@@ -767,16 +768,17 @@ testPushDirectory = do
               _ <- pushTo cache store [top]
               found <- queried Realise.NoFallback [fileCache publicKey cache] [top, missing]
               pure (assertEqual "offers" ([offeredAt cache 0, Right Nothing], []) found),
-          runTestM "a narinfo no trusted key signed is passed over, and so is one with no signature, as signatures are required" $
+          runTestM "a narinfo no trusted key signed is passed over, and so is one with no signature, as signatures are required, with upstream's warning" $
             withSourceStore root "subst-signatures" $ \store cache -> do
               _ <- pushTo cache store [top]
               signedOther <- either (const (pure ([], []))) (\key -> queried Realise.NoFallback [fileCache key cache] [top]) otherKey
               rewrite (narInfoFile cache top) unsigned
               withoutSignature <- queried Realise.NoFallback [fileCache publicKey cache] [top]
+              let ignored = "ignoring substitute for '" <> storePathToText defaultStoreDir top <> "' from '" <> directoryUrl cache <> "', as it's not signed by any of the keys in 'trusted-public-keys'"
               pure $
                 assertRight "other key" otherKey (const Pass)
-                  `andThen` assertEqual "signed by another key" ([Right Nothing], []) signedOther
-                  `andThen` assertEqual "unsigned" ([Right Nothing], []) withoutSignature,
+                  `andThen` assertEqual "signed by another key" ([Right Nothing], [ignored]) signedOther
+                  `andThen` assertEqual "unsigned" ([Right Nothing], [ignored]) withoutSignature,
           runTestM "a file:// cache whose nix-cache-info names another store directory is passed over for the run, after upstream's warning, given once" $
             withSourceStore root "subst-foreign" $ \store cache -> do
               _ <- pushTo cache store [top]
@@ -789,7 +791,7 @@ testPushDirectory = do
               _ <- pushTo firstCache store [top]
               _ <- pushTo secondCache store [top]
               withDirectoryServer firstCache $ \base -> do
-                let served = Subst.CacheConfig base [Signing.renderPublicKey publicKey] 40
+                let served = Subst.CacheConfig base [Signing.renderPublicKey publicKey] [] Subst.RequireSigs 40
                     both = [fileCache publicKey firstCache, fileCache publicKey secondCache]
                 statePriority firstCache "30"
                 statePriority secondCache "10"
@@ -818,7 +820,7 @@ testPushDirectory = do
                 underFile = plain </> "cache"
             createDirectoryIfMissing True base
             BS.writeFile plain "plain"
-            (offers, warnings) <- queried Realise.NoFallback [Subst.CacheConfig (directoryUrl base <> "?priority=1") [Signing.renderPublicKey publicKey] 50, fileCache publicKey underFile] [top]
+            (offers, warnings) <- queried Realise.NoFallback [Subst.CacheConfig (directoryUrl base <> "?priority=1") [Signing.renderPublicKey publicKey] [] Subst.RequireSigs 50, fileCache publicKey underFile] [top]
             pure $ case warnings of
               [urlWarning, openWarning]
                 | "a file:// URL with a query" `T.isPrefixOf` urlWarning,

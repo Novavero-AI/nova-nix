@@ -162,9 +162,10 @@ upstream Nix's protocol: it answers their queries of the store, keeps their
 roots, adds the derivations, sources and paths that clients of protocol 1.25
 or later send, and builds and substitutes what the store's derivations name.
 A path that a client it does not trust copies in must be content-addressed or
-signed by a key in `trusted-public-keys`. That list is empty unless nix.conf
-sets it, where upstream's default holds the key of cache.nixos.org, and
-nova-nix reads neither `require-sigs` nor `secret-key-files`.
+signed by a trusted key, one in `trusted-public-keys` or the public key of one
+in `secret-key-files`, unless `require-sigs` is off. `trusted-public-keys` is
+empty unless nix.conf sets it, where upstream's default holds the key of
+cache.nixos.org.
 
 **Windows.** The store is `C:\nix\store`. The installer creates `C:\nix` so
 that only you, SYSTEM and Administrators can change it, and nova-nix creates a

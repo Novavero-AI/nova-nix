@@ -96,6 +96,14 @@ module Nix.Store
     narHashMismatch,
     narSizeMismatch,
 
+    -- * Paths copied in
+    SignatureRequirement (..),
+    AddressedPath (..),
+    addressMakesPath,
+    addressRegistrable,
+    fixedReferencesRefusal,
+    notContentAddressed,
+
     -- * Link ordering (exposed for testing)
     orderLinks,
 
@@ -134,9 +142,10 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
+import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts)
 import Nix.Derivation (Derivation (..), fromATerm, toATerm)
-import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest)
+import Nix.Logger (Level (..), Logger (..))
 import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB
 import Nix.Store.EntryName (checkEntryName, entryNamePath, hostNameRules, linkTargetPath, shownBytes)
@@ -153,6 +162,7 @@ import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NAR.Stream as Stream
+import qualified NovaCache.Signing as Signing
 import System.Directory
   ( doesDirectoryExist,
     doesPathExist,
@@ -294,7 +304,8 @@ registrationFor store sp deriver refs = do
         prReferences = refs,
         prUltimate = NotUltimate,
         prSignatures = Set.empty,
-        prContentAddress = Nothing
+        prContentAddress = Nothing,
+        prRegistrationTime = RegisteredNow
       }
 
 -- | Move a file or directory, by a rename, as upstream's @movePath@
@@ -1297,6 +1308,84 @@ narHashAlgorithm :: Text
 narHashAlgorithm = "sha256"
 
 -- ---------------------------------------------------------------------------
+-- Paths copied in
+-- ---------------------------------------------------------------------------
+
+-- | Whether a path copied into the store must be signed, as upstream's
+-- store asks under @require-sigs@.
+data SignatureRequirement
+  = -- | One of these keys must have signed the path's info, unless its
+    -- content address makes its path ('addressMakesPath').
+    RequireSignature ![Signing.PublicKey]
+  | -- | It is taken unsigned: @require-sigs@ is off, or the path comes
+    -- from a client the daemon trusts that asks it not to check.
+    SignaturesNotRequired
+
+-- | What a content address and the references it is stated with make of
+-- the path they are stated for ('addressMakesPath').
+data AddressedPath
+  = -- | Exactly the path.
+    MakesItsPath
+  | -- | Another path.
+    MakesAnotherPath
+  | -- | No path: a fixed address other than a NAR's SHA-256 with
+    -- references, its own path among them or not, refused in upstream's
+    -- words as upstream refuses to make a path from it.
+    MakesNoPath !Text
+  deriving (Eq, Show)
+
+-- | What a content address and the references it is stated with make of
+-- a path, as upstream makes a path from a content address: a text by its
+-- SHA-256 with its references; a NAR by its SHA-256 as a @source@ path
+-- with its references, and @self@ when it references itself; any other
+-- fixed address only with no references at all.
+addressMakesPath :: StorePath -> [StorePath] -> ContentAddress -> AddressedPath
+addressMakesPath sp refs address = case caMethod address of
+  TextMethod -> madeIf (caAlgo address == sha256Algo && makeTextPath name digest refs == Right sp)
+  FixedMethod NarIngestion
+    | caAlgo address == sha256Algo -> madeIf (makeStorePath defaultStoreDir sourceType digest name == Right sp)
+  FixedMethod method
+    | not (null refs) -> MakesNoPath (fixedReferencesRefusal name)
+    | otherwise -> madeIf (makeFixedOutputPath name (caAlgo address) method digest == Right sp)
+  where
+    madeIf made
+      | made = MakesItsPath
+      | otherwise = MakesAnotherPath
+    name = spName sp
+    digest = caDigest address
+    self = sp `elem` refs
+    others = Set.toAscList (Set.delete sp (Set.fromList refs))
+    sourceType = "source" <> T.concat [":" <> storePathToText defaultStoreDir r | r <- others] <> (if self then ":self" else "")
+
+-- | Upstream's refusal to make a path, of the name given, from a fixed
+-- content address other than a NAR's SHA-256 that comes with references.
+fixedReferencesRefusal :: Text -> Text
+fixedReferencesRefusal name =
+  "fixed output derivation '"
+    <> name
+    <> "' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+
+-- | Upstream's warning of a stated content address that does not make its
+-- path.  Upstream prints it, @warning:@ and all, at its error level, each
+-- time it tests the address: when it counts a path's signatures, and when
+-- it registers the path.
+notContentAddressed :: StorePath -> Text
+notContentAddressed sp = "warning: path '" <> storePathToText defaultStoreDir sp <> "' claims to be content-addressed but isn't"
+
+-- | Whether a path may be registered with the content address it is stated
+-- with, as upstream's store decides as it registers one: an address that
+-- makes no path is refused as 'MakesNoPath' says, and one that makes
+-- another path is warned of at the error level ('notContentAddressed') and
+-- refused as claiming to be what it is not.
+addressRegistrable :: Logger -> StorePath -> [StorePath] -> ContentAddress -> IO (Either Text ())
+addressRegistrable logger sp refs address = case addressMakesPath sp refs address of
+  MakesItsPath -> pure (Right ())
+  MakesNoPath refusal -> pure (Left refusal)
+  MakesAnotherPath -> do
+    logAt logger LevelError (notContentAddressed sp)
+    pure (Left ("cannot add path '" <> storePathToText defaultStoreDir sp <> "' to the Nix store because it claims to be content-addressed but isn't"))
+
+-- ---------------------------------------------------------------------------
 -- Eval source materialization
 -- ---------------------------------------------------------------------------
 
@@ -1406,7 +1495,8 @@ restoreSource store srcText sp = do
                   prReferences = [],
                   prUltimate = NotUltimate,
                   prSignatures = Set.empty,
-                  prContentAddress = Just address
+                  prContentAddress = Just address,
+                  prRegistrationTime = RegisteredNow
                 }
 
 -- | The content address a recursive NAR digest gives a store path, when

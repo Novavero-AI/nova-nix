@@ -847,6 +847,7 @@ data LogEvent
 -- | The verbosity upstream gives a message of a level.
 logVerbosity :: Level -> Verbosity
 logVerbosity = \case
+  LevelError -> errorVerbosity
   LevelWarn -> Verbosity 1
   LevelInfo -> Verbosity 3
 
@@ -968,11 +969,7 @@ data NarBoundary
 -- node's close, and then skips to the declared size where its store read
 -- less, which words its refusal of a declared size that does not match
 -- the archive differently; a store that holds the archive to its info's
--- size and hash accepts the same uploads either way.  A parsing boundary
--- needs nova-cache's parser of an archive that more input follows, which
--- the release nova-nix's bound admits does not have; once it does, that
--- chunk-fed parse is a 'BoundaryAhead' that reaches its end where the
--- root node closes, with a third case for bytes that are no archive.
+-- size and hash accepts the same uploads either way.
 narSizeBoundary :: Word64 -> NarBoundary
 narSizeBoundary remaining
   | remaining == 0 = BoundaryReached BS.empty

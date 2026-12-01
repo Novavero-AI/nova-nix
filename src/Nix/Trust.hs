@@ -7,7 +7,7 @@
 -- A fixed-output derivation's output is named by the hash its recipe
 -- states, whatever makes it.  A download or a build is checked against
 -- that hash before it is registered ("Nix.Builder"); a substitute is
--- checked against the NarHash its cache's signed narinfo declares, and
+-- checked against the NarHash its cache's narinfo declares, and
 -- against the content address the narinfo states when it states one
 -- ("Nix.Substituter"), not the recipe's hash.  Every one in the closure is
 -- an input the closure relies on ('fixedOutputInputs'), whether a builtin

@@ -2842,6 +2842,8 @@ testNixConfig = do
          in resolveWith (Map.fromList (zip paths texts)) paths Nothing
       subs = fmap ncSubstituters . resolveTexts
       keys = fmap ncTrustedPublicKeys . resolveTexts
+      secretKeyFiles = fmap ncSecretKeyFiles . resolveTexts
+      requireSigs = fmap ncRequireSigs . resolveTexts
       fallback = fmap ncFallback . resolveTexts
       keepFailed = fmap ncKeepFailed . resolveTexts
       alwaysAllowSubstitutes = fmap ncAlwaysAllowSubstitutes . resolveTexts
@@ -2894,6 +2896,14 @@ testNixConfig = do
         assertEqual "trust-replace" (Right ["k2"]) (keys ["trusted-public-keys = k1", "trusted-public-keys = k2"]),
       runTest "a higher source with extra- widens the trusted set" $
         assertEqual "trust-widen" (Right ["k1", "k2"]) (keys ["trusted-public-keys = k1", "extra-trusted-public-keys = k2"]),
+      runTest "secret-key-files is a list of files, empty by default, that a higher source replaces and extra- widens" $
+        assertEqual "default" (Right []) (secretKeyFiles [])
+          `andThen` assertEqual "replace" (Right ["/b"]) (secretKeyFiles ["secret-key-files = /a", "secret-key-files = /b"])
+          `andThen` assertEqual "widen" (Right ["/a", "/b", "/c"]) (secretKeyFiles ["secret-key-files = /a /b", "extra-secret-key-files = /c"]),
+      runTest "require-sigs is a Boolean, on by default" $
+        assertEqual "default" (Right True) (requireSigs [])
+          `andThen` assertEqual "off" (Right False) (requireSigs ["require-sigs = false"])
+          `andThen` assertEqual "refused" (Left "Boolean setting 'require-sigs' has invalid value 'maybe'") (requireSigs ["require-sigs = maybe"]),
       runTest "fallback is a Boolean, off by default, and build-fallback aliases it" $
         assertEqual "default" (Right False) (fallback [])
           `andThen` assertEqual "on" (Right True) (fallback ["fallback = true"])

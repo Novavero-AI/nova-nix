@@ -97,9 +97,10 @@ serverSchemes = ["http://", "https://"]
 -- @--secret-key-file@ name.  An @http:\/\/@ or @https:\/\/@ URL is a
 -- nova-cache server, which signs what it receives, so it takes no secret
 -- key.  A @file:\/\/@ URL is a directory ('fileUrlDirectory'), which takes
--- no API key and needs the secret key: nova-nix's substituter refuses a
--- narinfo with no signature, and so does upstream's unless @require-sigs@
--- is off or the cache is marked trusted.
+-- no API key and needs the secret key: a substituter refuses a narinfo
+-- with no signature, nova-nix's and upstream's alike, unless
+-- @require-sigs@ is off, the path is content-addressed, or, for
+-- upstream's, the cache is marked trusted.
 pushTarget :: String -> Maybe FilePath -> Maybe FilePath -> Either Text PushTarget
 pushTarget url apiKeyFile secretKeyFile
   | Just named <- fileUrlDirectory "sign and compress with --secret-key-file and --compression" url = do

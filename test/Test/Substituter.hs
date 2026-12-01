@@ -14,6 +14,7 @@ import Control.Exception (ErrorCall (..), SomeAsyncException (..), SomeException
 import Control.Monad (void)
 import Control.Monad.State.Strict (evalStateT)
 import qualified Data.ByteString as BS
+import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
@@ -26,14 +27,16 @@ import GHC.IO.Encoding (getFileSystemEncoding, mkTextEncoding, setFileSystemEnco
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig, substitutePaths)
-import Nix.Daemon.Protocol (parseContentAddress, parseSignature)
+import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
-import Nix.Hash (moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
+import Nix.Environment (argumentBytes)
+import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, ioRetryEffects)
+import Nix.Logger (Level (..), plainLogger)
 import qualified Nix.Realise as Realise
-import Nix.Store (ArchiveEnd (..), Store (..), caseHackDiskNames, closeStore, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
+import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, trySetCaseSensitiveDir, volumeCaseHack)
-import Nix.Store.DB (PathRegistration (..), Ultimate (..))
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), queryPathInfo)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
@@ -50,7 +53,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermis
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, forceRemoveIfExists, narInfoRequest, narRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, servedPaths, sigTestKeyText, sigTestWrongKeyText, signedTestNarInfo, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, forceRemoveIfExists, narInfoRequest, narRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, servedPaths, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -101,8 +104,8 @@ testSubstituter = do
         case Subst.decompressorFor 5 "none" of
           Right decompress -> assertEqual "identity" (Right "bytes") <$> decompress "bytes"
           Left err -> pure (Fail ("expected none to be supported, got: " <> err)),
-      -- verifyNarSize: the declared NarSize is a signed claim that flows
-      -- into the store DB, so it must equal the downloaded byte count.
+      -- verifyNarSize: the declared NarSize is a claim that flows into
+      -- the store DB, so it must equal the downloaded byte count.
       runTest "verifyNarSize accepts matching size" $
         assertEqual
           "narsize-match"
@@ -229,7 +232,7 @@ testSubstituter = do
         case NarInfo.parseNarInfo recordedHelloNarInfo of
           Left err -> Fail ("parse failed: " <> T.pack err)
           Right ni ->
-            case Subst.validateNarInfoFields ni >> Subst.verifySigs Subst.defaultCacheConfig ni of
+            case Subst.validateNarInfoFields ni >> signedUnder defaultCacheKeys ni of
               Left err -> Fail ("validate/verify failed: " <> err)
               Right () -> assertEqual "compression" "xz" (NarInfo.niCompression ni),
       -- References of a path built by Hydra, including the self
@@ -251,7 +254,7 @@ testSubstituter = do
         case NarInfo.parseNarInfo recordedHelloDocNarInfo of
           Left err -> Fail ("parse failed: " <> T.pack err)
           Right ni ->
-            case Subst.validateNarInfoFields ni >> Subst.verifySigs Subst.defaultCacheConfig ni >> Subst.parseReferences (NarInfo.niReferences ni) of
+            case Subst.validateNarInfoFields ni >> signedUnder defaultCacheKeys ni >> Subst.parseReferences (NarInfo.niReferences ni) of
               Right [] -> Pass
               other -> Fail ("expected verified empty references, got: " <> T.pack (show other)),
       -- The fingerprint covers NarSize: altering the signed claim must
@@ -260,7 +263,7 @@ testSubstituter = do
         case NarInfo.parseNarInfo recordedHelloNarInfo of
           Left err -> Fail ("parse failed: " <> T.pack err)
           Right ni ->
-            case Subst.verifySigs Subst.defaultCacheConfig (ni {NarInfo.niNarSize = NarInfo.niNarSize ni + 1}) of
+            case signedUnder defaultCacheKeys (ni {NarInfo.niNarSize = NarInfo.niNarSize ni + 1}) of
               Left _ -> Pass
               Right () -> Fail "signature verified over an altered NarSize",
       -- Streaming pipeline: the chunk-fed download materializes,
@@ -393,7 +396,7 @@ testSubstituter = do
             withHttpServer route $ \base _ _ ->
               bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                 bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
-                  result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [publicKey] 40] sp
+                  result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [publicKey] [] Subst.RequireSigs 40] sp
                   case result of
                     Subst.SubstSuccess reg lock -> do
                       releasePathLock lock
@@ -583,21 +586,24 @@ testSubstituter = do
       runTestM "materialize registers the narinfo's signatures and the content address it checked" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-materialize-trust"
-            address = case streamTestDigest of
-              CHash.NixHash digest -> "fixed:r:sha256:" <> Nix32.encode digest
+            (address, made) = case streamTestDigest of
+              CHash.NixHash digest -> ("fixed:r:sha256:" <> Nix32.encode digest, makeSourcePath "stream" digest Set.empty)
             signature = "cache.example.org-1:AQI="
             narInfo = (streamTestNarInfo streamTestNar) {NarInfo.niSigs = [signature, "not a signature"], NarInfo.niCA = Just address}
-        forceRemoveIfExists tmpStore
-        createDirectoryIfMissing True tmpStore
-        store <- openStore testLogger (StoreDir tmpStore)
-        source <- chunkReader (streamChunks 7 streamTestNar)
-        result <- Subst.materializeNarFromSource store (StorePath sampleHash "stream") narInfo streamTestDigest [] Nothing source
-        closeStore store
-        forceRemoveIfExists tmpStore
-        let expected = (NotUltimate, either (const Set.empty) Set.singleton (parseSignature (TE.encodeUtf8 signature)), either (const Nothing) Just (parseContentAddress address))
-        pure $ case result of
-          Left err -> Fail ("materialize failed: " <> Subst.attemptFailureMessage err)
-          Right reg -> assertEqual "trust" expected (prUltimate reg, prSignatures reg, prContentAddress reg),
+        case made of
+          Left err -> pure (Fail ("the address makes no path: " <> T.pack (show err)))
+          Right sp -> do
+            forceRemoveIfExists tmpStore
+            createDirectoryIfMissing True tmpStore
+            store <- openStore testLogger (StoreDir tmpStore)
+            source <- chunkReader (streamChunks 7 streamTestNar)
+            result <- Subst.materializeNarFromSource store sp narInfo streamTestDigest [] Nothing source
+            closeStore store
+            forceRemoveIfExists tmpStore
+            let expected = (NotUltimate, either (const Set.empty) Set.singleton (parseSignature (TE.encodeUtf8 signature)), either (const Nothing) Just (parseContentAddress address))
+            pure $ case result of
+              Left err -> Fail ("materialize failed: " <> Subst.attemptFailureMessage err)
+              Right reg -> assertEqual "trust" expected (prUltimate reg, prSignatures reg, prContentAddress reg),
       runTestM "materialize removes the tree on a digest mismatch" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-materialize-digest"
@@ -637,10 +643,11 @@ testSubstituter = do
           Left (Subst.TransientFailure _)
             | survived -> Fail "tree survived a truncated stream"
             | otherwise -> Pass,
-      -- The download cap is the ceiling of the SIGNED NarSize, so the
-      -- unsigned FileSize moves it in neither direction: one smaller
-      -- than the body, as a narinfo records after its cache compressed
-      -- the NAR again, and one inflated past the ceiling.
+      -- The download cap is the ceiling of the narinfo's NarSize, which
+      -- a signature covers, so the FileSize, which none does, moves it
+      -- in neither direction: one smaller than the body, as a narinfo
+      -- records after its cache compressed the NAR again, and one
+      -- inflated past the ceiling.
       runTest "downloadCapFor ignores FileSize" $
         let base = streamTestNarInfo streamTestNar
             narSize = NarInfo.niNarSize base
@@ -848,7 +855,7 @@ testSubstituter = do
             | CHash.formatNixHash (Subst.verifiedNarDigest verified) /= sampleNarHash -> Fail "carried digest is not the declared hash"
             | otherwise -> Pass
           Left err -> Fail ("expected acceptance, got: " <> err),
-      -- verifyNar: either signed claim failing yields no witness at all.
+      -- verifyNar: either claim failing yields no witness at all.
       runTest "verifyNar rejects a hash or size mismatch" $
         let wrongHash = Subst.verifyNar (sampleNarInfo wrongNarHash) sampleNarBytes
             wrongSize = Subst.verifyNar ((sampleNarInfo sampleNarHash) {NarInfo.niNarSize = toInteger (BS.length sampleNarBytes) + 1}) sampleNarBytes
@@ -1023,7 +1030,7 @@ testSubstituter = do
             pure (assertEqual "trees read back under ASCII and Latin-1 (strict, streamed)" (replicate 2 (Right tree, Right tree)) outcomes),
       -- unpackNarEntry: a NAR symlink materializes as a REAL link or fails
       -- loudly - never as a regular file holding the target text, which
-      -- would silently diverge from the signed NAR hash
+      -- would silently diverge from the NAR hash
       runTestM "unpackNarEntry symlink is real or loud" $ do
         tmpBase <- getTemporaryDirectory
         let dest = tmpBase </> "nova-nix-test-unpack-symlink"
@@ -1345,7 +1352,7 @@ testSubstituter = do
         forceRemoveIfExists tmpStore
         pure outcome,
       -- The verify-fails branch of the strict pipeline: bytes that do
-      -- not match the narinfo's signed NarHash or NarSize never reach
+      -- not match the narinfo's NarHash or NarSize never reach
       -- the unpack sink, so nothing is written at the store path and
       -- the lock is free afterwards.
       runTestM "unpackAndVerify writes nothing for a NAR that fails verification" $ do
@@ -1386,9 +1393,73 @@ testSubstituter = do
             | not ("size mismatch importing path" `T.isPrefixOf` sizeErr) -> Fail ("wrong size error: " <> sizeErr)
             | otherwise -> Pass
           (_, _, Nothing) -> Fail "lock still held after a refused NAR"
-          other -> Fail ("expected two SubstError results, got: " <> T.pack (show other))
+          other -> Fail ("expected two SubstError results, got: " <> T.pack (show other)),
+      -- Upstream refuses to register a path whose stated content address
+      -- does not make it, in the strict pipeline as in the streaming one,
+      -- and the tree it wrote goes.
+      runTestM "unpackAndVerify refuses a content address that makes another path, warning at the error level, and leaves nothing" $ do
+        tmpBase <- getTemporaryDirectory
+        logged <- newIORef []
+        let tmpStore = tmpBase </> "nova-nix-test-unpack-misaddressed"
+            recording = plainLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+            sp = StorePath (T.replicate 32 "f") "misaddressed"
+            spelled = storePathToText defaultStoreDir sp
+            rawNar = NAR.serialise (NAR.NarDirectory [("data.txt", NAR.NarRegular False "claims too much")])
+            narInfo = strictNarInfo sp rawNar (Just ("fixed:r:sha256:" <> Nix32.encode (fromMaybe BS.empty (rawHashWithAlgo "sha256" rawNar))))
+        forceRemoveIfExists tmpStore
+        store <- openStore recording (StoreDir tmpStore)
+        result <- Subst.unpackAndVerify store sp narInfo rawNar
+        written <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
+        closeStore store
+        forceRemoveIfExists tmpStore
+        said <- readIORef logged
+        pure $
+          assertEqual
+            "refused"
+            ( Subst.SubstError ("cannot add path '" <> spelled <> "' to the Nix store because it claims to be content-addressed but isn't"),
+              [(LevelError, "warning: path '" <> spelled <> "' claims to be content-addressed but isn't")],
+              False
+            )
+            (result, said, written),
+      runTestM "unpackAndVerify registers the content address that makes the path" $ do
+        tmpBase <- getTemporaryDirectory
+        let tmpStore = tmpBase </> "nova-nix-test-unpack-addressed"
+            rawNar = NAR.serialise (NAR.NarDirectory [("data.txt", NAR.NarRegular False "claims what it is")])
+            digest = fromMaybe BS.empty (rawHashWithAlgo "sha256" rawNar)
+            address = "fixed:r:sha256:" <> Nix32.encode digest
+        case makeSourcePath "addressed" digest Set.empty of
+          Left err -> pure (Fail (T.pack (show err)))
+          Right sp -> do
+            forceRemoveIfExists tmpStore
+            store <- openStore testLogger (StoreDir tmpStore)
+            result <- Subst.unpackAndVerify store sp (strictNarInfo sp rawNar (Just address)) rawNar
+            written <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
+            judged <- case result of
+              Subst.SubstSuccess reg lock -> do
+                releasePathLock lock
+                pure (assertEqual "registration" (either (const Nothing) Just (parseContentAddress address), True) (prContentAddress reg, written))
+              other -> pure (Fail ("expected a verified path, got: " <> T.pack (show other)))
+            closeStore store
+            forceRemoveIfExists tmpStore
+            pure judged
     ]
   where
+    -- The narinfo of a NAR's path, uncompressed, stating a content
+    -- address or none.
+    strictNarInfo sp rawNar address =
+      NarInfo.NarInfo
+        { NarInfo.niStorePath = storePathToText defaultStoreDir sp,
+          NarInfo.niUrl = "nar/strict.nar",
+          NarInfo.niCompression = "none",
+          NarInfo.niFileHash = Nothing,
+          NarInfo.niFileSize = Nothing,
+          NarInfo.niNarHash = CHash.formatNixHash (CHash.hashBytes rawNar),
+          NarInfo.niNarSize = toInteger (BS.length rawNar),
+          NarInfo.niReferences = [],
+          NarInfo.niDeriver = Nothing,
+          NarInfo.niSigs = [],
+          NarInfo.niCA = address
+        }
     -- A tree unpacked into a fresh destination through the strict and
     -- the streaming path, each read back from disk, or the unpack's
     -- refusal.  The read-back tree carries every name and link target
@@ -1612,6 +1683,19 @@ offerCache offer = case offer of
   Realise.NotOffered -> Realise.NotOffered
   Realise.QueryFailed failure -> Realise.QueryFailed failure
 
+-- | What substituting one path came to: what the store logged, how the
+-- batch ended, whether the path is valid after, whether its tree is on
+-- disk, and the content address the store records for it, if it
+-- records the path.
+data Substituted = Substituted
+  { subLogged :: [(Level, Text)],
+    subOutcome :: Realise.FetchOutcome,
+    subValid :: Bool,
+    subOnDisk :: Bool,
+    subRecorded :: Maybe (Maybe ContentAddress)
+  }
+  deriving (Eq, Show)
+
 -- | The substituter's narinfo and NAR requests under the transfer
 -- layer's retry policy, against a loopback cache.  The policy's effects
 -- are recorded rather than slept, so each case states the requests the
@@ -1626,7 +1710,9 @@ testSubstituterRetry = do
           narOk = Send (httpResponse "200 OK" nar)
           unavailable = Send (httpResponse "503 Service Unavailable" "")
           unsignedNarInfo = Send (httpResponse "200 OK" (TE.encodeUtf8 (NarInfo.renderNarInfo unsigned)))
-          trustingCache base = Subst.CacheConfig base [publicKey]
+          trustingCache base = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs
+          -- A cache whose settings take a narinfo unsigned.
+          lenientCache base = (trustingCache base 40) {Subst.ccRequireSigs = Subst.AcceptUnsigned}
           forbidding = Map.singleton "allowSubstitutes" ""
           -- Realise a derivation whose one output is the fixture's path,
           -- from the caches given, under the adjusted config, in a store
@@ -1673,7 +1759,7 @@ testSubstituterRetry = do
               sleeps <- newIORef []
               warnings <- newIORef []
               let root = tmpBase </> ("nova-nix-test-subst-retry-" ++ label)
-                  cache = Subst.CacheConfig base [publicKey] 40
+                  cache = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs 40
                   effects =
                     RetryEffects
                       { reSleepMs = \ms -> atomicModifyIORef' sleeps (\seen -> (seen ++ [ms], ())),
@@ -1702,7 +1788,7 @@ testSubstituterRetry = do
                     withHttpServer (\target _ -> serve target) $ \base requests _ -> do
                       tmpBase <- getTemporaryDirectory
                       let root = tmpBase </> "nova-nix-test-substitute-lock-order"
-                          caches = [Subst.CacheConfig base [key] 40]
+                          caches = [Subst.CacheConfig base [key] [] Subst.RequireSigs 40]
                           config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches}
                       bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                         bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
@@ -1721,14 +1807,95 @@ testSubstituterRetry = do
                   offer <- queryOffer Realise.NoFallback [trustingCache (base <> "//") 40] sp
                   seen <- requests
                   pure (assertEqual "offer and requests" (Realise.Offered base [], [narInfoPath]) (offer, seen)),
-              runTestM "a reference query passes over a narinfo no trusted key signed" $
+              runTestM "a reference query passes over a narinfo no trusted key signed, with upstream's warning" $
+                withHttpServer (route (const unsignedNarInfo) (const narOk)) $ \base _ _ -> do
+                  logged <- newIORef []
+                  let recording = plainLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+                  offer <- evalStateT (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback [trustingCache base 40] sp) Subst.emptyCacheMemo
+                  said <- readIORef logged
+                  pure $
+                    assertEqual "references" Realise.NotOffered (offerCache offer)
+                      `andThen` assertEqual
+                        "warned"
+                        [(LevelWarn, "warning: ignoring substitute for '" <> storePathToText defaultStoreDir sp <> "' from '" <> base <> "', as it's not signed by any of the keys in 'trusted-public-keys'")]
+                        said,
+              runTestM "under require-sigs off a reference query believes an unsigned narinfo" $
                 withHttpServer (route (const unsignedNarInfo) (const narOk)) $ \base _ _ ->
-                  assertEqual "references" Realise.NotOffered
-                    <$> queryOffer Realise.NoFallback [trustingCache base 40] sp,
+                  assertEqual "references" (Realise.Offered base [])
+                    <$> queryOffer Realise.NoFallback [(trustingCache base 40) {Subst.ccRequireSigs = Subst.AcceptUnsigned}] sp,
               runTestM "a reference query passes over a narinfo for another path" $
                 withHttpServer (\_ _ -> narInfoOk) $ \base _ _ ->
                   assertEqual "references" Realise.NotOffered
                     <$> queryOffer Realise.NoFallback [trustingCache base 40] (StorePath (T.replicate 32 "c") "retry"),
+              -- Upstream refuses to register a path whose stated content
+              -- address does not make it, whether or not anything vouched
+              -- for its narinfo.
+              runTestM "under require-sigs off a narinfo whose content address makes another path is refused at registration, in upstream's words" $
+                substitutedAs "misaddressed-unsigned" lenientCache sp (renderedNarInfo (statingAddress (narAddressIn "sha256"))) $ \base result ->
+                  assertEqual
+                    "refused, nothing registered"
+                    (Substituted [(LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] (undelivered sp) False False Nothing)
+                    result,
+              runTestM "under require-sigs off a narinfo whose content address makes no path is refused at registration, in upstream's words" $
+                substitutedAs "no-path-unsigned" lenientCache sp (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1")))) $ \base result ->
+                  assertEqual
+                    "refused, nothing registered"
+                    (Substituted [(LevelInfo, "  [subst] retry: " <> base <> ": " <> fixedRefusal)] (undelivered sp) False False Nothing)
+                    result,
+              runTestM "a signed narinfo whose content address makes another path is warned of at the query and again at registration, then refused" $
+                case signedNarInfoFor (statingAddress (narAddressIn "sha256")) of
+                  Left err -> pure (Fail (T.pack err))
+                  Right (_, signedText) ->
+                    substitutedAs "misaddressed-signed" (`trustingCache` 40) sp (TE.encodeUtf8 signedText) $ \base result ->
+                      assertEqual
+                        "refused, nothing registered"
+                        (Substituted [(LevelError, claimWarning sp), (LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] (undelivered sp) False False Nothing)
+                        result,
+              runTestM "an unsigned narinfo whose content address makes its path is substituted and registered with that address, though signatures are required" $
+                case addressedPath of
+                  Left err -> pure (Fail (T.pack (show err)))
+                  Right target ->
+                    let addressed = (statingAddress (narAddressIn "sha256")) {NarInfo.niStorePath = storePathToText defaultStoreDir target}
+                     in substitutedAs "addressed-unsigned" (`trustingCache` 40) target (renderedNarInfo addressed) $ \_ result ->
+                          assertEqual
+                            "registered"
+                            (Substituted [] Realise.Fetched True True (Just (either (const Nothing) Just (parseContentAddress (narAddressIn "sha256")))))
+                            result,
+              -- Upstream decides trust outside the try that makes a failed
+              -- narinfo query its cache's, so these end the query under
+              -- every fallback, and the caches after are not asked.
+              runTestM "a narinfo whose content address makes no path ends a reference query whatever the fallback" $
+                withHttpServer (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \failing _ _ ->
+                  withHttpServer (route (const narInfoOk) (const narOk)) $ \working workingRequests _ -> do
+                    offers <- traverse (\fallback -> queryOffer fallback [trustingCache failing 10, trustingCache working 40] sp) [Realise.NoFallback, Realise.BuildFromSource]
+                    seen <- workingRequests
+                    pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (failing <> ": retry: " <> fixedRefusal)), []) (offers, seen)),
+              runTestM "a secret key file that holds no key ends a reference query whatever the fallback" $ do
+                tmpBase <- getTemporaryDirectory
+                let root = tmpBase </> "nova-nix-test-subst-corrupt-key"
+                    keyFile = root </> "corrupt-key"
+                bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root >> BS.writeFile keyFile "not a key\n") (forceRemoveIfExists root) $
+                  argumentBytes keyFile >>= \case
+                    Nothing -> pure (Fail "the key file's path has no spelling as bytes")
+                    Just file ->
+                      withHttpServer (route (const narInfoOk) (const narOk)) $ \failing _ _ ->
+                        withHttpServer (route (const narInfoOk) (const narOk)) $ \working workingRequests _ -> do
+                          offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing 10) {Subst.ccSecretKeyFiles = [file]}, trustingCache working 40] sp) [Realise.NoFallback, Realise.BuildFromSource]
+                          seen <- workingRequests
+                          pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (failing <> ": retry: key is corrupt")), []) (offers, seen)),
+              runTestM "a trusted public key that does not read ends a reference query whatever the fallback" $
+                withHttpServer (route (const narInfoOk) (const narOk)) $ \failing _ _ ->
+                  withHttpServer (route (const narInfoOk) (const narOk)) $ \working workingRequests _ -> do
+                    offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing 10) {Subst.ccPublicKeys = ["not-a-key"]}, trustingCache working 40] sp) [Realise.NoFallback, Realise.BuildFromSource]
+                    seen <- workingRequests
+                    pure $ case offers of
+                      [Realise.QueryFailed noFallback, Realise.QueryFailed fallback]
+                        | all (T.isPrefixOf (failing <> ": retry: invalid public key")) [noFallback, fallback] && null seen -> Pass
+                      _ -> Fail ("expected both queries to fail on the key, with no later cache asked, got: " <> T.pack (show (offers, seen))),
+              runTestM "under fallback a narinfo whose content address makes no path stops the build instead of building" $
+                withHttpServer (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \base _ _ -> do
+                  (result, substituted, built) <- realiseFrom "no-path-fallback" [trustingCache base 40] (\config -> config {bcFallback = Realise.BuildFromSource})
+                  pure (assertEqual "stopped" (BuildFailure (base <> ": retry: " <> fixedRefusal) 1, False, False) (result, substituted, built)),
               -- Upstream rethrows a failed narinfo query unless fallback is
               -- set, so a later cache holding the path is never asked.
               runTestM "a reference query stops at a failing cache" $
@@ -1945,6 +2112,49 @@ testSubstituterRetry = do
           NarInfo.niFileHash = Just (CHash.formatNixHash (CHash.hashBytes "another compression of the NAR"))
         }
     signedNarInfo = signedNarInfoFor unsigned
+    -- The fixture's digest in an algorithm, and the recursive content
+    -- address that digest of its NAR spells.
+    narDigestIn algo = fromMaybe BS.empty (rawHashWithAlgo algo nar)
+    narAddressIn algo = "fixed:r:" <> algo <> ":" <> Nix32.encode (narDigestIn algo)
+    -- The path that address makes, as upstream makes a path from a NAR's
+    -- SHA-256: a source path of the fixture's name.
+    addressedPath = makeSourcePath "retry" (narDigestIn "sha256") Set.empty
+    -- The fixture's narinfo stating an address, and one that also names a
+    -- reference, which no fixed address but a NAR's SHA-256 may.
+    statingAddress address = unsigned {NarInfo.niCA = Just address}
+    referencing narInfo = narInfo {NarInfo.niReferences = [T.replicate 32 "d" <> "-dep"]}
+    renderedNarInfo = TE.encodeUtf8 . NarInfo.renderNarInfo
+    -- Upstream's words for a path whose address says it is what it is not.
+    claimWarning target = "warning: path '" <> storePathToText defaultStoreDir target <> "' claims to be content-addressed but isn't"
+    claimRefusal target = "cannot add path '" <> storePathToText defaultStoreDir target <> "' to the Nix store because it claims to be content-addressed but isn't"
+    -- Upstream's refusal of a fixed address stated with references.
+    fixedRefusal = "fixed output derivation 'retry' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+    -- What a failed batch of the fixture's path reports.
+    undelivered target = Realise.NotFetched ((target, Realise.DeliveryFailed) :| [])
+    -- Substitute a path as a build does, in a store of its own, from a
+    -- cache serving the narinfo given for it and the fixture's NAR, and
+    -- judge what came of it.
+    substitutedAs label cache target narInfoBytes judge =
+      withHttpServer (routeAt target (const (Send (httpResponse "200 OK" narInfoBytes))) (const (Send (httpResponse "200 OK" nar)))) $ \base _ _ -> do
+        tmpBase <- getTemporaryDirectory
+        logged <- newIORef []
+        let root = tmpBase </> ("nova-nix-test-subst-registered-" ++ label)
+            storeDir = StoreDir root
+            recording = plainLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+            caches = [cache base]
+            config = (defaultBuildConfig storeDir) {bcCaches = caches}
+        bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+          bracket (openStore recording storeDir) closeStore $ \store -> do
+            offer <- evalStateT (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback caches target) Subst.emptyCacheMemo
+            case offeredSubstitute offer of
+              Nothing -> pure (Fail ("not offered: " <> T.pack (show (offerCache offer))))
+              Just substitute -> do
+                outcome <- substitutePaths config store Realise.RegisterAll (substitute :| [])
+                valid <- isValid store target
+                onDisk <- Dir.doesPathExist (storePathToFilePath storeDir target)
+                recorded <- queryPathInfo (stDB store) target
+                said <- readIORef logged
+                pure (judge base (Substituted said outcome valid onDisk (piContentAddress <$> recorded)))
     -- A narinfo signed by 'sigTestKeyText' and rendered, with the public
     -- key that verifies it.
     signedNarInfoFor info = do
@@ -1952,8 +2162,10 @@ testSubstituterRetry = do
       publicKey <- Signing.toPublicKey secretKey
       sig <- Signing.sign secretKey info
       pure (Signing.renderPublicKey publicKey, NarInfo.renderNarInfo info {NarInfo.niSigs = [sig]})
-    route narInfoReply narReply path earlier
-      | path == narInfoPath = narInfoReply earlier
+    route = routeAt sp
+    -- What a cache answers for one path's narinfo and the fixture's NAR.
+    routeAt target narInfoReply narReply path earlier
+      | path == "/" <> TE.encodeUtf8 (spHash target) <> ".narinfo" = narInfoReply earlier
       | path == narPath = narReply earlier
       | otherwise = Send (httpResponse "500 Internal Server Error" "unexpected request")
 
@@ -1993,8 +2205,31 @@ sigTestCache publicKeyText =
   Subst.CacheConfig
     { Subst.ccUrl = "http://localhost/test-cache",
       Subst.ccPublicKeys = [publicKeyText],
+      Subst.ccSecretKeyFiles = [],
+      Subst.ccRequireSigs = Subst.RequireSigs,
       Subst.ccPriority = 40
     }
+
+-- | The keys 'Subst.defaultCacheConfig' trusts.
+defaultCacheKeys :: Either String [Signing.PublicKey]
+defaultCacheKeys = traverse Signing.parsePublicKey (Subst.ccPublicKeys Subst.defaultCacheConfig)
+
+-- | Whether one of the keys given signed a narinfo, or why not.
+signedUnder :: Either String [Signing.PublicKey] -> NarInfo.NarInfo -> Either Text ()
+signedUnder keys narInfo = case keys of
+  Left err -> Left (T.pack err)
+  Right parsed
+    | Subst.verifySigs parsed narInfo -> Right ()
+    | otherwise -> Left "no trusted key signed the narinfo"
+
+-- | The keys a cache's settings have its narinfos judged under, read as
+-- the substituter reads them, or why they do not read.
+keysOf :: Subst.CacheConfig -> IO (Either Text [Signing.PublicKey])
+keysOf cache =
+  Subst.cacheRequirement cache <&> \case
+    Left err -> Left err
+    Right (RequireSignature keys) -> Right keys
+    Right SignaturesNotRequired -> Left "no signature is required"
 
 -- | Derive (trusted cache, signature by the trusted key, signature by an
 -- impostor key with the same name).  Left on any setup failure.
@@ -2008,44 +2243,77 @@ sigTestSetup = do
   impostorSig <- Signing.sign impostorKey sigTestNarInfo
   pure (sigTestCache publicKeyText, validSig, impostorSig)
 
--- | verifySigs is the security boundary behind @--trusted-key@: unsigned
--- narinfos, wrong-key signatures, and malformed trusted keys must all be
--- rejected; a valid signature must be accepted.
+-- | The trust gate behind @--trusted-key@: unsigned narinfos,
+-- wrong-key signatures, and malformed trusted keys must all be
+-- rejected; a valid signature must be accepted.  The keys trusted are
+-- read as the substituter reads them: @trusted-public-keys@, then the
+-- public key of the secret key in each of @secret-key-files@, a file
+-- that cannot be read passed over, and the first key of a name kept.
 testVerifySigs :: IO [Bool]
 testVerifySigs = do
   putStrLn "substituter/verify-sigs"
-  case sigTestSetup of
-    Left err -> (: []) <$> runTest "verifySigs test setup" (Fail (T.pack err))
-    Right (cache, validSig, impostorSig) ->
-      sequence
-        [ runTest "valid signature accepted" $
-            assertEqual "verify ok" (Right ()) (Subst.verifySigs cache sigTestNarInfo {NarInfo.niSigs = [validSig]}),
-          runTest "unsigned narinfo rejected" $
-            assertLeft "no sigs" (Subst.verifySigs cache sigTestNarInfo),
-          runTest "same-name signature from a different key rejected" $
-            assertLeft "impostor sig" (Subst.verifySigs cache sigTestNarInfo {NarInfo.niSigs = [impostorSig]}),
-          runTest "valid signature among invalid ones accepted" $
-            assertEqual "any valid" (Right ()) (Subst.verifySigs cache sigTestNarInfo {NarInfo.niSigs = [impostorSig, validSig]}),
-          runTest "signature under a different key name rejected" $
-            assertLeft "name mismatch" (Subst.verifySigs cache sigTestNarInfo {NarInfo.niSigs = ["other-key:" <> T.drop (T.length "test-key-1:") validSig]}),
-          runTest "malformed trusted public key rejected" $
-            assertLeft "bad pubkey" (Subst.verifySigs (sigTestCache "not-a-key") sigTestNarInfo {NarInfo.niSigs = [validSig]}),
-          -- The flat trusted-key set: a signature valid under ANY of
-          -- several trusted keys is accepted, even when the matching key
-          -- is not first.
-          runTest "a signature valid under any of several trusted keys is accepted" $
-            let multiKey = cache {Subst.ccPublicKeys = Subst.ccPublicKeys Subst.defaultCacheConfig ++ Subst.ccPublicKeys cache}
-             in assertEqual "any-of" (Right ()) (Subst.verifySigs multiKey sigTestNarInfo {NarInfo.niSigs = [validSig]}),
-          runTest "a signature matching none of several trusted keys is rejected" $
-            let multiKey = cache {Subst.ccPublicKeys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=", "other.cache-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]}
-             in assertLeft "none-of" (Subst.verifySigs multiKey sigTestNarInfo {NarInfo.niSigs = [validSig]}),
-          -- A malformed key anywhere in the set is an error, not a
-          -- silently skipped key: a typo must not quietly narrow the
-          -- trusted set to the keys that happened to parse.
-          runTest "a malformed key among valid ones is an error, not skipped" $
-            let multiKey = cache {Subst.ccPublicKeys = "not-a-key" : Subst.ccPublicKeys cache}
-             in assertLeft "typo not skipped" (Subst.verifySigs multiKey sigTestNarInfo {NarInfo.niSigs = [validSig]})
-        ]
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-verify-sigs"
+      keyFile = root </> "secret-key"
+      corruptFile = root </> "corrupt-key"
+      shortFile = root </> "short-key"
+      missingFile = root </> "missing-key"
+      spelled path = argumentBytes path >>= maybe (ioError (userError ("'" <> path <> "' has no spelling as bytes"))) pure
+  case (sigTestSetup, sigTestSecretKeyFile) of
+    (Left err, _) -> (: []) <$> runTest "verifySigs test setup" (Fail (T.pack err))
+    (_, Left err) -> (: []) <$> runTest "verifySigs test setup" (Fail (T.pack err))
+    (Right (cache, validSig, impostorSig), Right secretKeyFile) -> do
+      forceRemoveIfExists root
+      createDirectoryIfMissing True root
+      BS.writeFile keyFile secretKeyFile
+      BS.writeFile corruptFile "not a key\n"
+      BS.writeFile shortFile ("test-key-1:" <> TE.encodeUtf8 (B64.encode (BS.replicate 32 1)) <> "\n")
+      trusted <- keysOf cache
+      let signedWith sigs = sigTestNarInfo {NarInfo.niSigs = sigs}
+          verifying expected sigs = either (Fail . ("the trusted keys: " <>)) (\keys -> assertEqual "verified" expected (Subst.verifySigs keys (signedWith sigs)))
+          noKeys = cache {Subst.ccPublicKeys = []}
+      results <-
+        sequence
+          [ runTest "valid signature accepted" (verifying True [validSig] trusted),
+            runTest "unsigned narinfo rejected" (verifying False [] trusted),
+            runTest "same-name signature from a different key rejected" (verifying False [impostorSig] trusted),
+            runTest "valid signature among invalid ones accepted" (verifying True [impostorSig, validSig] trusted),
+            runTest "signature under a different key name rejected" (verifying False ["other-key:" <> T.drop (T.length "test-key-1:") validSig] trusted),
+            runTestM "malformed trusted public key rejected" $
+              assertLeft "bad pubkey" <$> keysOf (sigTestCache "not-a-key"),
+            -- The flat trusted-key set: a signature valid under ANY of
+            -- several trusted keys is accepted, even when the matching key
+            -- is not first.
+            runTestM "a signature valid under any of several trusted keys is accepted" $
+              verifying True [validSig] <$> keysOf cache {Subst.ccPublicKeys = Subst.ccPublicKeys Subst.defaultCacheConfig ++ Subst.ccPublicKeys cache},
+            runTestM "a signature matching none of several trusted keys is rejected" $
+              verifying False [validSig] <$> keysOf cache {Subst.ccPublicKeys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=", "other.cache-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]},
+            -- A malformed key anywhere in the set is an error, not a
+            -- silently skipped key: a typo must not quietly narrow the
+            -- trusted set to the keys that happened to parse.
+            runTestM "a malformed key among valid ones is an error, not skipped" $
+              assertLeft "typo not skipped" <$> keysOf cache {Subst.ccPublicKeys = "not-a-key" : Subst.ccPublicKeys cache},
+            runTestM "the public key of a secret key in secret-key-files is trusted, and a file that cannot be read is passed over" $ do
+              files <- traverse spelled [missingFile, keyFile]
+              verifying True [validSig] <$> keysOf noKeys {Subst.ccSecretKeyFiles = files},
+            runTestM "a secret key file that holds no secret key refuses the keys in upstream's words" $ do
+              corrupt <- spelled corruptFile >>= \file -> keysOf noKeys {Subst.ccSecretKeyFiles = [file]}
+              short <- spelled shortFile >>= \file -> keysOf noKeys {Subst.ccSecretKeyFiles = [file]}
+              pure (assertEqual "corrupt, short" (Left "key is corrupt", Left "secret key is not valid") (corrupt, short)),
+            -- Upstream keeps one key a name, the first, so a secret key
+            -- named as a trusted key is not trusted.
+            runTestM "of keys that share a name, only the first is trusted" $ do
+              file <- spelled keyFile
+              verifying False [validSig] <$> keysOf noKeys {Subst.ccPublicKeys = [Signing.renderPublicKey (Signing.PublicKey "test-key-1" (BS.replicate 32 7))], Subst.ccSecretKeyFiles = [file]},
+            runTestM "under require-sigs off no key is read, and a narinfo is taken unsigned" $ do
+              required <- Subst.cacheRequirement cache {Subst.ccPublicKeys = ["not-a-key"], Subst.ccRequireSigs = Subst.AcceptUnsigned}
+              pure $ case required of
+                Right SignaturesNotRequired -> Pass
+                Right (RequireSignature _) -> Fail "signatures are required"
+                Left err -> Fail ("the keys were read: " <> err)
+          ]
+      forceRemoveIfExists root
+      pure results
 
 -- | Narinfo field validation gates the pipeline ahead of the signed
 -- fingerprint: a malformed field must fail as a parse error before its
@@ -2066,32 +2334,68 @@ testNarInfoValidation = do
         assertLeft "bad narhash" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niNarHash = "sha256:nope"}),
       runTest "negative NarSize rejected" $
         assertLeft "negative narsize" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niNarSize = -1}),
-      runTest "field validation reports ahead of signature verification" $
-        case sigTestSetup of
-          Left err -> Fail (T.pack err)
-          Right (cache, validSig, _) ->
-            case Subst.judgeNarInfo cache sigTestPath sigTestNarInfo {NarInfo.niStorePath = "/nix/store/zzz", NarInfo.niSigs = [validSig]} of
-              Subst.NarInfoFailed err
-                | "invalid narinfo" `T.isInfixOf` err -> Pass
-                | otherwise -> Fail ("expected the field-validation error, got: " <> err)
-              other -> Fail ("expected a failed query, got: " <> T.pack (show other)),
+      runTestM "field validation reports ahead of signature verification" $
+        withJudge $ \judge _ validSig ->
+          pure $ case judge sigTestPath sigTestNarInfo {NarInfo.niStorePath = "/nix/store/zzz", NarInfo.niSigs = [validSig]} of
+            ([], Subst.NarInfoFailed err)
+              | "invalid narinfo" `T.isInfixOf` err -> Pass
+              | otherwise -> Fail ("expected the field-validation error, got: " <> err)
+            other -> Fail ("expected a failed query, got: " <> T.pack (show other)),
       -- Upstream skips a substitute for another path and one no trusted
-      -- key signed, and fails on a trusted key it cannot parse.
-      runTest "a narinfo for another path or unsigned is passed over, and a malformed key fails" $
-        case sigTestSetup of
-          Left err -> Fail (T.pack err)
-          Right (cache, validSig, _) ->
-            let signed = sigTestNarInfo {NarInfo.niSigs = [validSig]}
-                malformedKey = case Subst.judgeNarInfo (sigTestCache "not-a-key") sigTestPath signed of
-                  Subst.NarInfoFailed err | "invalid public key" `T.isPrefixOf` err -> Pass
-                  other -> Fail ("expected a failed query, got: " <> T.pack (show other))
-             in assertEqual "usable" (Subst.NarInfoUsable signed) (Subst.judgeNarInfo cache sigTestPath signed)
-                  `andThen` assertEqual "unsigned" (Subst.NarInfoPassedOver "narinfo has no signatures") (Subst.judgeNarInfo cache sigTestPath sigTestNarInfo)
-                  `andThen` assertEqual
-                    "another path"
-                    (Subst.NarInfoPassedOver ("narinfo names " <> NarInfo.niStorePath sigTestNarInfo))
-                    (Subst.judgeNarInfo cache (StorePath (T.replicate 32 "c") "hello-1.0") signed)
-                  `andThen` malformedKey
+      -- key signed, and its trust check fails on a trusted key it cannot
+      -- parse.
+      runTestM "a narinfo for another path or unsigned is passed over, and a malformed key fails" $
+        withJudge $ \judge _ validSig -> do
+          malformed <- Subst.cacheRequirement (sigTestCache "not-a-key")
+          let signed = sigTestNarInfo {NarInfo.niSigs = [validSig]}
+              malformedKey = case Subst.judgeNarInfo malformed sigTestPath signed of
+                ([], Subst.NarInfoTrustFailed err) | "invalid public key" `T.isPrefixOf` err -> Pass
+                other -> Fail ("expected a failed query, got: " <> T.pack (show other))
+          pure $
+            assertEqual "usable" ([], Subst.NarInfoUsable signed) (judge sigTestPath signed)
+              `andThen` assertEqual "unsigned" ([], Subst.NarInfoUnsigned) (judge sigTestPath sigTestNarInfo)
+              `andThen` assertEqual
+                "another path"
+                ([], Subst.NarInfoPassedOver ("narinfo names " <> NarInfo.niStorePath sigTestNarInfo))
+                (judge (StorePath (T.replicate 32 "c") "hello-1.0") signed)
+              `andThen` malformedKey,
+      -- Upstream counts a path whose content address makes it as signed,
+      -- and warns at its error level of one whose address makes another
+      -- path, which then needs a signature.
+      runTestM "a narinfo whose content address makes its path is taken unsigned, and one whose address makes another path needs a signature" $
+        withJudge $ \judge _ validSig -> pure $ case addressedNarInfo of
+          Left err -> Fail err
+          Right (addressedPath, addressed) ->
+            let misaddressed = addressed {NarInfo.niStorePath = NarInfo.niStorePath sigTestNarInfo}
+                warned = ["warning: path '" <> NarInfo.niStorePath sigTestNarInfo <> "' claims to be content-addressed but isn't"]
+             in assertEqual "addressed" ([], Subst.NarInfoUsable addressed) (judge addressedPath addressed)
+                  `andThen` assertEqual "misaddressed, unsigned" (warned, Subst.NarInfoUnsigned) (judge sigTestPath misaddressed)
+                  `andThen` assertEqual "misaddressed, signed" (warned, Subst.NarInfoUsable misaddressed {NarInfo.niSigs = [validSig]}) (judge sigTestPath misaddressed {NarInfo.niSigs = [validSig]}),
+      runTestM "a fixed content address stated with references fails the trust check in upstream's words" $
+        withJudge $ \judge _ _ ->
+          let flat = sigTestNarInfo {NarInfo.niReferences = [T.replicate 32 "d" <> "-dep"], NarInfo.niCA = Just ("fixed:sha256:" <> T.replicate 52 "0")}
+           in pure
+                ( assertEqual
+                    "refused"
+                    ([], Subst.NarInfoTrustFailed "fixed output derivation 'hello-1.0' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details.")
+                    (judge sigTestPath flat)
+                ),
+      runTest "under require-sigs off an unsigned narinfo is usable" $
+        assertEqual "usable" ([], Subst.NarInfoUsable sigTestNarInfo) (Subst.judgeNarInfo (Right SignaturesNotRequired) sigTestPath sigTestNarInfo)
     ]
   where
+    -- The judgement under 'sigTestSetup''s cache, the cache, and a
+    -- signature its key makes.
+    withJudge check = case sigTestSetup of
+      Left err -> pure (Fail (T.pack err))
+      Right (cache, validSig, _) -> do
+        required <- Subst.cacheRequirement cache
+        check (Subst.judgeNarInfo required) cache validSig
+    -- 'sigTestNarInfo' named by the path a NAR's SHA-256 address makes,
+    -- with that address.
+    addressedNarInfo = do
+      let digest = BS.replicate 32 5
+      addressedPath <- either (Left . T.pack . show) Right (makeSourcePath "hello-1.0" digest Set.empty)
+      address <- maybe (Left "no address") Right (contentAddressFromParts (FixedMethod NarIngestion) "sha256" digest)
+      pure (addressedPath, sigTestNarInfo {NarInfo.niStorePath = storePathToText defaultStoreDir addressedPath, NarInfo.niCA = Just (renderContentAddress address)})
     sigTestPath = StorePath (T.replicate 32 "a") "hello-1.0"

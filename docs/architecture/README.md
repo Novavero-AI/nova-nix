@@ -111,9 +111,10 @@ nova-nix asks about a derivation's outputs before its inputs, so a
 package a cache holds never pulls in what it was built from.
 
 The [substituter](store-and-builds.md#substitution-and-trust) accepts a
-narinfo when a key in `trusted-public-keys` verifies its signature, then
-streams the NAR into the store, checking its hash and size as it
-unpacks. The formats and signatures come from the
+narinfo when a trusted key verifies its signature or its content address
+makes its path, or any narinfo when `require-sigs` is off, then streams
+the NAR into the store, checking its hash and size as it unpacks. The
+formats and signatures come from the
 [nova-cache](https://novavero.ai/docs/nova-cache/) library. No cache is
 configured by default: unlike upstream, nova-nix leaves the choice of
 cache to each machine's configuration.
