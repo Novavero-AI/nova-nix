@@ -2809,6 +2809,24 @@ genShellText = T.pack <$> QC.listOf (QC.elements "a1_-=:/.,@%+ '\"\\$`;&|<>()*?[
 genWrapText :: QC.Gen Text
 genWrapText = T.pack <$> QC.listOf (QC.elements "abcdefghij        ")
 
+-- | An assignment of a setting the store sends a daemon, under any of the
+-- spellings that set it, to a value the setting takes.
+genStoreAssignment :: QC.Gen Config.ConfigAssignment
+genStoreAssignment =
+  QC.oneof
+    [ assign (spellings ["substituters", "binary-caches", "trusted-public-keys", "trusted-substituters", "secret-key-files"]) genTokens,
+      assign (QC.elements ["require-sigs", "always-allow-substitutes", "sandbox-fallback", "darwin-log-sandbox-violations", "require-drop-supplementary-groups"]) (QC.elements ["true", "false", "yes", "no", "1", "0"]),
+      assign (pure "sandbox") (QC.elements ["true", "relaxed", "false"]),
+      assign (spellings ["sandbox-paths", "build-chroot-dirs", "allowed-impure-host-deps"]) genTokens,
+      assign (QC.elements ["sandbox-build-dir", "sandbox-dev-shm-size", "ssl-cert-file", "build-users-group"]) genToken,
+      assign (QC.elements ["filetransfer-retry-attempts", "download-attempts"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99))
+    ]
+  where
+    assign name value = Config.ConfigAssignment <$> name <*> value
+    spellings names = (<>) <$> QC.elements ["", "extra-"] <*> QC.elements names
+    genTokens = BS8.unwords <$> QC.listOf1 genToken
+    genToken = BS8.pack <$> QC.listOf1 (QC.elements ['a' .. 'z'])
+
 -- ---------------------------------------------------------------------------
 -- Tests: substituter signature verification (the --trusted-key trust gate)
 -- ---------------------------------------------------------------------------
@@ -3155,10 +3173,160 @@ testNixConfig = do
       runTest "a platform with no machine-wide directory has no system file" $
         assertEqual "no-system-dir" (Right (map asciiOsPath [xdgConf etcXdgLocal, xdgConf etcXdg, xdgConf configHome])) (Config.configFilePaths cascade {Config.clSystemConfDir = Nothing}),
       runTest "NIX_CONF_DIR names a system file even where the platform has no directory for one" $
-        assertEqual "conf-dir-no-default" (Right (Just (asciiOsPath (etcXdg </> "nix.conf")))) (firstPathOf cascade {Config.clSystemConfDir = Nothing, Config.clConfDir = Just (BS8.pack etcXdg)})
+        assertEqual "conf-dir-no-default" (Right (Just (asciiOsPath (etcXdg </> "nix.conf")))) (firstPathOf cascade {Config.clSystemConfDir = Nothing, Config.clConfDir = Just (BS8.pack etcXdg)}),
+      runTest "a setting set through an alias or extra- counts as the setting, and a name no setting has counts as none" $
+        let assigned = Config.assignedSettings . map (uncurry Config.ConfigAssignment)
+         in assertEqual
+              "substituters"
+              (assignedHow [("substituters", Config.Replaced)])
+              (assigned [("binary-caches", "https://a"), ("extra-substituters", "https://b"), ("no-such-setting", "x"), ("extra-no-such-setting", "x")])
+              `andThen` assertEqual
+                "aliases"
+                (assignedHow [("cores", Config.Replaced), ("filetransfer-retry-attempts", Config.Replaced), ("sandbox", Config.Replaced), ("sandbox-paths", Config.ExtendedOnly), ("trusted-public-keys", Config.ExtendedOnly)])
+                (assigned [("build-cores", "2"), ("download-attempts", "3"), ("build-use-chroot", "false"), ("extra-build-chroot-dirs", "/bin"), ("extra-binary-cache-public-keys", "k")])
+              `andThen` assertEqual "extra- on a setting that has no list is no setting" (assignedHow []) (assigned [("extra-max-call-depth", "5"), ("extra-sandbox", "true")]),
+      runTest "a setting is replaced when any assignment of it is plain, before the extra- ones or after, and extended only when every one is extra-" $
+        let assigned = Config.assignedSettings . map (uncurry Config.ConfigAssignment)
+         in assertEqual "extra- alone" (assignedHow [("substituters", Config.ExtendedOnly)]) (assigned [("extra-substituters", "https://a"), ("extra-binary-caches", "https://b")])
+              `andThen` assertEqual "plain, then extra-" (assignedHow [("substituters", Config.Replaced)]) (assigned [("substituters", "https://a"), ("extra-substituters", "https://b")])
+              `andThen` assertEqual "extra-, then plain" (assignedHow [("substituters", Config.Replaced)]) (assigned [("extra-substituters", "https://a"), ("binary-caches", "https://b")])
+              `andThen` assertEqual "each setting by itself" (assignedHow [("substituters", Config.Replaced), ("trusted-public-keys", Config.ExtendedOnly)]) (assigned [("substituters", "https://a"), ("extra-trusted-public-keys", "k")]),
+      runTest "the settings the sources set are told with the configuration they make, whichever source sets them, and a value no setting takes fails as it does without them" $
+        let files = Map.fromList [(asciiOsPath (root </> "a.conf"), "binary-caches = https://a\nbuild-cores = 2"), (asciiOsPath (root </> "b.conf"), "restrict-eval = yes")]
+            paths = map asciiOsPath [root </> "a.conf", root </> "b.conf"]
+            loaded = runIdentity (Config.loadConfigAssigned (readFrom files) paths (Just "extra-substituters = https://b"))
+            plain = runIdentity (Config.loadConfig (readFrom files) paths (Just "extra-substituters = https://b"))
+            broken = Map.insert (asciiOsPath (root </> "b.conf")) "restrict-eval = maybe" files
+         in assertEqual "assigned" (Right (assignedHow [("substituters", Config.Replaced), ("cores", Config.Replaced), ("restrict-eval", Config.Replaced)])) (snd <$> loaded)
+              `andThen` assertEqual "configuration" plain (fst <$> loaded)
+              `andThen` assertEqual "refused" (runIdentity (Config.loadConfig (readFrom broken) paths Nothing)) (fst <$> runIdentity (Config.loadConfigAssigned (readFrom broken) paths Nothing)),
+      runTest "only the store settings a source set are sent, each spelled as nix.conf spells it" $
+        let sent =
+              overridesOf
+                [ ("binary-caches", "https://a https://b"),
+                  ("sandbox", "relaxed"),
+                  ("restrict-eval", "true"),
+                  ("keep-failed", "true"),
+                  ("extra-sandbox-paths", "/bin/sh=/bin/sh /usr"),
+                  ("secret-key-files", "/k1 /k2"),
+                  ("require-sigs", "no")
+                ]
+         in assertEqual
+              "sent"
+              ( Right
+                  ( Map.fromList
+                      [ ("substituters", "https://a https://b"),
+                        ("sandbox", "relaxed"),
+                        ("extra-sandbox-paths", "/bin/sh=/bin/sh /usr"),
+                        ("secret-key-files", "/k1 /k2"),
+                        ("require-sigs", "false")
+                      ]
+                  )
+              )
+              sent,
+      runTest "each kind of store setting is spelled as nix.conf spells it, and the settings that are not the store's, or that travel in the options message, are not sent" $
+        let sent =
+              overridesOf
+                [ ("trusted-public-keys", "k1 k2"),
+                  ("trusted-substituters", "https://t"),
+                  ("always-allow-substitutes", "yes"),
+                  ("sandbox-fallback", "0"),
+                  ("sandbox", "true"),
+                  ("sandbox-paths", "/b /a"),
+                  ("allowed-impure-host-deps", "/lib"),
+                  ("ssl-cert-file", "/ca.pem"),
+                  ("build-users-group", "nixbld"),
+                  ("download-attempts", "4"),
+                  ("cores", "3"),
+                  ("fallback", "true"),
+                  ("experimental-features", "nix-command"),
+                  ("use-xdg-base-directories", "true"),
+                  ("max-call-depth", "7"),
+                  ("allowed-uris", "https://u"),
+                  ("pure-eval", "true"),
+                  ("trace-verbose", "true"),
+                  ("allow-import-from-derivation", "false"),
+                  ("trace-import-from-derivation", "true"),
+                  ("bash-prompt", "p"),
+                  ("bash-prompt-prefix", "p"),
+                  ("bash-prompt-suffix", "p"),
+                  ("trusted-users", "root"),
+                  ("allowed-users", "*")
+                ]
+         in assertEqual
+              "sent"
+              ( Right
+                  ( Map.fromList
+                      [ ("trusted-public-keys", "k1 k2"),
+                        ("trusted-substituters", "https://t"),
+                        ("always-allow-substitutes", "true"),
+                        ("sandbox-fallback", "false"),
+                        ("sandbox", "true"),
+                        ("sandbox-paths", "/a /b"),
+                        ("allowed-impure-host-deps", "/lib"),
+                        ("ssl-cert-file", "/ca.pem"),
+                        ("build-users-group", "nixbld"),
+                        ("filetransfer-retry-attempts", "4")
+                      ]
+                  )
+              )
+              sent,
+      runTest "a setting no source set is not sent, nor one a source set whose value only the machine can tell and the configuration holds none of, nor a set of paths that keeps its default and adds none" $
+        let config = Config.defaultNixConfig {ncSubstituters = ["https://a"], ncKeepFailed = True}
+            assigned names = assignedHow [(name, Config.Replaced) | name <- names]
+         in assertEqual "none assigned" Map.empty (Config.storeSettingOverrides (assigned []) config)
+              `andThen` assertEqual "no value" Map.empty (Config.storeSettingOverrides (assigned ["sandbox", "require-drop-supplementary-groups", "ssl-cert-file", "build-users-group", "sandbox-paths", "allowed-impure-host-deps"]) config)
+              `andThen` assertEqual "unknown" Map.empty (Config.storeSettingOverrides (assigned ["no-such-setting"]) config),
+      -- The defaults are what upstream's client holds: its substituters
+      -- default rendered with the trailing slash, and its trusted key.
+      runTest "a list that only extra- assignments built is sent under its name with upstream's default before its entries, none merged, and one a plain assignment replaced is sent as it resolved" $
+        let cache = "https://cache.nixos.org/"
+            key = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+         in assertEqual
+              "extra- alone"
+              (Right (Map.fromList [("substituters", cache <> " https://a https://b"), ("trusted-public-keys", key <> " k1 k2")]))
+              (overridesOf [("extra-substituters", "https://a"), ("extra-binary-caches", "https://b"), ("extra-trusted-public-keys", "k1"), ("extra-binary-cache-public-keys", "k2")])
+              `andThen` assertEqual "extra- of the default's own entry" (Right (Map.fromList [("substituters", cache <> " " <> cache), ("trusted-public-keys", key <> " " <> key)])) (overridesOf [("extra-substituters", cache), ("extra-trusted-public-keys", key)])
+              `andThen` assertEqual "extra- and empty" (Right (Map.fromList [("substituters", cache), ("trusted-public-keys", key)])) (overridesOf [("extra-substituters", ""), ("extra-trusted-public-keys", "")])
+              `andThen` assertEqual "plain" (Right (Map.fromList [("substituters", "https://a"), ("trusted-public-keys", "k1")])) (overridesOf [("binary-caches", "https://a"), ("trusted-public-keys", "k1")])
+              `andThen` assertEqual "plain, then extra-" (Right (Map.fromList [("substituters", "https://a https://b")])) (overridesOf [("substituters", "https://a"), ("extra-substituters", "https://b")])
+              `andThen` assertEqual "extra-, then plain" (Right (Map.fromList [("substituters", "https://b")])) (overridesOf [("extra-substituters", "https://a"), ("substituters", "https://b")])
+              `andThen` assertEqual "plain and empty" (Right (Map.fromList [("substituters", "")])) (overridesOf [("substituters", "")])
+              `andThen` assertEqual "neither" (Right Map.empty) (overridesOf []),
+      runTest "a list whose default is empty in upstream's client too, and a list of words, are sent as they resolved whether an extra- assignment built them or not" $
+        assertEqual
+          "sent"
+          (Right (Map.fromList [("trusted-substituters", "https://t"), ("secret-key-files", "/k1 /k2")]))
+          (overridesOf [("extra-trusted-substituters", "https://t"), ("extra-secret-key-files", "/k1"), ("extra-secret-key-files", "/k2")])
+          `andThen` assertEqual "extra- and empty" (Right (Map.fromList [("trusted-substituters", ""), ("secret-key-files", "")])) (overridesOf [("extra-trusted-substituters", ""), ("extra-secret-key-files", "")]),
+      runTest "a setting upstream declares on some systems only is sent from those alone" $
+        let platformOnly = [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("darwin-log-sandbox-violations", "1"), ("require-drop-supplementary-groups", "no")]
+            -- Upstream declares sandbox-dev-shm-size on Linux, sandbox-build-dir
+            -- on Linux and FreeBSD, darwin-log-sandbox-violations on macOS and
+            -- require-drop-supplementary-groups everywhere but Windows.
+            declaredHere = case SI.os of
+              "linux" -> [("sandbox-dev-shm-size", "25%"), ("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false")]
+              "freebsd" -> [("sandbox-build-dir", "/build2"), ("require-drop-supplementary-groups", "false")]
+              "darwin" -> [("darwin-log-sandbox-violations", "true"), ("require-drop-supplementary-groups", "false")]
+              "mingw32" -> []
+              _ -> [("require-drop-supplementary-groups", "false")]
+         in assertEqual (T.pack SI.os) (Right (Map.fromList declaredHere)) (overridesOf platformOnly),
+      runTestM "what a daemon reads from the overrides makes the same overrides" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll (QC.listOf genStoreAssignment) $ \assignments ->
+              let overrides = overridesFrom assignments
+                  reread = overridesFrom [Config.ConfigAssignment name value | (name, value) <- foldMap Map.toAscList overrides]
+               in reread QC.=== overrides
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     ]
   where
     rejects = ["-1", "1.5", "0x10", "5X", "", "5 6"]
+    assignedHow = Config.AssignedSettings . Map.fromList
+    -- The overrides a client sends for assignments, or why they make no
+    -- configuration.
+    overridesFrom assignments = Config.storeSettingOverrides (Config.assignedSettings assignments) <$> Config.resolveConfig assignments
+    overridesOf = overridesFrom . map (uncurry Config.ConfigAssignment)
 
 -- ---------------------------------------------------------------------------
 -- Tests: download attempts

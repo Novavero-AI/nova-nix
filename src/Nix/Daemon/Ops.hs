@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE TupleSections #-}
 
@@ -59,6 +60,7 @@ module Nix.Daemon.Ops
     LogEvent (..),
     logVerbosity,
     storeActivity,
+    activityStart,
     Intake (..),
     DumpUpload (..),
     daemonError,
@@ -130,7 +132,11 @@ import Nix.Daemon.Protocol
   )
 import Nix.Daemon.Wire (Decoder, getBool, getBytes, getList, getWord32, getWord64, malformed, putBool, putBytes, putNum)
 import Nix.Logger (ActivityStart (..), Level (..))
-import Nix.Store.Path (StoreDir, StorePath, storePathToText)
+import Nix.Store.Path (StoreDir, StorePath, parseStorePath, storePathToText)
+#if defined(mingw32_HOST_OS)
+import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
+import qualified System.OsPath as OP
+#endif
 
 -- ---------------------------------------------------------------------------
 -- Requests
@@ -382,7 +388,7 @@ getRequest storeDir version code = requestFor <$> Map.lookup code opsByCode
       OpBuildPathsWithResults -> BuildPathsWithResults <$> derivedPaths <*> getBuildMode
       OpEnsurePath -> EnsurePath <$> path
       OpAddTempRoot -> AddTempRoot <$> path
-      OpAddIndirectRoot -> AddIndirectRoot . absoluteLink <$> getBytes
+      OpAddIndirectRoot -> getBytes >>= either malformed (pure . AddIndirectRoot) . absoluteLink
       OpFindRoots -> pure FindRoots
       OpCollectGarbage -> getCollectGarbage storeDir version
       OpOptimiseStore -> pure OptimiseStore
@@ -531,17 +537,41 @@ getCollectGarbage storeDir version = do
 obsoleteCollectionFields :: Int
 obsoleteCollectionFields = 3
 
--- | A link's path made absolute as upstream's daemon makes it, in the
--- directory its workers run in, @/@: a relative path is taken from @/@,
--- and the result is collapsed lexically, no link followed.
-absoluteLink :: ByteString -> ByteString
-absoluteLink link = BS.cons slash (BS.intercalate (BS.singleton slash) (reverse (foldl' step [] (BS.split slash link))))
+-- | A link's path made absolute and collapsed lexically, no link followed,
+-- or the reason the daemon refuses it.  The refusal fails the request's
+-- decoding, so it ends the connection before any work begins, as an
+-- argument the daemon cannot read does.
+--
+-- On POSIX the link is made as upstream's daemon makes it, in the
+-- directory its workers run in, @/@: a relative path is taken from @/@.
+-- No link is refused.
+--
+-- On Windows the link is made as a client makes its out-link: read as
+-- UTF-8, then collapsed over the host's own separators and roots, @.@
+-- dropped and @..@ taking off what precedes it, a drive or a share staying
+-- as it is.  A link that is not absolute (without a drive and a
+-- separator, or a share; a drive alone as in @C:foo@; or rooted without a
+-- drive) is refused: upstream builds no daemon for Windows, so no
+-- behaviour is there to match, and the directory a link is relative to
+-- would be a guess, since a client's directory is not the daemon's.
+absoluteLink :: ByteString -> Either Text ByteString
+#if defined(mingw32_HOST_OS)
+-- An absolute path takes no base, so 'absolutePath' is given none.
+absoluteLink link = case hostPathFromBytes link of
+  Just path
+    | OP.isAbsolute path,
+      Just spelled <- hostPathBytes (absolutePath mempty path) ->
+        Right spelled
+  _ -> Left ("the link '" <> TE.decodeUtf8Lenient link <> "' is not an absolute Windows path: it needs a drive and a backslash, as in C:\\result, or a UNC share")
+#else
+absoluteLink link = Right (BS.cons slash (BS.intercalate (BS.singleton slash) (reverse (foldl' step [] (BS.split slash link)))))
   where
     slash = 0x2f
     step kept component
       | BS.null component || component == "." = kept
       | component == ".." = drop 1 kept
       | otherwise = component : kept
+#endif
 
 -- ---------------------------------------------------------------------------
 -- Trust
@@ -869,14 +899,43 @@ logVerbosity = \case
 -- one, at the error level with no text, naming the path and the cache.
 storeActivity :: StoreDir -> ActivityId -> ActivityStart -> Activity
 storeActivity storeDir number = \case
-  Building drv -> derivationActivity "building '" drv
-  Checking drv -> derivationActivity "checking outputs of '" drv
+  Building drv -> derivationActivity buildingVerb drv
+  Checking drv -> derivationActivity checkingVerb drv
   Substituting path cache -> Activity number errorVerbosity actSubstitute BS.empty [FieldString (spelled path), FieldString (TE.encodeUtf8 cache)] noParent
   where
     spelled = TE.encodeUtf8 . storePathToText storeDir
     derivationActivity verb drv =
       Activity number (logVerbosity LevelInfo) actBuild (verb <> spelled drv <> "'") [FieldString (spelled drv), FieldString BS.empty, FieldInt 1, FieldInt 1] noParent
     noParent = ActivityId 0
+
+-- | What a build's text says before the derivation it names, and what a
+-- check's does.
+buildingVerb, checkingVerb :: ByteString
+buildingVerb = "building '"
+checkingVerb = "checking outputs of '"
+
+-- | The store's activity an activity a daemon started is, if it is one:
+-- what 'storeActivity' makes, and what upstream's daemon sends of the same
+-- work.  A build is an activity of the build type whose first field names
+-- the derivation, a check when its text says it checks outputs and a build
+-- otherwise, so a build on a machine, which says where in its text and
+-- fields, and a repair, whose text says it repairs, read as builds.  A
+-- substitution is an activity of the substitution type whose first two
+-- fields name the path and the cache, the cache read as UTF-8.  Any other
+-- activity, and one whose fields do not read so, is none.
+activityStart :: StoreDir -> Activity -> Maybe ActivityStart
+activityStart storeDir activity = case actFields activity of
+  FieldString named : rest
+    | actType activity == actBuild -> derivationStart <$> path named
+    | actType activity == actSubstitute,
+      FieldString cache : _ <- rest ->
+        Substituting <$> path named <*> either (const Nothing) Just (TE.decodeUtf8' cache)
+  _ -> Nothing
+  where
+    path = either (const Nothing) (parseStorePath storeDir) . TE.decodeUtf8'
+    derivationStart
+      | checkingVerb `BS.isPrefixOf` actText activity = Checking
+      | otherwise = Building
 
 -- | What the store is given for an operation's work: where it reports,
 -- and the connection's settings.  The report is the operation's for as

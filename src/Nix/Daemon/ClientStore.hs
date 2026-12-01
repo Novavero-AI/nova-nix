@@ -41,11 +41,35 @@
 -- unrooted answer of 'sqValidPaths', as upstream's early exit for a
 -- pinned fetch takes it.
 --
+-- == Builds
+--
+-- A build asks the daemon to build each derivation's named outputs, and a
+-- check to build every output of a derivation again under the check mode,
+-- as upstream's client asks.  What the daemon says while it works reaches
+-- the command's logger as the calls the local store makes for the same
+-- work ('Nix.Daemon.Client.relayMessage'), and any activity a failed
+-- operation leaves open is stopped when it ends.  A build the daemon fails
+-- stops with the daemon's message and status; from protocol 1.26 on the
+-- status is not sent and reads as 1, as upstream's client reads it.  A
+-- read-only evaluation's realisation substitutes in the daemon, as
+-- upstream's does through its daemon.
+--
+-- == Out-links
+--
+-- The client makes a build's result link itself, in the directory the
+-- command runs in, and the daemon roots it: the path is rooted for the
+-- connection before the link is looked at, and the link's absolute spelling
+-- is recorded as an indirect root once it exists, as upstream's client
+-- roots one.
+--
 -- == Settings
 --
 -- After the handshake the client sends the settings 'dscSettings' holds,
 -- as upstream's client does, unless the daemon grants
--- 'Nix.Daemon.Protocol.featureDisableSetOptions'.
+-- 'Nix.Daemon.Protocol.featureDisableSetOptions'.  They carry the
+-- configuration's keep-failed, fallback and cores, and as overrides the
+-- store settings a source set that the configuration reads
+-- ('clientSettings').
 --
 -- == Failures
 --
@@ -111,26 +135,32 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Config (NixConfig (..))
+import Nix.Config (AssignedSettings, NixConfig (..), storeSettingOverrides)
 import Nix.Daemon.Client
   ( ClientFailure (..),
     ClientSession,
     ClientT,
+    Relay,
+    addIndirectRoot,
     addTempRoot,
     addToStore,
     agreedVersion,
+    buildPaths,
     continueSession,
-    loggerReport,
+    newRelay,
     offeredVersion,
     openSession,
     queryPathInfo,
     queryValidPaths,
+    relayMessage,
     setOptions,
+    stopOpenActivities,
   )
 import Nix.Daemon.Connection (Transport)
 import qualified Nix.Daemon.Dial as Dial
 import Nix.Daemon.Ops (AddToStoreRequest (..), ClientSettings (..), Repair (..), Substitute (..), unsetCores)
-import Nix.Daemon.Protocol (DaemonError (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions)
+import Nix.Daemon.Protocol (DaemonError (..), DerivedPath (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs)
+import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation, fromATerm)
 import Nix.Eval.Policy (hostPathRules)
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
@@ -140,6 +170,7 @@ import Nix.Logger (Logger)
 import Nix.Store (drvReferences)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity)
 import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
 import Nix.Store.Ops (BuildStop (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, storePathToText, storeTextToFilePath)
 import qualified NovaCache.NAR as NAR
@@ -279,20 +310,26 @@ withDaemonSession connector address settings report action =
 -- connection is closed, since a framed upload is cut short, and the next
 -- operation opens another.  An exception of any other kind, and an
 -- interrupt, closes the connection and goes on up.
-daemonOperation :: DaemonSession -> ClientT IO a -> IO (Either DaemonOpFailure a)
-daemonOperation session steps = mask $ \restore -> do
+--
+-- The action given runs once the operation has ended, however it ended,
+-- and before the next operation can start: the operation still holds the
+-- session, so the action never meets another operation's work.
+daemonOperation :: DaemonSession -> IO () -> ClientT IO a -> IO (Either DaemonOpFailure a)
+daemonOperation session settle steps = mask $ \restore -> do
   state <- takeMVar var
   case state of
-    Closed -> putMVar var state *> ioError sessionEnded
-    OpenFailed -> Left (LinkFailed (previouslyFailedText (sessionAddress session))) <$ putMVar var state
+    Closed -> release state *> ioError sessionEnded
+    OpenFailed -> Left (LinkFailed (previouslyFailedText (sessionAddress session))) <$ release state
     Open link -> runOn restore link
     Unopened -> do
-      opened <- restore (openLink session) `onException` putMVar var Unopened
+      opened <- restore (openLink session) `onException` release Unopened
       case opened of
-        Left reason -> Left (LinkFailed reason) <$ putMVar var OpenFailed
+        Left reason -> Left (LinkFailed reason) <$ release OpenFailed
         Right link -> runOn restore link
   where
     var = sessionState session
+    -- Hands the session on in a state, once the operation has settled.
+    release next = settle `finally` putMVar var next
     sessionEnded = ioeSetErrorString (mkIOError illegalOperationErrorType "daemonOperation" Nothing Nothing) "used after the session ended"
     runOn restore link = do
       ran <-
@@ -308,9 +345,9 @@ daemonOperation session steps = mask $ \restore -> do
         Right (Left (DaemonFailed refusal), next) -> continuing link next (Left (DaemonRefused refusal))
         Right (Left (NotSent reason), next) -> continuing link next (Left (LinkFailed reason))
         Right (Right answer, next) -> continuing link next (Right answer)
-    continuing link next outcome = outcome <$ putMVar var (Open link {linkSession = next})
+    continuing link next outcome = outcome <$ release (Open link {linkSession = next})
     lose link reason = Left (LinkFailed reason) <$ dropLink link
-    dropLink link = linkClose link `finally` putMVar var Unopened
+    dropLink link = linkClose link `finally` release Unopened
 
 -- | Make a connection, its handshake and its settings, or say why they
 -- cannot be made.  The connector runs with asynchronous exceptions
@@ -368,16 +405,18 @@ data DaemonStoreConfig = DaemonStoreConfig
     dscLogger :: !Logger
   }
 
--- | The settings a client sends, from its configuration: keep-failed,
--- fallback and cores as the configuration has them, cores being
--- 'unsetCores' where it sets none, as upstream's client sends its own
--- default for the daemon to read as its machine's, and the verbosity the
--- daemon's messages are reported at.  Each setting the configuration
--- does not model takes the default upstream's client sends.  No
--- overrides are sent: the configuration does not record which settings
--- were set explicitly.
-clientSettings :: NixConfig -> ClientSettings
-clientSettings config =
+-- | The settings a client sends, from its configuration and the settings a
+-- source set: keep-failed, fallback and cores as the configuration has
+-- them, cores being 'unsetCores' where it sets none, as upstream's client
+-- sends its own default for the daemon to read as its machine's, the
+-- verbosity the daemon's messages are reported at, and as overrides the
+-- store settings a source set that the configuration reads
+-- ('storeSettingOverrides'): a store setting it does not read, such as
+-- @builders@ or @connect-timeout@, is not sent whatever a source says.
+-- Each setting the configuration does not model takes the default
+-- upstream's client sends.
+clientSettings :: AssignedSettings -> NixConfig -> ClientSettings
+clientSettings assigned config =
   ClientSettings
     { csKeepFailed = ncKeepFailed config,
       csKeepGoing = False,
@@ -388,7 +427,7 @@ clientSettings config =
       csVerboseBuild = True,
       csBuildCores = fromMaybe unsetCores (ncCores config),
       csUseSubstitutes = True,
-      csOverrides = Map.empty
+      csOverrides = storeSettingOverrides assigned config
     }
 
 -- | Upstream's default for @max-jobs@: one build at a time.
@@ -408,48 +447,100 @@ noSilentTimeLimit = 0
 -- failure, as a local store's database does, the type having no other
 -- channel for one.  An add sends each source and derivation the
 -- evaluation named that the daemon does not hold, holding the path the
--- daemon makes to the one evaluation computed.  Building, checking and
--- rooting an out-link are not available through a daemon yet and refuse.
+-- daemon makes to the one evaluation computed.  A build or a check asks
+-- the daemon to build, and stops with the daemon's message and status,
+-- which from protocol 1.26 on reads as 1, as upstream's client reads it;
+-- what the daemon says meanwhile reaches 'dscLogger' as the local store's
+-- own calls do.  An out-link is made by the client and rooted by the
+-- daemon.  A read-only evaluation's realisation substitutes in the daemon,
+-- as upstream's does through its daemon.
 withDaemonStore :: DaemonStoreConfig -> Connector -> (StoreOps IO -> IO a) -> IO a
-withDaemonStore config connector action =
-  withDaemonSession connector (dscAddress config) (dscSettings config) (loggerReport reportVerbosity (dscLogger config)) (action . daemonOps config)
+withDaemonStore config connector action = do
+  relay <- newRelay defaultStoreDir (dscLogger config)
+  withDaemonSession connector (dscAddress config) (dscSettings config) (relayMessage relay) (action . daemonOps config . StoreSession relay)
+
+-- | A command's session with the relay the daemon's messages go to, which
+-- every operation of the store runs over ('operate').
+data StoreSession = StoreSession
+  { ssRelay :: !Relay,
+    ssSession :: !DaemonSession
+  }
+
+-- | Run steps over the session as 'daemonOperation' does, then stop any
+-- activity the daemon started and did not stop, however the operation
+-- ended: a failed build's activity has no stop of its own.  The stop is
+-- made while the operation holds the session, so it never stops an
+-- activity of another operation on the same store.
+operate :: StoreSession -> ClientT IO a -> IO (Either DaemonOpFailure a)
+operate session = daemonOperation (ssSession session) (stopOpenActivities (ssRelay session))
 
 -- | The operations of a store through a session.
-daemonOps :: DaemonStoreConfig -> DaemonSession -> StoreOps IO
+daemonOps :: DaemonStoreConfig -> StoreSession -> StoreOps IO
 daemonOps config session =
   StoreOps
     { soQueries = StoreQueries {sqValidPaths = validAmong session, sqReferences = referencesOf session},
       soAddEvalObjects = addEvalObjects config session,
       soAddSourceTree = addSourceTree session,
-      soBuild = \_ -> pure (Left (BuildStop buildRefusal 1)),
-      soCheck = \_ -> pure (Left (BuildStop buildRefusal 1)),
-      soAddOutLinkRoot = \_ _ -> pure (Left "rooting an out-link through the daemon is not available in nova-nix yet"),
+      soBuild = buildRequested session,
+      soCheck = \drv -> buildThrough session [DerivedBuilt drv AllOutputs] Proto.BuildCheck,
+      soAddOutLinkRoot = makeOutLinkRoot (dscFileDir config) (outLinkRooting session),
       soEvalWrites = AddedAsMade (MadeOps {moAdd = addEvalWrite session, moHold = holdPath session})
     }
 
--- | Why a build or a check through a daemon is refused.
-buildRefusal :: Text
-buildRefusal = "building through the daemon is not available in nova-nix yet"
+-- | Build the outputs each request names, none being asked of the daemon
+-- for a request that names none.
+buildRequested :: StoreSession -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
+buildRequested session requests = case targets of
+  [] -> pure (Right ())
+  _ -> buildThrough session targets Proto.BuildNormal
+  where
+    targets = [DerivedBuilt drv spec | (drv, names) <- requests, Just spec <- [namedOutputs (Set.map OutputName names)]]
+
+-- | Ask the daemon to build, in a mode: the stop a failure is.
+buildThrough :: StoreSession -> [DerivedPath] -> Proto.BuildMode -> IO (Either BuildStop ())
+buildThrough session targets mode = first buildStop <$> operate session (buildPaths targets mode)
+
+-- | A failed operation as the stop a build reports: the daemon's message
+-- and status, or the reason the connection failed with the status of
+-- every other stop.
+buildStop :: DaemonOpFailure -> BuildStop
+buildStop = \case
+  DaemonRefused refusal -> BuildStop (daemonErrorText refusal) (fromIntegral (errExitStatus refusal))
+  LinkFailed reason -> BuildStop reason connectionFailedStatus
+
+-- | The status a build that could not ask the daemon reports.
+connectionFailedStatus :: Int
+connectionFailedStatus = 1
+
+-- | How an out-link is rooted through the daemon: its path rooted for the
+-- connection while the link is made, and the link's absolute spelling
+-- recorded as an indirect root.
+outLinkRooting :: StoreSession -> LinkRooting
+outLinkRooting session =
+  LinkRooting
+    { lrHold = holdPath session,
+      lrRecord = \bytes -> first opFailureText <$> operate session (addIndirectRoot bytes)
+    }
 
 -- | Which of the paths the daemon holds, asking it nothing when there are
 -- none.
-validAmong :: DaemonSession -> Set StorePath -> IO (Set StorePath)
+validAmong :: StoreSession -> Set StorePath -> IO (Set StorePath)
 validAmong session paths
   | Set.null paths = pure Set.empty
-  | otherwise = daemonOperation session (queryValidPaths paths NoSubstitute) >>= either (ioError . userError . T.unpack . opFailureText) pure
+  | otherwise = operate session (queryValidPaths paths NoSubstitute) >>= either (ioError . userError . T.unpack . opFailureText) pure
 
 -- | The references the daemon records for a path, none for one it does
 -- not hold.
-referencesOf :: DaemonSession -> StorePath -> IO (Either Text (Set StorePath))
-referencesOf session path = either (Left . opFailureText) (Right . maybe Set.empty upiReferences) <$> daemonOperation session (queryPathInfo path)
+referencesOf :: StoreSession -> StorePath -> IO (Either Text (Set StorePath))
+referencesOf session path = either (Left . opFailureText) (Right . maybe Set.empty upiReferences) <$> operate session (queryPathInfo path)
 
 -- | Keep a path from collection for the connection's life.
-holdPath :: DaemonSession -> StorePath -> IO (Either Text ())
-holdPath session path = first opFailureText <$> daemonOperation session (addTempRoot path)
+holdPath :: StoreSession -> StorePath -> IO (Either Text ())
+holdPath session path = first opFailureText <$> operate session (addTempRoot path)
 
 -- | An operation's answer, or the text of why it failed.
-viaDaemon :: DaemonSession -> ClientT IO a -> ExceptT Text IO a
-viaDaemon session = withExceptT opFailureText . ExceptT . daemonOperation session
+viaDaemon :: StoreSession -> ClientT IO a -> ExceptT Text IO a
+viaDaemon session = withExceptT opFailureText . ExceptT . operate session
 
 -- | Add what evaluation made and named, as 'soAddEvalObjects' says:
 -- nothing at all asks nothing of the daemon, and neither do the trees
@@ -458,7 +549,7 @@ viaDaemon session = withExceptT opFailureText . ExceptT . daemonOperation sessio
 -- those it has are not sent.  The sources are sent, then the derivations
 -- in 'derivationAddOrder', each one the daemon does not hold, until the
 -- first fails.
-addEvalObjects :: DaemonStoreConfig -> DaemonSession -> EvalObjects -> IO (Either Text ())
+addEvalObjects :: DaemonStoreConfig -> StoreSession -> EvalObjects -> IO (Either Text ())
 addEvalObjects config session objects
   | nothingToAdd objects = pure (Right ())
   | otherwise = runExceptT $ do
@@ -475,18 +566,18 @@ addEvalObjects config session objects
 -- text names, under the case-hack evaluation read it with.  A tree that
 -- cannot be read fails the add with the failed access's words, whether
 -- it fails as the walk plans the archive or as the upload pulls a file.
-addSource :: DaemonStoreConfig -> DaemonSession -> CaseSensitivity -> StorePath -> Text -> ExceptT Text IO ()
+addSource :: DaemonStoreConfig -> StoreSession -> CaseSensitivity -> StorePath -> Text -> ExceptT Text IO ()
 addSource config session sensitivity path srcText = do
   let request = AddToStoreRequest (TE.encodeUtf8 (spName path)) narMethod Set.empty NoRepair
       source = storeTextToFilePath (dscFileDir config) srcText
-  added <- liftIO (try (ExecBit.withNarSource (pathCaseHack sensitivity srcText) source (daemonOperation session . addToStore request)))
+  added <- liftIO (try (ExecBit.withNarSource (pathCaseHack sensitivity srcText) source (operate session . addToStore request)))
   info <- liftEither (either (Left . walkFailureText) (first opFailureText) added)
   when (vpiPath info /= path) $
     throwError ("refusing to register " <> storePathToText defaultStoreDir path <> ": " <> srcText <> " changed after evaluation hashed it, so it no longer reproduces its store path; re-evaluate")
 
 -- | Send a derivation's ATerm as a text that refers to what the
 -- derivation refers to.
-addDerivation :: DaemonSession -> StorePath -> Derivation -> ByteString -> ExceptT Text IO ()
+addDerivation :: StoreSession -> StorePath -> Derivation -> ByteString -> ExceptT Text IO ()
 addDerivation session path drv aterm = do
   let request = AddToStoreRequest (TE.encodeUtf8 (spName path)) textMethod (Set.fromList (drvReferences drv)) NoRepair
   source <- liftIO (chunkSource [aterm])
@@ -495,7 +586,7 @@ addDerivation session path drv aterm = do
 
 -- | Add a tree, given as its NAR, as the path its SHA-256, the name and
 -- the references make.
-addSourceTree :: DaemonSession -> Text -> Set StorePath -> NAR.NarEntry -> IO (Either Text StorePath)
+addSourceTree :: StoreSession -> Text -> Set StorePath -> NAR.NarEntry -> IO (Either Text StorePath)
 addSourceTree session name refs entry = runExceptT $ do
   let nar = NAR.serialise entry
   expected <- liftEither (first badStorePathText (makeSourcePath name (sha256Digest nar) refs))
@@ -505,10 +596,10 @@ addSourceTree session name refs entry = runExceptT $ do
 
 -- | Add a tree as evaluation makes it, answering the path the daemon
 -- made.
-addEvalWrite :: DaemonSession -> EvalWrite -> IO (Either Text StorePath)
+addEvalWrite :: StoreSession -> EvalWrite -> IO (Either Text StorePath)
 addEvalWrite session write = do
   source <- chunkSource [evalWriteContents write]
-  bimap opFailureText vpiPath <$> daemonOperation session (addToStore (evalWriteRequest write) source)
+  bimap opFailureText vpiPath <$> operate session (addToStore (evalWriteRequest write) source)
 
 -- | A chunk source over chunks, as an upload is given: each call answers
 -- the next chunk, and then an empty one, for ever.

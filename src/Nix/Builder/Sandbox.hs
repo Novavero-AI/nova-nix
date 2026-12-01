@@ -53,6 +53,7 @@ module Nix.Builder.Sandbox
     SandboxMode (..),
     sandboxSettingName,
     parseSandboxMode,
+    renderSandboxMode,
     SandboxFallback (..),
     DropGroups (..),
     SandboxPath (..),
@@ -199,6 +200,14 @@ parseSandboxMode value = case value of
   "relaxed" -> Right SandboxRelaxed
   "false" -> Right SandboxDisabled
   _ -> Left ("option '" <> TE.decodeUtf8Lenient sandboxSettingName <> "' has invalid value '" <> TE.decodeUtf8Lenient value <> "'")
+
+-- | The spelling of a mode that 'parseSandboxMode' reads back, as
+-- upstream writes the setting's value.
+renderSandboxMode :: SandboxMode -> ByteString
+renderSandboxMode mode = case mode of
+  SandboxEnabled -> "true"
+  SandboxRelaxed -> "relaxed"
+  SandboxDisabled -> "false"
 
 -- | Upstream's @sandbox-fallback@: what a sandboxed build does on a Linux
 -- system that cannot make the namespaces ('backendFallback').

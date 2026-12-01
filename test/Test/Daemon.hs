@@ -90,7 +90,7 @@ import System.FilePath ((</>))
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, genContentAddress, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -119,6 +119,16 @@ codecProperty :: (QC.Testable prop) => prop -> IO TestResult
 codecProperty prop = do
   result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
   pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+
+-- | What the store starts an activity for: a build or a check of a
+-- derivation, or a substitution of a path from a cache.
+genActivityStart :: QC.Gen ActivityStart
+genActivityStart =
+  QC.oneof
+    [ Building <$> genFixturePath ".drv",
+      Checking <$> genFixturePath ".drv",
+      Substituting <$> genFixturePath "" <*> (T.pack <$> QC.arbitrary)
+    ]
 
 -- | Upstream's framing: numbers and their ranges, strings and their
 -- padding, lists, and framed streams however their input arrives.
@@ -444,7 +454,7 @@ genRequest version =
       Ops.BuildPathsWithResults <$> targets <*> mode,
       Ops.EnsurePath <$> genWireStorePath,
       Ops.AddTempRoot <$> genWireStorePath,
-      Ops.AddIndirectRoot . ("/" <>) . BS8.intercalate "/" <$> QC.resize 3 (QC.listOf1 (BS8.pack <$> QC.listOf1 (QC.elements (['a' .. 'z'] ++ "-_")))),
+      Ops.AddIndirectRoot . canonicalLink <$> QC.resize 3 (QC.listOf1 (BS8.pack <$> QC.listOf1 (QC.elements (['a' .. 'z'] ++ "-_")))),
       pure Ops.FindRoots,
       Ops.CollectGarbage
         <$> ( Ops.GCRequest
@@ -465,6 +475,13 @@ genRequest version =
 
 genPathSet :: QC.Gen (Set.Set StorePath)
 genPathSet = Set.fromList <$> QC.resize 3 (QC.listOf genWireStorePath)
+
+-- | The absolute link in canonical form, as the host spells it, whose
+-- components are given: one that a daemon reads back as it was sent.
+canonicalLink :: [BS.ByteString] -> BS.ByteString
+canonicalLink components
+  | SI.os == "mingw32" = "C:\\" <> BS8.intercalate "\\" components
+  | otherwise = "/" <> BS8.intercalate "/" components
 
 -- | What a version carries of a request: below 1.27 no substitute flag,
 -- derived paths as the version spells them, and without the
@@ -752,6 +769,25 @@ testDaemonProtocol = do
               QC.counterexample (show version) $ case Ops.putRequest wireStoreDir version request of
                 Right bytes -> decodeWhole (requestReader version) (builtBytes bytes) QC.=== Right (carriedRequest version request)
                 Left refusal -> refusalFor version request QC.=== Just refusal,
+      -- Only a Windows host spells a path the Windows way, so the rule is
+      -- held there alone.
+      runTestM "on Windows an indirect root's link is kept when absolute, collapsed over the host's separators and roots, and refused when no drive or share makes it absolute" $
+        if SI.os /= "mingw32"
+          then Pass <$ putStrLn "  SKIP  a Windows link is read by a Windows host alone"
+          else
+            let rootedLink link = decodeWhole (requestReader (protoVersion 38)) (builtBytes (Wire.putNum (12 :: Word64) <> Wire.putBytes link))
+                recorded = Right . Ops.AddIndirectRoot
+                refused link = wireRefusal ("the link '" <> TE.decodeUtf8Lenient link <> "' is not an absolute Windows path: it needs a drive and a backslash, as in C:\\result, or a UNC share")
+             in pure $
+                  assertEqual "absolute and canonical" (recorded "C:\\home\\user\\result") (rootedLink "C:\\home\\user\\result")
+                    `andThen` assertEqual "dots" (recorded "C:\\home\\user\\result2") (rootedLink "C:\\home\\user\\..\\user\\.\\result2\\")
+                    `andThen` assertEqual "a drive's root" (recorded "C:\\result") (rootedLink "C:\\home\\..\\..\\result")
+                    `andThen` assertEqual "a share" (recorded "\\\\server\\share\\result") (rootedLink "\\\\server\\share\\dir\\..\\result")
+                    `andThen` assertEqual "relative" (refused "home\\user\\result") (rootedLink "home\\user\\result")
+                    `andThen` assertEqual "a drive's relative directory" (refused "C:result") (rootedLink "C:result")
+                    `andThen` assertEqual "rooted without a drive" (refused "\\home\\user\\result") (rootedLink "\\home\\user\\result")
+                    `andThen` assertEqual "POSIX" (refused "/home/user/result") (rootedLink "/home/user/result")
+                    `andThen` assertEqual "no UTF-8 reading" (refused "C:\\\xff") (rootedLink "C:\\\xff"),
       runTestM "a client's settings read back as themselves" $
         codecProperty $
           QC.forAll genClientSettings $ \settings ->
@@ -1276,6 +1312,22 @@ rootsShown censoring = Map.singleton fooPath (Set.singleton link)
       Ops.ShowRoots -> "/home/user/result"
       Ops.CensorRoots -> "{censored}"
 
+-- | Two links a scripted client asks the daemon to root, each as the client
+-- spells it and as the daemon makes it absolute.  A POSIX daemon takes a
+-- relative link from @/@ and collapses the path; a Windows daemon takes an
+-- absolute link alone, so there both links are absolute.
+firstLink, secondLink :: (BS.ByteString, BS.ByteString)
+firstLink
+  | SI.os == "mingw32" = ("C:\\home\\user\\result", "C:\\home\\user\\result")
+  | otherwise = ("home/user/./result", "/home/user/result")
+secondLink
+  | SI.os == "mingw32" = ("C:\\home\\user\\..\\user\\.\\result2\\", "C:\\home\\user\\result2")
+  | otherwise = ("/home/user/../user//result2/", "/home/user/result2")
+
+-- | What the fake store notes of a link it is asked to root.
+askedRoot :: BS.ByteString -> Text
+askedRoot link = "AddIndirectRoot " <> TE.decodeLatin1 link
+
 -- | Upstream's refusal of a path that is not valid.
 notValid :: StorePath -> Proto.DaemonError
 notValid path = Ops.daemonError ("path '" <> storePathToText defaultStoreDir path <> "' is not valid")
@@ -1416,8 +1468,8 @@ testDaemonServer = do
             le64 40 <> wstrs [drvOut],
             reqPath 10 fooPath,
             reqPath 11 fooPath,
-            le64 12 <> wstr "home/user/./result",
-            le64 12 <> wstr "/home/user/../user//result2/",
+            le64 12 <> wstr (fst firstLink),
+            le64 12 <> wstr (fst secondLink),
             le64 14,
             le64 20 <> le64 2 <> le64 1 <> le64 0 <> le64 100 <> le64 0 <> le64 0 <> le64 0,
             le64 34,
@@ -1463,8 +1515,8 @@ testDaemonServer = do
                 "QueryMissing",
                 "EnsurePath foo",
                 "AddTempRoot foo",
-                "AddIndirectRoot /home/user/result",
-                "AddIndirectRoot /home/user/result2",
+                askedRoot (snd firstLink),
+                askedRoot (snd secondLink),
                 "FindRoots ShowRoots",
                 "CollectGarbage " <> T.pack (show (Ops.GCRequest Proto.DeleteDead Proto.WholeStore 100)),
                 "OptimiseStore",
@@ -2227,6 +2279,25 @@ testDaemonBuilds = do
             [ Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) (Building builtDrvPath),
               Ops.storeActivity defaultStoreDir (Proto.ActivityId 8) (Checking builtDrvPath)
             ],
+        runTestM "the activity a store starts reads back from what the daemon sends of it" $
+          codecProperty $
+            QC.forAll ((,) <$> genActivityStart <*> QC.arbitrary) $ \(start, number) ->
+              Ops.activityStart defaultStoreDir (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) start) QC.=== Just start,
+        runTest "an upstream daemon's build on a machine, and a repair, read as a build, and an activity of another kind, or that names nothing the store holds, reads as none" $
+          let activity text fields kind = Proto.Activity (Proto.ActivityId 3) (Proto.Verbosity 3) kind text fields (Proto.ActivityId 0)
+              derivationFields = [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "", Proto.FieldInt 1, Proto.FieldInt 1]
+              building text fields = activity text fields Proto.actBuild
+              startOf = Ops.activityStart defaultStoreDir
+           in assertEqual "on a machine" (Just (Building builtDrvPath)) (startOf (building ("building '" <> spelled builtDrvPath <> "' on 'ssh://builder'") [Proto.FieldString (spelled builtDrvPath), Proto.FieldString "ssh://builder", Proto.FieldInt 1, Proto.FieldInt 1]))
+                `andThen` assertEqual "repair" (Just (Building builtDrvPath)) (startOf (building ("repairing outputs of '" <> spelled builtDrvPath <> "'") derivationFields))
+                `andThen` assertEqual "check" (Just (Checking builtDrvPath)) (startOf (building ("checking outputs of '" <> spelled builtDrvPath <> "'") derivationFields))
+                `andThen` assertEqual "another kind" Nothing (startOf (activity "copying" derivationFields (Proto.ActivityType 100)))
+                `andThen` assertEqual "no fields" Nothing (startOf (building "building 'x'" []))
+                `andThen` assertEqual "a number first" Nothing (startOf (building "building 'x'" [Proto.FieldInt 1]))
+                `andThen` assertEqual "no store path" Nothing (startOf (building "building 'x'" [Proto.FieldString "/not/a/store/path"]))
+                `andThen` assertEqual "a path elsewhere" Nothing (startOf (building "building 'x'" [Proto.FieldString (BS8.pack (storePathToFilePath (StoreDir "/elsewhere/store") builtDrvPath))]))
+                `andThen` assertEqual "substitution without a cache" Nothing (startOf (activity "" [Proto.FieldString (spelled builtPath)] Proto.actSubstitute))
+                `andThen` assertEqual "a cache that is not UTF-8" Nothing (startOf (activity "" [Proto.FieldString (spelled builtPath), Proto.FieldString "\xFF"] Proto.actSubstitute)),
         runTest "a substitution is the activity upstream's substitution goal starts, with no text, naming the path and the cache" $
           assertEqual
             "activity"

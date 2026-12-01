@@ -69,7 +69,7 @@ import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
 import Nix.Logger (Level (..), plainLogger)
 import Nix.Push (computeClosure)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), SignatureRequirement (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LinkRooting (..), SignatureRequirement (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), StoreAccounts (..), ValidNode (..), accessSddl, descriptorDistrust, distrustMessage, parseSecurityDescriptor, securityDistrust, sidFromText, stateDirectories, storeDirectories, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, isValidPath, metaDirName, openStoreDB, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, unregisterPathRow)
@@ -3775,7 +3775,38 @@ testStoreGC = do
                           <> insideShown
                           <> "\") in the Nix store is forbidden (are you running nova-nix build inside the store?)" ->
                         Pass
-                  other -> Fail ("wrong outcomes: " <> T.pack (show (other, target)))
+                  other -> Fail ("wrong outcomes: " <> T.pack (show (other, target))),
+              runTestM "an out-link made over any rooting holds the path after the refusals that need no store and before the link is looked at, records the link once it exists, and answers a hold or a record that fails" $ do
+                held <- newIORef []
+                recorded <- newIORef []
+                let rooting = LinkRooting {lrHold = \path -> Right () <$ modifyIORef' held (path :), lrRecord = \bytes -> Right () <$ modifyIORef' recorded (bytes :)}
+                    madeLink = linkDir </> "made"
+                    plainFile = linkDir </> "held-then-refused"
+                    refusedHold = linkDir </> "hold-refused"
+                    failedRecord = linkDir </> "record-failed"
+                inside <- makeOutLinkRoot sd rooting (unStoreDir sd </> "result") top
+                heldAfterInside <- readIORef held
+                made <- makeOutLinkRoot sd rooting madeLink top
+                target <- Dir.getSymbolicLinkTarget madeLink
+                BS.writeFile plainFile "not a link"
+                clobber <- makeOutLinkRoot sd rooting plainFile top
+                heldAfterClobber <- readIORef held
+                recordedBytes <- readIORef recorded
+                holdRefused <- makeOutLinkRoot sd rooting {lrHold = \_ -> pure (Left "hold refused")} refusedHold top
+                refusedLinkExists <- Dir.doesPathExist refusedHold
+                recordRefused <- makeOutLinkRoot sd rooting {lrRecord = \_ -> pure (Left "record refused")} failedRecord top
+                failedLinkExists <- Dir.doesPathExist failedRecord
+                madeBytes <- spellingOf madeLink
+                pure $
+                  assertEqual "nothing held for a link inside the store" [] heldAfterInside
+                    `andThen` assertEqual "made" (Right madeLink) made
+                    `andThen` assertEqual "points at the path in the directory given" (storePathToFilePath sd top) target
+                    `andThen` assertEqual "held for the link made and for the one it then refused" [top, top] heldAfterClobber
+                    `andThen` assertEqual "the file in the way is refused" True (isLeft clobber)
+                    `andThen` assertEqual "the inside refusal is the local one" True (either ("in the Nix store is forbidden" `T.isInfixOf`) (const False) inside)
+                    `andThen` assertEqual "only the link made is recorded" (either (const []) pure madeBytes) recordedBytes
+                    `andThen` assertEqual "a hold that fails is the answer, and no link is made" (Left "hold refused", False) (holdRefused, refusedLinkExists)
+                    `andThen` assertEqual "a record that fails is the answer, the link having been made" (Left "record refused", True) (recordRefused, failedLinkExists)
             ]
     Dir.removePathForcibly linkDir
     pure (permanent ++ linked)

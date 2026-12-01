@@ -8,6 +8,10 @@
 module Test.DaemonClient
   ( testDaemonClient,
     testDaemonClientIO,
+    Logged (..),
+    eventLogger,
+    Standing (..),
+    standing,
     channelTransport,
     sampleInfo,
     serverConfigAt,
@@ -18,10 +22,11 @@ module Test.DaemonClient
   )
 where
 
-import Control.Concurrent.Async (wait, withAsync)
+import Control.Concurrent (ThreadId, throwTo, yield)
+import Control.Concurrent.Async (async, asyncThreadId, wait, withAsync)
 import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (finally)
+import Control.Exception (Exception, finally, try, uninterruptibleMask_)
 import Control.Monad (void)
 import Control.Monad.State.Strict (State, modify', runState)
 import qualified Data.ByteString as BS
@@ -32,13 +37,14 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import GHC.Conc (ThreadStatus (..), threadStatus)
 import Nix.Config (defaultNixConfig)
 import qualified Nix.Daemon.Client as Client
 import qualified Nix.Daemon.Connection as Conn
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Hash (sha256Digest)
-import Nix.Logger (Logger, plainLogger)
+import Nix.Logger (ActivityStart (..), Level (..), Logger (..), plainLogger)
 import Nix.Store.Path (StoreDir, defaultStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified System.Info as SI
@@ -54,26 +60,94 @@ testDaemonClient :: IO [Bool]
 testDaemonClient = do
   putStrLn "daemon/client"
   sequence
-    [ runTestM "the daemon's messages reach a logger as upstream's simple logger reports them" $ do
-        (logger, messages, buildLines) <- recordingLogger
-        let report = Client.loggerReport (Proto.Verbosity 3) logger
-            activity level text = Proto.Activity (Proto.ActivityId 1) (Proto.Verbosity level) (Proto.ActivityType 105) text [] (Proto.ActivityId 0)
+    [ runTestM "the daemon's messages reach a logger as the local store's own calls" $ do
+        (logger, events) <- eventLogger
+        relay <- Client.newRelay defaultStoreDir logger
+        let building = Building fooPath
+            started = Ops.storeActivity defaultStoreDir (Proto.ActivityId 7) building
+            unknown = Proto.ActivityId 99
         mapM_
-          report
-          [ Proto.StderrNext "a line\n",
-            Proto.StderrStartActivity (activity 3 "building 'x'"),
-            Proto.StderrStartActivity (activity 4 "too quiet"),
-            Proto.StderrStartActivity (activity 3 ""),
-            Proto.StderrResult (Proto.ActivityId 1) Proto.resBuildLogLine [Proto.FieldString "built a line"],
-            Proto.StderrResult (Proto.ActivityId 1) Proto.resPostBuildLogLine [Proto.FieldString "hooked"],
-            Proto.StderrResult (Proto.ActivityId 1) (Proto.ResultType 105) [Proto.FieldInt 1],
-            Proto.StderrStopActivity (Proto.ActivityId 1)
+          (Client.relayMessage relay)
+          [ Proto.StderrNext "warning: x\n",
+            Proto.StderrStartActivity started,
+            Proto.StderrStartActivity started {Proto.actId = Proto.ActivityId 8, Proto.actType = Proto.ActivityType 100},
+            Proto.StderrResult (Proto.ActivityId 7) Proto.resBuildLogLine [Proto.FieldString "built a line"],
+            Proto.StderrResult unknown Proto.resBuildLogLine [Proto.FieldString "an unknown activity's line"],
+            Proto.StderrResult (Proto.ActivityId 7) Proto.resPostBuildLogLine [Proto.FieldString "hooked"],
+            Proto.StderrResult (Proto.ActivityId 7) (Proto.ResultType 105) [Proto.FieldInt 1],
+            Proto.StderrStopActivity (Proto.ActivityId 8),
+            Proto.StderrStopActivity (Proto.ActivityId 7),
+            Proto.StderrResult (Proto.ActivityId 7) Proto.resBuildLogLine [Proto.FieldString "after the stop"]
           ]
-        loggedMessages <- reverse <$> readIORef messages
-        loggedLines <- reverse <$> readIORef buildLines
+        assertEqual
+          "logged"
+          [ LoggedMessage LevelError "warning: x",
+            LoggedStart building,
+            LoggedActivityLine building "built a line",
+            LoggedBuildLine "an unknown activity's line",
+            LoggedMessage LevelInfo "post-build-hook: hooked",
+            LoggedStop building,
+            LoggedBuildLine "after the stop"
+          ]
+          <$> events,
+      runTest "a message of the daemon's is what a logger takes of it, and a line is shown without its trailing whitespace and with any byte that is not UTF-8 replaced" $
+        let started = Ops.storeActivity defaultStoreDir (Proto.ActivityId 3) (Substituting fooPath "https://cache.example")
+            relayedAs = Client.relayed defaultStoreDir
+         in assertEqual "message" (Client.RelayedMessage "caf\xFFFD") (relayedAs (Proto.StderrNext "caf\xE9 \t\r\n  "))
+              `andThen` assertEqual "start" (Client.RelayedStart 3 (Substituting fooPath "https://cache.example")) (relayedAs (Proto.StderrStartActivity started))
+              `andThen` assertEqual "another kind" Client.RelayedNothing (relayedAs (Proto.StderrStartActivity started {Proto.actType = Proto.ActivityType 100}))
+              `andThen` assertEqual "result of another kind" Client.RelayedNothing (relayedAs (Proto.StderrResult (Proto.ActivityId 3) (Proto.ResultType 105) [Proto.FieldInt 1]))
+              `andThen` assertEqual "result with no line" Client.RelayedNothing (relayedAs (Proto.StderrResult (Proto.ActivityId 3) Proto.resBuildLogLine []))
+              `andThen` assertEqual "stop" (Client.RelayedStop 3) (relayedAs (Proto.StderrStopActivity (Proto.ActivityId 3)))
+              `andThen` assertEqual "end of the work" Client.RelayedNothing (relayedAs Proto.StderrLast),
+      runTestM "activities a failed operation left open are stopped, latest first, once, and an activity started under a number already open stops the one it replaces" $ do
+        (logger, events) <- eventLogger
+        relay <- Client.newRelay defaultStoreDir logger
+        let start number target = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId number) target)
+        mapM_ (Client.relayMessage relay) [start 1 (Building fooPath), start 2 (Checking barPath), start 1 (Building missingPath)]
+        Client.stopOpenActivities relay
+        Client.stopOpenActivities relay
+        Client.relayMessage relay (Proto.StderrStopActivity (Proto.ActivityId 2))
+        assertEqual
+          "logged"
+          [ LoggedStart (Building fooPath),
+            LoggedStart (Checking barPath),
+            LoggedStart (Building missingPath),
+            LoggedStop (Building fooPath),
+            LoggedStop (Checking barPath),
+            LoggedStop (Building missingPath)
+          ]
+          <$> events,
+      runTestM "an exception that arrives as the daemon's start of an activity is kept leaves the activity kept, so that it is stopped" $ do
+        -- The logger's start call cannot be interrupted until its last
+        -- step, so the exception thrown while it runs is delivered the
+        -- moment the call lets it, which is where the call is only
+        -- masked by the relay.
+        inLogger <- newEmptyMVar
+        proceed <- newEmptyMVar
+        stops <- newIORef (0 :: Int)
+        let logger =
+              (plainLogger (\_ _ -> pure ()) (\_ -> pure ()))
+                { logActivity = \_ -> do
+                    putMVar inLogger ()
+                    uninterruptibleMask_ (takeMVar proceed)
+                    pure (\_ -> pure (), modifyIORef' stops (+ 1))
+                }
+            start = Proto.StderrStartActivity (Ops.storeActivity defaultStoreDir (Proto.ActivityId 1) (Building fooPath))
+        relay <- Client.newRelay defaultStoreDir logger
+        reader <- async (try (Client.relayMessage relay start))
+        takeMVar inLogger
+        thrower <- async (throwTo (asyncThreadId reader) Interrupted)
+        throwing <- standing (asyncThreadId thrower)
+        putMVar proceed ()
+        interrupted <- wait reader
+        wait thrower
+        Client.stopOpenActivities relay
+        stopped <- readIORef stops
         pure $
-          assertEqual "messages" ["a line", "building 'x'...", "post-build-hook: hooked"] loggedMessages
-            `andThen` assertEqual "build lines" ["built a line"] loggedLines,
+          assertEqual "the exception waits for the reader" Waiting throwing
+            `andThen` assertEqual "the reader was interrupted when the start was kept" (Left Interrupted) interrupted
+            `andThen` assertEqual "the activity was kept, so it is stopped" 1 stopped,
       runTest "--store names the daemon, a socket, the store, a directory, or by default the daemon when it runs" $
         assertEqual "none" Client.AutoStore (Client.parseStoreTarget Nothing)
           `andThen` assertEqual "auto" Client.AutoStore (Client.parseStoreTarget (Just "auto"))
@@ -181,13 +255,13 @@ sessionTests narHash =
           sessionWith narHash Proto.Trusted latest $ do
             Client.setOptions sampleSettings
             Client.addTempRoot fooPath
-            Client.addIndirectRoot "/home/u/result"
+            Client.addIndirectRoot rootedLink
             Client.ensurePath barPath
         pure $
           assertEqual "outcome" (Right ()) outcome
             `andThen` assertEqual "settings" (Just sampleSettings) (fakeSettings fake)
             `andThen` assertEqual "temporary roots" (Set.singleton fooPath) (fakeTempRoots fake)
-            `andThen` assertEqual "indirect roots" (Set.singleton "/home/u/result") (fakeIndirectRoots fake)
+            `andThen` assertEqual "indirect roots" (Set.singleton rootedLink) (fakeIndirectRoots fake)
             `andThen` assertEqual "ensured" [barPath] (fakeEnsured fake),
       runTestM "a NAR uploaded in chunks reaches the store whole, and its path is valid after" $ do
         chunks <- newIORef ["nar of ", "new", ""]
@@ -527,9 +601,63 @@ storeDir = defaultStoreDir
 nixVersion :: BS.ByteString
 nixVersion = "nova-nix (test)"
 
--- | A logger that keeps each message and each build line, latest first.
-recordingLogger :: IO (Logger, IORef [Text], IORef [BS.ByteString])
-recordingLogger = do
-  messages <- newIORef []
-  buildLines <- newIORef []
-  pure (plainLogger (\_ message -> modifyIORef' messages (message :)) (\line -> modifyIORef' buildLines (line :)), messages, buildLines)
+-- | An exception a test throws to a thread.
+data Interrupted = Interrupted
+  deriving (Eq, Show)
+
+instance Exception Interrupted
+
+-- | Where a thread stands once it can go no further.
+data Standing
+  = -- | Blocked on something another thread must do: an exception thrown
+    -- to a thread that has not let it in, or a lock another holds.
+    Waiting
+  | -- | Run to its end, by returning or by an exception.
+    Ended
+  deriving (Eq, Show)
+
+-- | Wait until a thread is blocked or has ended, and say which.
+standing :: ThreadId -> IO Standing
+standing thread =
+  threadStatus thread >>= \case
+    ThreadRunning -> yield *> standing thread
+    ThreadBlocked _ -> pure Waiting
+    ThreadFinished -> pure Ended
+    ThreadDied -> pure Ended
+
+-- | What a logger was given, as the calls the store makes.
+data Logged
+  = -- | A message, at a level.
+    LoggedMessage !Level !Text
+  | -- | A build line given to the logger itself, not to an activity.
+    LoggedBuildLine !BS.ByteString
+  | -- | An activity started.
+    LoggedStart !ActivityStart
+  | -- | A build line given to an activity's sink.
+    LoggedActivityLine !ActivityStart !BS.ByteString
+  | -- | An activity stopped.
+    LoggedStop !ActivityStart
+  deriving (Eq, Show)
+
+-- | A logger that keeps each call it is given, and what has been given in
+-- order.
+eventLogger :: IO (Logger, IO [Logged])
+eventLogger = do
+  events <- newIORef []
+  let record event = modifyIORef' events (event :)
+      logger =
+        Logger
+          { logAt = \level message -> record (LoggedMessage level message),
+            logBuildLine = record . LoggedBuildLine,
+            logActivity = \start -> do
+              record (LoggedStart start)
+              pure (record . LoggedActivityLine start, record (LoggedStop start))
+          }
+  pure (logger, reverse <$> readIORef events)
+
+-- | An absolute out-link as the client spells it, which a daemon records
+-- unchanged: a Windows daemon takes only a drive-qualified or UNC link.
+rootedLink :: BS.ByteString
+rootedLink
+  | SI.os == "mingw32" = "C:\\home\\u\\result"
+  | otherwise = "/home/u/result"
