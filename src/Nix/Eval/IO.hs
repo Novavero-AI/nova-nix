@@ -41,7 +41,8 @@ module Nix.Eval.IO
         esStoreDir,
         esCallDepth,
         esFetchRetry,
-        esAllowedPaths
+        esAllowedPaths,
+        esAdded
       ),
     SourceCopy (..),
     sourceCopies,
@@ -103,7 +104,7 @@ import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLe
 import Nix.Eval.CanonPath (canonBaseName, canonPath, canonPathValue)
 import Nix.Eval.Context (contextRequest)
 import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, joinComponents, linkTarget, noAllowedPaths, pathComponents, pathsRestricted, storeRootPrefix, uriAccess, walkPath)
-import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), firstInvalidPath, planRealisation, readableIn, referenceClosure)
+import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (SourceAccess (..), sourceErrorMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.Expr.Resolve (undefinedVariableMessage)
@@ -116,7 +117,7 @@ import Nix.Store (UpstreamHazard (..), canonicalizeMetadata, unpackNarEntry, ups
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), nothingToAdd, stopReported)
+import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, nothingToAdd, stopReported)
 import qualified Nix.Store.Path as SP
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
@@ -324,10 +325,15 @@ data SessionStore
     -- written.  The operations' build refuses every substitution and
     -- builds an output that may not be substituted, as upstream's
     -- read-only evaluation realises one: a 'Nix.Store.Ops.withLocalStore'
-    -- under 'Nix.Builder.RefuseSubstitution'.
+    -- under 'Nix.Builder.RefuseSubstitution'.  What a fetcher fetched
+    -- reaches the store as 'soEvalWrites' says: written in its directory
+    -- by the session, or handed to the store as it is made.
     ReadOnlySession !(StoreQueries IO) !(StoreOps IO)
   | -- | One the session also adds what evaluation made to, and builds what
-    -- a context names in, as @nova-nix build@ does.
+    -- a context names in, as @nova-nix build@ does.  What evaluation
+    -- writes reaches the store as 'soEvalWrites' says: written in the
+    -- store's directory by the session and added with the rest, or handed
+    -- to the store as it is made.
     ReadWriteSession !(StoreOps IO)
 
 -- | Run an action in an evaluation session: the C data layer's arena is
@@ -767,7 +773,7 @@ instance MonadEval EvalIO where
     -- longer match the hash that named the path).
     sp <- storePathOrThrow (makeTextPath name (sha256Digest contents) refs)
     let storePath = canonicalStorePathText sp
-    writtenFor Computed $ do
+    writtenFor Computed sp (TextWrite name (Set.fromList refs) contents) $ do
       filePath <- evalFilePath sp
       wrapIO $ do
         -- Adopt an existing file only when its bytes are these bytes: an
@@ -875,7 +881,8 @@ instance MonadEval EvalIO where
     caseHack <- readCaseHack resolvedText
     resolvedSource <- evalStoreTextPath resolvedText
     entry <- serialiseSource resolvedText caseHack resolvedSource
-    let narDigest = sha256Digest (NAR.serialise entry)
+    let nar = NAR.serialise entry
+        narDigest = sha256Digest nar
     case pin of
       Just (expected, mismatch) | expected /= narDigest -> throwEvalError (mismatch narDigest)
       _ -> pure ()
@@ -886,7 +893,7 @@ instance MonadEval EvalIO where
     -- Restored from the entry just hashed, not copied from the source:
     -- the store's volume may fold a pair the source's keeps apart, and
     -- the tree that lands is exactly the one the address names.
-    writtenFor origin $ do
+    writtenFor origin sp (NarWrite name nar) $ do
       destFilePath <- evalFilePath sp
       wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
     recordStoreWrite origin destPath [] SP.WriteRecursive
@@ -918,23 +925,15 @@ instance MonadEval EvalIO where
           Left _ -> Nothing
           Right bytes -> either (const Nothing) Just (TE.decodeUtf8' bytes)
 
+  -- A store that takes writes as they are made holds what a fetch wrote
+  -- there, and the disk, which evaluation never wrote, says nothing of
+  -- it: the store is asked.  Otherwise the path is adopted from the
+  -- store's directory.
   adoptStorePath path = do
-    resolved <- evalStoreTextPath path
-    there <- wrapIO (Dir.doesPathExist resolved)
-    -- Same recording the uncached fetch's copyPathToStore would have done.
-    -- materializeEvalStoreWrites skips a path that is already valid, so
-    -- re-recording one costs nothing and closes the case where the row is
-    -- missing.
-    when there $ do
-      -- What is on disk may carry other modes and times than a fetch
-      -- writes, so the remembered tree is made canonical as the uncached
-      -- fetch's copyPathToStore makes the tree it writes.
-      wrapIO (canonicalizeMetadata resolved)
-      recordStoreWrite Fetched path [] SP.WriteRecursive
-      -- A fetch result, whether fetched now or remembered: upstream
-      -- allows the store path every fetcher returns.
-      allowPath path
-    pure there
+    st <- EvalIO ask
+    case soEvalWrites (sessionOps (esStore st)) of
+      WrittenInDirectory -> adoptFromDirectory path
+      AddedAsMade made -> adoptHeldPath made path
 
   pinnedFetchHeld sp = do
     st <- EvalIO ask
@@ -983,7 +982,7 @@ instance MonadEval EvalIO where
       Right entry -> do
         sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion (sha256Digest narBytes))
         let destPath = canonicalStorePathText sp
-        writtenFor Computed $ do
+        writtenFor Computed sp (NarWrite name narBytes) $ do
           destFilePath <- evalFilePath sp
           wrapIO (unpackToStoreVerified destFilePath entry (sha256Digest narBytes)) >>= either throwEvalError pure
         recordStoreWrite Computed destPath [] SP.WriteRecursive
@@ -995,7 +994,7 @@ instance MonadEval EvalIO where
     -- store path C++ Nix computes, so it stays reproducible and cache-compatible.
     sp <- storePathOrThrow (makeFixedOutputPath name "sha256" FlatIngestion (sha256Digest bytes))
     let storePath = canonicalStorePathText sp
-    writtenFor origin $ do
+    writtenFor origin sp (FlatWrite name bytes) $ do
       filePath <- evalFilePath sp
       wrapIO $ do
         -- Same verified adoption as the other writers: an unconditional
@@ -1175,6 +1174,11 @@ allowPath :: Text -> EvalIO ()
 allowPath path = do
   st <- EvalIO ask
   EvalIO (liftIO (allowEvalPath st path))
+
+-- | The operations of a session's store, whichever kind of session it is.
+sessionOps :: SessionStore -> StoreOps IO
+sessionOps (ReadOnlySession _ ops) = ops
+sessionOps (ReadWriteSession ops) = ops
 
 -- | What a session's store says about what it holds, and whether the
 -- session may add to it.
@@ -1438,20 +1442,42 @@ fetchCacheFile key = do
 storeFilePath :: SP.StoreDir -> SP.StorePath -> FilePath
 storeFilePath = SP.storePathToFilePath
 
--- | Run a write of an object evaluation made unless the session only
--- names it: a read-only session writes what a fetcher fetched, as
--- upstream's fetchers add their results in any mode (@fetch@ in
--- fetchTree.cc at 2.24.9), and computes the path of everything else
--- without writing it, as upstream's read-only evaluation does
--- (@prim_toFile@ and @addPath@ in primops.cc, @copyPathToStore@ in
--- eval.cc).  A read-write session writes everything.  An evaluation
--- that writes nothing never makes the store.
-writtenFor :: PendingOrigin -> EvalIO () -> EvalIO ()
-writtenFor origin write = do
+-- | Make an object evaluation made reach the session's store unless the
+-- session only names it.  A read-only session writes what a fetcher
+-- fetched, as upstream's fetchers add their results in any mode, and
+-- computes the path of everything else without writing it, as upstream's
+-- read-only evaluation does.  A read-write session writes everything.  An
+-- evaluation that writes nothing never makes the store.
+--
+-- How it reaches the store is the store's own ('soEvalWrites').  For a
+-- store whose directory evaluation writes, the given action runs.  A
+-- store that takes each tree as it is made is handed the t'EvalWrite'
+-- instead, and answers the path it made, which must be the one evaluation
+-- computed for the object, the given path.  It needs every reference of
+-- a text valid, and a reference may be a copy or a derivation evaluation
+-- only named so far, so a read-write session adds what evaluation has
+-- made and not added first, as a realisation adds it.  A read-only
+-- session adds nothing of its own, so a reference the store does not hold
+-- is the store's to refuse.
+writtenFor :: PendingOrigin -> SP.StorePath -> EvalWrite -> EvalIO () -> EvalIO ()
+writtenFor origin sp write inDirectory = do
   st <- EvalIO ask
   case (esStore st, origin) of
     (ReadOnlySession _ _, Computed) -> pure ()
-    _ -> write
+    (ReadOnlySession _ ops, Fetched) -> placed st ops (pure ())
+    (ReadWriteSession ops, _) -> placed st ops (addReferencedFirst ops)
+  where
+    placed :: EvalState -> StoreOps IO -> EvalIO () -> EvalIO ()
+    placed st ops beforeAdding = case soEvalWrites ops of
+      WrittenInDirectory -> inDirectory
+      AddedAsMade made -> do
+        beforeAdding
+        stored <- wrapIO (moAdd made write) >>= either throwEvalError pure
+        when (stored /= sp) $ throwEvalError (madeAnotherPath stored sp)
+        EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert (canonicalStorePathText sp))))
+    addReferencedFirst ops = case write of
+      TextWrite _ refs _ | not (Set.null refs) -> addMade ops >>= either (throwEvalError . contextRefusalMessage) pure
+      _ -> pure ()
 
 -- | Record a store object evaluation just made, written or only named,
 -- so the build driver registers it before a derivation naming it is
@@ -1480,6 +1506,47 @@ recordStoreWrite origin storePath refs mode = do
       wrapIO (soAddEvalObjects ops (EvalObjects Map.empty (Map.singleton storePath (refs, mode)) Map.empty)) >>= either throwEvalError pure
       EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert storePath)))
     _ -> pure ()
+
+-- | Take over a store path an earlier evaluation wrote into the store's
+-- directory, when it is still there.
+adoptFromDirectory :: Text -> EvalIO Bool
+adoptFromDirectory path = do
+  resolved <- evalStoreTextPath path
+  there <- wrapIO (Dir.doesPathExist resolved)
+  -- Same recording the uncached fetch's copyPathToStore would have done.
+  -- materializeEvalStoreWrites skips a path that is already valid, so
+  -- re-recording one costs nothing and closes the case where the row is
+  -- missing.
+  when there $ do
+    -- What is on disk may carry other modes and times than a fetch
+    -- writes, so the remembered tree is made canonical as the uncached
+    -- fetch's copyPathToStore makes the tree it writes.
+    wrapIO (canonicalizeMetadata resolved)
+    recordStoreWrite Fetched path [] SP.WriteRecursive
+    -- A fetch result, whether fetched now or remembered: upstream
+    -- allows the store path every fetcher returns.
+    allowPath path
+  pure there
+
+-- | Take over a store path an earlier evaluation fetched into a store
+-- that takes writes as they are made, when the store holds it.  Its
+-- directory is the store's, so nothing is read from the disk or changed
+-- there.  The path is held before the store is asked whether it has it,
+-- since the answer is relied on without adding the path, and a text that
+-- names no store path is not one.
+adoptHeldPath :: MadeOps IO -> Text -> EvalIO Bool
+adoptHeldPath made path = do
+  st <- EvalIO ask
+  case SP.parseStorePath SP.defaultStoreDir path of
+    Nothing -> pure False
+    Just sp -> do
+      wrapIO (moHold made sp) >>= either throwEvalError pure
+      held <- Set.member sp <$> validAmong (snd (sessionQueries (esStore st))) (Set.singleton sp)
+      when held $ do
+        recordStoreWrite Fetched path [] SP.WriteRecursive
+        EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert path)))
+        allowPath path
+      pure held
 
 -- | The file's bytes, 'Nothing' when nothing readable is there: absent,
 -- or something unreadable squatting on the name; either way the writer

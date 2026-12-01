@@ -8,11 +8,19 @@
 module Test.DaemonClient
   ( testDaemonClient,
     testDaemonClientIO,
+    channelTransport,
+    sampleInfo,
+    serverConfigAt,
+    withNarHash,
+    fooPath,
+    barPath,
+    missingPath,
   )
 where
 
 import Control.Concurrent.Async (wait, withAsync)
 import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (finally)
 import Control.Monad (void)
 import Control.Monad.State.Strict (State, modify', runState)
@@ -33,6 +41,8 @@ import Nix.Hash (sha256Digest)
 import Nix.Logger (Logger, plainLogger)
 import Nix.Store.Path (StoreDir, defaultStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
+import qualified System.Info as SI
+import System.Timeout (timeout)
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
 
 -- ---------------------------------------------------------------------------
@@ -80,12 +90,14 @@ testDaemonClient = do
             choose connect target = runState (Client.chooseStore connect defaultSocket target) []
          in assertEqual "auto, running" (Right (Client.ThroughDaemon "connected to /default"), ["/default"]) (choose accepting Client.AutoStore)
               `andThen` assertEqual "auto, not running" (Right (Client.DirectStore Nothing), ["/default"]) (choose refusing Client.AutoStore)
-              `andThen` assertEqual "daemon, not running" (Left "cannot connect to socket at '/default': Connection refused", ["/default"]) (choose refusing (Client.DaemonSocket Nothing))
+              `andThen` assertEqual "daemon, not running" (Left ("cannot connect to " <> endpoint <> " at \"/default\": Connection refused"), ["/default"]) (choose refusing (Client.DaemonSocket Nothing))
               `andThen` assertEqual "socket named" (Right (Client.ThroughDaemon "connected to /named"), ["/named"]) (choose accepting (Client.DaemonSocket (Just "/named")))
               `andThen` assertEqual "store named" (Right (Client.DirectStore (Just "/srv/store")), []) (choose accepting (Client.LocalStore (Just "/srv/store")))
     ]
   where
     defaultSocket = "/default"
+    -- What a connection to the daemon is to on this platform.
+    endpoint = if SI.os == "mingw32" then "named pipe" else "socket"
 
 -- | A connector over a record of the sockets tried, latest first.
 type Tried = State [FilePath]
@@ -104,7 +116,7 @@ testDaemonClientIO = do
 sessionTests :: Proto.NarHash -> IO [Bool]
 sessionTests narHash =
   sequence
-    [ runTestM "the handshake agrees the newest version and both features, and hears the daemon's version and trust" $ do
+    [ runTestM "the handshake agrees the newest version and the three features, and hears the daemon's version and trust" $ do
         (outcome, end) <- session narHash Proto.Trusted latest $ (,) <$> Client.agreedVersion <*> Client.daemonInfo
         pure $
           assertEqual "outcome" (Right (Client.offeredVersion, Just (Proto.HandshakeInfo (Just nixVersion) (Just Proto.Trusted)))) outcome
@@ -194,6 +206,29 @@ sessionTests narHash =
         pure $
           assertEqual "outcome" (Right (Proto.ValidPathInfo dumpPath (sampleInfo narHash Set.empty))) outcome
             `andThen` assertEqual "uploaded" ["the dump"] (fakeUploads fake),
+      runTestM "an upload the daemon answers with more output than the connection holds is not stuck, the daemon's messages being read while the frames are sent" $ do
+        state <- newIORef (startingFake narHash)
+        toDaemon <- newEmptyMVar
+        toClient <- newEmptyMVar
+        daemonTransport <- boundedTransport toDaemon toClient
+        clientTransport <- boundedTransport toClient toDaemon
+        heard <- newIORef (0 :: Int)
+        chunks <- newIORef (replicate uploadChunkCount "chunk;" <> [BS.empty])
+        let source = atomicModifyIORef' chunks (\case (chunk : rest) -> (rest, chunk); [] -> ([], BS.empty))
+            request = Ops.AddToStoreRequest "dump" "text:sha256" Set.empty Ops.NoRepair
+            store = (fakeStore narHash state) {Ops.dsAddToStore = \work _ -> pure (reportingEachChunk work state narHash)}
+            daemon = Conn.serveConnection (serverConfigAt latest) Proto.Trusted store daemonTransport `finally` tryPutMVar toClient Nothing
+            countLines = \case Proto.StderrNext _ -> modifyIORef' heard (+ 1); _ -> pure ()
+        finished <- withAsync daemon $ \_ ->
+          timeout uploadDeadlockMicros (Client.runClient storeDir Client.offeredVersion clientTransport countLines (Client.addToStore request source) `finally` tryPutMVar toDaemon Nothing)
+        linesHeard <- readIORef heard
+        fake <- readIORef state
+        pure $ case finished of
+          Nothing -> Fail "the upload did not finish: the daemon's output was not read while the frames were sent"
+          Just outcome ->
+            assertEqual "outcome" (Right (Proto.ValidPathInfo dumpPath (sampleInfo narHash Set.empty))) outcome
+              `andThen` assertEqual "uploaded" [BS.concat (replicate uploadChunkCount "chunk;")] (fakeUploads fake)
+              `andThen` assertEqual "lines heard" uploadChunkCount linesHeard,
       runTestM "a build's messages reach the report as they come, then its results" $ do
         reported <- newIORef []
         (outcome, _, _) <- sessionReporting (\message -> modifyIORef' reported (message :)) narHash Proto.Trusted latest $ do
@@ -222,7 +257,31 @@ sessionTests narHash =
       runTestM "a daemon that is gone fails the handshake in upstream's words" $ do
         let gone = Conn.Transport (pure Nothing) (\_ -> pure ())
         outcome <- Client.runClient storeDir Client.offeredVersion gone (\_ -> pure ()) (pure ())
-        pure (assertEqual "outcome" (Left (Client.ConnectionLost Client.disconnectedMessage)) outcome)
+        pure (assertEqual "outcome" (Left (Client.ConnectionLost Client.disconnectedMessage)) outcome),
+      runTestM "a session opened once serves operations run one after another, the daemon's bytes carried between them" $ do
+        state <- newIORef (startingFake narHash)
+        toDaemon <- newChan
+        toClient <- newChan
+        daemonTransport <- channelTransport toDaemon toClient
+        clientTransport <- channelTransport toClient toDaemon
+        let daemon = Conn.serveConnection (serverConfigAt latest) Proto.Trusted (fakeStore narHash state) daemonTransport `finally` writeChan toClient Nothing
+            report _ = pure ()
+            continued = Client.continueSession storeDir clientTransport report
+        withAsync daemon $ \running -> do
+          opened <- Client.openSession storeDir Client.offeredVersion clientTransport report
+          case opened of
+            Left failure -> pure (Fail (T.pack (show failure)))
+            Right fresh -> do
+              (valid, afterValid) <- continued fresh (Client.isValidPath fooPath)
+              (referrers, afterReferrers) <- continued afterValid (Client.queryReferrers barPath)
+              (version, _) <- continued afterReferrers Client.agreedVersion
+              writeChan toDaemon Nothing
+              end <- wait running
+              pure $
+                assertEqual "valid" (Right True) valid
+                  `andThen` assertEqual "referrers" (Right (Set.singleton fooPath)) referrers
+                  `andThen` assertEqual "version" (Right Client.offeredVersion) version
+                  `andThen` assertEqual "end" Conn.ClientClosed end
     ]
   where
     latest = Client.offeredVersion
@@ -272,20 +331,23 @@ sessionReporting report narHash trust version steps = do
   toClient <- newChan
   daemonTransport <- channelTransport toDaemon toClient
   clientTransport <- channelTransport toClient toDaemon
-  let config =
-        Conn.ServerConfig
-          { Conn.scStoreDir = storeDir,
-            Conn.scVersion = version,
-            Conn.scNixVersion = nixVersion,
-            Conn.scVerbosity = Proto.Verbosity 3,
-            Conn.scConfig = defaultNixConfig
-          }
-      daemon = Conn.serveConnection config trust (fakeStore narHash state) daemonTransport `finally` writeChan toClient Nothing
+  let daemon = Conn.serveConnection (serverConfigAt version) trust (fakeStore narHash state) daemonTransport `finally` writeChan toClient Nothing
   withAsync daemon $ \running -> do
     outcome <- Client.runClient storeDir Client.offeredVersion clientTransport report steps `finally` writeChan toDaemon Nothing
     end <- wait running
     held <- readIORef state
     pure (outcome, end, held)
+
+-- | What the daemon in memory tells every connection, offering a version.
+serverConfigAt :: Proto.Version -> Conn.ServerConfig
+serverConfigAt version =
+  Conn.ServerConfig
+    { Conn.scStoreDir = storeDir,
+      Conn.scVersion = version,
+      Conn.scNixVersion = nixVersion,
+      Conn.scVerbosity = Proto.Verbosity 3,
+      Conn.scConfig = defaultNixConfig
+    }
 
 -- | One side of a connection in memory: it reads what the other side
 -- writes to the channel it reads, and writes to the other's.  A
@@ -306,6 +368,47 @@ channelTransport incoming outgoing = do
                 | otherwise -> pure (Just bytes)
       sendBytes builder = writeChan outgoing (Just (BL.toStrict (BB.toLazyByteString builder)))
   pure (Conn.Transport receive sendBytes)
+
+-- | One side of a connection in memory that holds one write at a time: a
+-- write waits until the other side has read the one before it, as a
+-- socket's buffer fills, so a side that writes while the other does the
+-- same stops until one of them reads.  A 'Nothing' is the end of the
+-- input, and every read after it is the end too.
+boundedTransport :: MVar (Maybe BS.ByteString) -> MVar (Maybe BS.ByteString) -> IO (Conn.Transport IO)
+boundedTransport incoming outgoing = do
+  ended <- newIORef False
+  let receive = do
+        done <- readIORef ended
+        if done
+          then pure Nothing
+          else
+            takeMVar incoming >>= \case
+              Nothing -> Nothing <$ writeIORef ended True
+              Just bytes
+                | BS.null bytes -> receive
+                | otherwise -> pure (Just bytes)
+      sendBytes builder = putMVar outgoing (Just (BL.toStrict (BB.toLazyByteString builder)))
+  pure (Conn.Transport receive sendBytes)
+
+-- | How many chunks the upload of a connection that holds one write at a
+-- time has: well past the writes the two directions hold between them.
+uploadChunkCount :: Int
+uploadChunkCount = 32
+
+-- | How long that upload may take before it counts as stuck: well past
+-- what it takes.
+uploadDeadlockMicros :: Int
+uploadDeadlockMicros = 30 * 1000 * 1000
+
+-- | A dump the store takes that reports a line for each chunk it is sent,
+-- and keeps the whole dump once it has it.
+reportingEachChunk :: Ops.Work IO -> IORef Fake -> Proto.NarHash -> Ops.Intake IO Proto.ValidPathInfo
+reportingEachChunk work state narHash = Ops.Taking (more BS.empty) (finish BS.empty) (pure ())
+  where
+    more held chunk = do
+      Ops.workReport work (Ops.LogLine (Proto.Verbosity 0) "received a chunk")
+      pure (Ops.Taking (more (held <> chunk)) (finish (held <> chunk)) (pure ()))
+    finish dump = Right (Proto.ValidPathInfo dumpPath (sampleInfo narHash Set.empty)) <$ modifyIORef' state (\fake -> fake {fakeUploads = fakeUploads fake ++ [dump]})
 
 -- | The store in memory, over its state.
 fakeStore :: Proto.NarHash -> IORef Fake -> Ops.DaemonStore IO

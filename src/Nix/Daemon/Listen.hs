@@ -59,6 +59,7 @@ import Data.Word (Word32)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), accept, bind, close, defaultProtocol, getPeerCredential, listen, socket, withFdSocket)
 import Network.Socket.ByteString (recv)
 import qualified Network.Socket.ByteString.Lazy as SocketLazy
+import Nix.Daemon.Dial (sunPathSize)
 import Nix.HostPath (hostPathFromBytes)
 import qualified System.Directory.OsPath as OsDir
 import System.IO.Error (isDoesNotExistError)
@@ -275,15 +276,6 @@ acceptFailureLimit, acceptRetryMicros :: Int
 acceptFailureLimit = 10
 acceptRetryMicros = 500 * 1000
 #else
--- | The size of a socket address's path on this system, its terminating
--- NUL included: 104 bytes on macOS, 108 on Linux.
-sunPathSize :: Int
-#if defined(darwin_HOST_OS)
-sunPathSize = 104
-#else
-sunPathSize = 108
-#endif
-
 -- | How many connections may wait to be accepted, as upstream's daemon
 -- lets them.
 listenBacklog :: Int

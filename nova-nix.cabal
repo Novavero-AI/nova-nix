@@ -136,7 +136,9 @@ library
     Nix.Config
     Nix.Daemon.Auth
     Nix.Daemon.Client
+    Nix.Daemon.ClientStore
     Nix.Daemon.Connection
+    Nix.Daemon.Dial
     Nix.Daemon.Listen
     Nix.Daemon.LocalStore
     Nix.Daemon.Ops
@@ -406,6 +408,7 @@ test-suite nova-nix-test
     Test.Daemon
     Test.DaemonClient
     Test.DaemonPipe
+    Test.DaemonStore
     Test.Derivation
     Test.Eval
     Test.Exceptions

@@ -377,9 +377,10 @@ daemon is to serve them to users who cannot write the store.
   adding, building and substituting paths for its clients, and names
   every path under `/nix/store` wherever the store's files are. `eval`,
   `build` and the profile commands run over [`StoreOps`][ops], a record
-  of what they ask of a store, so a store reached through a daemon could
-  take the local one's place there. `push`, `store gc`, `store delete`
-  and `trust`'s fetches open the store directly.
+  of what they ask of a store. [`src/Nix/Daemon/ClientStore.hs`] gives
+  the same record through a daemon, which no command chooses yet.
+  `push`, `store gc`, `store delete` and `trust`'s fetches open the
+  store directly.
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
 [nova-cache]: https://github.com/Novavero-AI/nova-cache
@@ -398,6 +399,7 @@ daemon is to serve them to users who cannot write the store.
 [`src/Nix/Builder/Sandbox.hs`]: ../../src/Nix/Builder/Sandbox.hs
 [`src/Nix/Builder/Sandbox/Spawn.hs`]: ../../src/Nix/Builder/Sandbox/Spawn.hs
 [`src/Nix/Daemon/`]: ../../src/Nix/Daemon
+[`src/Nix/Daemon/ClientStore.hs`]: ../../src/Nix/Daemon/ClientStore.hs
 [`src/Nix/DependencyGraph.hs`]: ../../src/Nix/DependencyGraph.hs
 [`src/Nix/Develop/Capture.hs`]: ../../src/Nix/Develop/Capture.hs
 [`src/Nix/Develop/Environment.hs`]: ../../src/Nix/Develop/Environment.hs

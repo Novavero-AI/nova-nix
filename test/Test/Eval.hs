@@ -225,8 +225,8 @@ import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, probeCaseSen
 import Nix.Store.DB (dbFileName, metaDirName, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions, storeModificationTime)
-import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries)
-import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, isInStoreText, parseStorePath, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText, windowsStoreDir)
+import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, localQueries)
+import Nix.Store.Path (StoreDir (..), StorePath, badStorePathText, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, isInStoreText, parseStorePath, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base32 as Nix32
@@ -7895,19 +7895,49 @@ data FakeCall
   = FakeQueried !(Set.Set StorePath)
   | FakeAdded
   | FakeBuilt ![(StorePath, Set.Set Text)]
+  | -- | A tree evaluation handed to a store that takes each as it is made.
+    FakeWritten !EvalWrite
+  | -- | A path held before the store was asked about it.
+    FakeHeld !StorePath
   deriving (Eq, Show)
 
 -- | A store holding the paths the predicate admits and what is added to
 -- it, answering every add and build as done and the build's with the stop
--- given, and recording each call.
+-- given, and recording each call.  Evaluation writes its trees in the
+-- store's directory.
 fakeRealiseStore :: (StorePath -> Bool) -> Maybe BuildStop -> IO (StoreOps IO, IO [FakeCall])
-fakeRealiseStore holds stop = do
+fakeRealiseStore = fakeStore FakeWrittenInDirectory
+
+-- | 'fakeRealiseStore' for a store that takes each tree evaluation writes
+-- as it is made, answering it with the path its kind makes, holding that
+-- path from then on and recording the write, and each path it is asked to
+-- hold, among its calls.
+fakeMakingStore :: (StorePath -> Bool) -> IO (StoreOps IO, IO [FakeCall])
+fakeMakingStore holds = fakeStore FakeAddedAsMade holds Nothing
+
+-- | How a fake store takes the trees evaluation writes.
+data FakeWrites = FakeWrittenInDirectory | FakeAddedAsMade
+
+-- | A fake store taking writes as given.
+fakeStore :: FakeWrites -> (StorePath -> Bool) -> Maybe BuildStop -> IO (StoreOps IO, IO [FakeCall])
+fakeStore writes holds stop = do
   calls <- newIORef []
   added <- newIORef Set.empty
   let record call = modifyIORef' calls (call :)
       held path = (holds path ||) . Set.member path <$> readIORef added
       objectPaths objects =
         Set.fromList (Map.keys (eoSources objects) <> mapMaybe (parseStorePath defaultStoreDir) (Map.keys (eoStoreWrites objects) <> Map.keys (eoDerivations objects)))
+      madePath write =
+        let digest = sha256Digest (evalWriteContents write)
+         in case write of
+              TextWrite name refs _ -> Hash.makeTextPath name digest (Set.toList refs)
+              NarWrite name _ -> Hash.makeSourcePath name digest Set.empty
+              FlatWrite name _ -> makeFixedOutputPath name "sha256" FlatIngestion digest
+      takeWrite write = do
+        record (FakeWritten write)
+        case madePath write of
+          Left bad -> pure (Left (badStorePathText bad))
+          Right path -> Right path <$ modifyIORef' added (Set.insert path)
       ops =
         StoreOps
           { soQueries =
@@ -7919,7 +7949,10 @@ fakeRealiseStore holds stop = do
             soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
             soBuild = \requests -> maybe (Right ()) Left stop <$ record (FakeBuilt requests),
             soCheck = \_ -> pure (Right ()),
-            soAddOutLinkRoot = \link _ -> pure (Right link)
+            soAddOutLinkRoot = \link _ -> pure (Right link),
+            soEvalWrites = case writes of
+              FakeWrittenInDirectory -> WrittenInDirectory
+              FakeAddedAsMade -> AddedAsMade (MadeOps {moAdd = takeWrite, moHold = \path -> Right () <$ record (FakeHeld path)})
           }
   pure (ops, reverse <$> readIORef calls)
 
@@ -8314,6 +8347,97 @@ testRealiseContextIO = do
             computedWithoutWriting "builtins.path { path = ./filtered/child; recursive = false; }",
           runTestM "a read-only session computes the path of a filtered copy and writes nothing" $
             computedWithoutWriting "builtins.filterSource (p: t: true) ./filtered",
+          -- A store whose directory evaluation cannot write is handed each
+          -- tree as it is made, and the directory is never made.
+          runTestM "a read-write session over a store that adds as made hands builtins.toFile's text to it with its references, and writes nothing in the store directory" $ do
+            let dir = root </> "made-store"
+                innerPath = Hash.makeTextPath "inner" (sha256Digest "x") []
+                outerText innerSpelled = "refers to " <> TE.encodeUtf8 innerSpelled
+            forceRemoveIfExists dir
+            (ops, calls) <- fakeMakingStore (const False)
+            answer <- evalAt dir (ReadWriteSession ops) "builtins.toFile \"outer\" \"refers to ${builtins.toFile \"inner\" \"x\"}\""
+            asked <- calls
+            made <- Dir.doesPathExist dir
+            pure $ case (innerPath, answer) of
+              (Right inner, Right (VStr bytes _)) ->
+                assertEqual
+                  "writes"
+                  [ FakeWritten (TextWrite "inner" Set.empty "x"),
+                    FakeWritten (TextWrite "outer" (Set.singleton inner) (outerText (storePathToText defaultStoreDir inner)))
+                  ]
+                  asked
+                  `andThen` assertEqual "answer names the outer path" True ("-outer" `BS.isSuffixOf` bytes)
+                  `andThen` assertEqual "store directory made" False made
+              other -> Fail ("expected the inner path and the outer's name, got: " <> T.pack (show other)),
+          runTestM "a read-only session over such a store names a computed write without handing it over" $ do
+            let dir = root </> "named-store"
+            forceRemoveIfExists dir
+            (ops, calls) <- fakeMakingStore (const False)
+            answer <- evalAt dir (readOnlyOver ops) "builtins.toFile \"named\" \"text\""
+            asked <- calls
+            made <- Dir.doesPathExist dir
+            pure $ case answer of
+              Right (VStr bytes _) -> assertEqual "calls" [] asked `andThen` assertEqual "named" True ("-named" `BS.isSuffixOf` bytes) `andThen` assertEqual "store directory made" False made
+              other -> Fail ("expected the computed path, got: " <> T.pack (show other)),
+          runTestM "a write naming paths evaluation has not added adds them first" $ do
+            (ops, calls) <- fakeMakingStore (const False)
+            answer <- evalAt (root </> "added-first-store") (ReadWriteSession ops) "builtins.toFile \"names-a-copy\" \"copy: ${./filtered}\""
+            asked <- calls
+            pure $ case (answer, asked) of
+              (Right _, [FakeAdded, FakeWritten (TextWrite "names-a-copy" refs _)])
+                | Set.size refs == 1 -> Pass
+              other -> Fail ("expected the add and then a write naming the copy, got: " <> T.pack (show other)),
+          runTestM "a store that answers another path than evaluation computed, or refuses a write, fails the evaluation in its own words" $ do
+            (ops, _) <- fakeMakingStore (const False)
+            let other = StorePath (T.replicate 32 "b") "other"
+                answering reply = ReadWriteSession ops {soEvalWrites = AddedAsMade (MadeOps {moAdd = \_ -> pure reply, moHold = \_ -> pure (Right ())})}
+                source = "builtins.toFile \"named\" \"text\""
+                dir = root </> "refusing-store"
+            differing <- evalAt dir (answering (Right other)) source
+            refusing <- evalAt dir (answering (Left "the store refuses this tree")) source
+            pure $ case Hash.makeTextPath "named" (sha256Digest "text") [] of
+              Left bad -> Fail (badStorePathText bad)
+              Right computed ->
+                assertEqual
+                  "differing"
+                  (Left ("the store added '" <> storePathToText defaultStoreDir other <> "' where '" <> storePathToText defaultStoreDir computed <> "' was computed"))
+                  (either (Left . failureMessage) Right differing)
+                  `andThen` assertEqual "refusing" (Left "the store refuses this tree") (either (Left . failureMessage) Right refusing),
+          runTestM "a read-only session over a store that adds as made hands a fetcher's result to it as a file, and writes nothing in the store directory" $ do
+            let dir = root </> "fetching-made-store"
+            forceRemoveIfExists dir
+            (ops, calls) <- fakeMakingStore (const False)
+            answer <- evalAt dir (readOnlyOver ops) ("builtins.fetchurl " <> nixString (fileUrl fetchedFile))
+            asked <- calls
+            made <- Dir.doesPathExist dir
+            pure $ case answer of
+              Right _ ->
+                assertEqual "writes handed over" [FlatWrite "fetched.txt" "fetched bytes\n"] [write | FakeWritten write <- asked]
+                  `andThen` assertEqual "store directory made" False made
+              Left failure -> Fail ("expected the fetch to succeed, got: " <> failureMessage failure),
+          runTestM "a cached fetch in such a store is adopted when the store holds it, asked of the store and not of the disk" $ do
+            let dir = root </> "adopting-store"
+                fetched = StorePath (T.replicate 32 "a") "fetched"
+                fetchedText = storePathToText defaultStoreDir fetched
+                adopting holds = do
+                  (ops, calls) <- fakeMakingStore holds
+                  st <- newEvalStateWith testLogger unrestrictedPolicy [] (ReadWriteSession ops) (StoreDir dir) root
+                  adopted <- runEvalIO st (EvalTypes.adoptStorePath fetchedText)
+                  added <- readIORef (esAdded st)
+                  asked <- calls
+                  pure (adopted, added, asked)
+            forceRemoveIfExists dir
+            (heldAnswer, heldAdded, heldAsked) <- adopting (== fetched)
+            held <- Dir.doesPathExist dir
+            -- A tree on disk where the directory is does not count: the
+            -- store is the one that says what it holds.
+            createDirectoryIfMissing True dir
+            BS.writeFile (storePathToFilePath (StoreDir dir) fetched) "on disk"
+            (missingAnswer, missingAdded, missingAsked) <- adopting (const False)
+            pure $
+              assertEqual "held, rooted before it was asked about" (Right True, Set.singleton fetchedText, [FakeHeld fetched, FakeQueried (Set.singleton fetched)]) (heldAnswer, heldAdded, heldAsked)
+                `andThen` assertEqual "directory made for a held path" False held
+                `andThen` assertEqual "not held" (Right False, Set.empty, [FakeHeld fetched, FakeQueried (Set.singleton fetched)]) (missingAnswer, missingAdded, missingAsked),
           -- Upstream's fetchers add what they fetch in any mode (fetch in
           -- fetchTree.cc at 2.24.9).
           runTestM "a read-only session writes what a fetcher fetches" $ do
