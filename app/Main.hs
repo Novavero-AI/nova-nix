@@ -45,7 +45,7 @@ import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, help
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Connection (ServerConfig (..))
-import Nix.Daemon.Listen (DaemonOptions (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, daemonUnavailable, openListener, serveListener)
+import Nix.Daemon.Listen (DaemonOptions (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, openListener, serveListener)
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWithPath, latestVersionNumber)
 import Nix.DependencyGraph (DepNode (..), buildDepGraph)
@@ -1417,13 +1417,16 @@ storeGcCommand storeDir printRoots = do
 -- The daemon
 -- ---------------------------------------------------------------------------
 
--- | Serve the store over the daemon's socket until the process is
--- stopped, holding it open all the while.  A store upstream Nix's
--- database also manages is refused first, since the daemon serves the
--- store in upstream's daemon's place.
+-- | Serve the store over the daemon's socket, or on Windows its named
+-- pipe, until the process is stopped, holding it open all the while.  A
+-- store upstream Nix's database also manages is refused first, since the
+-- daemon serves the store in upstream's daemon's place.  Paths go over
+-- the wire under @\/nix\/store@, the directory every store path is
+-- computed under, wherever the store's files are, as upstream's daemon
+-- names the paths of a store whose files are elsewhere by its logical
+-- directory.
 daemonCommand :: NixConfig -> StoreDir -> TrustOverride -> Maybe String -> IO ()
 daemonCommand config storeDir trust socketPathArg = do
-  mapM_ (failWith . ("daemon: " <>)) daemonUnavailable
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon: " <>))
   socketPath <- maybe daemonSocketPath socketPathBytes socketPathArg
   auth <- authSettingsFor config
@@ -1433,7 +1436,7 @@ daemonCommand config storeDir trust socketPathArg = do
     served <- newServedStore defaults store
     let server =
           ServerConfig
-            { scStoreDir = stDir store,
+            { scStoreDir = defaultStoreDir,
               scVersion = Version latestVersionNumber (Set.singleton featureRealisationWithPath),
               scNixVersion = BC.pack versionLine,
               scVerbosity = daemonVerbosity,

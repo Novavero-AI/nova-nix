@@ -156,16 +156,22 @@ nova-nix another directory with `--store`. A build in a store other than
 so the output differs from upstream's at the same store path.
 
 Each `nova-nix` command opens the store itself, so whoever builds needs write
-access to the store directory. On Linux and macOS, `nova-nix daemon` serves the
-store to other users' clients over a Unix socket, as `nix daemon` does, in
-upstream Nix's protocol: it answers their queries of the store, keeps their
-roots, adds the derivations, sources and paths that clients of protocol 1.25
-or later send, and builds and substitutes what the store's derivations name.
-A path that a client it does not trust copies in must be content-addressed or
-signed by a trusted key, one in `trusted-public-keys` or the public key of one
-in `secret-key-files`, unless `require-sigs` is off. `trusted-public-keys` is
-empty unless nix.conf sets it, where upstream's default holds the key of
-cache.nixos.org.
+access to the store directory. `nova-nix daemon` serves the store to other
+users' clients over a Unix socket, as `nix daemon` does, or on Windows over the
+named pipe `\\.\pipe\nova-nix-daemon`, in upstream Nix's protocol, naming every
+path under `/nix/store` wherever the store's files are: it answers their
+queries of the store, keeps their roots, adds the derivations, sources and
+paths that clients of protocol 1.25 or later send, and builds and substitutes
+what the store's derivations name. A path that a client it does not trust
+copies in must be content-addressed or signed by a trusted key, one in
+`trusted-public-keys` or the public key of one in `secret-key-files`, unless
+`require-sigs` is off. `trusted-public-keys` is empty unless nix.conf sets it,
+where upstream's default holds the key of cache.nixos.org. On Windows the
+daemon knows a client by its account, so `trusted-users` and `allowed-users`
+name accounts as Windows does, `NAME` for an account of the machine,
+`DOMAIN\NAME` for another, a group as `@NAME`, or any of them by its SID, which
+an account whose name holds a space needs; `trusted-users` defaults there to
+the machine's administrators.
 
 **Windows.** The store is `C:\nix\store`. The installer creates `C:\nix` so
 that only you, SYSTEM and Administrators can change it, and nova-nix creates a

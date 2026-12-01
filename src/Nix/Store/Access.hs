@@ -134,11 +134,19 @@ module Nix.Store.Access
     sidText,
     accessSddl,
     validPathSddl,
+
+    -- * Well-known accounts
+    localSystemSid,
+    administratorsSid,
+    serviceSid,
+    novaNixServiceSid,
   )
 where
 
 import Control.Monad (guard)
+import qualified Crypto.Hash as CH
 import Data.Bits (complement, shiftL, (.&.), (.|.))
+import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isDigit, isHexDigit)
@@ -146,6 +154,7 @@ import Data.Foldable (toList)
 import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Read as TR
 import Data.Word (Word16, Word32, Word8)
 import Numeric (showHex)
@@ -960,6 +969,38 @@ readAndExecute = 0x1200A9
 -- | SYSTEM, the installer's @LocalSystemSid@.
 localSystemSid :: Sid
 localSystemSid = Sid "S-1-5-18"
+
+-- | The SID of the virtual account a service of this name runs as,
+-- @NT SERVICE\\NAME@.  Windows derives it from the name alone: the name
+-- in upper case, as UTF-16, is hashed with SHA-1, and each of the five
+-- 4-byte groups of the digest, as a little-endian unsigned integer, is a
+-- subauthority of @S-1-5-80@.  It is known before the service is
+-- installed, though Windows resolves the name only once it is.  The
+-- upper-casing is that of ASCII names, which services have.
+serviceSid :: Text -> Sid
+serviceSid name = Sid (serviceSidPrefix <> T.intercalate "-" (map (T.pack . show) subauthorities))
+  where
+    digest = BA.convert (CH.hash (TE.encodeUtf16LE (T.toUpper name)) :: CH.Digest CH.SHA1) :: ByteString
+    subauthorities = [littleEndian (BS.take subauthorityBytes (BS.drop (index * subauthorityBytes) digest)) | index <- [0 .. serviceSidSubAuthorities - 1]]
+
+-- | An unsigned integer from its bytes, the least significant first.
+littleEndian :: ByteString -> Word32
+littleEndian = BS.foldr' (\byte acc -> acc `shiftL` bitsPerByte .|. fromIntegral byte) 0
+  where
+    bitsPerByte = 8
+
+-- | What a service's SID starts with, and how many subauthorities follow.
+serviceSidPrefix :: Text
+serviceSidPrefix = "S-1-5-80-"
+
+serviceSidSubAuthorities, subauthorityBytes :: Int
+serviceSidSubAuthorities = 5
+subauthorityBytes = 4
+
+-- | The virtual account @NT SERVICE\\nova-nix@, which the Windows service
+-- the daemon is to run as will run as.
+novaNixServiceSid :: Sid
+novaNixServiceSid = serviceSid "nova-nix"
 
 -- | The local Administrators group, the installer's
 -- @BuiltinAdministratorsSid@.

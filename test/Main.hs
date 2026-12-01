@@ -21,6 +21,7 @@ import Test.CData (arenaGuardChild, arenaGuardChildFlag, testArenaGuard, testByt
 import Test.Cli (cliJsonPath, testBuildCoresCLI, testBuildUmaskCLI, testCheckCLI, testCliReference, testClosedStdoutCLI, testConfigBytesCLI, testDevelopCLI, testE2E, testEvalPolicyCLI, testExecWrapperCLI, testFetchRetryCLI, testImportFromDerivationCLI, testKeyCLI, testNixConfig, testNixConfigHomeCLI, testOutLinkCLI, testProfileCLI, testResultPrinterCLI, testSandboxSessionsCLI, testSubstituterListingsCLI, testTargetArgsCLI, testTerminationCLI, testTrustCLI, testUncaughtIOFailureCLI, writeCliJsonFlag)
 import Test.Daemon (testDaemonAdds, testDaemonAuth, testDaemonBuilds, testDaemonFixtures, testDaemonProtocol, testDaemonServer, testDaemonSocketIO, testDaemonWire)
 import Test.DaemonClient (testDaemonClient, testDaemonClientIO)
+import Test.DaemonPipe (daemonPipeAccounts, daemonPipeAccountsFlag, testDaemonPipe, testDaemonPipeIO)
 import Test.Derivation (testBatchG, testDerivation, testDerivationWrapper, testDevelopCapture, testDevelopEnvironment, testDevelopShell, testFromATerm, testInputAddressed, testStructuredAttrs)
 import Test.Eval (arenaCycleChild, arenaCycleChildFlag, failureChild, failureChildFlag, internOrderChild, internOrderChildFlag, namesOnlyChild, namesOnlyChildFlag, startupSymbolsChild, startupSymbolsChildFlag, testAbsolutePathStrings, testAllocSites, testAttrNameContext, testAttrPath, testBatch1, testBatch2, testBatch3, testBatch4, testBatch5, testBatch6, testBatch7, testBatchA, testBatchAIO, testBatchB, testBatchC, testBatchCIO, testBatchD, testBatchE, testBatchEIO, testBatchF, testBatchH, testBlackhole, testBlackholeRecoveryIO, testBuilderInterningIO, testBuiltinArgumentOrder, testByteStringSemantics, testByteStringSemanticsIO, testCallDepth, testCallErrorsIO, testCensus, testClassIFollowups, testClassIFollowupsIO, testCoercionErrors, testContextHelpers, testContextPropagation, testDeepContextClosureIO, testDeepForceOrderIO, testDerivationFields, testDerivationPathFieldsIO, testDerivationTraceIO, testDrivelessPathsIO, testDrvContext, testDynamicAttrInterningIO, testEmptyHashIO, testEnvLayout, testEnvironmentBytes, testErrorContext, testErrorContextIO, testEvalArithmetic, testEvalAttrs, testEvalBuiltins, testEvalComparison, testEvalErrors, testEvalFidelity, testEvalHigherOrder, testEvalIfAssert, testEvalLambda, testEvalLet, testEvalLists, testEvalLiterals, testEvalLogic, testEvalPolicyIO, testEvalPolicyRules, testEvalRecAttrs, testEvalStrings, testEvalVariables, testEvalWith, testFetchCache, testFetchGitPins, testFetchGitShallow, testFetchGitTransport, testFetchRetryIO, testFirstArgumentOrderIO, testFixedOutputHash, testFrameKnots, testFromTOML, testImportIO, testImportPure, testInStoreCopyIO, testInterpolatedSymlinkIO, testListCoercion, testListToAttrsTraceIO, testOutPathCoercion, testOutputHashMode, testParseOrderInterningIO, testPathArguments, testPathArgumentsIO, testPathFilterIO, testPathInterp, testPathMethodIO, testPathSymlinkIO, testPhase4, testPhase4IO, testPlainStringContext, testPlainStringContextIO, testReadDirUntypedEntriesIO, testRealiseContext, testRealiseContextIO, testRegionCensus, testRegionCollector, testRepeatedValues, testResultPrinter, testScratchDirs, testSelectInterningIO, testSharedEmptySet, testSharedVariableCellsIO, testSourceErrorMessage, testSourceReadErrorsIO, testStartupSymbolsIO, testStorePathLinksIO, testStringContext, testStringSharing, testStringsOffSymbolsIO, testTargetArgs, testToJSONPathIO, testTraceVerboseOff, testUnsafeGetAttrPos, testUpdateChains, testUpstreamConformance, testValuePrinter, testWalkPathRules)
 import Test.Exceptions (testInterruptsPropagate)
@@ -58,6 +59,7 @@ main = do
     [flag] | flag == sessionChildFlag -> sessionChild
     [flag] | flag == writeCliJsonFlag -> BS.writeFile cliJsonPath Ref.referenceJson
     flag : rest | flag == windowsSandboxInstallFlag -> windowsSandboxInstall rest
+    flag : rest | flag == daemonPipeAccountsFlag -> daemonPipeAccounts rest
     flag : rest | flag == windowsSandboxServiceFlag -> windowsSandboxService rest
     flag : rest | flag == windowsSandboxAccountsFlag -> windowsSandboxAccounts rest
     flag : rest | flag == buildUsersRootFlag -> buildUsersRootChild rest
@@ -319,6 +321,8 @@ runSuite = do
           testDaemonServer,
           testDaemonAuth,
           testDaemonSocketIO,
+          testDaemonPipe,
+          testDaemonPipeIO,
           testDaemonBuilds,
           testDaemonAdds,
           testDaemonClient,
