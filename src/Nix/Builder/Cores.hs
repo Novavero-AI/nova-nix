@@ -1,9 +1,9 @@
 {-# LANGUAGE CPP #-}
 
 -- | The default of upstream's @cores@ setting, which a builder's
--- @NIX_BUILD_CORES@ carries when no source sets it: the CPU limit of the
--- process's cgroup on Linux, otherwise the machine's hardware threads
--- (@Settings::getDefaultCores@ in globals.cc).
+-- @NIX_BUILD_CORES@ carries when no source sets it or a source sets it
+-- to 0: the CPU limit of the process's cgroup on Linux, otherwise the
+-- machine's hardware threads, as upstream's default is.
 --
 -- The limit is upstream's @getMaxCPU@ in current-process.cc: the
 -- @cpu.max@ of the process's cgroup v2 group, under the first @cgroup2@

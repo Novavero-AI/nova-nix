@@ -187,9 +187,9 @@ data NixConfig = NixConfig
     -- whatever its @allowSubstitutes@ attribute says.
     ncAlwaysAllowSubstitutes :: !Bool,
     -- | Upstream's @cores@, what a builder's @NIX_BUILD_CORES@ says, when
-    -- a source sets it.  Its default is the machine's
-    -- ("Nix.Builder.Cores"), which only IO can find, so unset is
-    -- 'Nothing' rather than a number.
+    -- a source sets it.  Its default, which a 0 gives as well, is the
+    -- machine's ("Nix.Builder.Cores"), which only IO can find, so unset
+    -- is 'Nothing' rather than a number.
     ncCores :: !(Maybe Word32),
     -- | Upstream's @max-call-depth@: how many function calls may be
     -- active around a new one before evaluation refuses it.
