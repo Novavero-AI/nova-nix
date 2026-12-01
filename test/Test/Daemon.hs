@@ -2235,7 +2235,15 @@ testDaemonBuilds = do
         runTest "a connection's download-attempts sets how many times each of its downloads is tried, upstream's number when it sets none" $
           let attempts config = frpAttempts (bcFetchRetry (settingsBuildConfig testDefaults config defaultStoreDir))
            in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
-                `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2})
+                `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2}),
+        runTest "a client's cores of 0 replaces the daemon's own count, so a build takes the machine's default as upstream's does, and a count it sends is the build's" $
+          let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncCores = Just 6} Nothing
+              client cores = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True cores True Map.empty
+              buildCores cores =
+                let (applied, _) = Ops.applyClientSettings Proto.Trusted (client cores) current
+                 in bcCores (settingsBuildConfig testDefaults {mdCores = 5} (Ops.connConfig applied) defaultStoreDir)
+           in assertEqual "unset" 5 (buildCores Ops.unsetCores)
+                `andThen` assertEqual "set" 3 (buildCores 3)
       ]
   shell <- findTestShell
   served <-

@@ -163,7 +163,7 @@ import Nix.Push.Directory (ed25519SeedBytes)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), Store (..), closeStore, deleteStorePathRaw, materializeEvalSources, materializeEvalStoreWrites, openStore, storeEntryName)
 import Nix.Store.Metadata (storeModificationTime)
-import Nix.Store.Ops (StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
+import Nix.Store.Ops (EvalWrites (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Substituter as Subst
@@ -514,7 +514,8 @@ eachOpening config =
       soAddSourceTree = \name refs entry -> withLocalStore testLogger config (\ops -> soAddSourceTree ops name refs entry),
       soBuild = \requests -> withLocalStore testLogger config (`soBuild` requests),
       soCheck = \drvPath -> withLocalStore testLogger config (`soCheck` drvPath),
-      soAddOutLinkRoot = \link path -> withLocalStore testLogger config (\ops -> soAddOutLinkRoot ops link path)
+      soAddOutLinkRoot = \link path -> withLocalStore testLogger config (\ops -> soAddOutLinkRoot ops link path),
+      soEvalWrites = WrittenInDirectory
     }
 
 -- | IO eval of a derivation expression to the 'Derivation' the session
@@ -1153,7 +1154,8 @@ unexpectedOps =
       soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
       soBuild = \requests -> pure (Left (BuildStop ("a build no test asked for: " <> T.pack (show requests)) 1)),
       soCheck = \_ -> pure (Left (BuildStop "a check no test asked for" 1)),
-      soAddOutLinkRoot = \_ _ -> pure (Left "a root no test asked for")
+      soAddOutLinkRoot = \_ _ -> pure (Left "a root no test asked for"),
+      soEvalWrites = WrittenInDirectory
     }
 
 -- ---------------------------------------------------------------------------

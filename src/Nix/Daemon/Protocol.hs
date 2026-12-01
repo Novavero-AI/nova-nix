@@ -32,6 +32,7 @@ module Nix.Daemon.Protocol
     minimumVersionNumber,
     featureRealisationWithPath,
     featureDeleteDeadSpecificReferrers,
+    featureDisableSetOptions,
     getVersionNumber,
     putVersionNumber,
     getFeatures,
@@ -249,6 +250,12 @@ featureRealisationWithPath = Feature "realisation-with-path-not-hash"
 -- collection of the dead limited to some paths cannot be asked for.
 featureDeleteDeadSpecificReferrers :: Feature
 featureDeleteDeadSpecificReferrers = Feature "delete-dead-specific-referrers"
+
+-- | The client sends no settings after the handshake, so the connection
+-- keeps the ones the daemon began it with.  Upstream's daemon grants it
+-- only on the connections it serves to a build that runs Nix recursively.
+featureDisableSetOptions :: Feature
+featureDisableSetOptions = Feature "disable-set-options"
 
 -- | Whether a version's number is at least the given one.
 atLeast :: Version -> VersionNumber -> Bool

@@ -40,6 +40,7 @@ module Nix.Fetch.Url
 
     -- * Encoding
     percentEncode,
+    encodeUrlPath,
     percentDecode,
     decodeQuery,
     encodeQuery,

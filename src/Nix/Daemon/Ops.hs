@@ -47,6 +47,7 @@ module Nix.Daemon.Ops
 
     -- * Client settings
     ClientSettings (..),
+    unsetCores,
     getClientSettings,
     putClientSettings,
     ConnectionSettings (..),
@@ -614,6 +615,8 @@ data ClientSettings = ClientSettings
     csMaxBuildJobs :: !Word32,
     csMaxSilentTime :: !Word32,
     csVerboseBuild :: !Bool,
+    -- | The cores a builder may use, 'unsetCores' for the machine's own
+    -- default.
     csBuildCores :: !Word32,
     csUseSubstitutes :: !Bool,
     -- | Other settings by name, the first a name is sent with winning, as
@@ -621,6 +624,12 @@ data ClientSettings = ClientSettings
     csOverrides :: !(Map ByteString ByteString)
   }
   deriving (Eq, Show)
+
+-- | The cores setting where nothing sets it: upstream's @cores@ defaults to
+-- 0, which its builder reads as the default count of the machine it runs
+-- on.
+unsetCores :: Word32
+unsetCores = 0
 
 -- | Upstream's loudest verbosity (@lvlVomit@).
 loudestVerbosity :: Word32
@@ -707,10 +716,13 @@ data ConnectionSettings = ConnectionSettings
 -- warning-level line carries.
 --
 -- The client's verbosity, keep-failed, fallback and cores apply
--- whatever its trust.  Then each other setting, in name order: an
--- obsolete one is ignored, as are experimental features (nova-nix knows
--- none, so a client's list always reads as the daemon's own, and
--- upstream's note that it differs never fires), and @plugin-files@ is
+-- whatever its trust.  Cores of 'unsetCores' leave the daemon's
+-- configuration without a count, so a build takes the default of the
+-- machine it runs on, as upstream's builder takes its default for 0
+-- whatever the daemon's own @cores@ says.  Then each other setting, in
+-- name order: an obsolete one is ignored, as are experimental features
+-- (nova-nix knows none, so a client's list always reads as the daemon's
+-- own, and upstream's note that it differs never fires), and @plugin-files@ is
 -- ignored with upstream's warning.  A trusted client's setting applies as
 -- a @nix.conf@ line would ('applyAssignment'), one nova-nix does not
 -- model being ignored as upstream ignores an unknown one; so does an
@@ -738,7 +750,7 @@ applyClientSettings trust client current =
       (connConfig current)
         { ncKeepFailed = csKeepFailed client,
           ncFallback = csTryFallback client,
-          ncCores = Just (csBuildCores client)
+          ncCores = if csBuildCores client == unsetCores then Nothing else Just (csBuildCores client)
         }
     (configured, warnings) = foldl' override (fixed, []) (Map.toAscList (csOverrides client))
     override (config, said) (name, value)

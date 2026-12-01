@@ -3,9 +3,12 @@
 
 -- | The store a command works against, as a record of its operations:
 -- what it holds, adding what an evaluation wrote, adding a tree by its
--- content, building, checking, and rooting an out-link.  A command runs over the record rather than an open
--- t'Nix.Store.Handle.Store', so it runs as well over a store reached some
--- other way, and over a fake one in tests, in the pattern of
+-- content, building, checking, and rooting an out-link, and whether
+-- evaluation writes its trees in the store's directory or hands each to
+-- the store ('EvalWrites').  A command runs over the record rather than
+-- an open t'Nix.Store.Handle.Store', so it runs as well over a store
+-- reached some other way ("Nix.Daemon.ClientStore" reaches one through a
+-- daemon), and over a fake one in tests, in the pattern of
 -- "Nix.Realise"'s 'Nix.Realise.RealiseEffects'.
 --
 -- 'withLocalStore' gives the operations of the store in a directory,
@@ -26,6 +29,11 @@ module Nix.Store.Ops
     StoreOps (..),
     EvalObjects (..),
     nothingToAdd,
+    EvalWrites (..),
+    MadeOps (..),
+    EvalWrite (..),
+    evalWriteContents,
+    madeAnotherPath,
     BuildStop (..),
     stopReported,
 
@@ -39,7 +47,7 @@ module Nix.Store.Ops
 where
 
 import Control.Concurrent.MVar (modifyMVarMasked, newMVar, swapMVar)
-import Control.Exception (bracket)
+import Control.Exception (bracket, catch, displayException)
 import Control.Monad (filterM)
 import Data.ByteString (ByteString)
 import Data.Map.Strict (Map)
@@ -48,11 +56,12 @@ import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as T
 import Nix.Builder (BuildConfig (..), BuildStop (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
 import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
 import Nix.Store.Access (checkStateDirectory)
-import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, parseStorePath, storePathToFilePath)
+import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import qualified NovaCache.NAR as NAR
 import System.Directory (doesFileExist)
@@ -78,13 +87,25 @@ data StoreOps m = StoreOps
     -- operations below, so a store that is not there yet is made by the
     -- first question.
     soQueries :: !(StoreQueries m),
-    -- | Add what an evaluation wrote or named, references first: its
-    -- sources, then the trees it wrote, each passed over when it is
-    -- valid, then every derivation it recorded, written unless its file
-    -- already holds those bytes and registered again whether or not it
-    -- was valid.  A store that refuses the add says why before anything
-    -- is written; an add of nothing asks nothing of the store and so
-    -- refuses nothing.
+    -- | Add what an evaluation wrote or named, references first.  An add
+    -- of nothing asks nothing of the store and so refuses nothing.
+    --
+    -- The local store ('withLocalStore') adds the sources, then the trees
+    -- evaluation wrote, each passed over when it is valid, then every
+    -- derivation, written unless its file already holds those bytes and
+    -- registered again whether or not it was valid.  It says why it
+    -- refuses before anything is written.  A source whose tree cannot be
+    -- read is answered with the words of the access that failed, and what
+    -- was added before it stays added.
+    --
+    -- A store reached through a daemon ("Nix.Daemon.ClientStore") has the
+    -- trees evaluation wrote already, having taken each as it was made
+    -- ('AddedAsMade'), and passes over 'eoStoreWrites'.  It sends each
+    -- source it does not hold, then each derivation it does not hold,
+    -- after every derivation and source it refers to, and stops at the
+    -- first the daemon refuses or whose tree cannot be read, so what was
+    -- sent before stays added.  A derivation the daemon holds is not sent
+    -- again.
     soAddEvalObjects :: !(EvalObjects -> m (Either Text ())),
     -- | Add a tree, given as its NAR, as the path the NAR's SHA-256, a
     -- name and the store paths it references make, answering the path,
@@ -98,7 +119,9 @@ data StoreOps m = StoreOps
     soCheck :: !(StorePath -> m (Either BuildStop ())),
     -- | Link a path to a store path and register the link as a root,
     -- answering the link as the root records it, or why it was refused.
-    soAddOutLinkRoot :: !(FilePath -> StorePath -> m (Either Text FilePath))
+    soAddOutLinkRoot :: !(FilePath -> StorePath -> m (Either Text FilePath)),
+    -- | How the trees an evaluation writes reach this store.
+    soEvalWrites :: !(EvalWrites m)
   }
 
 -- | What an evaluation named or wrote in the store without registering
@@ -110,12 +133,62 @@ data EvalObjects = EvalObjects
     eoSources :: !(Map StorePath Text),
     -- | Each tree evaluation wrote, by its store path, with its
     -- references and the way its path was named
-    -- ('Nix.Store.materializeEvalStoreWrites').
+    -- ('Nix.Store.materializeEvalStoreWrites').  Evaluation records the
+    -- ones an 'AddedAsMade' store took as they were made too, so they may
+    -- be here, and such a store passes over them.
     eoStoreWrites :: !(Map Text ([StorePath], StoreWriteMode)),
     -- | Each derivation's ATerm, by its store path
     -- ('Nix.Store.writeDrvClosure').
     eoDerivations :: !(Map Text ByteString)
   }
+
+-- | How the trees an evaluation writes reach a store.
+data EvalWrites m
+  = -- | Evaluation writes each tree into the store's directory as it makes
+    -- it, and 'soAddEvalObjects' registers it later.
+    WrittenInDirectory
+  | -- | Evaluation hands each tree to the store as it makes it, for a
+    -- store whose directory evaluation cannot write, and writes nothing
+    -- itself.  Such a store passes over 'eoStoreWrites' in
+    -- 'soAddEvalObjects', having taken each already.
+    AddedAsMade !(MadeOps m)
+
+-- | What a store that takes each tree as it is made gives evaluation.
+data MadeOps m = MadeOps
+  { -- | Add a tree and answer the path it made, which must be the one
+    -- evaluation computed for it, or why the store refused.
+    moAdd :: !(EvalWrite -> m (Either Text StorePath)),
+    -- | Keep a path from collection, or say why it cannot.  Evaluation
+    -- holds a path before it asks whether the store has it and relies on
+    -- the answer without adding the path itself.  A store reached through
+    -- a daemon holds it for the connection that took the request, so a
+    -- connection that breaks and is replaced no longer holds it.
+    moHold :: !(StorePath -> m (Either Text ()))
+  }
+
+-- | A tree evaluation made, as a store adds it.  Only a text refers to
+-- other paths.
+data EvalWrite
+  = -- | A text, by name, with the paths it refers to and its bytes:
+    -- 'Nix.Store.Path.WriteText'.
+    TextWrite !Text !(Set StorePath) !ByteString
+  | -- | A file, by name and bytes: 'Nix.Store.Path.WriteFlat'.
+    FlatWrite !Text !ByteString
+  | -- | A tree, by name and NAR: 'Nix.Store.Path.WriteRecursive'.
+    NarWrite !Text !ByteString
+  deriving (Eq, Show)
+
+-- | The bytes a tree is made from: a text's or a file's, or the NAR.
+evalWriteContents :: EvalWrite -> ByteString
+evalWriteContents = \case
+  TextWrite _ _ contents -> contents
+  FlatWrite _ contents -> contents
+  NarWrite _ contents -> contents
+
+-- | What is said of a store that makes another path than the one computed
+-- for an object, given the one made and the one computed.
+madeAnotherPath :: StorePath -> StorePath -> Text
+madeAnotherPath made computed = "the store added '" <> storePathToText defaultStoreDir made <> "' where '" <> storePathToText defaultStoreDir computed <> "' was computed"
 
 -- ---------------------------------------------------------------------------
 -- The local store
@@ -135,8 +208,9 @@ data EvalObjects = EvalObjects
 -- make this store's database there ("Nix.Store.Upstream").  Under
 -- 'RefuseSubstitution' a build there opens nothing and refuses only what
 -- it would build ('realiseWithoutWriting'), so a substitution is refused
--- in upstream's read-only words first.  An add's other failures
--- are those of 'Nix.Store.materializeEvalSources',
+-- in upstream's read-only words first.  An add answers a source whose
+-- tree cannot be read with the words of the access that failed, and its
+-- other failures are those of 'Nix.Store.materializeEvalSources',
 -- 'Nix.Store.materializeEvalStoreWrites' and 'Nix.Store.writeDrvClosure',
 -- which throw.
 withLocalStore :: Logger -> BuildConfig -> (StoreOps IO -> IO a) -> IO a
@@ -150,7 +224,7 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
           soAddEvalObjects = \objects ->
             if nothingToAdd objects
               then pure (Right ())
-              else refusing >>= maybe (Right <$> (useStore >>= (`addEvalObjects` objects))) (pure . Left),
+              else refusing >>= maybe (unreadableRefused (useStore >>= (`addEvalObjects` objects))) (pure . Left),
           soAddSourceTree = \name refs entry -> refusing >>= maybe (useStore >>= \store -> addSourceTree store name refs entry) (pure . Left),
           soBuild = \requests ->
             refusing >>= \case
@@ -159,7 +233,8 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
                 SubstituteFromCaches -> pure (Left (BuildStop reason 1))
                 RefuseSubstitution -> realiseWithoutWriting logger config (heldIn (localQueries dir)) reason requests,
           soCheck = \drvPath -> building (\store -> checkStored config store drvPath),
-          soAddOutLinkRoot = \link path -> useStore >>= \store -> addOutLinkRoot store link path
+          soAddOutLinkRoot = \link path -> useStore >>= \store -> addOutLinkRoot store link path,
+          soEvalWrites = WrittenInDirectory
         }
       where
         building run = refusing >>= maybe (useStore >>= run) (pure . Left . (`BuildStop` 1))
@@ -217,6 +292,14 @@ queriesOf rawDir withDatabase =
 -- derivation.
 nothingToAdd :: EvalObjects -> Bool
 nothingToAdd objects = Map.null (eoSources objects) && Map.null (eoStoreWrites objects) && Map.null (eoDerivations objects)
+
+-- | An add of objects answered, a source whose tree cannot be read
+-- ('NAR.NarWalkError') being the failed access's words rather than an
+-- exception, as a store reached through a daemon answers it.  What was
+-- added before it stays added.  Any other failure of the add still
+-- throws.
+unreadableRefused :: IO () -> IO (Either Text ())
+unreadableRefused add = (Right <$> add) `catch` (\err -> pure (Left (T.pack (displayException (err :: NAR.NarWalkError)))))
 
 -- | Add an evaluation's objects to an open store, references first.
 addEvalObjects :: Store -> EvalObjects -> IO ()

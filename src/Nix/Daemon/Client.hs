@@ -1,5 +1,6 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | A client of a daemon that speaks upstream's worker protocol, as
 -- upstream's remote store is one: the handshake as the client, then each
@@ -17,6 +18,13 @@
 -- daemon's messages are given to ('loggerReport' reports them as
 -- upstream's simple logger does).
 --
+-- A session need not run in one call.  'openSession' makes the handshake
+-- and answers a t'ClientSession', which 'continueSession' runs steps
+-- over, any number of times, one call after another: the bytes the daemon
+-- sent that a step did not read stay with the session, and each call is
+-- given the transport and the report afresh.  'runClient' is the two
+-- together for a session that runs in one call.
+--
 -- == Failures
 --
 -- An operation the daemon fails is a 'DaemonFailed', which 'attempt'
@@ -29,10 +37,13 @@
 -- == Uploads
 --
 -- An upload is framed, as from the versions every daemon serving it
--- frames it.  The client sends the whole upload before it reads the
--- daemon's messages, which upstream's client reads on a thread of their
--- own while it sends; a transport that cannot hold what the daemon says
--- while an upload is under way is to read it concurrently.
+-- frames it.  The daemon's messages are read on a thread of their own
+-- while the frames are written, so a daemon that says more during an add
+-- than the connection holds does not stall the upload, whatever the
+-- transport.  An exception of the transport, or of the chunk source (a
+-- file that cannot be read), stops the reading and goes up out of the
+-- operation, and the session is not to be used again, its framed stream
+-- being cut short.  An upload runs in 'IO', which the threads need.
 --
 -- == Which store
 --
@@ -45,6 +56,9 @@ module Nix.Daemon.Client
     ClientT,
     ClientFailure (..),
     runClient,
+    ClientSession,
+    openSession,
+    continueSession,
     attempt,
     agreedVersion,
     daemonInfo,
@@ -81,10 +95,14 @@ module Nix.Daemon.Client
   )
 where
 
+import Control.Concurrent (forkIOWithUnmask, killThread)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
+import Control.Exception (SomeException, mask, onException, throwIO, try)
 import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT, MonadError, catchError, runExceptT, throwError)
 import Control.Monad.Reader (MonadReader, ReaderT, asks, runReaderT)
-import Control.Monad.State.Strict (MonadState, StateT, evalStateT, gets, modify')
+import qualified Control.Monad.Reader as Reader
+import Control.Monad.State.Strict (MonadState, StateT, get, gets, modify', put, runStateT)
 import Control.Monad.Trans (lift)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -99,6 +117,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Connection (Transport (..))
+import Nix.Daemon.Dial (connectFailureText)
 import Nix.Daemon.Ops (AddToStoreRequest, CheckSigs, ClientSettings, Repair, Request (..), Substitute, buildResultsSince, outputMapSince, putRequest, queryMissingSince)
 import Nix.Daemon.Protocol
   ( Activity (..),
@@ -117,6 +136,7 @@ import Nix.Daemon.Protocol
     Version (..),
     VersionNumber (..),
     featureDeleteDeadSpecificReferrers,
+    featureDisableSetOptions,
     featureRealisationWithPath,
     getFeatures,
     getHandshakeInfo,
@@ -169,28 +189,34 @@ data ClientEnv m = ClientEnv
   }
 
 -- | What a session holds: the version agreed, what the daemon told the
--- client, and the bytes the daemon sent that have not been read.
-data Session = Session
+-- client, and the bytes the daemon sent that have not been read.  It
+-- belongs to the connection it was opened on, whose daemon its bytes are.
+data ClientSession = ClientSession
   { sessVersion :: !Version,
     sessInfo :: !(Maybe HandshakeInfo),
     sessInput :: !ByteString
   }
 
+-- | A session before its handshake: nothing agreed or heard.
+unopenedSession :: ClientSession
+unopenedSession = ClientSession (Version minimumVersionNumber Set.empty) Nothing BS.empty
+
 -- | A session's steps over the monad its transport runs in.  A failure
 -- ends the steps that follow it unless 'attempt' catches it, and leaves
 -- what the session has read read, so a caught failure leaves the session
 -- where the daemon's bytes put it.
-newtype ClientT m a = ClientT (ReaderT (ClientEnv m) (ExceptT ClientFailure (StateT Session m)) a)
-  deriving (Functor, Applicative, Monad, MonadReader (ClientEnv m), MonadError ClientFailure, MonadState Session)
+newtype ClientT m a = ClientT (ReaderT (ClientEnv m) (ExceptT ClientFailure (StateT ClientSession m)) a)
+  deriving (Functor, Applicative, Monad, MonadReader (ClientEnv m), MonadError ClientFailure, MonadState ClientSession)
 
 -- | Run an action in the transport's monad.
 inner :: (Monad m) => m a -> ClientT m a
 inner = ClientT . lift . lift . lift
 
 -- | The version this client offers: the newest number upstream speaks,
--- with the features the codec carries.
+-- with the features the codec carries and 'featureDisableSetOptions', as
+-- upstream's client offers it.
 offeredVersion :: Version
-offeredVersion = Version latestVersionNumber (Set.fromList [featureRealisationWithPath, featureDeleteDeadSpecificReferrers])
+offeredVersion = Version latestVersionNumber (Set.fromList [featureRealisationWithPath, featureDeleteDeadSpecificReferrers, featureDisableSetOptions])
 
 -- | Make the handshake with a daemon over a transport, offering the
 -- version given ('offeredVersion' as upstream's client offers its own),
@@ -198,10 +224,30 @@ offeredVersion = Version latestVersionNumber (Set.fromList [featureRealisationWi
 -- daemon says as it works to the report; then run the session's steps.
 -- The session's input is the daemon's; nothing is closed here.
 runClient :: (Monad m) => StoreDir -> Version -> Transport m -> (StderrMessage -> m ()) -> ClientT m a -> m (Either ClientFailure a)
-runClient storeDir offered transport report (ClientT steps) =
-  evalStateT (runExceptT (runReaderT (unwrap (handshake offered) *> steps) (ClientEnv storeDir transport report))) (Session (Version minimumVersionNumber Set.empty) Nothing BS.empty)
-  where
-    unwrap (ClientT step) = step
+runClient storeDir offered transport report steps =
+  openSession storeDir offered transport report >>= \case
+    Left failure -> pure (Left failure)
+    Right session -> fst <$> continueSession storeDir transport report session steps
+
+-- | Make the handshake with a daemon over a transport, as 'runClient'
+-- does, and answer the session it made, for 'continueSession' to run
+-- steps over.
+openSession :: (Monad m) => StoreDir -> Version -> Transport m -> (StderrMessage -> m ()) -> m (Either ClientFailure ClientSession)
+openSession storeDir offered transport report = do
+  (outcome, session) <- continueSession storeDir transport report unopenedSession (handshake offered)
+  pure (session <$ outcome)
+
+-- | Run steps over a session opened earlier, over the transport it was
+-- opened on, the daemon's messages given to the report, and answer what
+-- the steps answer with the session as they leave it.  A failed step
+-- leaves what it read read, and a 'ConnectionLost' leaves the session
+-- unusable, as 'attempt' says.
+continueSession :: StoreDir -> Transport m -> (StderrMessage -> m ()) -> ClientSession -> ClientT m a -> m (Either ClientFailure a, ClientSession)
+continueSession storeDir transport report = runSteps (ClientEnv storeDir transport report)
+
+-- | Run steps over what they read, given the session as it stands.
+runSteps :: ClientEnv m -> ClientSession -> ClientT m a -> m (Either ClientFailure a, ClientSession)
+runSteps env session (ClientT steps) = runStateT (runExceptT (runReaderT steps env)) session
 
 -- | Run steps, a failure of theirs answered as a value: what was read
 -- stays read, and a 'ConnectionLost' leaves the session unusable all the
@@ -319,27 +365,60 @@ clientRequest storeDir version request = maybe (putRequest storeDir version requ
 -- Operations
 -- ---------------------------------------------------------------------------
 
--- | Send a request, then any upload after it, framed from a chunk source
--- that gives an empty chunk at its end, and read the daemon's work to its
--- end.
-perform :: (Monad m) => Request -> Maybe (m ByteString) -> ClientT m ()
-perform request upload = do
+-- | Send a request, and read the daemon's work to its end.
+perform :: (Monad m) => Request -> ClientT m ()
+perform request = sendRequest request *> awaitWork
+
+-- | Send a request as it is sent at the agreed version, or refuse it as
+-- 'NotSent'.
+sendRequest :: (Monad m) => Request -> ClientT m ()
+sendRequest request = do
   storeDir <- asks ceStoreDir
   version <- gets sessVersion
   written <- either (throwError . NotSent) pure (clientRequest storeDir version request)
   send written
-  mapM_ sendFrames upload
-  awaitWork
-  where
-    sendFrames source = do
-      chunk <- inner source
-      if BS.null chunk
-        then send putFrameEnd
-        else send (putFrame chunk) *> sendFrames source
+
+-- | Send a request, then an upload after it, framed from a chunk source
+-- that gives an empty chunk at its end, while the daemon's messages are
+-- read on a thread of their own, and read the daemon's work to its end.
+-- A failure of the daemon's work is the operation's, as for 'perform'; an
+-- exception of the transport or the chunk source stops the reading and
+-- goes up.
+performUploading :: Request -> IO ByteString -> ClientT IO ()
+performUploading request source = do
+  sendRequest request
+  env <- Reader.ask
+  session <- get
+  (outcome, afterWork) <- inner (fst <$> overlapped (runSteps env session awaitWork) (sendFrames (ceTransport env) source))
+  put afterWork
+  either throwError pure outcome
+
+-- | Send the chunks a source gives as frames, and the end of the frames
+-- where it gives an empty one.
+sendFrames :: Transport IO -> IO ByteString -> IO ()
+sendFrames transport source = do
+  chunk <- source
+  if BS.null chunk
+    then transportSend transport putFrameEnd
+    else transportSend transport (putFrame chunk) *> sendFrames transport source
+
+-- | Run an action on a thread of its own while another runs on this one,
+-- and answer what both answered.  An exception of this thread's action,
+-- or an interrupt of this thread, stops the other thread and waits for it
+-- to end before it goes up.  An exception of the other thread's action is
+-- handed to this thread, which raises it once its own action has ended.
+overlapped :: IO a -> IO b -> IO (a, b)
+overlapped background foreground = mask $ \restore -> do
+  outcome <- newEmptyMVar
+  thread <- forkIOWithUnmask (\unmask -> try (unmask background) >>= putMVar outcome)
+  let stop = killThread thread *> void (readMVar outcome)
+  written <- restore foreground `onException` stop
+  heard <- restore (readMVar outcome) `onException` stop
+  either (\(err :: SomeException) -> throwIO err) (\value -> pure (value, written)) heard
 
 -- | Ask, then read the reply.
 ask :: (Monad m) => Request -> Decoder a -> ClientT m a
-ask request reply = perform request Nothing *> receive reply
+ask request reply = perform request *> receive reply
 
 -- | Ask, then read the word an operation with nothing else to say replies
 -- with.
@@ -352,7 +431,7 @@ storeDirOf = asks ceStoreDir
 
 -- | Send the client's settings for the rest of the session.
 setOptions :: (Monad m) => ClientSettings -> ClientT m ()
-setOptions settings = perform (SetOptions settings) Nothing
+setOptions settings = perform (SetOptions settings)
 
 -- | Whether a path is valid.
 isValidPath :: (Monad m) => StorePath -> ClientT m Bool
@@ -400,18 +479,18 @@ queryMissing targets = storeDirOf >>= ask (QueryMissing targets) . getMissing
 -- | Make a content-addressed path from a dump, given the request and the
 -- dump as a chunk source that gives an empty chunk at its end, and answer
 -- the path's info.
-addToStore :: (Monad m) => AddToStoreRequest -> m ByteString -> ClientT m ValidPathInfo
+addToStore :: AddToStoreRequest -> IO ByteString -> ClientT IO ValidPathInfo
 addToStore upload dump = do
   storeDir <- storeDirOf
   version <- gets sessVersion
-  perform (AddToStore upload) (Just dump)
+  performUploading (AddToStore upload) dump
   receive (getValidPathInfo storeDir version)
 
 -- | Import a path from its NAR, given its info, whether a valid path's
 -- contents are replaced, whether its signatures are checked, and the NAR
 -- as a chunk source that gives an empty chunk where the archive ends.
-addToStoreNar :: (Monad m) => ValidPathInfo -> Repair -> CheckSigs -> m ByteString -> ClientT m ()
-addToStoreNar info repair checkSigs nar = perform (AddToStoreNar info repair checkSigs) (Just nar)
+addToStoreNar :: ValidPathInfo -> Repair -> CheckSigs -> IO ByteString -> ClientT IO ()
+addToStoreNar info repair checkSigs = performUploading (AddToStoreNar info repair checkSigs)
 
 -- | Realise the paths.
 buildPaths :: (Monad m) => [DerivedPath] -> BuildMode -> ClientT m ()
@@ -519,4 +598,4 @@ chooseStore connect defaultSocket = \case
     either (Left . refused socket) (Right . ThroughDaemon) <$> connect socket
   LocalStore named -> pure (Right (DirectStore named))
   where
-    refused socket reason = "cannot connect to socket at '" <> T.pack socket <> "': " <> reason
+    refused socket = connectFailureText (T.pack socket)

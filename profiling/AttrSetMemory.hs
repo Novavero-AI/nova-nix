@@ -51,7 +51,7 @@ import Nix.Eval.Policy (unrestrictedPolicy)
 import Nix.Eval.SourcePos (PosIdx (..))
 import Nix.Eval.Symbol (Symbol (..))
 import Nix.Logger (EscapeFilter (DropEscapes), handleLogger)
-import Nix.Store.Ops (StoreOps (..), StoreQueries (..))
+import Nix.Store.Ops (EvalWrites (..), StoreOps (..), StoreQueries (..))
 import Nix.Store.Path (defaultStoreDir)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitWith)
@@ -120,7 +120,8 @@ inSession action = withEvalSession settings (const action)
           soAddSourceTree = \_ _ _ -> pure (Left refusal),
           soBuild = const (pure (Left (BuildStop refusal 1))),
           soCheck = const (pure (Left (BuildStop refusal 1))),
-          soAddOutLinkRoot = \_ _ -> pure (Left refusal)
+          soAddOutLinkRoot = \_ _ -> pure (Left refusal),
+          soEvalWrites = WrittenInDirectory
         }
     refusal :: Text
     refusal = "the attrset-memory benchmark evaluates nothing"

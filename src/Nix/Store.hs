@@ -74,6 +74,7 @@ module Nix.Store
     writeDrv,
     writeDrvAterm,
     writeDrvClosure,
+    drvReferences,
 
     -- * Streaming NAR unpacking
     NarUnpackSink,
