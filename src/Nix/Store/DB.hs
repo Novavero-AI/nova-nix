@@ -44,6 +44,8 @@ module Nix.Store.DB
 
     -- * Types
     PathRegistration (..),
+    RegistrationTime (..),
+    statedRegistrationTime,
     PathInfo (..),
     Ultimate (..),
 
@@ -84,6 +86,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
 import Data.IORef (newIORef)
+import Data.Int (Int64)
 import Data.List (sortOn)
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -147,9 +150,27 @@ data PathRegistration = PathRegistration
     -- | The signatures the path carries.
     prSignatures :: !(Set Signature),
     -- | The content address the path's name was made from, if it was.
-    prContentAddress :: !(Maybe ContentAddress)
+    prContentAddress :: !(Maybe ContentAddress),
+    -- | When the path is recorded as registered.
+    prRegistrationTime :: !RegistrationTime
   }
   deriving (Eq, Show)
+
+-- | When a path is recorded as registered, as its row's
+-- @registrationTime@ holds it.
+data RegistrationTime
+  = -- | The time its registration commits.
+    RegisteredNow
+  | -- | A time its info states, in seconds since the epoch.
+    RegisteredAt !Int64
+  deriving (Eq, Show)
+
+-- | The time a path's info states it was registered, as upstream's store
+-- records it: 0 states no time, and the path is recorded at the time its
+-- registration commits.
+statedRegistrationTime :: Int64 -> RegistrationTime
+statedRegistrationTime 0 = RegisteredNow
+statedRegistrationTime seconds = RegisteredAt seconds
 
 -- | Stored information about a registered path.
 data PathInfo = PathInfo
@@ -447,7 +468,9 @@ insertDerivationOutputs db drvText outputs =
       \VALUES ((SELECT id FROM ValidPaths WHERE path = ?), ?, ?)"
       (drvText, doName out, T.pack (storePathToFilePath (sdbDir db) (doPath out)))
 
--- | Insert (or refresh) a single ValidPaths row.
+-- | Insert (or refresh) a single ValidPaths row.  A path registered
+-- again keeps the registration time its row has, as upstream's store
+-- keeps it when it updates a valid path's info.
 insertPathRow :: StoreDB -> PathRegistration -> IO ()
 insertPathRow db reg = do
   -- DB rows key store paths in PLATFORM spelling (storePathToFilePath):
@@ -460,17 +483,24 @@ insertPathRow db reg = do
   execute
     (sdbConn db)
     "INSERT INTO ValidPaths (path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca) \
-    \VALUES (?, ?, strftime('%s','now'), ?, ?, ?, ?, ?) \
+    \VALUES (?, ?, COALESCE(?, strftime('%s','now')), ?, ?, ?, ?, ?) \
     \ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, narSize = excluded.narSize, deriver = excluded.deriver, \
     \ultimate = COALESCE(excluded.ultimate, ultimate), sigs = COALESCE(excluded.sigs, sigs), ca = COALESCE(excluded.ca, ca)"
     ( pathText,
       prNarHash reg,
+      registrationTimeField (prRegistrationTime reg),
       prDeriver reg,
       prNarSize reg,
       ultimateField (prUltimate reg),
       signaturesField (prSignatures reg),
       SQLText . renderContentAddress <$> prContentAddress reg
     )
+
+-- | The time a row is recorded as registered at, or NULL for the time the
+-- row is written, which the statement reads from SQLite's clock.
+registrationTimeField :: RegistrationTime -> Maybe Int64
+registrationTimeField RegisteredNow = Nothing
+registrationTimeField (RegisteredAt seconds) = Just seconds
 
 -- | The @ultimate@ column of a row: 1 for an ultimately trusted path and
 -- NULL otherwise, as upstream writes it.

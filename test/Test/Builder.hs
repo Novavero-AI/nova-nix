@@ -136,7 +136,7 @@ import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), Store (..), acquirePathLock, addToStore, canonicalizeMetadata, closeStore, collectGarbage, freshCopyPath, gcRootsDir, isValid, openStore, pathLockFilePath, releasePathLock, replaceWithCopy, rewriteRegularFile, tryAcquirePathLock, waitingForLockMessage, writeDrv)
 import qualified Nix.Store.Access as Access
 import Nix.Store.CaseSensitive (volumeCaseHack)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), metaDirName, queryDeriver, queryPathInfo, queryReferences, registerPaths)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), metaDirName, queryDeriver, queryPathInfo, queryReferences, registerPaths)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Ops (StoreOps (..), StoreQueries (..), withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
@@ -272,7 +272,7 @@ testBuildOrchestrator = do
               (rewriteEnv rewrite env),
       -- BuildConfig with caches
       runTest "BuildConfig accepts caches" $
-        let cache = Subst.CacheConfig "https://cache.example.com" ["key"] 10
+        let cache = Subst.CacheConfig "https://cache.example.com" ["key"] [] Subst.RequireSigs 10
             config = (defaultBuildConfig defaultStoreDir) {bcCaches = [cache]}
          in assertEqual "one-cache" 1 (length (bcCaches config)),
       -- buildWithDeps on a simple derivation (no deps, builder fails but graph resolves)
@@ -5910,7 +5910,7 @@ testReferenceClosureIO = do
         plant sp = do
           createDirectoryIfMissing True (onDisk sp)
           BS.writeFile (onDisk sp </> "data") (TE.encodeUtf8 (spName sp))
-        registration sp refs = PathRegistration sp ("sha256:" <> T.replicate 52 "0") 1 Nothing refs NotUltimate Set.empty Nothing
+        registration sp refs = PathRegistration sp ("sha256:" <> T.replicate 52 "0") 1 Nothing refs NotUltimate Set.empty Nothing RegisteredNow
         -- The input derivation's output records libRuntime, and the input
         -- source records srcRuntime.
         lib = StorePath (T.replicate 32 "k") "closure-lib"
@@ -6711,7 +6711,7 @@ testSubstituteFromCaches = do
       substitutedFrom label key routes substitute =
         withCaches routes $ \served -> do
           let root = tmpBase </> ("nova-nix-test-substitute-from-caches-" ++ label)
-              caches = zipWith (\priority (base, _) -> Subst.CacheConfig base [key] priority) [10, 20 ..] served
+              caches = zipWith (\priority (base, _) -> Subst.CacheConfig base [key] [] Subst.RequireSigs priority) [10, 20 ..] served
               config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches, bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}}
           outcome <-
             bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
@@ -6925,7 +6925,7 @@ testWantedOutputsIO = do
       realised key label served libScript inputs =
         withHttpServer (\target _ -> maybe (Send (httpResponse "404 Not Found" "")) (Send . httpResponse "200 OK") (lookup target served)) $ \base requests _ -> do
           let root = tmpBase </> ("nova-nix-test-wanted-outputs-" ++ label)
-              config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] 40]}
+              config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs 40]}
           bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
             bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
               writeDrv store (libDrv libScript) libDrvSP

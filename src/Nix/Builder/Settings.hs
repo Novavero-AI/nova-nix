@@ -43,7 +43,7 @@ import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Realise (Fallback (..), SubstitutesSetting (..))
 import Nix.Store.Path (StoreDir)
-import Nix.Substituter (CacheConfig (..))
+import Nix.Substituter (CacheConfig (..), RequireSigs (..))
 import Paths_nova_nix (getBinDir)
 import System.Directory (doesFileExist)
 import System.Environment (getExecutablePath)
@@ -150,12 +150,13 @@ substituterPriority :: Int
 substituterPriority = 50
 
 -- | The caches the settings name.  One t'CacheConfig' per substituter,
--- by its URL as configured, each carrying the whole trusted-key set:
--- upstream's keys are not bound to a substituter, so a narinfo from any
--- cache is accepted by any trusted key.  A substituter with no trusted
--- key anywhere is not refused here (it accepts nothing at the signature
--- gate), as upstream's @substituters@ and @trusted-public-keys@ are
--- independent.
+-- by its URL as configured, each carrying the whole trusted-key set, the
+-- secret key files whose public keys are trusted too, and
+-- @require-sigs@: upstream's keys are not bound to a substituter, so a
+-- narinfo from any cache is accepted by any trusted key.  A substituter
+-- with no trusted key anywhere is not refused here (it accepts nothing at
+-- the signature gate), as upstream's @substituters@ and
+-- @trusted-public-keys@ are independent.
 --
 -- A substituter listed again is dropped and the first listing keeps its
 -- place, as upstream drops one it already has before it opens them, so a
@@ -170,6 +171,8 @@ configToCaches config =
   [ CacheConfig
       { ccUrl = url,
         ccPublicKeys = ncTrustedPublicKeys config,
+        ccSecretKeyFiles = ncSecretKeyFiles config,
+        ccRequireSigs = if ncRequireSigs config then RequireSigs else AcceptUnsigned,
         ccPriority = substituterPriority
       }
   | url <- nubOrd (ncSubstituters config)

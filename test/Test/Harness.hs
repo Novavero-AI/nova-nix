@@ -102,6 +102,7 @@ module Test.Harness
     compiledBindings,
     sigTestKeyText,
     sigTestWrongKeyText,
+    sigTestSecretKeyFile,
     signedTestNarInfo,
     asciiOsPath,
     upstreamBaseEnvNames,
@@ -1252,6 +1253,16 @@ compiledBindings idx = do
 sigTestKeyText, sigTestWrongKeyText :: Text
 sigTestKeyText = "test-key-1:" <> B64.encode (BS.pack ([1 .. 32] ++ replicate 32 0))
 sigTestWrongKeyText = "test-key-1:" <> B64.encode (BS.pack ([101 .. 132] ++ replicate 32 0))
+
+-- | The key 'sigTestKeyText' signs with as a key file holds it, and as
+-- upstream reads one: its seed, then the public key of that seed, which
+-- upstream reads off as the key's public key, where 'sigTestKeyText'
+-- has zeros.
+sigTestSecretKeyFile :: Either String BS.ByteString
+sigTestSecretKeyFile = do
+  secretKey <- Signing.parseSecretKey sigTestKeyText
+  publicKey <- Signing.toPublicKey secretKey
+  pure (TE.encodeUtf8 (Signing.skName secretKey <> ":" <> B64.encode (BS.take ed25519SeedBytes (Signing.skBytes secretKey) <> Signing.pkBytes publicKey)) <> "\n")
 
 -- | The narinfo of a path whose NAR is these bytes, served uncompressed
 -- at this URL and naming these references, signed by 'sigTestKeyText',

@@ -65,13 +65,16 @@ data Logger = Logger
 
 -- | How much a message matters, as upstream's levels rank it.
 data Level
-  = -- | Upstream's @lvlWarn@.
+  = -- | Upstream's @lvlError@, which every reader is shown.
+    LevelError
+  | -- | Upstream's @lvlWarn@.
     LevelWarn
   | -- | Upstream's @lvlInfo@, which its command line shows by default.
     LevelInfo
   deriving (Eq, Show)
 
--- | Report a message every reader is shown.
+-- | Report a message at upstream's info level, which its command line
+-- shows by default.
 logMessage :: Logger -> Text -> IO ()
 logMessage logger = logAt logger LevelInfo
 

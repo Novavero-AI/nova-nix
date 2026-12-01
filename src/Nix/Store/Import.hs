@@ -21,7 +21,6 @@
 -- one up never touches a store path.
 module Nix.Store.Import
   ( -- * Importing a NAR
-    SignatureRequirement (..),
     AdmittedNar,
     admitNar,
     NarImportStart (..),
@@ -47,8 +46,6 @@ module Nix.Store.Import
     addTextToStore,
 
     -- * The checks
-    AddressedPath (..),
-    addressMakesPath,
     checkDerivationOutputs,
 
     -- * Writing a path (exposed for testing)
@@ -74,11 +71,11 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
-import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts, renderSignature)
+import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, inputAddressedModulo)
-import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest, unknownHashAlgo)
-import Nix.Logger (logWarning)
-import Nix.Store (ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest, unknownHashAlgo)
+import Nix.Logger (Level (..), Logger (..))
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Access (DirAccess (OwnerAccess), createDirectoryWith)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -99,16 +96,6 @@ import System.Random (randomIO)
 -- ---------------------------------------------------------------------------
 -- Importing a NAR
 -- ---------------------------------------------------------------------------
-
--- | Whether a NAR's path must be signed to be imported, as upstream's
--- store asks under @require-sigs@.
-data SignatureRequirement
-  = -- | One of these keys must have signed the path's info, unless its
-    -- content address makes its path ('addressMakesPath').
-    RequireSignature ![Signing.PublicKey]
-  | -- | It is taken unsigned, as upstream takes a path from a client it
-    -- trusts that asks it not to check.
-    SignaturesNotRequired
 
 -- | A path admitted to be imported from its NAR: the store, what the path
 -- claims of itself, and the NAR hash it claims.
@@ -135,7 +122,7 @@ admitNar store requirement claim = runExceptT $ do
     RequireSignature keys -> case addressMakesPath sp (prReferences claim) <$> prContentAddress claim of
       Just MakesItsPath -> pure ()
       Just (MakesNoPath refusal) -> throwError refusal
-      Just MakesAnotherPath -> liftIO (logWarning (stLogger store) (notContentAddressed sp)) >> signedOrRefused keys narHash
+      Just MakesAnotherPath -> liftIO (logAt (stLogger store) LevelError (notContentAddressed sp)) >> signedOrRefused keys narHash
       Nothing -> signedOrRefused keys narHash
   refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
   traverse_ throwError refusal
@@ -341,14 +328,6 @@ addressAdmits name method algo refs = case method of
         Left (fixedReferencesRefusal name)
   _ -> Right ()
 
--- | Upstream's refusal to make a path, of the name given, from a fixed
--- content address other than a NAR's SHA-256 that comes with references.
-fixedReferencesRefusal :: Text -> Text
-fixedReferencesRefusal name =
-  "fixed output derivation '"
-    <> name
-    <> "' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
-
 -- | Write the next chunk of a dump, an empty chunk writing nothing: the
 -- dump's end is 'endDumpAdd'.  A NAR is unpacked up to its root node's
 -- close, and a byte after that close is refused, as a dump is all
@@ -437,7 +416,7 @@ placeDump (EndedDump add sp address archive) =
       for_ archive $ \(ReadArchive digest _) ->
         unless (narHash == digest) $
           throwError (storePathToText defaultStoreDir sp <> ": the unpacked tree does not serialise to the NAR it was unpacked from")
-      let registration = PathRegistration sp (Hash.formatNixHash narHash) narSize Nothing (Set.toAscList (daReferences add)) NotUltimate Set.empty (Just address)
+      let registration = PathRegistration sp (Hash.formatNixHash narHash) narSize Nothing (Set.toAscList (daReferences add)) NotUltimate Set.empty (Just address) RegisteredNow
       ExceptT (registrable store registration)
       ExceptT (registered store registration)
 
@@ -578,64 +557,18 @@ signedByOneOf keys claim narHash =
         }
 
 -- | Whether a claim may be registered as it lies on disk: its content
--- address, if it states one, makes its path, or upstream's refusal, with
--- its warning where the address makes another path; and a derivation's
--- outputs are the paths its inputs make.
+-- address, if it states one, makes its path ('addressRegistrable'), and a
+-- derivation's outputs are the paths its inputs make.
 registrable :: Store -> PathRegistration -> IO (Either Text ())
-registrable store claim = case addressMakesPath sp (prReferences claim) <$> prContentAddress claim of
-  Just (MakesNoPath refusal) -> pure (Left refusal)
-  Just MakesAnotherPath -> do
-    logWarning (stLogger store) (notContentAddressed sp)
-    pure (Left ("cannot add path '" <> logical <> "' to the Nix store because it claims to be content-addressed but isn't"))
-  _
-    | isDerivation sp -> either (pure . Left) (checkDerivationOutputs dir sp) =<< readDerivationAt dir sp
-    | otherwise -> pure (Right ())
+registrable store claim = do
+  addressed <- maybe (pure (Right ())) (addressRegistrable (stLogger store) sp (prReferences claim)) (prContentAddress claim)
+  case addressed of
+    Left refusal -> pure (Left refusal)
+    Right ()
+      | isDerivation sp -> either (pure . Left) (checkDerivationOutputs (stDir store) sp) =<< readDerivationAt (stDir store) sp
+      | otherwise -> pure (Right ())
   where
     sp = prPath claim
-    dir = stDir store
-    logical = storePathToText defaultStoreDir sp
-
--- | Upstream's warning of a stated content address that does not make
--- its path, given each time it tests the address: once when it counts a
--- path's signatures and again when it registers the path.
-notContentAddressed :: StorePath -> Text
-notContentAddressed sp = "path '" <> storePathToText defaultStoreDir sp <> "' claims to be content-addressed but isn't"
-
--- | What a content address and the references it is stated with make of
--- the path they are stated for ('addressMakesPath').
-data AddressedPath
-  = -- | Exactly the path.
-    MakesItsPath
-  | -- | Another path.
-    MakesAnotherPath
-  | -- | No path: a fixed address other than a NAR's SHA-256 with
-    -- references, its own path among them or not, refused in upstream's
-    -- words as upstream refuses to make a path from it.
-    MakesNoPath !Text
-  deriving (Eq, Show)
-
--- | What a content address and the references it is stated with make of
--- a path, as upstream makes a path from a content address: a text by its
--- SHA-256 with its references; a NAR by its SHA-256 as a @source@ path
--- with its references, and @self@ when it references itself; any other
--- fixed address only with no references at all.
-addressMakesPath :: StorePath -> [StorePath] -> ContentAddress -> AddressedPath
-addressMakesPath sp refs address = case caMethod address of
-  TextMethod -> madeIf (caAlgo address == sha256Algo && makeTextPath name digest refs == Right sp)
-  FixedMethod NarIngestion
-    | caAlgo address == sha256Algo -> madeIf (makeStorePath defaultStoreDir sourceType digest name == Right sp)
-  FixedMethod method
-    | not (null refs) -> MakesNoPath (fixedReferencesRefusal name)
-    | otherwise -> madeIf (makeFixedOutputPath name (caAlgo address) method digest == Right sp)
-  where
-    madeIf made
-      | made = MakesItsPath
-      | otherwise = MakesAnotherPath
-    name = spName sp
-    digest = caDigest address
-    self = sp `elem` refs
-    others = Set.toAscList (Set.delete sp (Set.fromList refs))
-    sourceType = "source" <> T.concat [":" <> storePathToText defaultStoreDir r | r <- others] <> (if self then ":self" else "")
 
 -- ---------------------------------------------------------------------------
 -- Adding a text

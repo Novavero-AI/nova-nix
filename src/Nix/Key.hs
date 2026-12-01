@@ -1,6 +1,6 @@
 -- | Signing keys as upstream spells, reads and makes them, for
 -- @key generate-secret@ and @key convert-secret-to-public@, and the
--- public keys a store trusts.
+-- public keys a store trusts ('trustedKeys').
 --
 -- A key, like a signature, is spelled as a name, a colon and the base64 of
 -- its bytes ('parseColonBase64').  An Ed25519 secret key is 64 bytes: the
@@ -22,27 +22,38 @@ module Nix.Key
     -- * Secret keys
     SecretKey,
     KeyRefusal (..),
+    keyRefusalReason,
     keyRefusalMessage,
     parseSecretKey,
     parsePublicKey,
     generateSecretKey,
     renderSecretKey,
     renderPublicKey,
+
+    -- * The keys a store trusts
+    trustedKeys,
+    verifyingKey,
   )
 where
 
+import Control.Exception (IOException, try)
 import qualified Crypto.PubKey.Ed25519 as Ed25519
 import Data.Bifunctor (first)
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (chr)
+import Data.Maybe (mapMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
 import Nix.Hash (base64ToBytes)
+import Nix.HostPath (hostPathFromBytes)
 import qualified NovaCache.Base64 as B64
+import qualified NovaCache.Signing as Signing
+import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
 -- The spelling of keys and signatures
@@ -124,7 +135,7 @@ ed25519SecretKeyBytes = 64
 ed25519PublicKeyBytes :: Int
 ed25519PublicKeyBytes = 32
 
--- | Why a secret key does not read.
+-- | Why a key, secret or public, does not read.
 data KeyRefusal
   = -- | It is not a name, a colon and base64.
     KeyUnreadable !ColonBase64Refusal
@@ -133,6 +144,13 @@ data KeyRefusal
   | -- | A public key's bytes are not 32.
     PublicKeyNotValid
   deriving (Eq, Show)
+
+-- | Why upstream refuses a key, in its words, without the trace it adds
+-- to a key that is not a name, a colon and base64.
+keyRefusalReason :: KeyRefusal -> Text
+keyRefusalReason (KeyUnreadable unreadable) = colonBase64Message "key" unreadable
+keyRefusalReason SecretKeyNotValid = "secret key is not valid"
+keyRefusalReason PublicKeyNotValid = "public key is not valid"
 
 -- | A refused secret key as upstream's command reports it on standard
 -- error where that is not a terminal, without the final line feed.  A key
@@ -210,3 +228,48 @@ renderSecretKey (SecretKey name bytes) = renderColonBase64 name bytes
 -- secret key's name and its last 32 bytes.
 renderPublicKey :: SecretKey -> ByteString
 renderPublicKey (SecretKey name bytes) = renderColonBase64 name (BS.takeEnd ed25519PublicKeyBytes bytes)
+
+-- ---------------------------------------------------------------------------
+-- The keys a store trusts
+-- ---------------------------------------------------------------------------
+
+-- | The keys a store trusts a path's signatures to be made with, as
+-- upstream gathers them: the trusted public keys given, then the public
+-- key of the secret key in each file named (upstream's
+-- @secret-key-files@).  A file that cannot be read is passed over, as
+-- upstream passes one over, since in a multi-user installation only the
+-- store's owner can read its key files; one that does not hold a secret
+-- key refuses them all.  Of keys that share a name only
+-- the first is kept, as upstream keeps one key a name and checks a
+-- signature with the key its name names.  A secret key whose name is not
+-- UTF-8 is left out ('verifyingKey').
+trustedKeys :: [Signing.PublicKey] -> [ByteString] -> IO (Either KeyRefusal [Signing.PublicKey])
+trustedKeys given files = fmap (firstOfEachName . (given ++) . mapMaybe (>>= verifyingKey)) . sequence <$> traverse secretKeyFileHalf files
+
+-- | The public key of the secret key in a file named by the bytes given,
+-- or nothing for a file that cannot be read.
+secretKeyFileHalf :: ByteString -> IO (Either KeyRefusal (Maybe (ByteString, ByteString)))
+secretKeyFileHalf spelled = case hostPathFromBytes spelled of
+  Nothing -> pure (Right Nothing)
+  Just path -> do
+    contents <- try (OP.decodeFS path >>= BS.readFile) :: IO (Either IOException ByteString)
+    pure $ case contents of
+      Left _ -> Right Nothing
+      Right bytes -> Just . publicHalf <$> parseSecretKey bytes
+  where
+    publicHalf (SecretKey name bytes) = (name, BS.takeEnd ed25519PublicKeyBytes bytes)
+
+-- | A key a signature is checked with, from its name and bytes: none for
+-- a name that is not UTF-8, since no signature is read as one by a key so
+-- named, so such a key verifies nothing.
+verifyingKey :: (ByteString, ByteString) -> Maybe Signing.PublicKey
+verifyingKey (name, bytes) = either (const Nothing) (Just . (`Signing.PublicKey` bytes)) (TE.decodeUtf8' name)
+
+-- | The first key of each name, in the order given.
+firstOfEachName :: [Signing.PublicKey] -> [Signing.PublicKey]
+firstOfEachName = go Set.empty
+  where
+    go _ [] = []
+    go seen (key : rest)
+      | Signing.pkName key `Set.member` seen = go seen rest
+      | otherwise = key : go (Set.insert (Signing.pkName key) seen) rest

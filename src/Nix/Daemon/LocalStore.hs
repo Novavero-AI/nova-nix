@@ -22,8 +22,8 @@
 --
 -- A client adds paths as upstream's daemon adds them for its clients: a
 -- dump made into the path its content address makes, and a NAR with what
--- its path claims of itself, held to the signatures the connection's
--- @trusted-public-keys@ make where the client's trust says so
+-- its path claims of itself, held to the signatures of the keys the
+-- connection trusts where the client's trust and @require-sigs@ say so
 -- ("Nix.Store.Import").  An upload is written to a staging directory as
 -- it arrives and moved to its path once it has been checked; what one
 -- holds between two of its chunks is released when it ends, or when the
@@ -65,7 +65,7 @@ import Database.SQLite.Simple (SQLError)
 import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEach, checkStored, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
-import Nix.Daemon.Connection (ConnectionEnd, ServerConfig, Transport, serveConnection)
+import Nix.Daemon.Connection (ConnectionEnd, ServerConfig (..), Transport, serveConnection)
 import Nix.Daemon.Ops (CheckSigs (..), ClientSettings (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, logVerbosity, storeActivity)
 import Nix.Daemon.Protocol
   ( DaemonError,
@@ -80,19 +80,18 @@ import Nix.Daemon.Protocol
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, fromATerm)
 import Nix.HostPath (hostPathBytes)
-import Nix.Key (KeyRefusal (..), colonBase64Message, parsePublicKey)
+import Nix.Key (KeyRefusal (..), keyRefusalReason, parsePublicKey, trustedKeys, verifyingKey)
 import Nix.Logger (Level (..), Logger (..), logWarning)
 import Nix.Realise (ClosureOutcome (..), MissingPaths (..), OutputSelection (..), RequestOutcome (..), Wanted (..), realiseFailureMessage)
 import qualified Nix.Realise as Realise
-import Nix.Store (Store (..), isValid)
+import Nix.Store (SignatureRequirement (..), Store (..), isValid)
 import Nix.Store.CaseSensitive (volumeCaseHack)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), closeStoreDB, openStoreDB, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), closeStoreDB, openStoreDB, queryAllValidPaths, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, statedRegistrationTime)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (GcRoot (..), addIndirectRoot, findRoots)
-import Nix.Store.Import (NarImportStart (..), NarImportStep (..), SignatureRequirement (..), abandonDumpAdd, abandonNarImport, admitNar, beginDumpAdd, beginNarImport, endDumpAdd, endNarImport, endedDumpPath, feedDumpAdd, feedNarImport, placeDump)
+import Nix.Store.Import (NarImportStart (..), NarImportStep (..), abandonDumpAdd, abandonNarImport, admitNar, beginDumpAdd, beginNarImport, endDumpAdd, endNarImport, endedDumpPath, feedDumpAdd, feedNarImport, placeDump)
 import Nix.Store.Path (StorePath (spName), parseStorePath, storePathToFilePath, storePathToText)
 import NovaCache.Hash (NixHash (..), formatNixHash, parseNixHash)
-import qualified NovaCache.Signing as Signing
 import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
@@ -126,7 +125,7 @@ serveLocal :: ServedStore -> ServerConfig -> Trust -> Transport IO -> IO Connect
 serveLocal served config trust transport =
   bracket (openStoreDB (stDir (ssStore served))) closeStoreDB $ \db ->
     bracket register release $ \(number, hold) ->
-      serveConnection config trust (connectionStore served (ssStore served) {stDB = db} number hold) transport
+      serveConnection config trust (connectionStore served (scConfig config) (ssStore served) {stDB = db} number hold) transport
   where
     register = do
       number <- modifyMVar (ssNextConnection served) (\next -> pure (next + 1, next))
@@ -167,10 +166,10 @@ releaseUpload (UploadHold cell) = uninterruptibleMask_ (join (atomicModifyIORef'
 -- One connection's view
 -- ---------------------------------------------------------------------------
 
--- | The store as one connection sees it, reading through its own handle
--- on the database.
-connectionStore :: ServedStore -> Store -> Int -> UploadHold -> DaemonStore IO
-connectionStore served store number hold =
+-- | The store as one connection sees it, under the daemon's settings
+-- given, reading through its own handle on the database.
+connectionStore :: ServedStore -> NixConfig -> Store -> Int -> UploadHold -> DaemonStore IO
+connectionStore served daemonConfig store number hold =
   DaemonStore
     { dsIsValidPath = \_ path -> reading (isValid store path),
       dsQueryValidPaths = queryValid . working,
@@ -182,7 +181,7 @@ connectionStore served store number hold =
       dsQueryPathInfo = \_ path -> pathInfo path,
       dsQueryMissing = \w targets -> let Working config opStore = working w in (>>= bimap daemonError protocolMissing) <$> reading (planMissingPaths config opStore (map wantedFor targets)),
       dsAddToStore = addDump . reporting,
-      dsAddToStoreNar = \w -> addNar (connConfig (workSettings w)) (reporting w),
+      dsAddToStoreNar = \w -> addNar (storeSettings daemonConfig (workSettings w)) (reporting w),
       dsBuildPaths = buildPaths . working,
       dsBuildPathsWithResults = buildPathsWithResults . working,
       dsEnsurePath = \w path -> addTempRoot path >>= either (pure . Left) (const (ensurePath (working w) path)),
@@ -197,7 +196,7 @@ connectionStore served store number hold =
     }
   where
     addTempRoot path = reading (modifyMVar_ (ssTempRoots served) (pure . Map.adjust (Set.insert path) number))
-    working = operationStore served store
+    working = operationStore served daemonConfig store
     pathInfo path =
       reading ((,) <$> queryPathInfo (stDB store) path <*> queryReferences (stDB store) path) >>= \case
         Left err -> pure (Left err)
@@ -243,17 +242,18 @@ connectionStore served store number hold =
     -- imported from its NAR as it arrives.
     addNar config opStore (ValidPathInfo path info) repair checkSigs = case repair of
       Repair -> pure (Taken (Left repairingRefusal))
-      NoRepair -> case (,) <$> signatureRequirement config checkSigs <*> registrationClaim store path info of
-        Left err -> pure (Taken (Left err))
-        Right (requirement, claim) ->
-          refusedOr (admitNar opStore requirement claim) $ \admitted ->
-            addTempRoot path >>= \case
-              Left err -> pure (Taken (Left err))
-              Right () ->
-                beginHeld (beginNarImport admitted) heldImport >>= \case
-                  Left err -> pure (Taken (Left err))
-                  Right NarAlreadyValid -> pure (Taken (Right ()))
-                  Right (NarImportBegun begun) -> pure (importing begun)
+      NoRepair ->
+        signatureRequirement config checkSigs >>= \required -> case (,) <$> required <*> registrationClaim store path info of
+          Left err -> pure (Taken (Left err))
+          Right (requirement, claim) ->
+            refusedOr (admitNar opStore requirement claim) $ \admitted ->
+              addTempRoot path >>= \case
+                Left err -> pure (Taken (Left err))
+                Right () ->
+                  beginHeld (beginNarImport admitted) heldImport >>= \case
+                    Left err -> pure (Taken (Left err))
+                    Right NarAlreadyValid -> pure (Taken (Right ()))
+                    Right (NarImportBegun begun) -> pure (importing begun)
     heldImport = \case
       NarImportBegun begun -> holdUpload hold (abandonNarImport begun)
       NarAlreadyValid -> pure ()
@@ -317,17 +317,24 @@ connectionStore served store number hold =
 data Working = Working !BuildConfig !Store
 
 -- | The store as an operation uses it: reporting to the client, and
--- building under the configuration the connection's settings give, with
--- no cache when the client said not to substitute, as upstream's worker
--- has none then.
-operationStore :: ServedStore -> Store -> Work IO -> Working
-operationStore served store w = Working config store {stLogger = tunnelLogger served (workReport w)}
+-- building under the configuration the connection's settings give
+-- ('storeSettings'), with no cache when the client said not to
+-- substitute, as upstream's worker has none then.
+operationStore :: ServedStore -> NixConfig -> Store -> Work IO -> Working
+operationStore served daemonConfig store w = Working config store {stLogger = tunnelLogger served (workReport w)}
   where
     settings = workSettings w
-    configured = settingsBuildConfig (ssDefaults served) (connConfig settings) (stDir store)
+    configured = settingsBuildConfig (ssDefaults served) (storeSettings daemonConfig settings) (stDir store)
     config
       | maybe True csUseSubstitutes (connClient settings) = configured
       | otherwise = configured {bcCaches = []}
+
+-- | The settings a connection's store works under, given the daemon's:
+-- the connection's, with the daemon's own @require-sigs@.  Upstream's
+-- store reads that setting as it opens, before a client's settings
+-- arrive, so a trusted client that sets it changes nothing.
+storeSettings :: NixConfig -> ConnectionSettings -> NixConfig
+storeSettings daemonConfig settings = (connConfig settings) {ncRequireSigs = ncRequireSigs daemonConfig}
 
 -- | A logger that reports to a client: a message as a line at its level,
 -- and an activity under a number no other activity of the daemon has,
@@ -602,32 +609,43 @@ repairingRefusal = daemonError "repairing is not available in nova-nix"
 -- Adding paths
 -- ---------------------------------------------------------------------------
 
--- | What an import holds its path to: the signatures the connection's
--- trusted keys make, unless the client may and does ask that they not be
+-- | What an import holds its path to, as upstream's store holds a path it
+-- is handed a NAR for: the signatures of the keys the connection trusts
+-- ('trustedKeys'), unless the client may and does ask that they not be
 -- checked ('Nix.Daemon.Ops.authorize' has held an untrusted client to
--- them).  A key that does not read is refused in upstream's words,
--- whatever the path, as upstream reads every trusted key before it
--- counts a path's signatures.  A key whose name is not UTF-8 is left
--- out: no signature is read as one by a key so named, so it verifies
--- nothing ("Nix.Store.Import").
-signatureRequirement :: NixConfig -> CheckSigs -> Either DaemonError SignatureRequirement
+-- them) or @require-sigs@ is off, when no key is read.  A key that does
+-- not read is refused in upstream's words, whatever the path, as
+-- upstream reads every trusted key before it counts a path's
+-- signatures.
+signatureRequirement :: NixConfig -> CheckSigs -> IO (Either DaemonError SignatureRequirement)
 signatureRequirement config = \case
-  NoCheckSigs -> Right SignaturesNotRequired
-  CheckSigs -> RequireSignature . catMaybes <$> traverse trustedKey (ncTrustedPublicKeys config)
+  NoCheckSigs -> pure (Right SignaturesNotRequired)
+  CheckSigs
+    | not (ncRequireSigs config) -> pure (Right SignaturesNotRequired)
+    | otherwise -> case traverse trustedKey (ncTrustedPublicKeys config) of
+        Left err -> pure (Left err)
+        Right given -> bimap (keyRefusal SecretKeyFile) RequireSignature <$> trustedKeys (catMaybes given) (ncSecretKeyFiles config)
   where
-    trustedKey spelled = case parsePublicKey (TE.encodeUtf8 spelled) of
-      Left refusal -> Left (keyRefusal spelled refusal)
-      Right (name, bytes) -> Right ((`Signing.PublicKey` bytes) <$> either (const Nothing) Just (TE.decodeUtf8' name))
+    trustedKey spelled = bimap (keyRefusal (TrustedKeySpelled spelled)) verifyingKey (parsePublicKey (TE.encodeUtf8 spelled))
 
--- | Upstream's refusal of a trusted key that does not read: one that is
--- not a name, a colon and base64 with the trace upstream adds as it
--- decodes a key, which names the key it has not yet read, so the name is
--- always empty, and one of the wrong size on its own.
-keyRefusal :: Text -> KeyRefusal -> DaemonError
-keyRefusal spelled = \case
-  KeyUnreadable unreadable -> (daemonError (colonBase64Message "key" unreadable)) {Proto.errTraces = ["while decoding key named '' with raw value '" <> TE.encodeUtf8 spelled <> "'"]}
-  SecretKeyNotValid -> daemonError "secret key is not valid"
-  PublicKeyNotValid -> daemonError "public key is not valid"
+-- | Where a key that does not read was found: spelled in
+-- @trusted-public-keys@, or in a file @secret-key-files@ names.
+data KeySource = TrustedKeySpelled !Text | SecretKeyFile
+
+-- | Upstream's refusal of a key that does not read: one that is not a
+-- name, a colon and base64 with the trace upstream adds as it decodes a
+-- key, which names the key it has not yet read, so the name is always
+-- empty, and shows a public key's spelling but never a secret one's; and
+-- one of the wrong size on its own.
+keyRefusal :: KeySource -> KeyRefusal -> DaemonError
+keyRefusal source refusal = case refusal of
+  KeyUnreadable _ -> (daemonError (keyRefusalReason refusal)) {Proto.errTraces = ["while decoding key named ''" <> rawValue]}
+  SecretKeyNotValid -> daemonError (keyRefusalReason refusal)
+  PublicKeyNotValid -> daemonError (keyRefusalReason refusal)
+  where
+    rawValue = case source of
+      TrustedKeySpelled spelled -> " with raw value '" <> TE.encodeUtf8 spelled <> "'"
+      SecretKeyFile -> ""
 
 -- | What a path an upload names claims of itself, as the store registers
 -- it: its deriver spelled as the database spells a path.  A NAR size this
@@ -645,5 +663,6 @@ registrationClaim store path info = case toIntegralSized (upiNarSize info) of
           prReferences = Set.toAscList (upiReferences info),
           prUltimate = if upiUltimate info then Ultimate else NotUltimate,
           prSignatures = upiSignatures info,
-          prContentAddress = upiContentAddress info
+          prContentAddress = upiContentAddress info,
+          prRegistrationTime = statedRegistrationTime (upiRegistrationTime info)
         }

@@ -47,8 +47,8 @@ the closure. The [command-line reference][cli] says what the report
 holds, and [`src/Nix/Trust.hs`][trust] how it is made. A fixed-output
 input a builtin fetches or the closure builds is held to the hash its
 recipe states; one downloaded from a binary cache is held to the
-NarHash the cache's signed narinfo declares, and to a content address
-only when the narinfo states one
+NarHash the cache's narinfo declares, and to a content address only
+when the narinfo states one
 ([substitution](store-and-builds.md#substitution-and-trust)).
 
 Source archives hold prebuilt files no build uses. GNU's GCC and
@@ -287,7 +287,7 @@ with it, so each GCC is compiled by the one below it.
 
 Every source the ladder reads is a fixed-output derivation. A fetch
 must produce the hash its recipe states; a source downloaded from a
-binary cache instead is held to the cache's signed narinfo
+binary cache instead is held to the cache's narinfo
 ([above](#what-is-trusted)). Each is fetched through
 [`pkgs/windows/fetchurl.nix`][fetchurl]: the bundled
 `<nix/fetchurl.nix>` interface plus nixpkgs' two extensions, an ordered
@@ -501,8 +501,8 @@ In every mode the first stage takes every source the set fetches from
 cache.novavero.ai ([`realise-sources.sh`][realise]), and the handoff
 carries them to the stages after it; a source the cache lacks is
 fetched from its upstream host. So CI's sources are held to the cache's
-signed narinfos, and to their recipes' hashes only where a narinfo
-states the content address ([above](#what-is-trusted)).
+narinfos, and to their recipes' hashes only where a narinfo states the
+content address ([above](#what-is-trusted)).
 
 On a push to main, each stage of the x64 leg pushes what it holds to
 cache.novavero.ai once its checks pass, so a stage that fails a check

@@ -66,16 +66,16 @@ import Nix.Hash (FileIngestionMethod (..), compressHash, makeFixedOutputPath, ma
 import qualified Nix.Hash as Hash
 import Nix.HostPath (hostPathBytes, hostPathFromBytes)
 import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
-import Nix.Logger (plainLogger)
+import Nix.Logger (Level (..), plainLogger)
 import Nix.Push (computeClosure)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), SignatureRequirement (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), StoreAccounts (..), ValidNode (..), accessSddl, descriptorDistrust, distrustMessage, parseSecurityDescriptor, securityDistrust, sidFromText, stateDirectories, storeDirectories, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, isValidPath, metaDirName, openStoreDB, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, unregisterPathRow)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, isValidPath, metaDirName, openStoreDB, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Import (SignatureRequirement (..), addTextToStore, importNar, replacePath)
+import Nix.Store.Import (addTextToStore, importNar, replacePath)
 import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), Ownership (..), canonicalPermissions, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
 import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
@@ -560,7 +560,7 @@ testPathLocks = do
               BS.writeFile (destPath </> "payload") "registered bytes"
               reg <- registrationFor store sp Nothing []
               registerPath (stDB store) reg
-              result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [key] 40] sp
+              result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [key] [] Subst.RequireSigs 40] sp
               survivor <- BS.readFile (destPath </> "payload")
               -- The short-circuit released the lock, so the path must be
               -- lockable again at once.
@@ -1111,11 +1111,24 @@ testStoreDB = do
         runTestM "db register + isValid" $ do
           db <- openStoreDB storeDir
           let sp = StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2" "hello"
-              reg = PathRegistration sp "sha256:abc" 100 Nothing [] NotUltimate Set.empty Nothing
+              reg = PathRegistration sp "sha256:abc" 100 Nothing [] NotUltimate Set.empty Nothing RegisteredNow
           registerPath db reg
           result <- isValidPath db sp
           closeStoreDB db
           pure (assertEqual "registered" True result),
+        -- Upstream records the time a path's info states, and keeps a
+        -- valid path's time when its info is registered again.
+        runTestM "db records the registration time stated, and keeps it when the path is registered again" $ do
+          db <- openStoreDB storeDir
+          let sp = StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4" "stated-time"
+              reg = PathRegistration sp "sha256:st" 10 Nothing [] NotUltimate Set.empty Nothing (RegisteredAt 1234567890)
+          registerPath db reg
+          registerPath db reg {prNarHash = "sha256:again", prRegistrationTime = RegisteredAt 42}
+          info <- queryPathInfo db sp
+          closeStoreDB db
+          pure (assertEqual "time, hash" (Just (1234567890, "sha256:again")) ((\row -> (piRegTime row, piNarHash row)) <$> info)),
+        runTest "a stated registration time of 0 is the time of registration, as upstream reads it" $
+          assertEqual "stated" [RegisteredNow, RegisteredAt 1, RegisteredAt 1234567890] (map statedRegistrationTime [0, 1, 1234567890]),
         -- A peer's held write transaction must be waited out, not died
         -- on: SQLite's default busy timeout is zero, so registration
         -- would crash with an uncaught ErrorBusy SQLError while a
@@ -1133,7 +1146,7 @@ testStoreDB = do
             SQL.close peer
             putMVar released ()
           let sp = StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3" "busywait"
-          registerPath db (PathRegistration sp "sha256:busy" 10 Nothing [] NotUltimate Set.empty Nothing)
+          registerPath db (PathRegistration sp "sha256:busy" 10 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
           takeMVar released
           result <- isValidPath db sp
           closeStoreDB db
@@ -1144,9 +1157,9 @@ testStoreDB = do
           let ref1 = StorePath "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "dep1"
               ref2 = StorePath "cccccccccccccccccccccccccccccccc" "dep2"
               mainSp = StorePath "dddddddddddddddddddddddddddddddd" "mainpkg"
-          registerPath db (PathRegistration ref1 "sha256:r1" 50 Nothing [] NotUltimate Set.empty Nothing)
-          registerPath db (PathRegistration ref2 "sha256:r2" 60 Nothing [] NotUltimate Set.empty Nothing)
-          registerPath db (PathRegistration mainSp "sha256:m1" 200 Nothing [ref1, ref2] NotUltimate Set.empty Nothing)
+          registerPath db (PathRegistration ref1 "sha256:r1" 50 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+          registerPath db (PathRegistration ref2 "sha256:r2" 60 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+          registerPath db (PathRegistration mainSp "sha256:m1" 200 Nothing [ref1, ref2] NotUltimate Set.empty Nothing RegisteredNow)
           refs <- queryReferences db mainSp
           closeStoreDB db
           let ref1Path = T.pack (storePathToFilePath storeDir ref1)
@@ -1167,11 +1180,11 @@ testStoreDB = do
               sp = StorePath "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii" "refresh-main"
           registerPaths
             db
-            [ PathRegistration refA "sha256:ra" 10 Nothing [] NotUltimate Set.empty Nothing,
-              PathRegistration refB "sha256:rb" 11 Nothing [] NotUltimate Set.empty Nothing,
-              PathRegistration sp "sha256:rm" 12 Nothing [refA, refB] NotUltimate Set.empty Nothing
+            [ PathRegistration refA "sha256:ra" 10 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration refB "sha256:rb" 11 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration sp "sha256:rm" 12 Nothing [refA, refB] NotUltimate Set.empty Nothing RegisteredNow
             ]
-          registerPath db (PathRegistration sp "sha256:rm" 12 Nothing [refA] NotUltimate Set.empty Nothing)
+          registerPath db (PathRegistration sp "sha256:rm" 12 Nothing [refA] NotUltimate Set.empty Nothing RegisteredNow)
           refs <- queryReferences db sp
           closeStoreDB db
           let refAPath = T.pack (storePathToFilePath storeDir refA)
@@ -1190,7 +1203,7 @@ testStoreDB = do
           db <- openStoreDB storeDir
           let ghost = StorePath "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj" "ghost"
               sp = StorePath "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" "orphan-edge"
-          outcome <- try (registerPath db (PathRegistration sp "sha256:oe" 13 Nothing [ghost] NotUltimate Set.empty Nothing))
+          outcome <- try (registerPath db (PathRegistration sp "sha256:oe" 13 Nothing [ghost] NotUltimate Set.empty Nothing RegisteredNow))
           recorded <- isValidPath db sp
           closeStoreDB db
           pure $ case outcome of
@@ -1215,8 +1228,8 @@ testStoreDB = do
             try
               ( registerPaths
                   db
-                  [ PathRegistration late "sha256:lt" 14 Nothing [ghostA] NotUltimate Set.empty Nothing,
-                    PathRegistration early "sha256:er" 15 Nothing [ghostC, ghostB] NotUltimate Set.empty Nothing
+                  [ PathRegistration late "sha256:lt" 14 Nothing [ghostA] NotUltimate Set.empty Nothing RegisteredNow,
+                    PathRegistration early "sha256:er" 15 Nothing [ghostC, ghostB] NotUltimate Set.empty Nothing RegisteredNow
                   ]
               )
           closeStoreDB db
@@ -1231,7 +1244,7 @@ testStoreDB = do
         runTestM "db queryDeriver nothing" $ do
           db <- openStoreDB storeDir
           let sp = StorePath "cccccccccccccccccccccccccccccccc" "noderiver"
-          registerPath db (PathRegistration sp "sha256:nd" 80 Nothing [] NotUltimate Set.empty Nothing)
+          registerPath db (PathRegistration sp "sha256:nd" 80 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
           result <- queryDeriver db sp
           closeStoreDB db
           pure (assertEqual "no deriver" Nothing result),
@@ -1239,7 +1252,7 @@ testStoreDB = do
         runTestM "db queryDeriver just" $ do
           db <- openStoreDB storeDir
           let sp = StorePath "ffffffffffffffffffffffffffffffff" "hasdrv"
-          registerPath db (PathRegistration sp "sha256:hd" 90 (Just "/nix/store/xxx.drv") [] NotUltimate Set.empty Nothing)
+          registerPath db (PathRegistration sp "sha256:hd" 90 (Just "/nix/store/xxx.drv") [] NotUltimate Set.empty Nothing RegisteredNow)
           result <- queryDeriver db sp
           closeStoreDB db
           pure (assertEqual "has deriver" (Just "/nix/store/xxx.drv") result),
@@ -1247,7 +1260,7 @@ testStoreDB = do
         runTestM "db queryPathInfo" $ do
           db <- openStoreDB storeDir
           let sp = StorePath "gggggggggggggggggggggggggggggggg" "infotest"
-          registerPath db (PathRegistration sp "sha256:info" 150 (Just "/drv") [] NotUltimate Set.empty Nothing)
+          registerPath db (PathRegistration sp "sha256:info" 150 (Just "/drv") [] NotUltimate Set.empty Nothing RegisteredNow)
           minfo <- queryPathInfo db sp
           closeStoreDB db
           pure $ case minfo of
@@ -1268,7 +1281,7 @@ testStoreDB = do
         runTestM "db double register idempotent" $ do
           db <- openStoreDB storeDir
           let sp = StorePath "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii" "double"
-              reg = PathRegistration sp "sha256:dup" 120 Nothing [] NotUltimate Set.empty Nothing
+              reg = PathRegistration sp "sha256:dup" 120 Nothing [] NotUltimate Set.empty Nothing RegisteredNow
           registerPath db reg
           registerPath db reg
           result <- isValidPath db sp
@@ -1280,9 +1293,9 @@ testStoreDB = do
           let spA = StorePath "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj" "a"
               spB = StorePath "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" "b"
               spC = StorePath "llllllllllllllllllllllllllllllll" "c"
-          registerPath db (PathRegistration spA "sha256:a" 10 Nothing [] NotUltimate Set.empty Nothing)
-          registerPath db (PathRegistration spB "sha256:b" 20 Nothing [spA] NotUltimate Set.empty Nothing)
-          registerPath db (PathRegistration spC "sha256:c" 30 Nothing [spA, spB] NotUltimate Set.empty Nothing)
+          registerPath db (PathRegistration spA "sha256:a" 10 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+          registerPath db (PathRegistration spB "sha256:b" 20 Nothing [spA] NotUltimate Set.empty Nothing RegisteredNow)
+          registerPath db (PathRegistration spC "sha256:c" 30 Nothing [spA, spB] NotUltimate Set.empty Nothing RegisteredNow)
           refsC <- queryReferences db spC
           refsA <- queryReferences db spA
           closeStoreDB db
@@ -1309,7 +1322,7 @@ testPathInfo = do
       dbPath = unStoreDir dir </> metaDirName </> dbFileName
       at hash = StorePath (T.replicate 32 hash)
       pathText = T.pack . storePathToFilePath dir
-      registration sp refs = PathRegistration sp "sha256:x" 1 Nothing refs NotUltimate Set.empty Nothing
+      registration sp refs = PathRegistration sp "sha256:x" 1 Nothing refs NotUltimate Set.empty Nothing RegisteredNow
       trustOf info = (piUltimate info, piSignatures info, piContentAddress info)
       signature name bytes = maybe Set.empty Set.singleton (Proto.signatureFromParts name bytes)
       zeroAddress = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (BS.replicate 32 0)
@@ -1522,7 +1535,7 @@ testStoreImports = do
       -- no content address, its hash and size as the bytes give them.
       narOf contents = NAR.serialise (NAR.NarRegular False contents)
       claimFor sp nar =
-        PathRegistration sp (CHash.formatNixHash (CHash.hashBytes nar)) (BS.length nar) Nothing [] NotUltimate Set.empty Nothing
+        PathRegistration sp (CHash.formatNixHash (CHash.hashBytes nar)) (BS.length nar) Nothing [] NotUltimate Set.empty Nothing RegisteredNow
       source nar = chunkReader [nar]
       importWith store requirement claim nar = source nar >>= importNar store requirement claim
       -- The key 'sigTestKeyText' names, and a claim signed by it.
@@ -1551,7 +1564,7 @@ testStoreImports = do
         pure (drvFileDerivation made, drvFileATerm made, drvFilePath made)
       textClaim sp contents refs =
         (claimFor sp (narOf contents)) {prReferences = refs, prContentAddress = Proto.contentAddressFromParts Proto.TextMethod "sha256" (sha256Digest contents)}
-      registration sp refs = PathRegistration sp "sha256:x" 1 Nothing refs NotUltimate Set.empty Nothing
+      registration sp refs = PathRegistration sp "sha256:x" 1 Nothing refs NotUltimate Set.empty Nothing RegisteredNow
       plant store sp = do
         createDirectoryIfMissing True (storePathToFilePath dir sp)
         BS.writeFile (storePathToFilePath dir sp </> "data") (TE.encodeUtf8 (spName sp))
@@ -1620,16 +1633,16 @@ testStoreImports = do
                   `andThen` case refused of
                     Left reason | ("ca hash mismatch importing path '" <> storePathToText defaultStoreDir lying <> "'") `T.isPrefixOf` reason -> Pass
                     unexpected -> Fail ("expected the address mismatch, got: " <> T.pack (show unexpected)),
-      runTestM "a content address that does not make its path is warned of each time upstream tests it, and refused" $
+      runTestM "a content address that does not make its path is warned of at the error level each time upstream tests it, and refused" $
         inStore $ \store -> do
           let sp = at "d" "misaddressed"
               nar = narOf "misaddressed"
               claim = (claimFor sp nar) {prContentAddress = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (sha256Digest nar)}
               logical = storePathToText defaultStoreDir sp
-              warnings = length . filter (== ("warning: path '" <> logical <> "' claims to be content-addressed but isn't"))
-          (unsigned, unsignedLines) <- withLogged store (\logging -> importWith logging (RequireSignature keys) claim nar)
-          (signed, signedLines) <- withLogged store (\logging -> importWith logging (RequireSignature keys) (signedBy claim) nar)
-          (unchecked, uncheckedLines) <- withLogged store (\logging -> importWith logging SignaturesNotRequired claim nar)
+              warnings = length . filter (== (LevelError, "warning: path '" <> logical <> "' claims to be content-addressed but isn't"))
+          (unsigned, unsignedLines) <- withLeveled store (\logging -> importWith logging (RequireSignature keys) claim nar)
+          (signed, signedLines) <- withLeveled store (\logging -> importWith logging (RequireSignature keys) (signedBy claim) nar)
+          (unchecked, uncheckedLines) <- withLeveled store (\logging -> importWith logging SignaturesNotRequired claim nar)
           written <- onDisk sp
           let refusal = Left ("cannot add path '" <> logical <> "' to the Nix store because it claims to be content-addressed but isn't")
           pure $
@@ -2927,8 +2940,8 @@ testStoreDelete = do
       [ runTestM "referenced path is refused with its referrers listed" $ do
           registerPaths
             (stDB store)
-            [ PathRegistration dep "sha256:d" 1 Nothing [] NotUltimate Set.empty Nothing,
-              PathRegistration user "sha256:u" 1 Nothing [dep] NotUltimate Set.empty Nothing
+            [ PathRegistration dep "sha256:d" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration user "sha256:u" 1 Nothing [dep] NotUltimate Set.empty Nothing RegisteredNow
             ]
           outcome <- deleteNamed store (basenameOf dep)
           stillValid <- isValid store dep
@@ -2969,9 +2982,9 @@ testStoreDelete = do
           mapM_ plant batchPaths
           registerPaths
             (stDB store)
-            [ PathRegistration batchDep "sha256:bd" 1 Nothing [] NotUltimate Set.empty Nothing,
-              PathRegistration batchUser "sha256:bu" 1 Nothing [batchDep] NotUltimate Set.empty Nothing,
-              PathRegistration batchAfter "sha256:ba" 1 Nothing [] NotUltimate Set.empty Nothing
+            [ PathRegistration batchDep "sha256:bd" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration batchUser "sha256:bu" 1 Nothing [batchDep] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration batchAfter "sha256:ba" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow
             ]
           reports <- newIORef []
           let report name removed = do
@@ -2998,7 +3011,7 @@ testStoreDelete = do
             other -> Fail ("wrong batch: " <> T.pack (show (other, reported, afterKept))),
         runTestM "a registered row without a tree deletes (repair case)" $ do
           let ghost = StorePath (T.replicate 32 "c") "del-ghost"
-          registerPath (stDB store) (PathRegistration ghost "sha256:g" 1 Nothing [] NotUltimate Set.empty Nothing)
+          registerPath (stDB store) (PathRegistration ghost "sha256:g" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
           outcome <- deleteNamed store (basenameOf ghost)
           pure $ case outcome of
             Right removed
@@ -3020,7 +3033,7 @@ testStoreDelete = do
         runTestM "a read-only registered tree deletes fully" $ do
           let solid = StorePath (T.replicate 32 "e") "del-solid"
               treePath = storePathToFilePath sd solid
-          registerPath (stDB store) (PathRegistration solid "sha256:s" 1 Nothing [] NotUltimate Set.empty Nothing)
+          registerPath (stDB store) (PathRegistration solid "sha256:s" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
           createDirectoryIfMissing True treePath
           TIO.writeFile (treePath </> "data.txt") "content"
           canonicalizeMetadata treePath
@@ -3034,7 +3047,7 @@ testStoreDelete = do
             Left err -> Fail err,
         runTestM "a self-referencing path deletes" $ do
           let selfp = StorePath (T.replicate 32 "f") "del-self"
-          registerPath (stDB store) (PathRegistration selfp "sha256:f" 1 Nothing [selfp] NotUltimate Set.empty Nothing)
+          registerPath (stDB store) (PathRegistration selfp "sha256:f" 1 Nothing [selfp] NotUltimate Set.empty Nothing RegisteredNow)
           outcome <- deleteNamed store (basenameOf selfp)
           pure (assertEqual "self delete" (Right (DeleteOutcome True False)) outcome),
         runTestM "a target with neither row nor tree is an error" $ do
@@ -3185,7 +3198,7 @@ testStoreDelete = do
         runTestM "delete removes a registered store object named like a lock file" $ do
           let object = StorePath (T.replicate 32 "k") "flake.lock"
               objectPath = storePathToFilePath sd object
-          registerPath (stDB store) (PathRegistration object "sha256:m" 1 Nothing [] NotUltimate Set.empty Nothing)
+          registerPath (stDB store) (PathRegistration object "sha256:m" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
           TIO.writeFile objectPath "pinned inputs"
           outcome <- deleteNamed store (basenameOf object)
           gone <- not <$> Dir.doesPathExist objectPath
@@ -3213,7 +3226,7 @@ testStoreDelete = do
         runTestM "delete waits for a held path lock and proceeds on release" $ do
           let guarded = StorePath (T.replicate 32 "i") "del-locked"
               treePath = storePathToFilePath sd guarded
-          registerPath (stDB store) (PathRegistration guarded "sha256:l" 1 Nothing [] NotUltimate Set.empty Nothing)
+          registerPath (stDB store) (PathRegistration guarded "sha256:l" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
           createDirectoryIfMissing True treePath
           TIO.writeFile (treePath </> "data.txt") "guarded"
           holder <- acquirePathLock testLogger sd guarded
@@ -3355,9 +3368,13 @@ spellingOf path = maybe (Left ("'" <> T.pack path <> "' has no spelling as bytes
 -- | Run a store operation with the store's messages recorded rather than
 -- written, and return them in order with its result.
 withLogged :: Store -> (Store -> IO a) -> IO (a, [Text])
-withLogged store act = do
+withLogged store act = fmap (map snd) <$> withLeveled store act
+
+-- | 'withLogged', each message with its level.
+withLeveled :: Store -> (Store -> IO a) -> IO (a, [(Level, Text)])
+withLeveled store act = do
   recorded <- newIORef []
-  let recording = plainLogger (\_ message -> modifyIORef' recorded (message :)) (const (pure ()))
+  let recording = plainLogger (\level message -> modifyIORef' recorded ((level, message) :)) (const (pure ()))
   result <- act store {stLogger = recording}
   (,) result . reverse <$> readIORef recorded
 
@@ -3402,9 +3419,9 @@ testStoreGC = do
           mapM_ (uncurry plant) [(dep, "dep"), (top, "top!"), (orphan, "orphan bytes")]
           registerPaths
             (stDB store)
-            [ PathRegistration dep "sha256:d" 1 Nothing [] NotUltimate Set.empty Nothing,
-              PathRegistration top "sha256:t" 1 Nothing [dep] NotUltimate Set.empty Nothing,
-              PathRegistration orphan "sha256:o" 1 Nothing [] NotUltimate Set.empty Nothing
+            [ PathRegistration dep "sha256:d" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration top "sha256:t" 1 Nothing [dep] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration orphan "sha256:o" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow
             ]
         -- A refused collection is a failure of the test, not a result.
         collect = collectGarbage store Set.empty >>= either (throwIO . userError . T.unpack) pure
@@ -3527,8 +3544,8 @@ testStoreGC = do
             mapM_ (uncurry plant) [(out, "o"), (dev, "d")]
             registerPaths
               (stDB store)
-              [ PathRegistration out "sha256:x" 1 Nothing [dev] NotUltimate Set.empty Nothing,
-                PathRegistration dev "sha256:y" 1 Nothing [out] NotUltimate Set.empty Nothing
+              [ PathRegistration out "sha256:x" 1 Nothing [dev] NotUltimate Set.empty Nothing RegisteredNow,
+                PathRegistration dev "sha256:y" 1 Nothing [out] NotUltimate Set.empty Nothing RegisteredNow
               ]
             results <- collect
             remaining <- queryAllValidPaths (stDB store)
@@ -3692,7 +3709,7 @@ testStoreGC = do
               -- trailing separator, roots the path.
               runTestM "a symlink root into a store path's subtree or with a trailing separator roots the path" $ do
                 plant top "top"
-                registerPath (stDB store) (PathRegistration top "sha256:t" 1 Nothing [] NotUltimate Set.empty Nothing)
+                registerPath (stDB store) (PathRegistration top "sha256:t" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
                 let subLink = gcRootsDir sd </> "sub"
                     slashLink = gcRootsDir sd </> "slash"
                 Dir.createFileLink (storePathToFilePath sd top </> "data") subLink
@@ -3884,7 +3901,7 @@ testStoreWritesUpstreamManaged = do
       tmpBase <- getTemporaryDirectory
       let root = tmpBase </> "nova-nix-test-upstream-writes"
           upstreamDb = root </> "nix" </> "var" </> "nix" </> "db" </> "db.sqlite"
-          cache base = Subst.CacheConfig base [publicKey] 40
+          cache base = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs 40
           route path _
             | path == narInfoTarget = Send (httpResponse "200 OK" (TE.encodeUtf8 (NarInfo.renderNarInfo narInfo)))
             | path == narTarget = Send (httpResponse "200 OK" nar)
@@ -4156,9 +4173,9 @@ testStoreOps = do
               p2 = StorePath "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn" "cl-p2"
           registerPaths
             (stDB store)
-            [ PathRegistration dep "sha256:cd" 1 Nothing [] NotUltimate Set.empty Nothing,
-              PathRegistration p1 "sha256:c1" 2 Nothing [dep] NotUltimate Set.empty Nothing,
-              PathRegistration p2 "sha256:c2" 3 Nothing [dep] NotUltimate Set.empty Nothing
+            [ PathRegistration dep "sha256:cd" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration p1 "sha256:c1" 2 Nothing [dep] NotUltimate Set.empty Nothing RegisteredNow,
+              PathRegistration p2 "sha256:c2" 3 Nothing [dep] NotUltimate Set.empty Nothing RegisteredNow
             ]
           result <- computeClosure store [p1, p2]
           pure (assertEqual "closure order" (Right [dep, p1, p2]) result),

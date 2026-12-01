@@ -128,9 +128,11 @@ The configured caches are asked in turn for each path
 ([`src/Nix/Substituter.hs`]):
 
 1. `<hash>.narinfo` is fetched and its fields checked. It is accepted when
-   any trusted public key verifies one of its signatures; as in upstream,
-   a key is not bound to a cache. The references it declares are realised
-   first.
+   a trusted key verifies one of its signatures, a key in
+   `trusted-public-keys` or the public key of one in `secret-key-files`;
+   as in upstream, a key is not bound to a cache. A narinfo whose content
+   address makes its path needs no signature, and with `require-sigs` off
+   none does. The references it declares are realised first.
 2. The path's lock is taken ([`src/Nix/Store/Lock.hs`]) and its validity
    checked again: a path another process finished meanwhile is adopted.
 3. The NAR the narinfo names is downloaded from the same cache and, in
@@ -141,10 +143,12 @@ The configured caches are asked in turn for each path
    checked again, and the path is registered with the narinfo's
    references, its lock held until the row is committed.
 
-The signature vouches for the narinfo; the NAR hash binds the bytes to it.
-Each cache is asked about each path once a run. The NAR format, narinfos
-and signatures come from [nova-cache], the library nova-nix shares with
-its cache server.
+The signature, or the content address, vouches for the narinfo; the NAR
+hash binds the bytes to it. A content address the narinfo states is held
+to the tree, and one that does not make the path is refused before the
+path is registered. Each cache is asked about each path once a run. The
+NAR format, narinfos and signatures come from [nova-cache], the library
+nova-nix shares with its cache server.
 
 `nova-nix trust` answers a different question: what a closure relies on.
 It lists every fixed-output derivation in the closure, which of them run
