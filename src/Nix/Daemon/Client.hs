@@ -1,6 +1,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | A client of a daemon that speaks upstream's worker protocol, as
 -- upstream's remote store is one: the handshake as the client, then each
@@ -15,8 +16,8 @@
 -- lower of the two numbers, with the features both list, refusing a
 -- daemon older than upstream's oldest.  The core is pure: everything the
 -- client does to the world goes through the transport and the report the
--- daemon's messages are given to ('loggerReport' reports them as
--- upstream's simple logger does).
+-- daemon's messages are given to ('relayMessage' gives them to a
+-- t'Logger').
 --
 -- A session need not run in one call.  'openSession' makes the handshake
 -- and answers a t'ClientSession', which 'continueSession' runs steps
@@ -84,7 +85,12 @@ module Nix.Daemon.Client
     addIndirectRoot,
 
     -- * The daemon's messages
-    loggerReport,
+    Relayed (..),
+    relayed,
+    Relay,
+    newRelay,
+    relayMessage,
+    stopOpenActivities,
     disconnectedMessage,
 
     -- * Which store
@@ -97,7 +103,7 @@ where
 
 import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
-import Control.Exception (SomeException, mask, onException, throwIO, try)
+import Control.Exception (SomeException, mask, mask_, onException, throwIO, try)
 import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT, MonadError, catchError, runExceptT, throwError)
 import Control.Monad.Reader (MonadReader, ReaderT, asks, runReaderT)
@@ -108,19 +114,25 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (Builder)
 import qualified Data.ByteString.Char8 as BS8
+import Data.Foldable (traverse_)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Tuple (swap)
+import Data.Word (Word64)
 import Nix.Daemon.Connection (Transport (..))
 import Nix.Daemon.Dial (connectFailureText)
-import Nix.Daemon.Ops (AddToStoreRequest, CheckSigs, ClientSettings, Repair, Request (..), Substitute, buildResultsSince, outputMapSince, putRequest, queryMissingSince)
+import Nix.Daemon.Ops (AddToStoreRequest, CheckSigs, ClientSettings, Repair, Request (..), Substitute, activityStart, buildResultsSince, outputMapSince, putRequest, queryMissingSince)
 import Nix.Daemon.Protocol
   ( Activity (..),
+    ActivityId (..),
     BuildMode,
     DaemonError,
     DerivedPath,
@@ -132,7 +144,6 @@ import Nix.Daemon.Protocol
     StderrMessage (..),
     UnkeyedValidPathInfo,
     ValidPathInfo,
-    Verbosity (..),
     Version (..),
     VersionNumber (..),
     featureDeleteDeadSpecificReferrers,
@@ -159,7 +170,7 @@ import Nix.Daemon.Protocol
     resPostBuildLogLine,
   )
 import Nix.Daemon.Wire (DecodeError (..), Decoder, Decoding (..), feedInput, getBool, getWord64, putFrame, putFrameEnd, startDecoding)
-import Nix.Logger (Logger (..), logMessage)
+import Nix.Logger (ActivityStart, Level (..), Logger (..), logMessage)
 import Nix.Store.Path (StoreDir, StorePath)
 
 -- ---------------------------------------------------------------------------
@@ -521,29 +532,100 @@ addIndirectRoot = done . AddIndirectRoot
 -- The daemon's messages
 -- ---------------------------------------------------------------------------
 
--- | Give what the daemon says as it works to a logger, as upstream's
--- simple logger reports what its client reads, at the verbosity given: a
--- line as a message, its trailing whitespace taken off; an activity's
--- start as its text and an ellipsis, when it has text and its level is
--- within the verbosity; a build's line as the build line it is, and a
--- post-build hook's as a message after @post-build-hook: @.  Nothing else
--- is reported.  The logger takes text, so a message is shown with any
--- byte that is not UTF-8 replaced.
-loggerReport :: Verbosity -> Logger -> StderrMessage -> IO ()
-loggerReport (Verbosity verbosity) logger = \case
-  StderrNext line -> logMessage logger (shown (BS8.dropWhileEnd isTrailingSpace line))
-  StderrStartActivity activity
-    | let Verbosity level = actLevel activity,
-      level <= verbosity,
-      not (BS.null (actText activity)) ->
-        logMessage logger (shown (actText activity) <> "...")
-  StderrResult _ kind (FieldString line : _)
-    | kind == resBuildLogLine -> logBuildLine logger line
-    | kind == resPostBuildLogLine -> logMessage logger ("post-build-hook: " <> shown line)
-  _ -> pure ()
+-- | What a message of the daemon's is to a logger.
+data Relayed
+  = -- | A line the daemon logged, its trailing whitespace taken off.
+    RelayedMessage !Text
+  | -- | The store's activity the daemon started, under the number it gave
+    -- it.
+    RelayedStart !Word64 !ActivityStart
+  | -- | A line a build's builder wrote, for the activity of that number.
+    RelayedLine !Word64 !ByteString
+  | -- | A line a post-build hook wrote.
+    RelayedHookLine !ByteString
+  | -- | The activity of that number stopped.
+    RelayedStop !Word64
+  | -- | Nothing a logger takes: an activity that is not the store's, a
+    -- result of another kind, a message about the connection itself.
+    RelayedNothing
+  deriving (Eq, Show)
+
+-- | What a message of the daemon's is to a logger, given the directory its
+-- paths are named under.  A line of text is shown with any byte that is not
+-- UTF-8 replaced, since a logger takes text.
+relayed :: StoreDir -> StderrMessage -> Relayed
+relayed storeDir = \case
+  StderrNext line -> RelayedMessage (shown (BS8.dropWhileEnd isTrailingSpace line))
+  StderrStartActivity activity@Activity {actId = ActivityId number} -> maybe RelayedNothing (RelayedStart number) (activityStart storeDir activity)
+  StderrResult (ActivityId number) kind (FieldString line : _)
+    | kind == resBuildLogLine -> RelayedLine number line
+    | kind == resPostBuildLogLine -> RelayedHookLine line
+  StderrStopActivity (ActivityId number) -> RelayedStop number
+  _ -> RelayedNothing
   where
-    shown = TE.decodeUtf8Lenient
     isTrailingSpace c = c `elem` [' ', '\n', '\r', '\t']
+
+-- | What a logger has of the activities a daemon started: the sink for
+-- each one's builder lines and the action that stops it, by the number the
+-- daemon gave it, and the logger itself.
+data Relay = Relay
+  { relayStoreDir :: !StoreDir,
+    relayLogger :: !Logger,
+    relayOpen :: !(IORef (Map Word64 (ByteString -> IO (), IO ())))
+  }
+
+-- | A relay to a logger for the daemon of a store directory, with no
+-- activity open.
+newRelay :: StoreDir -> Logger -> IO Relay
+newRelay storeDir logger = Relay storeDir logger <$> newIORef Map.empty
+
+-- | Give a daemon's message to the logger as the same calls the store
+-- makes for the same work: a line as a message at the error level, as
+-- upstream's client reports one, a build's or a substitution's start as an
+-- activity of the logger, its builder's lines as that activity's, and its
+-- stop as the activity's.  A builder line of an activity that is not open
+-- is a build line of the logger, and a post-build hook's line a message
+-- after @post-build-hook: @.  An activity started under a number already
+-- open stops the one it replaces.
+--
+-- An activity is started and kept in one step that asynchronous
+-- exceptions do not interrupt, so one that stops the thread reading the
+-- daemon's messages (an upload whose source fails) cannot leave an
+-- activity started and not kept, which nothing would stop.  A blocking
+-- call of the logger can still be interrupted.
+relayMessage :: Relay -> StderrMessage -> IO ()
+relayMessage relay message = case relayed (relayStoreDir relay) message of
+  RelayedMessage text -> logAt logger LevelError text
+  RelayedStart number start -> mask_ (logActivity logger start >>= openActivity relay number)
+  RelayedLine number line -> readIORef (relayOpen relay) >>= \held -> maybe (logBuildLine logger line) (\(sink, _) -> sink line) (Map.lookup number held)
+  RelayedHookLine line -> logMessage logger ("post-build-hook: " <> shown line)
+  RelayedStop number -> closeActivity relay number
+  RelayedNothing -> pure ()
+  where
+    logger = relayLogger relay
+
+-- | Keep an activity under its number, stopping one already open under it.
+openActivity :: Relay -> Word64 -> (ByteString -> IO (), IO ()) -> IO ()
+openActivity relay number activity = do
+  replaced <- atomicModifyIORef' (relayOpen relay) (swap . Map.insertLookupWithKey (\_ new _ -> new) number activity)
+  traverse_ snd replaced
+
+-- | Stop the activity open under a number and forget it.
+closeActivity :: Relay -> Word64 -> IO ()
+closeActivity relay number = do
+  stopping <- atomicModifyIORef' (relayOpen relay) (\held -> (Map.delete number held, Map.lookup number held))
+  traverse_ snd stopping
+
+-- | Stop every activity still open, latest first, and forget them: the
+-- ones an operation that failed left started.
+stopOpenActivities :: Relay -> IO ()
+stopOpenActivities relay = do
+  open <- atomicModifyIORef' (relayOpen relay) (Map.empty,)
+  traverse_ snd (reverse (Map.elems open))
+
+-- | Bytes shown as text, any that are not UTF-8 replaced.
+shown :: ByteString -> Text
+shown = TE.decodeUtf8Lenient
 
 -- ---------------------------------------------------------------------------
 -- Which store

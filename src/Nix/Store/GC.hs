@@ -138,6 +138,8 @@ module Nix.Store.GC
     GcRoot (..),
     findRoots,
     addOutLinkRoot,
+    LinkRooting (..),
+    makeOutLinkRoot,
     addIndirectRoot,
     gcRootsDir,
     autoRootsDir,
@@ -175,9 +177,10 @@ module Nix.Store.GC
 where
 
 import Control.Exception (IOException, catch, throwIO, try)
-import Control.Monad (join, when)
+import Control.Monad (join, unless, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
+import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (foldlM, traverse_)
 import Data.List (isPrefixOf, sort)
@@ -472,55 +475,69 @@ parseStoreTarget storeDir target =
 isUnderDir :: FilePath -> FilePath -> Bool
 isUnderDir dir path = splitDirectories (normalise dir) `isPrefixOf` splitDirectories (normalise path)
 
--- | Register an out-link as an indirect root: upstream's @addPermRoot@.
--- The link's spelling is made absolute and collapsed without resolving
--- symlinks ('absolutePath', upstream's @canonPath@), so a @..@ cannot
--- spell a link into the store past the refusal, and the store directory
--- it is compared with is the handle's canonical one.  The spelling is
--- the link's own bytes throughout, so a link no text can spell is
--- created, recorded and found again under the name it was given; on
--- Windows one holding an unpaired surrogate, which has no bytes to
--- record, is refused.  A link inside the store is refused, as is
--- clobbering anything that is not already a symlink into the store; an
--- existing store link is replaced.  The link's parent directories are
--- created, as upstream's @makeSymlink@ creates them.
--- The link is created first and the record second, so a failed link
--- (Windows without Developer Mode) leaves no record naming it; the
--- record is written under the metadata directory and renamed into
--- @auto@, so a listing under the shared lease never reads a torn one,
--- and a record already holding the link is left alone, since its
--- content is a function of its name.  Upstream replaces the link
--- atomically through a temporary name and a rename; a rename cannot
--- replace a directory symlink on Windows, so the old link is removed
--- and the new one created, one code path for every platform, and the
--- link is briefly absent rather than briefly two things.
+-- | Register an out-link as an indirect root in a local store:
+-- 'makeOutLinkRoot' over the handle's canonical store directory.  The
+-- store's lease already holds collection off while the link is made, so a
+-- path needs no temporary root first.  The record is written under the
+-- metadata directory and renamed into @auto@, so a listing under the
+-- shared lease never reads a torn one, and a record already holding the
+-- link is left alone, since its content is a function of its name.
 addOutLinkRoot :: Store -> FilePath -> StorePath -> IO (Either Text FilePath)
-addOutLinkRoot store rawLink sp = do
+addOutLinkRoot store =
+  makeOutLinkRoot (stDir store) (LinkRooting (\_ -> pure (Right ())) (\bytes -> Right () <$ publishRecord (stDir store) bytes))
+
+-- | How a store keeps an out-link's path from collection: while the link
+-- is made, and once it is.
+data LinkRooting = LinkRooting
+  { -- | Keep a path from collection until the link exists.
+    lrHold :: !(StorePath -> IO (Either Text ())),
+    -- | Record the link as a root, given the bytes of its absolute
+    -- spelling.
+    lrRecord :: !(ByteString -> IO (Either Text ()))
+  }
+
+-- | Make an out-link and root it, over a store directory: upstream's
+-- @addPermRoot@.  The link's spelling is made absolute and collapsed
+-- without resolving symlinks ('absolutePath', upstream's @canonPath@), so
+-- a @..@ cannot spell a link into the store past the refusal.  The
+-- spelling is the link's own bytes throughout, so a link no text can spell
+-- is created, recorded and found again under the name it was given; on
+-- Windows one holding an unpaired surrogate, which has no bytes to record,
+-- is refused.  A link inside the store is refused, as is clobbering
+-- anything that is not already a symlink into the store; an existing store
+-- link is replaced.  The link's parent directories are created, as
+-- upstream's @makeSymlink@ creates them.
+--
+-- The path is held ('lrHold') after those refusals and before the link is
+-- looked at, and the record is made ('lrRecord') once the link exists, so
+-- a failed link (Windows without Developer Mode) leaves no record naming
+-- it.  Whichever of the two fails is the answer.  Upstream replaces the
+-- link atomically through a temporary name and a rename; a rename cannot
+-- replace a directory symlink on Windows, so the old link is removed and
+-- the new one created, one code path for every platform, and the link is
+-- briefly absent rather than briefly two things.
+makeOutLinkRoot :: StoreDir -> LinkRooting -> FilePath -> StorePath -> IO (Either Text FilePath)
+makeOutLinkRoot dir rooting rawLink sp = do
   cwd <- OsDir.getCurrentDirectory
   spelled <- absolutePath cwd <$> encodeFS rawLink
   link <- decodeFS spelled
-  if isUnderDir (unStoreDir (stDir store)) link
-    then pure (Left (rootInsideStoreMessage link))
-    else maybe (pure (Left (unrecordableLinkMessage link))) (linkTo spelled link) (hostPathBytes spelled)
-  where
-    linkTo spelled link linkBytes = do
-      node <- classifyWalkNode link
-      replaceable <- case node of
-        WalkAbsent -> pure True
-        WalkSymlink -> isJust . parseStoreTarget (stDir store) <$> getSymbolicLinkTarget link
-        _ -> pure False
-      if not replaceable
-        then pure (Left (alreadyExistsMessage link))
-        else do
-          when (node == WalkSymlink) (removePathForcibly link)
-          createDirectoryIfMissing True (takeDirectory link)
-          target <- encodeFS (storePathToFilePath (stDir store) sp)
-          created <- createSymlinkOfKind spelled target
-          case created of
-            Left err -> pure (Left err)
-            Right () -> do
-              publishRecord (stDir store) linkBytes
-              pure (Right link)
+  runExceptT $ do
+    when (isUnderDir (unStoreDir dir) link) (throwError (rootInsideStoreMessage link))
+    linkBytes <- maybe (throwError (unrecordableLinkMessage link)) pure (hostPathBytes spelled)
+    ExceptT (lrHold rooting sp)
+    node <- liftIO (classifyWalkNode link)
+    replaceable <- liftIO $ case node of
+      WalkAbsent -> pure True
+      WalkSymlink -> isJust . parseStoreTarget dir <$> getSymbolicLinkTarget link
+      _ -> pure False
+    unless replaceable (throwError (alreadyExistsMessage link))
+    liftIO $ do
+      when (node == WalkSymlink) (removePathForcibly link)
+      createDirectoryIfMissing True (takeDirectory link)
+    target <- liftIO (encodeFS (storePathToFilePath dir sp))
+    ExceptT (createSymlinkOfKind spelled target)
+    ExceptT (lrRecord rooting linkBytes)
+    pure link
 
 -- | Record a link someone else made as a root, by the bytes of its
 -- absolute spelling, as upstream records an indirect root: what

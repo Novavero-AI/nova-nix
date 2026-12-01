@@ -1,3 +1,5 @@
+{-# LANGUAGE TupleSections #-}
+
 -- | Nix configuration: the @nix.conf@ / @NIX_CONFIG@ settings that decide
 -- which binary caches a machine substitutes from, which public keys it
 -- trusts, whether a failed substitute builds from source (@fallback@),
@@ -85,6 +87,22 @@
 -- command line is not a source here: the CLI applies its flags over the
 -- resolved settings.
 --
+-- == Settings a source set
+--
+-- A client of a daemon sends the daemon the store settings a source set
+-- and none it left at their defaults.  Only the settings this module
+-- reads can be sent: a store setting it does not read (@builders@ and
+-- @connect-timeout@, for example) is not sent whatever a source says.
+-- The fold records which settings an assignment named
+-- ('assignedSettings', through 'loadConfigAssigned'), each by its own
+-- name whatever alias or @extra-@ spelling set it, and whether a plain
+-- assignment replaced the value it started from or only @extra-@
+-- assignments added to it ('HowAssigned'); 'storeSettingOverrides'
+-- writes those that belong to the store as @nix.conf@ spells them.  A
+-- list that only @extra-@ assignments built is sent with the default
+-- upstream's client would hold before the entries, since the default
+-- here is empty and a daemon is sent what upstream's client sends.
+--
 -- == Security
 --
 -- @trusted-public-keys@ decides which signatures a substituted path is
@@ -123,7 +141,14 @@ module Nix.Config
     ConfigReadFailure (..),
     ReadConfigFile,
     loadConfig,
+    loadConfigAssigned,
     expandConfigSource,
+
+    -- * Settings a source set
+    AssignedSettings (..),
+    HowAssigned (..),
+    assignedSettings,
+    storeSettingOverrides,
 
     -- * Parsing and folding
     ConfigLine (..),
@@ -148,13 +173,15 @@ import Data.Either (rights)
 import Data.List (dropWhileEnd, intercalate)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
-import Data.Maybe (catMaybes, fromMaybe, maybeToList)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
-import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode)
+import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, noFeatures, parseFeatures, replaceFeatures)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
@@ -474,11 +501,16 @@ type ReadConfigFile m = OsPath -> m (Either ConfigReadFailure ByteString)
 -- @NIX_CONFIG@ bytes when the variable is set.  A file that is read and
 -- does not expand is an error, never treated as absent.
 loadConfig :: (Monad m) => ReadConfigFile m -> [OsPath] -> Maybe ByteString -> m (Either Text NixConfig)
-loadConfig readConfigFile paths nixConfigText = runExceptT $ do
+loadConfig readConfigFile paths nixConfigText = fmap fst <$> loadConfigAssigned readConfigFile paths nixConfigText
+
+-- | 'loadConfig', and which settings the sources set.
+loadConfigAssigned :: (Monad m) => ReadConfigFile m -> [OsPath] -> Maybe ByteString -> m (Either Text (NixConfig, AssignedSettings))
+loadConfigAssigned readConfigFile paths nixConfigText = runExceptT $ do
   fileSources <- lift (rights <$> traverse readSource paths)
   let sources = fileSources ++ maybeToList (ConfigSource nixConfigSourceName <$> nixConfigText)
-  assignments <- traverse (ExceptT . expandConfigSource readConfigFile) sources
-  liftEither (resolveConfig (concat assignments))
+  assignments <- concat <$> traverse (ExceptT . expandConfigSource readConfigFile) sources
+  config <- liftEither (resolveConfig assignments)
+  pure (config, assignedSettings assignments)
   where
     readSource path = fmap (ConfigSource path) <$> readConfigFile path
 
@@ -920,11 +952,36 @@ setWords TrustedUsersField v config = config {ncTrustedUsers = v}
 setWords AllowedUsersField v config = config {ncAllowedUsers = v}
 setWords SecretKeyFilesField v config = config {ncSecretKeyFiles = v}
 
+wordsFieldKey :: WordsField -> ByteString
+wordsFieldKey TrustedUsersField = trustedUsersKey
+wordsFieldKey AllowedUsersField = allowedUsersKey
+wordsFieldKey SecretKeyFilesField = secretKeyFilesKey
+
+bytesFieldKey :: BytesField -> ByteString
+bytesFieldKey SandboxBuildDirField = sandboxBuildDirKey
+bytesFieldKey SandboxDevShmSizeField = sandboxDevShmSizeKey
+bytesFieldKey SslCertFileField = sslCertFileKey
+bytesFieldKey BuildUsersGroupField = buildUsersGroupKey
+bytesFieldKey BashPromptField = bashPromptKey
+bytesFieldKey BashPromptPrefixField = bashPromptPrefixKey
+bytesFieldKey BashPromptSuffixField = bashPromptSuffixKey
+
+pathSetFieldKey :: PathSetField -> ByteString
+pathSetFieldKey SandboxPathsField = sandboxPathsKey
+pathSetFieldKey AllowedImpureHostDepsField = allowedImpureHostDepsKey
+
 listFieldKey :: ListField -> ByteString
 listFieldKey SubstitutersField = substitutersKey
 listFieldKey TrustedKeysField = trustedKeysKey
 listFieldKey AllowedUrisField = allowedUrisKey
 listFieldKey TrustedSubstitutersField = trustedSubstitutersKey
+
+-- | What a scalar setting holds, none for one no source has set whose
+-- default only IO can find.
+getScalar :: ScalarField -> NixConfig -> Maybe Word32
+getScalar MaxCallDepthField = Just . ncMaxCallDepth
+getScalar CoresField = ncCores
+getScalar DownloadAttemptsField = Just . ncDownloadAttempts
 
 setScalar :: ScalarField -> Word32 -> NixConfig -> NixConfig
 setScalar MaxCallDepthField v config = config {ncMaxCallDepth = v}
@@ -951,6 +1008,23 @@ boolFieldKey DarwinLogSandboxViolationsField = darwinLogSandboxViolationsKey
 boolFieldKey KeepFailedField = keepFailedKey
 boolFieldKey RequireSigsField = requireSigsKey
 
+-- | What a Boolean setting holds, none for one whose default only IO can
+-- find while no source has set it.
+getBool :: BoolField -> NixConfig -> Maybe Bool
+getBool FallbackField = Just . ncFallback
+getBool AlwaysAllowSubstitutesField = Just . ncAlwaysAllowSubstitutes
+getBool RestrictEvalField = Just . ncRestrictEval
+getBool PureEvalField = Just . ncPureEval
+getBool TraceVerboseField = Just . ncTraceVerbose
+getBool AllowImportFromDerivationField = Just . ncAllowImportFromDerivation
+getBool TraceImportFromDerivationField = Just . ncTraceImportFromDerivation
+getBool SandboxFallbackField = Just . ncSandboxFallback
+getBool RequireDropGroupsField = ncRequireDropSupplementaryGroups
+getBool UseXdgBaseDirectoriesField = Just . ncUseXdgBaseDirectories
+getBool DarwinLogSandboxViolationsField = Just . ncDarwinLogSandboxViolations
+getBool KeepFailedField = Just . ncKeepFailed
+getBool RequireSigsField = Just . ncRequireSigs
+
 setBool :: BoolField -> Bool -> NixConfig -> NixConfig
 setBool FallbackField v config = config {ncFallback = v}
 setBool AlwaysAllowSubstitutesField v config = config {ncAlwaysAllowSubstitutes = v}
@@ -974,6 +1048,17 @@ setPathSet :: PathSetField -> PathSetValue -> NixConfig -> NixConfig
 setPathSet SandboxPathsField v config = config {ncSandboxPaths = v}
 setPathSet AllowedImpureHostDepsField v config = config {ncAllowedImpureHostDeps = v}
 
+-- | What a string setting holds, none for one no source has set whose
+-- default only IO can find.
+getBytes :: BytesField -> NixConfig -> Maybe ByteString
+getBytes SandboxBuildDirField = Just . ncSandboxBuildDir
+getBytes SandboxDevShmSizeField = Just . ncSandboxDevShmSize
+getBytes SslCertFileField = ncSslCertFile
+getBytes BuildUsersGroupField = ncBuildUsersGroup
+getBytes BashPromptField = Just . ncBashPrompt
+getBytes BashPromptPrefixField = Just . ncBashPromptPrefix
+getBytes BashPromptSuffixField = Just . ncBashPromptSuffix
+
 -- | Upstream's @Setting\<std::string\>@: the value as it reads, its tokens
 -- joined by single spaces.
 setBytes :: BytesField -> ByteString -> NixConfig -> NixConfig
@@ -995,8 +1080,13 @@ parseBool name value
   | otherwise = Left ("Boolean setting '" <> shownBytes name <> "' has invalid value '" <> shownBytes value <> "'")
 
 trueSpellings, falseSpellings :: [ByteString]
-trueSpellings = ["true", "yes", "1"]
-falseSpellings = ["false", "no", "0"]
+trueSpellings = [canonicalTrue, "yes", "1"]
+falseSpellings = [canonicalFalse, "no", "0"]
+
+-- | The spellings upstream writes a Boolean setting's value in.
+canonicalTrue, canonicalFalse :: ByteString
+canonicalTrue = "true"
+canonicalFalse = "false"
 
 -- | Fold expanded assignments onto the default config, weakest first.
 -- The caller orders them so the strongest source's assignments are last
@@ -1004,6 +1094,280 @@ falseSpellings = ["false", "no", "0"]
 -- upstream's @UsageError@ does.
 resolveConfig :: [ConfigAssignment] -> Either Text NixConfig
 resolveConfig = foldM applyAssignment defaultNixConfig
+
+-- ---------------------------------------------------------------------------
+-- Settings a source set
+-- ---------------------------------------------------------------------------
+
+-- | How the sources set a setting: by a plain assignment, which replaces
+-- the value the setting started from (its built-in default, or what an
+-- earlier source set), or by @extra-@ assignments alone, which add to it.
+data HowAssigned
+  = -- | Only @extra-@ assignments named the setting.
+    ExtendedOnly
+  | -- | A plain assignment named it, whatever @extra-@ assignments came
+    -- before or after.
+    Replaced
+  deriving (Eq, Show)
+
+-- | The settings any source set, each by its own name (the name an alias
+-- or an @extra-@ spelling resolves to) with how the sources set it.
+-- Upstream's client sends a daemon the settings that were set and none
+-- left at their defaults, so this is what tells them apart.
+newtype AssignedSettings = AssignedSettings (Map ByteString HowAssigned)
+  deriving (Eq, Show)
+
+-- | The settings a list of assignments sets.  An alias or an @extra-@
+-- spelling counts as the setting itself, and a name this layer does not
+-- know sets nothing.
+assignedSettings :: [ConfigAssignment] -> AssignedSettings
+assignedSettings assignments =
+  AssignedSettings (Map.fromListWith replacedWins [(settingKey setting, howAssigned mode) | ConfigAssignment name _ <- assignments, Just (setting, mode) <- [resolveName name]])
+  where
+    howAssigned ReplaceMode = Replaced
+    howAssigned AppendMode = ExtendedOnly
+    replacedWins ExtendedOnly ExtendedOnly = ExtendedOnly
+    replacedWins ExtendedOnly Replaced = Replaced
+    replacedWins Replaced ExtendedOnly = Replaced
+    replacedWins Replaced Replaced = Replaced
+
+-- | The overrides a client sends a daemon: each setting a source set that
+-- upstream's client sends from its store library or its file transfer,
+-- under its own name and written as @nix.conf@ spells its value, so that
+-- a daemon reads it back as the assignment it came from.  Only the
+-- settings this module reads are sent: a store setting it does not read
+-- (@builders@ and @connect-timeout@, for example) is not, whatever a
+-- source says.  Left out too are the settings the @SetOptions@ message
+-- carries as fields of its own, the ones upstream's client does not send
+-- from its other configuration objects (the evaluator's, a command's, the
+-- daemon command's), a setting upstream declares only on other systems
+-- than the one this runs on (@sandbox-dev-shm-size@ on Linux alone, for
+-- example), and a setting whose value only IO can find that no source
+-- gave one.
+--
+-- A list is sent in full under its own name.  The default of
+-- @substituters@ and of @trusted-public-keys@ is empty here and names
+-- cache.nixos.org and its key in upstream's client, which sends a daemon
+-- the default and then the entries added to it, so a list that only
+-- @extra-@ assignments built is sent with those two defaults before its
+-- entries, none merged and none dropped, and so is one whose @extra-@
+-- assignments added nothing.  A list a plain assignment replaced is sent
+-- as it resolved.  A trusted client of nova-nix's own daemon that only
+-- extends either list therefore turns on cache.nixos.org and its key
+-- there, as upstream's client would.
+--
+-- A set of paths that keeps its default beside its own paths is sent as an
+-- @extra-@ assignment of those paths alone, and not at all when it holds
+-- none: its default (the sandbox shell the binary was built with, the
+-- system paths of macOS) is not held here, so the default is the daemon's
+-- to apply.
+storeSettingOverrides :: AssignedSettings -> NixConfig -> Map ByteString ByteString
+storeSettingOverrides (AssignedSettings assigned) config =
+  Map.fromList (mapMaybe override (Map.toAscList assigned))
+  where
+    override (key, how) = do
+      (setting, _) <- resolveName key
+      case carriage setting of
+        Sent declared
+          | declaredOn System.Info.os declared -> overrideOf config how setting
+          | otherwise -> Nothing
+        InOptions -> Nothing
+        ClientsOwn -> Nothing
+
+-- | The name and value of a setting's override, if it has one.
+overrideOf :: NixConfig -> HowAssigned -> Setting -> Maybe (ByteString, ByteString)
+overrideOf config how setting = case setting of
+  ListSetting field -> Just (key, listOverride (upstreamListDefault field) how (map TE.encodeUtf8 (getList field config)))
+  WordsSetting field -> Just (key, joinTokens (getWords field config))
+  BoolSetting field -> named (spellBool <$> getBool field config)
+  ScalarSetting field -> named (spellNumber <$> getScalar field config)
+  ModeSetting -> named (renderSandboxMode <$> ncSandbox config)
+  BytesSetting field -> named (getBytes field config)
+  PathSetSetting field -> pathSetOverride key (getPathSet field config)
+  FeaturesSetting -> Nothing
+  where
+    key = settingKey setting
+    named = fmap (key,)
+
+-- | The entries of a list setting's default in upstream's client that the
+-- default here lacks, spelled as that client sends them.  The defaults
+-- here are empty, so a list that only @extra-@ assignments built holds
+-- just the entries they added; a daemon is sent what upstream's client
+-- sends, which is the default and then those entries.  A daemon at
+-- upstream's defaults then keeps cache.nixos.org, and an untrusted
+-- client's added cache that the daemon trusts passes the daemon's
+-- filter, which takes the plain @substituters@ name from such a client
+-- and refuses its @extra-@ spelling.
+upstreamListDefault :: ListField -> [ByteString]
+upstreamListDefault SubstitutersField = [upstreamSubstituter]
+upstreamListDefault TrustedKeysField = [upstreamTrustedKey]
+upstreamListDefault AllowedUrisField = []
+upstreamListDefault TrustedSubstitutersField = []
+
+-- | The one entry of upstream's default @substituters@, with the trailing
+-- slash its client renders it with.
+upstreamSubstituter :: ByteString
+upstreamSubstituter = "https://cache.nixos.org/"
+
+-- | The one entry of upstream's default @trusted-public-keys@.
+upstreamTrustedKey :: ByteString
+upstreamTrustedKey = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+
+-- | A list's value as an override: its tokens, with upstream's default
+-- before them where only @extra-@ assignments built it, none merged and
+-- none dropped.
+listOverride :: [ByteString] -> HowAssigned -> [ByteString] -> ByteString
+listOverride upstreamDefault how items = joinTokens (start ++ items)
+  where
+    start = case how of
+      ExtendedOnly -> upstreamDefault
+      Replaced -> []
+
+-- | A set of paths as an override: replacing the default, under the
+-- setting's own name, and adding to it, under its @extra-@ name.
+pathSetOverride :: ByteString -> PathSetValue -> Maybe (ByteString, ByteString)
+pathSetOverride key (PathSetValue use paths) = case use of
+  ReplacesDefault -> Just (key, joinTokens (Set.toAscList paths))
+  KeepsDefault
+    | Set.null paths -> Nothing
+    | otherwise -> Just (extraPrefix <> key, joinTokens (Set.toAscList paths))
+
+-- | The tokens of a value as upstream's @Strings@ and @StringSet@ settings
+-- write them.
+joinTokens :: [ByteString] -> ByteString
+joinTokens = BS.intercalate valueSeparator
+
+spellBool :: Bool -> ByteString
+spellBool True = canonicalTrue
+spellBool False = canonicalFalse
+
+spellNumber :: Word32 -> ByteString
+spellNumber = BS8.pack . show
+
+-- | How a setting reaches a daemon from a client.  Every setting this
+-- module reads has one, so a setting added to it is classified before it
+-- compiles ('carriage').
+data Carriage
+  = -- | As an override, from the systems upstream declares it on: a
+    -- setting of upstream's store library or its file transfer.
+    Sent !Declared
+  | -- | As a field of the @SetOptions@ message, where upstream's client
+    -- takes it out of its overrides: keep-failed, fallback and cores.
+    InOptions
+  | -- | Not at all: the client's own.  These are the settings of
+    -- upstream's other configuration objects (the evaluator's, which says
+    -- how deep calls nest, what an evaluation may reach and whether an
+    -- import from a derivation builds and traces; the @develop@ command's
+    -- prompt; the daemon command's, who it trusts and who may connect),
+    -- and the two its client takes out of its overrides because they are
+    -- its own: @experimental-features@, which a daemon ignores from a
+    -- client, and @use-xdg-base-directories@, which places the client's
+    -- default profile.
+    ClientsOwn
+
+-- | The systems upstream declares a setting on, by the names
+-- 'System.Info.os' gives them.  Its client has the setting, and so sends
+-- it, on those alone.
+data Declared
+  = -- | Every system.
+    EverySystem
+  | -- | Only these.
+    OnlySystems ![String]
+  | -- | Every system but these.
+    EverySystemBut ![String]
+
+-- | Whether a setting is declared on a system.
+declaredOn :: String -> Declared -> Bool
+declaredOn _ EverySystem = True
+declaredOn os (OnlySystems systems) = os `elem` systems
+declaredOn os (EverySystemBut systems) = os `notElem` systems
+
+-- | The names 'System.Info.os' gives the systems a setting is declared
+-- on or off.
+linuxOs, freeBsdOs, darwinOs, windowsOs :: String
+linuxOs = "linux"
+freeBsdOs = "freebsd"
+darwinOs = "darwin"
+windowsOs = "mingw32"
+
+-- | How a setting is carried, by an exhaustive match over each kind of
+-- setting.
+carriage :: Setting -> Carriage
+carriage setting = case setting of
+  ListSetting field -> listCarriage field
+  WordsSetting field -> wordsCarriage field
+  BoolSetting field -> boolCarriage field
+  ScalarSetting field -> scalarCarriage field
+  ModeSetting -> everySystem
+  BytesSetting field -> bytesCarriage field
+  PathSetSetting field -> pathSetCarriage field
+  FeaturesSetting -> ClientsOwn
+
+-- | A setting of the store library or the file transfer, declared on every
+-- system.
+everySystem :: Carriage
+everySystem = Sent EverySystem
+
+listCarriage :: ListField -> Carriage
+listCarriage SubstitutersField = everySystem
+listCarriage TrustedKeysField = everySystem
+listCarriage AllowedUrisField = ClientsOwn
+listCarriage TrustedSubstitutersField = everySystem
+
+wordsCarriage :: WordsField -> Carriage
+wordsCarriage TrustedUsersField = ClientsOwn
+wordsCarriage AllowedUsersField = ClientsOwn
+wordsCarriage SecretKeyFilesField = everySystem
+
+-- | Upstream declares @require-drop-supplementary-groups@ on every system
+-- but Windows and @darwin-log-sandbox-violations@ on macOS alone.
+boolCarriage :: BoolField -> Carriage
+boolCarriage FallbackField = InOptions
+boolCarriage AlwaysAllowSubstitutesField = everySystem
+boolCarriage RestrictEvalField = ClientsOwn
+boolCarriage PureEvalField = ClientsOwn
+boolCarriage TraceVerboseField = ClientsOwn
+boolCarriage AllowImportFromDerivationField = ClientsOwn
+boolCarriage TraceImportFromDerivationField = ClientsOwn
+boolCarriage SandboxFallbackField = everySystem
+boolCarriage RequireDropGroupsField = Sent (EverySystemBut [windowsOs])
+boolCarriage UseXdgBaseDirectoriesField = ClientsOwn
+boolCarriage DarwinLogSandboxViolationsField = Sent (OnlySystems [darwinOs])
+boolCarriage KeepFailedField = InOptions
+boolCarriage RequireSigsField = everySystem
+
+scalarCarriage :: ScalarField -> Carriage
+scalarCarriage MaxCallDepthField = ClientsOwn
+scalarCarriage CoresField = InOptions
+scalarCarriage DownloadAttemptsField = everySystem
+
+-- | Upstream declares @sandbox-build-dir@ on Linux and FreeBSD and
+-- @sandbox-dev-shm-size@ on Linux alone.
+bytesCarriage :: BytesField -> Carriage
+bytesCarriage SandboxBuildDirField = Sent (OnlySystems [linuxOs, freeBsdOs])
+bytesCarriage SandboxDevShmSizeField = Sent (OnlySystems [linuxOs])
+bytesCarriage SslCertFileField = everySystem
+bytesCarriage BuildUsersGroupField = everySystem
+bytesCarriage BashPromptField = ClientsOwn
+bytesCarriage BashPromptPrefixField = ClientsOwn
+bytesCarriage BashPromptSuffixField = ClientsOwn
+
+pathSetCarriage :: PathSetField -> Carriage
+pathSetCarriage SandboxPathsField = everySystem
+pathSetCarriage AllowedImpureHostDepsField = everySystem
+
+-- | The name a setting is known by, which an alias and an @extra-@
+-- spelling both resolve to.
+settingKey :: Setting -> ByteString
+settingKey setting = case setting of
+  ListSetting field -> listFieldKey field
+  WordsSetting field -> wordsFieldKey field
+  BoolSetting field -> boolFieldKey field
+  ScalarSetting field -> scalarFieldKey field
+  ModeSetting -> sandboxKey
+  BytesSetting field -> bytesFieldKey field
+  PathSetSetting field -> pathSetFieldKey field
+  FeaturesSetting -> experimentalFeaturesKey
 
 -- ---------------------------------------------------------------------------
 -- Messages

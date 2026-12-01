@@ -378,7 +378,8 @@ daemon is to serve them to users who cannot write the store.
   every path under `/nix/store` wherever the store's files are. `eval`,
   `build` and the profile commands run over [`StoreOps`][ops], a record
   of what they ask of a store. [`src/Nix/Daemon/ClientStore.hs`] gives
-  the same record through a daemon, which no command chooses yet.
+  the same record through a daemon, which builds, checks and roots
+  out-links too, and which no command chooses yet.
   `push`, `store gc`, `store delete` and `trust`'s fetches open the
   store directly.
 
