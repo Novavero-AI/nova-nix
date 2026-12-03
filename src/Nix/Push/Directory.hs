@@ -67,7 +67,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.CacheDirectory (cacheOpenFailureMessage, directoryUrl, fileUrlDirectory, openCacheDirectory, realisationsDirName, writeCacheFile)
 import Nix.Http (catchSync)
 import Nix.Push (PushArtifact (..), PushCompression, PushSummary (..), computeClosure, loadKeyFile, logNar, logPushed, logSkipped, narInfoFileName, preparePath)
-import Nix.Store (Store (..))
+import Nix.Push.Source (PushSource (..))
 import Nix.Store.Path (StorePath)
 import NovaCache.NarInfo (NarInfo (..), renderNarInfo)
 import NovaCache.Signing (SecretKey)
@@ -136,9 +136,9 @@ data DirectoryPush = DirectoryPush
 -- narinfo names, which no reader asks for, and narinfos for some of the
 -- paths, written deps first, so each names a NAR and references that are
 -- there.  An interrupt is not a failure: it stops the push and
--- propagates.  Its progress lines go to the store's logger.
-pushToDirectory :: DirectoryPush -> Store -> [StorePath] -> IO (Either Text PushSummary)
-pushToDirectory cfg store roots =
+-- propagates.  Its progress lines go to the source's logger.
+pushToDirectory :: DirectoryPush -> PushSource -> [StorePath] -> IO (Either Text PushSummary)
+pushToDirectory cfg source roots =
   -- Every synchronous exception, as for a server: the database's, the
   -- serialiser's, and the directory's IO errors are each a failed push.
   runExceptT run `catchSync` \e -> pure (Left (T.pack (displayException e)))
@@ -147,16 +147,16 @@ pushToDirectory cfg store roots =
     run = do
       _ <- withExceptT cacheOpenFailureMessage (ExceptT (openCacheDirectory (directoryUrl (dpDirectory cfg)) (dpDirectory cfg)))
       liftIO (createDirectoryIfMissing True (dpDirectory cfg </> realisationsDirName))
-      closure <- ExceptT (computeClosure store roots)
+      closure <- ExceptT (computeClosure source roots)
       missing <- liftIO (filterM (fmap not . doesFileExist . inCache . narInfoFileName) closure)
       let skipped = length closure - length missing
-      logSkipped (stLogger store) skipped
+      logSkipped (psLogger source) skipped
       -- NARs first, one at a time.  Each path's narinfo is signed and
       -- rendered as its NAR is written, and only the rendered bytes are
       -- kept, forced, so what the second phase holds reaches no NAR.
       written <- forM missing $ \sp -> do
-        (artifact, narInfo) <- preparePath (dpCompression cfg) store sp
-        logNar (stLogger store) sp artifact
+        (artifact, narInfo) <- preparePath (dpCompression cfg) source sp
+        logNar (psLogger source) sp artifact
         liftIO (writeUnlessPresent (inCache (niUrl narInfo)) (paBytes artifact))
         signed <- liftEither (signNarInfo (dpSecretKey cfg) narInfo)
         let !rendered = TE.encodeUtf8 (renderNarInfo signed)
@@ -164,7 +164,7 @@ pushToDirectory cfg store roots =
       -- Then the narinfos, in the closure's deps-first order.
       forM_ written $ \(sp, rendered) -> do
         liftIO (writeCacheFile (inCache (narInfoFileName sp)) rendered)
-        logPushed (stLogger store) sp
+        logPushed (psLogger source) sp
       pure PushSummary {psPushed = length written, psSkipped = skipped}
 
 -- | Read a secret signing key from a file, in the form

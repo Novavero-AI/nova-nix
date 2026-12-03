@@ -132,6 +132,7 @@ import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listing (..), Node (..), Package (..), ReadFailure (..), Tree, TreeReader (..), Warning (..), buildEnvFailureText, buildProfile, propagatedTokens, warningText)
 import Nix.Push (PushCompression (..), preparePath, storePathBasename)
+import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), Store (..), acquirePathLock, addToStore, canonicalizeMetadata, closeStore, collectGarbage, freshCopyPath, gcRootsDir, isValid, openStore, pathLockFilePath, releasePathLock, replaceWithCopy, rewriteRegularFile, tryAcquirePathLock, waitingForLockMessage, writeDrv)
 import qualified Nix.Store.Access as Access
@@ -7318,7 +7319,7 @@ testBuilder = do
         ret <- case result of
           BuildSuccess _ -> do
             derivers <- traverse (queryDeriver (stDB store)) [outSP, devSP]
-            prepared <- runExceptT (preparePath PushNone store outSP)
+            prepared <- runExceptT (preparePath PushNone (localPushSource store) outSP)
             pure $
               assertEqual "derivers" [Just drvText, Just drvText] derivers
                 `andThen` assertRight

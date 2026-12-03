@@ -68,6 +68,7 @@ import Nix.HostPath (hostPathBytes, hostPathFromBytes)
 import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
 import Nix.Logger (Level (..), plainLogger)
 import Nix.Push (computeClosure)
+import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LinkRooting (..), SignatureRequirement (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), StoreAccounts (..), ValidNode (..), accessSddl, descriptorDistrust, distrustMessage, parseSecurityDescriptor, securityDistrust, sidFromText, stateDirectories, storeDirectories, validPathSddl)
@@ -4208,7 +4209,7 @@ testStoreOps = do
               PathRegistration p1 "sha256:c1" 2 Nothing [dep] NotUltimate Set.empty Nothing RegisteredNow,
               PathRegistration p2 "sha256:c2" 3 Nothing [dep] NotUltimate Set.empty Nothing RegisteredNow
             ]
-          result <- computeClosure store [p1, p2]
+          result <- computeClosure (localPushSource store) [p1, p2]
           pure (assertEqual "closure order" (Right [dep, p1, p2]) result),
         -- materializeEvalSources adoption is verified: a partial tree left
         -- at the destination by an interrupted restore must be cleared

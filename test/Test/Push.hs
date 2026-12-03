@@ -4,8 +4,10 @@
 module Test.Push
   ( testPushPure,
     testPushClosureIO,
+    testPushSource,
     testPushMultipart,
     testPushDirectory,
+    cacheListing,
   )
 where
 
@@ -27,6 +29,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import qualified Database.SQLite.Simple as SQL
 import HttpFixture (withDirectoryServer)
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig)
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), cacheFilePath, cacheInfoFileName, cacheInfoText, directoryUrl, fileUrlDirectory, parsePriority, readCacheInfo)
@@ -37,9 +40,10 @@ import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPoli
 import Nix.Logger (plainLogger)
 import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushSummary (..), checkRecordedNarHash, computeClosure, defaultPartSize, isDerivationPath, loadKeyFile, mkNarInfo, mkPartSize, mkPushArtifact, narFileName, narHashMatches, outputPathsOnly, parsePushCompression, partSizeBytes, planMissing, preparePath, pushPaths, splitParts, storePathBasename, stripHashPrefix)
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), ed25519SeedBytes, loadSecretKeyFile, pushTarget, pushToDirectory, signNarInfo)
+import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), addToStore, closeStore, openStore, releasePathLock, writeDrv)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), queryReferences, registerPaths)
+import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..), dbFileName, metaDirName, queryReferences, registerPaths)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Substituter as Subst
@@ -204,17 +208,7 @@ testPushPure = do
           else Pass
     ]
   where
-    pathInfoFor recordedHash =
-      PathInfo
-        { piPath = "/nix/store/" <> T.replicate 32 "a" <> "-hello-1.0",
-          piNarHash = recordedHash,
-          piNarSize = 1234,
-          piDeriver = Nothing,
-          piRegTime = 0,
-          piUltimate = NotUltimate,
-          piSignatures = Set.empty,
-          piContentAddress = Nothing
-        }
+    pathInfoFor recordedHash = PushedPath {ppNarHash = recordedHash, ppReferences = [], ppDeriver = Nothing}
 
 -- | Closure computation against a real (temp) store database.
 testPushClosureIO :: IO [Bool]
@@ -237,8 +231,8 @@ testPushClosureIO = do
               prRegistrationTime = RegisteredNow
             }
     registerPaths (stDB store) [regFor spTop [spMid], regFor spMid [spLeaf], regFor spLeaf []]
-    fromTop <- computeClosure store [spTop]
-    fromBoth <- computeClosure store [spTop, spLeaf]
+    fromTop <- computeClosure (localPushSource store) [spTop]
+    fromBoth <- computeClosure (localPushSource store) [spTop, spLeaf]
     sequence
       [ runTest "closure walks transitive references" $
           assertRight "fromTop" fromTop $ \closure ->
@@ -276,6 +270,84 @@ testPushClosureIO = do
             other -> Fail ("expected read error, got: " <> T.pack (show other))
       ]
 
+-- | What a push reads from the 'PushSource' it is given, over real trees in
+-- a directory and no store: the files are read from the source's store
+-- directory, and every record is its answer.
+testPushSource :: IO [Bool]
+testPushSource = do
+  putStrLn "push/source"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-push-source"
+  bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $ do
+    forM_ [leaf, top] $ \sp -> do
+      let tree = storePathToFilePath (storeDirIn root) sp
+      createDirectoryIfMissing True tree
+      BS.writeFile (tree </> "data") (contentsOf sp)
+    case throwawayKey (BS.replicate ed25519SeedBytes 9) >>= Signing.parseSecretKey . fst of
+      Left err -> sequence [runTest "push/source key" (Fail (T.pack err))]
+      Right secretKey -> sourceCases root secretKey
+  where
+    leaf = StorePath (T.replicate 32 "p") "leaf"
+    top = StorePath (T.replicate 32 "q") "top"
+    topDrv = StorePath (T.replicate 32 "r") "top.drv"
+    contentsOf sp = TE.encodeUtf8 (spName sp) <> "\n"
+    narHashOf sp = CHash.formatNixHash (CHash.hashBytes (NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False (contentsOf sp))])))
+    -- The files are under a store directory that holds no database.
+    storeDirIn root = StoreDir (root </> "store")
+    record sp references deriver = PushedPath {ppNarHash = narHashOf sp, ppReferences = references, ppDeriver = deriver}
+    sourceWith root records =
+      PushSource
+        { psStoreDir = storeDirIn root,
+          psCaseHack = NAR.CaseHackDisabled,
+          psLogger = testLogger,
+          psReferences = \sp -> pure (Right (maybe [] ppReferences (Map.lookup sp records))),
+          psPathInfo = \sp -> pure (Right (Map.lookup sp records)),
+          psAllValid = pure (Right (Map.keys records))
+        }
+    narInfoOf cache sp = NarInfo.parseNarInfo . TE.decodeUtf8 <$> BS.readFile (cache </> T.unpack (spHash sp) <> ".narinfo")
+    pushWith root secretKey label = pushToDirectory (DirectoryPush (root </> label) secretKey PushNone)
+    sourceCases root secretKey =
+      let records = Map.fromList [(leaf, record leaf [] Nothing), (top, record top [leaf] (Just topDrv))]
+          source = sourceWith root records
+          wrongHash = "sha256:" <> T.replicate 52 "0"
+       in sequence
+            [ runTestM "a push reads each path's references, NAR hash and deriver from the source it is given" $ do
+                pushed <- pushWith root secretKey "records" source [top]
+                infos <- traverse (narInfoOf (root </> "records")) [leaf, top]
+                let summary narInfo = (NarInfo.niReferences narInfo, NarInfo.niDeriver narInfo, NarInfo.niNarHash narInfo)
+                pure $
+                  assertEqual "push" (Right (PushSummary 2 0)) pushed
+                    `andThen` assertEqual
+                      "narinfos"
+                      [ Right ([], Nothing, narHashOf leaf),
+                        Right ([storePathBasename leaf], Just (storePathBasename topDrv), narHashOf top)
+                      ]
+                      (map (fmap summary) infos),
+              runTestM "a push asks the source only for references as it walks the closure, and for a path's record as it prepares the path to send" $ do
+                asked <- newIORef []
+                let ask kind sp = modifyIORef' asked (++ [(kind :: Text, sp)])
+                    counting =
+                      source
+                        { psReferences = \sp -> ask "references" sp >> psReferences source sp,
+                          psPathInfo = \sp -> ask "record" sp >> psPathInfo source sp
+                        }
+                pushed <- pushWith root secretKey "counted" counting [top]
+                calls <- readIORef asked
+                pure (assertEqual "push" (Right (PushSummary 2 0)) pushed `andThen` assertEqual "asked" [("references", top), ("references", leaf), ("record", leaf), ("record", top)] calls),
+              runTestM "a path the source does not hold is refused as not registered" $ do
+                refused <- pushWith root secretKey "unregistered" (sourceWith root (Map.delete top records)) [top]
+                pure (assertEqual "refused" (Left ("store integrity: " <> storePathBasename top <> " is on disk but not registered as valid; refusing to publish it with unknown references")) refused),
+              runTestM "a NAR whose hash is not the one the source records is refused" $ do
+                refused <- pushWith root secretKey "changed" (sourceWith root (Map.insert leaf ((record leaf [] Nothing) {ppNarHash = wrongHash}) records)) [top]
+                pure (assertEqual "refused" (Left ("store integrity: " <> storePathBasename leaf <> " hashes to " <> narHashOf leaf <> " but the DB recorded " <> wrongHash)) refused),
+              runTestM "a source that cannot give a path's references fails the push with its words" $ do
+                refused <- pushWith root secretKey "no-references" source {psReferences = const (pure (Left "the daemon cannot be asked"))} [top]
+                pure (assertEqual "refused" (Left "the daemon cannot be asked") refused),
+              runTestM "a source that cannot give a path's record fails the push with its words" $ do
+                refused <- pushWith root secretKey "no-record" source {psPathInfo = const (pure (Left "the daemon cannot be asked"))} [top]
+                pure (assertEqual "refused" (Left "the daemon cannot be asked") refused)
+            ]
+
 -- | push sends a NAR over its part size through nova-cache's multipart
 -- upload.  Each case pushes one registered path to a fresh
 -- 'withModelCache': nova-cache's write endpoints behind a proxy that
@@ -308,7 +380,7 @@ testPushMultipart = do
     addToStore store topSource spTop Nothing [sp]
     addToStore store goneSource spGone Nothing []
     forceRemoveIfExists (storePathToFilePath (stDir store) spGone)
-    prepared <- runExceptT (preparePath PushNone store sp)
+    prepared <- runExceptT (preparePath PushNone (localPushSource store) sp)
     case (prepared, mkPartSize testPartBytes) of
       (Right (artifact, narInfo), Just partSize) -> multipartCases store sp spTop spGone partSize (paBytes artifact) (TE.encodeUtf8 (NarInfo.niUrl narInfo))
       (Left err, _) -> sequence [runTest "push/multipart setup" (Fail err)]
@@ -329,7 +401,7 @@ testPushMultipart = do
           -- The command that pushes words the failure; the push says only
           -- what went wrong.
           runTestM "a push that cannot read a path reports why, without the command's prefix" $ do
-            (result, _) <- withModelCache behindProxy (\base -> pushPaths (config base partSize) store [spGone])
+            (result, _) <- withModelCache behindProxy (\base -> pushPaths (config base partSize) (localPushSource store) [spGone])
             pure $ case result of
               Left err | not ("push failed" `T.isInfixOf` err), not (T.null err) -> Pass
               other -> Fail ("expected the failure without the command's prefix, got " <> T.pack (show other)),
@@ -401,7 +473,7 @@ testPushMultipart = do
           -- before the small one's NAR, and announce a path whose
           -- references are not all in place in a longer closure.
           runTestM "the narinfo that confirms a NAR goes after every NAR of the closure, in the closure's order" $ do
-            (result, state) <- withModelCache (once Complete DropResponse) (\base -> pushPaths (config base partSize) store [spTop])
+            (result, state) <- withModelCache (once Complete DropResponse) (\base -> pushPaths (config base partSize) (localPushSource store) [spTop])
             pure $
               assertEqual "push" (Right (PushSummary 2 0)) result
                 `andThen` assertEqual "stored NAR" (Just nar) (storedObject narObject state)
@@ -451,7 +523,7 @@ testPushMultipart = do
               pcPartSize = size,
               pcRetry = retry
             }
-        pushTo setup size = withModelCache setup (\base -> pushPaths (config base size) store [sp])
+        pushTo setup size = withModelCache setup (\base -> pushPaths (config base size) (localPushSource store) [sp])
         behindProxy = cacheSetup testPartBytes key
         once kind fault = behindProxy {csFault = \seenKind seen -> fault <$ guard (seenKind == kind && seen == 0)}
         always kind fault = behindProxy {csFault = \seenKind _ -> fault <$ guard (seenKind == kind)}
@@ -551,7 +623,7 @@ testPushDirectory = do
         references <- map (parseStorePath (stDir store)) <$> queryReferences (stDB store) top
         pure (result, held, references)
     directoryCases root secretKey publicKey = do
-      let pushTo cache compression = pushToDirectory (DirectoryPush cache secretKey compression)
+      let pushTo cache compression = pushToDirectory (DirectoryPush cache secretKey compression) . localPushSource
           nar = narOf top
           narHash = CHash.formatNixHash (CHash.hashBytes nar)
           narUrl = "nar/" <> stripHashPrefix narHash <> ".nar"
@@ -630,6 +702,17 @@ testPushDirectory = do
                 assertEqual "pushes" [Right (PushSummary 2 0), Right (PushSummary 1 1)] [initial, repeated]
                   `andThen` assertEqual "NAR" (Just "kept") kept
                   `andThen` assertEqual "narinfo" True rewritten,
+          runTestM "a push reads only the references of a path the cache holds, so a damaged row of it does not fail the push, and one that must be sent fails on it" $
+            withSourceStore root "damaged-row" $ \store cache -> do
+              initial <- pushTo cache PushNone store [top]
+              conn <- SQL.open (unStoreDir (stDir store) </> metaDirName </> dbFileName)
+              SQL.execute conn "UPDATE ValidPaths SET ca = ? WHERE path = ?" ("not a content address" :: Text, T.pack (storePathToFilePath (stDir store) leaf))
+              SQL.close conn
+              repeated <- pushTo cache PushNone store [top]
+              sent <- pushTo (root </> "damaged-row" </> "other-cache") PushNone store [top]
+              pure $
+                assertEqual "pushes" [Right (PushSummary 2 0), Right (PushSummary 0 2)] [initial, repeated]
+                  `andThen` assertEqual "sending the damaged path fails on its row" True (either ("invalid-path entry" `T.isInfixOf`) (const False) sent),
           -- Leaf comes first in the closure, so had its narinfo followed
           -- its NAR, the narinfo would be there when top's NAR failed.
           runTestM "a NAR that cannot be written fails the push before any narinfo is written, and leaves no partial file" $
@@ -750,7 +833,7 @@ testPushDirectory = do
           _ -> pure ()
         pure result
     substitutionCases root secretKey publicKey = do
-      let pushTo cache = pushToDirectory (DirectoryPush cache secretKey PushNone)
+      let pushTo cache = pushToDirectory (DirectoryPush cache secretKey PushNone) . localPushSource
           missing = StorePath (T.replicate 32 "m") "missing"
           offeredAt cache priority = Right (Just (directoryUrl cache, priority))
           otherKey = snd <$> throwawayKey (BS.replicate ed25519SeedBytes 7)

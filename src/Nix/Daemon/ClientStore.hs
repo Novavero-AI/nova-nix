@@ -35,8 +35,9 @@
 -- daemon whether it holds the path where it then relies on the answer
 -- without sending the path, so a collection between the question and the
 -- use cannot remove it: each source and derivation an add considers
--- ('soAddEvalObjects'), and each fetched path evaluation adopts
--- ('moHold').  The other queries ('sqValidPaths', 'sqReferences') root
+-- ('soAddEvalObjects'), each fetched path evaluation adopts ('moHold'),
+-- and each path whose record or files a push or trust relies on (see
+-- below).  The other queries ('sqValidPaths', 'sqReferences') root
 -- nothing, and the path a pinned fetch names is taken as held on an
 -- unrooted answer of 'sqValidPaths', as upstream's early exit for a
 -- pinned fetch takes it.
@@ -53,6 +54,29 @@
 -- status is not sent and reads as 1, as upstream's client reads it.  A
 -- read-only evaluation's realisation substitutes in the daemon, as
 -- upstream's does through its daemon.
+--
+-- == Push and trust
+--
+-- A push ('withDaemonPushSource') asks the daemon what it records of each
+-- path, its references, NAR hash and deriver, and reads the path's files
+-- from 'dscFileDir', as upstream's client of a daemon on the same machine
+-- reads them: the daemon is asked what it records of the path, never for
+-- its NAR.  Trust ('withDaemonFixedOutputs') has the daemon fetch each
+-- input a builtin fetches, by adding its derivation and building it, and
+-- substitute every other input, with what it references, by building its
+-- path; the files of an input the daemon holds are read from
+-- 'dscFileDir'.  Each path whose record or files a push or trust relies
+-- on is rooted for the connection before the daemon is asked about it, so
+-- a collection cannot remove it between the answer and the read of its
+-- files.  The list a push of every path starts from is not rooted, so a
+-- path collected between the listing and its read fails the push.
+--
+-- A daemon's result for a substitution does not tell a download that
+-- failed from a path no substituter offers, nor a reference whose download
+-- failed from one no substituter offers.  Through a daemon an input whose
+-- download failed, or whose references' download failed, is therefore left
+-- unread and the report names it as not read, where a store opened
+-- directly stops the command; every other outcome matches.
 --
 -- == Out-links
 --
@@ -100,6 +124,8 @@ module Nix.Daemon.ClientStore
     -- * The store
     DaemonStoreConfig (..),
     withDaemonStore,
+    withDaemonPushSource,
+    withDaemonFixedOutputs,
     clientSettings,
 
     -- * What is sent
@@ -122,6 +148,7 @@ import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (bimap, first)
+import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
@@ -146,10 +173,12 @@ import Nix.Daemon.Client
     addToStore,
     agreedVersion,
     buildPaths,
+    buildPathsWithResults,
     continueSession,
     newRelay,
     offeredVersion,
     openSession,
+    queryAllValidPaths,
     queryPathInfo,
     queryValidPaths,
     relayMessage,
@@ -159,20 +188,26 @@ import Nix.Daemon.Client
 import Nix.Daemon.Connection (Transport)
 import qualified Nix.Daemon.Dial as Dial
 import Nix.Daemon.Ops (AddToStoreRequest (..), ClientSettings (..), Repair (..), Substitute (..), unsetCores)
-import Nix.Daemon.Protocol (DaemonError (..), DerivedPath (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs)
+import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest)
 import qualified Nix.Daemon.Protocol as Proto
+import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation, fromATerm)
 import Nix.Eval.Policy (hostPathRules)
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
 import Nix.Hash (makeSourcePath, sha256Digest)
 import Nix.Http (catchSync)
 import Nix.Logger (Logger)
+import Nix.Push.Source (PushSource (..), PushedPath (..))
+import Nix.Realise (ClosureOutcome (..))
 import Nix.Store (drvReferences)
-import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity)
+import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
 import Nix.Store.Ops (BuildStop (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
-import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, storePathToText, storeTextToFilePath)
+import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText, storeTextToFilePath)
+import Nix.Trust.Fetch (FixedOutputStore (..))
+import Nix.Trust.Scan (scanFetched)
+import NovaCache.Hash (NixHash (..), formatNixHash)
 import qualified NovaCache.NAR as NAR
 import System.IO.Error (illegalOperationErrorType, ioeSetErrorString, mkIOError)
 
@@ -455,9 +490,134 @@ noSilentTimeLimit = 0
 -- daemon.  A read-only evaluation's realisation substitutes in the daemon,
 -- as upstream's does through its daemon.
 withDaemonStore :: DaemonStoreConfig -> Connector -> (StoreOps IO -> IO a) -> IO a
-withDaemonStore config connector action = do
+withDaemonStore config connector action = withStoreSession config connector (action . daemonOps config)
+
+-- | Run an action over a session to the daemon ('withDaemonSession') and
+-- the relay its messages go to ('dscLogger'), which every operation of a
+-- command's store runs over ('operate').
+withStoreSession :: DaemonStoreConfig -> Connector -> (StoreSession -> IO a) -> IO a
+withStoreSession config connector action = do
   relay <- newRelay defaultStoreDir (dscLogger config)
-  withDaemonSession connector (dscAddress config) (dscSettings config) (relayMessage relay) (action . daemonOps config . StoreSession relay)
+  withDaemonSession connector (dscAddress config) (dscSettings config) (relayMessage relay) (action . StoreSession relay)
+
+-- | Run an action with what a push reads, a t'PushSource', through a
+-- daemon, over a session that connects when it first asks the daemon
+-- something.  Each path's references, NAR hash and deriver are asked of
+-- the daemon, and the files of the path are read from 'dscFileDir', as
+-- upstream's client of a daemon on the same machine reads them.  Each
+-- path whose record is asked, which a push then reads the files of, is
+-- rooted for the connection first, so a collection cannot remove it
+-- between the answer and the read of its files.  The list of every path
+-- ('psAllValid') is not rooted, so a path collected between the listing
+-- and its read fails the push.  The volume's case sensitivity is probed
+-- once, when the action starts.
+withDaemonPushSource :: DaemonStoreConfig -> Connector -> (PushSource -> IO a) -> IO a
+withDaemonPushSource config connector action = withStoreSession config connector $ \session -> do
+  sensitivity <- probeCaseSensitivity (unStoreDir (dscFileDir config))
+  action
+    PushSource
+      { psStoreDir = dscFileDir config,
+        psCaseHack = volumeCaseHack sensitivity,
+        psLogger = dscLogger config,
+        psReferences = referencesOfRecord session,
+        psPathInfo = pathInfoOf session,
+        psAllValid = bimap opFailureText Set.toAscList <$> operate session queryAllValidPaths
+      }
+
+-- | A path rooted for the connection, then its record: 'Nothing' for a
+-- path the daemon does not hold.
+pathInfoOf :: StoreSession -> StorePath -> IO (Either Text (Maybe PushedPath))
+pathInfoOf session path = bimap opFailureText (fmap pushedPath) <$> operate session (addTempRoot path *> queryPathInfo path)
+
+-- | The references of a path's record, as 'pathInfoOf' gives it: none for
+-- a path the daemon does not hold.
+referencesOfRecord :: StoreSession -> StorePath -> IO (Either Text [StorePath])
+referencesOfRecord session path = fmap (maybe [] ppReferences) <$> pathInfoOf session path
+
+-- | What a push reads of a daemon's record of a path, its NAR hash spelled
+-- as a store's database spells it.
+pushedPath :: UnkeyedValidPathInfo -> PushedPath
+pushedPath info =
+  PushedPath
+    { ppNarHash = formatNixHash (NixHash (narHashDigest (upiNarHash info))),
+      ppReferences = Set.toAscList (upiReferences info),
+      ppDeriver = upiDeriver info
+    }
+
+-- | Run an action with what trust asks of a store, a t'FixedOutputStore',
+-- through a daemon, over a session that connects when it first asks the
+-- daemon something.  The function gives the ATerm recorded for a
+-- derivation.
+--
+-- A fetch adds the input's derivation, which nothing else refers to, as
+-- 'soAddEvalObjects' adds one, unless the daemon holds it, and has the
+-- daemon build every output of it.  A substitution roots the path, asks
+-- the daemon whether it holds it, and if not has the daemon realise it as
+-- an opaque path, which substitutes it with what it references, under the
+-- fallback setting the session sent.  A path the daemon holds asks no
+-- substituter anything.  A realisation that succeeds is complete; one the
+-- daemon fails because no substituter offers the path is unavailable, and
+-- because a dependency failed, incomplete: a path left unread, the run
+-- going on, as for a store opened directly.  Any other failure, or no
+-- result for the path, is a failed substitution, which stops the run.  A
+-- daemon's result does not tell a download that failed from a path no
+-- substituter offers, so a path whose download failed, or whose
+-- references' download failed, is unavailable or incomplete too, where a
+-- store opened directly fails it.  A daemon older than protocol 1.34
+-- cannot say how a realisation ended, so the substitution of a path it
+-- does not hold fails with the client's reason.  Each path whose files
+-- are read is rooted before the daemon is asked whether it holds it, and
+-- the files are read from 'dscFileDir'.
+withDaemonFixedOutputs :: DaemonStoreConfig -> Connector -> (StorePath -> Either Text ByteString) -> (FixedOutputStore IO -> IO a) -> IO a
+withDaemonFixedOutputs config connector recordedAterm action = withStoreSession config connector $ \session ->
+  action
+    FixedOutputStore
+      { fosFetch = fetchThrough config session recordedAterm,
+        fosSubstitute = \path -> first opFailureText <$> operate session (substituteOpaque path),
+        fosHeld = \path -> first opFailureText <$> operate session (rootedValid path),
+        fosScan = scanFetched . storePathToFilePath (dscFileDir config)
+      }
+
+-- | Have the daemon fetch an input: its derivation added as a text with no
+-- references, since a derivation a builtin fetches names no input, then
+-- built for every output.
+fetchThrough :: DaemonStoreConfig -> StoreSession -> (StorePath -> Either Text ByteString) -> DepNode -> IO (Either Text ())
+fetchThrough config session recordedAterm node = runExceptT $ do
+  aterm <- liftEither (recordedAterm path)
+  ExceptT (addEvalObjects config session EvalObjects {eoSources = Map.empty, eoStoreWrites = Map.empty, eoDerivations = Map.singleton (storePathToText defaultStoreDir path) aterm})
+  withExceptT opFailureText (ExceptT (operate session (buildPaths [DerivedBuilt path AllOutputs] Proto.BuildNormal)))
+  where
+    path = dnDrvPath node
+
+-- | A path rooted for the connection, then whether the daemon holds it,
+-- without substituting it.
+rootedValid :: StorePath -> ClientT IO Bool
+rootedValid path = addTempRoot path *> (Set.member path <$> queryValidPaths (Set.singleton path) NoSubstitute)
+
+-- | Make a path valid through the daemon, as a substitution in a store
+-- opened directly does ('ClosureOutcome'): the path is rooted, and one the
+-- daemon holds is complete.  Any other is realised as an opaque path,
+-- which has the daemon's substituters offer it with what it references,
+-- and ends as the daemon's result for it says ('substitutionOutcome').
+-- The daemon's substituters are not asked first which of them offer the
+-- path: a daemon asks only those that declare they take such a question,
+-- and one that does not would be taken for not offering a path it holds.
+substituteOpaque :: StorePath -> ClientT IO ClosureOutcome
+substituteOpaque path = rootedValid path >>= bool (substitutionOutcome path <$> buildPathsWithResults [DerivedOpaque path] Proto.BuildNormal) (pure ClosureComplete)
+
+-- | The outcome of a path's realisation from the result the daemon gave
+-- it: success is complete; no substituter offering the path is
+-- unavailable; a reference that could not be substituted, because no
+-- substituter offers it or its download failed, is incomplete; any other
+-- failure, or no result for the path, is a failed substitution.
+substitutionOutcome :: StorePath -> [KeyedBuildResult] -> ClosureOutcome
+substitutionOutcome path results = case lookup (DerivedOpaque path) [(kbrPath keyed, brOutcome (kbrResult keyed)) | keyed <- results] of
+  Just (Succeeded _) -> ClosureComplete
+  Just (Failed failure) -> case failureStatus failure of
+    NoSubstituters -> ClosureUnavailable
+    DependencyFailed -> ClosureIncomplete
+    _ -> ClosureFailed
+  Nothing -> ClosureFailed
 
 -- | A command's session with the relay the daemon's messages go to, which
 -- every operation of the store runs over ('operate').

@@ -3815,7 +3815,8 @@ testStoreChoiceCLI = do
       noSuchSocket = root </> "none"
       -- A store path the daemon holds nothing at.
       absentStorePath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gone"
-      connectFailure = "error: cannot connect to socket at \"" <> noSuchSocket <> "\": No such file or directory\n"
+      connectReason = "cannot connect to socket at \"" <> noSuchSocket <> "\": No such file or directory\n"
+      connectFailure = "error: " <> connectReason
       posixOnly tests = if SI.os == "mingw32" then [] else tests
       daemonEnvironment config = environment config [("NIX_REMOTE", "daemon")]
       expectWarning err phrase = T.pack phrase `T.isInfixOf` T.pack err
@@ -3828,12 +3829,10 @@ testStoreChoiceCLI = do
     ( sequence $
         [ refused "store gc through the daemon is refused, saying why" ["store", "gc", "--store", "daemon"] (refusedThroughDaemon "collect garbage" "store gc"),
           refused "store delete through the daemon is refused, saying why" ["store", "delete", "--store", "daemon", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gone"] (refusedThroughDaemon "delete paths" "store delete"),
-          refused "push through the daemon is refused, saying why" ["push", "--store", "daemon", "--all", "--cache", "https://cache.invalid"] (refusedThroughDaemon "push" "push"),
           refused
             "--exec-wrapper through the daemon is refused, saying why"
             ["build", "--store", "daemon", "--exec-wrapper", T.unpack (platformToText currentPlatform) <> "=" <> T.unpack shell, "--no-out-link", "--expr", "1"]
             "error: --exec-wrapper needs a store nova-nix builds in itself; give --store local, or a store directory",
-          refused "trust's fetches through the daemon are refused, saying why" ["trust", "--store", "daemon", "--expr", fixedOutputExpression] (refusedThroughDaemon "fetch fixed-output inputs" "trust"),
           refused "the daemon refuses a store reached through a daemon" ["daemon", "--store", "daemon"] daemonRefusal,
           refused "the daemon refuses a socket's address as its store" ["daemon", "--store", "unix://" <> noDaemon] daemonRefusal,
           runTestM "a command that never asks the store does not connect to the daemon" $ do
@@ -3848,6 +3847,18 @@ testStoreChoiceCLI = do
                   allFailures
                     [ assertEqual "--store" (ExitFailure 1, "", connectFailure) named,
                       assertEqual "NIX_REMOTE" (ExitFailure 1, "", connectFailure) environmental
+                    ],
+              runTestM "push and trust through a daemon that is not there fail with the connection failure, each going to the daemon" $ do
+                let store = ["--store", "unix://" <> noSuchSocket]
+                    cache = ["--cache", "https://cache.invalid"]
+                pushedAll <- run quiet [] (["push"] ++ store ++ cache ++ ["--all"])
+                pushedNamed <- run quiet [] (["push"] ++ store ++ cache ++ [absentStorePath])
+                trusted <- run quiet [] (["trust"] ++ store ++ ["--expr", fixedOutputExpression])
+                pure $
+                  allFailures
+                    [ assertEqual "push --all" (ExitFailure 1, "", "push failed: " <> connectReason) pushedAll,
+                      assertEqual "push of a named path" (ExitFailure 1, "", "push failed: " <> connectReason) pushedNamed,
+                      assertEqual "trust" (ExitFailure 1, "", "trust: " <> connectReason) trusted
                     ],
               runTestM "the store setting overrides NIX_REMOTE, and --store overrides both" $ do
                 let additions = [("NIX_REMOTE", "daemon"), ("NIX_DAEMON_SOCKET_PATH", noSuchSocket)]

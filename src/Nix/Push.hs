@@ -7,7 +7,8 @@
 -- == The push choreography
 --
 -- 1. Compute the full reference closure of the requested paths from the
---    store database - a cache must never hold a path without its
+--    records of the t'PushSource' - the store's database, or a daemon's
+--    answers - because a cache must never hold a path without its
 --    dependencies, or substitution 404s on cold machines.
 -- 2. Fetch @\/narinfo-hashes@ from the cache and skip paths already there.
 -- 3. Upload every missing NAR, then every narinfo.  NARs go first
@@ -15,6 +16,15 @@
 --    available, so it must never appear before its bytes do.
 -- 4. Verify one round-trip: fetch a narinfo back and check the server
 --    signed it.
+--
+-- == Where a push reads
+--
+-- A t'PushSource' ("Nix.Push.Source") is what a push reads: each path's
+-- references, NAR hash and deriver, which the source records, and its
+-- files, which are read from the source's store directory.  A store opened
+-- directly gives its database's records, and a store reached through a
+-- daemon ("Nix.Daemon.ClientStore") asks the daemon for them and reads the
+-- files from the directory the daemon's store keeps them in.
 --
 -- == Path forms
 --
@@ -130,10 +140,9 @@ import qualified Network.HTTP.Types as HTTP
 import Nix.Compression (compressionNameNone, compressionNameZstd)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, exceptionFailure, ioRetryEffects, retryTransient, statusError, withTransfer, withUserAgent)
 import Nix.Logger (Logger, logMessage)
-import Nix.Store (Store (..), queryDeriver, queryPathInfo, queryReferences, volumeCaseHack)
-import qualified Nix.Store.DB as DB
+import Nix.Push.Source (PushSource (..), PushedPath (..))
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Path (StorePath (spHash, spName), defaultStoreDir, parseStorePath, storePathBasename, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StorePath (spHash, spName), defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import NovaCache.NarInfo (NarInfo (..), parseNarInfo, renderNarInfo)
@@ -310,28 +319,28 @@ loadKeyFile path = do
 -- Closure computation
 -- ---------------------------------------------------------------------------
 
--- | Compute the full reference closure of the given paths from the store
--- database, in reverse-topological order: every path's references precede
--- it (postorder over @Refs@; a self-reference or already-visited path is
--- skipped).  Publishing narinfos in this order never announces a path
--- whose references are not yet visible.  Fails if a recorded reference
--- does not parse as a store path - that would mean a corrupt database,
--- and pushing a closure with holes would poison the cache.
-computeClosure :: Store -> [StorePath] -> IO (Either Text [StorePath])
-computeClosure store roots =
+-- | Compute the full reference closure of the given paths from the
+-- source's records, in reverse-topological order: every path's references
+-- precede it (postorder over the references; a self-reference or
+-- already-visited path is skipped).  Publishing narinfos in this order
+-- never announces a path whose references are not yet visible.  Only the
+-- references are asked of the source, so a path that is not sent needs no
+-- other record.  A path the source does not hold has no references here,
+-- and 'preparePath' refuses it.  Fails if the source cannot give a path's
+-- references, such as one that does not parse as a store path: that would
+-- mean a corrupt database, and pushing a closure with holes would poison
+-- the cache.
+computeClosure :: PushSource -> [StorePath] -> IO (Either Text [StorePath])
+computeClosure source roots =
   runExceptT (reverse . snd <$> foldM visit (Set.empty, []) roots)
   where
     visit :: (Set Text, [StorePath]) -> StorePath -> ExceptT Text IO (Set Text, [StorePath])
     visit (seen, acc) sp
       | spHash sp `Set.member` seen = pure (seen, acc)
       | otherwise = do
-          refTexts <- liftIO (queryReferences (stDB store) sp)
-          refs <- liftEither (traverse parseRef refTexts)
+          refs <- ExceptT (psReferences source sp)
           (seenAfterRefs, accAfterRefs) <- foldM visit (Set.insert (spHash sp) seen, acc) refs
           pure (seenAfterRefs, sp : accAfterRefs)
-    parseRef txt = case parseStorePath (stDir store) txt of
-      Just sp -> Right sp
-      Nothing -> Left ("unparseable reference in store DB: " <> txt)
 
 -- ---------------------------------------------------------------------------
 -- Pure planning and rendering
@@ -466,10 +475,10 @@ splitParts size bytes
 -- aborts with an error.  One before the first narinfo leaves only NARs no
 -- narinfo names, which are invisible to clients; one after it leaves the
 -- narinfos already published as well.  An interrupt is not a failure: it
--- stops the push and propagates.  Its progress lines go to the store's
+-- stops the push and propagates.  Its progress lines go to the source's
 -- logger.
-pushPaths :: PushConfig -> Store -> [StorePath] -> IO (Either Text PushSummary)
-pushPaths cfg store roots =
+pushPaths :: PushConfig -> PushSource -> [StorePath] -> IO (Either Text PushSummary)
+pushPaths cfg source roots =
   -- Every synchronous exception: the push raises sqlite-simple's from the
   -- database, walk failures and IO errors from the serialiser, and IO
   -- errors from the logger, and each is a failed push, reported as its
@@ -477,11 +486,11 @@ pushPaths cfg store roots =
   -- word.
   runExceptT run `catchSync` \e -> pure (Left (T.pack (displayException e)))
   where
-    logger = stLogger store
+    logger = psLogger source
     run :: ExceptT Text IO PushSummary
     run = do
       manager <- liftIO newPushManager
-      closure <- ExceptT (computeClosure store roots)
+      closure <- ExceptT (computeClosure source roots)
       remote <- fetchRemoteHashes manager cfg
       let missing = planMissing remote closure
           skipped = length closure - length missing
@@ -491,7 +500,7 @@ pushPaths cfg store roots =
       -- NAR's bytes ('mkNarInfo' forces what it takes from the artifact),
       -- so each NAR is dropped once uploaded.
       uploaded <- forM missing $ \sp -> do
-        (narInfo, upload) <- uploadNar logger manager cfg store 0 sp
+        (narInfo, upload) <- uploadNar logger manager cfg source 0 sp
         pure (sp, narInfo, upload)
       -- Phase 2: narinfos, only after every NAR is in place, in the
       -- closure's deps-first order: a freshly announced path's references
@@ -500,7 +509,7 @@ pushPaths cfg store roots =
       -- since a narinfo accepted there would announce a path before its
       -- references.
       forM_ uploaded $ \(sp, narInfo, upload) -> do
-        publishNarInfo logger manager cfg store sp narInfo upload
+        publishNarInfo logger manager cfg source sp narInfo upload
         logPushed logger sp
       -- Round-trip: the first pushed narinfo must come back signed.
       case uploaded of
@@ -526,44 +535,39 @@ fetchRemoteHashes manager cfg = do
   expectOk ("GET " <> narinfoHashesEndpoint) response
   pure (Set.fromList (filter (not . T.null) (map T.strip (T.lines (responseText response)))))
 
--- | Serialize a store path to a NAR, cross-check the database NAR hash,
+-- | Serialize a store path to a NAR, cross-check the source's NAR hash,
 -- and upload the bytes, given how many uploads of the NAR this push has
 -- begun before.  Returns the narinfo to publish in phase 2, and whether
 -- the cache confirmed the NAR.
-uploadNar :: Logger -> HTTP.Manager -> PushConfig -> Store -> Int -> StorePath -> ExceptT Text IO (NarInfo, NarUpload)
-uploadNar logger manager cfg store begun sp = do
-  (artifact, narInfo) <- preparePath (pcCompression cfg) store sp
+uploadNar :: Logger -> HTTP.Manager -> PushConfig -> PushSource -> Int -> StorePath -> ExceptT Text IO (NarInfo, NarUpload)
+uploadNar logger manager cfg source begun sp = do
+  (artifact, narInfo) <- preparePath (pcCompression cfg) source sp
   logNar logger sp artifact
   upload <- sendNar logger manager cfg begun (niUrl narInfo) (paBytes artifact)
   pure (narInfo, upload)
 
 -- | What a push uploads for one store path: its NAR, packaged as the
 -- compression asks, and the narinfo that describes it.  The NAR is
--- serialized from disk and held to the NAR hash the database recorded
--- ('checkRecordedNarHash'); the references and the deriver come from the
--- path's row.
-preparePath :: PushCompression -> Store -> StorePath -> ExceptT Text IO (PushArtifact, NarInfo)
-preparePath compression store sp = do
-  let physicalPath = storePathToFilePath (stDir store) sp
-  narEntry <- liftIO (ExecBit.serialiseFromPath (volumeCaseHack (stCaseSensitivity store)) physicalPath)
+-- serialized from the source's store directory and held to the NAR hash
+-- the source records ('checkRecordedNarHash'); the references and the
+-- deriver come from the same record, which is asked for once.
+preparePath :: PushCompression -> PushSource -> StorePath -> ExceptT Text IO (PushArtifact, NarInfo)
+preparePath compression source sp = do
+  narEntry <- liftIO (ExecBit.serialiseFromPath (psCaseHack source) (storePathToFilePath (psStoreDir source) sp))
   let narBytes = NAR.serialise narEntry
       narHash = Hash.formatNixHash (Hash.hashBytes narBytes)
-  recorded <- liftIO (queryPathInfo (stDB store) sp)
+  recorded <- ExceptT (psPathInfo source sp)
   liftEither (checkRecordedNarHash recorded narHash sp)
-  refTexts <- liftIO (queryReferences (stDB store) sp)
-  refs <- liftEither (traverse (parseRefText store) refTexts)
-  deriverText <- liftIO (queryDeriver (stDB store) sp)
-  let deriver = deriverText >>= parseStorePath (stDir store)
-      artifact = mkPushArtifact compression narHash narBytes
-  pure (artifact, mkNarInfo artifact sp refs deriver)
+  let artifact = mkPushArtifact compression narHash narBytes
+  pure (artifact, mkNarInfo artifact sp (foldMap ppReferences recorded) (recorded >>= ppDeriver))
 
--- | Pre-upload integrity gate.  The store DB recorded the path's NAR hash
+-- | Pre-upload integrity gate.  The source recorded the path's NAR hash
 -- at registration; a mismatch now means the path changed on disk - refuse
 -- to publish corruption.  An on-disk path with NO registration (an
 -- interrupted build) is refused too: its references are unknown, so
 -- publishing would fabricate an empty-reference narinfo and serve a
 -- closure with holes.
-checkRecordedNarHash :: Maybe DB.PathInfo -> Text -> StorePath -> Either Text ()
+checkRecordedNarHash :: Maybe PushedPath -> Text -> StorePath -> Either Text ()
 checkRecordedNarHash recorded narHash sp = case recorded of
   Nothing ->
     Left
@@ -572,14 +576,14 @@ checkRecordedNarHash recorded narHash sp = case recorded of
           <> " is on disk but not registered as valid; refusing to publish it with unknown references"
       )
   Just info
-    | not (narHashMatches (DB.piNarHash info) narHash) ->
+    | not (narHashMatches (ppNarHash info) narHash) ->
         Left
           ( "store integrity: "
               <> storePathBasename sp
               <> " hashes to "
               <> narHash
               <> " but the DB recorded "
-              <> DB.piNarHash info
+              <> ppNarHash info
           )
     | otherwise -> Right ()
 
@@ -600,8 +604,8 @@ narHashMatches recorded computed =
 -- refusal, so the NAR is uploaded again, while fewer than
 -- 'maxNarUploads' uploads of it have been begun, and the narinfo is
 -- sent after it.
-publishNarInfo :: Logger -> HTTP.Manager -> PushConfig -> Store -> StorePath -> NarInfo -> NarUpload -> ExceptT Text IO ()
-publishNarInfo logger manager cfg store sp narInfo upload = do
+publishNarInfo :: Logger -> HTTP.Manager -> PushConfig -> PushSource -> StorePath -> NarInfo -> NarUpload -> ExceptT Text IO ()
+publishNarInfo logger manager cfg source sp narInfo upload = do
   let body = TE.encodeUtf8 (renderNarInfo narInfo)
   response <- httpRequest manager "PUT" (cacheUrl cfg object) (authHeaders cfg) (Just body)
   let status = HTTP.responseStatus response
@@ -610,8 +614,8 @@ publishNarInfo logger manager cfg store sp narInfo upload = do
     NarUnconfirmed begun completion
       | status == HTTP.status400 && begun < maxNarUploads -> do
           logLine logger (retryTag <> refused <> "; uploading the NAR again")
-          (resent, reupload) <- uploadNar logger manager cfg store begun sp
-          publishNarInfo logger manager cfg store sp resent reupload
+          (resent, reupload) <- uploadNar logger manager cfg source begun sp
+          publishNarInfo logger manager cfg source sp resent reupload
       | otherwise ->
           throwError (refused <> "; the NAR's last completion: " <> completion <> " (" <> countedUploads begun <> " begun)")
     NarStored -> throwError refused
@@ -893,12 +897,6 @@ expectOk label response =
 -- be UTF-8, and what the protocol answers otherwise is ASCII.
 responseText :: HTTP.Response BS.ByteString -> Text
 responseText = TE.decodeUtf8With (\_ _ -> Just '\xFFFD') . HTTP.responseBody
-
--- | Parse a reference path text from the database.
-parseRefText :: Store -> Text -> Either Text StorePath
-parseRefText store txt = case parseStorePath (stDir store) txt of
-  Just sp -> Right sp
-  Nothing -> Left ("unparseable reference in store DB: " <> txt)
 
 -- | Tell the logger a progress line.
 logLine :: Logger -> Text -> ExceptT Text IO ()

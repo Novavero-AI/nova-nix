@@ -2,6 +2,7 @@
 -- it fetches.
 module Test.Trust
   ( testTrust,
+    testTrustFetch,
     testTrustScanIO,
     testTrustWindowsGraphs,
   )
@@ -13,6 +14,7 @@ import qualified Codec.Compression.GZip as GZip
 import qualified Codec.Compression.Zstd.Lazy as ZstdL
 import Control.Exception (bracket_)
 import Control.Monad (when)
+import Control.Monad.State.Strict (State, modify', runState)
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -36,9 +38,11 @@ import Nix.Hash (sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Json (Json (..))
 import Nix.Parser (parseNix)
+import Nix.Realise (ClosureOutcome (..))
 import Nix.Store.Path (StorePath, defaultStoreDir, parseStorePath, storePathHashLen, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Trust as Trust
+import qualified Nix.Trust.Fetch as Fetch
 import Nix.Trust.Scan (scanFetched)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import qualified System.Directory as Dir
@@ -232,6 +236,150 @@ oneCode kind place = codeOnly [codeAt kind place]
 -- | A scan that read everything and found no prebuilt code.
 noCode :: Trust.ContentFacts
 noCode = Trust.ContentFacts [] []
+
+-- ---------------------------------------------------------------------------
+-- Tests: making the inputs valid and reading them
+-- ---------------------------------------------------------------------------
+
+-- | What a store in a test was asked, in order.
+data Asked
+  = AskedFetch !StorePath
+  | AskedSubstitute !StorePath
+  | AskedHeld !StorePath
+  | AskedScan !StorePath
+  deriving (Eq, Show)
+
+-- | A store over a state that records each call, whose fetches,
+-- substitutions and held checks answer as the functions given say, and
+-- whose scan of a path finds a fact that names it.
+scriptedStore ::
+  (StorePath -> Either Text ()) ->
+  (StorePath -> Either Text ClosureOutcome) ->
+  (StorePath -> Either Text Bool) ->
+  Fetch.FixedOutputStore (State [Asked])
+scriptedStore fetch substitute held =
+  Fetch.FixedOutputStore
+    { Fetch.fosFetch = \node -> asking (AskedFetch (DepGraph.dnDrvPath node)) (fetch (DepGraph.dnDrvPath node)),
+      Fetch.fosSubstitute = \output -> asking (AskedSubstitute output) (substitute output),
+      Fetch.fosHeld = \output -> asking (AskedHeld output) (held output),
+      Fetch.fosScan = \output -> factsOf output <$ modify' (<> [AskedScan output])
+    }
+  where
+    asking :: Asked -> a -> State [Asked] a
+    asking call answer = answer <$ modify' (<> [call])
+
+-- | The facts a scripted scan finds in a path.
+factsOf :: StorePath -> Trust.ContentFacts
+factsOf output = Trust.ContentFacts [] [Trust.UnreadFile (Just (spName output)) "scripted"]
+
+-- | A fixed-output input, by the letters of its @.drv@ path and its
+-- output's, and the builder that makes it.
+fixedInput :: Char -> Char -> BS.ByteString -> (DepGraph.DepNode, StorePath)
+fixedInput drvLetter outLetter builder =
+  (DepGraph.DepNode drvPath (trustDrv output (Just (trustHashOf output)) builder [] []) Map.empty, output)
+  where
+    drvPath = trustPath drvLetter "input.drv"
+    output = trustPath outLetter "input"
+
+-- | An input a builtin fetches, and one that is only substituted.
+fetchInput, substituteInput :: Char -> Char -> (DepGraph.DepNode, StorePath)
+fetchInput drvLetter outLetter = fixedInput drvLetter outLetter "builtin:fetchurl"
+substituteInput drvLetter outLetter = fixedInput drvLetter outLetter "/bin/sh"
+
+-- | The derivation path of an input.
+drvOf :: (DepGraph.DepNode, StorePath) -> StorePath
+drvOf = DepGraph.dnDrvPath . fst
+
+-- | Run 'Fetch.fetchAndScan' over a scripted store, and answer its result
+-- and what the store was asked.
+scripted :: Fetch.FixedOutputStore (State [Asked]) -> [(DepGraph.DepNode, StorePath)] -> (Either Text (Map.Map StorePath Trust.ContentFacts), [Asked])
+scripted store inputs = runState (Fetch.fetchAndScan store inputs) []
+
+-- | The order inputs are made valid and read in, and the words a failure
+-- stops it with, over a store that records what it is asked.
+testTrustFetch :: IO [Bool]
+testTrustFetch = do
+  putStrLn "trust/fetch"
+  let substituteA = substituteInput 'a' 'b'
+      fetchA = fetchInput 'c' 'd'
+      substituteB = substituteInput 'e' 'f'
+      fetchB = fetchInput 'g' 'h'
+      substituteC = substituteInput 'i' 'j'
+      mixed = [substituteA, fetchA, substituteB, fetchB]
+      outputOf = snd
+      always answer = const (Right answer)
+      substituted = always ClosureComplete
+      holds = always True
+      substitutionFailed output = "a substitute for '" <> storePathToText defaultStoreDir output <> "' or a path it references failed"
+  sequence
+    [ runTest "fetchAndScan fetches every builtin fetch, then substitutes the other inputs, then reads each one the store holds, in order" $
+        let heldExceptB output = Right (output /= outputOf substituteB)
+            (result, asked) = scripted (scriptedStore (const (Right ())) substituted heldExceptB) mixed
+         in assertEqual
+              "asked"
+              [ AskedFetch (drvOf fetchA),
+                AskedFetch (drvOf fetchB),
+                AskedSubstitute (outputOf substituteA),
+                AskedSubstitute (outputOf substituteB),
+                AskedHeld (outputOf substituteA),
+                AskedScan (outputOf substituteA),
+                AskedHeld (outputOf fetchA),
+                AskedScan (outputOf fetchA),
+                AskedHeld (outputOf substituteB),
+                AskedHeld (outputOf fetchB),
+                AskedScan (outputOf fetchB)
+              ]
+              asked
+              `andThen` assertEqual "read" (Right (Map.fromList [(output, factsOf output) | output <- map outputOf [substituteA, fetchA, fetchB]])) result,
+      runTest "a failed fetch, a failed substitute, a cache that cannot be asked, and a store that cannot be asked each stop it with their words, and nothing after is asked" $
+        let failingFetch path = if path == drvOf fetchB then Left "the fetch failed" else Right ()
+            substituteAs outcome output = Right (if output == outputOf substituteB then outcome else ClosureComplete)
+            unaskable output = if output == outputOf substituteB then Left "the store cannot be asked" else Right ClosureComplete
+            heldFails output = if output == outputOf fetchA then Left "the store cannot say" else Right True
+            run fetch substitute held = scripted (scriptedStore fetch substitute held) mixed
+            (fetchResult, fetchAsked) = run failingFetch substituted holds
+            (failedResult, failedAsked) = run (const (Right ())) (substituteAs ClosureFailed) holds
+            (queryResult, queryAsked) = run (const (Right ())) (substituteAs (ClosureQueryFailed "the cache cannot be asked")) holds
+            (storeResult, storeAsked) = run (const (Right ())) unaskable holds
+            (heldResult, heldAsked) = run (const (Right ())) substituted heldFails
+            fetches = [AskedFetch (drvOf fetchA), AskedFetch (drvOf fetchB)]
+            substitutes = [AskedSubstitute (outputOf substituteA), AskedSubstitute (outputOf substituteB)]
+         in assertEqual "a fetch" (Left "the fetch failed", fetches) (fetchResult, fetchAsked)
+              `andThen` assertEqual "a substitute" (Left (substitutionFailed (outputOf substituteB)), fetches <> substitutes) (failedResult, failedAsked)
+              `andThen` assertEqual "a cache" (Left "the cache cannot be asked", fetches <> substitutes) (queryResult, queryAsked)
+              `andThen` assertEqual "a store asked to substitute" (Left "the store cannot be asked", fetches <> substitutes) (storeResult, storeAsked)
+              `andThen` assertEqual "a store asked what it holds" (Left "the store cannot say", fetches <> substitutes <> [AskedHeld (outputOf substituteA), AskedScan (outputOf substituteA), AskedHeld (outputOf fetchA)]) (heldResult, heldAsked),
+      runTest "an input no cache offers, or whose references none offers, is left unread and the rest go on" $
+        let inputs = [substituteA, substituteB, fetchA, substituteC]
+            outcomes output
+              | output == outputOf substituteA = Right ClosureUnavailable
+              | output == outputOf substituteB = Right ClosureIncomplete
+              | otherwise = Right ClosureComplete
+            heldAfter output = Right (output `elem` map outputOf [fetchA, substituteC])
+            (result, asked) = scripted (scriptedStore (const (Right ())) outcomes heldAfter) inputs
+         in assertEqual "asked" [AskedFetch (drvOf fetchA), AskedSubstitute (outputOf substituteA), AskedSubstitute (outputOf substituteB), AskedSubstitute (outputOf substituteC)] (take 4 asked)
+              `andThen` assertEqual "read" (Right (Map.fromList [(output, factsOf output) | output <- map outputOf [fetchA, substituteC]])) result
+              `andThen` assertEqual "scans" [AskedScan (outputOf fetchA), AskedScan (outputOf substituteC)] [call | call@(AskedScan _) <- asked],
+      runTestM "whatever the inputs and whichever the store holds, every fetch is asked before every substitution and each substitution before every read, and what is read is what is held" $ do
+        let letters = zip ['a', 'c' .. 'y'] ['b', 'd' .. 'z']
+            inputsOf kinds = [if builtin then fetchInput drvLetter outLetter else substituteInput drvLetter outLetter | ((drvLetter, outLetter), (builtin, _)) <- zip letters kinds]
+            property kinds =
+              let inputs = inputsOf kinds
+                  heldOutputs = [output | ((_, output), (_, isHeld)) <- zip inputs kinds, isHeld]
+                  (result, asked) = scripted (scriptedStore (const (Right ())) substituted (\output -> Right (output `elem` heldOutputs))) inputs
+                  phase call = case call of
+                    AskedFetch _ -> 0 :: Int
+                    AskedSubstitute _ -> 1
+                    AskedHeld _ -> 2
+                    AskedScan _ -> 2
+               in QC.conjoin
+                    [ QC.counterexample "phases in order" (map phase asked QC.=== sort (map phase asked)),
+                      QC.counterexample "read what is held" (fmap Map.keysSet result QC.=== Right (Set.fromList heldOutputs)),
+                      QC.counterexample "one question for each input" (length [() | AskedHeld _ <- asked] QC.=== length inputs)
+                    ]
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll (QC.resize 12 (QC.listOf QC.arbitrary)) property)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+    ]
 
 -- | The header scanner over byte strings, the parser's trust command, and
 -- the classification over hand built graphs.  As in @pkgs/windows@,
