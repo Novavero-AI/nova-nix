@@ -20,6 +20,8 @@ import Control.Concurrent.Chan (newChan, writeChan)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, bracket, displayException, finally, throwIO, try)
 import Control.Monad (void, when)
+import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -38,12 +40,14 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Stream), accept, bind, close, defaultProtocol, listen, socket)
 import Network.Socket.ByteString (recv, sendAll)
 import Nix.Builder (BuildStop (..), defaultBuildConfig)
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..))
+import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
 import Nix.Config (AssignedSettings (..), DefaultUse (..), HowAssigned (..), NixConfig (..), PathSetValue (..), defaultNixConfig)
 import qualified Nix.Daemon.Client as Client
 import Nix.Daemon.ClientStore
@@ -65,6 +69,8 @@ import Nix.Daemon.ClientStore
     openFailureText,
     previouslyFailedText,
     textMethod,
+    withDaemonFixedOutputs,
+    withDaemonPushSource,
     withDaemonSession,
     withDaemonStore,
   )
@@ -74,23 +80,33 @@ import qualified Nix.Daemon.Listen as Listen
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
-import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), drvFile, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
+import Nix.DependencyGraph (DepNode (..))
+import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, drvFile, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Eval (NixValue (..), unrestrictedPolicy)
 import Nix.Eval.IO (EvalState (..), SessionStore (..), newEvalStateWith, sourceCopies)
-import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import Nix.Logger (ActivityStart (..), Logger, plainLogger)
-import Nix.Store (GcRoot (..), Store (..), closeStore, drvReferences, findRoots, isValid, openStore, queryReferences)
+import Nix.Push (PushCompression (..), PushSummary (..))
+import Nix.Push.Directory (DirectoryPush (..), ed25519SeedBytes, pushToDirectory)
+import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
+import Nix.Realise (ClosureOutcome (..))
+import Nix.Store (GcRoot (..), Store (..), addToStore, closeStore, drvReferences, findRoots, isValid, openStore, queryReferences)
 import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), withLocalStore)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
+import Nix.Trust.Scan (scanFetched)
+import qualified NovaCache.Hash as CHash
 import qualified NovaCache.NAR as NAR
+import qualified NovaCache.Signing as Signing
 import qualified System.Directory as Dir
 import System.FilePath (takeFileName, (</>))
 import System.IO.Error (ioeGetErrorString, ioeSetErrorString, mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import Test.Daemon (withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
-import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable)
+import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawayKey)
+import Test.Push (cacheListing)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -249,13 +265,19 @@ data Held = Held
     -- | What the daemon reports while it builds, and the error it ends a
     -- build with, if it fails the build.
     heldBuildReport :: ![Ops.LogEvent],
-    heldBuildFailure :: !(Maybe Proto.DaemonError)
+    heldBuildFailure :: !(Maybe Proto.DaemonError),
+    -- | The result the daemon gives for each opaque path it is asked to
+    -- realise, none for a path not here.
+    heldResults :: !(Map.Map StorePath Proto.BuildResult)
   }
 
--- | What the daemon in memory was asked.
+-- | What the daemon in memory was asked: to root a path, which paths it
+-- holds, a path's record, and which paths a substituter offers.
 data Called
   = TempRooted !StorePath
   | Queried !(Set StorePath)
+  | InfoQueried !StorePath
+  | OfferQueried !(Set StorePath)
   deriving (Eq, Show)
 
 -- | An upload as the daemon in memory was sent it.
@@ -327,7 +349,17 @@ fakeDaemonStore narHash pathFor state =
         held <- readIORef state
         traverse_ (Ops.workReport work) (heldBuildReport held)
         pure (maybe (Right ()) Left (heldBuildFailure held)),
-      Ops.dsQueryPathInfo = \_ path -> Right . Map.lookup path . heldValid <$> readIORef state,
+      Ops.dsQueryPathInfo = \_ path -> do
+        modifyIORef' state (\held -> held {heldCalls = heldCalls held ++ [InfoQueried path]})
+        Right . Map.lookup path . heldValid <$> readIORef state,
+      Ops.dsQueryAllValidPaths = \_ -> Right . Map.keysSet . heldValid <$> readIORef state,
+      Ops.dsQuerySubstitutablePaths = \_ paths -> do
+        modifyIORef' state (\held -> held {heldCalls = heldCalls held ++ [OfferQueried paths]})
+        pure (Right Set.empty),
+      Ops.dsBuildPathsWithResults = \_ targets mode -> do
+        modifyIORef' state (\held -> held {heldBuilds = heldBuilds held ++ [(targets, mode)]})
+        held <- readIORef state
+        pure (Right [Proto.KeyedBuildResult target result | target@(Proto.DerivedOpaque path) <- targets, Just result <- [Map.lookup path (heldResults held)]]),
       Ops.dsAddToStore = \_ upload -> pure (collecting (finish upload))
     }
   where
@@ -391,7 +423,7 @@ newFakeDaemon narHash = newFakeDaemonServing narHash daemonVersion
 -- | 'newFakeDaemon' offering a version.
 newFakeDaemonServing :: Proto.NarHash -> Proto.Version -> PathFor -> [(StorePath, Set StorePath)] -> IO FakeDaemon
 newFakeDaemonServing narHash version pathFor valid = do
-  state <- newIORef (Held (Map.fromList [(path, sampleInfo narHash references) | (path, references) <- valid]) [] [] [] [] [] [] Nothing)
+  state <- newIORef (Held (Map.fromList [(path, sampleInfo narHash references) | (path, references) <- valid]) [] [] [] [] [] [] Nothing Map.empty)
   dials <- newDials
   let serve = Conn.serveConnection (serverConfigAt version) Proto.Trusted (fakeDaemonStore narHash pathFor state)
   pure (FakeDaemon state dials (memoryConnector dials serve))
@@ -479,7 +511,7 @@ testDaemonStoreIO :: IO [Bool]
 testDaemonStoreIO = do
   putStrLn "daemon/client-store-sessions"
   sockets <- socketTests
-  memory <- withNarHash "daemon/client-store-sessions" (\narHash -> (<>) <$> memoryTests narHash <*> unreadableTests narHash)
+  memory <- withNarHash "daemon/client-store-sessions" (\narHash -> concat <$> sequence [memoryTests narHash, unreadableTests narHash, pushTrustTests narHash])
   served <- servedTests
   pure (sockets <> memory <> served)
 
@@ -984,6 +1016,137 @@ memoryTests narHash =
     derivationPath (path, _, _) = path
 
 -- ---------------------------------------------------------------------------
+-- Push and trust
+-- ---------------------------------------------------------------------------
+
+-- | A build result that succeeded, as the daemon in memory is told to give
+-- it for a path.
+succeededResult :: Proto.BuildResult
+succeededResult = builtResult (Proto.Succeeded (Proto.Success Proto.Substituted Map.empty))
+
+-- | A build result that failed with a status.
+failedResult :: Proto.FailureStatus -> Proto.BuildResult
+failedResult status = builtResult (Proto.Failed (Proto.Failure status "failed" False))
+
+-- | A build result of an outcome, with no time taken.
+builtResult :: Proto.BuildOutcome -> Proto.BuildResult
+builtResult outcome = Proto.BuildResult outcome 0 0 0 Nothing Nothing
+
+-- | What a push reads of a path the daemon in memory holds with the NAR
+-- hash given, as a store's database spells the hash.
+pushedWith :: Proto.NarHash -> [StorePath] -> PushedPath
+pushedWith narHash references = PushedPath (CHash.formatNixHash (CHash.NixHash (Proto.narHashDigest narHash))) references Nothing
+
+-- | A store path, by the letter its hash repeats and its name.
+lettered :: Char -> Text -> StorePath
+lettered letter = StorePath (T.replicate 32 (T.singleton letter))
+
+-- | What a push reads and trust asks of a store through a daemon in
+-- memory that records what it is asked.
+pushTrustTests :: Proto.NarHash -> IO [Bool]
+pushTrustTests narHash =
+  sequence
+    [ runTestM "a push through the daemon roots each path before it asks its info, and reads the references, NAR hash and deriver the daemon gives" $ do
+        daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.singleton barPath), (barPath, Set.empty)]
+        (found, absent, listed, referenced, unreferenced) <-
+          withDaemonPushSource (storeConfig unusedDir) (fakeConnector daemon) $ \source ->
+            (,,,,) <$> psPathInfo source fooPath <*> psPathInfo source missingPath <*> psAllValid source <*> psReferences source fooPath <*> psReferences source missingPath
+        state <- readIORef (fakeHeld daemon)
+        dials <- dialCounts (fakeDials daemon)
+        let rootedThenAsked path = [TempRooted path, InfoQueried path]
+        pure $
+          assertEqual "the record" (Right (Just (pushedWith narHash [barPath]))) found
+            `andThen` assertEqual "a path the daemon does not hold" (Right Nothing) absent
+            `andThen` assertEqual "every valid path" (Right (sort [fooPath, barPath])) listed
+            `andThen` assertEqual "the references of a held path" (Right [barPath]) referenced
+            `andThen` assertEqual "the references of a path the daemon does not hold" (Right []) unreferenced
+            `andThen` assertEqual "each path rooted, then asked, for its record and for its references" (concatMap rootedThenAsked [fooPath, missingPath, fooPath, missingPath]) (heldCalls state)
+            `andThen` assertEqual "connections made and closed" (1, 1) dials,
+      runTestM "a push through a daemon that cannot be reached fails each read with the reason, and is not tried again, and one that asks nothing never connects" $ do
+        let config = storeConfig unusedDir
+            unreachable = pure (Left "Connection refused")
+        (info, listed) <- withDaemonPushSource config unreachable $ \source -> (,) <$> psPathInfo source fooPath <*> psAllValid source
+        idle <- newFakeDaemon narHash contentPath []
+        withDaemonPushSource config (fakeConnector idle) (\_ -> pure ())
+        dials <- dialCounts (fakeDials idle)
+        pure $
+          assertEqual "info" (Left (connectFailureText (dscAddress config) "Connection refused")) info
+            `andThen` assertEqual "listing" (Left (previouslyFailedText (dscAddress config))) listed
+            `andThen` assertEqual "no connection for a source asked nothing" (0, 0) dials,
+      runTestM "a fetch through the daemon adds the fetch's derivation as a text with no references, unless the daemon holds it, and builds all its outputs" $
+        case recordedDerivation "fetched" [] [] of
+          Left bad -> pure (Fail bad)
+          Right (drvPath, drv, aterm) -> do
+            let node = DepNode drvPath drv Map.empty
+                recordedAterm path = if path == drvPath then Right aterm else Left "no .drv was recorded"
+                fetchWith daemon recorder = withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) recorder (`fosFetch` node)
+                buildsAll = [([Proto.DerivedBuilt drvPath Proto.AllOutputs], Proto.BuildNormal)]
+                upload = Upload (TE.encodeUtf8 (spName drvPath)) Proto.TextMethod "sha256" Set.empty aterm
+            empty <- newFakeDaemon narHash contentPath []
+            holding <- newFakeDaemon narHash contentPath [(drvPath, Set.empty)]
+            failing <- newFakeDaemon narHash contentPath []
+            modifyIORef' (fakeHeld failing) (\held -> held {heldBuildFailure = Just (Ops.daemonError "the builder failed")})
+            unrecorded <- newFakeDaemon narHash contentPath []
+            added <- fetchWith empty recordedAterm
+            skipped <- fetchWith holding recordedAterm
+            refused <- fetchWith failing recordedAterm
+            unknown <- fetchWith unrecorded (const (Left "no .drv was recorded"))
+            [addedState, skippedState, unrecordedState] <- traverse (readIORef . fakeHeld) [empty, holding, unrecorded]
+            unrecordedDials <- dialCounts (fakeDials unrecorded)
+            pure $
+              assertEqual "added" (Right ()) added
+                `andThen` assertEqual "uploaded" [upload] (heldUploads addedState)
+                `andThen` assertEqual "rooted before the daemon was asked which it holds" (Just (Set.singleton drvPath, Set.singleton drvPath)) (rootedBeforeAsked (heldCalls addedState))
+                `andThen` assertEqual "built" buildsAll (heldBuilds addedState)
+                `andThen` assertEqual "held" (Right ()) skipped
+                `andThen` assertEqual "not uploaded again" [] (heldUploads skippedState)
+                `andThen` assertEqual "built when held" buildsAll (heldBuilds skippedState)
+                `andThen` assertEqual "a build the daemon fails" (Left "the builder failed") refused
+                `andThen` assertEqual "no recorded derivation" (Left "no .drv was recorded") unknown
+                `andThen` assertEqual "nothing asked of the daemon" ([], [], (0, 0)) (heldCalls unrecordedState, heldBuilds unrecordedState, unrecordedDials),
+      runTestM "a substitution through the daemon roots the path first, asks nothing more for one the daemon holds, and ends as the daemon's result for any other says, never asking which substituters offer a path" $ do
+        let succeeded = lettered '3' "succeeded"
+            unoffered = lettered '4' "unoffered"
+            incomplete = lettered '5' "incomplete"
+            failed = lettered '6' "failed"
+            silent = lettered '7' "silent"
+            others = [succeeded, unoffered, incomplete, failed, silent]
+            results =
+              Map.fromList
+                [ (succeeded, succeededResult),
+                  (unoffered, failedResult Proto.NoSubstituters),
+                  (incomplete, failedResult Proto.DependencyFailed),
+                  (failed, failedResult Proto.MiscFailure)
+                ]
+        daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
+        modifyIORef' (fakeHeld daemon) (\held -> held {heldResults = results})
+        outcomes <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Left "unused")) (\fixed -> traverse (fosSubstitute fixed) (fooPath : others))
+        state <- readIORef (fakeHeld daemon)
+        let rootedThenAsked path = [TempRooted path, Queried (Set.singleton path)]
+        pure $
+          assertEqual "outcomes, a result of no status being a failure" (map Right [ClosureComplete, ClosureComplete, ClosureUnavailable, ClosureIncomplete, ClosureFailed, ClosureFailed]) outcomes
+            `andThen` assertEqual "each path rooted, then asked whether the daemon holds it, and nothing else" (concatMap rootedThenAsked (fooPath : others)) (heldCalls state)
+            `andThen` assertEqual "only a path the daemon does not hold is realised, as an opaque path" [([Proto.DerivedOpaque path], Proto.BuildNormal) | path <- others] (heldBuilds state)
+            `andThen` assertEqual "no substituter was asked which paths it offers" [] [paths | OfferQueried paths <- heldCalls state],
+      runTestM "a substitution through a daemon older than protocol 1.34 fails with the client's reason for a path the daemon does not hold, and a path it holds needs no such answer" $ do
+        daemon <- newFakeDaemonServing narHash (Proto.Version (Proto.VersionNumber 1 33) Set.empty) contentPath [(fooPath, Set.empty)]
+        outcomes <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Left "unused")) (\fixed -> traverse (fosSubstitute fixed) [fooPath, barPath])
+        state <- readIORef (fakeHeld daemon)
+        pure $
+          assertEqual "outcomes" [Right ClosureComplete, Left "BuildPathsWithResults needs protocol 1.34, which the daemon does not speak"] outcomes
+            `andThen` assertEqual "nothing built" [] (heldBuilds state),
+      runTestM "a path held is asked of the daemon after it is rooted, and a daemon that cannot be reached is the reason" $ do
+        daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
+        held <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Left "unused")) (\fixed -> traverse (fosHeld fixed) [fooPath, barPath])
+        state <- readIORef (fakeHeld daemon)
+        unreachable <- withDaemonFixedOutputs (storeConfig unusedDir) (pure (Left "Connection refused")) (const (Left "unused")) (\fixed -> (,) <$> fosHeld fixed fooPath <*> fosSubstitute fixed fooPath)
+        pure $
+          assertEqual "held" [Right True, Right False] held
+            `andThen` assertEqual "each path rooted, then asked" [TempRooted fooPath, Queried (Set.singleton fooPath), TempRooted barPath, Queried (Set.singleton barPath)] (heldCalls state)
+            `andThen` assertEqual "unreachable" (Left (connectFailureText (dscAddress (storeConfig unusedDir)) "Connection refused"), Left (previouslyFailedText (dscAddress (storeConfig unusedDir)))) unreachable
+    ]
+
+-- ---------------------------------------------------------------------------
 -- A source the process cannot read
 -- ---------------------------------------------------------------------------
 
@@ -1080,7 +1243,7 @@ rootedBeforeAsked calls = case span isRooted calls of
   where
     isRooted = \case
       TempRooted _ -> True
-      Queried _ -> False
+      _ -> False
 
 -- | A transport whose reads end once the client has sent the operation
 -- that sets its options, as a daemon that goes away while it reads them
@@ -1209,8 +1372,126 @@ servedTests =
                   `andThen` assertEqual "valid" True valid
                   `andThen` assertEqual "contents" (Right "built\n") (first (\(err :: IOException) -> displayException err) contents)
                   `andThen` assertEqual "the build an activity of the logger, its builder's line the activity's" [LoggedStart building, LoggedActivityLine building "hi", LoggedStop building] activity
-                  `andThen` rooted
+                  `andThen` rooted,
+      runTestM "a push through the daemon writes to a cache byte for byte what a push of the store opened directly writes" $
+        withServedDaemon $ \served -> case throwawayKey (BS.replicate ed25519SeedBytes 5) >>= Signing.parseSecretKey . fst of
+          Left failure -> pure (Fail (T.pack failure))
+          Right secretKey -> pushedBothWays served secretKey,
+      runTestM "a fetch through the daemon makes a builtin fetch's output valid in the daemon's store, and the scan reads it, while an input no substituter offers is left unread" $
+        let contents = "fetched through the daemon\n"
+         in withHttpServer (\_ _ -> Send (httpResponse "200 OK" contents)) $ \url _ _ -> withServedDaemonConfigured unsandboxed $ \served ->
+              case (fetchRecipe "fetched" (OtherPlatform "builtin") "builtin:fetchurl" url contents, fetchRecipe "offered-nowhere" currentPlatform "/bin/sh" "http://127.0.0.1:9/never" contents) of
+                (Right ((fetchedPath, fetchedDrv, fetchedAterm), fetchedOutput), Right ((otherPath, otherDrv, otherAterm), otherOutput)) -> do
+                  let store = servedStore served
+                      inputs = [(DepNode fetchedPath fetchedDrv Map.empty, fetchedOutput), (DepNode otherPath otherDrv Map.empty, otherOutput)]
+                      recordedAterm path = maybe (Left "no .drv was recorded") Right (lookup path [(fetchedPath, fetchedAterm), (otherPath, otherAterm)])
+                  scanned <- withDaemonFixedOutputs (servedConfig served) (servedConnector served) recordedAterm (`fetchAndScan` inputs)
+                  held <- traverse (isValid store) [fetchedOutput, otherOutput]
+                  fetched <- try (BS.readFile (storePathToFilePath (stDir store) fetchedOutput))
+                  expected <- scanFetched (storePathToFilePath (stDir store) fetchedOutput)
+                  pure $
+                    assertEqual "scanned" (Right (Map.singleton fetchedOutput expected)) scanned
+                      `andThen` assertEqual "held in the daemon's store" [True, False] held
+                      `andThen` assertEqual "contents" (Right contents) (first (\(err :: IOException) -> displayException err) fetched)
+                (fetch, other) -> pure (Fail ("expected two fixed-output recipes, got: " <> T.pack (show (snd <$> fetch, snd <$> other)))),
+      runTestM "a substitution through the daemon takes a path from a file:// cache that does not declare mass queries, and a path the cache lacks is unavailable" $
+        withScratch "nn-daemon-store-cache" $ \cacheRoot -> case signingKeys (BS.replicate ed25519SeedBytes 6) of
+          Left failure -> pure (Fail (T.pack failure))
+          Right (secretKey, publicKey) -> do
+            let cache = cacheRoot </> "cache"
+                cached = lettered 'p' "cached"
+                lacking = lettered 'q' "lacking"
+                daemonConfig = unsandboxed {ncSubstituters = [directoryUrl cache], ncTrustedPublicKeys = [Signing.renderPublicKey publicKey]}
+            pushed <- pushedToCache (cacheRoot </> "source") cache secretKey cached
+            cacheInfo <- BS.readFile (cache </> cacheInfoFileName)
+            withServedDaemonConfigured daemonConfig $ \served -> do
+              outcomes <- withDaemonFixedOutputs (servedConfig served) (servedConnector served) (const (Left "unused")) (\fixed -> traverse (fosSubstitute fixed) [cached, lacking])
+              held <- traverse (isValid (servedStore served)) [cached, lacking]
+              contents <- try (BS.readFile (storePathToFilePath (stDir (servedStore served)) cached </> "data"))
+              pure $
+                assertEqual "pushed to the cache" (Right (PushSummary 1 0)) pushed
+                  `andThen` assertEqual "the cache names its store directory and no mass query" cacheInfoText cacheInfo
+                  `andThen` assertEqual "outcomes" (map Right [ClosureComplete, ClosureUnavailable]) outcomes
+                  `andThen` assertEqual "held in the daemon's store" [True, False] held
+                  `andThen` assertEqual "contents" (Right (treeContents cached)) (first (\(err :: IOException) -> displayException err) contents)
     ]
+
+-- | A fixed-output derivation named @name@ that fetches a URL with a
+-- builder and for a platform, as evaluation records it, and the path of its
+-- output, which the contents it is fixed to make.
+fetchRecipe :: Text -> Platform -> BS.ByteString -> Text -> BS.ByteString -> Either Text (Recorded, StorePath)
+fetchRecipe name platform builder url contents = do
+  output <- first badStorePathText (makeFixedOutputPath name "sha256" FlatIngestion (sha256Digest contents))
+  let drv =
+        Derivation
+          { drvOutputs = [DerivationOutput "out" output "sha256" (bytesToHexText (sha256Digest contents))],
+            drvInputDrvs = Map.empty,
+            drvInputSrcs = [],
+            drvPlatform = platform,
+            drvBuilder = builder,
+            drvArgs = [],
+            drvEnv = Map.fromList [("url", TE.encodeUtf8 url), ("out", TE.encodeUtf8 (storePathToText defaultStoreDir output))]
+          }
+  file <- first badStorePathText (drvFile name drv)
+  pure ((drvFilePath file, drvFileDerivation file, drvFileATerm file), output)
+
+-- | Paths added through the daemon, and one the store's own writer
+-- registers with a deriver, pushed to a cache directory through the daemon
+-- and, signed by the same key, from the store opened directly: the two
+-- caches hold the same files.
+pushedBothWays :: Served -> Signing.SecretKey -> IO TestResult
+pushedBothWays served secretKey = fmap (either Fail id) . runExceptT $ do
+  let store = servedStore served
+      derived = lettered 'd' "derived.drv"
+      derivedOutput = lettered 'f' "derived"
+      derivedSource = servedRoot served </> "derived-source"
+      daemonCache = servedRoot served </> "cache-daemon"
+      directCache = servedRoot served </> "cache-direct"
+      pushTo cache = pushToDirectory (DirectoryPush cache secretKey PushNone)
+      entry = NAR.NarDirectory [("link", NAR.NarSymlink "somewhere"), ("data", NAR.NarRegular False "data")]
+  tree <- ExceptT . withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> runExceptT $ do
+    dependency <- ExceptT (soAddSourceTree ops "dependency" Set.empty (NAR.NarRegular False "dependency"))
+    ExceptT (soAddSourceTree ops "tree" (Set.singleton dependency) entry)
+  -- The writer records a deriver, which a tree added through the daemon
+  -- has none of, so the narinfos carry that line too.
+  liftIO $ do
+    Dir.createDirectoryIfMissing True derivedSource
+    BS.writeFile (derivedSource </> "data") "built from a derivation"
+    addToStore store derivedSource derivedOutput (Just (T.pack (storePathToFilePath (stDir store) derived))) [tree]
+  let roots = [derivedOutput, tree]
+  (throughDaemon, direct, daemonFiles, directFiles) <- liftIO $ do
+    throughDaemon <- withDaemonPushSource (servedConfig served) (servedConnector served) (\source -> pushTo daemonCache source roots)
+    direct <- pushTo directCache (localPushSource store) roots
+    (,,,) throughDaemon direct <$> cacheListing daemonCache <*> cacheListing directCache
+  pure $
+    assertEqual "pushed through the daemon" (Right (PushSummary 3 0)) throughDaemon
+      `andThen` assertEqual "pushed directly" (Right (PushSummary 3 0)) direct
+      `andThen` assertEqual "the files of the two caches" directFiles daemonFiles
+      `andThen` assertEqual "a narinfo and a NAR for each path, and the cache's own file" True (length daemonFiles > 6)
+
+-- | A secret key from a seed, with the public key that verifies what it
+-- signs.
+signingKeys :: BS.ByteString -> Either String (Signing.SecretKey, Signing.PublicKey)
+signingKeys seed = do
+  (keyText, publicKey) <- throwawayKey seed
+  secretKey <- Signing.parseSecretKey keyText
+  pure (secretKey, publicKey)
+
+-- | What the tree of a path holds in its file @data@.
+treeContents :: StorePath -> BS.ByteString
+treeContents path = TE.encodeUtf8 (spName path) <> "\n"
+
+-- | A store of its own under a directory, holding a path with a tree, which
+-- is pushed to a @file://@ cache directory as 'pushToDirectory' writes one.
+pushedToCache :: FilePath -> FilePath -> Signing.SecretKey -> StorePath -> IO (Either Text PushSummary)
+pushedToCache sourceDir cache secretKey path = do
+  let tree = sourceDir </> "tree"
+      storeDir = sourceDir </> "store"
+  traverse_ (Dir.createDirectoryIfMissing True) [tree, storeDir]
+  BS.writeFile (tree </> "data") (treeContents path)
+  bracket (openStore quietLogger (StoreDir storeDir)) closeStore $ \store -> do
+    addToStore store tree path Nothing []
+    pushToDirectory (DirectoryPush cache secretKey PushNone) (localPushSource store) [path]
 
 -- | The daemon's own settings for a build: unsandboxed, with no cache to
 -- ask.

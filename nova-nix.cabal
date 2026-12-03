@@ -157,9 +157,11 @@ library
     Nix.Profile.Tree
     Nix.Push
     Nix.Push.Directory
+    Nix.Push.Source
     Nix.Realise
     Nix.Substituter
     Nix.Trust
+    Nix.Trust.Fetch
     Nix.Trust.Scan
     Nix.Builtins
     Nix.Hash

@@ -22,6 +22,7 @@ import Nix.Hash (sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Http (defaultFetchRetryPolicy)
 import Nix.Push (PushCompression (..), PushConfig (..), defaultPartSize, loadKeyFile, pushPaths)
+import Nix.Push.Source (localPushSource)
 import Nix.Store (closeStore, openStore)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -124,7 +125,7 @@ testInterruptsPropagate = do
     sequence
       [ runTestM "an interrupt during a push request stops the push" $
           withHttpServer (\_ _ -> Trickle) $ \base _ requested -> do
-            outcome <- withAsync (pushPaths (pushTo base) store [StorePath (T.replicate 32 "a") "pushed"]) $ \pushing -> do
+            outcome <- withAsync (pushPaths (pushTo base) (localPushSource store) [StorePath (T.replicate 32 "a") "pushed"]) $ \pushing -> do
               requested
               throwTo (asyncThreadId pushing) UserInterrupt
               waitCatch pushing

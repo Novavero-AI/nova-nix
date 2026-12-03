@@ -377,15 +377,16 @@ daemon is to serve them to users who cannot write the store.
   under `/nix/store` wherever the store's files are. `eval`, `build` and
   the profile commands run over [`StoreOps`][ops], a record of what they
   ask of a store. [`src/Nix/Daemon/ClientStore.hs`] gives the same record
-  through a daemon, which builds, checks and roots out-links too.
+  through a daemon, which builds, checks and roots out-links too, and
+  what `push` reads and `trust` asks of a store.
   [`src/Nix/Daemon/StoreChoice.hs`] chooses which a command uses, as
   upstream's `store` setting does: `--store`, else nix.conf's `store`,
   else `NIX_REMOTE`, else `auto`, which opens the store directly where the
   process can read and write its state directory and otherwise goes
   through the daemon when something is at its address. The connection is
-  made when the store is first used. `push`, `store gc`, `store delete`
-  and `trust`'s fetches open the store directly, and a store reached
-  through a daemon is refused for them.
+  made when the store is first used. `store gc` and `store delete` open
+  the store directly, and a store reached through a daemon is refused for
+  them.
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
 [nova-cache]: https://github.com/Novavero-AI/nova-cache

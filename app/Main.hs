@@ -22,7 +22,7 @@ import Data.Char (isDigit)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (readIORef)
 import Data.Int (Int32)
-import Data.List (find, intercalate, partition, sort)
+import Data.List (find, intercalate, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
@@ -45,7 +45,7 @@ import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
-import Nix.Daemon.ClientStore (DaemonAddress, DaemonStoreConfig (..), clientSettings, dialDaemon, withDaemonStore)
+import Nix.Daemon.ClientStore (DaemonAddress, DaemonStoreConfig (..), clientSettings, dialDaemon, withDaemonFixedOutputs, withDaemonPushSource, withDaemonStore)
 import Nix.Daemon.Connection (ServerConfig (..))
 import Nix.Daemon.Dial (addressPresence)
 import Nix.Daemon.Listen (DaemonOptions (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, openListener, serveListener)
@@ -84,14 +84,16 @@ import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), Fla
 import Nix.Profile.Tree (buildEnvFailureText)
 import Nix.Push (PushCompression (..), PushConfig (..), PushSummary (..), defaultPartSize, isDerivationPath, loadKeyFile, outputPathsOnly, parsePushCompression, pushPaths, storePathBasename)
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), loadSecretKeyFile, pushTarget, pushToDirectory)
-import Nix.Realise (BuildMode (..), ClosureOutcome (..))
+import Nix.Push.Source (PushSource (..), localPushSource)
+import Nix.Realise (BuildMode (..))
 import Nix.Signals (interruptOnTermination)
-import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, queryAllValidPaths, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
+import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
 import Nix.Store.Access (probeStoreWriting)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText)
-import Nix.Trust (ContentFacts, fetchedByBuiltin, fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
+import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
+import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
 import Nix.Trust.Scan (scanFetched)
 import qualified NovaCache.NAR as NAR
 import Paths_nova_nix (getDataDir, version)
@@ -237,7 +239,7 @@ main = do
     CmdDevelop target attrPath developArgs -> chosenStore >>= \store -> developCommand config opts store dataDir target attrPath developArgs
     CmdPrintDevEnv target attrPath format layout -> chosenStore >>= \store -> printDevEnvCommand config opts store dataDir target attrPath format layout
     CmdTrust target attrPath format layout -> chosenStore >>= \store -> trustCommand config opts store dataDir target attrPath format layout
-    CmdPush pushArgs -> chosenStore >>= openedDirectly "push" "push" >>= \storeDir -> pushCommand config storeDir pushArgs
+    CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config opts store pushArgs
     CmdStoreDelete paths -> chosenStore >>= openedDirectly "store delete" "delete paths" >>= \storeDir -> storeDeleteCommand storeDir paths
     CmdStoreGc printRoots -> chosenStore >>= openedDirectly "store gc" "collect garbage" >>= \storeDir -> storeGcCommand storeDir printRoots
     CmdProfileAdd target attrPath selection priority -> chosenStore >>= \store -> profileAddCommand config opts store dataDir target attrPath selection priority
@@ -834,8 +836,9 @@ data BuildCommandStop
 -- closure with no fixed-output input does not open it after evaluation.
 -- A store directory upstream Nix's database
 -- also manages is refused before those are made, as a build refuses one
--- ("Nix.Store.Upstream"), and so is a store reached through a daemon, which
--- cannot fetch them.
+-- ("Nix.Store.Upstream").  A store reached through a daemon has the
+-- daemon fetch and substitute them, and the files of what it holds are
+-- read from the store's directory ('withDaemonFixedOutputs').
 trustCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> TrustFormat -> JsonLayout -> IO ()
 trustCommand config opts store dataDir target attrPath format layout = do
   (drvSP, drvClosure) <- withReadOnlySession config opts store $ \session -> evalTarget config opts (commandStoreDir store) session dataDir target attrPath $ \st val ->
@@ -846,36 +849,29 @@ trustCommand config opts store dataDir target attrPath format layout = do
     [] -> pure Map.empty
     inputs -> do
       refuseUpstreamManaged "trust" store
-      storeDir <- openedDirectly "trust" "fetch fixed-output inputs" store
       logger <- cliLogger
-      bracket (openStore logger storeDir) closeStore (\opened -> fetchAndScan config opts opened inputs)
+      scanned <- case store of
+        LocalCommandStore dir -> bracket (openStore logger dir) closeStore (\opened -> fetchAndScan (localFixedOutputs config opts opened) inputs)
+        DaemonCommandStore address dir assigned storeSetting ->
+          withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (recordedAtermBytes drvClosure) (`fetchAndScan` inputs)
+      either (failWith . ("trust: " <>)) pure scanned
   let report = trustReport facts graph drvSP
   case format of
     TrustLines -> toStdout (mapM_ TIO.putStrLn (renderTrustReport report))
     TrustJson -> printJson layout (trustReportJson report)
 
--- | Make each fixed-output input's output valid in a way that runs
--- nothing from the closure, then scan every one the store holds.  An
--- input that nova-nix's builtins fetch with no input of their own is
--- realised, which substitutes or fetches it; any other is only
--- substituted, with what it references, since making it would run its
--- builder.  That substitution leaves the derivation's @allowSubstitutes@
--- unread: the attribute chooses between building and substituting, and
--- there is no build here to choose.  The first fetch that fails stops
--- the command, as a build stops, and so does the first substitution that
--- fails, as upstream's goal for substituting a path fails when a
--- substituter fails, whatever @fallback@ says (@PathSubstitutionGoal::init@
--- in substitution-goal.cc at 2.24.9, @PathSubstitutionGoal::substitute@ at
--- 2.36.0): @--fallback@ passes over only a cache that cannot be asked, there
--- (its catch around @queryPathInfo@) and here.  An input no cache holds is
--- one the report names as not read.
-fetchAndScan :: NixConfig -> CliOpts -> Store -> [(DepNode, StorePath)] -> IO (Map.Map StorePath ContentFacts)
-fetchAndScan config opts store inputs = do
-  mapM_ (fetch . fst) fetched
-  mapM_ (substitute . snd) others
-  Map.fromList . catMaybes <$> traverse scan inputs
+-- | What trust asks of a store opened directly: an input a builtin fetches
+-- is built, which fetches or substitutes it, under the configuration's
+-- caches, and any other is substituted from them.
+localFixedOutputs :: NixConfig -> CliOpts -> Store -> FixedOutputStore IO
+localFixedOutputs config opts store =
+  FixedOutputStore
+    { fosFetch = \node -> built <$> buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node),
+      fosSubstitute = \output -> Right <$> substituteFromCaches buildConfig store [output],
+      fosHeld = fmap Right . isValid store,
+      fosScan = scanFetched . storePathToFilePath (stDir store)
+    }
   where
-    (fetched, others) = partition (fetchedByBuiltin . dnDerivation . fst) inputs
     settings = cliSettings opts config
     buildConfig =
       (defaultBuildConfig (stDir store))
@@ -884,24 +880,9 @@ fetchAndScan config opts store inputs = do
           bcSubstitutes = settingsSubstitutes settings,
           bcFetchRetry = settingsFetchRetry settings
         }
-    fetch node = do
-      result <- buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node)
-      case result of
-        BuildSuccess _ -> pure ()
-        BuildFailure msg _ -> failWith ("trust: " <> msg)
-    substitute output = do
-      outcome <- substituteFromCaches buildConfig store [output]
-      case outcome of
-        ClosureComplete -> pure ()
-        ClosureUnavailable -> pure ()
-        ClosureIncomplete -> pure ()
-        ClosureFailed -> failWith ("trust: a substitute for '" <> storePathToText defaultStoreDir output <> "' or a path it references failed")
-        ClosureQueryFailed failure -> failWith ("trust: " <> failure)
-    scan (_, output) = do
-      held <- isValid store output
-      if held
-        then Just . (,) output <$> scanFetched (storePathToFilePath (stDir store) output)
-        else pure Nothing
+    built = \case
+      BuildSuccess _ -> Right ()
+      BuildFailure msg _ -> Left msg
 
 -- | The @.drv@ store path of an evaluated derivation value: a set with
 -- @type = "derivation"@ whose @drvPath@ has been forced
@@ -1044,8 +1025,17 @@ withCommandStore store config opts buildConfigAt action = case store of
   DaemonCommandStore address dir assigned storeSetting -> do
     unless (null (optExecWrappers opts)) (failWith "error: --exec-wrapper needs a store nova-nix builds in itself; give --store local, or a store directory")
     logger <- cliLogger
-    let settings = clientSettings assigned (cliSettings opts config)
-    withDaemonStore (DaemonStoreConfig address dir settings {csOverrides = storeSetting <> csOverrides settings} logger) (dialDaemon address) action
+    withDaemonStore (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) action
+
+-- | How a command's session with a daemon is set up: where the daemon is
+-- and the store's files are, and the settings the daemon is told, which
+-- are the command's ('clientSettings') with the @store@ setting's override
+-- over what the settings give.
+daemonStoreConfig :: DaemonAddress -> StoreDir -> Config.AssignedSettings -> Map.Map BS.ByteString BS.ByteString -> NixConfig -> CliOpts -> Logger -> DaemonStoreConfig
+daemonStoreConfig address dir assigned storeSetting config opts =
+  DaemonStoreConfig address dir settings {csOverrides = storeSetting <> csOverrides settings}
+  where
+    settings = clientSettings assigned (cliSettings opts config)
 
 -- | Refuse, as a command that would write the store does, a store
 -- directory upstream Nix's database also manages ('upstreamManagedRefusal').
@@ -1449,9 +1439,12 @@ outputObject path = do
 -- ---------------------------------------------------------------------------
 
 -- | Push the closure of the selected store paths to a binary cache: a
--- nova-cache server, or a directory.
-pushCommand :: NixConfig -> StoreDir -> PushArgs -> IO ()
-pushCommand config storeDir pushArgs = do
+-- nova-cache server, or a directory.  A store opened directly is read
+-- from its database; one reached through a daemon is asked for each
+-- path's record, and its files are read from the store's directory
+-- ('withDaemonPushSource').
+pushCommand :: NixConfig -> CliOpts -> CommandStore -> PushArgs -> IO ()
+pushCommand config opts store pushArgs = do
   url <- maybe (failWith "push: --cache URL is required") pure (paCacheUrl pushArgs)
   target <- either (failWith . ("push: " <>)) pure (pushTarget url (paKeyFile pushArgs) (paSecretKeyFile pushArgs))
   case (paAll pushArgs, paPaths pushArgs) of
@@ -1477,17 +1470,20 @@ pushCommand config storeDir pushArgs = do
       secretKey <- loadSecretKeyFile secretKeyFile >>= either failWith pure
       pure (pushToDirectory (DirectoryPush dir secretKey compression))
   logger <- cliLogger
-  store <- openStore logger storeDir
-  rootsResult <- resolvePushRoots store pushArgs
-  case rootsResult of
-    Left err -> do
-      closeStore store
-      failWith err
-    Right roots -> do
-      result <- push store roots
-      closeStore store
-      case result of
-        Left err -> failWith ("push failed: " <> err)
+  case store of
+    LocalCommandStore dir -> bracket (openStore logger dir) closeStore (pushFromSource push pushArgs . localPushSource)
+    DaemonCommandStore address dir assigned storeSetting ->
+      withDaemonPushSource (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (pushFromSource push pushArgs)
+
+-- | Resolve the paths a push is for in a source and push them, reporting
+-- the outcome.
+pushFromSource :: (PushSource -> [StorePath] -> IO (Either T.Text PushSummary)) -> PushArgs -> PushSource -> IO ()
+pushFromSource push pushArgs source =
+  resolvePushRoots source pushArgs >>= \case
+    Left err -> failWith err
+    Right roots ->
+      push source roots >>= \case
+        Left err -> failWith (pushFailed err)
         Right summary ->
           toStdout . TIO.putStrLn $
             "pushed "
@@ -2090,25 +2086,22 @@ failError = failWith . renderEvalFailure . EvalFailure []
 -- each named path.  Named paths may be full store paths in either store-dir
 -- form, or a bare @hash-name@ basename.  A named derivation is refused
 -- here, with the rule, rather than by the cache's 400 after its NAR has
--- already been uploaded.
-resolvePushRoots :: Store -> PushArgs -> IO (Either T.Text [StorePath])
-resolvePushRoots store pushArgs
-  | paAll pushArgs = do
-      pathTexts <- queryAllValidPaths (stDB store)
-      pure (outputPathsOnly <$> traverse parseDbPath pathTexts)
+-- already been uploaded.  A source that cannot list its valid paths fails
+-- the push with its reason ('pushFailed').
+resolvePushRoots :: PushSource -> PushArgs -> IO (Either T.Text [StorePath])
+resolvePushRoots source pushArgs
+  | paAll pushArgs = first pushFailed . fmap outputPathsOnly <$> psAllValid source
   | otherwise = pure (traverse parseArgPath (paPaths pushArgs) >>= refuseDerivations)
   where
     refuseDerivations roots = case filter isDerivationPath roots of
       [] -> Right roots
       drv : _ -> Left ("push: " <> storePathBasename drv <> " is a derivation; a binary cache serves build outputs, not recipes")
-    -- DB rows are spelled with the opened store's directory, which under
-    -- --store is not platformStoreDir, so each row parses against it.
-    parseDbPath txt =
-      maybe (Left ("unparseable store DB path: " <> txt)) Right (parseStorePath (stDir store) txt)
+    -- A path may be spelled with the store's directory, which under
+    -- --store is not platformStoreDir, so it parses against it first.
     parseArgPath raw =
       let txt = T.pack raw
           attempts =
-            [ parseStorePath (stDir store) txt,
+            [ parseStorePath (psStoreDir source) txt,
               parseStorePath platformStoreDir txt,
               parseStorePath defaultStoreDir txt,
               -- A bare basename passes the same charset gate as every
@@ -2118,6 +2111,11 @@ resolvePushRoots store pushArgs
        in case catMaybes attempts of
             (sp : _) -> Right sp
             [] -> Left ("not a store path: " <> txt)
+
+-- | A push's failure as the command reports it: the reason, led by
+-- @push failed:@.
+pushFailed :: T.Text -> T.Text
+pushFailed = ("push failed: " <>)
 
 -- | Print an error to stderr and exit.
 failWith :: T.Text -> IO a
