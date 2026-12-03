@@ -3,8 +3,7 @@
 -- | Tests of the daemon's client ("Nix.Daemon.Client"): sessions run in
 -- memory against the daemon's side of a connection
 -- ("Nix.Daemon.Connection") over a store held in memory, the operations
--- an older daemon is not sent, the daemon's messages given to a logger,
--- and the choice of a command's store.
+-- an older daemon is not sent, and the daemon's messages given to a logger.
 module Test.DaemonClient
   ( testDaemonClient,
     testDaemonClientIO,
@@ -28,7 +27,6 @@ import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (Exception, finally, try, uninterruptibleMask_)
 import Control.Monad (void)
-import Control.Monad.State.Strict (State, modify', runState)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
@@ -55,7 +53,7 @@ import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
 -- Without a connection
 -- ---------------------------------------------------------------------------
 
--- | The daemon's messages and the choice of store, without a connection.
+-- | The daemon's messages, without a connection.
 testDaemonClient :: IO [Bool]
 testDaemonClient = do
   putStrLn "daemon/client"
@@ -147,34 +145,8 @@ testDaemonClient = do
         pure $
           assertEqual "the exception waits for the reader" Waiting throwing
             `andThen` assertEqual "the reader was interrupted when the start was kept" (Left Interrupted) interrupted
-            `andThen` assertEqual "the activity was kept, so it is stopped" 1 stopped,
-      runTest "--store names the daemon, a socket, the store, a directory, or by default the daemon when it runs" $
-        assertEqual "none" Client.AutoStore (Client.parseStoreTarget Nothing)
-          `andThen` assertEqual "auto" Client.AutoStore (Client.parseStoreTarget (Just "auto"))
-          `andThen` assertEqual "daemon" (Client.DaemonSocket Nothing) (Client.parseStoreTarget (Just "daemon"))
-          `andThen` assertEqual "socket" (Client.DaemonSocket (Just "/run/socket")) (Client.parseStoreTarget (Just "unix:///run/socket"))
-          `andThen` assertEqual "local" (Client.LocalStore Nothing) (Client.parseStoreTarget (Just "local"))
-          `andThen` assertEqual "directory" (Client.LocalStore (Just "/srv/store")) (Client.parseStoreTarget (Just "/srv/store")),
-      runTest "a command goes through the daemon whenever its socket accepts a connection, and to the store otherwise" $
-        let accepting, refusing :: FilePath -> Tried (Either Text Text)
-            accepting socket = Right ("connected to " <> T.pack socket) <$ tried socket
-            refusing socket = Left "Connection refused" <$ tried socket
-            tried :: FilePath -> Tried ()
-            tried socket = modify' (socket :)
-            choose connect target = runState (Client.chooseStore connect defaultSocket target) []
-         in assertEqual "auto, running" (Right (Client.ThroughDaemon "connected to /default"), ["/default"]) (choose accepting Client.AutoStore)
-              `andThen` assertEqual "auto, not running" (Right (Client.DirectStore Nothing), ["/default"]) (choose refusing Client.AutoStore)
-              `andThen` assertEqual "daemon, not running" (Left ("cannot connect to " <> endpoint <> " at \"/default\": Connection refused"), ["/default"]) (choose refusing (Client.DaemonSocket Nothing))
-              `andThen` assertEqual "socket named" (Right (Client.ThroughDaemon "connected to /named"), ["/named"]) (choose accepting (Client.DaemonSocket (Just "/named")))
-              `andThen` assertEqual "store named" (Right (Client.DirectStore (Just "/srv/store")), []) (choose accepting (Client.LocalStore (Just "/srv/store")))
+            `andThen` assertEqual "the activity was kept, so it is stopped" 1 stopped
     ]
-  where
-    defaultSocket = "/default"
-    -- What a connection to the daemon is to on this platform.
-    endpoint = if SI.os == "mingw32" then "named pipe" else "socket"
-
--- | A connector over a record of the sockets tried, latest first.
-type Tried = State [FilePath]
 
 -- ---------------------------------------------------------------------------
 -- Sessions

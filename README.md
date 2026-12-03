@@ -140,7 +140,8 @@ and `ubuntu-latest` do.
 
 nova-nix keeps what it builds and downloads in a store directory, with its own
 database inside it under `.nova-nix/`. Every command takes `--store DIR` to use
-another directory; no setting or environment variable chooses it.
+another directory, and nix.conf's `store` setting and `NIX_REMOTE` choose one
+too.
 
 Give nova-nix a store of its own. It does not read upstream Nix's database or
 roots, so in a store upstream Nix also manages, `nova-nix store gc` would
@@ -155,10 +156,11 @@ nova-nix another directory with `--store`. A build in a store other than
 `/nix/store` or `C:\nix\store` writes that store's directory into its output,
 so the output differs from upstream's at the same store path.
 
-Each `nova-nix` command opens the store itself, so whoever builds needs write
-access to the store directory. `nova-nix daemon` serves the store to other
-users' clients over a Unix socket, as `nix daemon` does, or on Windows over the
-named pipe `\\.\pipe\nova-nix-daemon`, in upstream Nix's protocol, naming every
+A `nova-nix` command opens the store itself where its process can write it, and
+otherwise goes through a daemon, nova-nix's or upstream's, when one is there;
+`--store` chooses, and `nova-nix --help` says how. `nova-nix daemon` serves the
+store to other users' clients over a Unix socket, as `nix daemon` does, or on
+Windows over the named pipe `\\.\pipe\nova-nix-daemon`, in upstream Nix's protocol, naming every
 path under `/nix/store` wherever the store's files are: it answers their
 queries of the store, keeps their roots, adds the derivations, sources and
 paths that clients of protocol 1.25 or later send, and builds and substitutes

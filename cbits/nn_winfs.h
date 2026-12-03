@@ -48,6 +48,18 @@ unsigned long nn_dir_create_sddl(const wchar_t *path, const wchar_t *sddl);
 unsigned long nn_entry_security(const wchar_t *path, void **descriptor,
                                 unsigned long *length, const char **failed);
 
+/* Whether this process's token is granted the access rights given
+ * (winnt.h's FILE_LIST_DIRECTORY, FILE_ADD_FILE and the like, ORed) by the
+ * owner and DACL of the directory at path, a link followed.  The rights
+ * are checked against the descriptor and the directory is not opened for
+ * them, since an open made for backup intent passes whatever the DACL says
+ * for a token whose backup or restore privilege is enabled, and a write
+ * does not.  Returns 0 and sets *granted to 1 or 0, or returns the Win32
+ * error code of the call that failed, named in *failed (ERROR_FILE_NOT_FOUND
+ * or ERROR_PATH_NOT_FOUND where nothing has the name). */
+unsigned long nn_dir_access(const wchar_t *path, unsigned long access,
+                            int *granted, const char **failed);
+
 /* The SID of the local group the name names on this machine, in the
  * string form ConvertSidToStringSidW writes, written to *sid for the
  * caller to release with LocalFree; *sid is NULL where the machine has no

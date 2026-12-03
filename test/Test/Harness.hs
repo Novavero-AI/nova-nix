@@ -10,6 +10,7 @@ module Test.Harness
     runTestM,
     assertEqual,
     andThen,
+    allFailures,
     bytesText,
     storePathStringValue,
     fetchedStorePath,
@@ -231,6 +232,14 @@ andThen :: TestResult -> TestResult -> TestResult
 andThen first second = case first of
   Pass -> second
   failed -> failed
+
+-- | Every failure among the results, in order, as one failure, or 'Pass'
+-- when all pass: for checks that do not depend on one another, so that a
+-- run that breaks several reports all of them.
+allFailures :: [TestResult] -> TestResult
+allFailures results = case [message | Fail message <- results] of
+  [] -> Pass
+  messages -> Fail (T.intercalate "; " messages)
 
 -- | Render string-value bytes in a failure message (display-only decode).
 bytesText :: BS.ByteString -> Text

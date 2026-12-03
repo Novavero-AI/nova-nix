@@ -155,6 +155,82 @@ unsigned long nn_entry_security(const wchar_t *path, void **descriptor,
   return ERROR_SUCCESS;
 }
 
+/* Whether this process's token is granted access by the owner and DACL of
+ * a descriptor, as AccessCheck decides.  AccessCheck takes an impersonation
+ * token, so the process's is duplicated as one.  *granted is set only when
+ * the check is made. */
+static unsigned long descriptor_grants(PSECURITY_DESCRIPTOR descriptor,
+                                       DWORD access, int *granted,
+                                       const char **failed) {
+  HANDLE process_token = NULL;
+  HANDLE token = NULL;
+  GENERIC_MAPPING mapping;
+  PRIVILEGE_SET privileges;
+  DWORD privileges_length = sizeof privileges;
+  DWORD granted_access = 0;
+  BOOL allowed = FALSE;
+  DWORD error = ERROR_SUCCESS;
+
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE,
+                        &process_token)) {
+    *failed = "OpenProcessToken";
+    return GetLastError();
+  }
+  if (!DuplicateToken(process_token, SecurityImpersonation, &token)) {
+    *failed = "DuplicateToken";
+    error = GetLastError();
+    CloseHandle(process_token);
+    return error;
+  }
+  CloseHandle(process_token);
+  mapping.GenericRead = FILE_GENERIC_READ;
+  mapping.GenericWrite = FILE_GENERIC_WRITE;
+  mapping.GenericExecute = FILE_GENERIC_EXECUTE;
+  mapping.GenericAll = FILE_ALL_ACCESS;
+  if (AccessCheck(descriptor, token, access, &mapping, &privileges,
+                  &privileges_length, &granted_access, &allowed)) {
+    *granted = allowed ? 1 : 0;
+  } else {
+    *failed = "AccessCheck";
+    error = GetLastError();
+  }
+  CloseHandle(token);
+  return error;
+}
+
+unsigned long nn_dir_access(const wchar_t *path, unsigned long access,
+                            int *granted, const char **failed) {
+  HANDLE directory;
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  DWORD error;
+
+  *granted = 0;
+  *failed = NULL;
+  /* READ_CONTROL is the one right reading the owner, group and DACL takes,
+   * and AccessCheck wants the owner and the group both.
+   * FILE_FLAG_BACKUP_SEMANTICS lets a directory be opened at all. */
+  directory = CreateFileW(path, READ_CONTROL,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (directory == INVALID_HANDLE_VALUE) {
+    *failed = "CreateFileW";
+    return GetLastError();
+  }
+  error = GetSecurityInfo(directory, SE_FILE_OBJECT,
+                          OWNER_SECURITY_INFORMATION |
+                              GROUP_SECURITY_INFORMATION |
+                              DACL_SECURITY_INFORMATION,
+                          NULL, NULL, NULL, NULL, &descriptor);
+  CloseHandle(directory);
+  if (error != ERROR_SUCCESS) {
+    *failed = "GetSecurityInfo";
+    return error;
+  }
+  error = descriptor_grants(descriptor, access, granted, failed);
+  LocalFree(descriptor);
+  return error;
+}
+
 /* A local account's name, qualified by the computer's NetBIOS name so
  * the lookup searches this machine's accounts alone and never a domain's,
  * fits in this many characters with room to spare: a NetBIOS name is at

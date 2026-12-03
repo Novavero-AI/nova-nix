@@ -18,7 +18,7 @@ import qualified System.Process as Proc
 import Test.BuildUser (buildUsersRootChild, buildUsersRootFlag, testBuildUsersPure, testBuildUsersUnprivilegedIO)
 import Test.Builder (builderJobChild, builderJobChildFlag, sandboxBuildChild, sandboxBuildChildFlag, sandboxEscapeChild, sandboxEscapeChildFlag, sandboxFallbackChild, sandboxFallbackChildFlag, sandboxForkerChild, sandboxForkerChildFlag, sandboxThawChild, sandboxThawChildFlag, sessionChild, sessionChildFlag, testBuildCheckIO, testBuildCores, testBuildCoresIO, testBuildDirIO, testBuildLogIO, testBuildOrchestrator, testBuildenvBuildIO, testBuildenvDerivations, testBuilder, testBuilderJobIO, testBuilderLayout, testBuilderStartIO, testDarwinSandboxIO, testDependentBuildIO, testExecWrapper, testFetchMirrors, testFetchurlUnpack, testFlatOutputFormIO, testLinuxSandboxIO, testOutputCycleBuildIO, testOutputOrderIO, testPassAsFile, testProfileGenerations, testProfileManifest, testProfileTree, testProfileUpdateIO, testReferenceClosureIO, testSandboxFallbackIO, testSandboxPure, testSandboxSpawnIO, testScrubbedBuildEnvIO, testSourceDateEpochIO, testSubstituteFromCaches, testTrivialBuildIO, testUnpackBuildIO, testWantedOutputsIO)
 import Test.CData (arenaGuardChild, arenaGuardChildFlag, testArenaGuard, testBytecodeCompile, testBytecodeCorrupt, testBytecodeCountSpill, testBytecodePerElement, testBytecodeTags, testCAttrSet, testCThunk, testLambdaShape, testSymbol, testUnknownTags, testValueCountWidths)
-import Test.Cli (cliJsonPath, testBuildCoresCLI, testBuildUmaskCLI, testCheckCLI, testCliReference, testClosedStdoutCLI, testConfigBytesCLI, testDevelopCLI, testE2E, testEvalPolicyCLI, testExecWrapperCLI, testFetchRetryCLI, testImportFromDerivationCLI, testKeyCLI, testNixConfig, testNixConfigHomeCLI, testOutLinkCLI, testProfileCLI, testResultPrinterCLI, testSandboxSessionsCLI, testSubstituterListingsCLI, testTargetArgsCLI, testTerminationCLI, testTrustCLI, testUncaughtIOFailureCLI, writeCliJsonFlag)
+import Test.Cli (cliJsonPath, testBuildCoresCLI, testBuildUmaskCLI, testCheckCLI, testCliReference, testClosedStdoutCLI, testConfigBytesCLI, testDevelopCLI, testE2E, testEvalPolicyCLI, testExecWrapperCLI, testFetchRetryCLI, testImportFromDerivationCLI, testKeyCLI, testNixConfig, testNixConfigHomeCLI, testOutLinkCLI, testProfileCLI, testResultPrinterCLI, testSandboxSessionsCLI, testStoreChoiceCLI, testSubstituterListingsCLI, testTargetArgsCLI, testTerminationCLI, testTrustCLI, testUncaughtIOFailureCLI, writeCliJsonFlag)
 import Test.Daemon (testDaemonAdds, testDaemonAuth, testDaemonBuilds, testDaemonFixtures, testDaemonProtocol, testDaemonServer, testDaemonSocketIO, testDaemonWire)
 import Test.DaemonClient (testDaemonClient, testDaemonClientIO)
 import Test.DaemonPipe (daemonPipeAccounts, daemonPipeAccountsFlag, testDaemonPipe, testDaemonPipeIO)
@@ -34,6 +34,7 @@ import Test.Pkgs (testBashWindows, testBinutilsNativeX8664Windows, testBinutilsW
 import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure)
 import Test.Realise (testDepGraph, testRealise)
 import Test.Store (testCaseSensitiveVolumeIO, testExecBit, testFoldingVolumeIO, testGcPure, testHashHelpers, testLinkOrdering, testNarKnownAnswer, testNarNameSafety, testParseStorePath, testPathInfo, testPathLocks, testSerialiseIfReadableIO, testStoreAccessIO, testStoreDB, testStoreDelete, testStoreGC, testStoreGCUpstreamManaged, testStoreImports, testStoreMetadata, testStoreNameSinks, testStoreNameSinksIO, testStoreOps, testStoreOpsIO, testStorePaths, testStoreWritesUpstreamManaged, testSymlinkWalksIO)
+import Test.StoreChoice (testStoreChoice, testStoreChoiceIO)
 import Test.Substituter (testNarInfoValidation, testStatedContentAddress, testSubstituter, testSubstituterRetry, testVerifySigs)
 import Test.Trust (testTrust, testTrustScanIO, testTrustWindowsGraphs)
 import Test.WindowsSandbox (testWindowsSandboxIO, windowsSandboxAccounts, windowsSandboxAccountsFlag, windowsSandboxBuilder, windowsSandboxBuilderFlag, windowsSandboxInstall, windowsSandboxInstallFlag, windowsSandboxService, windowsSandboxServiceFlag)
@@ -291,6 +292,7 @@ runSuite = do
           testNarInfoValidation,
           testNixConfig,
           testNixConfigHomeCLI,
+          testStoreChoiceCLI,
           testBuildCores,
           testPushPure,
           testPushClosureIO,
@@ -330,6 +332,8 @@ runSuite = do
           testDaemonClientIO,
           testDaemonStore,
           testDaemonStoreIO,
+          testStoreChoice,
+          testStoreChoiceIO,
           testStoreMetadata,
           testStoreOps,
           testStoreDelete,

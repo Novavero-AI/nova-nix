@@ -102,6 +102,18 @@
 --
 -- On POSIX nothing is checked, as upstream checks nothing: there only
 -- root can create a directory in @/@.
+--
+-- == Whether this process can keep a store
+--
+-- 'probeStoreWriting' says whether a store's state directory can be
+-- read and written, as a command that opens the store itself needs.  On
+-- POSIX that is the answer @access(2)@ gives.  On Windows the directory
+-- must also be granted listing and adding files and directories, which
+-- the directory's access control list decides and the read-only attribute
+-- does not, and every directory on the way to it must pass the rule
+-- above: a store the service that keeps it created is the service's, so
+-- no other process may open it directly, an elevated administrator's
+-- included, and goes through the service's daemon instead.
 module Nix.Store.Access
   ( -- * Who a directory is open to
     DirAccess (..),
@@ -112,6 +124,10 @@ module Nix.Store.Access
     createStoreDirectory,
     createStateDirectory,
     checkStateDirectory,
+
+    -- * Whether this process can keep a store
+    StoreWriting (..),
+    probeStoreWriting,
 
     -- * A directory already there
     storeDirectories,
@@ -143,6 +159,7 @@ module Nix.Store.Access
   )
 where
 
+import Control.Exception (IOException, try)
 import Control.Monad (guard)
 import qualified Crypto.Hash as CH
 import Data.Bits (complement, shiftL, (.&.), (.|.))
@@ -164,10 +181,10 @@ import qualified System.FilePath.Windows as Windows
 
 import Control.Exception (bracket, finally)
 import Control.Monad (unless, void, when)
-import Data.Foldable (for_, traverse_)
-import Data.Maybe (fromMaybe)
+import Data.Foldable (traverse_)
+import Data.Maybe (fromMaybe, isNothing)
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
-import Foreign.C.Types (CULong)
+import Foreign.C.Types (CInt, CULong (..))
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr)
@@ -183,7 +200,7 @@ import System.Win32.Types (ErrCode, failUnlessSuccess, failWith, localFree)
 
 import System.Directory (createDirectoryIfMissing)
 import qualified System.Posix.Directory as Posix
-import System.Posix.Files (accessModes, ownerModes)
+import System.Posix.Files (accessModes, fileAccess, ownerModes)
 
 #endif
 
@@ -333,14 +350,53 @@ createStateDirectory = createDirectoryIfMissing True
 -- that does not exist is passed over.  On POSIX it checks nothing.
 checkStateDirectory :: FilePath -> IO ()
 #if defined(mingw32_HOST_OS)
-checkStateDirectory stateDir = do
-  accounts <- storeAccounts
-  full <- getFullPathName stateDir
-  for_ (stateDirectories full) $ \(dir, access) ->
-    entrySecurity dir >>= traverse_ (refuseUntrusted accounts access (takeDirectory full) dir)
+checkStateDirectory stateDir =
+  distrustedStateDirectory stateDir >>= traverse_ (\(dir, store, reason) -> ioError (userError (distrustMessage dir store reason)))
 #else
 checkStateDirectory _ = pure ()
 #endif
+
+-- | Whether the process can keep the store whose state directory is given
+-- (the module header says what that asks).  A directory that does not
+-- exist, or one that cannot be examined, is not writable.
+data StoreWriting
+  = -- | The state directory can be read and written, and on Windows every
+    -- directory on the way to it can be trusted.
+    StoreWritable
+  | -- | It cannot.
+    StoreNotWritable
+  deriving (Eq, Show)
+
+-- | Whether this process can read and write a store's state directory,
+-- given its path, so that a command may open the store itself.  On POSIX
+-- it is one @access(2)@ call for reading and writing, as upstream makes
+-- on its state directory, so root, whom the call lets through whatever
+-- the modes say, is writable.  On Windows the answer is
+-- 'StoreWritable' only when the directory's access control list grants
+-- this process's token listing and adding files and subdirectories and
+-- no existing directory on the way to it is distrusted for this
+-- machine's accounts, as 'checkStateDirectory' would refuse the store.
+-- An I\/O failure on the way is 'StoreNotWritable', never an exception.
+probeStoreWriting :: FilePath -> IO StoreWriting
+#if defined(mingw32_HOST_OS)
+probeStoreWriting stateDir = either (const StoreNotWritable) writingOf <$> (try allowed :: IO (Either IOException Bool))
+  where
+    allowed = directoryChangeable stateDir >>= changeable
+    changeable True = isNothing <$> distrustedStateDirectory stateDir
+    changeable False = pure False
+#else
+probeStoreWriting stateDir = either (const StoreNotWritable) writingOf <$> (try (fileAccess stateDir readable writable searchable) :: IO (Either IOException Bool))
+  where
+    -- The modes access(2) is asked about: read and write, not search.
+    readable = True
+    writable = True
+    searchable = False
+#endif
+
+-- | 'StoreWritable' for a yes.
+writingOf :: Bool -> StoreWriting
+writingOf True = StoreWritable
+writingOf False = StoreNotWritable
 
 #if defined(mingw32_HOST_OS)
 
@@ -352,6 +408,9 @@ foreign import ccall unsafe "nn_winfs.h nn_dir_create_sddl"
 
 foreign import ccall unsafe "nn_winfs.h nn_entry_security"
   c_nn_entry_security :: CWString -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_dir_access"
+  c_nn_dir_access :: CWString -> CULong -> Ptr CInt -> Ptr CString -> IO ErrCode
 
 foreign import ccall unsafe "nn_winfs.h nn_local_group_sid"
   c_nn_local_group_sid :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
@@ -400,6 +459,55 @@ giveValidPathAccess descriptor path =
       when (code /= 0) $ do
         call <- maybePeek peekCString =<< peek failedOut
         failWith (fromMaybe "nn_entry_set_owner_dacl" call) code
+
+-- | The first directory on the way to a store that exists and cannot be
+-- trusted with it, given the store's state directory, the store's
+-- directory it is on the way to and why, or 'Nothing' when every
+-- directory that exists can ('checkStateDirectory' refuses a store for
+-- the first).
+distrustedStateDirectory :: FilePath -> IO (Maybe (FilePath, FilePath, Distrust))
+distrustedStateDirectory stateDir = do
+  accounts <- storeAccounts
+  full <- getFullPathName stateDir
+  let store = takeDirectory full
+      distrusted (dir, access) = do
+        descriptor <- entrySecurity dir
+        pure ((\reason -> (dir, store, reason)) <$> (descriptor >>= descriptorDistrust accounts access))
+  firstJust distrusted (stateDirectories full)
+
+-- | The first answer that is not 'Nothing' of an action over a list's
+-- elements in order, which runs no action after it.
+firstJust :: (a -> IO (Maybe b)) -> [a] -> IO (Maybe b)
+firstJust _ [] = pure Nothing
+firstJust step (item : rest) = step item >>= maybe (firstJust step rest) (pure . Just)
+
+-- | Whether the directory's access control list grants this process's
+-- token listing it and adding files and subdirectories to it, which is
+-- what a store's state directory is used for.  The rights are checked
+-- against the list and the directory is not opened for them, since an
+-- open made for backup intent passes whatever the list says for a token
+-- whose backup or restore privilege is enabled, as an administrator's
+-- session started over SSH has, and a write does not.  A directory that
+-- does not exist, or whose list cannot be read, is a failure.
+directoryChangeable :: FilePath -> IO Bool
+directoryChangeable dir = do
+  target <- win32FilePath dir
+  withCWString target $ \cTarget ->
+    alloca $ \grantedOut -> alloca $ \failedOut -> do
+      code <- c_nn_dir_access cTarget (fileListDirectory .|. fileAddFile .|. fileAddSubdirectory) grantedOut failedOut
+      case code of
+        0 -> (/= 0) <$> peek grantedOut
+        _ -> do
+          call <- maybePeek peekCString =<< peek failedOut
+          failWith (fromMaybe "nn_dir_access" call) code
+
+-- | @FILE_LIST_DIRECTORY@, @FILE_ADD_FILE@ and @FILE_ADD_SUBDIRECTORY@
+-- (winnt.h), the rights a directory is opened for to list it and to add
+-- files and subdirectories to it.
+fileListDirectory, fileAddFile, fileAddSubdirectory :: CULong
+fileListDirectory = 0x1
+fileAddFile = 0x2
+fileAddSubdirectory = 0x4
 
 -- | Check a directory on the way to a store, given the machine's
 -- accounts and the store's directory, where it exists, and create it

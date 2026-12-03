@@ -142,6 +142,7 @@ where
 
 import Control.Exception (IOException, bracket, bracket_, displayException, evaluate, finally, try)
 import Control.Monad (filterM, foldM, forM_, replicateM, replicateM_, void, when, zipWithM)
+import DaemonLink (isolatedStoreEnvironment)
 import Data.Bits (shiftL, shiftR, (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -1451,7 +1452,8 @@ testCensus :: IO [Bool]
 testCensus = do
   putStrLn "eval/census"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
+  let censusRoot = tmpBase </> "nova-nix-test-census"
+  ambient <- isolatedStoreEnvironment censusRoot
   sequence
     [ runTestM "a census counts each object a graph reaches once, through every slot that holds it" $
         quickCheckPasses $
@@ -1683,7 +1685,7 @@ testCensus = do
                     ]
                 ),
       runTestM "eval writes a census to the file NOVA_NIX_C_STATS names, and none when it is empty" $ do
-        let root = tmpBase </> "nova-nix-test-census"
+        let root = censusRoot
             target = root </> "census.txt"
             run value =
               Proc.readCreateProcessWithExitCode
@@ -2029,9 +2031,9 @@ testRegionCensus :: IO [Bool]
 testRegionCensus = do
   putStrLn "eval/region-census"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-regions"
-      target = root </> "regions.txt"
+  ambient <- isolatedStoreEnvironment root
+  let target = root </> "regions.txt"
       inRoot = bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root)
       evalWith value args =
         Proc.readCreateProcessWithExitCode

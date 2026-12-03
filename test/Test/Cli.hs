@@ -28,6 +28,7 @@ module Test.Cli
     testResultPrinterCLI,
     testConfigBytesCLI,
     testNixConfigHomeCLI,
+    testStoreChoiceCLI,
   )
 where
 
@@ -35,6 +36,7 @@ import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, try)
 import Control.Monad (filterM, forM_, void, when)
+import DaemonLink (daemonAddress, isolatedStoreEnvironment)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
@@ -60,6 +62,7 @@ import qualified Nix.Cli.Args as Cli
 import qualified Nix.Cli.Reference as Ref
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
+import Nix.Daemon.Dial (AddressPresence (..), addressPresence)
 import Nix.Derivation (Platform (..), currentPlatform, platformToText)
 import Nix.Develop.Environment (BuildEnvironment (..), Variable (..), parseBuildEnvironment)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -72,7 +75,7 @@ import Nix.Push.Directory (ed25519SeedBytes)
 import Nix.Store (Store (..), addToStore, canonicalizeMetadata, closeStore, isValid, openStore)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
-import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePathBaseName, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Signing as Signing
@@ -86,8 +89,8 @@ import System.IO.Error (ioeGetErrorString)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
-import Test.Builder (waitUntil)
-import Test.Harness (TestResult (..), andThen, asciiOsPath, assertEqual, assertLeft, assertRight, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarFile, testLogger, throwawayKey, trustPe)
+import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
+import Test.Harness (TestResult (..), allFailures, andThen, asciiOsPath, assertEqual, assertLeft, assertRight, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarFile, testLogger, throwawayKey, trustPe)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -110,8 +113,8 @@ testProfileCLI = do
   canLink <- symlinksAvailable
   shell <- findTestShell
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-profile"
+  ambient <- isolatedStoreEnvironment root
   if not canLink
     then [] <$ putStrLn "  SKIP  a profile's links need symlink privilege (Windows needs Developer Mode or elevation)"
     else bracket_ (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True . (root </>)) ["work", "home", "home-xdg", "home-state-link", "real", "hist"]) (forceRemoveIfExists root) $ do
@@ -853,13 +856,14 @@ testE2E = do
         tmpBase <- getTemporaryDirectory
         let tmpDir = tmpBase </> "nova-nix-test-e2e-sub"
             nixFile = tmpDir </> "test.nix"
+        ambient <- isolatedStoreEnvironment tmpDir
         forceRemoveIfExists tmpDir
         createDirectoryIfMissing True tmpDir
         writeFile nixFile "1 + 2"
         -- Run nova-nix eval via Process
         (exitCode, stdoutStr, stderrStr) <-
           Proc.readCreateProcessWithExitCode
-            (Proc.proc "cabal" ["run", "exe:nova-nix", "--", "eval", nixFile])
+            (Proc.proc "cabal" ["run", "exe:nova-nix", "--", "eval", nixFile]) {Proc.env = Just ambient}
             ""
         forceRemoveIfExists tmpDir
         pure $ case exitCode of
@@ -883,9 +887,9 @@ testExecWrapperCLI = do
   putStrLn "cli/exec-wrapper"
   shell <- findTestShell
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-wrapper"
-      system = platformToText (if currentPlatform == X86_64_Windows then X86_64_Linux else X86_64_Windows)
+  ambient <- isolatedStoreEnvironment root
+  let system = platformToText (if currentPlatform == X86_64_Windows then X86_64_Linux else X86_64_Windows)
       wrapper = ["--exec-wrapper", T.unpack (system <> "=" <> shell)]
       otherWrapper = ["--exec-wrapper", T.unpack (platformToText currentPlatform <> "=" <> shell)]
       source =
@@ -948,9 +952,9 @@ testUncaughtIOFailureCLI :: IO [Bool]
 testUncaughtIOFailureCLI = do
   putStrLn "cli/uncaught-io-failure"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-io-failure"
-      missing :: String
+  ambient <- isolatedStoreEnvironment root
+  let missing :: String
       missing = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gone"
       source =
         "derivation { name = \"unregistered\"; system = builtins.currentSystem; builder = \"/bin/sh\"; dep = builtins.appendContext \"\" { \""
@@ -988,9 +992,9 @@ testClosedStdoutCLI :: IO [Bool]
 testClosedStdoutCLI = do
   putStrLn "cli/closed-stdout"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-closed-stdout"
-      store = root </> "store"
+  ambient <- isolatedStoreEnvironment root
+  let store = root </> "store"
       doomed = [T.unpack (T.replicate 32 letter) <> "-doomed" | letter <- ["a", "b"]]
       isolatedEnv =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
@@ -1033,9 +1037,9 @@ testKeyCLI :: IO [Bool]
 testKeyCLI = do
   putStrLn "cli/key"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-key"
-      isolatedEnv =
+  ambient <- isolatedStoreEnvironment root
+  let isolatedEnv =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
           : ("NIX_CONF_DIR", root </> "system")
           : ("XDG_CONFIG_HOME", root </> "config")
@@ -1108,9 +1112,9 @@ testImportFromDerivationCLI = do
   putStrLn "cli/import-from-derivation"
   shell <- findTestShell
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-ifd"
-      isolatedEnvWith extraConfig =
+  ambient <- isolatedStoreEnvironment root
+  let isolatedEnvWith extraConfig =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> extraConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : ("XDG_CACHE_HOME", root </> "cache")
@@ -1371,9 +1375,9 @@ testCheckCLI = do
   putStrLn "cli/check"
   shell <- findTestShell
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-check"
-      isolatedEnv configText =
+  ambient <- isolatedStoreEnvironment root
+  let isolatedEnv configText =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> configText)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
@@ -1503,10 +1507,10 @@ testCheckCLI = do
 testDevelopCLI :: IO [Bool]
 testDevelopCLI = do
   putStrLn "cli/develop"
-  ambient <- getEnvironment
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-develop"
-      store = root </> "store"
+  ambient <- isolatedStoreEnvironment root
+  let store = root </> "store"
       marker = root </> "marker"
       shellTemp = root </> "tmp"
       isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_STATE_HOME", "XDG_DATA_HOME", "NIX_STATE_HOME", "HOME", "ZDOTDIR", "BASH_ENV", "ENV", "TMPDIR", "NIX_DATA_DIR", "nova_nix_datadir", "DEVELOP_KEEP", "DEVELOP_DROP", "DEVELOP_NEW"]
@@ -1775,9 +1779,9 @@ testBuildUmaskCLI = do
       pure []
     else do
       tmpBase <- getTemporaryDirectory
-      ambient <- getEnvironment
       let root = tmpBase </> "nova-nix-test-cli-build-umask"
-          configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"]
+      ambient <- isolatedStoreEnvironment root
+      let configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"]
           expression = "derivation { name = \"umask-cli\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"umask > $out\" ]; }"
           started =
             (Proc.proc "/bin/sh" ["-c", "umask 077; exec cabal run -v0 exe:nova-nix -- build --expr \"$1\" --store \"$2\" --no-out-link", "sh", expression, root </> "store"])
@@ -1807,9 +1811,9 @@ testTerminationCLI = do
       pure []
     else do
       tmpBase <- getTemporaryDirectory
-      ambient <- getEnvironment
       let root = tmpBase </> "nova-nix-test-cli-termination"
-          pidFile = root </> "descendant"
+      ambient <- isolatedStoreEnvironment root
+      let pidFile = root </> "descendant"
           errFile = root </> "stderr"
           configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"]
           -- The builder records the process it starts whole, through a
@@ -1865,9 +1869,9 @@ testSandboxSessionsCLI = do
   putStrLn "cli/sandbox-sessions"
   shell <- findTestShell
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-sandbox-sessions"
-      configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]
+  ambient <- isolatedStoreEnvironment root
+  let configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]
       isolatedEnv =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nsandbox = true\n")
           : ("NIX_CONF_DIR", root </> "system")
@@ -1925,9 +1929,9 @@ testBuildCoresCLI = do
   putStrLn "cli/build-cores"
   shell <- findTestShell
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-build-cores"
-      configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"]
+  ambient <- isolatedStoreEnvironment root
+  let configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"]
       -- No nix.conf of the machine's is read: the system file is looked
       -- for under the run's root and an empty NIX_USER_CONF_FILES names
       -- no user file, so NIX_CONFIG alone sets cores.
@@ -1991,9 +1995,9 @@ testTargetArgsCLI = do
   putStrLn "cli/target-args"
   shell <- findTestShell
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-target-args"
-      isolatedEnv =
+  ambient <- isolatedStoreEnvironment root
+  let isolatedEnv =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
@@ -2152,9 +2156,9 @@ testOutLinkCLI = do
   canLink <- symlinksAvailable
   projectDir <- Dir.getCurrentDirectory
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-out-link"
-      linkedDir = root </> "linked"
+  ambient <- isolatedStoreEnvironment root
+  let linkedDir = root </> "linked"
       unlinkedDir = root </> "unlinked"
       isolatedEnv =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
@@ -2277,9 +2281,9 @@ testTrustCLI :: IO [Bool]
 testTrustCLI = do
   putStrLn "cli/trust"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-trust"
-      archive = BL.toStrict (GZip.compress (Tar.write [tarFile "tool/bin/tool.exe" (BL.fromStrict trustPe), tarFile "tool/bin/run.sh" "#!/bin/sh\necho hi\n"]))
+  ambient <- isolatedStoreEnvironment root
+  let archive = BL.toStrict (GZip.compress (Tar.write [tarFile "tool/bin/tool.exe" (BL.fromStrict trustPe), tarFile "tool/bin/run.sh" "#!/bin/sh\necho hi\n"]))
       madeBytes = "what a host program would make\n" :: BS.ByteString
       unheldBytes = "what no cache holds\n" :: BS.ByteString
       madeNar = NAR.serialise (NAR.NarRegular False madeBytes)
@@ -2420,9 +2424,9 @@ testSubstituterListingsCLI :: IO [Bool]
 testSubstituterListingsCLI = do
   putStrLn "cli/substituter-listings"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-substituter-listings"
-      fileBytes = "what the cache lacks the NAR of\n" :: BS.ByteString
+  ambient <- isolatedStoreEnvironment root
+  let fileBytes = "what the cache lacks the NAR of\n" :: BS.ByteString
       narTarget = "/nar/listed.nar"
       expression base = "derivation { name = \"listed.txt\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"" <> base <> "/file\"; outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \"" <> Hash.bytesToHexText (sha256Digest fileBytes) <> "\"; }"
       environment config =
@@ -2484,9 +2488,9 @@ testCliReference = do
   putStrLn "cli/reference"
   committed <- try (BS.readFile cliJsonPath)
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-reference"
-      -- No nix.conf of the machine's is read: each directory the config
+  ambient <- isolatedStoreEnvironment root
+  let -- No nix.conf of the machine's is read: each directory the config
       -- files are looked for in is under the run's own root.
       isolatedEnv =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
@@ -3311,6 +3315,36 @@ testNixConfig = do
               "mingw32" -> []
               _ -> [("require-drop-supplementary-groups", "false")]
          in assertEqual (T.pack SI.os) (Right (Map.fromList declaredHere)) (overridesOf platformOnly),
+      runTest "store = daemon sets the store setting and the last source wins, and the configuration leaves sending it to the client" $
+        let stored = fmap ncStore . Config.resolveConfig . map (uncurry Config.ConfigAssignment)
+         in allFailures
+              [ assertEqual "default" Nothing (ncStore Config.defaultNixConfig),
+                assertEqual "set" (Right (Just "daemon")) (stored [("store", "daemon")]),
+                assertEqual "the last wins" (Right (Just "local")) (stored [("store", "daemon"), ("store", "local")]),
+                assertEqual "set to nothing" (Right (Just "")) (stored [("store", "")]),
+                assertEqual "not among the overrides" (Right False) (Map.member "store" <$> overridesOf [("store", "daemon")]),
+                assertEqual "nor when set to nothing" (Right False) (Map.member "store" <$> overridesOf [("store", "")]),
+                assertEqual "extra- has no list to extend" (assignedHow []) (Config.assignedSettings [Config.ConfigAssignment "extra-store" "daemon"])
+              ],
+      runTest "the records of two sets of assignments make the record of both, a setting that either replaced being replaced" $
+        let assigned = Config.assignedSettings . map (uncurry Config.ConfigAssignment)
+            appended = assigned [("extra-substituters", "https://a")]
+            overridden = assigned [("substituters", "https://b")]
+         in allFailures
+              [ assertEqual "a plain assignment after an extra- one" overridden (appended <> overridden),
+                assertEqual "an extra- assignment after a plain one" overridden (overridden <> appended),
+                assertEqual "extra- twice" appended (appended <> appended),
+                assertEqual "different settings" (assignedHow [("substituters", Config.ExtendedOnly), ("sandbox", Config.Replaced)]) (appended <> assigned [("sandbox", "true")]),
+                assertEqual "nothing" appended (appended <> assigned [])
+              ],
+      runTestM "recording assignments one set after another is recording each and combining the records" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll ((,,) <$> QC.listOf genStoreAssignment <*> QC.listOf genStoreAssignment <*> QC.listOf genStoreAssignment) $ \(first, second, third) ->
+              let record = Config.assignedSettings
+               in record (first ++ second) QC.=== record first <> record second
+                    QC..&&. (record first <> record second) <> record third QC.=== record first <> (record second <> record third)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTestM "what a daemon reads from the overrides makes the same overrides" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -3340,9 +3374,9 @@ testFetchRetryCLI :: IO [Bool]
 testFetchRetryCLI = do
   putStrLn "cli/fetch-retry"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-fetch-retry"
-      isolate extraConfig =
+  ambient <- isolatedStoreEnvironment root
+  let isolate extraConfig =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> extraConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : ("XDG_CACHE_HOME", root </> "cache")
@@ -3385,10 +3419,10 @@ testEvalPolicyCLI :: IO [Bool]
 testEvalPolicyCLI = do
   putStrLn "cli/eval-policy"
   tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
-  ambient <- getEnvironment
   cwd <- Dir.getCurrentDirectory
   let root = tmpBase </> "nova-nix-test-cli-policy"
-      -- Where a channel: entry would land if it were taken for a path.
+  ambient <- isolatedStoreEnvironment root
+  let -- Where a channel: entry would land if it were taken for a path.
       cwdChannelEntry = T.unpack (canonPathValue (T.pack (cwd </> "channel:nova-probe")))
       allowed = root </> "allowed"
       -- A string, since a drive-letter path (C:/...) is a URI token and
@@ -3462,9 +3496,9 @@ testResultPrinterCLI :: IO [Bool]
 testResultPrinterCLI = do
   putStrLn "cli/eval-result"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-result"
-      file = root </> "latin1"
+  ambient <- isolatedStoreEnvironment root
+  let file = root </> "latin1"
       notUtf8 = "a" <> BS.singleton 0xfc <> "b"
       -- A string, as in testEvalPolicyCLI: a drive-letter path is no
       -- path literal.
@@ -3513,11 +3547,11 @@ testNixConfigHomeCLI :: IO [Bool]
 testNixConfigHomeCLI = do
   putStrLn "cli/nix-config-home"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
+  let root = tmpBase </> "nova-nix-test-cli-nix-config-home"
+  ambient <- isolatedStoreEnvironment root
   _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
   (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
   let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-      root = tmpBase </> "nova-nix-test-cli-nix-config-home"
       home = root </> "home"
       pureConf dir = createDirectoryIfMissing True dir >> BS.writeFile (dir </> "nix.conf") "pure-eval = true\n"
       isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "HOME", "USERPROFILE", "APPDATA", "ZDOTDIR"]
@@ -3579,9 +3613,9 @@ testConfigBytesCLI :: IO [Bool]
 testConfigBytesCLI = do
   putStrLn "cli/config-bytes"
   tmpBase <- getTemporaryDirectory
-  ambient <- getEnvironment
   let root = tmpBase </> "nova-nix-test-cli-config-bytes"
-      confDir = root </> "etc"
+  ambient <- isolatedStoreEnvironment root
+  let confDir = root </> "etc"
       noConfDir = root </> "none"
       configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "XDG_CONFIG_DIRS"]
       -- An empty NIX_USER_CONF_FILES names no user files, so only the
@@ -3679,3 +3713,206 @@ testConfigBytesCLI = do
           "pure-eval = true\xC2\xA0\n"
           (`expectRefusal` "Boolean setting 'pure-eval' has invalid value")
       ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: which store a command uses
+-- ---------------------------------------------------------------------------
+
+-- | A daemon the suite's binary runs for a test, serving a store of its
+-- own in the directory it is given, trusting every client or none as the
+-- flag says, until the test is done.  The test is given the address the
+-- daemon listens at; a daemon that does not listen is a failure, with
+-- what it said.
+withDaemonProcess :: FilePath -> [(String, String)] -> FilePath -> String -> (String -> IO a) -> IO (Either Text a)
+withDaemonProcess exe environment dir trustFlag test = do
+  createDirectoryIfMissing True dir
+  address <- daemonAddress dir
+  case address of
+    Nothing -> pure (Left "the daemon's address has no spelling as bytes")
+    Just bytes ->
+      withBinaryFile logFile WriteMode $ \logHandle ->
+        Proc.withCreateProcess (daemonProcess (BS8.unpack bytes) logHandle) $ \_ _ _ daemon -> do
+          _ <- waitUntilWithin startWaitMicros (settled daemon bytes)
+          listening <- (== AddressPresent) <$> addressPresence bytes
+          if listening
+            then do
+              result <- test (BS8.unpack bytes)
+              Proc.terminateProcess daemon
+              _ <- Proc.waitForProcess daemon
+              pure (Right result)
+            else do
+              said <- BS.readFile logFile
+              pure (Left ("the daemon did not listen: " <> TE.decodeUtf8Lenient said))
+  where
+    logFile = dir </> "daemon.log"
+    daemonProcess address logHandle =
+      (Proc.proc exe ["daemon", "--store", dir </> "store", "--socket-path", address, trustFlag])
+        { Proc.env = Just environment,
+          Proc.std_out = Proc.UseHandle logHandle,
+          Proc.std_err = Proc.UseHandle logHandle
+        }
+    -- Listening, or gone: either ends the wait.
+    settled daemon bytes = do
+      exited <- isJust <$> Proc.getProcessExitCode daemon
+      present <- (== AddressPresent) <$> addressPresence bytes
+      pure (exited || present)
+
+-- | Which store a command uses, through the real CLI.  What each command
+-- needs of the store is refused where the store is reached through a
+-- daemon and that cannot be done there yet, in words that say how to get
+-- on; a command that never asks the store does not connect to the daemon,
+-- and one that does fails in upstream's words when it is not there; the
+-- @store@ setting overrides @NIX_REMOTE@ and @--store@ overrides both; and
+-- a command given a running daemon's address adds and builds into that
+-- daemon's store, the flags that set a setting reaching it as the settings
+-- they stand for.
+testStoreChoiceCLI :: IO [Bool]
+testStoreChoiceCLI = do
+  putStrLn "cli/store-choice"
+  shell <- findTestShell
+  tmpBase <- getTemporaryDirectory
+  -- Short, as a socket's path may not be long.
+  let root = tmpBase </> "nn-sc"
+  ambient <- isolatedStoreEnvironment root
+  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
+  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+  let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+      noDaemon = fromMaybe "" (lookup "NIX_DAEMON_SOCKET_PATH" ambient)
+      isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]
+      environment config additions =
+        additions
+          ++ [ ("NIX_CONFIG", config),
+               ("NIX_CONF_DIR", root </> "system"),
+               ("NIX_USER_CONF_FILES", ""),
+               ("XDG_CONFIG_HOME", root </> "config"),
+               ("XDG_CONFIG_DIRS", root </> "config-dirs")
+             ]
+          ++ filter ((`notElem` (isolatedNames ++ map fst additions)) . fst) ambient
+      quiet = "substituters =\ntrusted-public-keys =\nsandbox = false\n"
+      run config additions args = do
+        (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe args) {Proc.env = Just (environment config additions)}) ""
+        pure (code, filter (/= '\r') out, filter (/= '\r') err)
+      toFileExpression = "builtins.toFile \"a\" \"b\""
+      buildExpression =
+        T.unpack
+          ( "derivation { name = \"through-the-daemon\"; system = builtins.currentSystem; builder = "
+              <> nixQuotedPath (T.unpack shell)
+              <> "; args = [ \"-c\" \"echo built > $out\" ]; }"
+          )
+      fixedOutputExpression =
+        "derivation { name = \"fetched\"; system = \"builtin\"; builder = \"builtin:fetchurl\"; url = \"http://127.0.0.1:9/fetched\"; "
+          <> "outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"; }"
+      -- The last line a command printed, a string's quotes taken off, as
+      -- the base name of the store path it names.
+      printedName out = takeFileName . filter (/= '"') <$> listToMaybe (reverse (filter (not . null) (lines out)))
+      refused label args expected =
+        runTestM label $ do
+          (code, out, err) <- run quiet [] args
+          pure (assertEqual "status, stdout and stderr" (ExitFailure 1, "", expected <> "\n") (code, out, err))
+      refusedThroughDaemon doing command =
+        command <> ": nova-nix does not " <> doing <> " through the daemon yet; give --store local where the store can be written"
+      daemonRefusal = "daemon: --store names a store reached through a daemon; the daemon serves a store it opens itself"
+      noSuchSocket = root </> "none"
+      -- A store path the daemon holds nothing at.
+      absentStorePath = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gone"
+      connectFailure = "error: cannot connect to socket at \"" <> noSuchSocket <> "\": No such file or directory\n"
+      posixOnly tests = if SI.os == "mingw32" then [] else tests
+      daemonEnvironment config = environment config [("NIX_REMOTE", "daemon")]
+      expectWarning err phrase = T.pack phrase `T.isInfixOf` T.pack err
+      -- The settings an untrusted daemon says it ignored, of the three
+      -- flags that set one and of the store setting.
+      ignoredSetting name = "ignoring the client-specified setting '" <> name <> "', because it is a restricted setting and you are not a trusted user"
+  bracket_
+    (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+    (forceRemoveIfExists root)
+    ( sequence $
+        [ refused "store gc through the daemon is refused, saying why" ["store", "gc", "--store", "daemon"] (refusedThroughDaemon "collect garbage" "store gc"),
+          refused "store delete through the daemon is refused, saying why" ["store", "delete", "--store", "daemon", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gone"] (refusedThroughDaemon "delete paths" "store delete"),
+          refused "push through the daemon is refused, saying why" ["push", "--store", "daemon", "--all", "--cache", "https://cache.invalid"] (refusedThroughDaemon "push" "push"),
+          refused
+            "--exec-wrapper through the daemon is refused, saying why"
+            ["build", "--store", "daemon", "--exec-wrapper", T.unpack (platformToText currentPlatform) <> "=" <> T.unpack shell, "--no-out-link", "--expr", "1"]
+            "error: --exec-wrapper needs a store nova-nix builds in itself; give --store local, or a store directory",
+          refused "trust's fetches through the daemon are refused, saying why" ["trust", "--store", "daemon", "--expr", fixedOutputExpression] (refusedThroughDaemon "fetch fixed-output inputs" "trust"),
+          refused "the daemon refuses a store reached through a daemon" ["daemon", "--store", "daemon"] daemonRefusal,
+          refused "the daemon refuses a socket's address as its store" ["daemon", "--store", "unix://" <> noDaemon] daemonRefusal,
+          runTestM "a command that never asks the store does not connect to the daemon" $ do
+            (code, out, err) <- run quiet [] ["eval", "--store", "daemon", "--expr", "1 + 1"]
+            pure (assertEqual "status, stdout and stderr" (ExitSuccess, "2\n", "") (code, out, err))
+        ]
+          ++ posixOnly
+            [ runTestM "a daemon that is not there fails in upstream's words, whether --store or NIX_REMOTE names it" $ do
+                named <- run quiet [] ["build", "--no-out-link", "--store", "unix://" <> noSuchSocket, "--expr", buildExpression]
+                environmental <- run quiet [("NIX_REMOTE", "daemon"), ("NIX_DAEMON_SOCKET_PATH", noSuchSocket)] ["build", "--no-out-link", "--expr", buildExpression]
+                pure $
+                  allFailures
+                    [ assertEqual "--store" (ExitFailure 1, "", connectFailure) named,
+                      assertEqual "NIX_REMOTE" (ExitFailure 1, "", connectFailure) environmental
+                    ],
+              runTestM "the store setting overrides NIX_REMOTE, and --store overrides both" $ do
+                let additions = [("NIX_REMOTE", "daemon"), ("NIX_DAEMON_SOCKET_PATH", noSuchSocket)]
+                    configured = quiet <> "store = " <> root </> "store\n"
+                setting <- run configured additions ["eval", "--read-write-mode", "--expr", toFileExpression]
+                flagged <- run configured additions ["eval", "--read-write-mode", "--store", "unix://" <> noSuchSocket, "--expr", toFileExpression]
+                let (settingCode, settingOut, settingErr) = setting
+                written <- traverse (\name -> BS.readFile (root </> "store" </> name)) (printedName settingOut)
+                pure $
+                  assertEqual "the setting names a directory, which is written to" (ExitSuccess, Just "b", "") (settingCode, written, settingErr)
+                    `andThen` assertEqual "the flag names a daemon that is not there" (ExitFailure 1, "", connectFailure) flagged,
+              runTestM "--store sets the store setting for a command that models upstream's nix command, and for one that models nix-build it only gives the setting a value" $ do
+                outcome <- withDaemonProcess exe (environment "substituters = https://cache.nixos.org/\n" []) (root </> "v") "--force-untrusted" $ \address -> do
+                  let store = ["--store", "unix://" <> address]
+                  built <- run "" [] (["build", "--no-out-link"] ++ store ++ ["--expr", buildExpression])
+                  added <- run "" [] (["profile", "add", "--profile", root </> "v" </> "profile"] ++ store ++ [absentStorePath])
+                  pure (built, added)
+                pure $ case outcome of
+                  Left problem -> Fail problem
+                  Right ((builtCode, _, builtErr), (addedCode, _, addedErr)) ->
+                    allFailures
+                      [ assertEqual "build, as nix-build, sends nothing for --store" (ExitSuccess, False) (builtCode, expectWarning builtErr (ignoredSetting "store")),
+                        assertEqual "profile add, as nix profile add, sends the setting" (ExitFailure 1, True) (addedCode, expectWarning addedErr (ignoredSetting "store"))
+                      ]
+            ]
+          ++ [ runTestM "a command through a running daemon adds and builds into the daemon's store, which --store names whatever NIX_REMOTE and the store setting say" $ do
+                 outcome <- withDaemonProcess exe (daemonEnvironment ("store = daemon\n" <> quiet)) (root </> "t") "--force-trusted" $ \address -> do
+                   written <- run quiet [] ["eval", "--read-write-mode", "--store", "unix://" <> address, "--expr", toFileExpression]
+                   built <- run quiet [] ["build", "--no-out-link", "--store", "unix://" <> address, "--expr", buildExpression]
+                   pure (written, built)
+                 case outcome of
+                   Left problem -> pure (Fail problem)
+                   Right ((writtenCode, writtenOut, writtenErr), (builtCode, builtOut, _)) -> do
+                     let names = catMaybes [printedName writtenOut, printedName builtOut]
+                         parsed = traverse (parseStorePathBaseName . T.pack) names
+                     store <- openStore testLogger (StoreDir (root </> "t" </> "store"))
+                     valid <- traverse (traverse (isValid store)) parsed
+                     closeStore store
+                     built <- traverse (\name -> BS.readFile (root </> "t" </> "store" </> name)) (printedName builtOut)
+                     pure $
+                       assertEqual "toFile" (ExitSuccess, "") (writtenCode, writtenErr)
+                         `andThen` assertEqual "build" ExitSuccess builtCode
+                         `andThen` assertEqual "both paths are valid in the daemon's store" (Just [True, True]) valid
+                         `andThen` assertEqual "the build's output" (Just "built\n") (BS8.filter (/= '\r') <$> built),
+               runTestM "the flags that set a setting reach an untrusted daemon as the settings they stand for, and --store is not one" $ do
+                 outcome <- withDaemonProcess exe (environment "substituters = https://cache.nixos.org/\n" []) (root </> "u") "--force-untrusted" $ \address -> do
+                   let eval config flags = run config [] (["eval", "--read-write-mode", "--store", "unix://" <> address] ++ flags ++ ["--expr", toFileExpression])
+                       reported (code, _, err) = (code, err)
+                   plain <- reported <$> eval "" []
+                   substituter <- reported <$> eval "" ["--substituter", "http://example.invalid"]
+                   key <- reported <$> eval "" ["--trusted-key", "example.invalid-1:AAAA"]
+                   sandbox <- reported <$> eval "" ["--no-sandbox"]
+                   configured <- reported <$> run ("store = unix://" <> address <> "\n") [] ["eval", "--read-write-mode", "--expr", toFileExpression]
+                   overSetting <- reported <$> run "store = local\n" [] ["eval", "--read-write-mode", "--store", "unix://" <> address, "--expr", toFileExpression]
+                   pure (plain, substituter, key, sandbox, configured, overSetting)
+                 pure $ case outcome of
+                   Left problem -> Fail problem
+                   Right ((plainCode, plainErr), (substituterCode, substituterErr), (keyCode, keyErr), (sandboxCode, sandboxErr), (configuredCode, configuredErr), (overSettingCode, overSettingErr)) ->
+                     allFailures
+                       [ assertEqual "nothing is sent for what no flag set" (ExitSuccess, "") (plainCode, plainErr),
+                         assertEqual "--substituter" (ExitSuccess, True) (substituterCode, expectWarning substituterErr "ignoring untrusted substituter 'http://example.invalid'"),
+                         assertEqual "--trusted-key" (ExitSuccess, True) (keyCode, expectWarning keyErr (ignoredSetting "trusted-public-keys")),
+                         assertEqual "--no-sandbox" (ExitSuccess, True) (sandboxCode, expectWarning sandboxErr (ignoredSetting "sandbox")),
+                         assertEqual "the store setting is sent" (ExitSuccess, True) (configuredCode, expectWarning configuredErr (ignoredSetting "store")),
+                         assertEqual "--store over a store setting, which is the setting that is sent" (ExitSuccess, True) (overSettingCode, expectWarning overSettingErr (ignoredSetting "store"))
+                       ]
+             ]
+    )

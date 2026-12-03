@@ -45,13 +45,6 @@
 -- file that cannot be read), stops the reading and goes up out of the
 -- operation, and the session is not to be used again, its framed stream
 -- being cut short.  An upload runs in 'IO', which the threads need.
---
--- == Which store
---
--- Whether a command goes through a daemon is what 'chooseStore' answers
--- for what @--store@ names ('parseStoreTarget'): by default the daemon
--- whenever its socket accepts a connection, root included, and the store
--- directly otherwise.
 module Nix.Daemon.Client
   ( -- * The session
     ClientT,
@@ -92,12 +85,6 @@ module Nix.Daemon.Client
     relayMessage,
     stopOpenActivities,
     disconnectedMessage,
-
-    -- * Which store
-    StoreTarget (..),
-    parseStoreTarget,
-    StoreChoice (..),
-    chooseStore,
   )
 where
 
@@ -116,10 +103,8 @@ import Data.ByteString.Builder (Builder)
 import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
-import Data.List (isPrefixOf)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -128,7 +113,6 @@ import qualified Data.Text.Encoding as TE
 import Data.Tuple (swap)
 import Data.Word (Word64)
 import Nix.Daemon.Connection (Transport (..))
-import Nix.Daemon.Dial (connectFailureText)
 import Nix.Daemon.Ops (AddToStoreRequest, CheckSigs, ClientSettings, Repair, Request (..), Substitute, activityStart, buildResultsSince, outputMapSince, putRequest, queryMissingSince)
 import Nix.Daemon.Protocol
   ( Activity (..),
@@ -626,58 +610,3 @@ stopOpenActivities relay = do
 -- | Bytes shown as text, any that are not UTF-8 replaced.
 shown :: ByteString -> Text
 shown = TE.decodeUtf8Lenient
-
--- ---------------------------------------------------------------------------
--- Which store
--- ---------------------------------------------------------------------------
-
--- | What @--store@ names, as nova-nix reads it.
-data StoreTarget
-  = -- | Nothing, or @auto@: the daemon when it runs, the store otherwise.
-    AutoStore
-  | -- | @daemon@, the daemon at its socket, or @unix:\/\/PATH@, the daemon
-    -- at that socket.
-    DaemonSocket !(Maybe FilePath)
-  | -- | @local@, the store directly, or a directory, the store there,
-    -- directly.
-    LocalStore !(Maybe FilePath)
-  deriving (Eq, Show)
-
--- | What @--store@'s value names, as upstream reads @auto@, @daemon@,
--- @unix:\/\/PATH@ and @local@; anything else is a store directory, as
--- nova-nix has always read one.
-parseStoreTarget :: Maybe String -> StoreTarget
-parseStoreTarget = \case
-  Nothing -> AutoStore
-  Just "auto" -> AutoStore
-  Just "daemon" -> DaemonSocket Nothing
-  Just "local" -> LocalStore Nothing
-  Just value
-    | unixScheme `isPrefixOf` value -> DaemonSocket (Just (drop (length unixScheme) value))
-    | otherwise -> LocalStore (Just value)
-  where
-    unixScheme = "unix://"
-
--- | Where a command's store operations go.
-data StoreChoice connection
-  = -- | Through the daemon, over the connection made.
-    ThroughDaemon !connection
-  | -- | To the store directly, in the directory named or the default.
-    DirectStore !(Maybe FilePath)
-  deriving (Eq, Show)
-
--- | Where a command's store operations go, given how to connect to a
--- daemon's socket, the default socket and what @--store@ names: for
--- 'AutoStore', through the daemon whenever its socket accepts a
--- connection, root included, and directly otherwise; for a daemon named,
--- through it, a connection that fails being the command's failure, in
--- upstream's words; for a store named, directly.
-chooseStore :: (Monad m) => (FilePath -> m (Either Text connection)) -> FilePath -> StoreTarget -> m (Either Text (StoreChoice connection))
-chooseStore connect defaultSocket = \case
-  AutoStore -> Right . either (const (DirectStore Nothing)) ThroughDaemon <$> connect defaultSocket
-  DaemonSocket named -> do
-    let socket = fromMaybe defaultSocket named
-    either (Left . refused socket) (Right . ThroughDaemon) <$> connect socket
-  LocalStore named -> pure (Right (DirectStore named))
-  where
-    refused socket = connectFailureText (T.pack socket)
