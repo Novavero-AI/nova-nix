@@ -358,7 +358,8 @@ Hello, world!
 ## Status
 
 Not implemented yet, and on the [roadmap]: flakes, `nix-shell`, `nix develop`
-on Windows, and building through `nova-nix daemon` for a multi-user store. On Linux a build runs in a
+on Windows, a multi-user install that starts `nova-nix daemon` at boot, and the
+daemon as a Windows service. On Linux a build runs in a
 sandbox, as upstream's does, where it sees only its inputs and, unless it is
 fixed-output, no network; a builder that is a host program such as `/bin/sh`
 needs `sandbox-paths` to bind it, as a release archive binds its own shell.
