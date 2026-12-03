@@ -40,6 +40,9 @@ module Test.WindowsSandbox
     makeAccount,
     removeAccount,
     withLogon,
+
+    -- * Directories with a DACL of their own
+    makeDirectory,
   )
 where
 

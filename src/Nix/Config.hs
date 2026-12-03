@@ -21,7 +21,7 @@
 -- what it lets them do (@trusted-users@, @allowed-users@,
 -- @build-users-group@, @trusted-substituters@), and how many times a
 -- download or upload is tried (@filetransfer-retry-attempts@, also
--- named @download-attempts@).
+-- named @download-attempts@), and which store a command uses (@store@).
 --
 -- == The format
 --
@@ -101,7 +101,12 @@
 -- writes those that belong to the store as @nix.conf@ spells them.  A
 -- list that only @extra-@ assignments built is sent with the default
 -- upstream's client would hold before the entries, since the default
--- here is empty and a daemon is sent what upstream's client sends.
+-- here is empty and a daemon is sent what upstream's client sends.  A
+-- command-line flag that sets a store setting is recorded as the
+-- assignment it stands for, each setting's record joined to the sources'
+-- ('Semigroup'): the flag that adds to a list is an @extra-@ assignment
+-- and one that sets a mode a plain assignment, so a setting a source
+-- replaced stays replaced when a flag only adds to it.
 --
 -- == Security
 --
@@ -257,6 +262,10 @@ data NixConfig = NixConfig
     -- the daemon.  Its default is @nixbld@ for root and empty otherwise,
     -- which only IO can tell apart ("Nix.Builder.BuildUser").
     ncBuildUsersGroup :: !(Maybe ByteString),
+    -- | Upstream's @store@, as @--store@ spells it, when a source sets it:
+    -- the store commands use.  Its default is @$NIX_REMOTE@ and then
+    -- @auto@, which only the environment can tell.
+    ncStore :: !(Maybe ByteString),
     -- | Upstream @use-xdg-base-directories@: the link to the default
     -- profile is in the state directory, not the home.
     ncUseXdgBaseDirectories :: !Bool,
@@ -350,6 +359,7 @@ defaultNixConfig =
       ncRequireDropSupplementaryGroups = Nothing,
       ncSslCertFile = Nothing,
       ncBuildUsersGroup = Nothing,
+      ncStore = Nothing,
       ncUseXdgBaseDirectories = False,
       ncBashPrompt = "",
       ncBashPromptPrefix = "",
@@ -854,6 +864,7 @@ resolveName name =
       | n == requireDropGroupsKey = Just (BoolSetting RequireDropGroupsField)
       | n == sslCertFileKey = Just (BytesSetting SslCertFileField)
       | n == buildUsersGroupKey = Just (BytesSetting BuildUsersGroupField)
+      | n == storeKey = Just (BytesSetting StoreField)
       | n == useXdgBaseDirectoriesKey = Just (BoolSetting UseXdgBaseDirectoriesField)
       | n == bashPromptKey = Just (BytesSetting BashPromptField)
       | n == bashPromptPrefixKey = Just (BytesSetting BashPromptPrefixField)
@@ -917,6 +928,7 @@ data BytesField
   | SandboxDevShmSizeField
   | SslCertFileField
   | BuildUsersGroupField
+  | StoreField
   | BashPromptField
   | BashPromptPrefixField
   | BashPromptSuffixField
@@ -962,6 +974,7 @@ bytesFieldKey SandboxBuildDirField = sandboxBuildDirKey
 bytesFieldKey SandboxDevShmSizeField = sandboxDevShmSizeKey
 bytesFieldKey SslCertFileField = sslCertFileKey
 bytesFieldKey BuildUsersGroupField = buildUsersGroupKey
+bytesFieldKey StoreField = storeKey
 bytesFieldKey BashPromptField = bashPromptKey
 bytesFieldKey BashPromptPrefixField = bashPromptPrefixKey
 bytesFieldKey BashPromptSuffixField = bashPromptSuffixKey
@@ -1055,6 +1068,7 @@ getBytes SandboxBuildDirField = Just . ncSandboxBuildDir
 getBytes SandboxDevShmSizeField = Just . ncSandboxDevShmSize
 getBytes SslCertFileField = ncSslCertFile
 getBytes BuildUsersGroupField = ncBuildUsersGroup
+getBytes StoreField = ncStore
 getBytes BashPromptField = Just . ncBashPrompt
 getBytes BashPromptPrefixField = Just . ncBashPromptPrefix
 getBytes BashPromptSuffixField = Just . ncBashPromptSuffix
@@ -1066,6 +1080,7 @@ setBytes SandboxBuildDirField v config = config {ncSandboxBuildDir = v}
 setBytes SandboxDevShmSizeField v config = config {ncSandboxDevShmSize = v}
 setBytes SslCertFileField v config = config {ncSslCertFile = Just v}
 setBytes BuildUsersGroupField v config = config {ncBuildUsersGroup = Just v}
+setBytes StoreField v config = config {ncStore = Just v}
 setBytes BashPromptField v config = config {ncBashPrompt = v}
 setBytes BashPromptPrefixField v config = config {ncBashPromptPrefix = v}
 setBytes BashPromptSuffixField v config = config {ncBashPromptSuffix = v}
@@ -1110,6 +1125,13 @@ data HowAssigned
     Replaced
   deriving (Eq, Show)
 
+-- | Two records of how a setting was set, as one: a plain assignment
+-- anywhere makes the setting replaced, whatever @extra-@ assignments
+-- came before it or after.
+instance Semigroup HowAssigned where
+  Replaced <> _ = Replaced
+  ExtendedOnly <> how = how
+
 -- | The settings any source set, each by its own name (the name an alias
 -- or an @extra-@ spelling resolves to) with how the sources set it.
 -- Upstream's client sends a daemon the settings that were set and none
@@ -1117,19 +1139,20 @@ data HowAssigned
 newtype AssignedSettings = AssignedSettings (Map ByteString HowAssigned)
   deriving (Eq, Show)
 
+-- | The records of two sets of assignments as the record of both, a
+-- setting both name being replaced when either replaced it.
+instance Semigroup AssignedSettings where
+  AssignedSettings earlier <> AssignedSettings later = AssignedSettings (Map.unionWith (<>) earlier later)
+
 -- | The settings a list of assignments sets.  An alias or an @extra-@
 -- spelling counts as the setting itself, and a name this layer does not
 -- know sets nothing.
 assignedSettings :: [ConfigAssignment] -> AssignedSettings
 assignedSettings assignments =
-  AssignedSettings (Map.fromListWith replacedWins [(settingKey setting, howAssigned mode) | ConfigAssignment name _ <- assignments, Just (setting, mode) <- [resolveName name]])
+  AssignedSettings (Map.fromListWith (<>) [(settingKey setting, howAssigned mode) | ConfigAssignment name _ <- assignments, Just (setting, mode) <- [resolveName name]])
   where
     howAssigned ReplaceMode = Replaced
     howAssigned AppendMode = ExtendedOnly
-    replacedWins ExtendedOnly ExtendedOnly = ExtendedOnly
-    replacedWins ExtendedOnly Replaced = Replaced
-    replacedWins Replaced ExtendedOnly = Replaced
-    replacedWins Replaced Replaced = Replaced
 
 -- | The overrides a client sends a daemon: each setting a source set that
 -- upstream's client sends from its store library or its file transfer,
@@ -1262,7 +1285,10 @@ data Carriage
     -- and the two its client takes out of its overrides because they are
     -- its own: @experimental-features@, which a daemon ignores from a
     -- client, and @use-xdg-base-directories@, which places the client's
-    -- default profile.
+    -- default profile.  The @store@ setting is the client's own as well:
+    -- what a daemon is sent for it depends on the command's flag and on
+    -- @NIX_REMOTE@, which this module does not see, so the client sends it
+    -- itself (@storeOverride@ in "Nix.Daemon.StoreChoice").
     ClientsOwn
 
 -- | The systems upstream declares a setting on, by the names
@@ -1348,6 +1374,7 @@ bytesCarriage SandboxBuildDirField = Sent (OnlySystems [linuxOs, freeBsdOs])
 bytesCarriage SandboxDevShmSizeField = Sent (OnlySystems [linuxOs])
 bytesCarriage SslCertFileField = everySystem
 bytesCarriage BuildUsersGroupField = everySystem
+bytesCarriage StoreField = ClientsOwn
 bytesCarriage BashPromptField = ClientsOwn
 bytesCarriage BashPromptPrefixField = ClientsOwn
 bytesCarriage BashPromptSuffixField = ClientsOwn
@@ -1440,6 +1467,10 @@ useXdgBaseDirectoriesKey = "use-xdg-base-directories"
 -- | Upstream's name for the group whose members builds run as.
 buildUsersGroupKey :: ByteString
 buildUsersGroupKey = "build-users-group"
+
+-- | Upstream's name for the setting that names the store commands use.
+storeKey :: ByteString
+storeKey = "store"
 
 -- | The daemon's settings: who it trusts and who may connect, and the
 -- substituters an untrusted client may ask for, with that setting's older

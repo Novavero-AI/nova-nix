@@ -369,19 +369,23 @@ daemon is to serve them to users who cannot write the store.
   document and renders the script that sets them again; `develop` starts
   `bash` with it, and `print-dev-env` prints it. Windows refuses both, and
   `nix-shell` has no command yet.
-- **The daemon.** Each `nova-nix` process opens the store itself, so
-  whoever builds needs write access to it. The daemon is to own the store
-  and build for clients in upstream's worker protocol, whose framing and
-  values [`src/Nix/Daemon/`] reads and writes; `nova-nix daemon` serves it
-  over a Unix socket on Linux and macOS and a named pipe on Windows,
-  adding, building and substituting paths for its clients, and names
-  every path under `/nix/store` wherever the store's files are. `eval`,
-  `build` and the profile commands run over [`StoreOps`][ops], a record
-  of what they ask of a store. [`src/Nix/Daemon/ClientStore.hs`] gives
-  the same record through a daemon, which builds, checks and roots
-  out-links too, and which no command chooses yet.
-  `push`, `store gc`, `store delete` and `trust`'s fetches open the
-  store directly.
+- **The daemon.** The daemon owns the store and builds for clients in
+  upstream's worker protocol, whose framing and values
+  [`src/Nix/Daemon/`] reads and writes; `nova-nix daemon` serves it over a
+  Unix socket on Linux and macOS and a named pipe on Windows, adding,
+  building and substituting paths for its clients, and names every path
+  under `/nix/store` wherever the store's files are. `eval`, `build` and
+  the profile commands run over [`StoreOps`][ops], a record of what they
+  ask of a store. [`src/Nix/Daemon/ClientStore.hs`] gives the same record
+  through a daemon, which builds, checks and roots out-links too.
+  [`src/Nix/Daemon/StoreChoice.hs`] chooses which a command uses, as
+  upstream's `store` setting does: `--store`, else nix.conf's `store`,
+  else `NIX_REMOTE`, else `auto`, which opens the store directly where the
+  process can read and write its state directory and otherwise goes
+  through the daemon when something is at its address. The connection is
+  made when the store is first used. `push`, `store gc`, `store delete`
+  and `trust`'s fetches open the store directly, and a store reached
+  through a daemon is refused for them.
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
 [nova-cache]: https://github.com/Novavero-AI/nova-cache
@@ -401,6 +405,7 @@ daemon is to serve them to users who cannot write the store.
 [`src/Nix/Builder/Sandbox/Spawn.hs`]: ../../src/Nix/Builder/Sandbox/Spawn.hs
 [`src/Nix/Daemon/`]: ../../src/Nix/Daemon
 [`src/Nix/Daemon/ClientStore.hs`]: ../../src/Nix/Daemon/ClientStore.hs
+[`src/Nix/Daemon/StoreChoice.hs`]: ../../src/Nix/Daemon/StoreChoice.hs
 [`src/Nix/DependencyGraph.hs`]: ../../src/Nix/DependencyGraph.hs
 [`src/Nix/Develop/Capture.hs`]: ../../src/Nix/Develop/Capture.hs
 [`src/Nix/Develop/Environment.hs`]: ../../src/Nix/Develop/Environment.hs

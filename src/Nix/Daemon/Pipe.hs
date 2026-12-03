@@ -46,8 +46,8 @@
 -- integrity makes a pipe with the Low label, which a client refuses
 -- whoever owns it, since the daemon runs at Medium or above.  A client
 -- refuses a pipe no trusted account made, as it refuses one it cannot
--- read the owner of.  No nova-nix command connects to a daemon yet:
--- 'connectPipe' is for the library's own client.
+-- read the owner of.  A nova-nix command that reaches the store through a
+-- daemon connects with 'connectPipe'.
 --
 -- == Who a client is
 --

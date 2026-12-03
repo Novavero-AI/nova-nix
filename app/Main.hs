@@ -12,7 +12,7 @@ module Main (main) where
 
 import Control.Applicative ((<|>))
 import Control.Exception (AsyncException (UserInterrupt), bracket, bracketOnError, displayException, finally, handle, handleJust, try)
-import Control.Monad (foldM_, mfilter, void, when, (>=>))
+import Control.Monad (foldM_, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
@@ -37,17 +37,22 @@ import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop, SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, stopReported, substituteFromCaches)
 import Nix.Builder.Buildenv (Activity (..))
+import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
 import Nix.Builtins (isNixPathPseudoUrl, parseNixPath, rootScopeNames, searchPathRoots)
-import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), Target (..), TrustFormat (..), outLinkFor, parseArgs)
+import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), Target (..), TrustFormat (..), outLinkFor, parseArgs, storeFlagOf)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
+import Nix.Daemon.ClientStore (DaemonAddress, DaemonStoreConfig (..), clientSettings, dialDaemon, withDaemonStore)
 import Nix.Daemon.Connection (ServerConfig (..))
+import Nix.Daemon.Dial (addressPresence)
 import Nix.Daemon.Listen (DaemonOptions (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, openListener, serveListener)
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
+import Nix.Daemon.Ops (ClientSettings (..))
 import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWithPath, latestVersionNumber)
+import Nix.Daemon.StoreChoice (StoreChoice (..), StoreProbe (..), StoreTarget (..), chooseStore, parseStoreTarget, storeOverride, storeReference)
 import Nix.DependencyGraph (DepNode (..), buildDepGraph)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileATerm, drvFileDerivation, drvFilePath, fromATerm)
 import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptContents, getEnvScriptName, getEnvScriptPath, noEnvironmentMessage)
@@ -63,7 +68,7 @@ import Nix.Eval.CStats (CRoot (..), countSites, renderCensus, takeCensus, valueR
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), SessionSettings (..), SessionStore (..), allowEvalPath, evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, runEvalIOTraced, sourceCopies, withEvalSession)
-import Nix.Eval.Policy (ImportFromDerivation (..))
+import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (printAmbiguous)
 import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
@@ -82,6 +87,8 @@ import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), loadSecretKeyFil
 import Nix.Realise (BuildMode (..), ClosureOutcome (..))
 import Nix.Signals (interruptOnTermination)
 import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, queryAllValidPaths, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
+import Nix.Store.Access (probeStoreWriting)
+import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText)
 import Nix.Trust (ContentFacts, fetchedByBuiltin, fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
@@ -114,6 +121,11 @@ nixDataDirVar = "NIX_DATA_DIR"
 -- config files and below the command line in precedence.
 nixConfigVar :: BS.ByteString
 nixConfigVar = "NIX_CONFIG"
+
+-- | The environment variable naming the store a command uses, the
+-- default of nix.conf's @store@ setting.
+nixRemoteVar :: BS.ByteString
+nixRemoteVar = "NIX_REMOTE"
 
 -- | The directory holding the system nix.conf, in place of
 -- 'platformSystemConfDir'.
@@ -205,8 +217,10 @@ main = do
   args <- getArgs
   dataDir <- resolveDataDir
   opts <- either (failWith . T.pack) pure (parseArgs args)
-  config <- loadNixConfig >>= withCommandLineFeatures opts
-  storeDir <- chosenStoreDir opts
+  (configured, assignedBySources) <- loadNixConfig
+  config <- withCommandLineFeatures opts configured
+  let assigned = assignedBySources <> Config.assignedSettings (cliAssignments opts)
+      chosenStore = resolveCommandStore config assigned opts
   -- SIGINT reaches the main thread as UserInterrupt, as SIGTERM and SIGHUP
   -- do on POSIX ('interruptOnTermination'), which uncaught ends
   -- the process by the signal with nothing said, and an I/O failure no
@@ -217,24 +231,24 @@ main = do
   -- checkInterrupt throws Interrupted, a BaseError like any other failure.
   handleJust userInterrupt (const reportInterrupt) . handle reportIOFailure . handle reportWalkFailure $ case optCommand opts of
     CmdEval target
-      | optAterm opts -> evalAterm config opts storeDir dataDir target
-      | otherwise -> evalCommand config opts storeDir dataDir target
-    CmdBuild target attrPath outLink -> buildCommand config opts storeDir dataDir target attrPath outLink
-    CmdDevelop target attrPath developArgs -> developCommand config opts storeDir dataDir target attrPath developArgs
-    CmdPrintDevEnv target attrPath format layout -> printDevEnvCommand config opts storeDir dataDir target attrPath format layout
-    CmdTrust target attrPath format layout -> trustCommand config opts storeDir dataDir target attrPath format layout
-    CmdPush pushArgs -> pushCommand config storeDir pushArgs
-    CmdStoreDelete paths -> storeDeleteCommand storeDir paths
-    CmdStoreGc printRoots -> storeGcCommand storeDir printRoots
-    CmdProfileAdd target attrPath selection priority -> profileAddCommand config opts storeDir dataDir target attrPath selection priority
-    CmdProfileRemove selection removals -> profileRemoveCommand config storeDir selection removals
-    CmdProfileList selection format -> profileListCommand config storeDir selection format
-    CmdProfileHistory selection -> profileHistoryCommand config storeDir selection
-    CmdProfileRollback selection to changes -> profileRollbackCommand config storeDir selection to changes
-    CmdProfileWipeHistory selection olderThan changes -> profileWipeHistoryCommand config storeDir selection olderThan changes
+      | optAterm opts -> chosenStore >>= \store -> evalAterm config opts store dataDir target
+      | otherwise -> chosenStore >>= \store -> evalCommand config opts store dataDir target
+    CmdBuild target attrPath outLink -> chosenStore >>= \store -> buildCommand config opts store dataDir target attrPath outLink
+    CmdDevelop target attrPath developArgs -> chosenStore >>= \store -> developCommand config opts store dataDir target attrPath developArgs
+    CmdPrintDevEnv target attrPath format layout -> chosenStore >>= \store -> printDevEnvCommand config opts store dataDir target attrPath format layout
+    CmdTrust target attrPath format layout -> chosenStore >>= \store -> trustCommand config opts store dataDir target attrPath format layout
+    CmdPush pushArgs -> chosenStore >>= openedDirectly "push" "push" >>= \storeDir -> pushCommand config storeDir pushArgs
+    CmdStoreDelete paths -> chosenStore >>= openedDirectly "store delete" "delete paths" >>= \storeDir -> storeDeleteCommand storeDir paths
+    CmdStoreGc printRoots -> chosenStore >>= openedDirectly "store gc" "collect garbage" >>= \storeDir -> storeGcCommand storeDir printRoots
+    CmdProfileAdd target attrPath selection priority -> chosenStore >>= \store -> profileAddCommand config opts store dataDir target attrPath selection priority
+    CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
+    CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
+    CmdProfileHistory selection -> chosenStore >>= \store -> profileHistoryCommand config (commandStoreDir store) selection
+    CmdProfileRollback selection to changes -> chosenStore >>= \store -> profileRollbackCommand config (commandStoreDir store) selection to changes
+    CmdProfileWipeHistory selection olderThan changes -> chosenStore >>= \store -> profileWipeHistoryCommand config (commandStoreDir store) selection olderThan changes
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
-    CmdDaemon trust socketPath -> daemonCommand config storeDir trust socketPath
+    CmdDaemon trust socketPath -> daemonStoreDir opts >>= \storeDir -> daemonCommand config storeDir trust socketPath
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -523,10 +537,10 @@ evalOrExit st action =
 -- evaluation succeeds, where upstream adds each object as it makes it.  An
 -- evaluation that made nothing adds nothing, so it asks nothing of a store
 -- upstream Nix manages.
-evalCommand :: NixConfig -> CliOpts -> StoreDir -> FilePath -> Target -> IO ()
-evalCommand config opts storeDir dataDir target = do
+evalCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> IO ()
+evalCommand config opts store dataDir target = do
   regions <- regionsWanted
-  withEvalSessionStore config opts storeDir $ \session -> withTarget config opts storeDir session dataDir regions target $ \st autoArgs parsed -> do
+  withEvalSessionStore config opts store $ \session -> withTarget config opts (commandStoreDir store) session dataDir regions target $ \st autoArgs parsed -> do
     let call
           | Map.null autoArgs = pure
           | otherwise = autoCallFunction autoArgs
@@ -538,15 +552,12 @@ evalCommand config opts storeDir dataDir target = do
 
 -- | The store an @eval@ session realises contexts against: read-only by
 -- default ('withReadOnlySession'), and under @--read-write-mode@ the
--- local store a build uses, under the build's configuration, so the
--- cache, key, fallback and launcher flags reach what it builds.
-withEvalSessionStore :: NixConfig -> CliOpts -> StoreDir -> (SessionStore -> IO a) -> IO a
-withEvalSessionStore config opts storeDir action
-  | optReadWriteMode opts = do
-      buildConfig <- buildConfigFor config opts storeDir
-      logger <- cliLogger
-      withLocalStore logger buildConfig (action . ReadWriteSession)
-  | otherwise = withReadOnlySession config opts storeDir action
+-- store a build uses, under the build's configuration, so the cache,
+-- key, fallback and launcher flags reach what it builds.
+withEvalSessionStore :: NixConfig -> CliOpts -> CommandStore -> (SessionStore -> IO a) -> IO a
+withEvalSessionStore config opts store action
+  | optReadWriteMode opts = withCommandStore store config opts (buildConfigFor config opts) (action . ReadWriteSession)
+  | otherwise = withReadOnlySession config opts store action
 
 -- | What a session's evaluation made: the copies of the paths it coerced,
 -- the trees it wrote and the derivations it recorded, as the store adds
@@ -645,11 +656,9 @@ writeRegionCensus = do
 -- @nix-instantiate@'s is, which runs read-only only under @--eval@
 -- (@main_nix_instantiate@ in nix-instantiate.cc): what an import from
 -- derivation names is added and built.
-evalAterm :: NixConfig -> CliOpts -> StoreDir -> FilePath -> Target -> IO ()
-evalAterm config opts storeDir dataDir target = do
-  buildConfig <- buildConfigFor config opts storeDir
-  logger <- cliLogger
-  withLocalStore logger buildConfig $ \ops -> withTarget config opts storeDir (ReadWriteSession ops) dataDir RegionsCollect target $ \st autoArgs parsed -> do
+evalAterm :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> IO ()
+evalAterm config opts store dataDir target =
+  withCommandStore store config opts (buildConfigFor config opts) $ \ops -> withTarget config opts (commandStoreDir store) (ReadWriteSession ops) dataDir RegionsCollect target $ \st autoArgs parsed -> do
     val <- evalOrExit st $ do
       val <- evalParsed (pure (evalBaseEnv st)) parsed >>= autoCallFunction autoArgs
       val <$ forceDerivationAttrs val
@@ -709,12 +718,10 @@ evalTarget config opts storeDir store dataDir target attrPath action =
 -- | Parse, evaluate, extract the derivation, build it, and print its
 -- output path.  A store directory upstream Nix's database also manages
 -- is refused before evaluation, which can write to the store too
--- ("Nix.Store.Upstream").
-buildCommand :: NixConfig -> CliOpts -> StoreDir -> FilePath -> Target -> Maybe T.Text -> OutLink -> IO ()
-buildCommand config opts storeDir dataDir target attrPath outLink = do
-  upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("build: " <>))
-  buildConfig <- buildConfigFor config opts storeDir
-  logger <- cliLogger
+-- ("Nix.Store.Upstream"), when the store is opened directly.
+buildCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> OutLink -> IO ()
+buildCommand config opts store dataDir target attrPath outLink = do
+  refuseUpstreamManaged "build" store
   -- One handle serves the evaluation, which adds and builds what an
   -- import from derivation names, and the build after it, and opens with
   -- whichever first asks for the store.  The root is registered before
@@ -723,7 +730,7 @@ buildCommand config opts storeDir dataDir target attrPath outLink = do
   -- path prints after the store has closed and the link exists, as
   -- nix-build prints it, so a failed link prints nothing a script would
   -- take for success.
-  (outcome, outputPath) <- withLocalStore logger buildConfig $ \ops -> do
+  (outcome, outputPath) <- withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
     -- The session ends before the build starts, freeing the evaluation's
     -- memory: the build needs only what is read out of it here.  The
     -- full .drv closure (root + every transitive input) recorded during
@@ -760,6 +767,8 @@ buildCommand config opts storeDir dataDir target attrPath outLink = do
   case outcome of
     Left stop -> reportStop stop
     Right _ -> toStdout (TIO.putStrLn (T.pack (storePathToFilePath storeDir outputPath)))
+  where
+    storeDir = commandStoreDir store
 
 -- | Report why a build command stopped once evaluation was done, and exit.
 reportStop :: BuildCommandStop -> IO a
@@ -785,21 +794,24 @@ buildConfigFor config opts storeDir = do
   defaults <- machineDefaults readKernelFile
   pure (settingsBuildConfig defaults (cliSettings opts config) storeDir) {bcExecWrappers = wrappers}
 
--- | Run an action with a read-only session's store for the store in a
--- directory, as @nix-instantiate --eval@ runs read-only
--- (@main_nix_instantiate@ in nix-instantiate.cc).  Its queries make no store
--- and write no row ('localQueries', beside whose database SQLite can make its
--- wal-index files).  The store's operations open it only to add what a
--- fetcher fetched, as upstream's fetchers add theirs in any mode, or to
--- build: an output a context names is realised by a build that refuses every
--- substitution ('RefuseSubstitution'), which in a store upstream Nix manages
--- opens nothing.
-withReadOnlySession :: NixConfig -> CliOpts -> StoreDir -> (SessionStore -> IO a) -> IO a
-withReadOnlySession config opts storeDir action = do
-  buildConfig <- buildConfigFor config opts storeDir
-  logger <- cliLogger
-  withLocalStore logger buildConfig {bcSubstitution = RefuseSubstitution} $ \ops ->
-    action (ReadOnlySession (localQueries storeDir) ops)
+-- | Run an action with a read-only session's store for a command's store,
+-- as @nix-instantiate --eval@ runs read-only (@main_nix_instantiate@ in
+-- nix-instantiate.cc).  In a store opened directly its queries make no
+-- store and write no row ('localQueries', beside whose database SQLite
+-- can make its wal-index files).  The store's operations open it only to
+-- add what a fetcher fetched, as upstream's fetchers add theirs in any
+-- mode, or to build: an output a context names is realised by a build that
+-- refuses every substitution ('RefuseSubstitution'), which in a store
+-- upstream Nix manages opens nothing.  Through a daemon the queries and
+-- the operations are the daemon's, which connect when first asked, and
+-- the daemon realises an output a context names as it chooses.
+withReadOnlySession :: NixConfig -> CliOpts -> CommandStore -> (SessionStore -> IO a) -> IO a
+withReadOnlySession config opts store action =
+  withCommandStore store config opts readOnlyConfig $ \ops -> action (ReadOnlySession (queriesOf store ops) ops)
+  where
+    readOnlyConfig dir = (\buildConfig -> buildConfig {bcSubstitution = RefuseSubstitution}) <$> buildConfigFor config opts dir
+    queriesOf (LocalCommandStore dir) _ = localQueries dir
+    queriesOf (DaemonCommandStore {}) ops = soQueries ops
 
 -- | Why a build command stopped once evaluation was done.
 data BuildCommandStop
@@ -822,19 +834,21 @@ data BuildCommandStop
 -- closure with no fixed-output input does not open it after evaluation.
 -- A store directory upstream Nix's database
 -- also manages is refused before those are made, as a build refuses one
--- ("Nix.Store.Upstream").
-trustCommand :: NixConfig -> CliOpts -> StoreDir -> FilePath -> Target -> Maybe T.Text -> TrustFormat -> JsonLayout -> IO ()
-trustCommand config opts storeDir dataDir target attrPath format layout = do
-  (drvSP, drvClosure) <- withReadOnlySession config opts storeDir $ \session -> evalTarget config opts storeDir session dataDir target attrPath $ \st val ->
+-- ("Nix.Store.Upstream"), and so is a store reached through a daemon, which
+-- cannot fetch them.
+trustCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> TrustFormat -> JsonLayout -> IO ()
+trustCommand config opts store dataDir target attrPath format layout = do
+  (drvSP, drvClosure) <- withReadOnlySession config opts store $ \session -> evalTarget config opts (commandStoreDir store) session dataDir target attrPath $ \st val ->
     (,) <$> derivationPath val <*> readIORef (esDrvClosure st)
   drv <- recordedDerivation drvClosure drvSP
   graph <- either (failWith . ("error: " <>)) pure (runIdentity (buildDepGraph (Identity . recordedRecipe drvClosure) drv drvSP))
   facts <- case fixedOutputInputs graph drvSP of
     [] -> pure Map.empty
     inputs -> do
-      upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("trust: " <>))
+      refuseUpstreamManaged "trust" store
+      storeDir <- openedDirectly "trust" "fetch fixed-output inputs" store
       logger <- cliLogger
-      bracket (openStore logger storeDir) closeStore (\store -> fetchAndScan config opts store inputs)
+      bracket (openStore logger storeDir) closeStore (\opened -> fetchAndScan config opts opened inputs)
   let report = trustReport facts graph drvSP
   case format of
     TrustLines -> toStdout (mapM_ TIO.putStrLn (renderTrustReport report))
@@ -954,12 +968,101 @@ recordedAterm drvClosure = either (failWith . ("error: " <>)) pure . recordedAte
 recordedDerivation :: Map.Map T.Text BS.ByteString -> StorePath -> IO Derivation
 recordedDerivation drvClosure = either (failWith . ("error: " <>)) pure . recordedRecipe drvClosure
 
--- | The store directory selected by @--store@, or the platform default,
--- under the canonical spelling 'openStore' keys the store by, so what
--- evaluation and every command print is the spelling the database
--- holds.
-chosenStoreDir :: CliOpts -> IO StoreDir
-chosenStoreDir opts = canonicalStoreDir (maybe platformStoreDir StoreDir (optStore opts))
+-- ---------------------------------------------------------------------------
+-- The store a command uses
+-- ---------------------------------------------------------------------------
+
+-- | The store a command uses, and where its files are.  A store opened
+-- directly is a directory.  A store reached through a daemon is the
+-- daemon's, its files read from the platform store, the directory every
+-- store path is computed under, with what the sources of settings set,
+-- which the daemon is told ('clientSettings'), and the @store@ setting's
+-- override it is told besides ('storeOverride'), none when the setting
+-- was not set.  Each directory is under the canonical spelling
+-- 'openStore' keys a store by, so what evaluation and every command print
+-- is the spelling the database holds.
+data CommandStore
+  = LocalCommandStore !StoreDir
+  | DaemonCommandStore !DaemonAddress !StoreDir !Config.AssignedSettings !(Map.Map BS.ByteString BS.ByteString)
+
+-- | Where the store's files are.
+commandStoreDir :: CommandStore -> StoreDir
+commandStoreDir = \case
+  LocalCommandStore dir -> dir
+  DaemonCommandStore _ dir _ _ -> dir
+
+-- | The store a command uses ('storeReference', 'chooseStore'): what
+-- @--store@ names, else nix.conf's @store@, else @NIX_REMOTE@, else
+-- @auto@, the daemon's default address being where this machine's daemon
+-- listens ('daemonSocketPath').
+resolveCommandStore :: NixConfig -> Config.AssignedSettings -> CliOpts -> IO CommandStore
+resolveCommandStore config assigned opts = do
+  flag <- traverse (commandLineBytes "--store") (optStore opts)
+  environment <- configVariable nixRemoteVar
+  let setting = ncStore config
+  target <- either (failWith . ("error: " <>)) pure (parseStoreTarget (storeReference flag setting environment))
+  platform <- canonicalStoreDir platformStoreDir
+  socket <- daemonSocketPath
+  let probe = StoreProbe (probeStoreWriting (unStoreDir platform </> metaDirName)) addressPresence
+  choice <- chooseStore probe socket target
+  case choice of
+    DirectStore Nothing -> pure (LocalCommandStore platform)
+    DirectStore (Just directory) -> LocalCommandStore <$> directoryStore directory
+    ThroughDaemon address -> DaemonCommandStore address platform assigned <$> either (failWith . ("error: " <>)) pure (storeOverride hostPathRules (storeFlagOf (optCommand opts)) flag setting environment)
+
+-- | The store directory a spelling names, under its canonical spelling.
+directoryStore :: BS.ByteString -> IO StoreDir
+directoryStore spelling = do
+  path <- bytesHostPath spelling >>= OP.decodeFS
+  canonicalStoreDir (StoreDir path)
+
+-- | The store the daemon command serves, from @--store@ alone: it serves
+-- a store it opens itself, so neither the @store@ setting nor
+-- @NIX_REMOTE@ is read, and a store reached through a daemon is refused.
+daemonStoreDir :: CliOpts -> IO StoreDir
+daemonStoreDir opts = do
+  flag <- traverse (commandLineBytes "--store") (optStore opts)
+  target <- either (failWith . ("error: " <>)) pure (parseStoreTarget (storeReference flag Nothing Nothing))
+  case target of
+    DaemonSocket _ -> failWith "daemon: --store names a store reached through a daemon; the daemon serves a store it opens itself"
+    LocalStore (Just directory) -> directoryStore directory
+    AutoStore -> canonicalStoreDir platformStoreDir
+    LocalStore Nothing -> canonicalStoreDir platformStoreDir
+
+-- | Run an action over a command's store, with the build configuration
+-- the command's settings give for the store's directory.  A store opened
+-- directly is opened when the action first asks for it ('withLocalStore').
+-- A store reached through a daemon connects then, and builds where the
+-- daemon does, so a launcher the command names, which only a build here
+-- can run, is refused before anything is built.
+withCommandStore :: CommandStore -> NixConfig -> CliOpts -> (StoreDir -> IO BuildConfig) -> (StoreOps IO -> IO a) -> IO a
+withCommandStore store config opts buildConfigAt action = case store of
+  LocalCommandStore dir -> do
+    buildConfig <- buildConfigAt dir
+    logger <- cliLogger
+    withLocalStore logger buildConfig action
+  DaemonCommandStore address dir assigned storeSetting -> do
+    unless (null (optExecWrappers opts)) (failWith "error: --exec-wrapper needs a store nova-nix builds in itself; give --store local, or a store directory")
+    logger <- cliLogger
+    let settings = clientSettings assigned (cliSettings opts config)
+    withDaemonStore (DaemonStoreConfig address dir settings {csOverrides = storeSetting <> csOverrides settings} logger) (dialDaemon address) action
+
+-- | Refuse, as a command that would write the store does, a store
+-- directory upstream Nix's database also manages ('upstreamManagedRefusal').
+-- A store reached through a daemon is the daemon's to protect.
+refuseUpstreamManaged :: T.Text -> CommandStore -> IO ()
+refuseUpstreamManaged commandName = \case
+  LocalCommandStore dir -> upstreamManagedRefusal ReplacesUpstreamPaths dir >>= mapM_ (failWith . ((commandName <> ": ") <>))
+  DaemonCommandStore {} -> pure ()
+
+-- | The directory of a store a command opens directly: the command, named
+-- and with what it does, failing for a store reached through a daemon,
+-- which the commands that need the store's database and files cannot yet
+-- use.
+openedDirectly :: T.Text -> T.Text -> CommandStore -> IO StoreDir
+openedDirectly commandName doing = \case
+  LocalCommandStore dir -> pure dir
+  DaemonCommandStore {} -> failWith (commandName <> ": nova-nix does not " <> doing <> " through the daemon yet; give --store local where the store can be written")
 
 -- | The settings a command's builds run under: nix.conf's, with the
 -- flags that set one applied over them, as upstream's flags set
@@ -977,6 +1080,29 @@ cliSettings opts config =
       ncSandbox = optSandbox opts <|> ncSandbox config
     }
 
+-- | The assignments the flags that set a setting stand for, spelled as
+-- nix.conf spells them, so that 'Config.assignedSettings' records how
+-- each flag set its setting as it records how a file does: the flags that
+-- append are @extra-@ assignments, and a sandbox flag replaces.  This
+-- mirrors 'cliSettings', which applies the same flags to the
+-- configuration, and is what tells a daemon which settings the command
+-- line set.  @--fallback@ and @--keep-failed@ are sent as the options
+-- they are, and @--store@ is not recorded here: the @store@ setting is
+-- sent by 'storeOverride', which knows how the command's flag sets it.
+cliAssignments :: CliOpts -> [Config.ConfigAssignment]
+cliAssignments opts =
+  [Config.ConfigAssignment extraSubstitutersSetting (spelled url) | Just url <- [optSubstituter opts]]
+    ++ [Config.ConfigAssignment extraTrustedKeysSetting (spelled key) | Just key <- [optTrustedKey opts]]
+    ++ [Config.ConfigAssignment sandboxSetting (renderSandboxMode mode) | Just mode <- [optSandbox opts]]
+  where
+    spelled = TE.encodeUtf8 . T.pack
+
+-- | The names nix.conf gives the settings a flag sets.
+extraSubstitutersSetting, extraTrustedKeysSetting, sandboxSetting :: BS.ByteString
+extraSubstitutersSetting = "extra-substituters"
+extraTrustedKeysSetting = "extra-trusted-public-keys"
+sandboxSetting = "sandbox"
+
 -- | What this run does with the derivation it is asked for: with
 -- @--check@ it checks it, as @nix-build --check@ selects upstream's
 -- @bmCheck@.  Upstream has no setting for it, so the flag alone decides.
@@ -987,15 +1113,16 @@ buildModeFor opts
 
 -- | Resolve nix.conf from the system file, the user-file cascade and
 -- @NIX_CONFIG@, the file locations coming from the environment and the
--- platform's XDG defaults.  A file that cannot be read is absent, but one
--- that is read and does not parse is a hard error, so a malformed
--- security-relevant setting cannot pass for no setting.
-loadNixConfig :: IO NixConfig
+-- platform's XDG defaults, and which settings those sources set.  A file
+-- that cannot be read is absent, but one that is read and does not parse
+-- is a hard error, so a malformed security-relevant setting cannot pass
+-- for no setting.
+loadNixConfig :: IO (NixConfig, Config.AssignedSettings)
 loadNixConfig = do
   locations <- configLocations
   nixConfigBytes <- configVariable nixConfigVar
   paths <- either configError pure (Config.configFilePaths locations)
-  Config.loadConfig readConfigFile paths nixConfigBytes
+  Config.loadConfigAssigned readConfigFile paths nixConfigBytes
     >>= either configError pure
   where
     configError = failWith . ("error: " <>)
@@ -1155,19 +1282,19 @@ checkExecWrappers = Map.traverseWithKey check
 -- upstream leaves it empty.  The files it holds under structured attributes
 -- outlive the shell, as upstream's do, since nothing is left after the exec
 -- to remove them.
-developCommand :: NixConfig -> CliOpts -> StoreDir -> FilePath -> Target -> Maybe T.Text -> DevelopArgs -> IO ()
-developCommand config opts storeDir dataDir target attrPath args = do
+developCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> DevelopArgs -> IO ()
+developCommand config opts store dataDir target attrPath args = do
   host <- hostOrRefuse
   command <- traverse (traverse (commandLineBytes "--command")) (daCommand args)
   phase <- traverse (commandLineBytes "--phase") (daPhase args)
   changes <- environmentChanges args
-  (gcroot, environment) <- captureEnvironment "develop" config opts storeDir dataDir target attrPath
+  (gcroot, environment) <- captureEnvironment "develop" config opts store dataDir target attrPath
   cwd <- getCurrentDirectory >>= filePathBytes
   bracketOnError (makeTemporaryDirectory host developDirectoryPrefix) removeHostPath $ \attrsDir -> do
     script <- either failError pure (environmentScript (ScriptDirectories cwd attrsDir) environment)
     mode <- either failError pure (shellModeFor command phase (promptFor config))
     caller <- processEnvironment host
-    shellEnv <- either failError pure (shellEnvironment changes (TE.encodeUtf8 (storePathToText storeDir gcroot)) caller)
+    shellEnv <- either failError pure (shellEnvironment changes (TE.encodeUtf8 (storePathToText (commandStoreDir store) gcroot)) caller)
     writeScriptFiles script
     when (null (scriptFiles script)) (removeHostPath attrsDir)
     bracketOnError (createRcfile host (\path -> renderRcfile (Shell path mode bashProgram) script)) removeHostPath $ \rcfile -> do
@@ -1184,10 +1311,10 @@ developCommand config opts storeDir dataDir target attrPath args = do
 -- printed, as upstream removes it.  The script is followed by a newline, as
 -- upstream's @writeToStdout@ writes it, and the JSON is printed as
 -- 'printJson' prints it.
-printDevEnvCommand :: NixConfig -> CliOpts -> StoreDir -> FilePath -> Target -> Maybe T.Text -> DevEnvFormat -> JsonLayout -> IO ()
-printDevEnvCommand config opts storeDir dataDir target attrPath format layout = do
+printDevEnvCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> DevEnvFormat -> JsonLayout -> IO ()
+printDevEnvCommand config opts store dataDir target attrPath format layout = do
   host <- hostOrRefuse
-  (_, environment) <- captureEnvironment "print-dev-env" config opts storeDir dataDir target attrPath
+  (_, environment) <- captureEnvironment "print-dev-env" config opts store dataDir target attrPath
   case format of
     DevEnvJson -> printJson layout (buildEnvironmentJson environment)
     DevEnvScript -> do
@@ -1243,14 +1370,12 @@ bytesHostPath path = maybe (failWith ("error: '" <> TE.decodeUtf8Lenient path <>
 -- adds and realises, so its inputs are built or substituted, and a capture
 -- already valid is not built again.  A failure stops the command as it stops
 -- @build@.  The store has closed by the time this returns.
-captureEnvironment :: T.Text -> NixConfig -> CliOpts -> StoreDir -> FilePath -> Target -> Maybe T.Text -> IO (StorePath, BuildEnvironment)
-captureEnvironment commandName config opts storeDir dataDir target attrPath = do
-  upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ((commandName <> ": ") <>))
+captureEnvironment :: T.Text -> NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> IO (StorePath, BuildEnvironment)
+captureEnvironment commandName config opts store dataDir target attrPath = do
+  refuseUpstreamManaged commandName store
   script <- readGetEnvScript dataDir
   scriptPath <- either (failWith . ("error: " <>) . badStorePathText) pure (getEnvScriptPath script)
-  buildConfig <- buildConfigFor config opts storeDir
-  logger <- cliLogger
-  withLocalStore logger buildConfig $ \ops -> do
+  withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
     (capture, evalObjects) <-
       evalTarget config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st val -> do
         drvSP <- derivationPath val
@@ -1265,6 +1390,7 @@ captureEnvironment commandName config opts storeDir dataDir target attrPath = do
     either reportStop pure outcome
     readEnvironment storeDir captured
   where
+    storeDir = commandStoreDir store
     drvSuffix = ".drv"
 
 -- | The capture of a derivation whose @.drv@ is named @name.drv@
@@ -1485,10 +1611,11 @@ chosenProfile config selection = do
 -- or the target's derivation, built for the outputs it installs, named
 -- after its paths and at the priority @--priority@ gives.  A store
 -- directory upstream Nix's database also manages is refused before
--- anything is evaluated, as a build refuses one.
-profileAddCommand :: NixConfig -> CliOpts -> StoreDir -> FilePath -> Target -> Maybe T.Text -> ProfileSelection -> Maybe String -> IO ()
-profileAddCommand config opts storeDir dataDir target attrPath selection priorityArg = do
-  upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("profile add: " <>))
+-- anything is evaluated, as a build refuses one, when the store is opened
+-- directly.
+profileAddCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> ProfileSelection -> Maybe String -> IO ()
+profileAddCommand config opts store dataDir target attrPath selection priorityArg = do
+  refuseUpstreamManaged "profile add" store
   priority <- maybe (pure defaultPriority) priorityValue priorityArg
   profile <- chosenProfile config selection
   -- The profile's store and its manifest are checked before anything is
@@ -1498,13 +1625,14 @@ profileAddCommand config opts storeDir dataDir target attrPath selection priorit
   -- Each attempt at the change checks them again.
   checkProfileStore storeDir profile >>= either (failError . profileFailureText storeDir) pure
   readManifest profile >>= either (failError . profileFailureText storeDir) (const (pure ()))
-  buildConfig <- buildConfigFor config opts storeDir
   logger <- cliLogger
-  outcome <- withLocalStore logger buildConfig $ \ops -> do
+  outcome <- withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
     paths <- addedPaths config opts storeDir dataDir ops target attrPath
     let element = Element paths Active priority Nothing
     updateProfile logger ops storeDir profile (pure . Changed . addElement (elementIdentifier element) element)
   either (failError . profileFailureText storeDir) (const (pure ())) outcome
+  where
+    storeDir = commandStoreDir store
 
 -- | A @--priority@ value: an int, with an optional sign, as upstream reads
 -- one (@string2IntWithUnitPrefix@ in util.hh), refused in its words
@@ -1662,18 +1790,20 @@ checkMeta value = case value of
       thunk : rest -> force thunk >>= checkMeta >>= \ok -> if ok then allChecked rest else pure False
 
 -- | Take packages off a profile, as the matchers select them.  A store
--- directory upstream Nix's database also manages is refused first.
-profileRemoveCommand :: NixConfig -> StoreDir -> ProfileSelection -> RemoveSelection -> IO ()
-profileRemoveCommand config storeDir selection removals = do
-  upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("profile remove: " <>))
+-- directory upstream Nix's database also manages is refused first, when
+-- the store is opened directly.
+profileRemoveCommand :: NixConfig -> CliOpts -> CommandStore -> ProfileSelection -> RemoveSelection -> IO ()
+profileRemoveCommand config opts store selection removals = do
+  refuseUpstreamManaged "profile remove" store
   selector <- case removals of
     RemoveAll -> pure SelectAll
     RemoveSome matchers -> SelectSome <$> traverse (removalMatcher storeDir) matchers
   profile <- chosenProfile config selection
   logger <- cliLogger
-  outcome <- withLocalStore logger (defaultBuildConfig storeDir) $ \ops -> updateProfile logger ops storeDir profile (removing selector)
+  outcome <- withCommandStore store config opts (pure . defaultBuildConfig) $ \ops -> updateProfile logger ops storeDir profile (removing selector)
   either (failError . profileFailureText storeDir) (const (pure ())) outcome
   where
+    storeDir = commandStoreDir store
     warn = TIO.hPutStrLn stderr . ("warning: " <>)
     -- Upstream's lines (CmdProfileRemove::run in profile.cc): each element
     -- taken off, then the counts.

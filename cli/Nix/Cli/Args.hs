@@ -10,6 +10,7 @@
 module Nix.Cli.Args
   ( CliOpts (..),
     Command (..),
+    storeFlagOf,
     Target (..),
     fileTarget,
     AutoArg (..),
@@ -37,6 +38,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Daemon.Listen (TrustOverride (..))
+import Nix.Daemon.StoreChoice (StoreFlag (..))
 import Nix.Develop.Shell (EnvironmentBase (..))
 import Nix.Profile.Generation (Changes (..))
 
@@ -51,7 +53,10 @@ data CliOpts = CliOpts
     optAutoArgs :: !(Map String AutoArg),
     optStrict :: !Bool,
     optAterm :: !Bool,
-    -- | Store directory override (default: the platform store).
+    -- | The store the command uses, as @--store@ spells it: @auto@,
+    -- @daemon@, @unix:\/\/PATH@, @local@ or a store directory.  It
+    -- overrides the @store@ setting and @NIX_REMOTE@, and is read as the
+    -- store by the commands that open it ("Nix.Daemon.StoreChoice").
     optStore :: !(Maybe FilePath),
     -- | Binary cache URL to substitute from before building.
     optSubstituter :: !(Maybe String),
@@ -152,6 +157,35 @@ data Command
     CmdHelp
   | CmdVersion
   deriving (Eq, Show)
+
+-- | How a command's @--store@ flag sets the @store@ setting, which only a
+-- command that reaches a daemon makes use of.  @develop@, @print-dev-env@
+-- and the profile commands that change a profile model upstream's @nix@
+-- command, whose flag is the one every setting has ('SettingFlag').  The
+-- rest take it as a value alone ('ValueFlag'): @eval@ and @build@ model
+-- @nix-instantiate@ and @nix-build@, whose flag does not mark the setting,
+-- and the others reach no daemon or have no upstream command.
+storeFlagOf :: Command -> StoreFlag
+storeFlagOf (CmdDevelop {}) = SettingFlag
+storeFlagOf (CmdPrintDevEnv {}) = SettingFlag
+storeFlagOf (CmdProfileAdd {}) = SettingFlag
+storeFlagOf (CmdProfileRemove {}) = SettingFlag
+storeFlagOf (CmdEval {}) = ValueFlag
+storeFlagOf (CmdBuild {}) = ValueFlag
+storeFlagOf (CmdTrust {}) = ValueFlag
+storeFlagOf (CmdPush {}) = ValueFlag
+storeFlagOf (CmdStoreDelete {}) = ValueFlag
+storeFlagOf (CmdStoreGc {}) = ValueFlag
+storeFlagOf (CmdProfileList {}) = ValueFlag
+storeFlagOf (CmdProfileHistory {}) = ValueFlag
+storeFlagOf (CmdProfileRollback {}) = ValueFlag
+storeFlagOf (CmdProfileWipeHistory {}) = ValueFlag
+storeFlagOf (CmdKeyGenerateSecret {}) = ValueFlag
+storeFlagOf CmdKeyConvertSecretToPublic = ValueFlag
+storeFlagOf (CmdDaemon {}) = ValueFlag
+storeFlagOf CmdUsage = ValueFlag
+storeFlagOf CmdHelp = ValueFlag
+storeFlagOf CmdVersion = ValueFlag
 
 -- | Where a command's expression comes from.  A name or an expression is
 -- the argument as 'System.Environment.getArgs' gave it, whose bytes the

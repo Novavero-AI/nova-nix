@@ -2,10 +2,13 @@
 
 -- | A test's connection to a daemon the suite runs, over the daemon's
 -- Unix socket, or on Windows its named pipe ("Nix.Daemon.Pipe"); where
--- such a daemon listens; and whom its socket or pipe is open to.
+-- such a daemon listens; whom its socket or pipe is open to; and the
+-- environment a command the suite runs starts from, which names no daemon
+-- of the machine's.
 module DaemonLink
   ( DaemonLink (..),
     daemonAddress,
+    isolatedStoreEnvironment,
     connectDaemon,
     listenerOpenToUsers,
   )
@@ -13,6 +16,8 @@ where
 
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import System.Environment (getEnvironment)
+import System.FilePath ((</>))
 import Test.Harness (TestResult, assertEqual)
 
 #if defined(mingw32_HOST_OS)
@@ -31,7 +36,6 @@ import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (St
 import Network.Socket.ByteString (recv, sendAll)
 import NodeStatus (NodeStatus (..), nodeStatus)
 import Nix.Environment (argumentBytes)
-import System.FilePath ((</>))
 #endif
 
 -- | A connection to a daemon, as a test drives it byte by byte.
@@ -127,3 +131,24 @@ connectDaemon address = do
 listenerOpenToUsers address = assertEqual "mode" (Just 0o666) . fmap nsPermissions <$> nodeStatus (BS8.unpack address)
 
 #endif
+
+-- | The process's environment for a command a test runs, in which nothing
+-- on the machine that runs the suite decides which store the command
+-- uses: there is no @NIX_REMOTE@; the system configuration directory
+-- (@NIX_CONF_DIR@) is one of the test's own, under its root, which holds
+-- nothing, so the machine's nix.conf and the @store@ setting it may hold
+-- are not read; and the daemon's address (@NIX_DAEMON_SOCKET_PATH@) is one
+-- under that root, or on Windows a pipe name of the run's own, at which
+-- nothing listens, so a store command given no @--store@ never reaches a
+-- daemon of the machine's.  The directory and the socket are named and
+-- not made.  A test that sets any of these itself filters it out of what
+-- this returns.
+isolatedStoreEnvironment :: FilePath -> IO [(String, String)]
+isolatedStoreEnvironment root = do
+  ambient <- getEnvironment
+  address <- daemonAddress root
+  pure
+    ( [("NIX_DAEMON_SOCKET_PATH", BS8.unpack bytes) | Just bytes <- [address]]
+        ++ [("NIX_CONF_DIR", root </> "empty-system-config")]
+        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR"]) . fst) ambient
+    )
