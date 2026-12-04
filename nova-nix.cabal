@@ -156,6 +156,7 @@ library
     Nix.Fetch.Tar
     Nix.Fetch.Tree
     Nix.Fetch.Url
+    Nix.Fetch.Zip
     Nix.Flake.Ref
     Nix.HostPath
     Nix.Profile.Generation
@@ -434,6 +435,7 @@ test-suite nova-nix-test
     Test.Substituter
     Test.Trust
     Test.WindowsSandbox
+    Test.Zip
     UserResources
   default-language: Haskell2010
   default-extensions:
@@ -441,7 +443,8 @@ test-suite nova-nix-test
   -- -threaded: the path-lock race tests hold a blocking OS file lock in
   -- one thread while another waits on it, which needs real concurrency
   -- under blocking foreign calls.
-  ghc-options:      -Wall -Wcompat -Wno-pattern-namespace-specifier -threaded
+  -- -with-rtsopts=-T: the heap tests read the runtime's statistics.
+  ghc-options:      -Wall -Wcompat -Wno-pattern-namespace-specifier -threaded "-with-rtsopts=-T"
   -- The sandbox helper's parsers, which the suite holds to the plans the
   -- library renders and the mount tables it reads, the key the Linux
   -- sandbox tests plant, the wait for a process the build user tests

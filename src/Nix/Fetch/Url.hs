@@ -32,6 +32,8 @@ module Nix.Fetch.Url
     renderUrl,
     renderAuthority,
     urlPathSegments,
+    isZipUrl,
+    isZipName,
     emptyAuthority,
 
     -- * Schemes
@@ -150,6 +152,18 @@ data Leniency = Lenient | Strict
 -- with @skipEmpty@).
 urlPathSegments :: ParsedUrl -> [ByteString]
 urlPathSegments = filter (not . BS.null) . urlPath
+
+-- | Whether the URL's last path segment is a zip's name ('isZipName'):
+-- the URLs whose download upstream's tarball fetcher reads as a file it
+-- can seek in.  A path with a trailing slash ends in an empty segment.
+isZipUrl :: ParsedUrl -> Bool
+isZipUrl url = case reverse (urlPath url) of
+  name : _ -> isZipName name
+  [] -> False
+
+-- | Whether a name, in lower case, ends in @.zip@.
+isZipName :: ByteString -> Bool
+isZipName name = ".zip" `BS.isSuffixOf` BC.map toLower name
 
 -- | Parse a URL as upstream's @parseURL@ does: a URI reference that
 -- must have a scheme, its authority, path, query and fragment decoded.

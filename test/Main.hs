@@ -39,6 +39,7 @@ import Test.StoreChoice (testStoreChoice, testStoreChoiceIO)
 import Test.Substituter (testNarInfoValidation, testStatedContentAddress, testSubstituter, testSubstituterRetry, testVerifySigs)
 import Test.Trust (testTrust, testTrustFetch, testTrustScanIO, testTrustWindowsGraphs)
 import Test.WindowsSandbox (testWindowsSandboxIO, windowsSandboxAccounts, windowsSandboxAccountsFlag, windowsSandboxBuilder, windowsSandboxBuilderFlag, windowsSandboxInstall, windowsSandboxInstallFlag, windowsSandboxService, windowsSandboxServiceFlag)
+import Test.Zip (testZipReader)
 
 main :: IO ()
 main = do
@@ -328,6 +329,7 @@ runSuite = do
           testTarSink,
           testArchiveProperties,
           testFetchTarballIO,
+          testZipReader,
           testDaemonProtocol,
           testDaemonFixtures,
           testDaemonServer,

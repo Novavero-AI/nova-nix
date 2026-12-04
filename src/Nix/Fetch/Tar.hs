@@ -21,6 +21,7 @@ module Nix.Fetch.Tar
     TarStep (..),
     FileStep (..),
     tarReader,
+    bidsAsTar,
   )
 where
 

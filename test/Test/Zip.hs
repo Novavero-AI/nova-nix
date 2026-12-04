@@ -1,0 +1,1084 @@
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE LambdaCase #-}
+
+-- | Tests of the zip readers, as libarchive's two zip readers read an
+-- archive: the entries a header gives, the contents of each as stored or
+-- inflated, the checks made of them, and what a damaged or unsupported
+-- archive is refused with.  The streaming reader reads the local headers
+-- in the order they come; the seeking reader reads the central directory
+-- first, which is where a file's mode and sizes are.  Archives are
+-- written here, member by member, so every field a case turns on is set
+-- where the case is.
+module Test.Zip
+  ( -- * Writing zip archives
+    Member (..),
+    OffsetField (..),
+    Trailer (..),
+    stored,
+    deflated,
+    directoryMember,
+    withMode,
+    withCentralMode,
+    zipOf,
+    gitArchive,
+
+    -- * Tests
+    testZipReader,
+  )
+where
+
+import qualified Codec.Compression.Zlib.Raw as Raw
+import Control.Exception (evaluate)
+import Control.Monad (void, when)
+import Data.Bits (shiftL, (.|.))
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Builder as B
+import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Internal as BSI
+import qualified Data.ByteString.Lazy as BL
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
+import Data.Int (Int64)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import qualified Data.Text as T
+import Data.Word (Word16, Word32, Word64, Word8)
+import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
+import Foreign.Ptr (minusPtr, nullPtr, plusPtr)
+import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats, getRTSStatsEnabled)
+import Nix.Eval.Policy (fileUrlPath)
+import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainZip, readZipArchive, sinkedTree, unpackArchive, unpackArchiveFile, unpackDirectory)
+import Nix.Fetch.Download (DownloadSource (..), isZipDownload)
+import Nix.Fetch.Tar (TarEntry)
+import Nix.Fetch.Tree (Blob (..), Tree (..), blobFile)
+import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipStep (..), crc32, crc32In, rawInflate, retainEntry, seekableZip, startsZip, zipReader)
+import Nix.Store.Path (windowsStoreDir)
+import Numeric (showHex)
+import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
+import System.FilePath ((</>))
+import System.Mem (performMajorGC)
+import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, runTest, runTestM)
+import qualified Test.QuickCheck as QC
+
+-- ---------------------------------------------------------------------------
+-- Writing zip archives
+-- ---------------------------------------------------------------------------
+
+-- | Where a member's checksum and sizes are written.
+data Trailer
+  = -- | In its local header, and its central directory entry.
+    InHeader
+  | -- | In a data descriptor after its data, led by the descriptor's
+    -- signature.
+    DescriptorSigned
+  | -- | In a data descriptor with no signature.
+    DescriptorBare
+  deriving (Eq, Show)
+
+-- | A member to write: everything a case may need to set.
+data Member = Member
+  { memberName :: !ByteString,
+    memberBody :: !ByteString,
+    -- | The compression method written, 0 for stored or 8 for deflated;
+    -- the body is compressed to match when it is 8.
+    memberMethod :: !Word16,
+    memberTrailer :: !Trailer,
+    memberFlags :: !Word16,
+    memberExtra :: !ByteString,
+    -- | The mode the member's central directory entry gives, and its local
+    -- header's @xl@ extra field when 'memberModeInLocal' says so.
+    memberMode :: !(Maybe Word16),
+    memberModeInLocal :: !Bool,
+    -- | Sizes written as Zip64 does: the 32-bit fields hold the marker and
+    -- an extra field, or the descriptor, holds the eight-byte sizes.
+    memberZip64 :: !Bool,
+    -- | A checksum other than the body's, to write.
+    memberCrc :: !(Maybe Word32),
+    -- | The bytes after the data a descriptor is written for, or none.
+    memberPayload :: !(Maybe ByteString),
+    -- | The system the central directory entry says made the archive.
+    memberSystem :: !Word8,
+    -- | How the central directory entry gives the offset of the local header.
+    memberOffset :: !OffsetField,
+    -- | Extra field records written in the central directory entry only.
+    memberCentralExtra :: !ByteString
+  }
+
+-- | How a central directory entry gives where its local header is.
+data OffsetField
+  = -- | In its 32-bit field.
+    OffsetNarrow
+  | -- | In a Zip64 extra field, the 32-bit field holding the marker.
+    OffsetWide
+  | -- | In a Zip64 extra field, as the offset given and not the real one.
+    OffsetWideAt !Int
+
+member :: Word16 -> ByteString -> ByteString -> Member
+member method name body = Member name body method InHeader 0 BS.empty Nothing True False Nothing Nothing unixSystem OffsetNarrow BS.empty
+
+-- | The system byte of Unix, which the members are written as made by.
+unixSystem :: Word8
+unixSystem = 3
+
+-- | A member stored as it is.
+stored :: ByteString -> ByteString -> Member
+stored = member 0
+
+-- | A member deflated.
+deflated :: ByteString -> ByteString -> Member
+deflated = member 8
+
+-- | A directory member, whose name ends in a slash.
+directoryMember :: ByteString -> Member
+directoryMember name = stored (name <> "/") BS.empty
+
+-- | A member with the @xl@ extra field that gives it a Unix mode, which
+-- its central directory entry gives too.
+withMode :: Word16 -> Member -> Member
+withMode mode m = m {memberMode = Just mode}
+
+-- | A member whose mode only its central directory entry gives, as Git's
+-- @archive@ writes one.
+withCentralMode :: Word16 -> Member -> Member
+withCentralMode mode m = m {memberMode = Just mode, memberModeInLocal = False}
+
+littleEndian16 :: Word16 -> ByteString
+littleEndian16 = BL.toStrict . B.toLazyByteString . B.word16LE
+
+littleEndian32 :: Word32 -> ByteString
+littleEndian32 = BL.toStrict . B.toLazyByteString . B.word32LE
+
+littleEndian64 :: Int -> ByteString
+littleEndian64 = BL.toStrict . B.toLazyByteString . B.word64LE . fromIntegral
+
+-- | The bytes a member's data takes, compressed as its method says.
+payloadOf :: Member -> ByteString
+payloadOf m = case memberPayload m of
+  Just bytes -> bytes
+  Nothing
+    | memberMethod m == 8 -> BL.toStrict (Raw.compress (BL.fromStrict (memberBody m)))
+    | otherwise -> memberBody m
+
+-- | An extra field record: its id, then its body.
+record :: Word16 -> ByteString -> ByteString
+record ident body = littleEndian16 ident <> littleEndian16 (fromIntegral (BS.length body)) <> body
+
+-- | libarchive's @xl@ extra field giving a Unix mode: a bitmap of the
+-- version made by and the external attributes, then both, Unix's and the
+-- mode in the attributes' high half.
+attributesRecord :: Word16 -> ByteString
+attributesRecord mode = record 0x6c78 (BS.pack [0x05] <> littleEndian16 0x0314 <> littleEndian32 (fromIntegral mode `shiftL` 16))
+
+-- | The extra field a member is written with.
+extraOf :: Member -> ByteString
+extraOf m = memberExtra m <> modeRecord <> zip64Record
+  where
+    modeRecord = case memberMode m of
+      Just mode | memberModeInLocal m -> attributesRecord mode
+      _ -> BS.empty
+    zip64Record
+      | memberZip64 m && memberTrailer m == InHeader = record 0x0001 (littleEndian64 (BS.length (memberBody m)) <> littleEndian64 (BS.length (payloadOf m)))
+      | memberZip64 m = record 0x0001 (BS.replicate 16 0)
+      | otherwise = BS.empty
+
+-- | A member's local file header, data and descriptor.
+localEntry :: Member -> ByteString
+localEntry m =
+  BS.concat
+    [ "PK\x03\x04",
+      littleEndian16 20,
+      littleEndian16 flags,
+      littleEndian16 (memberMethod m),
+      littleEndian16 0,
+      littleEndian16 dosDate,
+      littleEndian32 (if inHeader then crc else 0),
+      sizeField (if inHeader then BS.length payload else 0),
+      sizeField (if inHeader then BS.length (memberBody m) else 0),
+      littleEndian16 (fromIntegral (BS.length (memberName m))),
+      littleEndian16 (fromIntegral (BS.length extra)),
+      memberName m,
+      extra,
+      payload,
+      descriptor
+    ]
+  where
+    inHeader = memberTrailer m == InHeader
+    payload = payloadOf m
+    extra = extraOf m
+    crc = fromMaybe (crc32 (memberBody m)) (memberCrc m)
+    flags = memberFlags m .|. (if inHeader then 0 else 8)
+    sizeField size
+      | memberZip64 m = littleEndian32 0xffffffff
+      | otherwise = littleEndian32 (fromIntegral size)
+    wide
+      | memberZip64 m = littleEndian64
+      | otherwise = littleEndian32 . fromIntegral
+    descriptor = case memberTrailer m of
+      InHeader -> BS.empty
+      DescriptorSigned -> "PK\x07\x08" <> descriptorFields
+      DescriptorBare -> descriptorFields
+    descriptorFields = littleEndian32 crc <> wide (BS.length payload) <> wide (BS.length (memberBody m))
+
+-- | A date, the first of January 1980, that every member is stamped with.
+dosDate :: Word16
+dosDate = 0x21
+
+-- | The central directory header of a member written at an offset.
+centralEntry :: Int -> Member -> ByteString
+centralEntry offset m =
+  BS.concat
+    [ "PK\x01\x02",
+      littleEndian16 (fromIntegral (memberSystem m) `shiftL` 8 .|. 20),
+      littleEndian16 20,
+      littleEndian16 (memberFlags m .|. (if memberTrailer m == InHeader then 0 else 8)),
+      littleEndian16 (memberMethod m),
+      littleEndian16 0,
+      littleEndian16 dosDate,
+      littleEndian32 (fromMaybe (crc32 (memberBody m)) (memberCrc m)),
+      littleEndian32 (fromIntegral (BS.length (payloadOf m))),
+      littleEndian32 (fromIntegral (BS.length (memberBody m))),
+      littleEndian16 (fromIntegral (BS.length (memberName m))),
+      littleEndian16 (fromIntegral (BS.length extra)),
+      littleEndian16 0,
+      littleEndian16 0,
+      littleEndian16 0,
+      littleEndian32 (fromIntegral (fromMaybe 0o100644 (memberMode m)) `shiftL` 16),
+      littleEndian32 offsetField,
+      memberName m,
+      extra
+    ]
+  where
+    extra = offsetExtra <> memberCentralExtra m
+    (offsetField, offsetExtra) = case memberOffset m of
+      OffsetNarrow -> (fromIntegral offset, BS.empty)
+      OffsetWide -> (0xffffffff, record 0x0001 (littleEndian64 offset))
+      OffsetWideAt given -> (0xffffffff, record 0x0001 (littleEndian64 given))
+
+-- | How an archive's central directory and end are written.
+data Ending
+  = -- | The directory in the order of the members, and the ordinary end
+    -- record.
+    Ordinary
+  | -- | The directory in the opposite order.
+    Reversed
+  | -- | A Zip64 end record and its locator, and an ordinary end record
+    -- whose fields hold the markers that say to read those.
+    Wide
+  | -- | The ordinary end record, with a comment of the bytes given after
+    -- it.
+    Commented !Int
+
+-- | A zip archive of the members, in order, with its central directory
+-- and end record, so another reader takes it for a zip too.
+zipOf :: [Member] -> ByteString
+zipOf = zipEnding Ordinary
+
+-- | What Git's @archive@ writes for a directory @pkg@ holding a file, an
+-- executable and a link to the file: every mode in the central directory
+-- only.
+gitArchive :: ByteString
+gitArchive =
+  zipOf
+    [ withCentralMode 0o040755 (directoryMember "pkg"),
+      withCentralMode 0o100644 (deflated "pkg/a.txt" "alpha alpha alpha alpha"),
+      withCentralMode 0o100755 (stored "pkg/run" "#!/bin/sh\n"),
+      withCentralMode 0o120777 (stored "pkg/link" "a.txt")
+    ]
+
+-- | A zip archive of the members with the ending given.
+zipEnding :: Ending -> [Member] -> ByteString
+zipEnding ending members = BS.concat (locals ++ [central, end])
+  where
+    locals = map localEntry members
+    offsets = scanl (+) 0 (map BS.length locals)
+    entries = zipWith centralEntry offsets members
+    central = BS.concat (case ending of Reversed -> reverse entries; _ -> entries)
+    count = fromIntegral (length members)
+    directoryOffset = sum (map BS.length locals)
+    comment = case ending of
+      Commented size -> BS.replicate size 0x2e
+      _ -> BS.empty
+    endRecord entriesField sizeField offsetField =
+      BS.concat
+        [ "PK\x05\x06",
+          littleEndian16 0,
+          littleEndian16 0,
+          littleEndian16 entriesField,
+          littleEndian16 entriesField,
+          littleEndian32 sizeField,
+          littleEndian32 offsetField,
+          littleEndian16 (fromIntegral (BS.length comment)),
+          comment
+        ]
+    -- The Zip64 record's fixed fields, then the locator that points at it.
+    wideRecord =
+      BS.concat
+        [ "PK\x06\x06",
+          littleEndian64 44,
+          littleEndian16 0x0314,
+          littleEndian16 45,
+          littleEndian32 0,
+          littleEndian32 0,
+          littleEndian64 (length members),
+          littleEndian64 (length members),
+          littleEndian64 (BS.length central),
+          littleEndian64 directoryOffset
+        ]
+    locator = BS.concat ["PK\x06\x07", littleEndian32 0, littleEndian64 (directoryOffset + BS.length central), littleEndian32 1]
+    end = case ending of
+      Wide -> wideRecord <> locator <> endRecord 0xffff 0xffffffff 0xffffffff
+      _ -> endRecord count (fromIntegral (BS.length central)) (fromIntegral directoryOffset)
+
+-- ---------------------------------------------------------------------------
+-- Reading an archive in memory
+-- ---------------------------------------------------------------------------
+
+-- | A pull source that gives the chunks in order, then the end.
+chunkSource :: [ByteString] -> IO (IO ByteString)
+chunkSource chunks = do
+  remaining <- newIORef chunks
+  pure $ atomicModifyIORef' remaining $ \case
+    chunk : rest -> (rest, chunk)
+    [] -> ([], BS.empty)
+
+-- | Keep a file's contents as they are, as the blob of a tree of bytes.
+holdContents :: Int -> Int64 -> TarEntry -> IO (ZipBody IO) -> IO (Either FetchFailure (ByteString, IO (ZipStep IO)))
+holdContents _ _ _ start = do
+  held <- newIORef []
+  written <- drainZip (\bytes -> Right <$> modifyIORef' held (bytes :)) start
+  contents <- BS.concat . reverse <$> readIORef held
+  pure (fmap (\(_, next) -> (contents, next)) written)
+
+-- | Read an archive fed in the chunks given, as a stream, each file's
+-- contents kept as its blob, and make the tree as the finish says.
+readChunks :: Finish ByteString -> [ByteString] -> IO ([Text], Either FetchFailure (Tree ByteString))
+readChunks finish chunks = do
+  pull <- chunkSource chunks
+  readZipArchive (Unpacking OpenedStream finish Unbounded (const 0)) holdContents (zipReader rawInflate pull)
+
+-- | Read an archive through the seeking reader, as an archive in a file is
+-- read, with the bytes served in pieces of the size given.  Nothing is the
+-- reader not taking the archive, which is then read as a stream.
+readSeeking :: Int -> Finish ByteString -> ByteString -> IO (Maybe ([Text], Either FetchFailure (Tree ByteString)))
+readSeeking = readSeekingAs ReadLikeLibarchive Nothing Unbounded
+
+-- | 'readSeeking' as the reading given reads, with the limit of entries the
+-- reader holds of the directory, and the consumer held to an allowance.
+readSeekingAs :: Reading -> Maybe Int -> Allowance -> Int -> Finish ByteString -> ByteString -> IO (Maybe ([Text], Either FetchFailure (Tree ByteString)))
+readSeekingAs reading limit allowance piece finish bytes = do
+  started <- seekableZip reading limit rawInflate (Random (fromIntegral (BS.length bytes)) open)
+  traverse (readZipArchive (Unpacking OpenedFile finish allowance (const 0)) holdContents) started
+  where
+    open offset = chunkSource (chunkedBy [piece] (BS.drop (fromIntegral offset) bytes))
+
+-- | The seeking reader over an archive whose medium fails the read of any
+-- offset at or past the archive's end, as a seek there may fail on a disk.
+guardedTree :: ByteString -> IO (Either Text (Tree ByteString))
+guardedTree bytes = do
+  started <- seekableZip ReadLikeLibarchive Nothing rawInflate (Random size open)
+  maybe (pure (Left "not taken")) (fmap (either (Left . fetchMessage) Right . snd) . readZipArchive (Unpacking OpenedFile sinkedTree Unbounded (const 0)) holdContents) started
+  where
+    size = fromIntegral (BS.length bytes)
+    open offset
+      | offset >= size = ioError (userError "opened an offset past the archive's end")
+      | otherwise = chunkSource (chunkedBy [seekingPiece] (BS.drop (fromIntegral offset) bytes))
+
+-- | The warnings and the tree the seeking reader gives of an archive.
+seekingWarned :: ByteString -> IO (Maybe ([Text], Either Text (Tree ByteString)))
+seekingWarned bytes = fmap (fmap (either (Left . fetchMessage) Right)) <$> readSeeking seekingPiece sinkedTree bytes
+
+-- | The tree the seeking reader makes of an archive as the reading given
+-- reads it, or why it is refused, or that it does not take the archive.
+seekingTreeAs :: Reading -> ByteString -> IO (Either Text (Tree ByteString))
+seekingTreeAs reading bytes =
+  maybe (Left "not taken") (either (Left . fetchMessage) Right . snd) <$> readSeekingAs reading Nothing Unbounded seekingPiece sinkedTree bytes
+
+-- | The bytes the live heap holds after a collection frees all that
+-- nothing refers to.
+liveHeapBytes :: IO Word64
+liveHeapBytes = do
+  performMajorGC
+  gcdetails_live_bytes . gc <$> getRTSStats
+
+-- | The most the live heap rose above its size at the start while the
+-- archive's one file came through the streaming reader, sampled each time
+-- 'heapSampleBytes' more of the file's contents had come, with the file's
+-- size.
+heapRiseStreaming :: ByteString -> IO (Either Text (Word64, Int))
+heapRiseStreaming archive = do
+  baseline <- liveHeapBytes
+  pull <- chunkSource (chunkedBy [heapStreamPiece] archive)
+  zipReader rawInflate pull >>= \case
+    ZipFile _ start -> start >>= go baseline 0 0
+    _ -> pure (Left "the archive's first entry is not a file")
+  where
+    go baseline !total !peak = \case
+      ZipChunk chunk next -> do
+        let size = total + BS.length chunk
+        sampled <- if size `div` heapSampleBytes > total `div` heapSampleBytes then Just <$> liveHeapBytes else pure Nothing
+        next >>= go baseline size (maybe peak (\live -> max peak (if live > baseline then live - baseline else 0)) sampled)
+      ZipEnd _ -> pure (Right (peak, total))
+      ZipBodyFail failure -> pure (Left (T.pack (show failure)))
+
+-- | An archive that lists one member a number of times, each listing at
+-- its own local header, and where its central directory starts.  The
+-- directory's headers carry the extra field given.
+relisted :: Int -> ByteString -> (ByteString, Int)
+relisted count centralExtra = archive `seq` (archive, directoryStart)
+  where
+    archive = BS.concat (locals ++ [central, endRecordOf count (BS.length central) directoryStart])
+    listed = (stored (BS.replicate relistedNameBytes 0x61) "x") {memberCentralExtra = centralExtra}
+    locals = replicate count (localEntry listed)
+    directoryStart = sum (map BS.length locals)
+    central = BS.concat (zipWith centralEntry (scanl (+) 0 (map BS.length locals)) (replicate count listed))
+
+-- | How many times 'relisted' lists its member: more than a few chunks of
+-- directory, and fewer than an end record's 16-bit count holds.
+relistedCount :: Int
+relistedCount = 60000
+
+-- | The length of the name of the member 'relisted' lists.
+relistedNameBytes :: Int
+relistedNameBytes = 100
+
+-- | The size of the chunks the directory is read in when the heap is
+-- measured.
+directoryPiece :: Int
+directoryPiece = 262144
+
+-- | Which chunk of the directory the heap is measured at: most of the way
+-- through it, with chunks still to come, so that whatever the reader keeps
+-- of the headers it has passed has added up.
+directorySampleChunk :: Int
+directorySampleChunk = 30
+
+-- | The heap's rise above its size at the start, at the moment the seeking
+-- reader asks for a chunk of the central directory, under the limit of
+-- entries given, as the archive, whose directory starts where the offset
+-- says, is read through.  Nothing when the directory has not so many chunks.
+heapRiseInDirectory :: Maybe Int -> (ByteString, Int) -> IO (Maybe Word64)
+heapRiseInDirectory limit (archive, directoryAt) = do
+  baseline <- liveHeapBytes
+  risen <- newIORef Nothing
+  pulls <- newIORef (0 :: Int)
+  let open offset = do
+        source <- chunkSource (chunkedBy [directoryPiece] (BS.drop (fromIntegral offset) archive))
+        pure $
+          if fromIntegral offset == directoryAt
+            then do
+              count <- atomicModifyIORef' pulls (\seen -> (seen + 1, seen + 1))
+              when (count == directorySampleChunk) $ do
+                live <- liveHeapBytes
+                writeIORef risen (Just (if live > baseline then live - baseline else 0))
+              source
+            else source
+  started <- seekableZip ReadLikeLibarchive limit rawInflate (Random (fromIntegral (BS.length archive)) open)
+  void (maybe (pure ([], Right (TreeDirectory Map.empty))) (readZipArchive (Unpacking OpenedFile sinkedTree Unbounded (const 0)) holdContents) started)
+  readIORef risen
+
+-- | A mebibyte.
+mebibyte :: Int
+mebibyte = 1024 * 1024
+
+-- | How many bytes of a file's contents come between samples of the heap.
+heapSampleBytes :: Int
+heapSampleBytes = 16 * mebibyte
+
+-- | The size of the chunks an archive is streamed in when the heap is measured.
+heapStreamPiece :: Int
+heapStreamPiece = 65536
+
+-- | The most the heap may rise, over a file of tens of megabytes, while the
+-- reader streams it: far under the file's size, since the reader holds
+-- none of what it has passed.
+heapRiseLimit :: Word64
+heapRiseLimit = fromIntegral (8 * mebibyte)
+
+-- | The most the heap may rise, most of the way through a directory of tens
+-- of thousands of headers read under a limit of two entries: the headers
+-- passed are not kept, in whole or as unevaluated work.
+heapDirectoryLimit :: Word64
+heapDirectoryLimit = fromIntegral (4 * mebibyte)
+
+-- | The most the heap may rise for the Unicode path fields of a central
+-- directory's headers, which are a few bytes each and name nothing, where
+-- keeping the chunks they were read from would cost most of a directory.
+heapUnicodeLimit :: Word64
+heapUnicodeLimit = fromIntegral mebibyte
+
+-- | Run a test of the heap, which fails when the runtime keeps no statistics.
+measuringHeap :: IO TestResult -> IO TestResult
+measuringHeap test = do
+  enabled <- getRTSStatsEnabled
+  if enabled then test else pure (Fail "the runtime's statistics are off, which the suite's -T turns on")
+
+-- | Stream a file of zeros of the size given, which the member maker writes
+-- with its sizes after its data, and say whether the heap stayed under
+-- 'heapRiseLimit'.  A reader that kept what it passed would hold a file's
+-- worth.
+heapCase :: Text -> Int -> (ByteString -> ByteString -> Member) -> IO TestResult
+heapCase label size makeMember = measuringHeap $ do
+  archive <- evaluate (zipOf [(makeMember "z" (BS.replicate size 0)) {memberTrailer = DescriptorSigned}])
+  outcome <- heapRiseStreaming archive
+  pure $ case outcome of
+    Left failure -> Fail (label <> ": " <> failure)
+    Right (rise, total) -> assertEqual (label <> ": the heap rose by " <> T.pack (show rise) <> " bytes") (size, True) (total, rise <= heapRiseLimit)
+
+-- | The tree an archive's entries make, or why they are refused.
+treeOf :: ByteString -> IO (Either Text (Tree ByteString))
+treeOf bytes = either (Left . fetchMessage) Right . snd <$> readChunks sinkedTree [bytes]
+
+-- | The tree the seeking reader makes of an archive's entries, or why it is
+-- refused, or that it does not take the archive.
+seekingTree :: ByteString -> IO (Either Text (Tree ByteString))
+seekingTree bytes =
+  maybe (Left "not taken") (either (Left . fetchMessage) Right . snd) <$> readSeeking seekingPiece sinkedTree bytes
+
+-- | The bytes the seeking reader is served at a time, few enough that
+-- every header and record is read across pieces.
+seekingPiece :: Int
+seekingPiece = 7
+
+-- | A directory of entries.
+dir :: [(ByteString, Tree blob)] -> Tree blob
+dir = TreeDirectory . Map.fromList
+
+plain :: ByteString -> Tree ByteString
+plain = TreeFile False
+
+-- | The tree the members make.
+treeOfMembers :: [Member] -> IO (Either Text (Tree ByteString))
+treeOfMembers = treeOf . zipOf
+
+-- | Whether the members are refused with a message that starts as given.
+refusedStarting :: Text -> [Member] -> IO TestResult
+refusedStarting prefix members = do
+  outcome <- treeOfMembers members
+  pure $ case outcome of
+    Left message | prefix `T.isPrefixOf` message -> Pass
+    other -> Fail ("expected a refusal starting " <> T.pack (show prefix) <> ", got " <> T.pack (show other))
+
+-- | The names a tree's top directory holds.
+namesOf :: Tree blob -> [ByteString]
+namesOf tree = case tree of
+  TreeDirectory entries -> Map.keys entries
+  _ -> []
+
+-- | A tree with each blob read back from the directory the unpacking wrote
+-- them to.
+readBlobs :: FilePath -> Tree Blob -> IO (Tree ByteString)
+readBlobs scratch tree = case tree of
+  TreeFile isExecutable blob -> TreeFile isExecutable <$> BS.readFile (blobFile scratch blob)
+  TreeSymlink target -> pure (TreeSymlink target)
+  TreeDirectory entries -> TreeDirectory <$> traverse (readBlobs scratch) entries
+
+-- | The archive cut into chunks of the sizes given, in turn.
+chunkedBy :: [Int] -> ByteString -> [ByteString]
+chunkedBy sizes = go (cycle sizes)
+  where
+    go sizesLeft remaining
+      | BS.null remaining = []
+      | otherwise = case sizesLeft of
+          size : more -> BS.take size remaining : go more (BS.drop size remaining)
+          [] -> [remaining]
+
+-- | The offsets of an archive's central directory headers, in order.
+centralHeaders :: ByteString -> [Int]
+centralHeaders archive = go 0
+  where
+    go from =
+      let (before, rest) = BS.breakSubstring "PK\x01\x02" (BS.drop from archive)
+       in if BS.null rest then [] else from + BS.length before : go (from + BS.length before + 1)
+
+-- | The archive with bytes written over it from an offset.
+patched :: Int -> ByteString -> ByteString -> ByteString
+patched offset new archive = BS.take offset archive <> new <> BS.drop (offset + BS.length new) archive
+
+-- | The archive with bytes written over a field of its n-th central
+-- directory header, counting from none.
+patchedEntry :: Int -> Int -> ByteString -> ByteString -> ByteString
+patchedEntry n field new archive = case drop n (centralHeaders archive) of
+  start : _ -> patched (start + field) new archive
+  [] -> archive
+
+-- | An end record for a directory of the entries, of the size, at the
+-- offset.
+endRecordOf :: Int -> Int -> Int -> ByteString
+endRecordOf entries size offset =
+  BS.concat ["PK\x05\x06", littleEndian16 0, littleEndian16 0, littleEndian16 (fromIntegral entries), littleEndian16 (fromIntegral entries), littleEndian32 (fromIntegral size), littleEndian32 (fromIntegral offset), littleEndian16 0]
+
+-- | The extra field Info-ZIP writes for a path in UTF-8: the version, the
+-- checksum of the path in the header, and the path.
+unicodePathField :: ByteString -> ByteString -> ByteString
+unicodePathField headerPath path = record 0x7075 (BS.singleton 1 <> littleEndian32 (crc32 headerPath) <> path)
+
+-- | Whether a piece of bytes lies inside the memory of a buffer, as a slice
+-- of it does.
+within :: ByteString -> ByteString -> Bool
+within buffer piece = not (BS.null piece) && start >= first && start < first + BS.length buffer
+  where
+    first = address buffer
+    start = address piece
+    address bytes = let (pointer, offset, _) = BSI.toForeignPtr bytes in unsafeForeignPtrToPtr pointer `plusPtr` offset `minusPtr` nullPtr
+
+-- | Every name, and every link's target, in a tree.
+namesAndTargets :: Tree blob -> [ByteString]
+namesAndTargets tree = case tree of
+  TreeDirectory entries -> concat [name : namesAndTargets sub | (name, sub) <- Map.toList entries]
+  TreeSymlink target -> [target]
+  TreeFile _ _ -> []
+
+-- ---------------------------------------------------------------------------
+-- The reader
+-- ---------------------------------------------------------------------------
+
+-- | Read the entries of zip archives, and refuse what libarchive's streaming
+-- reader refuses, in its words.
+testZipReader :: IO [Bool]
+testZipReader = do
+  putStrLn "fetch/zip-reader"
+  let sample = zipOf [directoryMember "pkg", deflated "pkg/a.txt" "alpha alpha alpha alpha", stored "pkg/sub/b.txt" "beta"]
+      sampleTree = dir [("a.txt", plain "alpha alpha alpha alpha"), ("sub", dir [("b.txt", plain "beta")])]
+      truncatedHeader = "cannot get archive member name: Truncated ZIP file header"
+      body = "twelve bytes"
+      -- A descriptor's signature, and fields that are no entry's checksum and sizes.
+      falseDescriptor = "PK\x07\x08" <> BS.replicate 20 0x2a
+      deflatedBody = BL.toStrict (Raw.compress (BL.fromStrict body))
+      mixed =
+        zipOf
+          [ directoryMember "pkg",
+            deflated "pkg/a" "first first first",
+            (deflated "pkg/b" "second second") {memberTrailer = DescriptorSigned},
+            (deflated "pkg/c" "third third") {memberTrailer = DescriptorBare},
+            stored "pkg/d" "fourth",
+            (stored "pkg/e" ("fifth" <> falseDescriptor <> "PK")) {memberTrailer = DescriptorSigned}
+          ]
+      mixedTree =
+        dir
+          [ ( "pkg",
+              dir
+                [ ("a", plain "first first first"),
+                  ("b", plain "second second"),
+                  ("c", plain "third third"),
+                  ("d", plain "fourth"),
+                  ("e", plain ("fifth" <> falseDescriptor <> "PK"))
+                ]
+            )
+          ]
+      gitSeeked = dir [("pkg", dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", TreeSymlink "a.txt"), ("run", TreeFile True "#!/bin/sh\n")])]
+      gitStreamed = dir [("pkg", dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", plain "a.txt"), ("run", plain "#!/bin/sh\n")])]
+  mixedOnce <- treeOf mixed
+  everyNameCopied <-
+    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+      QC.forAll (QC.listOf1 (QC.listOf1 (QC.elements ['a' .. 'z']))) $ \names ->
+        QC.ioProperty $ do
+          let archive = zipOf [stored (BC.pack name) "x" | name <- names]
+              holdsNone = either (const False) (not . any (within archive) . namesAndTargets)
+          (_, streamed) <- readChunks sinkedTree [archive]
+          seeked <- readSeeking (BS.length archive) sinkedTree archive
+          pure (holdsNone streamed && maybe False (holdsNone . snd) seeked)
+  everyLimitKept <-
+    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+      QC.forAll (QC.listOf (QC.choose (0, 20))) $ \offsets ->
+        QC.forAll (QC.choose (0, 6)) $ \limit ->
+          let held bound = foldl' (\acc (index, offset) -> retainEntry bound offset (index :: Int) acc) Map.empty (zip [0 ..] offsets)
+           in Map.toAscList (held (Just limit)) == take (limit + 1) (Map.toAscList (held Nothing))
+  everyPieceChecksummed <-
+    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+      QC.forAll (QC.listOf (QC.choose (0, 255))) $ \bytes ->
+        QC.forAll (QC.choose (0, 70)) $ \piece -> crc32In piece (BS.pack bytes) == crc32 (BS.pack bytes)
+  everyChunking <-
+    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+      QC.forAll (QC.listOf1 (QC.choose (1, 40))) $ \sizes ->
+        QC.ioProperty $ do
+          (_, split) <- readChunks sinkedTree (chunkedBy sizes mixed)
+          pure (either (Left . fetchMessage) Right split == mixedOnce)
+  everyPiece <-
+    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+      QC.forAll (QC.choose (1, 200)) $ \piece ->
+        QC.ioProperty $ do
+          seeked <- readSeeking piece sinkedTree mixed
+          pure (fmap (either (Left . fetchMessage) Right . snd) seeked == Just mixedOnce)
+  sequence
+    [ runTestM "a zip's files and directories unpack, stored and deflated alike" $
+        assertEqual "tree" (Right (dir [("pkg", sampleTree)])) <$> treeOf sample,
+      runTestM "a header with no attributes gives a regular file that is not executable" $
+        assertEqual "tree" (Right (dir [("f", plain "x")])) <$> treeOfMembers [stored "f" "x"],
+      runTestM "the xl field gives a file its mode and a link its target" $
+        assertEqual "tree" (Right (dir [("run", TreeFile True "#!"), ("data", plain "d"), ("l", TreeSymlink "data")]))
+          <$> treeOfMembers [withMode 0o100755 (stored "run" "#!"), withMode 0o100644 (stored "data" "d"), withMode 0o120777 (stored "l" "data")],
+      runTestM "a name ending in a slash is a directory whatever its mode says" $
+        assertEqual "tree" (Right (dir [("d", dir [])])) <$> treeOfMembers [withMode 0o100644 (stored "d/" BS.empty)],
+      runTestM "a name of backslashes alone is read with slashes, and one with a slash is not" $
+        assertEqual "tree" (Right (dir [("pkg", dir [("a", plain "1")]), ("x", dir [("y\\z", plain "2")])]))
+          <$> treeOfMembers [stored "pkg\\a" "1", stored "x/y\\z" "2"],
+      runTestM "an entry that names a parent directory or the root stays inside the tree" $
+        assertEqual "tree" (Right (dir [("abs", dir [("x", plain "q")]), ("etc", dir [("passwd", plain "p")])]))
+          <$> treeOfMembers [stored "../../etc/passwd" "p", stored "/abs/x" "q"],
+      runTestM "an entry that replaces the root with a file is refused" $
+        assertEqual "refusal" (Left "the archive's root is not a directory") <$> treeOfMembers [stored "." "x"],
+      runTestM "an archive with no entries is an empty directory" $
+        assertEqual "tree" (Right (dir [])) <$> treeOfMembers [],
+      runTestM "bytes between entries are passed over" $
+        assertEqual "tree" (Right (dir [("a", plain "1"), ("b", plain "2")]))
+          <$> treeOf (BS.concat [localEntry (stored "a" "1"), "junk PK\x03 more junk", localEntry (stored "b" "2"), "PK\x01\x02rest"]),
+      runTestM "the central directory ends the entries, so what follows it is not read" $
+        assertEqual "tree" (Right (dir [("a", plain "1")])) <$> treeOf (zipOf [stored "a" "1"] <> localEntry (stored "late" "2")),
+      runTestM "a deflated entry whose sizes follow its data is read, with the descriptor's signature or without it" $ do
+        signed <- treeOfMembers [(deflated "f" "contents contents") {memberTrailer = DescriptorSigned}, stored "g" "after"]
+        bare <- treeOfMembers [(deflated "f" "contents contents") {memberTrailer = DescriptorBare}, stored "g" "after"]
+        let expected = Right (dir [("f", plain "contents contents"), ("g", plain "after")])
+        pure (assertEqual "signed" expected signed `andThen` assertEqual "bare" expected bare),
+      runTestM "a stored entry whose sizes follow its data ends at the signature followed by its checksum, whatever else it holds" $ do
+        let tricky = "fifth" <> falseDescriptor <> "PK"
+        outcome <- treeOfMembers [(stored "f" "abc") {memberTrailer = DescriptorSigned}, (stored "e" "") {memberTrailer = DescriptorSigned}, (stored "t" tricky) {memberTrailer = DescriptorSigned}, stored "g" "after"]
+        pure (assertEqual "tree" (Right (dir [("f", plain "abc"), ("e", plain ""), ("t", plain tricky), ("g", plain "after")])) outcome),
+      runTestM "a stored entry whose sizes follow its data, and whose descriptor has no signature, is not found, and the archive is cut short" $
+        assertEqual "refusal" (Left "cannot read file from tarball: Truncated ZIP file data")
+          <$> treeOfMembers [(stored "f" "abc") {memberTrailer = DescriptorBare}],
+      runTestM "a Zip64 entry's sizes come from its extra field, or from a descriptor of eight-byte sizes" $ do
+        inHeader <- treeOfMembers [(deflated "f" "wide wide wide") {memberZip64 = True}]
+        descriptor <- treeOfMembers [(deflated "f" "wide wide wide") {memberZip64 = True, memberTrailer = DescriptorSigned}]
+        let expected = Right (dir [("f", plain "wide wide wide")])
+        pure (assertEqual "extra" expected inHeader `andThen` assertEqual "descriptor" expected descriptor),
+      runTest "every chunking of an archive reads the same" $
+        if QC.isSuccess everyChunking then Pass else Fail (T.pack (QC.output everyChunking)),
+      runTestM "the entries of a mixed archive are the ones written" $
+        pure (assertEqual "tree" (Right mixedTree) mixedOnce),
+      runTest "the seeking reader reads an archive the same as the stream does, whatever the size of its reads" $
+        if QC.isSuccess everyPiece then Pass else Fail (T.pack (QC.output everyPiece)),
+      runTestM "a checksum that is not the contents' is refused with both" $
+        assertEqual "refusal" (Left ("cannot read file from tarball: ZIP bad CRC: 0x" <> T.pack (showHex (crc32 body) "") <> " should be 0xdeadbeef"))
+          <$> treeOfMembers [(deflated "f" body) {memberCrc = Just 0xdeadbeef}],
+      runTestM "a compressed size that is not the stream's is refused" $
+        refusedStarting "cannot read file from tarball: ZIP compressed data is wrong size" [(deflated "f" body) {memberPayload = Just (deflatedBody <> "extra")}],
+      runTestM "a file that gives more bytes than its header declares is refused" $ do
+        let entry = localEntry (deflated "f" "0123456789")
+            declaringThree = BS.take 22 entry <> littleEndian32 3 <> BS.drop 26 entry
+        outcome <- treeOf declaringThree
+        pure $ case outcome of
+          Left message | "larger than the declared entry size (read at least 10, expected 3)" `T.isInfixOf` message -> Pass
+          other -> Fail ("expected the oversize refusal, got " <> T.pack (show other)),
+      runTestM "a deflate stream cut short is refused with zlib's code for a buffer that cannot go on" $
+        assertEqual "refusal" (Left "cannot read file from tarball: ZIP decompression failed (-5)")
+          <$> treeOfMembers [(deflated "f" body) {memberPayload = Just (BS.take 4 deflatedBody)}],
+      runTestM "a deflate stream that is not one is refused with zlib's code for bad data" $
+        assertEqual "refusal" (Left "cannot read file from tarball: ZIP decompression failed (-3)")
+          <$> treeOfMembers [(deflated "f" "x") {memberPayload = Just (BS.replicate 12 0xff)}],
+      runTestM "a deflated entry cut off by the end of the archive is refused as a stream that cannot go on" $
+        assertEqual "refusal" (Left "cannot read file from tarball: ZIP decompression failed (-5)")
+          <$> treeOf (BS.take 40 (localEntry (deflated "f" body))),
+      runTestM "an archive cut inside a header, a name or an extra field is refused" $ do
+        let entry = localEntry ((stored "name" "x") {memberExtra = record 0x9999 "data"})
+        inFixed <- treeOf (BS.take 20 entry)
+        inName <- treeOf (BS.take 32 entry)
+        inExtra <- treeOf (BS.take 38 entry)
+        pure
+          ( assertEqual "header" (Left truncatedHeader) inFixed
+              `andThen` assertEqual "name" (Left truncatedHeader) inName
+              `andThen` assertEqual "extra" (Left "failed to extract archive (Truncated ZIP file header)") inExtra
+          ),
+      runTestM "an extra field that runs past its bytes is refused" $
+        assertEqual "refusal" (Left "failed to extract archive (Extra data overflow: Need 99 bytes but only found 0 bytes)")
+          <$> treeOfMembers [(stored "f" "x") {memberExtra = littleEndian16 0x9999 <> littleEndian16 99}],
+      runTestM "an encrypted entry is refused as libarchive refuses one it has no passphrase for" $
+        assertEqual "refusal" (Left "cannot read file from tarball: Passphrase required for this entry") <$> treeOfMembers [(stored "f" "x") {memberFlags = 1}],
+      runTestM "an entry another method compresses is refused, naming the method" $
+        assertEqual "refusal" (Left "cannot read file from tarball: Unsupported ZIP compression method (12: bzip)") <$> treeOfMembers [(stored "f" "x") {memberMethod = 12}],
+      runTestM "a link with a target over sixty-four kibibytes is refused" $
+        assertEqual "refusal" (Left "failed to extract archive (Zip file with oversized link entry)")
+          <$> treeOfMembers [withMode 0o120777 (stored "l" (BS.replicate 70000 0x61))],
+      runTestM "a deflated link's target is inflated" $
+        assertEqual "tree" (Right (dir [("l", TreeSymlink "target/target/target")])) <$> treeOfMembers [withMode 0o120777 (deflated "l" "target/target/target")],
+      runTestM "a mode only the central directory gives is kept by the seeking reader and lost by the streaming one" $ do
+        streamed <- treeOf gitArchive
+        seeked <- seekingTree gitArchive
+        pure (assertEqual "streamed" (Right gitStreamed) streamed `andThen` assertEqual "seeked" (Right gitSeeked) seeked),
+      runTestM "the seeking reader reads entries in the order of their local headers, whatever order the directory lists them in" $
+        assertEqual "tree" (Right (dir [("f", plain "second")])) <$> seekingTree (zipEnding Reversed [stored "f" "first", stored "f" "second"]),
+      runTestM "a Zip64 end record is read through its locator" $
+        assertEqual "tree" (Right (dir [("pkg", sampleTree)])) <$> seekingTree (zipEnding Wide [directoryMember "pkg", deflated "pkg/a.txt" "alpha alpha alpha alpha", stored "pkg/sub/b.txt" "beta"]),
+      runTestM "an archive after a prefix is read from where its directory is" $
+        assertEqual "tree" (Right (dir [("pkg", sampleTree)])) <$> seekingTree ("a self-extracting stub, PK and all" <> sample),
+      runTestM "the seeking reader ends a stored entry by the size its directory gives, which the stream cannot do for a descriptor with no signature" $ do
+        let members = [(stored "f" "abc") {memberTrailer = DescriptorBare}, stored "g" "after"]
+        seeked <- seekingTree (zipOf members)
+        pure (assertEqual "tree" (Right (dir [("f", plain "abc"), ("g", plain "after")])) seeked),
+      runTestM "an archive with no end record is no archive the seeking reader takes" $
+        assertEqual "tree" (Left "not taken") <$> seekingTree (BS.take 60 sample),
+      runTestM "a name ends at its first NUL, and so does a link's target" $ do
+        let members = [stored "a\0junk" "x", withMode 0o120777 (stored "l" "tar\0get")]
+            expected = Right (dir [("a", plain "x"), ("l", TreeSymlink "tar")])
+        streamed <- treeOfMembers members
+        seeked <- seekingTree (zipOf members)
+        pure (assertEqual "streamed" expected streamed `andThen` assertEqual "seeked" expected seeked),
+      runTestM "an entry with no compressed bytes and its sizes in its header ends at the header, whatever checksum it holds" $ do
+        let members = [(stored "f" "") {memberCrc = Just 0xdeadbeef}]
+            expected = Right (dir [("f", plain "")])
+        streamed <- treeOfMembers members
+        seeked <- seekingTree (zipOf members)
+        pure (assertEqual "streamed" expected streamed `andThen` assertEqual "seeked" expected seeked),
+      runTestM "a data descriptor that is not the entry's is refused with the checksum it holds" $
+        assertEqual "refusal" (Left ("cannot read file from tarball: ZIP bad CRC: 0x" <> T.pack (showHex (crc32 body) "") <> " should be 0xdeadbeef"))
+          <$> treeOfMembers [(deflated "f" body) {memberTrailer = DescriptorSigned, memberCrc = Just 0xdeadbeef}],
+      runTestM "a size the header declares binds an entry whose sizes follow its data" $ do
+        let entry = localEntry ((deflated "f" "0123456789") {memberTrailer = DescriptorSigned})
+            declaringThree = BS.take 22 entry <> littleEndian32 3 <> BS.drop 26 entry
+        outcome <- treeOf declaringThree
+        pure $ case outcome of
+          Left message | "larger than the declared entry size (read at least 10, expected 3)" `T.isInfixOf` message -> Pass
+          other -> Fail ("expected the oversize refusal, got " <> T.pack (show other)),
+      runTest "an archive is told by its first signature" $
+        assertEqual "bids" [True, True, True, False, False] (map startsZip ["PK\x03\x04x", "PK\x05\x06", "PK\x01\x02", "PK\x09\x09", "tar"]),
+      -- A Windows file URL may hold its drive where a host goes, which
+      -- the URL parser refuses, so the file it names is judged by name.
+      runTest "a download is a zip by its URL's last path segment, or by the name of the file a file URL names" $
+        let remote = isZipDownload . RemoteUrl
+            local = isZipDownload . LocalFile
+            onWindows url = either (const False) (local . T.unpack) <$> fileUrlPath windowsStoreDir url
+         in assertEqual "remote" [True, True, False, False] (map remote ["https://h/a/B.ZIP", "https://h/a.zip?x=1", "https://h/a.zip/", "https://h/a.tar.gz"])
+              `andThen` assertEqual "local" [True, False] (map local ["/d/Shout.ZIP", "/d/git"])
+              `andThen` assertEqual "drive" (Just True) (onWindows "file://C:/d/git.zip"),
+      runTest "the checksum is zip's and zlib's" $
+        assertEqual "crc" (0xcbf43926, 0) (crc32 "123456789", crc32 BS.empty),
+      runTestM "an unpacked zip's top-level directory is the root unless the tree is kept whole" $
+        withScratch "nova-nix-test-zip-unpack" $ \scratch -> do
+          stripped <- unpackStream scratch sample
+          whole <- unpackFromFile (unpackDirectory Unbounded) scratch sample
+          contents <- traverse (readBlobs scratch) stripped
+          pure
+            ( assertEqual "stripped" (Right sampleTree) contents
+                `andThen` assertEqual "whole" (Right ["pkg"]) (namesOf <$> whole)
+            ),
+      runTestM "a git directory is refused when the root is dereferenced and kept when the tree is whole" $
+        withScratch "nova-nix-test-zip-git" $ \scratch -> do
+          let archive = zipOf [directoryMember "pkg", directoryMember "pkg/.git", stored "pkg/.git/config" "c"]
+          dereferenced <- unpackStream scratch archive
+          whole <- unpackFromFile (unpackDirectory Unbounded) scratch archive
+          pure
+            ( assertEqual "dereferenced" (Left True) (either (Left . T.isInfixOf ".git") (const (Right ())) dereferenced)
+                `andThen` assertEqual "whole" (Right ["pkg"]) (namesOf <$> whole)
+            ),
+      runTestM "a zip in a file keeps the modes its central directory gives, and the same zip streamed does not" $
+        withScratch "nova-nix-test-zip-file" $ \scratch -> do
+          filed <- unpackFromFile unpackArchiveFile scratch gitArchive >>= traverse (readBlobs scratch)
+          streamed <- unpackStream scratch gitArchive >>= traverse (readBlobs scratch)
+          pure
+            ( assertEqual "file" (Right (dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", TreeSymlink "a.txt"), ("run", TreeFile True "#!/bin/sh\n")])) filed
+                `andThen` assertEqual "stream" (Right (dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", plain "a.txt"), ("run", plain "#!/bin/sh\n")])) streamed
+            ),
+      runTestM "a zip with no usable central directory is read as a stream when libarchive reads it, and refused when only its directory is read" $
+        withScratch "nova-nix-test-zip-damaged" $ \scratch -> do
+          let damaged = BS.take (BS.length sample - 10) sample
+          lenient <- unpackFromFile unpackArchiveFile scratch damaged >>= traverse (readBlobs scratch)
+          strict <- unpackFromFile (unpackDirectory Unbounded) scratch damaged
+          pure
+            ( assertEqual "libarchive" (Right sampleTree) lenient
+                `andThen` assertEqual "unzip" (Left "failed to open archive: Unrecognized archive format") (void strict)
+            ),
+      runTestM "a zip that lists no entry is an empty tree for libarchive and is refused when it is unpacked as a directory" $
+        withScratch "nova-nix-test-zip-empty" $ \scratch -> do
+          lenient <- unpackFromFile unpackArchiveFile scratch (zipOf []) >>= traverse (readBlobs scratch)
+          strict <- unpackFromFile (unpackDirectory Unbounded) scratch (zipOf [])
+          pure (assertEqual "libarchive" (Right (dir [])) lenient `andThen` assertEqual "unzip" (Left "zipfile is empty") (void strict)),
+      runTestM "an unpacking that writes past its byte allowance, or places past its entry allowance, is refused at the entry" $
+        withScratch "nova-nix-test-zip-allowance" $ \scratch -> do
+          let archive = zipOf [stored "small" "abc", stored "big" "0123456789", stored "last" "z"]
+          bytes <- unpackFromFile (unpackDirectory (Allowed 5 100)) scratch archive
+          entries <- unpackFromFile (unpackDirectory (Allowed 1000 2)) scratch archive
+          pure
+            ( assertEqual "bytes" (Left "extraction exceeds the size budget at: big") (void bytes)
+                `andThen` assertEqual "entries" (Left "extraction exceeds the entry budget at: last") (void entries)
+            ),
+      runTestM "a path or a link's target either reader gives is a copy, holding none of the archive's chunk" $ do
+        let retained =
+              zipOf
+                [ directoryMember "pkg",
+                  (stored "pkg/old.txt" "o") {memberExtra = unicodePathField "pkg/old.txt" "pkg/new.txt"},
+                  stored "pkg/readme.txt" "r",
+                  withMode 0o120777 (stored "pkg/link" "readme.txt"),
+                  withMode 0o120777 (deflated "pkg/zlink" "readme.txt readme.txt")
+                ]
+            names = either (const []) namesAndTargets
+        (_, streamed) <- readChunks sinkedTree [retained]
+        seeked <- readSeeking (BS.length retained) sinkedTree retained
+        let readings = ("stream", streamed) : [("seeking", tree) | Just (_, tree) <- [seeked]]
+            check (label, result) = assertEqual label (7, []) (length (names result), filter (within retained) (names result))
+        pure (assertEqual "both readers read" 2 (length readings) `andThen` foldr (andThen . check) Pass readings),
+      runTest "any name either reader gives is a copy, holding none of the archive's chunk" $
+        if QC.isSuccess everyNameCopied then Pass else Fail (T.pack (QC.output everyNameCopied)),
+      runTest "an entry kept of a central directory under a limit is among the first past the limit by offset, and the first of an offset" $
+        if QC.isSuccess everyLimitKept then Pass else Fail (T.pack (QC.output everyLimitKept)),
+      runTestM "a seeking reader limited to two entries reads the three whose local headers come first" $ do
+        let archive = zipEnding Reversed [stored (BS.singleton letter) "x" | letter <- [0x61 .. 0x65]]
+        limited <- readSeekingAs ReadLikeLibarchive (Just 2) Unbounded seekingPiece sinkedTree archive
+        pure (assertEqual "entries" (Just (Right (dir [("a", plain "x"), ("b", plain "x"), ("c", plain "x")]))) (fmap (either (Left . fetchMessage) Right . snd) limited)),
+      runTestM "read as unzip reads, libarchive's xl extra field is left unread, so the directory's mode stands" $ do
+        let archive = zipOf [(withCentralMode 0o100755 (stored "f" "x")) {memberExtra = attributesRecord 0o100644}]
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure (assertEqual "libarchive" (Right (dir [("f", plain "x")])) libarchive `andThen` assertEqual "unzip" (Right (dir [("f", TreeFile True "x")])) unzipped),
+      runTestM "a central directory read under a limit of entries holds the headers of the limit and one more, and no thunk of those it passes" $
+        measuringHeap $ do
+          archive <- evaluate (relisted relistedCount BS.empty)
+          heapRiseInDirectory (Just 2) archive >>= \case
+            Nothing -> pure (Fail "the directory ended before the heap was measured")
+            Just rise -> pure (assertEqual ("the heap rose by " <> T.pack (show rise) <> " bytes") True (rise <= heapDirectoryLimit)),
+      runTestM "a central directory's Unicode path field, which names nothing, keeps none of the chunk it was read from" $
+        measuringHeap $ do
+          plainDirectory <- evaluate (relisted relistedCount BS.empty)
+          fieldDirectory <- evaluate (relisted relistedCount (unicodePathField BS.empty "p"))
+          rises <- (,) <$> heapRiseInDirectory Nothing plainDirectory <*> heapRiseInDirectory Nothing fieldDirectory
+          pure $ case rises of
+            (Just plainRise, Just fieldRise) ->
+              let extra = fieldRise - min fieldRise plainRise
+               in assertEqual ("the field added " <> T.pack (show extra) <> " bytes to the heap") True (extra <= heapUnicodeLimit)
+            _ -> Fail "a directory ended before the heap was measured",
+      runTestM "a deflated file whose sizes follow its data is streamed with none of its contents held" $
+        heapCase "deflated" (96 * mebibyte) deflated,
+      runTestM "a stored file whose sizes follow its data is streamed with none of its contents held" $
+        heapCase "stored" (64 * mebibyte) stored,
+      runTestM "a seeking reader limited to the entries its consumer allows reads what an unlimited one does" $ do
+        let archive = zipEnding Reversed [stored (BS.singleton letter) "x" | letter <- [0x61 .. 0x65]]
+            allowance = Allowed maxBound 2
+            refusal = fmap (either fetchMessage (const "a tree") . snd)
+        limited <- readSeekingAs ReadLikeLibarchive (Just 2) allowance seekingPiece sinkedTree archive
+        unlimited <- readSeekingAs ReadLikeLibarchive Nothing allowance seekingPiece sinkedTree archive
+        pure
+          ( assertEqual "limited" (Just "extraction exceeds the entry budget at: c") (refusal limited)
+              `andThen` assertEqual "unlimited" (refusal limited) (refusal unlimited)
+          ),
+      runTest "the checksum is the same whatever the size of the pieces zlib is given" $
+        if QC.isSuccess everyPieceChecksummed then Pass else Fail (T.pack (QC.output everyPieceChecksummed)),
+      runTestM "an offset past the archive's end is a short read, never an open of the archive at that offset" $ do
+        let members = [stored "a" "1", (stored "b" "2") {memberOffset = OffsetWideAt (2 ^ (50 :: Int))}]
+            wideDirectory = zipEnding Wide [stored "a" "1"]
+            wideLocator = zipEnding Wide [stored "a" "1"]
+            inRecord marker field new archive = case BS.breakSubstring marker archive of
+              (before, rest) | not (BS.null rest) -> patched (BS.length before + field) new archive
+              _ -> archive
+            short = Left "cannot get archive member name: Truncated ZIP file header"
+        localOffset <- guardedTree (zipOf members)
+        directoryOffset <- guardedTree (inRecord "PK\x06\x06" 48 (littleEndian64 (2 ^ (50 :: Int))) wideDirectory)
+        locatorOffset <- guardedTree (inRecord "PK\x06\x07" 8 (littleEndian64 (2 ^ (50 :: Int))) wideLocator)
+        pure
+          ( assertEqual "local header" short localOffset
+              `andThen` assertEqual "directory" short directoryOffset
+              `andThen` assertEqual "locator" (Left "not taken") locatorOffset
+          ),
+      runTestM "read as unzip reads, an end record behind a comment longer than 16 KiB is found, which libarchive's reading does not find" $ do
+        let archive = zipEnding (Commented 20000) [stored "f" "x"]
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure (assertEqual "libarchive" (Left "not taken") libarchive `andThen` assertEqual "unzip" (Right (dir [("f", plain "x")])) unzipped),
+      runTestM "read as unzip reads, the systems that keep a Unix mode give it, and a link only from a system that makes links" $ do
+        let hosted system mode name contents = (withCentralMode mode (stored name contents)) {memberSystem = system}
+            archive =
+              zipOf
+                [ hosted 16 0o100755 "beos" "b",
+                  hosted 13 0o120777 "acorn-link" "target",
+                  hosted 12 0o100644 "qdos" "q",
+                  hosted 3 0o120777 "unix-link" "t",
+                  hosted 1 0o100755 "amiga" "a",
+                  hosted 30 0o120777 "atheos-link" "u"
+                ]
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Right (dir [("beos", plain "b"), ("acorn-link", plain "target"), ("qdos", plain "q"), ("unix-link", TreeSymlink "t"), ("amiga", plain "a"), ("atheos-link", plain "u")])) libarchive
+              `andThen` assertEqual "unzip" (Right (dir [("beos", TreeFile True "b"), ("acorn-link", TreeFile True "target"), ("qdos", plain "q"), ("unix-link", TreeSymlink "t"), ("amiga", plain "a"), ("atheos-link", TreeSymlink "u")])) unzipped
+          ),
+      runTestM "read as unzip reads, only a name ending in a slash is a directory, and an empty link or a mode of another type is a regular file" $ do
+        let archive = zipOf [withCentralMode 0o040755 (stored "by-mode" BS.empty), withCentralMode 0o120777 (stored "empty-link" BS.empty), withCentralMode 0o020644 (stored "device" "c")]
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Left "file 'device' in tarball has unsupported file type 8192") libarchive
+              `andThen` assertEqual "unzip" (Right (dir [("by-mode", TreeFile True ""), ("empty-link", TreeFile True ""), ("device", plain "c")])) unzipped
+          ),
+      runTestM "a local header's checksum and sizes win over the directory's, with a warning of the first that differs" $ do
+        let archive = zipOf [stored "f" "abc"]
+            warned = seekingWarned . foldr ($) archive
+            tree = Right (dir [("f", plain "abc")])
+            said what = ["getting archive member 'f': " <> what]
+            crc = patchedEntry 0 16 (littleEndian32 0x12345678)
+            compressed = patchedEntry 0 20 (littleEndian32 4)
+            uncompressed = patchedEntry 0 24 (littleEndian32 5)
+        byChecksum <- warned [crc]
+        byCompressed <- warned [compressed]
+        byUncompressed <- warned [uncompressed]
+        byAll <- warned [crc, compressed, uncompressed]
+        pure
+          ( assertEqual "checksum" (Just (said "Inconsistent CRC32 values", tree)) byChecksum
+              `andThen` assertEqual "compressed" (Just (said "Inconsistent compressed size: 4 in central directory, 3 in local header", tree)) byCompressed
+              `andThen` assertEqual "uncompressed" (Just (said "Inconsistent uncompressed size: 5 in central directory, 3 in local header", tree)) byUncompressed
+              `andThen` assertEqual "all three" (Just (said "Inconsistent uncompressed size: 5 in central directory, 3 in local header", tree)) byAll
+          ),
+      runTestM "the directory's checksum and sizes stand for what a local header leaves out" $ do
+        let archive = zipOf [(stored "f" "abc") {memberTrailer = DescriptorSigned}]
+        agreeing <- seekingTree archive
+        differing <- seekingTree (patchedEntry 0 16 (littleEndian32 0xdeadbeef) archive)
+        pure
+          ( assertEqual "agreeing" (Right (dir [("f", plain "abc")])) agreeing
+              `andThen` assertEqual "differing" (Left ("cannot read file from tarball: ZIP bad CRC: 0x" <> T.pack (showHex (crc32 "abc") "") <> " should be 0xdeadbeef")) differing
+          ),
+      runTestM "two directory entries for one local header are one entry, the first listed" $ do
+        let members = [withCentralMode 0o100755 (stored "a" "A"), withCentralMode 0o100644 (stored "b" "B")]
+            toFirst = patchedEntry 1 42 (littleEndian32 0)
+        listedFirst <- seekingTree (toFirst (zipOf members))
+        listedLast <- seekingTree (patchedEntry 0 42 (littleEndian32 0) (zipEnding Reversed members))
+        pure
+          ( assertEqual "first listed" (Right (dir [("a", TreeFile True "A")])) listedFirst
+              `andThen` assertEqual "last listed" (Right (dir [("a", plain "A")])) listedLast
+          ),
+      runTestM "a central directory that goes wrong is refused in libarchive's words" $ do
+        let two = zipOf [stored "a" "1", stored "b" "2"]
+            one = zipOf [stored "f" "x"]
+            firstCentral archive = case centralHeaders archive of
+              start : _ -> start
+              [] -> 0
+            locals = BS.take (firstCentral one) one
+            cutHeader = locals <> "PK\x01\x02" <> BS.replicate 10 0 <> endRecordOf 1 14 (BS.length locals)
+            commentCut = patchedEntry 0 32 (littleEndian16 100) one
+            available = BS.length (BS.drop (firstCentral one) commentCut) - 46
+            refusal reason = Left ("cannot get archive member name: " <> reason)
+        misaligned <- seekingTree (patchedEntry 0 32 (littleEndian16 3) two)
+        cutAtHeader <- seekingTree cutHeader
+        cutAtComment <- seekingTree commentCut
+        misplaced <- seekingTree (patchedEntry 0 42 (littleEndian32 1) one)
+        pure
+          ( assertEqual "signature" (refusal "Invalid central directory signature") misaligned
+              `andThen` assertEqual "header" (refusal "Truncated ZIP file header") cutAtHeader
+              `andThen` assertEqual "comment" (refusal ("Truncated input file (needed 101 bytes, only " <> T.pack (show available) <> " available)")) cutAtComment
+              `andThen` assertEqual "offset" (refusal "Damaged Zip archive") misplaced
+          ),
+      runTestM "a local header's offset a Zip64 extra field gives is read" $
+        assertEqual "tree" (Right (dir [("a", plain "1"), ("b", plain "2")])) <$> seekingTree (zipOf [stored "a" "1", (stored "b" "2") {memberOffset = OffsetWide}]),
+      runTestM "an entry that says its sizes follow its data, and has no descriptor, ends where the next header or the directory begins" $ do
+        let alone = [(deflated "f" "contents contents") {memberFlags = 8}]
+        beforeEntry <- treeOfMembers (alone ++ [stored "g" "after"])
+        beforeDirectory <- treeOfMembers alone
+        pure
+          ( assertEqual "before an entry" (Right (dir [("f", plain "contents contents"), ("g", plain "after")])) beforeEntry
+              `andThen` assertEqual "before the directory" (Right (dir [("f", plain "contents contents")])) beforeDirectory
+          )
+    ]
+  where
+    withScratch name use = do
+      tmpBase <- getTemporaryDirectory
+      let scratch = tmpBase </> name
+      forceRemoveIfExists scratch
+      createDirectoryIfMissing True scratch
+      outcome <- use scratch
+      forceRemoveIfExists scratch
+      pure outcome
+    unpackStream scratch archive = do
+      pull <- chunkSource [archive]
+      either (Left . fetchMessage) Right . snd <$> unpackArchive scratch pull
+    -- The archive is written to a file under the scratch directory, whose
+    -- other files are the numbered blobs.
+    unpackFromFile unpack scratch archive = do
+      let path = scratch </> "archive.zip"
+      BS.writeFile path archive
+      either (Left . fetchMessage) Right . snd <$> unpack scratch path
