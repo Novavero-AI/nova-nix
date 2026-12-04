@@ -25,6 +25,8 @@ module Nix.Expr.Types
     -- * Bindings
     Binding (..),
     InheritedName (..),
+    bindsOverrides,
+    overridesName,
 
     -- * Formals (function parameters)
     Formals (..),
@@ -278,3 +280,21 @@ data Expr
     -- ('Nix.Eval.Types.envWithScopesRaw'), and undefined when none has it.
     EWithVar !Text
   deriving (Eq, Show)
+
+-- | Whether a recursive set's bindings bind 'overridesName' statically,
+-- as upstream looks for it among a recursive set's static attributes, an
+-- inherited one included (@ExprAttrs::eval@ in eval.cc).
+bindsOverrides :: [Binding] -> Bool
+bindsOverrides = any bindsName
+  where
+    bindsName binding = case binding of
+      NamedBinding _ (StaticKey name) _ -> name == overridesName
+      NamedBinding _ (DynamicKey _) _ -> False
+      Inherit _ name _ -> name == overridesName
+      InheritFrom _ inherited -> overridesName `elem` [name | InheritedName _ name <- inherited]
+
+-- | The attribute a recursive set overrides its own attributes with
+-- upstream (@sOverrides@ in eval.cc at 2.24.9, @StaticEvalSymbols@'s
+-- @overrides@ in eval.hh at 2.36.0).
+overridesName :: Text
+overridesName = "__overrides"

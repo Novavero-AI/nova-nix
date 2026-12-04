@@ -240,6 +240,7 @@ import Nix.Expr.Types
   ( BinaryOp (..),
     Expr (..),
     UnaryOp (..),
+    overridesName,
   )
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..))
@@ -915,15 +916,17 @@ data FrameLayout
   = -- | In this many slots, one per name in declaration order: every
     -- name is static.
     PositionalFrame !Int
-  | -- | In a name table: a name is dynamic.
+  | -- | In a name table: a name is dynamic, or the frame is a recursive
+    -- set's that binds @__overrides@, whose overrides rebind its names.
     ScopedFrame
 
--- | The layout of the frame bindings make, from the names the compiler
--- counted in their t'BcBindingCounts': by slot when no name is dynamic,
--- as the resolver resolved the bindings' variables.
-frameLayout :: BcBindings -> FrameLayout
-frameLayout (BcBindings (BcBindingCounts names 0) _ _ _) = PositionalFrame names
-frameLayout _ = ScopedFrame
+-- | The layout of the frame bindings make, from how its values are made
+-- and the names the compiler counted in their t'BcBindingCounts': by slot
+-- when no name is dynamic and the frame binds no @__overrides@, as the
+-- resolver resolved the bindings' variables.
+frameLayout :: FrameValues -> BcBindings -> FrameLayout
+frameLayout MaybeThunkValues (BcBindings (BcBindingCounts names 0) _ _ _) = PositionalFrame names
+frameLayout _ _ = ScopedFrame
 
 -- | How a frame makes the value a static name's binding gives it.
 data FrameValues
@@ -937,15 +940,17 @@ data FrameValues
     ThunkValues
 
 -- | The frame of a recursive attr set or a @let@ in @env@ whose names are
--- not all static: an env whose name table binds the static names
+-- not all static, or of a recursive set that binds @__overrides@: an env
+-- whose name table binds the static names
 -- ('bcBindingStaticKeys'), under @env@ as @captureInfo@ trims it
 -- ('buildBcCaptureEnv'), whose with-scopes the frame sees.  Answers the env
 -- and the static attributes, their values made as @values@ says and
 -- filled into its table before any dynamic name is evaluated in it, as
--- upstream's @ExprAttrs::eval@ in eval.cc fills @env2@ first.  Inlined,
--- as 'tieBindingFrame' is, so that each caller's sites are constants.
+-- upstream's @ExprAttrs::eval@ in eval.cc fills @env2@ first, and an
+-- action that binds names of the table to other cells.  Inlined, as
+-- 'tieBindingFrame' is, so that each caller's sites are constants.
 {-# INLINE scopeBindingFrame #-}
-scopeBindingFrame :: (MonadEval m) => FrameKind -> FrameValues -> Env -> BcBindings -> BcCaptureInfo -> m (Env, Map Symbol AttrEntry)
+scopeBindingFrame :: (MonadEval m) => FrameKind -> FrameValues -> Env -> BcBindings -> BcCaptureInfo -> m (Env, Map Symbol AttrEntry, Map Symbol Thunk -> m ())
 scopeBindingFrame kind values env bindings captureInfo = do
   names <- bcBindingStaticKeys bindings
   scope <- buildCAttrSetKeys names
@@ -955,7 +960,7 @@ scopeBindingFrame kind values env bindings captureInfo = do
     MaybeThunkValues -> bindScopedStatics (AttrSet (flatCAttrSet scope)) frame env bindings
     ThunkValues -> bindStaticAttrs mkThunkBc frame env bindings
   fillCAttrSetValues scope (Map.map entryThunk statics)
-  pure (frame, statics)
+  pure (frame, statics, fillCAttrSetValues scope)
 
 -- | The static attributes of a frame whose names are in @table@, bound in
 -- it ('bindStaticAttrs'), each value as upstream's @maybeThunk@ makes it.
@@ -994,7 +999,7 @@ scopedValueThunk table frame valBcIdx =
 -- | The positional frame of a recursive attr set or a @let@ in @env@: the
 -- frame's env and the cells in its slots, in declaration order, tied by
 -- 'tieFrame' as upstream's @ExprAttrs::eval@ and @ExprLet::eval@ tie
--- @env2@, their values made as @values@ says ('buildBcSlotThunks').  A
+-- @env2@, their values made as 'buildBcSlotThunks' makes them.  A
 -- variable naming one of the frame's own slots then takes that slot's
 -- cell where the frame's shares say, each a pair of slots
 -- ('Nix.Eval.Compile.siblingShares'), and the cells answered are read
@@ -1003,10 +1008,10 @@ scopedValueThunk table frame valBcIdx =
 -- ('buildBcCaptureEnv'), whose with-scopes the frame sees, and it has the
 -- slots its 'PositionalFrame' layout counts.
 {-# INLINE tieBindingFrame #-}
-tieBindingFrame :: (MonadEval m) => FrameKind -> FrameValues -> Env -> BcBindings -> BcCaptureInfo -> Int -> m (Env, [Thunk])
-tieBindingFrame kind values env bindings@(BcBindings _ shares _ _) captureInfo slotCount = do
+tieBindingFrame :: (MonadEval m) => FrameKind -> Env -> BcBindings -> BcCaptureInfo -> Int -> m (Env, [Thunk])
+tieBindingFrame kind env bindings@(BcBindings _ shares _ _) captureInfo slotCount = do
   parent <- buildBcCaptureEnv (frameCaptureSite kind) env captureInfo
-  (frame, cells) <- tieFrame (frameSite kind) (Just parent) slotCount (\frame -> buildBcSlotThunks values frame env bindings)
+  (frame, cells) <- tieFrame (frameSite kind) (Just parent) slotCount (\frame -> buildBcSlotThunks frame env bindings)
   case shares of
     BcShares 0 _ -> pure (frame, cells)
     _ -> do
@@ -1016,20 +1021,46 @@ tieBindingFrame kind values env bindings@(BcBindings _ shares _ _) captureInfo s
 -- | Evaluate a recursive attr set from bytecode bindings, its static
 -- values made as @values@ says.
 evalBcRecAttrs :: (MonadEval m) => FrameValues -> Env -> BcBindings -> BcCaptureInfo -> m NixValue
-evalBcRecAttrs values env bindings captureInfo = case frameLayout bindings of
+evalBcRecAttrs values env bindings captureInfo = case frameLayout values bindings of
   PositionalFrame slotCount -> do
     -- Positional path: slots for variable lookup, CAttrSet for return.
-    (_, thunkList) <- tieBindingFrame RecFrame values env bindings captureInfo slotCount
+    (_, thunkList) <- tieBindingFrame RecFrame env bindings captureInfo slotCount
     staticAttrsFromSlots bindings thunkList >>= fmap VAttrs . attrSetFromSymbolEntries SetRec
   ScopedFrame -> do
-    -- Dynamic-key path: each dynamic name and value is evaluated in a
-    -- frame whose name table holds the static names, as upstream's are
-    -- in env2, so a dynamic name sees its static siblings and the
-    -- enclosing variables, and no other dynamic name.  The table is
-    -- filled by then, so a dynamic value is made as upstream's
-    -- @maybeThunk@ makes it (eval.cc's @ExprAttrs::eval@).
-    (recEnv, statics) <- scopeBindingFrame RecFrame values env bindings captureInfo
-    VAttrs <$> literalSet SetRec cheapThunkBc recEnv bindings statics
+    -- Dynamic-key path, and every set that binds @__overrides@: each
+    -- dynamic name and value is evaluated in a frame whose name table
+    -- holds the static names, as upstream's are in env2, so a dynamic name
+    -- sees its static siblings and the enclosing variables, and no other
+    -- dynamic name.  The table is filled by then, so a dynamic value is made
+    -- as upstream's @maybeThunk@ makes it (eval.cc's @ExprAttrs::eval@).
+    -- What anything made in the frame reads is the table's entry, which an
+    -- override rebinds, as upstream replaces env2's value.
+    (recEnv, statics, rebind) <- scopeBindingFrame RecFrame values env bindings captureInfo
+    overriddenStatics values rebind statics >>= fmap VAttrs . literalSet SetRec cheapThunkBc recEnv bindings
+
+-- | A recursive set's static attributes once its @__overrides@ applies, as
+-- upstream's @ExprAttrs::eval@ applies it (eval.cc): the attribute is
+-- forced as the set is evaluated, before any dynamic name, and each
+-- attribute of the set it gives either replaces the one the set binds by
+-- its name, in the set and in the frame's table its siblings read
+-- (@rebind@), or is
+-- added, at the override's position either way.  Only a set whose values
+-- are 'ThunkValues', which the compiler gives a set binding @__overrides@,
+-- has one; its frame is scoped, and a sibling is a thunk of its own
+-- there, so it reads the table's entry when it is forced, after this.
+overriddenStatics :: (MonadEval m) => FrameValues -> (Map Symbol Thunk -> m ()) -> Map Symbol AttrEntry -> m (Map Symbol AttrEntry)
+overriddenStatics MaybeThunkValues _ statics = pure statics
+overriddenStatics ThunkValues rebind statics = do
+  name <- symbolIntern overridesName
+  case Map.lookup name statics of
+    Nothing -> pure statics
+    Just entry -> do
+      overrides <-
+        force (entryThunk entry) >>= \case
+          VAttrs set -> attrSetFoldM (\acc sym override -> pure (Map.insert sym override acc)) Map.empty set
+          other -> addErrorTrace "while evaluating the `__overrides` attribute" (expectedFailure "a set" other)
+      rebind (Map.map entryThunk (Map.intersection overrides statics))
+      pure (Map.union overrides statics)
 
 -- | Evaluate a let expression from bytecode.
 evalBcLet :: (MonadEval m) => Env -> Word32 -> m NixValue
@@ -1037,32 +1068,32 @@ evalBcLet env bcIdx0 = do
   bindings <- countedPayload1 bcIdx0 >>= uncurry decodeBcBindings
   bodyIdx <- cbcArg2 bcIdx0
   captureOff <- cbcArg3 bcIdx0
-  withBcCaptureInfo captureOff $ \captureInfo -> case frameLayout bindings of
+  withBcCaptureInfo captureOff $ \captureInfo -> case frameLayout MaybeThunkValues bindings of
     PositionalFrame slotCount -> do
       -- Positional path: slots for O(1) lookup.
-      (letEnv, _) <- tieBindingFrame LetFrame MaybeThunkValues env bindings captureInfo slotCount
+      (letEnv, _) <- tieBindingFrame LetFrame env bindings captureInfo slotCount
       evalBytecode letEnv bodyIdx
     ScopedFrame -> do
       -- A dynamic key, which the parser refuses in a let as upstream's
       -- parser.y does, so only an AST built outside the parser reaches
       -- here.  Upstream's ExprLet::eval binds the static names alone and
       -- never evaluates a dynamic one (eval.cc), so neither does this.
-      (letEnv, _) <- scopeBindingFrame LetFrame MaybeThunkValues env bindings captureInfo
+      (letEnv, _, _) <- scopeBindingFrame LetFrame MaybeThunkValues env bindings captureInfo
       evalBytecode letEnv bodyIdx
 
 -- | The cells of positional bytecode bindings' slots, in declaration
 -- order, as upstream's @ExprAttrs::eval@ and @ExprLet::eval@ fill
--- @env2@'s (eval.cc).  A name's value is made in the frame as @values@ says:
--- under 'MaybeThunkValues' as 'frameThunkBc' makes it, a variable naming one
--- of the frame's own slots, none of which is filled yet, a thunk of its own.
+-- @env2@'s (eval.cc).  A name's value is made in the frame as 'frameThunkBc'
+-- makes it, a variable naming one of the frame's own slots, none of which is
+-- filled yet, a thunk of its own.
 -- An inherited variable is read from the enclosing env, as upstream evaluates
 -- an Inherited attribute there through @maybeThunk@; that env is fully built,
 -- so the variable's own cell can be shared now.
-buildBcSlotThunks :: (MonadEval m) => FrameValues -> Env -> Env -> BcBindings -> m [Thunk]
-buildBcSlotThunks values recEnv outerEnv bindings = reverse <$> foldBindings slotCell [] bindings
+buildBcSlotThunks :: (MonadEval m) => Env -> Env -> BcBindings -> m [Thunk]
+buildBcSlotThunks recEnv outerEnv bindings = reverse <$> foldBindings slotCell [] bindings
   where
     {-# INLINE slotCell #-}
-    slotCell made (BcNamed _ _ valBcIdx) = (: made) <$> valueCell valBcIdx
+    slotCell made (BcNamed _ _ valBcIdx) = (: made) <$> frameThunkBc recEnv valBcIdx
     slotCell made (BcInherit _ _ valBcIdx) = (: made) <$> cheapThunkBc outerEnv valBcIdx
     slotCell made (BcInheritFrom fromBcIdx names) = do
       -- inherit (from) x y z; becomes one thunk per name that selects
@@ -1073,9 +1104,6 @@ buildBcSlotThunks values recEnv outerEnv bindings = reverse <$> foldBindings slo
     -- name, and frameLayout makes a positional frame only when it counts
     -- none.
     slotCell made (BcDynamic {}) = pure made
-    valueCell valBcIdx = case values of
-      MaybeThunkValues -> frameThunkBc recEnv valBcIdx
-      ThunkValues -> mkThunkBc recEnv valBcIdx
 
 -- | The env an @inherit (from)@ clause's selects run in: the from-value's
 -- thunk at slot 0, one env for every name of the clause, as upstream's
