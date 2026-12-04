@@ -9,9 +9,9 @@
 --
 -- Lambda formals and eligible let\/rec bindings get positional
 -- (de Bruijn-style) indices via 'LexicalScope' and become 'EResolvedVar'.
--- Let\/rec blocks with dynamic keys fall back to
--- 'NameBarrier' (name-based lookup at runtime), as do the names bound
--- around the whole expression.
+-- Let\/rec blocks with dynamic keys, and a recursive set binding
+-- @__overrides@, fall back to 'NameBarrier' (name-based lookup at
+-- runtime), as do the names bound around the whole expression.
 -- A name only a @with@ could supply becomes 'EWithVar'.
 --
 -- Path resolution rewrites a relative path literal to an absolute one, so
@@ -81,12 +81,14 @@ resolve stack expr = case expr of
   EResolvedVar _ _ -> Right expr
   EPos _ -> Right expr
   EAttrs True bindings _captureInfo
-    | allStaticSingleKey bindings ->
-        -- Positional: all bindings are single static keys or inherits.
+    | allStaticSingleKey bindings && not (bindsOverrides bindings) ->
+        -- Positional: all bindings are single static keys or inherits.  A
+        -- set binding @__overrides@ is looked up by name instead, as its
+        -- frame is scoped so that an override reaches every reader.
         let innerStack = lexicalScopeFromBindings bindings : stack
          in recAttrs <$> traverse (resolveLetBinding stack innerStack) bindings
     | otherwise ->
-        -- Fallback: dynamic keys - use NameBarrier.  Bindings
+        -- Fallback: dynamic keys, or __overrides - use NameBarrier.  Bindings
         -- resolve against newStack (siblings visible), but a plain @inherit x@
         -- must reference the OUTER scope - resolveLetBinding handles that, so
         -- the barrier does not turn @inherit x@ into a self-reference.

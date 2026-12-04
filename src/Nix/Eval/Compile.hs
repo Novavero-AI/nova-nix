@@ -153,6 +153,7 @@ import Nix.Expr.Types
     SrcPos,
     StringPart (..),
     UnaryOp (..),
+    bindsOverrides,
   )
 import Nix.Parser (ParsedSource, parsedExpr, parsedNames)
 
@@ -839,25 +840,6 @@ bindingNameCounts = foldl' countOne (BcBindingCounts 0 0)
       NamedBinding _ (DynamicKey _) _ -> BcBindingCounts names (dynamics + 1)
       Inherit {} -> BcBindingCounts (names + 1) dynamics
       InheritFrom _ inherited -> BcBindingCounts (names + length inherited) dynamics
-
--- | Whether a recursive set's bindings bind 'overridesName' statically,
--- as upstream looks for it among a recursive set's static attributes, an
--- inherited one included (@ExprAttrs::eval@ in eval.cc).  Its instruction
--- then holds 'attrsRecOverrides' rather than 'attrsRec'.
-bindsOverrides :: [Binding] -> Bool
-bindsOverrides = any bindsName
-  where
-    bindsName binding = case binding of
-      NamedBinding _ (StaticKey name) _ -> name == overridesName
-      NamedBinding _ (DynamicKey _) _ -> False
-      Inherit _ name _ -> name == overridesName
-      InheritFrom _ inherited -> overridesName `elem` [name | InheritedName _ name <- inherited]
-
--- | The attribute a recursive set overrides its own attributes with
--- upstream (@sOverrides@ in eval.cc at 2.24.9, @StaticEvalSymbols@'s
--- @overrides@ in eval.hh at 2.36.0).
-overridesName :: Text
-overridesName = "__overrides"
 
 -- | Whether a binding list's values may share the cells of its own names:
 -- a recursive set's and a let's, but not a recursive set's that binds

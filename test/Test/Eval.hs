@@ -1317,6 +1317,39 @@ testEvalRecAttrs = do
         assertEval "rec-self" "rec { a = 1; b = a + 1; }.b" (VInt 2),
       runTest "rec mutual reference" $
         assertEval "rec-mutual" "rec { a = 1; b = a; }.b" (VInt 1),
+      -- A recursive set's __overrides is forced as the set is evaluated,
+      -- and each of its attributes replaces the one the set binds, for the
+      -- set and for its siblings, or is added, as upstream's
+      -- ExprAttrs::eval applies it (eval.cc).  A plain set's and a let's is
+      -- an ordinary name.
+      runTest "__overrides replaces a binding for the set and its siblings, and adds the others" $
+        assertEval "overrides" "let s = rec { __overrides = { a = 2; c = 5; }; a = 1; b = a; }; in [ s.a s.b s.c ] == [ 2 2 5 ] && builtins.attrNames s == [ \"__overrides\" \"a\" \"b\" \"c\" ]" (VBool True),
+      runTest "__overrides applies before a dynamic name, which sees it" $
+        assertEval "overrides-dynamic" "let s = rec { __overrides = { a = 2; }; a = 1; b = a; ${\"d\" + \"\"} = a; e = with { }; a; }; in [ s.a s.b s.d s.e ] == [ 2 2 2 2 ]" (VBool True),
+      -- What is made while __overrides is forced reads the replacement
+      -- once it is forced, through a with, a let or a sibling's function.
+      runTest "__overrides reaches what is made while it is forced" $
+        assertEval
+          "overrides-made-during"
+          "[ (rec { __overrides = with { }; { a = 2; c = a + 0; }; a = 1; }).c (rec { __overrides = let z = 0; in { a = 2; c = a + z; }; a = 1; }).c (rec { __overrides = if f 0 == 1 then { a = 2; } else { }; a = 1; f = x: a; g = f 0; }).g ] == [ 2 2 2 ]"
+          (VBool True),
+      -- An override's value made from a sibling's name shares the cell the
+      -- name has as the override set is made, before the replacement, as
+      -- upstream's maybeThunk does; one that reads it later sees the
+      -- replacement.
+      runTest "an override naming a sibling takes its cell, and one reading it later the replacement" $
+        assertEval "overrides-sibling" "[ (rec { __overrides = { a = 2; c = a; }; a = 1; }).c (rec { __overrides = { a = 2; c = a + 0; }; a = 1; }).c ] == [ 1 2 ]" (VBool True),
+      runTest "__overrides replaces an inherited name" $
+        assertEval "overrides-inherited" "let x = 1; in (rec { inherit x; __overrides = { x = 2; }; y = x; }).y" (VInt 2),
+      runTest "__overrides is forced whatever is read" $
+        assertEvalError "overrides-throw" "(rec { __overrides = throw \"o\"; a = 1; }).a" "o"
+          `andThen` assertEvalError "overrides-not-set" "(rec { __overrides = 1; a = 1; }).a" "expected a set but found an integer: 1",
+      -- The line naming __overrides is on its refusal as a set alone, as
+      -- forceAttrs adds it.
+      failsInChild "a throwing __overrides carries no line of its own" "(rec { __overrides = throw \"o\"; a = 1; }).a" (EvalFailure [] "o"),
+      failsInChild "an __overrides that is not a set is refused under its line" "(rec { __overrides = 1; a = 1; }).a" (EvalFailure ["while evaluating the `__overrides` attribute"] "expected a set but found an integer: 1"),
+      runTest "a plain set's and a let's __overrides is an ordinary name" $
+        assertEval "overrides-plain" "{ __overrides = { a = 2; }; a = 1; }.a + (let __overrides = { a = 2; }; a = 1; in a)" (VInt 2),
       -- A plain inherit inside a fallback (nested-path) rec/let must reference
       -- the OUTER binding, not self-reference into infinite recursion.
       runTest "inherit in fallback rec set references outer" $
@@ -5515,6 +5548,7 @@ testUnsafeGetAttrPos = do
     [ inFile "a binding is at its name" "builtins.unsafeGetAttrPos \"a\" {\n  a = 1;\n}" (2, 3),
       noPosition "a missing attribute has none" "builtins.unsafeGetAttrPos \"b\" {\n  a = 1;\n}",
       inFile "an inherited name is at itself" "let x = 1; in builtins.unsafeGetAttrPos \"x\" {\n  inherit x;\n}" (2, 11),
+      inFile "a name __overrides replaces is at the override" "builtins.unsafeGetAttrPos \"a\" (rec {\n  __overrides = {\n    a = 2;\n  };\n  a = 1;\n})" (3, 5),
       inFile "a name inherited from a set is at itself" "builtins.unsafeGetAttrPos \"y\" {\n  inherit ({ x = 1; y = 2; }) x y;\n}" (2, 33),
       inFile "a quoted inherited name is at its quote" "builtins.unsafeGetAttrPos \"or\" {\n  inherit ({ or = 1; }) \"or\";\n}" (2, 25),
       inFile "a quoted static name is at its quote" "builtins.unsafeGetAttrPos \"q\" {\n  \"q\" = 1;\n}" (2, 3),
