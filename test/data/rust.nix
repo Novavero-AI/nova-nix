@@ -7,7 +7,8 @@
 # checks is the workspace in rust-checks, built by buildRustPackage: a
 # program with a build script and a procedural macro, which prints a line
 # for each of the things the toolchain has to get right, and which CI
-# compares with rust-checks-answer.txt.
+# compares with rust-checks-answer.txt.  ripgrep is the set's ripgrep,
+# built with the same rustPlatform.
 let
   pkgs = import ../../pkgs/windows;
 
@@ -21,8 +22,13 @@ let
 
   mingw-w64-pthreads = withStdenv "/by-name/mi/mingw-w64-pthreads/package.nix" { };
   rustPlatform = withStdenv "/rust" { inherit mingw-w64-pthreads; };
+
+  # The set's ripgrep, called with the rustPlatform built here.
+  ripgrep = pkgs.lib.callPackageWith (pkgs // { inherit rustPlatform; }) (../../pkgs/windows + "/by-name/ri/ripgrep/package.nix") { };
 in
 {
+  inherit ripgrep;
+
   checks = rustPlatform.buildRustPackage {
     pname = "rust-checks";
     version = "0.0.0";

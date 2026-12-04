@@ -1858,13 +1858,14 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Rust (Windows): pkgs/windows' rustPlatform, upstream's Rust 1.100.1 for
-  # x86_64-pc-windows-gnu linked by the ladder's native GCC, builds a
-  # workspace of two crates, test/data/rust-checks, on x64 and ARM64
-  # Windows.  Its program prints a line for each thing the link has to get
-  # right: a build script and a procedural macro, which run during the build,
-  # an import library rustc makes with dlltool, a panic caught by the unwinder
-  # libgcc_eh.a supplies, a hash map seeded through bcryptprimitives.dll, and
-  # a thread.  The lines are compared with test/data/rust-checks-answer.txt.
+  # x86_64-pc-windows-gnu linked by the ladder's native GCC, builds ripgrep
+  # and a workspace of two crates, test/data/rust-checks, on x64 and ARM64
+  # Windows.  The workspace's program prints a line for each thing the link
+  # has to get right: a build script and a procedural macro, which run during
+  # the build, an import library rustc makes with dlltool, a panic caught by
+  # the unwinder libgcc_eh.a supplies, a hash map seeded through
+  # bcryptprimitives.dll, and a thread.  The lines are compared with
+  # test/data/rust-checks-answer.txt.
   #
   # The native toolchain comes from the public cache, as E2E (Windows)'s does,
   # and the Rust toolchain, the checks and everything built with them are
@@ -1978,6 +1979,58 @@ jobs:
             diff "$expected" "$got"
             exit 1
           fi
+
+      # ripgrep is a real program: 64 packages, 54 of them crates fetched at
+      # the checksums its Cargo.lock records.
+      - name: Build ripgrep with rustc and cargo
+        if: steps.toolchain.outputs.held == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/ripgrep-build.log"
+          start=$SECONDS
+          if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/rust.nix -A ripgrep 2> "$log" | tail -n 1); then
+            cat "$log"
+            echo "::error::ripgrep did not build"
+            exit 1
+          fi
+          cat "$log"
+          echo "== ripgrep built in $((SECONDS - start)) s"
+          echo "out path: $out"
+          echo "RIPGREP_OUT=$(cygpath -u "$out")" >> "$GITHUB_ENV"
+
+      # The search is over test/data/ripgrep-haystack with --no-ignore, so
+      # the checkout's own ignore files do not decide what it reads, and
+      # --no-filename, so the answer holds no path separator.  rg.exe
+      # ends its lines with a line feed alone, as the file does.
+      - name: ripgrep reports its version and finds what the answer says
+        if: steps.toolchain.outputs.held == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rg="$RIPGREP_OUT/bin/rg.exe"
+          version=$("$rg" --version | tr -d '\r')
+          if [ "${version%%$'\n'*}" != "ripgrep 16.0.0" ]; then
+            echo "::error::rg.exe --version printed $version"
+            exit 1
+          fi
+          expected=test/data/ripgrep-answer.txt
+          got="$RUNNER_TEMP/ripgrep-output.txt"
+          "$rg" --no-ignore --no-filename --line-number --sort path --ignore-case 'needle|quick' test/data/ripgrep-haystack > "$got"
+          if cmp "$expected" "$got"; then
+            echo "ok    rg.exe found the lines of $expected"
+          else
+            echo "::error::rg.exe's lines differ from $expected:"
+            diff "$expected" "$got"
+            exit 1
+          fi
+
+      # The crates are copied into the build directory, so without
+      # --remap-path-prefix the paths in their panic messages would name it.
+      - name: ripgrep names neither the store nor its build directory
+        if: steps.toolchain.outputs.held == 'true'
+        shell: bash
+        run: bash .github/bootstrap/no-build-path.sh ripgrep "$RIPGREP_OUT" bin/rg.exe
 
   # ---------------------------------------------------------------------------
   # End-to-end (Linux): the full binary-cache loop against a real
