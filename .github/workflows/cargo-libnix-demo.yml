@@ -13,9 +13,12 @@ name: cargo (libnix) demo
 # builds it and runs the binary.  The daemon job runs cargo itself against
 # `nova-nix daemon`, which listens on that socket and owns /nix/store,
 # with the nix-instantiate that nova-nix has no command for taken from
-# nixpkgs and built into that store.  A demonstration, not a gate: each
-# step that measures something lets the run go on, and the summary job
-# tabulates what each one did.
+# nixpkgs and built into that store.  The upstream and daemon jobs build
+# ripgrep too, a real project with many crates and build scripts, the same
+# two ways, and compare the build system cargo generated and its store
+# paths between them.  A demonstration, not a gate: each step that
+# measures something lets the run go on, and the summary job tabulates
+# what each one did.
 
 on:
   push:
@@ -67,6 +70,18 @@ env:
     let c = import (/. + builtins.getEnv "CALLER") { };
     r = c."cargo-libnix-retained-paths-units-crates-toolchain-deps";
     in [ c.target.drvPath r.drvPath c.target.outPath r.outPath ]
+  # ripgrep at its default features, which build no PCRE2 and so no C
+  # library.  Its crates.io archive carries the Cargo.lock of the release,
+  # and the checksum is the one the registry's index lists for the
+  # archive: the sources and the dependency set are fixed.  The project
+  # sits at the same absolute path in every job, as PROJECT does.
+  RIPGREP_VERSION: "16.0.0"
+  RIPGREP_SHA256: bc0622e53bb9c097500ebbd2db7f00e4ec332cd1a2432cad3f127ee21655f41b
+  RIPGREP_PROJECT: ${{ github.workspace }}/ripgrep
+  RIPGREP_CALLER: ${{ github.workspace }}/ripgrep/target/debug/nix/cargo_build_caller.nix
+  # What the search through the built rg looks for: the name of an
+  # environment variable that two of the project's sources mention.
+  RIPGREP_NEEDLE: RIPGREP_BUILD_GIT_HASH
 
 jobs:
   upstream:
@@ -74,13 +89,17 @@ jobs:
     runs-on: ubuntu-latest
     # Room for the measured steps' own limits, and for the uploads after
     # them, which a job that reaches its own limit never runs.
-    timeout-minutes: 90
+    timeout-minutes: 130
     env:
       ITOA_VERSION: "1.0.19"
     outputs:
       cargo-build: ${{ steps.cargo-build.outcome }}
       cargo-run: ${{ steps.cargo-run.outcome }}
       eval: ${{ steps.eval.outcome }}
+      ripgrep-build: ${{ steps.ripgrep-build.outcome }}
+      ripgrep-units: ${{ steps.ripgrep-build.outputs.units }}
+      ripgrep-run: ${{ steps.ripgrep-run.outcome }}
+      ripgrep-eval: ${{ steps.ripgrep-eval.outcome }}
     steps:
       # The action's nix.conf turns on nix-command and flakes, and on a
       # runner with systemd it installs the daemon, which cargo builds
@@ -168,6 +187,104 @@ jobs:
             fi
           } 2>&1 | tee "$RESULTS/upstream-eval.log"
 
+      # ripgrep from the archive crates.io serves for it, checked against
+      # its published sha256 and unpacked where the project is.
+      - name: Fetch ripgrep
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/ripgrep.crate"
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://static.crates.io/crates/ripgrep/ripgrep-$RIPGREP_VERSION.crate"
+          echo "$RIPGREP_SHA256  $archive" | sha256sum --check
+          mkdir -p "$RIPGREP_PROJECT"
+          tar --extract --gzip --file "$archive" --directory "$RIPGREP_PROJECT" --strip-components=1
+
+      # The Nix store is the one the small project's build used, which
+      # holds the toolchain that build made.  --locked fails the build
+      # where cargo would change the Cargo.lock the archive carries.  The
+      # line that ends cargo's output is recorded.
+      - name: cargo build ripgrep with CARGO_BACKEND=nix
+        id: ripgrep-build
+        continue-on-error: true
+        timeout-minutes: 20
+        working-directory: ${{ env.RIPGREP_PROJECT }}
+        env:
+          CARGO_BACKEND: nix
+        run: |
+          set -euo pipefail
+          log="$RESULTS/upstream-ripgrep-cargo-build.log"
+          status=0
+          nix develop "$LIBFENIX" --command cargo build --locked 2>&1 | tee "$log" || status=$?
+          echo "units=$(grep -E '^ *(Finished|Failed) ' "$log" | tail -n 1 | sed 's/^ *//')" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      # rg reports its version, whose features line shows PCRE2 off, and
+      # searches the project's own sources.  --sort path fixes the order of
+      # the matches, and --no-ignore searches what grep does, which the
+      # step compares them with.  A match is exit status 0.
+      - name: Run the rg cargo built
+        id: ripgrep-run
+        if: steps.ripgrep-build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        working-directory: ${{ env.RIPGREP_PROJECT }}
+        run: |
+          set -euo pipefail
+          {
+            rg="$RIPGREP_PROJECT/target/debug/rg"
+            version=$("$rg" --version)
+            echo "$version"
+            [[ "$version" == "ripgrep $RIPGREP_VERSION"* && "$version" == *features:-pcre2* ]] \
+              || { echo "rg is not ripgrep $RIPGREP_VERSION at its default features" >&2; exit 1; }
+            status=0
+            "$rg" --fixed-strings --line-number --no-heading --no-ignore --sort path \
+              -- "$RIPGREP_NEEDLE" build.rs crates > "$RESULTS/upstream-ripgrep-search.out" || status=$?
+            echo "rg exited with status $status, and printed:"
+            cat "$RESULTS/upstream-ripgrep-search.out"
+            [ "$status" -eq 0 ] || { echo "rg did not report a match" >&2; exit 1; }
+            diff <(grep --recursive --line-number --fixed-strings -- "$RIPGREP_NEEDLE" build.rs crates | LC_ALL=C sort) \
+              <(LC_ALL=C sort "$RESULTS/upstream-ripgrep-search.out") \
+              || { echo "the matches differ from those grep finds" >&2; exit 1; }
+          } 2>&1 | tee "$RESULTS/upstream-ripgrep-run.log"
+
+      # As the small project's evaluation, with cargo's roots for ripgrep:
+      # CALLER names its caller where CARGO_EXPR and PATHS_EXPR read it.
+      - name: Evaluate ripgrep's build system with nix-instantiate
+        id: ripgrep-eval
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          CALLER: ${{ env.RIPGREP_CALLER }}
+        run: |
+          set -euo pipefail
+          {
+            nix-instantiate --expr "$CARGO_EXPR" --argstr cargo_libnix_caller "$CALLER" \
+              | tee "$RESULTS/upstream-ripgrep-drvs.txt"
+            printed=$(nix-instantiate --eval --strict --read-write-mode --expr "$PATHS_EXPR")
+            echo "$printed"
+            grep -o '"[^"]*"' <<<"$printed" | tr -d '"' > "$RESULTS/upstream-ripgrep-paths.txt" \
+              || { echo "printed no store path" >&2; exit 1; }
+            [ "$(wc -l < "$RESULTS/upstream-ripgrep-paths.txt")" -eq 4 ] \
+              || { echo "expected four store paths" >&2; exit 1; }
+            head -n 2 "$RESULTS/upstream-ripgrep-paths.txt" | diff "$RESULTS/upstream-ripgrep-drvs.txt" - \
+              || { echo "the drvPaths differ from the derivations cargo's call printed" >&2; exit 1; }
+            evaluated=("$RIPGREP_PROJECT"/target/debug/nix/gc/*/create-symlinks.drv)
+            [ "${#evaluated[@]}" -eq 1 ] && [ -L "${evaluated[0]}" ] \
+              || { echo "expected the roots of one selection under target/debug/nix/gc" >&2; exit 1; }
+            roots=$(dirname "${evaluated[0]}")
+            for link in create-symlinks.drv retained-paths-units-crates-toolchain-deps.drv; do
+              readlink "$roots/$link"
+            done | diff "$RESULTS/upstream-ripgrep-drvs.txt" - \
+              || { echo "the derivations differ from those cargo evaluated" >&2; exit 1; }
+            if [ -L "$roots/create-symlinks" ]; then
+              for link in create-symlinks retained-paths-units-crates-toolchain-deps; do
+                readlink "$roots/$link"
+              done | diff <(tail -n 2 "$RESULTS/upstream-ripgrep-paths.txt") - \
+                || { echo "the outPaths differ from the outputs cargo built" >&2; exit 1; }
+            fi
+          } 2>&1 | tee "$RESULTS/upstream-ripgrep-eval.log"
+
       # The sources and the generated build system, without the GC roots
       # under nix/gc, which point into this runner's store.  The generated
       # directory holds a hidden file, which the daemon job's comparison
@@ -185,6 +302,21 @@ jobs:
             ${{ env.PROJECT }}/target/debug/nix
             !${{ env.PROJECT }}/target/debug/nix/gc
           if-no-files-found: error
+          retention-days: 14
+
+      # Only the generated build system of ripgrep, which the daemon job
+      # compares with its own: it fetches the sources itself.  Nothing is
+      # generated where cargo failed before it wrote the build system.
+      - name: Upload ripgrep's build system
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ripgrep-build-system
+          include-hidden-files: true
+          path: |
+            ${{ env.RIPGREP_PROJECT }}/target/debug/nix
+            !${{ env.RIPGREP_PROJECT }}/target/debug/nix/gc
+          if-no-files-found: warn
           retention-days: 14
 
       - name: Upload the results
@@ -385,7 +517,7 @@ jobs:
     runs-on: ubuntu-latest
     # Room for parity.yml's setup, a Cabal build included, the measured
     # steps' own limits and the uploads after them.
-    timeout-minutes: 150
+    timeout-minutes: 200
     env:
       # The one socket cargo's client connects to, and where `nova-nix
       # daemon` listens unless it is told another.
@@ -415,6 +547,12 @@ jobs:
       generated: ${{ steps.compare.outputs.generated }}
       drvpath: ${{ steps.compare.outputs.drvpath }}
       outpath: ${{ steps.compare.outputs.outpath }}
+      ripgrep-build: ${{ steps.ripgrep-build.outcome }}
+      ripgrep-units: ${{ steps.ripgrep-build.outputs.units }}
+      ripgrep-run: ${{ steps.ripgrep-run.outcome }}
+      ripgrep-generated: ${{ steps.ripgrep-compare.outputs.generated }}
+      ripgrep-drvpath: ${{ steps.ripgrep-compare.outputs.drvpath }}
+      ripgrep-outpath: ${{ steps.ripgrep-compare.outputs.outpath }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -632,6 +770,123 @@ jobs:
             report outpath lines 3,4
           } 2>&1 | tee "$RESULTS/daemon-compare.log"
 
+      # ripgrep as the upstream job fetches it.
+      - name: Fetch ripgrep
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/ripgrep.crate"
+          curl --fail --silent --show-error --location --output "$archive" \
+            "https://static.crates.io/crates/ripgrep/ripgrep-$RIPGREP_VERSION.crate"
+          echo "$RIPGREP_SHA256  $archive" | sha256sum --check
+          mkdir -p "$RIPGREP_PROJECT"
+          tar --extract --gzip --file "$archive" --directory "$RIPGREP_PROJECT" --strip-components=1
+
+      # The upstream job uploads nothing where cargo wrote no build system
+      # for ripgrep, and its evaluation step succeeds only where it did.
+      - name: Download ripgrep's build system from the upstream job
+        if: needs.upstream.outputs.ripgrep-eval == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ripgrep-build-system
+          path: ${{ runner.temp }}/ripgrep-upstream-generated
+
+      # The daemon and its store are those the small project's build used,
+      # which holds the toolchain that build made.  The environment is that
+      # of the small project's build, and --locked is as in the upstream
+      # job.
+      - name: cargo build ripgrep with CARGO_BACKEND=nix through nova-nix's daemon
+        id: ripgrep-build
+        if: steps.nix.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        working-directory: ${{ env.RIPGREP_PROJECT }}
+        env:
+          CARGO_BACKEND: nix
+          NIX_REMOTE: daemon
+          NIX_SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+        run: |
+          set -euo pipefail
+          log="$RESULTS/daemon-ripgrep-cargo-build.log"
+          status=0
+          cargo build --locked 2>&1 | tee "$log" || status=$?
+          echo "units=$(grep -E '^ *(Finished|Failed) ' "$log" | tail -n 1 | sed 's/^ *//')" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      # The checks of the upstream job's run, with the matches also
+      # compared with those of the rg it built, where that run succeeded.
+      - name: Run the rg cargo built through the daemon
+        id: ripgrep-run
+        if: steps.ripgrep-build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        working-directory: ${{ env.RIPGREP_PROJECT }}
+        env:
+          UPSTREAM_RUN: ${{ needs.upstream.outputs.ripgrep-run }}
+        run: |
+          set -euo pipefail
+          {
+            rg="$RIPGREP_PROJECT/target/debug/rg"
+            version=$("$rg" --version)
+            echo "$version"
+            [[ "$version" == "ripgrep $RIPGREP_VERSION"* && "$version" == *features:-pcre2* ]] \
+              || { echo "rg is not ripgrep $RIPGREP_VERSION at its default features" >&2; exit 1; }
+            status=0
+            "$rg" --fixed-strings --line-number --no-heading --no-ignore --sort path \
+              -- "$RIPGREP_NEEDLE" build.rs crates > "$RESULTS/daemon-ripgrep-search.out" || status=$?
+            echo "rg exited with status $status, and printed:"
+            cat "$RESULTS/daemon-ripgrep-search.out"
+            [ "$status" -eq 0 ] || { echo "rg did not report a match" >&2; exit 1; }
+            diff <(grep --recursive --line-number --fixed-strings -- "$RIPGREP_NEEDLE" build.rs crates | LC_ALL=C sort) \
+              <(LC_ALL=C sort "$RESULTS/daemon-ripgrep-search.out") \
+              || { echo "the matches differ from those grep finds" >&2; exit 1; }
+            if [ "$UPSTREAM_RUN" = success ]; then
+              diff "$RESULTS/upstream-ripgrep-search.out" "$RESULTS/daemon-ripgrep-search.out" \
+                || { echo "the matches differ from those of the rg the upstream job's cargo built" >&2; exit 1; }
+            fi
+          } 2>&1 | tee "$RESULTS/daemon-ripgrep-run.log"
+
+      - name: Record the store paths cargo built for ripgrep
+        id: ripgrep-paths
+        if: steps.ripgrep-build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          slots=("$RIPGREP_PROJECT"/target/debug/nix/gc/*/create-symlinks.drv)
+          [ "${#slots[@]}" -eq 1 ] && [ -L "${slots[0]}" ] \
+            || { echo "expected the roots of one selection under target/debug/nix/gc" >&2; exit 1; }
+          roots=$(dirname "${slots[0]}")
+          for link in create-symlinks.drv retained-paths-units-crates-toolchain-deps.drv \
+            create-symlinks retained-paths-units-crates-toolchain-deps; do
+            readlink "$roots/$link"
+          done | tee "$RESULTS/daemon-ripgrep-paths.txt"
+
+      - name: Compare ripgrep with the upstream job's
+        id: ripgrep-compare
+        if: steps.ripgrep-paths.outcome == 'success' && needs.upstream.outputs.ripgrep-eval == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          RIPGREP_UPSTREAM_GENERATED: ${{ runner.temp }}/ripgrep-upstream-generated
+        run: |
+          set -euo pipefail
+          report() {
+            if "${@:2}"; then
+              echo "$1: match"
+              echo "$1=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "$1: mismatch (upstream <, this job >)"
+              echo "$1=mismatch" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          lines() { diff <(sed -n "$1p" "$RESULTS/upstream-ripgrep-paths.txt") <(sed -n "$1p" "$RESULTS/daemon-ripgrep-paths.txt"); }
+          {
+            report generated diff --recursive --exclude=gc "$RIPGREP_UPSTREAM_GENERATED" "$RIPGREP_PROJECT/target/debug/nix"
+            report drvpath lines 1,2
+            report outpath lines 3,4
+          } 2>&1 | tee "$RESULTS/daemon-ripgrep-compare.log"
+
       - name: Stop the daemon
         if: ${{ always() && env.DAEMON_PID != '' }}
         run: kill "$DAEMON_PID" || echo "the daemon had already exited"
@@ -684,6 +939,16 @@ jobs:
           DAEMON_GENERATED: ${{ needs.daemon.outputs.generated }}
           DAEMON_DRVPATH: ${{ needs.daemon.outputs.drvpath }}
           DAEMON_OUTPATH: ${{ needs.daemon.outputs.outpath }}
+          UPSTREAM_RIPGREP_BUILD: ${{ needs.upstream.outputs.ripgrep-build }}
+          UPSTREAM_RIPGREP_UNITS: ${{ needs.upstream.outputs.ripgrep-units }}
+          UPSTREAM_RIPGREP_RUN: ${{ needs.upstream.outputs.ripgrep-run }}
+          UPSTREAM_RIPGREP_EVAL: ${{ needs.upstream.outputs.ripgrep-eval }}
+          DAEMON_RIPGREP_BUILD: ${{ needs.daemon.outputs.ripgrep-build }}
+          DAEMON_RIPGREP_UNITS: ${{ needs.daemon.outputs.ripgrep-units }}
+          DAEMON_RIPGREP_RUN: ${{ needs.daemon.outputs.ripgrep-run }}
+          DAEMON_RIPGREP_GENERATED: ${{ needs.daemon.outputs.ripgrep-generated }}
+          DAEMON_RIPGREP_DRVPATH: ${{ needs.daemon.outputs.ripgrep-drvpath }}
+          DAEMON_RIPGREP_OUTPATH: ${{ needs.daemon.outputs.ripgrep-outpath }}
         run: |
           set -euo pipefail
           tail_lines=30
@@ -706,7 +971,31 @@ jobs:
             "daemon-compare|drvPath match through the daemon|$DAEMON_DRVPATH"
             "daemon-compare|outPath match through the daemon|$DAEMON_OUTPATH"
           )
+          # The same, for ripgrep, which the nova-nix job does not build.
+          ripgrep_rows=(
+            "upstream-ripgrep-cargo-build|Upstream cargo build|$UPSTREAM_RIPGREP_BUILD"
+            "upstream-ripgrep-run|Upstream rg runs and finds its match|$UPSTREAM_RIPGREP_RUN"
+            "upstream-ripgrep-eval|Upstream eval|$UPSTREAM_RIPGREP_EVAL"
+            "daemon-ripgrep-cargo-build daemon-serve|cargo build through nova-nix's daemon|$DAEMON_RIPGREP_BUILD"
+            "daemon-ripgrep-run|rg built through the daemon runs and finds its match|$DAEMON_RIPGREP_RUN"
+            "daemon-ripgrep-compare|Build system cargo generated matches|$DAEMON_RIPGREP_GENERATED"
+            "daemon-ripgrep-compare|drvPath match through the daemon|$DAEMON_RIPGREP_DRVPATH"
+            "daemon-ripgrep-compare|outPath match through the daemon|$DAEMON_RIPGREP_OUTPATH"
+          )
           values=("target drvPath" "retained paths drvPath" "target outPath" "retained paths outPath")
+          result_rows() {
+            local row label result
+            for row in "$@"; do
+              IFS='|' read -r _ label result <<<"$row"
+              echo "| $label | ${result:-not run} |"
+            done
+          }
+          # A log's contents in a fenced block, or a note where there is none.
+          log_block() {
+            echo '```text'
+            cat "$RESULTS/$1.log" 2>/dev/null || echo "(no log)"
+            echo '```'
+          }
           {
             echo "## cargo (libnix) with nova-nix"
             echo
@@ -716,10 +1005,7 @@ jobs:
             echo
             echo "| Step | Result |"
             echo "| --- | --- |"
-            for row in "${rows[@]}"; do
-              IFS='|' read -r _ label result <<<"$row"
-              echo "| $label | ${result:-not run} |"
-            done
+            result_rows "${rows[@]}"
             echo
             echo "cargo's closing line through nova-nix's daemon: \`${DAEMON_UNITS:-none}\`"
             echo
@@ -732,8 +1018,37 @@ jobs:
               daemon=$(sed -n "${line}p" "$RESULTS/daemon-paths.txt" 2>/dev/null || true)
               echo "| ${values[$i]} | \`${upstream:-none}\` | \`${nova:-none}\` | \`${daemon:-none}\` |"
             done
+            echo
+            echo "### ripgrep $RIPGREP_VERSION"
+            echo
+            echo "Built at its default features, with cargo (libnix) under upstream Nix and through nova-nix's daemon."
+            echo
+            echo "| Step | Result |"
+            echo "| --- | --- |"
+            result_rows "${ripgrep_rows[@]}"
+            echo
+            echo "cargo's closing line under upstream Nix: \`${UPSTREAM_RIPGREP_UNITS:-none}\`"
+            echo
+            echo "cargo's closing line through nova-nix's daemon: \`${DAEMON_RIPGREP_UNITS:-none}\`"
+            echo
+            echo "| Store path | Upstream | cargo through nova-nix's daemon |"
+            echo "| --- | --- | --- |"
+            for i in "${!values[@]}"; do
+              line=$((i + 1))
+              upstream=$(sed -n "${line}p" "$RESULTS/upstream-ripgrep-paths.txt" 2>/dev/null || true)
+              daemon=$(sed -n "${line}p" "$RESULTS/daemon-ripgrep-paths.txt" 2>/dev/null || true)
+              echo "| ${values[$i]} | \`${upstream:-none}\` | \`${daemon:-none}\` |"
+            done
+            echo
+            echo "The rg built under upstream Nix, its version and a search of the project's sources for \`$RIPGREP_NEEDLE\`:"
+            echo
+            log_block upstream-ripgrep-run
+            echo
+            echo "The rg built through nova-nix's daemon, the same checks:"
+            echo
+            log_block daemon-ripgrep-run
             shown=()
-            for row in "${rows[@]}"; do
+            for row in "${rows[@]}" "${ripgrep_rows[@]}"; do
               IFS='|' read -r logs label result <<<"$row"
               case "$result" in
                 failure | mismatch) ;;
