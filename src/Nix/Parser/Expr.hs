@@ -826,12 +826,23 @@ identifierKeywordText TokFalse = Just "false"
 identifierKeywordText TokNull = Just "null"
 identifierKeywordText _ = Nothing
 
+-- | A dynamic key at the top of a let is refused at the let once the body
+-- has parsed, as upstream's rule refuses it (parser.y), so a syntax error
+-- in the body is the one reported.  A dynamic key below the top,
+-- @let a.${k} = 1;@, makes a nested set and is fine.
 parseLet :: Parser Expr
 parseLet = do
+  letPos <- currentPos
   expect TokLet
   bindings <- parseLetBindings
   expect TokIn
-  (\body -> ELet bindings body NoCaptureInfo) <$> parseExpr
+  body <- parseExpr
+  when (any isDynamic bindings) $
+    failAt letPos "dynamic attributes not allowed in let"
+  pure (ELet bindings body NoCaptureInfo)
+  where
+    isDynamic (NamedBinding _ (DynamicKey _) _) = True
+    isDynamic _ = False
 
 parseLetBindings :: Parser [Binding]
 parseLetBindings = go [] >>= normalizeBindings
@@ -845,13 +856,7 @@ parseLetBindings = go [] >>= normalizeBindings
           go (reverse inherited ++ acc)
         _ -> do
           binding <- parseNamedBinding
-          -- Upstream rejects a dynamic TOP-LEVEL key in a let at parse time;
-          -- nested dynamic keys (let a.${k} = 1) live in a nested attrset
-          -- and are fine.
-          case binding of
-            NamedBinding _ (DynamicKey _) _ ->
-              parseError "dynamic attributes not allowed in let"
-            _ -> go (binding : acc)
+          go (binding : acc)
 
 parseIf :: Parser Expr
 parseIf = do

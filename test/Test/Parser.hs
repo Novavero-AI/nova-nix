@@ -975,7 +975,15 @@ testStringAttrKeys = do
       runTest "an inherited key that is dynamic is refused at its start" $
         assertEqual "error" (Right (1, 25, "dynamic attributes not allowed in inherit")) (errorAt <$> syntaxErrorOf "let a = 1; in { inherit ${\"a\" + \"\"}; }"),
       runTest "an inherited string with interpolation is refused at its quote" $
-        assertEqual "error" (Right (1, 11, "dynamic attributes not allowed in inherit")) (errorAt <$> syntaxErrorOf "{ inherit \"${\"a\"}\"; }")
+        assertEqual "error" (Right (1, 11, "dynamic attributes not allowed in inherit")) (errorAt <$> syntaxErrorOf "{ inherit \"${\"a\"}\"; }"),
+      -- A dynamic key at the top of a let is refused at the let, once the
+      -- body has parsed, as upstream's rule refuses it (parser.y).
+      runTest "a dynamic key in a let is refused at the let" $
+        assertEqual "error" (Right (1, 1, "dynamic attributes not allowed in let")) (errorAt <$> syntaxErrorOf "let ${\"a\" + \"\"} = 1; in a"),
+      runTest "a string key with interpolation in a let is refused at the let" $
+        assertEqual "error" (Right (1, 1, "dynamic attributes not allowed in let")) (errorAt <$> syntaxErrorOf "let \"${\"a\"}\" = 1; in 1"),
+      runTest "a syntax error in a let's body is reported before its dynamic key" $
+        assertEqual "error" (Right (1, 26, "unexpected end of input")) (errorAt <$> syntaxErrorOf "let ${\"a\" + \"\"} = 1; in (")
     ]
 
 -- ---------------------------------------------------------------------------
