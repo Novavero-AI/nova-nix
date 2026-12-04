@@ -3407,6 +3407,24 @@ testEvalHigherOrder = do
       -- concatMap
       runTest "concatMap" $
         assertEval "concatMap" "builtins.concatMap (x: [ x (x * 2) ]) [ 1 2 ] == [ 1 2 2 4 ]" (VBool True),
+      -- A builtin given a value that is not the list or set it needs, or a
+      -- list element that is not a set, refuses it as upstream's forceList
+      -- and forceAttrs do.
+      runTest "a builtin refuses an argument that is not a list in upstream's words" $
+        assertEvalError "map-not-list" "builtins.map (x: x) 1" "expected a list but found an integer: 1",
+      runTest "a builtin refuses an argument that is not a set in upstream's words" $
+        assertEvalError "attrNames-not-set" "builtins.attrNames [ ]" "expected a set but found a list: [ ]",
+      runTest "a builtin refuses a list element that is not a set in upstream's words" $
+        assertEvalError "catAttrs-element" "builtins.catAttrs \"a\" [ 1 ]" "expected a set but found an integer: 1"
+          `andThen` assertEvalError "zipAttrsWith-element" "builtins.zipAttrsWith (n: v: v) [ 1 ]" "expected a set but found an integer: 1",
+      runTest "a builtin refuses a nested list or set of the wrong type in upstream's words" $
+        assertEvalError "concatLists-element" "builtins.concatLists [ 1 ]" "expected a list but found an integer: 1"
+          `andThen` assertEvalError "genericClosure-startSet" "builtins.genericClosure { startSet = 1; operator = x: [ ]; }" "expected a list but found an integer: 1"
+          `andThen` assertEvalError "genericClosure-operator" "builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: 2; }" "expected a list but found an integer: 2"
+          `andThen` assertEvalError "genericClosure-item" "builtins.genericClosure { startSet = [ 1 ]; operator = x: [ ]; }" "expected a set but found an integer: 1"
+          `andThen` assertEvalError "path-not-set" "builtins.path 1" "expected a set but found an integer: 1"
+          `andThen` assertEvalError "appendContext-not-set" "builtins.appendContext \"x\" 1" "expected a set but found an integer: 1"
+          `andThen` assertEvalError "appendContext-entry" "builtins.appendContext \"x\" { \"/nix/store/00000000000000000000000000000000-a\" = 1; }" "expected a set but found an integer: 1",
       -- Each result is checked as its call returns, so a result that is
       -- not a list fails before a later call throws, past tryEval.
       runTest "concatMap checks each result as its call returns" $

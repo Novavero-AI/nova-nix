@@ -468,6 +468,12 @@ refused "foldl' checks its function for an empty list" "builtins.foldl' 1 0 [ ]"
 refused "findFile reads an entry with no prefix" 'builtins.findFile [ { path = throw "path"; } ] "x"'
 echo
 
+echo "== how a builtin refuses a list or set of the wrong type =="
+refused "a list argument that is not a list" 'builtins.map (x: x) 1'
+refused "a set argument that is not a set" 'builtins.attrNames [ ]'
+refused "a list element that is not a set" 'builtins.catAttrs "a" [ 1 ]'
+echo
+
 echo "== which builtins call a set with __functor =="
 check "a set with __functor is a function to the builtins that call one" 'let f = { __functor = self: x: x > 1; }; v = [ (builtins.filter f [ 1 2 ]) (builtins.any f [ 2 ]) (builtins.partition f [ 1 2 ]) ]; in builtins.deepSeq v v'
 echo
