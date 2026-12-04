@@ -44,7 +44,10 @@ import Nix.Profile.Generation (Changes (..))
 
 -- | Parsed CLI options.
 data CliOpts = CliOpts
-  { optNixPaths :: ![T.Text],
+  { -- | @--nix-path@ entries, as the command line spells them: their
+    -- bytes are taken where the search path is built, so a byte with no
+    -- UTF-8 reading names what it names.
+    optNixPaths :: ![String],
     -- | @--arg@ and @--argstr@: what a function the target evaluates to
     -- is called with, by name as the command line spells it.  A later
     -- flag for a name replaces an earlier one, as upstream's
@@ -103,17 +106,20 @@ data Command
   = -- | @eval@: evaluate the target and print its value, or under
     -- @--aterm@ the ATerm of the derivation it evaluates to.
     CmdEval !Target
-  | CmdBuild !Target !(Maybe T.Text) !OutLink
+  | -- | @build@: build the target's derivation, at the attribute path
+    -- when one is given, as the command line spells it, and link its
+    -- output as the link says.
+    CmdBuild !Target !(Maybe String) !OutLink
   | -- | @develop@: start a shell with the build environment of the
     -- target's derivation, at the attribute path when one is given.
-    CmdDevelop !Target !(Maybe T.Text) !DevelopArgs
+    CmdDevelop !Target !(Maybe String) !DevelopArgs
   | -- | @print-dev-env@: print that environment, with JSON laid out as
     -- the layout says.
-    CmdPrintDevEnv !Target !(Maybe T.Text) !DevEnvFormat !JsonLayout
+    CmdPrintDevEnv !Target !(Maybe String) !DevEnvFormat !JsonLayout
   | -- | @trust@: report what the closure of the target's derivation, at
     -- the attribute path when one is given, relies on, in the format
     -- given, with JSON laid out as the layout says.
-    CmdTrust !Target !(Maybe T.Text) !TrustFormat !JsonLayout
+    CmdTrust !Target !(Maybe String) !TrustFormat !JsonLayout
   | CmdPush !PushArgs
   | CmdStoreDelete ![String]
   | -- | @store gc@: collect, or with the flag only list the roots.
@@ -122,7 +128,7 @@ data Command
     -- path a file argument leads to, to a profile, with the attribute
     -- path when one is given, and the priority @--priority@ gives, as the
     -- command line spells it.
-    CmdProfileAdd !Target !(Maybe T.Text) !ProfileSelection !(Maybe String)
+    CmdProfileAdd !Target !(Maybe String) !ProfileSelection !(Maybe String)
   | -- | @profile remove@: take what the selection selects off a profile.
     CmdProfileRemove !ProfileSelection !RemoveSelection
   | -- | @profile list@: print what a profile holds.
@@ -427,7 +433,7 @@ runsBuilders kind = case kind of
 -- | Arguments to a target command, while the target is still unknown.
 data BuildArgs = BuildArgs
   { baTarget :: !(Maybe Target),
-    baAttrPath :: !(Maybe T.Text),
+    baAttrPath :: !(Maybe String),
     -- | Where @build@ links its output.  Only @build@ takes a flag that
     -- sets it.
     baOutLink :: !OutLink,
@@ -480,7 +486,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     go opts ("--nix-path" : val : rest) =
-      go (opts {optNixPaths = optNixPaths opts ++ [T.pack val]}) rest
+      go (opts {optNixPaths = optNixPaths opts ++ [val]}) rest
     go opts (flag : features : rest)
       | flag == extraFeaturesFlag = go (withFeatures features opts) rest
     go opts (flag : name : value : rest)
@@ -534,7 +540,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     goEval opts ("--strict" : rest) = goEval (opts {optStrict = True}) rest
     goEval opts ("--aterm" : rest) = goEval (opts {optAterm = True}) rest
     goEval opts ("--nix-path" : val : rest) =
-      goEval (opts {optNixPaths = optNixPaths opts ++ [T.pack val]}) rest
+      goEval (opts {optNixPaths = optNixPaths opts ++ [val]}) rest
     goEval opts (flag : features : rest)
       | flag == extraFeaturesFlag = goEval (withFeatures features opts) rest
     goEval opts (flag : name : value : rest)
@@ -590,7 +596,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     goTarget kind opts targetArgs ("--trusted-key" : key : rest) =
       goTarget kind (opts {optTrustedKey = Just key}) targetArgs rest
     goTarget kind opts targetArgs ("--nix-path" : val : rest) =
-      goTarget kind (opts {optNixPaths = optNixPaths opts ++ [T.pack val]}) targetArgs rest
+      goTarget kind (opts {optNixPaths = optNixPaths opts ++ [val]}) targetArgs rest
     goTarget kind opts targetArgs (flag : features : rest)
       | flag == extraFeaturesFlag = goTarget kind (withFeatures features opts) targetArgs rest
     goTarget kind opts targetArgs (flag : name : value : rest)
@@ -618,7 +624,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     goTarget kind opts targetArgs (flag : path : rest)
       | flag `elem` attrFlags = case baAttrPath targetArgs of
           Just _ -> Left (targetWord kind ++ " accepts one attribute path")
-          Nothing -> goTarget kind opts (targetArgs {baAttrPath = Just (T.pack path)}) rest
+          Nothing -> goTarget kind opts (targetArgs {baAttrPath = Just path}) rest
     -- Each link flag replaces what the flags before it said, so the
     -- later one wins, as nix-build assigns its outLink as it reads each
     -- (main_nix_build in nix-build.cc).
