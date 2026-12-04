@@ -26,6 +26,10 @@ name: cargo (libnix) demo
 on:
   push:
     branches: [demo/cargo-libnix]
+    # A push that changes only another demo's files does not run this one.
+    paths-ignore:
+      - .github/workflows/rust-windows-demo.yml
+      - .github/demo/**
 
 # Drop the default GITHUB_TOKEN to read-only; nothing here writes via it.
 permissions:
