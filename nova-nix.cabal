@@ -57,6 +57,7 @@ library
   exposed-modules:
     Nix.Expr
     Nix.Expr.ClosureTrim
+    Nix.Expr.Print
     Nix.Expr.Resolve
     Nix.Expr.Types
     Nix.Parser

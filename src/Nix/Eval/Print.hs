@@ -45,9 +45,6 @@ import Control.Monad.State.Strict (StateT, evalStateT, gets, lift, modify')
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
-import qualified Data.ByteString.Char8 as BC
-import qualified Data.ByteString.Lazy as BL
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List (partition)
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -59,7 +56,8 @@ import Nix.Eval.Builtin (builtinName)
 import Nix.Eval.CData (MonadCData)
 import Nix.Eval.CList (CListPtr)
 import Nix.Eval.CThunk (CThunkPtr)
-import Nix.Eval.Types (AttrSet (..), CAttrSet, CList (..), NixValue (..), Thunk (..), attrSetNull, attrSetToAscList, bytesToTextLossy, clistLen, clistThunks, readThunkValue, thunkUnderEvaluation)
+import Nix.Eval.Types (AttrSet (..), CAttrSet, CList (..), NixValue (..), Thunk (..), attrSetNull, attrSetToAscList, clistLen, clistThunks, readThunkValue, thunkUnderEvaluation)
+import Nix.Expr.Print (builderText, printIdentifier, printSymbol, quotedBytes)
 
 -- | Which of upstream's option sets a print follows.
 data PrintOptions
@@ -228,28 +226,6 @@ printString options bytes = builderText (quotedBytes shown bytes) <> elision
       | total == shown = ""
       | otherwise = " " <> elided (total - shown) "byte" "bytes"
 
--- | The first @count@ bytes as a string literal.
-quotedBytes :: Int -> ByteString -> BB.Builder
-quotedBytes count bytes = "\"" <> escapeBytes count bytes <> "\""
-
--- | The first @count@ bytes, escaped.  The test for @${@ looks one byte
--- past the cut, as upstream's does, so a @$@ shown last is escaped when
--- the @{@ after it was cut.
-escapeBytes :: Int -> ByteString -> BB.Builder
-escapeBytes count bytes = case BC.uncons bytes of
-  Just (c, rest) | count > 0 -> escapeChar c rest <> escapeBytes (count - 1) rest
-  _ -> mempty
-
-escapeChar :: Char -> ByteString -> BB.Builder
-escapeChar c rest = case c of
-  '"' -> "\\\""
-  '\\' -> "\\\\"
-  '\n' -> "\\n"
-  '\r' -> "\\r"
-  '\t' -> "\\t"
-  '$' | "{" `BS.isPrefixOf` rest -> "\\$"
-  _ -> BB.char8 c
-
 -- | Upstream's @printElided@, with its @pluralize@: how many of a thing a
 -- bound left out.
 elided :: Int -> Text -> Text -> Text
@@ -260,10 +236,6 @@ elided count _ plural = marker (T.pack (show count) <> " " <> plural <> " elided
 -- as escapes to keep the source ASCII.
 marker :: Text -> Text
 marker inner = "\x00AB" <> inner <> "\x00BB"
-
--- | Rendered bytes as message text.
-builderText :: BB.Builder -> Text
-builderText = bytesToTextLossy . BL.toStrict . BB.toLazyByteString
 
 -- ---------------------------------------------------------------------------
 -- Repeated sets and lists
@@ -396,39 +368,6 @@ bracketed open close items = open <> " " <> foldMap (<> " ") items <> close
 -- upstream's marker for a thunk when it was never forced.
 printElement :: (MonadCData m) => Thunk -> Printer m BB.Builder
 printElement thunk = lift (readThunkValue thunk) >>= maybe (pure "<CODE>") (printAmbiguousAt (Just thunk))
-
--- | A name as upstream writes a symbol into a message: its @operator<<@ on
--- a @SymbolStr@ writes it through @printIdentifier@ (nixexpr.cc), so a name
--- that is not an identifier, the empty name or a keyword prints as a string
--- literal.
-printSymbol :: Text -> Text
-printSymbol = builderText . printIdentifier . TE.encodeUtf8
-
--- | Upstream's @printIdentifier@ (print.cc), which @printAmbiguous@ writes
--- an attribute name through (nixexpr.cc's @operator<<@ on a symbol): a
--- name the lexer reads back as an identifier prints bare, and any other
--- prints as a string literal.  The test is on bytes, so a byte past ASCII
--- always quotes.
-printIdentifier :: ByteString -> BB.Builder
-printIdentifier name
-  | isBareIdentifier name = BB.byteString name
-  | otherwise = quotedBytes (BS.length name) name
-
-isBareIdentifier :: ByteString -> Bool
-isBareIdentifier name = case BC.uncons name of
-  Just (first, rest) ->
-    identifierStart first
-      && BC.all identifierChar rest
-      && name `notElem` reservedKeywords
-  Nothing -> False
-  where
-    identifierStart c = isAsciiLower c || isAsciiUpper c || c == '_'
-    identifierChar c = identifierStart c || isDigit c || c == '\'' || c == '-'
-
--- | Upstream's @isReservedKeyword@ set (print.cc).  @or@ is not in it: the
--- lexer accepts @or@ as an attribute name.
-reservedKeywords :: [ByteString]
-reservedKeywords = ["if", "then", "else", "assert", "with", "let", "in", "rec", "inherit"]
 
 -- ---------------------------------------------------------------------------
 -- Floats

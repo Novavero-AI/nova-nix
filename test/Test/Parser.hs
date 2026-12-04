@@ -764,6 +764,40 @@ testParserErrors = do
   sequence
     [ runTest "empty input" $
         assertLeft "empty" (parseNix testBaseDir testOrigin ""),
+      -- A duplicate is refused at its second definition, naming the
+      -- attribute's whole path and its first definition, as upstream's
+      -- dupAttr (parser-state.hh).
+      runTest "a duplicate attribute is refused at its second definition" $
+        assertEqual "error" (Right (1, 10, "attribute 'b' " <> definedAt "1:3")) (errorAt <$> syntaxErrorOf "{ b = 1; b = 2; }"),
+      runTest "a duplicate attribute path names the whole path" $
+        assertEqual "error" (Right (1, 12, "attribute 'a.b' " <> definedAt "1:3")) (errorAt <$> syntaxErrorOf "{ a.b = 1; a.b = 2; }"),
+      runTest "a duplicate inside merged sets names its path from the outer set" $
+        assertEqual "error" (Right (1, 25, "attribute 'a.b' " <> definedAt "1:9")) (errorAt <$> syntaxErrorOf "{ a = { b = 1; }; a = { b = 2; }; }"),
+      runTest "a path through a value that is not a set is refused at the path" $
+        assertEqual "error" (Right (1, 10, "attribute 'a' " <> definedAt "1:3")) (errorAt <$> syntaxErrorOf "{ a = 1; a.b = 2; }"),
+      runTest "an inherited name defined again is refused at the definition" $
+        assertEqual "error" (Right (1, 14, "attribute 'b' " <> definedAt "1:11")) (errorAt <$> syntaxErrorOf "{ inherit b; b = 2; }"),
+      runTest "a let binding defined twice is refused at its second definition" $
+        assertEqual "error" (Right (1, 12, "attribute 'b' " <> definedAt "1:5")) (errorAt <$> syntaxErrorOf "let b = 1; b = 2; in b"),
+      runTest "a duplicate name that is not an identifier is quoted" $
+        assertEqual "error" (Right (1, 16, "attribute '\"a b\".c' " <> definedAt "1:3")) (errorAt <$> syntaxErrorOf "{ \"a b\".c = 1; \"a b\".c = 2; }"),
+      -- Each binding is checked as it is read, as upstream's rule adds it,
+      -- so a duplicate is refused before a later one in a nested set and
+      -- before a later dynamic name in a let.
+      runTest "a duplicate is refused before a later duplicate in a nested set" $
+        assertEqual "error" (Right (1, 10, "attribute 'a' " <> definedAt "1:3")) (errorAt <$> syntaxErrorOf "{ a = 1; a = 2; b = { c = 1; c = 2; }; }"),
+      runTest "a duplicate is refused after an earlier dynamic name in a let, which the let refuses only once its body has parsed" $
+        assertEqual "error" (Right (1, 29, "attribute 'a' " <> definedAt "1:22")) (errorAt <$> syntaxErrorOf "let ${\"x\" + \"\"} = 3; a = 1; a = 2; in a"),
+      runTest "a duplicate is refused before a later syntax error" $
+        assertEqual "error" (Right (1, 10, "attribute 'a' " <> definedAt "1:3")) (errorAt <$> syntaxErrorOf "{ a = 1; a = 2; b = ; }"),
+      -- A merge reads the merged literal's names in the order they were
+      -- first interned, as upstream's map of them is ordered, so the first
+      -- of two duplicates there is the one interned first.
+      runTest "a merge refuses the duplicate whose name was interned first" $
+        assertEqual "error" (Right (1, 42, "attribute 'a.qq' " <> definedAt "1:9")) (errorAt <$> syntaxErrorOf "{ a = { qq = 1; pp = 1; }; a = { pp = 2; qq = 2; }; }")
+          `andThen` assertEqual "error" (Right (1, 50, "attribute 'a.zz' " <> definedAt "1:25")) (errorAt <$> syntaxErrorOf "{ zz = 0; a = { qq = 1; zz = 1; }; a = { qq = 2; zz = 2; }; }"),
+      runTest "a let binding defined twice is refused before a later dynamic name" $
+        assertEqual "error" (Right (1, 12, "attribute 'a' " <> definedAt "1:5")) (errorAt <$> syntaxErrorOf "let a = 1; a = 2; ${\"x\" + \"\"} = 3; in a"),
       runTest "unclosed paren" $
         assertLeft "unclosed paren" (parseNix testBaseDir testOrigin "(1"),
       runTest "unclosed string" $
@@ -831,6 +865,9 @@ testParserErrors = do
       runTest "a keyword written as a string is an attribute name" $
         assertEval "quoted" "let s = { \"if\" = 1; inherit ({ \"rec\" = 2; }) \"rec\"; }; in s.\"if\" + s.\"rec\"" (VInt 3)
     ]
+  where
+    errorAt err = (peLine err, peCol err, peMessage err)
+    definedAt lineColumn = "already defined at \x00ABstring\x00BB:" <> lineColumn
 
 -- | The keywords upstream's lexer makes tokens of their own (its rules
 -- from @if@ to @inherit@ in lexer.l), none of which its grammar takes as
