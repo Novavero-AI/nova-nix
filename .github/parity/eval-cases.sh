@@ -7,8 +7,10 @@
 # differ, so a divergence arrives as the expression that demonstrates it.
 #
 # NOVA_NIX_BIN names the executable under test; nix-instantiate comes from
-# PATH.  Portable to bash 3.2, which is what macOS ships: no mapfile, no
-# associative arrays.
+# PATH, and is compared at upstream's default show-trace and experimental
+# features, as the parity workflow configures it, so a local run wants a
+# nix.conf that changes neither.  Portable to bash 3.2, which is what macOS
+# ships: no mapfile, no associative arrays.
 #
 # No set -e: a mismatch is the output, not a reason to stop before the rest
 # of the set has run.
@@ -141,17 +143,16 @@ refusedAtPosition() {
 
 # refused and refusedAtPosition, the first argument naming the function
 # that picks the line the two outputs must agree on.  Upstream runs with
-# show-trace off, its default, whatever nix.conf sets: the installer the
-# parity workflow uses writes show-trace = true, under which upstream adds
-# a line of context for each function call a failure passes through, and
-# nova-nix has no show-trace.
+# show-trace off, its default, as the parity workflow configures it: under
+# show-trace upstream adds a line of context for each function call a
+# failure passes through, and nova-nix has no show-trace.
 refusedOn() {
   pick=$1
   label=$2
   expr=$3
   marker=${4-}
   checked=$((checked + 1))
-  upstream=$(cd "$fixture" && nix-instantiate --option show-trace false --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
+  upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
   upstreamStatus=$?
   nova=$(cd "$fixture" && "$novaBin" eval --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
@@ -824,7 +825,7 @@ echo
 # libflake's settings.cc), and registers the internal fetchFinalTree with
 # none, so each name is interned as the evaluator starts, ahead of a
 # program's.  Earlier releases register them with flakes on only.  Each row
-# sets experimental-features through NIX_CONFIG, over what the installer's
+# sets experimental-features through NIX_CONFIG, whatever the oracle's
 # nix.conf turns on.
 if upstreamAtLeast 2.36.0; then
   echo "== flake references =="
