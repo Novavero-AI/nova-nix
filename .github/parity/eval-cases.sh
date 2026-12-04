@@ -246,6 +246,12 @@ check "an update with an empty operand is the other operand" 'let a = { x = 1; }
 check "a layered set printed twice and beside the set under it" 'let b = { x = 1; y = 2; }; l = b // { z = 3; }; v = [ l l b ]; in builtins.deepSeq v v'
 echo
 
+echo "== what builtins.trace prints, and when it forces its message =="
+check "a traced list that holds itself" 'let l = [ l ]; in builtins.trace l null'
+check "a traced list that holds itself after another element" 'let l = [ 1 l ]; in builtins.trace l null'
+check "a partial application of trace leaves its message unforced" 'builtins.typeOf (builtins.trace (throw "a"))'
+echo
+
 # 2.34 layers a right operand of at most 16 attributes on the left, eight
 # sets to a chain, and 2.24 copies both: a read of the result answers the
 # same either way.  Eight updates on one set layer seven times, then merge.
