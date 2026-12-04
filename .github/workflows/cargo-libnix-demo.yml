@@ -16,9 +16,12 @@ name: cargo (libnix) demo
 # nixpkgs and built into that store.  The upstream and daemon jobs build
 # ripgrep too, a real project with many crates and build scripts, the same
 # two ways, and compare the build system cargo generated and its store
-# paths between them.  A demonstration, not a gate: each step that
-# measures something lets the run go on, and the summary job tabulates
-# what each one did.
+# paths between them.  The daemon job then writes the two programs it built
+# and their closures to a signed binary cache, which the run uploads, and
+# the cache job copies them out of it with upstream Nix on a machine that
+# has none of them and runs them.  A demonstration, not a gate: each step
+# that measures something lets the run go on, and the summary job
+# tabulates what each one did.
 
 on:
   push:
@@ -82,6 +85,11 @@ env:
   # What the search through the built rg looks for: the name of an
   # environment variable that two of the project's sources mention.
   RIPGREP_NEEDLE: RIPGREP_BUILD_GIT_HASH
+  # The binary cache the daemon job writes for the programs it built: the
+  # name of the key that signs it, and the artifact it travels in, named
+  # for the run.
+  CACHE_KEY_NAME: cargo-libnix-demo-1
+  CACHE_ARTIFACT: cargo-libnix-demo-cache-${{ github.run_id }}
 
 jobs:
   upstream:
@@ -517,7 +525,7 @@ jobs:
     runs-on: ubuntu-latest
     # Room for parity.yml's setup, a Cabal build included, the measured
     # steps' own limits and the uploads after them.
-    timeout-minutes: 200
+    timeout-minutes: 220
     env:
       # The one socket cargo's client connects to, and where `nova-nix
       # daemon` listens unless it is told another.
@@ -553,6 +561,8 @@ jobs:
       ripgrep-generated: ${{ steps.ripgrep-compare.outputs.generated }}
       ripgrep-drvpath: ${{ steps.ripgrep-compare.outputs.drvpath }}
       ripgrep-outpath: ${{ steps.ripgrep-compare.outputs.outpath }}
+      binary-cache: ${{ steps.binary-cache.outcome }}
+      binary-cache-upload: ${{ steps.binary-cache-upload.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -887,6 +897,99 @@ jobs:
             report outpath lines 3,4
           } 2>&1 | tee "$RESULTS/daemon-ripgrep-compare.log"
 
+      # The two programs and their closures as a binary cache, which a
+      # machine with upstream Nix copies from: a program built into
+      # /nix/store runs only where its closure is at the same paths.  The
+      # link cargo leaves for each program leads to its file in the store,
+      # and the store path is that file's first four components.  push
+      # reads the store through the daemon, which owns it, and signs with a
+      # key made here, whose secret half stays out of the bundle the next
+      # step uploads.  binaries.txt names each program and its file, and
+      # the README holds the commands that use the cache, which the cache
+      # job runs.
+      - name: Write a binary cache of the programs
+        id: binary-cache
+        if: steps.build.outcome == 'success' && steps.ripgrep-build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          {
+            bundle="$RUNNER_TEMP/demo-cache-bundle"
+            secret="$RUNNER_TEMP/demo-cache.secret"
+            mkdir -p "$bundle"
+            "$NOVA_NIX" key generate-secret --key-name "$CACHE_KEY_NAME" > "$secret"
+            "$NOVA_NIX" key convert-secret-to-public < "$secret" > "$bundle/public-key.txt"
+            key=$(cat "$bundle/public-key.txt")
+            : > "$bundle/binaries.txt"
+            for program in "$CRATE=$PROJECT/target/debug/$CRATE" "rg=$RIPGREP_PROJECT/target/debug/rg"; do
+              file=$(readlink -f "${program#*=}")
+              case "$file" in
+                /nix/store/*/*) ;;
+                *) echo "${program#*=} leads to $file, not into /nix/store" >&2; exit 1 ;;
+              esac
+              echo "${program%%=*} $file" >> "$bundle/binaries.txt"
+            done
+            cat "$bundle/binaries.txt"
+            itoa_binary=$(sed -n "s/^$CRATE //p" "$bundle/binaries.txt")
+            rg_binary=$(sed -n 's/^rg //p' "$bundle/binaries.txt")
+            itoa_store=$(cut -d/ -f1-4 <<<"$itoa_binary")
+            rg_store=$(cut -d/ -f1-4 <<<"$rg_binary")
+            "$NOVA_NIX" push --store daemon --cache "file://$bundle/demo-cache" \
+              --secret-key-file "$secret" "$itoa_store" "$rg_store"
+            cat > "$bundle/README.txt" <<EOF
+          cargo (libnix) programs built through nova-nix's daemon
+          =======================================================
+
+          demo-cache/ is a binary cache of two programs that cargo (libnix) built
+          into /nix/store through nova-nix's daemon, each with its closure:
+
+            $CRATE: prints a number formatted by the itoa crate
+            rg: ripgrep $RIPGREP_VERSION at its default features
+
+          They were built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          at commit $GITHUB_SHA.
+
+          Every store path in the cache is signed with the key in public-key.txt:
+
+            $key
+
+          Copy each program with its closure into an upstream Nix store, where it
+          has the store path it has here.  Run these in the directory that holds
+          demo-cache/:
+
+            nix copy --from "file://\$PWD/demo-cache" --trusted-public-keys '$key' $itoa_store
+            nix copy --from "file://\$PWD/demo-cache" --trusted-public-keys '$key' $rg_store
+
+          Then run the programs:
+
+            $itoa_binary
+            $rg_binary --version
+
+          What the commands need:
+
+            - x86_64-linux, and a store at /nix/store, as the paths name.
+            - nix copy is a nix-command feature.  Where nix.conf does not enable it,
+              add --extra-experimental-features nix-command to each command.
+            - --trusted-public-keys has nix copy check each signature against the
+              key.  A Nix daemon applies a setting that a client passes only for a
+              user in its trusted-users.  For any other user, add the key to
+              trusted-public-keys in the daemon's nix.conf and leave the option out.
+          EOF
+            cat "$bundle/README.txt"
+            du -sh "$bundle/demo-cache"
+          } 2>&1 | tee "$RESULTS/daemon-cache.log"
+
+      - name: Upload the binary cache
+        id: binary-cache-upload
+        if: steps.binary-cache.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.CACHE_ARTIFACT }}
+          path: ${{ runner.temp }}/demo-cache-bundle
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Stop the daemon
         if: ${{ always() && env.DAEMON_PID != '' }}
         run: kill "$DAEMON_PID" || echo "the daemon had already exited"
@@ -900,10 +1003,92 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # What a machine with upstream Nix makes of the binary cache: a fresh
+  # runner, with none of the daemon job's store, installs upstream Nix,
+  # copies the two programs and their closures out of the cache with `nix
+  # copy`, and runs them.  The copy is the command the cache's README gives.
+  cache:
+    name: The programs from the binary cache with upstream Nix
+    needs: [upstream, daemon]
+    if: needs.daemon.outputs.binary-cache-upload == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      copy: ${{ steps.copy.outcome }}
+      run: ${{ steps.run.outcome }}
+    steps:
+      - name: Install Nix
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          install_url: https://releases.nixos.org/nix/nix-${{ env.NIX_VERSION }}/install
+
+      - name: Download the binary cache
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.CACHE_ARTIFACT }}
+          path: ${{ runner.temp }}/demo-cache-bundle
+
+      - name: Download upstream's results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: results-upstream
+          path: ${{ env.RESULTS }}
+
+      # Each program is absent from this store before the copy, so that
+      # what runs afterwards came out of the cache.  The signature check is
+      # against the cache's public key, as the README has it: the runner is
+      # a trusted user of the daemon install-nix-action sets up.
+      - name: Copy the programs from the cache with upstream Nix
+        id: copy
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          {
+            bundle="$RUNNER_TEMP/demo-cache-bundle"
+            key=$(cat "$bundle/public-key.txt")
+            while read -r name binary; do
+              store=$(cut -d/ -f1-4 <<<"$binary")
+              [ ! -e "$store" ] || { echo "$store is in the store before the copy" >&2; exit 1; }
+              nix copy --from "file://$bundle/demo-cache" --trusted-public-keys "$key" "$store"
+              [ -x "$binary" ] || { echo "$name is not at $binary after the copy" >&2; exit 1; }
+              echo "$name: copied to $store"
+            done < "$bundle/binaries.txt"
+          } 2>&1 | tee "$RESULTS/cache-copy.log"
+
+      # The itoa program prints what the one the upstream job's cargo built
+      # printed, and rg is the pinned ripgrep at its default features.
+      - name: Run the programs copied from the cache
+        id: run
+        if: steps.copy.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          {
+            binary() { sed -n "s/^$1 //p" "$RUNNER_TEMP/demo-cache-bundle/binaries.txt"; }
+            "$(binary "$CRATE")" | tee "$RESULTS/cache-itoa-run.out"
+            diff "$RESULTS/upstream-cargo-run.log" "$RESULTS/cache-itoa-run.out" \
+              || { echo "the output differs from that of the binary the upstream job's cargo built" >&2; exit 1; }
+            version=$("$(binary rg)" --version)
+            echo "$version"
+            [[ "$version" == "ripgrep $RIPGREP_VERSION"* && "$version" == *features:-pcre2* ]] \
+              || { echo "rg is not ripgrep $RIPGREP_VERSION at its default features" >&2; exit 1; }
+          } 2>&1 | tee "$RESULTS/cache-run.log"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-cache
+          path: ${{ env.RESULTS }}/cache-*
+          if-no-files-found: warn
+          retention-days: 14
+
   # Runs whatever the jobs before it did, so that one run shows each step.
   summary:
     name: Summary
-    needs: [upstream, nova-nix, daemon]
+    needs: [upstream, nova-nix, daemon, cache]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -923,6 +1108,7 @@ jobs:
         env:
           UPSTREAM_JOB: ${{ needs.upstream.result }}
           NOVA_NIX_JOB: ${{ needs.nova-nix.result }}
+          CACHE_JOB: ${{ needs.cache.result }}
           UPSTREAM_CARGO_BUILD: ${{ needs.upstream.outputs.cargo-build }}
           UPSTREAM_CARGO_RUN: ${{ needs.upstream.outputs.cargo-run }}
           UPSTREAM_EVAL: ${{ needs.upstream.outputs.eval }}
@@ -949,6 +1135,10 @@ jobs:
           DAEMON_RIPGREP_GENERATED: ${{ needs.daemon.outputs.ripgrep-generated }}
           DAEMON_RIPGREP_DRVPATH: ${{ needs.daemon.outputs.ripgrep-drvpath }}
           DAEMON_RIPGREP_OUTPATH: ${{ needs.daemon.outputs.ripgrep-outpath }}
+          DAEMON_CACHE: ${{ needs.daemon.outputs.binary-cache }}
+          DAEMON_CACHE_UPLOAD: ${{ needs.daemon.outputs.binary-cache-upload }}
+          CACHE_COPY: ${{ needs.cache.outputs.copy }}
+          CACHE_RUN: ${{ needs.cache.outputs.run }}
         run: |
           set -euo pipefail
           tail_lines=30
@@ -982,6 +1172,14 @@ jobs:
             "daemon-ripgrep-compare|drvPath match through the daemon|$DAEMON_RIPGREP_DRVPATH"
             "daemon-ripgrep-compare|outPath match through the daemon|$DAEMON_RIPGREP_OUTPATH"
           )
+          # The two programs, written to a binary cache by the daemon job and
+          # copied out of it by the cache job.
+          cache_rows=(
+            "daemon-cache|Binary cache written by nova-nix push|$DAEMON_CACHE"
+            "daemon-cache|Binary cache uploaded|$DAEMON_CACHE_UPLOAD"
+            "cache-copy|Programs copied from the cache with upstream Nix|$CACHE_COPY"
+            "cache-run|Programs copied from the cache run|$CACHE_RUN"
+          )
           values=("target drvPath" "retained paths drvPath" "target outPath" "retained paths outPath")
           result_rows() {
             local row label result
@@ -1001,7 +1199,7 @@ jobs:
             echo
             echo "Upstream Nix $NIX_VERSION, cargo (libnix) from \`$LIBFENIX\`."
             echo
-            echo "Jobs: upstream $UPSTREAM_JOB, nova-nix $NOVA_NIX_JOB, daemon $DAEMON_JOB."
+            echo "Jobs: upstream $UPSTREAM_JOB, nova-nix $NOVA_NIX_JOB, daemon $DAEMON_JOB, cache $CACHE_JOB."
             echo
             echo "| Step | Result |"
             echo "| --- | --- |"
@@ -1047,8 +1245,24 @@ jobs:
             echo "The rg built through nova-nix's daemon, the same checks:"
             echo
             log_block daemon-ripgrep-run
+            echo
+            echo "### The programs through a binary cache"
+            echo
+            echo "The daemon job's cache, uploaded as \`$CACHE_ARTIFACT\`, and what a fresh runner with upstream Nix $NIX_VERSION made of it."
+            echo
+            echo "| Step | Result |"
+            echo "| --- | --- |"
+            result_rows "${cache_rows[@]}"
+            echo
+            echo "What nova-nix wrote, its key and the README it left in the cache:"
+            echo
+            log_block daemon-cache
+            echo
+            echo "The programs run from their store paths after the copy:"
+            echo
+            log_block cache-run
             shown=()
-            for row in "${rows[@]}" "${ripgrep_rows[@]}"; do
+            for row in "${rows[@]}" "${ripgrep_rows[@]}" "${cache_rows[@]}"; do
               IFS='|' read -r logs label result <<<"$row"
               case "$result" in
                 failure | mismatch) ;;
