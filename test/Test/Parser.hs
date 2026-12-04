@@ -189,15 +189,11 @@ testLexer = do
           Just True -> Pass
           Just False -> Fail "wrong rounding for a megadigit mantissa"
           Nothing -> Fail "lexing did not return promptly",
-      runTest "true" $
-        assertRight "lex true" (tokenize "<test>" "true") $ \toks ->
-          assertEqual "tokens" [TokTrue] (tokenTypes toks),
-      runTest "false" $
-        assertRight "lex false" (tokenize "<test>" "false") $ \toks ->
-          assertEqual "tokens" [TokFalse] (tokenTypes toks),
-      runTest "null" $
-        assertRight "lex null" (tokenize "<test>" "null") $ \toks ->
-          assertEqual "tokens" [TokNull] (tokenTypes toks),
+      -- Upstream's lexer reads true, false and null as identifiers (its ID
+      -- rule in lexer.l), names its base environment binds.
+      runTest "true, false and null are identifiers" $
+        assertRight "lex true false null" (tokenize "<test>" "true false null") $ \toks ->
+          assertEqual "tokens" [TokIdent "true", TokIdent "false", TokIdent "null"] (tokenTypes toks),
       runTest "identifier" $
         assertRight "lex ident" (tokenize "<test>" "foo") $ \toks ->
           assertEqual "tokens" [TokIdent "foo"] (tokenTypes toks),
@@ -863,7 +859,14 @@ testParserErrors = do
       runTest "or, true, false and null are inherited names" $
         assertEval "inherited" "let s = { inherit ({ or = 1; true = 2; false = 3; null = 4; }) or true false null; }; in s.or + s.true + s.false + s.null" (VInt 10),
       runTest "a keyword written as a string is an attribute name" $
-        assertEval "quoted" "let s = { \"if\" = 1; inherit ({ \"rec\" = 2; }) \"rec\"; }; in s.\"if\" + s.\"rec\"" (VInt 3)
+        assertEval "quoted" "let s = { \"if\" = 1; inherit ({ \"rec\" = 2; }) \"rec\"; }; in s.\"if\" + s.\"rec\"" (VInt 3),
+      -- true, false and null are names upstream's base environment binds,
+      -- so any binding shadows them, but a with does not, as it shadows no
+      -- static binding.  Unshadowed, each is read as its literal.
+      runTest "a let, a recursive set and a lambda shadow true, false and null" $
+        assertEval "shadowed" "[ (let true = 1; in true) (let null = 2; in null) (rec { false = 3; x = false; }.x) ((true: true) 6) (({ null ? 7 }: null) { }) ] == [ 1 2 3 6 7 ]" (VBool True),
+      runTest "a with does not shadow true" $
+        assertEval "with" "with { true = 4; }; true" (VBool True)
     ]
   where
     errorAt err = (peLine err, peCol err, peMessage err)

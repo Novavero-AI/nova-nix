@@ -11,7 +11,9 @@
 -- (de Bruijn-style) indices via 'LexicalScope' and become 'EResolvedVar'.
 -- Let\/rec blocks with dynamic keys, and a recursive set binding
 -- @__overrides@, fall back to 'NameBarrier' (name-based lookup at
--- runtime), as do the names bound around the whole expression.
+-- runtime), as do the names bound around the whole expression, but for
+-- @true@, @false@ and @null@ bound by the base environment, which become
+-- their literals.
 -- A name only a @with@ could supply becomes 'EWithVar'.
 --
 -- Path resolution rewrites a relative path literal to an absolute one, so
@@ -20,6 +22,7 @@
 -- Both are called once at parse time ('Nix.Parser.parseNix').
 module Nix.Expr.Resolve
   ( resolveVars,
+    resolveVarsIn,
     resolveRelativePaths,
     undefinedVariableMessage,
 
@@ -43,8 +46,13 @@ data ScopeEntry
   = -- | Lambda formals: name -> positional index.
     LexicalScope !(Map Text Int)
   | -- | Names looked up by name at runtime: a let\/rec block's bindings, and
-    -- at the bottom of the stack the names bound around the expression.
+    -- a @scopedImport@ scope's above 'GlobalNames'.
     NameBarrier !(Set Text)
+  | -- | The names the base environment binds, at the bottom of the stack:
+    -- looked up by name at runtime as those of a 'NameBarrier' are, but
+    -- for the constants upstream binds there ('globalConstant'), which are
+    -- read as their literals.
+    GlobalNames !(Set Text)
   | -- | Marks a with-scope boundary on the stack.
     -- Does NOT increment the de Bruijn level (with doesn't create a
     -- parent env level at runtime).  Variables bound by no 'LexicalScope'
@@ -53,16 +61,34 @@ data ScopeEntry
     -- globals always win over with-scopes.
     WithBarrier
 
--- | Bind every variable in an expression, given the names bound around it:
--- the root environment's ('staticGlobalNames', less
--- 'impureOnlyGlobalNames' under @pure-eval@), plus a @scopedImport@
--- scope's.  Replaces 'EVar' with 'EResolvedVar' where a lambda formal or an
--- eligible let\/rec binding binds the variable, and with 'EWithVar' where
--- only an enclosing @with@ could.  'Left' names the first unbound variable
+-- | Bind every variable in an expression, given the names the base
+-- environment binds around it ('staticGlobalNames', less
+-- 'impureOnlyGlobalNames' under @pure-eval@).  Replaces 'EVar' with
+-- 'EResolvedVar' where a lambda formal or an eligible let\/rec binding
+-- binds the variable, with 'EWithVar' where only an enclosing @with@
+-- could, and with a literal where it names one of the base environment's
+-- constants ('globalConstant').  'Left' names the first unbound variable
 -- the walk meets: the first in the source, unless attribute paths split
 -- across bindings were merged.
 resolveVars :: Set Text -> Expr -> Either Text Expr
-resolveVars globals = resolve [NameBarrier globals]
+resolveVars globals = resolve [GlobalNames globals]
+
+-- | 'resolveVars' for an expression a @scopedImport@ scope's names are
+-- bound around, over the base environment's, as upstream's
+-- @prim_scopedImport@ binds them in a static environment of their own
+-- (primops.cc): a constant's name the scope binds is the scope's.
+resolveVarsIn :: Set Text -> Set Text -> Expr -> Either Text Expr
+resolveVarsIn scope globals = resolve [NameBarrier scope, GlobalNames globals]
+
+-- | The constants upstream's base environment binds as names, which its
+-- lexer reads as identifiers (@createBaseEnv@ in primops.cc): a variable
+-- naming one there is its value whenever it is read, so it is read as
+-- the literal.
+globalConstant :: Text -> Maybe NixAtom
+globalConstant "true" = Just (NixBool True)
+globalConstant "false" = Just (NixBool False)
+globalConstant "null" = Just NixNull
+globalConstant _ = Nothing
 
 -- | Upstream's wording for a variable nothing binds, the same whether
 -- binding finds it before evaluation or a @with@ lookup misses it during
@@ -173,6 +199,9 @@ resolveVar fullStack name = go fullStack 0 False
         Nothing -> go rest (level + 1) crossedWith
     go (NameBarrier names : rest) level crossedWith
       | Set.member name names = Right (EVar name)
+      | otherwise = go rest (level + 1) crossedWith
+    go (GlobalNames names : rest) level crossedWith
+      | Set.member name names = Right (maybe (EVar name) ELit (globalConstant name))
       | otherwise = go rest (level + 1) crossedWith
     -- WithBarrier does NOT increment level (with doesn't create an env
     -- level at runtime); it only records that an enclosing with exists.
