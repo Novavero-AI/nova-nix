@@ -62,6 +62,7 @@ module Test.Eval
     testSourceReadErrorsIO,
     testReadDirUntypedEntriesIO,
     testPathSymlinkIO,
+    testPathFilterSymlinkIO,
     testImportIO,
     testAttrNameContext,
     testPlainStringContext,
@@ -221,6 +222,7 @@ import qualified Nix.Eval.Types as EvalTypes
 import Nix.Expr.Types
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
+import Nix.HostPath (hostPathFromBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Parser (parseNix, parseNixWithScope, parsedExpr)
 import qualified Nix.Profile.Manifest as Manifest
@@ -239,10 +241,12 @@ import qualified NovaCache.Base64 as B64
 import qualified NovaCache.NAR as NAR
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, removeDirectoryRecursive)
 import qualified System.Directory as Dir
+import qualified System.Directory.OsPath as OsDir
 import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (dropDrive, makeRelative, takeDirectory, takeFileName, (</>))
 import qualified System.Info as SI
+import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Harness (TestResult (..), andThen, asciiOsPath, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOStore, evalNixIOStoreDir, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testSessionStore, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
@@ -5252,6 +5256,98 @@ testPathSymlinkBody = do
   Dir.removePathForcibly srcDir
   Dir.removePathForcibly cycleDir
   pure results
+
+-- | @builtins.path@ and @builtins.filterSource@ with a filter over a tree
+-- of relative symlinks, one of them crossing a directory
+-- (@HomebrewFormula -> pkg/brew@).  A filtered tree reaches the store as
+-- the NAR the filter walk built, and the store refuses to register a
+-- placed tree that does not serialise back to it, so the walk writes
+-- each link target as nova-cache's serialiser reads it off the disk.
+-- Only Windows tells the two spellings apart: a link reads back with
+-- backslashes there, which the serialiser writes as slashes.
+testPathFilterSymlinkIO :: IO [Bool]
+testPathFilterSymlinkIO = do
+  putStrLn "eval/path-filter-symlink-io"
+  canLink <- symlinksAvailable
+  if not canLink
+    then do
+      putStrLn "  SKIP  needs symlink privilege"
+      pure []
+    else concat <$> sequence [testFilteredSeparatorLinksIO, testFilteredByteLinkIO]
+
+-- | What the evaluator's store holds for a source tree under a name: the
+-- path its NAR names.
+sourceStorePath :: Text -> NAR.NarEntry -> Either Text StorePath
+sourceStorePath name entry =
+  either (Left . T.pack . show) Right (makeFixedOutputPath name "sha256" NarIngestion (sha256Digest (NAR.serialise entry)))
+
+-- | Evaluate each filtered and unfiltered copy of a source tree and check
+-- it against the store path its NAR names.  A copy an earlier run left
+-- in the store is removed first: it would answer the copy under test
+-- without running it.
+checkFilteredCopies :: Text -> FilePath -> NAR.NarEntry -> IO [Bool]
+checkFilteredCopies kind srcDir entry = do
+  evalStore <- evalNixIOStoreDir
+  let quoted = nixQuotedPath srcDir
+      named = T.pack (takeFileName srcDir)
+      pathCopy = "builtins.path { path = " <> quoted <> "; name = \"" <> named <> "\"; "
+      filtered = pathCopy <> "filter = p: t: true; }"
+      unfiltered = pathCopy <> "}"
+      stores label source sp = runTestM label $ do
+        Dir.removePathForcibly (storePathToFilePath evalStore sp)
+        result <- evalNixIO "." source
+        pure (assertRight label result (assertEqual label (storePathStringValue sp)))
+  case sourceStorePath named entry of
+    Left err -> sequence [runTest (kind <> ": the source tree's store path is accepted") (Fail err)]
+    Right sp ->
+      sequence
+        [ stores (kind <> ": builtins.path with a filter stores the NAR the tree's links make") filtered sp,
+          stores (kind <> ": builtins.path without a filter stores the same") unfiltered sp,
+          stores (kind <> ": builtins.filterSource stores the same, under the tree's name") ("builtins.filterSource (p: t: true) " <> quoted) sp
+        ]
+
+-- | Relative links, one through a directory, keep the target as it was
+-- written.
+testFilteredSeparatorLinksIO :: IO [Bool]
+testFilteredSeparatorLinksIO = do
+  tmpBase <- getTemporaryDirectory
+  let srcDir = tmpBase </> "nova-nix-test-path-filter-separators"
+      entry =
+        NAR.NarDirectory
+          [ ("HomebrewFormula", NAR.NarSymlink "pkg/brew"),
+            ("pkg", NAR.NarDirectory [("brew", NAR.NarRegular False "brew")]),
+            ("sub", NAR.NarDirectory [("up", NAR.NarSymlink "../pkg/brew")])
+          ]
+      setup = do
+        Dir.removePathForcibly srcDir
+        createDirectoryIfMissing True (srcDir </> "pkg")
+        createDirectoryIfMissing True (srcDir </> "sub")
+        BS.writeFile (srcDir </> "pkg" </> "brew") "brew"
+        Dir.createFileLink "pkg/brew" (srcDir </> "HomebrewFormula")
+        Dir.createFileLink "../pkg/brew" (srcDir </> "sub" </> "up")
+  bracket_ setup (Dir.removePathForcibly srcDir) (checkFilteredCopies "a link through a directory" srcDir entry)
+
+-- | A link target is the bytes the link holds, not a reading of them as
+-- text: one with no UTF-8 reading is stored as it is.  A Windows link
+-- target is UTF-16 text, which has no such bytes, so there is nothing
+-- to try.
+testFilteredByteLinkIO :: IO [Bool]
+testFilteredByteLinkIO = do
+  tmpBase <- getTemporaryDirectory
+  let srcDir = tmpBase </> "nova-nix-test-path-filter-bytes"
+      target = BS.pack [0x74, 0xFF]
+      entry = NAR.NarDirectory [("link", NAR.NarSymlink target)]
+  case hostPathFromBytes target of
+    Nothing -> do
+      putStrLn "  SKIP  this host's link targets are text"
+      pure []
+    Just spelled -> do
+      let setup = do
+            Dir.removePathForcibly srcDir
+            createDirectoryIfMissing True srcDir
+            link <- OP.encodeFS (srcDir </> "link")
+            OsDir.createFileLink spelled link
+      bracket_ setup (Dir.removePathForcibly srcDir) (checkFilteredCopies "a link target that is not UTF-8" srcDir entry)
 
 testImportIO :: IO [Bool]
 testImportIO = do

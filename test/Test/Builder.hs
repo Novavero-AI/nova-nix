@@ -125,7 +125,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), cu
 import Nix.Eval (NixValue (..))
 import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.HostPath (hostPathFromBytes, hostPathText)
+import Nix.HostPath (NarTargets (..), hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), TransferError (..), defaultFetchRetryPolicy, fetchExceptionFailure, fetchStatusFailure, ioRetryEffects, retryDelayMs, retryTransient, statusError, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
 import Nix.Logger (ActivityStart (..), EscapeFilter (..), Logger (..), filterLogLine, handleLogger, logMessage, logWarning, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
@@ -4865,6 +4865,11 @@ propertyHolds prop = do
   result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
   pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
+-- | A link target: ASCII, both separators, and one character of each
+-- UTF-8 length above one.
+genLinkTarget :: QC.Gen Text
+genLinkTarget = T.pack <$> QC.listOf (QC.elements ['a', '.', '/', '\\', '\x00E9', '\x2713', '\x1F600'])
+
 -- | A manifest's elements: names, paths, activity, priority, and for
 -- some a flake source with each kind of outputs.
 genManifest :: QC.Gen Manifest.Manifest
@@ -5137,14 +5142,21 @@ testProfileGenerations = do
                   ("manifest.json", NAR.NarRegular False "{}"),
                   ("share", NAR.NarSymlink "/s/b/share")
                 ]
-         in assertEqual "NAR" (Right (NAR.serialise expected)) (NAR.serialise <$> Gen.generationNar Gen.TargetBytes tree "{}"),
+         in assertEqual "NAR" (Right (NAR.serialise expected)) (NAR.serialise <$> Gen.generationNar TargetBytes tree "{}"),
       runTest "on Windows a link target's backslashes are written as slashes, as nova-cache's serialiser writes one, and elsewhere its bytes are kept" $
         let windowsTree = Map.fromList [(asciiOsPath "bin", Link (asciiOsPath "C:\\nix\\store\\a\\bin") 5)]
             windowsNar = NAR.NarDirectory [("bin", NAR.NarSymlink "C:/nix/store/a/bin"), ("manifest.json", NAR.NarRegular False "{}")]
-         in assertEqual "slashed" "C:/nix/store/a/bin" (Gen.narLinkTarget Gen.SlashedTargets "C:\\nix\\store\\a\\bin")
-              `andThen` assertEqual "bytes" "a\\b" (Gen.narLinkTarget Gen.TargetBytes "a\\b")
-              `andThen` assertEqual "a Windows generation" (Right (NAR.serialise windowsNar)) (NAR.serialise <$> Gen.generationNar Gen.SlashedTargets windowsTree "{}")
-              `andThen` assertEqual "this host" (if SI.os == "mingw32" then Gen.SlashedTargets else Gen.TargetBytes) Gen.hostNarTargets,
+         in assertEqual "slashed" "C:/nix/store/a/bin" (narLinkTarget SlashedTargets "C:\\nix\\store\\a\\bin")
+              `andThen` assertEqual "bytes" "a\\b" (narLinkTarget TargetBytes "a\\b")
+              `andThen` assertEqual "a Windows generation" (Right (NAR.serialise windowsNar)) (NAR.serialise <$> Gen.generationNar SlashedTargets windowsTree "{}")
+              `andThen` assertEqual "this host" (if SI.os == "mingw32" then SlashedTargets else TargetBytes) hostNarTargets,
+      runTestM "a Windows link target differs from its UTF-8 only by a slash for each backslash, and writing it twice changes nothing" $
+        propertyHolds $
+          QC.forAll genLinkTarget $ \written ->
+            let slashed = narLinkTarget SlashedTargets (TE.encodeUtf8 written)
+             in TE.decodeUtf8' slashed QC.=== Right (T.replace "\\" "/" written)
+                  QC..&&. narLinkTarget SlashedTargets slashed QC.=== slashed
+                  QC..&&. narLinkTarget TargetBytes (TE.encodeUtf8 written) QC.=== TE.encodeUtf8 written,
       runTest "profile history, rollback and wipe-history take their flags, every --to kept in order and the last --older-than" $
         let parsed args = fmap Cli.optCommand (Cli.parseArgs ("profile" : args))
          in assertEqual "history" (Right (Cli.CmdProfileHistory (Cli.ProfileAt "p"))) (parsed ["history", "--profile", "p"])
@@ -5282,7 +5294,7 @@ testProfileUpdateIO = do
           profile = Gen.defaultProfilePath env
           otherProfile = rootPath OP.</> asciiOsPath "other" OP.</> asciiOsPath "profile"
           nixEnvProfile = rootPath OP.</> asciiOsPath "nix-env-profile"
-          sourceNar = fromRight (NAR.NarDirectory []) (Gen.generationNar Gen.hostNarTargets Map.empty "{}")
+          sourceNar = fromRight (NAR.NarDirectory []) (Gen.generationNar hostNarTargets Map.empty "{}")
           generations = fmap (map (\(Gen.Generation (Gen.GenerationNumber n) _) -> n))
       linkTarget <- osLinkIfThere (rootPath OP.</> asciiOsPath "home" OP.</> asciiOsPath ".nix-profile")
       (added, restarted, reused, firstManifest, lastManifest, sourceAdds, sourceRefs) <- withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops -> do

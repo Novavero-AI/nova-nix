@@ -1614,8 +1614,10 @@ class (MonadCData m) => MonadEval m where
   -- the cache is an optimisation.
   writeFetchCache :: Text -> Text -> m ()
 
-  -- | Read a symlink's target WITHOUT following it.
-  readSymlinkTarget :: Text -> m Text
+  -- | Read a symlink's target WITHOUT following it, as the bytes the host
+  -- holds for it: a POSIX target's own bytes, a Windows target's UTF-8.
+  -- A NAR writes them through @narLinkTarget@.
+  readSymlinkTarget :: Text -> m ByteString
 
   -- | Unpack a serialized NAR into the store under the given name at its
   -- canonical recursive fixed-output path (sha256 of the bytes),
