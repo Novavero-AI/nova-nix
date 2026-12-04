@@ -1004,14 +1004,16 @@ data BcInheritedName = BcInheritedName !PosIdx !Word32 !Word32
 -- | Fold over bindings, first to last, each read from the data buffer as
 -- the fold reaches it.  The data buffer only grows, so a step may compile
 -- code.  A binding tag that is none of 'bindNamed', 'bindInherit' and
--- 'bindInheritFrom' ends the fold with @unknownTag@ applied to it.
+-- 'bindInheritFrom', or a key tag that is neither 'attrkeyStatic' nor
+-- 'attrkeyDynamic', ends the fold with @unknownTag@ applied to the field's
+-- name and the tag.
 --
 -- It is inlined wherever it is given its two functions, as a partial
 -- application of it is.  Each binding is built where the step is applied
 -- to it, so a step that is inlined too (an INLINE pragma on it) takes
 -- the binding's fields apart without allocating it.
 {-# INLINE foldBcBindings #-}
-foldBcBindings :: (MonadCData m) => (Word32 -> m acc) -> (acc -> BcBinding -> m acc) -> acc -> BcBindings -> m acc
+foldBcBindings :: (MonadCData m) => (Text -> Word32 -> m acc) -> (acc -> BcBinding -> m acc) -> acc -> BcBindings -> m acc
 foldBcBindings unknownTag step = foldFrom
   where
     foldFrom start (BcBindings _ _ count dataOff) = go start count dataOff
@@ -1020,13 +1022,11 @@ foldBcBindings unknownTag step = foldFrom
       where
         stepTagged tag
           | tag == bindNamed = do
-              isExpr <- cbcData (off + 1)
+              keyTag <- cbcData (off + 1)
               keyWord <- cbcData (off + 2)
               valBcIdx <- cbcData (off + 3)
               pos <- PosIdx <$> cbcData (off + 4)
-              if isExpr /= 0
-                then step acc (BcDynamic pos keyWord valBcIdx) >>= continueAt (off + 5)
-                else step acc (BcNamed pos keyWord valBcIdx) >>= continueAt (off + 5)
+              stepNamed keyTag pos keyWord valBcIdx
           | tag == bindInherit = do
               sym <- cbcData (off + 1)
               valBcIdx <- cbcData (off + 2)
@@ -1037,7 +1037,11 @@ foldBcBindings unknownTag step = foldFrom
               nameCount <- cbcData (off + 2)
               step acc (BcInheritFrom fromBcIdx (BcInheritedNames (fromIntegral nameCount) (off + 3)))
                 >>= continueAt (off + 3 + 3 * nameCount)
-          | otherwise = unknownTag tag
+          | otherwise = unknownTag "binding tag" tag
+        stepNamed keyTag pos keyWord valBcIdx
+          | keyTag == attrkeyStatic = step acc (BcNamed pos keyWord valBcIdx) >>= continueAt (off + 5)
+          | keyTag == attrkeyDynamic = step acc (BcDynamic pos keyWord valBcIdx) >>= continueAt (off + 5)
+          | otherwise = unknownTag "attribute key tag" keyTag
         continueAt nextOff next = go next (n - 1) nextOff
 
 -- | Fold over the names of an @inherit (from)@ binding, first to last.
