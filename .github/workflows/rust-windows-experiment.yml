@@ -1,0 +1,242 @@
+name: Rust on Windows experiment
+
+# Throwaway: does the official Rust toolchain for x86_64-pc-windows-gnu
+# compile and link Rust programs with the GCC and MinGW-w64 the seed ladder
+# builds, and does ripgrep build and run that way?  Runs on this branch
+# alone and is never merged.
+on:
+  push:
+    branches: [experiment/rust-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-windows-experiment-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CACHE_URL: https://cache.novavero.ai
+  CACHE_PUBLIC_KEY: cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
+
+jobs:
+  # nova-nix 0.11.0.0 is not a published release yet, so nova-nix is built
+  # from this branch's tree (main's) the way ci.yml's Stage0 job builds it.
+  # The staged tree is cached under a key of its sources, so a push that
+  # changes only this experiment does not build it again.
+  nova-nix:
+    name: nova-nix
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore the staged nova-nix
+        id: staged
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: staged
+          key: rust-experiment-nova-nix-${{ runner.os }}-${{ hashFiles('src/**', 'cbits/**', 'cli/**', 'app/**', 'sandbox/**', 'data/**', 'nova-nix.cabal', 'cabal.project') }}
+
+      - uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
+        if: steps.staged.outputs.cache-hit != 'true'
+        id: setup
+        with:
+          ghc-version: "9.14.1"
+          cabal-version: "latest"
+
+      - name: Plan the build
+        if: steps.staged.outputs.cache-hit != 'true'
+        run: cabal build --enable-tests --dry-run
+
+      - name: Restore the Cabal store
+        if: steps.staged.outputs.cache-hit != 'true'
+        uses: ./.github/actions/cabal-store
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          prefix: cabal-${{ runner.os }}
+          plan-hash: ${{ hashFiles('dist-newstyle/cache/plan.json', 'cabal.project') }}
+          ghc-version: ${{ steps.setup.outputs.ghc-version }}
+          cabal-version: ${{ steps.setup.outputs.cabal-version }}
+
+      - name: Stage nova-nix
+        if: steps.staged.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cabal install exe:nova-nix --install-method=copy --installdir=staged/bin --overwrite-policy=always
+          mkdir -p staged/share/nova-nix/nix
+          cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
+
+      - name: Upload nova-nix
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: experiment-nova-nix
+          path: staged/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  rust:
+    name: Rust (${{ matrix.name }})
+    needs: [nova-nix]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows x64
+            leg: x64
+          - os: windows-11-arm
+            name: Windows ARM64
+            leg: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      LEG_NAME: ${{ matrix.name }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Runner
+        id: runner
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step runner
+
+      - name: Download nova-nix
+        id: download-nova-nix
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: experiment-nova-nix
+          path: ${{ runner.temp }}
+
+      # The Rust toolchain needs nothing from the store, so it goes first
+      # and a failure of the store steps below does not hide it.
+      - name: Rust toolchain
+        id: rust-download
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step rust-download
+
+      - name: rustc and cargo start
+        id: rust-version
+        if: steps.rust-download.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step rust-version
+
+      - name: ripgrep source
+        id: rg-download
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step rg-download
+
+      # What ci.yml's E2E (Windows) job does for its toolchain: the sources
+      # and then the native toolchain's rungs, from the public cache.
+      - name: Take the sources from the public cache
+        id: sources
+        continue-on-error: true
+        shell: bash
+        run: |
+          start=$SECONDS
+          status=ok
+          bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" || status=FAILED
+          echo "### Sources from the public cache: $status, $((SECONDS - start)) s" >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = ok ]
+
+      - name: Name the public cache as a substituter
+        id: name-substituters
+        shell: bash
+        run: bash .github/cache/name-substituters.sh "$CACHE_URL" "$CACHE_PUBLIC_KEY"
+
+      - name: Substitute the native toolchain from the public cache
+        id: substitute
+        continue-on-error: true
+        shell: bash
+        run: |
+          # The status is kept and reported rather than ending the step at
+          # the first failing command, so the summary always gets its section.
+          set +e
+          start=$SECONDS
+          nova_nix="$RUNNER_TEMP/bin/nova-nix.exe"
+          log="$RUNNER_TEMP/substitute.log"
+          status=ok
+          bash .github/cache/substitute-rungs.sh "$nova_nix" native-x86_64 fail 2>&1 | tee "$log"
+          [ "${PIPESTATUS[0]}" -eq 0 ] || status=FAILED
+          if [ "$status" = ok ]; then
+            for attr in binutils-native-x86_64 gcc-native-x86_64; do
+              out=$("$nova_nix" build pkgs/windows/default.nix -A "$attr" 2> "$RUNNER_TEMP/$attr.log" | tail -n 1 | tr -d '\r')
+              cat "$RUNNER_TEMP/$attr.log"
+              echo "$attr -> $out" | tee -a "$log"
+              case $attr in
+                binutils-native-x86_64) variable=BINUTILS_NATIVE program=ar.exe ;;
+                gcc-native-x86_64) variable=GCC_NATIVE program=gcc.exe ;;
+              esac
+              [ -f "$(cygpath -u "$out")/bin/$program" ] || status=FAILED
+              printf '%s=%s\n' "$variable" "$(cygpath -w "$out")" >> "$GITHUB_ENV"
+            done
+          fi
+          {
+            echo "### Native toolchain from the public cache: $status, $((SECONDS - start)) s"
+            echo '```text'
+            grep -E '^(==|the cache holds|binutils|gcc)' "$log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" = ok ]
+
+      - name: GCC and binutils with nothing on PATH
+        id: gcc-diagnostics
+        if: steps.substitute.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step gcc-diagnostics
+
+      - name: libgcc_eh.a and libpthread.a
+        id: libgcc-eh
+        if: steps.substitute.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step libgcc-eh
+
+      - name: Build the test workspace
+        id: checks-build
+        if: steps.rust-download.outcome == 'success' && steps.libgcc-eh.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step checks-build
+
+      - name: Build the test workspace with the linker verbose
+        id: checks-diagnostics
+        if: steps.checks-build.outcome == 'failure'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step checks-diagnostics
+
+      - name: Run the test workspace binary
+        id: checks-run
+        if: steps.checks-build.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step checks-run
+
+      - name: Build ripgrep
+        id: rg-build
+        if: steps.rust-download.outcome == 'success' && steps.libgcc-eh.outcome == 'success' && steps.rg-download.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step rg-build
+
+      - name: Run ripgrep
+        id: rg-run
+        if: steps.rg-build.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step rg-run
+
+      - name: Outcome of every step
+        if: always()
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: ./.github/experiment/rust-windows.ps1 -Step verdict
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-experiment-logs-${{ matrix.leg }}
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: warn
+          retention-days: 7
