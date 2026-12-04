@@ -1021,13 +1021,11 @@ evalBcLet env bcIdx0 = do
       (letEnv, _) <- tieBindingFrame LetFrame MaybeThunkValues env bindings captureInfo slotCount
       evalBytecode letEnv bodyIdx
     ScopedFrame -> do
-      -- Dynamic path: a dynamic key, which the parser refuses in a
-      -- let as upstream's parser.y does, so only an AST built
-      -- outside the parser reaches here.  Its dynamic names are
-      -- evaluated and checked in the let env as a recursive set's
-      -- are, and bind nothing: the body sees the static names alone.
-      (letEnv, statics) <- scopeBindingFrame LetFrame MaybeThunkValues env bindings captureInfo
-      void (bindDynamicAttrs mkThunkBc letEnv bindings statics)
+      -- A dynamic key, which the parser refuses in a let as upstream's
+      -- parser.y does, so only an AST built outside the parser reaches
+      -- here.  Upstream's ExprLet::eval binds the static names alone and
+      -- never evaluates a dynamic one (eval.cc), so neither does this.
+      (letEnv, _) <- scopeBindingFrame LetFrame MaybeThunkValues env bindings captureInfo
       evalBytecode letEnv bodyIdx
 
 -- | The cells of positional bytecode bindings' slots, in declaration

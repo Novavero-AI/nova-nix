@@ -217,6 +217,7 @@ import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
 import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
 import qualified Nix.Eval.Types as EvalTypes
+import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
 import Nix.Expr.Types
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
@@ -2868,6 +2869,14 @@ testFrameKnots = do
       -- hand takes the let's dynamic-key path.
       runTest "a let with a dynamic key may name bindings declared after them" $
         assertEqual "dynamic-let-later" (Right (mkStr "1 2")) (runPureEval (builtinEnv unrestrictedPolicy 0 [] >>= (`eval` dynamicLetLater))),
+      -- Upstream's ExprLet::bindVars and ExprLet::eval never bind or
+      -- evaluate a let's dynamic name (nixexpr.cc, eval.cc), so neither one
+      -- that is not a string nor one a static name binds is refused.
+      runTest "a hand-built let never evaluates a dynamic name" $
+        assertEqual "not a string" (Right (VInt 2)) (runPureEval (eval emptyEnv (dynamicLet (ELit (NixInt 1)))))
+          `andThen` assertEqual "a static name's" (Right (VInt 2)) (runPureEval (eval emptyEnv (ELet [NamedBinding (testPos 1 1) (StaticKey "a") (ELit (NixInt 2)), NamedBinding (testPos 1 1) (DynamicKey (EStr [StrLit "a"])) (ELit NixNull)] (EVar "a") NoCaptureInfo))),
+      runTest "the resolver binds no name in a let's dynamic binding" $
+        assertRight "resolved" (resolveVars staticGlobalNames (dynamicLet (EVar "nope"))) (const Pass),
       -- Functions compare equal only as the same cell, so this holds only
       -- when the set's attribute and the frame's slot are one cell.  The
       -- IO evaluator keeps s once forced; the pure one rebuilds it at each
@@ -2910,6 +2919,7 @@ testFrameKnots = do
         pure (assertEqual "sites" (replicate 3 (Just "nn_env_lookup_resolved")) (map site outcomes))
     ]
   where
+    dynamicLet key = ELet [NamedBinding (testPos 1 1) (DynamicKey key) (EVar "nope")] (ELit (NixInt 2)) NoCaptureInfo
     dynamicLetLater =
       let at = testPos 1 1
        in ELet
