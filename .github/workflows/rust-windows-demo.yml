@@ -252,6 +252,27 @@ jobs:
               ;;
           esac
 
+      - name: DEBUG the source copy
+        if: failure()
+        run: |
+          set -uo pipefail
+          echo "== core.symlinks: $(git -C project config --show-origin --get core.symlinks || echo unset)"
+          git -C project ls-files -s | awk '$1 == "120000"'
+          ls -la project/HomebrewFormula || true
+          powershell -NoProfile -Command 'Get-Item project\HomebrewFormula | Format-List FullName,LinkType,Target,Attributes'
+          store=$(ls -d /c/nix/store/*-ripgrep-source 2>/dev/null | head -1)
+          echo "== store copy: $store"
+          if [ -n "$store" ]; then
+            ls -la "$store" | head -40
+            powershell -NoProfile -Command 'Get-Item C:\nix\store\*-ripgrep-source\HomebrewFormula | Format-List FullName,LinkType,Target,Attributes'
+            echo "== listing differences"
+            diff <(cd project && find . -name .git -prune -o -print | sort) <(cd "$store" && find . -print | sort) | head -30 || true
+            echo "== file digest differences"
+            diff <(cd project && find . -name .git -prune -o -type f -print | sort | xargs sha256sum) <(cd "$store" && find . -type f -print | sort | xargs sha256sum) | head -30 || true
+          fi
+          echo "== the same tree without symlinks"
+          "$RUNNER_TEMP/bin/nova-nix.exe" eval --read-write-mode --expr 'builtins.attrNames (builtins.readDir (builtins.path { name = "nolinks"; path = ./project; filter = p: t: baseNameOf p != ".git" && t != "symlink"; }))' | tr -d '\r' | cut -c1-300
+
       # build prints the out path as its last stdout line, and the builders'
       # output on stderr as it comes.  The path is Windows' own, which a
       # step of the artifact action needs, and bash's, which cygpath makes.
