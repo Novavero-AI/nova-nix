@@ -2317,8 +2317,8 @@ registerOutputs store drv drvPath inputPaths plans written commit = runExceptT $
 -- ('checkedOutputPath'), as upstream moves it under @keep-failed@:
 -- rewritten and canonical, as it was compared, unregistered, and
 -- replacing whatever was at that path.  Upstream marks a path it has
--- checked as ultimately trusted and signs it; the store database here
--- records neither.
+-- checked as ultimately trusted and signs it; the check here does
+-- neither.
 compareOutputs ::
   FailedBuilds ->
   Store ->
