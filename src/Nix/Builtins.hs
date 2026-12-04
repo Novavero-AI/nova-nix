@@ -22,6 +22,7 @@ module Nix.Builtins
     builtinEnv,
     builtinEnvWithScope,
     rootScopeNames,
+    importedDrvToDerivation,
 
     -- * NIX_PATH parsing
     parseNixPath,
@@ -222,9 +223,10 @@ derivationWrapperSource =
 derivationWrapperOrigin :: SourceOrigin
 derivationWrapperOrigin = SourceFile "/derivation-internal.nix"
 
--- | The bindings the wrapper's free variables resolve to.  Upstream evaluates
--- its wrapper in its base environment; this is the slice of that environment
--- the wrapper reads, so the constant needs no knot through 'builtinEnv'.
+-- | The bindings the free variables of the wrapper and of
+-- 'importedDrvToDerivation' resolve to.  Upstream evaluates both in its base
+-- environment; this is the slice of that environment they read, so neither
+-- needs a knot through 'builtinEnv'.
 -- The wrapper is bound against these names too, so it cannot read one the
 -- slice lacks.
 derivationWrapperScope :: (MonadCData m) => m (Map Text Thunk)
@@ -251,6 +253,63 @@ derivationWrapper = do
   case parseNixWithScope (Map.keysSet scope) "/" derivationWrapperOrigin derivationWrapperSource of
     Right parsed -> cheapThunk env (parsedExpr parsed)
     Left err -> abortingThunk ("the derivation wrapper does not parse: " <> T.pack (show err))
+
+-- | Upstream's @imported-drv-to-derivation.nix@ at 2.36.0, which
+-- @import@ applies to the set it makes of a store derivation
+-- (@derivationToValue@ in primops.cc) to give the derivation's first
+-- output's set, as @derivation@ gives it.
+importedDrvSource :: ByteString
+importedDrvSource =
+  BC.unlines
+    [ "attrs@{",
+      "  drvPath,",
+      "  outputs,",
+      "  name,",
+      "  ...",
+      "}:",
+      "",
+      "let",
+      "",
+      "  commonAttrs = (builtins.listToAttrs outputsList) // {",
+      "    all = map (x: x.value) outputsList;",
+      "    inherit drvPath name;",
+      "    type = \"derivation\";",
+      "  };",
+      "",
+      "  outputToAttrListElement = outputName: {",
+      "    name = outputName;",
+      "    value = commonAttrs // {",
+      "      outPath = builtins.getAttr outputName attrs;",
+      "      inherit outputName;",
+      "    };",
+      "  };",
+      "",
+      "  outputsList = map outputToAttrListElement outputs;",
+      "",
+      "in",
+      "(builtins.head outputsList).value"
+    ]
+
+-- | Where that source is: upstream evaluates it as the file
+-- @imported-drv-to-derivation.nix@ of its internal accessor
+-- (@importedDrvToDerivation@, eval.cc at 2.36.0), and a position in it
+-- reports that file, as its path there.
+importedDrvOrigin :: SourceOrigin
+importedDrvOrigin = SourceFile "/imported-drv-to-derivation.nix"
+
+-- | That function, closed over 'derivationWrapperScope', which binds the
+-- names it reads.  Made at each import of a store derivation, where
+-- upstream evaluates its file at the first and keeps the function, which
+-- nothing an evaluation does can tell apart.  The source is a constant, so
+-- a parse failure is a defect in this module, and aborts when the function
+-- is applied.
+importedDrvToDerivation :: (MonadCData m) => m Thunk
+importedDrvToDerivation = do
+  scope <- derivationWrapperScope
+  env <- attrSetFromMap SetRoot scope >>= newScopeEnv EnvRoot Nothing
+  case parseNixWithScope (Map.keysSet scope) "/" importedDrvOrigin importedDrvSource of
+    Right parsed -> cheapThunk env (parsedExpr parsed)
+    Left err -> abortingThunk ("imported-drv-to-derivation.nix does not parse: " <> T.pack (show err))
 
 -- | A thunk that aborts evaluation with the message when forced: @abort@
 -- applied to it, deferred the way "Nix.Eval" defers any application.
