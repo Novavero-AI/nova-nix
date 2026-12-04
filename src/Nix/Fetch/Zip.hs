@@ -1,0 +1,1310 @@
+{-# LANGUAGE LambdaCase #-}
+
+-- | The entries of a zip archive, read as libarchive's zip reader reads
+-- them: the reader upstream's tarball fetcher unpacks a zip with.
+--
+-- libarchive has two readers for zip and picks one by the input.  An
+-- archive it can seek in, which is a file on disk, goes to the seeking
+-- reader ('seekableZip'): it finds the end-of-central-directory record in
+-- the archive's last 16 KiB, reads the central directory, and reads the
+-- entries in the order of their local headers' offsets.  The central
+-- directory is where a writer puts an entry's mode and sizes, so a file's
+-- executable bit and a link are known.  An archive it can only read
+-- forward, which is a download as it arrives, goes to the streaming reader
+-- ('zipReader'): it walks the local file headers in the order the archive
+-- holds them, skipping what lies between one entry and the next, and
+-- stops at the first central directory header or end-of-archive record.
+-- Nothing in a local header says an entry's file mode, so there a regular
+-- file is not executable and a link is not a link unless the header
+-- carries the @xl@ extra field libarchive writes for this reader, which
+-- holds the external file attributes.
+--
+-- The seeking reader reads by libarchive's rules, or by those of Info-ZIP's
+-- @unzip@ where the two differ ('Reading'): @unzip@ looks for the end record
+-- in more of the archive's end, reads a Unix mode from the attributes of
+-- more systems' archives, takes an entry for a directory only by its name
+-- and for a link only when a system that makes links says so, and does not
+-- read the @xl@ extra field, which is libarchive's own.
+--
+-- Both readers read names from the local header, as C strings, so a name
+-- ends at its first NUL.  An entry whose name ends in a slash is a
+-- directory, and a name with only backslashes in it, from a writer that
+-- marks itself MS-DOS, is read with slashes.
+--
+-- A file's contents are stored or deflated, and each entry's CRC-32 and
+-- sizes are checked against its header, or against the data descriptor
+-- after it when the header says they follow the data.  A deflated entry
+-- ends where its stream does, and a stored one whose sizes follow its data
+-- ends at the first descriptor signature that is followed by the checksum
+-- of the bytes before it, so a descriptor without its signature ends no
+-- stored entry.  Zip64 sizes are read.  An encrypted entry, and one that
+-- another method compresses (which libarchive reads when it is built with
+-- the library), is refused in libarchive's words.
+--
+-- The readers are machines run in a monad, since inflating is stateful:
+-- the monad and the inflater are arguments, so the machines run in @IO@
+-- over zlib and could run in a pure monad over a stand-in.  Their entries
+-- are "Nix.Fetch.Tar"'s, which describe what libarchive gives a caller
+-- whatever the format.
+module Nix.Fetch.Zip
+  ( -- * Reading
+    Inflate,
+    ZipStep (..),
+    ZipBody (..),
+    ZipFailure (..),
+    zipReader,
+    startsZip,
+
+    -- * Reading with seeks
+    Random (..),
+    Reading (..),
+    seekableZip,
+    retainEntry,
+
+    -- * Inflating
+    rawInflate,
+
+    -- * Checksums
+    crc32,
+    crc32In,
+  )
+where
+
+import qualified Codec.Compression.Zlib.Internal as Zlib
+import Control.Applicative ((<|>))
+import Control.Monad (unless, when)
+import Control.Monad.Except (ExceptT, runExceptT, throwError)
+import Control.Monad.Trans (lift)
+import Data.Bits (complement, shiftL, shiftR, (.&.), (.|.))
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
+import Data.Int (Int64)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
+import Data.Text (Text)
+import qualified Data.Text as T
+import Data.Word (Word16, Word32, Word64, Word8)
+import Foreign.C.Types (CUInt (..), CULong (..))
+import Foreign.Ptr (Ptr, castPtr)
+import Nix.Fetch.Tar (TarEntry (..), TarNode (..))
+import Numeric (showHex)
+import System.IO.Unsafe (unsafeDupablePerformIO)
+
+-- ---------------------------------------------------------------------------
+-- Steps
+-- ---------------------------------------------------------------------------
+
+-- | How a reader starts the inflating of one deflated stream, which is
+-- raw: a zip entry carries no zlib or gzip frame.
+type Inflate m = m (Zlib.DecompressStream m)
+
+-- | Why a zip stopped reading, in libarchive's words.
+data ZipFailure
+  = -- | A header, with the name the entry has so far, if it has one.
+    ZipHeaderFailure !(Maybe ByteString) !Text
+  | -- | A regular file's contents.
+    ZipDataFailure !Text
+  deriving (Eq, Show)
+
+-- | A reader between entries.  Every continuation is an action, so an
+-- entry is handed over before the next is worked out.
+data ZipStep m
+  = -- | A regular file, and the action that starts its contents.
+    ZipFile !TarEntry (m (ZipBody m))
+  | -- | An entry that is not a regular file, and what reads after it.
+    ZipOther !TarEntry !TarNode (m (ZipStep m))
+  | ZipDone
+  | ZipFail !ZipFailure
+
+-- | The contents of a regular file, as the inflater gives them.
+data ZipBody m
+  = ZipChunk !ByteString (m (ZipBody m))
+  | -- | The contents are complete and agree with the header's checks, and
+    -- the archive goes on.
+    ZipEnd (m (ZipStep m))
+  | ZipBodyFail !ZipFailure
+
+-- | Where a reader gets bytes, how it inflates, and where it goes when an
+-- entry is done.
+data Env m = Env
+  { envInflate :: Inflate m,
+    -- | The next chunk of the archive, empty at its end.
+    envPull :: m ByteString,
+    -- | What follows a regular file's contents, given the bytes read past
+    -- them.
+    envNext :: ByteString -> m (ZipStep m),
+    -- | What follows an entry that is not a regular file, given its header
+    -- and the bytes read past that.
+    envSkip :: Local -> ByteString -> m (ZipStep m),
+    -- | Whose rules say what an entry is.
+    envReading :: Reading
+  }
+
+-- | Start the streaming reader over an archive's chunks, which end with an
+-- empty one.
+zipReader :: (Monad m) => Inflate m -> m ByteString -> m (ZipStep m)
+zipReader inflate pull = nextHeader (streamingEnv inflate pull) BS.empty
+
+-- | The streaming reader's environment: an entry is followed by the next
+-- local header in the bytes, whatever lies between.
+streamingEnv :: (Monad m) => Inflate m -> m ByteString -> Env m
+streamingEnv inflate pull = env
+  where
+    env = Env inflate pull (nextHeader env) (skipEntry env) ReadLikeLibarchive
+
+-- | An inflater of a raw deflate stream, in @IO@.
+rawInflate :: Inflate IO
+rawInflate = pure (Zlib.decompressIO Zlib.rawFormat Zlib.defaultDecompressParams)
+
+-- ---------------------------------------------------------------------------
+-- Layout
+-- ---------------------------------------------------------------------------
+
+-- | The signatures a zip reader meets, after their @PK@.
+localSignature, centralSignature, endSignature, zip64EndSignature, zip64LocatorSignature, descriptorSignature, spannedSignature :: ByteString
+localSignature = BS.pack [0x03, 0x04]
+centralSignature = BS.pack [0x01, 0x02]
+endSignature = BS.pack [0x05, 0x06]
+zip64EndSignature = BS.pack [0x06, 0x06]
+zip64LocatorSignature = BS.pack [0x06, 0x07]
+descriptorSignature = BS.pack [0x07, 0x08]
+spannedSignature = "00"
+
+-- | The two bytes every signature starts with.
+signaturePrefix :: ByteString
+signaturePrefix = "PK"
+
+-- | A whole signature, from the name of its second half.
+signed :: ByteString -> ByteString
+signed = (signaturePrefix <>)
+
+-- | Whether bytes start a zip archive, as libarchive's streaming reader
+-- bids for one: by the first signature it knows.
+startsZip :: ByteString -> Bool
+startsZip bytes = case BS.stripPrefix signaturePrefix bytes of
+  Just rest -> any (`BS.isPrefixOf` rest) [centralSignature, localSignature, endSignature, zip64EndSignature, descriptorSignature, spannedSignature]
+  Nothing -> False
+
+-- | The bytes of a local file header before its name, of a central
+-- directory header before its name, of an end-of-central-directory record
+-- and of the locator that points at a Zip64 one.
+localHeaderBytes, centralHeaderBytes, endRecordBytes, zip64LocatorBytes :: Int
+localHeaderBytes = 30
+centralHeaderBytes = 46
+endRecordBytes = 22
+zip64LocatorBytes = 20
+
+-- | The bytes of a signature.
+signatureBytes :: Int
+signatureBytes = 4
+
+-- | The bytes of a Zip64 end-of-central-directory record that hold its
+-- fields, and the most one may take in all.
+zip64EndFieldBytes, zip64EndMaxBytes :: Int
+zip64EndFieldBytes = 56
+zip64EndMaxBytes = 16384
+
+-- | How much of an archive's end the seeking reader searches for the
+-- end-of-central-directory record: libarchive's, and @unzip@'s, which
+-- allows for the longest comment a record can carry.
+libarchiveSearchBytes, unzipSearchBytes :: Int
+libarchiveSearchBytes = 16384
+unzipSearchBytes = 66000
+
+-- | How many bytes the search for the central directory needs in hand
+-- before it looks for a signature among them.
+directoryScanBytes :: Int
+directoryScanBytes = 20
+
+-- | The bytes the reader looks ahead at the end of an entry whose sizes
+-- follow its data: the longest data descriptor, a signature and a checksum
+-- with two sizes of eight bytes.
+descriptorLookahead :: Int
+descriptorLookahead = 24
+
+-- | What opens a data descriptor, when its writer gives it one.
+descriptorMarker :: ByteString
+descriptorMarker = signed descriptorSignature
+
+-- | The bytes of an extra field record's header: its id and size.
+extraRecordHeaderBytes :: Int
+extraRecordHeaderBytes = 4
+
+-- | The most a link's target may take, compressed or not.
+maxLinkBytes :: Word64
+maxLinkBytes = 64 * 1024
+
+-- | A header's flags.
+flagEncrypted, flagLengthAtEnd, flagStrongEncryption :: Word16
+flagEncrypted = 0x0001
+flagLengthAtEnd = 0x0008
+flagStrongEncryption = 0x0040
+
+-- | The compression methods read here, and the 32-bit size that stands
+-- for a 64-bit one in the Zip64 extra field.
+methodStored, methodDeflated :: Word16
+methodStored = 0
+methodDeflated = 8
+
+zip64Marker :: Word64
+zip64Marker = 0xffffffff
+
+-- | The extra fields that change what an entry is: Zip64 sizes, the path
+-- Info-ZIP's Unicode field gives, and libarchive's own attributes field.
+extraZip64, extraUnicodePath, extraAttributes :: Word16
+extraZip64 = 0x0001
+extraUnicodePath = 0x7075
+extraAttributes = 0x6c78
+
+-- | The file type bits of a mode, and the types libarchive tells apart.
+typeMask, typeRegular, typeDirectory, typeSymlink, typeFifo :: Word16
+typeMask = 0o170000
+typeRegular = 0o100000
+typeDirectory = 0o040000
+typeSymlink = 0o120000
+typeFifo = 0o010000
+
+-- | The owner-execute bit of a mode, and the modes libarchive gives an
+-- entry that carries none.
+ownerExecute, defaultMode, defaultDirectoryMode, executableBits, readOnlyMask :: Word16
+ownerExecute = 0o100
+defaultMode = 0o664
+defaultDirectoryMode = 0o775
+executableBits = 0o111
+readOnlyMask = 0o555
+
+-- | The version-made-by system byte of MS-DOS and of Unix, and of the other
+-- systems @unzip@ reads a Unix mode from, in the high half of the external
+-- attributes: VMS, Atari, QDOS, Acorn, BeOS, Tandem and AtheOS.
+systemMsdos, systemVms, systemUnix, systemAtari, systemQdos, systemAcorn, systemBeos, systemTandem, systemAtheos :: Word8
+systemMsdos = 0
+systemVms = 2
+systemUnix = 3
+systemAtari = 5
+systemQdos = 12
+systemAcorn = 13
+systemBeos = 16
+systemTandem = 17
+systemAtheos = 30
+
+-- | The systems whose archives hold a Unix mode that @unzip@ reads, and
+-- those among them that it takes a symbolic link mode from.
+unzipUnixSystems, unzipLinkSystems :: [Word8]
+unzipUnixSystems = [systemVms, systemUnix, systemAtari, systemQdos, systemAcorn, systemBeos, systemTandem, systemAtheos]
+unzipLinkSystems = [systemVms, systemUnix, systemAtari, systemBeos, systemAtheos]
+
+-- | The MS-DOS attribute bits for a directory and for read-only.
+dosDirectory, dosReadOnly :: Word64
+dosDirectory = 0x10
+dosReadOnly = 0x01
+
+-- | The codes zlib's @inflate@ gives that libarchive reports.
+zlibBufferError, zlibDataError, zlibNeedDictionary :: Int
+zlibBufferError = -5
+zlibDataError = -3
+zlibNeedDictionary = 2
+
+-- | A little-endian field of the given width at an offset, the missing
+-- bytes of a short input taken as absent.
+field :: Int -> Int -> ByteString -> Word64
+field offset width = BS.foldr (\byte acc -> (acc `shiftL` 8) .|. fromIntegral byte) 0 . BS.take width . BS.drop offset
+
+byteCount :: ByteString -> Word64
+byteCount = fromIntegral . BS.length
+
+-- | Whether bytes begin with a signature, given the name of its second
+-- half.
+startsWithSignature :: ByteString -> ByteString -> Bool
+startsWithSignature second = BS.isPrefixOf (signed second)
+
+-- ---------------------------------------------------------------------------
+-- The local file header
+-- ---------------------------------------------------------------------------
+
+-- | What an entry's headers, with their extra fields, say.
+data Local = Local
+  { localSystem :: !Word8,
+    localFlags :: !Word16,
+    localMethod :: !Word16,
+    localCrc :: !Word32,
+    localCompressed :: !Word64,
+    localUncompressed :: !Word64,
+    -- | Where the entry's local header is, once the central directory says:
+    -- none in a stream, which has no use for it.
+    localOffset :: !Int64,
+    -- | The file type and permission bits, none until a field gives them.
+    localMode :: !Word16,
+    localPath :: !ByteString
+  }
+
+-- | A header that says nothing yet, which the headers read fill in.
+blankLocal :: Local
+blankLocal = Local 0 0 0 0 0 0 0 0 BS.empty
+
+hasFlag :: Word16 -> Local -> Bool
+hasFlag flag local = localFlags local .&. flag /= 0
+
+-- | Whether the header holds the entry's sizes, as it does unless they
+-- follow the data.
+sizesInHeader :: Local -> Bool
+sizesInHeader = not . hasFlag flagLengthAtEnd
+
+-- | Whether the header gives the length of the entry's compressed bytes:
+-- it does when it holds the sizes, and otherwise only when it gives one
+-- anyway.
+knownLength :: Local -> Bool
+knownLength local = sizesInHeader local || localCompressed local > 0
+
+-- | Whether the entry has declared an uncompressed size that the contents
+-- are held to as they arrive.
+sizeIsSet :: Local -> Bool
+sizeIsSet local = sizesInHeader local || (localUncompressed local > 0 && localUncompressed local /= zip64Marker)
+
+-- | A local header's fixed fields laid over what the entry already has,
+-- and the lengths of the name and extra field after them.  The input is at
+-- least 'localHeaderBytes' long.  The header's own system byte and flags,
+-- method, checksum and sizes replace the earlier ones, and the mode and
+-- offset stay.
+parseLocal :: Local -> ByteString -> (Local, Int, Int)
+parseLocal base bytes =
+  ( base
+      { localSystem = fromIntegral (field 5 1 bytes),
+        localFlags = fromIntegral (field 6 2 bytes),
+        localMethod = fromIntegral (field 8 2 bytes),
+        localCrc = fromIntegral (field 14 4 bytes),
+        localCompressed = field 18 4 bytes,
+        localUncompressed = field 22 4 bytes
+      },
+    fromIntegral (field 26 2 bytes),
+    fromIntegral (field 28 2 bytes)
+  )
+
+-- | Read an extra field's records in order.  A field too short for a
+-- record is ignored when it is all zeros, which some writers pad with,
+-- and is a failure otherwise; a record that runs past the field is one.
+applyExtras :: Reading -> ByteString -> Local -> Either Text Local
+applyExtras reading extra local
+  | BS.length extra < extraRecordHeaderBytes && BS.any (/= 0) extra =
+      Left ("Too-small extra data: Need at least 4 bytes, but only found " <> T.pack (show (BS.length extra)) <> " bytes")
+  | otherwise = records extra local
+  where
+    records rest current
+      | BS.length rest < extraRecordHeaderBytes = Right current
+      | otherwise =
+          let size = fromIntegral (field 2 2 rest)
+              available = BS.length rest - extraRecordHeaderBytes
+              body = BS.take size (BS.drop extraRecordHeaderBytes rest)
+           in if size > available
+                then Left ("Extra data overflow: Need " <> T.pack (show size) <> " bytes but only found " <> T.pack (show available) <> " bytes")
+                else applyRecord reading (fromIntegral (field 0 2 rest)) body current >>= records (BS.drop (extraRecordHeaderBytes + size) rest)
+
+-- | One extra field record's effect on an entry.  libarchive's attributes
+-- field is its own, so a reading that follows @unzip@ leaves it unread.
+applyRecord :: Reading -> Word16 -> ByteString -> Local -> Either Text Local
+applyRecord reading ident body local
+  | ident == extraZip64 = zip64Fields body local
+  | ident == extraUnicodePath = Right (unicodePath body local)
+  | ident == extraAttributes, ReadLikeLibarchive <- reading = Right (attributes body local)
+  | otherwise = Right local
+
+-- | The 64-bit fields a Zip64 record holds, in the order of the 32-bit
+-- fields that hold 'zip64Marker': the uncompressed size, the compressed
+-- size and the local header's offset.
+zip64Fields :: ByteString -> Local -> Either Text Local
+zip64Fields body local = do
+  (uncompressed, afterUncompressed) <- widen "uncompressed size" (localUncompressed local) body
+  (compressed, afterCompressed) <- widen "compressed size" (localCompressed local) afterUncompressed
+  (offset, _) <- widen "local header offset" (fromIntegral (localOffset local)) afterCompressed
+  pure local {localUncompressed = uncompressed, localCompressed = compressed, localOffset = fromIntegral offset}
+  where
+    widen what size bytes
+      | size /= zip64Marker = Right (size, bytes)
+      | BS.length bytes < 8 || wide > fromIntegral (maxBound :: Int64) = Left ("Malformed 64-bit " <> what)
+      | otherwise = Right (wide, BS.drop 8 bytes)
+      where
+        wide = field 0 8 bytes
+
+-- | The path Info-ZIP's Unicode field gives, when the CRC-32 it carries is
+-- of the path the header named, as a field written for an older name is
+-- left unread.  The path ends at its first NUL.
+unicodePath :: ByteString -> Local -> Local
+unicodePath body local
+  | BS.length body < unicodeHeaderBytes = local
+  | fromIntegral (field 1 4 body) == crc32 (localPath local) = local {localPath = cString (BS.drop unicodeHeaderBytes body)}
+  | otherwise = local
+  where
+    unicodeHeaderBytes = 5
+
+-- | What libarchive keeps of bytes it copies as a string: those before the
+-- first NUL.
+cString :: ByteString -> ByteString
+cString = BS.takeWhile (/= 0)
+
+-- | The mode a header's external file attributes give, by the system that
+-- wrote them: Unix keeps the mode in the high half, MS-DOS has a directory
+-- bit and a read-only bit, and any other system's gives none.  Read as
+-- @unzip@ reads them, the other systems that keep a Unix mode in the high
+-- half give it, and a link's mode only from a system that makes links: from
+-- any other it is the mode of a regular file.
+modeFromAttributes :: Reading -> Word8 -> Word64 -> Word16
+modeFromAttributes reading system attrs
+  | system == systemUnix = unixMode
+  | system == systemMsdos = dosMode
+  | reading == ReadLikeUnzip && system `elem` unzipUnixSystems = unixMode
+  | otherwise = 0
+  where
+    high = fromIntegral (attrs `shiftR` 16)
+    unixMode
+      | reading == ReadLikeUnzip && high .&. typeMask == typeSymlink && system `notElem` unzipLinkSystems = high .&. complement typeMask .|. typeRegular
+      | otherwise = high
+    dosMode =
+      let base = if attrs .&. dosDirectory /= 0 then typeDirectory .|. defaultDirectoryMode else typeRegular .|. defaultMode
+       in if attrs .&. dosReadOnly /= 0 then base .&. readOnlyMask else base
+
+-- | The attributes libarchive's @xl@ field holds: a bitmap of the fields
+-- present, 7 bits to a byte with the high bit saying another byte
+-- follows, then the version made by, the internal attributes, the
+-- external attributes and a comment, as the bitmap's bits say.  A field
+-- cut short ends the record, the fields before it kept.
+attributes :: ByteString -> Local -> Local
+attributes body local = case BS.uncons body of
+  Nothing -> local
+  Just (bitmap, afterBitmap) -> go bitmap (skipContinuation bitmap afterBitmap) local fields
+  where
+    skipContinuation byte rest
+      | byte .&. 0x80 /= 0, Just (next, deeper) <- BS.uncons rest = skipContinuation next deeper
+      | otherwise = rest
+    -- Each field's bit, its width and its effect.
+    fields :: [(Word8, Int, ByteString -> Local -> Local)]
+    fields =
+      [ (1, 2, \bytes current -> current {localSystem = fromIntegral (field 1 1 bytes)}),
+        (2, 2, \_ current -> current),
+        (4, 4, \bytes current -> current {localMode = modeFromAttributes ReadLikeLibarchive (localSystem current) (field 0 4 bytes)})
+      ]
+    go bitmap rest current remaining = case remaining of
+      [] -> current
+      (bit, width, apply) : more
+        | bitmap .&. bit == 0 -> go bitmap rest current more
+        | BS.length rest < width -> current
+        | otherwise -> go bitmap (BS.drop width rest) (apply (BS.take width rest) current) more
+
+-- | What an entry is, with its path and mode settled as libarchive
+-- settles them.
+data Kind = KindFile | KindDirectory | KindSymlink | KindSpecial !Word16
+
+-- | The entry's kind, mode and path once the header's and its fields'
+-- values are read: a pipe's type, which Info-ZIP writes for an entry it
+-- reads from a pipe, is a regular file; a mode no field gave is
+-- 'defaultMode'; a MS-DOS writer's backslashes are slashes when the name
+-- has no slash; and a name ending in a slash is a directory.  Read as
+-- @unzip@ reads, a name ending in a slash is the only directory, a link is
+-- one whose mode says so and whose contents are not empty, and every
+-- other entry is a regular file whatever its mode's type.
+settle :: Reading -> Local -> (Kind, Word16, ByteString)
+settle reading local = (kind, mode, path)
+  where
+    given
+      | localMode local .&. typeMask == typeFifo = (localMode local .&. complement typeMask) .|. typeRegular
+      | otherwise = localMode local
+    withDefault = if given == 0 then defaultMode else given
+    path0 = localPath local
+    path
+      | localSystem local == systemMsdos && not (BS.elem slash path0) && BS.elem backslash path0 = BS.map (\byte -> if byte == backslash then slash else byte) path0
+      | otherwise = path0
+    endsWithSlash = BS.isSuffixOf (BS.singleton slash) path
+    (fileType, mode)
+      | withDefault .&. typeMask == typeDirectory = (typeDirectory, withDefault)
+      | endsWithSlash = (typeDirectory, withDefault .&. complement typeMask .|. typeDirectory .|. executableBits)
+      | withDefault .&. typeMask == 0 = (typeRegular, withDefault .|. typeRegular)
+      | otherwise = (withDefault .&. typeMask, withDefault)
+    kind = case reading of
+      ReadLikeLibarchive
+        | fileType == typeDirectory -> KindDirectory
+        | fileType == typeRegular -> KindFile
+        | fileType == typeSymlink -> KindSymlink
+        | otherwise -> KindSpecial fileType
+      ReadLikeUnzip
+        | endsWithSlash -> KindDirectory
+        | withDefault .&. typeMask == typeSymlink && localUncompressed local > 0 -> KindSymlink
+        | otherwise -> KindFile
+    slash = 0x2f
+    backslash = 0x5c
+
+-- ---------------------------------------------------------------------------
+-- Reading entries
+-- ---------------------------------------------------------------------------
+
+-- | At least the given count of bytes at the front of what is held and
+-- what follows it, or all there is when the archive ends first.
+fill :: (Monad m) => m ByteString -> Int -> ByteString -> m ByteString
+fill pull wanted held
+  | BS.length held >= wanted = pure held
+  | otherwise =
+      pull >>= \chunk ->
+        if BS.null chunk then pure held else fill pull wanted (held <> chunk)
+
+truncatedHeader :: Maybe ByteString -> ZipFailure
+truncatedHeader name = ZipHeaderFailure name "Truncated ZIP file header"
+
+-- | The next entry of the streaming reader, found by reading forward to
+-- the next signature that starts one or ends the archive: the central
+-- directory and the records after it end it, and anything else, a data
+-- descriptor's signature among it, is passed over.
+nextHeader :: (Monad m) => Env m -> ByteString -> m (ZipStep m)
+nextHeader env held = do
+  window <- fill (envPull env) signatureBytes held
+  if BS.length window < signatureBytes
+    then pure (ZipFail (truncatedHeader Nothing))
+    else case findSignature window of
+      Just (offset, LocalHeader) -> localHeader env Nothing (BS.drop offset window)
+      Just (_, EndOfEntries) -> pure ZipDone
+      Nothing -> nextHeader env (BS.drop (BS.length window - (signatureBytes - 1)) window)
+
+-- | What a signature found in a stream is.
+data Found = LocalHeader | EndOfEntries
+
+-- | The first signature in the bytes that is a local file header's or
+-- one that ends the entries, with its offset.
+findSignature :: ByteString -> Maybe (Int, Found)
+findSignature bytes = go 0
+  where
+    go from = do
+      relative <- BS.elemIndex 0x50 (BS.drop from bytes)
+      let offset = from + relative
+          candidate = BS.take signatureBytes (BS.drop offset bytes)
+      if BS.length candidate < signatureBytes
+        then Nothing
+        else case BS.stripPrefix signaturePrefix candidate of
+          Just kind
+            | kind == localSignature -> Just (offset, LocalHeader)
+            | kind `elem` [centralSignature, endSignature, zip64EndSignature] -> Just (offset, EndOfEntries)
+          _ -> go (offset + 1)
+
+-- | An entry, from its local file header at the front of the bytes held.
+-- The central directory's header for it, when a reader has one, gives its
+-- mode and fills in the sizes and checksum the local header leaves out.
+localHeader :: (Monad m) => Env m -> Maybe Local -> ByteString -> m (ZipStep m)
+localHeader env central start = fill (envPull env) localHeaderBytes start >>= fixedFields
+  where
+    base = fromMaybe blankLocal central
+    fixedFields fixed
+      | BS.length fixed < localHeaderBytes = pure (ZipFail (truncatedHeader Nothing))
+      | not (startsWithSignature localSignature fixed) = pure (ZipFail (ZipHeaderFailure Nothing damaged))
+      | otherwise = fill (envPull env) (localHeaderBytes + nameBytes + extraBytes) fixed >>= named
+      where
+        (_, nameBytes, extraBytes) = parseLocal base fixed
+    named held = case headerEntry (envReading env) base held of
+      Left failure -> pure (ZipFail failure)
+      Right (local, headerBytes) ->
+        let (merged, warning) = maybe (local, Nothing) (`mergeCentral` local) central
+         in entryOf env merged warning (BS.drop headerBytes held)
+
+-- | libarchive's refusal of a header that is not where the archive says.
+damaged :: Text
+damaged = "Damaged Zip archive"
+
+-- | The entry a header describes, with the bytes its name and extra field
+-- end at, once those are all there.
+headerEntry :: Reading -> Local -> ByteString -> Either ZipFailure (Local, Int)
+headerEntry reading base held
+  | BS.length held < localHeaderBytes + nameBytes = Left (truncatedHeader Nothing)
+  | BS.length held < total = Left (truncatedHeader (Just name))
+  | otherwise = either (Left . ZipHeaderFailure (Just name)) (\known -> Right (known, total)) (applyExtras reading extra local {localPath = name})
+  where
+    (local, nameBytes, extraBytes) = parseLocal base held
+    total = localHeaderBytes + nameBytes + extraBytes
+    name = cString (BS.take nameBytes (BS.drop localHeaderBytes held))
+    extra = BS.take extraBytes (BS.drop (localHeaderBytes + nameBytes) held)
+
+-- | An entry once its header is read, given the bytes after the header and
+-- what libarchive warns of the header.
+entryOf :: (Monad m) => Env m -> Local -> Maybe Text -> ByteString -> m (ZipStep m)
+entryOf env local warning rest = case kind of
+  KindFile -> pure (ZipFile entry (bodyOf env local rest))
+  KindDirectory -> pure (ZipOther entry TarDirectory skipped)
+  KindSpecial fileType -> pure (ZipOther entry (TarSpecial (fromIntegral fileType)) skipped)
+  KindSymlink ->
+    linkTarget env local path rest >>= \case
+      Left failure -> pure (ZipFail failure)
+      Right (target, after) -> pure (ZipOther entry (TarSymlink target) (envNext env after))
+  where
+    (kind, mode, settled) = settle (envReading env) local
+    -- The path is copied, so no entry holds the chunk its header came in.
+    path = BS.copy settled
+    entry = TarEntry {tarPath = path, tarExecutable = mode .&. ownerExecute /= 0, tarWarning = warning}
+    skipped = envSkip env local rest
+
+-- | Read past an entry of the streaming reader that is not a regular
+-- file, its bytes dropped when the header says how many there are and
+-- otherwise read as a file's are, and give what comes after.
+skipEntry :: (Monad m) => Env m -> Local -> ByteString -> m (ZipStep m)
+skipEntry env local rest
+  | knownLength local = discard (envPull env) (localCompressed local) rest >>= nextHeader env
+  | otherwise = bodyOf env local rest >>= drained
+  where
+    drained = \case
+      ZipChunk _ next -> next >>= drained
+      ZipEnd next -> next
+      ZipBodyFail failure -> pure (ZipFail failure)
+
+-- | Drop a count of bytes from what is held and what follows, and give
+-- the bytes left in the last chunk read.
+discard :: (Monad m) => m ByteString -> Word64 -> ByteString -> m ByteString
+discard pull remaining held
+  | remaining <= byteCount held = pure (BS.drop (fromIntegral remaining) held)
+  | otherwise =
+      pull >>= \chunk ->
+        if BS.null chunk then pure BS.empty else discard pull (remaining - byteCount held) chunk
+
+-- | A link's target and what comes after it: the entry's bytes, inflated
+-- when deflated, as long as the header gives their count and it is small.
+-- The target ends at its first NUL, and is copied, so that no entry holds
+-- the chunk or the inflater's buffer it was read from.
+linkTarget :: (Monad m) => Env m -> Local -> ByteString -> ByteString -> m (Either ZipFailure (ByteString, ByteString))
+linkTarget env local path rest
+  | size > maxLinkBytes = pure (Left (ZipHeaderFailure (Just path) "Zip file with oversized link entry"))
+  | otherwise = do
+      held <- fill (envPull env) (fromIntegral size) rest
+      let (stored, after) = BS.splitAt (fromIntegral size) held
+      if byteCount stored < size
+        then pure (Left (ZipHeaderFailure (Just path) "Truncated Zip file"))
+        else case localMethod local of
+          method
+            | method == methodStored -> pure (Right (BS.copy (cString stored), after))
+            | method == methodDeflated ->
+                inflateWhole env stored >>= \case
+                  Just target -> pure (Right (BS.copy (cString target), after))
+                  Nothing -> pure (Left (unsupported method))
+            | otherwise -> pure (Left (unsupported method))
+  where
+    size = localCompressed local
+    unsupported method =
+      ZipHeaderFailure (Just path) ("Unsupported ZIP compression method during decompression of link entry (" <> methodDescription method <> ")")
+
+-- | All of a small deflate stream's output, or none when it is damaged,
+-- cut short or gives more than a link's target may take.
+inflateWhole :: (Monad m) => Env m -> ByteString -> m (Maybe ByteString)
+inflateWhole env input = envInflate env >>= \stream -> go stream input BS.empty
+  where
+    go stream pending collected = case stream of
+      Zlib.DecompressInputRequired supply
+        | BS.null pending -> pure Nothing
+        | otherwise -> supply pending >>= \next -> go next BS.empty collected
+      Zlib.DecompressOutputAvailable output next
+        | byteCount collected + byteCount output > maxLinkBytes -> pure Nothing
+        | otherwise -> next >>= \following -> go following pending (collected <> output)
+      Zlib.DecompressStreamEnd _ -> pure (Just collected)
+      Zlib.DecompressStreamError _ -> pure Nothing
+
+-- ---------------------------------------------------------------------------
+-- Contents
+-- ---------------------------------------------------------------------------
+
+-- | What has been read of one entry's contents.
+data Tally = Tally
+  { -- | The compressed bytes the inflater has taken, or the stored ones passed.
+    tallyCompressed :: !Word64,
+    tallyUncompressed :: !Word64,
+    tallyCrc :: !Crc
+  }
+
+startTally :: Tally
+startTally = Tally 0 0 startCrc
+
+-- | Count bytes of contents the entry has produced.
+produced :: ByteString -> Tally -> Tally
+produced bytes tally =
+  tally {tallyUncompressed = tallyUncompressed tally + byteCount bytes, tallyCrc = updateCrc (tallyCrc tally) bytes}
+
+-- | Hand over a chunk of contents, unless the entry has given more than
+-- the size its header declared.
+emit :: Local -> ByteString -> Tally -> m (ZipBody m) -> ZipBody m
+emit local chunk tally continue
+  | sizeIsSet local && tallyUncompressed tally > localUncompressed local =
+      ZipBodyFail
+        ( ZipDataFailure
+            ( "ZIP uncompressed data is larger than the declared entry size (read at least "
+                <> T.pack (show (tallyUncompressed tally))
+                <> ", expected "
+                <> T.pack (show (localUncompressed local))
+                <> ")"
+            )
+        )
+  | otherwise = ZipChunk chunk continue
+
+-- | A failure of the inflater, as libarchive words it: zlib's code.
+inflateFailure :: Int -> ZipBody m
+inflateFailure code = ZipBodyFail (ZipDataFailure ("ZIP decompression failed (" <> T.pack (show code) <> ")"))
+
+-- | The code zlib gives for why a stream cannot go on.
+zlibCode :: Zlib.DecompressError -> Int
+zlibCode failure = case failure of
+  Zlib.TruncatedInput -> zlibBufferError
+  Zlib.DictionaryRequired -> zlibNeedDictionary
+  Zlib.DictionaryMismatch -> zlibDataError
+  Zlib.DataFormatError _ -> zlibDataError
+
+-- | The first step of a regular file's contents, given the bytes after
+-- its header.  An entry whose header holds its sizes and a compressed size
+-- of nothing ends at its header, with no check of its checksum.
+bodyOf :: (Monad m) => Env m -> Local -> ByteString -> m (ZipBody m)
+bodyOf env local rest
+  | sizesInHeader local && localCompressed local == 0 = pure (ZipEnd (envNext env rest))
+  | Just refusal <- encryption = pure (ZipBodyFail (ZipDataFailure refusal))
+  | method == methodStored && hasFlag flagLengthAtEnd local = storedUntilDescriptor env local rest
+  | method == methodStored = storedBody env local rest
+  | method == methodDeflated = deflatedBody env local rest
+  | otherwise = pure (ZipBodyFail (ZipDataFailure ("Unsupported ZIP compression method (" <> methodDescription method <> ")")))
+  where
+    method = localMethod local
+    encryption
+      | hasFlag flagStrongEncryption local = Just "Encrypted file is unsupported"
+      | hasFlag flagEncrypted local = Just "Passphrase required for this entry"
+      | otherwise = Nothing
+
+-- | A method as libarchive names it in a refusal: its number and name.
+methodDescription :: Word16 -> Text
+methodDescription method = T.pack (show method) <> ": " <> name
+  where
+    name = fromMaybe "??" (lookup method methodNames)
+    methodNames =
+      [ (0, "uncompressed"),
+        (1, "shrinking"),
+        (2, "reduced-1"),
+        (3, "reduced-2"),
+        (4, "reduced-3"),
+        (5, "reduced-4"),
+        (6, "imploded"),
+        (7, "reserved"),
+        (8, "deflation"),
+        (9, "deflation-64-bit"),
+        (10, "ibm-terse"),
+        (11, "reserved"),
+        (12, "bzip"),
+        (13, "reserved"),
+        (14, "lzma"),
+        (15, "reserved"),
+        (16, "reserved"),
+        (17, "reserved"),
+        (18, "ibm-terse-new"),
+        (19, "ibm-lz777"),
+        (93, "zstd"),
+        (95, "xz"),
+        (96, "jpeg"),
+        (97, "wav-pack"),
+        (98, "ppmd-1"),
+        (99, "aes")
+      ]
+
+-- | An entry stored as it is, whose length the header gives.
+storedBody :: (Monad m) => Env m -> Local -> ByteString -> m (ZipBody m)
+storedBody env local start = go start (localCompressed local) startTally
+  where
+    go held remaining !tally
+      | remaining == 0 = finishBody env local held tally
+      | otherwise = do
+          source <- if BS.null held then envPull env else pure held
+          if BS.null source
+            then pure (ZipBodyFail (ZipDataFailure "Truncated ZIP file data"))
+            else do
+              let (piece, kept) = BS.splitAt (fromIntegral (min remaining (byteCount source))) source
+                  counted = (produced piece tally) {tallyCompressed = tallyCompressed tally + byteCount piece}
+              pure (emit local piece counted (go kept (remaining - byteCount piece) counted))
+
+-- | An entry stored as it is whose sizes follow its data, so that nothing
+-- in the entry says where it ends.  Its bytes are passed until the
+-- data descriptor, which libarchive finds as the signature followed by
+-- the CRC-32 of the bytes passed.  A signature among the bytes whose
+-- checksum is not theirs is data, and the entry is cut short when the
+-- archive ends before a descriptor is found.
+storedUntilDescriptor :: (Monad m) => Env m -> Local -> ByteString -> m (ZipBody m)
+storedUntilDescriptor env local start = go start startTally
+  where
+    go held !tally = do
+      window <- fill (envPull env) descriptorLookahead held
+      if BS.length window < descriptorLookahead
+        then pure (ZipBodyFail (ZipDataFailure "Truncated ZIP file data"))
+        else
+          if endsHere window tally
+            then finishBody env local window tally
+            else
+              let (piece, kept) = BS.splitAt (passable window) window
+                  counted = (produced piece tally) {tallyCompressed = tallyCompressed tally + byteCount piece}
+               in pure (emit local piece counted (go kept counted))
+    endsHere window tally =
+      BS.isPrefixOf descriptorMarker window && field 4 4 window == fromIntegral (finishCrc (tallyCrc tally))
+    -- The bytes before the next place the signature starts, past the
+    -- first byte so that the entry advances, or all but the last few
+    -- when it starts nowhere in what is held, since those may begin it.
+    passable window = case BS.breakSubstring descriptorMarker (BS.drop 1 window) of
+      (before, rest)
+        | BS.null rest -> BS.length window - (BS.length descriptorMarker - 1)
+        | otherwise -> 1 + BS.length before
+
+-- | A deflated entry, inflated as its bytes arrive.  The inflater takes
+-- no more than the header's compressed size when the header holds the
+-- sizes, and reports the bytes it did not use when its stream ends, which
+-- are the entry's when the sizes follow the data.  A stream that wants
+-- bytes the entry does not have, or that the archive does not have, fails
+-- as zlib's @inflate@ does when it can go no further.
+deflatedBody :: (Monad m) => Env m -> Local -> ByteString -> m (ZipBody m)
+deflatedBody env local start = envInflate env >>= \stream -> run stream start startTally
+  where
+    run stream held !tally = case stream of
+      Zlib.DecompressInputRequired supply
+        | allowed == 0 -> pure (inflateFailure zlibBufferError)
+        | otherwise -> do
+            source <- if BS.null held then envPull env else pure held
+            if BS.null source
+              then pure (inflateFailure zlibBufferError)
+              else do
+                let (piece, kept) = BS.splitAt (fromIntegral (min allowed (byteCount source))) source
+                next <- supply piece
+                run next kept tally {tallyCompressed = tallyCompressed tally + byteCount piece}
+        where
+          allowed
+            | sizesInHeader local = localCompressed local - tallyCompressed tally
+            | otherwise = maxBound
+      Zlib.DecompressOutputAvailable output next ->
+        let counted = produced output tally
+         in pure (emit local output counted (next >>= \following -> run following held counted))
+      Zlib.DecompressStreamEnd leftover ->
+        finishBody env local (leftover <> held) tally {tallyCompressed = tallyCompressed tally - byteCount leftover}
+      Zlib.DecompressStreamError failure -> pure (inflateFailure (zlibCode failure))
+
+-- | The end of an entry's contents: the checks the header, or the data
+-- descriptor that follows the data, makes of them, in libarchive's order.
+finishBody :: (Monad m) => Env m -> Local -> ByteString -> Tally -> m (ZipBody m)
+finishBody env local held tally
+  | sizesInHeader local = pure (verify headerValues held)
+  | otherwise = do
+      window <- fill (envPull env) descriptorLookahead held
+      pure $
+        if BS.length window < descriptorLookahead
+          then verify headerValues window
+          else
+            let (expected, consumed) = descriptorValues local tally window
+             in verify expected (BS.drop consumed window)
+  where
+    headerValues = (localCrc local, localCompressed local, localUncompressed local)
+    verify (expectedCrc, expectedCompressed, expectedUncompressed) after =
+      case mismatch of
+        Just reason -> ZipBodyFail (ZipDataFailure reason)
+        Nothing -> ZipEnd (envNext env after)
+      where
+        computed = finishCrc (tallyCrc tally)
+        mismatch
+          | computed /= expectedCrc =
+              Just ("ZIP bad CRC: 0x" <> hex computed <> " should be 0x" <> hex expectedCrc)
+          | tallyCompressed tally /= expectedCompressed =
+              Just (wrongSize "compressed" (tallyCompressed tally) expectedCompressed)
+          | tallyUncompressed tally /= expectedUncompressed =
+              Just (wrongSize "uncompressed" (tallyUncompressed tally) expectedUncompressed)
+          | otherwise = Nothing
+    hex value = T.pack (showHex value "")
+    wrongSize what got expected =
+      "ZIP " <> what <> " data is wrong size (read " <> T.pack (show got) <> ", expected " <> T.pack (show expected) <> ")"
+
+-- | How a data descriptor is laid out: the bytes of its signature, none
+-- when the writer gave none, and the bytes of each of its two sizes.
+data Layout = Layout !Int !Int
+
+-- | The layouts libarchive tries, longest first.
+layouts :: [Layout]
+layouts = [Layout 4 8, Layout 0 8, Layout 4 4, Layout 0 4]
+
+-- | The bytes a layout takes: its signature, a checksum and two sizes.
+layoutBytes :: Layout -> Int
+layoutBytes (Layout marker size) = marker + 4 + 2 * size
+
+-- | The checksum and sizes an entry whose sizes follow its data is held
+-- to, and the bytes of the descriptor to pass over, given the
+-- 'descriptorLookahead' bytes at the end of the data.  As libarchive does:
+-- the first layout whose checksum and sizes are the ones the bytes read
+-- have is the descriptor.  Failing that, a local header, a central
+-- directory header or the end record right after the data means there is
+-- no descriptor, and the sizes are the bytes read.  Failing that, the
+-- fields are read as well as they can be from where a descriptor would be,
+-- the 32-bit sizes when both are the bytes read, else the 64-bit ones when
+-- either is, and nothing is passed over, so that the next entry is found
+-- wherever it is.
+descriptorValues :: Local -> Tally -> ByteString -> ((Word32, Word64, Word64), Int)
+descriptorValues local tally window = case filter fits layouts of
+  layout : _ -> ((crc, compressed, uncompressed), layoutBytes layout)
+  []
+    | any (`startsWithSignature` window) [localSignature, centralSignature, endSignature] -> ((localCrc local, compressed, uncompressed), 0)
+    | otherwise -> ((fromIntegral (field afterMarker 4 window), fst sizes, snd sizes), 0)
+  where
+    crc = finishCrc (tallyCrc tally)
+    compressed = tallyCompressed tally
+    uncompressed = tallyUncompressed tally
+    marked = BS.isPrefixOf descriptorMarker window
+    fits (Layout marker size) =
+      (marker == 0 || marked)
+        && field marker 4 window == fromIntegral crc
+        && field (marker + 4) size window == compressed
+        && field (marker + 4 + size) size window == uncompressed
+    afterMarker = if marked then 4 else 0
+    narrow = (field (afterMarker + 4) 4 window, field (afterMarker + 8) 4 window)
+    wide = (field (afterMarker + 4) 8 window, field (afterMarker + 12) 8 window)
+    sizes
+      | narrow == (compressed, uncompressed) = narrow
+      | fst wide == compressed || snd wide == uncompressed = wide
+      | otherwise = narrow
+
+-- ---------------------------------------------------------------------------
+-- Reading with seeks
+-- ---------------------------------------------------------------------------
+
+-- | Random access to an archive's bytes, as a file gives it.
+data Random m = Random
+  { -- | The archive's size in bytes.
+    randomSize :: !Word64,
+    -- | A source of the archive's bytes from an offset inside the archive
+    -- on, whose chunks end with an empty one.
+    randomOpen :: !(Word64 -> m (m ByteString))
+  }
+
+-- | Whose rules the seeking reader reads an archive by, where libarchive's
+-- and Info-ZIP's @unzip@'s differ: how much of the archive's end it
+-- searches for the end record, which systems' attributes give a mode, what
+-- makes an entry a directory or a link, and whether libarchive's @xl@ extra
+-- field is read.
+data Reading = ReadLikeLibarchive | ReadLikeUnzip
+  deriving (Eq, Show)
+
+-- | A source of the archive's bytes from an offset on.  An offset at or
+-- past the archive's end gives no bytes and asks nothing of the archive: a
+-- field that names such an offset is a short read, whatever a seek there
+-- would do on the archive's medium.
+openAt :: (Monad m) => Random m -> Word64 -> m (m ByteString)
+openAt random offset
+  | offset >= randomSize random = pure (pure BS.empty)
+  | otherwise = randomOpen random offset
+
+-- | Up to a count of bytes from an offset, fewer where the archive ends.
+readAt :: (Monad m) => Random m -> Word64 -> Int -> m ByteString
+readAt random offset wanted = do
+  pull <- openAt random offset
+  BS.take wanted <$> fill pull wanted BS.empty
+
+-- | Where an archive's central directory is, as its end record says.
+data Directory = Directory
+  { -- | The offset the record gives, which entries' offsets are relative to.
+    directoryOffset :: !Int64,
+    -- | Where the search for the directory's first header starts, never
+    -- before 'directoryOffset'.  An ordinary record gives the directory's
+    -- size, so the search starts that far back from the record, whatever
+    -- precedes the archive.  A Zip64 record gives none, so it starts at the
+    -- offset, which assumes nothing precedes the archive.
+    directoryStart :: !Int64
+  }
+
+-- | The seeking reader's start over an archive, when it bids for the
+-- archive as libarchive's does: the last end-of-central-directory record
+-- in the archive's end must be consistent, or a Zip64 record the locator
+-- before it points to.  The end searched is the last 16 KiB, or the last
+-- 66000 bytes when read as @unzip@ reads.  Nothing means the archive has no
+-- such record, and is for another reader.  The reading runs when the step
+-- is run: the central directory is read then, and the entries follow in
+-- the order of their local headers' offsets.  Given a limit of entries, the
+-- reader holds of the central directory no more than the first one past
+-- it, which is what a consumer that stops at the limit reads.
+seekableZip :: (Monad m) => Reading -> Maybe Int -> Inflate m -> Random m -> m (Maybe (m (ZipStep m)))
+seekableZip reading limit inflate random
+  | randomSize random == 0 = pure Nothing
+  | otherwise = do
+      tailBytes <- readAt random tailOffset (fromIntegral searched)
+      if BS.length tailBytes < fromIntegral searched
+        then pure Nothing
+        else case lastEndRecord tailBytes of
+          Nothing -> pure Nothing
+          Just index -> do
+            let current = fromIntegral tailOffset + fromIntegral index
+                regular = endRecordDirectory current (BS.drop index tailBytes)
+                locator = BS.take zip64LocatorBytes (BS.drop (index - zip64LocatorBytes) tailBytes)
+            wide <-
+              if index >= zip64LocatorBytes && startsWithSignature zip64LocatorSignature locator
+                then zip64Directory random locator
+                else pure Nothing
+            pure (fmap (readEntries reading limit inflate random) (wide <|> regular))
+  where
+    searched = min (fromIntegral (searchBytes reading)) (randomSize random)
+    tailOffset = randomSize random - searched
+
+-- | How much of an archive's end a reading searches for the end record.
+searchBytes :: Reading -> Int
+searchBytes reading = case reading of
+  ReadLikeLibarchive -> libarchiveSearchBytes
+  ReadLikeUnzip -> unzipSearchBytes
+
+-- | The offset of the last end-of-central-directory signature in the bytes
+-- that leaves room for the whole record.
+lastEndRecord :: ByteString -> Maybe Int
+lastEndRecord bytes = go (BS.length bytes - endRecordBytes)
+  where
+    go index
+      | index < 0 = Nothing
+      | startsWithSignature endSignature (BS.drop index bytes) = Just index
+      | otherwise = go (index - 1)
+
+-- | What an end record at an offset says of the central directory, when it
+-- is consistent: one volume, every entry on it, and a directory that ends
+-- before the record.
+endRecordDirectory :: Int64 -> ByteString -> Maybe Directory
+endRecordDirectory current record
+  | disk /= 0 || directoryDisk /= disk || entriesOnDisk /= entriesTotal || offset + size > current = Nothing
+  | otherwise = Just (Directory offset (current - size))
+  where
+    disk = field 4 2 record
+    directoryDisk = field 6 2 record
+    entriesOnDisk = field 8 2 record
+    entriesTotal = field 10 2 record
+    size = fromIntegral (field 12 4 record)
+    offset = fromIntegral (field 16 4 record)
+
+-- | What the Zip64 end record a locator points to says of the central
+-- directory, when the locator and the record are consistent: one volume,
+-- and a directory that is not split.
+zip64Directory :: (Monad m) => Random m -> ByteString -> m (Maybe Directory)
+zip64Directory random locator
+  | field 4 4 locator /= 0 || field 16 4 locator /= 1 || position < 0 = pure Nothing
+  | otherwise = do
+      fixed <- readAt random (fromIntegral position) zip64EndFieldBytes
+      let size = fromIntegral (field 4 8 fixed) + 12 :: Int64
+      if BS.length fixed < zip64EndFieldBytes || size < fromIntegral zip64EndFieldBytes || size > fromIntegral zip64EndMaxBytes
+        then pure Nothing
+        else do
+          record <- readAt random (fromIntegral position) (fromIntegral size)
+          pure
+            ( if BS.length record < fromIntegral size || field 16 4 record /= 0 || field 20 4 record /= 0 || field 24 8 record /= field 32 8 record
+                then Nothing
+                else Just (Directory (fromIntegral (field 48 8 record)) (fromIntegral (field 48 8 record)))
+            )
+  where
+    position = fromIntegral (field 8 8 locator) :: Int64
+
+-- | The entries of an archive with a central directory, once its end record
+-- is found: the directory is read, and each entry after it is read from
+-- its local header.
+readEntries :: (Monad m) => Reading -> Maybe Int -> Inflate m -> Random m -> Directory -> m (ZipStep m)
+readEntries reading limit inflate random directory =
+  centralEntries reading limit random directory >>= \case
+    Left failure -> pure (ZipFail failure)
+    Right entries -> entriesFrom reading inflate random entries
+
+-- | The entries of the central directory, in the order of their local
+-- headers' offsets.  Two that name the same offset are one entry, the
+-- first.
+centralEntries :: (Monad m) => Reading -> Maybe Int -> Random m -> Directory -> m (Either ZipFailure [Local])
+centralEntries reading limit random directory
+  | directoryStart directory < 0 = pure (Left (ZipHeaderFailure Nothing damaged))
+  | otherwise = do
+      pull <- openAt random (fromIntegral (directoryStart directory))
+      found <- findDirectory pull BS.empty (directoryStart directory)
+      case found of
+        Nothing -> pure (Left centralEnds)
+        Just (held, position) -> runExceptT (readDirectory reading limit pull (position - directoryOffset directory) held)
+
+-- | libarchive sets no message when it cannot read the central directory,
+-- so this one is the reader's own.
+centralEnds :: ZipFailure
+centralEnds = truncatedHeader Nothing
+
+-- | Read forward from an offset to the first signature of a central
+-- directory header or of the end of the directory, and give the bytes
+-- from there and where they are.  The search ends where fewer bytes than
+-- 'directoryScanBytes' are left.
+findDirectory :: (Monad m) => m ByteString -> ByteString -> Int64 -> m (Maybe (ByteString, Int64))
+findDirectory pull held !position = do
+  window <- fill pull directoryScanBytes held
+  if BS.length window < directoryScanBytes
+    then pure Nothing
+    else case firstDirectorySignature window of
+      Just index -> pure (Just (BS.drop index window, position + fromIntegral index))
+      Nothing ->
+        let passed = BS.length window - (signatureBytes - 1)
+         in findDirectory pull (BS.drop passed window) (position + fromIntegral passed)
+
+-- | Where the first signature of a central directory header or of the end
+-- of the directory is in the bytes, if there is one.
+firstDirectorySignature :: ByteString -> Maybe Int
+firstDirectorySignature bytes = go 0
+  where
+    go index
+      | index > BS.length bytes - signatureBytes = Nothing
+      | any (`startsWithSignature` BS.drop index bytes) [centralSignature, endSignature, zip64EndSignature] = Just index
+      | otherwise = go (index + 1)
+
+-- | The headers of the central directory from its first, up to the record
+-- that ends it, given how far the directory is from where its end record
+-- puts it.  Each header's name is not read: the entry's own local header
+-- names it.
+readDirectory :: (Monad m) => Reading -> Maybe Int -> m ByteString -> Int64 -> ByteString -> ExceptT ZipFailure m [Local]
+readDirectory reading limit pull correction = directoryHeaders reading limit pull correction Map.empty
+
+-- | The headers of the central directory from the one at the front of the
+-- bytes held, added to those already read by the offset of the entry they
+-- describe.
+directoryHeaders :: (Monad m) => Reading -> Maybe Int -> m ByteString -> Int64 -> Map.Map Int64 Local -> ByteString -> ExceptT ZipFailure m [Local]
+directoryHeaders reading limit pull correction !collected held = do
+  lead <- lift (fill pull signatureBytes held)
+  when (BS.length lead < signatureBytes) (throwError centralEnds)
+  if startsWithSignature endSignature lead || startsWithSignature zip64EndSignature lead
+    then pure (Map.elems collected)
+    else do
+      unless (startsWithSignature centralSignature lead) (throwError (ZipHeaderFailure Nothing "Invalid central directory signature"))
+      fixed <- lift (fill pull centralHeaderBytes lead)
+      when (BS.length fixed < centralHeaderBytes) (throwError centralEnds)
+      let nameBytes = fromIntegral (field 28 2 fixed)
+          extraBytes = fromIntegral (field 30 2 fixed)
+          commentBytes = fromIntegral (field 32 2 fixed)
+          headerEnd = centralHeaderBytes + nameBytes + extraBytes
+          entryEnd = headerEnd + commentBytes
+      named <- lift (fill pull headerEnd fixed)
+      when (BS.length named < headerEnd) (throwError (truncatedHeader Nothing))
+      local <- either (throwError . ZipHeaderFailure Nothing) (pure . nameless) (applyExtras reading (BS.take extraBytes (BS.drop (centralHeaderBytes + nameBytes) named)) (centralLocal reading correction fixed))
+      past <- lift (fill pull entryEnd named)
+      when (BS.length past < entryEnd) (throwError (ZipHeaderFailure Nothing (truncatedInput (entryEnd - centralHeaderBytes) (BS.length past - centralHeaderBytes))))
+      directoryHeaders reading limit pull correction (retainEntry limit (localOffset local) local collected) (BS.drop entryEnd past)
+
+-- | A central directory entry without a path.  The entry's own local
+-- header names it, and the path a directory header's Unicode field would
+-- give is a slice of the directory's read buffer, which the entry, held
+-- until it is read, would keep alive.
+nameless :: Local -> Local
+nameless local = local {localPath = BS.empty}
+
+-- | Hold an entry of the central directory by the offset of its local
+-- header: an offset an earlier entry names keeps that entry.  Given a limit
+-- of entries to be read, no more than one past it are held, the ones with
+-- the lowest offsets, which are the ones read first, so that the entry past
+-- the limit is still there to tell it was passed.
+retainEntry :: Maybe Int -> Int64 -> a -> Map.Map Int64 a -> Map.Map Int64 a
+retainEntry limit offset entry held = case limit of
+  Just most | Map.size inserted - 1 > most -> Map.deleteMax inserted
+  _ -> inserted
+  where
+    inserted = Map.insertWith (\_ earlier -> earlier) offset entry held
+
+-- | libarchive's refusal to skip bytes the archive does not have.
+truncatedInput :: Int -> Int -> Text
+truncatedInput needed available =
+  "Truncated input file (needed " <> T.pack (show needed) <> " bytes, only " <> T.pack (show available) <> " available)"
+
+-- | What a central directory header says of an entry, given how far the
+-- directory is from where its end record puts it, which is not negative.
+-- The entry's mode is the one its system gives the external attributes,
+-- none for a system the reading does not know.
+centralLocal :: Reading -> Int64 -> ByteString -> Local
+centralLocal reading correction header =
+  blankLocal
+    { localSystem = system,
+      localFlags = fromIntegral (field 8 2 header),
+      localMethod = fromIntegral (field 10 2 header),
+      localCrc = fromIntegral (field 16 4 header),
+      localCompressed = field 20 4 header,
+      localUncompressed = field 24 4 header,
+      localOffset = fromIntegral (field 42 4 header) + correction,
+      localMode = modeFromAttributes reading system (field 38 4 header)
+    }
+  where
+    system = fromIntegral (field 5 1 header)
+
+-- | An entry as its local header gives it, held to the central
+-- directory's: sizes in the directory are the entry's, so the flag that
+-- says they follow the data is dropped; a checksum or size the local
+-- header leaves out is the directory's, and one it gives that is not the
+-- directory's is a warning, the last of those the entry has.
+mergeCentral :: Local -> Local -> (Local, Maybe Text)
+mergeCentral central local = (merged, warning)
+  where
+    merged =
+      local
+        { localFlags = localFlags local .&. complement flagLengthAtEnd,
+          localCrc = checksum,
+          localCompressed = compressed,
+          localUncompressed = uncompressed
+        }
+    (checksum, checksumWarning)
+      | localCrc local == 0 = (localCrc central, Nothing)
+      | localCrc local /= localCrc central = (localCrc local, Just "Inconsistent CRC32 values")
+      | otherwise = (localCrc local, Nothing)
+    (compressed, compressedWarning) = size "compressed" (localCompressed central) (localCompressed local)
+    (uncompressed, uncompressedWarning) = size "uncompressed" (localUncompressed central) (localUncompressed local)
+    size what inDirectory inHeader
+      | inHeader == 0 || inHeader == zip64Marker = (inDirectory, Nothing)
+      | inHeader /= inDirectory =
+          ( inHeader,
+            Just
+              ( "Inconsistent "
+                  <> what
+                  <> " size: "
+                  <> T.pack (show inDirectory)
+                  <> " in central directory, "
+                  <> T.pack (show inHeader)
+                  <> " in local header"
+              )
+          )
+      | otherwise = (inHeader, Nothing)
+    warning = uncompressedWarning <|> compressedWarning <|> checksumWarning
+
+-- | The entries a central directory lists, in order, each read from its
+-- local header.
+entriesFrom :: (Monad m) => Reading -> Inflate m -> Random m -> [Local] -> m (ZipStep m)
+entriesFrom reading inflate random remaining = case remaining of
+  [] -> pure ZipDone
+  central : rest -> do
+    pull <- openAt random (fromIntegral (localOffset central))
+    let next = entriesFrom reading inflate random rest
+        env = Env inflate pull (const next) (\_ _ -> next) reading
+    localHeader env (Just central) BS.empty
+
+-- ---------------------------------------------------------------------------
+-- Checksums
+-- ---------------------------------------------------------------------------
+
+-- | A CRC-32 as it is being computed: zlib's running value.
+newtype Crc = Crc Word32
+
+startCrc :: Crc
+startCrc = Crc 0
+
+-- | The checksum with bytes added, handed to zlib in pieces of at most
+-- 'crcPieceBytes', since zlib's length is a 32-bit count.
+updateCrc :: Crc -> ByteString -> Crc
+updateCrc = updateCrcIn crcPieceBytes
+
+-- | The most bytes handed to zlib's @crc32@ in one call: what a 32-bit
+-- count holds, or what an 'Int' does where that is fewer.
+crcPieceBytes :: Int
+crcPieceBytes = fromInteger (min (toInteger (maxBound :: CUInt)) (toInteger (maxBound :: Int)))
+
+-- | 'updateCrc' with the size of the pieces given.
+updateCrcIn :: Int -> Crc -> ByteString -> Crc
+updateCrcIn piece (Crc !running) bytes
+  | BS.null bytes = Crc running
+  | otherwise = updateCrcIn piece next rest
+  where
+    (lead, rest) = BS.splitAt piece bytes
+    next = unsafeDupablePerformIO $
+      -- zlib's crc32 only reads the bytes it is given and returns a number,
+      -- so the call has no effect for the pure caller to see.
+      unsafeUseAsCStringLen lead $ \(pointer, size) ->
+        Crc . fromIntegral <$> c_crc32 (fromIntegral running) (castPtr pointer) (fromIntegral size)
+
+finishCrc :: Crc -> Word32
+finishCrc (Crc running) = running
+
+-- | zlib's @crc32@, which takes the checksum so far and the next bytes.
+foreign import ccall unsafe "crc32" c_crc32 :: CULong -> Ptr Word8 -> CUInt -> IO CULong
+
+-- | The CRC-32 of bytes, the checksum a zip entry's header holds.
+crc32 :: ByteString -> Word32
+crc32 = crc32In crcPieceBytes
+
+-- | The CRC-32 of bytes, handed to zlib in pieces of the size given, which
+-- is the same checksum whatever the size.
+crc32In :: Int -> ByteString -> Word32
+crc32In piece = finishCrc . updateCrcIn (max 1 piece) startCrc

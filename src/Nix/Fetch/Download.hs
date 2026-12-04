@@ -7,18 +7,25 @@ module Nix.Fetch.Download
   ( DownloadSource (..),
     withUrlBody,
     downloadBytes,
+    downloadFile,
+    isZipDownload,
   )
 where
 
 import Control.Exception (IOException, catch)
+import Control.Monad (unless)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Network.HTTP.Client as HTTP
+import Nix.Fetch.Url (Leniency (..), isZipName, isZipUrl, parseUrl, runChecked)
 import Nix.Http (FetchRetryPolicy, attemptFailureMessage, downloadUrlWith, fetchWriteFailure, ioRetryEffects, retryTransient)
 import Nix.Logger (Logger)
-import System.IO (IOMode (ReadMode), withBinaryFile)
+import System.FilePath (takeFileName)
+import System.IO (IOMode (ReadMode, WriteMode), withBinaryFile)
 
 -- | Where a download reads a URL's body from.
 data DownloadSource
@@ -56,3 +63,28 @@ downloadBytes logger policy url source = withUrlBody logger policy url source (d
     drain held pull = do
       chunk <- pull
       if BS.null chunk then pure (BS.concat (reverse held)) else drain (chunk : held) pull
+
+-- | A URL's body, written to a file: a file a reader can seek in, as
+-- upstream's tarball fetcher reads a zip.  An attempt that is made again
+-- writes the file from the start.
+downloadFile :: Logger -> FetchRetryPolicy -> Text -> DownloadSource -> FilePath -> IO (Either Text ())
+downloadFile logger policy url source path = withUrlBody logger policy url source (withBinaryFile path WriteMode . copy)
+  where
+    copy pull handle = do
+      chunk <- pull
+      unless (BS.null chunk) (BS.hPut handle chunk >> copy pull handle)
+
+-- | Whether a tarball's download is a zip, which the fetch writes to a
+-- file and reads through its central directory: one whose URL's last path
+-- segment ends in @.zip@, in any case, as upstream's tarball fetcher
+-- decides.  A local file is judged by the name of the file its URL names,
+-- so a drive in a Windows file URL's authority (@file://C:/...@), which
+-- upstream's URL parser refuses as a host, is judged as the file read.  A
+-- remote URL that does not parse is not a zip: the fetch has refused it
+-- already.
+isZipDownload :: DownloadSource -> Bool
+isZipDownload source = case source of
+  LocalFile path -> isZipName (TE.encodeUtf8 (T.pack (takeFileName path)))
+  RemoteUrl url -> case runChecked (parseUrl Strict (TE.encodeUtf8 url)) of
+    (Right parsed, _) -> isZipUrl parsed
+    (Left _, _) -> False

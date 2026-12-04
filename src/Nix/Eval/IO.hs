@@ -108,8 +108,8 @@ import Nix.Eval.SourceError (SourceAccess (..), sourceErrorMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
-import Nix.Fetch.Archive (FetchFailure (..), unpackArchive)
-import Nix.Fetch.Download (DownloadSource (..), downloadBytes, withUrlBody)
+import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
+import Nix.Fetch.Download (DownloadSource (..), downloadBytes, downloadFile, isZipDownload, withUrlBody)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, sha256Digest)
 import Nix.Http (FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
@@ -1015,7 +1015,14 @@ instance MonadEval EvalIO where
         case refusal of
           Just failure -> pure (Left failure)
           Nothing -> withScratchDirectory tarballScratchPrefix $ \scratch -> do
-            downloaded <- wrapIO (withUrlBody (esLogger st) (esFetchRetry st) url source (unpackArchive scratch))
+            let archive = scratch </> zipDownloadName
+                -- A URL for a zip is downloaded to a file first, so the
+                -- archive is read through its central directory, as
+                -- upstream reads it.
+                download
+                  | isZipDownload source = downloadFile (esLogger st) (esFetchRetry st) url source archive >>= traverse (const (unpackArchiveFile scratch archive))
+                  | otherwise = withUrlBody (esLogger st) (esFetchRetry st) url source (unpackArchive scratch)
+            downloaded <- wrapIO download
             case downloaded of
               Left message -> pure (Left (FetchFailure [] message))
               Right (warnings, unpacked) -> do
@@ -1865,6 +1872,11 @@ newScratchDirectory prefix = do
 -- | The prefix of a tarball fetch's scratch directory.
 tarballScratchPrefix :: Text
 tarballScratchPrefix = "nova-nix-tarball-"
+
+-- | The file a zip's download is written to in the scratch directory,
+-- whose other files are numbered blobs.
+zipDownloadName :: FilePath
+zipDownloadName = "download.zip"
 
 -- | Run an action with a scratch directory of its own ('newScratchDirectory'),
 -- removed however the action ends.

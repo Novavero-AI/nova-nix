@@ -24,14 +24,16 @@ import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Unsafe as BSU
 import Data.Char (toLower)
+import Data.Either (fromRight)
 import Data.IORef (atomicModifyIORef', newIORef)
+import Data.Int (Int64)
 import Data.List (isPrefixOf)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Foreign.Ptr (minusPtr)
 import Nix.Eval.CanonPath (canonPathValue)
-import Nix.Fetch.Archive (ArchiveEntry (..), ArchiveNode (..), FetchFailure (..), drainFile, emptySink, finishSink, readArchive, sinkEntry, unpackArchive)
+import Nix.Fetch.Archive (Allowance (..), ArchiveEntry (..), ArchiveNode (..), ArchiveSink, FetchFailure (..), Opening (..), Unpacking (..), drainFile, emptySink, finishSink, limitedSink, readArchive, sinkEntry, sinkRemainingBytes, unpackArchive, unpackDirectory)
 import Nix.Fetch.Tar (TarFailure (..), TarStep (..), tarReader)
 import Nix.Fetch.Tree (Blob (..), NarPiece (..), Tree (..), blobFile, dereferenceSingleton, narPieces)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
@@ -47,6 +49,7 @@ import System.FilePath ((</>))
 import System.Timeout (timeout)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, evalNixIOStore, fetchedStorePath, forceRemoveIfExists, runTest, runTestM)
 import qualified Test.QuickCheck as QC
+import Test.Zip (deflated, directoryMember, gitArchive, stored, withMode, zipOf)
 
 -- | A QuickCheck property as a test result.
 property :: (QC.Testable prop) => prop -> IO TestResult
@@ -61,15 +64,15 @@ property prop = do
 -- | Unpack an archive's bytes, fed in the chunks given, with each file's
 -- contents as its blob.
 unpackChunks :: [ByteString] -> ([Text], Either FetchFailure (Tree ByteString))
-unpackChunks chunks = evalState (readArchive pull store) (chunks, [])
+unpackChunks chunks = evalState (readArchive (Unpacking OpenedStream finishSink Unbounded (const 0)) pull store) (chunks, [])
   where
     pull :: State ([ByteString], [ByteString]) (Either Text ByteString)
     pull = state $ \(remaining, held) -> case remaining of
       chunk : rest -> (Right chunk, (rest, held))
       [] -> (Right BS.empty, ([], held))
-    store _ _ contents = do
+    store _ _ _ _ contents = do
       modify (\(remaining, _) -> (remaining, []))
-      after <- drainFile pull (modify . second . (:)) contents
+      after <- drainFile pull (\bytes -> Right <$> modify (second (bytes :))) contents
       held <- gets snd
       pure ((,) (BS.concat (reverse held)) <$> after)
 
@@ -406,7 +409,15 @@ testTarReader = do
 
 -- | Place entries in order, as the sink places them.
 placed :: [ArchiveEntry Text] -> ([Text], Either FetchFailure (Tree Text))
-placed = go [] emptySink
+placed = placedIn emptySink
+
+-- | The bytes a file of text holds, as the sink is told to count them.
+weighed :: Text -> Int64
+weighed = fromIntegral . T.length
+
+-- | Place entries in order into a sink that holds none yet.
+placedIn :: ArchiveSink Text -> [ArchiveEntry Text] -> ([Text], Either FetchFailure (Tree Text))
+placedIn = go []
   where
     go warnings sink entries = case entries of
       [] -> (warnings, finishSink sink)
@@ -424,6 +435,22 @@ testTarSink = do
   sequence
     [ runTest "the last entry at a path wins" $
         assertEqual "tree" (Right (dir [("a", TreeFile False "second"), ("b", TreeFile False "b")])) (treeIn [at "a" (ArchiveFile False "first"), at "a" (ArchiveFile False "second"), at "b" (ArchiveFile False "b")]),
+      runTest "an entry past the sink's limit is refused, naming the entry" $
+        assertEqual "refused" (Left (FetchFailure [] "extraction exceeds the entry budget at: c")) (snd (placedIn (limitedSink (const 0) maxBound 2) [at "a" (ArchiveFile False "x"), at "b" ArchiveDirectory, at "c" (ArchiveFile False "z")])),
+      runTest "a file past the bytes the sink has left is refused naming it" $
+        assertEqual "refused" (Left (FetchFailure [] "extraction exceeds the size budget at: b")) (snd (placedIn (limitedSink weighed 8 100) [at "a" (ArchiveFile False "12345"), at "b" (ArchiveFile False "6789")])),
+      runTest "a hard link to a file takes the file's bytes again, one by one, and a hard link to a symlink takes none" $
+        let linked = [at "f" (ArchiveFile False "123456"), at "l1" (ArchiveHardLink "f"), at "l2" (ArchiveHardLink "f")]
+            refusedAt name = Left (FetchFailure ["while creating a hard link from '/" <> name <> "' to '/f'"] ("extraction exceeds the size budget at: " <> name))
+         in assertEqual "first link" (refusedAt "l1") (snd (placedIn (limitedSink weighed 10 100) linked))
+              `andThen` assertEqual "second link" (refusedAt "l2") (snd (placedIn (limitedSink weighed 12 100) linked))
+              `andThen` assertEqual "within the bytes" (Right (dir [("f", TreeFile False "123456"), ("l1", TreeFile False "123456"), ("l2", TreeFile False "123456")])) (snd (placedIn (limitedSink weighed 18 100) linked))
+              `andThen` assertEqual "a symlink" (Right (dir [("h", TreeSymlink "t"), ("s", TreeSymlink "t")])) (snd (placedIn (limitedSink weighed 0 100) [at "s" (ArchiveSymlink "t"), at "h" (ArchiveHardLink "s")])),
+      runTest "the bytes the sink has left are those it allowed less the files placed and the links made" $
+        let placing = foldl' (\sink entry -> fromRight sink (fst (sinkEntry sink entry))) (limitedSink weighed 20 100 :: ArchiveSink Text)
+         in assertEqual "left" [20, 15, 14, 9] (map sinkRemainingBytes [placing [], placing [at "a" (ArchiveFile False "12345")], placing [at "a" (ArchiveFile False "12345"), at "b" (ArchiveFile False "6")], placing [at "a" (ArchiveFile False "12345"), at "b" (ArchiveFile False "6"), at "l" (ArchiveHardLink "a")]]),
+      runTest "entries up to the sink's limit are placed" $
+        assertEqual "tree" (Right (dir [("a", TreeFile False "x"), ("b", dir [])])) (snd (placedIn (limitedSink (const 0) maxBound 2) [at "a" (ArchiveFile False "x"), at "b" ArchiveDirectory])),
       runTest "a directory onto a directory changes nothing" $
         assertEqual "tree" (Right (dir [("d", dir [("f", TreeFile False "x")]), ("e", dir [])])) (treeIn [at "d" ArchiveDirectory, at "d/f" (ArchiveFile False "x"), at "d" ArchiveDirectory, at "e" ArchiveDirectory]),
       runTest "a non-empty directory is not replaced" $
@@ -599,6 +626,12 @@ testFetchTarballIO = do
       fetchOf path = "builtins.fetchTarball \"" <> T.concatMap nixEscaped (fileUrl path) <> "\""
       nixEscaped c = if c == '"' || c == '\\' then T.pack ['\\', c] else T.singleton c
       write name = BL.writeFile (root </> name)
+      unpackedWithin allowance name = do
+        let scratch = root </> "allowance-scratch"
+        forceRemoveIfExists scratch
+        createDirectoryIfMissing True scratch
+        (_, outcome) <- unpackDirectory allowance scratch (root </> name)
+        pure (either (Left . fetchMessage) (const (Right ())) outcome)
       expectedPath tree = either (const Nothing) Just (makeFixedOutputPath "source" "sha256" NarIngestion (sha256Digest (NAR.serialise (narEntryOf tree))))
       fetchedAs tree name = do
         fetched <- evalNixIOStore storeDir root (fetchOf (root </> name))
@@ -609,16 +642,58 @@ testFetchTarballIO = do
         fetched <- evalNixIOStore storeDir root expr
         pure (assertEqual "refused" (Left message) (void fetched))
       twoTops = dir [("a", dir [("f", TreeFile False "f\n")]), ("b", dir [("g", TreeFile False "g\n")])]
+      zipped = dir [("a.txt", TreeFile False "alpha alpha alpha"), ("run", TreeFile True "#!/bin/sh\n")]
       folded = dir [("Makefile", TreeFile False "upper\n"), ("makefile", TreeFile False "lower\n"), ("run", TreeFile True "#!/bin/sh\n")]
+      -- The files Git's archive writes, which keep their modes when the
+      -- download is a file for a zip and lose them when it is a stream.
+      gitFiles = dir [("a.txt", TreeFile False "alpha alpha alpha alpha"), ("link", TreeSymlink "a.txt"), ("run", TreeFile True "#!/bin/sh\n")]
+      gitStream = dir [("a.txt", TreeFile False "alpha alpha alpha alpha"), ("link", TreeFile False "a.txt"), ("run", TreeFile False "#!/bin/sh\n")]
   forceRemoveIfExists root
   createDirectoryIfMissing True (root </> "plain-directory")
+  write "pkg.zip" (BL.fromStrict (zipOf [directoryMember "pkg", deflated "pkg/a.txt" "alpha alpha alpha", withMode 0o100755 (stored "pkg/run" "#!/bin/sh\n")]))
+  write "git.zip" (BL.fromStrict gitArchive)
+  write "Shout.ZIP" (BL.fromStrict gitArchive)
+  write "git" (BL.fromStrict gitArchive)
   write "two.tar.gz" (GZip.compress (archiveOf [directory "a", file "a/f" "f\n", directory "b", file "b/g" "g\n"]))
   write "dotgit.tar" (archiveOf [directory "pkg", directory "pkg/.git", file "pkg/.git/config" "x\n"])
+  write "three.tar.gz" (GZip.compress (archiveOf [file "small" "abc", file "big" "0123456789", file "last" "z"]))
+  write "linked.tar.gz" (GZip.compress (archiveOf [file "f" "abcdef", hardLink "l1" "f", hardLink "l2" "f"]))
   write "folded.tar" (archiveOf [directory "pkg", file "pkg/Makefile" "upper\n", file "pkg/makefile" "lower\n", executable "pkg/run" "#!/bin/sh\n"])
   write "folded.tar.zst" (BL.fromStrict (Zstd.compress Zstd.defaultCompressionLevel (BL.toStrict (archiveOf [directory "pkg", file "pkg/Makefile" "upper\n", file "pkg/makefile" "lower\n", executable "pkg/run" "#!/bin/sh\n"]))))
   results <-
     sequence
       [ runTestM "a tarball with two top-level directories keeps both" (fetchedAs twoTops "two.tar.gz"),
+        runTestM "a zip unpacks as a tarball does, its one top-level directory the root" (fetchedAs zipped "pkg.zip"),
+        runTestM "a zip at a .zip URL is read through its central directory, so its modes are kept" $
+          andThen <$> fetchedAs gitFiles "git.zip" <*> fetchedAs gitFiles "Shout.ZIP",
+        runTestM "a zip at a URL that does not end in .zip is read as a stream, which has no modes to read" $
+          fetchedAs gitStream "git",
+        runTestM "a tarball whose files write past the byte allowance, or whose entries pass the entry allowance, is refused at the entry" $ do
+          bytes <- unpackedWithin (Allowed 5 100) "three.tar.gz"
+          entries <- unpackedWithin (Allowed 1000 2) "three.tar.gz"
+          within <- unpackedWithin (Allowed 14 3) "three.tar.gz"
+          pure
+            ( assertEqual "bytes" (Left "extraction exceeds the size budget at: big") bytes
+                `andThen` assertEqual "entries" (Left "extraction exceeds the entry budget at: last") entries
+                `andThen` assertEqual "within" (Right ()) within
+            ),
+        runTestM "a tarball's hard links to a six-byte file are refused when the bytes they copy pass the byte allowance" $ do
+          atFirst <- unpackedWithin (Allowed 10 10) "linked.tar.gz"
+          atSecond <- unpackedWithin (Allowed 12 10) "linked.tar.gz"
+          within <- unpackedWithin (Allowed 18 10) "linked.tar.gz"
+          pure
+            ( assertEqual "first link" (Left "extraction exceeds the size budget at: l1") atFirst
+                `andThen` assertEqual "second link" (Left "extraction exceeds the size budget at: l2") atSecond
+                `andThen` assertEqual "within" (Right ()) within
+            ),
+        runTestM "an uncompressed tar whose first name begins as a zip's entry does is read as tar, as libarchive's tar bid outranks its zip bid" $ do
+          let scratch = root </> "bid-scratch"
+          forceRemoveIfExists scratch
+          createDirectoryIfMissing True scratch
+          source <- chunkSource (BL.toChunks (archiveOf [file "PK\x03\x04name" "x"]))
+          (_, unpacked) <- unpackArchive scratch source
+          contents <- traverse (readBlobs scratch) unpacked
+          pure (assertEqual "tree" (Right (dir [("PK\x03\x04name", TreeFile False "x")])) (either (Left . fetchMessage) Right contents)),
         runTestM "a zstd tarball unpacks to the same tree as a plain one" $
           andThen <$> fetchedAs folded "folded.tar" <*> fetchedAs folded "folded.tar.zst",
         runTestM "a pair of names the store's volume folds keeps both names" $ do
