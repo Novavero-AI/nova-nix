@@ -102,6 +102,7 @@ module Test.Eval
     testPhase4IO,
     testToJSONPathIO,
     testStorePathLinksIO,
+    testStoreLinkReadersIO,
     testDeepContextClosureIO,
     internOrderChildFlag,
     internOrderChild,
@@ -8894,6 +8895,45 @@ testStorePathLinksIO = do
             runTestIO "a link to a subpath names the subpath" dir (through "sub") (VStr (TE.encodeUtf8 (T.pack (target <> "/bin"))) (Context.plainContext (StorePath "00000000000000000000000000000000" "x")))
           ]
       Dir.removePathForcibly dir
+      pure results
+
+-- | The readers follow a link to an absolute store path into the store
+-- this evaluation was given, wherever that store is, as upstream reads
+-- through the union of the host and its store (rootFS in eval.cc): with
+-- the store away from /nix/store, a path below such a link reads the
+-- store's tree, not the host's /nix/store.  Windows needs symlink
+-- privilege.
+testStoreLinkReadersIO :: IO [Bool]
+testStoreLinkReadersIO = do
+  putStrLn "eval/store-link-readers-io"
+  canLink <- symlinksAvailable
+  if not canLink || SI.os == "mingw32"
+    then [] <$ putStrLn "  SKIP  needs POSIX symlinks"
+    else do
+      tmpBase <- Dir.canonicalizePath =<< getTemporaryDirectory
+      let root = tmpBase </> "nova-nix-test-store-link-readers"
+          store = root </> "store"
+          dir = root </> "outside"
+          inStore = store </> "00000000000000000000000000000000-other" </> "d"
+          evalHere = evalNixIOStore (StoreDir store) dir
+          reading label source expected = runTestM label $ do
+            result <- evalHere source
+            pure (assertRight label result (assertEqual label expected))
+      Dir.removePathForcibly root
+      createDirectoryIfMissing True (inStore </> "sub")
+      createDirectoryIfMissing True dir
+      BS.writeFile (inStore </> "file") "in the store\n"
+      BS.writeFile (inStore </> "sub" </> "x") ""
+      BS.writeFile (inStore </> "default.nix") "\"imported from the store\"\n"
+      Dir.createDirectoryLink "/nix/store/00000000000000000000000000000000-other/d" (dir </> "abs")
+      results <-
+        sequence
+          [ reading "readFile below a link into the store reads the store's file" "builtins.readFile ./abs/file" (mkStr "in the store\n"),
+            reading "readDir below a link into the store lists the store's directory" "(builtins.readDir ./abs/sub).x" (mkStr "regular"),
+            reading "import below a link into the store reads the store's file" "import ./abs/default.nix" (mkStr "imported from the store"),
+            reading "pathExists below a link into the store finds the store's file" "builtins.pathExists ./abs/file" (VBool True)
+          ]
+      Dir.removePathForcibly root
       pure results
 
 -- | A derivation attribute carrying another's drvPath brings that .drv's
