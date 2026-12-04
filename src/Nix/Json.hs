@@ -23,6 +23,7 @@ module Nix.Json
 
     -- * Refusals
     expectJson,
+    jsonTypeName,
 
     -- * Parsing
     IntegerRange (..),

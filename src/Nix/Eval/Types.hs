@@ -1497,6 +1497,35 @@ class (MonadCData m) => MonadEval m where
   -- policy refuses is absent.
   doesPathExist :: PathExistence -> Text -> m Bool
 
+  -- | The path a search path entry's path names, as upstream's
+  -- @resolveLookupPathPath@ resolves it before it looks below the entry
+  -- (eval.cc), or 'Nothing' when it names nothing.  A path is made
+  -- absolute against the working directory and looked for with every
+  -- symlink followed; one that is not there is warned of as
+  -- @Nix search path entry '\<path\>' does not exist, ignoring@.  An
+  -- entry upstream downloads, a @channel:@ name or a URL, is downloaded
+  -- and unpacked into the store first, and one whose download fails is
+  -- warned of as
+  -- @Nix search path entry '\<path\>' cannot be downloaded, ignoring@
+  -- before it is looked for as a path.  A @flake:@ entry is the flake its
+  -- reference names in the flake registries, fetched into the store, or a
+  -- refusal ("Nix.Flake.Registry").  The answer is kept by the entry's
+  -- bytes, so an evaluation resolves each entry, and warns of it, once, as
+  -- upstream 2.24.14, 2.34.9, 2.35.6 and 2.36.0 do, where 2.24.9 keeps no
+  -- answer for one that is not there.  An entry the policy refuses is
+  -- refused, there or not, as upstream's @checkAccess@ refuses it.  Pure
+  -- evaluators take every entry as it is.
+  resolveSearchPathEntry :: ByteString -> m (Maybe ByteString)
+
+  -- | What a search path lookup finds at a candidate below an entry's
+  -- root: the candidate with every symlink followed, as upstream's
+  -- @findFile@ resolves it (eval.cc from 2.34.9), or 'Nothing' when
+  -- nothing is there.  A candidate the policy refuses is refused, there or
+  -- not, naming the path it resolves to, as upstream's @checkAccess@
+  -- refuses it there, so the refusal tells nothing of what is there.  Pure
+  -- evaluators find nothing.
+  searchPathCandidate :: Text -> m (Maybe Text)
+
   -- | List a directory, returning @(name, fileType)@ pairs.
   -- @fileType@ is one of @"regular"@, @"directory"@, @"symlink"@ or
   -- @"unknown"@ (matching Nix's @builtins.readDir@ semantics), and
@@ -1854,6 +1883,8 @@ instance MonadEval PureEval where
   withCallFrame (PureEval action) =
     PureEval $ \depth -> either (pure . Left . PError) action (enterCallFrame depth)
   doesPathExist _ _ = pure False
+  resolveSearchPathEntry = pure . Just
+  searchPathCandidate _ = pure Nothing
   listDirectory _ = throwEvalError "builtins.readDir: not available in pure evaluation"
   importFile _ = throwEvalError "import: not available in pure evaluation"
   getEnvVar _ = pure ""

@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Tests of the command line and the configuration it reads.
@@ -25,6 +26,7 @@ module Test.Cli
     testNixConfig,
     testEvalPolicyCLI,
     testCorepkgsCLI,
+    testSearchPathFetchCLI,
     testFetchRetryCLI,
     testResultPrinterCLI,
     testConfigBytesCLI,
@@ -36,12 +38,13 @@ where
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, try)
-import Control.Monad (filterM, forM_, void, when)
+import Control.Monad (filterM, forM_, unless, void, when)
 import DaemonLink (daemonAddress, isolatedStoreEnvironment)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper)
+import Data.Either (isLeft)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
 import Data.List (findIndex, inits, intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub, sort, stripPrefix)
@@ -91,7 +94,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
-import Test.Harness (TestResult (..), allFailures, andThen, asciiOsPath, assertEqual, assertLeft, assertRight, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarFile, testLogger, throwawayKey, trustPe)
+import Test.Harness (TestResult (..), allFailures, andThen, asciiOsPath, assertEqual, assertLeft, assertRight, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -2120,6 +2123,13 @@ testTargetArgsCLI = do
                   (("NIX_DATA_DIR", punctuatedDir) : filter ((/= "NIX_DATA_DIR") . fst) isolatedEnv)
                   ["eval", "--strict", "--expr", "[ builtins.nixPath (import <nix/fetchurl.nix>) <nix/fetchurl.nix> ]"]
               badAttrPath <- withFf "exec \"$0\" build --expr '{ }' -A \"$ff\""
+              -- Restricted evaluation allows no root with no UTF-8 reading,
+              -- and looks for it all the same as it starts, as upstream
+              -- looks for every root it allows, so a lookup that reaches
+              -- this one, outside every allowed root, passes it over.
+              unreadableRoot <- withFf "exec \"$0\" eval --strict --restrict-eval --nix-path \"/nova-nix-test-nonexistent/missing-$ff\" --nix-path \"foo=$1\" --expr '[ <foo/default.nix> <foo/default.nix> ]'"
+              -- A lookup gives what it finds with every symlink followed.
+              defaultFile <- T.unpack . canonPathValue . T.pack <$> Dir.canonicalizePath (at "evaldir" </> "default.nix")
               sequence
                 [ runTest "--argstr keeps a byte with no UTF-8 reading" $
                     prints md5OfFf argstr,
@@ -2140,7 +2150,14 @@ testTargetArgsCLI = do
                   runTest "a data dir holding = and : is no search path entry, and a lookup gives its file's path whole" $
                     prints ("[ [ ] \"read through the data dir\" " <> T.unpack (canonPathValue (T.pack (punctuatedDir </> "nix" </> "fetchurl.nix"))) <> " ]") punctuatedDataDir,
                   runTest "an -A path with no UTF-8 reading is refused, as an attribute name here is text" $
-                    assertEqual "attribute path" (ExitFailure 1, ["error: --attr: invalid UTF-8 in attribute path"]) (errorLines badAttrPath)
+                    assertEqual "attribute path" (ExitFailure 1, ["error: --attr: invalid UTF-8 in attribute path"]) (errorLines badAttrPath),
+                  -- The warning names the root by its UTF-8 reading, U+FFFD
+                  -- for the byte, where upstream writes the byte.
+                  runTest "a root with no UTF-8 reading that is not there is warned of once as restricted evaluation starts, and the next root is found" $
+                    assertEqual
+                      "restricted lookups"
+                      (ExitSuccess, Just ("[ " <> defaultFile <> " " <> defaultFile <> " ]"), ["warning: Nix search path entry '/nova-nix-test-nonexistent/missing-\xfffd' does not exist, ignoring"])
+                      (case unreadableRoot of (code, out, err) -> (code, lastLine out, lines (filter (/= '\r') err)))
                 ]
         (++ bytes)
           <$> sequence
@@ -2942,6 +2959,12 @@ testNixConfig = do
       refused = either (const True) (const False) . depthOf
       cores = fmap ncCores . resolveTexts
       attempts = fmap ncDownloadAttempts . resolveTexts
+      -- The global flake registry and the warnings successive texts as
+      -- successive files give.
+      loadedRegistry texts =
+        let paths = [asciiOsPath (root </> "src" </> (show index ++ ".conf")) | index <- [1 .. length texts]]
+         in fmap (ncFlakeRegistry . fst) <$> runIdentity (Config.loadConfigAssigned (readFrom (Map.fromList (zip paths texts))) paths Nothing)
+      ignoredRegistry = "Ignoring setting 'flake-registry' because experimental feature 'flakes' is not enabled"
       -- Bytes with no UTF-8 reading (0xE9, Latin-1's e-acute).  They are
       -- a host path on POSIX and none on Windows, whose paths are UTF-16,
       -- so the cases holding them branch on whether they spell one.
@@ -3229,6 +3252,50 @@ testNixConfig = do
         assertEqual "no-system-dir" (Right (map asciiOsPath [xdgConf etcXdgLocal, xdgConf etcXdg, xdgConf configHome])) (Config.configFilePaths cascade {Config.clSystemConfDir = Nothing}),
       runTest "NIX_CONF_DIR names a system file even where the platform has no directory for one" $
         assertEqual "conf-dir-no-default" (Right (Just (asciiOsPath (etcXdg </> "nix.conf")))) (firstPathOf cascade {Config.clSystemConfDir = Nothing, Config.clConfDir = Just (BS8.pack etcXdg)}),
+      runTest "the flake registries are registry.json beside the config home's nix.conf and the system's, NIX_USER_CONF_FILES moving neither" $
+        let registry dir = asciiOsPath (dir </> "registry.json")
+         in assertEqual
+              "registries"
+              [ Right (registry (configHome </> "nix"), Just (registry etcNix)),
+                Right (registry nixConfigHome, Just (registry etcXdg)),
+                Right (registry (configHome </> "nix"), Just (registry etcNix)),
+                Right (registry (configHome </> "nix"), Nothing)
+              ]
+              [ Config.flakeRegistryPaths cascade,
+                Config.flakeRegistryPaths cascade {Config.clNixConfigHome = Just (BS8.pack nixConfigHome), Config.clConfDir = Just (BS8.pack etcXdg)},
+                Config.flakeRegistryPaths cascade {Config.clUserConfFiles = Just (listVar [etcNix </> "a.conf"])},
+                Config.flakeRegistryPaths cascade {Config.clSystemConfDir = Nothing}
+              ],
+      runTest "flake-registry set while flakes is off is ignored with upstream's warning, a source's experimental features applied before its other settings" $
+        let unset = ncFlakeRegistry Config.defaultNixConfig
+         in assertEqual
+              "gated"
+              [([ignoredRegistry], Right unset), ([], Right "/r.json"), ([], Right "/r.json"), ([ignoredRegistry], Right unset)]
+              [ loadedRegistry ["flake-registry = /r.json"],
+                loadedRegistry ["experimental-features = flakes", "flake-registry = /r.json"],
+                loadedRegistry ["flake-registry = /r.json\nextra-experimental-features = flakes"],
+                loadedRegistry ["flake-registry = /r.json", "extra-experimental-features = flakes"]
+              ],
+      runTest "warnings are given as each source is applied, a name experimental-features does not know as it is set, and those before a refusal with it" $
+        let unset = ncFlakeRegistry Config.defaultNixConfig
+            unknown name = "unknown experimental feature '" <> name <> "'"
+            badCores = Left "setting 'cores' has invalid value 'x'"
+         in assertEqual
+              "warnings"
+              [ ([unknown "bogus", ignoredRegistry], Right unset),
+                ([ignoredRegistry], badCores),
+                ([unknown "bogus"], badCores),
+                ([ignoredRegistry], badCores)
+              ]
+              [ loadedRegistry ["experimental-features = bogus\nflake-registry = /r.json"],
+                loadedRegistry ["flake-registry = /r.json\ncores = x"],
+                loadedRegistry ["cores = x\nexperimental-features = bogus"],
+                loadedRegistry ["flake-registry = /r.json", "cores = x"]
+              ]
+              `andThen` assertEqual
+                "include refused"
+                ([ignoredRegistry], True)
+                (isLeft <$> loadedRegistry ["flake-registry = /r.json", "include " <> BS8.pack (root </> "absent.conf")]),
       runTest "a setting set through an alias or extra- counts as the setting, and a name no setting has counts as none" $
         let assigned = Config.assignedSettings . map (uncurry Config.ConfigAssignment)
          in assertEqual
@@ -3252,9 +3319,9 @@ testNixConfig = do
             loaded = runIdentity (Config.loadConfigAssigned (readFrom files) paths (Just "extra-substituters = https://b"))
             plain = runIdentity (Config.loadConfig (readFrom files) paths (Just "extra-substituters = https://b"))
             broken = Map.insert (asciiOsPath (root </> "b.conf")) "restrict-eval = maybe" files
-         in assertEqual "assigned" (Right (assignedHow [("substituters", Config.Replaced), ("cores", Config.Replaced), ("restrict-eval", Config.Replaced)])) (snd <$> loaded)
-              `andThen` assertEqual "configuration" plain (fst <$> loaded)
-              `andThen` assertEqual "refused" (runIdentity (Config.loadConfig (readFrom broken) paths Nothing)) (fst <$> runIdentity (Config.loadConfigAssigned (readFrom broken) paths Nothing)),
+         in assertEqual "assigned" (Right (assignedHow [("substituters", Config.Replaced), ("cores", Config.Replaced), ("restrict-eval", Config.Replaced)])) (snd <$> snd loaded)
+              `andThen` assertEqual "configuration" plain (fst <$> snd loaded)
+              `andThen` assertEqual "refused" (runIdentity (Config.loadConfig (readFrom broken) paths Nothing)) (fst <$> snd (runIdentity (Config.loadConfigAssigned (readFrom broken) paths Nothing))),
       runTest "only the store settings a source set are sent, each spelled as nix.conf spells it" $
         let sent =
               overridesOf
@@ -3474,9 +3541,7 @@ testEvalPolicyCLI = do
   cwd <- Dir.getCurrentDirectory
   let root = tmpBase </> "nova-nix-test-cli-policy"
   ambient <- isolatedStoreEnvironment root
-  let -- Where a channel: entry would land if it were taken for a path.
-      cwdChannelEntry = T.unpack (canonPathValue (T.pack (cwd </> "channel:nova-probe")))
-      allowed = root </> "allowed"
+  let allowed = root </> "allowed"
       -- A string, since a drive-letter path (C:/...) is a URI token and
       -- a native spelling (C:\...) is no token at all; an absolute
       -- string is coerced to a path on every platform.
@@ -3486,10 +3551,11 @@ testEvalPolicyCLI = do
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> extraConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
-      runCLI extraConfig args =
+      runCLIIn environment args =
         Proc.readCreateProcessWithExitCode
-          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just (isolate extraConfig)})
+          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just environment})
           ""
+      runCLI = runCLIIn . isolate
       expectOut label extraConfig args expected =
         runTestM ("CLI " <> label) $ do
           (code, out, err) <- runCLI extraConfig args
@@ -3508,6 +3574,23 @@ testEvalPolicyCLI = do
         runTestM ("CLI " <> label) $ do
           (code, out, err) <- runCLI extraConfig args
           pure (assertEqual label expected (code, lines out, lines err))
+      -- The whole run, with NIX_DATA_DIR naming a directory that is not
+      -- there.
+      expectAbsentDataDir label args expected =
+        runTestM ("CLI " <> label) $ do
+          (code, out, err) <- runCLIIn (("NIX_DATA_DIR", root </> "absent-data") : filter ((/= "NIX_DATA_DIR") . fst) (isolate "")) args
+          pure (assertEqual label (ExitSuccess, expected, []) (code, lines out, lines err))
+      notThere entry = "warning: Nix search path entry '" <> entry <> "' does not exist, ignoring"
+      cannotDownload entry = "warning: Nix search path entry '" <> entry <> "' cannot be downloaded, ignoring"
+      -- File URLs naming no archive, so their downloads fail; the first
+      -- is spelled in the root as the working directory reads it.
+      absentRootUrl = "file:///nova-nix-test-absent/t.tar.gz"
+      absentUrl = "file://" ++ T.unpack (canonPathValue (T.pack (root </> "absent.tar.gz")))
+      absentRoot = root </> "absent-root"
+      -- Relative to the working directory, the checkout, where nothing
+      -- has this name.
+      relativeAbsent = "nova-nix-test-absent-entry"
+      readAllowed = ["--nix-path", "allowed=" ++ allowed, "--expr", "builtins.readFile <allowed/data.txt>"]
       traceVerboseHi = ["eval", "--expr", "builtins.traceVerbose \"hi\" 1"]
   bracket_
     ( do
@@ -3515,6 +3598,9 @@ testEvalPolicyCLI = do
         createDirectoryIfMissing True allowed
         BS.writeFile (allowed </> "data.txt") "hello\n"
         BS.writeFile (root </> "outside.txt") "no\n"
+        unless (SI.os == "mingw32") $ do
+          createDirectoryIfMissing True (root </> "file:" </> "nova-nix-test-absent" </> "t.tar.gz")
+          BS.writeFile (root </> "file:" </> "nova-nix-test-absent" </> "t.tar.gz" </> "x.txt") "hi\n"
     )
     (forceRemoveIfExists root)
     $ sequence
@@ -3523,7 +3609,47 @@ testEvalPolicyCLI = do
         expectOut "pure-eval from NIX_CONFIG" "pure-eval = true\n" ["eval", "--expr", "builtins ? currentSystem"] "false",
         expectOut "a --nix-path root is readable under --restrict-eval" "" ["eval", "--restrict-eval", "--nix-path", "allowed=" ++ allowed, "--expr", "builtins.readFile <allowed/data.txt>"] "\"hello\\n\"",
         expectErr "a read outside the roots fails the command" "" ["eval", "--restrict-eval", "--expr", "builtins.readFile \"" ++ outsideFile ++ "\""] "is forbidden in restricted mode",
-        expectErr "a channel: search path entry allows nothing" "" ["eval", "--restrict-eval", "--nix-path", "nixpkgs=channel:nova-probe", "--expr", "builtins.readFile \"" ++ cwdChannelEntry ++ "\""] "is forbidden in restricted mode",
+        -- A URL entry whose download fails is looked for in the working
+        -- directory, as upstream looks for it next, and is allowed there as
+        -- upstream allows it.  cabal run cannot start in the root, so the
+        -- binary runs by its path, and a Windows file name cannot hold ':'.
+        runTestM "CLI a URL root whose download fails is read in the working directory under --restrict-eval" $
+          if SI.os == "mingw32"
+            then Pass <$ putStrLn "  SKIP  a Windows file name cannot hold ':'"
+            else do
+              _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
+              (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+              let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+              (code, out, err) <-
+                Proc.readCreateProcessWithExitCode
+                  ((Proc.proc exe ["eval", "--restrict-eval", "--nix-path", absentRootUrl, "--expr", "builtins.readFile <x.txt>"]) {Proc.env = Just (isolate ""), Proc.cwd = Just root})
+                  ""
+              pure (assertEqual "URL root" (ExitSuccess, ["\"hi\\n\""], [cannotDownload absentRootUrl]) (code, lines out, lines err)),
+        -- A flake: root is resolved by upstream's lookup path hook as
+        -- restricted evaluation starts, so its refusal fails the start.
+        expectRun "under --restrict-eval a flake: root needs the flakes feature as evaluation starts" "" ["eval", "--restrict-eval", "--nix-path", "x=flake:nova-probe-nonexistent", "--expr", "1"] (ExitFailure 1, [], ["error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"]),
+        expectRun "under --restrict-eval a flake: root naming a flake ID is refused as evaluation starts, as one no registry holds" "experimental-features = flakes\nflake-registry =\n" ["eval", "--restrict-eval", "--nix-path", "x=flake:nova-probe-nonexistent", "--expr", "1"] (ExitFailure 1, [], ["error: cannot find flake 'flake:nova-probe-nonexistent' in the flake registries"]),
+        expectRun "a flake: root no lookup reaches is not read" "" ["eval", "--nix-path", "x=flake:nova-probe-nonexistent", "--expr", "1"] (ExitSuccess, ["1"], []),
+        -- The bundled expressions stand in for upstream's built-in
+        -- corepkgs, which are no search path entry, so a data dir that is
+        -- not installed is not looked for as restricted evaluation starts,
+        -- and a lookup gives the file below it without looking.
+        expectAbsentDataDir "restricted evaluation does not warn of an absent data dir" ["eval", "--restrict-eval", "--expr", "1"] ["1"],
+        expectAbsentDataDir "a <nix/...> lookup through an absent data dir does not warn of it" ["eval", "--expr", "builtins.pathExists <nix/fetchurl.nix>"] ["false"],
+        -- Upstream resolves each root as it allows it under restricted
+        -- evaluation (EvalState's constructor, eval.cc), each on its own,
+        -- and keeps the answer for every lookup.  Each is compared with
+        -- nix-instantiate 2.36.0.
+        expectRun "restricted evaluation warns of a root that is not there as it starts" "" ["eval", "--restrict-eval", "--nix-path", absentRoot, "--expr", "1"] (ExitSuccess, ["1"], [notThere absentRoot]),
+        expectRun "a root warned of as restricted evaluation starts is not warned of again by a lookup" "" (["eval", "--restrict-eval", "--nix-path", absentRoot] ++ readAllowed) (ExitSuccess, ["\"hello\\n\""], [notThere absentRoot]),
+        expectRun "under --restrict-eval a relative root is looked for against the working directory" "" (["eval", "--restrict-eval", "--nix-path", relativeAbsent] ++ readAllowed) (ExitSuccess, ["\"hello\\n\""], [notThere relativeAbsent]),
+        expectRun "under --restrict-eval a relative root that is there is found against the working directory" "" ["eval", "--restrict-eval", "--nix-path", "bar=data", "--expr", "<bar>"] (ExitSuccess, [T.unpack (canonPathValue (T.pack (cwd </> "data")))], []),
+        expectRun "every root is looked for as restricted evaluation starts, past a relative one" "" ["eval", "--restrict-eval", "--nix-path", relativeAbsent, "--nix-path", absentRoot, "--expr", "1"] (ExitSuccess, ["1"], [notThere relativeAbsent, notThere absentRoot]),
+        -- A URL entry whose download fails is warned of as upstream warns
+        -- of it, and then looked for in the working directory, as upstream
+        -- looks for it next.
+        expectRun "a URL root whose download fails is warned of, then as one that is not there, and the next root is found" "" (["eval", "--restrict-eval", "--nix-path", absentUrl] ++ readAllowed) (ExitSuccess, ["\"hello\\n\""], [cannotDownload absentUrl, notThere absentUrl]),
+        expectRun "a lookup through a URL entry whose download fails warns as upstream does" "" ["eval", "--nix-path", "nixpkgs=" ++ absentUrl, "--expr", "<nixpkgs>"] (ExitFailure 1, [], [cannotDownload absentUrl, notThere absentUrl, "error: file 'nixpkgs' was not found in the Nix search path (add it using $NIX_PATH or -I)"]),
         expectOut "build accepts the flag before its target" "" ["build", "--pure-eval", "--help"] helpFirstLine,
         expectRun "traceVerbose prints nothing by default" "" traceVerboseHi (ExitSuccess, ["1"], []),
         expectRun "--trace-verbose makes traceVerbose trace" "" ("--trace-verbose" : traceVerboseHi) (ExitSuccess, ["1"], ["trace: hi"]),
@@ -3633,6 +3759,373 @@ testCorepkgsCLI = do
           expectErr "under --restrict-eval the rest of the data directory is not readable" ["eval", "--restrict-eval", "--expr", "builtins.readFile \"" <> pathValue (dataDir </> "develop" </> "get-env.sh") <> "\""] "is forbidden in restricted mode",
           runTest "CLI a relative NIX_DATA_DIR is read against the working directory" $
             assertEqual "relative" (ExitSuccess, ["[ " <> bundledFile <> " \"bundled\" ]"], []) (case relative of (code, out, err) -> (code, lines out, lines err))
+        ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: search path entries that are fetched
+-- ---------------------------------------------------------------------------
+
+-- | Search path entries upstream resolves to the store, through the
+-- binary, each compared with nix-instantiate 2.36.0 in the same
+-- environment: a @flake:@ entry's flake ID looked up in the user's
+-- registry, then the system's, then the global one @flake-registry@
+-- names, and fetched; a URL entry downloaded and unpacked; a
+-- @--nix-path@ value one entry, as an @-I@ value is; and, under
+-- restricted evaluation, a store root's closure allowed.  No test reaches
+-- the network: every URL is a file URL, and @flake-registry@ is empty or
+-- names a file.
+testSearchPathFetchCLI :: IO [Bool]
+testSearchPathFetchCLI = do
+  putStrLn "cli/search-path-fetch"
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  let root = tmpBase </> "nova-nix-test-cli-search-path-fetch"
+  ambient <- isolatedStoreEnvironment root
+  let pathValue = T.unpack . canonPathValue . T.pack
+      -- A host path as a URL's path, as upstream's pathToUrlPath spells
+      -- one: rooted, a drive the first segment below the root.
+      urlPath path = case pathValue path of
+        rooted@('/' : _) -> rooted
+        onDrive -> '/' : onDrive
+      fileUrl path = "file://" <> urlPath path
+      pathUrl path = "path:" <> urlPath path
+      fx = root </> "fx"
+      fx2 = root </> "fx2"
+      archive = root </> "t.tar.gz"
+      registry entries = "{\"version\": 2, \"flakes\": [" <> T.intercalate ", " entries <> "]}"
+      entry ident to = "{\"from\": {\"type\": \"indirect\", \"id\": \"" <> ident <> "\"}, \"to\": " <> to <> "}"
+      pathTo dir = "{\"type\": \"path\", \"path\": " <> nixQuotedPath (pathValue dir) <> "}"
+      tarballTo url = "{\"type\": \"tarball\", \"url\": " <> nixQuotedPath url <> "}"
+      environment config extra =
+        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nexperimental-features = flakes\n" <> config)
+          : ("XDG_CONFIG_HOME", root </> "config")
+          : ("NIX_CONF_DIR", root </> "conf")
+          : extra
+          ++ filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_CONF_DIR", "NIX_PATH", "NIX_USER_CONF_FILES"]) ambient
+      runCLI config extra args =
+        Proc.readCreateProcessWithExitCode
+          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--", "eval", "--store", root </> "store"] ++ args)) {Proc.env = Just (environment config extra)})
+          ""
+      -- The whole run: the exit code, then stdout and stderr line by line.
+      expectRunWith label config extra args expected =
+        runTestM ("CLI " <> label) $ do
+          (code, out, err) <- runCLI config extra args
+          pure (assertEqual label expected (code, lines out, lines err))
+      expectRun label = expectRunWith label "flake-registry =\n" []
+      prints label args expected = expectRun label args (ExitSuccess, [expected], [])
+      readThrough name file = ["--nix-path", "p=flake:" <> name, "--expr", "builtins.readFile <p/" <> file <> ">"]
+      -- The whole run, held to a check where part of it is the host's.
+      expectThat label config extra args what check =
+        runTestM ("CLI " <> label) $ do
+          (code, out, err) <- runCLI config extra args
+          let result = (code, lines out, lines err)
+          pure (if check result then Pass else Fail ("expected " <> what <> ", got " <> T.pack (show result)))
+      onWindows = SI.os == "mingw32"
+      skipping reason = Pass <$ putStrLn ("  SKIP  " <> reason)
+      -- A refusal under the line naming the input, whose leading
+      -- ellipsis is left out: how a pipe decodes it is the platform's.
+      underFetch input message = \case
+        (ExitFailure 1, [], ["error:", traceLine, "", refusal]) ->
+          ("while fetching the input '" <> input <> "'") `isSuffixOf` traceLine && refusal == "       error: " <> message
+        _ -> False
+      zeroHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      zeroPin = "?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D"
+      plain = root </> "plain.txt"
+      nothere = root </> "nothere"
+      target = root </> "tgt"
+      lookupNope = ["--nix-path", "p=flake:nope", "--expr", "<p>"]
+      cannotFindNope = "error: cannot find flake 'flake:nope' in the flake registries"
+  bracket_
+    ( do
+        forceRemoveIfExists root
+        createDirectoryIfMissing True (fx </> "sub")
+        createDirectoryIfMissing True (fx2 </> "sub")
+        createDirectoryIfMissing True target
+        createDirectoryIfMissing True (root </> "regdir")
+        createDirectoryIfMissing True (root </> "realdir")
+        createDirectoryIfMissing True (root </> "nch")
+        BS.writeFile plain "hello\n"
+        BS.writeFile (target </> "who.txt") "tw\n"
+        BS.writeFile (root </> "realdir" </> "garbage.json") "garbage"
+        BS.writeFile (root </> "garbage.json") "garbage"
+        TIO.writeFile (root </> "realdir" </> "noperm.json") (registry [])
+        forM_ ["deep" </> "sib", "far" </> "sib", "far" </> "inner", "secret", "a", "allowed", "regs"] (createDirectoryIfMissing True . (root </>))
+        BS.writeFile (root </> "deep" </> "sib" </> "which.txt") "lexical\n"
+        BS.writeFile (root </> "far" </> "sib" </> "which.txt") "physical\n"
+        BS.writeFile (root </> "secret" </> "s.txt") "secret\n"
+        BS.writeFile (root </> "a" </> "who.txt") "A\n"
+        unless onWindows $ do
+          Dir.createDirectoryLink target (root </> "lnk")
+          Dir.createDirectoryLink (root </> "realdir") (root </> "linkdir")
+          Dir.createDirectoryLink (root </> "far" </> "inner") (root </> "deep" </> "l")
+          Dir.createDirectoryLink (root </> "secret") (root </> "abs-link-secret")
+          Dir.createFileLink (root </> "regs" </> "loop2") (root </> "regs" </> "loop1")
+          Dir.createFileLink (root </> "regs" </> "loop1") (root </> "regs" </> "loop2")
+        -- Written as it is, so the path keeps its .. for the fetch.
+        TIO.writeFile (root </> "regs" </> "lexical.json") (registry [entry "lexical" ("{\"type\": \"path\", \"path\": " <> nixQuotedPath (pathValue (root </> "deep" </> "l") <> "/../sib") <> "}")])
+        createDirectoryIfMissing True (root </> "config" </> "nix")
+        createDirectoryIfMissing True (root </> "badconfig" </> "nix")
+        createDirectoryIfMissing True (root </> "conf")
+        BS.writeFile (fx </> "sub" </> "data.txt") "data\n"
+        BS.writeFile (fx2 </> "sub" </> "data.txt") "data2\n"
+        BS.writeFile archive (BL.toStrict (GZip.compress (Tar.write [tarDir "top", tarFile "top/f" "tarball\n"])))
+        TIO.writeFile
+          (root </> "config" </> "nix" </> "registry.json")
+          ( registry
+              [ entry "probe" (pathTo fx),
+                entry "probe-tar" (tarballTo (fileUrl archive)),
+                entry "probe-gh" "{\"type\": \"github\", \"owner\": \"NixOS\", \"repo\": \"nixpkgs\"}",
+                entry "probe-named" ("{\"type\": \"tarball\", \"url\": " <> nixQuotedPath (fileUrl archive) <> ", \"name\": \"foo\"}")
+              ]
+          )
+        TIO.writeFile (root </> "nch" </> "registry.json") (registry [entry "nchprobe" (pathTo fx)])
+        TIO.writeFile (root </> "conf" </> "registry.json") (registry [entry "probe" (pathTo fx2), entry "sysprobe" (pathTo fx2)])
+        TIO.writeFile (root </> "global.json") (registry [entry "gprobe" (pathTo fx)])
+        TIO.writeFile (root </> "badconfig" </> "nix" </> "registry.json") "{\"version\": 2, \"flakes\": ["
+    )
+    (forceRemoveIfExists root)
+    $ do
+      -- A store root that refers to another store object, written first.
+      (_, referrerOut, _) <- runCLI "flake-registry =\n" [] ["--read-write-mode", "--expr", "builtins.toFile \"referrer\" \"${builtins.toFile \"referred\" \"referred\\n\"}\""]
+      (_, referredOut, _) <- runCLI "flake-registry =\n" [] ["--expr", "builtins.toFile \"referred\" \"referred\\n\""]
+      let unquoted = concatMap (filter (/= '"')) . lines
+          referrer = unquoted referrerOut
+          referred = unquoted referredOut
+      sequence
+        [ prints "a flake ID is looked up in the user's registry before the system's" (readThrough "probe" "sub/data.txt") "\"data\\n\"",
+          prints "a flake ID only the system's registry maps is found there" (readThrough "sysprobe" "sub/data.txt") "\"data2\\n\"",
+          expectRunWith "the global registry flake-registry names by a path is read" ("flake-registry = " <> (root </> "global.json") <> "\n") [] (readThrough "gprobe" "sub/data.txt") (ExitSuccess, ["\"data\\n\""], []),
+          expectRunWith "the global registry flake-registry names by a URL is downloaded" ("flake-registry = " <> fileUrl (root </> "global.json") <> "\n") [] (readThrough "gprobe" "sub/data.txt") (ExitSuccess, ["\"data\\n\""], []),
+          expectRun "a flake ID no registry holds is refused in upstream's words" ["--nix-path", "p=flake:nope", "--expr", "<p>"] (ExitFailure 1, [], ["error: cannot find flake 'flake:nope' in the flake registries"]),
+          prints "a flake a registry maps to a tarball is downloaded and unpacked" (readThrough "probe-tar" "f") "\"tarball\\n\"",
+          expectRun "a flake nova-nix does not fetch is refused, naming the entry as written and the flake" ["--nix-path", "p=flake:probe-gh", "--expr", "<p>"] (ExitFailure 1, [], ["error: search path entry 'flake:probe-gh' names the flake 'github:NixOS/nixpkgs', which nova-nix does not fetch"]),
+          expectRun "a flake reference's branch is set on what the registry maps it to, as upstream sets it" ["--nix-path", "p=flake:probe/main", "--expr", "<p>"] (ExitFailure 1, [], ["error: don't know how to set branch/tag name of input '" <> pathUrl fx <> "' to 'main'"]),
+          expectRunWith
+            "a registry that does not parse is warned of with nlohmann's text, and holds nothing"
+            "flake-registry =\n"
+            [("XDG_CONFIG_HOME", root </> "badconfig")]
+            ["--nix-path", "p=flake:nope", "--expr", "<p>"]
+            ( ExitFailure 1,
+              [],
+              [ "warning: cannot parse flake registry '" <> pathValue (root </> "badconfig" </> "nix" </> "registry.json") <> "': [json.exception.parse_error.101] parse error at line 1, column 27: syntax error while parsing value - unexpected end of input; expected '[', '{', or a literal",
+                "error: cannot find flake 'flake:nope' in the flake registries"
+              ]
+            ),
+          prints "under --restrict-eval a flake: root is resolved as evaluation starts and is readable" ("--restrict-eval" : readThrough "probe" "sub/data.txt") "\"data\\n\"",
+          prints "under --restrict-eval a flake: root that resolves lets the evaluation start" ["--restrict-eval", "--nix-path", "nixpkgs=flake:probe", "--expr", "1"] "1",
+          prints "a URL entry is downloaded and unpacked" ["--nix-path", "t=" <> fileUrl archive, "--expr", "builtins.readFile <t/f>"] "\"tarball\\n\"",
+          runTestM "CLI under --restrict-eval a downloaded root is not readable, as upstream does not allow it" $ do
+            (code, out, err) <- runCLI "flake-registry =\n" [] ["--restrict-eval", "--nix-path", "t=" <> fileUrl archive, "--expr", "builtins.readFile <t/f>"]
+            pure $ case (code, lines out, lines err) of
+              (ExitFailure 1, [], [refusal])
+                | "error: access to absolute path '/nix/store/" `isPrefixOf` refusal && "-source/f' is forbidden in restricted mode" `isSuffixOf` refusal -> Pass
+              other -> Fail ("expected the downloaded root refused, got " <> T.pack (show other)),
+          prints "each --nix-path value is one entry, as an -I value is" ["--strict", "--nix-path", "n=flake:github:NixOS/nixpkgs", "--nix-path", "a:b", "--expr", "map (entry: entry.prefix + \"=\" + entry.path) builtins.nixPath"] "[ \"n=flake:github:NixOS/nixpkgs\" \"=a:b\" ]",
+          prints "under --restrict-eval a store root allows the closure the store reports" ["--restrict-eval", "--nix-path", "r=" <> referrer, "--expr", "builtins.readFile \"" <> referred <> "\""] "\"referred\\n\"",
+          expectRun
+            "under --restrict-eval a root in the store directory that names no store path fails the start in upstream's words"
+            ["--restrict-eval", "--nix-path", "r=/nix/store/short", "--expr", "1"]
+            (ExitFailure 1, [], ["error: 'short' is too short to be a valid store path basename"]),
+          prints "under --restrict-eval the store directory itself is a root" ["--restrict-eval", "--nix-path", "r=/nix/store", "--expr", "1"] "1",
+          -- A path flake, as upstream's path input fetches one.
+          expectThat
+            "a relative path flake is refused in upstream's words under the input's line"
+            "flake-registry =\n"
+            []
+            ["--nix-path", "p=flake:path:user", "--expr", "<p>"]
+            "the relative path refused"
+            (underFetch "path:user" "cannot fetch input 'path:user' because it uses a relative path"),
+          expectThat
+            "a path flake that is not there is refused in upstream's words under the input's line"
+            "flake-registry =\n"
+            []
+            ["--nix-path", "p=flake:" <> pathUrl nothere, "--expr", "<p>"]
+            "the missing path refused"
+            (underFetch (pathUrl nothere) ("opening file \"" <> pathValue nothere <> "\": No such file or directory")),
+          runTestM "CLI a path flake that names a symlink is archived as the link, its target then read from the host" $
+            if onWindows
+              then skipping "a link needs symlink privilege"
+              else do
+                (shownCode, shownOut, shownErr) <- runCLI "flake-registry =\n" [] ["--nix-path", "p=flake:" <> pathUrl (root </> "lnk"), "--expr", "toString <p>"]
+                (readCode, readOut, readErr) <- runCLI "flake-registry =\n" [] ["--restrict-eval", "--nix-path", "p=flake:" <> pathUrl (root </> "lnk"), "--expr", "builtins.readFile <p/who.txt>"]
+                pure
+                  ( assertEqual
+                      "link"
+                      ( (ExitSuccess, ["\"" <> pathValue target <> "\""], []),
+                        (ExitFailure 1, [], ["error: access to absolute path '" <> pathValue (target </> "who.txt") <> "' is forbidden in restricted mode"])
+                      )
+                      ((shownCode, lines shownOut, lines shownErr), (readCode, lines readOut, lines readErr))
+                  ),
+          runTestM "CLI a path flake in the host's store directory is read from the host, whatever store the evaluation uses" $ do
+            hostStore <- doesDirectoryExist "/nix/store"
+            listed <- if hostStore then Dir.listDirectory "/nix/store" else pure []
+            case filter (".drv" `isSuffixOf`) listed of
+              [] -> skipping "no host store holds a derivation to read"
+              drv : _ -> do
+                let hostPath = "/nix/store/" <> drv
+                bytes <- BS.readFile hostPath
+                (code, out, err) <- runCLI "flake-registry =\n" [] ["--nix-path", "p=flake:path:" <> hostPath, "--expr", "builtins.hashFile \"sha256\" <p>"]
+                pure (assertEqual "host" (ExitSuccess, ["\"" <> T.unpack (Hash.bytesToHexText (sha256Digest bytes)) <> "\""], []) (code, lines out, lines err)),
+          -- A file flake, as upstream's file input fetches one.
+          prints "a flake: entry's file URL names a file, downloaded into the store" ["--nix-path", "p=flake:" <> fileUrl plain, "--expr", "builtins.readFile <p>"] "\"hello\\n\"",
+          expectThat
+            "a file flake held to a narHash it does not have is refused under the input's line"
+            "flake-registry =\n"
+            []
+            ["--nix-path", "p=flake:" <> fileUrl plain <> zeroPin, "--expr", "<p>"]
+            "the NAR hash mismatch"
+            ( \case
+                (ExitFailure 1, [], ["error:", traceLine, "", mismatch]) ->
+                  "while fetching the input '" `isInfixOf` traceLine
+                    && "       error: NAR hash mismatch in input '" `isPrefixOf` mismatch
+                    && ("', expected '" <> zeroHash <> "' but got 'sha256-HDfQGvQL4ugGkd48w99EN3ppmvuxfGjwgJZLL9Bx/BM='") `isSuffixOf` mismatch
+                _ -> False
+            ),
+          expectThat
+            "a tarball flake held to a narHash it does not have is refused under the input's line"
+            "flake-registry =\n"
+            []
+            ["--nix-path", "p=flake:" <> fileUrl archive <> zeroPin, "--expr", "<p>"]
+            "the NAR hash mismatch"
+            ( \case
+                (ExitFailure 1, [], ["error:", traceLine, "", mismatch]) ->
+                  "while fetching the input '" `isInfixOf` traceLine
+                    && "       error: NAR hash mismatch in input '" `isPrefixOf` mismatch
+                    && ("', expected '" <> zeroHash <> "' but got 'sha256-") `isInfixOf` mismatch
+                _ -> False
+            ),
+          expectThat
+            "a tarball flake is stored under the name its input gives"
+            "flake-registry =\n"
+            []
+            ["--nix-path", "p=flake:probe-named", "--expr", "toString <p>"]
+            "a store path named foo"
+            (\case (ExitSuccess, [shown], []) -> "-foo\"" `isSuffixOf` shown; _ -> False),
+          -- Registries.
+          expectRunWith "the user's registry is registry.json in NIX_CONFIG_HOME when that is set" "flake-registry =\n" [("NIX_CONFIG_HOME", root </> "nch")] (readThrough "nchprobe" "sub/data.txt") (ExitSuccess, ["\"data\\n\""], []),
+          expectRunWith
+            "a registry that is a directory is warned of in upstream's words, and holds nothing"
+            ("flake-registry = " <> (root </> "regdir") <> "\n")
+            []
+            lookupNope
+            (ExitFailure 1, [], ["warning: cannot read flake registry '" <> pathValue (root </> "regdir") <> "': error: file '" <> pathValue (root </> "regdir") <> "' is not a regular file", cannotFindNope]),
+          runTestM "CLI a registry that cannot be opened is warned of in upstream's words, and holds nothing" $
+            if onWindows
+              then skipping "the permissions the case takes away are POSIX's"
+              else do
+                let file = root </> "realdir" </> "noperm.json"
+                Dir.setPermissions file Dir.emptyPermissions
+                readable <- either (\(_ :: IOException) -> False) (const True) <$> try (BS.readFile file)
+                result <- runCLI ("flake-registry = " <> file <> "\n") [] lookupNope
+                Dir.setPermissions file (Dir.setOwnerReadable True (Dir.setOwnerWritable True Dir.emptyPermissions))
+                if readable
+                  then skipping "the user reads a file whatever its permissions"
+                  else pure (assertEqual "unreadable" (ExitFailure 1, [], ["warning: cannot read flake registry '" <> file <> "': error: opening '" <> file <> "': Permission denied", cannotFindNope]) (case result of (code, out, err) -> (code, lines out, lines err))),
+          runTestM "CLI a registry is named by its path with every symlink resolved" $
+            if onWindows
+              then skipping "a link needs symlink privilege"
+              else do
+                (code, out, err) <- runCLI ("flake-registry = " <> (root </> "linkdir" </> "garbage.json") <> "\n") [] lookupNope
+                pure
+                  ( assertEqual
+                      "named"
+                      (ExitFailure 1, [], ["warning: cannot parse flake registry '" <> (root </> "realdir" </> "garbage.json") <> "': [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: 'g'", cannotFindNope])
+                      (code, lines out, lines err)
+                  ),
+          expectThat
+            "a global registry downloaded that is no registry is warned of, and holds nothing"
+            ("flake-registry = " <> fileUrl (root </> "garbage.json") <> "\n")
+            []
+            lookupNope
+            "the parse warning, then the lookup's refusal"
+            ( \case
+                (ExitFailure 1, [], [warning, refusal]) ->
+                  "warning: cannot parse flake registry '" `isPrefixOf` warning
+                    && "': [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: 'g'" `isSuffixOf` warning
+                    && refusal == cannotFindNope
+                _ -> False
+            ),
+          expectThat
+            "a global registry whose download fails fails the lookup"
+            ("flake-registry = " <> fileUrl (root </> "absent.json") <> "\n")
+            []
+            lookupNope
+            "a failure naming the URL"
+            (\case (ExitFailure 1, [], failure) -> any ("absent.json" `isInfixOf`) failure; _ -> False),
+          expectRunWith "a global registry whose download would fail is not downloaded when no lookup needs it" ("flake-registry = " <> fileUrl (root </> "absent.json") <> "\n") [] ["--expr", "1"] (ExitSuccess, ["1"], []),
+          expectRunWith
+            "flake-registry set while flakes is off is ignored with upstream's warning"
+            "flake-registry = /nova-nix-test-registry.json\nexperimental-features =\n"
+            []
+            ["--expr", "1"]
+            (ExitSuccess, ["1"], ["warning: Ignoring setting 'flake-registry' because experimental feature 'flakes' is not enabled"]),
+          expectRunWith
+            "the warnings applying the settings give come as upstream gives them, a flag's after the configuration's"
+            "experimental-features = bogus\nflake-registry = /nova-nix-test-registry.json\n"
+            []
+            ["--extra-experimental-features", "bogus2", "--expr", "1"]
+            (ExitSuccess, ["1"], ["warning: unknown experimental feature 'bogus'", "warning: Ignoring setting 'flake-registry' because experimental feature 'flakes' is not enabled", "warning: unknown experimental feature 'bogus2'"]),
+          -- A path flake's path is canonical lexically before anything is
+          -- read, as upstream's path input makes it.
+          prints "a path flake's .. is taken lexically" ["--nix-path", "p=flake:" <> pathUrl (root </> "far") <> "/../a", "--expr", "builtins.readFile <p/who.txt>"] "\"A\\n\"",
+          prints "a path flake's .. past a directory that is not there is taken lexically" ["--nix-path", "p=flake:" <> pathUrl (root </> "nonexistent") <> "/../a", "--expr", "builtins.readFile <p/who.txt>"] "\"A\\n\"",
+          prints "a path flake's trailing separator is dropped, so a file is a file" ["--nix-path", "p=flake:" <> pathUrl (root </> "a" </> "who.txt") <> "/", "--expr", "builtins.readFile <p>"] "\"A\\n\"",
+          expectThat
+            "a path flake that is not there is named by its lexical path"
+            "flake-registry =\n"
+            []
+            ["--nix-path", "p=flake:" <> pathUrl (root </> "deep") <> "/../nothere/", "--expr", "<p>"]
+            "the lexical path named"
+            -- The input is shown as upstream writes its URL, the trailing
+            -- separator an empty segment.
+            (underFetch (pathUrl (root </> "deep") <> "/../nothere//") ("opening file \"" <> pathValue nothere <> "\": No such file or directory")),
+          runTestM "CLI a path flake's .. after a symlink is taken lexically, in each spelling and through a registry, restricted or not" $
+            if onWindows
+              then skipping "a link needs symlink privilege"
+              else do
+                let viaLink = pathValue (root </> "deep" </> "l") <> "/../sib"
+                    readWhich args = (\(code, out, err) -> (code, lines out, lines err)) <$> runCLI "flake-registry = " [] (args ++ ["--expr", "builtins.readFile <p/which.txt>"])
+                results <-
+                  sequence
+                    [ readWhich ["--nix-path", "p=flake:path:" <> viaLink],
+                      readWhich ["--nix-path", "p=flake:" <> viaLink],
+                      (\(code, out, err) -> (code, lines out, lines err)) <$> runCLI ("flake-registry = " <> (root </> "regs" </> "lexical.json") <> "\n") [] ["--nix-path", "p=flake:lexical", "--expr", "builtins.readFile <p/which.txt>"],
+                      readWhich ["--restrict-eval", "--nix-path", "p=flake:path:" <> viaLink]
+                    ]
+                pure (assertEqual "lexical" (replicate 4 (ExitSuccess, ["\"lexical\\n\""], [])) results),
+          runTestM "CLI a path flake through a symlink with a trailing separator archives the link, so its target is read from the host and a restricted read is refused" $
+            if onWindows
+              then skipping "a link needs symlink privilege"
+              else do
+                let linked = "p=flake:" <> pathUrl (root </> "abs-link-secret") <> "/"
+                (shownCode, shownOut, shownErr) <- runCLI "flake-registry =\n" [] ["--nix-path", linked, "--expr", "toString <p>"]
+                (readCode, readOut, readErr) <- runCLI "flake-registry =\n" [] ["--restrict-eval", "--nix-path", "a=" <> (root </> "allowed"), "--nix-path", linked, "--expr", "builtins.readFile <p/s.txt>"]
+                pure
+                  ( assertEqual
+                      "link"
+                      ( (ExitSuccess, ["\"" <> pathValue (root </> "secret") <> "\""], []),
+                        (ExitFailure 1, [], ["error: access to absolute path '" <> pathValue (root </> "secret" </> "s.txt") <> "' is forbidden in restricted mode"])
+                      )
+                      ((shownCode, lines shownOut, lines shownErr), (readCode, lines readOut, lines readErr))
+                  ),
+          runTestM "CLI a registry that is a device is warned of as no regular file, and holds nothing" $
+            if onWindows
+              then skipping "Windows has no /dev/null"
+              else do
+                (code, out, err) <- runCLI "flake-registry = /dev/null\n" [] lookupNope
+                pure (assertEqual "device" (ExitFailure 1, [], ["warning: cannot read flake registry '/dev/null': error: file '/dev/null' is not a regular file", cannotFindNope]) (code, lines out, lines err)),
+          runTestM "CLI a registry path in a symlink loop fails the lookup in upstream's words, and a run that looks nothing up" $
+            if onWindows
+              then skipping "a link needs symlink privilege"
+              else do
+                let looped = root </> "regs" </> "loop1"
+                (code, out, err) <- runCLI ("flake-registry = " <> looped <> "\n") [] lookupNope
+                (quietCode, quietOut, quietErr) <- runCLI ("flake-registry = " <> looped <> "\n") [] ["--expr", "1"]
+                pure
+                  ( assertEqual
+                      "loop"
+                      ((ExitFailure 1, [], ["error: infinite symlink recursion in path '" <> pathValue looped <> "'"]), (ExitSuccess, ["1"], []))
+                      ((code, lines out, lines err), (quietCode, lines quietOut, lines quietErr))
+                  )
         ]
 
 -- | The eval result through the binary: stdout carries the printer's bytes

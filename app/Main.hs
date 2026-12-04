@@ -24,7 +24,7 @@ import Data.IORef (readIORef)
 import Data.Int (Int32)
 import Data.List (find, intercalate, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, maybeToList)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -40,7 +40,7 @@ import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
-import Nix.Builtins (isNixPathPseudoUrl, parseNixPath, rootScopeNames, searchPathRoots)
+import Nix.Builtins (parseNixPath, parseSearchPathEntry, rootScopeNames)
 import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), Target (..), TrustFormat (..), outLinkFor, parseArgs, storeFlagOf)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
@@ -66,8 +66,7 @@ import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), countSites, renderCensus, takeCensus, valueRoots)
 import Nix.Eval.CallDepth (topLevelCallDepth)
-import Nix.Eval.CanonPath (canonPathValue)
-import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), SessionSettings (..), SessionStore (..), allowEvalPath, evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, runEvalIOTraced, sourceCopies, withEvalSession)
+import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sourceCopies, withEvalSession)
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (printAmbiguous)
 import Nix.Eval.SourcePos (stringOrigin)
@@ -75,6 +74,7 @@ import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
 import Nix.Expr.Resolve (undefinedVariableMessage)
+import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
@@ -93,7 +93,7 @@ import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (.
 import Nix.Store.Access (probeStoreWriting)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
-import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathToFilePath, storePathToText)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
 import Nix.Trust.Scan (scanFetched)
@@ -188,14 +188,26 @@ resolveDataDir = do
       bundledUsable <- doesFileExist (bundled </> dataDirMarker)
       if bundledUsable then pure bundled else getDataDir
 
--- | Merge the @--nix-path@ entries and @NIX_PATH@'s, each parsed by its
--- bytes, in that order.  The bundled data dir is no entry: the evaluator
--- falls back to its @nix@ directory after every one ('corepkgsDirBytes').
+-- | Merge the @--nix-path@ entries and @NIX_PATH@'s, each by its bytes, in
+-- that order: a @--nix-path@ value is one entry, as upstream's @-I@ takes
+-- one ('parseSearchPathEntry'), where @NIX_PATH@ is split into entries
+-- ('parseNixPath').  The bundled data dir is no entry: the evaluator falls
+-- back to its @nix@ directory after every one ('corepkgsDirBytes').
 mergeSearchPaths :: [BS.ByteString] -> BS.ByteString -> IO [Thunk]
 mergeSearchPaths extraPaths nixPath = do
-  extra <- concat <$> mapM parseNixPath extraPaths
+  extra <- mapM parseSearchPathEntry extraPaths
   envPaths <- parseNixPath nixPath
   pure (extra ++ envPaths)
+
+-- | The flake registries a @flake:@ search path entry is looked up in, in
+-- upstream's order: the user's, the system's, and the global one the
+-- @flake-registry@ setting names ('Config.flakeRegistryPaths',
+-- 'globalRegistrySource').
+flakeRegistrySources :: NixConfig -> IO [RegistrySource]
+flakeRegistrySources config = do
+  locations <- configLocations
+  (user, system) <- either (failWith . ("error: " <>)) pure (Config.flakeRegistryPaths locations)
+  pure (RegistryFile user : maybe [] (pure . RegistryFile) system ++ maybeToList (globalRegistrySource hostPathRules (ncFlakeRegistry config)))
 
 -- | The bytes of the name of the data dir's @nix@ directory, which holds
 -- the bundled @\<nix/*\>@ expressions, against the working directory
@@ -400,21 +412,16 @@ importFromDerivationFor opts config
 -- action evaluates is used inside it: the session's end frees them.
 -- Upstream Nix decides the same things in the same order: under pure-eval
 -- the lookup path is empty, so neither @--nix-path@ nor @NIX_PATH@
--- contributes; under either mode every search path root is allowed but a
--- pseudo-URL entry and one with no UTF-8 reading, as upstream allows the
--- lookup path, so @--nix-path nixpkgs=...@ is what makes a nixpkgs tree
--- readable.  The bundled @\<nix/*\>@ expressions, which upstream serves
--- from an in-memory corepkgs filesystem and this binary from its data
--- directory, are no entry in either mode: the evaluator falls back to them
--- after every entry ('sessionCorepkgs'), and their directory is allowed as
--- upstream's corepkgs are always readable.
---
--- Each root is allowed under its given spelling and under its resolved
--- one.  The access walk follows symlinks, so a root reached through a
--- symlinked directory (macOS's @/tmp@ is @/private/tmp@) is checked under
--- the resolved spelling; upstream allows only the given one and refuses
--- the read, which is a mismatch between its own allow list and walk, not
--- a rule worth keeping.
+-- contributes; under either mode the roots are allowed and resolved as
+-- upstream's constructor allows and resolves its lookup path
+-- ('resolveSearchPathRoots'), so @--nix-path nixpkgs=...@ is what makes a
+-- nixpkgs tree readable.  The bundled @\<nix/*\>@ expressions, which
+-- upstream serves from an in-memory corepkgs filesystem and this binary
+-- from its data directory, are no entry in either mode: the evaluator
+-- falls back to them after every entry ('sessionCorepkgs'), and their
+-- directory is allowed as upstream's corepkgs are always readable.  A
+-- @flake:@ entry is looked up in the flake registries the configuration
+-- names ('flakeRegistrySources').
 withCliSession :: CliOpts -> NixConfig -> StoreDir -> SessionStore -> FilePath -> FilePath -> Regions -> (EvalState -> IO a) -> IO a
 withCliSession opts config storeDir store dataDir baseDir regions action = do
   let policy = evalPolicyFor opts config
@@ -424,36 +431,15 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
   nixPath <- nixPathValue
   extraPaths <- mapM (commandLineBytes "--nix-path") (optNixPaths opts)
   corepkgs <- corepkgsDirBytes dataDir
+  registries <- flakeRegistrySources config
   let searchPath
         | epPureEval policy = pure []
         | otherwise = mergeSearchPaths extraPaths nixPath
   logger <- cliLogger
-  withEvalSession (SessionSettings policy searchPath (Just corepkgs) storeDir baseDir regions store logger) $ \st0 -> do
+  withEvalSession (SessionSettings policy searchPath (Just corepkgs) registries storeDir baseDir regions store logger) $ \st0 -> do
     let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config}
-    allowSearchPathRoots st corepkgs
+    evalOrExit st resolveSearchPathRoots
     action st
-  where
-    -- A relative root resolves against the working directory, as
-    -- upstream's absPath does, and a rooted one with no drive lands on
-    -- the store's drive, where its lookups read ('qualifyPathText').  A
-    -- pseudo-URL entry (channel:, flake:, a listed scheme) names a
-    -- download this evaluator never performs and allows nothing:
-    -- upstream allows such an entry's working-directory spelling only by
-    -- falling through after a failed download (resolveLookupPathPath),
-    -- and a run that cannot fetch should not widen what it may read.  A
-    -- root with no UTF-8 reading allows nothing: allowed paths are text,
-    -- so no read can name it, and a lossy spelling would allow a
-    -- different path.  The bundled expressions' directory is allowed as
-    -- a root is.
-    allowSearchPathRoots st corepkgs = do
-      rootBytes <- searchPathRoots (evalSearchPath st)
-      roots <- mapM rootSpellings (mapMaybe textRoot (corepkgs : filter (not . isNixPathPseudoUrl) rootBytes))
-      mapM_ (allowEvalPath st) (concat roots)
-    textRoot = either (const Nothing) Just . TE.decodeUtf8'
-    rootSpellings root = do
-      given <- makeAbsolute (T.unpack (qualifyPathText storeDir root))
-      resolved <- canonicalizePath given
-      pure (map (canonPathValue . T.pack) [given, resolved])
 
 -- | Parse and bind source against the names the root environment
 -- 'withCliSession' builds will bind, which depend on the policy.
@@ -1130,28 +1116,33 @@ buildModeFor opts
 -- platform's XDG defaults, and which settings those sources set.  A file
 -- that cannot be read is absent, but one that is read and does not parse
 -- is a hard error, so a malformed security-relevant setting cannot pass
--- for no setting.
+-- for no setting.  The warnings applying the settings gave are reported
+-- first, those before a refusal included, as upstream gives them while
+-- it reads them.
 loadNixConfig :: IO (NixConfig, Config.AssignedSettings)
 loadNixConfig = do
   locations <- configLocations
   nixConfigBytes <- configVariable nixConfigVar
   paths <- either configError pure (Config.configFilePaths locations)
-  Config.loadConfigAssigned readConfigFile paths nixConfigBytes
-    >>= either configError pure
+  (warnings, loaded) <- Config.loadConfigAssigned readConfigFile paths nixConfigBytes
+  logger <- cliLogger
+  mapM_ (logWarning logger) warnings
+  either configError pure loaded
   where
     configError = failWith . ("error: " <>)
 
 -- | The configuration with each @--extra-experimental-features@ value's
 -- features added, as upstream applies a setting flag over the files, and
--- the warnings parsing the setting's values gave reported, the
--- configuration's first, as upstream gives them while it reads them.
+-- the warnings parsing those values gave reported, after the ones
+-- loading the configuration reported ('loadNixConfig'), as upstream
+-- gives them while it reads them.
 withCommandLineFeatures :: CliOpts -> NixConfig -> IO NixConfig
 withCommandLineFeatures opts config = do
   values <- traverse (commandLineBytes "--extra-experimental-features") (optExtraExperimentalFeatures opts)
-  let features = foldl addFeatures (ncExperimentalFeatures config) (map parseFeatures values)
+  let parsed = map parseFeatures values
   logger <- cliLogger
-  mapM_ (logWarning logger) (featureSetWarnings features)
-  pure config {ncExperimentalFeatures = features}
+  mapM_ (logWarning logger) (concatMap featureSetWarnings parsed)
+  pure config {ncExperimentalFeatures = foldl addFeatures (ncExperimentalFeatures config) parsed}
 
 -- | A variable the CLI reads, as its bytes, the way upstream's
 -- @getEnv@ reads it.  A Windows value holding an unpaired UTF-16

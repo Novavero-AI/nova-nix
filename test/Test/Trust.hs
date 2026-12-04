@@ -892,7 +892,7 @@ testTrustWindowsGraphs = do
   -- the session answers from the checkout's bundled expressions, as the
   -- installed binary answers it from its own.
   let corepkgs = TE.encodeUtf8 (T.pack (cwd </> "data" </> "nix"))
-      settings = SessionSettings unrestrictedPolicy (pure []) (Just corepkgs) storeDir cwd RegionsCollect (testSessionStore storeDir) testLogger
+      settings = SessionSettings unrestrictedPolicy (pure []) (Just corepkgs) [] storeDir cwd RegionsCollect (testSessionStore storeDir) testLogger
       windows = "(import " <> nixQuotedPath (cwd </> "pkgs" </> "windows") <> ")"
       source = "builtins.concatStringsSep \" \" [ " <> windows <> ".stage0-pe32.kaem-unwrapped.drvPath " <> windows <> ".hello.drvPath ]"
   outcome <- case parseNix cwd testOrigin (TE.encodeUtf8 source) of

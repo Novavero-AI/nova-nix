@@ -6,6 +6,7 @@ module Test.Fetch
     testFlakeRefs,
     testExperimentalFeatures,
     testFlakeRefBuiltins,
+    testFlakeRegistry,
   )
 where
 
@@ -13,6 +14,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.Map.Strict as Map
+import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word8)
@@ -22,9 +24,11 @@ import Nix.Eval.Policy (EvalPolicy (..), PathRules (..), unrestrictedPolicy)
 import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.ExperimentalFeature (addFeatures, featureEnabled, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
-import Nix.Fetch.Input (InputContext (..), isLegalRefName)
+import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), isLegalRefName)
 import Nix.Fetch.Url (Authority (..), HostType (..), Leniency (..), ParsedUrl (..), fixGitUrl, parseUrl, pathToUrlPath, percentEncode, renderUrl, runChecked, urlPathToPath)
-import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
+import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
+import Nix.Flake.Registry (RegistryEntry (..), RegistrySource (..), globalRegistrySource, lookupInRegistries, readRegistry, showInput)
+import Nix.HostPath (hostPathFromBytes)
 import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, evalNixIOIn, evalNixIOStoreDir, runTest, runTestM, testBaseDir, testLogger, testSessionStore)
 import qualified Test.QuickCheck as QC
 
@@ -135,7 +139,7 @@ genUrl = do
 
 -- | A reference read with flakes on: its attributes and its string.
 readRef :: ByteString -> Either Text (Attrs, ByteString)
-readRef ref = fst (runChecked (parseFlakeRef flakesOn ref >>= \flakeRef -> (,) (flakeRefAttrs flakeRef) <$> flakeRefToString flakesOn flakeRef))
+readRef ref = fst (runChecked (parseFlakeRef flakesOn RequireTree ref >>= \flakeRef -> (,) (flakeRefAttrs flakeRef) <$> flakeRefToString flakesOn flakeRef))
 
 -- | Attributes from strings.
 strings :: [(Text, ByteString)] -> Attrs
@@ -173,7 +177,7 @@ testFlakeRefs = do
         assertEqual
           "fragment"
           (Right "\"name.with.dot\"")
-          (snd <$> fst (runChecked (parseFlakeRefWithFragment flakesOn "github:foo/bar?ref=branch#\"name.with.dot\""))),
+          (snd <$> fst (runChecked (parseFlakeRefWithFragment flakesOn RequireTree "github:foo/bar?ref=branch#\"name.with.dot\""))),
       runTest "a Git URL loses its git+ and keeps its ref" $
         assertEqual
           "read"
@@ -236,7 +240,7 @@ testFlakeRefs = do
         assertEqual
           "read"
           [Left missingFlakes, Left missingFlakes, Left missingFlakes, Right "git+https://example.org/r?ref=main"]
-          (map (\ref -> fst (runChecked (parseFlakeRef featuresOff ref >>= flakeRefToString featuresOff))) ["github:NixOS/nixpkgs", "nixpkgs", "/tmp/x", "git+https://example.org/r?ref=main"]),
+          (map (\ref -> fst (runChecked (parseFlakeRef featuresOff RequireTree ref >>= flakeRefToString featuresOff))) ["github:NixOS/nixpkgs", "nixpkgs", "/tmp/x", "git+https://example.org/r?ref=main"]),
       runTest "Git accepts the ref names libgit2 does" $
         assertEqual
           "legal"
@@ -345,3 +349,204 @@ testFlakeRefBuiltins = do
       runTest "both are builtins whatever the features, getFlake is not listed, and fetchTree is not there" $
         assertEval "listed" "builtins.toJSON [ (builtins ? parseFlakeRef) (builtins ? flakeRefToString) (builtins ? getFlake) (builtins ? fetchTree) ]" (mkStr "[true,true,false,false]")
     ]
+
+-- ---------------------------------------------------------------------------
+-- Flake registries
+-- ---------------------------------------------------------------------------
+
+-- | A registry document of version 2 with the given entries.
+registryJson :: [ByteString] -> ByteString
+registryJson entries = "{\"version\":2,\"flakes\":[" <> BS.intercalate "," entries <> "]}"
+
+-- | An entry mapping the flake ID to the input the JSON attributes name.
+mapsId :: ByteString -> ByteString -> ByteString
+mapsId flakeId to = "{\"from\":{\"type\":\"indirect\",\"id\":\"" <> flakeId <> "\"},\"to\":" <> to <> "}"
+
+-- | A registry's entries read from a document, its warnings dropped.
+entriesOf :: ByteString -> [RegistryEntry]
+entriesOf = fst . readRegistry flakesOn "r"
+
+-- | The warnings reading a document gives, and how many entries it keeps.
+readingOf :: ByteString -> ([Text], Int)
+readingOf bytes = let (entries, warnings) = readRegistry flakesOn "r" bytes in (warnings, length entries)
+
+-- | The input a flake reference names once the registries are consulted,
+-- as upstream shows it.
+lookedUp :: [[RegistryEntry]] -> ByteString -> Either Text Text
+lookedUp registries ref = do
+  flakeRef <- fst (runChecked (parseFlakeRef flakesOn AllowFile ref))
+  lookupInRegistries PosixPaths registries (flakeInput flakeRef) >>= showInput PosixPaths
+
+-- | A Git revision for the tests: forty hex digits.
+someRev :: ByteString
+someRev = "0123456789abcdef0123456789abcdef01234567"
+
+-- | Flake registries read and consulted as upstream 2.36.0 reads and
+-- consults them, each case's text taken from 2.36.0.
+testFlakeRegistry :: IO [Bool]
+testFlakeRegistry = do
+  putStrLn "fetch/flake-registry"
+  let pathTo dir = "{\"type\":\"path\",\"path\":\"" <> dir <> "\"}"
+      toA = registryJson [mapsId "foo" (pathTo "/a")]
+      cannotParse reason = "cannot parse flake registry 'r': " <> reason
+      cannotRead reason = "cannot read flake registry 'r': error: " <> reason
+      typeRequired = cannotRead "'type' attribute to specify input scheme is required but not provided"
+      entryTo to = "{\"from\":{\"type\":\"indirect\",\"id\":\"foo\"},\"to\":" <> to <> "}"
+      viaFoo to = lookedUp [entriesOf (registryJson [entryTo to])]
+  sequence
+    [ runTest "a registry maps a flake ID to an input, the first registry holding it answering" $
+        assertEqual
+          "looked up"
+          [Right "path:/a", Right "path:/c", Left "cannot find flake 'flake:nope' in the flake registries"]
+          (map (lookedUp [entriesOf toA, entriesOf (registryJson [mapsId "foo" (pathTo "/b"), mapsId "bar" (pathTo "/c")])]) ["flake:foo", "flake:bar", "flake:nope"]),
+      runTest "an entry maps an input with a ref its from lacks, which the replacement takes, and an exact one does not" $
+        assertEqual
+          "looked up"
+          [Right "github:o/r/main", Right "path:/a", Left "cannot find flake 'flake:foo/main' in the flake registries"]
+          [ lookedUp [entriesOf (registryJson [mapsId "foo" "{\"type\":\"indirect\",\"id\":\"bar\"}", mapsId "bar" "{\"type\":\"github\",\"owner\":\"o\",\"repo\":\"r\"}"])] "flake:foo/main",
+            lookedUp [exact] "flake:foo",
+            lookedUp [exact] "flake:foo/main"
+          ],
+      runTest "an entry whose from has a ref maps that ref alone" $
+        let fromMain = entriesOf (registryJson ["{\"from\":{\"type\":\"indirect\",\"id\":\"foo\",\"ref\":\"main\"},\"to\":" <> pathTo "/a" <> "}"])
+         in assertEqual
+              "looked up"
+              [Right "path:/a", Left "cannot find flake 'flake:foo' in the flake registries", Left "cannot find flake 'flake:foo/dev' in the flake registries"]
+              (map (lookedUp [fromMain]) ["flake:foo/main", "flake:foo", "flake:foo/dev"]),
+      runTest "a chain of entries is followed, and one that comes back is a cycle refused" $
+        assertEqual
+          "looked up"
+          [Right "path:/z", Left "cycle detected in flake registry for 'flake:foo'"]
+          [ lookedUp [entriesOf (registryJson [mapsId "foo" "{\"type\":\"indirect\",\"id\":\"bar\"}", mapsId "bar" (pathTo "/z")])] "flake:foo",
+            lookedUp [entriesOf (registryJson [mapsId "foo" "{\"type\":\"indirect\",\"id\":\"foo\"}"])] "flake:foo"
+          ],
+      runTest "a direct input is looked up too, and one no entry maps is itself" $
+        let direct = entriesOf (registryJson ["{\"from\":" <> pathTo "/a" <> ",\"to\":" <> pathTo "/b" <> "}"])
+         in assertEqual "looked up" [Right "path:/b", Right "path:/q"] (map (lookedUp [direct]) ["path:/a", "path:/q"]),
+      runTest "a document's version is read as nlohmann reads json.value(\"version\", 0) into a C int, and must be 2" $
+        assertEqual
+          "read"
+          [ ([cannotRead "flake registry 'r' has unsupported version 3"], 0),
+            ([cannotRead "flake registry 'r' has unsupported version 1"], 0),
+            ([cannotRead "flake registry 'r' has unsupported version 0"], 0),
+            ([], 1),
+            ([cannotParse "[json.exception.type_error.302] type must be number, but is string"], 0),
+            ([cannotParse "[json.exception.type_error.302] type must be number, but is null"], 0),
+            ([cannotParse "[json.exception.type_error.306] cannot use value() with array"], 0),
+            ([cannotParse "[json.exception.type_error.306] cannot use value() with string"], 0),
+            ([], 1),
+            ([], 1),
+            ([cannotRead "flake registry 'r' has unsupported version -2147483646"], 0),
+            ([cannotRead "flake registry 'r' has unsupported version 0"], 0)
+          ]
+          ( map
+              readingOf
+              [ "{\"version\":3}",
+                "{\"version\":true}",
+                "{}",
+                "{\"version\":2.7,\"flakes\":[" <> mapsId "foo" (pathTo "/a") <> "]}",
+                "{\"version\":\"2\"}",
+                "{\"version\":null}",
+                "[]",
+                "\"x\"",
+                "{\"version\":4294967298,\"flakes\":[" <> mapsId "foo" (pathTo "/a") <> "]}",
+                "{\"version\":-4294967294,\"flakes\":[" <> mapsId "foo" (pathTo "/a") <> "]}",
+                "{\"version\":2147483650}",
+                "{\"version\":-0.5}"
+              ]
+          ),
+      runTest "a document's flakes are an array's elements, an object's values, none when missing or null, and any other value one entry" $
+        assertEqual
+          "read"
+          [([], 0), ([], 0), ([], 1), ([cannotParse "[json.exception.type_error.305] cannot use operator[] with a string argument with string"], 0)]
+          (map readingOf ["{\"version\":2}", "{\"version\":2,\"flakes\":null}", "{\"version\":2,\"flakes\":{\"a\":" <> mapsId "foo" (pathTo "/a") <> "}}", "{\"version\":2,\"flakes\":\"s\"}"]),
+      runTest "an entry that is refused ends the reading, and the entries before it are kept" $
+        assertEqual
+          "read"
+          [([typeRequired], 1), ([typeRequired], 0), ([typeRequired], 0), ([cannotRead "unsupported input attribute type in lock file"], 1)]
+          ( map
+              readingOf
+              [ registryJson [mapsId "foo" (pathTo "/a"), "null", mapsId "bar" (pathTo "/b")],
+                registryJson ["{\"from\":\"foo\",\"to\":" <> pathTo "/a" <> "}"],
+                registryJson ["{\"from\":[\"a\"],\"to\":" <> pathTo "/a" <> "}"],
+                registryJson [mapsId "foo" (pathTo "/a"), "{\"from\":{\"type\":\"indirect\",\"id\":\"bar\",\"x\":[1]},\"to\":{}}"]
+              ]
+          ),
+      runTest "an entry's to is read first, then from's input, then to's, then exact, which must be a Boolean" $
+        assertEqual
+          "read"
+          [ [cannotRead "unsupported input attribute type in lock file"],
+            [typeRequired],
+            [cannotRead "input attribute 'type' is not a string {\"type\":5}"],
+            [cannotParse "[json.exception.type_error.302] type must be boolean, but is string"],
+            [cannotParse "[json.exception.type_error.302] type must be boolean, but is null"]
+          ]
+          ( map
+              (fst . readingOf . registryJson . pure)
+              [ "{\"to\":{\"x\":null},\"from\":{\"nope\":1}}",
+                "{\"to\":{\"type\":5},\"from\":{\"nope\":1}}",
+                "{\"to\":{\"type\":5},\"from\":{\"type\":\"indirect\",\"id\":\"foo\"}}",
+                "{\"from\":{\"type\":\"indirect\",\"id\":\"foo\"},\"to\":" <> pathTo "/a" <> ",\"exact\":\"yes\"}",
+                "{\"from\":{\"type\":\"indirect\",\"id\":\"foo\"},\"to\":" <> pathTo "/a" <> ",\"exact\":null}"
+              ]
+          ),
+      runTest "a number attribute is read as an unsigned integer, a fraction truncated" $
+        assertEqual
+          "attributes"
+          [Just (AttrInt 1), Just (AttrInt maxBound)]
+          [ Map.lookup "revCount" . inputAttrs . reTo =<< listToMaybe (entriesOf (registryJson [mapsId "foo" "{\"type\":\"path\",\"path\":\"/a\",\"revCount\":1.5}"])),
+            Map.lookup "revCount" . inputAttrs . reTo =<< listToMaybe (entriesOf (registryJson [mapsId "foo" "{\"type\":\"path\",\"path\":\"/a\",\"revCount\":-1}"]))
+          ],
+      runTest "to's dir is set aside from the input, and one that is no string fails the lookup" $
+        let withDir dir = entriesOf (registryJson [mapsId "foo" ("{\"type\":\"path\",\"path\":\"/a\",\"dir\":" <> dir <> "}")])
+         in assertEqual
+              "dir"
+              ([Map.fromList [("dir", AttrString "sub")]], Right "path:/a", Left "input attribute 'dir' is not a string {\"dir\":5}")
+              (map reExtraAttrs (withDir "\"sub\""), lookedUp [withDir "\"sub\""] "flake:foo", lookedUp [withDir "5"] "flake:foo"),
+      runTest "a ref and a rev are set on the replacement as its scheme sets them" $
+        assertEqual
+          "overrides"
+          [ Left ("Git input 'git+file:///r?rev=" <> revText <> "' has a commit hash but no branch/tag name"),
+            Right ("git+file:///r?ref=main&rev=" <> revText),
+            Left ("cannot apply both a commit hash (" <> revText <> ") and a branch/tag name ('main') to input 'github:o/r'"),
+            Right ("github:o/r/" <> revText),
+            Right "gitlab:o/r/main",
+            Right ("hg+https://example.org/r?ref=main&rev=" <> revText),
+            Left "don't know how to set branch/tag name of input 'file:///t.tar.gz' to 'main'",
+            Left ("don't know how to set revision of input 'file:///x.txt' to '" <> revText <> "'"),
+            Left "don't know how to set branch/tag name of input 'path:/a' to 'main'"
+          ]
+          [ viaFoo "{\"type\":\"git\",\"url\":\"file:///r\"}" ("flake:foo/" <> someRev),
+            viaFoo "{\"type\":\"git\",\"url\":\"file:///r\"}" ("flake:foo/main/" <> someRev),
+            viaFoo "{\"type\":\"github\",\"owner\":\"o\",\"repo\":\"r\"}" ("flake:foo/main/" <> someRev),
+            viaFoo "{\"type\":\"github\",\"owner\":\"o\",\"repo\":\"r\",\"ref\":\"x\"}" ("flake:foo/" <> someRev),
+            viaFoo ("{\"type\":\"gitlab\",\"owner\":\"o\",\"repo\":\"r\",\"rev\":\"" <> someRev <> "\"}") "flake:foo/main",
+            viaFoo "{\"type\":\"hg\",\"url\":\"https://example.org/r\"}" ("flake:foo/main/" <> someRev),
+            viaFoo "{\"type\":\"tarball\",\"url\":\"file:///t.tar.gz\"}" "flake:foo/main",
+            viaFoo "{\"type\":\"file\",\"url\":\"file:///x.txt\"}" ("flake:foo/" <> someRev),
+            viaFoo (pathTo "/a") "flake:foo/main"
+          ],
+      runTest "an input of a scheme nova-nix does not know cannot be shown, as upstream refuses to show it" $
+        assertEqual
+          "shown"
+          (Left "cannot show unsupported input '{\"type\":\"nosuch\"}'")
+          (showInput PosixPaths (Input Nothing (Map.fromList [("type", AttrString "nosuch")]))),
+      runTest "the global registry is none, a file at an absolute path, or a URL, as each platform's rules root a path" $
+        let file = fmap RegistryFile . hostPathFromBytes
+         in assertEqual
+              "sources"
+              ( [Nothing, file "/r.json", Just (RegistryUrl "https://example.org/r.json"), Just (RegistryUrl "r.json"), Just (RegistryUrl "C:\\r.json")],
+                [file "/r.json", file "\\r.json", file "C:\\r.json", file "C:/r.json", Just (RegistryUrl "C:r.json"), Just (RegistryUrl "https://example.org/r.json")]
+              )
+              ( map (globalRegistrySource PosixPaths) ["", "/r.json", "https://example.org/r.json", "r.json", "C:\\r.json"],
+                map (globalRegistrySource WindowsPaths) ["/r.json", "\\r.json", "C:\\r.json", "C:/r.json", "C:r.json", "https://example.org/r.json"]
+              ),
+      runTest "a search path entry's file URL names a file, and a flake reference's a tarball" $
+        assertEqual
+          "types"
+          (Right [AttrString "file", AttrString "tarball"])
+          (traverse (\tree -> fst (runChecked (parseFlakeRef flakesOn tree "file:///x.txt"))) [AllowFile, RequireTree] >>= traverse (maybe (Left "no type") Right . Map.lookup "type" . inputAttrs . flakeInput))
+    ]
+  where
+    exact = entriesOf (registryJson ["{\"from\":{\"type\":\"indirect\",\"id\":\"foo\"},\"to\":{\"type\":\"path\",\"path\":\"/a\"},\"exact\":true}"])
+    revText = T.pack (BC.unpack someRev)

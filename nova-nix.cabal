@@ -162,6 +162,7 @@ library
     Nix.Fetch.Url
     Nix.Fetch.Zip
     Nix.Flake.Ref
+    Nix.Flake.Registry
     Nix.HostPath
     Nix.Profile.Generation
     Nix.Profile.Manifest
