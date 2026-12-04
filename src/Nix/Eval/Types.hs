@@ -1700,6 +1700,13 @@ class (MonadCData m) => MonadEval m where
   -- follows its database's.  Pure evaluators write nothing.
   lookupSessionReferences :: StorePath -> m (Maybe [StorePath])
 
+  -- | The references recorded for a store path: those this session
+  -- recorded when it wrote the path ('lookupSessionReferences'), or else
+  -- those the store records, and none for a path the store does not hold
+  -- or cannot answer for, as upstream's @prim_readFile@ takes none when
+  -- its @queryPathInfo@ fails.  Pure evaluators know none.
+  storeReferences :: StorePath -> m (Set StorePath)
+
   -- | Realise a string's context before a path reader reads the path it
   -- spells, as upstream's @EvalState::realiseContext@ does: every path it
   -- names found valid or made so, and every output it names built or
@@ -1880,6 +1887,7 @@ instance MonadEval PureEval where
   -- output names are never recoverable here either.
   lookupSessionDrv _ = pure Nothing
   lookupSessionReferences _ = pure Nothing
+  storeReferences _ = pure Set.empty
   realiseContext _ = pure (Right ())
 
   -- Pure eval cannot read files: a path coerces to itself (no store copy);

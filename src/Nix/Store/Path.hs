@@ -68,6 +68,7 @@ module Nix.Store.Path
 
     -- * Constants
     storePathHashLen,
+    isNixBase32Char,
   )
 where
 

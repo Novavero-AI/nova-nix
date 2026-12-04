@@ -698,6 +698,21 @@ if ! upstreamAtLeast 2.34.0 || upstreamAtLeast 2.35.0; then
 fi
 echo
 
+echo "== what a string readFile reads from the store refers to =="
+# A string read from a store file carries each reference of its store path
+# whose hash part occurs in it (prim_readFile in primops.cc): the file
+# refers to two paths and names one.  Upstream writes it first and reads its
+# references from its database; nova-nix knows none in a store upstream's
+# database manages, so each row makes the file with toFile, whose
+# references nova-nix's session records.
+# The ${ are Nix's interpolations, not the shell's.
+# shellcheck disable=SC2016
+namesOne='let b = builtins.toFile "parity-read-b" "b"; c = builtins.toFile "parity-read-c" "c"; in builtins.toFile "parity-read-a" (builtins.appendContext "${b}" { ${builtins.unsafeDiscardStringContext c} = { path = true; }; })'
+nix-instantiate --read-write-mode --eval -E "$namesOne" >/dev/null
+check "a string read from the store carries the references it names" "builtins.attrNames (builtins.getContext (builtins.readFile ($namesOne)))"
+check "a derivation given such a string depends on what it names" "(derivation { name = \"parity-read\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; t = builtins.readFile ($namesOne); }).drvPath"
+echo
+
 echo "== what a fetcher returns =="
 # A fetched store path is a string carrying itself as context
 # (allowAndSetStorePathString in fetchTree.cc's fetch), and so is fetchGit's

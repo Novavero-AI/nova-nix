@@ -105,6 +105,7 @@ module Test.Eval
     testStorePathLinksIO,
     testStoreLinkReadersIO,
     testDeepContextClosureIO,
+    testReadFileContextIO,
     internOrderChildFlag,
     internOrderChild,
     namesOnlyChildFlag,
@@ -8364,6 +8365,9 @@ testRealiseContextIO = do
   forceRemoveIfExists root
   createDirectoryIfMissing True (root </> "filtered")
   BS.writeFile (root </> "filtered" </> "child") "child\n"
+  createDirectoryIfMissing True (unStoreDir storeDir)
+  BS.writeFile (unStoreDir storeDir </> "9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a") "/nix/store/li68qbzidyw6n6dmrmv2w5c57507x55g-parity-read-b"
+  BS.writeFile (unStoreDir storeDir </> "n677c6psmszwxdlw1b657jkc5gfykrry-parity-read-plain") "plain text"
   BL.writeFile tarball . GZip.compress . Tar.write
     =<< either (ioError . userError) (\path -> pure [TarEntry.fileEntry path "{ v = \"from a tarball\"; }\n"]) (TarEntry.toTarPath False "top/default.nix")
   BS.writeFile fetchedFile "fetched bytes\n"
@@ -8374,7 +8378,38 @@ testRealiseContextIO = do
   results <-
     withEnvVar "XDG_CACHE_HOME" (root </> "cache") $
       sequence
-        [ runTestM "a path value has no context, and the store is asked nothing" $ do
+        [ -- A file this session did not write takes the references its
+          -- store records, those its bytes name kept, as upstream's
+          -- prim_readFile takes them from queryPathInfo (primops.cc).  The
+          -- file and its references are nix-instantiate 2.33.1's.
+          runTestM "a string read from the store carries the references its store records that it names" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            let references = Set.fromList (mapMaybe (parseStorePath defaultStoreDir) ["/nix/store/li68qbzidyw6n6dmrmv2w5c57507x55g-parity-read-b", "/nix/store/n677c6psmszwxdlw1b657jkc5gfykrry-parity-read-c"])
+                referring = ops {soQueries = (soQueries ops) {sqReferences = \_ -> pure (Right references)}}
+            answer <- evalWith (readOnlyOver referring) "builtins.attrNames (builtins.getContext (builtins.readFile /nix/store/9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a)) == [ \"/nix/store/li68qbzidyw6n6dmrmv2w5c57507x55g-parity-read-b\" ]"
+            pure $ case answer of
+              Right (VBool True) -> Pass
+              other -> Fail ("expected the one reference the file names, got: " <> T.pack (show other)),
+          -- The store is asked once a path, and not at all for bytes that
+          -- can name no store path.
+          runTestM "a store's references are asked once, and not for bytes that name no store path" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            asked <- newIORef (0 :: Int)
+            let references = Set.fromList (mapMaybe (parseStorePath defaultStoreDir) ["/nix/store/li68qbzidyw6n6dmrmv2w5c57507x55g-parity-read-b"])
+                counting = ops {soQueries = (soQueries ops) {sqReferences = \_ -> Right references <$ modifyIORef' asked (+ 1)}}
+            answer <- evalWith (readOnlyOver counting) "builtins.readFile /nix/store/9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a + builtins.readFile /nix/store/9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a + builtins.readFile /nix/store/n677c6psmszwxdlw1b657jkc5gfykrry-parity-read-plain"
+            count <- readIORef asked
+            pure $ case answer of
+              Right _ | count == 1 -> Pass
+              other -> Fail ("expected one question, got " <> T.pack (show count) <> " and " <> T.pack (show other)),
+          runTestM "a string read from the store whose references the store cannot give carries none" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            let failing = ops {soQueries = (soQueries ops) {sqReferences = \_ -> ioError (userError "the store cannot answer")}}
+            answer <- evalWith (readOnlyOver failing) "builtins.hasContext (builtins.readFile /nix/store/9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a)"
+            pure $ case answer of
+              Right (VBool False) -> Pass
+              other -> Fail ("expected a string with no context, got: " <> T.pack (show other)),
+          runTestM "a path value has no context, and the store is asked nothing" $ do
             (ops, calls) <- fakeRealiseStore (const False) Nothing
             answer <- evalWith (ReadWriteSession ops) "builtins.pathExists ./absent"
             asked <- calls
@@ -9143,6 +9178,33 @@ testDeepContextClosureIO = do
     [ runTestIO "a drvPath brings its own .drv into inputSrcs" tmpBase (drvPathOf a (plain "b" "x = \"${a.drvPath}\"; ")) (mkStr "/nix/store/r3pz4ykyxg5s9f08fafcksw6bxfds40r-b.drv"),
       runTestIO "a drvPath brings the .drv files it depends on" tmpBase (drvPathOf (a <> " " <> m) (plain "b" "x = \"${m.drvPath}\"; ")) (mkStr "/nix/store/00pfjcd57v5dd5j4w4zmsp3s8lcpv6wg-b.drv"),
       runTestIO "the closure is followed to its end" tmpBase (drvPathOf (a <> " " <> m <> " " <> t) (plain "b" "x = \"${t.drvPath}\"; ")) (mkStr "/nix/store/f480ldqci72g5miaywmhljjlw1fg1y4i-b.drv")
+    ]
+
+-- | A string read from a file in the store carries, as plain context,
+-- each reference recorded for the file's store path whose hash part
+-- occurs in it, as upstream's prim_readFile gives it (primops.cc): @a@
+-- refers to @b@, which it names, and @c@, which it does not.  The paths
+-- are nix-instantiate 2.33.1's.
+testReadFileContextIO :: IO [Bool]
+testReadFileContextIO = do
+  putStrLn "eval/read-file-context-io"
+  tmpBase <- getTemporaryDirectory
+  let readBack body =
+        "let b = builtins.toFile \"b\" \"b\"; c = builtins.toFile \"c\" \"c\"; "
+          <> "a = builtins.toFile \"a\" (builtins.appendContext \"${b}\" { ${builtins.unsafeDiscardStringContext c} = { path = true; }; }); "
+          <> "s = builtins.readFile a; in "
+          <> body
+  sequence
+    [ runTestIO
+        "a string read from the store carries the references it names, and only those"
+        tmpBase
+        (readBack "builtins.concatStringsSep \" \" (builtins.attrNames (builtins.getContext s))")
+        (mkStr "/nix/store/pxvcv8a2q21xkd9l7zrzb2xlqzah47md-b"),
+      runTestIO
+        "a derivation given the string depends on the paths it carries"
+        tmpBase
+        (readBack "builtins.unsafeDiscardStringContext (derivation { name = \"r\"; system = \"x\"; builder = \"/bin/sh\"; t = s; }).drvPath")
+        (mkStr "/nix/store/94a03yfsadx14k2m0y3g60igpiv6j793-r.drv")
     ]
 
 -- | Run as a child, parse one source and compile it as an evaluation
@@ -10379,6 +10441,7 @@ instance MonadEval StubStoreEval where
   readStoreDerivation sp = stubAnswer (Map.lookup (storePathToText defaultStoreDir sp) . seDrvs)
   lookupSessionDrv _ = pure Nothing
   lookupSessionReferences _ = pure Nothing
+  storeReferences _ = pure Set.empty
   realiseContext _ = pure (Right ())
   storeSourcePath = pure
   evalPolicy = pure unrestrictedPolicy

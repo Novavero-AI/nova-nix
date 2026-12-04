@@ -250,7 +250,7 @@ import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIn
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), parseJsonInto, renderJson)
 import Nix.Parser (ParsedSource)
-import Nix.Store.Path (StorePath (spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, parseStorePath, parseStorePathBaseName, storePathBaseNameError, storePathNameErrorText, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
+import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathBaseNameError, storePathHashLen, storePathNameErrorText, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
@@ -3505,7 +3505,32 @@ builtinReadFile val = do
   when (BS.elem 0 bytes) $
     throwEvalError
       ("builtins.readFile: the contents of the file '" <> p <> "' cannot be represented as a Nix string")
-  pure (mkStrBytes bytes)
+  refs <- fileReferences p bytes
+  pure (VStr bytes (StringContext (Set.map SCPlain refs)))
+
+-- | The store paths a file's bytes name, as upstream's @prim_readFile@
+-- finds them (primops.cc): of the references recorded for the store path
+-- the file lies in, its symlinks resolved ('storeReferences'), those whose
+-- hash part occurs in the bytes, which upstream's @PathRefScanSink@ scans
+-- for.  A file outside the store names none, and so do bytes with no run
+-- of nix-base32 characters as long as a hash part, which are not looked
+-- further into.
+fileReferences :: (MonadEval m) => Text -> BS.ByteString -> m (Set.Set StorePath)
+fileReferences path bytes
+  | not holdsHashRun = pure Set.empty
+  | otherwise = do
+      resolved <- resolveSymlinks path
+      case parseStorePathPrefix defaultStoreDir resolved of
+        Nothing -> pure Set.empty
+        Just sp -> Set.filter named <$> storeReferences sp
+  where
+    named ref = TE.encodeUtf8 (spHash ref) `BS.isInfixOf` bytes
+    holdsHashRun = hashRunIn bytes
+    hashRunIn rest = case BC.span isNixBase32Char (BC.dropWhile (not . isNixBase32Char) rest) of
+      (run, after)
+        | BS.length run >= storePathHashLen -> True
+        | BS.null after -> False
+        | otherwise -> hashRunIn after
 
 -- | @builtins.pathExists@.  Whether a directory is demanded is read off
 -- the argument's spelling before coercion, as upstream's
