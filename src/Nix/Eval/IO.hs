@@ -589,13 +589,14 @@ instance MonadEval EvalIO where
   doesPathExist query path = do
     allowed <- pathAllowed (existenceResolution query) path
     if allowed
-      then evalStoreTextPath path >>= \resolved -> wrapIO (existsAs query resolved)
+      then readerText (existenceResolution query) path >>= evalStoreTextPath >>= wrapIO . existsAs query
       else pure False
 
   listDirectory path = do
     accessPath path
-    dir <- evalStoreTextPath path
-    sourceIOWith ReadDirectory (resolvedForMessage path dir) $ do
+    walked <- readerText ResolveFull path
+    dir <- evalStoreTextPath walked
+    sourceIOWith ReadDirectory (resolvedForMessage walked dir) $ do
       entries <- Dir.listDirectory dir
       mapM (classifyEntry dir) entries
 
@@ -816,7 +817,9 @@ instance MonadEval EvalIO where
 
   readFileBytes path = do
     accessPath path
-    evalStoreTextPath path >>= \resolved -> sourceIOWith ReadFile (resolvedForMessage path resolved) (BS.readFile resolved)
+    walked <- readerText ResolveFull path
+    resolved <- evalStoreTextPath walked
+    sourceIOWith ReadFile (resolvedForMessage walked resolved) (BS.readFile resolved)
 
   -- An lstat of the path itself, no symlink walk: upstream's readFileType
   -- realises its argument without resolution, the allow list checks the
@@ -1044,8 +1047,7 @@ instance MonadEval EvalIO where
   -- says why).
   resolveSymlinks path = do
     accessPath path
-    st <- EvalIO ask
-    either absurd id <$> walkLinks ResolveFull (\_ _ -> Right ()) st (locatedPath st path)
+    walkedText ResolveFull path
 
   resolvePathLiteral path = do
     baseDir <- EvalIO (asks esBaseDir)
@@ -1308,9 +1310,30 @@ accessPathResolving mode path = do
 -- store text stays canonical, and every other path is walked on the
 -- drive its read opens ('locatedPath').
 resolvedAncestors :: Text -> EvalIO Text
-resolvedAncestors path = do
+resolvedAncestors = walkedText ResolveAncestors
+
+-- | Path-value text with its links followed as the mode says, each read
+-- through the store mapping ('walkLinks').
+walkedText :: SymlinkResolution -> Text -> EvalIO Text
+walkedText mode path = do
   st <- EvalIO ask
-  either absurd id <$> walkLinks ResolveAncestors (\_ _ -> Right ()) st (locatedPath st path)
+  either absurd id <$> walkLinks mode (\_ _ -> Right ()) st (locatedPath st path)
+
+-- | Path-value text as a reader opens it, its links followed as the mode
+-- says.  The host follows a link to an absolute store path to the
+-- platform's store directory, @\/nix\/store@ or, for a link on its drive,
+-- @C:\\nix\\store@, which is this evaluation's store when the store is
+-- there, so there the text is handed on as it is and the read costs
+-- nothing more.  Elsewhere (@--store@, a Mac without Nix) the links are
+-- followed here ('walkedText'), as upstream from 2.34.9 reads through the
+-- union of the host and its store (@rootFS@ in eval.cc), so a path below
+-- a link into the store reads the store's tree.
+readerText :: SymlinkResolution -> Text -> EvalIO Text
+readerText mode path = do
+  st <- EvalIO ask
+  if esStoreDir st == SP.platformStoreDir
+    then pure path
+    else walkedText mode path
 
 -- | Refuse a read unless the path itself is allowed, no symlink walk: the
 -- check upstream's accessor makes on an lstat or readlink of the path it
@@ -1653,13 +1676,14 @@ rejectSource builtinName target err = throwEvalError $ case err of
 -- resolves and canonicalizes as the platform path 'evalStoreTextPath'
 -- gives it, where the two returned forms coincide.
 resolveImportTarget :: FilePath -> Text -> EvalIO (FilePath, FilePath)
-resolveImportTarget baseDir rawPath = do
-  accessPath rawPath
-  (target, ioTarget) <- locate
+resolveImportTarget baseDir givenPath = do
+  accessPath givenPath
+  rawPath <- if isAbsolutePath givenPath then readerText ResolveFull givenPath else pure givenPath
+  (target, ioTarget) <- locate rawPath
   accessPath (T.pack target)
   pure (target, ioTarget)
   where
-    locate
+    locate rawPath
       | SP.isCanonicalStoreText rawPath = do
           let valueBase = T.unpack (canonPath rawPath)
           resolvedBase <- evalStoreTextPath (T.pack valueBase)
