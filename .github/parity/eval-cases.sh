@@ -542,6 +542,12 @@ if upstreamAtLeast 2.25.0; then
 fi
 echo
 
+echo "== where parseDrvName splits a name =="
+# Upstream splits at the first dash that a byte other than a letter
+# follows (DrvName in names.cc), not only a digit.
+check "a dash before a byte that is neither a letter nor a digit" 'let v = map builtins.parseDrvName [ "foo-.bar" "foo--bar" "foo-_1" "foo-+x-1" "foo- 1" ]; in builtins.deepSeq v v'
+echo
+
 echo "== what throw and abort make of their message =="
 check "throw coerces a set's __toString, and stays catchable" '(builtins.tryEval (throw { __toString = self: "m"; })).success'
 refused "throw coerces a set's outPath" 'throw { outPath = "from outPath"; }'
