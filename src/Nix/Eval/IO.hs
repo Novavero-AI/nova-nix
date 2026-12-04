@@ -112,6 +112,7 @@ import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
 import Nix.Fetch.Download (DownloadSource (..), downloadBytes, downloadFile, isZipDownload, withUrlBody)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, sha256Digest)
+import Nix.HostPath (hostPathBytes)
 import Nix.Http (FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
@@ -124,9 +125,11 @@ import qualified Nix.Store.Path as SP
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
+import qualified System.Directory.OsPath as OsDir
 import System.Exit (ExitCode (..))
 import System.FilePath (isRelative, takeDirectory, (</>))
 import System.IO.Error (ioeGetErrorString, isUserError)
+import qualified System.OsPath as OP
 import qualified System.Process as Proc
 
 -- ---------------------------------------------------------------------------
@@ -959,7 +962,9 @@ instance MonadEval EvalIO where
   readSymlinkTarget path = do
     accessPathDirect path
     refuseSymlinkedAncestor path
-    evalStoreTextPath path >>= \resolved -> wrapIO (T.pack <$> Dir.getSymbolicLinkTarget resolved)
+    resolved <- evalStoreTextPath path
+    target <- wrapIO (OP.encodeFS resolved >>= OsDir.getSymbolicLinkTarget)
+    maybe (throwEvalError ("the target of the symlink '" <> path <> "' has no UTF-8 form")) pure (hostPathBytes target)
 
   addSourceNar name narBytes =
     case NAR.deserialise narBytes of

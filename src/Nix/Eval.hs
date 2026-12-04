@@ -247,6 +247,7 @@ import Nix.Fetch.Input (InputContext (..), inputFromAttrs, inputToUrlString)
 import Nix.Fetch.Url (Checked, runChecked)
 import Nix.Flake.Ref (flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, hashAlgoBytes, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, parseNarHash, sha256Digest, unknownHashAlgo)
+import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), parseJsonInto, renderJson)
 import Nix.Parser (ParsedSource)
 import Nix.Store.Path (StorePath (spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, parseStorePath, parseStorePathBaseName, storePathBaseNameError, storePathNameErrorText, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
@@ -6208,7 +6209,10 @@ filteredSourceNar filterFn rawRoot = do
             executable <- isExecutableFile path
             bytes <- readFileBytes path
             pure (NAR.NarRegular executable bytes)
-          "symlink" -> NAR.NarSymlink . TE.encodeUtf8 <$> readSymlinkTarget path
+          -- The store serialises the tree placed from this NAR back from
+          -- disk to check it against the NAR, so a target is spelled as
+          -- that serialisation spells one.
+          "symlink" -> NAR.NarSymlink . narLinkTarget hostNarTargets <$> readSymlinkTarget path
           "directory" -> do
             children <- listDirectory path
             kept <- mapM (keepChild (depth + 1) path) children

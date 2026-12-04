@@ -21,23 +21,28 @@
 -- (a NAR's names are, and "Nix.Environment" reads a Windows variable that
 -- way), so a path is spelled from their UTF-8 reading, and bytes with none
 -- name no Windows file.
+--
+-- A link target read from disk is held the same way ('hostPathBytes'),
+-- and a NAR writes it with one more rule ('narLinkTarget').
 module Nix.HostPath
   ( hostPathFromBytes,
     hostPathBytes,
     hostPathText,
     absolutePath,
+    NarTargets (..),
+    hostNarTargets,
+    narLinkTarget,
   )
 where
 
 import Data.ByteString (ByteString)
+import qualified Data.ByteString.Char8 as BS8
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
 #if defined(mingw32_HOST_OS)
 import qualified Data.Text as T
-#else
-import qualified Data.ByteString.Char8 as BS8
 #endif
 
 -- | The host path the bytes name: on POSIX the bytes themselves, on
@@ -98,3 +103,32 @@ absolutePath base path = OP.joinPath (reverse (foldl' step [] (OP.splitDirectori
 dot, dotDot :: OsPath
 dot = OP.pack [OP.unsafeFromChar '.']
 dotDot = OP.pack (replicate 2 (OP.unsafeFromChar '.'))
+
+-- | How a host's link targets are written in a NAR.
+data NarTargets
+  = -- | As their bytes, on every host but Windows.
+    TargetBytes
+  | -- | With @/@ for each @\\@, on Windows: a reparse point holds
+    -- backslashes, and nova-cache's serialiser writes a target it reads
+    -- from disk with slashes.  A NAR spelled otherwise describes a tree
+    -- whose placed copy serialises to another NAR, and the store
+    -- refuses to register a tree that does not serialise back to the NAR
+    -- it was placed from.
+    SlashedTargets
+  deriving (Eq, Show)
+
+-- | How this host's link targets are written in a NAR.
+hostNarTargets :: NarTargets
+#if defined(mingw32_HOST_OS)
+hostNarTargets = SlashedTargets
+#else
+hostNarTargets = TargetBytes
+#endif
+
+-- | A link target's bytes as a NAR holds them.  A backslash is one byte,
+-- @0x5C@, which no multi-byte UTF-8 sequence contains, so the replacement
+-- is exact on a target's UTF-8.
+narLinkTarget :: NarTargets -> ByteString -> ByteString
+narLinkTarget targets bytes = case targets of
+  TargetBytes -> bytes
+  SlashedTargets -> BS8.map (\c -> if c == '\\' then '/' else c) bytes

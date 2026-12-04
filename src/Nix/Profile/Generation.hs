@@ -89,9 +89,6 @@ module Nix.Profile.Generation
     wipeHistory,
 
     -- * A generation's store path
-    NarTargets (..),
-    hostNarTargets,
-    narLinkTarget,
     generationNar,
     generationStoreName,
 
@@ -126,7 +123,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Word (Word64)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
+import Nix.HostPath (NarTargets (..), absolutePath, hostNarTargets, hostPathBytes, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Profile.Manifest (Conflict, Manifest, ManifestError, attributeConflict, emptyManifest, manifestPackages, manifestReferences, parseManifest, renderManifest)
 import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), Node (..), Package (..), Tree, buildProfile, storeTreeReader, warningText)
@@ -462,31 +459,6 @@ manifestFileName = "manifest.json"
 -- (the @ProfileManifest@ constructor in profile.cc).
 nixEnvManifestFileName :: String
 nixEnvManifestFileName = "manifest.nix"
-
--- | How a host's link targets are written in a NAR.
-data NarTargets
-  = -- | As their bytes, on every host but Windows.
-    TargetBytes
-  | -- | With @/@ for each @\\@, on Windows: a reparse point holds
-    -- backslashes, and nova-cache's serialiser writes the target it reads
-    -- from disk with slashes (@symlinkTargetBytes@), so a NAR is
-    -- host-independent.
-    SlashedTargets
-  deriving (Eq, Show)
-
--- | How this host's link targets are written in a NAR.
-hostNarTargets :: NarTargets
-hostNarTargets
-  | onWindows = SlashedTargets
-  | otherwise = TargetBytes
-
--- | A link target's bytes as a NAR holds them.  A backslash is one byte,
--- @0x5C@, which no multi-byte UTF-8 sequence contains, so the replacement
--- is exact on a target's UTF-8.
-narLinkTarget :: NarTargets -> ByteString -> ByteString
-narLinkTarget targets bytes = case targets of
-  TargetBytes -> bytes
-  SlashedTargets -> BS8.map (\c -> if c == '\\' then '/' else c) bytes
 
 -- | The NAR of a generation: the tree, and @manifest.json@ holding the
 -- manifest's bytes, as upstream dumps the directory it makes
