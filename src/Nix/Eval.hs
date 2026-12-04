@@ -2444,8 +2444,14 @@ coerceToStringInterp = coerceToString False force applyValue coercePathToStore
 -- @\<hash\>-\<name\>@ base name.  A string naming a store path, as
 -- @builtins.storePath@ ('validateStorePath') and the fetchers
 -- ('storePathString') give one, coerces to itself instead.
+--
+-- A path whose name ends in @.drv@ is refused before anything is read or
+-- added, as @copyPathToStore@ refuses it, so this copy never puts a file
+-- that is not a derivation under a derivation's name.
 sourcePathWithContext :: (MonadEval m) => Text -> m (Text, StringContext)
 sourcePathWithContext p = do
+  when (".drv" `T.isSuffixOf` p) $
+    throwEvalError "file names are not allowed to end in '.drv'"
   spText <- storeSourcePath p
   case parseStorePath defaultStoreDir spText of
     Just sp -> pure (spText, plainContext sp)
