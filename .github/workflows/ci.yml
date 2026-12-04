@@ -260,9 +260,8 @@ jobs:
       # sandbox/windows.c build on Windows alone, and sandbox/darwin.c on
       # macOS alone, against headers this runner does not have.  The macOS
       # build checks sandbox/darwin.c, and the Windows build
-      # sandbox/windows.c, the Windows body of cbits/nn_winfs.c, and
-      # test/cbits/nn_test_sandbox_windows.c, which builds here as the stubs
-      # it holds for every other OS.
+      # sandbox/windows.c and the Windows branch of every file in cbits/ and
+      # test/cbits/, of which this runner sees the other branches.
       - name: Compile C99 with strict warnings
         run: |
           for f in cbits/*.c sandbox/*.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/nn_test_sandbox_windows.c; do
@@ -545,12 +544,12 @@ jobs:
         if: runner.os == 'macOS'
         run: cc -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only -Icbits -Isandbox sandbox/darwin.c
 
-      # The Windows sandbox backend, the library's Windows calls
-      # (cbits/nn_winfs.c), and the Windows calls the sandbox tests and the
-      # daemon's pipe tests make build against Windows' headers alone, so
-      # the C99 Strict job, on Linux, leaves them to this step, which
-      # compiles each as the build does, with GHC's own C compiler, and
-      # fails on any warning.
+      # The Windows sandbox backend and the Windows branch of every C file
+      # the library and the test suite build (cbits/*.c, test/cbits/*.c)
+      # build against Windows' headers alone, so the C99 Strict job, on
+      # Linux, which sees only their other branches, leaves them to this
+      # step, which compiles each as the build does, with GHC's own C
+      # compiler, and fails on any warning.
       - name: Compile the Windows C as C99 with strict warnings (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -558,7 +557,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/c99-strict"
           mkdir -p "$out"
-          for f in sandbox/windows.c cbits/nn_winfs.c test/cbits/nn_test_sandbox_windows.c test/cbits/nn_test_pipe_owner.c; do
+          for f in sandbox/windows.c cbits/*.c test/cbits/*.c; do
             echo "Checking $f ..."
             ghc -c "$f" -Isandbox -Icbits -optc-std=c99 -optc-Wall -optc-Wextra -optc-pedantic -optc-Werror -o "$out/$(basename "$f" .c).o"
           done
