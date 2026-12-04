@@ -299,6 +299,16 @@ way the builder is `builtin:fetchurl`. Each package lists its fetches in
 `srcs`, [`pkgs/windows/sources.nix`][sources] collects them, and the
 test suite checks that list against every fetch in the set's closure.
 
+A package outside the ladder that wants the tree an archive unpacks to,
+not the archive, fetches it with [`pkgs/windows/fetchzip.nix`][fetchzip]:
+nixpkgs' `fetchzip` interface on `builtin:fetchzip`, whose
+[`runBuiltinFetchzip`][fetchzip-builtin] downloads the archive, unpacks it
+inside nova-nix and strips the root, and fixes the tree by a recursive
+hash. A zip is read through its central directory, as nixpkgs' `unzip`
+reads it, so a file's mode is the one the archive gives, and `mirror://`
+URLs expand as `fetchurl.nix` expands them. The cases where the tree can
+differ from nixpkgs' are listed in the Haddock of `Nix.Builder.Fetchzip`.
+
 Nothing in the store can unpack an archive before the ladder has built a
 tool that can, and the system's `tar.exe` is not pinned. So the five
 archives stage0-pe32's chain reads (stage0-pe32 and the four
@@ -603,6 +613,8 @@ The GCC 4.6.4 C++ rung fails intermittently on the ARM64 leg.
 [ci]: ../../.github/workflows/ci.yml
 [compare-hashes]: ../../.github/cache/compare-rung-hashes.sh
 [fetchurl]: ../../pkgs/windows/fetchurl.nix
+[fetchzip]: ../../pkgs/windows/fetchzip.nix
+[fetchzip-builtin]: ../../src/Nix/Builder.hs
 [gcc10]: ../../pkgs/windows/by-name/gc/gcc10/package.nix
 [gmp-patch]: ../../pkgs/windows/by-name/gc/gcc-core/gmp-bases-digits.patch
 [handoff]: ../../.github/cache/handoff-serve.sh

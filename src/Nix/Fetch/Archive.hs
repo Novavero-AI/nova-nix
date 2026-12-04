@@ -639,12 +639,14 @@ drainZip sink start = start >>= go 0
       ZipEnd next -> pure (Right (size, next))
       ZipBodyFail failure -> pure (Left (zipFailure failure))
 
--- | A zip's failure as a fetch failure, in the words the same failure of a
--- tar's reader takes.
+-- | A zip's failure as a fetch failure: a header's or a file's contents' in
+-- the words the same failure of a tar's reader takes, and a refusal in
+-- the words it gives, with nothing around them.
 zipFailure :: ZipFailure -> FetchFailure
-zipFailure failure = tarFailure OpenedStream $ case failure of
-  ZipHeaderFailure name reason -> TarHeaderFailure name reason
-  ZipDataFailure reason -> TarDataFailure reason
+zipFailure failure = case failure of
+  ZipHeaderFailure name reason -> tarFailure OpenedStream (TarHeaderFailure name reason)
+  ZipDataFailure reason -> tarFailure OpenedStream (TarDataFailure reason)
+  ZipRefusal reason -> FetchFailure [] reason
 
 -- | A compressed stream the decoder refused, as a fetch failure.
 unreadable :: Text -> FetchFailure

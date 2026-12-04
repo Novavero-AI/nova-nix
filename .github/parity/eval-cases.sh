@@ -54,7 +54,9 @@ printf "''   \n  a\n''\n" >"$fixture/ind-opener-spaces.nix"
 # A string holding a byte that is not UTF-8, and a name past ASCII.
 printf 'a\374b' >"$fixture/latin1.txt"
 printf '\303\251' >"$fixture/e-acute.txt"
-cp "$repoRoot/pkgs/windows/fetchurl.nix" "$fixture/fetchurl.nix"
+# The package set's fetcher, with the files it imports.
+cp "$repoRoot/pkgs/windows/fetchurl.nix" "$repoRoot/pkgs/windows/mirror-urls.nix" \
+  "$repoRoot/pkgs/windows/mirrors.nix" "$fixture/"
 cp "$repoRoot/.github/parity/fetchurl-cases.nix" "$fixture/fetchurl-cases.nix"
 
 # Outputs are compared byte for byte, markers included: this evaluator

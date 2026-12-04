@@ -74,6 +74,7 @@ module Nix.Builder.BuildDir
     withBuildDir,
     clearLeftover,
     createBuildDir,
+    removeBuildDir,
   )
 where
 
@@ -206,13 +207,13 @@ keptMessage path = "note: keeping build directory \"" <> T.pack path <> "\""
 createBuildDir :: FilePath -> IO ()
 createBuildDir = createDirectoryWith OwnerAccess
 
--- | Remove a build directory, ignoring a filesystem failure to remove it:
--- it runs as the build ends, where a directory that will not go away
--- must not replace the build's own outcome, and the next build of the
--- derivation removes what is left.  'removePathForcibly' makes a
--- read-only directory writable before emptying it, as upstream's
--- @deletePath@ does, so a tree the builder copied read-only out of the
--- store goes too.
+-- | Remove a build directory, or a directory a build made inside its own,
+-- ignoring a filesystem failure to remove it: it runs as the build ends,
+-- where a directory that will not go away must not replace the build's own
+-- outcome, and the next build of the derivation removes what is left.
+-- 'removePathForcibly' makes a read-only directory writable before
+-- emptying it, as upstream's @deletePath@ does, so a tree the builder
+-- copied read-only out of the store goes too.
 removeBuildDir :: FilePath -> IO ()
 removeBuildDir dir = removePathForcibly dir `catch` ignore
   where

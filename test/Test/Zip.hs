@@ -11,6 +11,7 @@
 -- where the case is.
 module Test.Zip
   ( -- * Writing zip archives
+    Ending (..),
     Member (..),
     OffsetField (..),
     Trailer (..),
@@ -20,6 +21,7 @@ module Test.Zip
     withMode,
     withCentralMode,
     zipOf,
+    zipEnding,
     gitArchive,
 
     -- * Tests
@@ -40,7 +42,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word16, Word32, Word64, Word8)
@@ -49,6 +51,7 @@ import Foreign.Ptr (minusPtr, nullPtr, plusPtr)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats, getRTSStatsEnabled)
 import Nix.Eval.Policy (fileUrlPath)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainZip, readZipArchive, sinkedTree, unpackArchive, unpackArchiveFile, unpackDirectory)
+import Nix.Fetch.Cover (coverAdd, emptyCover, spanOf)
 import Nix.Fetch.Download (DownloadSource (..), isZipDownload)
 import Nix.Fetch.Tar (TarEntry)
 import Nix.Fetch.Tree (Blob (..), Tree (..), blobFile)
@@ -120,6 +123,68 @@ member method name body = Member name body method InHeader 0 BS.empty Nothing Tr
 -- | The system byte of Unix, which the members are written as made by.
 unixSystem :: Word8
 unixSystem = 3
+
+-- | The bytes of a local file header before its name.
+localHeaderSize :: Int
+localHeaderSize = 30
+
+-- | The bytes of an end record before its comment.
+endRecordSize :: Int
+endRecordSize = 22
+
+-- | The bytes of a signature, after which a Zip64 end record writes its
+-- size.
+signatureSize :: Int
+signatureSize = 4
+
+-- | The bytes of an extra field record before its body: its id and its
+-- size.
+extraRecordSize :: Int
+extraRecordSize = 4
+
+-- | The id of an extra field record that no reader gives a meaning to.
+unknownRecord :: Word16
+unknownRecord = 0x9999
+
+-- | The flag a header sets to say its checksum and sizes follow its data.
+flagSizesFollow :: Word16
+flagSizesFollow = 8
+
+-- | Where a local file header writes its checksum and its compressed size,
+-- which an uncompressed size follows, and where a central directory header
+-- writes its checksum, its two sizes, its comment's length and the offset
+-- of its local header.
+localChecksumField, localCompressedField, centralChecksumField, centralCompressedField, centralUncompressedField, centralCommentLengthField, centralOffsetField :: Int
+localChecksumField = 14
+localCompressedField = 18
+centralChecksumField = 16
+centralCompressedField = 20
+centralUncompressedField = 24
+centralCommentLengthField = 32
+centralOffsetField = 42
+
+-- | The size field in a header that is all ones: it stands for a size that
+-- a Zip64 extra field gives.
+sizeMarker :: Word32
+sizeMarker = 0xffffffff
+
+-- | The bytes a central directory entry gives as the size of data that its
+-- local header says is one byte, so that the data reaches into the header
+-- of the entry after it.
+reachingBytes :: Int
+reachingBytes = 20
+
+-- | The bytes a case adds to each of the name and the extra field of an
+-- entry whose local header must be longer than the data it holds.
+headerPadding :: Int
+headerPadding = 40
+
+-- | The bytes of a Zip64 end record before its extensible data sector, and
+-- the number its size field holds when it has no such sector: the size
+-- leaves out the signature and the size field itself.
+zip64RecordSize, zip64RecordRemainder :: Int
+zip64RecordSize = 56
+zip64RecordRemainder = zip64RecordSize - 12
 
 -- | A member stored as it is.
 stored :: ByteString -> ByteString -> Member
@@ -268,6 +333,11 @@ data Ending
   | -- | The ordinary end record, with a comment of the bytes given after
     -- it.
     Commented !Int
+  | -- | The ordinary end record, with the bytes given as its comment.
+    Annotated !ByteString
+  | -- | 'Wide', with the bytes given as the Zip64 end record's extensible
+    -- data sector, which follows its fixed fields.
+    WideHolding !ByteString
 
 -- | A zip archive of the members, in order, with its central directory
 -- and end record, so another reader takes it for a zip too.
@@ -298,6 +368,10 @@ zipEnding ending members = BS.concat (locals ++ [central, end])
     directoryOffset = sum (map BS.length locals)
     comment = case ending of
       Commented size -> BS.replicate size 0x2e
+      Annotated bytes -> bytes
+      _ -> BS.empty
+    extensible = case ending of
+      WideHolding bytes -> bytes
       _ -> BS.empty
     endRecord entriesField sizeField offsetField =
       BS.concat
@@ -315,7 +389,7 @@ zipEnding ending members = BS.concat (locals ++ [central, end])
     wideRecord =
       BS.concat
         [ "PK\x06\x06",
-          littleEndian64 44,
+          littleEndian64 (zip64RecordRemainder + BS.length extensible),
           littleEndian16 0x0314,
           littleEndian16 45,
           littleEndian32 0,
@@ -323,11 +397,14 @@ zipEnding ending members = BS.concat (locals ++ [central, end])
           littleEndian64 (length members),
           littleEndian64 (length members),
           littleEndian64 (BS.length central),
-          littleEndian64 directoryOffset
+          littleEndian64 directoryOffset,
+          extensible
         ]
     locator = BS.concat ["PK\x06\x07", littleEndian32 0, littleEndian64 (directoryOffset + BS.length central), littleEndian32 1]
+    wideEnd = wideRecord <> locator <> endRecord 0xffff 0xffffffff 0xffffffff
     end = case ending of
-      Wide -> wideRecord <> locator <> endRecord 0xffff 0xffffffff 0xffffffff
+      Wide -> wideEnd
+      WideHolding _ -> wideEnd
       _ -> endRecord count (fromIntegral (BS.length central)) (fromIntegral directoryOffset)
 
 -- ---------------------------------------------------------------------------
@@ -602,6 +679,14 @@ patchedEntry n field new archive = case drop n (centralHeaders archive) of
   start : _ -> patched (start + field) new archive
   [] -> archive
 
+-- | The archive with the checksum and the two sizes that its first entry's
+-- local header and central directory header give replaced.
+withHeaderSizes :: Word32 -> Int -> Int -> ByteString -> ByteString
+withHeaderSizes checksum compressed uncompressed =
+  patchedEntry 0 centralChecksumField fields . patched localChecksumField fields
+  where
+    fields = littleEndian32 checksum <> littleEndian32 (fromIntegral compressed) <> littleEndian32 (fromIntegral uncompressed)
+
 -- | An end record for a directory of the entries, of the size, at the
 -- offset.
 endRecordOf :: Int -> Int -> Int -> ByteString
@@ -666,6 +751,7 @@ testZipReader = do
                 ]
             )
           ]
+      overlapRefusal = "invalid zip file with overlapped components (possible zip bomb)"
       gitSeeked = dir [("pkg", dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", TreeSymlink "a.txt"), ("run", TreeFile True "#!/bin/sh\n")])]
       gitStreamed = dir [("pkg", dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", plain "a.txt"), ("run", plain "#!/bin/sh\n")])]
   mixedOnce <- treeOf mixed
@@ -684,6 +770,18 @@ testZipReader = do
         QC.forAll (QC.choose (0, 6)) $ \limit ->
           let held bound = foldl' (\acc (index, offset) -> retainEntry bound offset (index :: Int) acc) Map.empty (zip [0 ..] offsets)
            in Map.toAscList (held (Just limit)) == take (limit + 1) (Map.toAscList (held Nothing))
+  everySpanChecked <-
+    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+      QC.forAll (QC.listOf genRange) $ \ranges ->
+        let overlap (beginA, sizeA) (beginB, sizeB) =
+              sizeA > 0 && sizeB > 0 && beginA < beginB + toInteger sizeB && beginB < beginA + toInteger sizeA
+            step (cover, taken, agreed) range@(begin, size) =
+              let clear = not (any (overlap range) taken)
+               in case coverAdd (spanOf begin size) cover of
+                    Just added -> (added, range : taken, agreed && clear)
+                    Nothing -> (cover, taken, agreed && not clear)
+            (_, _, matched) = foldl' step (emptyCover, [], True) ranges
+         in matched
   everyPieceChecksummed <-
     QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
       QC.forAll (QC.listOf (QC.choose (0, 255))) $ \bytes ->
@@ -1002,9 +1100,9 @@ testZipReader = do
             warned = seekingWarned . foldr ($) archive
             tree = Right (dir [("f", plain "abc")])
             said what = ["getting archive member 'f': " <> what]
-            crc = patchedEntry 0 16 (littleEndian32 0x12345678)
-            compressed = patchedEntry 0 20 (littleEndian32 4)
-            uncompressed = patchedEntry 0 24 (littleEndian32 5)
+            crc = patchedEntry 0 centralChecksumField (littleEndian32 0x12345678)
+            compressed = patchedEntry 0 centralCompressedField (littleEndian32 4)
+            uncompressed = patchedEntry 0 centralUncompressedField (littleEndian32 5)
         byChecksum <- warned [crc]
         byCompressed <- warned [compressed]
         byUncompressed <- warned [uncompressed]
@@ -1018,20 +1116,218 @@ testZipReader = do
       runTestM "the directory's checksum and sizes stand for what a local header leaves out" $ do
         let archive = zipOf [(stored "f" "abc") {memberTrailer = DescriptorSigned}]
         agreeing <- seekingTree archive
-        differing <- seekingTree (patchedEntry 0 16 (littleEndian32 0xdeadbeef) archive)
+        differing <- seekingTree (patchedEntry 0 centralChecksumField (littleEndian32 0xdeadbeef) archive)
         pure
           ( assertEqual "agreeing" (Right (dir [("f", plain "abc")])) agreeing
               `andThen` assertEqual "differing" (Left ("cannot read file from tarball: ZIP bad CRC: 0x" <> T.pack (showHex (crc32 "abc") "") <> " should be 0xdeadbeef")) differing
           ),
       runTestM "two directory entries for one local header are one entry, the first listed" $ do
         let members = [withCentralMode 0o100755 (stored "a" "A"), withCentralMode 0o100644 (stored "b" "B")]
-            toFirst = patchedEntry 1 42 (littleEndian32 0)
+            toFirst = patchedEntry 1 centralOffsetField (littleEndian32 0)
         listedFirst <- seekingTree (toFirst (zipOf members))
-        listedLast <- seekingTree (patchedEntry 0 42 (littleEndian32 0) (zipEnding Reversed members))
+        listedLast <- seekingTree (patchedEntry 0 centralOffsetField (littleEndian32 0) (zipEnding Reversed members))
         pure
           ( assertEqual "first listed" (Right (dir [("a", TreeFile True "A")])) listedFirst
               `andThen` assertEqual "last listed" (Right (dir [("a", plain "A")])) listedLast
           ),
+      runTestM "read as unzip reads, two directory entries for one local header are a failure, where libarchive's reading takes them for one entry" $ do
+        let members = [withCentralMode 0o100755 (stored "a" "A"), withCentralMode 0o100644 (stored "b" "B")]
+            archive = patchedEntry 1 centralOffsetField (littleEndian32 0) (zipOf members)
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure (assertEqual "libarchive" (Right (dir [("a", TreeFile True "A")])) libarchive `andThen` assertEqual "unzip" (Left overlapRefusal) unzipped),
+      runTestM "read as unzip reads, an entry whose header says its sizes follow its data takes the directory's checksum and sizes, which can reach its data into the next entry's header" $ do
+        let first = (stored "a" "X") {memberFlags = flagSizesFollow}
+            archive = zipOf [first, stored "b" "Y"]
+            reached = BS.take reachingBytes (BS.drop (localHeaderSize + BS.length (memberName first)) archive)
+            size = littleEndian32 (fromIntegral reachingBytes)
+            reaching = patchedEntry 0 centralChecksumField (littleEndian32 (crc32 reached) <> size <> size) archive
+        libarchive <- seekingTreeAs ReadLikeLibarchive reaching
+        unzipped <- seekingTreeAs ReadLikeUnzip reaching
+        pure
+          ( assertEqual "libarchive" (Right (dir [("a", plain "X"), ("b", plain "Y")])) libarchive
+              `andThen` assertEqual "unzip" (Left overlapRefusal) unzipped
+          ),
+      runTestM "read as unzip reads, an entry whose header says its sizes follow its data is read by the directory's checksum and sizes, and any other by its header's, where libarchive's reading takes the header's" $ do
+        let shortened = patched localChecksumField (littleEndian32 (crc32 "a") <> littleEndian32 1 <> littleEndian32 1)
+            following = shortened (zipOf [(stored "f" "abc") {memberTrailer = DescriptorSigned}])
+            inHeader = shortened (zipOf [stored "f" "abc"])
+        followingLibarchive <- seekingTreeAs ReadLikeLibarchive following
+        followingUnzip <- seekingTreeAs ReadLikeUnzip following
+        inHeaderUnzip <- seekingTreeAs ReadLikeUnzip inHeader
+        pure
+          ( assertEqual "sizes follow, libarchive" (Right (dir [("f", plain "a")])) followingLibarchive
+              `andThen` assertEqual "sizes follow, unzip" (Right (dir [("f", plain "abc")])) followingUnzip
+              `andThen` assertEqual "sizes in the header, unzip" (Right (dir [("f", plain "a")])) inHeaderUnzip
+          ),
+      runTestM "read as unzip reads, an entry whose header gives a checksum and sizes of nothing is empty, where libarchive's reading takes the directory's" $ do
+        let archive = patched localChecksumField (littleEndian32 0 <> littleEndian32 0 <> littleEndian32 0) (zipOf [stored "f" "abc"])
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure (assertEqual "libarchive" (Right (dir [("f", plain "abc")])) libarchive `andThen` assertEqual "unzip" (Right (dir [("f", plain "")])) unzipped),
+      runTestM "read as unzip reads, a deflated entry whose headers give its uncompressed size as nothing is read, as its checksum is the only check, where libarchive's reading holds the size" $ do
+        let text = "alpha alpha alpha alpha"
+            archive = withHeaderSizes (crc32 text) (BS.length (payloadOf (deflated "f" text))) 0 (zipOf [deflated "f" text])
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Left ("cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least " <> T.pack (show (BS.length text)) <> ", expected 0)")) libarchive
+              `andThen` assertEqual "unzip" (Right (dir [("f", plain text)])) unzipped
+          ),
+      runTestM "read as unzip reads, a deflated entry whose stream ends before its compressed size is read, as its checksum is the only check, where libarchive's reading holds the size" $ do
+        let text = "alpha alpha alpha alpha"
+            stream = payloadOf (deflated "f" text)
+            padding = "xxxx"
+            archive = zipOf [(deflated "f" text) {memberPayload = Just (stream <> padding)}]
+            count = T.pack . show . BS.length
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Left ("cannot read file from tarball: ZIP compressed data is wrong size (read " <> count stream <> ", expected " <> count (stream <> padding) <> ")")) libarchive
+              `andThen` assertEqual "unzip" (Right (dir [("f", plain text)])) unzipped
+          ),
+      runTestM "read as unzip reads, the inflater is given no more than the entry's compressed size, so a stream that wants more fails whatever the archive holds after it" $ do
+        let text = "alpha alpha alpha alpha"
+            stream = payloadOf (deflated "f" text)
+            cut = withHeaderSizes (crc32 text) (BS.length stream - 2) (BS.length text) (zipOf [deflated "f" text])
+            refusal = Left "cannot read file from tarball: ZIP decompression failed (-5)"
+        libarchive <- seekingTreeAs ReadLikeLibarchive cut
+        unzipped <- seekingTreeAs ReadLikeUnzip cut
+        pure (assertEqual "libarchive" refusal libarchive `andThen` assertEqual "unzip" refusal unzipped),
+      runTestM "read as unzip reads, a deflated entry that inflates past the unpacking's byte allowance is refused at it, whatever uncompressed size its headers give" $
+        withScratch "nova-nix-test-zip-bomb" $ \scratch -> do
+          let inflated = 100000
+              allowance = 1000
+              text = BS.replicate inflated 0x61
+              archive = withHeaderSizes (crc32 text) (BS.length (payloadOf (deflated "f" text))) 0 (zipOf [deflated "f" text])
+          unbounded <- unpackFromFile (unpackDirectory Unbounded) scratch archive
+          bounded <- unpackFromFile (unpackDirectory (Allowed allowance 10)) scratch archive
+          pure
+            ( assertEqual "unbounded" (Right ["f"]) (namesOf <$> unbounded)
+                `andThen` assertEqual "bounded" (Left "extraction exceeds the size budget at: f") (void bounded)
+            ),
+      runTestM "read as unzip reads, a stored entry whose uncompressed size is not its compressed size is a failure, as unzip warns of it" $ do
+        let sized uncompressed = withHeaderSizes (crc32 "abc") 3 uncompressed (zipOf [stored "f" "abc"])
+        larger <- seekingTreeAs ReadLikeUnzip (sized 5)
+        smaller <- seekingTreeAs ReadLikeUnzip (sized 2)
+        pure
+          ( assertEqual "larger" (Left "cannot read file from tarball: ZIP uncompressed data is wrong size (read 3, expected 5)") larger
+              `andThen` assertEqual "smaller" (Left "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 3, expected 2)") smaller
+          ),
+      runTestM "read as unzip reads, a stored entry of no compressed bytes is checked against its checksum, where libarchive's reading ends it at its header" $ do
+        let archive = withHeaderSizes (crc32 "abc") 0 0 (zipOf [stored "f" "abc"])
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Right (dir [("f", plain "")])) libarchive
+              `andThen` assertEqual "unzip" (Left ("cannot read file from tarball: ZIP bad CRC: 0x0 should be 0x" <> T.pack (showHex (crc32 "abc") ""))) unzipped
+          ),
+      runTestM "read as unzip reads, a deflated entry of no compressed bytes is no stream, where libarchive's reading ends it at its header" $ do
+        let archive = withHeaderSizes (crc32 "abc") 0 0 (zipOf [deflated "f" "abc"])
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Right (dir [("f", plain "")])) libarchive
+              `andThen` assertEqual "unzip" (Left "cannot read file from tarball: ZIP decompression failed (-5)") unzipped
+          ),
+      runTestM "read as unzip reads, an entry whose header gives its compressed size as the marker, with no Zip64 field, claims the marker's bytes, which run into the directory, where libarchive's reading takes the directory's size" $ do
+        let archive = patched localCompressedField (littleEndian32 sizeMarker) (zipOf [stored "f" "abc"])
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure (assertEqual "libarchive" (Right (dir [("f", plain "abc")])) libarchive `andThen` assertEqual "unzip" (Left overlapRefusal) unzipped),
+      runTestM "read as unzip reads, an entry whose data holds the local header of another that the directory lists is a failure" $ do
+        let inner = stored "b" "2"
+            carrier = stored "a" (localEntry inner)
+            nested = inner {memberOffset = OffsetWideAt (localHeaderSize + BS.length (memberName carrier))}
+            archive = zipOf [carrier, nested]
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Right (dir [("a", plain (localEntry inner)), ("b", plain "2")])) libarchive
+              `andThen` assertEqual "unzip" (Left overlapRefusal) unzipped
+          ),
+      runTestM "read as unzip reads, entries whose parts do not overlap read as libarchive reads them, whichever way the directory is written" $ do
+        let members =
+              [ directoryMember "pkg",
+                deflated "pkg/a.txt" "alpha alpha",
+                (stored "pkg/b.txt" "beta") {memberTrailer = DescriptorSigned},
+                (deflated "pkg/c.txt" "gamma gamma") {memberTrailer = DescriptorBare},
+                withMode 0o100755 (stored "pkg/run" "#!/bin/sh\n")
+              ]
+            tree = Right (dir [("pkg", dir [("a.txt", plain "alpha alpha"), ("b.txt", plain "beta"), ("c.txt", plain "gamma gamma"), ("run", TreeFile True "#!/bin/sh\n")])])
+            endings = [Ordinary, Reversed, Wide, Commented 100]
+        unzipped <- traverse (seekingTreeAs ReadLikeUnzip . (`zipEnding` members)) endings
+        pure (assertEqual "trees" (map (const tree) endings) unzipped),
+      runTestM "read as unzip reads, an entry whose data runs into the central directory is a failure" $ do
+        let archive = patched localCompressedField (littleEndian32 40) (zipOf [stored "f" "abc"])
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure (assertEqual "unzip" (Left overlapRefusal) unzipped),
+      runTestM "read as unzip reads, with a Zip64 end record, an entry whose data runs a byte into the central directory is a failure" $ do
+        let archive = patched localCompressedField (littleEndian32 4) (zipEnding Wide [stored "f" "abc"])
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure (assertEqual "unzip" (Left overlapRefusal) unzipped),
+      runTestM "read as unzip reads, with a Zip64 end record whose size runs a byte into the locator, the archive is a failure, where libarchive's reading reads it" $ do
+        let archive = zipEnding Wide [stored "f" "abc"]
+            recordAt = BS.length (fst (BS.breakSubstring "PK\x06\x06" archive))
+            overrunning = patched (recordAt + signatureSize) (littleEndian64 (zip64RecordRemainder + 1)) archive
+        libarchive <- seekingTreeAs ReadLikeLibarchive overrunning
+        unzipped <- seekingTreeAs ReadLikeUnzip overrunning
+        pure (assertEqual "libarchive" (Right (dir [("f", plain "abc")])) libarchive `andThen` assertEqual "unzip" (Left overlapRefusal) unzipped),
+      runTestM "read as unzip reads, an entry that the directory places in the name or the extra field of the entry before it is a failure" $ do
+        let inner = stored "b" "2"
+            placedAt offset = inner {memberOffset = OffsetWideAt offset}
+            named = stored (localEntry inner) "A"
+            extended = (stored "a" "A") {memberExtra = record unknownRecord (localEntry inner)}
+            inName = zipOf [named, placedAt localHeaderSize]
+            inExtra = zipOf [extended, placedAt (localHeaderSize + BS.length (memberName extended) + extraRecordSize)]
+        nameLibarchive <- seekingTreeAs ReadLikeLibarchive inName
+        nameUnzip <- seekingTreeAs ReadLikeUnzip inName
+        extraLibarchive <- seekingTreeAs ReadLikeLibarchive inExtra
+        extraUnzip <- seekingTreeAs ReadLikeUnzip inExtra
+        pure
+          ( assertEqual "name, libarchive" (Right (dir [(BS.takeWhile (/= 0) (memberName named), plain "A"), ("b", plain "2")])) nameLibarchive
+              `andThen` assertEqual "name, unzip" (Left overlapRefusal) nameUnzip
+              `andThen` assertEqual "extra field, libarchive" (Right (dir [("a", plain "A"), ("b", plain "2")])) extraLibarchive
+              `andThen` assertEqual "extra field, unzip" (Left overlapRefusal) extraUnzip
+          ),
+      runTestM "read as unzip reads, an entry whose data holds the local header of another is a failure, however much longer than the data the first entry's own header is" $ do
+        let inner = stored "b" "2"
+            carrier = (stored (BS.replicate headerPadding 0x78) (localEntry inner)) {memberExtra = record unknownRecord (BS.replicate headerPadding 0)}
+            headerEnd = localHeaderSize + BS.length (memberName carrier) + BS.length (memberExtra carrier)
+            archive = zipOf [carrier, inner {memberOffset = OffsetWideAt headerEnd}]
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Right (dir [(memberName carrier, plain (localEntry inner)), ("b", plain "2")])) libarchive
+              `andThen` assertEqual "unzip" (Left overlapRefusal) unzipped
+          ),
+      runTestM "read as unzip reads, an entry that the directory places in the end record's comment is a failure" $ do
+        let inner = stored "b" "2"
+            members offset = [stored "a" "A", inner {memberOffset = OffsetWideAt offset}]
+            commentAt = BS.length (zipOf (members 0))
+            archive = zipEnding (Annotated (localEntry inner)) (members commentAt)
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Right (dir [("a", plain "A"), ("b", plain "2")])) libarchive
+              `andThen` assertEqual "unzip" (Left overlapRefusal) unzipped
+          ),
+      runTestM "read as unzip reads, an entry that the directory places in the Zip64 end record is a failure" $ do
+        let inner = stored "b" "2"
+            members offset = [stored "a" "A", inner {memberOffset = OffsetWideAt offset}]
+            recordAt = BS.length (zipOf (members 0)) - endRecordSize
+            archive = zipEnding (WideHolding (localEntry inner)) (members (recordAt + zip64RecordSize))
+        libarchive <- seekingTreeAs ReadLikeLibarchive archive
+        unzipped <- seekingTreeAs ReadLikeUnzip archive
+        pure
+          ( assertEqual "libarchive" (Right (dir [("a", plain "A"), ("b", plain "2")])) libarchive
+              `andThen` assertEqual "unzip" (Left overlapRefusal) unzipped
+          ),
+      runTest "a range that ends where another begins does not overlap it, and one that shares a byte does" $
+        let against (begin, size) = isJust (coverAdd (spanOf 4 4) emptyCover >>= coverAdd (spanOf begin size))
+         in assertEqual "accepted" [True, True, True, False, False, False, False] (map against [(0, 4), (8, 4), (5, 0), (0, 5), (7, 5), (5, 1), (0, 20)]),
+      runTest "a cover refuses exactly the ranges that share a byte with one it holds, as a check of every pair does" $
+        if QC.isSuccess everySpanChecked then Pass else Fail (T.pack (QC.output everySpanChecked)),
       runTestM "a central directory that goes wrong is refused in libarchive's words" $ do
         let two = zipOf [stored "a" "1", stored "b" "2"]
             one = zipOf [stored "f" "x"]
@@ -1040,13 +1336,13 @@ testZipReader = do
               [] -> 0
             locals = BS.take (firstCentral one) one
             cutHeader = locals <> "PK\x01\x02" <> BS.replicate 10 0 <> endRecordOf 1 14 (BS.length locals)
-            commentCut = patchedEntry 0 32 (littleEndian16 100) one
+            commentCut = patchedEntry 0 centralCommentLengthField (littleEndian16 100) one
             available = BS.length (BS.drop (firstCentral one) commentCut) - 46
             refusal reason = Left ("cannot get archive member name: " <> reason)
-        misaligned <- seekingTree (patchedEntry 0 32 (littleEndian16 3) two)
+        misaligned <- seekingTree (patchedEntry 0 centralCommentLengthField (littleEndian16 3) two)
         cutAtHeader <- seekingTree cutHeader
         cutAtComment <- seekingTree commentCut
-        misplaced <- seekingTree (patchedEntry 0 42 (littleEndian32 1) one)
+        misplaced <- seekingTree (patchedEntry 0 centralOffsetField (littleEndian32 1) one)
         pure
           ( assertEqual "signature" (refusal "Invalid central directory signature") misaligned
               `andThen` assertEqual "header" (refusal "Truncated ZIP file header") cutAtHeader
@@ -1065,6 +1361,13 @@ testZipReader = do
           )
     ]
   where
+    -- A range, by where it starts and how many bytes it takes, of at most
+    -- eight bytes among forty, so that ranges overlap often, and some take
+    -- no bytes at all.
+    genRange = do
+      begin <- QC.choose (0, 40)
+      size <- QC.choose (0, 8 :: Int)
+      pure (begin, fromIntegral size)
     withScratch name use = do
       tmpBase <- getTemporaryDirectory
       let scratch = tmpBase </> name

@@ -4,6 +4,7 @@
 -- they share one way.
 module Test.Pkgs
   ( testPkgsFetchurl,
+    testPkgsFetchzip,
     testStage0Pe32Chain,
     testMesWindows,
     testTinyccWindows,
@@ -55,7 +56,7 @@ import Nix.Builtins (parseNixPath)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
 import Nix.Eval (MonadEval (..), NixValue (..), evalParsed, mkStr, typeName, unrestrictedPolicy)
 import Nix.Eval.IO (EvalState (..), evalBaseEnv, newEvalStateWith, runEvalIO)
-import Nix.Hash (hashPlaceholder, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, hashPlaceholder, makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Json (Json (..), parseJson)
 import Nix.Parser (parseNix)
@@ -70,6 +71,12 @@ import Text.Read (readMaybe)
 -- ---------------------------------------------------------------------------
 -- Tests: NAR and hash known-answer vectors
 -- ---------------------------------------------------------------------------
+
+-- | Whether a derivation is one of the package set's fetches: what
+-- @builtin:fetchurl@ downloads, or @builtin:fetchzip@ downloads and
+-- unpacks.
+isFetch :: Derivation -> Bool
+isFetch drv = drvBuilder drv `elem` ["builtin:fetchurl", "builtin:fetchzip"]
 
 -- | @pkgs/windows/fetchurl.nix@ evaluated from the checkout.  The
 -- @mirror://@ expansion is what a source derivation records, so a
@@ -105,17 +112,90 @@ testPkgsFetchurl = do
   where
     hash :: Text
     hash = "0d5f60154382fee10b114a1c34e785d8b1f492073ae2d3a6f7b147687b366aa0"
-    -- The gnu set of pkgs/windows/mirrors.nix without its ftp:// host.
-    gnuHosts :: [Text]
-    gnuHosts =
-      [ "https://ftpmirror.gnu.org/",
-        "https://ftp.nluug.nl/pub/gnu/",
-        "https://mirrors.kernel.org/gnu/",
-        "https://mirror.ibcp.fr/pub/gnu/",
-        "https://mirror.dogado.de/gnu/",
-        "https://mirror.tochlab.net/pub/gnu/",
-        "https://ftp.gnu.org/pub/gnu/"
-      ]
+
+-- | The gnu set of pkgs/windows/mirrors.nix without its ftp:// host, in
+-- nixpkgs' order.
+gnuHosts :: [Text]
+gnuHosts =
+  [ "https://ftpmirror.gnu.org/",
+    "https://ftp.nluug.nl/pub/gnu/",
+    "https://mirrors.kernel.org/gnu/",
+    "https://mirror.ibcp.fr/pub/gnu/",
+    "https://mirror.dogado.de/gnu/",
+    "https://mirror.tochlab.net/pub/gnu/",
+    "https://ftp.gnu.org/pub/gnu/"
+  ]
+
+-- | @pkgs/windows/fetchzip.nix@ evaluated from the checkout: the derivation
+-- it makes for @builtin:fetchzip@, the output path nixpkgs' @fetchzip@
+-- gives the same tree, and what it refuses at evaluation.
+testPkgsFetchzip :: IO [Bool]
+testPkgsFetchzip = do
+  putStrLn "pkgs/fetchzip"
+  cwd <- Dir.getCurrentDirectory
+  let fetchzip = "(import " <> nixQuotedPath (cwd </> "pkgs" </> "windows" </> "fetchzip.nix") <> ")"
+      call args = "(" <> fetchzip <> " { " <> args <> " })"
+      url = "url = \"https://example.invalid/pkg.zip\"; "
+      pin = "sha256 = \"" <> hash <> "\"; "
+      attributes args =
+        "let d = "
+          <> call args
+          <> "; in builtins.concatStringsSep \"|\" [ d.builder d.system d.outputHashMode d.outputHashAlgo d.outputHash (toString d.stripRoot) d.name (builtins.concatStringsSep \" \" d.urls) ]"
+      failsWith expected result = case result of
+        Left err
+          | expected `T.isInfixOf` err -> Pass
+          | otherwise -> Fail ("expected an error naming " <> expected <> ", got: " <> err)
+        Right val -> Fail ("expected an eval error, got: " <> T.pack (show val))
+      refused title args expected =
+        runTestM ("fetchzip refuses " <> title) (failsWith expected <$> evalNixIO cwd (call args <> ".name"))
+  treePath <- either (fail . show) pure (makeFixedOutputPath "source" "sha256" NarIngestion (sha256Digest "any tree"))
+  sequence
+    [ runTestIO
+        "a URL and a hash make the derivation builtin:fetchzip runs, a recursive sha256 of the tree, named source, its root stripped"
+        cwd
+        (attributes (url <> pin))
+        (mkStr ("builtin:fetchzip|builtin|recursive|sha256|" <> hash <> "|1|source|https://example.invalid/pkg.zip")),
+      runTestIO
+        "stripRoot false, a name and an ordered list of URLs are carried"
+        cwd
+        (attributes ("urls = [ \"https://a.invalid/x.zip\" \"https://b.invalid/x.zip\" ]; name = \"x-1.0\"; stripRoot = false; " <> pin))
+        (mkStr ("builtin:fetchzip|builtin|recursive|sha256|" <> hash <> "||x-1.0|https://a.invalid/x.zip https://b.invalid/x.zip")),
+      runTestIO
+        "an SRI hash is the output hash as it is, with no algorithm beside it"
+        cwd
+        (attributes (url <> "hash = \"sha256-" <> sri <> "\"; "))
+        (mkStr ("builtin:fetchzip|builtin|recursive||sha256-" <> sri <> "|1|source|https://example.invalid/pkg.zip")),
+      runTestIO
+        "the output path is the one nixpkgs' fetchzip gives a tree of that hash, whatever the URL"
+        cwd
+        ("builtins.unsafeDiscardStringContext (" <> call (url <> "sha256 = \"" <> treeHash <> "\"; ") <> ").outPath")
+        (mkStr (storePathToText defaultStoreDir treePath)),
+      runTestIO
+        "an extension, which nixpkgs passes to its unpack hooks, changes nothing"
+        cwd
+        ("(" <> call (url <> pin <> "extension = \"zip\"; ") <> ").drvPath == " <> call (url <> pin) <> ".drvPath")
+        (VBool True),
+      refused "a URL and a list of URLs together" (url <> "urls = [ \"https://b.invalid/x.zip\" ]; " <> pin) "fetchzip: provide exactly one of url or urls",
+      refused "no URL" pin "fetchzip: provide exactly one of url or urls",
+      runTestIO
+        "a mirror URL expands as fetchurl expands it, to the https hosts in nixpkgs' order"
+        cwd
+        (attributes ("url = \"mirror://gnu/hello/hello.zip\"; " <> pin))
+        (mkStr ("builtin:fetchzip|builtin|recursive|sha256|" <> hash <> "|1|source|" <> T.unwords (map (<> "hello/hello.zip") gnuHosts))),
+      refused "an unknown mirror site, naming the URL" ("url = \"mirror://nope/x\"; " <> pin) "fetchzip: unknown mirror site 'nope' in 'mirror://nope/x'",
+      refused "a mirror URL with no path" ("url = \"mirror://gnu\"; " <> pin) "fetchzip: malformed mirror URL 'mirror://gnu'",
+      refused "an ftp URL, which the HTTP client behind it cannot read" ("url = \"ftp://example.invalid/pkg.zip\"; " <> pin) "fetchzip: url must be an http or https URL without ASCII whitespace",
+      refused "a URL with whitespace in it" ("url = \"https://example.invalid/a b.zip\"; " <> pin) "fetchzip: url must be an http or https URL without ASCII whitespace",
+      refused "a stripRoot that is no boolean, as nixpkgs' conditional on it does" (url <> pin <> "stripRoot = \"true\"; ") "fetchzip: stripRoot must be a boolean",
+      refused "both a sha256 and a hash" (url <> pin <> "hash = \"sha256-" <> sri <> "\"; ") "fetchzip: provide exactly one of sha256 or hash",
+      refused "neither a sha256 nor a hash" url "fetchzip: provide exactly one of sha256 or hash"
+    ]
+  where
+    hash :: Text
+    hash = "0d5f60154382fee10b114a1c34e785d8b1f492073ae2d3a6f7b147687b366aa0"
+    -- The same digest as an SRI hash.
+    sri = "DV9gFUOC/uELEUocNOeF2LH0kgc64tOm97FHaHs2aqA="
+    treeHash = bytesToHexText (sha256Digest "any tree")
 
 -- | @pkgs/windows@'s stage0-pe32 chain, read back as the build driver reads
 -- it: every derivation reachable from the seed, the ten links and
@@ -487,7 +567,6 @@ testMesWindows = do
           fixedHashOf drv = [(doHashAlgo o, doHash o) | o <- drvOutputs drv, doName o == "out"]
           inputsOf drv = mapMaybe ((`Map.lookup` full) . storePathToText defaultStoreDir) (Map.keys (drvInputDrvs drv))
           scriptOf drv = listToMaybe [variableOf "text" input | input <- inputsOf drv, nameOf input == nameOf drv <> "-builder"]
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -645,7 +724,6 @@ testTinyccWindows = do
             path <- listToMaybe (reverse (drvArgs drv))
             writer <- Map.lookup (bytesText path) byOut
             pure (variableOf "text" writer)
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -899,7 +977,6 @@ testGnumakeWindows = do
           builtBy attr = Map.lookup attr rootOf >>= (`Map.lookup` full)
           inputsOf drv = mapMaybe ((`Map.lookup` full) . storePathToText defaultStoreDir) (Map.keys (drvInputDrvs drv))
           scriptOf drv = listToMaybe [variableOf "text" input | input <- inputsOf drv, nameOf input == nameOf drv <> "-builder"]
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -1001,7 +1078,6 @@ testBusyboxWindows = do
           builtBy attr = Map.lookup attr rootOf >>= (`Map.lookup` full)
           inputsOf drv = mapMaybe ((`Map.lookup` full) . storePathToText defaultStoreDir) (Map.keys (drvInputDrvs drv))
           scriptOf drv = listToMaybe [variableOf "text" input | input <- inputsOf drv, nameOf input == nameOf drv <> "-builder"]
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -1159,7 +1235,6 @@ testSeedStdenvWindows = do
     Right (tools, seed) -> do
       let added = Map.elems (Map.difference seed tools)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           leavesOf = filter (Map.null . drvInputDrvs)
           addedLeaves = leavesOf added
@@ -1273,7 +1348,6 @@ testBinutilsWindows = do
       let added = Map.elems (Map.difference full stdenvGraph)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -1390,7 +1464,6 @@ testGccCoreWindows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -1753,7 +1826,6 @@ testGcc46CxxWindows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -1939,7 +2011,6 @@ testGcc10Windows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -2129,7 +2200,6 @@ testMingwW64LatestWindows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -2274,7 +2344,6 @@ testGccLatestWindows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -2465,7 +2534,6 @@ testBinutilsX8664Windows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -2605,7 +2673,6 @@ testGccCoreX8664Windows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
           derivationAt root = Map.lookup root rootOf >>= (`Map.lookup` full)
@@ -2783,7 +2850,6 @@ testMingwW64CrtX8664Windows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
           derivationAt root = Map.lookup root rootOf >>= (`Map.lookup` full)
@@ -2910,7 +2976,6 @@ testGccX8664Windows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
           derivationAt root = Map.lookup root rootOf >>= (`Map.lookup` full)
@@ -3094,7 +3159,6 @@ testBinutilsNativeX8664Windows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
           derivationAt root = Map.lookup root rootOf >>= (`Map.lookup` full)
@@ -3243,7 +3307,6 @@ testGccNativeX8664Windows = do
       let added = Map.elems (Map.difference full before)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
           -- A unified diff's new file names, and the lines it adds and
@@ -3497,7 +3560,6 @@ testStdenvWindows = do
       let added = Map.elems (Map.difference built tools)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -3663,7 +3725,6 @@ testBashWindows = do
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
           wordsOf name = maybe [] (T.words . variableOf name)
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           derivationAt root = Map.lookup root rootOf >>= (`Map.lookup` full)
@@ -3801,7 +3862,6 @@ testRustWindows = do
       let added = Map.elems (Map.difference built tools)
           nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
           variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
-          isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           addedLeaves = filter (Map.null . drvInputDrvs) added
           wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
@@ -4092,8 +4152,7 @@ testWindowsSources = do
   case outcome of
     Left err -> sequence [runTest lists (Fail err)]
     Right (listed, ladder, closure) -> do
-      let isFetch drv = drvBuilder drv == "builtin:fetchurl"
-          isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
+      let isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           fetches = Map.filter isFetch closure
           nameOf path = maybe path (maybe path bytesText . Map.lookup "name" . drvEnv) (Map.lookup path closure)
       sequence

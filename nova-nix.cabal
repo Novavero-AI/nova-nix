@@ -127,6 +127,7 @@ library
     Nix.Builder.BuildUser
     Nix.Builder.Buildenv
     Nix.Builder.Cores
+    Nix.Builder.Fetchzip
     Nix.Builder.Log
     Nix.Builder.Sandbox
     Nix.Builder.Sandbox.Spawn
@@ -148,9 +149,11 @@ library
     Nix.Daemon.StoreChoice
     Nix.Daemon.Wire
     Nix.Environment
+    Nix.ErrorText
     Nix.ExperimentalFeature
     Nix.Fetch.Archive
     Nix.Fetch.Attrs
+    Nix.Fetch.Cover
     Nix.Fetch.Download
     Nix.Fetch.Input
     Nix.Fetch.Tar
@@ -424,6 +427,7 @@ test-suite nova-nix-test
     Test.Eval
     Test.Exceptions
     Test.Fetch
+    Test.Fetchzip
     Test.Harness
     Test.Key
     Test.Parser
