@@ -68,7 +68,7 @@ import Nix.Eval.CStats (CRoot (..), countSites, renderCensus, takeCensus, valueR
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), SessionSettings (..), SessionStore (..), allowEvalPath, evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, runEvalIOTraced, sourceCopies, withEvalSession)
-import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
+import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules, pathsRestricted)
 import Nix.Eval.Print (printAmbiguous)
 import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
@@ -417,7 +417,7 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
   logger <- cliLogger
   withEvalSession (SessionSettings policy searchPath storeDir baseDir regions store logger) $ \st0 -> do
     let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config}
-    allowSearchPathRoots st
+    allowSearchPathRoots policy st
     action st
   where
     -- A relative root resolves against the working directory, as
@@ -431,10 +431,18 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
     -- root with no UTF-8 reading allows nothing: allowed paths are text,
     -- so no read can name it, and a lossy spelling would allow a
     -- different path.
-    allowSearchPathRoots st = do
+    --
+    -- Under restricted evaluation every root is then looked at once, as
+    -- upstream resolves each entry as it allows it (EvalState's
+    -- constructor, eval.cc), so one that is not there is warned of
+    -- whether or not a lookup reaches it.
+    allowSearchPathRoots policy st = do
       rootBytes <- searchPathRoots (evalSearchPath st)
-      roots <- mapM rootSpellings (mapMaybe textRoot (filter (not . isNixPathPseudoUrl) rootBytes))
+      let local = filter (not . isNixPathPseudoUrl) rootBytes
+      roots <- mapM rootSpellings (mapMaybe textRoot local)
       mapM_ (allowEvalPath st) (concat roots)
+      when (pathsRestricted policy) $
+        void (runEvalIOTraced st (mapM_ searchPathEntryExists local))
     textRoot = either (const Nothing) Just . TE.decodeUtf8'
     rootSpellings root = do
       given <- makeAbsolute (T.unpack (qualifyPathText storeDir root))

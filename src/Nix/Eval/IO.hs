@@ -112,7 +112,7 @@ import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
 import Nix.Fetch.Download (DownloadSource (..), downloadBytes, downloadFile, isZipDownload, withUrlBody)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, sha256Digest)
-import Nix.HostPath (hostPathBytes)
+import Nix.HostPath (hostPathBytes, hostPathFromBytes)
 import Nix.Http (FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
@@ -254,6 +254,9 @@ data EvalState = EvalState
     -- which do not change while a path is valid.  A failed answer is not
     -- kept, so the next read asks again.
     esStoreReferences :: !(IORef (Map SP.StorePath (Set SP.StorePath))),
+    -- | Whether each search path entry looked below names something
+    -- ('searchPathEntryExists'), by the entry's bytes.
+    esSearchPathEntries :: !(IORef (Map BS.ByteString Bool)),
     -- | The store paths of the writes a fetcher made, which upstream's
     -- fetchers add to the store in any mode, so a read-only session
     -- reads them where it refuses what evaluation computed.
@@ -409,6 +412,7 @@ newEvalStateWith logger policy searchPaths store storeDir baseDir = do
   srcCache <- newIORef Map.empty
   storeWriteCache <- newIORef Map.empty
   storeReferenceCache <- newIORef Map.empty
+  searchPathEntries <- newIORef Map.empty
   fetched <- newIORef Set.empty
   allowedPaths <- newIORef noAllowedPaths
   added <- newIORef Set.empty
@@ -425,6 +429,7 @@ newEvalStateWith logger policy searchPaths store storeDir baseDir = do
         esSourcePathCache = srcCache,
         esStoreWriteCache = storeWriteCache,
         esStoreReferences = storeReferenceCache,
+        esSearchPathEntries = searchPathEntries,
         esFetched = fetched,
         esBaseDir = baseDir,
         esStoreDir = storeDir,
@@ -600,6 +605,29 @@ instance MonadEval EvalIO where
     if allowed
       then readerText (existenceResolution query) path >>= evalStoreTextPath >>= wrapIO . existsAs query
       else pure False
+
+  searchPathEntryExists path = do
+    st <- EvalIO ask
+    known <- EvalIO (liftIO (readIORef (esSearchPathEntries st)))
+    case Map.lookup path known of
+      Just present -> pure present
+      Nothing -> do
+        -- The entry itself is refused unless the policy allows it, there
+        -- or not, as upstream's checkAccess refuses it, and nothing is
+        -- kept.  Its bytes are checked through their UTF-8 reading, U+FFFD
+        -- where they have none, which no allowed path holds, so an entry
+        -- with no UTF-8 reading below an allowed root is allowed.
+        let canonical = canonPathValue (bytesToTextLossy path)
+        accessPathDirect canonical
+        present <- case TE.decodeUtf8' path of
+          Right _ -> do
+            reachable <- pathAllowed ResolveFull canonical
+            if reachable then readerText ResolveFull canonical >>= evalStoreTextPath >>= wrapIO . Dir.doesPathExist else pure False
+          Left _ -> maybe (pure False) (wrapIO . OsDir.doesPathExist) (hostPathFromBytes path)
+        unless present $
+          warnMessage ("Nix search path entry '" <> bytesToTextLossy path <> "' does not exist, ignoring")
+        EvalIO (liftIO (modifyIORef' (esSearchPathEntries st) (Map.insert path present)))
+        pure present
 
   listDirectory path = do
     accessPath path
