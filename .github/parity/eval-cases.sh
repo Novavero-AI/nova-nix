@@ -630,6 +630,18 @@ check "a derivation in full once, then repeated" 'let d = derivation { name = "x
 check "the contexts of the strings it writes" 'let d = derivation { name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; }; in builtins.getContext (builtins.toXML { s = "${d}"; inherit d; })'
 echo
 
+echo "== what __contentAddressed and __impure ask for =="
+caDrv='derivation { name = "d"; system = "x86_64-linux"; builder = "/bin/sh"; '
+refused "__contentAddressed set to true needs ca-derivations" "($caDrv __contentAddressed = true; }).drvPath"
+refused "__impure set to true needs impure-derivations" "($caDrv __impure = true; }).drvPath"
+refused "__contentAddressed is read as a Boolean" "($caDrv __contentAddressed = 1; }).drvPath"
+# 2.32.0 reads both at their keys and leaves them out of the environment;
+# earlier releases pass a false one through as an empty entry.
+if upstreamAtLeast 2.32.0; then
+  check "__contentAddressed and __impure set to false are left out" "($caDrv __contentAddressed = false; __impure = false; }).drvPath"
+fi
+echo
+
 echo "== what makes a derivation fixed-output, and what its hash reads as =="
 # An outputHash makes a derivation fixed-output whatever it holds; an empty
 # one is the all-zero hash of outputHashAlgo's algorithm, with a warning.

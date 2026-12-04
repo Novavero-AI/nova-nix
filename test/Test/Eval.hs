@@ -4349,6 +4349,7 @@ testDerivationFields = do
       fails label source expected = runTest label (assertEvalError label source expected)
       depOut = "/nix/store/simq0c07kvm2wyvasl0k1f619wishj4y-d"
       depDrv = "wwk71dy0w17kn5spjd8hbsrk6520xs11-d.drv"
+      disabled feature = "experimental Nix feature '" <> feature <> "' is disabled; add '--extra-experimental-features " <> feature <> "' to enable it"
   sequence
     [ fails "a name that is not a string is refused" (drvWith ("name = 1; " <> plain)) "expected a string but found an integer: 1",
       fails "a name with an output's context names it" (withDep (drvWith ("name = \"x${d}\"; " <> plain))) ("the string 'x" <> depOut <> "' is not allowed to refer to a store path (such as '/nix/store/" <> depDrv <> "^out')"),
@@ -4360,6 +4361,18 @@ testDerivationFields = do
       fails "an empty builder is refused as absent" (drvWith "name = \"a\"; system = \"x\"; builder = \"\";") "required attribute 'builder' missing",
       fails "an empty system is refused as absent" (drvWith "name = \"a\"; system = \"\"; builder = \"/bin/sh\";") "required attribute 'system' missing",
       fails "the builder is checked before the system" (drvWith "name = \"a\";") "required attribute 'builder' missing",
+      -- __contentAddressed and __impure ask for kinds of derivation behind
+      -- experimental features nova-nix does not have: true is refused, and
+      -- false is read and left out of the environment, as upstream 2.32.0
+      -- and later leave it (derivationStrictInternal in primops.cc).
+      fails "__contentAddressed set to true needs ca-derivations" (drvWith ("name = \"d\"; " <> plain <> " __contentAddressed = true;")) (disabled "ca-derivations"),
+      fails "__impure set to true needs impure-derivations" (drvWith ("name = \"d\"; " <> plain <> " __impure = true;")) (disabled "impure-derivations"),
+      fails "__contentAddressed is read as a Boolean" (drvWith ("name = \"d\"; " <> plain <> " __contentAddressed = 1;")) "expected a Boolean but found an integer: 1",
+      runTest "__contentAddressed and __impure set to false leave the derivation as it is without them" $
+        assertEval
+          "ca-impure-false"
+          (drvWith ("name = \"d\"; " <> plain <> " __contentAddressed = false; __impure = false;") <> " == " <> drvWith ("name = \"d\"; " <> plain))
+          (VBool True),
       -- Upstream forces every attribute in name order, reading args, the
       -- builder, the system and the outputs at their keys, and looks for
       -- the builder and the system only after that pass
