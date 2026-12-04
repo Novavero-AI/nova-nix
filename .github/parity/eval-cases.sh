@@ -716,6 +716,10 @@ if upstreamAtLeast 2.34.0; then
   refused "a second version with context" "builtins.compareVersions \"1\" ($withContext)"
   refused "a regex with a derivation output's context" "builtins.match \"\${$toFileDrv}\" \"a\""
   refused "a regex with a derivation's whole context" "builtins.match $toFileDrv.drvPath \"a\""
+  refused "a convertHash attribute with context" "builtins.convertHash { hash = ($withContext); toHashFormat = \"base16\"; }"
+  refused "convertHash's hashAlgo with context, under its line" "builtins.convertHash { hash = \"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"; hashAlgo = ($withContext); toHashFormat = \"base16\"; }" "attribute 'hashAlgo'"
+  refused "convertHash's toHashFormat with context, under its line" "builtins.convertHash { hash = \"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"; toHashFormat = ($withContext); }" "attribute 'toHashFormat'"
+  refused "a builtins.path sha256 with context" "builtins.path { path = ./data.txt; sha256 = ($withContext); }"
 fi
 check "split gives back a string its regex does not match, context and all" "builtins.hasContext (builtins.head (builtins.split \"x\" ($withContext)))"
 check "the pieces of a string split matches carry no context" "builtins.toJSON (builtins.map builtins.hasContext (builtins.filter builtins.isString (builtins.split \"a\" ($withContext))))"

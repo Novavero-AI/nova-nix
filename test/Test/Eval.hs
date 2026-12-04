@@ -6692,6 +6692,8 @@ testUpstreamConformance = do
       emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       emptySri = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
       unknownSha3 = "unknown hash algorithm 'sha3', expect 'md5', 'sha1', 'sha256', or 'sha512'"
+      withContext = "(builtins.appendContext \"a\" { \"/nix/store/00000000000000000000000000000000-a\" = { path = true; }; })"
+      contextRefusal = "the string 'a' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')"
       badBase16 = T.replicate 63 "0" <> "g"
       badNix32 = T.replicate 51 "0" <> "e"
       -- 52 nix32 digits hold 260 bits, four more than a SHA-256 digest,
@@ -6781,6 +6783,34 @@ testUpstreamConformance = do
           "convertHash-no-type"
           ("builtins.convertHash { hash = \"" <> emptySha256 <> "\"; toHashFormat = \"nix32\"; }")
           ("hash '" <> emptySha256 <> "' does not include a type, nor is the type otherwise known from context"),
+      -- convertHash reads its attributes and builtins.path its sha256 with
+      -- forceStringNoCtx (primops.cc): a string with context is refused,
+      -- naming its first element, and a value that is not a string is
+      -- refused as forceString refuses it.
+      runTest "a convertHash attribute with context is refused" $
+        assertEvalError
+          "convertHash-context"
+          ("builtins.convertHash { hash = " <> withContext <> "; toHashFormat = \"base16\"; }")
+          contextRefusal,
+      runTest "convertHash's hashAlgo and toHashFormat with context are refused" $
+        assertEvalError
+          "convertHash-hashAlgo-context"
+          ("builtins.convertHash { hash = \"" <> emptySri <> "\"; hashAlgo = " <> withContext <> "; toHashFormat = \"base16\"; }")
+          contextRefusal
+          `andThen` assertEvalError
+            "convertHash-toHashFormat-context"
+            ("builtins.convertHash { hash = \"" <> emptySri <> "\"; toHashFormat = " <> withContext <> "; }")
+            contextRefusal,
+      runTest "a convertHash attribute that is not a string is refused in upstream's words" $
+        assertEvalError
+          "convertHash-not-string"
+          "builtins.convertHash { hash = 1; toHashFormat = \"base16\"; }"
+          "expected a string but found an integer: 1",
+      runTest "a builtins.path sha256 with context is refused" $
+        assertEvalError
+          "path-sha256-context"
+          ("builtins.path { path = ./.; sha256 = " <> withContext <> "; }")
+          contextRefusal,
       -- SRI digests get the same decoded-length check as every other
       -- spelling (upstream checks SRI too), at all three decode sites:
       -- convertHash, fixed-output outputHash, and the fetch/path pins.
