@@ -241,8 +241,16 @@ jobs:
             echo "\`\`\`"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "== the source the build gets holds:"
-          "$RUNNER_TEMP/bin/nova-nix.exe" eval --expr 'builtins.attrNames (builtins.readDir (import ./default.nix).src)'
+          # eval writes nothing to the store unless told to, and the source
+          # is copied there by builtins.path.
+          entries=$("$RUNNER_TEMP/bin/nova-nix.exe" eval --read-write-mode --expr 'builtins.attrNames (builtins.readDir (import ./default.nix).src)' | tr -d '\r')
+          echo "== the source the build gets holds: $entries"
+          case $entries in
+            *'".git"'*)
+              echo "::error::the source holds the project's .git, which the filter should have left out"
+              exit 1
+              ;;
+          esac
 
       # build prints the out path as its last stdout line, and the builders'
       # output on stderr as it comes.  The path is Windows' own, which a
