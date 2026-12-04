@@ -250,6 +250,10 @@ data EvalState = EvalState
     -- only @builtins.toFile@: an unrecorded write reaches @drvInputSrcs@
     -- as an unregistered path and fails the build that names it.
     esStoreWriteCache :: !(IORef (Map Text ([SP.StorePath], SP.StoreWriteMode))),
+    -- | The references the store answered for a path ('storeReferences'),
+    -- which do not change while a path is valid.  A failed answer is not
+    -- kept, so the next read asks again.
+    esStoreReferences :: !(IORef (Map SP.StorePath (Set SP.StorePath))),
     -- | The store paths of the writes a fetcher made, which upstream's
     -- fetchers add to the store in any mode, so a read-only session
     -- reads them where it refuses what evaluation computed.
@@ -404,6 +408,7 @@ newEvalStateWith logger policy searchPaths store storeDir baseDir = do
   drvClosure <- newIORef Map.empty
   srcCache <- newIORef Map.empty
   storeWriteCache <- newIORef Map.empty
+  storeReferenceCache <- newIORef Map.empty
   fetched <- newIORef Set.empty
   allowedPaths <- newIORef noAllowedPaths
   added <- newIORef Set.empty
@@ -419,6 +424,7 @@ newEvalStateWith logger policy searchPaths store storeDir baseDir = do
         esDrvClosure = drvClosure,
         esSourcePathCache = srcCache,
         esStoreWriteCache = storeWriteCache,
+        esStoreReferences = storeReferenceCache,
         esFetched = fetched,
         esBaseDir = baseDir,
         esStoreDir = storeDir,
@@ -691,6 +697,25 @@ instance MonadEval EvalIO where
     ref <- asks esStoreWriteCache
     writes <- liftIO (readIORef ref)
     pure (fst <$> Map.lookup (canonicalStorePathText sp) writes)
+
+  storeReferences sp =
+    lookupSessionReferences sp >>= \case
+      Just refs -> pure (Set.fromList refs)
+      Nothing -> do
+        st <- EvalIO ask
+        known <- EvalIO (liftIO (readIORef (esStoreReferences st)))
+        case Map.lookup sp known of
+          Just refs -> pure refs
+          Nothing -> do
+            -- Any failure of the store's answer is none, as upstream's
+            -- readFile catches every error its queryPathInfo raises.
+            answer <- EvalIO (liftIO (tryJust synchronous (sqReferences (snd (sessionQueries (esStore st))) sp)))
+            case answer of
+              Right (Right found) -> found <$ EvalIO (liftIO (modifyIORef' (esStoreReferences st) (Map.insert sp found)))
+              _ -> pure Set.empty
+    where
+      synchronous :: SomeException -> Maybe SomeException
+      synchronous err = maybe (Just err) (const Nothing) (fromException err :: Maybe SomeAsyncException)
 
   -- The store is asked about each path the session cannot answer itself:
   -- what evaluation fetched, or made in a read-write session, needs no
