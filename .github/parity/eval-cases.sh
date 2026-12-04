@@ -342,6 +342,14 @@ if ! upstreamAtLeast 2.26.0; then
 fi
 echo
 
+echo "== what a copy to the store refuses =="
+# copyPathToStore in eval.cc refuses a name ending in .drv before it
+# reads the path, so the file need not exist.
+# The ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+refused "a path whose name ends in .drv" '"${./x.drv}"'
+echo
+
 echo "== what a path inside a store path coerces to =="
 # A path value is copied to the store under its base name wherever it is
 # (copyPathToStore in eval.cc): one inside a store path too, and a store path

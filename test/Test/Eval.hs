@@ -5788,6 +5788,14 @@ testBatchB = do
           assertEqual "different" (VBool False) val,
       runTest "placeholder type error" $
         assertEvalFail "placeholder-err" "builtins.placeholder 42",
+      -- A path named as a derivation is refused wherever a path is copied
+      -- to the store, before anything is read (copyPathToStore in eval.cc).
+      runTest "a path whose name ends in .drv is not copied to the store" $
+        assertEvalError "drv-name-interpolated" "\"${./x.drv}\"" "file names are not allowed to end in '.drv'"
+          `andThen` assertEvalError
+            "drv-name-argument"
+            "(derivation { name = \"e\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; src = ./x.drv; }).drvPath"
+            "file names are not allowed to end in '.drv'",
       -- storePath returns a STRING marked already-in-store (SCPlain context),
       -- not a bare path - the marker is what stops a later coercion re-NARing it.
       runTest "storePath returns an in-store string" $
