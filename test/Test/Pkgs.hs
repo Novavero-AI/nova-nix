@@ -3435,14 +3435,14 @@ testGccNativeX8664Windows = do
         ++ concat [[name, name <> "-builder"] | name <- ["gcc-native-x86_64-hello-c", "gcc-native-x86_64-hello-cxx", "gcc-native-x86_64-stamps"]]
 
 -- | @pkgs\/windows@'s stdenv, read back as the build driver reads it:
--- what its wrappers and @test\/data\/stdenv.nix@'s checks, GNU Hello and
--- the set's other five packages built with it and flags, add to the
+-- what its wrappers and @test\/data\/stdenv.nix@'s checks, GNU Hello, the
+-- set's other five packages built with it, flags and prng, add to the
 -- closure of the tools it is made of, busybox-w32, GNU make, the seed
 -- stdenv's applets and the native x86_64 binutils and GCC.
 -- The leaves it adds are the archives of Hello, sed and zlib, every
 -- derivation but those fetches is x86_64-windows, and it reads no input
 -- source but the stdenv's own files, the packages' source directories,
--- the flags check's sources and what evaluation writes as text.  Its
+-- the flags and prng checks' sources and what evaluation writes as text.  Its
 -- builds run its own @setup.sh@, which runs the seed stdenv's and then
 -- the fixup phase, with the applets, GNU make and the wrappers on @PATH@ and
 -- neither toolchain's bin directory, whose programs GNU make would run
@@ -3483,7 +3483,7 @@ testStdenvWindows = do
           let rootOf = Map.fromList (zip roots (T.words (bytesText bytes)))
               closureOf attrs = sessionClosure (mapMaybe (`Map.lookup` rootOf) attrs)
           tools <- closureOf toolRoots
-          built <- closureOf ([wrappersRoot, helloRoot, flagsRoot] ++ packageRoots)
+          built <- closureOf ([wrappersRoot, helloRoot, flagsRoot, prngRoot] ++ packageRoots)
           full <- sessionClosure (Map.elems rootOf)
           pure (rootOf, tools, built, full)
         other -> throwEvalError ("expected the drvPaths as one string, got " <> typeName other)
@@ -3530,10 +3530,10 @@ testStdenvWindows = do
           -- Two scripts named setup.sh, the stdenv's and the seed
           -- stdenv's it runs, and the source directories of libgreet,
           -- zdemo and greeter.
-          runTest "it reads no input source but what evaluation writes as text, the stdenv's own files, the packages' source directories and the flags check's sources" $
+          runTest "it reads no input source but what evaluation writes as text, the stdenv's own files, the packages' source directories and the flags and prng checks' sources" $
             assertEqual
               "input sources not written as text"
-              (sort ["cc-wrapper.sh", "config.site", "ld-wrapper.sh", "link.specs", "setup.sh", "setup.sh", "src", "src", "src", "stdenv-flags", "windres-wrapper.sh", "wrap.sh"])
+              (sort ["cc-wrapper.sh", "config.site", "ld-wrapper.sh", "link.specs", "setup.sh", "setup.sh", "src", "src", "src", "stdenv-flags", "stdenv-prng", "windres-wrapper.sh", "wrap.sh"])
               (sort (map spName (nub [path | drv <- added, path <- drvInputSrcs drv, not (wroteAsText path)]))),
           runTest "hello built with it runs its own setup.sh under busybox's sh, which runs the seed stdenv's, with a config.site that is not the seed stdenv's" $
             assertEqual
@@ -3579,7 +3579,7 @@ testStdenvWindows = do
         ]
   where
     instantiates :: Text
-    instantiates = "the stdenv and its checks instantiate, adding eleven to the closure of their tools"
+    instantiates = "the stdenv and its checks instantiate, adding twelve to the closure of their tools"
     target :: Text
     target = "x86_64-w64-mingw32"
     busyboxRoot :: Text
@@ -3600,17 +3600,19 @@ testStdenvWindows = do
     helloRoot = "checks.hello"
     flagsRoot :: Text
     flagsRoot = "checks.flags"
+    prngRoot :: Text
+    prngRoot = "checks.prng"
     seedHelloRoot :: Text
     seedHelloRoot = "seedChecks.hello"
     roots :: [Text]
-    roots = toolRoots ++ [wrappersRoot, helloRoot, flagsRoot, seedHelloRoot] ++ packageRoots
+    roots = toolRoots ++ [wrappersRoot, helloRoot, flagsRoot, prngRoot, seedHelloRoot] ++ packageRoots
     -- The set's other five packages, built with the stdenv.
     packageRoots :: [Text]
     packageRoots = ["checks.sed", "checks.zlib", "checks.libgreet", "checks.zdemo", "checks.greeter"]
     archives :: [Text]
     archives = ["hello-2.12.3.tar.gz", "sed-4.10.tar.xz", "zlib-1.3.2.tar.gz"]
     addedNames :: [Text]
-    addedNames = archives ++ ["gcc-wrapper-16.2.0", "hello", "stdenv-flags", "sed", "zlib", "libgreet", "zdemo", "greeter"]
+    addedNames = archives ++ ["gcc-wrapper-16.2.0", "hello", "stdenv-flags", "stdenv-prng", "sed", "zlib", "libgreet", "zdemo", "greeter"]
 
 -- | @pkgs\/windows@' bash, read back as the build driver reads it: what
 -- it and @test\/data\/bash.nix@'s checks add to the closure of the

@@ -6,7 +6,8 @@
 # with that stdenv, and with each other where one is another's
 # buildInputs.  flags has the stdenv's commands build the programs of
 # stdenv-flags and writes what flags.sh there says, which CI compares
-# with stdenv-flags-answer.txt.
+# with stdenv-flags-answer.txt.  prng installs a program that imports
+# bcryptprimitives.dll, which Windows provides and no input does.
 let
   pkgs = import ../../pkgs/windows;
 
@@ -37,5 +38,19 @@ in
     compilers = "${pkgs.gcc-native-x86_64}/bin";
     buildPhase = "sh ./flags.sh";
     installPhase = ''cp flags.txt "$out"'';
+  };
+
+  # The fixup phase fails a build whose program imports a DLL that is
+  # neither a system one nor in a declared input, so this builds only
+  # while bcryptprimitives.dll counts as Windows' own.
+  prng = building.mkDerivation {
+    name = "stdenv-prng";
+    src = ./stdenv-prng;
+    dontConfigure = true;
+    buildPhase = "gcc -o prng.exe prng.c -lbcryptprimitives";
+    installPhase = ''
+      mkdir -p "$prefix/bin"
+      cp prng.exe "$prefix/bin"
+    '';
   };
 }
