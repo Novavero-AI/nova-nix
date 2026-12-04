@@ -38,6 +38,14 @@
 -- the store directory, the NAR hash is spelled in nix-base32, @narSize@
 -- is never NULL, and @Refs@ has neither upstream's delete actions nor its
 -- trigger, since this module removes a path's edges itself.
+--
+-- A row names its path under the directory the store was opened at when
+-- the path was registered, so a store opened at a directory with none of
+-- its rows under it finds none of them: every lookup misses, and the paths
+-- and outputs in it name the old directory besides.  Both opens refuse
+-- such a store ('foreignStoreDir').  A store with a row under the
+-- directory it is opened at opens, as one that was moved and then built
+-- into at its new directory does.
 module Nix.Store.DB
   ( -- * Database handle
     StoreDB,
@@ -53,6 +61,8 @@ module Nix.Store.DB
     openStoreDB,
     openStoreDBReadOnly,
     storeTablesExist,
+    foreignStoreDir,
+    storeRowRange,
     closeStoreDB,
     createStoreDirectories,
 
@@ -81,7 +91,7 @@ module Nix.Store.DB
 where
 
 import Control.Exception (IOException, bracketOnError, throwIO, try)
-import Control.Monad (unless, when)
+import Control.Monad (guard, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
@@ -113,7 +123,7 @@ import Nix.Daemon.Protocol (ContentAddress, Signature, parseContentAddress, pars
 import Nix.Derivation (DerivationOutput (..), drvExtension, drvOutputs, fromATerm)
 import Nix.Store.Access (checkStateDirectory, createStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, spName, storePathHashLen, storePathToFilePath, storePathToText)
-import System.FilePath ((</>))
+import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
 
 -- ---------------------------------------------------------------------------
 -- Named constants
@@ -267,7 +277,9 @@ createReferenceIndexSQL = "CREATE INDEX IF NOT EXISTS IndexReference ON Refs(ref
 -- ('createStoreDirectories') and the database tables if they don't
 -- exist.  Enables WAL mode for concurrency and foreign-key enforcement
 -- for referential integrity.  A statement that fails closes the
--- connection it ran on.
+-- connection it ran on.  A database that holds rows, none of them under
+-- the directory given ('storeRowRange'), is refused with an 'IOError'
+-- before anything is written to it.
 openStoreDB :: StoreDir -> IO StoreDB
 openStoreDB dir = do
   createStoreDirectories dir
@@ -298,13 +310,18 @@ configureDB dir conn = do
   -- deletion, garbage collection) would leave dangling Refs edges that
   -- closure JOINs silently under-report.
   execute_ conn "PRAGMA foreign_keys=ON"
+  -- Before any table statement and the migration, so that a refused open
+  -- writes nothing: the migration lists a derivation's outputs from its
+  -- file at the path its row holds, and a store opened away from its files
+  -- would be given none, and keep none once used where it was made.
+  refuseForeignStore db
   execute_ conn (fromString createValidPathsSQL)
   execute_ conn (fromString createRefsSQL)
   execute_ conn createReferenceIndexSQL
-  let db = StoreDB {sdbDir = dir, sdbConn = conn}
   migrateSchema db
   pure db
   where
+    db = StoreDB {sdbDir = dir, sdbConn = conn}
     fromString = Query . T.pack
 
 -- | Add what a database an earlier nova-nix made lacks: the trust columns,
@@ -376,11 +393,16 @@ waitWhileBusy conn = execute_ conn "PRAGMA busy_timeout=3600000"
 -- (@LocalStore::openDB@ in local-store.cc).  Before the database is
 -- opened, on Windows the directories on the way to it are checked as
 -- 'checkStateDirectory' checks them, and a store another account could
--- change is refused.
+-- change is refused.  So is a database that holds rows, none of them under
+-- the directory given ('storeRowRange'), with an 'IOError'.
 openStoreDBReadOnly :: StoreDir -> IO StoreDB
 openStoreDBReadOnly dir = do
   checkStateDirectory (unStoreDir dir </> metaDirName)
-  bracketOnError opened close (\conn -> StoreDB dir conn <$ waitWhileBusy conn)
+  bracketOnError opened close $ \conn -> do
+    waitWhileBusy conn
+    let db = StoreDB dir conn
+    refuseForeignStore db
+    pure db
   where
     dbPath = unStoreDir dir </> metaDirName </> dbFileName
     opened = Connection <$> SQLite3.open2 (T.pack dbPath) [SQLite3.SQLOpenReadOnly] SQLite3.SQLVFSDefault <*> newIORef 0
@@ -390,6 +412,71 @@ openStoreDBReadOnly dir = do
 -- the first time, holds none of them yet.
 storeTablesExist :: StoreDB -> IO Bool
 storeTablesExist db = (storeTables `Set.isSubsetOf`) <$> databaseTables (sdbConn db)
+
+-- | The directory a ValidPaths row was recorded under, when it is not the
+-- one given.  A row is under a directory when it is that directory joined
+-- to the row's own file name, as 'registerPaths' writes a row and the
+-- queries build the text they look one up by, so a row spelled any other
+-- way is not, and its directory is the row's own.
+foreignStoreDir :: StoreDir -> Text -> Maybe StoreDir
+foreignStoreDir dir row
+  | T.pack (unStoreDir dir </> takeFileName rowPath) == row = Nothing
+  | otherwise = Just (StoreDir (takeDirectory rowPath))
+  where
+    rowPath = T.unpack row
+
+-- | The range of ValidPaths row text that lies under a store directory: the
+-- rows from the first component up to, and excluding, the second.  The
+-- first is the directory with the separator that joins it to a name, as
+-- the join spells it, so a trailing separator or a drive root is spelled
+-- as the lookups spell it, and a sibling directory whose name extends
+-- this one's is outside the range.  The second is the first with its last
+-- character replaced by the next.  A join ends the first in a separator
+-- or a drive's colon, which have a next, so the second is absent only for
+-- the empty directory, whose first is empty and whose range is every row.
+storeRowRange :: StoreDir -> (Text, Maybe Text)
+storeRowRange dir = (prefix, upperBound)
+  where
+    prefix = T.dropEnd 1 (T.pack (unStoreDir dir </> "x"))
+    upperBound = do
+      (rest, final) <- T.unsnoc prefix
+      guard (final /= maxBound)
+      Just (T.snoc rest (succ final))
+
+-- | Refuse, with an 'IOError', a database that holds rows when none of them
+-- is under the store's directory ('storeRowRange'): none of its rows would
+-- be found, so it would read as empty.  A database with no row, or none of
+-- the store's tables yet ('storeTablesExist'), is not refused, and neither
+-- is one with a row under the directory, however many lie elsewhere.  The
+-- directory the message names is the newest row's ('foreignStoreDir').
+--
+-- The rows under the directory are found by a range over the @path@
+-- column, which its UNIQUE constraint indexes under SQLite's default
+-- BINARY collation: it compares the UTF-8 bytes, which order as code
+-- points do, so the range holds exactly the text beginning with the
+-- prefix.
+refuseForeignStore :: StoreDB -> IO ()
+refuseForeignStore db = do
+  ready <- storeTablesExist db
+  when ready $ do
+    underDirectory <- rowUnderDirectory
+    unless underDirectory $ do
+      newest <- query_ conn "SELECT path FROM ValidPaths ORDER BY id DESC LIMIT 1" :: IO [Only Text]
+      case newest of
+        (Only row : _)
+          | Just recorded <- foreignStoreDir dir row -> throwIO (userError (refusal row recorded))
+        _ -> pure ()
+  where
+    conn = sdbConn db
+    dir = sdbDir db
+    rowUnderDirectory = case storeRowRange dir of
+      (from, Just before) -> not . null <$> (query conn "SELECT 1 FROM ValidPaths WHERE path >= ? AND path < ? LIMIT 1" (from, before) :: IO [Only Int])
+      (from, Nothing) -> not . null <$> (query conn "SELECT 1 FROM ValidPaths WHERE path >= ? LIMIT 1" (Only from) :: IO [Only Int])
+    refusal row recorded
+      | isAbsolute (unStoreDir recorded) =
+          "store '" <> unStoreDir dir <> "' was made at '" <> unStoreDir recorded <> "', and its paths and the outputs built in it name that directory; use it from there"
+      | otherwise =
+          "store '" <> unStoreDir dir <> "' records its paths under another directory, as in '" <> T.unpack row <> "', and its outputs name that directory"
 
 -- | Close the store database.
 closeStoreDB :: StoreDB -> IO ()

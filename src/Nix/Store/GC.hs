@@ -84,12 +84,14 @@
 -- registration ("Nix.Store.DB"), and the collector compares that text
 -- with paths derived from the handle's directory.
 -- 'Nix.Store.Handle.openStore' canonicalises the spelling, so one
--- directory named two ways keys the same rows; a store whose rows were
--- registered under another spelling (a symlinked parent, a store moved
--- and opened at its new path) would make every row look dead, so the
--- collector and the checked delete refuse when any row lies outside the
--- opened directory ('validPathsUnder') rather than sweep a rooted
--- closure over a text mismatch.
+-- directory named two ways keys the same rows, and a store with rows but
+-- none under the directory it is opened at is refused at the open
+-- ('Nix.Store.DB.storeRowRange').  A database that holds a row under the
+-- opened directory and another registered under another spelling (a
+-- symlinked parent, or a store used at two directories) would make that
+-- row look dead, so the collector and the checked delete refuse when any
+-- row lies outside the opened directory ('validPathsUnder') rather than
+-- sweep a rooted closure over a text mismatch.
 --
 -- == A store upstream Nix also manages
 --
