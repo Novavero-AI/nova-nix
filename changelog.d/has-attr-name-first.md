@@ -1,0 +1,1 @@
+- **`?` evaluates each dynamic name in its attribute path before it checks that the value it is read from is a set, so `1 ? ${throw "k"}` throws `k` as upstream does.** It answered `false` for a value that is not a set without evaluating the name, so a name that fails went unnoticed where upstream fails.

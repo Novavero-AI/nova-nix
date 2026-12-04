@@ -806,19 +806,23 @@ walkBcAttrPath env n off current = do
 -- | Presence walk for has-attr: intermediates force (the walk must reach
 -- a set), but the terminal element is a membership check only - upstream
 -- ``a ? b.c`` never evaluates the final attribute's value.
+-- Each element's name is read before the value is checked to be a set,
+-- as upstream's @ExprOpHasAttr::eval@ reads it, so a failing dynamic
+-- name fails the walk even below a value that is not a set.
 hasBcAttrPath :: (MonadEval m) => Env -> Int -> Word32 -> NixValue -> m Bool
 hasBcAttrPath _ 0 _ _ = pure True
-hasBcAttrPath env n off val = case val of
-  VAttrs attrs -> do
-    key <- resolveBcAttrKey env off
-    attrSetLookupSymbol key attrs >>= \case
-      Just thunk
-        | n == 1 -> pure True
-        | otherwise -> do
-            inner <- force thunk
-            hasBcAttrPath env (n - 1) (off + 2) inner
-      Nothing -> pure False
-  _ -> pure False
+hasBcAttrPath env n off val = do
+  key <- resolveBcAttrKey env off
+  case val of
+    VAttrs attrs ->
+      attrSetLookupSymbol key attrs >>= \case
+        Just thunk
+          | n == 1 -> pure True
+          | otherwise -> do
+              inner <- force thunk
+              hasBcAttrPath env (n - 1) (off + 2) inner
+        Nothing -> pure False
+    _ -> pure False
 
 -- | Evaluate attribute set from bytecode.
 evalBcAttrs :: (MonadEval m) => Env -> Word32 -> m NixValue

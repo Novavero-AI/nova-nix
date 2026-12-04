@@ -407,6 +407,14 @@ unparsed "== does not chain" '1 == 2 == 3'
 unparsed "< does not chain" '1 < 2 > 3'
 echo
 
+echo "== what ? reads first =="
+# Each ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+refused "? reads a dynamic name before it checks for a set" '1 ? ${throw "k"}'
+# shellcheck disable=SC2016
+refused "? reads a dynamic name below a value that is not a set" '{ a = 1; } ? a.${throw "k"}'
+echo
+
 echo "== arithmetic and comparison as upstream's primops do them =="
 check "unary minus is 0 - e, so a float zero negates to positive zero" '[ (-(0.0)) (-(-0.0)) ]'
 check "division by a float, and integer division truncating toward zero" '[ (1 / 4.0) (7 / 2) ((-7) / 2) ]'
@@ -555,6 +563,8 @@ check "throw coerces a set's __toString, and stays catchable" '(builtins.tryEval
 refused "throw coerces a set's outPath" 'throw { outPath = "from outPath"; }'
 refused "abort coerces a set's __toString" 'abort { __toString = self: "m"; }'
 refused "throw refuses a message that does not coerce" 'throw 1'
+refused "throw coerces a path to the store path of its copy" 'throw ./data.txt'
+refused "abort coerces a path to the store path of its copy" 'abort ./data.txt'
 echo
 
 echo "== what builtins.toFile refuses =="

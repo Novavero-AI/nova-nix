@@ -3332,6 +3332,12 @@ testEvalErrors = do
           `andThen` assertEval "throw caught" "(builtins.tryEval (throw { __toString = self: \"m\"; })).success" (VBool False),
       runTest "abort coerces a set's __toString" $
         assertEvalError "abort __toString" "abort { __toString = self: \"m\"; }" "evaluation aborted with the following error message: 'm'",
+      -- ? reads each name before it checks for a set (ExprOpHasAttr::eval
+      -- in eval.cc), so a dynamic name that throws throws below a value
+      -- that is not a set.
+      runTest "? reads a dynamic name before it checks for a set" $
+        assertEvalError "has-attr-name-first" "1 ? ${throw \"k\"}" "k"
+          `andThen` assertEvalError "has-attr-name-below" "{ a = 1; } ? a.${throw \"k\"}" "k",
       runTest "throw and abort refuse a message that does not coerce, as interpolation does" $
         assertEvalError "throw int" "throw 1" "cannot coerce an integer to a string: 1"
           `andThen` assertEvalError "abort int" "abort 1" "cannot coerce an integer to a string: 1"
@@ -10299,6 +10305,20 @@ testClassIFollowupsIO = do
                 ["builtins.findFile [ { prefix = \"\"; path = \"", testDirFwd, "/sub/..\"; } ] \"target.txt\""]
           pure $ assertRight "findfile-canon" result $ \val ->
             assertEqual "canonical" (VPath (testDirFwd <> "/target.txt")) val,
+        -- throw and abort coerce a path as interpolation does, to the
+        -- store path of its copy (prim_throw and prim_abort in primops.cc).
+        runTestM "throw and abort of a path give the path's store copy" $ do
+          copied <- evalNixIO testDir "\"${./thefile}\""
+          thrown <- evalNixIO testDir "throw ./thefile"
+          aborted <- evalNixIO testDir "abort ./thefile"
+          let failedWith label expected = \case
+                Left err -> assertEqual label expected err
+                Right val -> Fail (label <> ": expected failure, got " <> T.pack (show val))
+          pure $ assertRight "copy" copied $ \case
+            VStr s _ ->
+              failedWith "throw" (bytesText s) thrown
+                `andThen` failedWith "abort" ("evaluation aborted with the following error message: '" <> bytesText s <> "'") aborted
+            other -> Fail ("expected VStr, got " <> T.pack (show other)),
         -- the store copy is named by canonBaseName (the path's last segment)
         runTestM "source copy is named by canonBaseName" $ do
           result <- evalNixIO testDir "\"${./thefile}\""
