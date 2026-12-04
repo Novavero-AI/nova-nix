@@ -457,6 +457,9 @@ refused "a select into a value that is not a set" 'let v = 1; in v.a' "while sel
 # shellcheck disable=SC2016
 refused "a select reads a name before the value it selects from" '{ a = throw "x"; }.a.${throw "y"}'
 refused "abort reports the message it was given" 'abort "boom"'
+refusedAtPosition "a call of a value that is not a function" '1 2'
+refusedAtPosition "a call of a set without __functor" '{ a = 1; } 2'
+refusedAtPosition "a functor that gives a value that is not a function, its argument unforced" 'builtins.any { __functor = self: 1; } [ (throw "elem") ]'
 echo
 
 # Upstream prints a function's name as its binding spells it, and an

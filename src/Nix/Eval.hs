@@ -699,9 +699,12 @@ callWith takeCell takeValue callAgain = \case
   funcVal@(VAttrs attrs) -> callFunctor funcVal attrs callAgain
   funcVal -> notAFunction funcVal
 
--- | The refusal of a call to a value that is not a function.
+-- | The refusal of a call to a value that is not a function, in
+-- upstream's words, with the value as an error prints it.
 notAFunction :: (MonadEval m) => NixValue -> m a
-notAFunction value = throwEvalError ("attempt to call " <> typeName value <> ", which is not a function")
+notAFunction value = do
+  shown <- printValue PrintForError value
+  throwEvalError ("attempt to call something which is not a function but " <> typeName value <> ": " <> shown)
 
 -- | @builtins.tryEval e@: @{ success, value }@ with catchable errors
 -- (a throw, a failed assert, and a search path lookup that matches no
@@ -1713,9 +1716,7 @@ applyUnforced (VBuiltin builtin taken) argThunk = applyBuiltin builtin taken $ \
   ForceOnApply -> ArgForced <$> force argThunk
   ForceOnUse -> pure (ArgDeferred argThunk)
 applyUnforced funcVal@(VAttrs attrs) argThunk = callFunctor funcVal attrs (`applyUnforced` argThunk)
-applyUnforced other argThunk = do
-  val <- force argThunk
-  applyForced other val
+applyUnforced other _ = notAFunction other
 
 -- | Call a set with @__functor@, given how to apply what the functor gives
 -- to the argument.  Upstream applies the functor to the set and to the

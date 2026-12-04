@@ -3321,8 +3321,12 @@ testEvalErrors = do
   sequence
     [ runTest "type error in add (set + list)" $
         assertEvalFail "type-add" "{} + []",
-      runTest "call non-function" $
-        assertEvalFail "call-non" "42 1",
+      -- A call of a value that is not a function is refused in upstream's
+      -- words, with the value as an error prints it.
+      runTest "a call of a value that is not a function is refused in upstream's words" $
+        assertEvalError "call-int" "1 2" "attempt to call something which is not a function but an integer: 1"
+          `andThen` assertEvalError "call-set" "{ a = 1; } 2" "attempt to call something which is not a function but a set: { a = 1; }"
+          `andThen` assertEvalError "call-string" "let f = \"s\"; in f 1" "attempt to call something which is not a function but a string: \"s\"",
       runTest "builtins.throw" $
         assertEvalFail "throw" "builtins.throw \"boom\"",
       -- throw and abort coerce their message as interpolation does.
@@ -3621,6 +3625,10 @@ testBuiltinArgumentOrder = do
       -- partition forces each element before the function sees it.
       <> [ fails "builtins.partition (x: true) [ (throw \"element\") ]" "element",
            yields "builtins.any (x: true) [ (throw \"element\") ]" (VBool True)
+         ]
+      -- A builtin calling a functor that gives a value that is not a
+      -- function refuses that value without forcing the argument first.
+      <> [ fails "builtins.any { __functor = self: 1; } [ (throw \"elem\") ]" "attempt to call something which is not a function but an integer: 1"
          ]
   where
     notAString = "expected a string but found an integer: 1"
