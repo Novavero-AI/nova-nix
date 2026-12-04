@@ -2,4 +2,4 @@
 # GitHub repository and a tag, a branch or a commit of it.  The project has to
 # commit a Cargo.lock at its root, and that lock may name crates.io crates
 # only.  A push that changes this file runs the demo on the new project.
-https://github.com/BurntSushi/ripgrep 16.0.0
+https://github.com/sharkdp/hyperfine v1.20.0
