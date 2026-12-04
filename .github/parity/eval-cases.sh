@@ -616,6 +616,12 @@ echo "== what convertHash reads first =="
 refusedAtPosition "an unknown toHashFormat, ahead of a hash that does not decode" 'builtins.convertHash { hash = "nonsense"; toHashFormat = "bogus"; }'
 echo
 
+echo "== what a deprecated hash format name warns of =="
+# parseHashFormat warns of base32 as it parses it (hash.cc), and the hash
+# is nix32's.
+check "base32, which is warned of as a deprecated alias of nix32" 'builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base32"; }'
+echo
+
 echo "== what a builtin reading a plain string makes of string context =="
 withContext='builtins.appendContext "a" { "/nix/store/00000000000000000000000000000000-a" = { path = true; }; }'
 # 2.34.0 names the refused context element as it displays one
