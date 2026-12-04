@@ -1,1 +1,0 @@
-- **SIGTERM and SIGHUP interrupt nova-nix on POSIX, as SIGINT does and as upstream takes all three: a command ends saying it was interrupted, and a build running ends its builder's process group.** Each ended the process at once, which, with a builder in a session of its own, left the builder running.
