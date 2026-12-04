@@ -6511,6 +6511,17 @@ testUpstreamConformance = do
           "hash-bad-algo"
           "builtins.convertHash { hash = \"00\"; hashAlgo = \"sha3\"; toHashFormat = \"base16\"; }"
           unknownSha3,
+      -- parseHashFormat warns of the deprecated name as it parses it
+      -- (hash.cc).
+      emits
+        "convertHash warns that base32 is a deprecated alias of nix32"
+        "builtins.convertHash { hash = \"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"; toHashFormat = \"base32\"; }"
+        ["warning: \"base32\" is a deprecated alias for hash format \"nix32\"."],
+      runTest "convertHash gives the nix32 hash for base32" $
+        assertEval
+          "convertHash-base32"
+          "builtins.convertHash { hash = \"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"; toHashFormat = \"base32\"; }"
+          (mkStr "0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73"),
       -- convertHash parses toHashFormat before it decodes the hash
       -- (prim_convertHash in primops.cc), refusing an unknown one with
       -- parseHashFormat's message (hash.cc).

@@ -5279,6 +5279,10 @@ builtinConvertHash (VAttrs attrs) = do
   -- format is refused whatever the hash holds.
   toFmt <- requireStrAttr "convertHash" "toHashFormat" attrs
   render <- either throwEvalError pure (hashRenderer toFmt)
+  -- The deprecated name is warned of as it is parsed, before the hash is
+  -- decoded, as upstream's parseHashFormatOpt warns (hash.cc).
+  when (toFmt == "base32") $
+    warnMessage "\"base32\" is a deprecated alias for hash format \"nix32\"."
   (algo, rawBytes) <- either throwEvalError pure (parseAnyHash expected hashVal)
   pure (mkStr (render algo rawBytes))
 builtinConvertHash other =
