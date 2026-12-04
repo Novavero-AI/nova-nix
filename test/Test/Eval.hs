@@ -8625,6 +8625,7 @@ testRealiseContextIO = do
   createDirectoryIfMissing True (unStoreDir storeDir)
   BS.writeFile (unStoreDir storeDir </> "9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a") "/nix/store/li68qbzidyw6n6dmrmv2w5c57507x55g-parity-read-b"
   BS.writeFile (unStoreDir storeDir </> "n677c6psmszwxdlw1b657jkc5gfykrry-parity-read-plain") "plain text"
+  BS.writeFile (unStoreDir storeDir </> "4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv") "Derive([(\"dev\",\"/nix/store/cbqixlsh7l2zwy39bsbqbz6fk0b8kvbp-parity-import-drv-dev\",\"\",\"\"),(\"out\",\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"builder\",\"/bin/sh\"),(\"dev\",\"/nix/store/cbqixlsh7l2zwy39bsbqbz6fk0b8kvbp-parity-import-drv-dev\"),(\"name\",\"parity-import-drv\"),(\"out\",\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\"),(\"outputs\",\"out dev\"),(\"system\",\"x86_64-linux\")])"
   BL.writeFile tarball . GZip.compress . Tar.write
     =<< either (ioError . userError) (\path -> pure [TarEntry.fileEntry path "{ v = \"from a tarball\"; }\n"]) (TarEntry.toTarPath False "top/default.nix")
   BS.writeFile fetchedFile "fetched bytes\n"
@@ -8666,6 +8667,39 @@ testRealiseContextIO = do
             pure $ case answer of
               Right (VBool False) -> Pass
               other -> Fail ("expected a string with no context, got: " <> T.pack (show other)),
+          -- import of a derivation the store holds gives upstream's set for
+          -- it (derivationToValue in primops.cc): its first output's by
+          -- name, with each output's and its own path, each with its
+          -- context.  The .drv and the values are nix-instantiate 2.33.1's.
+          runTestM "import of a derivation the store holds gives its first output's set" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            answer <- evalWith (readOnlyOver ops) "let d = import /nix/store/4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv; in builtins.unsafeDiscardStringContext (builtins.toJSON { names = builtins.attrNames d; outputName = d.outputName; all = map (o: o.outputName) d.all; out = d.out.outPath; drvPath = d.drvPath; type = d.type; name = d.name; drvCtx = builtins.getContext d.drvPath; outCtx = builtins.getContext d.out.outPath; })"
+            pure $ case answer of
+              Right value | value == mkStr "{\"all\":[\"dev\",\"out\"],\"drvCtx\":{\"/nix/store/4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv\":{\"allOutputs\":true}},\"drvPath\":\"/nix/store/4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv\",\"name\":\"parity-import-drv\",\"names\":[\"all\",\"dev\",\"drvPath\",\"name\",\"out\",\"outPath\",\"outputName\",\"type\"],\"out\":\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\",\"outCtx\":{\"/nix/store/4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv\":{\"outputs\":[\"out\"]}},\"outputName\":\"dev\",\"type\":\"derivation\"}" -> Pass
+              other -> Fail ("expected upstream's set, got: " <> T.pack (show other)),
+          -- scopedImport reads its scope only once the path is known to be
+          -- no store derivation, as upstream's import checks it first.
+          runTestM "scopedImport of a derivation the store holds reads no scope" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            answer <- evalWith (readOnlyOver ops) "(builtins.scopedImport (throw \"s\") /nix/store/4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv).outputName"
+            pure $ case answer of
+              Right value | value == mkStr "dev" -> Pass
+              other -> Fail ("expected the first output, got: " <> T.pack (show other)),
+          -- A store upstream's database also manages is read, not written,
+          -- so its derivation imports as any store's does.
+          runTestM "import of a derivation in a store upstream also manages" $ do
+            let upstreamRoot = root </> "upstream-managed"
+                upstreamStore = upstreamRoot </> "nix" </> "store"
+            createDirectoryIfMissing True (upstreamRoot </> "nix" </> "var" </> "nix" </> "db")
+            BS.writeFile (upstreamRoot </> "nix" </> "var" </> "nix" </> "db" </> "db.sqlite") ""
+            createDirectoryIfMissing True upstreamStore
+            BS.readFile (unStoreDir storeDir </> "4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv")
+              >>= BS.writeFile (upstreamStore </> "4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv")
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            answer <- evalAt upstreamStore (readOnlyOver ops) "(import /nix/store/4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv).outputName"
+            pure $ case answer of
+              Right value | value == mkStr "dev" -> Pass
+              other -> Fail ("expected the first output, got: " <> T.pack (show other)),
           runTestM "a path value has no context, and the store is asked nothing" $ do
             (ops, calls) <- fakeRealiseStore (const False) Nothing
             answer <- evalWith (ReadWriteSession ops) "builtins.pathExists ./absent"

@@ -891,6 +891,17 @@ if upstreamAtLeast 2.33.0; then
 fi
 echo
 
+echo "== what import makes of a store derivation =="
+# import of a derivation the store holds gives the set upstream's
+# imported-drv-to-derivation.nix makes of it, its first output's by name
+# (derivationToValue in primops.cc).  Upstream writes the derivation.
+importedDrv=$(cd "$fixture" && nix-instantiate -E 'derivation { name = "parity-import-drv"; system = "x86_64-linux"; builder = "/bin/sh"; outputs = [ "out" "dev" ]; }' 2>/dev/null)
+check "import of a derivation the store holds" "let d = import $importedDrv; in builtins.toJSON { names = builtins.attrNames d; inherit (d) outputName drvPath type name; all = map (o: o.outputName) d.all; out = d.out.outPath; }"
+check "the context of an imported derivation's paths" "let d = import $importedDrv; in builtins.toJSON [ (builtins.getContext d.drvPath) (builtins.getContext d.out.outPath) ]"
+# scopedImport reads its scope only for a path that is no derivation.
+check "scopedImport of a derivation reads no scope" "(builtins.scopedImport (throw \"s\") $importedDrv).outputName"
+echo
+
 echo "== a path reader realises its argument's context =="
 # nix-instantiate --eval runs read-only (main_nix_instantiate in
 # nix-instantiate.cc), so derivationStrict computes a derivation's path
