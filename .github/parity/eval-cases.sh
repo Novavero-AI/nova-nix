@@ -389,6 +389,14 @@ check "storePath of a link inside it" "builtins.storePath $inStore/link"
 check "a path below a link inside it, interpolated" "\"\${$inStore/dirlink/inner.txt}\""
 echo
 
+echo "== what storePath keeps of its argument's context =="
+# Each ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+check "storePath of a derivation's output keeps the output's context" 'let drv = derivation { name = "d"; system = "x86_64-linux"; builder = "/bin/sh"; }; v = builtins.getContext (builtins.storePath "${drv}"); in builtins.deepSeq v v'
+# shellcheck disable=SC2016
+check "a derivation naming that result depends on the derivation" 'let drv = derivation { name = "d"; system = "x86_64-linux"; builder = "/bin/sh"; }; in (derivation { name = "e"; system = "x86_64-linux"; builder = "/bin/sh"; src = builtins.storePath "${drv}"; }).drvPath'
+echo
+
 echo "== what a coerced path that is a symlink is copied as =="
 # From 2.34.9 copyPathToStore in eval.cc resolves only a path's ancestors
 # (SymlinkResolution::Ancestors) and copies a path that is a link as the

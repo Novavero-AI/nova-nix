@@ -5822,6 +5822,22 @@ testBatchB = do
           "storePath-hasctx"
           "(builtins.getContext (builtins.storePath \"/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\")).\"/nix/store/s66mzxpvicwk07gjbjfw9izjfa797vsw-hello-2.12.1\".path"
           (VBool True),
+      -- The argument's context is kept beside the store path's own entry
+      -- (prim_storePath in primops.cc), so a derivation's output named
+      -- through storePath still depends on the derivation.
+      runTest "storePath keeps its argument's context" $
+        assertEval
+          "storePath-keeps-context"
+          "let drv = derivation { name = \"d\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }; in builtins.getContext (builtins.storePath \"${drv}\") == { \"/nix/store/008ymi3hnvhs3kkssdj22blkwr62crxl-d\" = { path = true; }; \"/nix/store/nrb4avj6pm8s9wv5zqyxn1zf91648msi-d.drv\" = { outputs = [ \"out\" ]; }; }"
+          (VBool True),
+      -- Under the IO evaluator, which hashes a dependent derivation's
+      -- inputs as upstream's does; the pure one has no store to read them
+      -- from.
+      runTestIO
+        "a derivation naming storePath of an output depends on its derivation"
+        testBaseDir
+        "let drv = derivation { name = \"d\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }; in builtins.unsafeDiscardStringContext (derivation { name = \"e\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; src = builtins.storePath \"${drv}\"; }).drvPath"
+        (mkStr "/nix/store/jpvzq9ps3i5l8zw7yps4djgplblmqk9n-e.drv"),
       runTest "storePath preserves the path text" $
         assertEval
           "storePath-text"

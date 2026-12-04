@@ -3446,13 +3446,6 @@ coerceToStringAsPath label val = do
   path <- absolutePathString =<< decodedText label bytes
   pure (path, ctx)
 
--- | 'coerceToPathWithContext' for a builtin that keeps no string and
--- realises no context: one that reads nothing at the path, or reads it
--- only as upstream's does without realising (@builtins.storePath@
--- resolves symlinks through it).
-coerceToPath :: (MonadEval m) => Text -> NixValue -> m Text
-coerceToPath label val = fst <$> coerceToPathWithContext label val
-
 -- | Upstream's @realisePath@ (primops.cc), which every builtin that reads a
 -- path runs its argument through: the path the argument coerces to, once the
 -- store paths its context names are realised ('realiseContext'), which adds
@@ -3582,7 +3575,9 @@ builtinStorePath arg = do
   policy <- evalPolicy
   if epPureEval policy
     then throwEvalError "'builtins.storePath' is not allowed in pure evaluation mode"
-    else validateStorePath =<< resolvedUnlessStorePath =<< coerceToPath "builtins.storePath" =<< argValue arg
+    else do
+      (path, context) <- coerceToPathWithContext "builtins.storePath" =<< argValue arg
+      validateStorePath context =<< resolvedUnlessStorePath path
   where
     -- prim_storePath in primops.cc resolves the path's symlinks unless the
     -- path is itself a store path, a link directly in the store, so a link
@@ -3595,20 +3590,21 @@ builtinStorePath arg = do
       Nothing -> False
 
 -- | @builtins.storePath@ - mark an already-in-store path as such.  Upstream
--- returns a STRING carrying an Opaque (SCPlain) context entry for the enclosing
--- store path, NOT a bare path: a string coerces to itself, so a derivation
--- naming it depends on that store path, where a path value is copied to
--- the store again under its base name (the documentation of
--- @primop_storePath@ in primops.cc).
+-- returns a STRING carrying the argument's context with an Opaque (SCPlain)
+-- entry for the enclosing store path added, NOT a bare path: a string
+-- coerces to itself, so a derivation naming it depends on that store path
+-- and on whatever the argument depended on, where a path value is copied
+-- to the store again under its base name (@prim_storePath@ and the
+-- documentation of @primop_storePath@ in primops.cc).
 --
 -- A path outside the store is upstream's @isInStore@ refusal; one inside
 -- it whose component is no store path is its @StorePath@ constructor's
 -- ('storePathBaseNameError').
-validateStorePath :: (MonadEval m) => Text -> m NixValue
-validateStorePath p = case T.stripPrefix storeDirPrefix p of
+validateStorePath :: (MonadEval m) => StringContext -> Text -> m NixValue
+validateStorePath context p = case T.stripPrefix storeDirPrefix p of
   Just rest
     | not (T.null rest) -> case parseStorePathBaseName base of
-        Just sp -> pure (VStr (TE.encodeUtf8 p) (plainContext sp))
+        Just sp -> pure (VStr (TE.encodeUtf8 p) (context <> plainContext sp))
         Nothing -> throwEvalError (fromMaybe ("store path '" <> base <> "' has no '-' after its hash") (storePathBaseNameError base))
     where
       base = T.takeWhile (/= '/') rest
