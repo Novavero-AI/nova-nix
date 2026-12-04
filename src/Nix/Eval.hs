@@ -5386,14 +5386,17 @@ newHashAllowEmpty expected original
 -- | Require a string attribute from an attrset, read as upstream's
 -- @forceStringNoCtx@ reads it ('structuredStringValue'): a string, never
 -- a value coerced to one, and one with no context, under upstream's line
--- naming the attribute.
+-- naming the attribute.  A missing one is refused as upstream's
+-- @EvalState::getAttr@ refuses it (eval.cc), under its line.
 requireStrAttr :: (MonadEval m) => Text -> Text -> AttrSet -> m Text
 requireStrAttr ctx key attrs =
   attrSetLookup key attrs >>= \case
     Just thunk ->
       addErrorTrace ("while evaluating the attribute '" <> key <> "'") $
         force thunk >>= structuredStringValue RefuseContext >>= decodedText ("builtins." <> ctx)
-    Nothing -> throwEvalError ("builtins." <> ctx <> ": missing required attribute '" <> key <> "'")
+    Nothing ->
+      addErrorTrace ("while locating the attribute '" <> key <> "'") $
+        throwEvalError ("attribute '" <> key <> "' missing")
 
 -- ---------------------------------------------------------------------------
 -- Base64 encoding - delegates to nova-cache (base64-bytestring under the hood)

@@ -695,6 +695,10 @@ echo "== what convertHash reads first =="
 # Upstream refuses an unknown format as a usage error, printing a hint after
 # the message, so the message line is the one compared.
 refusedAtPosition "an unknown toHashFormat, ahead of a hash that does not decode" 'builtins.convertHash { hash = "nonsense"; toHashFormat = "bogus"; }'
+# A missing hash or toHashFormat is refused as getAttr refuses it, under the
+# line locating it (eval.cc).
+refused "a missing hash, under its line" 'builtins.convertHash { toHashFormat = "base16"; }' "attribute 'hash'"
+refused "a missing toHashFormat, under its line" 'builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }' "attribute 'toHashFormat'"
 echo
 
 echo "== what a deprecated hash format name warns of =="
