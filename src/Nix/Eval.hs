@@ -141,7 +141,7 @@ import Nix.DrvName (drvNameDash)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinName)
 import qualified Nix.Eval.Builtin as Builtin
-import Nix.Eval.CBytecode (attrsPlain, attrsRec, attrsRecOverrides, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcFlags, cbcOpcode, cbcShortArg, cbcString, cbcStringBytes, strpartEsc, strpartLit, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpIndStr, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitUri, pattern OpPathStr, pattern OpPos, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
+import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsPlain, attrsRec, attrsRecOverrides, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcFlags, cbcOpcode, cbcShortArg, cbcString, cbcStringBytes, strpartEsc, strpartInterp, strpartLit, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpIndStr, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitUri, pattern OpPathStr, pattern OpPos, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CData (MonadCData)
 import Nix.Eval.CList (CList, clistDrop, clistIndex)
 import Nix.Eval.CStr (cstrText)
@@ -400,13 +400,13 @@ literalWords bcIdx = (,) <$> cbcArg1 bcIdx <*> cbcArg2 bcIdx
 corruptBytecode :: (MonadEval m, Show tag) => Text -> tag -> m a
 corruptBytecode what tag = throwEvalError ("corrupt bytecode: unknown " <> what <> " " <> T.pack (show tag))
 
--- | Fold over bindings ('foldBcBindings'), or fail on a binding tag the
--- compiler never writes.  Inlined, so that each caller's step is a known
+-- | Fold over bindings ('foldBcBindings'), or fail on a binding or key tag
+-- the compiler never writes.  Inlined, so that each caller's step is a known
 -- function rather than a closure allocated every time the instruction
 -- runs, and each caller's step has an INLINE pragma, so that a binding's
 -- fields reach it without the binding being allocated.
 foldBindings :: (MonadEval m) => (acc -> BcBinding -> m acc) -> acc -> BcBindings -> m acc
-foldBindings = foldBcBindings (corruptBytecode "binding tag")
+foldBindings = foldBcBindings corruptBytecode
 {-# INLINE foldBindings #-}
 
 -- | Continue with the capture info at a data offset, or fail on a capture
@@ -622,11 +622,17 @@ evalBcPathParts _ 0 _ = pure []
 evalBcPathParts env n off = do
   tag <- cbcData off
   val <- cbcData (off + 1)
-  part <- case tag of
-    0 -> (,emptyContext) <$> cbcStringBytes val
-    _ -> evalBytecode env val >>= coerceToString False force applyValue coercePathVerbatim
+  part <- decodePart tag val
   rest <- evalBcPathParts env (n - 1) (off + 2)
   pure (part : rest)
+  where
+    -- An escape's bytes are literal text in a path, as in a string; the
+    -- parser makes none in a path literal, but the compiler writes one for
+    -- any tree that holds one.
+    decodePart tag val
+      | tag == strpartLit || tag == strpartEsc = (,emptyContext) <$> cbcStringBytes val
+      | tag == strpartInterp = evalBytecode env val >>= coerceToString False force applyValue coercePathVerbatim
+      | otherwise = corruptBytecode "path part tag" tag
 
 -- | Evaluate string parts from the bytecode data buffer.  Each part is two
 -- words: (tag, value), the index of a string of the code's under
@@ -646,10 +652,11 @@ evalBcStringParts env n off = do
     decodeChunk tag val
       | tag == strpartLit = ChunkLit <$> cbcStringBytes val
       | tag == strpartEsc = ChunkEsc <$> cbcStringBytes val
-      | otherwise = do
+      | tag == strpartInterp = do
           v <- evalBytecode env val
           (txt, ctx) <- coerceToStringInterp v
           pure (ChunkInterp txt ctx)
+      | otherwise = corruptBytecode "string part tag" tag
 
 -- | Evaluate a list from bytecode data buffer.
 evalBcList :: (MonadEval m) => Env -> Word32 -> m NixValue
@@ -768,11 +775,14 @@ evalBcHasAttr env bcIdx0 = do
 -- ('internComputedName').
 resolveBcAttrKey :: (MonadEval m) => Env -> Word32 -> m Symbol
 resolveBcAttrKey env off = do
-  isExpr <- cbcData off
+  keyTag <- cbcData off
   keyVal <- cbcData (off + 1)
-  if isExpr /= 0
-    then evalBytecode env keyVal >>= internComputedName
-    else pure (Symbol keyVal)
+  resolved keyTag keyVal
+  where
+    resolved keyTag keyVal
+      | keyTag == attrkeyStatic = pure (Symbol keyVal)
+      | keyTag == attrkeyDynamic = evalBytecode env keyVal >>= internComputedName
+      | otherwise = corruptBytecode "attribute key tag" keyTag
 
 -- | Where a select's walk down its attribute path ended.
 data PathWalk
@@ -784,7 +794,7 @@ data PathWalk
     PathNotASet !NixValue
 
 -- | Walk an attribute path stored in the bytecode data buffer.
--- Each element is two words: (is_expr, key_or_bc_idx).  Each step reads
+-- Each element is two words: (key tag, symbol or bc_idx).  Each step reads
 -- its name, interning one it computes, then forces the value it selects
 -- from, then looks the name up, and the value found is forced at the
 -- next step or at the end, the order upstream's @ExprSelect::eval@ keeps

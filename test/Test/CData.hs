@@ -47,7 +47,7 @@ import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CAttrSet (CAttrSetStep (..), cattrsetFind, cattrsetFreeze, cattrsetFromNames, cattrsetIndex, cattrsetInsert, cattrsetLookup, cattrsetMember, cattrsetNew, cattrsetRemoveKeys, cattrsetSetValue, cattrsetSize, cattrsetUnion, cattrsetUpdate, cattrsetWalk, cattrsetWalkNext, flatCAttrSet)
-import Nix.Eval.CBytecode (attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpIndStr, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitUri, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
+import Nix.Eval.CBytecode (attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, strpartEsc, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpIndStr, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitUri, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CCtxStr (cctxstrNew)
 import Nix.Eval.CLambda (clambdaAllowExtra, clambdaFormalCount, clambdaFormalsType, clambdaNew, clambdaShape, clambdaShapeAllowExtra, clambdaShapeFormalCount, clambdaShapeFormalsType)
 import Nix.Eval.CList (CList (..), clistFromThunks)
@@ -1052,10 +1052,10 @@ capturesBack info = case info of
   where
     capturedPairs slots = reverse <$> foldBcCapturedSlots (\acc level idx -> pure ((fromIntegral level, fromIntegral idx) : acc)) [] slots
 
--- | Bindings in source order, or the first binding tag the compiler never
--- writes.
+-- | Bindings in source order, or the first binding or key tag the compiler
+-- never writes.
 bindingList :: BcBindings -> IO (Either Word32 [BcBinding])
-bindingList = fmap (fmap reverse) . foldBcBindings (pure . Left) (\acc binding -> pure ((binding :) <$> acc)) (Right [])
+bindingList = fmap (fmap reverse) . foldBcBindings (\_ tag -> pure (Left tag)) (\acc binding -> pure ((binding :) <$> acc)) (Right [])
 
 -- | The names of an @inherit (from)@ binding in source order.
 inheritedNameList :: BcInheritedNames -> IO [BcInheritedName]
@@ -1315,6 +1315,30 @@ testBytecodeCorrupt = do
         captureOff <- cbcEmitData captureNone
         body <- literalOne
         cbcEmit OpLet 0 1 bindingsOff body captureOff >>= assertCorruptBytecode "binding tag",
+      runTestM "an unknown attribute key tag in a binding is a corrupt-bytecode error" $ do
+        Symbol name <- symbolIntern "zcorruptKey"
+        value <- literalOne
+        bindingsOff <- bindingWords [bindNamed, unknownTag, name, value, 0]
+        cbcEmit OpAttrs 0 1 bindingsOff 0 0 >>= assertCorruptBytecode "attribute key tag",
+      runTestM "an unknown attribute key tag in a select path is a corrupt-bytecode error" $ do
+        target <- literalOne
+        pathOff <- dataWords unknownTag [0]
+        cbcEmit OpSelect 0 1 target pathOff 0 >>= assertCorruptBytecode "attribute key tag",
+      runTestM "an unknown string part tag is a corrupt-bytecode error" $ do
+        partsOff <- dataWords unknownTag [0]
+        cbcEmit OpStr 0 1 partsOff 0 0 >>= assertCorruptBytecode "string part tag",
+      runTestM "an unknown path part tag is a corrupt-bytecode error" $ do
+        partsOff <- dataWords unknownTag [0]
+        cbcEmit OpPathStr 0 1 partsOff 0 0 >>= assertCorruptBytecode "path part tag",
+      -- The compiler writes an escape for any path tree holding one, and
+      -- its bytes are literal text there, as in a string.
+      runTestM "an escape in a path is literal text" $ do
+        literal <- cbcEmitString "/a"
+        escape <- cbcEmitString "b"
+        partsOff <- dataWords strpartLit [literal, strpartEsc, escape]
+        path <- cbcEmit OpPathStr 0 2 partsOff 0 0
+        outcome <- evaluate (runPureEval (evalBytecode emptyEnv path))
+        pure (assertEqual "path" (Right (VPath "/ab")) outcome),
       -- A let of one slot, which no binding fills, with one share.
       runTestM "a share naming a slot past its frame is a corrupt-bytecode error" $ do
         let sharing slot target = do
