@@ -6378,6 +6378,7 @@ testBatchEIO = do
     ( do
         createDirectoryIfMissing True testDir
         TIO.writeFile (testDir </> "scoped.nix") "x"
+        TIO.writeFile (testDir </> "usetrue.nix") "[ true null ]"
     )
     ( do
         exists <- doesDirectoryExist testDir
@@ -6388,7 +6389,14 @@ testBatchEIO = do
           "scopedImport injects scope"
           testDir
           ("builtins.scopedImport { x = 42; } " <> nixQuotedPath (testDir </> "scoped.nix"))
-          (VInt 42)
+          (VInt 42),
+        -- A scope's names are bound over the base environment's, true and
+        -- null among them, as upstream's prim_scopedImport binds them.
+        runTestIO
+          "scopedImport's scope shadows true and null"
+          testDir
+          ("builtins.scopedImport { true = 5; } " <> nixQuotedPath (testDir </> "usetrue.nix") <> " == [ 5 null ]")
+          (VBool True)
       ]
 
 -- ---------------------------------------------------------------------------

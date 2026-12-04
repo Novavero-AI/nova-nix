@@ -116,7 +116,7 @@ import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, 
 import Nix.HostPath (hostPathBytes)
 import Nix.Http (FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
-import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
+import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixInScope, parseNixWithScope)
 import Nix.Parser.ParseError (renderParseError)
 import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, newNarUnpackSink, sinkNarStream, unpackNarEntry, upstreamManagedRefusal)
 import Nix.Store.Access (createStoreDirectory)
@@ -1991,7 +1991,7 @@ scopedImportSource scope rawPath = do
   source <- readImportTarget located
   scopeNames <- attrSetKeys scope
   let fileDir = takeDirectory target
-  case parseNixWithScope (Set.union (Set.fromList scopeNames) (rootScopeNames policy)) fileDir (SourceFile (T.pack target)) source of
+  case parseNixInScope (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
     Left err -> rejectSource err
     Right parsed -> do
       -- No import cache for scoped imports (different scopes = different results)

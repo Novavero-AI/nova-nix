@@ -48,6 +48,7 @@ module Nix.Parser
   ( -- * Parsing
     parseNix,
     parseNixWithScope,
+    parseNixInScope,
 
     -- * Parsed source
     ParsedSource,
@@ -73,7 +74,7 @@ import Data.Set (Set)
 import Data.Text (Text)
 import Data.Word (Word32, Word8)
 import Nix.Expr.ClosureTrim (trimClosures)
-import Nix.Expr.Resolve (resolveRelativePaths, resolveVars, staticGlobalNames)
+import Nix.Expr.Resolve (resolveRelativePaths, resolveVars, resolveVarsIn, staticGlobalNames)
 import Nix.Expr.Types (Expr, SourceOrigin (..), sourceName)
 import Nix.Parser.Expr (parseTopLevel)
 import Nix.Parser.Internal (ParseState (..), runParser)
@@ -137,17 +138,25 @@ parseNix = parseNixWithScope staticGlobalNames
 
 -- | 'parseNix' against the names the environment the source is evaluated in
 -- binds, which is upstream's @parse@ given a static environment: the root
--- environment's under the policy in force ('Nix.Builtins.rootScopeNames'),
--- with a @scopedImport@ scope's attributes over them, which upstream binds
--- in a static environment of their own over the base one.  Every one binds
--- like a global, so a @with@ in the source cannot shadow it.
+-- environment's under the policy in force ('Nix.Builtins.rootScopeNames').
+-- Every one binds like a global, so a @with@ in the source cannot shadow it.
 parseNixWithScope :: Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
-parseNixWithScope scope baseDir origin source = do
+parseNixWithScope globals = parsedWith (resolveVars globals)
+
+-- | 'parseNixWithScope' with a @scopedImport@ scope's attributes over the
+-- root environment's names, which upstream binds in a static environment
+-- of their own over the base one ('resolveVarsIn').
+parseNixInScope :: Set Text -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parseNixInScope scope globals = parsedWith (resolveVarsIn scope globals)
+
+-- | Parse source bytes and bind its variables with @resolve@.
+parsedWith :: (Expr -> Either Text Expr) -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parsedWith resolve baseDir origin source = do
   utf8 <- first SyntaxError (sourceUtf8 (sourceName origin) source)
   tokens <- first SyntaxError (tokenize (sourceName origin) utf8)
   let st = ParseState {psTokens = tokens, psOrigin = origin, psNames = []}
   (expr, final) <- first SyntaxError (runParser parseTopLevel st)
-  resolved <- first UndefinedVariable (resolveVars scope expr)
+  resolved <- first UndefinedVariable (resolve expr)
   pure (ParsedSource (reverse (psNames final)) (resolveRelativePaths baseDir (trimClosures resolved)))
 
 -- ---------------------------------------------------------------------------

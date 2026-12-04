@@ -70,9 +70,6 @@ data Token
   | TokAssert
   | TokRec
   | TokInherit
-  | TokTrue
-  | TokFalse
-  | TokNull
   | -- Identifiers and literals
     TokIdent !Text
   | TokInt !Int64
@@ -857,9 +854,6 @@ identToToken "with" = TokWith
 identToToken "assert" = TokAssert
 identToToken "rec" = TokRec
 identToToken "inherit" = TokInherit
-identToToken "true" = TokTrue
-identToToken "false" = TokFalse
-identToToken "null" = TokNull
 identToToken name = TokIdent (asciiText name)
 
 -- ---------------------------------------------------------------------------

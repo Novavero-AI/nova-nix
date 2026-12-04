@@ -158,7 +158,7 @@ import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
 import Nix.Json (Json (..))
 import Nix.Logger (EscapeFilter (..), Logger, handleLogger)
-import Nix.Parser (SourceError (..), parseNix, parseNixWithScope, parsedExpr)
+import Nix.Parser (SourceError (..), parseNix, parseNixInScope, parseNixWithScope, parsedExpr)
 import Nix.Push (storePathBasename)
 import Nix.Push.Directory (ed25519SeedBytes)
 import qualified Nix.Realise as Realise
@@ -289,10 +289,11 @@ assertParse :: Text -> Text -> Expr -> TestResult
 assertParse = assertParseIn []
 
 -- | 'assertParse' for source whose free variables are bound around it, the
--- way @scopedImport@ binds its scope: each stays a name-based 'EVar'.
+-- way @scopedImport@ binds its scope ('parseNixInScope'): each stays a
+-- name-based 'EVar'.
 assertParseIn :: [Text] -> Text -> Text -> Expr -> TestResult
 assertParseIn names label source expected =
-  assertRight label (parsedExpr <$> parseNixWithScope (withGlobals names) testBaseDir testOrigin (TE.encodeUtf8 source)) $ \actual ->
+  assertRight label (parsedExpr <$> parseNixInScope (Set.fromList names) staticGlobalNames testBaseDir testOrigin (TE.encodeUtf8 source)) $ \actual ->
     assertEqual label expected actual
 
 -- | The root environment's names with more bound around them.
