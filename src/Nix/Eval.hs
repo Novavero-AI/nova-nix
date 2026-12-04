@@ -1873,12 +1873,12 @@ builtinAttrNames (VAttrs attrs) =
   -- which sorts via attrSetElems).
   attrSetKeys attrs >>= valuesList . map mkStr . sort
 builtinAttrNames other =
-  throwEvalError ("builtins.attrNames: expected a set, got " <> typeName other)
+  expectedFailure "a set" other
 
 builtinAttrValues :: (MonadEval m) => NixValue -> m NixValue
 builtinAttrValues (VAttrs attrs) = attrSetElems attrs >>= thunksList
 builtinAttrValues other =
-  throwEvalError ("builtins.attrValues: expected a set, got " <> typeName other)
+  expectedFailure "a set" other
 
 -- | Upstream's @prim_listToAttrs@ (primops.cc at 2.24.9): the
 -- elements are read first to last, and the first element with a name
@@ -1929,7 +1929,7 @@ builtinHasAttr nameVal setArg = do
   name <- attrNameOf "builtins.hasAttr" nameVal
   argValue setArg >>= \case
     VAttrs attrs -> VBool <$> attrSetMember name attrs
-    other -> throwEvalError ("builtins.hasAttr: expected a set, got " <> typeName other)
+    other -> expectedFailure "a set" other
 
 -- | Upstream's @prim_getAttr@ (primops.cc): the name, read as an attribute
 -- name, then the set.
@@ -1941,7 +1941,7 @@ builtinGetAttr nameVal setArg = do
       attrSetLookup name attrs >>= \case
         Just thunk -> force thunk
         Nothing -> throwEvalError ("builtins.getAttr: attribute '" <> name <> "' not found")
-    other -> throwEvalError ("builtins.getAttr: expected a set, got " <> typeName other)
+    other -> expectedFailure "a set" other
 
 -- | Where an attribute was defined, as upstream's @prim_unsafeGetAttrPos@
 -- gives it (primops.cc at 2.24.9): its 'positionValue', and null for a
@@ -1984,7 +1984,7 @@ builtinRemoveAttrs (VAttrs attrs) namesArg =
     VList cl -> do
       keys <- listThunks cl >>= mapM (force >=> attrNameOf "builtins.removeAttrs")
       VAttrs <$> attrSetRemoveKeys SetRemoveAttrs keys attrs
-    other -> throwEvalError ("builtins.removeAttrs: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
 builtinRemoveAttrs other _ = expectedFailure "a set" other
 
 -- | Upstream's @prim_intersectAttrs@ (primops.cc): it walks the smaller
@@ -1997,7 +1997,7 @@ builtinIntersectAttrs :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinIntersectAttrs (VAttrs left) rightArg =
   argValue rightArg >>= \case
     VAttrs right -> intersectSets left right
-    other -> throwEvalError ("builtins.intersectAttrs: expected a set, got " <> typeName other)
+    other -> expectedFailure "a set" other
 builtinIntersectAttrs other _ = expectedFailure "a set" other
 
 -- | The attributes of the second set whose names the first has.
@@ -2020,7 +2020,7 @@ builtinCatAttrs nameVal listArg = do
   name <- attrNameOf "builtins.catAttrs" nameVal
   argValue listArg >>= \case
     VList cl -> listThunks cl >>= catAttrsCollect name >>= thunksList
-    other -> throwEvalError ("builtins.catAttrs: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
 
 -- | Collect values for a given key from a list of attrsets.
 -- Tail-recursive with accumulator to avoid stack overflow on large lists.
@@ -2035,7 +2035,7 @@ catAttrsCollect key = go []
           attrSetLookup key attrs >>= \case
             Just found -> go (found : acc) rest
             Nothing -> go acc rest
-        _ -> throwEvalError "builtins.catAttrs: list element must be a set"
+        other -> expectedFailure "a set" other
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - list higher-order (arity 2)
@@ -2071,7 +2071,7 @@ builtinMap funcArg (VList cl) = do
       fnThunk <- argAsThunk funcArg
       listThunks cl >>= mapM (mkApplyThunk fnThunk) >>= thunksList
 builtinMap _ other =
-  throwEvalError ("builtins.map: expected a list, got " <> typeName other)
+  expectedFailure "a list" other
 
 -- | @prim_filter@, like @prim_map@, forces its function only once the
 -- list is known not to be empty (primops.cc at 2.24.9).
@@ -2084,7 +2084,7 @@ builtinFilter predArg (VList cl) = do
       predFn <- forceFunctionArg predArg
       listThunks cl >>= filterThunks predFn >>= thunksList
 builtinFilter _ other =
-  throwEvalError ("builtins.filter: expected a list, got " <> typeName other)
+  expectedFailure "a list" other
 
 filterThunks :: (MonadEval m) => NixValue -> [Thunk] -> m [Thunk]
 filterThunks _ [] = pure []
@@ -2122,7 +2122,7 @@ builtinSort cmpArg (VList cl) = do
       vals <- listThunks cl >>= mapM force
       mergeSort (sortComparison comparator) vals >>= valuesList
 builtinSort _ other =
-  throwEvalError ("builtins.sort: expected a list, got " <> typeName other)
+  expectedFailure "a list" other
 
 -- | The comparison a sort runs between two elements.  A bare
 -- @builtins.lessThan@ compares directly, as upstream's @prim_sort@
@@ -2175,7 +2175,7 @@ builtinConcatMap funcVal listArg = do
       thunks <- listThunks cl
       lists <- mapM (\element -> withCallFrame (callCell element func) >>= returnedList) thunks
       thunksList (concat lists)
-    other -> throwEvalError ("builtins.concatMap: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
   where
     returnedList (VList cl) = listThunks cl
     returnedList other =
@@ -2188,7 +2188,7 @@ builtinAny predVal listArg = do
   predFn <- expectFunction predVal
   argValue listArg >>= \case
     VList cl -> VBool <$> (listThunks cl >>= anyThunk predFn)
-    other -> throwEvalError ("builtins.any: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
 
 anyThunk :: (MonadEval m) => NixValue -> [Thunk] -> m Bool
 anyThunk _ [] = pure False
@@ -2204,7 +2204,7 @@ builtinAll predVal listArg = do
   predFn <- expectFunction predVal
   argValue listArg >>= \case
     VList cl -> VBool <$> (listThunks cl >>= allThunk predFn)
-    other -> throwEvalError ("builtins.all: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
 
 allThunk :: (MonadEval m) => NixValue -> [Thunk] -> m Bool
 allThunk _ [] = pure True
@@ -2227,7 +2227,7 @@ builtinElem needleArg (VList cl) =
         needle <- argValue needleArg
         elemCheck needle thunks
 builtinElem _ other =
-  throwEvalError ("builtins.elem: expected a list, got " <> typeName other)
+  expectedFailure "a list" other
 
 elemCheck :: (MonadEval m) => NixValue -> [Thunk] -> m Bool
 elemCheck _ [] = pure False
@@ -2259,7 +2259,7 @@ builtinPartition predVal listArg = do
       right <- thunksList rightThunks
       wrong <- thunksList wrongThunks
       valuesSet SetPartition (Map.fromList [("right", right), ("wrong", wrong)])
-    other -> throwEvalError ("builtins.partition: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
 
 -- | Each element, forced before the function is applied to it, as
 -- upstream forces each one, in the side the function puts it on.
@@ -2286,7 +2286,7 @@ builtinGroupBy funcVal listArg = do
       thunks <- listThunks cl
       groups <- groupByCollect func thunks Map.empty
       traverse (thunksList . reverse >=> evaluated) groups >>= fmap VAttrs . attrSetFromSymbols SetGroupBy
-    other -> throwEvalError ("builtins.groupBy: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
 
 -- | The groups, each holding its elements last first.  A group's name is
 -- interned before the function is called on the next element, as upstream
@@ -2316,7 +2316,7 @@ builtinConcatStringsSep (VStr sep sepCtx) listArg =
       let texts = map fst pairs
           mergedCtx = sepCtx <> mconcat (map snd pairs)
       pure (VStr (BS.intercalate sep texts) mergedCtx)
-    other -> throwEvalError ("builtins.concatStringsSep: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
   where
     forceToStrCtx thunk = do
       val <- force thunk
@@ -2340,7 +2340,7 @@ builtinFoldl opVal initial listArg = do
   op <- expectFunction opVal
   argValue listArg >>= \case
     VList cl -> listThunks cl >>= foldlStrict op initial
-    other -> throwEvalError ("builtins.foldl': expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
 
 -- | Strict left fold: apply @op acc elem@ for each element.  Each step's
 -- result is forced (upstream foldl' strictness), the initial accumulator
@@ -2610,7 +2610,7 @@ builtinAppendContext (VStr s ctx) contextArg =
     VAttrs contextAttrs -> do
       newCtx <- attrSetToMap contextAttrs >>= parseContextAttrs
       pure (VStr s (ctx <> newCtx))
-    other -> throwEvalError ("builtins.appendContext: second argument must be a set, got " <> typeName other)
+    other -> expectedFailure "a set" other
 builtinAppendContext other _ = expectedFailure "a string" other
 
 -- | Parse a context attrset into a StringContext.
@@ -2639,7 +2639,7 @@ parseContextAttrs attrs = do
               allOutElems = [SCAllOutputs sp | hasAllOuts]
               outElems = [SCDrvOutput sp o | o <- outNames]
           pure (pathElems ++ allOutElems ++ outElems)
-        _ -> throwEvalError "builtins.appendContext: context entry must be a set"
+        other -> expectedFailure "a set" other
 
     getBoolAttr key attrs' =
       attrSetLookup key attrs' >>= \case
@@ -2723,9 +2723,9 @@ builtinConcatLists (VList cl) = do
       val <- force thunk
       case val of
         VList innerCl -> listThunks innerCl
-        _ -> throwEvalError "builtins.concatLists: element must be a list"
+        other -> expectedFailure "a list" other
 builtinConcatLists other =
-  throwEvalError ("builtins.concatLists: expected a list, got " <> typeName other)
+  expectedFailure "a list" other
 
 builtinLessThan :: (MonadEval m) => NixValue -> NixValue -> m NixValue
 builtinLessThan a b = VBool <$> nixCompare force a b
@@ -2756,7 +2756,7 @@ builtinMapAttrs funcArg (VAttrs attrs) =
     fnThunk <- argAsThunk funcArg
     VAttrs <$> attrSetMapWithKey SetMapAttrs (deferApply2 fnThunk) attrs
 builtinMapAttrs _ other =
-  throwEvalError ("builtins.mapAttrs: expected a set, got " <> typeName other)
+  expectedFailure "a set" other
 
 -- | Formals for lambdas, an empty set for builtins, an error otherwise -
 -- including functor sets: upstream's primop never consults
@@ -2786,7 +2786,7 @@ builtinZipAttrsWith func listArg = do
   _ <- expectFunction func
   argValue listArg >>= \case
     VList cl -> listThunks cl >>= mapM forceToAttrSet >>= zipSets
-    other -> throwEvalError ("builtins.zipAttrsWith: expected a list, got " <> typeName other)
+    other -> expectedFailure "a list" other
   where
     zipSets attrSets = do
       fnThunk <- evaluated func
@@ -2801,7 +2801,7 @@ builtinZipAttrsWith func listArg = do
       val <- force thunk
       case val of
         VAttrs attrs -> pure attrs
-        _ -> throwEvalError "builtins.zipAttrsWith: list element must be a set"
+        other -> expectedFailure "a set" other
     gather seen name entry = pure (Map.alter (Just . maybe (Seq.singleton (entryThunk entry)) (Seq.|> entryThunk entry)) name seen)
     deferZip fnThunk name values = do
       valueList <- thunksList (toList values) >>= evaluated
@@ -3354,9 +3354,9 @@ builtinGenericClosure (VAttrs attrs) = do
     VList cl -> do
       items <- listThunks cl
       closureLoop operatorVal (Seq.fromList items) [] [] >>= valuesList
-    _ -> throwEvalError "builtins.genericClosure: 'startSet' must be a list"
+    other -> expectedFailure "a list" other
 builtinGenericClosure other =
-  throwEvalError ("builtins.genericClosure: expected a set, got " <> typeName other)
+  expectedFailure "a set" other
 
 -- | BFS loop for genericClosure.  Uses Data.Sequence for O(1) queue
 -- append (a list would make each append O(n)).
@@ -3382,14 +3382,14 @@ closureLoop operator (thunk :<| rest) seenKeys acc = do
         VList newCl -> do
           newThunks <- listThunks newCl
           closureLoop operator (rest <> Seq.fromList newThunks) (key : seenKeys) (item : acc)
-        _ -> throwEvalError "builtins.genericClosure: operator must return a list"
+        other -> expectedFailure "a list" other
 
 extractKey :: (MonadEval m) => NixValue -> m NixValue
 extractKey (VAttrs attrs) =
   attrSetLookup "key" attrs >>= \case
     Just thunk -> force thunk
     Nothing -> throwEvalError "builtins.genericClosure: item missing 'key' attribute"
-extractKey _ = throwEvalError "builtins.genericClosure: item must be a set with 'key'"
+extractKey other = expectedFailure "a set" other
 
 keyInList :: (MonadEval m) => NixValue -> [NixValue] -> m Bool
 keyInList _ [] = pure False
@@ -3734,7 +3734,7 @@ builtinScopedImport scopeArg pathVal = do
   scopeVal <- argValue scopeArg
   case scopeVal of
     VAttrs attrs -> scopedImportFile attrs p
-    other -> throwEvalError ("builtins.scopedImport: expected a set, got " <> typeName other)
+    other -> expectedFailure "a set" other
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - flake references
@@ -4898,7 +4898,7 @@ builtinDerivationStrict (VAttrs attrs) = do
   valuesSet SetDerivationStrict . Map.fromList $
     ("drvPath", VStr (TE.encodeUtf8 drvPathText) drvPathCtx) : map outputEntry (drvOutputs (drvFileDerivation file))
 builtinDerivationStrict other =
-  throwEvalError ("derivation: expected a set, got " <> typeName other)
+  expectedFailure "a set" other
 
 -- | The output of a derivation whose pass read an @outputHash@, as
 -- upstream's derivationStrict makes a fixed-output one
@@ -5282,7 +5282,7 @@ builtinConvertHash (VAttrs attrs) = do
   (algo, rawBytes) <- either throwEvalError pure (parseAnyHash expected hashVal)
   pure (mkStr (render algo rawBytes))
 builtinConvertHash other =
-  throwEvalError ("builtins.convertHash: expected a set, got " <> typeName other)
+  expectedFailure "a set" other
 
 -- | The rendering a @toHashFormat@ name selects, given a digest's
 -- algorithm and bytes, or upstream's refusal of a name it does not know
@@ -6070,8 +6070,7 @@ builtinPath (VAttrs attrs) = do
           _ -> pure ()
         addSourceNar name narBytes
     pure (storePathString storePathText)
-builtinPath other =
-  throwEvalError ("builtins.path: expected an attribute set, got " <> typeName other)
+builtinPath other = expectedFailure "a set" other
 
 -- | What @builtins.path@ has read of its arguments, as @prim_path@'s
 -- locals hold them (primops.cc): a NAR copy until

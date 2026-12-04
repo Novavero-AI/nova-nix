@@ -192,7 +192,7 @@ testDerivationWrapper = do
           (mkStr "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat ellipsis=\"1\" name=\"drvAttrs\">\n      <attr name=\"outputs\" />\n    </attrspat>\n  </function>\n</expr>\n"),
       -- map's error rather than head's: map forces outputs first.
       runTest "map forces outputs before head does" $
-        assertEvalError "map" (atWhnf "outputs = \"out\";") "builtins.map: expected a list, got a string",
+        assertEvalError "map" (atWhnf "outputs = \"out\";") "expected a list but found a string: \"out\"",
       runTest "listToAttrs forces the output names first to last" $
         assertEvalError "first" (atWhnf "outputs = [ (throw \"the first\") \"out\" (throw \"the last\") ];") "the first",
       runTest "every output name is forced with the derivation" $
