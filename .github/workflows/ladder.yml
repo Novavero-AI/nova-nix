@@ -105,8 +105,8 @@ jobs:
   # which MesCC compiles and links with mes, runs here.  exec-bit runs a
   # program MesCC builds that marks files with open and chmod, and registers
   # only if nova-nix reads each file's execute bit as its mode set it.  It
-  # takes every source pkgs/windows fetches from the public cache, and its
-  # handoff carries them to the stages after it.
+  # takes every source pkgs/windows fetches but Rust's from the public
+  # cache, and its handoff carries them to the stages after it.
   #
   # From the seed this stage's job takes 35 to 36 minutes on the ARM64 leg
   # under the x86 emulator, 27 to 28 of them MesCC compiling the libraries
@@ -146,12 +146,15 @@ jobs:
           name: ladder-handoff-server
           path: ${{ runner.temp }}/handoff-server
 
-      # Every source pkgs/windows fetches, from the public cache where it
-      # holds it, so the builds below fetch none.  Outside substitute mode
-      # they name no substituter and substitute nothing.
+      # Every source the ladder and the package set's other packages fetch,
+      # from the public cache where it holds it, so the builds below fetch
+      # none.  Rust's are left out: only the Stdenv stage's Rust check uses
+      # them, after its handoff push, and the handoff would otherwise carry
+      # them through every stage.  Outside substitute mode the
+      # builds name no substituter and substitute nothing.
       - name: Take the sources from the public cache
         shell: bash
-        run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe"
+        run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" pkgs/windows/ladder-sources.nix
 
       # Substitute mode names the cache for every step below, so no build
       # there needs a flag.  It comes after the sources step, which names
@@ -3147,14 +3150,24 @@ jobs:
   # no directory that a variable of the environment names among those the
   # compiler searches.
   #
-  # This stage's job takes 20 to 21 minutes on the ARM64 leg under its
-  # emulators, and the timeout is twice the longer.
+  # test/data/rust.nix's checks is a Rust program built by rustPlatform,
+  # upstream's prebuilt rustc and cargo linking with the native x86_64
+  # toolchain, which runs here, prints the lines of
+  # test/data/rust-checks-answer.txt and names neither the store directory
+  # nor its build directory.  A change to a rung under the native
+  # toolchain is proved to still link Rust here, where the toolchain is
+  # built, which ci.yml's Rust (Windows) jobs cannot do: they take it from
+  # the public cache.
+  #
+  # This stage's job takes about 25 minutes on the ARM64 leg under its
+  # emulators, about 4 of them building the Rust program, and the timeout is
+  # twice that.
   # ---------------------------------------------------------------------------
   stdenv-windows:
     name: Stdenv
     needs: [native-x86_64-windows]
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 42
+    timeout-minutes: 50
     environment:
       name: ${{ inputs.publish && 'cache' || '' }}
     steps:
@@ -3471,6 +3484,53 @@ jobs:
           "$RUNNER_TEMP/bin/nova-nix.exe" push --store 'C:\nix\store' \
             --cache "$HANDOFF_URL" --key-file "$HANDOFF_API_KEY_FILE" \
             --compression zstd --all
+
+      # The Rust program of test/data/rust.nix, built by the package set's
+      # rustPlatform: it prints a line for each thing the link has to get
+      # right, which are compared with test/data/rust-checks-answer.txt.
+      # It follows the push above so that the handoff, which the Bash stage
+      # downloads, does not carry the toolchain that stage does not use.
+      # The audit below covers its build, and the publish after the audit
+      # pushes its outputs with those of the stage's other checks.  The
+      # Mes stage's source step leaves out the Rust toolchain's archives
+      # (ladder-sources.nix), and the program's crate belongs to no package,
+      # so no handoff holds them.  In seed mode the build fetches them from
+      # their upstream hosts, and in substitute mode it takes each the public
+      # cache holds from it and fetches the rest.
+      - name: A Rust program built with the stdenv's toolchain runs and prints what the answer says
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=test/data/rust-checks-answer.txt
+          got="$RUNNER_TEMP/rust-checks-output.txt"
+          if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/rust.nix -A checks | tail -n 1); then
+            echo "::error::checks did not build"
+            exit 1
+          fi
+          if ! "$(cygpath -u "$out")/bin/checks.exe" > "$got"; then
+            echo "::error::checks.exe failed"
+            exit 1
+          fi
+          if cmp "$expected" "$got"; then
+            echo "ok    checks.exe printed the lines of $expected"
+          else
+            echo "::error::checks.exe's lines differ from $expected:"
+            diff "$expected" "$got"
+            exit 1
+          fi
+
+      # The program, with the standard library and the C libraries it links
+      # from the stdenv's builds, names neither the store directory nor its
+      # build directory (.github/bootstrap/no-build-path.sh says why).
+      - name: A Rust program built with the stdenv's toolchain names no store or build directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/rust.nix -A checks | tail -n 1); then
+            echo "::error::checks did not build"
+            exit 1
+          fi
+          bash .github/bootstrap/no-build-path.sh checks "$out" bin/checks.exe
 
       # This stage's rungs and the NAR hash the handoff's narinfo states
       # for each, which Ladder (NAR hashes) in seed-ladder.yml compares

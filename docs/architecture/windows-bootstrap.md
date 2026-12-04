@@ -24,7 +24,8 @@ is the nova-nix executable, which evaluates the recipes, starts every
 builder, and runs two builders itself: `builtin:fetchurl`, which
 downloads a source, and `builtin:unpack`, which unpacks the first
 archives. Every other program a build runs is to be built from source,
-starting from the seed.
+starting from the seed. The Rust toolchain is the exception: `rustc` and
+`cargo` are upstream's prebuilt binaries ([below](#rust)).
 
 The derivation graph carries this. A derivation names its builder, and
 in the stdenv's closure every builder is the output of an earlier rung,
@@ -497,9 +498,9 @@ green. In seed mode, which the daily run ([`seed.yml`][seed-yml]) uses,
 both legs build every rung from the seed, and their builds name no
 substituter but the handoff.
 
-In every mode the first stage takes every source the set fetches from
-cache.novavero.ai ([`realise-sources.sh`][realise]), and the handoff
-carries them to the stages after it; a source the cache lacks is
+In every mode the first stage takes every source the set fetches but
+Rust's from cache.novavero.ai ([`realise-sources.sh`][realise]), and the
+handoff carries them to the stages after it; a source the cache lacks is
 fetched from its upstream host. So CI's sources are held to the cache's
 narinfos, and to their recipes' hashes only where a narinfo states the
 content address ([above](#what-is-trusted)).
@@ -531,6 +532,53 @@ holding a builtin needs a copy of the running shell, and fails with
 "fork: Function not implemented". `setup.sh` uses command substitution
 throughout, so the stdenvs keep busybox's `sh`.
 
+## Rust
+
+`rustPlatform` ([`rust`][rust]) builds Rust programs with the stdenv.
+Its `rustc` and `cargo` are upstream's prebuilt 1.100.1 binaries for
+`x86_64-pc-windows-gnu`, fetched fixed-output as `.tar.gz` archives, since
+busybox's `xz` reads dictionaries of 64 MiB at most and the `.xz`
+archives of `rustc` and `rust-std` use 128 MiB. The ladder does not
+build them.
+
+`rustc` links with the ladder's tools, not the ones upstream's toolchain
+brings. Its linker is the native GCC's `gcc.exe`, run with
+`-C link-self-contained=no` so that the C runtime and import libraries
+are the ladder's MinGW-w64, as in every program the stdenv builds. The
+link line names two archives the ladder does not install. `libgcc_eh.a`
+is four members of the native GCC's `libgcc.a`, which is configured
+`--disable-shared` and so keeps its unwinder there, archived on their
+own. `libpthread.a` is MinGW-w64's winpthreads, built static by the
+stdenv. For an import a crate declares `raw-dylib`, as the standard
+library does for `bcryptprimitives.dll`, which the stdenv's fixup counts
+as one of Windows' own DLLs, `rustc` runs the native binutils'
+`dlltool.exe`. The flags are the target's, set in the environment with
+no `--target`, so they apply to build scripts and procedural macros as
+well as to the program.
+
+`importCargoLock` reads a `Cargo.lock` as data and fetches each crates.io
+crate it names, at the checksum the lock records, into one directory
+source. `buildRustPackage` runs `cargo build --release --frozen` against
+it, and refuses a crate from anywhere but crates.io. A crate whose build
+script compiles C, through the `cc` crate for instance, is not supported
+yet: `cc` runs the compiler `CC` names, and the `stdenv`'s compilers are
+`sh` scripts Windows cannot start. A crate's archive is
+in the package's `srcs`, so `sources.nix` lists it;
+[`ladder-sources.nix`][ladder-sources] is the same list without the
+Rust toolchain's archives, which only the Stdenv stage reads, after its
+handoff push, so no handoff carries them.
+
+cargo reads the `.cargo/config.toml` and `.cargo/config` of every
+directory above the one it runs in, and a Windows build has no filesystem
+of its own to keep the store's directories from holding one, so
+`buildRustPackage` refuses a build when a directory above the build's has
+either, naming the file.
+
+The Stdenv stage builds a Rust program with the toolchain the stage's own
+rungs made, after it hands its store to the Bash stage, so a change to a
+rung under the native x86_64 GCC is shown to still link Rust, and the
+handoff does not carry the Rust toolchain.
+
 ## What is open
 
 What remains of the goal includes:
@@ -561,6 +609,7 @@ The GCC 4.6.4 C++ rung fails intermittently on the ARM64 leg.
 [job]: ../../src/Nix/Builder/Job.hs
 [ladder]: ../../.github/workflows/ladder.yml
 [ladder-mode]: ../../.github/cache/ladder-mode.sh
+[ladder-sources]: ../../pkgs/windows/ladder-sources.nix
 [mes]: ../../pkgs/windows/by-name/me/mes/package.nix
 [no-build-path]: ../../.github/bootstrap/no-build-path.sh
 [pkgs-test]: ../../test/Test/Pkgs.hs
@@ -568,6 +617,7 @@ The GCC 4.6.4 C++ rung fails intermittently on the ARM64 leg.
 [realise]: ../../.github/cache/realise-sources.sh
 [rung-hashes]: ../../.github/cache/rung-hashes.sh
 [rungs]: ../../pkgs/windows/rungs.nix
+[rust]: ../../pkgs/windows/rust
 [seed-ladder]: ../../.github/workflows/seed-ladder.yml
 [seed-stdenv]: ../../pkgs/windows/seed-stdenv/default.nix
 [seed-yml]: ../../.github/workflows/seed.yml
