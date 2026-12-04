@@ -431,6 +431,8 @@ for call in 'builtins.hasAttr 1' 'builtins.getAttr 1' 'builtins.catAttrs 1' 'bui
 done
 refused "substring checks its start before it forces the length" 'builtins.substring (-1) (throw "later") "s"'
 refused "concatMap checks its function for an empty list" 'builtins.concatMap 1 [ ]'
+refused "concatMap checks each result as its call returns, ahead of a later call's throw" 'builtins.tryEval (builtins.concatMap (x: if x == 1 then 5 else throw "b") [ 1 2 ])'
+refused "concatMap refuses a result that is not a list" 'builtins.concatMap (x: 5) [ 1 ]' "while evaluating the return value of the function passed to builtins.concatMap"
 refused "foldl' checks its function for an empty list" "builtins.foldl' 1 0 [ ]"
 refused "findFile reads an entry with no prefix" 'builtins.findFile [ { path = throw "path"; } ] "x"'
 echo
