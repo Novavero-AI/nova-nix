@@ -36,6 +36,7 @@ module Nix.Eval.Policy
     allowPathIn,
     isAllowedPath,
     isAllowedPrefix,
+    isWithinAllowedPath,
     pathComponents,
     joinComponents,
     isAbsolutePath,
@@ -178,6 +179,12 @@ allowPathIn path (AllowedPaths allowed) = AllowedPaths (Set.insert (pathComponen
 -- allowed path reachable.
 isAllowedPath :: AllowedPaths -> Text -> Bool
 isAllowedPath allowed = isAllowedPrefix allowed . pathComponents
+
+-- | Whether a path lies within an allowed prefix, the prefix itself
+-- included, so that every path below it is allowed too: 'isAllowedPath'
+-- without the ancestors of an allowed path.
+isWithinAllowedPath :: AllowedPaths -> Text -> Bool
+isWithinAllowedPath (AllowedPaths allowed) = any (`Set.member` allowed) . inits . pathComponents
 
 -- | 'isAllowedPath' over components, for a caller walking a path one
 -- component at a time.

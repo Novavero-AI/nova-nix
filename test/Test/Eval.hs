@@ -11414,6 +11414,22 @@ testEvalPolicyIO = do
       repoUrl = "git+file://" <> pathText repo <> "?exportIgnore=1"
       unrestricted = run unrestrictedPolicy []
       symlinkMessage p = "path '" <> pathText p <> "' is a symlink"
+      -- A tree whose one allowed path lies 66 levels below its root, and
+      -- trees holding case-hacked names, each under a directory of its
+      -- own and copied under the same base name.
+      deepRoot = root </> "deep"
+      deepLeaf = foldl (</>) deepRoot (replicate 66 "d")
+      hackedRoot = root </> "hacked" </> "tree"
+      plainRoot = root </> "plain" </> "tree"
+      collidingRoot = root </> "colliding" </> "tree"
+      -- A case that needs the case hack the evaluator applies to the
+      -- fixture, or the record of why it did not run.
+      caseHacked label mk = do
+        storeDir <- evalNixIOStoreDir
+        mode <- (`pathCaseHack` pathText root) <$> probeCaseSensitivity (unStoreDir storeDir)
+        case mode of
+          NAR.CaseHackEnabled -> runTestM label mk
+          NAR.CaseHackDisabled -> runTest (label <> " (skipped: no case hack here)") Pass
       -- A case that needs a symlink on disk, or the record of why it did
       -- not run.
       linked label mk = if links then mk label else runTest (label <> " (skipped: no symlinks here)") Pass
@@ -11427,6 +11443,15 @@ testEvalPolicyIO = do
         BS.writeFile (allowed </> "y.nix") "7\n"
         BS.writeFile (outside </> "x.nix") "42\n"
         BS.writeFile (outside </> "secret.txt") "secret\n"
+        createDirectoryIfMissing True (root </> "closed")
+        Dir.setPermissions (root </> "closed") Dir.emptyPermissions
+        createDirectoryIfMissing True deepLeaf
+        createDirectoryIfMissing True (hackedRoot </> "x~nix~case~hack~1")
+        BS.writeFile (hackedRoot </> "x~nix~case~hack~1" </> "f") "hacked\n"
+        createDirectoryIfMissing True (plainRoot </> "x")
+        BS.writeFile (plainRoot </> "x" </> "f") "hacked\n"
+        createDirectoryIfMissing True (collidingRoot </> "nu")
+        createDirectoryIfMissing True (collidingRoot </> "nu~nix~case~hack~1")
         when links $ do
           Dir.createFileLink (outside </> "secret.txt") (allowed </> "link")
           Dir.createDirectoryLink outside (allowed </> "dirlink")
@@ -11451,6 +11476,46 @@ testEvalPolicyIO = do
         sequence
           [ -- restricted: the allow list
             expectRight "a file under an allowed root reads" (mkStr "hello\n") (restricted ("builtins.readFile " <> lit (allowed </> "data.txt"))),
+            -- A directory lists, and a copy of it holds, only the entries
+            -- the allow list admits, as upstream's filtering accessor
+            -- reads it: the parent of the allowed root shows that root
+            -- alone.  The copy reads no entry it leaves out, so a closed
+            -- directory beside the root does not fail it, and it is
+            -- written from what it holds, so a read through it finds what
+            -- it kept and not what it left out.
+            expectRight "readDir of an allowed root's parent lists only that root" (mkStr "allowed") (restricted ("builtins.concatStringsSep \",\" (builtins.attrNames (builtins.readDir " <> lit root <> "))")),
+            runTestM "a copy of an allowed root's parent holds only that root" $ do
+              copied <- restricted ("\"${" <> lit root <> "}\"")
+              kept <- unrestricted ("let a = " <> quoted allowed <> "; in \"${builtins.path { path = " <> lit root <> "; filter = p: t: builtins.substring 0 (builtins.stringLength a) p == a; }}\"")
+              let text = \case
+                    Right (VStr s _) -> Right s
+                    Right other -> Left (T.pack (show other))
+                    Left err -> Left err
+              pure (assertEqual "store path" (text kept) (text copied)),
+            expectRight "a file of an allowed root reads through its parent's copy" (mkStr "hello\n") (restricted ("builtins.readFile \"${" <> lit root <> "}/allowed/data.txt\"")),
+            -- The archive's depth limit counts from the copy's root through
+            -- the directories it lists, as upstream's dumpPath counts it,
+            -- and a name the case hack strips is archived stripped, the
+            -- first of two it makes one refused, as dumpPath names them.
+            runTestM "a restricted copy is refused 64 levels below its root" $ do
+              outcome <- run restrictedPolicy [pathText deepLeaf] ("\"${" <> lit deepRoot <> "}\"")
+              pure $ case outcome of
+                Left err | "exceeds maximum NAR directory depth of 64" `T.isInfixOf` err -> Pass
+                other -> Fail ("expected the depth refusal, got: " <> T.pack (show other)),
+            caseHacked "a restricted copy archives a case-hacked name without its suffix" $ do
+              copied <- run restrictedPolicy [pathText (hackedRoot </> "x~nix~case~hack~1")] ("\"${" <> lit hackedRoot <> "}\"")
+              plain <- unrestricted ("\"${" <> lit plainRoot <> "}\"")
+              let text = \case
+                    Right (VStr s _) -> Right s
+                    Right other -> Left (T.pack (show other))
+                    Left err -> Left err
+              pure (assertEqual "store path" (text plain) (text copied)),
+            caseHacked "a restricted copy refuses two names the case hack makes one" $ do
+              outcome <- run restrictedPolicy [pathText (collidingRoot </> "nu"), pathText (collidingRoot </> "nu~nix~case~hack~1")] ("\"${" <> lit collidingRoot <> "}\"")
+              pure $ case outcome of
+                Left err | err == "file name collision between '" <> pathText (collidingRoot </> "nu") <> "' and '" <> pathText (collidingRoot </> "nu~nix~case~hack~1") <> "'" -> Pass
+                other -> Fail ("expected the collision refusal, got: " <> T.pack (show other)),
+            expectRight "a file left out of a copy is not in it" (VBool False) (restricted ("builtins.pathExists \"${" <> lit root <> "}/outside/secret.txt\"")),
             expectRight "a file deeper under an allowed root reads" (mkStr "inner\n") (restricted ("builtins.readFile " <> lit (allowed </> "sub" </> "data.txt"))),
             expectLeft "a file beside the allowed root is refused, naming the first prefix outside the list" (forbidden restrictedPolicy outside) (restricted ("builtins.readFile " <> lit (outside </> "secret.txt"))),
             expectLeft "with nothing allowed the refusal names the first component" (forbidden restrictedPolicy (T.unpack firstComponent)) (run restrictedPolicy [] ("builtins.readFile " <> lit (allowed </> "data.txt"))),
