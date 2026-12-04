@@ -59,7 +59,7 @@ module Nix.Eval.IO
 where
 
 import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catchJust, catches, displayException, fromException, onException, throwIO, toException, try, tryJust)
-import Control.Monad (mfilter, unless, void, when)
+import Control.Monad (foldM, forM, mfilter, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ReaderT (..), ask, asks, local)
@@ -70,7 +70,7 @@ import Data.Either (fromRight, isRight)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
-import Data.List (find)
+import Data.List (find, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, isJust)
@@ -102,7 +102,7 @@ import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthun
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPath, canonPathValue)
 import Nix.Eval.Context (contextRequest)
-import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, joinComponents, linkTarget, noAllowedPaths, pathComponents, pathsRestricted, storeRootPrefix, uriAccess, walkPath)
+import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinComponents, linkTarget, noAllowedPaths, pathComponents, pathsRestricted, storeRootPrefix, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (SourceAccess (..), sourceErrorMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
@@ -124,6 +124,7 @@ import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps
 import qualified Nix.Store.Path as SP
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
+import NovaCache.NAR.Stream (narMaxDepth)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import System.Exit (ExitCode (..))
@@ -605,9 +606,10 @@ instance MonadEval EvalIO where
     accessPath path
     walked <- readerText ResolveFull path
     dir <- evalStoreTextPath walked
+    shown <- allowedEntry path
     sourceIOWith ReadDirectory (resolvedForMessage walked dir) $ do
       entries <- Dir.listDirectory dir
-      mapM (classifyEntry dir) entries
+      mapM (classifyEntry dir) (filter shown entries)
 
   importFile rawPath = do
     baseDir <- EvalIO (asks esBaseDir)
@@ -779,13 +781,25 @@ instance MonadEval EvalIO where
         -- evaluation was given, not the canonical directory.
         caseHack <- readCaseHack resolvedText
         resolvedSource <- evalStoreTextPath resolvedText
-        entry <- serialiseSource resolvedText caseHack resolvedSource
-        let narDigest = sha256Digest (NAR.serialise entry)
+        (entry, leftOut) <- serialiseSource resolvedText caseHack resolvedSource
+        let nar = NAR.serialise entry
+            narDigest = sha256Digest nar
         sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion narDigest)
         let spText = canonicalStorePathText sp
-        -- The copy records the tree it was hashed from, so the build
-        -- driver restores that tree rather than the path as written.
-        EvalIO (liftIO (modifyIORef' ref (Map.insert rawPath (SourceCopy sp resolvedText))))
+        if leftOut
+          then do
+            -- A copy that leaves entries out is the archive walked, not
+            -- the tree, so it is written from the archive, as
+            -- copyPathToStore writes one, and never read from the tree
+            -- again.
+            writtenFor Computed sp (pure (NarWrite name nar)) $ do
+              destFilePath <- evalFilePath sp
+              wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
+            recordStoreWrite Computed spText [] SP.WriteRecursive
+          else
+            -- The copy records the tree it was hashed from, so the build
+            -- driver restores that tree rather than the path as written.
+            EvalIO (liftIO (modifyIORef' ref (Map.insert rawPath (SourceCopy sp resolvedText))))
         -- The copy is readable afterwards, as upstream's copyPathToStore
         -- allows its destination.
         allowPath spText
@@ -900,7 +914,7 @@ instance MonadEval EvalIO where
     resolvedText <- resolveSymlinks srcPath
     caseHack <- readCaseHack resolvedText
     resolvedSource <- evalStoreTextPath resolvedText
-    entry <- serialiseSource resolvedText caseHack resolvedSource
+    (entry, _) <- serialiseSource resolvedText caseHack resolvedSource
     let nar = NAR.serialise entry
         narDigest = sha256Digest nar
     case pin of
@@ -1839,15 +1853,92 @@ statSource :: FilePath -> IO ()
 statSource = void . Dir.pathIsSymbolicLink
 
 -- | A source path's NAR, its root lstat'ed first as upstream's dumpPath
--- begins.  A regular file's only access in the walk is its read, so a
--- failure there is the read's.  A failure below a directory keeps GHC's
--- text until nova-cache's walk names the access that failed.
-serialiseSource :: Text -> NAR.CaseHack -> FilePath -> EvalIO NAR.NarEntry
+-- begins, and whether it leaves entries out.  A regular file's only
+-- access in the walk is its read, so a failure there is the read's.  A
+-- failure below a directory keeps GHC's text until nova-cache's walk
+-- names the access that failed.
+--
+-- Under restricted and pure evaluation the archive holds only the entries
+-- the allow list admits, read as upstream's dump reads a tree through its
+-- filtering accessor (@FilteringSourceAccessor::readDirectory@ in
+-- filtering-source-accessor.cc): a directory that is only an ancestor of
+-- an allowed path is listed and the entries it admits walked
+-- ('allowedEntry'), and an entry within an allowed path is walked whole,
+-- so no entry left out is read.
+serialiseSource :: Text -> NAR.CaseHack -> FilePath -> EvalIO (NAR.NarEntry, Bool)
 serialiseSource path caseHack resolved = do
-  isLink <- sourceIO StatPath path (Dir.pathIsSymbolicLink resolved)
-  isFile <- wrapIO (Dir.doesFileExist resolved)
-  let walk = ExecBit.serialiseFromPath caseHack resolved
-  if not isLink && isFile then sourceIO ReadFile path walk else wrapIO walk
+  st <- EvalIO ask
+  allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
+  let located = locatedPath st path
+  if pathsRestricted (esPolicy st) && not (isWithinAllowedPath allowed located)
+    then wrapIO (OP.encodeFS resolved) >>= ancestorTree allowed (0 :: Int) located path
+    else nothingLeftOut <$> wholeTree path resolved
+  where
+    nothingLeftOut entry = (entry, False)
+    wholeTree shown file = do
+      isLink <- sourceIO StatPath shown (Dir.pathIsSymbolicLink file)
+      isFile <- wrapIO (Dir.doesFileExist file)
+      let walk = ExecBit.serialiseFromPath caseHack file
+      if not isLink && isFile then sourceIO ReadFile shown walk else wrapIO walk
+    -- A directory only an ancestor of an allowed path, its entries listed
+    -- by the bytes they are named with, in their order, and checked
+    -- against the allow list (@checked@, the path as the list holds it)
+    -- by the names on disk, as upstream's filtering @readDirectory@ checks
+    -- them, then named in the archive as @dumpPath@ names them
+    -- (archive.cc): the case-hack suffix removed when the case hack is on,
+    -- the first name it makes one with an earlier refused, and each
+    -- refused 'narMaxDepth' levels below the root.  A name with no
+    -- UTF-8 form (an unpaired surrogate on Windows), which no allowed path
+    -- can hold, is left out.
+    ancestorTree allowed depth checked shown dir = do
+      when (depth >= narMaxDepth) $
+        throwEvalError ("path '" <> shown <> "' exceeds maximum NAR directory depth of " <> T.pack (show narMaxDepth))
+      isLink <- sourceIO StatPath shown (OsDir.pathIsSymbolicLink dir)
+      isDirectory <- wrapIO (OsDir.doesDirectoryExist dir)
+      if isLink || not isDirectory
+        then nothingLeftOut <$> (wrapIO (OP.decodeFS dir) >>= wholeTree shown)
+        else do
+          names <- sourceIO ReadDirectory shown (OsDir.listDirectory dir)
+          let below parent bytes = parent <> "/" <> TE.decodeUtf8Lenient bytes
+              kept = sortOn fst [(bytes, name) | name <- names, Just bytes <- [hostPathBytes name], isAllowedPath allowed (below checked bytes)]
+          archived <- either throwEvalError pure (archiveNames shown kept)
+          children <- forM archived $ \(entryName, (bytes, name)) -> do
+            let child = dir OP.</> name
+                childChecked = below checked bytes
+                childShown = below shown bytes
+            (entry, leftOut) <-
+              if isWithinAllowedPath allowed childChecked
+                then nothingLeftOut <$> (wrapIO (OP.decodeFS child) >>= wholeTree childShown)
+                else ancestorTree allowed (depth + 1) childChecked childShown child
+            pure ((entryName, entry), leftOut)
+          pure (NAR.NarDirectory (map fst children), length kept /= length names || any snd children)
+    archiveNames shown kept = case caseHack of
+      NAR.CaseHackDisabled -> Right [(bytes, entry) | entry@(bytes, _) <- kept]
+      NAR.CaseHackEnabled -> Map.toAscList <$> foldM unhacked Map.empty kept
+      where
+        unhacked seen entry@(bytes, _) =
+          let name = fst (BS.breakSubstring NAR.caseHackSuffix bytes)
+           in case Map.lookup name seen of
+                Just (earlier, _) -> Left ("file name collision between '" <> onDisk earlier <> "' and '" <> onDisk bytes <> "'")
+                Nothing -> Right (Map.insert name entry seen)
+        onDisk bytes = shown <> "/" <> TE.decodeUtf8Lenient bytes
+
+-- | Whether a directory lists an entry, by its name, as upstream's
+-- filtering accessor lists them (@FilteringSourceAccessor::readDirectory@
+-- in filtering-source-accessor.cc): under restricted and pure evaluation
+-- only an entry the allow list admits ('isAllowedPath', upstream's
+-- @CanonPath::isAllowed@), so an entry that may not be read is not
+-- listed either.  The entry's path is under the directory with its
+-- symlinks resolved, the path @prim_readDir@ reads (primops.cc).
+allowedEntry :: Text -> EvalIO (FilePath -> Bool)
+allowedEntry dir = do
+  st <- EvalIO ask
+  if pathsRestricted (esPolicy st)
+    then do
+      allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
+      parent <- either absurd id <$> walkLinks ResolveFull (\_ _ -> Right ()) st (locatedPath st dir)
+      pure (\name -> isAllowedPath allowed (parent <> "/" <> T.pack name))
+    else pure (const True)
 
 -- | Run an IO evaluation, returning @Left@ with the failure's message on
 -- error.

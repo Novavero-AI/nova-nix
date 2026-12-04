@@ -1048,6 +1048,26 @@ if upstreamAtLeast 2.36.0; then
   echo
 fi
 
+echo "== what restricted evaluation lists and copies =="
+# Under restrict-eval a directory lists, and a copy of it holds, only the
+# entries the allow list admits (FilteringSourceAccessor::readDirectory in
+# filtering-source-accessor.cc): with sub on the search path, the fixture
+# shows sub alone.
+NIX_PATH="sub=$fixture/sub" withConfig "restrict-eval = true" check "readDir lists only the allowed entries" 'builtins.attrNames (builtins.readDir ./.)'
+# The ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+NIX_PATH="sub=$fixture/sub" withConfig "restrict-eval = true" check "a copy holds only the allowed entries" '"${./.}"'
+# The archive's depth limit counts from the copy's root through the
+# directories it lists, so one allowed path 66 levels down refuses the copy
+# (dumpPath in archive.cc, from 2.34.0).
+deepLeaf="$fixture/deep$(printf '/d%.0s' $(seq 66))"
+mkdir -p "$deepLeaf"
+if upstreamAtLeast 2.34.0; then
+  # shellcheck disable=SC2016
+  NIX_PATH="leaf=$deepLeaf" withConfig "restrict-eval = true" refused "a restricted copy 64 levels below its root" '"${./deep}"'
+fi
+echo
+
 echo "== Nova's mirror interface preserves fixed-output identity =="
 for caseName in legacy sha256 sri order invalidUrls invalidHashes escapedUrl unicodeUrl; do
   check "fetchurl $caseName" "(import ./fetchurl-cases.nix).$caseName"
