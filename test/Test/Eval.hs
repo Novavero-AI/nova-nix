@@ -8519,6 +8519,21 @@ testRealiseContextIO = do
             (ops, _) <- fakeRealiseStore (== held) Nothing
             answer <- evalWith (readOnlyOver ops) ("builtins.fetchurl { url = " <> nixString (fileUrl (root </> "absent" </> "held-file")) <> "; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }")
             pure (assertEqual "answer" (Right (storePathStringValue held)) (either (Left . failureMessage) Right answer)),
+          -- builtins.path with a sha256 has the same early exit (addPath in
+          -- primops.cc): the source, absent here, is never read.
+          runTestM "a pinned builtins.path the store holds returns its path without reading the source" $ do
+            let pin = sha256Digest "pinned\n"
+            held <- either (fail . show) pure (makeFixedOutputPath "held-file" "sha256" FlatIngestion pin)
+            (ops, _) <- fakeRealiseStore (== held) Nothing
+            answer <- evalWith (readOnlyOver ops) ("builtins.path { path = /. + " <> nixQuotedPath (root </> "absent" </> "held-file") <> "; recursive = false; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }")
+            pure (assertEqual "answer" (Right (storePathStringValue held)) (either (Left . failureMessage) Right answer)),
+          -- A filtered copy's early exit calls no filter either.
+          runTestM "a pinned, filtered builtins.path the store holds returns its path without calling the filter" $ do
+            let pin = sha256Digest "pinned tree"
+            held <- either (fail . show) pure (makeFixedOutputPath "held-tree" "sha256" NarIngestion pin)
+            (ops, _) <- fakeRealiseStore (== held) Nothing
+            answer <- evalWith (readOnlyOver ops) ("builtins.path { path = /. + " <> nixQuotedPath (root </> "absent" </> "held-tree") <> "; filter = p: t: throw \"the filter was called\"; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }")
+            pure (assertEqual "answer" (Right (storePathStringValue held)) (either (Left . failureMessage) Right answer)),
           -- The name is the one given, or else the URL's base name, a
           -- query included, and an empty one counts as none, as upstream
           -- names a fetch; the pinned early exit shows the path without a

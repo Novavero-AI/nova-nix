@@ -1604,9 +1604,10 @@ class (MonadCData m) => MonadEval m where
   adoptStorePath :: Text -> m Bool
 
   -- | Whether the session's store already holds the path a pinned fetch
-  -- names, admitting it as a fetch result is admitted when it does:
-  -- upstream's early exit, which then neither downloads nor writes
-  -- (@fetch@ in fetchTree.cc at 2.24.9).
+  -- or @builtins.path@ names, admitting it as a fetch result is admitted
+  -- when it does: upstream's early exit, which then neither reads,
+  -- downloads nor writes (@fetch@ in fetchTree.cc at 2.24.9, @addPath@ in
+  -- primops.cc).
   pinnedFetchHeld :: StorePath -> m Bool
 
   -- | Record a fetch under that key. Failing to record is not an error -
