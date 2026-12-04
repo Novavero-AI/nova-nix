@@ -299,6 +299,30 @@ echo "== which keys written as a string are names =="
 }
 echo
 
+echo "== where a duplicate attribute is refused =="
+# A duplicate is refused at its second definition (dupAttr in
+# parser-state.hh), as each binding is added, so the first duplicate
+# read is the one refused.
+unparsed "a duplicate attribute, at its second definition" '{ b = 1; b = 2; }'
+unparsed "a duplicate attribute path" '{ a.b = 1; a.b = 2; }'
+unparsed "a path through a value that is not a set" '{ a = 1; a.b = 2; }'
+unparsed "a duplicate before a later one in a nested set" '{ a = 1; a = 2; b = { c = 1; c = 2; }; }'
+# The ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+unparsed "a duplicate in a let before a later dynamic name" 'let a = 1; a = 2; ${"x" + ""} = 3; in a'
+# Two merged sets are merged through addAttr itself from 2.25.4, so a
+# duplicate inside them is refused at its second definition; before, at
+# its first.
+unparsed "a duplicate before a later syntax error" '{ a = 1; a = 2; b = ; }'
+if upstreamAtLeast 2.25.4; then
+  unparsed "a duplicate inside merged sets" '{ a = { b = 1; }; a = { b = 2; }; }'
+  # A merge reads the merged literal's names in the order they were first
+  # interned, its map's.
+  unparsed "of two duplicates in a merge, the one interned first" '{ a = { qq = 1; pp = 1; }; a = { pp = 2; qq = 2; }; }'
+  unparsed "of two duplicates in a merge, the one interned first, before the set" '{ zz = 0; a = { qq = 1; zz = 1; }; a = { qq = 2; zz = 2; }; }'
+fi
+echo
+
 echo "== which keywords are attribute names =="
 check "true, false and null, which upstream reads as identifiers" 'let s = { true = 1; false = 2; null = 3; }; in s.true + s.false + s.null'
 unparsed "if as a binding's name" '{ if = 1; }'

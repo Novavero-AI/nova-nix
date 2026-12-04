@@ -31,10 +31,10 @@ where
 
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Text (Text)
-import qualified Data.Text as T
 import Data.Word (Word32)
 import Nix.Eval.CBytecode (cbcData, cbcEmitData, cbcEmitText, cbcStringText)
 import Nix.Eval.CData (MonadCData)
+import Nix.Expr.Print (positionText, stringOrigin)
 import Nix.Expr.Types (SourceOrigin (..), SrcPos (..))
 
 -- | Where something was defined: 'noPos', or the index of a recorded
@@ -123,20 +123,9 @@ lookupPos (PosIdx idx) = do
 printPos :: (MonadCData m) => PosIdx -> m Text
 printPos idx = written <$> lookupPos idx
   where
-    written (Just (PosInFile path line column)) = located path line column
-    written (Just (PosInText line column)) = located stringOrigin line column
-    written Nothing = located noOrigin 0 0
-    located :: Text -> Int -> Int -> Text
-    located origin line column = origin <> ":" <> T.pack (show line) <> columnPart column
-    columnPart 0 = ""
-    columnPart column = ":" <> T.pack (show column)
-
--- | The origin upstream writes for a position in text with no file behind
--- it, such as an @--expr@ string (@Pos::String@ in @Pos::print@,
--- position.cc), in guillemets (U+00AB, U+00BB) written as escapes to keep
--- the source ASCII.
-stringOrigin :: Text
-stringOrigin = "\x00ABstring\x00BB"
+    written (Just (PosInFile path line column)) = positionText path line column
+    written (Just (PosInText line column)) = positionText stringOrigin line column
+    written Nothing = positionText noOrigin 0 0
 
 -- | The origin upstream writes for a position with none (@Pos::print@ in
 -- position.cc), escaped as 'stringOrigin' is.
