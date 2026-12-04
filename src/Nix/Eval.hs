@@ -4927,9 +4927,11 @@ ignoreNullsFlag :: Text
 ignoreNullsFlag = "__ignoreNulls"
 
 -- | The attributes derivationStrict reads at their keys.
-argsAttr, builderAttr, outputHashAttr, outputHashAlgoAttr, outputHashModeAttr, outputsAttr, systemAttr :: Text
+argsAttr, builderAttr, contentAddressedAttr, impureAttr, outputHashAttr, outputHashAlgoAttr, outputHashModeAttr, outputsAttr, systemAttr :: Text
 argsAttr = "args"
 builderAttr = "builder"
+contentAddressedAttr = "__contentAddressed"
+impureAttr = "__impure"
 outputHashAttr = "outputHash"
 outputHashAlgoAttr = "outputHashAlgo"
 outputHashModeAttr = "outputHashMode"
@@ -4941,6 +4943,11 @@ data DrvAttrUse
   = -- | @args@: the builder's command line, in neither the environment nor
     -- the JSON object.
     CommandLine
+  | -- | @__contentAddressed@ or @__impure@: a Boolean that, when true,
+    -- asks for a kind of derivation the named experimental feature
+    -- allows, which nova-nix does not have.  In neither the environment
+    -- nor the JSON object.
+    FeatureRequest !Text
   | -- | An environment entry or JSON member, which may also be read as one
     -- of the derivation's fields.
     Entry !DrvEntryRole
@@ -4955,6 +4962,8 @@ data FixedOutputField = OutputHashField | OutputHashAlgoField | OutputHashModeFi
 drvAttrUse :: Text -> DrvAttrUse
 drvAttrUse key
   | key == argsAttr = CommandLine
+  | key == contentAddressedAttr = FeatureRequest "ca-derivations"
+  | key == impureAttr = FeatureRequest "impure-derivations"
   | key == builderAttr = Entry BuilderEntry
   | key == systemAttr = Entry SystemEntry
   | key == outputsAttr = Entry OutputsEntry
@@ -4988,7 +4997,8 @@ data DrvFields = DrvFields
 -- | Upstream's one pass over a derivation's attributes
 -- (@derivationStrictInternal@ in primops.cc), given in name order: each is
 -- forced, a null one is left out under @__ignoreNulls@, @args@ is read as
--- the builder's command line, and every other one is read by the mode's
+-- the builder's command line, @__contentAddressed@ and @__impure@ are
+-- refused when true, and every other one is read by the mode's
 -- reader into its entry and any field it is at the key of.  Each attribute
 -- is processed under upstream's line naming it, and a failure fails the
 -- whole derivation, so the first attribute by name that fails is the
@@ -5008,6 +5018,10 @@ derivationPass drvName nulls readEntry = foldM step (Map.empty, initial)
       case (val, nulls, drvAttrUse key) of
         (VNull, IgnoreNullAttrs, _) -> pure (entries, fields)
         (_, _, CommandLine) -> (,) entries <$> readCommandLine val fields
+        (_, _, FeatureRequest feature) -> do
+          requested <- expectBool val
+          when requested $ throwEvalError (experimentalFeatureDisabled feature)
+          pure (entries, fields)
         (_, _, Entry role) -> do
           (entry, updated) <- readEntry role key val fields
           pure (maybe entries (\e -> Map.insert key e entries) entry, updated)
