@@ -4,13 +4,18 @@ name: cargo (libnix) demo
 # cargo fork at github.com/nixcloud/cargo whose nix backend writes one
 # derivation per unit under target/<profile>/nix/ and builds them.  cargo
 # evaluates that build system with nix-instantiate and builds it over the
-# nix-daemon's socket, and nova-nix has neither, so cargo cannot run
-# against nova-nix.  The upstream job builds a small project with cargo
-# and upstream Nix and records the store paths of the build system cargo
-# generated.  The nova-nix job evaluates that same build system, compares
-# its store paths with upstream's, builds it and runs the binary.  A
-# demonstration, not a gate: each step that measures something lets the
-# run go on, and the summary job tabulates what each one did.
+# nix-daemon protocol, on the socket /nix/var/nix/daemon-socket/socket
+# whatever NIX_REMOTE says, and it reads the crates it fetched and the
+# results it built from /nix/store.  The upstream job builds a small
+# project with cargo and upstream Nix and records the store paths of the
+# build system cargo generated.  The nova-nix job evaluates that same
+# build system with nova-nix, compares its store paths with upstream's,
+# builds it and runs the binary.  The daemon job runs cargo itself against
+# `nova-nix daemon`, which listens on that socket and owns /nix/store,
+# with the nix-instantiate that nova-nix has no command for taken from
+# nixpkgs and built into that store.  A demonstration, not a gate: each
+# step that measures something lets the run go on, and the summary job
+# tabulates what each one did.
 
 on:
   push:
@@ -44,6 +49,10 @@ env:
   # Each job's logs and recorded values, named apart across the jobs so
   # that the summary job can download them into one directory.
   RESULTS: ${{ github.workspace }}/results
+  # The binary cache nova-nix substitutes from, which it has no default
+  # for, and the key it trusts.
+  NIXOS_CACHE_URL: https://cache.nixos.org
+  NIXOS_CACHE_KEY: cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
   # cargo's own call (build_runner.rs, `instantiate`), run with
   # `--argstr cargo_libnix_caller` naming the caller.  The attribute is
   # what cargo roots so that a collection keeps what the build used.
@@ -160,12 +169,15 @@ jobs:
           } 2>&1 | tee "$RESULTS/upstream-eval.log"
 
       # The sources and the generated build system, without the GC roots
-      # under nix/gc, which point into this runner's store.
+      # under nix/gc, which point into this runner's store.  The generated
+      # directory holds a hidden file, which the daemon job's comparison
+      # counts.
       - name: Upload the project
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cargo-demo-project
+          include-hidden-files: true
           path: |
             ${{ env.PROJECT }}/Cargo.toml
             ${{ env.PROJECT }}/Cargo.lock
@@ -192,8 +204,6 @@ jobs:
     # steps' own limits and the upload after them.
     timeout-minutes: 130
     env:
-      NIXOS_CACHE_URL: https://cache.nixos.org
-      NIXOS_CACHE_KEY: cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
       TARGET_EXPR: '(import (/. + builtins.getEnv "CALLER") { }).target'
     outputs:
       eval: ${{ steps.eval.outcome }}
@@ -363,10 +373,282 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # cargo itself, against nova-nix's daemon.  No upstream Nix is installed:
+  # cargo reads /nix/store as the daemon's store, so nova-nix's daemon has
+  # to own it, and nova-nix refuses a /nix/store that upstream's database
+  # also manages.  The evaluator cargo calls is upstream's nix-instantiate,
+  # which nova-nix has no command for: nixpkgs packages it, and nova-nix
+  # realises that package into the store here.
+  daemon:
+    name: cargo (libnix) through nova-nix's daemon
+    needs: [upstream]
+    runs-on: ubuntu-latest
+    # Room for parity.yml's setup, a Cabal build included, the measured
+    # steps' own limits and the uploads after them.
+    timeout-minutes: 150
+    env:
+      # The one socket cargo's client connects to, and where `nova-nix
+      # daemon` listens unless it is told another.
+      DAEMON_SOCKET: /nix/var/nix/daemon-socket/socket
+      # How long the daemon has to start listening.
+      DAEMON_START_SECONDS: 30
+      # The Nix of the nixpkgs release the generated build system pins.
+      NIX_EXPR: >-
+        (import (builtins.fetchTarball {
+        url = "https://github.com/NixOS/nixpkgs/archive/26.05.tar.gz";
+        sha256 = "sha256:0am8xx09fx5yf2p0wb001v0jx1g5hrfb76h4r37xph378jgk7pcr";
+        } + "/pkgs/top-level/default.nix") {
+        localSystem = { system = builtins.currentSystem; };
+        }).nixVersions.nix_2_34
+      # The libnix-1.99.0+v3 release of cargo (libnix), the one LIBFENIX
+      # packages, as its release asset: a binary that links the system's
+      # libssl and refers to no store path.
+      CARGO_LIBNIX_URL: https://github.com/nixcloud/cargo/releases/download/libnix-1.99.0%2Bv3/cargo-libnix-1.99.0%2Bv3-x86_64-unknown-linux-gnu.tar.xz
+      CARGO_LIBNIX_SHA256: 1d5812ec20516e8dcbcd8c1934c81190e0dc0684104adbccbe626e6090378876
+      # The rustc cargo asks about the host, of the version LIBFENIX packages.
+      RUSTC_VERSION: "1.99.0"
+    outputs:
+      nix: ${{ steps.nix.outcome }}
+      build: ${{ steps.build.outcome }}
+      units: ${{ steps.build.outputs.units }}
+      run: ${{ steps.run.outcome }}
+      generated: ${{ steps.compare.outputs.generated }}
+      drvpath: ${{ steps.compare.outputs.drvpath }}
+      outpath: ${{ steps.compare.outputs.outpath }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
+        id: setup
+        with:
+          ghc-version: "9.14.1"
+          cabal-version: "latest"
+
+      - name: Plan the build
+        run: cabal build --enable-tests --dry-run
+
+      - name: Restore the Cabal store
+        uses: ./.github/actions/cabal-store
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          prefix: cabal-${{ runner.os }}
+          plan-hash: ${{ hashFiles('dist-newstyle/cache/plan.json', 'cabal.project') }}
+          ghc-version: ${{ steps.setup.outputs.ghc-version }}
+          cabal-version: ${{ steps.setup.outputs.cabal-version }}
+
+      # Laid out as in the nova-nix job: the helper and a static busybox
+      # as a release archive carries them, and a profile for the helper.
+      - name: Build nova-nix
+        run: |
+          set -euo pipefail
+          cabal build exe:nova-nix exe:nova-nix-sandbox
+          prefix="$RUNNER_TEMP/nova-nix"
+          mkdir -p "$prefix/bin" "$prefix/libexec/nova-nix"
+          cp "$(cabal list-bin exe:nova-nix)" "$(cabal list-bin exe:nova-nix-sandbox)" "$prefix/bin/"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends busybox-static
+          cp "$(command -v busybox)" "$prefix/libexec/nova-nix/sh"
+          profile="$RUNNER_TEMP/nova-nix-sandbox.apparmor"
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+            "profile nova-nix-sandbox-demo $prefix/bin/nova-nix-sandbox flags=(unconfined) {" '  userns,' '}' > "$profile"
+          sudo apparmor_parser -r "$profile"
+          echo "NOVA_NIX=$prefix/bin/nova-nix" >> "$GITHUB_ENV"
+
+      - name: Give the runner /nix
+        run: sudo mkdir -m 0755 /nix && sudo chown "$USER" /nix
+
+      - name: Download the project
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cargo-demo-project
+          path: ${{ env.PROJECT }}
+
+      - name: Download upstream's results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: results-upstream
+          path: ${{ env.RESULTS }}
+
+      # The download carries the build system the upstream job's cargo
+      # generated; cargo generates its own here, which the comparison
+      # step checks against it.
+      - name: Set upstream's generated build system aside
+        run: |
+          set -euo pipefail
+          aside="$RUNNER_TEMP/upstream-generated"
+          mv "$PROJECT/target/debug/nix" "$aside"
+          rmdir "$PROJECT/target/debug" "$PROJECT/target"
+          echo "UPSTREAM_GENERATED=$aside" >> "$GITHUB_ENV"
+
+      # nova-nix realises the Nix of NIX_EXPR: it substitutes what the
+      # binary cache holds and builds the rest.  Its bin directory goes on
+      # the PATH of the steps after this one, where cargo finds
+      # nix-instantiate.
+      - name: Build nix-instantiate with nova-nix
+        id: nix
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          NIX_CONFIG: sandbox-fallback = false
+        run: |
+          set -euo pipefail
+          {
+            out=$("$NOVA_NIX" build --no-out-link --nix-path "nix=$GITHUB_WORKSPACE/data/nix" \
+              --substituter "$NIXOS_CACHE_URL" --trusted-key "$NIXOS_CACHE_KEY" \
+              --expr "$NIX_EXPR")
+            echo "$out"
+            "$out/bin/nix-instantiate" --version
+            echo "$out/bin" >> "$GITHUB_PATH"
+          } 2>&1 | tee "$RESULTS/daemon-nix-build.log"
+
+      # The daemon reads from NIX_CONFIG the binary cache nova-nix has no
+      # default for, and that a build never falls back to running outside
+      # the sandbox, as the build steps above set it.  It trusts every
+      # client, as a runner belongs to one job.  It runs until the step that
+      # stops it, and its log is the one the summary shows when the build
+      # fails.
+      - name: Start nova-nix's daemon
+        env:
+          NIX_CONFIG: |
+            substituters = ${{ env.NIXOS_CACHE_URL }}
+            trusted-public-keys = ${{ env.NIXOS_CACHE_KEY }}
+            sandbox-fallback = false
+        run: |
+          set -euo pipefail
+          log="$RESULTS/daemon-serve.log"
+          "$NOVA_NIX" daemon --force-trusted > "$log" 2>&1 &
+          pid=$!
+          echo "DAEMON_PID=$pid" >> "$GITHUB_ENV"
+          listening() { ss --listening --numeric --unix | grep -F " $DAEMON_SOCKET " > /dev/null; }
+          deadline=$((SECONDS + DAEMON_START_SECONDS))
+          until listening; do
+            kill -0 "$pid" 2> /dev/null \
+              || { echo "the daemon exited before it listened:" >&2; cat "$log" >&2; exit 1; }
+            [ "$SECONDS" -lt "$deadline" ] \
+              || { echo "the daemon is not listening on $DAEMON_SOCKET after $DAEMON_START_SECONDS seconds" >&2; exit 1; }
+            sleep 1
+          done
+          echo "the daemon is listening on $DAEMON_SOCKET"
+
+      # The release asset is checked against its published sha256.  cargo
+      # asks a rustc about the host, and rustup installs the version the
+      # build system uses where the runner image has another.
+      - name: Install cargo (libnix) and rustc
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-libnix.tar.xz"
+          prefix="$RUNNER_TEMP/cargo-libnix"
+          curl --fail --silent --show-error --location --output "$archive" "$CARGO_LIBNIX_URL"
+          echo "$CARGO_LIBNIX_SHA256  $archive" | sha256sum --check
+          mkdir -p "$prefix"
+          tar --extract --xz --file "$archive" --directory "$prefix" --strip-components=1
+          "$prefix/cargo/bin/cargo" --version
+          rustup toolchain install "$RUSTC_VERSION" --profile minimal --no-self-update
+          echo "$prefix/cargo/bin" >> "$GITHUB_PATH"
+          echo "RUSTC=$(rustup which rustc --toolchain "$RUSTC_VERSION")" >> "$GITHUB_ENV"
+
+      # NIX_REMOTE is the one setting cargo hands on to nix-instantiate.
+      # Unset, nix-instantiate opens /nix/store itself, as it can write
+      # /nix/var/nix here, instead of evaluating in the store of the
+      # daemon cargo's client builds in.  Its fetches run in its own
+      # process, which needs the certificates.  The line that ends cargo's
+      # output counts the derivations built, fetched, found valid, failed
+      # and skipped, and is recorded.
+      - name: cargo build with CARGO_BACKEND=nix through nova-nix's daemon
+        id: build
+        if: steps.nix.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 75
+        working-directory: ${{ env.PROJECT }}
+        env:
+          CARGO_BACKEND: nix
+          NIX_REMOTE: daemon
+          NIX_SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+        run: |
+          set -euo pipefail
+          log="$RESULTS/daemon-cargo-build.log"
+          status=0
+          cargo build 2>&1 | tee "$log" || status=$?
+          echo "units=$(grep -E '^ *(Finished|Failed) ' "$log" | tail -n 1 | sed 's/^ *//')" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Run the binary cargo built through the daemon
+        id: run
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          {
+            "$PROJECT/target/debug/$CRATE" 2>&1 | tee "$RESULTS/daemon-cargo-run.out"
+            diff "$RESULTS/upstream-cargo-run.log" "$RESULTS/daemon-cargo-run.out" \
+              || { echo "the output differs from that of the binary the upstream job's cargo built" >&2; exit 1; }
+          } 2>&1 | tee "$RESULTS/daemon-cargo-run.log"
+
+      # The store paths of the same four things the upstream job records,
+      # in its order, read from the roots cargo leaves under
+      # target/debug/nix/gc as the upstream job's evaluation step reads
+      # them.
+      - name: Record the store paths cargo built
+        id: paths
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          slots=("$PROJECT"/target/debug/nix/gc/*/create-symlinks.drv)
+          [ "${#slots[@]}" -eq 1 ] && [ -L "${slots[0]}" ] \
+            || { echo "expected the roots of one selection under target/debug/nix/gc" >&2; exit 1; }
+          roots=$(dirname "${slots[0]}")
+          for link in create-symlinks.drv retained-paths-units-crates-toolchain-deps.drv \
+            create-symlinks retained-paths-units-crates-toolchain-deps; do
+            readlink "$roots/$link"
+          done | tee "$RESULTS/daemon-paths.txt"
+
+      # The upstream job's file lists the two drvPaths first, then the two
+      # outPaths, as this job's does.  The build system cargo generated is
+      # compared too, so that a difference in the store paths can be traced
+      # to the expressions or to the evaluator.
+      - name: Compare with the upstream job's
+        id: compare
+        if: steps.paths.outcome == 'success' && needs.upstream.outputs.eval == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          report() {
+            if "${@:2}"; then
+              echo "$1: match"
+              echo "$1=match" >> "$GITHUB_OUTPUT"
+            else
+              echo "$1: mismatch (upstream <, this job >)"
+              echo "$1=mismatch" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          lines() { diff <(sed -n "$1p" "$RESULTS/upstream-paths.txt") <(sed -n "$1p" "$RESULTS/daemon-paths.txt"); }
+          {
+            report generated diff --recursive --exclude=gc "$UPSTREAM_GENERATED" "$PROJECT/target/debug/nix"
+            report drvpath lines 1,2
+            report outpath lines 3,4
+          } 2>&1 | tee "$RESULTS/daemon-compare.log"
+
+      - name: Stop the daemon
+        if: ${{ always() && env.DAEMON_PID != '' }}
+        run: kill "$DAEMON_PID" || echo "the daemon had already exited"
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-daemon
+          path: ${{ env.RESULTS }}/daemon-*
+          if-no-files-found: warn
+          retention-days: 14
+
   # Runs whatever the jobs before it did, so that one run shows each step.
   summary:
     name: Summary
-    needs: [upstream, nova-nix]
+    needs: [upstream, nova-nix, daemon]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -380,6 +662,8 @@ jobs:
           path: ${{ env.RESULTS }}
           merge-multiple: true
 
+      # The summary is printed to the step's log too, which a run's API
+      # serves where it does not serve the summary.
       - name: Write the summary
         env:
           UPSTREAM_JOB: ${{ needs.upstream.result }}
@@ -392,12 +676,20 @@ jobs:
           NOVA_NIX_OUTPATH: ${{ needs.nova-nix.outputs.outpath }}
           NOVA_NIX_BUILD: ${{ needs.nova-nix.outputs.build }}
           NOVA_NIX_RUN: ${{ needs.nova-nix.outputs.run }}
+          DAEMON_JOB: ${{ needs.daemon.result }}
+          DAEMON_NIX: ${{ needs.daemon.outputs.nix }}
+          DAEMON_BUILD: ${{ needs.daemon.outputs.build }}
+          DAEMON_UNITS: ${{ needs.daemon.outputs.units }}
+          DAEMON_RUN: ${{ needs.daemon.outputs.run }}
+          DAEMON_GENERATED: ${{ needs.daemon.outputs.generated }}
+          DAEMON_DRVPATH: ${{ needs.daemon.outputs.drvpath }}
+          DAEMON_OUTPATH: ${{ needs.daemon.outputs.outpath }}
         run: |
           set -euo pipefail
           tail_lines=30
-          # Each row: its log under RESULTS, its label, and what it did,
-          # a step's outcome or a comparison's result; empty where the
-          # step never ran.
+          # Each row: the logs under RESULTS that explain a failure, its
+          # label, and what it did, a step's outcome or a comparison's
+          # result; empty where the step never ran.
           rows=(
             "upstream-cargo-build|Upstream cargo build|$UPSTREAM_CARGO_BUILD"
             "upstream-cargo-run|Upstream binary runs|$UPSTREAM_CARGO_RUN"
@@ -407,6 +699,12 @@ jobs:
             "nova-nix-compare|outPath match|$NOVA_NIX_OUTPATH"
             "nova-nix-build|nova-nix build|$NOVA_NIX_BUILD"
             "nova-nix-run|nova-nix binary runs|$NOVA_NIX_RUN"
+            "daemon-nix-build|nix-instantiate built by nova-nix|$DAEMON_NIX"
+            "daemon-cargo-build daemon-serve|cargo build through nova-nix's daemon|$DAEMON_BUILD"
+            "daemon-cargo-run|Binary built through the daemon runs|$DAEMON_RUN"
+            "daemon-compare|Build system cargo generated matches|$DAEMON_GENERATED"
+            "daemon-compare|drvPath match through the daemon|$DAEMON_DRVPATH"
+            "daemon-compare|outPath match through the daemon|$DAEMON_OUTPATH"
           )
           values=("target drvPath" "retained paths drvPath" "target outPath" "retained paths outPath")
           {
@@ -414,7 +712,7 @@ jobs:
             echo
             echo "Upstream Nix $NIX_VERSION, cargo (libnix) from \`$LIBFENIX\`."
             echo
-            echo "Jobs: upstream $UPSTREAM_JOB, nova-nix $NOVA_NIX_JOB."
+            echo "Jobs: upstream $UPSTREAM_JOB, nova-nix $NOVA_NIX_JOB, daemon $DAEMON_JOB."
             echo
             echo "| Step | Result |"
             echo "| --- | --- |"
@@ -423,30 +721,36 @@ jobs:
               echo "| $label | ${result:-not run} |"
             done
             echo
-            echo "| Store path | Upstream | nova-nix |"
-            echo "| --- | --- | --- |"
+            echo "cargo's closing line through nova-nix's daemon: \`${DAEMON_UNITS:-none}\`"
+            echo
+            echo "| Store path | Upstream | nova-nix eval | cargo through nova-nix's daemon |"
+            echo "| --- | --- | --- | --- |"
             for i in "${!values[@]}"; do
               line=$((i + 1))
               upstream=$(sed -n "${line}p" "$RESULTS/upstream-paths.txt" 2>/dev/null || true)
               nova=$(sed -n "${line}p" "$RESULTS/nova-nix-paths.txt" 2>/dev/null || true)
-              echo "| ${values[$i]} | \`${upstream:-none}\` | \`${nova:-none}\` |"
+              daemon=$(sed -n "${line}p" "$RESULTS/daemon-paths.txt" 2>/dev/null || true)
+              echo "| ${values[$i]} | \`${upstream:-none}\` | \`${nova:-none}\` | \`${daemon:-none}\` |"
             done
             shown=()
             for row in "${rows[@]}"; do
-              IFS='|' read -r log label result <<<"$row"
+              IFS='|' read -r logs label result <<<"$row"
               case "$result" in
                 failure | mismatch) ;;
                 *) continue ;;
               esac
-              case " ${shown[*]} " in
-                *" $log "*) continue ;;
-              esac
-              shown+=("$log")
-              echo
-              echo "### $label: the last $tail_lines lines"
-              echo
-              echo '```text'
-              tail -n "$tail_lines" "$RESULTS/$log.log" 2>/dev/null || echo "(no log)"
-              echo '```'
+              read -ra names <<<"$logs"
+              for log in "${names[@]}"; do
+                case " ${shown[*]} " in
+                  *" $log "*) continue ;;
+                esac
+                shown+=("$log")
+                echo
+                echo "### $label: the last $tail_lines lines of $log.log"
+                echo
+                echo '```text'
+                tail -n "$tail_lines" "$RESULTS/$log.log" 2>/dev/null || echo "(no log)"
+                echo '```'
+              done
             done
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
