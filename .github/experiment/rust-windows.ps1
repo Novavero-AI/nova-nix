@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet(
         'runner', 'rust-download', 'rust-version', 'gcc-diagnostics', 'libgcc-eh',
-        'checks-build', 'checks-diagnostics', 'checks-run',
+        'checks-build', 'checks-diagnostics', 'checks-run', 'checks-imports', 'checks-link-line', 'controls',
         'rg-download', 'rg-build', 'rg-run', 'verdict')]
     [string]$Step
 )
@@ -111,7 +111,8 @@ function Invoke-Native {
     param(
         [Parameter(Mandatory)][string]$Command,
         [string[]]$Arguments = @(),
-        [Parameter(Mandatory)][string]$Log
+        [Parameter(Mandatory)][string]$Log,
+        [switch]$Quiet
     )
     if (-not (Get-Command $Command -ErrorAction SilentlyContinue)) {
         throw "$Command is not a program that can be run"
@@ -124,7 +125,7 @@ function Invoke-Native {
     try {
         & $Command @Arguments 2>&1 | ForEach-Object {
             $text = "$_"
-            Write-Host $text
+            if (-not $Quiet) { Write-Host $text }
             $lines.Add($text)
         }
         $code = $LASTEXITCODE
@@ -142,9 +143,10 @@ function Invoke-Reported {
     param(
         [Parameter(Mandatory)][string]$Command,
         [string[]]$Arguments = @(),
-        [Parameter(Mandatory)][string]$Log
+        [Parameter(Mandatory)][string]$Log,
+        [switch]$Quiet
     )
-    $code = Invoke-Native -Command $Command -Arguments $Arguments -Log $Log
+    $code = Invoke-Native -Command $Command -Arguments $Arguments -Log $Log -Quiet:$Quiet
     if ($code -ne 0) { Add-Detail ('{0} {1} exited with {2}' -f (Split-Path -Leaf $Command), ($Arguments -join ' '), $code) }
 }
 
@@ -154,9 +156,10 @@ function Invoke-Checked {
     param(
         [Parameter(Mandatory)][string]$Command,
         [string[]]$Arguments = @(),
-        [Parameter(Mandatory)][string]$Log
+        [Parameter(Mandatory)][string]$Log,
+        [switch]$Quiet
     )
-    $code = Invoke-Native -Command $Command -Arguments $Arguments -Log $Log
+    $code = Invoke-Native -Command $Command -Arguments $Arguments -Log $Log -Quiet:$Quiet
     if ($code -ne 0) {
         Add-Tail -Count $FailureTailLines
         throw ('{0} exited with {1} (0x{2:X8})' -f (Split-Path -Leaf $Command), $code, $code)
@@ -199,16 +202,23 @@ function Set-RustPath {
     $env:CARGO_HOME = Join-Path $Temp 'cargo-home'
 }
 
+function Get-RustFlags {
+    param(
+        [Parameter(Mandatory)][string]$Dlltool,
+        [Parameter(Mandatory)][string]$Library
+    )
+    @(
+        '-C link-self-contained=no',
+        "-C dlltool=$Dlltool",
+        '-C link-arg=-Wl,--no-insert-timestamp',
+        "-L native=$Library"
+    ) -join ' '
+}
+
 function Set-RustEnvironment {
     Set-RustPath
-    $binutilsBin = Join-Path $env:BINUTILS_NATIVE 'bin'
     $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = Join-Path $env:GCC_NATIVE 'bin\gcc.exe'
-    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = @(
-        '-C link-self-contained=no',
-        ('-C dlltool=' + (Join-Path $binutilsBin 'dlltool.exe')),
-        '-C link-arg=-Wl,--no-insert-timestamp',
-        "-L native=$LibDir"
-    ) -join ' '
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = Get-RustFlags -Dlltool (Join-Path $env:BINUTILS_NATIVE 'bin\dlltool.exe') -Library $LibDir
 }
 
 function Add-RustEnvironment {
@@ -220,14 +230,25 @@ function Add-RustEnvironment {
 function Get-ImportedDll {
     param([Parameter(Mandatory)][string]$Executable, [Parameter(Mandatory)][string]$Log)
     $objdump = Join-Path $env:BINUTILS_NATIVE 'bin\objdump.exe'
-    Invoke-Checked -Command $objdump -Arguments @('-p', $Executable) -Log $Log
+    Invoke-Checked -Command $objdump -Arguments @('-p', $Executable) -Log $Log -Quiet
     $format = $script:LastLines | Where-Object { $_ -match 'file format' } | Select-Object -First 1
     $dlls = $script:LastLines |
         Where-Object { $_ -match 'DLL Name:' } |
         ForEach-Object { ($_ -split ':', 2)[1].Trim() } |
         Sort-Object -Unique
-    Add-Detail "$(Split-Path -Leaf $Executable): $("$format".Trim())"
-    Add-Detail ('imported DLLs: ' + ($dlls -join ', '))
+    [pscustomobject]@{ Format = "$format".Split(':')[-1].Trim(); Dlls = @($dlls) }
+}
+
+function Add-ImportedDll {
+    param([Parameter(Mandatory)][string]$Executable, [Parameter(Mandatory)][string]$Log)
+    $info = Get-ImportedDll -Executable $Executable -Log $Log
+    Add-Detail "$(Split-Path -Leaf $Executable): $($info.Format)"
+    Add-Detail ('imported DLLs: ' + ($info.Dlls -join ', '))
+}
+
+function Add-Hash {
+    param([Parameter(Mandatory)][string]$Path)
+    Add-Detail ('{0} sha256 {1}' -f (Split-Path -Leaf $Path), (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant())
 }
 
 # ---------------------------------------------------------------------------
@@ -405,7 +426,99 @@ function Step-ChecksRun {
         $difference = Compare-Object -ReferenceObject $want -DifferenceObject $got
         if ($difference) { throw 'the binary printed lines other than expected.txt' }
         Add-Detail 'output equals expected.txt'
-        Get-ImportedDll -Executable $exe -Log (Join-Path $LogDir 'checks-objdump.log')
+        Add-Hash -Path $exe
+        Add-ImportedDll -Executable $exe -Log (Join-Path $LogDir 'checks-objdump.log')
+    }
+}
+
+function Step-ChecksImports {
+    Invoke-Step 'What each program and DLL of the Rust toolchain and of the build imports' {
+        Set-RustPath
+        $scratch = Join-Path $Temp 'scratch'
+        New-Item -ItemType Directory -Force -Path $scratch | Out-Null
+        $isImage = { $_.Extension -in '.exe', '.dll' }
+        $images = @(Get-ChildItem -LiteralPath (Join-Path $RustDir 'bin') -File | Where-Object $isImage) +
+            @(Get-ChildItem -LiteralPath (Join-Path $ChecksTarget 'release') -File -Recurse | Where-Object $isImage)
+        foreach ($image in $images) {
+            $info = Get-ImportedDll -Executable $image.FullName -Log (Join-Path $scratch "$($image.Name).objdump.txt")
+            Add-Detail ('{0}: {1}' -f $image.FullName.Substring($Temp.Length + 1), ($info.Dlls -join ', '))
+        }
+    }
+}
+
+function Step-ChecksLinkLine {
+    Invoke-Step 'The link line of checks.exe, and which archive members the linker loads' {
+        Set-RustEnvironment
+        $env:CARGO_TARGET_DIR = Join-Path $Temp 'target-checks-link'
+        # Forward slashes: gcc reads a backslash in an argument as an escape.
+        $map = (Join-Path $LogDir 'checks.map').Replace('\', '/')
+        Add-RustEnvironment
+        Push-Location $ChecksDir
+        try {
+            $code = Invoke-Native -Command 'cargo' -Log (Join-Path $LogDir 'checks-link-line.log') -Arguments @(
+                'rustc', '--release', '--offline', '-p', 'checks', '--bin', 'checks', '--',
+                '--print', 'link-args', '-W', 'linker-messages', '-C', 'link-arg=-v', '-C', "link-arg=-Wl,-Map=$map")
+        } finally {
+            Pop-Location
+        }
+        Add-Detail "cargo exited with $code"
+        $linkLine = $script:LastLines | Where-Object { $_ -match '^"[^"]*gcc\.exe" ' } | Select-Object -First 1
+        if ($linkLine) {
+            Add-Detail 'arguments rustc passes to the linker, one to a line:'
+            foreach ($argument in ($linkLine -split '" "')) { Add-Detail ('  ' + $argument.Trim('"')) }
+        } else {
+            Add-Detail 'no --print link-args line found; see the log'
+        }
+        $driver = $script:LastLines | Where-Object { $_ -match 'collect2|COLLECT_GCC_OPTIONS' }
+        foreach ($line in ($driver | Select-Object -First 6)) { Add-Detail ('  gcc -v: ' + $line.Trim()) }
+        if ($code -ne 0) { throw "cargo rustc exited with $code" }
+
+        $mapLines = @(Get-Content -LiteralPath $map)
+        $end = [array]::FindIndex($mapLines, [Predicate[string]] { param($l) $l -match '^(Discarded input sections|Memory Configuration)' })
+        if ($end -lt 1) { $end = $mapLines.Count }
+        $included = $mapLines[0..($end - 1)]
+        Add-Detail ("archive members the linker loaded, by archive (of $($included.Count) lines in the map's inclusion list):")
+        $members = $included | Where-Object { $_ -match '^\S.*\.a\(.+\)$' }
+        $byArchive = $members | Group-Object { ($_ -replace '\(.+\)$', '') | Split-Path -Leaf } | Sort-Object Count -Descending
+        foreach ($group in $byArchive) { Add-Detail ('  {0} loaded {1} members' -f $group.Name, $group.Count) }
+        Add-Detail 'members of libgcc_eh.a, libpthread.a and libgcc.a, with the file and symbol that needed each:'
+        for ($i = 0; $i -lt $included.Count - 1; $i++) {
+            if ($included[$i] -match 'libgcc_eh\.a\(|libpthread\.a\(|libgcc\.a\(|libgcc_s') {
+                Add-Detail ('  ' + $included[$i].Trim() + '  <-  ' + $included[$i + 1].Trim())
+            }
+        }
+    }
+}
+
+function Step-Controls {
+    Invoke-Step 'Controls: the test workspace built without one piece of the design at a time' {
+        Set-RustEnvironment
+        $dlltool = Join-Path $env:BINUTILS_NATIVE 'bin\dlltool.exe'
+        $controlLibs = Join-Path $Temp 'control-libs'
+        $variants = @(
+            @{ Name = 'neither libgcc_eh.a nor libpthread.a'; Files = @(); Dlltool = $dlltool },
+            @{ Name = 'libgcc_eh.a only'; Files = @('libgcc_eh.a'); Dlltool = $dlltool },
+            @{ Name = 'libpthread.a only'; Files = @('libpthread.a'); Dlltool = $dlltool },
+            @{ Name = 'both, but no dlltool where -C dlltool points'; Files = @('libgcc_eh.a', 'libpthread.a'); Dlltool = (Join-Path $Temp 'no-such-dlltool.exe') }
+        )
+        $index = 0
+        foreach ($variant in $variants) {
+            $index++
+            $library = Join-Path $controlLibs "variant-$index"
+            New-Item -ItemType Directory -Force -Path $library | Out-Null
+            foreach ($file in $variant.Files) { Copy-Item -LiteralPath (Join-Path $LibDir $file) -Destination $library -Force }
+            $env:CARGO_TARGET_DIR = Join-Path $Temp "target-control-$index"
+            $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = Get-RustFlags -Dlltool $variant.Dlltool -Library $library
+            Push-Location $ChecksDir
+            try {
+                $code = Invoke-Native -Command 'cargo' -Arguments @('build', '--release', '--offline') -Log (Join-Path $LogDir "control-$index.log") -Quiet
+            } finally {
+                Pop-Location
+            }
+            Add-Detail ('{0}: cargo exited with {1}' -f $variant.Name, $code)
+            $errors = $script:LastLines | Where-Object { $_ -match 'error|cannot find|undefined reference|dlltool' } | Select-Object -First 8
+            foreach ($line in $errors) { Add-Detail ('    ' + $line.Trim()) }
+        }
     }
 }
 
@@ -447,7 +560,8 @@ function Step-RgRun {
         Add-Detail "rg -F -n --no-heading 'fn main' $sources"
         Add-Tail
         if (-not ($script:LastLines | Where-Object { $_ -match 'fn main' })) { throw "no line of $sources matched fn main" }
-        Get-ImportedDll -Executable $exe -Log (Join-Path $LogDir 'rg-objdump.log')
+        Add-Hash -Path $exe
+        Add-ImportedDll -Executable $exe -Log (Join-Path $LogDir 'rg-objdump.log')
     }
 }
 
@@ -476,6 +590,9 @@ switch ($Step) {
     'checks-build' { Step-ChecksBuild }
     'checks-diagnostics' { Step-ChecksDiagnostics }
     'checks-run' { Step-ChecksRun }
+    'checks-imports' { Step-ChecksImports }
+    'checks-link-line' { Step-ChecksLinkLine }
+    'controls' { Step-Controls }
     'rg-download' { Step-RgDownload }
     'rg-build' { Step-RgBuild }
     'rg-run' { Step-RgRun }

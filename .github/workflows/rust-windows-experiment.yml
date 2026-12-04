@@ -214,6 +214,24 @@ jobs:
         continue-on-error: true
         run: ./.github/experiment/rust-windows.ps1 -Step checks-run
 
+      - name: Imports of the toolchain and of the build
+        id: checks-imports
+        if: steps.checks-build.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step checks-imports
+
+      - name: Link line and archive members of checks.exe
+        id: checks-link-line
+        if: steps.checks-build.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step checks-link-line
+
+      - name: Controls without one piece of the design
+        id: controls
+        if: steps.rust-download.outcome == 'success' && steps.libgcc-eh.outcome == 'success'
+        continue-on-error: true
+        run: ./.github/experiment/rust-windows.ps1 -Step controls
+
       - name: Build ripgrep
         id: rg-build
         if: steps.rust-download.outcome == 'success' && steps.libgcc-eh.outcome == 'success' && steps.rg-download.outcome == 'success'
