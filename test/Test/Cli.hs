@@ -2082,6 +2082,8 @@ testTargetArgsCLI = do
               expr <- withFf "exec \"$0\" eval --expr \"builtins.hashString \\\"md5\\\" \\\"$ff\\\"\""
               searchName <- withFf "NIX_PATH=\"$ff=$1\" exec \"$0\" eval \"<$ff>\""
               badName <- withFf "exec \"$0\" eval --arg \"$ff\" 1 --expr '{ ... }: 1'"
+              nixPathName <- withFf "exec \"$0\" eval --nix-path \"$ff=$1\" \"<$ff>\""
+              badAttrPath <- withFf "exec \"$0\" build --expr '{ }' -A \"$ff\""
               sequence
                 [ runTest "--argstr keeps a byte with no UTF-8 reading" $
                     prints md5OfFf argstr,
@@ -2092,7 +2094,11 @@ testTargetArgsCLI = do
                   runTest "a <NAME> is looked up by its bytes" $
                     prints "\"read from default.nix\"" searchName,
                   runTest "an argument name with no UTF-8 reading is refused, as an attribute name here is text" $
-                    assertEqual "name" (ExitFailure 1, ["error: --arg: invalid UTF-8 in argument name"]) (errorLines badName)
+                    assertEqual "name" (ExitFailure 1, ["error: --arg: invalid UTF-8 in argument name"]) (errorLines badName),
+                  runTest "a --nix-path entry is looked up by its bytes" $
+                    prints "\"read from default.nix\"" nixPathName,
+                  runTest "an -A path with no UTF-8 reading is refused, as an attribute name here is text" $
+                    assertEqual "attribute path" (ExitFailure 1, ["error: --attr: invalid UTF-8 in attribute path"]) (errorLines badAttrPath)
                 ]
         (++ bytes)
           <$> sequence

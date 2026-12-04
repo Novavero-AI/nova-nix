@@ -186,12 +186,12 @@ resolveDataDir = do
       bundledUsable <- doesFileExist (bundled </> dataDirMarker)
       if bundledUsable then pure bundled else getDataDir
 
--- | Merge --nix-path entries, NIX_PATH's (its bytes) and the bundled data
--- dir, parsed in that order.  The data dir is appended last so user paths
+-- | Merge the --nix-path entries, NIX_PATH's and the bundled data dir,
+-- parsed in that order, each entry by its bytes.  The data dir is appended last so user paths
 -- take priority.
-mergeSearchPaths :: [T.Text] -> FilePath -> BS.ByteString -> IO [Thunk]
+mergeSearchPaths :: [BS.ByteString] -> FilePath -> BS.ByteString -> IO [Thunk]
 mergeSearchPaths extraPaths dataDir nixPath = do
-  extra <- concat <$> mapM (parseNixPath . TE.encodeUtf8) extraPaths
+  extra <- concat <$> mapM parseNixPath extraPaths
   envPaths <- parseNixPath nixPath
   bundled <- parseNixPath (TE.encodeUtf8 (T.pack dataDir))
   pure (extra ++ envPaths ++ bundled)
@@ -235,14 +235,14 @@ main = do
     CmdEval target
       | optAterm opts -> chosenStore >>= \store -> evalAterm config opts store dataDir target
       | otherwise -> chosenStore >>= \store -> evalCommand config opts store dataDir target
-    CmdBuild target attrPath outLink -> chosenStore >>= \store -> buildCommand config opts store dataDir target attrPath outLink
-    CmdDevelop target attrPath developArgs -> chosenStore >>= \store -> developCommand config opts store dataDir target attrPath developArgs
-    CmdPrintDevEnv target attrPath format layout -> chosenStore >>= \store -> printDevEnvCommand config opts store dataDir target attrPath format layout
-    CmdTrust target attrPath format layout -> chosenStore >>= \store -> trustCommand config opts store dataDir target attrPath format layout
+    CmdBuild target attrPath outLink -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store dataDir target path outLink
+    CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand config opts store dataDir target path developArgs
+    CmdPrintDevEnv target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> printDevEnvCommand config opts store dataDir target path format layout
+    CmdTrust target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> trustCommand config opts store dataDir target path format layout
     CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config opts store pushArgs
     CmdStoreDelete paths -> chosenStore >>= openedDirectly "store delete" "delete paths" >>= \storeDir -> storeDeleteCommand storeDir paths
     CmdStoreGc printRoots -> chosenStore >>= openedDirectly "store gc" "collect garbage" >>= \storeDir -> storeGcCommand storeDir printRoots
-    CmdProfileAdd target attrPath selection priority -> chosenStore >>= \store -> profileAddCommand config opts store dataDir target attrPath selection priority
+    CmdProfileAdd target attrPath selection priority -> attributePath attrPath >>= \path -> chosenStore >>= \store -> profileAddCommand config opts store dataDir target path selection priority
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
     CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
     CmdProfileHistory selection -> chosenStore >>= \store -> profileHistoryCommand config (commandStoreDir store) selection
@@ -406,12 +406,14 @@ importFromDerivationFor opts config
 withCliSession :: CliOpts -> NixConfig -> StoreDir -> SessionStore -> FilePath -> FilePath -> Regions -> (EvalState -> IO a) -> IO a
 withCliSession opts config storeDir store dataDir baseDir regions action = do
   let policy = evalPolicyFor opts config
-  -- Read whatever the policy, so a NIX_PATH with no UTF-8 form is refused
-  -- under pure-eval too, but parsed only where it is used.
+  -- Read whatever the policy, so a NIX_PATH or --nix-path entry with no
+  -- UTF-8 form is refused under pure-eval too, but parsed only where it is
+  -- used.
   nixPath <- nixPathValue
+  extraPaths <- mapM (commandLineBytes "--nix-path") (optNixPaths opts)
   let searchPath
         | epPureEval policy = parseNixPath (TE.encodeUtf8 (T.pack dataDir))
-        | otherwise = mergeSearchPaths (optNixPaths opts) dataDir nixPath
+        | otherwise = mergeSearchPaths extraPaths dataDir nixPath
   logger <- cliLogger
   withEvalSession (SessionSettings policy searchPath storeDir baseDir regions store logger) $ \st0 -> do
     let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config}
@@ -491,6 +493,14 @@ sessionAutoArgs opts config cwd st = do
       (name, thunk) <$ symbolIntern name
     autoArgFlag (AutoArgExpr _) = "--arg"
     autoArgFlag (AutoArgString _) = "--argstr"
+
+-- | An attribute path (@-A@ or @--attr@) as the command line spells it,
+-- read as an @--arg@ name is: by its bytes ('commandLineBytes'), refused
+-- when they have no UTF-8 reading, since an attribute name here is text.
+attributePath :: Maybe String -> IO (Maybe T.Text)
+attributePath = traverse $ \path -> do
+  bytes <- commandLineBytes "the attribute path" path
+  either (const (failWith "error: --attr: invalid UTF-8 in attribute path")) pure (TE.decodeUtf8' bytes)
 
 -- | The bytes of a command-line argument ('argumentBytes'), the command
 -- failing for a Windows argument with no UTF-8 form.
