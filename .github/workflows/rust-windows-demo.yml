@@ -207,10 +207,24 @@ jobs:
         working-directory: nova-nix
         run: bash .github/cache/substitute-rungs.sh "$RUNNER_TEMP/bin/nova-nix.exe" stdenv build
 
+      # The source is the project's files and no more: the checkout's .git
+      # would put the repository's history into it and move its store path
+      # with every commit.  It is removed here and not filtered out by
+      # default.nix, because builtins.path with a filter records a symlink's
+      # target with the backslash Windows stores, where the store reads the
+      # target back with a slash, and refuses the copy: ripgrep's
+      # HomebrewFormula is such a symlink.  Once the evaluator reads a target
+      # as the store does, the filter can replace this step.
+      - name: Leave the checkout's .git out of the source
+        run: |
+          set -euo pipefail
+          rm -rf project/.git
+          echo "== the source holds:"
+          ls -A project
+
       # The expression the build evaluates.  Everything it interpolates was
       # checked by Read the project to hold no character a Nix string treats
-      # specially.  The filter leaves the checkout's .git out of the source,
-      # so a source is the project's files and no more.
+      # specially.
       - name: Write default.nix
         env:
           PNAME: ${{ steps.project.outputs.name }}
@@ -227,7 +241,6 @@ jobs:
             src = builtins.path {
               name = "$PNAME-source";
               path = ./project;
-              filter = path: type: baseNameOf path != ".git";
             };
             cargoLock.lockFile = ./project/Cargo.lock;
           }
@@ -241,37 +254,6 @@ jobs:
             echo "\`\`\`"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
-          # eval writes nothing to the store unless told to, and the source
-          # is copied there by builtins.path.
-          entries=$("$RUNNER_TEMP/bin/nova-nix.exe" eval --read-write-mode --expr 'builtins.attrNames (builtins.readDir (import ./default.nix).src)' | tr -d '\r')
-          echo "== the source the build gets holds: $entries"
-          case $entries in
-            *'".git"'*)
-              echo "::error::the source holds the project's .git, which the filter should have left out"
-              exit 1
-              ;;
-          esac
-
-      - name: DEBUG the source copy
-        if: failure()
-        run: |
-          set -uo pipefail
-          echo "== core.symlinks: $(git -C project config --show-origin --get core.symlinks || echo unset)"
-          git -C project ls-files -s | awk '$1 == "120000"'
-          ls -la project/HomebrewFormula || true
-          powershell -NoProfile -Command 'Get-Item project\HomebrewFormula | Format-List FullName,LinkType,Target,Attributes'
-          store=$(ls -d /c/nix/store/*-ripgrep-source 2>/dev/null | head -1)
-          echo "== store copy: $store"
-          if [ -n "$store" ]; then
-            ls -la "$store" | head -40
-            powershell -NoProfile -Command 'Get-Item C:\nix\store\*-ripgrep-source\HomebrewFormula | Format-List FullName,LinkType,Target,Attributes'
-            echo "== listing differences"
-            diff <(cd project && find . -name .git -prune -o -print | sort) <(cd "$store" && find . -print | sort) | head -30 || true
-            echo "== file digest differences"
-            diff <(cd project && find . -name .git -prune -o -type f -print | sort | xargs sha256sum) <(cd "$store" && find . -type f -print | sort | xargs sha256sum) | head -30 || true
-          fi
-          echo "== the same tree without symlinks"
-          "$RUNNER_TEMP/bin/nova-nix.exe" eval --read-write-mode --expr 'builtins.attrNames (builtins.readDir (builtins.path { name = "nolinks"; path = ./project; filter = p: t: baseNameOf p != ".git" && t != "symlink"; }))' | tr -d '\r' | cut -c1-300
 
       # build prints the out path as its last stdout line, and the builders'
       # output on stderr as it comes.  The path is Windows' own, which a
