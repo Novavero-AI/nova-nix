@@ -5278,17 +5278,27 @@ builtinConvertHash (VAttrs attrs) = do
         algo <- requireStrAttr "convertHash" "hashAlgo" attrs
         Just algo <$ either throwEvalError pure (parseHashAlgo algo)
       else pure Nothing
+  -- toHashFormat is parsed before the hash is decoded, so an unknown
+  -- format is refused whatever the hash holds.
   toFmt <- requireStrAttr "convertHash" "toHashFormat" attrs
+  render <- either throwEvalError pure (hashRenderer toFmt)
   (algo, rawBytes) <- either throwEvalError pure (parseAnyHash expected hashVal)
-  case toFmt of
-    "base16" -> pure (mkStr (bytesToHexText rawBytes))
-    "nix32" -> pure (mkStr (Nix32.encode rawBytes))
-    "base32" -> pure (mkStr (Nix32.encode rawBytes)) -- deprecated alias
-    "base64" -> pure (mkStr (bytesToBase64 rawBytes))
-    "sri" -> pure (mkStr (algo <> "-" <> bytesToBase64 rawBytes))
-    _ -> throwEvalError ("builtins.convertHash: unknown toHashFormat '" <> toFmt <> "'")
+  pure (mkStr (render algo rawBytes))
 builtinConvertHash other =
   throwEvalError ("builtins.convertHash: expected a set, got " <> typeName other)
+
+-- | The rendering a @toHashFormat@ name selects, given a digest's
+-- algorithm and bytes, or upstream's refusal of a name it does not know
+-- (@parseHashFormat@ in hash.cc).  @base32@ is the deprecated name of
+-- @nix32@.
+hashRenderer :: Text -> Either Text (Text -> BS.ByteString -> Text)
+hashRenderer = \case
+  "base16" -> Right (const bytesToHexText)
+  "nix32" -> Right (const Nix32.encode)
+  "base32" -> Right (const Nix32.encode)
+  "base64" -> Right (const bytesToBase64)
+  "sri" -> Right (\algo digest -> algo <> "-" <> bytesToBase64 digest)
+  other -> Left ("unknown hash format '" <> other <> "', expect 'base16', 'base32', 'base64', or 'sri'")
 
 -- | Read a hash as upstream's @newHashAllowEmpty@ does (hash.cc): an empty
 -- one is the digest of @expected@ whose every byte is zero, which upstream

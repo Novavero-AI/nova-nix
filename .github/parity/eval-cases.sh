@@ -566,6 +566,12 @@ refused "fromTOML refuses a date" 'builtins.fromTOML "d = 1979-05-27"'
 refused "fromTOML refuses a time" 'builtins.fromTOML "t = 07:32:00"'
 echo
 
+echo "== what convertHash reads first =="
+# Upstream refuses an unknown format as a usage error, printing a hint after
+# the message, so the message line is the one compared.
+refusedAtPosition "an unknown toHashFormat, ahead of a hash that does not decode" 'builtins.convertHash { hash = "nonsense"; toHashFormat = "bogus"; }'
+echo
+
 echo "== what a builtin reading a plain string makes of string context =="
 withContext='builtins.appendContext "a" { "/nix/store/00000000000000000000000000000000-a" = { path = true; }; }'
 # 2.34.0 names the refused context element as it displays one

@@ -6504,6 +6504,14 @@ testUpstreamConformance = do
           "hash-bad-algo"
           "builtins.convertHash { hash = \"00\"; hashAlgo = \"sha3\"; toHashFormat = \"base16\"; }"
           unknownSha3,
+      -- convertHash parses toHashFormat before it decodes the hash
+      -- (prim_convertHash in primops.cc), refusing an unknown one with
+      -- parseHashFormat's message (hash.cc).
+      runTest "convertHash refuses an unknown toHashFormat before it decodes the hash" $
+        assertEvalError
+          "convertHash-bad-format"
+          "builtins.convertHash { hash = \"nonsense\"; toHashFormat = \"bogus\"; }"
+          "unknown hash format 'bogus', expect 'base16', 'base32', 'base64', or 'sri'",
       runTest "hashString refuses an unknown algorithm with upstream's message" $
         assertEvalError "hashString-bad-algo" "builtins.hashString \"sha3\" \"\"" unknownSha3,
       -- A base16 or nix32 digest that does not decode is refused as the
