@@ -3441,6 +3441,27 @@ jobs:
           "$greeter/bin/greeter.exe" | prints greeter.exe "Hello from libgreet, a dependency built from source by nova-nix!"
           exit "$status"
 
+      # A program that imports bcryptprimitives.dll, which every Windows
+      # has and no build input provides, so the fixup phase must count it
+      # as Windows' own for the build to pass.  The program is checked to
+      # import it, so that a source that stops doing so does not leave the
+      # check passing on nothing, without regard to case because MinGW-w64's
+      # import library spells the name bcryptPrimitives.dll, and its line
+      # ends in a carriage return, as msvcrt's text-mode stdout writes it.
+      - name: A program importing bcryptprimitives.dll builds with the stdenv and runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/stdenv.nix -A prng | tail -n 1); then
+            echo "::error::prng did not build"
+            exit 1
+          fi
+          prng=$(cygpath -u "$out")/bin/prng.exe
+          grep -aqiF bcryptprimitives.dll "$prng" || { echo "::error::prng.exe does not import bcryptprimitives.dll"; exit 1; }
+          got=$("$prng" | tr -d '\r')
+          [ "$got" = "ProcessPrng filled 16 bytes" ] || { echo "::error::prng.exe printed $got"; exit 1; }
+          echo "ok    prng.exe imports bcryptprimitives.dll and runs"
+
       # --all is every valid path but the derivations: the sources, the rungs
       # and the checks' outputs.  push skips what the handoff already holds.
       - name: Hand the store to the Bash stage
