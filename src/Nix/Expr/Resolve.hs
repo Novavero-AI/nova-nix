@@ -119,10 +119,16 @@ resolve stack expr = case expr of
     | otherwise ->
         -- Fallback: dynamic keys - use NameBarrier.  As above,
         -- resolveLetBinding resolves a plain @inherit x@ against the outer scope
-        -- so the barrier does not make @x@ self-referential.
+        -- so the barrier does not make @x@ self-referential.  A dynamic
+        -- binding, which only an AST built outside the parser holds, is left
+        -- as it is: upstream's @ExprLet::bindVars@ binds the static names and
+        -- the body alone (nixexpr.cc), and its @ExprLet::eval@ never evaluates
+        -- the dynamic one.
         let newStack = NameBarrier (collectBindingNames bindings) : stack
+            staticOnly dynamic@(NamedBinding _ (DynamicKey _) _) = Right dynamic
+            staticOnly binding = resolveLetBinding stack newStack binding
          in letIn
-              <$> traverse (resolveLetBinding stack newStack) bindings
+              <$> traverse staticOnly bindings
               <*> resolve newStack body
   EIf c t f -> EIf <$> resolve stack c <*> resolve stack t <*> resolve stack f
   EWithVar _ -> Right expr
