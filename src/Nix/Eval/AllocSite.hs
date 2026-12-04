@@ -120,6 +120,8 @@ data SetSite
     SetDerivationStrict
   | -- | A position's value, as @unsafeGetAttrPos@ and @__curPos@ make it.
     SetPosition
+  | -- | The set @import@ makes of a store derivation.
+    SetImportedDerivation
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | The site's number in the C counts, below @NN_STATS_SET_SITES@.
@@ -152,3 +154,4 @@ setSiteName site = case site of
   SetParseFlakeRef -> "parseFlakeRef"
   SetDerivationStrict -> "derivationStrict"
   SetPosition -> "position"
+  SetImportedDerivation -> "importedDerivation"
