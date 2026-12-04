@@ -151,7 +151,7 @@ import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, e
 import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
 import Nix.Eval.Operator (addToFloat, addToInteger, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, nixEqual, primAdd, primDiv, primMul, primSub)
 import Nix.Eval.Policy (fileUrlPrefix, hostPathRules, isAbsolutePath)
-import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printSymbol, printValue)
+import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printSymbol, printValue, printValueFrom)
 import Nix.Eval.RealiseContext (PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, printPos)
 import Nix.Eval.StringInterp (StringChunk (..), coerceToString, concatChunks, formatNixFloat, stripIndentedChunks)
@@ -1575,7 +1575,7 @@ builtinDef builtin = shape builtin
       Builtin.Ceil -> forced1 builtinCeil
       Builtin.Floor -> forced1 builtinFloor
       Builtin.Seq -> forced2 builtinSeq
-      Builtin.Trace -> onUseSecond builtinTrace
+      Builtin.Trace -> onUse2 builtinTrace
       Builtin.Warn -> onUseSecond builtinWarn
       Builtin.UnsafeDiscardStringContext -> forced1 builtinDiscardContext
       Builtin.UnsafeDiscardOutputDependency -> forced1 builtinDiscardOutputDep
@@ -3327,8 +3327,8 @@ builtinSeq !_first = pure
 
 -- | @builtins.trace msg val@ - report @msg@ ('traceMessage'), then force
 -- and return @val@.
-builtinTrace :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
-builtinTrace msgVal result = emitTrace msgVal >> argValue result
+builtinTrace :: (MonadEval m) => BuiltinArg -> BuiltinArg -> m NixValue
+builtinTrace msgArg result = emitTrace msgArg >> argValue result
 
 -- | @builtins.traceVerbose msg val@: @builtins.trace@ under
 -- @trace-verbose@, and otherwise @val@ alone.  Upstream binds the name to
@@ -3338,14 +3338,22 @@ builtinTrace msgVal result = emitTrace msgVal >> argValue result
 builtinTraceVerbose :: (MonadEval m) => BuiltinArg -> BuiltinArg -> m NixValue
 builtinTraceVerbose msgArg result = do
   policy <- evalPolicy
-  when (epTraceVerbose policy) (argValue msgArg >>= emitTrace)
+  when (epTraceVerbose policy) (emitTrace msgArg)
   argValue result
 
-emitTrace :: (MonadEval m) => NixValue -> m ()
-emitTrace msgVal =
+-- | Force the message and report it.  A message that is not a string is
+-- printed from the cell it was read from, as upstream's @prim_trace@
+-- prints its argument's @Value@, so a list that holds itself is marked
+-- repeated at the first element that is the list.
+emitTrace :: (MonadEval m) => BuiltinArg -> m ()
+emitTrace msgArg = do
+  msgVal <- argValue msgArg
   traceMessage . ("trace: " <>) =<< case msgVal of
     VStr s _ -> pure (bytesToTextLossy s)
-    other -> printValue PrintInFull other
+    other -> printValueFrom PrintInFull (argCell msgArg) other
+  where
+    argCell (ArgDeferred thunk) = Just thunk
+    argCell (ArgForced _) = Nothing
 
 -- | @builtins.warn msg val@ - report a warning ('traceMessage'), then
 -- force and return @val@.

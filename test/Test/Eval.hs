@@ -1303,6 +1303,16 @@ testRepeatedValues = do
         pure (assertRight label result (assertEqual label expected))
   sequence
     [ prints "nova-nix eval prints a derivation once and its output as repeated" selfHoldingDerivation selfHoldingPrinted,
+      -- builtins.trace prints its argument from the cell it was read
+      -- from, as upstream's prim_trace prints its argument's Value, so a
+      -- list that holds itself is marked repeated at its first element
+      -- that is the list.
+      emits "a traced list that holds itself is marked repeated at its element" "let l = [ l ]; in builtins.trace l null" ["trace: [ " <> repeatedMarker <> " ]"],
+      emits "a traced list that holds itself after another element" "let l = [ 1 l ]; in builtins.trace l null" ["trace: [ 1 " <> repeatedMarker <> " ]"],
+      -- trace forces its message when it runs, not when it is applied to
+      -- it, as upstream's primop forces nothing before its last argument.
+      runTest "a partial application of trace leaves its message unforced" $
+        assertEval "trace-partial" "builtins.typeOf (builtins.trace (throw \"a\"))" (mkStr "lambda"),
       printsStrict "nova-nix eval --strict prints a derivation, its outputs in all and out as repeated" selfHoldingDerivation selfHoldingPrintedStrict,
       returns "deepSeq on a derivation returns" ("builtins.deepSeq (" <> selfHoldingDerivation <> ") 1") (VInt 1),
       runTestM "deepSeq on a set that holds itself returns under the pure evaluator" $
