@@ -1218,6 +1218,178 @@ if upstreamAtLeast 2.36.0; then
   echo
 fi
 
+echo "== what a search path entry resolves to =="
+# An entry's path is resolved before anything below it is looked for
+# (resolveLookupPathPath in eval.cc): a relative one against the working
+# directory, and one that names nothing is passed over with a warning.
+# Restricted evaluation resolves every root as it starts, as upstream's
+# constructor resolves each as it allows it.
+check "a relative entry is read against the working directory" 'builtins.findFile [ { prefix = "s"; path = "sub"; } ] "s/data.txt"'
+check "an entry that is not there is passed over with a warning" "builtins.readFile (builtins.findFile [ { path = \"$fixture/absent-entry\"; } { prefix = \"sub\"; path = \"$fixture/sub\"; } ] \"sub/data.txt\")"
+check "a relative entry that is not there is warned of as it is written" 'builtins.readFile (builtins.findFile [ { path = "absent-entry"; } { prefix = "sub"; path = "sub"; } ] "sub/data.txt")'
+NIX_PATH="$fixture/absent-root" withConfig "restrict-eval = true" check "restricted evaluation warns of a root that is not there as it starts" '1'
+# The answer is kept, so an evaluation looks for an entry, and warns of
+# it, once, as 2.24.14, 2.34.9, 2.35.6 and 2.36.0 do; 2.24.9 keeps no
+# answer for an entry that is not there and warns at each lookup.
+if upstreamAtLeast 2.24.14; then
+  check "an absent entry is passed over with one warning for two lookups" "let sp = [ { path = \"$fixture/absent-entry\"; } { prefix = \"sub\"; path = \"$fixture/sub\"; } ]; in builtins.readFile (builtins.findFile sp \"sub/data.txt\") + builtins.readFile (builtins.findFile sp \"sub/data.txt\")"
+  NIX_PATH="$fixture/absent-root:sub=$fixture/sub" withConfig "restrict-eval = true" check "a root warned of as restricted evaluation starts is not warned of again by a lookup" 'builtins.readFile <sub/data.txt>'
+fi
+# An entry restricted evaluation does not allow is refused, there or not,
+# as 2.34.9, 2.35.6 and 2.36.0 refuse it; 2.24.9 and 2.24.14 check no
+# access there and pass it over.
+if upstreamAtLeast 2.34.9; then
+  withConfig "restrict-eval = true" refused "under restrict-eval a relative entry is checked against the working directory" 'builtins.findFile [ { path = "absent-entry"; } ] "x"'
+fi
+# What a lookup finds below an entry is the rest of the name read from its
+# root and every symlink followed, refused under restrict-eval when that
+# leads out of the allowed paths, there or not, as 2.34.9, 2.35.6 and
+# 2.36.0 find it; 2.24.14 lets a .. climb out, keeps the links and checks
+# no access.
+mkdir -p "$fixture/lookup-root"
+ln -s ../sub "$fixture/lookup-root/esc"
+if upstreamAtLeast 2.34.9; then
+  check "a .. in the name stays below the entry's root" "builtins.readFile (builtins.findFile [ { prefix = \"s\"; path = \"$fixture/sub\"; } ] \"s/../data.txt\")"
+  check "what a lookup finds below an entry has its symlinks followed" "builtins.findFile [ { prefix = \"s\"; path = \"$fixture\"; } ] \"s/link-to-dir/data.txt\""
+  check "an entry that is a symlink finds what it leads to" "builtins.findFile [ { prefix = \"s\"; path = \"$fixture/link-to-dir\"; } ] \"s/data.txt\""
+  NIX_PATH="s=$fixture/lookup-root" withConfig "restrict-eval = true" refused "under restrict-eval a lookup leading out of the roots is refused where it leads" '<s/esc/data.txt>'
+  NIX_PATH="s=$fixture/lookup-root" withConfig "restrict-eval = true" refused "under restrict-eval a lookup leading out of the roots is refused though nothing is there" '<s/esc/absent.txt>'
+fi
+# A flake: entry goes to upstream's lookup path hook in place of a path,
+# which needs the flakes feature and then finds a flake ID in a flake
+# registry; with no global registry and none of the user's or the
+# system's, none holds the ID.  The reference is read as parseFlakeRef
+# reads one, whose refusal of a malformed one 2.34.9 words otherwise.
+flakeEntry="builtins.findFile [ { path = \"flake:nova-probe-nonexistent\"; } { prefix = \"sub\"; path = \"sub\"; } ] \"sub/data.txt\""
+withConfig "experimental-features = nix-command" refused "a flake: entry needs the flakes feature" "$flakeEntry"
+withConfig "experimental-features = nix-command flakes${newline}flake-registry =" refused "a flake: entry naming a flake ID no registry holds is refused" "$flakeEntry"
+check "a flake: entry no lookup reaches is not read" 'builtins.findFile [ { prefix = "zz"; path = "flake:nova-probe-nonexistent"; } { prefix = "sub"; path = "sub"; } ] "sub/data.txt"'
+if upstreamAtLeast 2.36.0; then
+  withConfig "experimental-features = nix-command flakes${newline}flake-registry =" refused "a flake: entry is read as a flake reference" 'builtins.findFile [ { path = "flake:github:"; } ] "x"'
+fi
+# A flake ID the user's registry, beside the user's nix.conf, maps to a
+# path is that tree copied to the store as source.
+mkdir -p "$fixture/xdg/nix"
+printf '{"version": 2, "flakes": [{"from": {"type": "indirect", "id": "parity"}, "to": {"type": "path", "path": "%s"}}]}\n' "$fixture/sub" >"$fixture/xdg/nix/registry.json"
+XDG_CONFIG_HOME="$fixture/xdg" withConfig "experimental-features = nix-command flakes${newline}flake-registry =" withNovaStore checkValue "a flake ID the user's registry maps to a path is that tree in the store" 'builtins.findFile [ { prefix = "p"; path = "flake:parity"; } ] "p/data.txt"'
+# A URL entry is downloaded and unpacked into the store, and one whose
+# download fails is passed over; what upstream prints of the download on
+# stderr is its own, so the value alone is compared.
+NIX_PATH="t=file://$fixture/parity.tar.gz" withNovaStore checkValue "a URL entry is downloaded and unpacked" '<t>'
+NIX_PATH="t=file://$fixture/absent.tar.gz" withNovaStore checkValue "a URL entry whose download fails is passed over" '(builtins.tryEval <t>).success'
+# A path flake is fetched as upstream's path input fetches it: a relative
+# one is refused.  From 2.36.0 one that is not there is refused before
+# anything is read, and one that is a symlink is archived as the link, so
+# what is found through an absolute one is its target on the host and a
+# relative one leads nowhere from the store; 2.24.14 words the first
+# otherwise and copies the target's tree.  A file: URL in a flake: entry
+# names a file, downloaded into the store.
+flakesOn="experimental-features = nix-command flakes${newline}flake-registry ="
+withConfig "$flakesOn" refused "a relative path flake is refused" 'builtins.findFile [ { prefix = "p"; path = "flake:path:user"; } ] "p"'
+if upstreamAtLeast 2.36.0; then
+  withConfig "$flakesOn" refused "a path flake that is not there is refused" "builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$fixture/absent-flake\"; } ] \"p\""
+  ln -s "$fixture/sub" "$fixture/absolute-link-to-sub"
+  withConfig "$flakesOn" withNovaStore checkValue "a path flake that is a symlink is archived as the link" "toString (builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$fixture/absolute-link-to-sub\"; } ] \"p\")"
+  withConfig "$flakesOn" refused "a path flake that is a relative symlink leads nowhere from the store" "builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$fixture/link-to-dir\"; } ] \"p\""
+  # A root in the store directory names a store path, and one that cannot
+  # fails the start; 2.24.14 words the refusal otherwise.
+  NIX_PATH="r=/nix/store/short" withConfig "restrict-eval = true" refused "under restrict-eval a root in the store directory that names no store path fails the start" '1'
+fi
+withConfig "$flakesOn" withNovaStore checkValue "a flake: entry's file URL names a file" "builtins.readFile (builtins.findFile [ { prefix = \"p\"; path = \"flake:file://$fixture/data.txt\"; } ] \"p\")"
+# A path flake's path is made canonical lexically before anything is read
+# (getAbsPath), so a .. is not read through a link before it, a trailing
+# separator is dropped, and a directory that is not there may be passed
+# on the way; from 2.36.0 a link reached with a trailing separator is
+# archived as the link, and a path that is not there is named lexically.
+lexical="$fixture/lexical"
+mkdir -p "$lexical/deep/sib" "$lexical/far/inner" "$lexical/far/sib" "$lexical/a"
+printf 'lexical\n' >"$lexical/deep/sib/which.txt"
+printf 'physical\n' >"$lexical/far/sib/which.txt"
+printf 'A\n' >"$lexical/a/who.txt"
+ln -s "$lexical/far/inner" "$lexical/deep/l"
+ln -s "$fixture/sub" "$lexical/link-to-sub"
+lexicalRead() {
+  printf 'builtins.readFile (builtins.findFile [ { prefix = "p"; path = "flake:%s"; } ] "p%s")' "$1" "$2"
+}
+withConfig "$flakesOn" withNovaStore checkValue "a path flake's .. after a link is taken lexically" "$(lexicalRead "path:$lexical/deep/l/../sib" /which.txt)"
+withConfig "$flakesOn" withNovaStore checkValue "a bare path flake's .. after a link is taken lexically" "$(lexicalRead "$lexical/deep/l/../sib" /which.txt)"
+# 2.24.14 refuses, under restrict-eval, a read below a store path a
+# lookup found.
+if upstreamAtLeast 2.34.9; then
+  withConfig "$flakesOn${newline}restrict-eval = true" withNovaStore checkValue "under restrict-eval a path flake's .. after a link is taken lexically" "$(lexicalRead "path:$lexical/deep/l/../sib" /which.txt)"
+fi
+withConfig "$flakesOn" withNovaStore checkValue "a path flake's trailing separator is dropped" "$(lexicalRead "path:$lexical/a/who.txt/" "")"
+withConfig "$flakesOn" withNovaStore checkValue "a path flake's .. past a directory that is not there is taken lexically" "$(lexicalRead "path:$lexical/nonexistent/../a" /who.txt)"
+if upstreamAtLeast 2.36.0; then
+  withConfig "$flakesOn" withNovaStore checkValue "a path flake reaching a link with a trailing separator archives the link" "toString (builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$lexical/link-to-sub/\"; } ] \"p\")"
+  withConfig "$flakesOn" refused "a path flake that is not there is named by its lexical path" "builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$lexical/deep/../nothere/\"; } ] \"p\""
+fi
+# A registry is read as Registry::read reads it through nlohmann's JSON,
+# what it refuses warned of and the entries before the refusal kept.  The
+# user's registry maps the ID each row looks up, and the global one is the
+# case, so each row finds the ID and shows the warning.
+mkdir -p "$fixture/registries"
+registryRow() {
+  printf '%s\n' "$2" >"$fixture/registries/$1.json"
+  XDG_CONFIG_HOME="$fixture/xdg" withConfig "experimental-features = nix-command flakes${newline}flake-registry = $fixture/registries/$1.json" withNovaStore check "$3" 'builtins.readFile (builtins.findFile [ { prefix = "p"; path = "flake:parity"; } ] "p/data.txt")'
+}
+registryEntry='{"from": {"type": "indirect", "id": "x"}, "to": {"type": "path", "path": "/x"}}'
+registryRow top-array '[]' "a registry that is no object is warned of in nlohmann's words"
+registryRow version-string '{"version": "2"}' "a registry whose version is no number is warned of in nlohmann's words"
+registryRow version-bool '{"version": true}' "a registry whose version is a Boolean has it as a number"
+registryRow flakes-string '{"version": 2, "flakes": "s"}' "a registry whose flakes is a string reads it as one entry"
+registryRow version-wrapped '{"version": 4294967298}' "a registry's version is converted to a C int, wrapping"
+registryRow version-wrapped-negative '{"version": -4294967294}' "a registry's negative version is converted to a C int, wrapping"
+registryRow version-past-int '{"version": 2147483650}' "a registry's version past an int's range wraps negative"
+registryRow entry-null "{\"version\": 2, \"flakes\": [$registryEntry, null]}" "a registry entry that is null is refused, the entries before it kept"
+registryRow exact-string "{\"version\": 2, \"flakes\": [{\"from\": {\"type\": \"indirect\", \"id\": \"x\"}, \"to\": {\"type\": \"path\", \"path\": \"/x\"}, \"exact\": \"yes\"}]}" "a registry entry whose exact is no Boolean is warned of in nlohmann's words"
+registryRow to-first '{"version": 2, "flakes": [{"to": {"x": null}, "from": {"nope": 1}}]}' "a registry entry's to is read before its from"
+registryRow from-input-first '{"version": 2, "flakes": [{"to": {"type": 5}, "from": {"nope": 1}}]}' "a registry entry's from input is made before its to input"
+# What a lookup through a registry refuses: a dir that is no string, a
+# path flake's narHash that is no hash, and a ref or rev the input it maps
+# to cannot take.  A forge input takes either and drops the other, as the
+# cycle it then comes back to shows.
+rev=0123456789abcdef0123456789abcdef01234567
+lookupRow() {
+  printf '{"version": 2, "flakes": [%s]}\n' "$2" >"$fixture/registries/$1.json"
+  withConfig "experimental-features = nix-command flakes${newline}flake-registry = $fixture/registries/$1.json" refused "$4" "builtins.findFile [ { prefix = \"p\"; path = \"flake:$3\"; } ] \"p\""
+}
+mapsFoo() {
+  printf '{"from": {"type": "indirect", "id": "foo"}, "to": %s}' "$1"
+}
+subWith() {
+  printf '{"type": "path", "path": "%s", %s}' "$fixture/sub" "$1"
+}
+toDirNumber=$(subWith '"dir": 5')
+toNarHashNumber=$(subWith '"narHash": 1')
+toNarHashText=$(subWith '"narHash": "1"')
+toRepo=$(printf '{"type": "git", "url": "file://%s"}' "$fixture/repo")
+toTarball=$(printf '{"type": "tarball", "url": "file://%s"}' "$fixture/parity.tar.gz")
+lookupRow dir-number "$(mapsFoo "$toDirNumber")" foo "a registry's dir that is no string is refused"
+lookupRow narhash-number "$(mapsFoo "$toNarHashNumber")" foo "a path flake's narHash that is no string is refused"
+lookupRow narhash-sri "$(mapsFoo "$toNarHashText")" foo "a path flake's narHash that is no hash is refused"
+lookupRow git-rev "$(mapsFoo "$toRepo")" "foo/$rev" "a Git flake given a rev and no ref is refused"
+lookupRow github-both "$(mapsFoo '{"type": "github", "owner": "o", "repo": "r"}')" "foo/main/$rev" "a GitHub flake given a ref and a rev is refused"
+lookupRow tarball-ref "$(mapsFoo "$toTarball")" foo/main "a tarball flake given a ref is refused"
+githubBack='{"from": {"type": "github", "owner": "o", "repo": "r"}, "to": {"type": "github", "owner": "o", "repo": "r"}}'
+lookupRow github-drops-ref "$(mapsFoo '{"type": "github", "owner": "o", "repo": "r", "ref": "x"}'), $githubBack" "foo/$rev" "a GitHub flake given a rev drops its ref"
+# flake-registry is a setting the flakes feature gates: set while the
+# feature is off it is ignored, with a warning.
+withConfig "experimental-features = nix-command${newline}flake-registry = /nova-parity-registry.json" check "flake-registry set while flakes is off is ignored with a warning" '1'
+# Each warning comes as the setting that gives it is applied, a source's
+# experimental features first.
+withConfig "experimental-features = bogus${newline}flake-registry = /nova-parity-registry.json" check "an unknown feature is warned of before a setting it leaves ignored" '1'
+# From 2.36.0 a registry that is no regular file, a device included, is
+# warned of as such, and one in a symlink loop fails the lookup; 2.24.14
+# parses a device and warns of a loop.
+if upstreamAtLeast 2.36.0; then
+  XDG_CONFIG_HOME="$fixture/xdg" withConfig "experimental-features = nix-command flakes${newline}flake-registry = /dev/null" withNovaStore check "a registry that is a device is warned of as no regular file" 'builtins.readFile (builtins.findFile [ { prefix = "p"; path = "flake:parity"; } ] "p/data.txt")'
+  ln -s "$fixture/registries/loop2" "$fixture/registries/loop1"
+  ln -s "$fixture/registries/loop1" "$fixture/registries/loop2"
+  withConfig "experimental-features = nix-command flakes${newline}flake-registry = $fixture/registries/loop1" refused "a registry in a symlink loop fails the lookup" 'builtins.findFile [ { prefix = "p"; path = "flake:nope"; } ] "p"'
+fi
+echo
+
 echo "== what a lookup finds after every search path entry =="
 # Upstream's <nix/*> expressions, its built-in corepkgs, are no search path
 # entry: after every entry findFile gives a name below nix/ their file,

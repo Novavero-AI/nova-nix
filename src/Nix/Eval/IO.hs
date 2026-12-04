@@ -12,7 +12,7 @@
 --
 -- @
 -- withLocalStore logger (defaultBuildConfig storeDir) {bcSubstitution = RefuseSubstitution} $ \\ops ->
---   withEvalSession (SessionSettings unrestrictedPolicy nixPathSearchPath Nothing storeDir "/path/to/project" RegionsCollect (ReadOnlySession (localQueries storeDir) ops) logger) $ \\st ->
+--   withEvalSession (SessionSettings unrestrictedPolicy nixPathSearchPath Nothing [] storeDir "/path/to/project" RegionsCollect (ReadOnlySession (localQueries storeDir) ops) logger) $ \\st ->
 --     runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
 -- @
 module Nix.Eval.IO
@@ -26,6 +26,7 @@ module Nix.Eval.IO
     SessionStore (..),
     withEvalSession,
     nixPathSearchPath,
+    resolveSearchPathRoots,
 
     -- * Source files
     resolveImportTarget,
@@ -73,7 +74,7 @@ import Data.Int (Int64)
 import Data.List (find, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -82,15 +83,15 @@ import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Void (absurd)
 import Data.Word (Word32)
-import Foreign.C.Error (Errno (..), eACCES, ePERM)
+import Foreign.C.Error (Errno (..), eACCES, eNOTDIR, ePERM)
 import Foreign.Ptr (castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (ioe_errno)
-import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, parseNixPath, rootScopeNames)
+import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, isNixPathDownload, nixPathDownloadUrl, nixPathFlakeRef, parseNixPath, rootScopeNames, searchPathRoots)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorPrefix, traceMarker)
-import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue)
+import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue, parseFlakeEntry)
 import Nix.Eval.Arena (arenaDestroy, arenaInit)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
@@ -105,15 +106,20 @@ import Nix.Eval.CanonPath (canonBaseName, canonPath, canonPathValue)
 import Nix.Eval.Context (contextRequest)
 import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinComponents, linkTarget, noAllowedPaths, pathComponents, pathsRestricted, storeRootPrefix, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
-import Nix.Eval.SourceError (SourceAccess (..), sourceErrorMessage)
-import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
+import Nix.Eval.SourceError (SourceAccess (..), notRegularFileMessage, sourceErrorMessage)
+import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), addErrorTrace, attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
+import Nix.Fetch.Attrs (AttrValue (..), maybeStrAttr)
 import Nix.Fetch.Download (DownloadSource (..), downloadBytes, downloadFile, isZipDownload, withUrlBody)
+import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..))
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
-import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, sha256Digest)
-import Nix.HostPath (hostPathBytes)
+import Nix.Fetch.Url (runChecked)
+import Nix.Flake.Ref (FlakeRef (..))
+import Nix.Flake.Registry (RegistryEntry, RegistrySource (..), lookupInRegistries, readRegistry, showInput)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, parseNarHash, sha256Digest)
+import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
 import Nix.Http (FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixInScope, parseNixWithScope)
@@ -122,8 +128,10 @@ import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), a
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.Metadata (isRegularNode)
 import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, nothingToAdd, stopReported)
 import qualified Nix.Store.Path as SP
+import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import NovaCache.NAR.Stream (narMaxDepth)
@@ -131,7 +139,7 @@ import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import System.Exit (ExitCode (..))
 import System.FilePath (isRelative, takeDirectory, (</>))
-import System.IO.Error (ioeGetErrorString, isUserError)
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 
@@ -254,6 +262,15 @@ data EvalState = EvalState
     -- which do not change while a path is valid.  A failed answer is not
     -- kept, so the next read asks again.
     esStoreReferences :: !(IORef (Map SP.StorePath (Set SP.StorePath))),
+    -- | What each search path entry looked below resolved to, by the
+    -- entry's bytes: the absolute path it names, or 'Nothing' when nothing
+    -- is there ('resolveSearchPathEntry').
+    esSearchPathEntries :: !(IORef (Map BS.ByteString (Maybe BS.ByteString))),
+    -- | The flake registries a @flake:@ search path entry is looked up in
+    -- ('sessionFlakeRegistries'), and the entries of each read so far, by
+    -- its place among them ('flakeRegistries').
+    esFlakeRegistries :: ![RegistrySource],
+    esRegistryEntries :: !(IORef (Map Int [RegistryEntry])),
     -- | The store paths of the writes a fetcher made, which upstream's
     -- fetchers add to the store in any mode, so a read-only session
     -- reads them where it refuses what evaluation computed.
@@ -315,9 +332,14 @@ data SessionSettings = SessionSettings
     -- | The directory of the bundled @\<nix/*\>@ expressions, by the
     -- bytes of its name, if there is one.  It is no search path entry:
     -- as upstream's built-in corepkgs, it answers a name below @nix/@
-    -- that no entry does.  Under a restricting policy the caller allows
-    -- it with 'allowEvalPath', as it allows the search path's roots.
+    -- that no entry does.  Under a restricting policy
+    -- 'resolveSearchPathRoots' allows it, as upstream's corepkgs are
+    -- always readable.
     sessionCorepkgs :: !(Maybe BS.ByteString),
+    -- | The flake registries a @flake:@ search path entry is looked up in,
+    -- in upstream's order: the user's, the system's, and the global one
+    -- ("Nix.Flake.Registry").
+    sessionFlakeRegistries :: ![RegistrySource],
     -- | Where store objects live.
     sessionStoreDir :: !SP.StoreDir,
     -- | The directory relative paths in the evaluated source resolve
@@ -369,7 +391,7 @@ withEvalSession settings action = withArena (bracket crootsMark crootsRelease (c
   where
     session = do
       searchPaths <- sessionSearchPath settings
-      newSessionState (sessionLogger settings) (sessionPolicy settings) searchPaths (sessionCorepkgs settings) (sessionStore settings) (sessionStoreDir settings) (sessionBaseDir settings) >>= action
+      newSessionState (sessionLogger settings) (sessionPolicy settings) searchPaths (sessionCorepkgs settings) (sessionFlakeRegistries settings) (sessionStore settings) (sessionStoreDir settings) (sessionBaseDir settings) >>= action
     withArena body = do
       live <- arenaLive
       if live then body else withRegions (sessionRegions settings) (bracket_ arenaInit arenaDestroy body)
@@ -405,8 +427,9 @@ nixPathValue =
 -- can make another with.  The call-depth ceiling and the download retry
 -- policy start at upstream's defaults; a caller with configured ones
 -- replaces 'esCallDepth' and 'esFetchRetry'.  It has no bundled
--- @\<nix/*\>@ expressions ('corepkgsDir'): a session gets those its
--- settings name ('sessionCorepkgs').
+-- @\<nix/*\>@ expressions ('corepkgsDir') and no flake registry: a session
+-- gets those its settings name ('sessionCorepkgs',
+-- 'sessionFlakeRegistries').
 --
 -- Under a restricting policy, the roots it should admit are seeded with
 -- 'allowEvalPath' before evaluation starts, as upstream's constructor
@@ -415,18 +438,21 @@ nixPathValue =
 -- the base environment joins, and the search path with it, through
 -- @builtins.nixPath@.
 newEvalStateWith :: Logger -> EvalPolicy -> [Thunk] -> SessionStore -> SP.StoreDir -> FilePath -> IO EvalState
-newEvalStateWith logger policy searchPaths = newSessionState logger policy searchPaths Nothing
+newEvalStateWith logger policy searchPaths = newSessionState logger policy searchPaths Nothing []
 
 -- | 'newEvalStateWith' with the directory of the bundled expressions, if
--- there is one ('sessionCorepkgs').
-newSessionState :: Logger -> EvalPolicy -> [Thunk] -> Maybe BS.ByteString -> SessionStore -> SP.StoreDir -> FilePath -> IO EvalState
-newSessionState logger policy searchPaths corepkgs store storeDir baseDir = do
+-- there is one ('sessionCorepkgs'), and the flake registries
+-- ('sessionFlakeRegistries').
+newSessionState :: Logger -> EvalPolicy -> [Thunk] -> Maybe BS.ByteString -> [RegistrySource] -> SessionStore -> SP.StoreDir -> FilePath -> IO EvalState
+newSessionState logger policy searchPaths corepkgs registries store storeDir baseDir = do
+  registryEntries <- newIORef Map.empty
   cache <- newIORef Map.empty
   drvCache <- newIORef Map.empty
   drvClosure <- newIORef Map.empty
   srcCache <- newIORef Map.empty
   storeWriteCache <- newIORef Map.empty
   storeReferenceCache <- newIORef Map.empty
+  searchPathEntries <- newIORef Map.empty
   fetched <- newIORef Set.empty
   allowedPaths <- newIORef noAllowedPaths
   added <- newIORef Set.empty
@@ -443,6 +469,9 @@ newSessionState logger policy searchPaths corepkgs store storeDir baseDir = do
         esSourcePathCache = srcCache,
         esStoreWriteCache = storeWriteCache,
         esStoreReferences = storeReferenceCache,
+        esSearchPathEntries = searchPathEntries,
+        esFlakeRegistries = registries,
+        esRegistryEntries = registryEntries,
         esFetched = fetched,
         esBaseDir = baseDir,
         esStoreDir = storeDir,
@@ -476,6 +505,254 @@ allowEvalPath st path =
 -- so a check and the read it guards ('evalStoreTextPath') name one file.
 locatedPath :: EvalState -> Text -> Text
 locatedPath st = SP.qualifyPathText (esStoreDir st) . canonPathValue
+
+-- ---------------------------------------------------------------------------
+-- Search path entries
+-- ---------------------------------------------------------------------------
+
+-- | A search path entry's path as a lookup reads it: made absolute against
+-- the working directory when it is relative, and collapsed, as upstream's
+-- @rootPath@ makes it (@absPath@), and on the store's drive when it is
+-- rooted with none ('SP.qualifyPathText').  The bytes are kept, a byte
+-- with no UTF-8 reading included; bytes no host path holds are given back
+-- as they are.
+searchPathRootBytes :: SP.StoreDir -> BS.ByteString -> IO BS.ByteString
+searchPathRootBytes storeDir path = do
+  cwd <- OsDir.getCurrentDirectory
+  pure (fromMaybe qualified (hostPathFromBytes qualified >>= hostPathBytes . absolutePath cwd))
+  where
+    qualified = either (const path) (TE.encodeUtf8 . SP.qualifyPathText storeDir) (TE.decodeUtf8' path)
+
+-- | Allow and resolve every search path root as the session starts under
+-- a restricting policy, as upstream's constructor does with each
+-- (@resolveLookupPathPath@ with @initAccessControl@ in eval.cc): the
+-- bundled expressions' directory is allowed, as upstream's corepkgs are
+-- always readable, then each root is resolved in turn, a root the search
+-- path reaches as a path allowed before it is looked for
+-- ('resolveEntry').  A root that is not there is warned of now, whether or
+-- not a lookup reaches it, and the answer is kept for the lookups; a
+-- @flake:@ root that cannot be resolved fails the start, as upstream's
+-- hook fails its constructor.  A no-op when nothing restricts access.
+resolveSearchPathRoots :: EvalIO ()
+resolveSearchPathRoots = do
+  st <- EvalIO ask
+  when (pathsRestricted (esPolicy st)) $ do
+    traverse_ (allowSpellings . bytesToTextLossy) (mfilter (isRight . TE.decodeUtf8') (esCorepkgs st))
+    searchPathRoots (esSearchPaths st) >>= mapM_ (resolveEntry StartingRoot)
+
+-- | How a search path entry is looked for: under the policy's access
+-- check, as a lookup that reaches it looks, or as a root the session
+-- starts with, which upstream allows before it looks.
+data EntryAccess = CheckedEntry | StartingRoot
+
+-- | What a search path entry's path names, upstream's
+-- @resolveLookupPathPath@ (eval.cc), the answer kept by the entry's bytes
+-- for the rest of the evaluation ('resolveSearchPathEntry').  A @flake:@
+-- entry is resolved by upstream's lookup path hook for the scheme
+-- ('resolveFlakeEntry'), and a refusal there keeps nothing.  An entry
+-- upstream downloads is downloaded and unpacked, and its store path is
+-- the answer, not allowed, as upstream does not allow it; one whose
+-- download fails is warned of and then looked for as a path, as upstream
+-- looks for it next.  A warning names the entry by its UTF-8 reading,
+-- U+FFFD where it has none.
+resolveEntry :: EntryAccess -> BS.ByteString -> EvalIO (Maybe BS.ByteString)
+resolveEntry access entry = do
+  st <- EvalIO ask
+  known <- EvalIO (liftIO (readIORef (esSearchPathEntries st)))
+  case Map.lookup entry known of
+    Just resolved -> pure resolved
+    Nothing -> do
+      resolved <- case nixPathFlakeRef entry of
+        Just ref -> Just <$> resolveFlakeEntry entry ref
+        Nothing -> do
+          downloaded <- if isNixPathDownload entry then downloadEntry entry else pure Nothing
+          maybe (lookForPath st) (pure . Just) downloaded
+      EvalIO (liftIO (modifyIORef' (esSearchPathEntries st) (Map.insert entry resolved)))
+      pure resolved
+  where
+    lookForPath st = do
+      root <- wrapIO (searchPathRootBytes (esStoreDir st) entry)
+      case access of
+        StartingRoot -> allowRoot root
+        CheckedEntry -> pure ()
+      present <- searchPathRootExists access root
+      unless present $
+        warnMessage ("Nix search path entry '" <> bytesToTextLossy entry <> "' does not exist, ignoring")
+      pure (if present then Just root else Nothing)
+
+-- | Whether something is at a search path entry's absolute path, every
+-- symlink followed.  Under the access check the path itself is refused
+-- unless the policy allows it, there or not, as upstream's @checkAccess@
+-- refuses it, so no answer is kept; its bytes are checked through their
+-- UTF-8 reading, U+FFFD where they have none, which no allowed path holds,
+-- so a path with no UTF-8 reading below an allowed root is allowed.  A
+-- root the session starts with is looked for without the check.
+searchPathRootExists :: EntryAccess -> BS.ByteString -> EvalIO Bool
+searchPathRootExists access root = do
+  reachable <- case access of
+    CheckedEntry -> accessPathDirect canonical >> pathAllowed ResolveFull canonical
+    StartingRoot -> pure True
+  case TE.decodeUtf8' root of
+    Right _
+      | reachable -> readerText ResolveFull canonical >>= evalStoreTextPath >>= wrapIO . Dir.doesPathExist
+      | otherwise -> pure False
+    Left _ -> maybe (pure False) (wrapIO . OsDir.doesPathExist) (hostPathFromBytes root)
+  where
+    canonical = canonPathValue (bytesToTextLossy root)
+
+-- | The store path of what an entry upstream downloads names, downloaded
+-- from its URL ('nixPathDownloadUrl') and unpacked as upstream's
+-- @downloadTarball@ does it, as @source@; or, when that fails, nothing,
+-- with upstream's warning.  A URL with no UTF-8 reading cannot be
+-- downloaded here.  Like upstream's, the download is not held to
+-- @allowed-uris@.
+downloadEntry :: BS.ByteString -> EvalIO (Maybe BS.ByteString)
+downloadEntry entry = case TE.decodeUtf8' (nixPathDownloadUrl entry) of
+  Left _ -> failed
+  Right url -> fetchArchive url "source" Nothing >>= either (const failed) (pure . Just . TE.encodeUtf8)
+  where
+    failed = Nothing <$ warnMessage ("Nix search path entry '" <> bytesToTextLossy entry <> "' cannot be downloaded, ignoring")
+
+-- | Allow a root as upstream's constructor allows one: the root, and the
+-- closure the store reports for the store path it is in, if it is in the
+-- store (@allowPath@ and @allowClosure@ in eval.cc).  The root is allowed
+-- under its given spelling and under its resolved one, and the closure of
+-- either in the store: the access walk follows symlinks, so a root
+-- reached through a symlinked directory (macOS's @/tmp@ is
+-- @/private/tmp@) is checked under the resolved spelling, where upstream
+-- allows only the given one and refuses the read, a mismatch between its
+-- own allow list and walk rather than a rule worth keeping.  A root with
+-- no UTF-8 reading allows nothing: allowed paths are text, so no read can
+-- name it, and a lossy spelling would allow a different path.
+allowRoot :: BS.ByteString -> EvalIO ()
+allowRoot root = case TE.decodeUtf8' root of
+  Left _ -> pure ()
+  Right text -> do
+    spellings <- allowSpellings text
+    st <- EvalIO ask
+    -- A given root in the store directory names a store path, as
+    -- upstream's toStorePath reads it, and one that cannot fails the
+    -- start in its words; the resolved spelling is this evaluator's own
+    -- and names one only when it can.
+    traverse_ refuseBaseName (storeBaseName (canonPathValue text))
+    let inStore = mapMaybe (SP.parseStorePathPrefix SP.defaultStoreDir) spellings
+    allowClosures (snd (sessionQueries (esStore st))) inStore >>= either (throwEvalError . contextRefusalMessage) pure
+  where
+    storeBaseName path = mfilter (not . T.null) (T.takeWhile (/= '/') <$> T.stripPrefix (SP.defaultStoreDirText <> "/") path)
+    refuseBaseName base = traverse_ throwEvalError (SP.storePathBaseNameError base)
+
+-- | Allow a path under its given spelling and the one its symlinks resolve
+-- to, giving both.
+allowSpellings :: Text -> EvalIO [Text]
+allowSpellings given = do
+  resolved <- wrapIO (Dir.canonicalizePath (T.unpack given))
+  let spellings = map canonPathValue [given, T.pack resolved]
+  spellings <$ mapM_ allowPath spellings
+
+-- | The store path a @flake:@ search path entry resolves to, as upstream's
+-- lookup path hook for the scheme resolves one (common-eval-args.cc in
+-- libcmd at 2.36.0): the entry's flake reference ('parseFlakeEntry'),
+-- looked up in the flake registries ('lookupInRegistries'), and fetched
+-- into the store, where what is fetched is allowed ('fetchFlakeInput').
+resolveFlakeEntry :: BS.ByteString -> BS.ByteString -> EvalIO BS.ByteString
+resolveFlakeEntry entry ref = do
+  flakeRef <- parseFlakeEntry ref
+  registries <- flakeRegistries
+  input <- either throwEvalError pure (lookupInRegistries hostPathRules registries (flakeInput flakeRef))
+  TE.encodeUtf8 <$> fetchFlakeInput entry input
+
+-- | The store path of a flake input, fetched as upstream's lazy fetch and
+-- @fetchToStore@ fetch it for the lookup path hook, a failure under a
+-- line naming the input: a @path@ input's path made canonical lexically,
+-- as upstream's @getAbsPath@ makes it before anything is read, and
+-- archived as it is, a symlink as a symlink, past the access checks and
+-- from the host's file system, as upstream reads it through the host's
+-- accessor, as @source@, its @narHash@ read but not held to, as 2.36.0
+-- leaves it; a @tarball@
+-- input downloaded and unpacked, and a @file@ input downloaded as one
+-- file, each under its @name@ or as @source@ and held to its @narHash@
+-- when it has one.  What is fetched is allowed, as upstream allows it.
+-- Any other input, a Git, Mercurial, GitHub, GitLab or SourceHut one, is
+-- refused, naming the entry as written and the input.
+fetchFlakeInput :: BS.ByteString -> Input -> EvalIO Text
+fetchFlakeInput entry input = do
+  shown <- either throwEvalError pure (showInput hostPathRules input)
+  let fetching = addErrorTrace ("while fetching the input '" <> shown <> "'")
+      name = maybe "source" (fromRight "source") (textAttr "name")
+      fetchFailure (FetchFailure traces message) = foldr addErrorTrace (throwEvalError message) traces
+      narHashPin declared = do
+        text <- either (const (throwEvalError ("input attribute 'narHash' of '" <> shown <> "' is not valid UTF-8"))) pure declared
+        digest <- either throwEvalError pure (parseNarHash text)
+        pure (digest, \got -> "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri digest <> "' but got '" <> sri got <> "'")
+  case (inputScheme input, textAttr "path", textAttr "url") of
+    (Just SchemePath, Just declared, _) -> fetching $ do
+      path <- canonPathValue <$> either (const (throwEvalError ("cannot fetch input '" <> shown <> "': its path has no UTF-8 reading"))) pure declared
+      unless (isAbsolutePath path) $ throwEvalError ("cannot fetch input '" <> shown <> "' because it uses a relative path")
+      there <- wrapIO (lstatExists (T.unpack path))
+      unless there $ throwEvalError ("opening file \"" <> path <> "\": No such file or directory")
+      -- The narHash is read, as upstream's checkLocks reads it, but not
+      -- held to.
+      stated <- either throwEvalError pure (fst (runChecked (maybeStrAttr "narHash" (inputAttrs input))))
+      traverse_ (either throwEvalError pure . parseNarHash . bytesToTextLossy) stated
+      copySource HostSource Fetched path "source" Nothing
+    (Just SchemeTarball, _, Just (Right url)) -> fetching $ do
+      pin <- traverse narHashPin (textAttr "narHash")
+      fetchArchiveToStore url name pin >>= either fetchFailure pure
+    (Just SchemeFile, _, Just (Right url)) -> fetching $ do
+      pin <- traverse narHashPin (textAttr "narHash")
+      bytes <- fetchUrlBytes url >>= either throwEvalError pure
+      storeNarEntry Fetched name pin (NAR.NarRegular False bytes)
+    _ -> throwEvalError ("search path entry '" <> bytesToTextLossy entry <> "' names the flake '" <> shown <> "', which nova-nix does not fetch")
+  where
+    textAttr name = case Map.lookup name (inputAttrs input) of
+      Just (AttrString value) -> Just (TE.decodeUtf8' value)
+      _ -> Nothing
+    sri digest = "sha256-" <> B64.encode digest
+
+-- | The entries of every flake registry the session names
+-- ('sessionFlakeRegistries'), in its order, each read once a session, as
+-- upstream reads each once a process (registry.cc).  A registry file is
+-- named, and read, by its path with its symlinks followed
+-- ('resolvedRegistryPath'), as upstream reads it: one that is not there
+-- holds none, and one whose status cannot be read fails the lookup; one
+-- that is no regular file, a device included, or cannot be read, is
+-- warned of in upstream's words; and one that holds what is no registry
+-- is warned of ('readRegistry').
+-- The global registry at a URL is downloaded without @allowed-uris@, as
+-- upstream downloads it whenever it consults the registries, and is named
+-- in a warning by its URL, where upstream names the copy it adds to its
+-- store; a download that fails fails the lookup and is tried again by
+-- the next.  A registry is read past the access checks, as upstream reads
+-- it through the host's accessor.
+flakeRegistries :: EvalIO [[RegistryEntry]]
+flakeRegistries = do
+  st <- EvalIO ask
+  let ctx = InputContext (epExperimentalFeatures (esPolicy st)) hostPathRules
+  forM (zip [0 :: Int ..] (esFlakeRegistries st)) $ \(place, source) -> do
+    known <- EvalIO (liftIO (readIORef (esRegistryEntries st)))
+    case Map.lookup place known of
+      Just entries -> pure entries
+      Nothing -> do
+        entries <- registryEntries ctx source
+        EvalIO (liftIO (modifyIORef' (esRegistryEntries st) (Map.insert place entries)))
+        pure entries
+  where
+    registryEntries ctx (RegistryFile given) = do
+      path <- resolvedRegistryPath given
+      let file = T.unpack path
+          cannotRead reason = [] <$ warnMessage ("cannot read flake registry '" <> path <> "': error: " <> reason)
+      wrapIO (try (isRegularNode file)) >>= \case
+        Left failure
+          | isDoesNotExistError failure || fmap Errno (ioe_errno failure) == Just eNOTDIR -> pure []
+          | otherwise -> throwEvalError (sourceErrorMessage StatPath path failure)
+        Right False -> cannotRead (notRegularFileMessage path)
+        Right True ->
+          wrapIO (try (BS.readFile file)) >>= \case
+            Left failure -> cannotRead (sourceErrorMessage ReadFile path failure)
+            Right bytes -> withWarnings (readRegistry ctx path bytes)
+    registryEntries ctx (RegistryUrl url) =
+      fetchUrlBytes url >>= either throwEvalError (withWarnings . readRegistry ctx url)
+    withWarnings (entries, warnings) = entries <$ mapM_ warnMessage warnings
 
 -- ---------------------------------------------------------------------------
 -- EvalIO newtype
@@ -619,6 +896,17 @@ instance MonadEval EvalIO where
     if allowed
       then readerText (existenceResolution query) path >>= evalStoreTextPath >>= wrapIO . existsAs query
       else pure False
+
+  resolveSearchPathEntry = resolveEntry CheckedEntry
+
+  -- Upstream follows every symlink in the candidate, takes it when it is
+  -- there and allowed, and refuses it when it is not allowed, there or
+  -- not (findFile in eval.cc).
+  searchPathCandidate candidate = do
+    resolved <- walkedText ResolveFull candidate
+    accessPathDirect resolved
+    present <- evalStoreTextPath resolved >>= wrapIO . Dir.doesPathExist
+    pure (if present then Just resolved else Nothing)
 
   -- The path is lstat'ed before it is listed, as upstream does, so a path
   -- through a file is absent rather than no directory.
@@ -768,7 +1056,7 @@ instance MonadEval EvalIO where
         -- evaluation was given, not the canonical directory.
         caseHack <- readCaseHack resolvedText
         resolvedSource <- evalStoreTextPath resolvedText
-        (entry, leftOut) <- serialiseSource resolvedText caseHack resolvedSource
+        (entry, leftOut) <- serialiseSource CheckedSource resolvedText caseHack resolvedSource
         let nar = NAR.serialise entry
             narDigest = sha256Digest nar
         sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion narDigest)
@@ -874,36 +1162,7 @@ instance MonadEval EvalIO where
 
   removeScratchDir dir = wrapIO (Dir.removePathForcibly (T.unpack dir))
 
-  copyPathToStore origin srcPath name pin = do
-    -- Content-addressed like upstream addToStore: recursive NAR sha256
-    -- under the caller's name.  Same content means same path, so the
-    -- existence check in 'unpackToStoreVerified' is sound: changed source
-    -- content can never serve stale bytes from an earlier copy.
-    -- The tree behind the root's symlinks, under the root's own name, as
-    -- upstream's copyPathToStore and addPath store path.resolveSymlinks()
-    -- under path.baseName(); the walk checks the policy on the way.
-    resolvedText <- resolveSymlinks srcPath
-    caseHack <- readCaseHack resolvedText
-    resolvedSource <- evalStoreTextPath resolvedText
-    (entry, _) <- serialiseSource resolvedText caseHack resolvedSource
-    let nar = NAR.serialise entry
-        narDigest = sha256Digest nar
-    case pin of
-      Just (expected, mismatch) | expected /= narDigest -> throwEvalError (mismatch narDigest)
-      _ -> pure ()
-    -- The name is refused only once the tree is hashed, as upstream's is:
-    -- the refusal names the path the copy would have had.
-    sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion narDigest)
-    let destPath = canonicalStorePathText sp
-    -- Restored from the entry just hashed, not copied from the source:
-    -- the store's volume may fold a pair the source's keeps apart, and
-    -- the tree that lands is exactly the one the address names.
-    writtenFor origin sp (pure (NarWrite name nar)) $ do
-      destFilePath <- evalFilePath sp
-      wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
-    recordStoreWrite origin destPath [] SP.WriteRecursive
-    allowPath destPath
-    pure destPath
+  copyPathToStore = copySource CheckedSource
 
   narHashOfPath path = do
     accessPath path
@@ -1024,28 +1283,9 @@ instance MonadEval EvalIO where
       Left refusal -> pure (Left refusal)
       Right source -> wrapIO (downloadBytes (esLogger st) (esFetchRetry st) url source)
 
-  fetchArchiveToStore url name pin = do
-    st <- EvalIO ask
-    case downloadSourceOf (esStoreDir st) url of
-      Left refusal -> pure (Left (FetchFailure [] refusal))
-      Right source -> do
-        refusal <- wrapIO (localArchiveRefusal source)
-        case refusal of
-          Just failure -> pure (Left failure)
-          Nothing -> withScratchDirectory tarballScratchPrefix $ \scratch -> do
-            let archive = scratch </> zipDownloadName
-                -- A URL for a zip is downloaded to a file first, so the
-                -- archive is read through its central directory, as
-                -- upstream reads it.
-                download
-                  | isZipDownload source = downloadFile (esLogger st) (esFetchRetry st) url source archive >>= traverse (const (unpackArchiveFile scratch archive))
-                  | otherwise = withUrlBody (esLogger st) (esFetchRetry st) url source (unpackArchive scratch)
-            downloaded <- wrapIO download
-            case downloaded of
-              Left message -> pure (Left (FetchFailure [] message))
-              Right (warnings, unpacked) -> do
-                mapM_ warnMessage warnings
-                either (pure . Left) (storeArchive scratch name pin) unpacked
+  -- A fetch result: upstream allows the store path every fetcher returns.
+  fetchArchiveToStore url name pin =
+    fetchArchive url name pin >>= either (pure . Left) (\storePath -> Right storePath <$ allowPath storePath)
 
   traceMessage msg = do
     logger <- EvalIO (asks esLogger)
@@ -1459,11 +1699,27 @@ walkAllowed mode st allowed path
 -- ('symlinkTargetAt').  A chain of links past upstream's bound is
 -- refused as upstream refuses it.
 walkLinks :: SymlinkResolution -> ([Text] -> Text -> Either e ()) -> EvalState -> Text -> EvalIO (Either e Text)
-walkLinks mode refusalAt st canonical =
-  walkPath hostPathRules mode refusalAt (EvalIO . liftIO . symlinkTargetAt st) canonical >>= \case
+walkLinks mode refusalAt st = walkLinksWith (symlinkTargetAt st) mode refusalAt
+
+-- | 'walkLinks' with each link read by the reader given.
+walkLinksWith :: (Text -> IO (Maybe Text)) -> SymlinkResolution -> ([Text] -> Text -> Either e ()) -> Text -> EvalIO (Either e Text)
+walkLinksWith readLink mode refusalAt canonical =
+  walkPath hostPathRules mode refusalAt (EvalIO . liftIO . readLink) canonical >>= \case
     Left WalkLoops -> throwEvalError ("infinite symlink recursion in path '" <> canonical <> "'")
     Left (WalkRefused refusal) -> pure (Left refusal)
     Right resolved -> pure (Right resolved)
+
+-- | A registry file's path as upstream reads one: canonical, with every
+-- symlink in it followed on the host's file system, past the access
+-- checks and with no store mapping, as @SourcePath::resolveSymlinks@
+-- follows them, and a chain of links past upstream's bound an error
+-- naming the path.
+resolvedRegistryPath :: OP.OsPath -> EvalIO Text
+resolvedRegistryPath given
+  | isAbsolutePath canonical = either absurd id <$> walkLinksWith (hostSymlinkTarget . T.unpack) ResolveFull (\_ _ -> Right ()) canonical
+  | otherwise = pure canonical
+  where
+    canonical = canonPathValue (hostPathText given)
 
 -- | The target of the symlink at a path value, read through the store
 -- mapping, or 'Nothing' when there is no symlink there.  A path that
@@ -1473,8 +1729,12 @@ walkLinks mode refusalAt st canonical =
 -- ('linkTarget'): the read that follows lets Windows resolve it, as a
 -- POSIX read crosses a mount.
 symlinkTargetAt :: EvalState -> Text -> IO (Maybe Text)
-symlinkTargetAt st pathText = do
-  let fsPath = SP.storeTextToFilePath (esStoreDir st) pathText
+symlinkTargetAt st = hostSymlinkTarget . SP.storeTextToFilePath (esStoreDir st)
+
+-- | The target of the symlink at a host path, as 'symlinkTargetAt' reads
+-- one once a path value is mapped to the host.
+hostSymlinkTarget :: FilePath -> IO (Maybe Text)
+hostSymlinkTarget fsPath = do
   outcome <-
     try
       ( do
@@ -1833,19 +2093,23 @@ statSource = void . Dir.pathIsSymbolicLink
 -- failure below a directory keeps GHC's text until nova-cache's walk
 -- names the access that failed.
 --
--- Under restricted and pure evaluation the archive holds only the entries
+-- Under restricted and pure evaluation the archive of a source read through
+-- the access checks ('CheckedSource') holds only the entries
 -- the allow list admits, read as upstream's dump reads a tree through its
 -- filtering accessor (@FilteringSourceAccessor::readDirectory@ in
 -- filtering-source-accessor.cc): a directory that is only an ancestor of
 -- an allowed path is listed and the entries it admits walked
 -- ('allowedEntry'), and an entry within an allowed path is walked whole,
 -- so no entry left out is read.
-serialiseSource :: Text -> NAR.CaseHack -> FilePath -> EvalIO (NAR.NarEntry, Bool)
-serialiseSource path caseHack resolved = do
+serialiseSource :: SourceReach -> Text -> NAR.CaseHack -> FilePath -> EvalIO (NAR.NarEntry, Bool)
+serialiseSource reach path caseHack resolved = do
   st <- EvalIO ask
   allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
   let located = locatedPath st path
-  if pathsRestricted (esPolicy st) && not (isWithinAllowedPath allowed located)
+      checked = case reach of
+        CheckedSource -> pathsRestricted (esPolicy st)
+        HostSource -> False
+  if checked && not (isWithinAllowedPath allowed located)
     then wrapIO (OP.encodeFS resolved) >>= ancestorTree allowed (0 :: Int) located path
     else nothingLeftOut <$> wholeTree path resolved
   where
@@ -2091,6 +2355,84 @@ withScratchDirectory prefix use = EvalIO $ do
   st <- ask
   liftIO (bracket (newScratchDirectory prefix) Dir.removePathForcibly (\dir -> let EvalIO action = use dir in runReaderT action st))
 
+-- | How a copy reads its source: through the evaluation's access checks,
+-- the root's symlinks followed, as a path value's copy does; or from the
+-- host's file system as it is, past the checks and with the root taken
+-- as it is, a symlink as a symlink, as upstream archives a flake input's
+-- path through the host's accessor.  A host source's path is canonical
+-- lexically already, so no @..@ in it is read through a link.
+data SourceReach = CheckedSource | HostSource
+
+-- | Copy a path (file or directory) to the store, as 'copyPathToStore'
+-- does, reading the source as the reach says.
+copySource :: SourceReach -> PendingOrigin -> Text -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO Text
+copySource reach origin srcPath name pin = do
+  (shown, source) <- case reach of
+    -- The tree behind the root's symlinks, under the root's own name, as
+    -- upstream's copyPathToStore and addPath store path.resolveSymlinks()
+    -- under path.baseName(); the walk checks the policy on the way.
+    CheckedSource -> do
+      resolvedText <- resolveSymlinks srcPath
+      (,) resolvedText <$> evalStoreTextPath resolvedText
+    HostSource -> pure (srcPath, T.unpack srcPath)
+  caseHack <- readCaseHack shown
+  (entry, _) <- serialiseSource reach shown caseHack source
+  storeNarEntry origin name pin entry
+
+-- | Add a tree to the store under the name, held to the pin, and allow
+-- it.  Content-addressed like upstream addToStore: recursive NAR sha256
+-- under the caller's name.  Same content means same path, so the
+-- existence check in 'unpackToStoreVerified' is sound: changed source
+-- content can never serve stale bytes from an earlier copy.
+storeNarEntry :: PendingOrigin -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> NAR.NarEntry -> EvalIO Text
+storeNarEntry origin name pin entry = do
+  let nar = NAR.serialise entry
+      narDigest = sha256Digest nar
+  case pin of
+    Just (expected, mismatch) | expected /= narDigest -> throwEvalError (mismatch narDigest)
+    _ -> pure ()
+  -- The name is refused only once the tree is hashed, as upstream's is:
+  -- the refusal names the path the copy would have had.
+  sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion narDigest)
+  let destPath = canonicalStorePathText sp
+  -- Restored from the entry just hashed, not copied from the source:
+  -- the store's volume may fold a pair the source's keeps apart, and
+  -- the tree that lands is exactly the one the address names.
+  writtenFor origin sp (pure (NarWrite name nar)) $ do
+    destFilePath <- evalFilePath sp
+    wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
+  recordStoreWrite origin destPath [] SP.WriteRecursive
+  allowPath destPath
+  pure destPath
+
+-- | The archive a URL serves, unpacked as upstream's tarball fetcher
+-- unpacks one and added to the store under the name, as
+-- 'fetchArchiveToStore' fetches it, but not allowed: a search path entry
+-- upstream downloads is not ('downloadEntry').
+fetchArchive :: Text -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either FetchFailure Text)
+fetchArchive url name pin = do
+  st <- EvalIO ask
+  case downloadSourceOf (esStoreDir st) url of
+    Left refusal -> pure (Left (FetchFailure [] refusal))
+    Right source -> do
+      refusal <- wrapIO (localArchiveRefusal source)
+      case refusal of
+        Just failure -> pure (Left failure)
+        Nothing -> withScratchDirectory tarballScratchPrefix $ \scratch -> do
+          let archive = scratch </> zipDownloadName
+              -- A URL for a zip is downloaded to a file first, so the
+              -- archive is read through its central directory, as
+              -- upstream reads it.
+              download
+                | isZipDownload source = downloadFile (esLogger st) (esFetchRetry st) url source archive >>= traverse (const (unpackArchiveFile scratch archive))
+                | otherwise = withUrlBody (esLogger st) (esFetchRetry st) url source (unpackArchive scratch)
+          downloaded <- wrapIO download
+          case downloaded of
+            Left message -> pure (Left (FetchFailure [] message))
+            Right (warnings, unpacked) -> do
+              mapM_ warnMessage warnings
+              either (pure . Left) (storeArchive scratch name pin) unpacked
+
 -- | Hash a fetched tree's NAR, hold it to the pin, and restore it at the
 -- store path its name and hash give, as a fetch result.  The tree's files
 -- are read from the scratch directory the fetch wrote them to.
@@ -2106,7 +2448,6 @@ storeArchive scratch name pin tree = do
         dest <- evalFilePath sp
         wrapIO (restoreFetchedTree scratch dest tree (Hash.NixHash digest)) >>= either throwEvalError pure
       recordStoreWrite Fetched destPath [] SP.WriteRecursive
-      allowPath destPath
       pure (Right destPath)
 
 -- | Restore a fetched tree at its content-addressed destination from its

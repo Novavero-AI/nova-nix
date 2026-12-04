@@ -1219,7 +1219,7 @@ emits label source expected = runTestM label $ do
 inTestSession :: IO a -> IO a
 inTestSession action = do
   storeDir <- evalNixIOStoreDir
-  withEvalSession (SessionSettings unrestrictedPolicy (pure []) Nothing storeDir testBaseDir RegionsCollect (ReadOnlySession (localQueries storeDir) unexpectedOps) testLogger) (const action)
+  withEvalSession (SessionSettings unrestrictedPolicy (pure []) Nothing [] storeDir testBaseDir RegionsCollect (ReadOnlySession (localQueries storeDir) unexpectedOps) testLogger) (const action)
 
 -- ---------------------------------------------------------------------------
 -- Tests: store-path name validation at write sinks

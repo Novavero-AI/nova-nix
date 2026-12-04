@@ -95,6 +95,7 @@ module Nix.Eval
 
     -- * Search path
     findInSearchPath,
+    parseFlakeEntry,
 
     -- * Derivations
     inputModuloHashes,
@@ -236,7 +237,7 @@ import Nix.Eval.Types
     warnMessage,
     withScopeAt,
   )
-import Nix.ExperimentalFeature (featureEnabled, verifiedFetchesFeature)
+import Nix.ExperimentalFeature (featureEnabled, flakesFeature, requireFeature, verifiedFetchesFeature)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types
   ( BinaryOp (..),
@@ -246,9 +247,9 @@ import Nix.Expr.Types
   )
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..))
-import Nix.Fetch.Input (InputContext (..), inputFromAttrs, inputToUrlString)
+import Nix.Fetch.Input (InputContext (..), TreeRequirement (..), inputFromAttrs, inputToUrlString)
 import Nix.Fetch.Url (Checked, runChecked)
-import Nix.Flake.Ref (flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
+import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, hashAlgoBytes, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, parseNarHash, sha256Digest, unknownHashAlgo)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
@@ -3766,45 +3767,56 @@ searchPathMiss name = do
       then "cannot look up '<" <> name <> ">' in pure evaluation mode (use '--impure' to override)"
       else "file '" <> name <> "' was not found in the Nix search path (add it using $NIX_PATH or -I)"
 
--- | Iterate search path entries, checking for a match.  After every
--- entry, a name below @nix/@ is the bundled expressions' file
--- ('corepkgsFile'), as upstream's @findFile@ gives its built-in
--- corepkgs' (eval.cc); any other name is a miss, 'searchPathMiss'.
+-- | Iterate search path entries, checking for a match, as upstream's
+-- @findFile@ does (eval.cc).  A matching entry's path is resolved before
+-- anything below it is looked for ('resolveSearchPathEntry'): made
+-- absolute against the working directory, or passed over, with
+-- upstream's warning, when it names nothing.  The candidate below it is
+-- the rest of the name read from the entry's root ('pathBelow'), and what
+-- is found there is the candidate with every symlink followed, refused
+-- when the policy refuses it ('searchPathCandidate').
 --
--- The existence probe is the policy-gated one: a candidate the policy
--- refuses counts as absent, which is stricter than the oracle (2.24.9
--- probes outside its accessor and would hand the path back) and quieter
--- than 2.33.2 (which refuses from here), and which gives no caller an
--- existence oracle over paths it may not read.
+-- After every entry, a name below @nix/@ is the bundled expressions' file
+-- ('corepkgsDir'), as upstream gives its built-in corepkgs' file, without
+-- looking for it and with the rest of the name read from their root; any
+-- other name is a miss, 'searchPathMiss'.  Upstream's corepkgs are in
+-- memory, so a path in them prints as @\<nix/...\>@; these are files, so
+-- the lookup gives the file's path.
 --
--- A matching entry's candidate is a path value's text, so one with no
--- UTF-8 reading is an error where upstream would probe the bytes; a lossy
--- spelling would probe a different file.
+-- A candidate is a path value's text, so one with no UTF-8 reading is an
+-- error where upstream would probe the bytes; a lossy spelling would
+-- probe a different file.
 findFirst :: (MonadEval m) => [(BS.ByteString, BS.ByteString)] -> BS.ByteString -> m Text
 findFirst [] name
-  | "nix/" `BS.isPrefixOf` name = corepkgsDir >>= maybe (searchPathMiss (bytesToTextLossy name)) (`corepkgsFile` BS.drop 3 name)
+  | Just below <- BS.stripPrefix "nix/" name = corepkgsDir >>= maybe (searchPathMiss (bytesToTextLossy name)) (`pathBelow` below)
   | otherwise = searchPathMiss (bytesToTextLossy name)
 findFirst ((prefix, path) : rest) name = case searchPathSuffix prefix name of
   Nothing -> findFirst rest name
-  Just suffix -> do
-    candidate <- canonPathValue <$> decodedText "builtins.findFile" (if BS.null suffix then path else path <> "/" <> suffix)
-    exists <- doesPathExist ExistsAsEntry candidate
-    if exists
-      then pure candidate
-      else findFirst rest name
+  Just suffix ->
+    resolveSearchPathEntry path >>= \case
+      Nothing -> findFirst rest name
+      Just root -> pathBelow root suffix >>= searchPathCandidate >>= maybe (findFirst rest name) pure
 
--- | The file the bundled @\<nix/*\>@ expressions hold for a name, given
--- their directory and the name past @nix@, which starts with @/@.  Upstream
--- gives its corepkgs' file without looking for it, the rest of the name
--- read as a canonical path from their root, so a @..@ in it never climbs
--- out (@findFile@ in eval.cc).  Upstream's corepkgs are in memory, so a
--- path in them prints as @\<nix/...\>@; these are files, so the lookup
--- gives the file's path.
-corepkgsFile :: (MonadEval m) => BS.ByteString -> BS.ByteString -> m Text
-corepkgsFile dir below = do
+-- | A path below a directory, given the bytes of both: the rest read as a
+-- canonical path from the directory, as upstream reads a name below its
+-- corepkgs' root and, from 2.34.9, below a search path entry's
+-- (@CanonPath@ in eval.cc), so a @..@ in it never climbs out.
+pathBelow :: (MonadEval m) => BS.ByteString -> BS.ByteString -> m Text
+pathBelow dir below = do
   dirText <- decodedText "builtins.findFile" dir
   belowText <- decodedText "builtins.findFile" below
-  pure (canonPathValue (dirText <> canonPath belowText))
+  pure (canonPathValue (dirText <> canonPath ("/" <> belowText)))
+
+-- | The flake reference a @flake:@ search path entry names, read as
+-- upstream's lookup path hook for the scheme reads it (common-eval-args.cc
+-- in libcmd at 2.36.0): the @flakes@ feature is required, then the rest
+-- of the entry is a flake reference ('parseFlakeRef') that may name a
+-- file.
+parseFlakeEntry :: (MonadEval m) => BS.ByteString -> m FlakeRef
+parseFlakeEntry ref = do
+  policy <- evalPolicy
+  either throwEvalError pure (requireFeature flakesFeature (epExperimentalFeatures policy))
+  flakeRefStep (\ctx -> parseFlakeRef ctx AllowFile ref)
 
 -- | The part of a looked-up name below a search path prefix that names
 -- it, compared byte for byte: upstream's
@@ -3882,7 +3894,7 @@ builtinScopedImport scopeArg pathVal = do
 builtinParseFlakeRef :: (MonadEval m) => NixValue -> m NixValue
 builtinParseFlakeRef val = do
   ref <- addErrorTrace "while evaluating the argument passed to builtins.parseFlakeRef" (structuredStringValue RefuseContext val)
-  attrs <- flakeRefStep (\ctx -> flakeRefAttrs <$> parseFlakeRef ctx ref)
+  attrs <- flakeRefStep (\ctx -> flakeRefAttrs <$> parseFlakeRef ctx RequireTree ref)
   valuesSet SetParseFlakeRef (Map.map attrValue attrs)
   where
     attrValue attr = case attr of

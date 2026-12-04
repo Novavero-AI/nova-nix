@@ -67,6 +67,7 @@ module Test.Eval
     testAttrNameContext,
     testPlainStringContext,
     testPlainStringContextIO,
+    testSearchPathEntriesIO,
     testUnsafeGetAttrPos,
     testBatchA,
     testBatchAIO,
@@ -180,7 +181,7 @@ import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import Nix.Builder (BuildResult (..), BuildStop (..))
-import Nix.Builtins (builtinEnv, isNixPathPseudoUrl, parseNixPath, rootScopeNames, splitNixPath)
+import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathDownloadUrl, nixPathFlakeRef, parseNixPath, rootScopeNames, splitNixPath)
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -220,6 +221,7 @@ import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
 import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
 import qualified Nix.Eval.Types as EvalTypes
+import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
 import Nix.Expr.Types
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
@@ -5768,7 +5770,7 @@ testPlainStringContext = do
 testPlainStringContextIO :: IO [Bool]
 testPlainStringContextIO = do
   putStrLn "eval/plain-string-context-io"
-  tmpBase <- getTemporaryDirectory
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
   let dir = tmpBase </> "nova-nix-test-plain-string-context"
       file = nixQuotedPath (dir </> "f")
   Dir.removePathForcibly dir
@@ -5785,6 +5787,112 @@ testPlainStringContextIO = do
           (VPath (canonPathValue (T.pack dir)))
       ]
   Dir.removePathForcibly dir
+  pure results
+
+-- | A search path entry's path is resolved before anything below it is
+-- looked for (resolveLookupPathPath in eval.cc): a relative one against
+-- the working directory, and one that names nothing is passed over with
+-- upstream's warning, given once an evaluation, so one whose path has no
+-- UTF-8 reading does not stop the lookup; one upstream downloads is warned
+-- of when its download fails, and a @flake:@ one needs the @flakes@
+-- feature and a flake registry, none here.  What is found below an entry is
+-- the rest of the name read from its root, every symlink followed (findFile
+-- in eval.cc from 2.34.9).  Each is compared with nix-instantiate 2.36.0.
+testSearchPathEntriesIO :: IO [Bool]
+testSearchPathEntriesIO = do
+  putStrLn "eval/search-path-entries-io"
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  cwd <- Dir.getCurrentDirectory
+  links <- symlinksAvailable
+  let dir = tmpBase </> "nova-nix-test-search-path-entries"
+      found = dir </> "found"
+      missing = canonPathValue (T.pack (dir </> "missing"))
+      entries first = "[ { path = " <> first <> "; } { prefix = \"foo\"; path = " <> nixQuotedPath found <> "; } ]"
+      -- Relative to the working directory, the checkout, where nothing
+      -- has this name.
+      relativeAbsent = "nova-nix-test-absent-entry"
+      -- A file URL naming no archive, so its download fails here.
+      absentArchive = "file://" <> canonPathValue (T.pack (dir </> "absent.tar.gz"))
+      flakeEntry = "[ { path = \"flake:nova-probe-nonexistent\"; } { prefix = \"foo\"; path = " <> nixQuotedPath found <> "; } ]"
+      withFlakes = evalPolicyIO unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] [] dir
+      refusedWith label expected outcome = runTestM label (assertEqual label (Left expected) <$> outcome)
+      linked label mk = if links then mk else runTest (label <> " (skipped: no symlinks here)") Pass
+  forceRemoveIfExists dir
+  createDirectoryIfMissing True found
+  createDirectoryIfMissing True (dir </> "sub")
+  BS.writeFile (dir </> "unreadable-entry") (TE.encodeUtf8 (T.pack dir) <> "/missing-\xff")
+  when links $ Dir.createDirectoryLink found (dir </> "link")
+  results <-
+    sequence
+      [ emits
+          "an entry that is not there is passed over, with one warning for two lookups"
+          ("let sp = " <> entries ("\"" <> missing <> "\"") <> "; in builtins.deepSeq [ (builtins.findFile sp \"foo\") (builtins.findFile sp \"foo\") ] null")
+          ["warning: Nix search path entry '" <> missing <> "' does not exist, ignoring"],
+        runTestIO
+          "the lookup finds what the next entry holds"
+          dir
+          ("builtins.findFile " <> entries ("\"" <> missing <> "\"") <> " \"foo\"")
+          (VPath (canonPathValue (T.pack found))),
+        runTestIO
+          "an entry that is not there and has no UTF-8 reading is passed over"
+          dir
+          ("builtins.findFile " <> entries ("builtins.readFile " <> nixQuotedPath (dir </> "unreadable-entry")) <> " \"foo\"")
+          (VPath (canonPathValue (T.pack found))),
+        runTestIO
+          "a relative entry is read against the working directory"
+          dir
+          "builtins.findFile [ { prefix = \"t\"; path = \"test\"; } ] \"t\""
+          (VPath (canonPathValue (T.pack (cwd </> "test")))),
+        emits
+          "a relative entry that is not there is warned of as it is written"
+          ("builtins.findFile " <> entries ("\"" <> relativeAbsent <> "\"") <> " \"foo\"")
+          ["warning: Nix search path entry '" <> relativeAbsent <> "' does not exist, ignoring"],
+        emits
+          "an entry upstream downloads whose download fails is warned of, then as one that is not there"
+          ("builtins.findFile " <> entries ("\"" <> absentArchive <> "\"") <> " \"foo\"")
+          [ "warning: Nix search path entry '" <> absentArchive <> "' cannot be downloaded, ignoring",
+            "warning: Nix search path entry '" <> absentArchive <> "' does not exist, ignoring"
+          ],
+        refusedWith
+          "a flake: entry needs the flakes feature"
+          "experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it"
+          (evalNixIO dir ("builtins.findFile " <> flakeEntry <> " \"foo\"")),
+        refusedWith
+          "a flake: entry naming a flake ID is refused as one no flake registry holds"
+          "cannot find flake 'flake:nova-probe-nonexistent' in the flake registries"
+          (withFlakes ("builtins.findFile " <> flakeEntry <> " \"foo\"")),
+        refusedWith
+          "a flake: entry is read as a flake reference"
+          "URL 'github:' is invalid"
+          (withFlakes "builtins.findFile [ { path = \"flake:github:\"; } ] \"foo\""),
+        refusedWith
+          "a flake: entry naming a flake nova-nix does not fetch is refused, naming the entry and the flake"
+          "search path entry 'flake:github:NixOS/nixpkgs' names the flake 'github:NixOS/nixpkgs', which nova-nix does not fetch"
+          (withFlakes "builtins.findFile [ { path = \"flake:github:NixOS/nixpkgs\"; } ] \"foo\""),
+        runTestIO
+          "a flake: entry no lookup reaches is not read"
+          dir
+          ("builtins.findFile [ { prefix = \"zz\"; path = \"flake:nova-probe-nonexistent\"; } { prefix = \"foo\"; path = " <> nixQuotedPath found <> "; } ] \"foo\"")
+          (VPath (canonPathValue (T.pack found))),
+        runTestIO
+          "a .. in the name stays below the entry's root"
+          dir
+          ("(builtins.tryEval (builtins.findFile [ { prefix = \"s\"; path = " <> nixQuotedPath (dir </> "sub") <> "; } ] \"s/../found\")).success")
+          (VBool False),
+        linked "what is found below an entry is the candidate with every symlink followed" $
+          runTestIO
+            "what is found below an entry is the candidate with every symlink followed"
+            dir
+            ("builtins.findFile [ { prefix = \"s\"; path = " <> nixQuotedPath dir <> "; } ] \"s/link\"")
+            (VPath (canonPathValue (T.pack found))),
+        linked "an entry that is a symlink finds what it leads to" $
+          runTestIO
+            "an entry that is a symlink finds what it leads to"
+            dir
+            ("builtins.findFile [ { prefix = \"s\"; path = " <> nixQuotedPath (dir </> "link") <> "; } ] \"s\"")
+            (VPath (canonPathValue (T.pack found)))
+      ]
+  forceRemoveIfExists dir
   pure results
 
 -- ---------------------------------------------------------------------------
@@ -6154,7 +6262,7 @@ testBatchC = do
 testBatchCIO :: IO [Bool]
 testBatchCIO = do
   putStrLn "eval/builtins-batchC-io"
-  tmpBase <- getTemporaryDirectory
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
   let testDir = tmpBase </> "nova-nix-test-batchC"
       nixpkgsDir = testDir </> "nixpkgs"
   bracket_
@@ -9267,13 +9375,20 @@ testPhase4 = do
         assertEqual "split-one-run" ["channel:channel", "x"] (splitNixPath "channel:channel:x"),
       runTest "splitNixPath keeps a bare channel colon" $
         assertEqual "split-channel-bare" ["channel:", "foo"] (splitNixPath "channel::foo"),
-      runTest "isNixPathPseudoUrl: channel, flake and the listed schemes are fetched" $
+      runTest "isNixPathDownload: channel and the listed schemes are downloaded" $
         assertEqual
-          "pseudo"
-          [True, True, True, True, True]
-          (map isNixPathPseudoUrl ["channel:nixos-24.11", "channel:", "flake:nixpkgs", "https://example.com/x.tar.gz", "file:///c"]),
-      runTest "isNixPathPseudoUrl: a path, an unlisted scheme, a drive and a bare word are not" $
-        assertEqual "not-pseudo" [False, False, False, False] (map isNixPathPseudoUrl ["/foo", "foo://x", "C:/x", "channel"]),
+          "download"
+          [True, True, True, True]
+          (map isNixPathDownload ["channel:nixos-24.11", "channel:", "https://example.com/x.tar.gz", "file:///c"]),
+      runTest "isNixPathDownload: a flake reference, a path, an unlisted scheme, a drive and a bare word are not" $
+        assertEqual "not-download" [False, False, False, False, False] (map isNixPathDownload ["flake:nixpkgs", "/foo", "foo://x", "C:/x", "channel"]),
+      runTest "nixPathDownloadUrl: a channel's tarball on channels.nixos.org, and any other entry as its URL" $
+        assertEqual
+          "download-url"
+          ["https://channels.nixos.org/nixos-25.05/nixexprs.tar.xz", "https://example.com/x.tar.gz", "file:///c"]
+          (map nixPathDownloadUrl ["channel:nixos-25.05", "https://example.com/x.tar.gz", "file:///c"]),
+      runTest "nixPathFlakeRef: the reference after flake:, and none for any other entry" $
+        assertEqual "flake" [Just "nixpkgs", Just "", Nothing, Nothing] (map nixPathFlakeRef ["flake:nixpkgs", "flake:", "channel:x", "/flake:x"]),
       runTest "splitNixPath drops a trailing empty entry" $
         assertEqual "split-trail" ["a"] (splitNixPath "a:"),
       runTestM "splitNixPath long entry splits in linear time" $ do
@@ -9463,7 +9578,8 @@ testStoreLinkReadersIO = do
           [ reading "readFile below a link into the store reads the store's file" "builtins.readFile ./abs/file" (mkStr "in the store\n"),
             reading "readDir below a link into the store lists the store's directory" "(builtins.readDir ./abs/sub).x" (mkStr "regular"),
             reading "import below a link into the store reads the store's file" "import ./abs/default.nix" (mkStr "imported from the store"),
-            reading "pathExists below a link into the store finds the store's file" "builtins.pathExists ./abs/file" (VBool True)
+            reading "pathExists below a link into the store finds the store's file" "builtins.pathExists ./abs/file" (VBool True),
+            reading "a search path entry that is a link into the store is found there" "builtins.readFile (builtins.findFile [ { prefix = \"n\"; path = ./abs; } ] \"n/file\")" (mkStr "in the store\n")
           ]
       Dir.removePathForcibly root
       pure results
@@ -10721,6 +10837,8 @@ instance MonadEval StubStoreEval where
   -- and the ceiling is tested on the evaluators that enforce it.
   withCallFrame (StubStoreEval action) = StubStoreEval action
   doesPathExist _ _ = pure False
+  resolveSearchPathEntry = pure . Just
+  searchPathCandidate _ = pure Nothing
   listDirectory _ = throwEvalError "readDir: not available in the stub evaluator"
   importFile _ = throwEvalError "import: not available in the stub evaluator"
   getEnvVar _ = pure ""
@@ -10837,7 +10955,7 @@ testClassIFollowups = do
 testClassIFollowupsIO :: IO [Bool]
 testClassIFollowupsIO = do
   putStrLn "eval/class-i-followups-io"
-  tmpDir <- getTemporaryDirectory
+  tmpDir <- getTemporaryDirectory >>= Dir.canonicalizePath
   let testDir = tmpDir </> "nova-nix-classi-test"
       testDirFwd = T.replace "\\" "/" (T.pack testDir)
   bracket_
@@ -11762,6 +11880,7 @@ testEvalPolicyIO :: IO [Bool]
 testEvalPolicyIO = do
   putStrLn "eval/policy-io"
   tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  cwd <- Dir.getCurrentDirectory
   links <- symlinksAvailable
   let root = tmpBase </> "nova-nix-test-policy"
       allowed = root </> "allowed"
@@ -11902,6 +12021,19 @@ testEvalPolicyIO = do
             expectRight "a file left out of a copy is not in it" (VBool False) (restricted ("builtins.pathExists \"${" <> lit root <> "}/outside/secret.txt\"")),
             expectRight "a file deeper under an allowed root reads" (mkStr "inner\n") (restricted ("builtins.readFile " <> lit (allowed </> "sub" </> "data.txt"))),
             expectLeft "a file beside the allowed root is refused, naming the first prefix outside the list" (forbidden restrictedPolicy outside) (restricted ("builtins.readFile " <> lit (outside </> "secret.txt"))),
+            -- A search path entry the policy refuses is refused, there or
+            -- not, as upstream's checkAccess refuses it.
+            expectLeft "a search path entry outside the allowed root is refused, though it is not there" (forbidden restrictedPolicy (outside </> "missing")) (restricted ("builtins.findFile [ { path = " <> quoted (outside </> "missing") <> "; } { prefix = \"foo\"; path = " <> quoted allowed <> "; } ] \"foo\"")),
+            -- A relative one is checked against the working directory, as
+            -- upstream's rootPath makes it absolute.
+            expectLeft "a relative search path entry is checked against the working directory" (forbidden restrictedPolicy (cwd </> "nova-nix-test-absent-entry")) (restricted ("builtins.findFile [ { path = \"nova-nix-test-absent-entry\"; } { prefix = \"foo\"; path = " <> quoted allowed <> "; } ] \"foo\"")),
+            -- What a lookup finds is the candidate with every link
+            -- followed, refused when that is outside the roots, there or
+            -- not, as upstream's findFile refuses it from 2.34.9.
+            linked "a search path candidate behind a link out of the roots is refused where it leads" $ \label ->
+              expectLeft label (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.findFile [ { prefix = \"s\"; path = " <> quoted allowed <> "; } ] \"s/dirlink/secret.txt\"")),
+            linked "a search path candidate behind a link out of the roots is refused though nothing is there" $ \label ->
+              expectLeft label (forbidden restrictedPolicy (outside </> "nothere")) (restricted ("builtins.findFile [ { prefix = \"s\"; path = " <> quoted allowed <> "; } ] \"s/dirlink/nothere\"")),
             expectLeft "with nothing allowed the refusal names the first component" (forbidden restrictedPolicy (T.unpack firstComponent)) (run restrictedPolicy [] ("builtins.readFile " <> lit (allowed </> "data.txt"))),
             expectLeft "a string spelling the path is refused the same way" (forbidden restrictedPolicy outside) (restricted ("builtins.readFile " <> quoted (outside </> "secret.txt"))),
             expectRight "import under the root works" (VInt 7) (restricted ("import " <> lit (allowed </> "y.nix"))),

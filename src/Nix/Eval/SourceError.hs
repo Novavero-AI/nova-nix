@@ -10,6 +10,7 @@
 module Nix.Eval.SourceError
   ( SourceAccess (..),
     sourceErrorMessage,
+    notRegularFileMessage,
   )
 where
 
@@ -51,7 +52,7 @@ sourceErrorMessage access path err = case access of
   ReadFile
     | isDoesNotExistError err || errnoIs eNOTDIR -> "path '" <> path <> "' does not exist"
     | errnoIs eLOOP -> loopMessage
-    | isDirectory -> "file '" <> path <> "' is not a regular file"
+    | isDirectory -> notRegularFileMessage path
     | otherwise -> "opening '" <> path <> "': " <> reason
   ReadDirectory
     | isDoesNotExistError err -> "path '" <> path <> "' does not exist"
@@ -68,3 +69,9 @@ sourceErrorMessage access path err = case access of
     isDirectory =
       errnoIs eISDIR || (ioe_type err == InappropriateType && isNothing (ioe_errno err) && ioe_description err == ghcIsDirectory)
     ghcIsDirectory = "is a directory"
+
+-- | A read refused because what is there is no regular file, a directory
+-- or a device (@PosixDirectorySourceAccessor::readFile@, from 2.35.0),
+-- which a caller that checks the type before it reads gives itself.
+notRegularFileMessage :: Text -> Text
+notRegularFileMessage path = "file '" <> path <> "' is not a regular file"

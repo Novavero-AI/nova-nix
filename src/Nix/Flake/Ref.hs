@@ -45,39 +45,42 @@ data FlakeRef = FlakeRef
 -- @parseFlakeRefWithFragment@ reads one given no base directory: as a
 -- flake ID, else as a URL, else as an absolute path.  A string that is
 -- not a URL by the grammar is read as a path; one that is a URL but no
--- input is refused as the input refuses it.
-parseFlakeRefWithFragment :: InputContext -> ByteString -> Checked (FlakeRef, ByteString)
-parseFlakeRefWithFragment ctx ref = case flakeIdParts ref of
+-- input is refused as the input refuses it.  A reference to a flake
+-- must name a tree ('RequireTree', upstream's @isFlake@), so that a
+-- plain @file:@ URL names a tarball; a search path entry's may name a
+-- file ('AllowFile').
+parseFlakeRefWithFragment :: InputContext -> TreeRequirement -> ByteString -> Checked (FlakeRef, ByteString)
+parseFlakeRefWithFragment ctx tree ref = case flakeIdParts ref of
   Just (idPart, fragment) -> do
-    input <- inputFromUrl ctx RequireTree (ParsedUrl "flake" Nothing (BC.split '/' idPart) Map.empty BS.empty)
+    input <- inputFromUrl ctx tree (ParsedUrl "flake" Nothing (BC.split '/' idPart) Map.empty BS.empty)
     (,) (FlakeRef input BS.empty) <$> percentDecode fragment
   Nothing -> do
     let (asUrl, warnings) = runChecked (parseUrl Lenient ref)
     tell warnings
-    either (const (pathFlakeRef ctx ref)) (fromParsedUrl ctx) asUrl
+    either (const (pathFlakeRef ctx tree ref)) (fromParsedUrl ctx tree) asUrl
 
 -- | Read a flake reference that has no fragment.
-parseFlakeRef :: InputContext -> ByteString -> Checked FlakeRef
-parseFlakeRef ctx ref = do
-  (flakeRef, fragment) <- parseFlakeRefWithFragment ctx ref
+parseFlakeRef :: InputContext -> TreeRequirement -> ByteString -> Checked FlakeRef
+parseFlakeRef ctx tree ref = do
+  (flakeRef, fragment) <- parseFlakeRefWithFragment ctx tree ref
   if BS.null fragment
     then pure flakeRef
     else refuse ("unexpected fragment '" <> bytesToTextLossy fragment <> "' in flake reference '" <> bytesToTextLossy ref <> "'")
 
 -- | A flake reference from a URL: its @dir@ parameter the subdirectory,
 -- and its fragment returned beside it.
-fromParsedUrl :: InputContext -> ParsedUrl -> Checked (FlakeRef, ByteString)
-fromParsedUrl ctx url = do
+fromParsedUrl :: InputContext -> TreeRequirement -> ParsedUrl -> Checked (FlakeRef, ByteString)
+fromParsedUrl ctx tree url = do
   let subdir = Map.findWithDefault BS.empty dirParam (urlQuery url)
-  input <- inputFromUrl ctx RequireTree url {urlQuery = Map.delete dirParam (urlQuery url), urlFragment = BS.empty}
+  input <- inputFromUrl ctx tree url {urlQuery = Map.delete dirParam (urlQuery url), urlFragment = BS.empty}
   pure (FlakeRef input subdir, urlFragment url)
 
 -- | A path flake reference, as upstream reads one with no base
 -- directory: the path up to the first @?@ or @#@, the query up to the
 -- next @#@, read leniently, and the fragment, decoded.  The path must be
 -- absolute.
-pathFlakeRef :: InputContext -> ByteString -> Checked (FlakeRef, ByteString)
-pathFlakeRef ctx ref = do
+pathFlakeRef :: InputContext -> TreeRequirement -> ByteString -> Checked (FlakeRef, ByteString)
+pathFlakeRef ctx tree ref = do
   let (path, afterPath) = BC.break (`elem` ("?#" :: String)) ref
       (queryPart, fragmentPart) = case BC.stripPrefix "?" afterPath of
         Just afterMark -> BC.break (== '#') afterMark
@@ -91,7 +94,7 @@ pathFlakeRef ctx ref = do
       query <- decodeQuery Lenient queryPart
       decodedFragment <- percentDecode fragment
       if isAbsoluteHostPath (icPathRules ctx) path
-        then fromParsedUrl ctx (ParsedUrl "path" (Just emptyAuthority) (pathToUrlPath (icPathRules ctx) path) query decodedFragment)
+        then fromParsedUrl ctx tree (ParsedUrl "path" (Just emptyAuthority) (pathToUrlPath (icPathRules ctx) path) query decodedFragment)
         else refuse ("flake reference '" <> bytesToTextLossy ref <> "' is not an absolute path")
 
 -- | A flake ID reference's ID and ref or revision, and its fragment

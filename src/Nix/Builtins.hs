@@ -26,9 +26,12 @@ module Nix.Builtins
 
     -- * NIX_PATH parsing
     parseNixPath,
+    parseSearchPathEntry,
     splitNixPath,
     searchPathRoots,
-    isNixPathPseudoUrl,
+    isNixPathDownload,
+    nixPathDownloadUrl,
+    nixPathFlakeRef,
   )
 where
 
@@ -343,17 +346,23 @@ abortingThunk message = evaluated (mkStr message) >>= deferApply (VBuiltin Built
 parseNixPath :: (MonadCData m) => ByteString -> m [Thunk]
 parseNixPath raw
   | BS.null raw = pure []
-  | otherwise = mapM parseEntry (splitNixPath raw)
-  where
-    parseEntry entry = do
-      let (prefix, path) = case BC.break (== '=') entry of
-            (before, after)
-              | BS.null after -> ("", before)
-              | otherwise -> (before, BS.drop 1 after)
-      prefixThunk <- evaluated (mkStrBytes prefix)
-      pathThunk <- evaluated (mkStrBytes path)
-      attrs <- attrSetFromMap SetRoot (Map.fromList [("prefix", prefixThunk), ("path", pathThunk)])
-      evaluated (VAttrs attrs)
+  | otherwise = mapM parseSearchPathEntry (splitNixPath raw)
+
+-- | One search path entry, @{ prefix, path }@, from its spelling, as
+-- upstream's @LookupPath::Elem::parse@ reads one (search-path.cc): the
+-- prefix up to the first @=@, empty when there is none, and the rest the
+-- path, whole.  An @-I@ value is one entry so, where @NIX_PATH@ is first
+-- split into entries ('parseNixPath').
+parseSearchPathEntry :: (MonadCData m) => ByteString -> m Thunk
+parseSearchPathEntry entry = do
+  let (prefix, path) = case BC.break (== '=') entry of
+        (before, after)
+          | BS.null after -> ("", before)
+          | otherwise -> (before, BS.drop 1 after)
+  prefixThunk <- evaluated (mkStrBytes prefix)
+  pathThunk <- evaluated (mkStrBytes path)
+  attrs <- attrSetFromMap SetRoot (Map.fromList [("prefix", prefixThunk), ("path", pathThunk)])
+  evaluated (VAttrs attrs)
 
 -- | The @path@ of every search path entry 'parseNixPath' produced, for the
 -- restricted-mode allow list: upstream allows every lookup path root
@@ -387,14 +396,27 @@ nixPathUrlSchemes = ["http", "https", "file", "channel", "git", "s3", "ssh"]
 nixPathBareSchemes :: [ByteString]
 nixPathBareSchemes = ["channel", "flake"]
 
--- | Whether a search path entry's path names something fetched rather
--- than a place on this filesystem: upstream's @EvalSettings::isPseudoUrl@
--- (a @channel:@ prefix, or one of 'nixPathUrlSchemes' before @://@),
--- plus the @flake:@ entries a lookup path hook resolves
--- (@resolveLookupPathPath@ in src/libexpr/eval.cc at Nix 2.24.9).
-isNixPathPseudoUrl :: ByteString -> Bool
-isNixPathPseudoUrl path =
-  any (\bare -> (bare <> ":") `BS.isPrefixOf` path) nixPathBareSchemes
+-- | The flake reference a search path entry's path names after @flake:@,
+-- which upstream's lookup path hook for the scheme resolves in place of
+-- a path (@resolveLookupPathPath@ in src/libexpr/eval.cc at Nix 2.36.0).
+nixPathFlakeRef :: ByteString -> Maybe ByteString
+nixPathFlakeRef = BS.stripPrefix "flake:"
+
+-- | The URL upstream downloads for an entry it downloads
+-- ('isNixPathDownload'): @EvalSettings::resolvePseudoUrl@
+-- (eval-settings.cc at 2.36.0) names
+-- @https:\/\/channels.nixos.org\/NAME\/nixexprs.tar.xz@ for @channel:NAME@
+-- and takes any other entry as its URL.
+nixPathDownloadUrl :: ByteString -> ByteString
+nixPathDownloadUrl path = maybe path (\name -> "https://channels.nixos.org/" <> name <> "/nixexprs.tar.xz") (BS.stripPrefix "channel:" path)
+
+-- | Whether upstream downloads a search path entry's path before it looks
+-- for it on this filesystem: @EvalSettings::isPseudoUrl@ (a @channel:@
+-- prefix, or one of 'nixPathUrlSchemes' before @://@,
+-- src/libexpr/eval-settings.cc at Nix 2.24.9).
+isNixPathDownload :: ByteString -> Bool
+isNixPathDownload path =
+  "channel:" `BS.isPrefixOf` path
     || (not (BS.null afterScheme) && scheme `elem` nixPathUrlSchemes)
   where
     (scheme, afterScheme) = BS.breakSubstring "://" path

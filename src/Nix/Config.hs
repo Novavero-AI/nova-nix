@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE TupleSections #-}
 
 -- | Nix configuration: the @nix.conf@ / @NIX_CONFIG@ settings that decide
@@ -137,6 +138,7 @@ module Nix.Config
     -- * Where the files are
     ConfigLocations (..),
     configFilePaths,
+    flakeRegistryPaths,
     nixConfFileName,
     nixConfDirName,
 
@@ -163,19 +165,21 @@ module Nix.Config
     parseUnsignedSetting,
     applyAssignment,
     resolveConfig,
+    resolveConfigWarnings,
   )
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad (foldM, mfilter, when)
+import Control.Monad (mfilter, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.Trans (lift)
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isDigit, ord, toUpper)
 import Data.Either (rights)
-import Data.List (dropWhileEnd, intercalate)
+import Data.List (dropWhileEnd, intercalate, partition)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
@@ -188,7 +192,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
-import Nix.ExperimentalFeature (FeatureSet, addFeatures, noFeatures, parseFeatures, replaceFeatures)
+import Nix.ExperimentalFeature (FeatureSet, addFeatures, featureEnabled, featureName, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Http (defaultDownloadAttempts)
 import qualified System.Info
@@ -280,6 +284,10 @@ data NixConfig = NixConfig
     ncBashPromptPrefix :: !ByteString,
     -- | Upstream's @bash-prompt-suffix@: text after it.
     ncBashPromptSuffix :: !ByteString,
+    -- | Upstream's @flake-registry@: the global flake registry, by a URL
+    -- or an absolute path, none when empty
+    -- ('Nix.Flake.Registry.globalRegistrySource').
+    ncFlakeRegistry :: !ByteString,
     -- | Upstream's @allowed-impure-host-deps@, as bytes.  Its default is
     -- macOS's alone, the caller's to apply.
     ncAllowedImpureHostDeps :: !PathSetValue,
@@ -369,6 +377,7 @@ defaultNixConfig =
       ncBashPrompt = "",
       ncBashPromptPrefix = "",
       ncBashPromptSuffix = "",
+      ncFlakeRegistry = defaultFlakeRegistry,
       ncAllowedImpureHostDeps = PathSetValue KeepsDefault Set.empty,
       ncDarwinLogSandboxViolations = False,
       ncKeepFailed = False,
@@ -443,16 +452,45 @@ data ConfigLocations = ConfigLocations
 -- there as it is for @PATH@ and @XDG_CONFIG_DIRS@.
 configFilePaths :: ConfigLocations -> Either Text [OsPath]
 configFilePaths locations = do
-  confDir <- traverse variablePath (mfilter (not . BS.null) (clConfDir locations))
-  systemDir <- traverse canonicalAbsolutePath (confDir <|> clSystemConfDir locations)
+  systemDir <- systemConfigDir locations
   userFiles <- case clUserConfFiles locations of
     Just listed -> splitListVar <$> variablePath listed
     Nothing -> do
-      home <- maybe (pure (clConfigHome locations </> nixConfDirName)) variablePath (clNixConfigHome locations)
+      home <- userConfigDir locations
       pure (map (</> nixConfFileName) (home : map (</> nixConfDirName) (clConfigDirs locations)))
   pure (maybeToList ((</> nixConfFileName) <$> systemDir) ++ reverse userFiles)
+
+-- | The flake registry files upstream reads (registry.cc at 2.36.0): the
+-- user's, @registry.json@ in the directory the config home's @nix.conf@ is
+-- in, and the system's, @registry.json@ in the system directory, none
+-- when there is none ('configFilePaths').  @NIX_USER_CONF_FILES@ moves
+-- neither.
+flakeRegistryPaths :: ConfigLocations -> Either Text (OsPath, Maybe OsPath)
+flakeRegistryPaths locations = do
+  systemDir <- systemConfigDir locations
+  home <- userConfigDir locations
+  pure (home </> registryFileName, (</> registryFileName) <$> systemDir)
   where
-    variablePath bytes = maybe (Left (noHostSpelling bytes)) Right (hostPathFromBytes bytes)
+    registryFileName = asciiPath "registry.json"
+
+-- | The system directory, under @NIX_CONF_DIR@ when that is set and not
+-- empty and otherwise the platform's, canonical ('configFilePaths'), or
+-- none when the platform has none.
+systemConfigDir :: ConfigLocations -> Either Text (Maybe OsPath)
+systemConfigDir locations = do
+  confDir <- traverse variablePath (mfilter (not . BS.null) (clConfDir locations))
+  traverse canonicalAbsolutePath (confDir <|> clSystemConfDir locations)
+
+-- | The directory of the user's own configuration: @NIX_CONFIG_HOME@ when
+-- it is set, and otherwise @nix@ under the XDG config home
+-- ('configFilePaths').
+userConfigDir :: ConfigLocations -> Either Text OsPath
+userConfigDir locations = maybe (pure (clConfigHome locations </> nixConfDirName)) variablePath (clNixConfigHome locations)
+
+-- | A variable's bytes as a host path, or upstream's refusal of bytes
+-- that spell none.
+variablePath :: ByteString -> Either Text OsPath
+variablePath bytes = maybe (Left (noHostSpelling bytes)) Right (hostPathFromBytes bytes)
 
 -- | Split a path-list variable on the platform's list separator, dropping
 -- empty entries.
@@ -516,18 +554,30 @@ type ReadConfigFile m = OsPath -> m (Either ConfigReadFailure ByteString)
 -- @NIX_CONFIG@ bytes when the variable is set.  A file that is read and
 -- does not expand is an error, never treated as absent.
 loadConfig :: (Monad m) => ReadConfigFile m -> [OsPath] -> Maybe ByteString -> m (Either Text NixConfig)
-loadConfig readConfigFile paths nixConfigText = fmap fst <$> loadConfigAssigned readConfigFile paths nixConfigText
+loadConfig readConfigFile paths nixConfigText = fmap fst . snd <$> loadConfigAssigned readConfigFile paths nixConfigText
 
--- | 'loadConfig', and which settings the sources set.
-loadConfigAssigned :: (Monad m) => ReadConfigFile m -> [OsPath] -> Maybe ByteString -> m (Either Text (NixConfig, AssignedSettings))
-loadConfigAssigned readConfigFile paths nixConfigText = runExceptT $ do
-  fileSources <- lift (rights <$> traverse readSource paths)
-  let sources = fileSources ++ maybeToList (ConfigSource nixConfigSourceName <$> nixConfigText)
-  assignments <- concat <$> traverse (ExceptT . expandConfigSource readConfigFile) sources
-  config <- liftEither (resolveConfig assignments)
-  pure (config, assignedSettings assignments)
+-- | 'loadConfig', which settings the sources set, and the warnings
+-- applying them gave ('resolveConfigWarnings'), those given before a
+-- refusal included, in upstream's order: each source is expanded and
+-- applied before the next is read, its experimental features before its
+-- other settings, as upstream's @applyConfig@ applies a file and its
+-- includes.
+loadConfigAssigned :: (Monad m) => ReadConfigFile m -> [OsPath] -> Maybe ByteString -> m ([Text], Either Text (NixConfig, AssignedSettings))
+loadConfigAssigned readConfigFile paths nixConfigText = do
+  fileSources <- rights <$> traverse readSource paths
+  applySources [] (defaultNixConfig, assignedSettings []) (fileSources ++ maybeToList (ConfigSource nixConfigSourceName <$> nixConfigText))
   where
     readSource path = fmap (ConfigSource path) <$> readConfigFile path
+    applySources said loaded [] = pure (said, Right loaded)
+    applySources said (config, assigned) (source : rest) =
+      expandConfigSource readConfigFile source >>= \case
+        Left refusal -> pure (said, Left refusal)
+        Right expanded ->
+          let ordered = uncurry (++) (partition setsFeatures expanded)
+           in case applyWithWarnings config ordered of
+                (warned, Left refusal) -> pure (said ++ warned, Left refusal)
+                (warned, Right applied) -> applySources (said ++ warned) (applied, assigned <> assignedSettings ordered) rest
+    setsFeatures (ConfigAssignment name _) = fmap fst (resolveName name) == Just FeaturesSetting
 
 -- | Expand one source into its assignments, every include spliced in at
 -- its line, as upstream's @parseConfigFiles@ pushes an included file's
@@ -875,6 +925,7 @@ resolveName name =
       | n == bashPromptKey = Just (BytesSetting BashPromptField)
       | n == bashPromptPrefixKey = Just (BytesSetting BashPromptPrefixField)
       | n == bashPromptSuffixKey = Just (BytesSetting BashPromptSuffixField)
+      | n == flakeRegistryKey = Just (BytesSetting FlakeRegistryField)
       | n == experimentalFeaturesKey = Just FeaturesSetting
       | otherwise = Nothing
 
@@ -939,6 +990,7 @@ data BytesField
   | BashPromptField
   | BashPromptPrefixField
   | BashPromptSuffixField
+  | FlakeRegistryField
   deriving (Eq, Show)
 
 -- | The scalar settings, which only ever replace.
@@ -985,6 +1037,7 @@ bytesFieldKey StoreField = storeKey
 bytesFieldKey BashPromptField = bashPromptKey
 bytesFieldKey BashPromptPrefixField = bashPromptPrefixKey
 bytesFieldKey BashPromptSuffixField = bashPromptSuffixKey
+bytesFieldKey FlakeRegistryField = flakeRegistryKey
 
 pathSetFieldKey :: PathSetField -> ByteString
 pathSetFieldKey SandboxPathsField = sandboxPathsKey
@@ -1082,6 +1135,7 @@ getBytes StoreField = ncStore
 getBytes BashPromptField = Just . ncBashPrompt
 getBytes BashPromptPrefixField = Just . ncBashPromptPrefix
 getBytes BashPromptSuffixField = Just . ncBashPromptSuffix
+getBytes FlakeRegistryField = Just . ncFlakeRegistry
 
 -- | Upstream's @Setting\<std::string\>@: the value as it reads, its tokens
 -- joined by single spaces.
@@ -1094,6 +1148,7 @@ setBytes StoreField v config = config {ncStore = Just v}
 setBytes BashPromptField v config = config {ncBashPrompt = v}
 setBytes BashPromptPrefixField v config = config {ncBashPromptPrefix = v}
 setBytes BashPromptSuffixField v config = config {ncBashPromptSuffix = v}
+setBytes FlakeRegistryField v config = config {ncFlakeRegistry = v}
 
 -- | Upstream's Boolean spellings (@BaseSetting\<bool\>::parse@): anything
 -- else is an error with upstream's wording, which names the setting alone,
@@ -1118,7 +1173,30 @@ canonicalFalse = "false"
 -- (and so win).  A value a setting cannot take aborts the fold, as
 -- upstream's @UsageError@ does.
 resolveConfig :: [ConfigAssignment] -> Either Text NixConfig
-resolveConfig = foldM applyAssignment defaultNixConfig
+resolveConfig = snd . resolveConfigWarnings
+
+-- | 'resolveConfig', and the warnings upstream's @BaseSetting::set@ gives
+-- as it applies each assignment, those before a refusal included: an
+-- @experimental-features@ value's names it does not know, and a setting
+-- an experimental feature gates, which is ignored when the feature is
+-- not enabled by the assignments before it.
+resolveConfigWarnings :: [ConfigAssignment] -> ([Text], Either Text NixConfig)
+resolveConfigWarnings = applyWithWarnings defaultNixConfig
+
+-- | Apply assignments onto a configuration in order, with the warnings
+-- each gives ('resolveConfigWarnings').  The one setting a feature gates
+-- so far is @flake-registry@, which @flakes@ gates (2.24.14 and 2.36.0).
+applyWithWarnings :: NixConfig -> [ConfigAssignment] -> ([Text], Either Text NixConfig)
+applyWithWarnings config [] = ([], Right config)
+applyWithWarnings config (assignment@(ConfigAssignment name value) : rest) = case resolveName name of
+  Just (BytesSetting FlakeRegistryField, _)
+    | not (featureEnabled flakesFeature (ncExperimentalFeatures config)) -> continue [ignored flakeRegistryKey flakesFeature] (Right config)
+  Just (FeaturesSetting, _) -> continue (featureSetWarnings (parseFeatures value)) (applyAssignment config assignment)
+  _ -> continue [] (applyAssignment config assignment)
+  where
+    continue said (Left refusal) = (said, Left refusal)
+    continue said (Right applied) = first (said ++) (applyWithWarnings applied rest)
+    ignored key feature = "Ignoring setting '" <> TE.decodeUtf8 key <> "' because experimental feature '" <> featureName feature <> "' is not enabled"
 
 -- ---------------------------------------------------------------------------
 -- Settings a source set
@@ -1390,6 +1468,7 @@ bytesCarriage StoreField = ClientsOwn
 bytesCarriage BashPromptField = ClientsOwn
 bytesCarriage BashPromptPrefixField = ClientsOwn
 bytesCarriage BashPromptSuffixField = ClientsOwn
+bytesCarriage FlakeRegistryField = ClientsOwn
 
 pathSetCarriage :: PathSetField -> Carriage
 pathSetCarriage SandboxPathsField = everySystem
@@ -1503,6 +1582,16 @@ bashPromptKey, bashPromptPrefixKey, bashPromptSuffixKey :: ByteString
 bashPromptKey = "bash-prompt"
 bashPromptPrefixKey = "bash-prompt-prefix"
 bashPromptSuffixKey = "bash-prompt-suffix"
+
+-- | The setting naming the global flake registry, one of libfetchers'
+-- settings (fetch-settings.hh at 2.36.0), which the @flakes@ feature
+-- gates.
+flakeRegistryKey :: ByteString
+flakeRegistryKey = "flake-registry"
+
+-- | Upstream's default @flake-registry@ (2.24.14 and 2.36.0).
+defaultFlakeRegistry :: ByteString
+defaultFlakeRegistry = "https://channels.nixos.org/flake-registry.json"
 
 allowedImpureHostDepsKey, darwinLogSandboxViolationsKey :: ByteString
 allowedImpureHostDepsKey = "allowed-impure-host-deps"
