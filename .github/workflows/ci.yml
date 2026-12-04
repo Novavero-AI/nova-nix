@@ -1227,12 +1227,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The installer the README points users to, at its v1.2.0 release.
+      # The installer the README points users to, at its v1.3.0 release.
       - name: Check out install-nova-nix
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Novavero-AI/install-nova-nix
-          ref: d7d5434340cb0526ed1ba793b38ad38ffb8e7dbc # v1.2.0
+          ref: d08201f14f8f2e48654fdf358554c4fbd23bf61f # v1.3.0
           path: install-nova-nix
 
       # The store as the installer and its action set it up: /nix given to
