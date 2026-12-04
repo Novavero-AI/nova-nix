@@ -2162,11 +2162,10 @@ mergeSorted isLess (x : xs) (y : ys) = do
 
 -- | Call the function on each element in turn, each in a call frame of
 -- its own, as @prim_concatMap@ does (primops.cc at 2.24.9), and join the
--- lists the calls return, whose elements stay as they are.  Upstream
--- forces the function before any call and checks each result is a list
--- as its call returns; this checks the results once every call has
--- returned.
--- | The function is checked before the list is forced, and applied to
+-- lists the calls return, whose elements stay as they are.  Each result
+-- is checked to be a list as its call returns, before the next call, so
+-- a result that is not one fails ahead of a later element's failure.
+-- The function is checked before the list is forced, and applied to
 -- each element unforced, as upstream Nix applies it.
 builtinConcatMap :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinConcatMap funcVal listArg = do
@@ -2174,15 +2173,13 @@ builtinConcatMap funcVal listArg = do
   argValue listArg >>= \case
     VList cl -> do
       thunks <- listThunks cl
-      results <- mapM (\element -> withCallFrame (callCell element func)) thunks
-      concatted <- mapM extractList results
-      thunksList (concat concatted)
+      lists <- mapM (\element -> withCallFrame (callCell element func) >>= returnedList) thunks
+      thunksList (concat lists)
     other -> throwEvalError ("builtins.concatMap: expected a list, got " <> typeName other)
-
-extractList :: (MonadEval m) => NixValue -> m [Thunk]
-extractList (VList cl) = listThunks cl
-extractList other =
-  throwEvalError ("builtins.concatMap: function must return a list, got " <> typeName other)
+  where
+    returnedList (VList cl) = listThunks cl
+    returnedList other =
+      addErrorTrace "while evaluating the return value of the function passed to builtins.concatMap" (expectedFailure "a list" other)
 
 -- | @any@ and @all@ check the function, then force the list, and apply
 -- the function to each element unforced.

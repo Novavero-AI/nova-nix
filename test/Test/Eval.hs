@@ -3392,6 +3392,13 @@ testEvalHigherOrder = do
       -- concatMap
       runTest "concatMap" $
         assertEval "concatMap" "builtins.concatMap (x: [ x (x * 2) ]) [ 1 2 ] == [ 1 2 2 4 ]" (VBool True),
+      -- Each result is checked as its call returns, so a result that is
+      -- not a list fails before a later call throws, past tryEval.
+      runTest "concatMap checks each result as its call returns" $
+        assertEvalError
+          "concatMap-result-order"
+          "builtins.tryEval (builtins.concatMap (x: if x == 1 then 5 else throw \"b\") [ 1 2 ])"
+          "expected a list but found an integer: 5",
       -- any
       runTest "any true" $
         assertEval "any-t" "builtins.any (x: x == 2) [ 1 2 3 ]" (VBool True),
