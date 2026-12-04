@@ -1,0 +1,1 @@
+- **`builtins.path` with a `sha256` returns the pinned path when the store already holds it, without reading the source or calling the filter, as upstream does.** It always read the source, so a pinned path whose source no longer exists failed to evaluate where upstream returns the store path.

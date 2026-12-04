@@ -748,6 +748,9 @@ printf 'pinned\n' >"$pinnedFile"
 pinnedHash=$(nix-hash --type sha256 --flat "$pinnedFile")
 nix-store --add-fixed sha256 "$pinnedFile" >/dev/null
 check "a pinned fetchurl whose path is valid" "builtins.fetchurl { url = \"file://$fixture/absent/parity-pinned\"; sha256 = \"$pinnedHash\"; }"
+# builtins.path has the same early exit (addPath in primops.cc): the path
+# names no file, so only the early exit answers.
+check "a pinned builtins.path whose path is valid" "builtins.path { path = $fixture/absent/parity-pinned; recursive = false; sha256 = \"$pinnedHash\"; }"
 echo
 
 echo "== what allow-import-from-derivation and trace-import-from-derivation say =="

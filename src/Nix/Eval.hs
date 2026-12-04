@@ -4517,10 +4517,12 @@ fetchUrlSimple url pin given = do
       storePath <- addFixedOutputFile Fetched name bytes
       pure (storePathString storePath)
 
--- | Upstream's early exit for a fetch a sha256 pins (@fetch@ in
--- fetchTree.cc at 2.24.9): the path the pin names, when the store holds
--- it already, which the fetch then returns without downloading or writing
--- anything.  2.34.9 ensures the path instead (@fetch@ in fetchTree.cc): a
+-- | Upstream's early exit for a fetch or a @builtins.path@ a sha256 pins:
+-- the path the pin names, when the store holds it already, which is then
+-- the result, nothing downloaded, read or written.  @builtins.path@'s
+-- (@addPath@ in primops.cc) asks whether the path is valid in every
+-- release.  A fetch's did at 2.24.9 (@fetch@ in fetchTree.cc); 2.34.9
+-- ensures the path instead (@fetch@ in fetchTree.cc): a
 -- valid one returns at once (@Store::ensurePath@ in
 -- build\/entry-points.cc), and one the store lacks is substituted where a
 -- substituter has it, by a daemon, which is not read-only (the
@@ -6049,13 +6051,14 @@ builtinPath (VAttrs attrs) = do
     -- A pinned copy's path follows from the pin.  Upstream's addPath
     -- builds it once the context is realised and before it reads the tree
     -- (primops.cc), so a name it refuses is refused under the pinned hash,
-    -- before the filter is applied.
-    forM_ expectedDigest $ \expected ->
-      storePathOrThrow (makeFixedOutputPath name "sha256" (paMethod args) expected)
-    storePathText <- case (paMethod args, paFilter args) of
-      (FlatIngestion, _) -> flatFileCopy pathStr name expectedDigest mismatch
-      (NarIngestion, Nothing) -> copyPathToStore Computed pathStr name (fmap (,const mismatch) expectedDigest)
-      (NarIngestion, Just keep) -> do
+    -- before the filter is applied, and when the store holds that path it
+    -- is the result, the source never read and the filter never called.
+    held <- heldPinnedPath name (paMethod args) expectedDigest
+    storePathText <- case (held, paMethod args, paFilter args) of
+      (Just pinned, _, _) -> pure pinned
+      (Nothing, FlatIngestion, _) -> flatFileCopy pathStr name expectedDigest mismatch
+      (Nothing, NarIngestion, Nothing) -> copyPathToStore Computed pathStr name (fmap (,const mismatch) expectedDigest)
+      (Nothing, NarIngestion, Just keep) -> do
         narBytes <- filteredSourceNar keep pathStr
         -- The sha256 pin applies to the FILTERED tree, as upstream.
         case expectedDigest of
