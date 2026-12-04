@@ -176,6 +176,12 @@ built from the seed:
   `gcc46` build with it, as `i686-windows` derivations
   ([how a rung is written](windows-bootstrap.md#how-a-rung-is-written)).
 
+`rustPlatform` ([`pkgs/windows/rust`](../../pkgs/windows/rust)) builds Rust
+programs with the `stdenv`, from a `Cargo.lock`: each crate it names is a
+fixed-output fetch, and cargo runs `--frozen`. Its `rustc` and `cargo` are
+upstream's prebuilt binaries, which the ladder does not build ([how they
+link](windows-bootstrap.md#rust)).
+
 Sources are fixed-output fetches, and the first archives are unpacked
 inside nova-nix; [The Windows bootstrap](windows-bootstrap.md#sources)
 says how.

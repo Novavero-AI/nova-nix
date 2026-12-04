@@ -26,6 +26,9 @@ module Test.Pkgs
     testGccNativeX8664Windows,
     testStdenvWindows,
     testBashWindows,
+    testRustWindows,
+    testImportCargoLock,
+    testRustLadderStep,
     testWindowsSources,
     testUnusedPrebuilt,
     testWindowsRungs,
@@ -40,9 +43,9 @@ import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Functor ((<&>))
 import Data.IORef (readIORef)
-import Data.List (mapAccumL, nub, sort)
+import Data.List (findIndex, mapAccumL, nub, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -61,7 +64,7 @@ import Nix.Store.Path.Internal (StorePath (..))
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
-import Test.Harness (TestResult (..), assertEqual, bytesText, evalNixIO, evalNixIOStoreDir, nixQuotedPath, runTest, runTestIO, runTestM, sessionClosure, testLogger, testOrigin, testSessionStore)
+import Test.Harness (TestResult (..), assertEqual, bytesText, evalNixIO, evalNixIOIn, evalNixIOStoreDir, nixQuotedPath, runTest, runTestIO, runTestM, sessionClosure, testLogger, testOrigin, testSessionStore)
 import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------
@@ -1108,7 +1111,7 @@ testChecksForbidSubstitutes = do
     ]
   where
     checkFiles :: [Text]
-    checkFiles = ["bash.nix", "binutils.nix", "binutils-native-x86_64.nix", "binutils-x86_64.nix", "busybox.nix", "gcc-core.nix", "gcc-core-x86_64.nix", "gcc-latest.nix", "gcc-native-x86_64.nix", "gcc-x86_64.nix", "gcc10.nix", "gcc46.nix", "gcc46-cxx.nix", "gnumake.nix", "mes.nix", "mingw-w64-latest.nix", "mingw-w64-x86_64.nix", "run-command.nix", "seed-stdenv.nix", "stdenv.nix", "tinycc.nix"]
+    checkFiles = ["bash.nix", "binutils.nix", "binutils-native-x86_64.nix", "binutils-x86_64.nix", "busybox.nix", "gcc-core.nix", "gcc-core-x86_64.nix", "gcc-latest.nix", "gcc-native-x86_64.nix", "gcc-x86_64.nix", "gcc10.nix", "gcc46.nix", "gcc46-cxx.nix", "gnumake.nix", "mes.nix", "mingw-w64-latest.nix", "mingw-w64-x86_64.nix", "run-command.nix", "rust.nix", "seed-stdenv.nix", "stdenv.nix", "tinycc.nix"]
 
 -- | @pkgs/windows@'s seed stdenv, read back as the build driver reads it:
 -- what the stdenv and GNU Hello built with it, @test\/data\/seed-stdenv.nix@'s
@@ -3749,6 +3752,286 @@ testBashWindows = do
         "ac_cv_sys_interpreter=no"
       ]
 
+-- | @pkgs\/windows@' Rust toolchain, read back as the build driver reads
+-- it: what rustc, cargo, libgcc_eh.a, winpthreads, the vendored crates and
+-- @test\/data\/rust.nix@'s checks add to the closure of the tools the
+-- stdenv is made of.  The leaves it adds are the archives of rustc,
+-- rust-std and cargo, each fetched fixed-output at the hash upstream
+-- publishes, and it reads no input source but the stdenv's own files, the
+-- vendor script, the checks' workspace and their lock, and what evaluation
+-- writes as text.  The checks are built by cargo with the ladder's GCC as
+-- the linker and with flags that name the ladder's dlltool, libgcc_eh.a and
+-- libpthread.a, in no variable that Windows folds into @RUSTFLAGS@.
+testRustWindows :: IO [Bool]
+testRustWindows = do
+  putStrLn "pkgs/rust"
+  cwd <- Dir.getCurrentDirectory
+  storeDir <- evalNixIOStoreDir
+  searchPaths <- parseNixPath (TE.encodeUtf8 (T.pack (cwd </> "data")))
+  st <- newEvalStateWith testLogger unrestrictedPolicy searchPaths (testSessionStore storeDir) storeDir cwd
+  let windows = "(import " <> nixQuotedPath (cwd </> "pkgs" </> "windows") <> ")"
+      source =
+        T.concat
+          [ "let pkgs = ",
+            windows,
+            "; checks = import ",
+            nixQuotedPath (cwd </> "test" </> "data" </> "rust.nix"),
+            "; in builtins.concatStringsSep \" \" [ ",
+            T.unwords [path <> ".drvPath" | path <- roots],
+            " ]"
+          ]
+  outcome <- case parseNix cwd testOrigin (TE.encodeUtf8 source) of
+    Left err -> pure (Left (T.pack (show err)))
+    Right parsed -> runEvalIO st $ do
+      value <- evalParsed (pure (evalBaseEnv st)) parsed
+      case value of
+        VStr bytes _ -> do
+          let rootOf = Map.fromList (zip roots (T.words (bytesText bytes)))
+              closureOf attrs = sessionClosure (mapMaybe (`Map.lookup` rootOf) attrs)
+          tools <- closureOf toolRoots
+          built <- closureOf [checksRoot]
+          full <- sessionClosure (Map.elems rootOf)
+          pure (rootOf, tools, built, full)
+        other -> throwEvalError ("expected the drvPaths as one string, got " <> typeName other)
+  writes <- readIORef (esStoreWriteCache st)
+  case outcome of
+    Left err -> sequence [runTest instantiates (Fail err)]
+    Right (rootOf, tools, built, full) -> do
+      let added = Map.elems (Map.difference built tools)
+          nameOf drv = maybe "" bytesText (Map.lookup "name" (drvEnv drv))
+          variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
+          isFetch drv = drvBuilder drv == "builtin:fetchurl"
+          isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
+          addedLeaves = filter (Map.null . drvInputDrvs) added
+          wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
+          derivationAt root = Map.lookup root rootOf >>= (`Map.lookup` full)
+          named name = listToMaybe [drv | drv <- added, nameOf drv == name]
+          -- The output of a derivation, as a variable spells a store path,
+          -- or a word no variable holds where the derivation is missing.
+          outputOfDrv drv = maybe "<no output>" (storePathToText defaultStoreDir . doPath) (drv >>= listToMaybe . drvOutputs)
+          outputOf root = outputOfDrv (derivationAt root)
+          outputNamed name = outputOfDrv (named name)
+          builderOf = bytesText . drvBuilder
+          storePathIn = parseStorePath defaultStoreDir
+          -- The script a derivation's builder runs: the second argument,
+          -- after busybox's applet name, sh.
+          scriptOf drv = case drvArgs drv of
+            [_, script] -> storePathIn (bytesText script)
+            _ -> Nothing
+          gcc = outputOf gccNativeRoot
+          binutils = outputOf binutilsNativeRoot
+          busybox = outputOf busyboxRoot <> "/bin/busybox.exe"
+          checks = named checksName
+      sequence
+        [ runTest instantiates $
+            assertEqual "derivations added" (sort addedNames) (sort (map nameOf added)),
+          runTest "every derivation it adds but the fetches is x86_64-windows" $
+            case [nameOf drv | drv <- added, not (isFetch drv), drvPlatform drv /= X86_64_Windows] of
+              [] -> Pass
+              names -> Fail ("not x86_64-windows: " <> T.intercalate ", " names),
+          runTest "the leaves it adds are the archives of rustc, rust-std and cargo, each fetched fixed-output from upstream at its published hash" $
+            assertEqual
+              "leaves added, with their URLs and hashes, and whether each is a fixed-output fetch"
+              (sort archives, True)
+              ( sort [(nameOf drv, variableOf "url" drv, variableOf "outputHash" drv) | drv <- addedLeaves],
+                all (\drv -> isFetch drv && isFixedOutput drv) addedLeaves
+              ),
+          -- Two scripts named setup.sh, the stdenv's and the seed
+          -- stdenv's it runs, the vendor script, the script that looks for
+          -- a cargo configuration above the build's directory, the
+          -- checks' workspace and the lock the vendored crates are those
+          -- of.
+          runTest "it reads no input source but what evaluation writes as text, the stdenv's own files, the vendor script, the checks' workspace and their lock" $
+            assertEqual
+              "input sources not written as text"
+              (sort ["Cargo.lock", "ancestor-cargo-config.sh", "config.site", "rust-checks", "setup.sh", "setup.sh", "vendor.sh"])
+              (sort (map spName (nub [path | drv <- added, path <- drvInputSrcs drv, not (wroteAsText path)]))),
+          runTest "rustc unpacks its archive and takes rust-std's as the standard library, and cargo unpacks its archive" $
+            assertEqual
+              "src and standardLibrary of rustc, and src of cargo"
+              (Just (outputNamed rustcArchive, outputNamed standardArchive, outputNamed cargoArchive))
+              ( (,,)
+                  <$> (named rustcName <&> variableOf "src")
+                  <*> (named rustcName <&> variableOf "standardLibrary")
+                  <*> (named cargoName <&> variableOf "src")
+              ),
+          runTest "libgcc_eh.a is four members of gcc-native-x86_64's libgcc.a, archived by binutils-native-x86_64's ar under busybox's sh, with no stdenv" $
+            assertEqual
+              "members, libgcc, ar, builder and platform"
+              (Just (T.words "unwind-seh.o unwind-sjlj.o unwind-c.o gthr-win32-thread.o", gcc <> "/lib/gcc/" <> target <> "/16.2.0/libgcc.a", binutils <> "/bin/ar.exe", busybox, X86_64_Windows))
+              ( named libgccEhName <&> \drv ->
+                  (T.words (variableOf "members" drv), variableOf "libgcc" drv, variableOf "ar" drv, builderOf drv, drvPlatform drv)
+              ),
+          runTest "winpthreads is built static, from the archive mingw-w64-headers-latest fetches, in that archive's winpthreads directory" $
+            assertEqual
+              "configureFlags, preConfigure and src"
+              (Just (T.words "--disable-shared --enable-static --disable-dependency-tracking", "cd mingw-w64-libraries/winpthreads", variableOf "src" <$> derivationAt headersRoot))
+              ( named pthreadsName <&> \drv ->
+                  (T.words (variableOf "configureFlags" drv), variableOf "preConfigure" drv, Just (variableOf "src" drv))
+              ),
+          runTest "the vendor derivation of a lock with no registry crate has a list of none, passed as a file, and runs vendor.sh under busybox's sh" $
+            assertEqual
+              "whether crates is set, its value, passAsFile, builder and script"
+              (Just (True, "", "crates", busybox, Just "vendor.sh"))
+              ( named vendorName <&> \drv ->
+                  (Map.member "crates" (drvEnv drv), variableOf "crates" drv, variableOf "passAsFile" drv, builderOf drv, spName <$> scriptOf drv)
+              ),
+          runTest "the checks build with rustc and cargo, take their crates from cargo-vendor and link with gcc-native-x86_64's gcc.exe" $
+            assertEqual
+              "buildInputs, cargoDeps and the linker"
+              (Just (T.unwords [outputNamed rustcName, outputNamed cargoName], outputNamed vendorName, gcc <> "/bin/gcc.exe"))
+              ( checks <&> \drv ->
+                  (variableOf "buildInputs" drv, variableOf "cargoDeps" drv, variableOf "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER" drv)
+              ),
+          runTest "their flags use the ladder's C runtime and not Rust's, name binutils-native-x86_64's dlltool, write no time stamp and search the directories of libgcc_eh.a and libpthread.a" $
+            assertEqual
+              "linkFlags"
+              ( Just
+                  ( T.unwords
+                      [ "-C link-self-contained=no",
+                        "-C dlltool=" <> binutils <> "/bin/dlltool.exe",
+                        "-C link-arg=-Wl,--no-insert-timestamp",
+                        "-L native=" <> outputNamed libgccEhName <> "/lib",
+                        "-L native=" <> outputNamed pthreadsName <> "/lib"
+                      ]
+                  )
+              )
+              (checks <&> variableOf "linkFlags"),
+          runTest "no variable of the checks is RUSTFLAGS in any case, which Windows folds into one name and cargo reads before the target's flags" $
+            assertEqual
+              "variables spelled RUSTFLAGS"
+              (Just [])
+              (checks <&> \drv -> [name | name <- Map.keys (drvEnv drv), T.toUpper name == "RUSTFLAGS"]),
+          runTest "the checks refuse a build with a cargo configuration file above its directory, by running ancestor-cargo-config.sh on the build directory first of all" $
+            assertEqual
+              "the check's script and the build phase's first line"
+              (Just (Just "ancestor-cargo-config.sh", Just "sh \"$ancestorCheck\" \"$NIX_BUILD_TOP\" || exit 1"))
+              ( checks <&> \drv ->
+                  (spName <$> storePathIn (variableOf "ancestorCheck" drv), listToMaybe (map T.strip (T.lines (variableOf "buildPhase" drv))))
+              ),
+          runTest "the checks build frozen to their lock in the release profile, with the build directory remapped to /build, and install their programs with the debugging information stripped" $
+            assertEqual
+              "the cargo and flags lines of the build phase, and the install phase"
+              ( Just
+                  ( [ "export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=\"$linkFlags --remap-path-prefix=$NIX_BUILD_TOP=/build\"",
+                      "cargo build --frozen --release --jobs \"$NIX_BUILD_CORES\""
+                    ],
+                    [ "mkdir -p \"$prefix/bin\"",
+                      "cp target/release/*.exe \"$prefix/bin\"",
+                      "\"$STRIP\" -p --strip-debug \"$prefix\"/bin/*.exe"
+                    ]
+                  )
+              )
+              ( checks <&> \drv ->
+                  ( filter (\line -> "cargo build" `T.isPrefixOf` line || "export CARGO_TARGET" `T.isPrefixOf` line) (map T.strip (T.lines (variableOf "buildPhase" drv))),
+                    map T.strip (T.lines (variableOf "installPhase" drv))
+                  )
+              )
+        ]
+  where
+    instantiates :: Text
+    instantiates = "the Rust toolchain and its checks instantiate, adding nine to the closure of the stdenv's tools"
+    target :: Text
+    target = "x86_64-w64-mingw32"
+    rustcName, cargoName, libgccEhName, pthreadsName, vendorName, checksName :: Text
+    rustcName = "rustc-bin-1.100.1"
+    cargoName = "cargo-bin-1.100.1"
+    libgccEhName = "libgcc-eh-16.2.0"
+    pthreadsName = "mingw-w64-pthreads-14.0.0"
+    vendorName = "cargo-vendor"
+    checksName = "rust-checks-0.0.0"
+    rustcArchive, standardArchive, cargoArchive :: Text
+    rustcArchive = "rustc-1.100.1-x86_64-pc-windows-gnu.tar.gz"
+    standardArchive = "rust-std-1.100.1-x86_64-pc-windows-gnu.tar.gz"
+    cargoArchive = "cargo-1.100.1-x86_64-pc-windows-gnu.tar.gz"
+    -- Each archive with the URL it is fetched from and the hash its
+    -- derivation fixes, which is the SRI form of the SHA-256 that
+    -- upstream's manifest publishes.
+    archives :: [(Text, Text, Text)]
+    archives =
+      [ (rustcArchive, distribution <> rustcArchive, "sha256-PoSwQbW3aHXUMziiy5lc8+H99vMEuSS07nURzsKd9/0="),
+        (standardArchive, distribution <> standardArchive, "sha256-SZI8PzJLKuxj5b/A2if3yEgbB+oIgU6was5GjlrVWRU="),
+        (cargoArchive, distribution <> cargoArchive, "sha256-HHt1HtQMdENYvszAnNA3ZjzMJaNRwD7Rq0wZ3v1P7PY=")
+      ]
+    distribution :: Text
+    distribution = "https://static.rust-lang.org/dist/2026-11-27/"
+    busyboxRoot, gnumakeRoot, appletsRoot, binutilsNativeRoot, gccNativeRoot, wrappersRoot, headersRoot, checksRoot :: Text
+    busyboxRoot = "pkgs.busybox-w32"
+    gnumakeRoot = "pkgs.gnumake"
+    appletsRoot = "pkgs.seedStdenv.applets"
+    binutilsNativeRoot = "pkgs.binutils-native-x86_64"
+    gccNativeRoot = "pkgs.gcc-native-x86_64"
+    wrappersRoot = "pkgs.stdenv.cc"
+    headersRoot = "pkgs.mingw-w64-headers-latest"
+    checksRoot = "checks.checks"
+    toolRoots :: [Text]
+    toolRoots = [busyboxRoot, gnumakeRoot, appletsRoot, binutilsNativeRoot, gccNativeRoot, wrappersRoot, headersRoot]
+    roots :: [Text]
+    roots = toolRoots ++ [checksRoot]
+    addedNames :: [Text]
+    addedNames = [name | (name, _, _) <- archives] ++ [rustcName, cargoName, libgccEhName, pthreadsName, vendorName, checksName]
+
+-- | @pkgs\/windows\/rust\/import-cargo-lock.nix@ over the locks of
+-- @test\/data\/cargo-locks@: it fetches each crates.io crate the lock
+-- names, from the host cargo downloads it from and at the checksum the lock
+-- records, and none for the workspace's own packages; it hands the vendor
+-- script each crate's archive, directory and checksum in the lock's order;
+-- and a crate from a git repository, or one with no checksum, is refused by
+-- name.
+testImportCargoLock :: IO [Bool]
+testImportCargoLock = do
+  putStrLn "pkgs/import-cargo-lock"
+  cwd <- Dir.getCurrentDirectory
+  storeDir <- evalNixIOStoreDir
+  searchPaths <- parseNixPath (TE.encodeUtf8 (T.pack (cwd </> "data")))
+  st <- newEvalStateWith testLogger unrestrictedPolicy searchPaths (testSessionStore storeDir) storeDir cwd
+  let evaluate lock field = do
+        outcome <-
+          evalNixIOIn st cwd . T.concat $
+            [ "let vendored = (import ",
+              nixQuotedPath (cwd </> "pkgs" </> "windows"),
+              ").rustPlatform.importCargoLock { lockFile = ",
+              nixQuotedPath (cwd </> "test" </> "data" </> "cargo-locks" </> lock),
+              "; }; in ",
+              field
+            ]
+        pure $ case outcome of
+          Right (VStr bytes _) -> Right (bytesText bytes)
+          Right other -> Left ("expected a string, got " <> typeName other)
+          Left err -> Left err
+      fetchesOf lock = evaluate lock "builtins.concatStringsSep \"\\n\" (map (crate: \"${crate.name} ${crate.url} ${crate.outputHashAlgo} ${crate.outputHash}\") vendored.srcs)"
+      cratesOf lock = evaluate lock "vendored.crates"
+      -- Each line of the crates the vendor script reads: whether its
+      -- archive is that crate's fetch, its directory and its checksum.
+      listed text =
+        [ case T.words line of
+            [archive, directory, checksum] -> (("-crate-" <> directory <> ".tar.gz") `T.isSuffixOf` archive, directory, checksum)
+            other -> (False, T.unwords other, "")
+        | line <- T.lines text
+        ]
+      refusedWith expected = either (\err -> if expected `T.isInfixOf` err then Pass else Fail ("expected an error naming " <> expected <> ", got: " <> err)) (\value -> Fail ("expected an eval error, got: " <> value))
+  sequence
+    [ runTestM "each crates.io crate is fetched from the host cargo downloads from, at the SHA-256 its lock entry records, and the workspace's own package is not fetched" $
+        either Fail (assertEqual "fetches" (T.intercalate "\n" (map (\(name, version, checksum) -> T.unwords ["crate-" <> name <> "-" <> version <> ".tar.gz", "https://static.crates.io/crates/" <> name <> "/" <> version <> "/download", "sha256", checksum]) crates))) <$> fetchesOf "mixed.lock",
+      runTestM "the vendor script is handed each crate's archive, directory and checksum, in the lock's order" $
+        either Fail (assertEqual "crates" [(True, name <> "-" <> version, checksum) | (name, version, checksum) <- crates] . listed) <$> cratesOf "mixed.lock",
+      runTestM "a lock of the workspace's own packages fetches and lists nothing" $ do
+        fetched <- fetchesOf "local.lock"
+        listing <- cratesOf "local.lock"
+        pure (either Fail (assertEqual "fetches and crates" ("", "")) ((,) <$> fetched <*> listing)),
+      runTestM "a crate from a git repository is refused, naming it and its source" $
+        refusedWith "importCargoLock: bstr-1.14.0 comes from git+https://github.com/BurntSushi/bstr?rev=0123456789abcdef0123456789abcdef01234567#0123456789abcdef0123456789abcdef01234567, and only crates.io is supported" <$> cratesOf "git.lock",
+      runTestM "a registry crate with no checksum is refused, naming it" $
+        refusedWith "importCargoLock: itoa-1.0.19 has no checksum in the lock" <$> cratesOf "unchecked.lock"
+    ]
+  where
+    -- The registry packages of mixed.lock: name, version and checksum.
+    crates :: [(Text, Text, Text)]
+    crates =
+      [ ("itoa", "1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"),
+        ("memchr", "2.8.3", "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98")
+      ]
+
 -- | @pkgs\/windows\/sources.nix@ against the package set whose sources it
 -- lists: the fetches in the closure of every derivation in the set are the
 -- list's, each fixed-output and listed once.  A package that fetches a
@@ -3756,6 +4039,8 @@ testBashWindows = do
 -- to the public cache, so a source missing from it is one every run fetches
 -- from its upstream host.  A package's derivations are its value and the
 -- attributes at most two sets below it, as @tinycc.boot0.libs@ is.
+-- @ladder-sources.nix@ is that list less what only Rust builds fetch, the
+-- archives of rustc, rust-std and cargo.
 testWindowsSources :: IO [Bool]
 testWindowsSources = do
   putStrLn "pkgs/sources"
@@ -3770,12 +4055,16 @@ testWindowsSources = do
             nixQuotedPath windows,
             "; sources = import ",
             nixQuotedPath (windows </> "sources.nix"),
+            "; ladderSources = import ",
+            nixQuotedPath (windows </> "ladder-sources.nix"),
             "; derivationsIn = depth: value:",
             " if !(builtins.isAttrs value) then [ ]",
             " else if (value.type or null) == \"derivation\" then [ value.drvPath ]",
             " else if depth == 0 then [ ]",
             " else builtins.concatMap (name: derivationsIn (depth - 1) value.${name}) (builtins.attrNames value);",
             " in builtins.concatStringsSep \" \" (map (source: source.drvPath) sources ++ [ \"",
+            listEnd,
+            "\" ] ++ map (source: source.drvPath) ladderSources ++ [ \"",
             listEnd,
             "\" ] ++ derivationsIn ",
             T.pack (show packageDepth),
@@ -3787,13 +4076,14 @@ testWindowsSources = do
       value <- evalParsed (pure (evalBaseEnv st)) parsed
       case value of
         VStr bytes _ -> do
-          let (listed, roots) = break (== listEnd) (T.words (bytesText bytes))
+          let (listed, rest) = break (== listEnd) (T.words (bytesText bytes))
+              (ladder, roots) = break (== listEnd) (drop 1 rest)
           closure <- sessionClosure (listed ++ drop 1 roots)
-          pure (listed, closure)
+          pure (listed, ladder, closure)
         other -> throwEvalError ("expected the drvPaths as one string, got " <> typeName other)
   case outcome of
     Left err -> sequence [runTest lists (Fail err)]
-    Right (listed, closure) -> do
+    Right (listed, ladder, closure) -> do
       let isFetch drv = drvBuilder drv == "builtin:fetchurl"
           isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
           fetches = Map.filter isFetch closure
@@ -3806,7 +4096,9 @@ testWindowsSources = do
           runTest "every source is fixed-output" $
             assertEqual "not fixed-output" [] [nameOf path | (path, drv) <- Map.toList fetches, not (isFixedOutput drv)],
           runTest "the set fetches the seed, the ladder's sources and its packages' sources" $
-            assertEqual "sources missing" [] [name | name <- knownSources, name `notElem` map nameOf listed]
+            assertEqual "sources missing" [] [name | name <- knownSources, name `notElem` map nameOf listed],
+          runTest "ladder-sources.nix is the list without the archives of rustc, rust-std and cargo" $
+            assertEqual "sources the ladder's list leaves out" (sort rustArchives) (sort [nameOf path | path <- listed, path `notElem` ladder])
         ]
   where
     lists :: Text
@@ -3821,6 +4113,8 @@ testWindowsSources = do
     -- empty list: the seed, a rung's archive and a package's archive.
     knownSources :: [Text]
     knownSources = ["hex0-seed.exe", "busybox-w32-FRP-6354-g5f09fb446.tgz", "hello-2.12.3.tar.gz"]
+    rustArchives :: [Text]
+    rustArchives = ["rustc-1.100.1-x86_64-pc-windows-gnu.tar.gz", "rust-std-1.100.1-x86_64-pc-windows-gnu.tar.gz", "cargo-1.100.1-x86_64-pc-windows-gnu.tar.gz"]
 
 -- | A group of @pkgs\/windows\/unused-prebuilt.json@: prebuilt files in
 -- one source archive, unused for one reason.
@@ -3989,6 +4283,20 @@ packageSetFile = "pkgs/windows/default.nix"
 packageSetBuild :: Text
 packageSetBuild = "build " <> packageSetFile <> " -A "
 
+-- | The lines of a job of the workflow, after its key and up to the next
+-- job's, or 'Nothing' where the workflow has no such job.
+jobLines :: Text -> [Text] -> Maybe [Text]
+jobLines jobId workflow = case dropWhile (/= jobKey) workflow of
+  [] -> Nothing
+  _ : rest -> Just (takeWhile (not . isJobKey) rest)
+  where
+    jobKey = "  " <> jobId <> ":"
+    -- Under @jobs:@ a line indented by exactly two spaces is a job's key or
+    -- a comment.
+    isJobKey line = case T.unpack (T.take 3 line) of
+      [' ', ' ', next] -> next /= ' ' && next /= '#'
+      _ -> False
+
 -- | The attribute paths a job's steps build from the package set, in the
 -- order the steps first name them, read from the workflow's lines.  A step
 -- names one outright, or through its loop's variable, alone or inside a
@@ -3997,16 +4305,10 @@ packageSetBuild = "build " <> packageSetFile <> " -A "
 -- any other way is an error and not a build passed over, so the test fails
 -- on a step it cannot read where it would otherwise miss a rung.
 jobPackageSetBuilds :: Text -> [Text] -> Either Text [Text]
-jobPackageSetBuilds jobId workflow = case dropWhile (/= jobKey) workflow of
-  [] -> Left ("the workflow has no job " <> jobId)
-  _ : rest -> nub . concat <$> sequence (snd (mapAccumL buildsOn Nothing (takeWhile (not . isJobKey) rest)))
+jobPackageSetBuilds jobId workflow = case jobLines jobId workflow of
+  Nothing -> Left ("the workflow has no job " <> jobId)
+  Just job -> nub . concat <$> sequence (snd (mapAccumL buildsOn Nothing job))
   where
-    jobKey = "  " <> jobId <> ":"
-    -- Under @jobs:@ a line indented by exactly two spaces is a job's key or
-    -- a comment.
-    isJobKey line = case T.unpack (T.take 3 line) of
-      [' ', ' ', next] -> next /= ' ' && next /= '#'
-      _ -> False
     -- Each line's builds, with the loop the line is in: the last for line
     -- at or above it.
     buildsOn loop line =
@@ -4127,6 +4429,43 @@ testWindowsRungs = do
     stageLists listed = case break (== stageEnd) listed of
       (stage : rungs, _ : rest) -> let (stages, others) = stageLists rest in ((stage, rungs) : stages, others)
       (others, _) -> ([], others)
+
+-- | @ladder.yml@'s Stdenv job against the Rust program it builds, so that a
+-- change to a rung under the native toolchain is shown to still link Rust,
+-- where the toolchain is built.  The job builds @test\/data\/rust.nix@'s
+-- checks after it hands its store to the Bash stage, so that stage's
+-- handoff does not carry the Rust toolchain, and before the check of its
+-- audit of the processes it started, which then covers the build; and it
+-- compares what the program prints with @rust-checks-answer.txt@.
+testRustLadderStep :: IO [Bool]
+testRustLadderStep = do
+  putStrLn "pkgs/rust-ladder"
+  workflow <- try (BS.readFile ladderWorkflowPath)
+  let outcome = case workflow of
+        Left (err :: IOException) -> Left (T.pack (ladderWorkflowPath <> ": " <> displayException err))
+        Right bytes -> maybe (Left ("the workflow has no job " <> stdenvJob)) Right (jobLines stdenvJob (T.lines (bytesText bytes)))
+      -- Each line the job runs, without its comments.
+      commands = filter (not . T.isPrefixOf "#" . T.stripStart)
+      position needle job = findIndex (needle `T.isInfixOf`) (commands job)
+      check job = case [needle | needle <- steps, isNothing (position needle job)] of
+        [] -> assertEqual "the order of the handoff's push, the Rust build and the audit's check" True (inOrder (mapMaybe (`position` job) steps))
+        missing -> Fail ("the job has no line with " <> T.intercalate ", " missing)
+  sequence
+    [ runTest "the Stdenv job builds the Rust checks between its push to the Bash stage's handoff and its audit's check" $
+        either Fail check outcome,
+      runTest "it compares what the program prints with rust-checks-answer.txt" $
+        either Fail (assertEqual "lines naming the answer" True . any (answerFile `T.isInfixOf`) . commands) outcome
+    ]
+  where
+    stdenvJob :: Text
+    stdenvJob = "stdenv-windows"
+    answerFile :: Text
+    answerFile = "test/data/rust-checks-answer.txt"
+    -- The lines that bound the build, and the build, in the order they run.
+    steps :: [Text]
+    steps = ["--compression zstd --all", "build test/data/rust.nix -A checks", "process-audit.sh check"]
+    inOrder :: [Int] -> Bool
+    inOrder positions = and (zipWith (<) positions (drop 1 positions))
 
 -- | The workflows' directory, from the repository root.
 workflowsDir :: FilePath

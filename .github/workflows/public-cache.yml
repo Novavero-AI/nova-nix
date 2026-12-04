@@ -95,7 +95,7 @@ jobs:
       # upstream host here, the once.
       - name: Take the sources from the public cache
         shell: bash
-        run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe"
+        run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" pkgs/windows/sources.nix
 
       - name: Name the public cache as a substituter
         shell: bash
@@ -222,7 +222,7 @@ jobs:
           set -euo pipefail
           store='C:\nova-public-cache\store'
           log="$RUNNER_TEMP/sources.log"
-          if ! bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" --store "$store" 2> "$log"; then
+          if ! bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" pkgs/windows/sources.nix --store "$store" 2> "$log"; then
             cat "$log" >&2
             exit 1
           fi

@@ -12,6 +12,9 @@
 #                                         ladder's native x86_64 toolchain,
 #                                         through compiler and linker
 #                                         wrappers
+#   rust/                                 rustPlatform: upstream's Rust
+#                                         toolchain, linked by the ladder's
+#                                         GCC, and buildRustPackage
 #   lib.nix                               callPackage and friends
 #   unused-prebuilt.json                  the prebuilt files in the source
 #                                         archives that no build uses, each
@@ -64,6 +67,7 @@ let
 
     stdenv = callPackage ./stdenv { };
     seedStdenv = callPackage ./seed-stdenv { };
+    rustPlatform = callPackage ./rust { };
     fetchurl = import ./fetchurl.nix;
 
     # The files unused-prebuilt.json lists in a source, as its archive names
