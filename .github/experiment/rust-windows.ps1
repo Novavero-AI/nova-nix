@@ -103,6 +103,9 @@ function Invoke-Step {
         Add-Summary '```'
     }
     if ($failure) { exit 1 }
+    # GitHub's pwsh wrapper ends a step with the last native exit code, which a
+    # step that ran a failing program on purpose must not leave behind.
+    $global:LASTEXITCODE = 0
 }
 
 # Runs a program, echoing and keeping its output in $script:LastLines and in
