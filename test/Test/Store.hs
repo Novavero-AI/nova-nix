@@ -12,6 +12,7 @@ module Test.Store
     testFoldingVolumeIO,
     testStoreDB,
     testPathInfo,
+    testStoreMoved,
     testStoreImports,
     testParseStorePath,
     testStoreAccessIO,
@@ -73,7 +74,7 @@ import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LinkRooting (..), SignatureRequirement (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), StoreAccounts (..), ValidNode (..), accessSddl, descriptorDistrust, distrustMessage, parseSecurityDescriptor, securityDistrust, sidFromText, stateDirectories, storeDirectories, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, isValidPath, metaDirName, openStoreDB, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, unregisterPathRow)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
@@ -1834,6 +1835,172 @@ earlierSchema =
     \  PRIMARY KEY (referrer, reference)\
     \)"
   ]
+
+-- | A store whose database holds paths, none of them under the directory it
+-- is opened at, is refused, where every lookup would miss and it would
+-- read as empty and be built into again: the directory a row was recorded
+-- under is told from the one the store is opened at, the rows under a
+-- directory are told by a range of their text, and both opens, for
+-- writing and read-only, refuse before they write to the database.  A store
+-- with a row under the directory opens.
+testStoreMoved :: IO [Bool]
+testStoreMoved = do
+  putStrLn "store/moved"
+  tmpBase <- getTemporaryDirectory
+  shell <- findTestShell
+  let root = tmpBase </> "nova-nix-test-store-moved"
+      madeAt = StoreDir (root </> "made")
+      movedTo = StoreDir (root </> "moved")
+      databaseOf dir = unStoreDir dir </> metaDirName </> dbFileName
+      at hash = StorePath (T.replicate 32 hash)
+      path = at "a" "moved"
+      later = at "b" "later"
+      registration = PathRegistration path "sha256:x" 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow
+      refusalFor opened recorded = "store '" <> unStoreDir opened <> "' was made at '" <> unStoreDir recorded <> "', and its paths and the outputs built in it name that directory; use it from there"
+      refused opened recorded = Left (True, refusalFor opened recorded)
+      -- What opening and closing a store at a directory comes to: the
+      -- refusal's kind and text, or nothing when it opens.
+      attempt open dir =
+        either (\err -> Left (isUserError err, ioeGetErrorString err)) Right
+          <$> (try (bracket (open dir) closeStoreDB (const (pure ()))) :: IO (Either IOException ()))
+      registered = bracket (openStoreDB madeAt) closeStoreDB (`registerPath` registration)
+      emptyStore = bracket (openStoreDB madeAt) closeStoreDB (const (pure ()))
+      -- A row written to a database's table as an earlier nova-nix, or a
+      -- store used at another directory, wrote it.
+      insertRowOn conn row = SQL.execute conn "INSERT INTO ValidPaths (path, hash, registrationTime, deriver, narSize) VALUES (?, 'sha256:x', 1, NULL, 1)" (SQL.Only row)
+      insertRow dir row = bracket (SQL.open (databaseOf dir)) SQL.close (`insertRowOn` row)
+      -- A store made at 'madeAt', prepared as given, for the action.
+      inMadeStore :: IO () -> IO TestResult -> IO TestResult
+      inMadeStore prepare action = do
+        forceRemoveIfExists root
+        createDirectoryIfMissing True (unStoreDir madeAt)
+        (prepare *> action) `finally` forceRemoveIfExists root
+      -- The same store, renamed to 'movedTo' after it is prepared.
+      inRenamedStore prepare = inMadeStore (prepare *> Dir.renameDirectory (unStoreDir madeAt) (unStoreDir movedTo))
+      -- The refusal of an open of a store at a directory, and whether the
+      -- database file is the bytes it was.
+      refusedAndUnchanged expected open dir = do
+        before <- BS.readFile (databaseOf dir)
+        outcome <- attempt open dir
+        after <- BS.readFile (databaseOf dir)
+        pure (assertEqual "outcome" expected outcome `andThen` assertEqual "database bytes" before after)
+      property prop = do
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      -- A store whose only row is the one given, refused for both opens in
+      -- the words that quote the row.
+      refusedQuoting row =
+        let expected = Left (True, "store '" <> unStoreDir madeAt <> "' records its paths under another directory, as in '" <> T.unpack row <> "', and its outputs name that directory")
+         in inMadeStore emptyStore $ do
+              insertRow madeAt row
+              reading <- attempt openStoreDBReadOnly madeAt
+              writing <- refusedAndUnchanged expected openStoreDB madeAt
+              pure (assertEqual "read-only" expected reading `andThen` writing)
+      -- A store directory spelled for the host, so that the host's path
+      -- functions split a row of it as the host's store writes one, the
+      -- drive root among them.
+      driveRoot = takeDrive (unStoreDir platformStoreDir)
+      genHostStoreDir = QC.frequency [(1, pure (StoreDir driveRoot)), (5, (\first rest -> StoreDir (joinPath (driveRoot : "nix" : first : rest))) <$> genSegment <*> QC.resize 3 (QC.listOf genSegment))]
+      genSegment = QC.elements ["store", "s", "tmp", "x y", "a.b"]
+      genWithTrailingSeparator = QC.oneof [genHostStoreDir, (\(StoreDir dir) -> StoreDir (dir <> [pathSeparator])) <$> genHostStoreDir]
+      rowUnder dir sp = T.pack (storePathToFilePath dir sp)
+      -- Whether row text lies in a range of 'storeRowRange', ordered as
+      -- SQLite's binary collation orders it.
+      within (from, before) row = from <= row && maybe True (row <) before
+  sequence
+    [ runTestM "a row under the directory a store is opened at is not foreign, however the directory ends" $
+        property $
+          QC.forAll ((,) <$> genWithTrailingSeparator <*> genFixturePath "") $ \(dir, sp) ->
+            foreignStoreDir dir (rowUnder dir sp) QC.=== Nothing,
+      runTestM "a row under another directory is foreign, and its directory is the one reported" $
+        property $
+          QC.forAll ((,) <$> ((,) <$> genHostStoreDir <*> genHostStoreDir) `QC.suchThat` uncurry (/=) <*> genFixturePath "") $ \((opened, other), sp) ->
+            foreignStoreDir opened (rowUnder other sp) QC.=== Just other,
+      runTestM "every row under a directory lies in its range, however the directory ends" $
+        property $
+          QC.forAll ((,) <$> genWithTrailingSeparator <*> genFixturePath "") $ \(dir, sp) ->
+            QC.counterexample (show (storeRowRange dir)) (within (storeRowRange dir) (rowUnder dir sp)),
+      runTestM "a row under a directory whose name extends the store directory's lies outside its range" $
+        property $
+          QC.forAll ((,,) <$> genHostStoreDir `QC.suchThat` (/= StoreDir driveRoot) <*> QC.elements ["2", "0", "-b", ".a", "x"] <*> genFixturePath "") $ \(StoreDir dir, extension, sp) ->
+            QC.counterexample (show (storeRowRange (StoreDir dir))) (not (within (storeRowRange (StoreDir dir)) (rowUnder (StoreDir (dir <> extension)) sp))),
+      runTest "a directory's range runs from its separator-ended text to the next character, and the empty directory's is every row" $
+        let spelled = unStoreDir platformStoreDir
+         in assertEqual
+              "ranges"
+              [(T.pack spelled <> T.singleton pathSeparator, Just (T.pack spelled <> T.singleton (succ pathSeparator))), ("", Nothing)]
+              [storeRowRange platformStoreDir, storeRowRange (StoreDir "")],
+      runTestM "a store renamed away from where it was made is refused with both directories named, and its database is left as it was"
+        $ inRenamedStore registered
+        $ refusedAndUnchanged (refused movedTo madeAt) openStoreDB movedTo,
+      runTestM "a store renamed away from where it was made is refused when opened read-only too"
+        $ inRenamedStore registered
+        $ refusedAndUnchanged (refused movedTo madeAt) openStoreDBReadOnly movedTo,
+      runTestM "a renamed store renamed back opens where it was made, its path still valid" $
+        inRenamedStore registered $ do
+          _ <- attempt openStoreDB movedTo
+          Dir.renameDirectory (unStoreDir movedTo) (unStoreDir madeAt)
+          writing <- bracket (openStoreDB madeAt) closeStoreDB (`isValidPath` path)
+          reading <- bracket (openStoreDBReadOnly madeAt) closeStoreDB (`isValidPath` path)
+          pure (assertEqual "opened for writing" True writing `andThen` assertEqual "opened read-only" True reading),
+      runTestM "an empty store renamed opens, and registers where it is" $
+        inRenamedStore emptyStore $ do
+          reading <- attempt openStoreDBReadOnly movedTo
+          writing <- attempt openStoreDB movedTo
+          valid <- bracket (openStoreDB movedTo) closeStoreDB $ \db -> registerPath db registration *> isValidPath db path
+          pure (assertEqual "read-only" (Right ()) reading `andThen` assertEqual "for writing" (Right ()) writing `andThen` assertEqual "registered" True valid),
+      -- A store a release that keyed rows by the directory it was opened at
+      -- was moved and built into at its new directory holds rows under
+      -- both, and is in use there.
+      runTestM "a store holding a row under an old directory and a later row under the new one opens there, for writing and read-only" $
+        inRenamedStore registered $ do
+          insertRow movedTo (rowUnder movedTo later)
+          writing <- attempt openStoreDB movedTo
+          reading <- attempt openStoreDBReadOnly movedTo
+          validWriting <- bracket (openStoreDB movedTo) closeStoreDB (`isValidPath` later)
+          validReading <- bracket (openStoreDBReadOnly movedTo) closeStoreDB (`isValidPath` later)
+          pure $
+            assertEqual "opened for writing" (Right ()) writing
+              `andThen` assertEqual "opened read-only" (Right ()) reading
+              `andThen` assertEqual "the new path, for writing" True validWriting
+              `andThen` assertEqual "the new path, read-only" True validReading,
+      runTestM "a row under a directory whose name extends the store directory's is not under it" $ do
+        let sibling = StoreDir (unStoreDir madeAt <> "2")
+        inMadeStore emptyStore $ do
+          insertRow madeAt (rowUnder sibling path)
+          refusedAndUnchanged (refused madeAt sibling) openStoreDB madeAt,
+      -- A directory that is not an absolute path here, which a store made
+      -- before store directories were made absolute records, or another
+      -- system's separators leave, is not one to use, and the refusal quotes
+      -- the row instead.
+      runTestM "a row under a directory that is no absolute path is refused without advice to use it from there" $
+        refusedQuoting ("relative/store/" <> T.replicate 32 "c" <> "-relative"),
+      runTestM "a row spelled for another system is refused without advice to use it from there" $
+        refusedQuoting (if SI.os == "mingw32" then "/nix/store/" <> T.replicate 32 "d" <> "-other" else "C:\\nix\\store\\" <> T.replicate 32 "d" <> "-other"),
+      -- The migration lists a derivation's outputs from its file at the
+      -- path its row names, and a refused open writes nothing, so run away
+      -- from the file the migration never runs, and the database is as it was.
+      runTestM "a database an earlier nova-nix made is not written to while its store is away from its files" $ do
+        let drvPath = at "f" "old.drv"
+            out = at "g" "old-out"
+            earlier = do
+              createDirectoryIfMissing True (unStoreDir madeAt </> metaDirName)
+              BS.writeFile (storePathToFilePath madeAt drvPath) (toATerm (mkTestBuildDrv shell (at "0" "unused") "true") {drvOutputs = [DerivationOutput "out" out "" ""]})
+              bracket (SQL.open (databaseOf madeAt)) SQL.close $ \conn -> do
+                SQL.execute_ conn "PRAGMA journal_mode=WAL"
+                mapM_ (SQL.execute_ conn) earlierSchema
+                insertRowOn conn (rowUnder madeAt drvPath)
+        inRenamedStore earlier $ do
+          unchanged <- refusedAndUnchanged (refused movedTo madeAt) openStoreDB movedTo
+          outputTables <- bracket (SQL.open (databaseOf movedTo)) SQL.close $ \conn ->
+            SQL.query_ conn "SELECT name FROM sqlite_master WHERE name = 'DerivationOutputs'" :: IO [SQL.Only Text]
+          Dir.renameDirectory (unStoreDir movedTo) (unStoreDir madeAt)
+          derivers <- bracket (openStoreDB madeAt) closeStoreDB (`queryValidDerivers` out)
+          pure $
+            unchanged
+              `andThen` assertEqual "the outputs table" [] outputTables
+              `andThen` assertEqual "derivers once back" [rowUnder madeAt drvPath] derivers
+    ]
 
 -- ---------------------------------------------------------------------------
 -- Tests: Store Operations + parseStorePath (Phase 2, Batch 2)
