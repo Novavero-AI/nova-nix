@@ -1857,20 +1857,21 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Rust (Windows): pkgs/windows' rustPlatform, upstream's Rust 1.100.1 for
-  # x86_64-pc-windows-gnu linked by the ladder's native GCC, builds a
-  # workspace of two crates, test/data/rust-checks, with the crates.io crate
-  # its program depends on, on x64 and ARM64 Windows.  The program prints a
-  # line for each thing the build and the link have to get right: a build
-  # script and a procedural macro, which run during the build, a crate
-  # fetched at the checksum its Cargo.lock records, an import library rustc
-  # makes with dlltool, a panic caught by the unwinder libgcc_eh.a supplies,
-  # a hash map seeded through bcryptprimitives.dll, and a thread.  The lines
-  # are compared with test/data/rust-checks-answer.txt, and the program is
-  # held to naming neither the store directory nor its build directory.
+  # x86_64-pc-windows-gnu linked by the ladder's native GCC, builds ripgrep
+  # and a workspace of two crates, test/data/rust-checks, with the crates.io
+  # crate its program depends on, on x64 and ARM64 Windows.  The workspace's
+  # program prints a line for each thing the build and the link have to get
+  # right: a build script and a procedural macro, which run during the build,
+  # a crate fetched at the checksum its Cargo.lock records, an import library
+  # rustc makes with dlltool, a panic caught by the unwinder libgcc_eh.a
+  # supplies, a hash map seeded through bcryptprimitives.dll, and a thread.
+  # The lines are compared with test/data/rust-checks-answer.txt, and both
+  # programs are held to naming neither the store directory nor their build
+  # directories.
   #
   # The native toolchain comes from the public cache, as E2E (Windows)'s does,
-  # and the Rust toolchain, the checks and everything built with them are
-  # built here.  Both legs run the one x64 nova-nix that Stage0
+  # and the Rust toolchain, the checks, ripgrep and everything built with
+  # them are built here.  Both legs run the one x64 nova-nix that Stage0
   # (nova-nix) builds, which ARM64 Windows runs through its x64 emulator, as
   # it does x64 rustc.
   # ---------------------------------------------------------------------------
@@ -1909,9 +1910,10 @@ jobs:
           path: ${{ runner.temp }}
 
       # Every source pkgs/windows fetches, Rust's among them, from the public
-      # cache where it holds it.  The checks' crate belongs to no package, so
-      # sources.nix does not list it: the build below takes it from the public
-      # cache, named in the next step, or fetches it from static.crates.io.
+      # cache where it holds it.  sources.nix lists the crates of the set's
+      # packages, so a crate only the checks use is not among them: the build
+      # below takes it from the public cache, named in the next step, or
+      # fetches it from static.crates.io.
       - name: Take the sources from the public cache
         shell: bash
         run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" pkgs/windows/sources.nix
@@ -1990,6 +1992,65 @@ jobs:
         if: steps.toolchain.outputs.held == 'true'
         shell: bash
         run: bash .github/bootstrap/no-build-path.sh checks "$CHECKS_OUT" bin/checks.exe
+
+      # ripgrep, a real program, builds from its release's Cargo.lock, every
+      # crate it names fetched at the checksum the lock records.
+      - name: Build ripgrep with rustc and cargo
+        if: steps.toolchain.outputs.held == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/ripgrep-build.log"
+          start=$SECONDS
+          if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/rust.nix -A ripgrep 2> "$log" | tail -n 1); then
+            cat "$log"
+            echo "::error::ripgrep did not build"
+            exit 1
+          fi
+          cat "$log"
+          echo "== ripgrep built in $((SECONDS - start)) s"
+          echo "out path: $out"
+          echo "RIPGREP_OUT=$(cygpath -u "$out")" >> "$GITHUB_ENV"
+
+      # The search is over test/data/ripgrep-haystack with --no-ignore, so
+      # the checkout's own ignore files do not decide what it reads, and
+      # --path-separator /, so the answer names each file as it does on every
+      # OS.  Git Bash would rewrite that argument into a Windows path before
+      # it starts rg.exe, so no argument is rewritten (MSYS2_ARG_CONV_EXCL).
+      # rg.exe prints each matched line with the ending it has in the file,
+      # and the haystack and the answer are checked out with line feeds
+      # (.gitattributes), so the output is the answer byte for byte.
+      - name: ripgrep reports its version and finds what the answer says
+        if: steps.toolchain.outputs.held == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rg="$RIPGREP_OUT/bin/rg.exe"
+          version=$("$rg" --version)
+          if [ "${version%%$'\n'*}" != "ripgrep 16.0.0" ]; then
+            echo "::error::rg.exe --version printed $version"
+            exit 1
+          fi
+          expected=test/data/ripgrep-answer.txt
+          got="$RUNNER_TEMP/ripgrep-output.txt"
+          if ! MSYS2_ARG_CONV_EXCL='*' "$rg" --no-ignore --path-separator / --line-number --sort path --ignore-case 'needle|quick' test/data/ripgrep-haystack > "$got"; then
+            echo "::error::rg.exe found no line or failed"
+            exit 1
+          fi
+          if cmp "$expected" "$got"; then
+            echo "ok    rg.exe found the lines of $expected"
+          else
+            echo "::error::rg.exe's lines differ from $expected:"
+            diff "$expected" "$got"
+            exit 1
+          fi
+
+      # The crates are copied into the build directory, so without
+      # --remap-path-prefix the paths in their panic messages would name it.
+      - name: ripgrep names neither the store nor its build directory
+        if: steps.toolchain.outputs.held == 'true'
+        shell: bash
+        run: bash .github/bootstrap/no-build-path.sh ripgrep "$RIPGREP_OUT" bin/rg.exe
 
   # ---------------------------------------------------------------------------
   # End-to-end (Linux): the full binary-cache loop against a real

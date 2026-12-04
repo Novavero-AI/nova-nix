@@ -565,8 +565,10 @@ yet: `cc` runs the compiler `CC` names, and the `stdenv`'s compilers are
 `sh` scripts Windows cannot start. A crate's archive is
 in the package's `srcs`, so `sources.nix` lists it;
 [`ladder-sources.nix`][ladder-sources] is the same list without the
-Rust toolchain's archives, which only the Stdenv stage reads, after its
-handoff push, so no handoff carries them.
+Rust toolchain's archives and the sources of every program built with
+`buildRustPackage`, its archive and its crates. The ladder's one Rust
+build is the Stdenv stage's, after its handoff push, so no handoff
+carries them.
 
 cargo reads the `.cargo/config.toml` and `.cargo/config` of every
 directory above the one it runs in, and a Windows build has no filesystem

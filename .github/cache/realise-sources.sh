@@ -17,8 +17,10 @@
 # `nova-nix build` takes one derivation, so a list is realised an element at
 # a time.
 # pkgs/windows/sources.nix is every source the package set fetches, and
-# pkgs/windows/ladder-sources.nix leaves out the Rust toolchain's archives,
-# so that the stores the ladder's stages hand on do not carry them.
+# pkgs/windows/ladder-sources.nix leaves out the Rust toolchain's archives
+# and the sources of the programs built with it, their own archives and
+# their crates, so that the stores the ladder's stages hand on do not carry
+# them.
 #
 # Usage: realise-sources.sh NOVA_NIX LIST [BUILD-ARGUMENT ...]
 #   NOVA_NIX         the nova-nix executable

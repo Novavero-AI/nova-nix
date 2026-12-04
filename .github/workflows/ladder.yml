@@ -148,10 +148,11 @@ jobs:
 
       # Every source the ladder and the package set's other packages fetch,
       # from the public cache where it holds it, so the builds below fetch
-      # none.  Rust's are left out: only the Stdenv stage's Rust check uses
-      # them, after its handoff push, and the handoff would otherwise carry
-      # them through every stage.  Outside substitute mode the
-      # builds name no substituter and substitute nothing.
+      # none.  Rust's are left out: the ladder's only Rust build is the
+      # Stdenv stage's check, which follows its handoff push, and the
+      # handoff would otherwise carry them through every stage.
+      # Outside substitute mode the builds name no substituter and
+      # substitute nothing.
       - name: Take the sources from the public cache
         shell: bash
         run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" pkgs/windows/ladder-sources.nix
@@ -3492,11 +3493,11 @@ jobs:
       # downloads, does not carry the toolchain that stage does not use.
       # The audit below covers its build, and the publish after the audit
       # pushes its outputs with those of the stage's other checks.  The
-      # Mes stage's source step leaves out the Rust toolchain's archives
-      # (ladder-sources.nix), and the program's crate belongs to no package,
-      # so no handoff holds them.  In seed mode the build fetches them from
-      # their upstream hosts, and in substitute mode it takes each the public
-      # cache holds from it and fetches the rest.
+      # Mes stage's source step lists neither the toolchain's archives nor
+      # any crate (ladder-sources.nix), so no handoff holds them.  In seed
+      # mode the build fetches them from their upstream hosts, and in
+      # substitute mode it takes each the public cache holds from it and
+      # fetches the rest.
       - name: A Rust program built with the stdenv's toolchain runs and prints what the answer says
         shell: bash
         run: |

@@ -183,6 +183,8 @@ anywhere but crates.io, or one whose build script compiles C, is not
 supported yet. Its `rustc` and `cargo` are
 upstream's prebuilt binaries, which the ladder does not build ([how they
 link](windows-bootstrap.md#rust)).
+[`ripgrep`](../../pkgs/windows/by-name/ri/ripgrep/package.nix) is built
+with it.
 
 Sources are fixed-output fetches, and the first archives are unpacked
 inside nova-nix; [The Windows bootstrap](windows-bootstrap.md#sources)

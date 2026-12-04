@@ -1,0 +1,1 @@
+- **`pkgs/windows` has ripgrep 16.0.0, built natively by `rustPlatform`.** It is the package set's first Rust program. Its 54 crates are fetched at the checksums its `Cargo.lock` records, which is the release's own, and CI builds it on x64 and ARM64 Windows, searches with it and checks that it names neither the store nor its build directory.

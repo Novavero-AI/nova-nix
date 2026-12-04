@@ -1,0 +1,4 @@
+test/data/ripgrep-haystack/lib.rs:1:fn needle() {}
+test/data/ripgrep-haystack/lib.rs:2:// a needle in a comment
+test/data/ripgrep-haystack/notes.txt:2:the quick brown fox
+test/data/ripgrep-haystack/notes.txt:4:NEEDLE IN CAPITALS

@@ -29,6 +29,7 @@ module Test.Pkgs
     testRustWindows,
     testImportCargoLock,
     testRustLadderStep,
+    testRipgrepWindows,
     testWindowsSources,
     testUnusedPrebuilt,
     testWindowsRungs,
@@ -3752,6 +3753,16 @@ testBashWindows = do
         "ac_cv_sys_interpreter=no"
       ]
 
+-- | The name of the derivation that unpacks the crates of a @Cargo.lock@
+-- into a cargo directory source.
+vendorName :: Text
+vendorName = "cargo-vendor"
+
+-- | The name of the archive that ripgrep's derivation unpacks as its
+-- source.
+ripgrepArchiveName :: Text
+ripgrepArchiveName = "ripgrep-16.0.0.tar.gz"
+
 -- | @pkgs\/windows@' Rust toolchain, read back as the build driver reads
 -- it: what rustc, cargo, libgcc_eh.a, winpthreads, the vendored crates and
 -- @test\/data\/rust.nix@'s checks add to the closure of the tools the
@@ -3934,12 +3945,11 @@ testRustWindows = do
     instantiates = "the Rust toolchain and its checks instantiate, adding ten to the closure of the stdenv's tools"
     target :: Text
     target = "x86_64-w64-mingw32"
-    rustcName, cargoName, libgccEhName, pthreadsName, vendorName, checksName :: Text
+    rustcName, cargoName, libgccEhName, pthreadsName, checksName :: Text
     rustcName = "rustc-bin-1.100.1"
     cargoName = "cargo-bin-1.100.1"
     libgccEhName = "libgcc-eh-16.2.0"
     pthreadsName = "mingw-w64-pthreads-14.0.0"
-    vendorName = "cargo-vendor"
     checksName = "rust-checks-0.0.0"
     rustcArchive, standardArchive, cargoArchive, crateArchive, crateDirectory, crateChecksum :: Text
     rustcArchive = "rustc-1.100.1-x86_64-pc-windows-gnu.tar.gz"
@@ -4040,6 +4050,114 @@ testImportCargoLock = do
         ("memchr", "2.8.3", "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98")
       ]
 
+-- | @pkgs\/windows@' ripgrep, read back as the build driver reads it: what
+-- it adds to the closure of @test\/data\/rust.nix@'s checks, which hold the
+-- Rust toolchain.  Its @Cargo.lock@ is the release's, byte for byte.  It
+-- fetches its release archive and one archive for each package of the lock
+-- that has a source, each fixed-output from the host cargo downloads from
+-- at the checksum the lock records.  They are the fetches ripgrep's
+-- derivation and its cargo-vendor take directly, not what it adds to the
+-- checks' closure, which leaves out any crate the checks share; the lock is
+-- read here with @builtins.fromTOML@, so the crates fetched are the lock's
+-- and no others.  It is built by cargo with the same rustc and cargo as the
+-- checks, and reads no input source but the stdenv's own files, the vendor
+-- script, the script that looks for a cargo configuration above its build
+-- and its lock.
+testRipgrepWindows :: IO [Bool]
+testRipgrepWindows = do
+  putStrLn "pkgs/ripgrep"
+  cwd <- Dir.getCurrentDirectory
+  storeDir <- evalNixIOStoreDir
+  searchPaths <- parseNixPath (TE.encodeUtf8 (T.pack (cwd </> "data")))
+  st <- newEvalStateWith testLogger unrestrictedPolicy searchPaths (testSessionStore storeDir) storeDir cwd
+  let lockFile = cwd </> "pkgs" </> "windows" </> "by-name" </> "ri" </> "ripgrep" </> "Cargo.lock"
+      source =
+        T.concat
+          [ "let rust = import ",
+            nixQuotedPath (cwd </> "test" </> "data" </> "rust.nix"),
+            "; lockFile = ",
+            nixQuotedPath lockFile,
+            "; lock = builtins.fromTOML (builtins.readFile lockFile); crates = builtins.filter (package: package ? source) lock.package;",
+            " in builtins.concatStringsSep \" \" ([ rust.checks.drvPath rust.ripgrep.drvPath (builtins.hashFile \"sha256\" lockFile) \"",
+            listEnd,
+            "\" ] ++ builtins.concatMap (package: [ \"crate-${package.name}-${package.version}.tar.gz\"",
+            " \"https://static.crates.io/crates/${package.name}/${package.version}/download\" package.checksum ]) crates)"
+          ]
+  outcome <- case parseNix cwd testOrigin (TE.encodeUtf8 source) of
+    Left err -> pure (Left (T.pack (show err)))
+    Right parsed -> runEvalIO st $ do
+      value <- evalParsed (pure (evalBaseEnv st)) parsed
+      case value of
+        VStr bytes _ -> case break (== listEnd) (T.words (bytesText bytes)) of
+          ([checksPath, ripgrepPath, lockDigest], _ : crateWords) -> do
+            toolchain <- sessionClosure [checksPath]
+            built <- sessionClosure [ripgrepPath]
+            pure (toolchain, built, ripgrepPath, lockDigest, triples crateWords)
+          _ -> throwEvalError "expected the two drvPaths and the lock's digest, then the lock's crates"
+        other -> throwEvalError ("expected the drvPaths as one string, got " <> typeName other)
+  writes <- readIORef (esStoreWriteCache st)
+  case outcome of
+    Left err -> sequence [runTest instantiates (Fail err)]
+    Right (toolchain, built, ripgrepPath, lockDigest, locked) -> do
+      let added = Map.elems (Map.difference built toolchain)
+          variableOf name drv = maybe "" bytesText (Map.lookup name (drvEnv drv))
+          nameOf = variableOf "name"
+          isFetch drv = drvBuilder drv == "builtin:fetchurl"
+          isFixedOutput drv = not (all (T.null . doHash) (drvOutputs drv))
+          wroteAsText path = fmap snd (Map.lookup (storePathToText defaultStoreDir path) writes) == Just WriteText
+          outputOfDrv = maybe "<no output>" (storePathToText defaultStoreDir . doPath) . (>>= listToMaybe . drvOutputs)
+          ripgrep = Map.lookup ripgrepPath built
+          inputsOf drv = mapMaybe ((`Map.lookup` built) . storePathToText defaultStoreDir) (Map.keys (drvInputDrvs drv))
+          leavesOf = filter (Map.null . drvInputDrvs) . inputsOf
+          ripgrepInputs = maybe [] inputsOf ripgrep
+          archive = listToMaybe [drv | drv <- ripgrepInputs, nameOf drv == ripgrepArchiveName]
+          vendor = listToMaybe [drv | drv <- ripgrepInputs, nameOf drv == vendorName]
+          fetched = maybe [] leavesOf ripgrep ++ maybe [] leavesOf vendor
+          toolchainNamed name = listToMaybe [drv | drv <- Map.elems toolchain, nameOf drv == name]
+      sequence
+        [ runTest instantiates $
+            assertEqual "derivations added besides the fetches" (sort [vendorName, ripgrepName]) (sort [nameOf drv | drv <- added, not (isFetch drv)]),
+          runTest "its Cargo.lock is the release's, byte for byte" $
+            assertEqual "SHA-256 of the lock" releaseLockDigest lockDigest,
+          runTest "it fetches its release archive and the lock's crates, each fixed-output, the crates from crates.io at the checksums the lock records" $
+            assertEqual
+              "fetches, with their URLs and hashes, and whether each is a fixed-output fetch"
+              (sort ((ripgrepArchiveName, archiveUrl, archiveHash) : locked), True)
+              ( sort [(nameOf drv, variableOf "url" drv, variableOf "outputHash" drv) | drv <- fetched],
+                all (\drv -> isFetch drv && isFixedOutput drv) fetched
+              ),
+          -- Two scripts named setup.sh, the stdenv's and the seed
+          -- stdenv's it runs.
+          runTest "it reads no input source but what evaluation writes as text, the stdenv's own files, the vendor script, the script that looks for a cargo configuration above its build and its lock" $
+            assertEqual
+              "input sources not written as text"
+              (sort ["Cargo.lock", "ancestor-cargo-config.sh", "config.site", "setup.sh", "setup.sh", "vendor.sh"])
+              (sort (map spName (nub [path | drv <- added, path <- drvInputSrcs drv, not (wroteAsText path)]))),
+          runTest "it builds with the checks' rustc and cargo, unpacks its release archive and takes its crates from its own cargo-vendor" $
+            assertEqual
+              "buildInputs, src and cargoDeps"
+              (toolchainNamed checksName <&> \checks -> (variableOf "buildInputs" checks, outputOfDrv archive, outputOfDrv vendor))
+              (ripgrep <&> \drv -> (variableOf "buildInputs" drv, variableOf "src" drv, variableOf "cargoDeps" drv))
+        ]
+  where
+    instantiates :: Text
+    instantiates = "ripgrep instantiates, adding its vendored crates and itself to the closure of the Rust checks"
+    ripgrepName, checksName, archiveUrl, archiveHash :: Text
+    ripgrepName = "ripgrep-16.0.0"
+    checksName = "rust-checks-0.0.0"
+    archiveUrl = "https://github.com/BurntSushi/ripgrep/archive/refs/tags/16.0.0.tar.gz"
+    archiveHash = "sha256-F+ehoNuA7ZYYoJY8euSuy4/OJccM9+vtUU2vKzig0VM="
+    -- The SHA-256 of the Cargo.lock that ripgrep 16.0.0's release carries.
+    releaseLockDigest :: Text
+    releaseLockDigest = "4216c9689e2f80812a51abde30731dbbf5f36d404fda3945bb50f10973336361"
+    listEnd :: Text
+    listEnd = "|"
+    -- The words the expression returns for each crate, name URL checksum.
+    triples :: [Text] -> [(Text, Text, Text)]
+    triples crateWords = case crateWords of
+      name : url : checksum : rest -> (name, url, checksum) : triples rest
+      _ -> []
+
 -- | @pkgs\/windows\/sources.nix@ against the package set whose sources it
 -- lists: the fetches in the closure of every derivation in the set are the
 -- list's, each fixed-output and listed once.  A package that fetches a
@@ -4048,7 +4166,8 @@ testImportCargoLock = do
 -- from its upstream host.  A package's derivations are its value and the
 -- attributes at most two sets below it, as @tinycc.boot0.libs@ is.
 -- @ladder-sources.nix@ is that list less what only Rust builds fetch, the
--- archives of rustc, rust-std and cargo.
+-- archives of rustc, rust-std and cargo and every source of a package built
+-- by @buildRustPackage@: its release archive and its crates' archives.
 testWindowsSources :: IO [Bool]
 testWindowsSources = do
   putStrLn "pkgs/sources"
@@ -4105,8 +4224,11 @@ testWindowsSources = do
             assertEqual "not fixed-output" [] [nameOf path | (path, drv) <- Map.toList fetches, not (isFixedOutput drv)],
           runTest "the set fetches the seed, the ladder's sources and its packages' sources" $
             assertEqual "sources missing" [] [name | name <- knownSources, name `notElem` map nameOf listed],
-          runTest "ladder-sources.nix is the list without the archives of rustc, rust-std and cargo" $
-            assertEqual "sources the ladder's list leaves out" (sort rustArchives) (sort [nameOf path | path <- listed, path `notElem` ladder])
+          runTest "ladder-sources.nix is the list without the archives of rustc, rust-std and cargo and of every Rust program: its release archive and its crates" $
+            assertEqual
+              "sources the ladder's list leaves out"
+              (sort (rustArchives ++ [ripgrepArchiveName] ++ [name | name <- map nameOf listed, "crate-" `T.isPrefixOf` name]))
+              (sort [nameOf path | path <- listed, path `notElem` ladder])
         ]
   where
     lists :: Text
