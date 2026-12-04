@@ -306,6 +306,12 @@ unparsed "then after a dot" 'x.then'
 unparsed "else in a has-attribute path" 'x ? else'
 unparsed "rec as an inherited name" '{ inherit rec; }'
 unparsed "inherit in an attribute path" '{ a.inherit = 1; }'
+# A dynamic key at the top of a let is refused at the let once the body
+# parses, so a syntax error in the body comes first.  Each ${ is Nix's.
+# shellcheck disable=SC2016
+unparsed "a dynamic key in a let" 'let ${"a" + ""} = 1; in a'
+# shellcheck disable=SC2016
+unparsed "a let's body, before its dynamic key" 'let ${"a" + ""} = 1; in ('
 echo
 
 echo "== what a float and a function print as =="
