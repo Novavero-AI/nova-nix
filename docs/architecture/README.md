@@ -145,7 +145,8 @@ the helper is built and tested in CI.
 
 nova-nix also [builds its own toolchain](windows-bootstrap.md) on
 Windows, in the manner of nixpkgs' minimal bootstrap: from stage0-pe32's
-1,623-byte seed, through GNU Mes and TinyCC, to GCC with C++, each rung
+1,623-byte seed, through GNU Mes, TinyCC and GCC 4.6.4, 10 and 16, to a
+native x86_64 GCC, each rung
 an ordinary derivation. CI checks with `nova-nix trust` that the seed is
 the only downloaded program a build in the stdenv's closure runs as its
 builder.

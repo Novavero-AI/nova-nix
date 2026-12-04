@@ -26,7 +26,7 @@
     <!-- The service -->
     <rect class="process" x="60" y="20" width="340" height="60" rx="6"/>
     <text class="title" x="76" y="45">the service (designed)</text>
-    <text class="muted" x="76" y="67">as NT SERVICE\nova-nix (#633)</text>
+    <text class="muted" x="76" y="67">as NT SERVICE\nova-nix</text>
 
     <path class="main" d="M100,80 L100,138" marker-end="url(#mainarrow)"/>
     <text class="muted" x="112" y="104">logs the slot on and starts</text>

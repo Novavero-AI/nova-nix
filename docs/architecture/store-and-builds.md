@@ -183,8 +183,8 @@ A failure or an interrupt before registration removes what the builder
 wrote, and the build directory is removed however the build ends.
 
 `builtin:fetchurl`, `builtin:unpack` and `builtin:buildenv` run in
-nova-nix's own process; the first two do not yet run in the sandbox, as
-upstream runs its builtins. Any other builder is a program, spawned with:
+nova-nix's own process, none of them in the sandbox, where upstream runs
+its builtins. Any other builder is a program, spawned with:
 
 - the derivation's environment, its store paths rewritten to the store's
   real directory where that is not `/nix/store`, and its output
@@ -343,7 +343,7 @@ collects on its own yet.
 ## Profiles, develop and the daemon
 
 Profiles and `develop` are built on the store and builder above, and the
-daemon is to serve them to users who cannot write the store.
+daemon serves the store to users who cannot write it.
 
 - **Profiles.** `profile add`, `profile remove` and `profile list` keep a
   profile of generations, and `profile rollback` switches it back to an

@@ -17,8 +17,8 @@ and `nova-nix build` take the place of `nix-instantiate --eval` and
   built, checked against the cache's signature.
 - **Native on Windows.** It runs with no WSL or existing Nix installation, and
   [`pkgs/windows`] builds a toolchain from source: from [stage0-pe32]'s seed,
-  through GNU Mes and TinyCC, to GCC with C++, on x64 Windows and, under its
-  x86 emulation, on ARM64 Windows.
+  through GNU Mes, TinyCC and GCC 4.6.4, 10 and 16, to the native x86_64 GCC
+  its stdenv wraps, on x64 Windows and, under emulation, on ARM64 Windows.
 - **Rebuild checks.** `build --check` builds a derivation again and compares
   the result with the store's, as `nix-build --check` does.
 - **Closure reports.** `trust` lists the fixed-output derivations a closure
@@ -71,9 +71,11 @@ archive per platform:
 | Linux x86_64 | [`nova-nix-linux-x64.tar.gz`](https://github.com/Novavero-AI/nova-nix/releases/latest/download/nova-nix-linux-x64.tar.gz) |
 
 An archive unpacks to one directory named after it, holding `bin/`,
-`share/nova-nix/`, `pkgs/`, this README and the license files. The executable
-finds the Nix expressions it bundles in `share/nova-nix/` from its own
-location, so keep the directory together and put its `bin/` on `PATH`. `pkgs/`
+`share/nova-nix/`, `pkgs/`, this README and the license files, and on Linux
+`libexec/nova-nix/`, which holds the shell a sandboxed build runs as
+`/bin/sh`. The executable finds the Nix expressions it bundles in
+`share/nova-nix/` from its own location, so keep the directory together and
+put its `bin/` on `PATH`. `pkgs/`
 holds the Windows package recipes. `SHA256SUMS`, attached to the same release,
 lists each archive's checksum.
 
@@ -146,34 +148,22 @@ too.
 Give nova-nix a store of its own. It does not read upstream Nix's database or
 roots, so in a store upstream Nix also manages, `nova-nix store gc` would
 delete upstream's paths, and a build would replace the upstream paths it builds
-or downloads. `build`, `store gc` and `store delete` refuse such a store.
-`eval` computes the paths of `builtins.toFile` and `builtins.path` without
-writing them, as `nix-instantiate --eval` does, so it refuses such a store only
-once a fetcher writes to it, or anything does under `--read-write-mode`.
-`trust` evaluates the same way, and refuses such a store once a fetcher writes
-to it or it fetches a fixed-output input. Where upstream Nix is installed, give
-nova-nix another directory with `--store`. A build in a store other than
+or downloads. A command that opens such a store itself refuses it before
+writing to it, and the [command-line reference](https://novavero.ai/docs/nova-nix/cli)
+says when each command does. Where upstream Nix is installed, give nova-nix
+another directory with `--store`. A build in a store other than
 `/nix/store` or `C:\nix\store` writes that store's directory into its output,
 so the output differs from upstream's at the same store path.
 
 A `nova-nix` command opens the store itself where its process can write it, and
 otherwise goes through a daemon, nova-nix's or upstream's, when one is there;
 `--store` chooses, and `nova-nix --help` says how. `nova-nix daemon` serves the
-store to other users' clients over a Unix socket, as `nix daemon` does, or on
-Windows over the named pipe `\\.\pipe\nova-nix-daemon`, in upstream Nix's protocol, naming every
-path under `/nix/store` wherever the store's files are: it answers their
-queries of the store, keeps their roots, adds the derivations, sources and
-paths that clients of protocol 1.25 or later send, and builds and substitutes
-what the store's derivations name. A path that a client it does not trust
-copies in must be content-addressed or signed by a trusted key, one in
-`trusted-public-keys` or the public key of one in `secret-key-files`, unless
-`require-sigs` is off. `trusted-public-keys` is empty unless nix.conf sets it,
-where upstream's default holds the key of cache.nixos.org. On Windows the
-daemon knows a client by its account, so `trusted-users` and `allowed-users`
-name accounts as Windows does, `NAME` for an account of the machine,
-`DOMAIN\NAME` for another, a group as `@NAME`, or any of them by its SID, which
-an account whose name holds a space needs; `trusted-users` defaults there to
-the machine's administrators.
+store to other users' clients in upstream Nix's protocol, over a Unix socket as
+`nix daemon` does, or on Windows over the named pipe `\\.\pipe\nova-nix-daemon`.
+The [command-line reference](https://novavero.ai/docs/nova-nix/cli) says which
+clients it admits and trusts, and what it adds, builds and substitutes for them.
+`trusted-public-keys` is empty unless nix.conf sets it, where upstream's default
+holds the key of cache.nixos.org.
 
 **Windows.** The store is `C:\nix\store`. The installer creates `C:\nix` so
 that only you, SYSTEM and Administrators can change it, and nova-nix creates a
@@ -296,7 +286,7 @@ Set-Location "$env:LOCALAPPDATA\Programs\nova-nix-windows-x64"
 ```console
 > nova-nix build pkgs\windows\hello.nix --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
   [subst]  hello
-C:\nix\store\619avwnw9v8rxznkfjqywzf424z5952b-hello
+C:\nix\store\3w227dnigkhxgi8rsp30mszp927s35fr-hello
 > .\result\bin\hello.exe
 Hello, world!
 ```
@@ -384,6 +374,8 @@ list or set.
   every command, flag and `nix.conf` setting.
 - [Hackage](https://hackage.haskell.org/package/nova-nix): nova-nix as a
   Haskell library.
+- [Architecture](https://novavero.ai/docs/nova-nix/architecture/): how the
+  evaluator, the store, the builder and the Windows port work together.
 - [CHANGELOG.md]: what each release changed, and where nova-nix's behavior
   differs from upstream's.
 - [`drvpath-cases.txt`], [`eval-cases.sh`] and [`parity.yml`]: what CI checks

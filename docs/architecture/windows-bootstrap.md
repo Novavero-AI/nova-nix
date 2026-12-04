@@ -466,7 +466,7 @@ job.
 
 ## How CI runs the ladder
 
-[`ladder.yml`][ladder] builds one Windows leg as a chain of ten jobs,
+[`ladder.yml`][ladder] builds one Windows leg as a chain of eleven jobs,
 one for each list in `rungs.nix`. Each builds its stage's rungs with
 `nova-nix build`, runs its checks and the audit, and hands its store to
 the next job. The test suite checks each list against the builds its

@@ -6,8 +6,8 @@ welcome.
 ## Ground rules
 
 - One change per pull request.
-- CI runs `cabal build --enable-tests --ghc-options="-Werror"`, then
-  `cabal test`. Run both before you push.
+- Run `cabal build --enable-tests --ghc-options="-Werror"`, then
+  `cabal test`, before you push. CI runs the same build and test suite.
 - A draft pull request runs no CI until it is marked ready for review.
 - Format with ormolu 0.9.0.0 and lint with hlint 3.10.
 - Source and docs files are ASCII only.

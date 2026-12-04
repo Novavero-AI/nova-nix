@@ -325,9 +325,9 @@ methods, which `EvalIO` carries out against the session's store
 - `builtins.path` and `builtins.filterSource` add a tree by its NAR hash,
   and `builtins.path` with `recursive = false` adds a single file by the
   hash of its bytes.
-- The fetchers download into the store, at the path their hash fixes,
-  through the programs the README's [Status](../../README.md#status)
-  section names.
+- The fetchers download into the store, at the path their hash fixes.
+  `builtins.fetchurl` and `builtins.fetchTarball` download and unpack in
+  nova-nix's own process, and `builtins.fetchGit` runs `git` from `PATH`.
 - `derivationStrict` reads a `.drv` it did not evaluate from the store.
 
 A session's store is one of two kinds. `eval` runs a read-only one by
@@ -337,9 +337,10 @@ evaluation makes without writing them, and writes and registers at once
 only what a fetcher fetched. It refuses every substitution, so an import
 from derivation there builds an output that may not be substituted and
 fails on any other that is not valid yet, as upstream's read-only
-evaluation does. `build`, `eval` with `--read-write-mode` or `--aterm`,
-and `profile add` run a read-write one: what evaluation makes is written
-or recorded, and the store adds all of it, references first, before any
+evaluation does. `build`, `develop`, `print-dev-env`, `eval` with
+`--read-write-mode` or `--aterm`, and `profile add` run a read-write one:
+what evaluation makes is written or recorded, and the store adds all of it,
+references first, before any
 realisation and once evaluation ends ([`soAddEvalObjects`][ops]).
 
 [cli]: https://novavero.ai/docs/nova-nix/cli
