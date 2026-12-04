@@ -8,6 +8,12 @@ module Test.Archive
     testTarSink,
     testArchiveProperties,
     testFetchTarballIO,
+    archiveOf,
+    directory,
+    executable,
+    file,
+    hardLink,
+    narEntryOf,
   )
 where
 

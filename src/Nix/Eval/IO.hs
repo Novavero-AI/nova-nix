@@ -89,6 +89,7 @@ import GHC.IO.Exception (ioe_errno)
 import Nix.Builtins (builtinEnv, builtinEnvWithScope, parseNixPath, rootScopeNames)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.ErrorText (errorPrefix, traceMarker)
 import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath)
 import Nix.Eval.Arena (arenaDestroy, arenaInit)
 import Nix.Eval.AttrPath (selectAttrPath)
@@ -186,14 +187,10 @@ renderEvalFailure (EvalFailure trace msg) =
   where
     shown = filter (not . T.null) trace
     report = foldMap traceLine shown <> (if null trace then "" else "\n" <> errorPrefix) <> msg
-    traceLine line = "\n\x2026 " <> line <> "\n"
+    traceLine line = "\n" <> traceMarker <> line <> "\n"
     indentLine prefix line = chomp (prefix <> line)
     continuation = T.replicate (T.length errorPrefix) " "
     chomp = T.dropWhileEnd (`elem` [' ', '\n', '\r', '\t'])
-
--- | What upstream prints before an error's message.
-errorPrefix :: Text
-errorPrefix = "error: "
 
 -- ---------------------------------------------------------------------------
 -- State
