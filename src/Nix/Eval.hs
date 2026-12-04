@@ -5311,15 +5311,16 @@ newHashAllowEmpty expected original
         pure (algo, zero)
   | otherwise = either throwEvalError pure (parseAnyHash expected original)
 
--- | Require a string attribute from an attrset.
+-- | Require a string attribute from an attrset, read as upstream's
+-- @forceStringNoCtx@ reads it ('structuredStringValue'): a string, never
+-- a value coerced to one, and one with no context, under upstream's line
+-- naming the attribute.
 requireStrAttr :: (MonadEval m) => Text -> Text -> AttrSet -> m Text
 requireStrAttr ctx key attrs =
   attrSetLookup key attrs >>= \case
-    Just thunk -> do
-      val <- force thunk
-      case val of
-        VStr s _ -> decodedText ("builtins." <> ctx) s
-        _ -> throwEvalError ("builtins." <> ctx <> ": " <> key <> " must be a string")
+    Just thunk ->
+      addErrorTrace ("while evaluating the attribute '" <> key <> "'") $
+        force thunk >>= structuredStringValue RefuseContext >>= decodedText ("builtins." <> ctx)
     Nothing -> throwEvalError ("builtins." <> ctx <> ": missing required attribute '" <> key <> "'")
 
 -- ---------------------------------------------------------------------------
@@ -6089,10 +6090,10 @@ noPathArguments :: PathArguments
 noPathArguments = PathArguments Nothing Nothing Nothing NarIngestion Nothing
 
 -- | One argument of @builtins.path@, read as @prim_path@ reads the one at
--- its key (primops.cc): @name@ as a string with no context, @filter@ as a
--- function, each refused otherwise under upstream's line of context for it,
--- @recursive@ as a Boolean choosing a NAR or a flat copy, and any key it does
--- not take refused with its message.
+-- its key (primops.cc): @name@ and @sha256@ as strings with no context,
+-- @filter@ as a function, each refused otherwise under upstream's line of
+-- context for it, @recursive@ as a Boolean choosing a NAR or a flat copy,
+-- and any key it does not take refused with its message.
 readPathArgument :: (MonadEval m) => PathArguments -> Symbol -> AttrEntry -> m PathArguments
 readPathArgument args name entry = case key of
   "path" -> (\path -> args {paPath = Just path}) <$> (coerceToPathWithContext "builtins.path" =<< force thunk)
@@ -6106,9 +6107,7 @@ readPathArgument args name entry = case key of
     thunk = entryThunk entry
     checked what check value = addErrorTrace ("while evaluating the " <> what <> " passed to builtins.path") (check value)
     nameOf value = decodedText "builtins.path" =<< structuredStringValue RefuseContext value
-    pathPin pinVal = case pinVal of
-      VStr pin _ -> decodeSha256Pin =<< decodedText "builtins.path" pin
-      other -> throwEvalError ("builtins.path: 'sha256' must be a string, got " <> typeName other)
+    pathPin pinVal = decodeSha256Pin =<< decodedText "builtins.path" =<< checked "`sha256` attribute" (structuredStringValue RefuseContext) pinVal
 
 -- | The copy @recursive = false@ makes: the bytes of the file at the
 -- path, its symlinks resolved, at their flat fixed-output path.
