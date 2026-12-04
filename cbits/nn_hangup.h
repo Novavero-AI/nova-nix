@@ -1,7 +1,8 @@
 /* Waiting for a daemon's client to hang up, as upstream's daemon watches
  * each connection while it serves it, so the work for a client that has
  * gone can be stopped.  Windows compiles a stub that fails, because the
- * cabal c-sources entry is unconditional; the daemon does not run there. */
+ * cabal c-sources entry is unconditional; the daemon there serves a named
+ * pipe (Nix.Daemon.Pipe), which does not use this wait. */
 #ifndef NN_HANGUP_H
 #define NN_HANGUP_H
 

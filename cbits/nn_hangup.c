@@ -101,7 +101,7 @@ int nn_wait_hangup(int watch_fd, int notify_fd) {
 
 #else /* _WIN32 */
 
-/* The daemon does not run on Windows. */
+/* The daemon on Windows serves a named pipe, which does not use this wait. */
 int nn_wait_hangup(int watch_fd, int notify_fd) {
   (void)watch_fd;
   (void)notify_fd;
