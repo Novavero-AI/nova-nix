@@ -4006,8 +4006,13 @@ data FetchGitArgs = FetchGitArgs
 fetchGitSupportedAttrs :: [Text]
 fetchGitSupportedAttrs = ["url", "name", "ref", "rev", "submodules", "shallow", "allRefs", "narHash"]
 
+-- | A set is read for its attributes, and any other argument is the URL,
+-- coerced as upstream's @fetchTree@ coerces it (fetchTree.cc): without a
+-- copy, so a path names the repository where it is.
 builtinFetchGit :: (MonadEval m) => NixValue -> m NixValue
-builtinFetchGit (VStr rawUrl _) = do
+builtinFetchGit (VAttrs attrs) = fetchGitAttrs attrs
+builtinFetchGit other = do
+  (rawUrl, _) <- coerceToString False force applyValue coercePathVerbatim other
   url <- decodedText "builtins.fetchGit" rawUrl
   fetchGit
     FetchGitArgs
@@ -4020,7 +4025,10 @@ builtinFetchGit (VStr rawUrl _) = do
         fgaAllRefs = False,
         fgaNarHash = Nothing
       }
-builtinFetchGit (VAttrs attrs) = do
+
+-- | @builtins.fetchGit@ given a set of attributes.
+fetchGitAttrs :: (MonadEval m) => AttrSet -> m NixValue
+fetchGitAttrs attrs = do
   names <- Map.keys <$> attrSetToMap attrs
   case filter (`notElem` fetchGitSupportedAttrs) names of
     (unsupported : _) ->
@@ -4045,8 +4053,6 @@ builtinFetchGit (VAttrs attrs) = do
         fgaAllRefs = allRefs,
         fgaNarHash = narHash
       }
-builtinFetchGit other =
-  throwEvalError ("builtins.fetchGit: expected a string or set, got " <> typeName other)
 
 -- | Fetch one revision into the store; returns upstream's @fetchGit@
 -- attrset (@outPath@, @rev@, @shortRev@, @revCount@, @submodules@,

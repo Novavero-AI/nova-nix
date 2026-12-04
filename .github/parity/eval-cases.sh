@@ -706,6 +706,7 @@ withNovaStore checkValue "what fetchTarball returns" "$fetchedTarball"
 withNovaStore checkValue "the type of what fetchTarball returns" "builtins.typeOf ($fetchedTarball)"
 withNovaStore checkValue "fetchGit's outPath" "$fetchedRepo"
 withNovaStore checkValue "the type of fetchGit's outPath" "builtins.typeOf $fetchedRepo"
+withNovaStore checkValue "fetchGit of a path, the repository it names" "(builtins.fetchGit ./repo).outPath"
 echo
 
 echo "== tarballs unpacked as upstream unpacks them =="

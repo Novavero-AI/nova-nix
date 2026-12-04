@@ -7584,7 +7584,20 @@ testFetchGitPins = do
   _ <- fixtureGit repoDir ["checkout", "-q", T.unpack baseBranch]
   results <-
     sequence
-      [ runTestM "an unsupported fetchGit attribute is refused" $ do
+      [ -- A path is coerced to its string without a copy (fetchTree in
+        -- fetchTree.cc), so it fetches the repository a string naming it
+        -- fetches.
+        runTestM "fetchGit takes a path as its URL" $ do
+          byPath <- evalNixIOStore (StoreDir tmpStore) tmpBase "(builtins.fetchGit ./nova-nix-test-pins-repo).outPath"
+          byString <- evalHere ("(builtins.fetchGit \"" <> urlText <> "\").outPath")
+          let fetched = \case
+                Right (VStr s _) -> Right s
+                Right other -> Left (T.pack (show other))
+                Left err -> Left err
+          pure $
+            either (Fail . ("the fetch by path failed: " <>)) (const Pass) (fetched byPath)
+              `andThen` assertEqual "outPath" (fetched byString) (fetched byPath),
+        runTestM "an unsupported fetchGit attribute is refused" $ do
           outcome <- fetchWith "bogus = 1; "
           pure $ case outcome of
             Left err
