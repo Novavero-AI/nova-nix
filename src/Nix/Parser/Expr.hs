@@ -393,9 +393,6 @@ parseAtom = do
   case tok of
     TokInt n -> advance >> pure (ELit (NixInt n))
     TokFloat d -> advance >> pure (ELit (NixFloat d))
-    TokTrue -> advance >> pure (ELit (NixBool True))
-    TokFalse -> advance >> pure (ELit (NixBool False))
-    TokNull -> advance >> pure (ELit NixNull)
     TokUri u -> advance >> pure (ELit (NixUri u))
     TokPath p -> advance >> pure (ELit (NixPath p))
     TokPathInterpStart headPiece -> advance >> EPathStr headPiece <$> parsePathParts
@@ -698,7 +695,6 @@ parseInheritNames = go []
       let inherited name = recordName name >> go (InheritedName pos name : acc)
       case tok of
         TokIdent name -> advance >> inherited name
-        _ | Just name <- identifierKeywordText tok -> advance >> inherited name
         _
           | startsStringAttr tok -> do
               key <- parseStringAttr
@@ -738,7 +734,6 @@ parseAttrKey = do
   tok <- peek
   key <- case tok of
     TokIdent name -> StaticKey name <$ advance
-    _ | Just name <- identifierKeywordText tok -> StaticKey name <$ advance
     _ -> parseStringAttr
   key <$ noteStatic key
   where
@@ -813,19 +808,6 @@ failAt (SrcPos origin line col) message =
         peMessage = message
       }
 
--- | The name of a token this lexer reads as a keyword and upstream's as
--- an identifier (its @ID@ rule in lexer.l): @true@, @false@ and @null@, which
--- upstream binds as names in its base environment.  An attribute name is an
--- identifier, @or@ among them here, or one of these, as upstream's @attr@
--- rule takes an @ID@ or @or@ (parser.y); every other keyword is upstream's
--- own token (lexer.l's keyword rules) and no attribute name, so an attribute
--- named like one is written as a string, @{ \"if\" = 1; }@.
-identifierKeywordText :: Token -> Maybe Text
-identifierKeywordText TokTrue = Just "true"
-identifierKeywordText TokFalse = Just "false"
-identifierKeywordText TokNull = Just "null"
-identifierKeywordText _ = Nothing
-
 -- | A dynamic key at the top of a let is refused at the let once the body
 -- has parsed, as upstream's rule refuses it (parser.y), so a syntax error
 -- in the body is the one reported.  A dynamic key below the top,
@@ -890,9 +872,6 @@ canStartAtom :: Token -> Bool
 canStartAtom (TokIdent _) = True
 canStartAtom (TokInt _) = True
 canStartAtom (TokFloat _) = True
-canStartAtom TokTrue = True
-canStartAtom TokFalse = True
-canStartAtom TokNull = True
 canStartAtom (TokUri _) = True
 canStartAtom (TokPath _) = True
 canStartAtom (TokPathInterpStart _) = True
