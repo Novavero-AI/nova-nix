@@ -55,7 +55,7 @@ import Nix.Eval.CPrimop (cprimopAppNew)
 import Nix.Eval.CStats (SiteCounts (..))
 import Nix.Eval.CStatus (CStatusError (..), arenaLive)
 import Nix.Eval.CStr (cstrNew)
-import Nix.Eval.CThunk (cthunkBool, cthunkGetBool, cthunkGetInt, cthunkMarkBlackhole, cthunkNewBc, cthunkNewComputedInt, cthunkNull, cthunkPayload, cthunkPrimop, cthunkSetComputedInt, cthunkSetComputedNull, cthunkState, cthunkValueTag)
+import Nix.Eval.CThunk (cthunkBool, cthunkGetBool, cthunkGetInt, cthunkMarkBlackhole, cthunkMarkPending, cthunkNewBc, cthunkNewBlackhole, cthunkNewComputedInt, cthunkNull, cthunkPayload, cthunkPendingForm, cthunkPrimop, cthunkSetComputedInt, cthunkSetComputedNull, cthunkState, cthunkValueTag)
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, compileFormalsToEval, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, reassembleInt64)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..), LambdaName (..))
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, newPosRecorder, noPos, printPos, recordPos)
@@ -742,6 +742,16 @@ testCThunk = do
               then Pass
               else Fail ("stored=" <> T.pack (show stored) <> " new=" <> T.pack (show newVal) <> " state=" <> T.pack (show state))
           ),
+      -- A cell made BLACKHOLE to be filled has nothing to run, so nothing
+      -- puts it back to PENDING, and a setter fills it.
+      runTestM "a cell made BLACKHOLE has nothing to run, and only a setter takes it on" $ do
+        ptr <- cthunkNewBlackhole
+        made <- (,) <$> cthunkState ptr <*> cthunkPendingForm ptr
+        restored <- cthunkMarkPending ptr
+        marked <- cthunkMarkBlackhole ptr
+        stored <- cthunkSetComputedInt ptr 9
+        filled <- (,) <$> cthunkState ptr <*> cthunkGetInt ptr
+        pure (assertEqual "made, refused, filled" ((2, 3), False, False, True, (1, 9)) (made, restored, marked, stored, filled)),
       -- set_computed accepts PENDING (direct memoization, no blackhole step)
       runTestM "set_computed stores into a pending thunk" $ do
         ptr <- cthunkNewBc 0 pendingEnv
