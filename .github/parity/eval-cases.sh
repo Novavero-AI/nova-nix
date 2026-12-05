@@ -483,6 +483,19 @@ echo "== what partition forces =="
 refused "partition forces each element" 'builtins.partition (x: true) [ (throw "element") ]'
 echo
 
+echo "== what a list builtin refuses =="
+# A negative genList length, in the same words at every release; an empty
+# head or tail and an index out of bounds name the builtin from 2.26.0
+# (primops.cc).  Some releases report these at a position, so the message
+# line is the one compared.
+refusedAtPosition "genList of a negative length" 'builtins.genList (x: x) (-1)'
+if upstreamAtLeast 2.26.0; then
+  refusedAtPosition "head of an empty list" 'builtins.head [ ]'
+  refusedAtPosition "tail of an empty list" 'builtins.tail [ ]'
+  refusedAtPosition "elemAt past the end" 'builtins.elemAt [ 1 ] 5'
+fi
+echo
+
 echo "== what a call, a select and abort refuse =="
 refusedAtPosition "a missing argument is reported before an unexpected one" '({ a }: a) { b = 1; }' "from call site"
 refusedAtPosition "a missing argument names an anonymous function" '({ a }: a) { }' "from call site"

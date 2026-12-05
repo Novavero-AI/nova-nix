@@ -1797,37 +1797,36 @@ builtinLength :: (MonadEval m) => NixValue -> m NixValue
 builtinLength (VList cl) = VInt . fromIntegral <$> clistLen cl
 builtinLength other = expectedFailure "a list" other
 
--- | 2.24.9's @prim_head@ is its @elemAt@ at index 0, so an empty list
--- fails as an index past the end does.  From 2.26.0 upstream says
--- @'builtins.head' called on an empty list@ instead.
+-- | An empty list is refused as upstream's @prim_head@ refuses it from
+-- 2.26.0 (primops.cc).
 builtinHead :: (MonadEval m) => NixValue -> m NixValue
-builtinHead (VList cl) = listElemAt cl 0
+builtinHead (VList cl) =
+  clistIndex cl 0 >>= maybe (throwEvalError "'builtins.head' called on an empty list") (force . Thunk)
 builtinHead other = expectedFailure "a list" other
 
 -- | The result shares the argument's C array where upstream's
 -- @prim_tail@ copies the elements after the first: a copy costs time and
 -- arena memory in the list's length on every call, and sharing cannot be
--- observed because a list is never written after construction.  The
--- empty-list message is 2.24.9's; from 2.26.0 upstream says
--- @'builtins.tail' called on an empty list@.
+-- observed because a list is never written after construction.  An empty
+-- list is refused as upstream refuses it from 2.26.0.
 builtinTail :: (MonadEval m) => NixValue -> m NixValue
 builtinTail (VList cl) = do
   len <- clistLen cl
   if len == 0
-    then throwEvalError "'tail' called on an empty list"
+    then throwEvalError "'builtins.tail' called on an empty list"
     else VList <$> clistDrop 1 cl
 builtinTail other = expectedFailure "a list" other
 
--- | The element at an index, failing as the @elemAt@ helper behind
--- @prim_elemAt@ and @prim_head@ does (primops.cc at 2.24.9).  That helper
--- takes the index as a C @int@, so an index past 32 bits wraps there
--- before its bounds check; the whole index is checked here, as 2.33.2
--- checks it.  2.26.0 replaced the message with
--- @'builtins.elemAt' called with index N on a list of size M@.
+-- | The element at an index, failing as upstream's @prim_elemAt@ fails
+-- from 2.26.0 (primops.cc), naming the index and the list's size.  The
+-- whole index is checked, as 2.30.0 and later check it.
 listElemAt :: (MonadEval m) => CList -> Int64 -> m NixValue
 listElemAt cl idx =
-  clistIndex cl (fromIntegral idx)
-    >>= maybe (throwEvalError ("list index " <> T.pack (show idx) <> " is out of bounds")) (force . Thunk)
+  clistIndex cl (fromIntegral idx) >>= maybe outOfBounds (force . Thunk)
+  where
+    outOfBounds = do
+      size <- clistLen cl
+      throwEvalError ("'builtins.elemAt' called with index " <> T.pack (show idx) <> " on a list of size " <> T.pack (show size))
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - string (arity 1)
@@ -2110,10 +2109,11 @@ filterThunks predFn (thunk : rest) = do
     other -> expectedFailure "a Boolean" other
 
 -- | @prim_genList@ forces the length, then the function, even for a
--- length of zero (primops.cc at 2.24.9).
+-- length of zero (primops.cc), and refuses a negative length with its
+-- message.
 builtinGenList :: (MonadEval m) => BuiltinArg -> NixValue -> m NixValue
 builtinGenList funcArg (VInt n)
-  | n < 0 = throwEvalError "builtins.genList: length must be non-negative"
+  | n < 0 = throwEvalError ("cannot create list of size " <> T.pack (show n))
   | otherwise = do
       _ <- forceFunctionArg funcArg
       -- Lazy: each element is a deferred @f i@, forced only on demand.
