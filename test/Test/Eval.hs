@@ -4486,7 +4486,7 @@ testOutputHashMode = do
       fails "a mode is read with no outputHash" (drv "outputHashMode = \"foo\";" <> ".drvPath") (invalid "foo"),
       fails "a null mode coerces to the empty one, which is refused" (drv "outputHashMode = null;" <> ".drvPath") (invalid ""),
       fails "a structured unknown mode is refused" (drv "__structuredAttrs = true; outputHashMode = \"foo\";" <> ".drvPath") (invalid "foo"),
-      fails "text needs dynamic-derivations" (drv "outputHashMode = \"text\";" <> ".drvPath") (disabled "dynamic-derivations"),
+      fails "text needs dynamic-derivations, naming the derivation" (drv "outputHashMode = \"text\";" <> ".drvPath") "experimental Nix feature 'dynamic-derivations' is disabled (text-hashed derivation 't', outputHashMode = \"text\"); add '--extra-experimental-features dynamic-derivations' to enable it",
       fails "git needs git-hashing" (drv "outputHashMode = \"git\";" <> ".drvPath") (disabled "git-hashing"),
       fails
         "the mode is refused before the builder is checked"
