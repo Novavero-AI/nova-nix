@@ -6208,15 +6208,15 @@ readPathArgument args name entry = case key of
 -- path, its symlinks resolved, at their flat fixed-output path.
 -- Upstream's addPath hands fetchToStore the resolved path
 -- (primops.cc), and a flat dump reads the file and calls no filter
--- (@dumpPath@ in file-content-address.cc).  That read fails on a directory
--- with EISDIR (@PosixSourceAccessor::readFile@ in posix-source-accessor.cc
--- at 2.24.9), and this copy refuses one with the message that read gives.
+-- (@dumpPath@ in file-content-address.cc).  That read refuses a directory
+-- (@PosixDirectorySourceAccessor::readFile@ in posix-source-accessor.cc
+-- at 2.36.0), and this copy refuses one with the message that read gives.
 flatFileCopy :: (MonadEval m) => Text -> Text -> Maybe BS.ByteString -> Text -> m Text
 flatFileCopy rawPath name pin mismatch = do
   resolved <- resolveSymlinks rawPath
   fileType <- getFileType resolved
   when (fileType == "directory") $
-    throwEvalError ("reading from file '" <> resolved <> "': Is a directory")
+    throwEvalError ("file '" <> resolved <> "' is not a regular file")
   bytes <- readFileBytes resolved
   case pin of
     Just expected | expected /= sha256Digest bytes -> throwEvalError mismatch

@@ -174,7 +174,7 @@ import qualified Data.Time.Clock as Clock
 import Data.Void (absurd)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
-import Foreign.C.Error (Errno (..), eACCES, eISDIR, eNOENT, eNOTDIR)
+import Foreign.C.Error (Errno (..), eACCES, eISDIR, eLOOP, eNOENT, eNOTDIR)
 import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
@@ -4732,7 +4732,7 @@ testPathMethodIO = do
       -- A message names the path as a path value, slash-spelled on Windows too.
       named name = T.replace "\\" "/" (T.pack (dir </> name))
       mismatch = "store path mismatch in (possibly filtered) path added from '" <> named "f.txt" <> "'"
-      directory = "reading from file '" <> named "d" <> "': Is a directory"
+      directory = "file '" <> named "d" <> "' is not a regular file"
       unsupported name = "unsupported argument '" <> name <> "' to 'builtins.path'"
       storePathText = either (fail . show) (pure . storePathToText defaultStoreDir)
   flatPath <- storePathText (makeFixedOutputPath "f.txt" "sha256" FlatIngestion flatDigest)
@@ -5125,8 +5125,9 @@ testInterpolatedSymlinkBody = do
   Dir.removePathForcibly dir
   pure results
 
--- | A failed source-path access reworded as upstream's PosixSourceAccessor
--- words it (2.24.9), from IOExceptions shaped as GHC raises them.
+-- | A failed source-path access reworded as upstream's
+-- PosixDirectorySourceAccessor words it (2.36.0), from IOExceptions shaped
+-- as GHC raises them.
 testSourceErrorMessage :: IO [Bool]
 testSourceErrorMessage = do
   putStrLn "eval/source-error-message"
@@ -5136,6 +5137,7 @@ testSourceErrorMessage = do
       notDirectory = errnoFailure InappropriateType eNOTDIR "Not a directory"
       denied = errnoFailure PermissionDenied eACCES "Permission denied"
       isDirectory = errnoFailure InappropriateType eISDIR "Is a directory"
+      loop = errnoFailure OtherError eLOOP "Too many levels of symbolic links"
       -- GHC's openFile refuses a directory itself, with no errno.
       ghcDirectory = IOError Nothing InappropriateType "openFile" "is a directory" Nothing (Just "/d/dir")
       says label access path err expected =
@@ -5144,11 +5146,15 @@ testSourceErrorMessage = do
     [ says "a stat of an absent path" StatPath "/d/nope" absent "path '/d/nope' does not exist",
       says "a stat through a file is absent too" StatPath "/d/file/x" notDirectory "path '/d/file/x' does not exist",
       says "a stat refused otherwise names the stat" StatPath "/d/x" denied "getting status of '/d/x': Permission denied",
-      says "opening an absent file" ReadFile "/d/nope" absent "opening file '/d/nope': No such file or directory",
-      says "opening a file refused" ReadFile "/d/x" denied "opening file '/d/x': Permission denied",
-      says "reading a directory as a file" ReadFile "/d/dir" isDirectory "reading from file '/d/dir': Is a directory",
-      says "GHC's own directory refusal reads as upstream's" ReadFile "/d/dir" ghcDirectory "reading from file '/d/dir': Is a directory",
-      says "listing a file" ReadDirectory "/d/file" notDirectory "reading directory /d/file: Not a directory"
+      says "opening an absent file" ReadFile "/d/nope" absent "path '/d/nope' does not exist",
+      says "opening a file refused" ReadFile "/d/x" denied "opening '/d/x': Permission denied",
+      says "reading a directory as a file" ReadFile "/d/dir" isDirectory "file '/d/dir' is not a regular file",
+      says "GHC's own directory refusal reads as upstream's" ReadFile "/d/dir" ghcDirectory "file '/d/dir' is not a regular file",
+      says "reading through a symlink loop" ReadFile "/d/loop" loop "infinite symlink recursion in path '/d/loop'",
+      says "listing through a symlink loop" ReadDirectory "/d/loop" loop "infinite symlink recursion in path '/d/loop'",
+      says "listing an absent directory" ReadDirectory "/d/nope" absent "path '/d/nope' does not exist",
+      says "listing a file" ReadDirectory "/d/file" notDirectory "'/d/file' is not a directory",
+      says "listing a directory refused" ReadDirectory "/d/x" denied "opening directory '/d/x': Permission denied"
     ]
 
 -- | The same failures through the IO evaluator, against a real tree.
@@ -5188,21 +5194,22 @@ testSourceReadErrorsBody = do
       fails label source expected = runTestM label (assertEvalErrorIO dir label source expected)
   results <-
     sequence
-      [ fails "readFile of an absent file" ("builtins.readFile (" <> at "nope" <> ")") ("opening file '" <> resolved <> "/nope': No such file or directory"),
-        fails "hashFile of an absent file" ("builtins.hashFile \"sha256\" (" <> at "nope" <> ")") ("opening file '" <> resolved <> "/nope': No such file or directory"),
-        fails "readFile through a file" ("builtins.readFile (" <> at "file/x" <> ")") ("opening file '" <> resolved <> "/file/x': Not a directory"),
-        fails "readFile of a directory" ("builtins.readFile (" <> at "sub" <> ")") ("reading from file '" <> resolved <> "/sub': Is a directory"),
-        fails "readDir of an absent directory" ("builtins.readDir (" <> at "nope" <> ")") ("reading directory " <> resolved <> "/nope: No such file or directory"),
-        fails "readDir of a file" ("builtins.readDir (" <> at "file" <> ")") ("reading directory " <> resolved <> "/file: Not a directory"),
+      [ fails "readFile of an absent file" ("builtins.readFile (" <> at "nope" <> ")") ("path '" <> resolved <> "/nope' does not exist"),
+        fails "hashFile of an absent file" ("builtins.hashFile \"sha256\" (" <> at "nope" <> ")") ("path '" <> resolved <> "/nope' does not exist"),
+        fails "readFile through a file" ("builtins.readFile (" <> at "file/x" <> ")") ("path '" <> resolved <> "/file/x' does not exist"),
+        fails "readFile of a directory" ("builtins.readFile (" <> at "sub" <> ")") ("file '" <> resolved <> "/sub' is not a regular file"),
+        fails "readDir of an absent directory" ("builtins.readDir (" <> at "nope" <> ")") ("path '" <> resolved <> "/nope' does not exist"),
+        fails "readDir of a file" ("builtins.readDir (" <> at "file" <> ")") ("'" <> resolved <> "/file' is not a directory"),
+        fails "readDir through a file" ("builtins.readDir (" <> at "file/x" <> ")") ("path '" <> resolved <> "/file/x' does not exist"),
         fails "readFileType of an absent path" ("builtins.readFileType (" <> at "nope" <> ")") ("path '" <> given <> "/nope' does not exist"),
         fails "interpolating an absent path" ("\"${" <> at "nope" <> "}\"") ("path '" <> resolved <> "/nope' does not exist"),
         fails "builtins.path of an absent path" ("builtins.path { path = " <> at "nope" <> "; }") ("path '" <> resolved <> "/nope' does not exist"),
         fails "importing an absent path" ("import (" <> at "nope" <> ")") ("path '" <> resolved <> "/nope' does not exist"),
-        fails "importing a directory without default.nix" ("import (" <> at "sub" <> ")") ("opening file '" <> resolved <> "/sub/default.nix': No such file or directory"),
+        fails "importing a directory without default.nix" ("import (" <> at "sub" <> ")") ("path '" <> resolved <> "/sub/default.nix' does not exist"),
         -- Through a symlinked directory a read names the resolved path, as
         -- realisePath resolves it, and readFileType refuses the link.
-        fails "readFile through a link names the resolved path" ("builtins.readFile (" <> at "link/nope" <> ")") ("opening file '" <> resolved <> "/real/nope': No such file or directory"),
-        fails "readDir through a link names the resolved path" ("builtins.readDir (" <> at "link/nope" <> ")") ("reading directory " <> resolved <> "/real/nope: No such file or directory"),
+        fails "readFile through a link names the resolved path" ("builtins.readFile (" <> at "link/nope" <> ")") ("path '" <> resolved <> "/real/nope' does not exist"),
+        fails "readDir through a link names the resolved path" ("builtins.readDir (" <> at "link/nope" <> ")") ("path '" <> resolved <> "/real/nope' does not exist"),
         fails "import through a link names the resolved path" ("import (" <> at "link/nope" <> ")") ("path '" <> resolved <> "/real/nope' does not exist"),
         fails "readFileType through a link refuses the link" ("builtins.readFileType (" <> at "link/nope" <> ")") ("path '" <> given <> "/link' is a symlink"),
         -- The walk refuses an entry of a type a NAR cannot hold in

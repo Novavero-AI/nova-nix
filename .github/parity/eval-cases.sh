@@ -361,8 +361,10 @@ check "a file, flat" 'builtins.path { path = ./data.txt; recursive = false; }'
 check "a directory, by its NAR" 'builtins.path { path = ./sub; }'
 check "a directory, filtered" 'builtins.path { path = ./sub; filter = p: t: baseNameOf p != "useq.nix"; }'
 check "a toFile result" 'builtins.toFile "parity-text" "some text\n"'
-# 2.34.0 refuses a directory through another read, in other words.
-if ! upstreamAtLeast 2.34.0; then
+# The directory accessor refuses a directory read as a file from 2.35.0
+# (PosixDirectorySourceAccessor::readFile); 2.34.9 and 2.24.9 word it
+# otherwise.
+if upstreamAtLeast 2.35.0; then
   refused "a directory, flat" 'builtins.path { path = ./sub; recursive = false; }'
 fi
 # An attribute fromJSON makes has no position, so the refusal is the last
@@ -371,6 +373,19 @@ fi
 if upstreamAtLeast 2.26.0; then
   refused "an argument it does not take" 'builtins.path ({ path = ./data.txt; } // builtins.fromJSON "{\"foo\": 1}")'
   refused "a missing path" 'builtins.path { name = "x"; }'
+fi
+echo
+
+echo "== how a read of a source path fails =="
+# PosixDirectorySourceAccessor's words (posix-source-accessor.cc): an absent
+# path from 2.34.0, the rest from 2.35.0.
+if upstreamAtLeast 2.34.0; then
+  refused "readFile of an absent file" 'builtins.readFile ./absent'
+  refused "readDir of an absent directory" 'builtins.readDir ./absent'
+fi
+if upstreamAtLeast 2.35.0; then
+  refused "readFile of a directory" 'builtins.readFile ./sub'
+  refused "readDir of a file" 'builtins.readDir ./data.txt'
 fi
 echo
 
