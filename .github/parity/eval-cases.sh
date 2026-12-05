@@ -734,6 +734,9 @@ fi
 refusedAtPosition "groupBy in the order its function names the groups" '({ }: null) (builtins.groupBy (x: x) [ "zb" "za" ])' "from call site"
 refusedAtPosition "fromJSON in document order" '({ }: null) (builtins.fromJSON "{\"zb\": 1, \"za\": 2}")' "from call site"
 refusedAtPosition "fromJSON a member's name before the names in its value" '({ }: null) (let j = builtins.fromJSON "{\"zb\": {\"za\": 1}}"; in j // builtins.head (builtins.attrValues j))' "from call site"
+# catAttrs interns its name before it forces its list (prim_catAttrs in
+# primops.cc), whatever the list holds.
+refusedAtPosition "catAttrs its name, given an empty list too" '({ }: null) (builtins.seq (builtins.catAttrs "zb" [ ]) (builtins.listToAttrs [ { name = "za"; value = 1; } { name = "zb"; value = 2; } ]))' "from call site"
 refused "a set comparison over two sets listToAttrs built" 'builtins.listToAttrs [ { name = "zb"; value = throw "b"; } { name = "za"; value = 1; } ] == builtins.listToAttrs [ { name = "zb"; value = 1; } { name = "za"; value = throw "a"; } ]'
 echo
 
