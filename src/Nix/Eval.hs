@@ -235,6 +235,7 @@ import Nix.Eval.Types
     warnMessage,
     withScopeAt,
   )
+import Nix.ExperimentalFeature (featureEnabled, verifiedFetchesFeature)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types
   ( BinaryOp (..),
@@ -4051,13 +4052,35 @@ data FetchGitArgs = FetchGitArgs
     fgaNarHash :: !(Maybe Text)
   }
 
--- | The attributes @builtins.fetchGit@ accepts.  Anything outside the
+-- | The attributes @builtins.fetchGit@ implements.  Anything outside the
 -- set is an error rather than a silent drop - an ignored attribute is
--- exactly how an unhonored pin stays invisible.  Upstream refuses the
--- same way ("input attribute \'...\' not supported by scheme \'git\'",
--- observed from nix-instantiate 2.33.2).
+-- exactly how an unhonored pin stays invisible.
 fetchGitSupportedAttrs :: [Text]
 fetchGitSupportedAttrs = ["url", "name", "ref", "rev", "submodules", "shallow", "allRefs", "narHash"]
+
+-- | The attributes upstream's git scheme takes (@GitInputScheme::allowedAttrs@
+-- in git.cc at 2.36.0); a name outside them is refused in upstream's words.
+gitSchemeAttrs :: [Text]
+gitSchemeAttrs =
+  [ "url",
+    "ref",
+    "rev",
+    "shallow",
+    "submodules",
+    "lfs",
+    "exportIgnore",
+    "lastModified",
+    "revCount",
+    "narHash",
+    "allRefs",
+    "name",
+    "dirtyRev",
+    "dirtyShortRev",
+    "verifyCommit",
+    "keytype",
+    "publicKey",
+    "publicKeys"
+  ]
 
 -- | A set is read for its attributes, and any other argument is the URL,
 -- coerced as upstream's @fetchTree@ coerces it (fetchTree.cc): without a
@@ -4079,13 +4102,23 @@ builtinFetchGit other = do
         fgaNarHash = Nothing
       }
 
--- | @builtins.fetchGit@ given a set of attributes.
+-- | @builtins.fetchGit@ given a set of attributes, read as upstream's
+-- @fetchTree@ reads one (fetchTree.cc at 2.36.0): a @type@ is refused,
+-- each value is forced in symbol order and must be a string, a path, a
+-- Boolean or an integer that is not negative, and then the first name, by
+-- name, that the git scheme does not take is refused (@Input::fromAttrs@
+-- in fetchers.cc), which passes over @__final@ as it does @type@.  A name the scheme takes that nova-nix does not
+-- implement is refused after that, in nova-nix's words.
 fetchGitAttrs :: (MonadEval m) => AttrSet -> m NixValue
 fetchGitAttrs attrs = do
-  names <- Map.keys <$> attrSetToMap attrs
+  typed <- isJust <$> attrSetLookup "type" attrs
+  when typed (throwEvalError "unexpected argument 'type'")
+  names <- sort <$> attrSetFoldM (\acc name entry -> (symbolText name : acc) <$ checkFetchArgument (symbolText name) (entryThunk entry)) [] attrs
+  case filter (\name -> name /= "__final" && name `notElem` gitSchemeAttrs) names of
+    unknown : _ -> throwEvalError ("input attribute '" <> unknown <> "' not supported by scheme 'git'")
+    [] -> pure ()
   case filter (`notElem` fetchGitSupportedAttrs) names of
-    (unsupported : _) ->
-      throwEvalError ("builtins.fetchGit: attribute '" <> unsupported <> "' not supported")
+    unimplemented : _ -> throwEvalError ("builtins.fetchGit: nova-nix does not implement the git attribute '" <> unimplemented <> "'")
     [] -> pure ()
   url <- forceAttrStr "builtins.fetchGit" "url" attrs
   name <- fromMaybe "source" <$> forceOptionalAttrStr attrs "name"
@@ -4106,6 +4139,27 @@ fetchGitAttrs attrs = do
         fgaAllRefs = allRefs,
         fgaNarHash = narHash
       }
+
+-- | One argument of @fetchGit@, forced as upstream's @fetchTree@ forces
+-- each: a string, a path, a Boolean or an integer that is not negative,
+-- and @publicKeys@, which takes any value JSON can hold, only under the
+-- @verified-fetches@ feature.
+checkFetchArgument :: (MonadEval m) => Text -> Thunk -> m ()
+checkFetchArgument name thunk =
+  force thunk >>= \case
+    VStr {} -> pure ()
+    VPath {} -> pure ()
+    VBool {} -> pure ()
+    VInt n
+      | n < 0 -> throwEvalError ("negative value given for 'fetchGit' argument '" <> name <> "': " <> T.pack (show n))
+      | otherwise -> pure ()
+    other
+      | name == "publicKeys" -> do
+          policy <- evalPolicy
+          if featureEnabled verifiedFetchesFeature (epExperimentalFeatures policy)
+            then void (valueToJSON other)
+            else throwEvalError (experimentalFeatureDisabled "verified-fetches")
+      | otherwise -> throwEvalError ("argument '" <> name <> "' to 'fetchGit' is " <> typeName other <> " while a string, Boolean or integer is expected")
 
 -- | Fetch one revision into the store; returns upstream's @fetchGit@
 -- attrset (@outPath@, @rev@, @shortRev@, @revCount@, @submodules@,
