@@ -8,7 +8,7 @@ welcome.
 - One change per pull request.
 - Run `cabal build --enable-tests --ghc-options="-Werror"`, then
   `cabal test`, before you push. CI runs the same build and test suite.
-- A draft pull request runs no CI until it is marked ready for review.
+- A draft pull request runs no CI, and its CI passed and Parity checks fail, until it is marked ready for review.
 - Format with ormolu 0.9.0.0 and lint with hlint 3.10.
 - Source and docs files are ASCII only.
 - C in `cbits/` builds with `gcc -std=c99 -Wall -Wextra -pedantic -Werror`,

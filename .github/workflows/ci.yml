@@ -3,7 +3,10 @@ name: CI
 # The checks a change needs before it merges, run on each pull request
 # that is ready for review, in the merge queue and on main.  The seed
 # ladder and the publishing to the public cache are workflows of their own
-# (seed-ladder.yml, public-cache.yml), each with the triggers it needs.
+# (seed-ladder.yml, public-cache.yml), each with the triggers it needs.  A
+# pull request that changes light paths alone skips the end-to-end jobs,
+# the Stage0 jobs and the Rust jobs, which the merge queue runs (the Tier
+# job).
 on:
   push:
     branches: [main]
@@ -11,8 +14,8 @@ on:
   # predecessor, not main, and a [main] filter leaves it checkless -
   # unmergeable under branch protection's required contexts.  The types
   # are GitHub's default three and ready_for_review, which starts the run
-  # of a draft marked ready: a draft runs no job (the comment above ASCII
-  # source).
+  # of a draft marked ready: a draft runs no job but CI passed, which fails
+  # (the comment above ASCII source).
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue tests each entry against a temporary
@@ -97,15 +100,17 @@ jobs:
   # of their own (seed-ladder.yml, public-cache.yml) and run on every push
   # to main.
   #
-  # A draft pull request runs no job until it is marked ready for review,
-  # which runs every job.  A draft is pushed to again before it merges,
-  # often rebased once the pull request it stacks on merges, so its runs
-  # are mostly thrown away.  A check a draft reports as skipped counts as
-  # passed under branch protection and admits nothing: a draft cannot be
-  # merged, and the merge queue runs every job on its merge group.  Every
-  # other event has no github.event.pull_request, which the
-  # condition reads as no draft; a run that seed.yml or publish.yml calls
-  # has its caller's event, a schedule or a tag's push.
+  # A draft pull request runs no job but CI passed, which fails, until it is
+  # marked ready for review, which runs every job.  A draft is pushed to again
+  # before it merges, often rebased once the pull request it stacks on merges,
+  # so its runs are mostly thrown away.  A check a draft reports as skipped
+  # counts as passed under branch protection, so CI passed, one of the two
+  # checks a merge waits on (Parity is the other, and does the same), fails on
+  # a draft where it would otherwise skip: a draft marked ready for review
+  # cannot be queued before its new run reports.  Every other event has no
+  # github.event.pull_request, which the condition reads as no draft; a run
+  # that seed.yml or publish.yml calls has its caller's event, a schedule or a
+  # tag's push.
   #
   # Each job states both conditions, rather than leaving them to a skipped
   # need, so that they hold whatever the job comes to need.
@@ -156,6 +161,16 @@ jobs:
           bash .github/lint/called-permissions-cases.sh
           bash .github/lint/called-permissions.sh
 
+      # A wrong light skips jobs that should have tested the change and
+      # stays green, so the classifier that decides the Tier job's tier and
+      # the seed ladder's mode is checked against its cases here, and so is
+      # CI passed's verdict on the jobs.
+      - name: The tier classifier decides its cases
+        run: bash .github/tier/classify-cases.sh
+
+      - name: The gate decides its cases
+        run: bash .github/tier/gate-cases.sh
+
   # Fragments are pasted into CHANGELOG.md verbatim at release, so a malformed
   # one is only noticed while cutting the release, which is the worst time.
   changelog:
@@ -186,6 +201,48 @@ jobs:
       # fragment it drops is a change the release leaves out.
       - name: The assembly script prints every fragment once
         run: bash scripts/assemble-changelog-cases.sh
+
+  # The tier of a pull request's change: light when it changes at least one
+  # file and every file it changes is a light path
+  # (.github/tier/light-paths.txt), full otherwise.  A light pull request
+  # skips E2E (Windows), E2E (substitute loop), the Stage0 jobs and the Rust
+  # jobs, which build the Windows package set end to end and push to a cache
+  # server and substitute from it, and leaves them to the merge queue.  CI
+  # passed accepts exactly those skips on a light pull request.
+  #
+  # Only a pull request runs this job, so on every other event the tier is
+  # empty, as it is when the job fails, and the jobs it gates run unless the
+  # tier is exactly light.  A job is skipped by default when any job before
+  # it in its chain was skipped or failed, so each job downstream of this
+  # one, the Stage0 and Rust legs too, states a status function in place of
+  # the default, which keeps a Tier job that was skipped or failed from
+  # taking them down with it.  A classifier that fails fails this job, which
+  # CI passed does not judge, and leaves the jobs it gates running.  The
+  # Actionlint job checks the classifier and the gate against their cases.
+  # test/Test/Pkgs.hs checks that every job after this one states a status
+  # function, that each job it gates reads the tier it skips on,
+  # and that gate.sh lists the jobs a light pull request skips.
+  tier:
+    name: Tier
+    # Skipped on a draft (the comment above ASCII source), and on a push by
+    # the merge queue as on every event but a pull request.
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tier: ${{ steps.classify.outputs.tier }}
+    steps:
+      # Two commits deep: a pull request's merge commit and its parents.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Classify the change
+        id: classify
+        run: |
+          set -euo pipefail
+          tier=$(bash .github/tier/changed-paths.sh | bash .github/tier/classify.sh)
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
 
   hlint:
     name: HLint
@@ -1016,6 +1073,46 @@ jobs:
           cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
           cp data/develop/get-env.sh data/develop/COPYING staged/share/nova-nix/develop/
 
+      # A rooted path with no drive names the store's drive, C: for the
+      # default C:\nix\store, so it reads the same file from every current
+      # drive.  The file exists on C: only, so a pass from D:\ cannot come
+      # from D:.  The evaluator's path handling (src/Nix/Eval) does this, so
+      # it is checked here, where every pull request runs, and not in E2E
+      # (Windows), which a light pull request skips.
+      - name: A path with no drive reads from the store's drive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'staged\bin\nova-nix.exe'
+          $fixture = 'C:\probe\f.txt'
+          [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($fixture)) | Out-Null
+          [IO.File]::WriteAllText($fixture, 'probe')
+          if (-not [IO.File]::Exists($fixture)) { throw "fixture $fixture was not created" }
+          if ([IO.File]::Exists('D:\probe\f.txt')) { throw "D:\probe\f.txt exists, so D: would answer too" }
+          $exprs = @(
+            'builtins.pathExists "/probe/f.txt"',
+            'builtins.pathExists /probe/f.txt',
+            'builtins.readFile "/probe/f.txt" == "probe"',
+            'builtins.pathExists "C:/probe/f.txt"',
+            'builtins.pathExists "C:\\probe\\f.txt"'
+          )
+          foreach ($dir in 'C:\', 'D:\') {
+            foreach ($expr in $exprs) {
+              Push-Location $dir
+              try {
+                $got = (& $exe eval --expr $expr) -join "`n"
+                $code = $LASTEXITCODE
+              } finally {
+                Pop-Location
+              }
+              Write-Host "from ${dir}: $expr -> $got"
+              if ($code -ne 0 -or $got -ne 'true') {
+                throw "from ${dir}, $expr gave '$got' (exit $code), expected true"
+              }
+            }
+          }
+
       - name: Upload the executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1036,10 +1133,11 @@ jobs:
 
   e2e-windows:
     name: E2E (Windows)
-    needs: [cabal-check]
-    # Skipped on a push by the merge queue and on a draft (the comment above
-    # ASCII source).
-    if: ${{ !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
+    needs: [cabal-check, tier]
+    # Skipped on a push by the merge queue, on a draft (the comment above
+    # ASCII source) and on a light pull request (the Tier job, whose comment
+    # says why the condition is not left to the default).
+    if: ${{ !cancelled() && needs.cabal-check.result == 'success' && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft && needs.tier.outputs.tier != 'light' }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -1069,43 +1167,6 @@ jobs:
       # installed binary - and installing is how the README says to use it.
       - name: Install nova-nix
         run: cabal install exe:nova-nix --install-method=copy --installdir="$env:RUNNER_TEMP\bin" --overwrite-policy=always
-
-      # A rooted path with no drive names the store's drive, C: for the
-      # default C:\nix\store, so it reads the same file from every current
-      # drive.  The file exists on C: only, so a pass from D:\ cannot come
-      # from D:.
-      - name: A path with no drive reads from the store's drive
-        shell: pwsh
-        run: |
-          $exe = "$env:RUNNER_TEMP\bin\nova-nix.exe"
-          $fixture = 'C:\probe\f.txt'
-          [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($fixture)) | Out-Null
-          [IO.File]::WriteAllText($fixture, 'probe')
-          if (-not [IO.File]::Exists($fixture)) { Write-Error "fixture $fixture was not created"; exit 1 }
-          if ([IO.File]::Exists('D:\probe\f.txt')) { Write-Error "D:\probe\f.txt exists, so D: would answer too"; exit 1 }
-          $exprs = @(
-            'builtins.pathExists "/probe/f.txt"',
-            'builtins.pathExists /probe/f.txt',
-            'builtins.readFile "/probe/f.txt" == "probe"',
-            'builtins.pathExists "C:/probe/f.txt"',
-            'builtins.pathExists "C:\\probe\\f.txt"'
-          )
-          foreach ($dir in 'C:\', 'D:\') {
-            foreach ($expr in $exprs) {
-              Push-Location $dir
-              try {
-                $got = (& $exe eval --expr $expr) -join "`n"
-                $code = $LASTEXITCODE
-              } finally {
-                Pop-Location
-              }
-              Write-Host "from ${dir}: $expr -> $got"
-              if ($code -ne 0 -or $got -ne 'true') {
-                Write-Error "from ${dir}, $expr gave '$got' (exit $code), expected true"
-                exit 1
-              }
-            }
-          }
 
       # Every source the ladder and the package set's other packages fetch,
       # from the public cache where it holds it, so the builds below fetch
@@ -1490,10 +1551,11 @@ jobs:
 
   stage0-nova-nix:
     name: Stage0 (nova-nix)
-    needs: [cabal-check]
-    # Skipped on a push by the merge queue and on a draft (the comment above
-    # ASCII source).
-    if: ${{ !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
+    needs: [cabal-check, tier]
+    # Skipped on a push by the merge queue, on a draft (the comment above
+    # ASCII source) and on a light pull request (the Tier job, whose comment
+    # says why the condition is not left to the default).
+    if: ${{ !cancelled() && needs.cabal-check.result == 'success' && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft && needs.tier.outputs.tier != 'light' }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -1545,9 +1607,13 @@ jobs:
   stage0-windows:
     name: Stage0 (${{ matrix.name }})
     needs: [stage0-nova-nix]
-    # Skipped on a push by the merge queue and on a draft (the comment above
-    # ASCII source).
-    if: ${{ !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
+    # Skipped on a push by the merge queue, on a draft (the comment above
+    # ASCII source) and unless Stage0 (nova-nix) succeeded, as on a light
+    # pull request.  GitHub's default condition skips a job when any job
+    # before it in its chain was skipped, and the Tier job heads this
+    # chain and is skipped on every event but a pull request, so the job
+    # states a status function and the result it needs.
+    if: ${{ !cancelled() && needs.stage0-nova-nix.result == 'success' && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -1878,9 +1944,13 @@ jobs:
   rust-windows:
     name: Rust (${{ matrix.name }})
     needs: [stage0-nova-nix]
-    # Skipped on a push by the merge queue and on a draft (the comment above
-    # ASCII source).
-    if: ${{ !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
+    # Skipped on a push by the merge queue, on a draft (the comment above
+    # ASCII source) and unless Stage0 (nova-nix) succeeded, as on a light
+    # pull request.  Stage0 (Windows) states the same, for the same reason:
+    # the Tier job heads the chain and is skipped on every event but a pull
+    # request, which skips every job after it unless the job states a status
+    # function and the result it needs.
+    if: ${{ !cancelled() && needs.stage0-nova-nix.result == 'success' && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -2007,10 +2077,11 @@ jobs:
 
   e2e-loop:
     name: E2E (substitute loop)
-    needs: [cabal-check]
-    # Skipped on a push by the merge queue and on a draft (the comment above
-    # ASCII source).
-    if: ${{ !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
+    needs: [cabal-check, tier]
+    # Skipped on a push by the merge queue, on a draft (the comment above
+    # ASCII source) and on a light pull request (the Tier job, whose comment
+    # says why the condition is not left to the default).
+    if: ${{ !cancelled() && needs.cabal-check.result == 'success' && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft && needs.tier.outputs.tier != 'light' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -2074,3 +2145,46 @@ jobs:
             echo "== $f =="
             cat "$f" || true
           done
+
+  # The one check branch protection requires from this workflow, beside
+  # Parity, so that a job may skip by design without a required name going
+  # unreported: a light pull request skips the jobs the Tier job gates, and
+  # a matrix job skipped at the job level reports under its unexpanded name,
+  # which no required check names.  This job reads the result of each job
+  # that is required and passes only when every one succeeded, except that a
+  # light pull request may have skipped the jobs the Tier job gates.  It
+  # runs whatever the jobs did, a cancelled run's included, so that a
+  # cancelled job fails it where this job, skipped, would count as passed.
+  # The sandboxed builds, the Rust jobs and the merge queue's verdict are no
+  # need of it: none is required.  test/Test/Pkgs.hs checks that every other
+  # job is.
+  ci-passed:
+    name: CI passed
+    needs: [ascii, actionlint, changelog, tier, hlint, ormolu, c99-lint, cabal-check, sdist, sanitizers, build, e2e-windows, stage0-nova-nix, stage0-windows, e2e-loop]
+    # Skipped with the jobs on a push by the merge queue, where always()
+    # would otherwise run it and fail it on jobs that never ran.  Not skipped
+    # on a draft (the comment above ASCII source), where a required check
+    # that is skipped counts as passed: a draft marked ready for review could
+    # be queued before its new run reports, on the strength of that.  The
+    # first step fails it instead, and ready_for_review starts the run that
+    # replaces the failure.
+    if: ${{ always() && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The steps after a failed one do not run, so a draft reaches neither
+      # the checkout nor the gate.
+      - name: A draft runs no job
+        if: ${{ github.event.pull_request.draft }}
+        run: |
+          echo "::error::a draft pull request runs no job, so nothing is checked until it is marked ready for review"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/tier
+
+      - name: Every job passed, or a light pull request skipped it
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: printf '%s' "$NEEDS" | bash .github/tier/gate.sh
