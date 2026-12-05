@@ -40,7 +40,7 @@ import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
-import Nix.Builtins (isNixPathPseudoUrl, parseNixPath, rootScopeNames, searchPathRoots)
+import Nix.Builtins (isNixPathPseudoUrl, parseNixPath, plainSearchPathEntry, rootScopeNames, searchPathRoots)
 import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), Target (..), TrustFormat (..), outLinkFor, parseArgs, storeFlagOf)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
@@ -186,15 +186,21 @@ resolveDataDir = do
       bundledUsable <- doesFileExist (bundled </> dataDirMarker)
       if bundledUsable then pure bundled else getDataDir
 
--- | Merge the --nix-path entries, NIX_PATH's and the bundled data dir,
--- parsed in that order, each entry by its bytes.  The data dir is appended last so user paths
--- take priority.
-mergeSearchPaths :: [BS.ByteString] -> FilePath -> BS.ByteString -> IO [Thunk]
-mergeSearchPaths extraPaths dataDir nixPath = do
+-- | Merge the @--nix-path@ entries and @NIX_PATH@'s, each parsed by its
+-- bytes, then the bundled data dir's entry, last so user paths take
+-- priority.
+mergeSearchPaths :: [BS.ByteString] -> BS.ByteString -> Thunk -> IO [Thunk]
+mergeSearchPaths extraPaths nixPath bundled = do
   extra <- concat <$> mapM parseNixPath extraPaths
   envPaths <- parseNixPath nixPath
-  bundled <- parseNixPath (TE.encodeUtf8 (T.pack dataDir))
-  pure (extra ++ envPaths ++ bundled)
+  pure (extra ++ envPaths ++ [bundled])
+
+-- | The bytes of the data dir's name ('argumentBytes'), the command
+-- failing for a Windows one holding an unpaired UTF-16 surrogate.
+dataDirBytes :: FilePath -> IO BS.ByteString
+dataDirBytes dir =
+  argumentBytes dir
+    >>= maybe (failWith "error: the data directory holds an unpaired UTF-16 surrogate, which has no UTF-8 form") pure
 
 -- ---------------------------------------------------------------------------
 -- Main
@@ -411,9 +417,11 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
   -- used.
   nixPath <- nixPathValue
   extraPaths <- mapM (commandLineBytes "--nix-path") (optNixPaths opts)
-  let searchPath
-        | epPureEval policy = parseNixPath (TE.encodeUtf8 (T.pack dataDir))
-        | otherwise = mergeSearchPaths extraPaths dataDir nixPath
+  bundledDir <- dataDirBytes dataDir
+  let bundled = plainSearchPathEntry bundledDir
+      searchPath
+        | epPureEval policy = (: []) <$> bundled
+        | otherwise = bundled >>= mergeSearchPaths extraPaths nixPath
   logger <- cliLogger
   withEvalSession (SessionSettings policy searchPath storeDir baseDir regions store logger) $ \st0 -> do
     let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config}
