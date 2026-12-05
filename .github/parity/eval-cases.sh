@@ -765,6 +765,27 @@ refusedAtPosition "toJSON of a built-in function" 'builtins.toJSON [ builtins.ma
 refusedAtPosition "an invalid regular expression" 'builtins.match "(" "a"'
 echo
 
+echo "== what a builtin refuses of an attribute it requires =="
+# Refused as getAttr refuses it, under the line each builtin gives it
+# (EvalState::getAttr in eval.cc, primops.cc); genericClosure looks up its
+# operator only once its start set is not empty.
+refused "genericClosure without a start set" 'builtins.genericClosure { operator = x: [ ]; }' "argument to builtins.genericClosure"
+refused "genericClosure without an operator" 'builtins.genericClosure { startSet = [ { key = 1; } ]; }' "argument to builtins.genericClosure"
+check "genericClosure of an empty start set needs no operator" 'builtins.genericClosure { startSet = [ ]; }'
+# The operator is forced as a function under a line of its own
+# (forceFunction), once the start set is not empty.
+refused "genericClosure of an operator that is not a function, under its line" 'builtins.genericClosure { startSet = [ 1 ]; operator = 1; }' "'operator' attribute passed as argument to builtins.genericClosure"
+check "genericClosure of an empty start set does not force its operator" 'builtins.genericClosure { startSet = [ ]; operator = 1; }'
+refused "derivationStrict without a name" 'derivationStrict { }' "argument to builtins.derivationStrict"
+refused "a search path entry without a path" 'builtins.findFile [ { prefix = "x"; } ] "x"' "the __nixPath"
+# genericClosure's line printing the element is 2.33.0's; 2.32.0 and
+# earlier word it otherwise.
+if upstreamAtLeast 2.33.0; then
+  refused "a genericClosure element without a key, under its line" 'builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: [ { a = 1; } ]; }' "element { a = 1; }"
+  refused "a genericClosure element that is not a set, under its line" 'builtins.genericClosure { startSet = [ 1 ]; operator = x: [ ]; }' "element 1"
+fi
+echo
+
 echo "== what fromJSON reads =="
 check "every escape JSON defines" 'builtins.toJSON (builtins.fromJSON "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\ud83d\\ude00\"")'
 check "numbers at the Nix integer bounds" 'builtins.fromJSON "[ -0, 1E2, -9223372036854775808, 9223372036854775807, 18446744073709551616, 1.5e-3 ]"'

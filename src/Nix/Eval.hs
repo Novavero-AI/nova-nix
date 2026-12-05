@@ -765,7 +765,7 @@ evalBcLambda env bcIdx0 = do
 -- | Evaluate a select expression from bytecode, as upstream's
 -- @ExprSelect::eval@ in eval.cc does: with no default, a value the path goes
 -- into fails as one that is not a set, and a set that lacks the next name
--- fails naming it as a symbol prints ('printSymbol').
+-- fails naming it as a symbol prints ('missingAttrMessage').
 evalBcSelect :: (MonadEval m) => Env -> Word32 -> m NixValue
 evalBcSelect env bcIdx0 = do
   targetIdx <- cbcArg1 bcIdx0
@@ -774,7 +774,7 @@ evalBcSelect env bcIdx0 = do
   result <- walkBcAttrPath env pathLen pathOff (pure targetVal)
   case result of
     PathFound val -> pure val
-    PathMissing name -> orDefault (throwEvalError ("attribute '" <> printSymbol (symbolText name) <> "' missing"))
+    PathMissing name -> orDefault (throwEvalError (missingAttrMessage (symbolText name)))
     PathNotASet val -> orDefault (addErrorTrace "while selecting an attribute" (expectedFailure "a set" val))
   where
     orDefault failure = do
@@ -1973,11 +1973,10 @@ listToAttrsName thunk = do
 listToAttrsValue :: (MonadEval m) => AttrSet -> m AttrEntry
 listToAttrsValue attrs = attrSetLookupEntry "value" attrs >>= maybe (missingPairAttr "value") pure
 
--- | A @listToAttrs@ element without the attribute, refused as upstream's
--- @getAttr@ (primops.cc at 2.24.9, @EvalState::getAttr@ in eval.cc at
--- 2.36.0) refuses it: the message, and a line of context naming the pair.
+-- | A @listToAttrs@ element without the attribute, refused under the line
+-- upstream's @prim_listToAttrs@ gives @EvalState::getAttr@ for it.
 missingPairAttr :: (MonadEval m) => Text -> m a
-missingPairAttr key = addErrorTrace "in a {name=...; value=...;} pair" (throwEvalError ("attribute '" <> key <> "' missing"))
+missingPairAttr = missingAttr "in a {name=...; value=...;} pair"
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - attr set (arity 2)
@@ -1994,8 +1993,7 @@ builtinHasAttr nameVal setArg = do
 
 -- | Upstream's @prim_getAttr@ (primops.cc): the name, read as an attribute
 -- name, then the set.  A missing name is refused as upstream's
--- @EvalState::getAttr@ refuses it, the name printed as a symbol prints
--- ('printSymbol').
+-- @EvalState::getAttr@ refuses it ('missingAttr').
 builtinGetAttr :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinGetAttr nameVal setArg = do
   name <- attrNameOf "builtins.getAttr" nameVal
@@ -2003,8 +2001,21 @@ builtinGetAttr nameVal setArg = do
     VAttrs attrs ->
       attrSetLookup name attrs >>= \case
         Just thunk -> force thunk
-        Nothing -> addErrorTrace "in the attribute set under consideration" (throwEvalError ("attribute '" <> printSymbol name <> "' missing"))
+        Nothing -> missingAttr "in the attribute set under consideration" name
     other -> expectedFailure "a set" other
+
+-- | Upstream's refusal of an attribute a set lacks where a builtin reads
+-- one it requires through @EvalState::getAttr@ (eval.cc at 2.36.0): the
+-- message ('missingAttrMessage') under the line of context the builtin
+-- names.
+missingAttr :: (MonadEval m) => Text -> Text -> m a
+missingAttr context name = addErrorTrace context (throwEvalError (missingAttrMessage name))
+
+-- | Upstream's message for an attribute a set lacks, @EvalState::getAttr@'s
+-- and a select's (@ExprSelect::eval@ in eval.cc), the name printed as a
+-- symbol prints ('printSymbol'): quoted where it is no identifier.
+missingAttrMessage :: Text -> Text
+missingAttrMessage name = "attribute '" <> printSymbol name <> "' missing"
 
 -- | Where an attribute was defined, as upstream's @prim_unsafeGetAttrPos@
 -- gives it (primops.cc at 2.24.9): its 'positionValue', and null for a
@@ -3422,21 +3433,27 @@ emitWarning msgVal = case msgVal of
 -- Builtin implementations - graph traversal
 -- ---------------------------------------------------------------------------
 
+-- | Upstream's @prim_genericClosure@ (primops.cc at 2.36.0): the start set
+-- is read and forced first, and an empty one is the result before the
+-- operator is looked up, which is then forced as a function under its
+-- line (@forceFunction@, 'expectFunction').  Each attribute missing is
+-- refused as @EvalState::getAttr@ refuses it ('missingAttr').
 builtinGenericClosure :: (MonadEval m) => NixValue -> m NixValue
 builtinGenericClosure (VAttrs attrs) = do
-  startSetThunk <-
-    attrSetLookup "startSet" attrs
-      >>= maybe (throwEvalError "builtins.genericClosure: missing 'startSet'") pure
-  operatorThunk <-
-    attrSetLookup "operator" attrs
-      >>= maybe (throwEvalError "builtins.genericClosure: missing 'operator'") pure
-  startSetVal <- force startSetThunk
-  operatorVal <- force operatorThunk
+  startSetVal <- required "startSet" >>= force
   case startSetVal of
-    VList cl -> do
-      items <- listThunks cl
-      closureLoop operatorVal (Seq.fromList items) [] [] >>= valuesList
+    VList cl ->
+      listThunks cl >>= \case
+        [] -> pure startSetVal
+        items -> do
+          operatorThunk <- required "operator"
+          operatorVal <-
+            addErrorTrace "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure" $
+              force operatorThunk >>= expectFunction
+          closureLoop operatorVal (Seq.fromList items) [] [] >>= valuesList
     other -> expectedFailure "a list" other
+  where
+    required name = attrSetLookup name attrs >>= maybe (missingAttr "in the attrset passed as argument to builtins.genericClosure" name) pure
 builtinGenericClosure other =
   expectedFailure "a set" other
 
@@ -3466,12 +3483,22 @@ closureLoop operator (thunk :<| rest) seenKeys acc = do
           closureLoop operator (rest <> Seq.fromList newThunks) (key : seenKeys) (item : acc)
         other -> expectedFailure "a list" other
 
+-- | An element's key, as upstream's genericClosure reads it: an element
+-- that is not a set, or one without a key, fails under a line printing
+-- the element, and the key's own failure under none.  Upstream gives
+-- @EvalState::getAttr@ no line of its own here, so only the message is
+-- getAttr's ('missingAttrMessage').
 extractKey :: (MonadEval m) => NixValue -> m NixValue
-extractKey (VAttrs attrs) =
-  attrSetLookup "key" attrs >>= \case
-    Just thunk -> force thunk
-    Nothing -> throwEvalError "builtins.genericClosure: item missing 'key' attribute"
-extractKey other = expectedFailure "a set" other
+extractKey item = case item of
+  VAttrs attrs ->
+    attrSetLookup "key" attrs >>= \case
+      Just thunk -> force thunk
+      Nothing -> inElement (throwEvalError (missingAttrMessage "key"))
+  other -> inElement (expectedFailure "a set" other)
+  where
+    inElement failure = do
+      shown <- printValue PrintForError item
+      addErrorTrace ("in genericClosure element " <> shown) failure
 
 keyInList :: (MonadEval m) => NixValue -> [NixValue] -> m Bool
 keyInList _ [] = pure False
@@ -3750,7 +3777,7 @@ forceSearchEntry thunk =
   force thunk >>= \case
     VAttrs attrs -> do
       prefix <- attrSetLookup "prefix" attrs >>= maybe (pure BS.empty) (force >=> structuredStringValue RefuseContext)
-      pathThunk <- attrSetLookup "path" attrs >>= maybe (throwEvalError "attribute 'path' missing") pure
+      pathThunk <- attrSetLookup "path" attrs >>= maybe (missingAttr "in an element of the __nixPath" "path") pure
       (path, ctx) <- force pathThunk >>= coerceToString False force applyValue coercePathVerbatim
       realiseSearchEntry path ctx
       pure (prefix, path)
@@ -4967,11 +4994,11 @@ builtinDerivationStrict (VAttrs attrs) = do
           . traceIfPresent attrs "name" "while evaluating the `name` attribute passed to builtins.derivationStrict"
   -- Read with forceStringNoCtx (prim_derivationStrict in primops.cc): a
   -- string with no context, never a value coerced to one.  An absent name
-  -- is getAttr's error.
+  -- is getAttr's refusal.
   drvName <-
     nameTrace $
       attrSetLookup "name" attrs >>= \case
-        Nothing -> throwEvalError "attribute 'name' missing"
+        Nothing -> missingAttr "in the attrset passed as argument to builtins.derivationStrict" "name"
         Just thunk -> decodedText "derivation" =<< structuredStringValue RefuseContext =<< force thunk
   -- The name becomes the store-path name of the .drv and of every output,
   -- so it must satisfy the store-path name rules.  The path constructors
@@ -5563,16 +5590,14 @@ newHashAllowEmpty expected original
 -- @forceStringNoCtx@ reads it ('structuredStringValue'): a string, never
 -- a value coerced to one, and one with no context, under upstream's line
 -- naming the attribute.  A missing one is refused as upstream's
--- @EvalState::getAttr@ refuses it (eval.cc), under its line.
+-- @EvalState::getAttr@ refuses it ('missingAttr'), under its line.
 requireStrAttr :: (MonadEval m) => Text -> Text -> AttrSet -> m Text
 requireStrAttr ctx key attrs =
   attrSetLookup key attrs >>= \case
     Just thunk ->
       addErrorTrace ("while evaluating the attribute '" <> key <> "'") $
         force thunk >>= structuredStringValue RefuseContext >>= decodedText ("builtins." <> ctx)
-    Nothing ->
-      addErrorTrace ("while locating the attribute '" <> key <> "'") $
-        throwEvalError ("attribute '" <> key <> "' missing")
+    Nothing -> missingAttr ("while locating the attribute '" <> key <> "'") key
 
 -- ---------------------------------------------------------------------------
 -- Base64 encoding - delegates to nova-cache (base64-bytestring under the hood)
