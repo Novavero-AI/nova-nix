@@ -546,6 +546,15 @@ fi
 refusedAtPosition "a primop's name before the derivation wrapper's" '({ }: null) { commonAttrs = 1; toString = 2; }' "from call site"
 refusedAtPosition "the empty name as a static symbol" '({ }: null) { zz = 1; "" = 2; }' "from call site"
 refusedAtPosition "the first missing argument in symbol order" '({ aa, value }: 1) { }' "from call site"
+# __json is a static symbol from 2.30.0, requiredSystemFeatures from 2.36.0.
+# Each comes after a name that precedes it in name order, so only symbol
+# order puts it first.
+if upstreamAtLeast 2.30.0; then
+  refusedAtPosition "__json as a static symbol" '({ }: null) { A = 1; __json = 2; }' "from call site"
+fi
+if upstreamAtLeast 2.36.0; then
+  refusedAtPosition "requiredSystemFeatures as a static symbol" '({ }: null) { aaa = 1; requiredSystemFeatures = 2; }' "from call site"
+fi
 echo
 
 # listToAttrs, groupBy and fromJSON intern each name of the set they build as

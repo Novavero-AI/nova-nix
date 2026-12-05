@@ -9734,11 +9734,12 @@ failsInChild label source expected = runTestM label $ do
 callFailure :: Text -> Text -> EvalFailure
 callFailure function what = EvalFailure ["from call site"] ("function '" <> function <> "' called " <> what)
 
--- | The symbol table once a session has started: the names upstream 2.24.9
+-- | The symbol table once a session has started: the names upstream 2.36.0
 -- interns as it starts with its default settings, each once, in the
 -- order it first interns them.  @EvalState@'s constructor in eval.cc
 -- interns its static symbols in the order eval.hh declares them (@sWith@
--- to @exprSymbols@), the empty name among them.  @createBaseEnv@
+-- to @exprSymbols@), the empty name among them, with @__json@ and
+-- @requiredSystemFeatures@ where 2.36.0 declares them.  @createBaseEnv@
 -- (primops.cc) then installs @builtins@, @true@, @false@,
 -- @null@ and the constants @__currentTime@ to @__nixPath@, every
 -- registered primop not gated on an experimental feature in the order it
@@ -9772,6 +9773,7 @@ upstreamStartupTable =
     "right",
     "wrong",
     "__structuredAttrs",
+    "__json",
     "allowedReferences",
     "allowedRequisites",
     "disallowedReferences",
@@ -9795,6 +9797,7 @@ upstreamStartupTable =
     "path",
     "prefix",
     "outputSpecified",
+    "requiredSystemFeatures",
     "__sub",
     "__lessThan",
     "__mul",
@@ -10052,6 +10055,8 @@ testStartupSymbolsIO = do
         assertEval "gated" "builtins.toJSON (builtins.filter (name: builtins.hasAttr name builtins) [ \"fetchTree\" \"fetchClosure\" \"outputOf\" ])" (mkStr "[]"),
       failsInChild "a name upstream's derivation wrapper brings precedes a program's" "({ }: null) { zzz = 1; x = 2; }" (unexpected "x"),
       failsInChild "a static symbol precedes a primop's name" "({ }: null) { map = 1; outPath = 2; }" (unexpected "outPath"),
+      failsInChild "__json precedes requiredSystemFeatures and a program's name, as 2.36.0's static symbols do" "({ }: null) { A = 1; requiredSystemFeatures = 2; __json = 3; }" (unexpected "__json"),
+      failsInChild "requiredSystemFeatures precedes a program's name" "({ }: null) { aaa = 1; requiredSystemFeatures = 2; }" (unexpected "requiredSystemFeatures"),
       failsInChild "an expression symbol precedes a constant's name" "({ }: null) { null = 1; or = 2; }" (unexpected "or"),
       failsInChild "primops of one file come in the order they register" "({ }: null) { seq = 1; throw = 2; }" (unexpected "throw"),
       failsInChild "primops.cc's primops precede primops/context.cc's" "({ }: null) { getContext = 1; toString = 2; }" (unexpected "toString"),
