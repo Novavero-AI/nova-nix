@@ -1946,7 +1946,9 @@ builtinHasAttr nameVal setArg = do
     other -> expectedFailure "a set" other
 
 -- | Upstream's @prim_getAttr@ (primops.cc): the name, read as an attribute
--- name, then the set.
+-- name, then the set.  A missing name is refused as upstream's
+-- @EvalState::getAttr@ refuses it, the name printed as a symbol prints
+-- ('printSymbol').
 builtinGetAttr :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinGetAttr nameVal setArg = do
   name <- attrNameOf "builtins.getAttr" nameVal
@@ -1954,7 +1956,7 @@ builtinGetAttr nameVal setArg = do
     VAttrs attrs ->
       attrSetLookup name attrs >>= \case
         Just thunk -> force thunk
-        Nothing -> throwEvalError ("builtins.getAttr: attribute '" <> name <> "' not found")
+        Nothing -> addErrorTrace "in the attribute set under consideration" (throwEvalError ("attribute '" <> printSymbol name <> "' missing"))
     other -> expectedFailure "a set" other
 
 -- | Where an attribute was defined, as upstream's @prim_unsafeGetAttrPos@
@@ -2956,7 +2958,7 @@ cachedCompileRegex pat =
 -- (@null@ for non-participating groups).
 builtinMatch :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinMatch patternVal subjectArg = do
-  compiled <- compiledPattern "builtins.match" patternVal
+  compiled <- compiledPattern patternVal
   argValue subjectArg >>= \case
     VStr str _ -> matchWithCompiled compiled str
     other -> throwEvalError ("builtins.match: expected a string, got " <> typeName other)
@@ -2964,11 +2966,12 @@ builtinMatch patternVal subjectArg = do
 -- | The pattern of @match@ or @split@, compiled.  Upstream reads the
 -- pattern with @forceStringNoCtx@ and compiles it before it forces the
 -- subject (@prim_match@ and @prim_split@ in primops.cc), so a pattern
--- with context is refused.
-compiledPattern :: (MonadEval m) => Text -> NixValue -> m RE.Regex
-compiledPattern reader patternVal = do
+-- with context is refused, and one that does not compile is refused in
+-- upstream's words.
+compiledPattern :: (MonadEval m) => NixValue -> m RE.Regex
+compiledPattern patternVal = do
   pat <- structuredStringValue RefuseContext patternVal
-  maybe (throwEvalError (reader <> ": invalid regex: " <> bytesToTextLossy pat)) pure (cachedCompileRegex pat)
+  maybe (throwEvalError ("invalid regular expression '" <> bytesToTextLossy pat <> "'")) pure (cachedCompileRegex pat)
 
 -- | The result of @match@ for a compiled pattern and a subject's bytes.
 --
@@ -3002,7 +3005,7 @@ captureGroupValue (s, (off, _))
 -- Example: @split "(x)" "axbxc"@ yields @["a" ["x"] "b" ["x"] "c"]@
 builtinSplit :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinSplit patternVal subjectArg = do
-  compiled <- compiledPattern "builtins.split" patternVal
+  compiled <- compiledPattern patternVal
   argValue subjectArg >>= \case
     VStr str ctx -> splitPieces compiled str ctx >>= valuesList
     other -> throwEvalError ("builtins.split: expected a string, got " <> typeName other)
@@ -3205,8 +3208,10 @@ valueToJSON (VAttrs attrs) = do
 valueToJSON (VPath p) = do
   (spText, ctx) <- sourcePathWithContext p
   pure (JsonString spText, ctx)
-valueToJSON (VLambda {}) = throwEvalError "builtins.toJSON: cannot convert a function to JSON"
-valueToJSON (VBuiltin _ _) = throwEvalError "builtins.toJSON: cannot convert a function to JSON"
+-- A function is refused naming its type, as upstream's printValueAsJSON
+-- does (value-to-json.cc).
+valueToJSON function@(VLambda {}) = throwEvalError ("cannot convert " <> typeName function <> " to JSON")
+valueToJSON function@(VBuiltin _ _) = throwEvalError ("cannot convert " <> typeName function <> " to JSON")
 
 -- | Upstream reads the string with nlohmann's SAX parser (json-to-value.cc),
 -- whose grammar 'parseJsonInto' implements, as it does for the builder's
