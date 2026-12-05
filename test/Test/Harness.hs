@@ -98,6 +98,7 @@ module Test.Harness
     evalChild,
     emits,
     inTestSession,
+    inTestSessionUnder,
     posixOnlyEntries,
     decodeFormals,
     compiledBindings,
@@ -145,7 +146,7 @@ import Nix.Builtins (builtinEnv, rootScopeNames)
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, platformToText)
-import Nix.Eval (EvalPolicy (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), attrSetLookup, evalParsed, force, mkStr, runPureEval, typeName, unrestrictedPolicy)
+import Nix.Eval (EvalPolicy (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), attrSetLookup, evalParsed, force, mkStr, runPureEval, sessionNames, typeName, unrestrictedPolicy)
 import Nix.Eval.CBytecode (cbcArg1, cbcCountedPayload)
 import Nix.Eval.CRegion (Regions (..))
 import Nix.Eval.CStats (EnvSiteFigures (..), SetSiteFigures (..), SiteCounts (..), siteCounts)
@@ -158,7 +159,7 @@ import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
 import Nix.Json (Json (..))
 import Nix.Logger (EscapeFilter (..), Logger, handleLogger)
-import Nix.Parser (SourceError (..), parseNix, parseNixInScope, parseNixWithScope, parsedExpr)
+import Nix.Parser (SourceError (..), parseNix, parseNixInScope, parseNixWithScope, parsedExpr, startupNames)
 import Nix.Push (storePathBasename)
 import Nix.Push.Directory (ed25519SeedBytes)
 import qualified Nix.Realise as Realise
@@ -293,7 +294,7 @@ assertParse = assertParseIn []
 -- name-based 'EVar'.
 assertParseIn :: [Text] -> Text -> Text -> Expr -> TestResult
 assertParseIn names label source expected =
-  assertRight label (parsedExpr <$> parseNixInScope (Set.fromList names) staticGlobalNames testBaseDir testOrigin (TE.encodeUtf8 source)) $ \actual ->
+  assertRight label (parsedExpr <$> parseNixInScope (startupNames unrestrictedPolicy) (Set.fromList names) staticGlobalNames testBaseDir testOrigin (TE.encodeUtf8 source)) $ \actual ->
     assertEqual label expected actual
 
 -- | The root environment's names with more bound around them.
@@ -987,11 +988,14 @@ evalNixIOStore storeDir baseDir source = do
   st <- testEvalState storeDir baseDir
   evalNixIOIn st baseDir source
 
--- | Evaluate the source under the IO evaluator in the given state.
+-- | Evaluate the source under the IO evaluator in the given state, parsed
+-- into the session's symbol table, as the evaluation's imports are.
 evalNixIOIn :: EvalState -> FilePath -> Text -> IO (Either Text NixValue)
-evalNixIOIn st baseDir source = case parseNix baseDir testOrigin (TE.encodeUtf8 source) of
-  Left err -> pure (Left (T.pack (show err)))
-  Right parsed -> runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
+evalNixIOIn st baseDir source = do
+  interned <- sessionNames
+  case parseNixWithScope interned staticGlobalNames baseDir testOrigin (TE.encodeUtf8 source) of
+    Left err -> pure (Left (T.pack (show err)))
+    Right parsed -> runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
 
 -- | Whether a node has the form 'canonicalizeMetadata' gives it.  On
 -- POSIX that is the given mode and the store's time, as @lstat@ reads
@@ -1217,9 +1221,14 @@ emits label source expected = runTestM label $ do
 -- | Run an action in an evaluation session with no search path, as the
 -- suite and its children run theirs; a state made inside it is its own.
 inTestSession :: IO a -> IO a
-inTestSession action = do
+inTestSession = inTestSessionUnder unrestrictedPolicy
+
+-- | 'inTestSession' under a policy, which the session's arena is set up
+-- under when no session holds it already.
+inTestSessionUnder :: EvalPolicy -> IO a -> IO a
+inTestSessionUnder policy action = do
   storeDir <- evalNixIOStoreDir
-  withEvalSession (SessionSettings unrestrictedPolicy (pure []) Nothing [] storeDir testBaseDir RegionsCollect (ReadOnlySession (localQueries storeDir) unexpectedOps) testLogger) (const action)
+  withEvalSession (SessionSettings policy (pure []) Nothing [] storeDir testBaseDir RegionsCollect (ReadOnlySession (localQueries storeDir) unexpectedOps) testLogger) (const action)
 
 -- ---------------------------------------------------------------------------
 -- Tests: store-path name validation at write sinks
@@ -1467,7 +1476,7 @@ purePolicy = unrestrictedPolicy {epPureEval = True}
 -- | Parse and evaluate in 'PureEval' with the given policy's builtins
 -- table, for the constants the table itself decides.
 evalNixWith :: EvalPolicy -> Text -> Either Text NixValue
-evalNixWith policy source = case parseNixWithScope (rootScopeNames policy) testBaseDir testOrigin (TE.encodeUtf8 source) of
+evalNixWith policy source = case parseNixWithScope (startupNames policy) (rootScopeNames policy) testBaseDir testOrigin (TE.encodeUtf8 source) of
   Left err -> Left (sourceFailure err)
   Right parsed -> runPureEval (evalParsed (builtinEnv policy 0 []) parsed)
 

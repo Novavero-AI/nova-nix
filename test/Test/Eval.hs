@@ -122,6 +122,7 @@ module Test.Eval
     testStringSharing,
     testParseOrderInterningIO,
     startupSymbolsChildFlag,
+    startupSymbolsPureChildFlag,
     startupSymbolsChild,
     failureChildFlag,
     failureChild,
@@ -187,7 +188,7 @@ import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), FetchGitArgs (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitInputUrl, gitRemote, listedBuiltins, localFileUrl, mkStr, readThunkValue, runPureEval, typeName, unrestrictedPolicy)
+import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), FetchGitArgs (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitInputUrl, gitRemote, listedBuiltins, localFileUrl, mkStr, readThunkValue, runPureEval, sessionNames, typeName, unrestrictedPolicy)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..), envSiteName, setSiteName)
 import Nix.Eval.AttrPath (parseAttrPath, selectAttrPath)
 import Nix.Eval.AutoCall (autoCallFunction)
@@ -228,7 +229,7 @@ import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (hostPathFromBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
-import Nix.Parser (parseNix, parseNixWithScope, parsedExpr)
+import Nix.Parser (parseNix, parseNixWithScope, parsedExpr, startupNames)
 import qualified Nix.Profile.Manifest as Manifest
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, isValid, materializeEvalSources, openStore, registrationFor)
@@ -498,6 +499,25 @@ testEvalComparison = do
           Left err
             | "expected ';' but got 'in'\nat " `T.isPrefixOf` err && "bad.nix:1:11:" `T.isSuffixOf` err -> Pass
           other -> Fail ("expected the syntax error and its position, got " <> T.pack (show other)),
+      -- A file is parsed into the session's symbol table as it stands, as
+      -- upstream parses into its evaluator's, so a merge in it meets a
+      -- name the session interned before the import, by parsing or by
+      -- evaluating, ahead of one the file names first.
+      runTestM "a merge in an imported file refuses the duplicate the session interned first" $ do
+        tmpBase <- getTemporaryDirectory
+        let dir = tmpBase </> "nova-nix-test-import-merge"
+            merged named interned = "{ a = { " <> named <> " = 1; " <> interned <> " = 1; }; a = { " <> named <> " = 2; " <> interned <> " = 2; }; }\n"
+            refused name = \case
+              Left err | ("attribute 'a." <> name <> "' already defined at ") `T.isPrefixOf` err -> Pass
+              other -> Fail ("expected a." <> name <> " refused, got " <> T.pack (show other))
+        forceRemoveIfExists dir
+        createDirectoryIfMissing True dir
+        BS.writeFile (dir </> "parsed.nix") (merged "mergeRankFileParsed" "mergeRankParsed")
+        BS.writeFile (dir </> "evaluated.nix") (merged "mergeRankFileEvaluated" "mergeRankEvaluated")
+        afterParsing <- evalNixIO dir "let unused = { mergeRankParsed = 0; }; in import ./parsed.nix"
+        afterEvaluating <- evalNixIO dir "builtins.seq (builtins.listToAttrs [ { name = \"mergeRankEvaluated\"; value = 0; } ]) (import ./evaluated.nix)"
+        forceRemoveIfExists dir
+        pure (refused "mergeRankParsed" afterParsing `andThen` refused "mergeRankEvaluated" afterEvaluating),
       -- Under the IO evaluator, which keeps the output set once it is
       -- forced, so d and d.out are one set holding one outPath; the pure
       -- one builds the set again at each use.
@@ -3284,17 +3304,17 @@ testEvalWith = do
             "undefined variable 'zzz'",
       -- AST test: parse "with a; b" produces EWithVar
       runTest "parse with produces EWithVar" $
-        assertRight "with-ast" (parsedExpr <$> parseNixWithScope (withGlobals ["a"]) testBaseDir testOrigin "with a; b") $ \case
+        assertRight "with-ast" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "with a; b") $ \case
           EWith (EVar "a") (EWithVar "b") -> Pass
           other -> Fail ("expected EWith (EVar a) (EWithVar b), got: " <> T.pack (show other)),
       -- AST test: formal wins over with
       runTest "parse lambda formal wins over with" $
-        assertRight "formal-wins" (parsedExpr <$> parseNixWithScope (withGlobals ["a"]) testBaseDir testOrigin "x: with a; x") $ \case
+        assertRight "formal-wins" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "x: with a; x") $ \case
           ELambda _ (EWith _ (EResolvedVar 0 0)) _ -> Pass
           other -> Fail ("expected formal to win, got: " <> T.pack (show other)),
       -- Trimming test: lambda inside with gets CapturesWithScopes
       runTest "with lambda trimmed with CapturesWithScopes" $
-        assertRight "with-trim" (parsedExpr <$> parseNixWithScope (withGlobals ["a"]) testBaseDir testOrigin "with a; x: b + x") $ \case
+        assertRight "with-trim" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "with a; x: b + x") $ \case
           EWith _ (ELambda _ _ (CapturesWithScopes _)) -> Pass
           other -> Fail ("expected CapturesWithScopes, got: " <> T.pack (show other))
     ]
@@ -10152,6 +10172,11 @@ testParseOrderInterningIO = do
 startupSymbolsChildFlag :: String
 startupSymbolsChildFlag = "--startup-symbols-child"
 
+-- | 'startupSymbolsChildFlag' for a child whose session starts under
+-- @pure-eval@.
+startupSymbolsPureChildFlag :: String
+startupSymbolsPureChildFlag = "--startup-symbols-pure-child"
+
 startupSymbolsChild :: IO ()
 startupSymbolsChild = do
   count <- symbolCount
@@ -10480,11 +10505,17 @@ testStartupSymbolsIO = do
   putStrLn "eval/startup-symbols-io"
   self <- getExecutablePath
   let unexpected name = callFailure "anonymous lambda" ("with unexpected argument '" <> name <> "'")
-      unknownTo = filter (`notElem` startupSymbols)
+      unknownTo = filter (`notElem` startupSymbols unrestrictedPolicy)
   sequence
     [ runTestM "a session's start interns upstream's startup names first, in upstream's order" $ do
         (_, out, _) <- Proc.readCreateProcessWithExitCode (Proc.proc self [startupSymbolsChildFlag]) ""
         pure (assertEqual "symbol table" upstreamStartupTable (T.lines (T.pack out))),
+      -- addConstant installs the impureOnly constants, and so interns
+      -- their names, only outside pure-eval (eval.cc): nothing else
+      -- createBaseEnv interns depends on it.
+      runTestM "under pure-eval a session's start interns upstream's startup names but the impure-only constants'" $ do
+        (_, out, _) <- Proc.readCreateProcessWithExitCode (Proc.proc self [startupSymbolsPureChildFlag]) ""
+        pure (assertEqual "symbol table" (filter (`notElem` ["__currentTime", "currentTime", "__currentSystem", "currentSystem"]) upstreamStartupTable) (T.lines (T.pack out))),
       runTest "the startup names hold upstream's base environment under both spellings" $
         assertEqual
           "missing"
@@ -10493,7 +10524,7 @@ testStartupSymbolsIO = do
       runTest "builtins holds no name the startup names lack" $
         assertEval
           "builtins"
-          ("builtins.toJSON (builtins.filter (name: !(builtins.elem name [ " <> T.unwords (map (\name -> "\"" <> name <> "\"") startupSymbols) <> " ])) (builtins.attrNames builtins))")
+          ("builtins.toJSON (builtins.filter (name: !(builtins.elem name [ " <> T.unwords (map (\name -> "\"" <> name <> "\"") (startupSymbols unrestrictedPolicy)) <> " ])) (builtins.attrNames builtins))")
           (mkStr "[]"),
       -- Upstream registers fetchTree, fetchClosure and outputOf only with
       -- an experimental feature on, and nova-nix implements none of them.
@@ -11857,11 +11888,18 @@ testEvalPolicyRules = do
         }
 
 -- | 'evalNixIO' under a policy: the roots are allowed first, and the
--- search path is what the caller passes, as the CLI would pass it.
+-- search path is what the caller passes, as the CLI would pass it.  The
+-- source is parsed into the session's symbol table, as its imports are:
+-- the suite's, started under the unrestricted policy, so under
+-- 'purePolicy' it holds the impure-only constants' names too, and the
+-- policy does not reach the names interned at startup.  The child that
+-- prints a pure session's startup names and the CLI's @--pure-eval@ tests
+-- cover those.
 evalPolicyIO :: EvalPolicy -> [Text] -> [Thunk] -> FilePath -> Text -> IO (Either Text NixValue)
 evalPolicyIO policy roots searchPaths baseDir source = do
   storeDir <- evalNixIOStoreDir
-  case parseNixWithScope (rootScopeNames policy) baseDir testOrigin (TE.encodeUtf8 source) of
+  interned <- sessionNames
+  case parseNixWithScope interned (rootScopeNames policy) baseDir testOrigin (TE.encodeUtf8 source) of
     Left err -> pure (Left (T.pack (show err)))
     Right parsed -> do
       st <- newEvalStateWith testLogger policy searchPaths (testSessionStore storeDir) storeDir baseDir

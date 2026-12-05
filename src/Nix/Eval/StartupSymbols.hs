@@ -1,6 +1,6 @@
 -- | The names upstream's evaluator interns as it starts, in the order it
 -- interns them, which the C data layer interns before anything else as
--- the outermost evaluation session sets it up
+-- the outermost evaluation session sets it up under its policy
 -- ('Nix.Eval.IO.withEvalSession').
 --
 -- A set holds its attributes in symbol order, and a symbol's place is the
@@ -17,24 +17,28 @@ module Nix.Eval.StartupSymbols
 where
 
 import Data.Maybe (maybeToList)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Nix.Eval.Policy (EvalPolicy (..))
+import Nix.Expr.Resolve (impureOnlyGlobalNames)
 
--- | Every name upstream's evaluator interns as it starts, in order,
--- repeats included: interning a name already in the table changes
--- nothing.
+-- | Every name upstream's evaluator interns as it starts under a policy,
+-- in order, repeats included: interning a name already in the table
+-- changes nothing.
 --
--- The base environment's names are those of the default settings:
--- impure, so the two @impureOnly@ constants are there (@addConstant@ in
--- eval.cc), which @pure-eval@ leaves out; no experimental feature; no
--- native code.  Interning them under @pure-eval@ as well places those
--- four names before a program's where upstream's interns them with the
--- program.
-startupSymbols :: [Text]
-startupSymbols =
+-- The base environment's names are those @createBaseEnv@ installs under
+-- the policy: @addConstant@ installs the two @impureOnly@ constants, and
+-- so interns their names, only outside @pure-eval@ (eval.cc), so under it
+-- a program interns them itself, after the rest; with no experimental
+-- feature and no native code.
+startupSymbols :: EvalPolicy -> [Text]
+startupSymbols policy =
   staticSymbols
-    ++ concatMap installedNames baseEnvNames
+    ++ concatMap installedNames (filter installed baseEnvNames)
     ++ derivationWrapperNames
+  where
+    installed name = not (epPureEval policy && name `Set.member` impureOnlyGlobalNames)
 
 -- | The symbols @EvalState@'s constructor interns, in the order its
 -- members are declared (@EvalState@ in eval.hh and eval.cc at 2.24.9;

@@ -26,7 +26,10 @@
 --   They can move: the table grows its byte storage with @realloc@ as
 --   later strings are interned, and a read takes the bytes' address
 --   before it copies them.  So no intern may run between the two, which
---   holds while one thread at a time uses the layer.
+--   holds while one thread at a time uses the layer.  It also looks a
+--   name up among those interned by some point
+--   ('Nix.Eval.Symbol.symbolsInterned'): the table only grows, so which
+--   of them it holds, and under what symbol, does not change either.
 -- * 'runCDataPure' runs a whole computation as a value: a pure
 --   evaluation ('Nix.Eval.Types.runPureEval').  Such a computation
 --   writes only memory it allocated, the with-scope array entries it

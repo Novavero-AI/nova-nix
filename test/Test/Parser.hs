@@ -792,6 +792,17 @@ testParserErrors = do
       runTest "a merge refuses the duplicate whose name was interned first" $
         assertEqual "error" (Right (1, 42, "attribute 'a.qq' " <> definedAt "1:9")) (errorAt <$> syntaxErrorOf "{ a = { qq = 1; pp = 1; }; a = { pp = 2; qq = 2; }; }")
           `andThen` assertEqual "error" (Right (1, 50, "attribute 'a.zz' " <> definedAt "1:25")) (errorAt <$> syntaxErrorOf "{ zz = 0; a = { qq = 1; zz = 1; }; a = { qq = 2; zz = 2; }; }"),
+      -- The evaluator interns its startup names before it parses, so they
+      -- come before every name a program interns.
+      runTest "a merge refuses a duplicate named at startup before one the program names first" $
+        assertEqual "name" (Right (1, 44, "attribute 'a.name' " <> definedAt "1:17")) (errorAt <$> syntaxErrorOf "{ a = { zz = 1; name = 1; }; a = { zz = 2; name = 2; }; }")
+          `andThen` assertEqual "outPath" (Right (1, 47, "attribute 'a.outPath' " <> definedAt "1:17")) (errorAt <$> syntaxErrorOf "{ a = { zz = 1; outPath = 1; }; a = { zz = 2; outPath = 2; }; }")
+          `andThen` assertEqual "map" (Right (1, 43, "attribute 'a.map' " <> definedAt "1:17")) (errorAt <$> syntaxErrorOf "{ a = { zz = 1; map = 1; }; a = { zz = 2; map = 2; }; }"),
+      -- A merge reads an inherited name on its own, in its symbol's
+      -- place, as it reads any other.
+      runTest "a merge refuses the inherited name interned first, not the clause's first" $
+        assertEqual "error" (Right (1, 47, "attribute 'a.p' " <> definedAt "1:9")) (errorAt <$> syntaxErrorOf "{ a = { p = 1; q = 1; }; a = { inherit ({}) q p; }; }")
+          `andThen` assertEqual "error" (Right (1, 61, "attribute 'a.p' " <> definedAt "1:9")) (errorAt <$> syntaxErrorOf "{ a = { p = 1; q = 1; }; a = { inherit ({}) q; inherit ({}) p; }; }"),
       runTest "a let binding defined twice is refused before a later dynamic name" $
         assertEqual "error" (Right (1, 12, "attribute 'a' " <> definedAt "1:5")) (errorAt <$> syntaxErrorOf "let a = 1; a = 2; ${\"x\" + \"\"} = 3; in a"),
       runTest "unclosed paren" $

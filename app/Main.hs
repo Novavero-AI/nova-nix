@@ -59,7 +59,7 @@ import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation
 import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
 import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), bashProgram, developHost, shellArguments, shellEnvironment, shellModeFor)
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes)
-import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), attrSetElems, attrSetLookup, compileSource, deepForce, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, typeName)
+import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), attrSetElems, attrSetLookup, compileSource, deepForce, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, sessionNames, typeName)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
 import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
@@ -441,10 +441,13 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
     evalOrExit st resolveSearchPathRoots
     action st
 
--- | Parse and bind source against the names the root environment
+-- | Parse source into the session's symbol table as it stands
+-- ('sessionNames') and bind it against the names the root environment
 -- 'withCliSession' builds will bind, which depend on the policy.
-parseForEval :: CliOpts -> NixConfig -> FilePath -> SourceOrigin -> BS.ByteString -> Either SourceError ParsedSource
-parseForEval opts config = parseNixWithScope (rootScopeNames (evalPolicyFor opts config))
+parseForEval :: CliOpts -> NixConfig -> FilePath -> SourceOrigin -> BS.ByteString -> IO (Either SourceError ParsedSource)
+parseForEval opts config baseDir origin source = do
+  interned <- sessionNames
+  pure (parseNixWithScope interned (rootScopeNames (evalPolicyFor opts config)) baseDir origin source)
 
 -- | Run an action on a target in the evaluation session of one command,
 -- in the order upstream's commands take them (@main_nix_instantiate@ in
@@ -459,24 +462,25 @@ withTarget config opts storeDir store dataDir regions target action = do
   withCliSession opts config storeDir store dataDir cwd regions $ \st -> do
     autoArgs <- sessionAutoArgs opts config cwd st
     (baseDir, origin, source) <- targetSource cwd st target
-    case parseForEval opts config baseDir origin source of
+    parseForEval opts config baseDir origin source >>= \case
       Left err -> failSource err
       Right parsed -> action (st {esBaseDir = baseDir}) autoArgs parsed
 
--- | The cells a target's function is called with, made in name order,
--- each name interned after its expression, as upstream's @getAutoArgs@
--- makes them (common-eval-args.cc).  An @--arg@ expression is parsed from the
--- argument's bytes, relative paths against the working directory, before
--- anything else is read, and evaluated in the root environment only when the
--- function uses it; an @--argstr@ value is a string of the argument's bytes.
+-- | The cells a target's function is called with, made in name order, one
+-- after another, each name interned after its expression, as upstream's
+-- @getAutoArgs@ makes them (common-eval-args.cc): an expression is parsed
+-- into the symbol table the arguments before it have filled.  An @--arg@
+-- expression is parsed from the argument's bytes, relative paths against the
+-- working directory, before the target is read, and evaluated in the root
+-- environment only when the function uses it; an @--argstr@ value is a
+-- string of the argument's bytes.
 -- A name is an attribute name, which is text here, so one whose bytes have no
 -- UTF-8 reading is refused where upstream keeps the bytes.  Each cell
 -- outlives the step that makes it, so it is registered as a root
 -- ("Nix.Eval.CRoots").
 sessionAutoArgs :: CliOpts -> NixConfig -> FilePath -> EvalState -> IO AutoArgs
-sessionAutoArgs opts config cwd st = do
-  prepared <- traverse prepare (Map.toAscList (optAutoArgs opts))
-  Map.fromList <$> evalOrExit st (traverse cell prepared)
+sessionAutoArgs opts config cwd st =
+  Map.fromList <$> traverse (prepare >=> evalOrExit st . cell) (Map.toAscList (optAutoArgs opts))
   where
     prepare (rawName, arg) = do
       let flag = autoArgFlag arg
@@ -484,7 +488,7 @@ sessionAutoArgs opts config cwd st = do
       name <- either (const (failWith ("error: " <> flag <> ": invalid UTF-8 in argument name"))) pure (TE.decodeUtf8' nameBytes)
       made <- case arg of
         AutoArgExpr source ->
-          commandLineBytes flag source >>= either failSource (pure . Left) . parseForEval opts config cwd exprOrigin
+          commandLineBytes flag source >>= parseForEval opts config cwd exprOrigin >>= either failSource (pure . Left)
         AutoArgString value -> Right <$> commandLineBytes flag value
       pure (name, made)
     cell (name, made) = do

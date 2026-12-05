@@ -65,6 +65,16 @@ void nn_symbol_destroy(void);
  * is refused before any byte of str is read. */
 nn_symbol_t nn_symbol_intern(const char *str, size_t len);
 
+/* What nn_symbol_find answers outside the init .. destroy window: no id
+ * the table hands out, as its ids stay far below UINT32_MAX (slots_grow
+ * in nn_symbol.c). */
+#define NN_SYMBOL_NO_TABLE ((nn_symbol_t)UINT32_MAX)
+
+/* The symbol a string is interned as, interning nothing: NN_SYMBOL_INVALID
+ * when the table does not hold it, and NN_SYMBOL_NO_TABLE outside the
+ * init .. destroy window.  The arguments are nn_symbol_intern's. */
+nn_symbol_t nn_symbol_find(const char *str, size_t len);
+
 /* Return the string data for a symbol, valid until the next
  * nn_symbol_intern (which can move the table's bytes) or
  * nn_symbol_destroy().  Returns NULL for NN_SYMBOL_INVALID and for an id

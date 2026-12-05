@@ -26,6 +26,7 @@ module Nix.Eval.Arena
   )
 where
 
+import Nix.Eval.Policy (EvalPolicy)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.Symbol (symbolIntern)
 
@@ -70,14 +71,15 @@ foreign import ccall unsafe "nn_attrset_free_all" c_nn_attrset_free_all :: IO ()
 -- ---------------------------------------------------------------------------
 
 -- | Initialize all C data layer arenas, as the outermost evaluation
--- session starts: symbol table, string arena, thunk arena, env pages,
--- bytecode store.  The new symbol table interns upstream's startup names
+-- session starts under its policy: symbol table, string arena, thunk
+-- arena, env pages, bytecode store.  The new symbol table interns the
+-- names upstream's evaluator interns as it starts under that policy
 -- ('startupSymbols') before anything else can, so that a name gets the
 -- symbol upstream's would.
-arenaInit :: IO ()
-arenaInit = do
+arenaInit :: EvalPolicy -> IO ()
+arenaInit policy = do
   c_nn_symbol_init
-  mapM_ symbolIntern startupSymbols
+  mapM_ symbolIntern (startupSymbols policy)
   c_nn_str_init
   c_nn_thunk_init
   c_nn_env_init

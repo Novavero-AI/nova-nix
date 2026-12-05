@@ -50,7 +50,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.Ptr (castPtr)
-import Nix.Eval (Env (..), NixValue (..), Thunk (..), attrSetFromMap, attrSetLookup, currentSystemStr, deferApply, evaluated, listedBuiltins, readThunkValue)
+import Nix.Eval (Env (..), NixValue (..), Thunk (..), attrSetFromMap, attrSetLookup, currentSystemStr, deferApply, evaluated, listedBuiltins, readThunkValue, sessionNames)
 import Nix.Eval.AllocSite (EnvSite (EnvRoot), SetSite (SetRoot))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName, builtinNamed)
 import qualified Nix.Eval.Builtin as Builtin
@@ -261,7 +261,8 @@ derivationWrapper :: (MonadCData m) => m Thunk
 derivationWrapper = do
   scope <- derivationWrapperScope
   env <- attrSetFromMap SetRoot scope >>= newScopeEnv EnvRoot Nothing
-  case parseNixWithScope (Map.keysSet scope) "/" derivationWrapperOrigin derivationWrapperSource of
+  interned <- sessionNames
+  case parseNixWithScope interned (Map.keysSet scope) "/" derivationWrapperOrigin derivationWrapperSource of
     Right parsed -> cheapThunk env (parsedExpr parsed)
     Left err -> abortingThunk ("the derivation wrapper does not parse: " <> T.pack (show err))
 
@@ -318,7 +319,8 @@ importedDrvToDerivation :: (MonadCData m) => m Thunk
 importedDrvToDerivation = do
   scope <- derivationWrapperScope
   env <- attrSetFromMap SetRoot scope >>= newScopeEnv EnvRoot Nothing
-  case parseNixWithScope (Map.keysSet scope) "/" importedDrvOrigin importedDrvSource of
+  interned <- sessionNames
+  case parseNixWithScope interned (Map.keysSet scope) "/" importedDrvOrigin importedDrvSource of
     Right parsed -> cheapThunk env (parsedExpr parsed)
     Left err -> abortingThunk ("imported-drv-to-derivation.nix does not parse: " <> T.pack (show err))
 

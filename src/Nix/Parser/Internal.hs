@@ -29,7 +29,10 @@ module Nix.Parser.Internal
     currentPos,
 
     -- * Names
+    InternedNames (..),
     recordName,
+    SymbolPlace,
+    symbolPlace,
 
     -- * Errors
     parseError,
@@ -39,20 +42,40 @@ module Nix.Parser.Internal
   )
 where
 
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Word (Word32)
 import Nix.Expr.Types (SourceOrigin, SrcPos (..), sourceName)
 import Nix.Parser.Lexer (Located (..), Token (..))
 import Nix.Parser.ParseError (ParseError (..))
 
 -- | Remaining tokens plus where they came from, for error messages and
--- the positions the parser records, and the names the parse has met.
+-- the positions the parser records, and the symbol table the parse
+-- interns its names into.
 data ParseState = ParseState
   { psTokens :: ![Located],
     psOrigin :: !SourceOrigin,
+    -- | The names the table held as the parse began.
+    psInterned :: !InternedNames,
     -- | The names 'recordName' has noted, latest first.
-    psNames :: ![Text]
+    psNames :: ![Text],
+    -- | Each name noted so far, numbered by the order it was first noted
+    -- in.  Only a merge reads it ('symbolPlace'), so it is lazy, each name
+    -- added on as it is noted: a parse that merges nothing never builds
+    -- it, and one that does builds it once, as far as it has noted.
+    psFirstNoted :: Map Text Int
   }
+
+-- | The names the symbol table a parse interns into holds as the parse
+-- begins, each by its symbol's place there: the order the names were
+-- interned in.  Upstream's parser interns into its evaluator's table, and
+-- a merge reads a set literal's names in their symbols' order
+-- ('SymbolPlace').  A session's table is read only while that session
+-- lasts ('Nix.Eval.Symbol.symbolsInterned'), so a parse into it is forced
+-- before the session ends.
+newtype InternedNames = InternedNames (Text -> Maybe Word32)
 
 -- | The name errors give the source being parsed.
 psFile :: ParseState -> Text
@@ -220,7 +243,24 @@ currentPos = Parser $ \st -> case psTokens st of
 -- so a reading the parser backtracks out of takes its names with it, as
 -- the actions of a stack bison's GLR parser drops never run.
 recordName :: Text -> Parser ()
-recordName name = Parser $ \st -> Right ((), st {psNames = name : psNames st})
+recordName name = Parser $ \st ->
+  let noted = psFirstNoted st
+   in Right ((), st {psNames = name : psNames st, psFirstNoted = Map.insertWith (\_ first -> first) name (Map.size noted) noted})
+
+-- | Where a name's symbol stands in the table a parse interns into: held
+-- before the parse began, at its place there, or interned by the parse,
+-- after all of those, in the order the parse first interned it.
+data SymbolPlace = HeldBefore !Word32 | InternedHere !Int
+  deriving (Eq, Ord)
+
+-- | The place of each name the parse has noted so far ('recordName'),
+-- which every name a binding defines is, as the binding is read; any
+-- other comes last.
+symbolPlace :: Parser (Text -> SymbolPlace)
+symbolPlace = Parser $ \st ->
+  let InternedNames held = psInterned st
+      place name = maybe (InternedHere (Map.findWithDefault maxBound name (psFirstNoted st))) HeldBefore (held name)
+   in Right (place, st)
 
 -- ---------------------------------------------------------------------------
 -- Helpers
