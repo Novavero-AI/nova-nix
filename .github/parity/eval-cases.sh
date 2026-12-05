@@ -652,6 +652,17 @@ if upstreamAtLeast 2.36.0; then
 fi
 echo
 
+echo "== what getAttr, toJSON and a regex refuse =="
+# In the same words at every release (primops.cc, value-to-json.cc).  Some
+# releases report them at a position, so the message line is the one
+# compared.
+refusedAtPosition "getAttr of a missing attribute, under its line" 'builtins.getAttr "x" { }' "set under consideration"
+refusedAtPosition "getAttr of a missing name that needs quoting" 'builtins.getAttr "a b" { }'
+refusedAtPosition "toJSON of a function" 'builtins.toJSON (x: x)'
+refusedAtPosition "toJSON of a built-in function" 'builtins.toJSON [ builtins.map ]'
+refusedAtPosition "an invalid regular expression" 'builtins.match "(" "a"'
+echo
+
 echo "== what fromJSON reads =="
 check "every escape JSON defines" 'builtins.toJSON (builtins.fromJSON "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\ud83d\\ude00\"")'
 check "numbers at the Nix integer bounds" 'builtins.fromJSON "[ -0, 1E2, -9223372036854775808, 9223372036854775807, 18446744073709551616, 1.5e-3 ]"'
