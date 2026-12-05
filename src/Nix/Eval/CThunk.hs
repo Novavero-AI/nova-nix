@@ -8,7 +8,9 @@
 --
 -- Includes blackhole detection: a thunk being forced is marked
 -- BLACKHOLE; if forced again before completion, infinite recursion
--- is detected (matching C++ Nix behavior).
+-- is detected (matching C++ Nix behavior).  A cell for a value that holds
+-- it is made BLACKHOLE with nothing to run until a setter fills it
+-- ('cthunkNewBlackhole').
 --
 -- In an evaluation session ('Nix.Eval.IO.withEvalSession'):
 --
@@ -28,6 +30,7 @@ module Nix.Eval.CThunk
     cthunkNewBc,
     cthunkNewApply1,
     cthunkNewApply2,
+    cthunkNewBlackhole,
     cthunkNewComputedInt,
     cthunkNewComputedFloat,
     cthunkNewComputedStr,
@@ -102,6 +105,9 @@ foreign import ccall unsafe "nn_thunk_new_apply1"
 
 foreign import ccall unsafe "nn_thunk_new_apply2"
   c_nn_thunk_new_apply2 :: CThunkPtr -> CThunkPtr -> CThunkPtr -> IO CThunkPtr
+
+foreign import ccall unsafe "nn_thunk_new_blackhole"
+  c_nn_thunk_new_blackhole :: IO CThunkPtr
 
 foreign import ccall unsafe "nn_thunk_get_bc_idx"
   c_nn_thunk_get_bc_idx :: CThunkPtr -> IO Word32
@@ -254,8 +260,17 @@ cthunkNewApply1 fn arg = cdataIO (checkedCPtr "nn_thunk_new_apply1" =<< c_nn_thu
 cthunkNewApply2 :: (MonadCData m) => CThunkPtr -> CThunkPtr -> CThunkPtr -> m CThunkPtr
 cthunkNewApply2 fn first second = cdataIO (checkedCPtr "nn_thunk_new_apply2" =<< c_nn_thunk_new_apply2 fn first second)
 
+-- | Allocate a BLACKHOLE thunk with nothing to run, for a value that
+-- holds its own cell, as the builtins set holds itself: the cell exists
+-- before the value, a setter fills it once the value does, and a force
+-- before then reports infinite recursion, which reading a value while it
+-- is being made is.  'cthunkMarkPending' refuses it.
+cthunkNewBlackhole :: (MonadCData m) => m CThunkPtr
+cthunkNewBlackhole = cdataIO (checkedCPtr "nn_thunk_new_blackhole" =<< c_nn_thunk_new_blackhole)
+
 -- | Read the bytecode index of a PENDING or BLACKHOLE code thunk, or
--- 'noCode' for an application.
+-- 'noCode' for any other form: an application, or a cell with nothing to
+-- run ('cthunkNewBlackhole').
 cthunkGetBcIdx :: (MonadCData m) => CThunkPtr -> m Word32
 cthunkGetBcIdx = cdataIO . c_nn_thunk_get_bc_idx
 
@@ -266,7 +281,8 @@ noCode :: Word32
 noCode = maxBound
 
 -- | Read the form of a PENDING or BLACKHOLE thunk: @NN_PENDING_CODE@,
--- @NN_PENDING_APPLY1@ or @NN_PENDING_APPLY2@ of @cbits/nn_thunk.h@.
+-- @NN_PENDING_APPLY1@ or @NN_PENDING_APPLY2@ of @cbits/nn_thunk.h@, or
+-- @NN_PENDING_NONE@ for a cell made BLACKHOLE ('cthunkNewBlackhole').
 cthunkPendingForm :: (MonadCData m) => CThunkPtr -> m Word8
 cthunkPendingForm = cdataIO . c_nn_thunk_pending_form
 
@@ -355,7 +371,9 @@ cthunkState = cdataIO . c_nn_thunk_state
 -- | Read the payload pointer.  For a COMPUTED thunk of a C object (value
 -- tags 4 to 9 and 11) it is that object, cast at the use to the type its
 -- tag names (a t'CStrPtr' for a string or a path); for a PENDING or
--- BLACKHOLE one, its env or its application's cells.
+-- BLACKHOLE one, its env or its application's cells, or
+-- 'Foreign.Ptr.nullPtr' for a cell with nothing to run
+-- ('cthunkNewBlackhole').
 cthunkPayload :: (MonadCData m) => CThunkPtr -> m (Ptr ())
 cthunkPayload = cdataIO . c_nn_thunk_payload
 
@@ -393,12 +411,14 @@ cthunkMarkBlackhole ptr = cdataIO (accepted <$> c_nn_thunk_mark_blackhole ptr)
 
 -- | Restore a BLACKHOLE thunk to PENDING after a caught throw during its force,
 -- so a later force re-evaluates instead of misreporting infinite recursion.
--- Returns 'True' on success, 'False' if the thunk was not BLACKHOLE.
+-- Returns 'True' on success, 'False' if the thunk was not BLACKHOLE or was
+-- made BLACKHOLE with nothing to run ('cthunkNewBlackhole').
 cthunkMarkPending :: (MonadCData m) => CThunkPtr -> m Bool
 cthunkMarkPending ptr = cdataIO (accepted <$> c_nn_thunk_mark_pending ptr)
 
--- The setters below store a value in a thunk that is not yet COMPUTED and
--- answer 'True', or leave a COMPUTED thunk as it was and answer 'False'.
+-- The setters below store a value in a thunk that is not yet COMPUTED, a
+-- cell made BLACKHOLE to be filled among them, and answer 'True', or
+-- leave a COMPUTED thunk as it was and answer 'False'.
 -- The pending payload they overwrite is an env or an application's
 -- cells, which the env pages own, so nothing is handed back.
 

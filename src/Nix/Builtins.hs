@@ -50,13 +50,13 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.Ptr (castPtr)
-import Nix.Eval (Env (..), NixValue (..), Thunk (..), attrSetFromMap, attrSetLookup, currentSystemStr, deferApply, evaluated, listedBuiltins, readThunkValue, sessionNames)
+import Nix.Eval (Env (..), NixValue (..), Thunk (..), attrSetFromMap, attrSetLookup, currentSystemStr, evaluated, listedBuiltins, readThunkValue, sessionNames)
 import Nix.Eval.AllocSite (EnvSite (EnvRoot), SetSite (SetRoot))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName, builtinNamed)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CData (MonadCData, cdataIO)
 import Nix.Eval.CStatus (cInvariantViolated)
-import Nix.Eval.CThunk (cthunkPrimop, cthunkSetComputedAttrs)
+import Nix.Eval.CThunk (cthunkNewBlackhole, cthunkPrimop, cthunkSetComputedAttrs)
 import Nix.Eval.Types (AttrSet (..), EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
 import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
 import Nix.Parser (SourceOrigin (..), parseNixWithScope, parsedExpr)
@@ -127,15 +127,16 @@ builtinEnvWithScope base = newScopeEnv EnvRoot (Just base)
 -- | The @builtins@ attribute set: every builtin it lists, the constants,
 -- and itself under @builtins@, as upstream's @addConstant@ installs the
 -- set it is building there too (eval.cc), so @builtins.builtins@ is the
--- set.  Its cell is made pending and filled with the set once the set is
--- built, before anything can read it.
+-- set.  Its cell is made BLACKHOLE, as the set it holds is being made,
+-- and filled with the set once the set is built, before anything can
+-- read it.
 builtinsAttrSet :: (MonadCData m) => EvalPolicy -> Int64 -> [Thunk] -> m AttrSet
 builtinsAttrSet policy timestamp searchPaths = do
   standard <- standardEntries policy timestamp searchPaths
   functions <- sequenceA (Map.fromList [(builtinName builtin, builtinFunction builtin) | builtin <- listedBuiltins])
-  itself <- abortingThunk "the builtins set was read before it was built"
-  set <- attrSetFromMap SetRoot (Map.insert "builtins" itself (Map.union functions standard))
-  filled <- cthunkSetComputedAttrs (unThunk itself) (castPtr (unAttrSet set))
+  itself <- cthunkNewBlackhole
+  set <- attrSetFromMap SetRoot (Map.insert "builtins" (Thunk itself) (Map.union functions standard))
+  filled <- cthunkSetComputedAttrs itself (castPtr (unAttrSet set))
   unless filled $
     cdataIO (cInvariantViolated "builtinsAttrSet" "the builtins set's own cell was computed before the set was built")
   pure set
@@ -255,8 +256,8 @@ derivationWrapperScope = do
 -- 'derivationWrapperScope'.  One value bound in both the root scope and
 -- @builtins@ of the base environment it is made for, as upstream's
 -- @addConstant@ binds it.  The source is a constant, so a parse failure
--- is a defect in this module; it surfaces as an abort at the first use of
--- @derivation@ rather than as a crash while the environment is assembled.
+-- is a defect in this module, raised as one while the environment is
+-- assembled.
 derivationWrapper :: (MonadCData m) => m Thunk
 derivationWrapper = do
   scope <- derivationWrapperScope
@@ -264,7 +265,7 @@ derivationWrapper = do
   interned <- sessionNames
   case parseNixWithScope interned (Map.keysSet scope) "/" derivationWrapperOrigin derivationWrapperSource of
     Right parsed -> cheapThunk env (parsedExpr parsed)
-    Left err -> abortingThunk ("the derivation wrapper does not parse: " <> T.pack (show err))
+    Left err -> cdataIO (cInvariantViolated "derivationWrapper" ("the derivation wrapper does not parse: " ++ show err))
 
 -- | Upstream's @imported-drv-to-derivation.nix@ at 2.36.0, which
 -- @import@ applies to the set it makes of a store derivation
@@ -313,8 +314,8 @@ importedDrvOrigin = SourceFile "/imported-drv-to-derivation.nix"
 -- names it reads.  Made at each import of a store derivation, where
 -- upstream evaluates its file at the first and keeps the function, which
 -- nothing an evaluation does can tell apart.  The source is a constant, so
--- a parse failure is a defect in this module, and aborts when the function
--- is applied.
+-- a parse failure is a defect in this module, raised as one when the
+-- function is made.
 importedDrvToDerivation :: (MonadCData m) => m Thunk
 importedDrvToDerivation = do
   scope <- derivationWrapperScope
@@ -322,12 +323,7 @@ importedDrvToDerivation = do
   interned <- sessionNames
   case parseNixWithScope interned (Map.keysSet scope) "/" importedDrvOrigin importedDrvSource of
     Right parsed -> cheapThunk env (parsedExpr parsed)
-    Left err -> abortingThunk ("imported-drv-to-derivation.nix does not parse: " <> T.pack (show err))
-
--- | A thunk that aborts evaluation with the message when forced: @abort@
--- applied to it, deferred the way "Nix.Eval" defers any application.
-abortingThunk :: (MonadCData m) => Text -> m Thunk
-abortingThunk message = evaluated (mkStr message) >>= deferApply (VBuiltin Builtin.Abort [])
+    Left err -> cdataIO (cInvariantViolated "importedDrvToDerivation" ("imported-drv-to-derivation.nix does not parse: " ++ show err))
 
 -- ---------------------------------------------------------------------------
 -- NIX_PATH parsing

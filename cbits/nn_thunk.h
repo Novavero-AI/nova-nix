@@ -1,11 +1,12 @@
 /*
  * nn_thunk.h - Arena-allocated thunk memoization cells for nova-nix.
  *
- * Thunks are the core memoization mechanism in Nix evaluation.  Each
- * thunk starts as PENDING (holding a bytecode index and the C environment
- * it runs in, or a deferred application's cells) and transitions to
- * COMPUTED (holding the result value) on first force.  A BLACKHOLE state
- * detects infinite recursion.
+ * Thunks are the core memoization mechanism in Nix evaluation.  A thunk
+ * starts as PENDING (holding a bytecode index and the C environment it
+ * runs in, or a deferred application's cells) and transitions to COMPUTED
+ * (holding the result value) on first force.  A BLACKHOLE state detects
+ * infinite recursion; a cell for a value that holds it starts there, with
+ * nothing to run, until a setter fills it (nn_thunk_new_blackhole).
  *
  * Each thunk is a 16-byte C struct in an arena, invisible to GHC's GC.
  *
@@ -53,6 +54,10 @@
  * arguments (nn_env_alloc_app_cells). */
 #define NN_PENDING_APPLY1 1
 #define NN_PENDING_APPLY2 2
+/* Nothing to run: a cell made BLACKHOLE for a value that holds it, which
+ * a setter fills once the value exists (nn_thunk_new_blackhole).  The
+ * payload is NULL, and the cell is never PENDING. */
+#define NN_PENDING_NONE   3
 
 /* --- Value tags (valid when state == COMPUTED) --- */
 
@@ -88,7 +93,9 @@
  *            PRIMOP: (uintptr_t) cast of the builtin's index
  *            others: a pointer to the C object
  * BLACKHOLE: form, bc_idx and payload as they were PENDING, kept for
- *            nn_thunk_mark_pending, which puts the thunk back to work */
+ *            nn_thunk_mark_pending, which puts the thunk back to work;
+ *            or NONE, with no payload, for a cell made BLACKHOLE
+ *            (nn_thunk_new_blackhole), which has no work to go back to */
 typedef struct nn_thunk {
     uint8_t   state;
     uint8_t   val_tag;
@@ -152,9 +159,19 @@ nn_thunk_t *nn_thunk_new_bc(uint32_t bc_idx, void *env);
 nn_thunk_t *nn_thunk_new_apply1(nn_thunk_t *fn, nn_thunk_t *arg);
 nn_thunk_t *nn_thunk_new_apply2(nn_thunk_t *fn, nn_thunk_t *first, nn_thunk_t *second);
 
+/* Allocate a BLACKHOLE thunk with nothing to run (NN_PENDING_NONE), for
+ * a value that holds its own cell, as the builtins set holds itself
+ * (addConstant in upstream's eval.cc): the cell exists before the value,
+ * a setter fills it once the value does, and a force before then finds
+ * it BLACKHOLE and reports infinite recursion, which reading a value
+ * while it is being made is.  Returns NULL when the thunk cannot be
+ * allocated. */
+nn_thunk_t *nn_thunk_new_blackhole(void);
+
 /* Read the bytecode index of a PENDING or BLACKHOLE code thunk, or
- * NN_THUNK_NO_CODE for an application, so that one read tells a code
- * thunk, nearly every thunk forced, from the rest. */
+ * NN_THUNK_NO_CODE for any other form, an application or a cell with
+ * nothing to run, so that one read tells a code thunk, nearly every thunk
+ * forced, from the rest. */
 uint32_t nn_thunk_get_bc_idx(const nn_thunk_t *thunk);
 
 /* Read the form of a PENDING or BLACKHOLE thunk (NN_PENDING_*). */
@@ -217,7 +234,7 @@ uint8_t nn_thunk_state(const nn_thunk_t *thunk);
 /* Read the payload pointer.  For a COMPUTED thunk of a C object (val_tag
  * 4-9 and 11) it is that object, for the reader to cast to the type its
  * tag names; for a PENDING or BLACKHOLE one, its env or its application's
- * cells. */
+ * cells, or NULL for a cell with nothing to run (NN_PENDING_NONE). */
 void *nn_thunk_payload(const nn_thunk_t *thunk);
 
 /* Read the value tag (valid when state == COMPUTED). */
@@ -240,12 +257,14 @@ int nn_thunk_mark_blackhole(nn_thunk_t *thunk);
 /* Transition BLACKHOLE -> PENDING (a force threw and was caught upstream).
  * Form, payload and bc_idx are preserved, so the thunk is re-forceable; matches C++
  * Nix restoring a thunk after a caught exception during force.
- * Returns 1 on success, 0 if thunk is not BLACKHOLE. */
+ * Returns 1 on success, 0 if thunk is not BLACKHOLE or has nothing to run
+ * (NN_PENDING_NONE), as no force made it BLACKHOLE. */
 int nn_thunk_mark_pending(nn_thunk_t *thunk);
 
 /* Set a non-COMPUTED thunk to COMPUTED, the setter naming the value
  * kind: an inline scalar, a builtin's index, or a C object.  Accepts PENDING or BLACKHOLE state (skips
- * blackhole for direct memoization).  The pending payload is overwritten:
+ * blackhole for direct memoization, and fills a cell made BLACKHOLE by
+ * nn_thunk_new_blackhole).  The pending payload is overwritten:
  * it is an env or an application's cells, which the env pages own, so
  * there is nothing to hand back or free.  Returns 1, or 0 with the thunk
  * unchanged if it is already COMPUTED. */

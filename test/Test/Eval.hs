@@ -202,7 +202,7 @@ import Nix.Eval.CList (CList (..), clistDrop, clistFromThunks, clistIndex, clist
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), Census (..), EnvSiteFigures (..), EnvSize (..), Figures (..), PerKind (..), SetSiteFigures (..), SiteCounts (..), countSites, envSitesCounted, renderCensus, setSitesCounted, takeCensus, valueRoots)
 import Nix.Eval.CStatus (CStatusError (..))
-import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkState)
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPath, canonPathValue)
 import Nix.Eval.Compile (BcBindings (..), BcShares (..), SiblingVar (..), compileExpr, compileParsed, foldBcShares, siblingShares)
@@ -1704,6 +1704,15 @@ testCensus = do
             `andThen` assertEqual "applications" (Figures (Just 3) ((2 + 3 + 2) * censusPointerBytes)) (kindApps (censusReached census))
             `andThen` assertEqual "envs" (Figures (Just 0) 0) (kindEnvs (censusReached census))
             `andThen` assertEqual "unplaced" 0 (censusUnplaced census),
+      -- A cell made BLACKHOLE to be filled holds nothing yet, and forcing
+      -- it before it is filled finds the value it is to hold being made.
+      runTestM "a census reaches a cell made BLACKHOLE and nothing past it, and forcing it is infinite recursion" $ do
+        cell <- Thunk <$> cthunkNewBlackhole
+        withCensus [RootThunk cell] $ \census ->
+          assertEqual "thunks" (Figures (Just 1) censusCellBytes) (kindThunks (censusReached census))
+            `andThen` assertEqual "applications" (Figures (Just 0) 0) (kindApps (censusReached census))
+            `andThen` assertEqual "unplaced" 0 (censusUnplaced census)
+            `andThen` assertEqual "forced" (Left "infinite recursion encountered") (runPureEval (force cell)),
       runTestM "a deferred application reads back as the cells it was made of, and forcing it applies the function to them" $ do
         fn <- evaluated (VBuiltin Builtin.Add [])
         first <- Thunk <$> cthunkNewComputedInt 2
@@ -1797,20 +1806,13 @@ testCensus = do
       runTestM "eval writes a census to the file NOVA_NIX_C_STATS names, and none when it is empty" $ do
         let root = censusRoot
             target = root </> "census.txt"
-            runOn expr value =
+            run value =
               Proc.readCreateProcessWithExitCode
-                (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "eval", "--strict", "--expr", expr])
+                (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "eval", "--strict", "--expr", "builtins.genList (i: { inherit i; }) 3"])
                   { Proc.env = Just (("NOVA_NIX_C_STATS", value) : filter ((/= "NOVA_NIX_C_STATS") . fst) ambient)
                   }
                 ""
-            run = runOn "builtins.genList (i: { inherit i; }) 3"
         bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $ do
-          -- What a session allocates as it starts, which an evaluation of
-          -- null alone shows, the cell the builtins set holds itself in
-          -- among it.
-          _ <- runOn "null" target
-          setupApps <- (\lines' -> [n | [key, value] <- map BS8.words lines', key == "apps.allocated.count", Just n <- [wholeNumber value]]) . BS8.lines <$> BS.readFile target
-          Dir.removeFile target
           (code, out, _) <- run target
           written <- BS8.lines <$> BS.readFile target
           Dir.removeFile target
@@ -1841,7 +1843,7 @@ testCensus = do
               -- genList defers one application per element, cells of
               -- its own and no env, each of which calls the lambda,
               -- which makes one set.
-              `andThen` assertEqual "genList's applications" [3] (zipWith (-) (named "apps.allocated.count") setupApps)
+              `andThen` assertEqual "genList's applications" [3] (named "apps.allocated.count")
               `andThen` assertEqual "the lambda's calls" [3] (named "envs.site.call.count")
               `andThen` assertEqual "the literal sets" [3] (named "attrsets.site.literal.count")
     ]
@@ -1949,21 +1951,14 @@ sitesOfEval baseDir source =
 
 -- | The deferred applications evaluating a source allocates, by the
 -- census's count before and after, under the IO evaluator as
--- 'countsOfEval' runs it, beyond those a session allocates as it starts,
--- which an evaluation of @null@ alone shows: the cell the builtins set
--- holds itself in is one.
+-- 'countsOfEval' runs it.
 appsOfEval :: FilePath -> Text -> IO (Either Text Word64)
 appsOfEval baseDir source = do
-  setup <- allocatedBy "null"
-  made <- allocatedBy source
-  pure ((-) <$> made <*> setup)
-  where
-    allocatedBy expr = do
-      before <- censusOf []
-      outcome <- evalNixIO baseDir expr
-      after <- censusOf []
-      let count census = fromMaybe 0 (figuresCount (kindApps (censusAllocated census)))
-      pure (outcome >> ((-) <$> fmap count after <*> fmap count before))
+  before <- censusOf []
+  outcome <- evalNixIO baseDir source
+  after <- censusOf []
+  let count census = fromMaybe 0 (figuresCount (kindApps (censusAllocated census)))
+  pure (outcome >> ((-) <$> fmap count after <*> fmap count before))
 
 -- | The region collector ("Nix.Eval.CRegion"), which the suite's own
 -- session runs.

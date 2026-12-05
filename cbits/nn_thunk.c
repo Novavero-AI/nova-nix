@@ -208,6 +208,20 @@ nn_thunk_new_apply2(nn_thunk_t *fn, nn_thunk_t *first, nn_thunk_t *second)
     return new_apply(cells, 3, NN_PENDING_APPLY2);
 }
 
+nn_thunk_t *
+nn_thunk_new_blackhole(void)
+{
+    nn_thunk_t *t = arena_alloc();
+    if (!t) return NULL;
+    t->state = NN_THUNK_BLACKHOLE;
+    t->val_tag = 0;
+    t->form = NN_PENDING_NONE;
+    t->_pad = 0;
+    t->bc_idx = 0;
+    t->payload = NULL;
+    return t;
+}
+
 uint32_t
 nn_thunk_get_bc_idx(const nn_thunk_t *thunk)
 {
@@ -427,11 +441,12 @@ nn_thunk_mark_blackhole(nn_thunk_t *thunk)
 /* Restore BLACKHOLE -> PENDING after a force threw and was caught upstream.
  * mark_blackhole only flips the state byte, so payload + bc_idx are intact and
  * the thunk is fully re-forceable; a later force re-evaluates rather than
- * misreporting infinite recursion.  Returns 1 on success, 0 if not BLACKHOLE. */
+ * misreporting infinite recursion.  Returns 1 on success, 0 if not BLACKHOLE
+ * or made BLACKHOLE with nothing to run, which no force put there. */
 int
 nn_thunk_mark_pending(nn_thunk_t *thunk)
 {
-    if (thunk->state != NN_THUNK_BLACKHOLE) return 0;
+    if (thunk->state != NN_THUNK_BLACKHOLE || thunk->form == NN_PENDING_NONE) return 0;
     thunk->state = NN_THUNK_PENDING;
     return 1;
 }
