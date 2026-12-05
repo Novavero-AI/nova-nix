@@ -185,7 +185,7 @@ import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import Nix.Builder (BuildResult (..), BuildStop (..))
-import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathDownloadUrl, nixPathFlakeRef, parseNixPath, rootScopeNames, splitNixPath)
+import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, splitNixPath)
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -228,6 +228,7 @@ import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
 import Nix.Expr.Types
+import Nix.Fetch.Url (resolvePseudoUrl)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (hostPathFromBytes)
@@ -6733,6 +6734,42 @@ testBatchF = do
       runTest "fetchTarball type error" $
         assertEvalError "fetchTarball-err" "builtins.fetchTarball 42" "expected a string but found an integer: 42"
           `andThen` assertEvalError "fetchTarball-null" "builtins.fetchTarball null" "expected a string but found null: null",
+      -- A set's attributes are read as upstream's fetch reads them
+      -- (fetchTree.cc): url, sha256 and name each a string with no
+      -- context, any other name refused, and a url required.
+      runTest "fetchurl and fetchTarball read each attribute as a string" $
+        assertEvalError "fetchurl-url" "builtins.fetchurl { url = 1; }" "expected a string but found an integer: 1"
+          `andThen` assertEvalError "fetchTarball-sha256" "builtins.fetchTarball { url = \"https://example.invalid/x\"; sha256 = 5; }" "expected a string but found an integer: 5"
+          `andThen` assertEvalError "fetchurl-name" "builtins.fetchurl { url = \"https://example.invalid/x\"; name = /x; }" "expected a string but found a path: /x",
+      runTest "fetchurl and fetchTarball refuse an argument they do not take, and require a url" $
+        assertEvalError "fetchurl-unsupported" "builtins.fetchurl { url = \"https://example.invalid/x\"; fetchurlUnknown = 1; }" "unsupported argument 'fetchurlUnknown' to 'fetchurl'"
+          `andThen` assertEvalError "fetchTarball-unsupported" "builtins.fetchTarball { url = \"https://example.invalid/x\"; fetchTarballUnknown = 1; }" "unsupported argument 'fetchTarballUnknown' to 'fetchTarball'"
+          `andThen` assertEvalError "fetchurl-no-url" "builtins.fetchurl { }" "'url' argument required",
+      -- The name given, else the fetcher's own, else the URL's base
+      -- name, is refused before anything is fetched when no store path
+      -- may have it, saying how to give one as the argument allows.
+      runTest "a fetch's store name is refused in upstream's words" $
+        assertEvalError "fetchTarball-bad-name" "builtins.fetchTarball { url = \"https://example.invalid/x\"; name = \"a b\"; }" (fetchNameRefusal "https://example.invalid/x" "a b" ' ' "Please change the value for the 'name' attribute passed to 'fetchTarball', so that it can create a valid store path.")
+          `andThen` assertEvalError "fetchTarball-empty-name" "builtins.fetchTarball { url = \"https://example.invalid/a%b\"; name = \"\"; }" (fetchNameRefusal "https://example.invalid/a%b" "a%b" '%' "Please change the value for the 'name' attribute passed to 'fetchTarball', so that it can create a valid store path.")
+          `andThen` assertEvalError "fetchurl-set-base-name" "builtins.fetchurl { url = \"https://example.invalid/a%b\"; }" (fetchNameRefusal "https://example.invalid/a%b" "a%b" '%' "Please add a valid 'name' attribute to the argument for 'fetchurl', so that it can create a valid store path.")
+          `andThen` assertEvalError "fetchurl-url-base-name" "builtins.fetchurl \"https://example.invalid/a%b\"" (fetchNameRefusal "https://example.invalid/a%b" "a%b" '%' "Please pass an attribute set with 'url' and 'name' attributes to 'fetchurl',  so that it can create a valid store path.")
+          -- checkName names an illegal character by its first byte, which
+          -- for one past ASCII is no UTF-8 on its own.
+          `andThen` assertEvalError "fetchurl-non-ascii-name" "builtins.fetchurl { url = \"https://example.invalid/x\"; name = \"\233\"; }" (fetchNameRefusal "https://example.invalid/x" "\233" '\xFFFD' "Please change the value for the 'name' attribute passed to 'fetchurl', so that it can create a valid store path."),
+      -- fetchTarball resolves a channel: URL before it checks or names it
+      -- (resolvePseudoUrl in eval-settings.cc), and fetchurl does not.
+      runTest "fetchTarball resolves a channel URL, and fetchurl does not" $
+        assertEvalError "fetchTarball-channel" "builtins.fetchTarball { url = \"channel:parity\"; name = \"a b\"; }" (fetchNameRefusal "https://channels.nixos.org/parity/nixexprs.tar.xz" "a b" ' ' "Please change the value for the 'name' attribute passed to 'fetchTarball', so that it can create a valid store path.")
+          `andThen` assertEvalError "fetchurl-channel" "builtins.fetchurl { url = \"channel:parity\"; name = \"a b\"; }" (fetchNameRefusal "channel:parity" "a b" ' ' "Please change the value for the 'name' attribute passed to 'fetchurl', so that it can create a valid store path."),
+      -- Each string is read under upstream's line of context for it, and
+      -- the attributes in symbol order, so a name the source holds first
+      -- is read first.
+      failsInChild "fetchurl reads a URL argument under upstream's line" "builtins.fetchurl 1" (EvalFailure ["while evaluating the url we should fetch"] "expected a string but found an integer: 1"),
+      failsInChild "fetchTarball reads a set's url under upstream's line" "builtins.fetchTarball { url = throw \"t\"; }" (EvalFailure ["while evaluating the url we should fetch"] "t"),
+      failsInChild "a fetch's sha256 is read under upstream's line" "builtins.fetchurl { url = \"https://example.invalid/x\"; sha256 = 5; }" (EvalFailure ["while evaluating the sha256 of the content we should fetch"] "expected a string but found an integer: 5"),
+      failsInChild "a fetch's name is read under upstream's line, before the url" "builtins.fetchTarball { url = 1; name = 2; }" (EvalFailure ["while evaluating the name of the content we should fetch"] "expected a string but found an integer: 2"),
+      failsInChild "a fetch refuses a name the source holds before its url" "builtins.fetchurl { fetchOrderFirst = 1; url = 1; }" (EvalFailure [] "unsupported argument 'fetchOrderFirst' to 'fetchurl'"),
+      failsInChild "a fetch reads a url the source holds before a name it refuses" "builtins.fetchurl { url = 1; fetchOrderLater = 1; }" (EvalFailure ["while evaluating the url we should fetch"] "expected a string but found an integer: 1"),
       runTest "fetchGit pure error" $
         assertEvalFail "fetchGit-pure" "builtins.fetchGit \"http://example.com\"",
       runTest "fetchGit type error" $
@@ -6757,6 +6794,13 @@ testBatchF = do
       runTest "fetchGit refuses a git attribute it does not implement" $
         assertEvalError "fetchGit-lfs" "builtins.fetchGit { url = \"https://example.org/r.git\"; lfs = true; }" "builtins.fetchGit: nova-nix does not implement the git attribute 'lfs'"
     ]
+
+-- | Upstream's refusal of a fetch's store name for an illegal character
+-- (@fetch@ in fetchTree.cc): the URL, the name, the character and the
+-- advice.
+fetchNameRefusal :: Text -> Text -> Char -> Text -> Text
+fetchNameRefusal url name illegal advice =
+  "invalid store path name when fetching URL '" <> url <> "': name '" <> name <> "' contains illegal character '" <> T.singleton illegal <> "'. " <> advice
 
 -- ---------------------------------------------------------------------------
 -- Tests: Batch H - derivation
@@ -9588,11 +9632,11 @@ testPhase4 = do
           (map isNixPathDownload ["channel:nixos-24.11", "channel:", "https://example.com/x.tar.gz", "file:///c"]),
       runTest "isNixPathDownload: a flake reference, a path, an unlisted scheme, a drive and a bare word are not" $
         assertEqual "not-download" [False, False, False, False, False] (map isNixPathDownload ["flake:nixpkgs", "/foo", "foo://x", "C:/x", "channel"]),
-      runTest "nixPathDownloadUrl: a channel's tarball on channels.nixos.org, and any other entry as its URL" $
+      runTest "resolvePseudoUrl: a channel's tarball on channels.nixos.org, and any other entry as its URL" $
         assertEqual
           "download-url"
           ["https://channels.nixos.org/nixos-25.05/nixexprs.tar.xz", "https://example.com/x.tar.gz", "file:///c"]
-          (map nixPathDownloadUrl ["channel:nixos-25.05", "https://example.com/x.tar.gz", "file:///c"]),
+          (map resolvePseudoUrl ["channel:nixos-25.05", "https://example.com/x.tar.gz", "file:///c"]),
       runTest "nixPathFlakeRef: the reference after flake:, and none for any other entry" $
         assertEqual "flake" [Just "nixpkgs", Just "", Nothing, Nothing] (map nixPathFlakeRef ["flake:nixpkgs", "flake:", "channel:x", "/flake:x"]),
       runTest "splitNixPath drops a trailing empty entry" $
@@ -12349,6 +12393,7 @@ testEvalPolicyIO = do
             expectLeft "a file URL beside the root is refused as its path" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.fetchurl \"file://" <> pathText (outside </> "secret.txt") <> "\"")),
             expectRightWith "a file URL under the root fetches" (\val -> maybe (Fail (T.pack (show val))) (const Pass) (fetchedStorePath val)) (restricted ("builtins.fetchurl { url = \"file://" <> pathText (allowed </> "data.txt") <> "\"; sha256 = \"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\"; }")),
             expectLeft "fetchTarball of an unlisted URI is refused" "access to URI 'https://example.invalid/x.tar.gz' is forbidden in restricted mode" (restricted "builtins.fetchTarball \"https://example.invalid/x.tar.gz\""),
+            expectLeft "fetchTarball checks the URL a channel resolves to" "access to URI 'https://channels.nixos.org/parity/nixexprs.tar.xz' is forbidden in restricted mode" (restricted "builtins.fetchTarball \"channel:parity\""),
             expectLeft "an allowed-uris prefix admits only its subpaths" "access to URI 'https://example.invalid/dir2/x' is forbidden in restricted mode" (withUris ["https://example.invalid/dir"] "builtins.fetchurl { url = \"https://example.invalid/dir2/x\"; sha256 = \"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\"; }"),
             runTestM "an allowed-uris prefix lets the fetch proceed to the network" $ do
               result <- withUris ["https://example.invalid/dir"] "builtins.fetchurl { url = \"https://example.invalid/dir/x\"; sha256 = \"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\"; }"
@@ -12371,6 +12416,9 @@ testEvalPolicyIO = do
             expectLeft "storePath is refused in pure mode before its argument is read" "'builtins.storePath' is not allowed in pure evaluation mode" (pureRun "builtins.storePath 42"),
             expectLeft "fetchurl needs a hash in pure mode, checked before any download" "in pure evaluation mode, 'fetchurl' requires a 'sha256' argument" (pureRun "builtins.fetchurl \"https://example.invalid/x\""),
             expectLeft "fetchTarball needs a hash in pure mode" "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument" (pureRun "builtins.fetchTarball \"https://example.invalid/x.tar.gz\""),
+            -- An empty name is the base name of the URL a channel resolves
+            -- to, which a store path may have.
+            expectLeft "fetchTarball names a channel by the tarball it resolves to" "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument" (pureRun "builtins.fetchTarball { url = \"channel:parity\"; name = \"\"; }"),
             expectLeft "fetchGit without a rev is unlocked in pure mode" ("in pure evaluation mode, 'fetchGit' will not fetch unlocked input '" <> repoUrl <> "'") (pureRun ("builtins.fetchGit " <> quoted repo)),
             expectRight "fetchGit with a rev is locked and fetches in pure mode" (mkStr "in repo\n") (pureRun ("builtins.readFile ((builtins.fetchGit { url = " <> quoted repo <> "; rev = \"" <> rev <> "\"; }).outPath + \"/f.txt\")")),
             expectLeft "a home-relative literal cannot resolve in pure mode" "the path '~/x' can not be resolved in pure mode" (pureRun "~/x"),

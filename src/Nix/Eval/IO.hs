@@ -87,7 +87,7 @@ import Foreign.C.Error (Errno (..), eNOTDIR)
 import Foreign.Ptr (castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (ioe_errno)
-import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, isNixPathDownload, nixPathDownloadUrl, nixPathFlakeRef, parseNixPath, rootScopeNames, searchPathRoots)
+import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, searchPathRoots)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorPrefix, traceMarker)
@@ -116,7 +116,7 @@ import Nix.Fetch.Attrs (AttrValue (..), maybeStrAttr)
 import Nix.Fetch.Download (DownloadSource (..), downloadBytes, downloadFile, isZipDownload, withUrlBody)
 import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..))
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
-import Nix.Fetch.Url (runChecked)
+import Nix.Fetch.Url (resolvePseudoUrl, runChecked)
 import Nix.Flake.Ref (FlakeRef (..))
 import Nix.Flake.Registry (RegistryEntry, RegistrySource (..), lookupInRegistries, readRegistry, showInput)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, parseNarHash, sha256Digest)
@@ -610,15 +610,15 @@ searchPathRootExists access root = do
     canonical = canonPathValue (bytesToTextLossy root)
 
 -- | The store path of what an entry upstream downloads names, downloaded
--- from its URL ('nixPathDownloadUrl') and unpacked as upstream's
+-- from its URL ('resolvePseudoUrl') and unpacked as upstream's
 -- @downloadTarball@ does it, as @source@; or, when that fails, nothing,
--- with upstream's warning.  A URL with no UTF-8 reading cannot be
+-- with upstream's warning.  An entry with no UTF-8 reading cannot be
 -- downloaded here.  Like upstream's, the download is not held to
 -- @allowed-uris@.
 downloadEntry :: BS.ByteString -> EvalIO (Maybe BS.ByteString)
-downloadEntry entry = case TE.decodeUtf8' (nixPathDownloadUrl entry) of
+downloadEntry entry = case TE.decodeUtf8' entry of
   Left _ -> failed
-  Right url -> fetchArchive url "source" Nothing >>= either (const failed) (pure . Just . TE.encodeUtf8)
+  Right path -> fetchArchive (resolvePseudoUrl path) "source" Nothing >>= either (const failed) (pure . Just . TE.encodeUtf8)
   where
     failed = Nothing <$ warnMessage ("Nix search path entry '" <> bytesToTextLossy entry <> "' cannot be downloaded, ignoring")
 

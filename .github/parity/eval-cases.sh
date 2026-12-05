@@ -1052,15 +1052,39 @@ check "a string read from the store carries the references it names" "builtins.a
 check "a derivation given such a string depends on what it names" "(derivation { name = \"parity-read\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; t = builtins.readFile ($namesOne); }).drvPath"
 echo
 
-echo "== what fetchurl and fetchTarball read a URL as =="
-# An argument that is not a set is read with forceStringNoCtx (fetchTree.cc),
-# so a value that is not a string is refused, in the same words at every
-# release, and so is a string with context, which names its context as 2.36.0
-# displays it from 2.34.0.
-refused "fetchurl of an integer" 'builtins.fetchurl 1'
-refused "fetchTarball of null" 'builtins.fetchTarball null'
+echo "== what fetchurl and fetchTarball read of their argument =="
+# The argument is read as fetch reads it (fetchTree.cc): a set's attributes
+# in symbol order, url, sha256 and name each with forceStringNoCtx under its
+# line of context and any other name refused, then a url required, and any
+# other argument as the URL, the same way.  So a value that is not a string
+# is refused, in the same words at every release, and so is a string with
+# context, which names its context as 2.36.0 displays it from 2.34.0.  The
+# store name is refused, before anything is fetched, in words that say how
+# the argument was given.  A row that names a URL runs under pure-eval, so
+# a fetch it should refuse cannot reach the network.
+refused "fetchurl of an integer" 'builtins.fetchurl 1' "the url we should fetch"
+refused "fetchTarball of null" 'builtins.fetchTarball null' "the url we should fetch"
 if upstreamAtLeast 2.34.0; then
-  refused "fetchurl of a string with context" 'builtins.fetchurl (builtins.toFile "u" "https://example.org/x")'
+  NIX_CONFIG="pure-eval = true" refused "fetchurl of a string with context" 'builtins.fetchurl (builtins.toFile "u" "https://example.invalid/x")' "the url we should fetch"
+  NIX_CONFIG="pure-eval = true" refused "a name with context" 'builtins.fetchTarball { url = "https://example.invalid/x"; name = builtins.toFile "n" "x"; }' "the name of the content we should fetch"
+fi
+refusedAtPosition "a url that is not a string" 'builtins.fetchurl { url = 1; }' "the url we should fetch"
+NIX_CONFIG="pure-eval = true" refusedAtPosition "a sha256 that is not a string" 'builtins.fetchTarball { url = "https://example.invalid/x"; sha256 = 5; }' "the sha256 of the content we should fetch"
+refused "a url that throws" 'builtins.fetchurl { url = throw "parity"; }' "the url we should fetch"
+NIX_CONFIG="pure-eval = true" refused "an argument fetchurl does not take" 'builtins.fetchurl { url = "https://example.invalid/x"; parityUnknown = 1; }'
+NIX_CONFIG="pure-eval = true" refused "an argument fetchTarball does not take" 'builtins.fetchTarball { url = "https://example.invalid/x"; parityUnknown = 1; }'
+refused "a name the source holds first is read first" 'builtins.fetchurl { parityFirst = 1; url = 1; }'
+refused "a set without a url" 'builtins.fetchurl { }'
+NIX_CONFIG="pure-eval = true" refused "a name no store path may have" 'builtins.fetchTarball { url = "https://example.invalid/x"; name = "a b"; }'
+NIX_CONFIG="pure-eval = true" refused "an empty name is the base name of the URL" 'builtins.fetchTarball { url = "https://example.invalid/a%b"; name = ""; }'
+NIX_CONFIG="pure-eval = true" refused "a base name no store path may have, from a set" 'builtins.fetchurl { url = "https://example.invalid/a%b"; }'
+NIX_CONFIG="pure-eval = true" refused "a base name no store path may have, from a URL" 'builtins.fetchurl "https://example.invalid/a%b"'
+# fetchTarball resolves a channel: URL before it checks or names it, in
+# channels.nixos.org's form at 2.34.9 and nixos.org's at 2.24.14, and
+# fetchurl does not.
+NIX_CONFIG="pure-eval = true" refused "fetchurl resolves no channel URL" 'builtins.fetchurl { url = "channel:parity"; name = "a b"; }'
+if upstreamAtLeast 2.34.0; then
+  NIX_CONFIG="pure-eval = true" refused "fetchTarball resolves a channel URL" 'builtins.fetchTarball { url = "channel:parity"; name = "a b"; }'
 fi
 echo
 
@@ -1510,6 +1534,15 @@ NIX_DATA_DIR="$repoRoot/data" refused "the rest of the data directory is not fou
 NIX_DATA_DIR="$repoRoot/data" refused "the bundled files' directory is not found as nix" 'builtins.findFile (builtins.filter (entry: entry.prefix != "nix") builtins.nixPath) "nix"'
 NIX_DATA_DIR="$repoRoot/data" withConfig "pure-eval = true" check "under pure-eval the bundled file reads" 'builtins.typeOf (import <nix/fetchurl.nix>)'
 NIX_DATA_DIR="$repoRoot/data" withConfig "restrict-eval = true" check "under restrict-eval the bundled file reads" 'builtins.typeOf (import (builtins.findFile [ ] "nix/fetchurl.nix"))'
+echo
+
+echo "== what the fetchers check under restricted and pure evaluation =="
+# fetchTarball checks the URL a channel: URL resolves to, and names the
+# tree by that URL's base name when the name given is empty.
+if upstreamAtLeast 2.34.0; then
+  withConfig "restrict-eval = true" refused "fetchTarball checks the URL a channel resolves to" 'builtins.fetchTarball "channel:parity"'
+fi
+withConfig "pure-eval = true" refused "fetchTarball names a channel by the tarball it resolves to" 'builtins.fetchTarball { url = "channel:parity"; name = ""; }'
 echo
 
 echo "== what restricted evaluation lists and copies =="

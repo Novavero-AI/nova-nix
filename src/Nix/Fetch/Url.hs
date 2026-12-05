@@ -50,6 +50,9 @@ module Nix.Fetch.Url
     -- * Git URLs
     fixGitUrl,
 
+    -- * Pseudo-URLs
+    resolvePseudoUrl,
+
     -- * Paths
     pathToUrlPath,
     urlPathToPath,
@@ -73,6 +76,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word16, Word8)
@@ -615,6 +619,19 @@ renderIPv6 groups = BC.pack $ case longestZeroRun of
     pickLonger best run = case best of
       Just (_, bestLen) | bestLen >= snd run -> best
       _ -> Just run
+
+-- ---------------------------------------------------------------------------
+-- Pseudo-URLs
+-- ---------------------------------------------------------------------------
+
+-- | A URL as upstream's @EvalSettings::resolvePseudoUrl@ resolves one
+-- (eval-settings.cc at 2.36.0): @channel:NAME@ is the tarball of that
+-- channel's expressions on channels.nixos.org, and any other URL is
+-- itself.
+resolvePseudoUrl :: Text -> Text
+resolvePseudoUrl url = case T.stripPrefix "channel:" url of
+  Just channel -> "https://channels.nixos.org/" <> channel <> "/nixexprs.tar.xz"
+  Nothing -> url
 
 -- ---------------------------------------------------------------------------
 -- Git URLs
