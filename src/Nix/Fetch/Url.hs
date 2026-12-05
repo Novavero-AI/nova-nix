@@ -49,6 +49,8 @@ module Nix.Fetch.Url
 
     -- * Git URLs
     fixGitUrl,
+    fetchGitUrl,
+    gitUrlPath,
 
     -- * Pseudo-URLs
     resolvePseudoUrl,
@@ -63,8 +65,8 @@ module Nix.Fetch.Url
   )
 where
 
-import Control.Monad (forM, unless, when)
-import Control.Monad.Except (ExceptT, runExceptT, throwError)
+import Control.Monad (forM, guard, unless, when)
+import Control.Monad.Except (ExceptT, catchError, runExceptT, throwError)
 import Control.Monad.Writer.Strict (Writer, runWriter, tell)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString (ByteString)
@@ -643,7 +645,7 @@ resolvePseudoUrl url = case T.stripPrefix "channel:" url of
 -- and a @git+@ prefix dropped from its scheme.
 fixGitUrl :: PathRules -> ByteString -> Checked ParsedUrl
 fixGitUrl rules url
-  | isAbsoluteHostPath rules url = pure (ParsedUrl fileScheme (Just emptyAuthority) (pathToUrlPath rules url) Map.empty BS.empty)
+  | isAbsoluteHostPath rules url = pure (fileUrl (pathToUrlPath rules url))
   | otherwise =
       scpStyle url >>= \case
         Just parsed -> pure parsed
@@ -652,6 +654,66 @@ fixGitUrl rules url
           pure $ case parseUrlScheme (urlScheme parsed) of
             UrlScheme (Just "git") transport -> parsed {urlScheme = transport}
             _ -> parsed
+
+-- | A @file@ URL of the path segments given, with an empty authority.
+fileUrl :: [ByteString] -> ParsedUrl
+fileUrl segments = ParsedUrl fileScheme (Just emptyAuthority) segments Map.empty BS.empty
+
+-- | The URL @builtins.fetchGit@ reads a URL or a path it is given as: the
+-- one 'fixGitUrl' makes, and on Windows also these, which upstream
+-- refuses and nova-nix has handed git there: a UNC path, as a URL whose
+-- path is the UNC path (RFC 8089, appendix E.3.2); a rooted path with no
+-- drive, which store text is, and so is any path under a store with no
+-- drive; and a @file@ URL whose authority is a drive or a UNC server
+-- ('windowsFileUrl').  Such a URL that does not parse is refused as the
+-- one given is.
+fetchGitUrl :: PathRules -> ByteString -> Checked ParsedUrl
+fetchGitUrl rules url = case rules of
+  WindowsPaths
+    | Just _ <- uncServer url -> pure (fileUrl (BS.empty : pathToUrlPath WindowsPaths (BS.drop 1 url)))
+    | Just (lead, _) <- BC.uncons url, isSeparator WindowsPaths lead -> pure (fileUrl (pathToUrlPath WindowsPaths url))
+    | Just spelled <- windowsFileUrl url -> fixGitUrl rules spelled `catchError` const (fixGitUrl rules url)
+  _ -> fixGitUrl rules url
+
+-- | The path a git input's @file@ URL names, as git is handed it: on
+-- Windows a URL whose path is a UNC path names that path, read back as
+-- 'fetchGitUrl' writes it; any other as 'urlPathToPath' reads it.
+gitUrlPath :: PathRules -> [ByteString] -> Checked ByteString
+gitUrlPath rules segments = case (rules, segments) of
+  (WindowsPaths, unc : rest@(root : server : _))
+    | BS.null unc, BS.null root, not (BS.null server) -> ("/" <>) <$> urlPathToPath WindowsPaths rest
+  _ -> urlPathToPath rules segments
+
+-- | A Windows UNC path's server and what follows it: two of one separator
+-- and then the server's name, which together are the root name
+-- libstdc++'s @std::filesystem::path@ reads in @\\\\server\\share@ or
+-- @\/\/server\/share@, and not in a mix of the two separators.
+uncServer :: ByteString -> Maybe (ByteString, ByteString)
+uncServer path = case BC.unpack (BS.take 2 path) of
+  [first, second]
+    | first == second && isSeparator WindowsPaths first ->
+        let (server, rest) = BC.break (isSeparator WindowsPaths) (BS.drop 2 path)
+         in if BS.null server then Nothing else Just (server, rest)
+  _ -> Nothing
+
+-- | A Windows @file@ URL whose authority names where the file is, spelled
+-- with an empty authority as RFC 8089 reads it (section 2 and appendix E):
+-- a drive (@file:\/\/C:\/x@) names a local path, and any other host but
+-- @localhost@, which upstream refuses, a UNC server, so
+-- @file:\/\/server\/share@ names @\/\/server\/share@, spelled
+-- @file:\/\/\/\/server\/share@ (appendix E.3.2).  'Nothing' for a URL
+-- with no such authority.
+windowsFileUrl :: ByteString -> Maybe ByteString
+windowsFileUrl url = do
+  let (scheme, afterScheme) = BS.breakSubstring "://" url
+  rest <- BS.stripPrefix "://" afterScheme
+  guard (utTransport (parseUrlScheme scheme) == fileScheme)
+  let (authority, path) = BC.break (== '/') rest
+  guard (not (BS.null authority) && BC.map toLower authority /= "localhost")
+  pure $
+    scheme <> case BC.unpack authority of
+      [letter, ':'] | isAlpha letter -> ":///" <> authority <> path
+      _ -> ":////" <> authority <> path
 
 -- | The schemes Git reads as such, with and without @git+@: a URL with
 -- one of them before its first colon is no SCP-style URL.

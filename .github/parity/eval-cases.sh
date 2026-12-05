@@ -1127,15 +1127,37 @@ withNovaStore checkValue "the type of what fetchTarball returns" "builtins.typeO
 withNovaStore checkValue "fetchGit's outPath" "$fetchedRepo"
 withNovaStore checkValue "the type of fetchGit's outPath" "builtins.typeOf $fetchedRepo"
 withNovaStore checkValue "fetchGit of a path, the repository it names" "(builtins.fetchGit ./repo).outPath"
+# A file URL with a relative path names the repository there under the
+# current directory, with a warning (getRepoInfo in git.cc), as 2.34.9 and
+# 2.24.14 do; 2.24.9, which CI runs, comes before the warning, and what it
+# does with such a URL is unobserved.
+if upstreamAtLeast 2.34.0; then
+  withNovaStore check "fetchGit of a file URL relative to the current directory" '(builtins.fetchGit "file:repo").outPath'
+fi
 echo
 
 echo "== what fetchGit makes of its arguments =="
-# Each value is forced in symbol order before the first name the git scheme
-# does not take, by name, is refused (fetchTree.cc, fetchers.cc), and
-# nothing is fetched.  2.25.0 passes over __final as over type, and 2.27.0
-# rewords the type and per-value refusals.
+# fetchTree collects each value in symbol order, the URL as fixGitURL makes
+# it, sets exportIgnore unless submodules are asked for, and reads the input
+# from them as the git scheme reads one, refusing the first name it does not
+# take, by name (fetchTree.cc, fetchers.cc, git.cc), and nothing is fetched.
+# 2.25.0 passes over __final as over type, and 2.27.0 rewords the type and
+# per-value refusals.  fixGitURL refuses a URL with a scheme it cannot parse
+# at 2.34.9 and not at 2.24.14, and one with no scheme at 2.35.6 and not at
+# 2.34.9.  An input that says it is final is refused, named by its URL,
+# once its URI is checked, at 2.34.9 and 2.36.0.  A URL argument is read
+# as a set's url, under a line 2.34.9 words as 2.36.0 does.  2.34.9
+# refuses a ref of one level that starts with a dash.  A row that names a
+# remote runs under restrict-eval, and one that must pass the URI gate
+# names a local repository that is not there, so a fetch it should refuse
+# cannot reach the network.
 refused "an argument is forced before an unknown name" 'builtins.fetchGit { url = "https://example.org/r.git"; parityB = throw "b"; parityA = throw "a"; }'
 refused "the first unknown name by name" 'builtins.fetchGit { url = "https://example.org/r.git"; parityD = 1; parityC = 2; }'
+NIX_CONFIG="restrict-eval = true" refused "submodules is read as a Boolean before any name is refused" 'builtins.fetchGit { url = "https://example.invalid/r.git"; submodules = "yes"; parityF = 1; }'
+NIX_CONFIG="restrict-eval = true" refused "a ref that is not a string" 'builtins.fetchGit { url = "https://example.invalid/r.git"; ref = 5; }'
+refused "a url that is not a string" 'builtins.fetchGit { url = 5; }'
+refused "a set without a url" 'builtins.fetchGit { name = "parity"; }'
+NIX_CONFIG="restrict-eval = true" refused "a ref git does not take" 'builtins.fetchGit { url = "https://example.invalid/r.git"; ref = "a..b"; }'
 if upstreamAtLeast 2.25.0; then
   refused "__final is passed over by the scheme's check" 'builtins.fetchGit { url = "https://example.org/r.git"; __final = true; parityE = 1; }'
 fi
@@ -1143,6 +1165,18 @@ if upstreamAtLeast 2.27.0; then
   refused "a value fetchTree does not take" 'builtins.fetchGit { url = "https://example.org/r.git"; rev = [ ]; }'
   refused "a negative integer" 'builtins.fetchGit { url = "https://example.org/r.git"; revCount = -1; }'
   refused "a type" 'builtins.fetchGit { type = "git"; url = "https://example.org/r.git"; }'
+fi
+if upstreamAtLeast 2.34.0; then
+  NIX_CONFIG="restrict-eval = true" refused "a url is parsed at its turn" 'builtins.fetchGit { url = "https://example.invalid/a b"; parityLater = throw "later"; }'
+  refused "a URL argument, under its line" 'builtins.fetchGit 1' "the first argument passed to 'fetchGit'"
+  NIX_CONFIG="restrict-eval = true" refused "a URL argument is parsed as a set's url is" 'builtins.fetchGit "https://example.invalid/a b"'
+  NIX_CONFIG="restrict-eval = true" refused "a ref of one level that starts with a dash" 'builtins.fetchGit { url = "https://example.invalid/r.git"; ref = "-x"; }'
+  refused "a final input, named by its URL" 'builtins.fetchGit { url = "file:///nonexistent-parity"; __final = true; submodules = true; }'
+  refused "a __final that is not a Boolean" 'builtins.fetchGit { url = "file:///nonexistent-parity"; __final = "parity"; }'
+fi
+if upstreamAtLeast 2.35.0; then
+  refused "a url with no scheme is refused at its turn" 'builtins.fetchGit { url = "parity"; parityLater = throw "later"; }'
+  refused "a URL argument with no scheme" 'builtins.fetchGit "./parity"'
 fi
 echo
 
@@ -1543,6 +1577,34 @@ if upstreamAtLeast 2.34.0; then
   withConfig "restrict-eval = true" refused "fetchTarball checks the URL a channel resolves to" 'builtins.fetchTarball "channel:parity"'
 fi
 withConfig "pure-eval = true" refused "fetchTarball names a channel by the tarball it resolves to" 'builtins.fetchTarball { url = "channel:parity"; name = ""; }'
+# fetchGit names its input by its URL as fixGitURL makes it, and reads its
+# name, its NAR hash and an attribute nova-nix does not implement only once
+# the lock check, the URI gate and the final input's refusal are passed
+# (fetchTree.cc, git.cc).  2.34.9 takes a git+ transport, encodes a path as
+# it parses it, and takes lfs, and 2.35.6 reads a helper's syntax as an
+# SCP-style URL.
+withConfig "restrict-eval = true" refused "fetchGit names an SCP-style input by its SSH URL" 'builtins.fetchGit { url = "git@example.invalid:r.git"; }'
+withConfig "restrict-eval = true" refused "fetchGit checks a helper's URI before anything else" 'builtins.fetchGit "https::http://example.invalid/r"'
+withConfig "restrict-eval = true" refused "fetchGit checks the URI before it reads the name" 'builtins.fetchGit { url = "https://example.invalid/r.git"; name = 1; }'
+withConfig "restrict-eval = true" refused "fetchGit checks the URI before it reads the NAR hash" 'builtins.fetchGit { url = "https://example.invalid/r.git"; narHash = 5; }'
+withConfig "restrict-eval = true" refused "fetchGit refuses an exportIgnore that is not a Boolean as it names the input" 'builtins.fetchGit { url = "https://example.invalid/r.git"; exportIgnore = "parity"; }'
+# A file URL naming a host is refused, and one whose path starts with two
+# slashes is named as it is; 2.35.6 reads a path's doubled leading slash
+# as one root, where 2.34.9 keeps it.
+withConfig "restrict-eval = true" refused "fetchGit refuses a file URL naming a host" 'builtins.fetchGit { url = "file://parity/share/repo"; }'
+withConfig "restrict-eval = true" refused "fetchGit names a file URL whose path starts with two slashes as it is" 'builtins.fetchGit { url = "file:////parity/share/repo"; }'
+if upstreamAtLeast 2.35.0; then
+  withConfig "restrict-eval = true" refused "fetchGit reads a doubled leading slash as one root" 'builtins.fetchGit { url = "//parity/repo"; }'
+fi
+if upstreamAtLeast 2.34.0; then
+  withConfig "restrict-eval = true" refused "fetchGit takes a git+https URL" 'builtins.fetchGit { url = "git+https://example.invalid/r.git"; }'
+  withConfig "restrict-eval = true" refused "fetchGit names an input by its URL as upstream encodes it" 'builtins.fetchGit { url = "https://example.invalid/a%2fb"; }'
+  withConfig "restrict-eval = true" refused "fetchGit checks the URI before it refuses lfs" 'builtins.fetchGit { url = "https://example.invalid/r.git"; lfs = true; }'
+  withConfig "pure-eval = true" refused "fetchGit refuses a final input before it reads the name or lfs" 'builtins.fetchGit { url = "file:///nonexistent-parity"; rev = "0123456789abcdef0123456789abcdef01234567"; __final = true; lfs = true; name = 1; }'
+fi
+if upstreamAtLeast 2.35.0; then
+  withConfig "restrict-eval = true" refused "fetchGit reads a helper transport as an SSH URL" 'builtins.fetchGit { url = "ext::printf parity"; }'
+fi
 echo
 
 echo "== what restricted evaluation lists and copies =="

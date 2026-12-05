@@ -1552,6 +1552,10 @@ class (MonadCData m) => MonadEval m where
   -- | Get the current epoch time (seconds since 1970-01-01).
   getCurrentTime :: m Int64
 
+  -- | The directory the evaluator runs in, against which upstream's
+  -- @std::filesystem::absolute@ makes a relative path absolute.
+  currentDirectory :: m Text
+
   -- | Write a named file to the store at upstream's text-path
   -- (@text:\<refs\>@ scheme, flat sha256 of the contents), returning the
   -- canonical store path.  The contents are raw bytes (a Nix string's
@@ -1899,6 +1903,7 @@ instance MonadEval PureEval where
   importFile _ = throwEvalError "import: not available in pure evaluation"
   getEnvVar _ = pure ""
   getCurrentTime = pure 0
+  currentDirectory = throwEvalError "currentDirectory: not available in pure evaluation"
   writeToStore _ _ _ = throwEvalError "toFile: not available in pure evaluation"
   scopedImportFile _ _ = throwEvalError "scopedImport: not available in pure evaluation"
   readFileBytes _ = throwEvalError "readFile: not available in pure evaluation"

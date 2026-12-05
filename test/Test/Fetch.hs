@@ -10,6 +10,7 @@ module Test.Fetch
   )
 where
 
+import Control.Monad (void)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -24,8 +25,8 @@ import Nix.Eval.Policy (EvalPolicy (..), PathRules (..), unrestrictedPolicy)
 import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.ExperimentalFeature (addFeatures, featureEnabled, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
-import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), isLegalRefName)
-import Nix.Fetch.Url (Authority (..), HostType (..), Leniency (..), ParsedUrl (..), fixGitUrl, parseUrl, pathToUrlPath, percentEncode, renderUrl, runChecked, urlPathToPath)
+import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputToUrlString, isLegalRefName)
+import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), ParsedUrl (..), fetchGitUrl, fixGitUrl, gitUrlPath, parseUrl, pathToUrlPath, percentEncode, renderUrl, runChecked, urlPathToPath)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
 import Nix.Flake.Registry (RegistryEntry (..), RegistrySource (..), globalRegistrySource, lookupInRegistries, readRegistry, showInput)
 import Nix.HostPath (hostPathFromBytes)
@@ -104,8 +105,43 @@ testFetchUrls = do
         assertEqual
           "paths"
           [Right "/a/b", Right "/a/", Right "C:/x", Left "URL path component 'a/b' contains '/', which is not allowed in file names"]
-          (map (fst . runChecked . uncurry urlPathToPath) [(PosixPaths, ["", "a", "b"]), (PosixPaths, ["", "a", "", ""]), (WindowsPaths, ["", "C:", "x"]), (PosixPaths, ["", "a/b"])])
+          (map (fst . runChecked . uncurry urlPathToPath) [(PosixPaths, ["", "a", "b"]), (PosixPaths, ["", "a", "", ""]), (WindowsPaths, ["", "C:", "x"]), (PosixPaths, ["", "a/b"])]),
+      -- fetchGit's own reading of a url on Windows (fetchGitUrl), and
+      -- the path a git file URL names (gitUrlPath): a UNC path is
+      -- written with its server after a second empty segment and read
+      -- back, a mix of the two separators is no UNC root (libstdc++'s
+      -- root name is two of one separator), and on POSIX a doubled
+      -- leading slash is one root, as 2.36.0 renders it.
+      runTest "fetchGit reads a Windows UNC path, and a git file URL names it again" $
+        assertEqual "unc" (Right ("file:////server/share/repo", "//server/share/repo")) (fst (runChecked (fetchedPath WindowsPaths "//server/share/repo")))
+          `andThen` assertEqual "unc-back" (Right ("file:////server/share/repo", "//server/share/repo")) (fst (runChecked (fetchedPath WindowsPaths "\\\\server\\share\\repo")))
+          `andThen` assertEqual "server" (Right ("file:////server", "//server")) (fst (runChecked (fetchedPath WindowsPaths "//server")))
+          `andThen` assertEqual "mixed" (Right ("file:///server/share", "/server/share")) (fst (runChecked (fetchedPath WindowsPaths "/\\server\\share")))
+          `andThen` assertEqual "store" (Right ("file:///nix/store/x", "/nix/store/x")) (fst (runChecked (fetchedPath WindowsPaths "/nix/store/x")))
+          `andThen` assertEqual "posix" (Right ("file:///x/y", "/x/y")) (fst (runChecked (fetchedPath PosixPaths "//x/y"))),
+      -- A local git input renders as git+ and its URL, as the URI check
+      -- and every message name it.
+      runTest "a local git input renders as its URL" $
+        assertEqual "unc" (Right "git+file:////server/share/repo?exportIgnore=1") (fst (runChecked (renderedGitInput WindowsPaths "//server/share/repo")))
+          `andThen` assertEqual "drive" (Right "git+file:///C:/src/repo?exportIgnore=1") (fst (runChecked (renderedGitInput WindowsPaths "C:\\src\\repo")))
+          `andThen` assertEqual "store" (Right "git+file:///nix/store/x?exportIgnore=1") (fst (runChecked (renderedGitInput WindowsPaths "/nix/store/x")))
+          `andThen` assertEqual "posix" (Right "git+file:///p/my%20repo?exportIgnore=1") (fst (runChecked (renderedGitInput PosixPaths "/p/my repo")))
     ]
+
+-- | The URL fetchGit reads a url as, rendered, and the path that URL
+-- names.
+fetchedPath :: PathRules -> ByteString -> Checked (ByteString, ByteString)
+fetchedPath rules url = do
+  fixed <- fetchGitUrl rules url
+  (,) (renderUrl fixed) <$> gitUrlPath rules (urlPath fixed)
+
+-- | The URL a git input of a URL renders as, with the exportIgnore
+-- fetchGit sets.
+renderedGitInput :: PathRules -> ByteString -> Checked ByteString
+renderedGitInput rules url = do
+  fixed <- fetchGitUrl rules url
+  input <- inputFromAttrs (InputContext noFeatures rules) (Map.fromList [("type", AttrString "git"), ("url", AttrString (renderUrl fixed)), ("exportIgnore", AttrBool True)])
+  inputToUrlString rules [] input
 
 -- | A URL the grammar admits, its parts as a parse of its rendering
 -- gives them back: a scheme that is not a file URL's, a path that starts
@@ -241,11 +277,17 @@ testFlakeRefs = do
           "read"
           [Left missingFlakes, Left missingFlakes, Left missingFlakes, Right "git+https://example.org/r?ref=main"]
           (map (\ref -> fst (runChecked (parseFlakeRef featuresOff RequireTree ref >>= flakeRefToString featuresOff))) ["github:NixOS/nixpkgs", "nixpkgs", "/tmp/x", "git+https://example.org/r?ref=main"]),
+      -- libgit2 refuses a name of one level that starts with a dash, and
+      -- takes one deeper (2.34.9 and 2.36.0).
       runTest "Git accepts the ref names libgit2 does" $
         assertEqual
           "legal"
-          [True, True, True, True, False, False, False, False, False, False, False, False]
-          (map isLegalRefName ["main", "refs/heads/x", "HEAD", "v1.0", "@", "a..b", "a.lock", ".a", "a/", "a b", "a@{1}", "a."])
+          [True, True, True, True, False, False, False, False, False, False, False, False, False, False, True, True]
+          (map isLegalRefName ["main", "refs/heads/x", "HEAD", "v1.0", "@", "a..b", "a.lock", ".a", "a/", "a b", "a@{1}", "a.", "-x", "-", "-x/y", "x/-y"]),
+      runTest "a ref of one level that starts with a dash is refused, in a Git and a forge reference" $
+        assertEqual "git" (Left "invalid Git branch/tag name '-x'") (void (fst (runChecked (parseFlakeRef flakesOn RequireTree "git+https://example.invalid/r?ref=-x"))))
+          `andThen` assertEqual "github" (Left "input {\"owner\":\"o\",\"ref\":\"-x\",\"repo\":\"r\",\"type\":\"github\"} contains an invalid branch/tag name") (void (fst (runChecked (parseFlakeRef flakesOn RequireTree "github:o/r/-x"))))
+          `andThen` assertEqual "attrs" (Left "invalid Git branch/tag name '-x'") (fromAttrs (strings [("type", "git"), ("url", "https://example.invalid/r"), ("ref", "-x")]))
     ]
   where
     rev = "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"

@@ -56,7 +56,6 @@ module Nix.Eval.Policy
     -- * Allowed URIs
     isAllowedUri,
     uriAccess,
-    fileUrlPrefix,
     fileUrlPath,
   )
 where

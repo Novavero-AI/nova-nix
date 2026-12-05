@@ -23,8 +23,13 @@ module Nix.Fetch.Input
     inputToUrl,
     inputToUrlString,
 
+    -- * Attributes every input reads alike
+    inputNarHash,
+
     -- * Git names
     isLegalRefName,
+    matchesRefRegex,
+    isRev,
   )
 where
 
@@ -638,14 +643,15 @@ matchesRefRegex s = case BC.uncons s of
   Nothing -> False
 
 -- | Whether a name is one Git accepts for a ref, a branch or a tag, as
--- upstream's @isLegalRefName@ asks libgit2: not @\@@ alone and holding no
--- DEL, then valid as a ref name of one or more levels (git-check-ref-format):
--- no empty level, no level starting with a dot or ending in @.lock@, no
--- @..@ or @\@{@, no control character, space or any of @~^:?*[\\@, and
--- not ending in a dot.
+-- upstream's @isLegalRefName@ asks libgit2: not @\@@ alone, not a name of
+-- one level that starts with @-@, and holding no DEL, then valid as a ref
+-- name of one or more levels (git-check-ref-format): no empty level, no
+-- level starting with a dot or ending in @.lock@, no @..@ or @\@{@, no
+-- control character, space or any of @~^:?*[\\@, and not ending in a dot.
 isLegalRefName :: ByteString -> Bool
 isLegalRefName name =
   name /= "@"
+    && not ("-" `BS.isPrefixOf` name && not (BC.elem '/' name))
     && not (BC.elem '\DEL' name)
     && not (BS.null name)
     && not (".." `BS.isInfixOf` name)
