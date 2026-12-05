@@ -6829,6 +6829,14 @@ testUpstreamConformance = do
             "convertHash-toHashFormat-context"
             ("builtins.convertHash { hash = \"" <> emptySri <> "\"; toHashFormat = " <> withContext <> "; }")
             contextRefusal,
+      -- A missing hash or toHashFormat is refused as upstream's getAttr
+      -- refuses it (eval.cc).
+      runTest "a missing convertHash attribute is refused in upstream's words" $
+        assertEvalError "convertHash-no-hash" "builtins.convertHash { toHashFormat = \"base16\"; }" "attribute 'hash' missing"
+          `andThen` assertEvalError
+            "convertHash-no-format"
+            ("builtins.convertHash { hash = \"" <> emptySri <> "\"; }")
+            "attribute 'toHashFormat' missing",
       runTest "a convertHash attribute that is not a string is refused in upstream's words" $
         assertEvalError
           "convertHash-not-string"
