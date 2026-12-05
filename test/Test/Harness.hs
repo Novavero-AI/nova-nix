@@ -180,7 +180,7 @@ import System.Environment (getExecutablePath, lookupEnv, unsetEnv)
 import qualified System.Environment.Blank as Blank
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.IO (hPutStrLn, stderr)
+import System.IO (hPutStrLn, hSetEncoding, hSetNewlineMode, noNewlineTranslation, stderr, utf8)
 import qualified System.Info as SI
 import System.OsPath (OsPath)
 import qualified System.OsPath as OP
@@ -1187,18 +1187,31 @@ trustPe = "MZ" <> BS.replicate 0x3A 0 <> BS.pack [0x40, 0, 0, 0] <> "PE\0\0"
 evalChildFlag :: String
 evalChildFlag = "--eval-child"
 
+--
+-- Its stderr is written as UTF-8 with no newline translation, as the
+-- nova-nix executable writes its own, so the parent reads the same bytes
+-- on every platform.
 evalChild :: String -> IO ()
 evalChild source = do
+  hSetEncoding stderr utf8
+  hSetNewlineMode stderr noNewlineTranslation
   result <- evalNixIO "." (T.pack source)
   either (\err -> hPutStrLn stderr ("error: " <> T.unpack err)) (const (pure ())) result
 
 -- | Evaluate the source in a child process running 'evalChild' and
 -- compare the lines it wrote to stderr with the expected ones.
+--
+-- The child's stderr is read as the bytes it writes, UTF-8 ('evalChild'),
+-- and not through the locale's encoding, which on Windows decodes no byte
+-- of a character past ASCII such as the repeated marker's.
 emits :: Text -> Text -> [Text] -> IO Bool
 emits label source expected = runTestM label $ do
   self <- getExecutablePath
-  (_, _, err) <- Proc.readCreateProcessWithExitCode (Proc.proc self [evalChildFlag, T.unpack source]) ""
-  pure (assertEqual label expected (T.lines (T.pack err)))
+  let child = (Proc.proc self [evalChildFlag, T.unpack source]) {Proc.std_in = Proc.NoStream, Proc.std_err = Proc.CreatePipe}
+  err <- Proc.withCreateProcess child $ \_ _ errPipe process -> do
+    bytes <- maybe (pure BS.empty) BS.hGetContents errPipe
+    bytes <$ Proc.waitForProcess process
+  pure (assertEqual label expected (T.lines (bytesText err)))
 
 -- | Run an action in an evaluation session with no search path, as the
 -- suite and its children run theirs; a state made inside it is its own.

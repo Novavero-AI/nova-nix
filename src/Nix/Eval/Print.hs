@@ -34,6 +34,7 @@
 module Nix.Eval.Print
   ( PrintOptions (..),
     printValue,
+    printValueFrom,
     printAmbiguous,
     printSymbol,
     formatXmlFloat,
@@ -116,10 +117,17 @@ nothingShown = Shown 0 0 Set.empty
 -- | Render a value as upstream's @printValue@ renders it under the given
 -- options.
 printValue :: (MonadCData m) => PrintOptions -> NixValue -> m Text
-printValue options val = evalStateT (printAt options 0 Nothing val) nothingShown
+printValue options = printValueFrom options Nothing
+
+-- | 'printValue' for a value read from the cell given, which a list at the
+-- top is entered by, as upstream enters the @Value@ its caller hands over:
+-- @builtins.trace@'s argument (@prim_trace@ in primops.cc).
+printValueFrom :: (MonadCData m) => PrintOptions -> Maybe Thunk -> NixValue -> m Text
+printValueFrom options cell val = evalStateT (printAt options 0 cell val) nothingShown
 
 -- | A value at a nesting depth, the top-level value being at 0, with the
--- cell it was read from.  The top-level value is handed over without one.
+-- cell it was read from, which the top-level value has only when
+-- 'printValueFrom' is given one.
 printAt :: (MonadCData m) => PrintOptions -> Int -> Maybe Thunk -> NixValue -> Printer m Text
 printAt options depth cell val = case val of
   VInt n -> pure (T.pack (show n))
@@ -298,13 +306,12 @@ printedSet :: AttrSet -> Entered
 printedSet = EnteredSet . unAttrSet
 
 -- | What 'printValue' enters a list with elements by (@printList@ in
--- print.cc): the cell holding it.  The top-level value has no cell, so a
--- list there is entered by nothing.  Upstream's top-level @Value@ is the
--- one its caller hands over: a temporary for a coercion
--- (@ExprConcatStrings::eval@ in eval.cc), which nothing else holds either,
--- and for @builtins.trace@ the argument itself (@prim_trace@ in
--- primops.cc), so a traced list that holds itself prints one level deeper
--- here before the marker.
+-- print.cc): the cell holding it.  Upstream's top-level @Value@ is the one
+-- its caller hands over: a temporary for a coercion
+-- (@ExprConcatStrings::eval@ in eval.cc), which nothing else holds, so a
+-- list there is entered by nothing, and for @builtins.trace@ the argument
+-- itself (@prim_trace@ in primops.cc), whose cell 'printValueFrom' is
+-- given.
 printedList :: (MonadCData m) => Maybe Thunk -> CList -> m (Maybe Entered)
 printedList cell cl = do
   len <- clistLen cl
