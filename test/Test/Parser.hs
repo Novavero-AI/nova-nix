@@ -38,6 +38,7 @@ import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
 import Nix.Expr.Types
 import Nix.Parser (ParseError (..), SourceError (..), parseNix, parsedExpr, parsedNames)
 import Nix.Parser.Lexer (Located (..), Token (..), tokenize)
+import Nix.Parser.ParseError (renderParseError)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
@@ -775,6 +776,13 @@ testParserErrors = do
         assertLeft "unclosed bracket" (parseNix testBaseDir testOrigin "[ 1 2"),
       runTest "unexpected token" $
         assertLeft "unexpected" (parseNix testBaseDir testOrigin ")"),
+      -- Upstream's error printer puts the position on a line of its own
+      -- under the message (error.cc).
+      runTest "a syntax error renders as its message, then its position" $
+        assertEqual
+          "rendered"
+          "expected ';' but got 'in'\nat /a/b.nix:1:11:"
+          (renderParseError (ParseError "/a/b.nix" 1 11 "expected ';' but got 'in'")),
       -- A failure deep in a lambda body is reported where it happened:
       -- a parsed lambda header commits, instead of backtracking into
       -- the attr-set reading and reporting its early stumble (which would

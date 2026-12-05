@@ -182,8 +182,8 @@ refusedOn() {
 
 # An expression both evaluators must refuse to parse, at the same line and
 # column.  The two word a syntax error differently, so only its place is
-# compared: upstream prints it as "at <origin>:LINE:COLUMN:" under the
-# message (error.cc), nova-nix in its parse error's peLine and peCol.
+# compared, which both print as "at <origin>:LINE:COLUMN:" under the
+# message (error.cc).
 unparsed() {
   label=$1
   expr=$2
@@ -193,7 +193,7 @@ unparsed() {
   nova=$(cd "$fixture" && "$novaBin" eval --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
   upstreamAt=$(printf '%s\n' "$upstream" | sed -n 's/^ *at [^ ]*:\([0-9][0-9]*\):\([0-9][0-9]*\):$/\1:\2/p' | head -n1)
-  novaAt=$(printf '%s\n' "$nova" | sed -n 's/^parse error: .*peLine = \([0-9][0-9]*\), peCol = \([0-9][0-9]*\),.*/\1:\2/p' | head -n1)
+  novaAt=$(printf '%s\n' "$nova" | sed -n 's/^ *at [^ ]*:\([0-9][0-9]*\):\([0-9][0-9]*\):$/\1:\2/p' | head -n1)
   if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ] && [ -n "$upstreamAt" ] && [ "$upstreamAt" = "$novaAt" ]; then
     printf '  ok    %s\n' "$label"
   else

@@ -481,6 +481,21 @@ testEvalComparison = do
         assertEvalError "eq-shared-attr" "let x = throw \"x\"; in { a = x; } == { a = x; }" "x",
       runTest "< forces a list element both sides share" $
         assertEvalError "lt-shared-elem" "let x = throw \"x\"; in [ x ] < [ x ]" "x",
+      -- A file that does not parse is refused with the parser's message,
+      -- then its position on a line of its own naming the file, as
+      -- upstream lays a syntax error out (error.cc).
+      runTestM "an imported file that does not parse is refused with its message, then its position" $ do
+        tmpBase <- getTemporaryDirectory
+        let dir = tmpBase </> "nova-nix-test-import-syntax"
+        forceRemoveIfExists dir
+        createDirectoryIfMissing True dir
+        BS.writeFile (dir </> "bad.nix") "let x = 1 in x\n"
+        result <- evalNixIO dir "import ./bad.nix"
+        forceRemoveIfExists dir
+        pure $ case result of
+          Left err
+            | "expected ';' but got 'in'\nat " `T.isPrefixOf` err && "bad.nix:1:11:" `T.isSuffixOf` err -> Pass
+          other -> Fail ("expected the syntax error and its position, got " <> T.pack (show other)),
       -- Under the IO evaluator, which keeps the output set once it is
       -- forced, so d and d.out are one set holding one outPath; the pure
       -- one builds the set again at each use.
