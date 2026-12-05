@@ -165,6 +165,7 @@ import Nix.Logger (ActivityStart (..), Logger, logMessage, logWarning, withActiv
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), RequestOutcome, SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, checkedOutputPath, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
+import Nix.Store.EntryName (shownBytes)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
@@ -772,7 +773,7 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
   --    the build ends, unless it failed and keeps it ('failedBuildsFor').
   ExceptT $
     asBuilder config context run (takeDirectory (buildDirFor (bcStoreDir config) (doPath firstOutput))) $ \identity ->
-      withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config drv) (either (const BuildFailed) succeeded) $ \buildDir -> do
+      withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config run) (either (const BuildFailed) succeeded) $ \buildDir -> do
         for_ (buildUserOf identity) (\user -> giveToBuildUser user (workDirIn (runWorkDir run) buildDir))
         runPlannedBuild config context drv run identity buildDir plans (finish inputPaths plans)
   where
@@ -805,12 +806,12 @@ asBuilder config context run buildsDir action = case run of
 -- | What a build that does not succeed leaves of its directory: what
 -- 'bcFailedBuilds' says, unless its builder is a builtin, of which
 -- upstream keeps nothing, since one might hold privileged files, such as
--- a copy of netrc.  A builtin is a builder named with upstream's prefix
--- ('builtinPrefix'), whether or not nova-nix runs it.
-failedBuildsFor :: BuildConfig -> Derivation -> FailedBuilds
-failedBuildsFor config drv
-  | builtinPrefix `BS.isPrefixOf` drvBuilder drv = RemoveFailed
-  | otherwise = bcFailedBuilds config
+-- a copy of netrc.  Every builder named with upstream's prefix
+-- ('builtinPrefix') runs as a builtin ('builderRunFor').
+failedBuildsFor :: BuildConfig -> BuilderRun -> FailedBuilds
+failedBuildsFor config run = case run of
+  RunsBuiltin _ -> RemoveFailed
+  RunsSpawned _ -> bcFailedBuilds config
 
 -- | How a derivation's builder runs, decided before its build directory
 -- is made.
@@ -831,10 +832,14 @@ data Placement
     -- network.
     PlacedInDarwinSandbox !FilePath !Network
 
--- | The builtins nova-nix runs in this process, and every other builder
--- spawned where 'placementFor' puts it.  'Left' is why it cannot run.
--- @builtin:fetchurl@ restores a NAR's names, and @builtin:fetchzip@ an
--- unpacked tree's, under the store volume's case sensitivity.
+-- | Decide how a derivation's builder runs.  A builtin nova-nix has runs in
+-- this process, and so does any other builder named with 'builtinPrefix',
+-- as a builtin that fails as upstream's builder process fails it
+-- ('unsupportedBuiltin'), spawning nothing.  Every other builder is
+-- spawned where 'placementFor' puts it, and 'Left' is why it cannot be
+-- placed.  @builtin:fetchurl@ restores a NAR's names, and
+-- @builtin:fetchzip@ an unpacked tree's, under the store volume's case
+-- sensitivity.
 builderRunFor :: BuildConfig -> BuildContext -> Derivation -> IO (Either Text BuilderRun)
 builderRunFor config context drv = case drvBuilder drv of
   b
@@ -842,9 +847,19 @@ builderRunFor config context drv = case drvBuilder drv of
     | b == builtinFetchzipBuilder -> pure (Right (RunsBuiltin (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) drv)))
     | b == builtinUnpackBuilder -> builtin (runBuiltinUnpack (bcStoreDir config) (bcUnpackLimits config) drv)
     | b == builtinBuildenvBuilder -> builtin (runBuiltinBuildenv (buildLogger context) (bcStoreDir config) drv)
+    | Just name <- BS.stripPrefix builtinPrefix b -> builtin (const (pure (Left (unsupportedBuiltin name))))
   _ -> fmap RunsSpawned <$> placementFor config context drv
   where
     builtin = pure . Right . RunsBuiltin . const
+
+-- | A builtin builder's refusal for a name nova-nix has no builtin of: exit
+-- code 1 and upstream's message, which quotes what follows
+-- 'builtinPrefix'.  A name that reads as UTF-8 is quoted as upstream
+-- quotes it; one that does not is shown, in place of the quoted name, as
+-- an escaped literal ('shownBytes'): a message is 'Text', and the literal
+-- neither drops nor invents a byte.
+unsupportedBuiltin :: BS.ByteString -> (Int, Text)
+unsupportedBuiltin name = (1, "unsupported builtin builder " <> shownBytes name)
 
 -- | Where in its build directory a builder works: a builder in the Linux
 -- sandbox in the directory inside it that the sandbox shows at
