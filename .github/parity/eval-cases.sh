@@ -426,6 +426,17 @@ check "a set comparison decides at the pair whose name was interned first" '{ zb
 refused "a set comparison compares a pair's values before a later pair's names" '{ zq1 = throw "x"; zq2 = 1; } == { zq1 = 1; zq3 = 1; }'
 echo
 
+echo "== what a comparison and ceil refuse =="
+# forceFloat's message at every release; 2.33.0 appends the two values a
+# comparison refuses (CompareValues in primops.cc).  Some releases report
+# these at a position, so the message line is the one compared.
+refusedAtPosition "ceil of a string" 'builtins.ceil "a"'
+if upstreamAtLeast 2.33.0; then
+  refusedAtPosition "a comparison of two types" 'builtins.lessThan 1 "a"'
+  refusedAtPosition "a comparison of an incomparable type" 'true < false'
+fi
+echo
+
 echo "== which argument a builtin checks first =="
 # The earlier argument is of the wrong type and the later one throws, so
 # the error says which one the builtin checked first.

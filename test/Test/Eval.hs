@@ -440,24 +440,29 @@ testEvalComparison = do
         assertEval "list-lte-eq" "[ 1 2 ] <= [ 1 2 ]" (VBool True),
       runTest "lte incomparable types fails" $
         assertEvalFail "lte-err" "1 <= \"a\"",
-      -- Upstream's CompareValues (primops.cc at 2.24.9); > and <= swap
-      -- the operands as the parser's desugaring to __lessThan does.
+      -- Upstream's CompareValues (primops.cc), which names both values
+      -- from 2.33.0; > and <= swap the operands as the parser's desugaring
+      -- to __lessThan does.  A lambda prints without the position upstream
+      -- gives it, so built-in functions stand for the functions here.
       runTest "comparing different types names both" $
-        assertEvalError "lt-int-set" "1 < {}" "cannot compare an integer with a set",
+        assertEvalError "lt-int-set" "1 < {}" "cannot compare an integer with a set; values are 1 and { }",
       runTest "gt compares the swapped operands" $
-        assertEvalError "gt-int-set" "1 > {}" "cannot compare a set with an integer",
+        assertEvalError "gt-int-set" "1 > {}" "cannot compare a set with an integer; values are { } and 1",
       runTest "lte compares the swapped operands" $
-        assertEvalError "lte-int-set" "1 <= {}" "cannot compare a set with an integer",
+        assertEvalError "lte-int-set" "1 <= {}" "cannot compare a set with an integer; values are { } and 1",
       runTest "gte compares the operands in order" $
-        assertEvalError "gte-int-set" "1 >= {}" "cannot compare an integer with a set",
+        assertEvalError "gte-int-set" "1 >= {}" "cannot compare an integer with a set; values are 1 and { }",
       runTest "Booleans are incomparable" $
-        assertEvalError "lt-bool" "true < false" "cannot compare a Boolean with a Boolean; values of that type are incomparable",
-      runTest "a lambda and a primop are both functions, so incomparable" $
-        assertEvalError "lt-fn" "(x: x) < builtins.map" "cannot compare a function with the built-in function 'map'; values of that type are incomparable",
+        assertEvalError "lt-bool" "true < false" "cannot compare a Boolean with a Boolean; values of that type are incomparable (values are true and false)",
+      runTest "functions are incomparable" $
+        assertEvalError "lt-fn" "builtins.map < builtins.map" "cannot compare the built-in function 'map' with the built-in function 'map'; values of that type are incomparable (values are \x00ABprimop map\x00BB and \x00ABprimop map\x00BB)",
       runTest "builtins.lessThan on nulls is incomparable" $
-        assertEvalError "lessthan-null" "builtins.lessThan null null" "cannot compare null with null; values of that type are incomparable",
+        assertEvalError "lessthan-null" "builtins.lessThan null null" "cannot compare null with null; values of that type are incomparable (values are null and null)",
       runTest "list comparison reports the first unequal pair" $
-        assertEvalError "lt-list" "[ 1 ] < [ \"a\" ]" "cannot compare an integer with a string",
+        assertEvalError "lt-list" "[ 1 ] < [ \"a\" ]" "cannot compare an integer with a string; values are 1 and \"a\"",
+      runTest "ceil and floor refuse a value that is not a number in upstream's words" $
+        assertEvalError "ceil-string" "builtins.ceil \"a\"" "expected a float but found a string: \"a\""
+          `andThen` assertEvalError "floor-string" "builtins.floor \"a\"" "expected a float but found a string: \"a\"",
       runTest "equal incomparable elements do not stop a list comparison" $
         assertEval "lt-list-sets" "[ {} ] < [ {} ]" (VBool False),
       -- Upstream's eqValues forces both sides before it takes a value as

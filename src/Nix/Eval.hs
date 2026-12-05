@@ -2477,12 +2477,12 @@ isPathVal _ = False
 builtinCeil :: (MonadEval m) => NixValue -> m NixValue
 builtinCeil (VFloat f) = intFromDouble "builtins.ceil" ceiling f
 builtinCeil (VInt n) = pure (VInt n)
-builtinCeil other = throwEvalError ("builtins.ceil: expected a number, got " <> typeName other)
+builtinCeil other = expectedFailure "a float" other
 
 builtinFloor :: (MonadEval m) => NixValue -> m NixValue
 builtinFloor (VFloat f) = intFromDouble "builtins.floor" floor f
 builtinFloor (VInt n) = pure (VInt n)
-builtinFloor other = throwEvalError ("builtins.floor: expected a number, got " <> typeName other)
+builtinFloor other = expectedFailure "a float" other
 
 -- | Round a float to Int64 with the checks Nix 2.24 performs: NaN,
 -- infinity, and out-of-range values are eval errors, never a garbage
