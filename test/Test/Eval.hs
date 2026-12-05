@@ -10741,6 +10741,7 @@ instance MonadEval StubStoreEval where
   realiseContext _ = pure (Right ())
   storeSourcePath = pure
   evalPolicy = pure unrestrictedPolicy
+  corepkgsDir = pure Nothing
   checkUri _ = pure ()
   qualifyPath path = stubAnswer ((`qualifyPathText` path) . seStoreDir)
   resolvePathLiteral = pure . canonPath

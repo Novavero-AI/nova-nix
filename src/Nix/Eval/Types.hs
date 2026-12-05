@@ -1730,6 +1730,13 @@ class (MonadCData m) => MonadEval m where
   -- they live in the instance, where the allowed set is.
   evalPolicy :: m EvalPolicy
 
+  -- | The directory of the bundled @\<nix/*\>@ expressions, by the bytes
+  -- of its name, or 'Nothing' when the evaluator has none.  They stand in
+  -- for upstream's built-in corepkgs: a lookup no search path entry
+  -- answers gives a name below @nix/@ the file below this directory.
+  -- Pure evaluators have none.
+  corepkgsDir :: m (Maybe ByteString)
+
   -- | Upstream @checkURI@: refuse a fetch of this URI under @restrict-eval@
   -- unless @allowed-uris@ admits it (a path or @file://@ URI is checked
   -- against the allowed paths instead).  A no-op under any other policy.
@@ -1895,6 +1902,7 @@ instance MonadEval PureEval where
   -- the real copy-to-store happens only under 'EvalIO'.
   storeSourcePath = pure
   evalPolicy = pure unrestrictedPolicy
+  corepkgsDir = pure Nothing
   checkUri _ = pure ()
 
   -- No filesystem, so no drive to read on: a path names itself.

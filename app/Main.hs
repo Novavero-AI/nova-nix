@@ -40,7 +40,7 @@ import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
-import Nix.Builtins (isNixPathPseudoUrl, parseNixPath, plainSearchPathEntry, rootScopeNames, searchPathRoots)
+import Nix.Builtins (isNixPathPseudoUrl, parseNixPath, rootScopeNames, searchPathRoots)
 import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), Target (..), TrustFormat (..), outLinkFor, parseArgs, storeFlagOf)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
@@ -189,19 +189,22 @@ resolveDataDir = do
       if bundledUsable then pure bundled else getDataDir
 
 -- | Merge the @--nix-path@ entries and @NIX_PATH@'s, each parsed by its
--- bytes, then the bundled data dir's entry, last so user paths take
--- priority.
-mergeSearchPaths :: [BS.ByteString] -> BS.ByteString -> Thunk -> IO [Thunk]
-mergeSearchPaths extraPaths nixPath bundled = do
+-- bytes, in that order.  The bundled data dir is no entry: the evaluator
+-- falls back to its @nix@ directory after every one ('corepkgsDirBytes').
+mergeSearchPaths :: [BS.ByteString] -> BS.ByteString -> IO [Thunk]
+mergeSearchPaths extraPaths nixPath = do
   extra <- concat <$> mapM parseNixPath extraPaths
   envPaths <- parseNixPath nixPath
-  pure (extra ++ envPaths ++ [bundled])
+  pure (extra ++ envPaths)
 
--- | The bytes of the data dir's name ('argumentBytes'), the command
--- failing for a Windows one holding an unpaired UTF-16 surrogate.
-dataDirBytes :: FilePath -> IO BS.ByteString
-dataDirBytes dir =
-  argumentBytes dir
+-- | The bytes of the name of the data dir's @nix@ directory, which holds
+-- the bundled @\<nix/*\>@ expressions, against the working directory
+-- when the data dir is relative ('argumentBytes'), the command failing
+-- for a Windows one holding an unpaired UTF-16 surrogate.
+corepkgsDirBytes :: FilePath -> IO BS.ByteString
+corepkgsDirBytes dataDir =
+  makeAbsolute (dataDir </> "nix")
+    >>= argumentBytes
     >>= maybe (failWith "error: the data directory holds an unpaired UTF-16 surrogate, which has no UTF-8 form") pure
 
 -- ---------------------------------------------------------------------------
@@ -397,13 +400,14 @@ importFromDerivationFor opts config
 -- action evaluates is used inside it: the session's end frees them.
 -- Upstream Nix decides the same things in the same order: under pure-eval
 -- the lookup path is empty, so neither @--nix-path@ nor @NIX_PATH@
--- contributes, and only the bundled @<nix/*>@ directory remains, which
--- upstream serves from an in-memory corepkgs filesystem and this binary
--- serves from its data directory (so it stays visible in
--- @builtins.nixPath@, where upstream shows nothing); under either mode
--- every search path root is allowed but a pseudo-URL entry and one with no
--- UTF-8 reading, as upstream allows the lookup path, so
--- @--nix-path nixpkgs=...@ is what makes a nixpkgs tree readable.
+-- contributes; under either mode every search path root is allowed but a
+-- pseudo-URL entry and one with no UTF-8 reading, as upstream allows the
+-- lookup path, so @--nix-path nixpkgs=...@ is what makes a nixpkgs tree
+-- readable.  The bundled @\<nix/*\>@ expressions, which upstream serves
+-- from an in-memory corepkgs filesystem and this binary from its data
+-- directory, are no entry in either mode: the evaluator falls back to them
+-- after every entry ('sessionCorepkgs'), and their directory is allowed as
+-- upstream's corepkgs are always readable.
 --
 -- Each root is allowed under its given spelling and under its resolved
 -- one.  The access walk follows symlinks, so a root reached through a
@@ -419,15 +423,14 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
   -- used.
   nixPath <- nixPathValue
   extraPaths <- mapM (commandLineBytes "--nix-path") (optNixPaths opts)
-  bundledDir <- dataDirBytes dataDir
-  let bundled = plainSearchPathEntry bundledDir
-      searchPath
-        | epPureEval policy = (: []) <$> bundled
-        | otherwise = bundled >>= mergeSearchPaths extraPaths nixPath
+  corepkgs <- corepkgsDirBytes dataDir
+  let searchPath
+        | epPureEval policy = pure []
+        | otherwise = mergeSearchPaths extraPaths nixPath
   logger <- cliLogger
-  withEvalSession (SessionSettings policy searchPath storeDir baseDir regions store logger) $ \st0 -> do
+  withEvalSession (SessionSettings policy searchPath (Just corepkgs) storeDir baseDir regions store logger) $ \st0 -> do
     let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config}
-    allowSearchPathRoots st
+    allowSearchPathRoots st corepkgs
     action st
   where
     -- A relative root resolves against the working directory, as
@@ -440,10 +443,11 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
     -- and a run that cannot fetch should not widen what it may read.  A
     -- root with no UTF-8 reading allows nothing: allowed paths are text,
     -- so no read can name it, and a lossy spelling would allow a
-    -- different path.
-    allowSearchPathRoots st = do
+    -- different path.  The bundled expressions' directory is allowed as
+    -- a root is.
+    allowSearchPathRoots st corepkgs = do
       rootBytes <- searchPathRoots (evalSearchPath st)
-      roots <- mapM rootSpellings (mapMaybe textRoot (filter (not . isNixPathPseudoUrl) rootBytes))
+      roots <- mapM rootSpellings (mapMaybe textRoot (corepkgs : filter (not . isNixPathPseudoUrl) rootBytes))
       mapM_ (allowEvalPath st) (concat roots)
     textRoot = either (const Nothing) Just . TE.decodeUtf8'
     rootSpellings root = do

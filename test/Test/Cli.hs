@@ -24,6 +24,7 @@ module Test.Cli
     testCliReference,
     testNixConfig,
     testEvalPolicyCLI,
+    testCorepkgsCLI,
     testFetchRetryCLI,
     testResultPrinterCLI,
     testConfigBytesCLI,
@@ -2007,7 +2008,7 @@ testBuildCoresCLI = do
 -- before @-A@ selects from it and once it has.  Where the command line
 -- can hold a byte with no UTF-8 reading (POSIX), each value it gives
 -- keeps that byte, as does the data directory @NIX_DATA_DIR@ names, which
--- is one search path entry whatever its name holds.
+-- is no search path entry whatever its name holds.
 testTargetArgsCLI :: IO [Bool]
 testTargetArgsCLI = do
   putStrLn "cli/target-args"
@@ -2105,7 +2106,7 @@ testTargetArgsCLI = do
               searchName <- withFf "NIX_PATH=\"$ff=$1\" exec \"$0\" eval \"<$ff>\""
               badName <- withFf "exec \"$0\" eval --arg \"$ff\" 1 --expr '{ ... }: 1'"
               nixPathName <- withFf "exec \"$0\" eval --nix-path \"$ff=$1\" \"<$ff>\""
-              dataDirEntry <- withFf "NIX_DATA_DIR=\"$1$ff\" exec \"$0\" eval --expr 'let p = (builtins.elemAt builtins.nixPath 0).path; in builtins.hashString \"md5\" (builtins.substring (builtins.stringLength p - 1) 1 p)'"
+              dataDirEntry <- withFf "NIX_DATA_DIR=\"$1$ff\" exec \"$0\" eval --expr 'builtins.nixPath'"
               dataDirLookup <- withFf "NIX_DATA_DIR=\"$1$ff\" exec \"$0\" eval --expr '<nix/fetchurl.nix>'"
               -- A directory name may hold '=' and ':', which NIX_PATH syntax
               -- reads as a prefix's end and an entry's end, and the data dir
@@ -2117,7 +2118,7 @@ testTargetArgsCLI = do
               punctuatedDataDir <-
                 runCLIWith
                   (("NIX_DATA_DIR", punctuatedDir) : filter ((/= "NIX_DATA_DIR") . fst) isolatedEnv)
-                  ["eval", "--strict", "--expr", "[ (builtins.length builtins.nixPath) (import <nix/fetchurl.nix>) ]"]
+                  ["eval", "--strict", "--expr", "[ builtins.nixPath (import <nix/fetchurl.nix>) <nix/fetchurl.nix> ]"]
               badAttrPath <- withFf "exec \"$0\" build --expr '{ }' -A \"$ff\""
               sequence
                 [ runTest "--argstr keeps a byte with no UTF-8 reading" $
@@ -2132,12 +2133,12 @@ testTargetArgsCLI = do
                     assertEqual "name" (ExitFailure 1, ["error: --arg: invalid UTF-8 in argument name"]) (errorLines badName),
                   runTest "a --nix-path entry is looked up by its bytes" $
                     prints "\"read from default.nix\"" nixPathName,
-                  runTest "NIX_DATA_DIR's search path entry keeps a byte with no UTF-8 reading" $
-                    prints md5OfFf dataDirEntry,
-                  runTest "a lookup through such a data dir is refused as one through NIX_PATH is, not missed under a misspelt name" $
+                  runTest "a data dir whose name has a byte with no UTF-8 reading is no search path entry" $
+                    prints "[ ]" dataDirEntry,
+                  runTest "a <nix/...> lookup through such a data dir is refused as one through NIX_PATH is, not given a misspelt path" $
                     assertEqual "lookup" (ExitFailure 1, ["error: builtins.findFile: invalid UTF-8 in string"]) (errorLines dataDirLookup),
-                  runTest "a data dir holding = and : is one search path entry, found whole" $
-                    prints "[ 1 \"read through the data dir\" ]" punctuatedDataDir,
+                  runTest "a data dir holding = and : is no search path entry, and a lookup gives its file's path whole" $
+                    prints ("[ [ ] \"read through the data dir\" " <> T.unpack (canonPathValue (T.pack (punctuatedDir </> "nix" </> "fetchurl.nix"))) <> " ]") punctuatedDataDir,
                   runTest "an -A path with no UTF-8 reading is refused, as an attribute name here is text" $
                     assertEqual "attribute path" (ExitFailure 1, ["error: --attr: invalid UTF-8 in attribute path"]) (errorLines badAttrPath)
                 ]
@@ -3540,6 +3541,99 @@ testEvalPolicyCLI = do
         -- import from derivation the configuration refuses back on.
         expectErr "there is no --allow-import-from-derivation to undo the configuration's refusal" "" ["eval", "--allow-import-from-derivation", "--expr", "1"] "unknown eval flag"
       ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: the bundled <nix/*> expressions
+-- ---------------------------------------------------------------------------
+
+-- | The bundled expressions in the data directory @NIX_DATA_DIR@ names,
+-- through the binary, each compared with nix-instantiate 2.36.0, whose
+-- built-in corepkgs they stand in for: they are no search path entry, so
+-- @builtins.nixPath@ holds only what @NIX_PATH@ and @--nix-path@ give;
+-- after every entry a name below @nix/@ is the file below the data
+-- directory's @nix@ directory, without looking for it, which every mode
+-- may read; and nothing else of the data directory is found.  A path in
+-- upstream's corepkgs prints as @\<nix/...\>@; these are files, so a
+-- lookup gives the file's path.
+testCorepkgsCLI :: IO [Bool]
+testCorepkgsCLI = do
+  putStrLn "cli/corepkgs"
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  let root = tmpBase </> "nova-nix-test-cli-corepkgs"
+  ambient <- isolatedStoreEnvironment root
+  let dataDir = root </> "data"
+      own = root </> "own"
+      empty = root </> "empty"
+      pathValue = T.unpack . canonPathValue . T.pack
+      bundledFile = pathValue (dataDir </> "nix" </> "fetchurl.nix")
+      environment extra =
+        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+          : ("XDG_CONFIG_HOME", root </> "config")
+          : extra
+          ++ filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH", "NIX_DATA_DIR"]) ambient
+      runCLI extra args =
+        Proc.readCreateProcessWithExitCode
+          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just (environment (("NIX_DATA_DIR", dataDir) : extra))})
+          ""
+      -- The whole run: the exit code, then stdout and stderr line by line.
+      expectRun label extra args expected =
+        runTestM ("CLI " <> label) $ do
+          (code, out, err) <- runCLI extra args
+          pure (assertEqual label expected (code, lines out, lines err))
+      expectErr label args needle =
+        runTestM ("CLI " <> label) $ do
+          (code, _, err) <- runCLI [] args
+          pure $
+            if code /= ExitSuccess && needle `T.isInfixOf` T.pack err
+              then Pass
+              else Fail ("expected a failure mentioning " <> needle <> ", got " <> T.pack (show (code, err)))
+      prints label args expected = expectRun label [] args (ExitSuccess, [expected], [])
+      notFound name = (ExitFailure 1, [], ["error: file '" <> name <> "' was not found in the Nix search path (add it using $NIX_PATH or -I)"])
+  bracket_
+    ( do
+        forceRemoveIfExists root
+        createDirectoryIfMissing True (dataDir </> "nix")
+        createDirectoryIfMissing True (dataDir </> "develop")
+        createDirectoryIfMissing True own
+        createDirectoryIfMissing True empty
+        BS.writeFile (dataDir </> "nix" </> "fetchurl.nix") "\"bundled\""
+        BS.writeFile (dataDir </> "develop" </> "get-env.sh") "echo\n"
+        BS.writeFile (own </> "fetchurl.nix") "\"own\""
+    )
+    (forceRemoveIfExists root)
+    $ do
+      -- The working directory a relative NIX_DATA_DIR is read against is
+      -- the root, which cabal run cannot start in, so the binary is
+      -- built, if it is not, with the ambient environment cabal needs,
+      -- then run by its path.
+      _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
+      (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+      let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+      relative <-
+        Proc.readCreateProcessWithExitCode
+          ( (Proc.proc exe ["eval", "--strict", "--restrict-eval", "--expr", "[ <nix/fetchurl.nix> (import <nix/fetchurl.nix>) ]"])
+              { Proc.env = Just (environment [("NIX_DATA_DIR", "data")]),
+                Proc.cwd = Just root
+              }
+          )
+          ""
+      sequence
+        [ expectRun "builtins.nixPath lists only the entries NIX_PATH and --nix-path give" [("NIX_PATH", "a=" <> own)] ["eval", "--strict", "--nix-path", "b=" <> empty, "--expr", "map (entry: entry.prefix) builtins.nixPath"] (ExitSuccess, ["[ \"b\" \"a\" ]"], []),
+          expectRun "under --pure-eval builtins.nixPath is empty" [("NIX_PATH", "a=" <> own)] ["eval", "--pure-eval", "--expr", "builtins.nixPath"] (ExitSuccess, ["[ ]"], []),
+          prints "a name below nix/ that no entry holds is the bundled file" ["eval", "--expr", "builtins.findFile [ ] \"nix/fetchurl.nix\""] bundledFile,
+          prints "a <nix/...> lookup reads the bundled file" ["eval", "--expr", "import <nix/fetchurl.nix>"] "\"bundled\"",
+          prints "an entry holding the name answers it before the bundled file" ["eval", "--nix-path", "nix=" <> own, "--expr", "<nix/fetchurl.nix>"] (pathValue (own </> "fetchurl.nix")),
+          prints "an entry not holding the name is passed for the bundled file" ["eval", "--nix-path", "nix=" <> empty, "--expr", "<nix/fetchurl.nix>"] bundledFile,
+          prints "the bundled file is given without being looked for" ["eval", "--expr", "<nix/missing.nix>"] (pathValue (dataDir </> "nix" </> "missing.nix")),
+          prints "a .. in the name stays in the bundled expressions' directory" ["eval", "--expr", "builtins.findFile [ ] \"nix/../develop/get-env.sh\""] (pathValue (dataDir </> "nix" </> "develop" </> "get-env.sh")),
+          expectRun "the bundled expressions' directory is no <nix>" [] ["eval", "--expr", "<nix>"] (notFound "nix"),
+          expectRun "the rest of the data directory is not found" [] ["eval", "--expr", "<develop/get-env.sh>"] (notFound "develop/get-env.sh"),
+          prints "under --restrict-eval the bundled file reads" ["eval", "--restrict-eval", "--expr", "import <nix/fetchurl.nix>"] "\"bundled\"",
+          prints "under --pure-eval the bundled file reads" ["eval", "--pure-eval", "--expr", "import <nix/fetchurl.nix>"] "\"bundled\"",
+          expectErr "under --restrict-eval the rest of the data directory is not readable" ["eval", "--restrict-eval", "--expr", "builtins.readFile \"" <> pathValue (dataDir </> "develop" </> "get-env.sh") <> "\""] "is forbidden in restricted mode",
+          runTest "CLI a relative NIX_DATA_DIR is read against the working directory" $
+            assertEqual "relative" (ExitSuccess, ["[ " <> bundledFile <> " \"bundled\" ]"], []) (case relative of (code, out, err) -> (code, lines out, lines err))
+        ]
 
 -- | The eval result through the binary: stdout carries the printer's bytes
 -- and a bare newline, with no text encoding or newline translation between.

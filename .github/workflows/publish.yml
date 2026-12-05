@@ -64,7 +64,7 @@ jobs:
 
   # Per-platform release archives.  Built here rather than reused from the CI
   # matrix: a release asset is not a bare executable, it carries the data dir
-  # the <nix/*> search path resolves through, so a downloaded nova-nix can
+  # whose <nix/*> files a lookup falls back to, so a downloaded nova-nix can
   # build rather than only evaluate.
   package:
     name: Package (${{ matrix.name }})
@@ -110,7 +110,7 @@ jobs:
       # bin/ beside share/ is the layout resolveDataDir looks for, so the
       # archive works unpacked anywhere with nothing set.  pkgs/ rides along
       # because it is what there is to build: every path in it is either
-      # relative to itself or the <nix/*> entry share/ already provides, so
+      # relative to itself or one of the <nix/*> files share/ provides, so
       # the README's own first command runs against the unpacked copy
       # instead of needing the repository cloned beside it.
       - name: Assemble the archive
