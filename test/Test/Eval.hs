@@ -4582,7 +4582,7 @@ testPathArguments = do
       refuses "filterSource coerces its path" "builtins.filterSource (p: t: true) 1",
       refuses "toPath coerces its argument" "builtins.toPath 1",
       fails "a coerced path must be absolute" "builtins.toPath \"a\"" "string 'a' doesn't represent an absolute path",
-      fails "builtins.path needs a path" "builtins.path { name = \"x\"; }" "missing required 'path' attribute in the first argument to builtins.path",
+      fails "builtins.path needs a path" "builtins.path { name = \"x\"; }" "missing required 'path' attribute in the first argument to 'builtins.path'",
       fails "baseNameOf refuses null as coerceToString does" "builtins.baseNameOf null" "cannot coerce null to a string: null",
       fails "dirOf refuses a Boolean as coerceToString does" "builtins.dirOf true" "cannot coerce a Boolean to a string: true",
       gives "toPath gives a string" "builtins.typeOf (builtins.toPath \"/a/b\")" (mkStr "string"),
@@ -4643,7 +4643,7 @@ testPathMethodIO = do
       named name = T.replace "\\" "/" (T.pack (dir </> name))
       mismatch = "store path mismatch in (possibly filtered) path added from '" <> named "f.txt" <> "'"
       directory = "reading from file '" <> named "d" <> "': Is a directory"
-      unsupported name = "unsupported argument '" <> name <> "' to 'addPath'"
+      unsupported name = "unsupported argument '" <> name <> "' to 'builtins.path'"
       storePathText = either (fail . show) (pure . storePathToText defaultStoreDir)
   flatPath <- storePathText (makeFixedOutputPath "f.txt" "sha256" FlatIngestion flatDigest)
   narPath <- storePathText (makeFixedOutputPath "f.txt" "sha256" NarIngestion narDigest)
@@ -8515,7 +8515,7 @@ testRealiseContextIO = do
           runTestM "builtins.filterSource forces its filter before it realises its path" $
             failsWith ("expected a function" `T.isPrefixOf`) ("builtins.filterSource 1 " <> outOfTwo),
           runTestM "builtins.path reads every argument before it realises its path" $
-            failsWith (== "unsupported argument 'zzz' to 'addPath'") ("builtins.path { path = " <> outOfTwo <> "; zzz = 1; }"),
+            failsWith (== "unsupported argument 'zzz' to 'builtins.path'") ("builtins.path { path = " <> outOfTwo <> "; zzz = 1; }"),
           -- prim_path in primops.cc forces the filter as a function and
           -- the name as a string with no context at their turns, and an
           -- empty name is the base name.
