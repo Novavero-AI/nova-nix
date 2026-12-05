@@ -69,6 +69,7 @@ let
     seedStdenv = callPackage ./seed-stdenv { };
     rustPlatform = callPackage ./rust { };
     fetchurl = import ./fetchurl.nix;
+    fetchzip = import ./fetchzip.nix;
 
     # The files unused-prebuilt.json lists in a source, as its archive names
     # them, for each build that unpacks the archive to remove: none for a

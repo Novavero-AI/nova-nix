@@ -182,9 +182,10 @@ as builders, and which hold prebuilt code
 A failure or an interrupt before registration removes what the builder
 wrote, and the build directory is removed however the build ends.
 
-`builtin:fetchurl`, `builtin:unpack` and `builtin:buildenv` run in
-nova-nix's own process, none of them in the sandbox, where upstream runs
-its builtins. Any other builder is a program, spawned with:
+`builtin:fetchurl`, `builtin:fetchzip`, `builtin:unpack` and
+`builtin:buildenv` run in nova-nix's own process, none of them in the
+sandbox, where upstream runs its builtins. Any other builder is a
+program, spawned with:
 
 - the derivation's environment, its store paths rewritten to the store's
   real directory where that is not `/nix/store`, and its output

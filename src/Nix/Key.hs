@@ -49,6 +49,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
+import Nix.ErrorText (errorPrefix, traceMarker)
 import Nix.Hash (base64ToBytes)
 import Nix.HostPath (hostPathFromBytes)
 import qualified NovaCache.Base64 as B64
@@ -166,25 +167,18 @@ keyRefusalMessage refusal = case refusal of
     BS.intercalate
       "\n"
       [ "error:",
-        indentation <> TE.encodeUtf8 (T.singleton traceEllipsis) <> " while decoding key named ''",
+        indentation <> TE.encodeUtf8 traceMarker <> "while decoding key named ''",
         "",
-        indentation <> errorPrefix <> unreadableMessage unreadable
+        indentation <> prefix <> unreadableMessage unreadable
       ]
-  SecretKeyNotValid -> errorPrefix <> "secret key is not valid"
-  PublicKeyNotValid -> errorPrefix <> "public key is not valid"
+  SecretKeyNotValid -> prefix <> "secret key is not valid"
+  PublicKeyNotValid -> prefix <> "public key is not valid"
   where
-    indentation = BS.replicate (BS.length errorPrefix) spaceByte
+    prefix = TE.encodeUtf8 errorPrefix
+    indentation = BS.replicate (BS.length prefix) spaceByte
     unreadableMessage unreadable = case unreadable of
       ColonBase64Corrupt -> "key is corrupt"
       ColonBase64BadCharacter byte -> "invalid character in Base64 string: '" <> BS.singleton byte <> "'"
-
--- | What starts the line of an error.
-errorPrefix :: ByteString
-errorPrefix = "error: "
-
--- | What starts a line of an error's trace.
-traceEllipsis :: Char
-traceEllipsis = '\x2026'
 
 -- | A space.
 spaceByte :: Word8
