@@ -6048,7 +6048,7 @@ builtinPath (VAttrs attrs) = do
   -- as upstream's attribute sets are sorted.  The path's context is
   -- realised only after that, in addPath.
   args <- attrSetFoldM readPathArgument noPathArguments attrs
-  (pathStr, pathContext) <- maybe (throwEvalError "missing required 'path' attribute in the first argument to builtins.path") pure (paPath args)
+  (pathStr, pathContext) <- maybe (throwEvalError "missing required 'path' attribute in the first argument to 'builtins.path'") pure (paPath args)
   -- An empty name is the path's base name, as prim_path's is.
   let name = fromMaybe (canonBaseName pathStr) (mfilter (not . T.null) (paName args))
       expectedDigest = paPin args
@@ -6104,7 +6104,7 @@ readPathArgument args name entry = case key of
   "filter" -> (\keep -> args {paFilter = Just keep}) <$> (checked "`filter` parameter" expectFunction =<< force thunk)
   "recursive" -> (\recursive -> args {paMethod = if recursive then NarIngestion else FlatIngestion}) <$> (expectBool =<< force thunk)
   "sha256" -> (\pin -> args {paPin = Just pin}) <$> (pathPin =<< force thunk)
-  _ -> throwEvalError ("unsupported argument '" <> key <> "' to 'addPath'")
+  _ -> throwEvalError ("unsupported argument '" <> key <> "' to 'builtins.path'")
   where
     key = symbolText name
     thunk = entryThunk entry

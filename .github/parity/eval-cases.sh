@@ -335,10 +335,11 @@ if ! upstreamAtLeast 2.34.0; then
   refused "a directory, flat" 'builtins.path { path = ./sub; recursive = false; }'
 fi
 # An attribute fromJSON makes has no position, so the refusal is the last
-# line in both.  2.26.0 names builtins.path where 2.24.9 and nova-nix name
-# addPath.
-if ! upstreamAtLeast 2.26.0; then
+# line in both.  2.26.0 names 'builtins.path' where 2.24.9 names addPath,
+# and quotes it in the refusal of a missing path.
+if upstreamAtLeast 2.26.0; then
   refused "an argument it does not take" 'builtins.path ({ path = ./data.txt; } // builtins.fromJSON "{\"foo\": 1}")'
+  refused "a missing path" 'builtins.path { name = "x"; }'
 fi
 echo
 
