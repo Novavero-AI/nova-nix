@@ -518,7 +518,9 @@ evalAddition evalLeft evalRight =
       (rightStr, rightCtx) <- evalRight >>= coerce
       pure (VStr (leftStr <> rightStr) (leftCtx <> rightCtx))
 
--- | Bytecode short-circuit &&
+-- | Bytecode short-circuit &&.  An operand that is not a Boolean is refused
+-- as upstream's @evalBool@ refuses it (eval-inline.hh), under the line
+-- naming the operand, here and in @||@ and @->@.
 evalShortCircuitAnd :: (MonadEval m) => Env -> Word32 -> Word32 -> m NixValue
 evalShortCircuitAnd env leftIdx rightIdx = do
   leftVal <- evalBytecode env leftIdx
@@ -528,8 +530,8 @@ evalShortCircuitAnd env leftIdx rightIdx = do
       rightVal <- evalBytecode env rightIdx
       case rightVal of
         VBool _ -> pure rightVal
-        _ -> throwEvalError ("second operand of && must be a Boolean, got " <> typeName rightVal)
-    _ -> throwEvalError ("first operand of && must be a Boolean, got " <> typeName leftVal)
+        _ -> addErrorTrace "in the right operand of '&&'" (expectedFailure "a Boolean" rightVal)
+    _ -> addErrorTrace "in the left operand of '&&'" (expectedFailure "a Boolean" leftVal)
 
 -- | Bytecode short-circuit ||
 evalShortCircuitOr :: (MonadEval m) => Env -> Word32 -> Word32 -> m NixValue
@@ -541,8 +543,8 @@ evalShortCircuitOr env leftIdx rightIdx = do
       rightVal <- evalBytecode env rightIdx
       case rightVal of
         VBool _ -> pure rightVal
-        _ -> throwEvalError ("second operand of || must be a Boolean, got " <> typeName rightVal)
-    _ -> throwEvalError ("first operand of || must be a Boolean, got " <> typeName leftVal)
+        _ -> addErrorTrace "in the right operand of '||'" (expectedFailure "a Boolean" rightVal)
+    _ -> addErrorTrace "in the left operand of '||'" (expectedFailure "a Boolean" leftVal)
 
 -- | Bytecode short-circuit ->
 evalShortCircuitImpl :: (MonadEval m) => Env -> Word32 -> Word32 -> m NixValue
@@ -554,8 +556,8 @@ evalShortCircuitImpl env leftIdx rightIdx = do
       rightVal <- evalBytecode env rightIdx
       case rightVal of
         VBool _ -> pure rightVal
-        _ -> throwEvalError ("second operand of -> must be a Boolean, got " <> typeName rightVal)
-    _ -> throwEvalError ("first operand of -> must be a Boolean, got " <> typeName leftVal)
+        _ -> addErrorTrace "in the right operand of '->'" (expectedFailure "a Boolean" rightVal)
+    _ -> addErrorTrace "in the left operand of '->'" (expectedFailure "a Boolean" leftVal)
 
 -- | Evaluate a string literal from bytecode data buffer.  A string with no
 -- interpolation is one literal part, since the lexer joins a run of

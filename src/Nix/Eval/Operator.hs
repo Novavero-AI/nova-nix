@@ -41,6 +41,7 @@ import Nix.Eval.Types
     MonadEval (..),
     NixValue (..),
     Thunk (..),
+    addErrorTrace,
     attrSetAllPairs,
     attrSetLookup,
     attrSetSize,
@@ -88,7 +89,7 @@ evalBinary forceFn op left right = case op of
 evalUnary :: (MonadEval m) => UnaryOp -> NixValue -> m NixValue
 evalUnary OpNot val = case val of
   VBool b -> pure (VBool (not b))
-  other -> throwEvalError ("cannot apply ! to " <> typeName other)
+  other -> addErrorTrace "in the argument of '!'" (expectedFailure "a Boolean" other)
 -- Upstream's parser turns -e into __sub 0 e (parser.y at 2.24.9), so
 -- negation is builtins.sub with 0 on the left in every respect: minBound
 -- reports the checked-subtraction overflow, a float zero comes out positive
@@ -382,14 +383,17 @@ forcedPairEqual forceFn (a, va) (b, vb)
 -- List / attrset operators
 -- ---------------------------------------------------------------------------
 
--- | List concatenation (++).
+-- | List concatenation (++).  An operand that is not a list is refused as
+-- upstream's @concatLists@ refuses it, the left one first, through
+-- @forceList@ under its line (eval.cc).
 evalConcat :: (MonadEval m) => NixValue -> NixValue -> m NixValue
 evalConcat (VList clA) (VList clB) = do
   as <- clistThunks clA
   bs <- clistThunks clB
   VList <$> clistFromThunks (as ++ bs)
 evalConcat left right =
-  throwEvalError ("cannot concatenate " <> typeName left <> " and " <> typeName right)
+  addErrorTrace "while evaluating one of the elements to concatenate" $
+    expectedFailure "a list" (case left of VList _ -> right; _ -> left)
 
 -- | Attribute set merge (//).  Right-biased: keys in the right
 -- operand shadow keys in the left.  The chain of the two

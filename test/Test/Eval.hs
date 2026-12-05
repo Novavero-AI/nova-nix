@@ -581,6 +581,14 @@ testEvalLogic = do
   sequence
     [ runTest "and true" $
         assertEval "and-true" "true && true" (VBool True),
+      -- An operand of the wrong type is refused as upstream's evalBool and
+      -- concatLists refuse it (eval-inline.hh, eval.cc), under the line
+      -- naming the operand.
+      failsInChild "an && operand that is not a Boolean is refused under its line" "1 && true" (EvalFailure ["in the left operand of '&&'"] "expected a Boolean but found an integer: 1"),
+      failsInChild "an || operand that is not a Boolean is refused under its line" "false || 1" (EvalFailure ["in the right operand of '||'"] "expected a Boolean but found an integer: 1"),
+      failsInChild "an -> operand that is not a Boolean is refused under its line" "true -> 1" (EvalFailure ["in the right operand of '->'"] "expected a Boolean but found an integer: 1"),
+      failsInChild "a ! argument that is not a Boolean is refused under its line" "!1" (EvalFailure ["in the argument of '!'"] "expected a Boolean but found an integer: 1"),
+      failsInChild "a ++ operand that is not a list is refused under its line, the left first" "\"a\" ++ 1" (EvalFailure ["while evaluating one of the elements to concatenate"] "expected a list but found a string: \"a\""),
       runTest "and short-circuit" $
         assertEval "and-short" "false && true" (VBool False),
       runTest "or true" $
