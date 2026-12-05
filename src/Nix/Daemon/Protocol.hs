@@ -177,7 +177,6 @@ module Nix.Daemon.Protocol
   )
 where
 
-import Control.Applicative ((<|>))
 import Control.Monad (foldM, replicateM, unless, void, when)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
@@ -197,7 +196,7 @@ import Nix.Daemon.Wire (Decoder, getBool, getBytes, getCount, getInt64, getList,
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, digestByLength, hashAlgoBytes, parseAnyHash, parseHashAlgo)
 import Nix.Json (Json (..), expectJson, jsonText, parseJson, renderJson)
 import Nix.Key (colonBase64Message, parseColonBase64, renderColonBase64)
-import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, parseStorePathBaseName, spName, storePathBaseNameError, storePathBasename, storePathHashLen, storePathNameUpstreamText, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, parseStorePathBaseName, spName, storePathBaseNameError, storePathBasename, storePathNameUpstreamText, storePathToText)
 import qualified NovaCache.Base32 as Nix32
 import Numeric (showHex)
 
@@ -486,16 +485,11 @@ canonicalAbsolute = ("/" <>) . T.intercalate "/" . reverse . foldl' step [] . T.
       _ -> component : kept
 
 -- | A store path from its base name, refused in the words of upstream's
--- @StorePath@ constructor (path.cc at 2.35.4): it is too short, the hash
--- is not followed by a dash, the hash has a character outside nix-base32,
--- or the name breaks a rule.
+-- @StorePath@ constructor ('storePathBaseNameError').
 storePathFromBaseName :: Text -> Either Text StorePath
 storePathFromBaseName base = maybe (Left refusal) Right (parseStorePathBaseName base)
   where
-    refusal = fromMaybe ("'" <> base <> "' is not a valid store path") (noDash <|> storePathBaseNameError base)
-    noDash = case T.uncons (T.drop storePathHashLen base) of
-      Just (c, _) | c /= '-' -> Just ("'" <> base <> "' can't name a store path because the hash part is not followed by a '-'")
-      _ -> Nothing
+    refusal = fromMaybe ("'" <> base <> "' is not a valid store path") (storePathBaseNameError base)
 
 -- | A store path, or 'Nothing' for the empty string.
 getOptionalStorePath :: StoreDir -> Decoder (Maybe StorePath)

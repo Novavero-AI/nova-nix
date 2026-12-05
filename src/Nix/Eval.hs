@@ -3607,7 +3607,7 @@ validateStorePath context p = case T.stripPrefix storeDirPrefix p of
   Just rest
     | not (T.null rest) -> case parseStorePathBaseName base of
         Just sp -> pure (VStr (TE.encodeUtf8 p) (context <> plainContext sp))
-        Nothing -> throwEvalError (fromMaybe ("store path '" <> base <> "' has no '-' after its hash") (storePathBaseNameError base))
+        Nothing -> throwEvalError (fromMaybe ("'" <> base <> "' is not a valid store path") (storePathBaseNameError base))
     where
       base = T.takeWhile (/= '/') rest
   _ -> throwEvalError ("path '" <> p <> "' is not in the Nix store")
