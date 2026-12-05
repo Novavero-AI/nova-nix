@@ -6346,12 +6346,16 @@ testBatchF = do
   sequence
     [ runTest "fetchurl pure error" $
         assertEvalFail "fetchurl-pure" "builtins.fetchurl \"http://example.com\"",
+      -- An argument that is not a set is the URL, read as upstream's
+      -- forceStringNoCtx reads it (fetchTree.cc).
       runTest "fetchurl type error" $
-        assertEvalFail "fetchurl-err" "builtins.fetchurl 42",
+        assertEvalError "fetchurl-err" "builtins.fetchurl 42" "expected a string but found an integer: 42"
+          `andThen` assertEvalError "fetchurl-path" "builtins.fetchurl /x" "expected a string but found a path: /x",
       runTest "fetchTarball pure error" $
         assertEvalFail "fetchTarball-pure" "builtins.fetchTarball \"http://example.com\"",
       runTest "fetchTarball type error" $
-        assertEvalFail "fetchTarball-err" "builtins.fetchTarball 42",
+        assertEvalError "fetchTarball-err" "builtins.fetchTarball 42" "expected a string but found an integer: 42"
+          `andThen` assertEvalError "fetchTarball-null" "builtins.fetchTarball null" "expected a string but found null: null",
       runTest "fetchGit pure error" $
         assertEvalFail "fetchGit-pure" "builtins.fetchGit \"http://example.com\"",
       runTest "fetchGit type error" $
