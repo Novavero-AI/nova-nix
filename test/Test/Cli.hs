@@ -1986,7 +1986,8 @@ testBuildCoresCLI = do
 -- argument is given, and under @--aterm@ always; @build@ calls the value
 -- before @-A@ selects from it and once it has.  Where the command line
 -- can hold a byte with no UTF-8 reading (POSIX), each value it gives
--- keeps that byte.
+-- keeps that byte, as does the data directory @NIX_DATA_DIR@ names, which
+-- is one search path entry whatever its name holds.
 testTargetArgsCLI :: IO [Bool]
 testTargetArgsCLI = do
   putStrLn "cli/target-args"
@@ -1998,10 +1999,11 @@ testTargetArgsCLI = do
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
-      runCLI args =
+      runCLIWith environment args =
         Proc.readCreateProcessWithExitCode
-          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just isolatedEnv})
+          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just environment})
           ""
+      runCLI = runCLIWith isolatedEnv
       build args = runCLI (["build", "--store", root </> "store", "--no-out-link"] ++ args)
       builder = nixQuotedPath (T.unpack shell)
       derivationWriting name content = "derivation { name = " <> name <> "; system = builtins.currentSystem; builder = " <> builder <> "; args = [ \"-c\" \"printf " <> content <> " > $out\" ]; }"
@@ -2083,6 +2085,19 @@ testTargetArgsCLI = do
               searchName <- withFf "NIX_PATH=\"$ff=$1\" exec \"$0\" eval \"<$ff>\""
               badName <- withFf "exec \"$0\" eval --arg \"$ff\" 1 --expr '{ ... }: 1'"
               nixPathName <- withFf "exec \"$0\" eval --nix-path \"$ff=$1\" \"<$ff>\""
+              dataDirEntry <- withFf "NIX_DATA_DIR=\"$1$ff\" exec \"$0\" eval --expr 'let p = (builtins.elemAt builtins.nixPath 0).path; in builtins.hashString \"md5\" (builtins.substring (builtins.stringLength p - 1) 1 p)'"
+              dataDirLookup <- withFf "NIX_DATA_DIR=\"$1$ff\" exec \"$0\" eval --expr '<nix/fetchurl.nix>'"
+              -- A directory name may hold '=' and ':', which NIX_PATH syntax
+              -- reads as a prefix's end and an entry's end, and the data dir
+              -- is a path, not that syntax.  A Windows file name cannot hold
+              -- ':', so this case runs only where this block does.
+              let punctuatedDir = at "data=dir:name"
+              createDirectoryIfMissing True (punctuatedDir </> "nix")
+              BS.writeFile (punctuatedDir </> "nix" </> "fetchurl.nix") "\"read through the data dir\""
+              punctuatedDataDir <-
+                runCLIWith
+                  (("NIX_DATA_DIR", punctuatedDir) : filter ((/= "NIX_DATA_DIR") . fst) isolatedEnv)
+                  ["eval", "--strict", "--expr", "[ (builtins.length builtins.nixPath) (import <nix/fetchurl.nix>) ]"]
               badAttrPath <- withFf "exec \"$0\" build --expr '{ }' -A \"$ff\""
               sequence
                 [ runTest "--argstr keeps a byte with no UTF-8 reading" $
@@ -2097,6 +2112,12 @@ testTargetArgsCLI = do
                     assertEqual "name" (ExitFailure 1, ["error: --arg: invalid UTF-8 in argument name"]) (errorLines badName),
                   runTest "a --nix-path entry is looked up by its bytes" $
                     prints "\"read from default.nix\"" nixPathName,
+                  runTest "NIX_DATA_DIR's search path entry keeps a byte with no UTF-8 reading" $
+                    prints md5OfFf dataDirEntry,
+                  runTest "a lookup through such a data dir is refused as one through NIX_PATH is, not missed under a misspelt name" $
+                    assertEqual "lookup" (ExitFailure 1, ["error: builtins.findFile: invalid UTF-8 in string"]) (errorLines dataDirLookup),
+                  runTest "a data dir holding = and : is one search path entry, found whole" $
+                    prints "[ 1 \"read through the data dir\" ]" punctuatedDataDir,
                   runTest "an -A path with no UTF-8 reading is refused, as an attribute name here is text" $
                     assertEqual "attribute path" (ExitFailure 1, ["error: --attr: invalid UTF-8 in attribute path"]) (errorLines badAttrPath)
                 ]

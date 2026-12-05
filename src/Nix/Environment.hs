@@ -78,11 +78,13 @@ lookupEnvBytes name = case TE.decodeUtf8' name of
 lookupEnvBytes name = maybe EnvUnset EnvValue <$> PosixEnv.getEnv name
 #endif
 
--- | The bytes of a command-line argument as 'System.Environment.getArgs'
--- gave it, or 'Nothing' for a Windows argument holding an unpaired
--- surrogate.  On POSIX they are the argument encoded back with the file
--- system encoding it was decoded with, which keeps a byte with no UTF-8
--- reading as it was.
+-- | The bytes of a name the process holds as a 'String', such as a
+-- command-line argument from 'System.Environment.getArgs', an environment
+-- variable's value from 'System.Environment.lookupEnv' or a path compiled
+-- in, or 'Nothing' for a Windows one holding an unpaired surrogate.  On
+-- POSIX they are the string encoded with the file system encoding, which
+-- gives back the bytes base decoded a name from, a byte with no UTF-8
+-- reading included; on Windows they are its UTF-8 form.
 argumentBytes :: String -> IO (Maybe ByteString)
 #if defined(mingw32_HOST_OS)
 argumentBytes arg
