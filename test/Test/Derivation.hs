@@ -37,7 +37,7 @@ import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (evalBaseEnv, runEvalIO)
 import Nix.Hash (hashPlaceholder, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), parseJson, parseJsonInto, renderJson)
+import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJson, parseJsonBytesInto, parseJsonInto, renderJson)
 import Nix.Parser (parseNix)
 import Nix.Store (Store (..), closeStore, isValid, openStore, writeDrv, writeDrvClosure)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..), queryReferences, registerPath)
@@ -422,6 +422,11 @@ testStructuredAttrs = do
               "parse-member-order"
               (Right ["zb", "zc", "za", "zd", "zb"])
               (parseJsonInto NixRange memberNames "{\"zb\":{\"zc\":1},\"za\":[{\"zd\":null}],\"zb\":2}"),
+      runTest "JSON parsing refuses a string that is not UTF-8 in nlohmann's words, as it reads bytes" $
+        assertEqual
+          "parse-bytes"
+          (Left (MalformedJson "[json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid string: ill-formed UTF-8 byte; last read: '\"ab\65533'"))
+          (parseJsonBytesInto NixRange (JsonBuilder () (const ()) (const ()) (const ()) (const ()) (const ()) (const ())) "\"ab\255\""),
       runTest "JSON parsing refuses what nlohmann refuses" $
         foldr
           (\bad acc -> assertLeft ("parse-refuses " <> bad) (parseJson bad) `andThen` acc)
