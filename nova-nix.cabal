@@ -69,6 +69,7 @@ library
     Nix.Eval.CallDepth
     Nix.Eval.CanonPath
     Nix.Eval.Context
+    Nix.Eval.DirEntry
     Nix.Eval.Types
     Nix.Eval.IO
     Nix.Eval.Policy
@@ -245,7 +246,8 @@ library
   -- the accounts its clients are named by (Nix.Daemon.Pipe).
   -- Win32 2.12 is the first whose setFileTime leaves a time it is not
   -- given as it is; unix 2.8 is the first whose openFd takes creat and
-  -- cloexec in its flags.  advapi32 holds the token, account and
+  -- cloexec in its flags, and 2.8.8 the first whose readdir gives each
+  -- entry's type (dirEntType).  advapi32 holds the token, account and
   -- security-descriptor calls cbits/nn_winfs.c makes, and authz the
   -- groups it computes for an account.
   if os(windows)
@@ -260,7 +262,7 @@ library
         authz
   else
     build-depends:
-        unix              >= 2.8 && < 2.9
+        unix              >= 2.8.8 && < 2.9
 
   c-sources:
     cbits/nn_symbol.c

@@ -3662,7 +3662,7 @@ builtinPathExists val = do
 builtinReadDir :: (MonadEval m) => NixValue -> m NixValue
 builtinReadDir val = do
   p <- realisePath "builtins.readDir" val
-  entries <- listDirectory p
+  entries <- readDirEntries p
   -- Resolved only when an entry needs it, so a listing that types every
   -- entry costs nothing more.
   dir <- if any (isNothing . snd) entries then resolveSymlinks p else pure p

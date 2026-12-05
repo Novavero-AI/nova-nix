@@ -58,6 +58,7 @@ import qualified Data.Text.IO as TIO
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Word (Word32)
+import GHC.IO.Exception (IOException (ioe_description))
 import HttpFixture (Reply (..), httpResponse, withHttpServer, withKeepAliveDirectoryServer)
 import Nix.Builder (BuildResult (..))
 import qualified Nix.Builder.Cores as Cores
@@ -3905,6 +3906,13 @@ testSearchPathFetchCLI = do
       -- A store root that refers to another store object, written first.
       (_, referrerOut, _) <- runCLI "flake-registry =\n" [] ["--read-write-mode", "--expr", "builtins.toFile \"referrer\" \"${builtins.toFile \"referred\" \"referred\\n\"}\""]
       (_, referredOut, _) <- runCLI "flake-registry =\n" [] ["--expr", "builtins.toFile \"referred\" \"referred\\n\""]
+      -- Why the host refuses a path that is not there, in its own words:
+      -- strerror's, and on Windows the system's message for the error,
+      -- which it writes in the user's language, so it is asked for.
+      absentReason <-
+        if onWindows
+          then either (\(failure :: IOException) -> ioe_description failure) (const "the path is there") <$> try (Dir.pathIsSymbolicLink nothere)
+          else pure "No such file or directory"
       let unquoted = concatMap (filter (/= '"')) . lines
           referrer = unquoted referrerOut
           referred = unquoted referredOut
@@ -3958,7 +3966,16 @@ testSearchPathFetchCLI = do
             []
             ["--nix-path", "p=flake:" <> pathUrl nothere, "--expr", "<p>"]
             "the missing path refused"
-            (underFetch (pathUrl nothere) ("opening file \"" <> pathValue nothere <> "\": No such file or directory")),
+            (underFetch (pathUrl nothere) ("opening file \"" <> pathValue nothere <> "\": " <> absentReason)),
+          runTestM "CLI a path flake below a symlink loop is refused as upstream refuses the open of the directory above it" $
+            if onWindows
+              then skipping "a link needs symlink privilege"
+              else do
+                let below = root </> "regs" </> "loop1" </> "x"
+                (code, out, err) <- runCLI "flake-registry =\n" [] ["--nix-path", "p=flake:" <> pathUrl below, "--expr", "<p>"]
+                let result = (code, lines out, lines err)
+                    refusal = "opening \"" <> pathValue below <> "\": Too many levels of symbolic links"
+                pure (if underFetch (pathUrl below) refusal result then Pass else Fail ("expected the loop refused, got " <> T.pack (show result))),
           runTestM "CLI a path flake that names a symlink is archived as the link, its target then read from the host" $
             if onWindows
               then skipping "a link needs symlink privilege"
@@ -4095,7 +4112,7 @@ testSearchPathFetchCLI = do
             "the lexical path named"
             -- The input is shown as upstream writes its URL, the trailing
             -- separator an empty segment.
-            (underFetch (pathUrl (root </> "deep") <> "/../nothere//") ("opening file \"" <> pathValue nothere <> "\": No such file or directory")),
+            (underFetch (pathUrl (root </> "deep") <> "/../nothere//") ("opening file \"" <> pathValue nothere <> "\": " <> absentReason)),
           runTestM "CLI a path flake's .. after a symlink is taken lexically, in each spelling and through a registry, restricted or not" $
             if onWindows
               then skipping "a link needs symlink privilege"

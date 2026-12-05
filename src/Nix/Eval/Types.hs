@@ -1526,13 +1526,22 @@ class (MonadCData m) => MonadEval m where
   -- evaluators find nothing.
   searchPathCandidate :: Text -> m (Maybe Text)
 
-  -- | List a directory, returning @(name, fileType)@ pairs.
-  -- @fileType@ is one of @"regular"@, @"directory"@, @"symlink"@ or
-  -- @"unknown"@ (matching Nix's @builtins.readDir@ semantics), and
-  -- 'Nothing' for an entry whose lstat is refused with @EACCES@ or
-  -- @EPERM@, which upstream's @readDirectory@ gives no type
-  -- (posix-source-accessor.cc at 2.24.9).
+  -- | List a directory for a tree walk, returning @(name, fileType)@
+  -- pairs, each typed by an lstat of the entry as upstream's walks type
+  -- an entry they visit (@callPathFilter@ in primops.cc, @dumpPath@ in
+  -- archive.cc).  @fileType@ is one of @"regular"@, @"directory"@,
+  -- @"symlink"@ or @"unknown"@, and 'Nothing' for an entry whose lstat is
+  -- refused with @EACCES@ or @EPERM@, which fails where the walk reads its
+  -- type.
   listDirectory :: Text -> m [(Text, Maybe Text)]
+
+  -- | List a directory as @builtins.readDir@ lists it, each entry with the
+  -- type the listing gives it (@d_type@, as
+  -- @PosixDirectorySourceAccessor::readDirectory@ in
+  -- posix-source-accessor.cc at 2.36.0 reads it), so even an entry of a
+  -- directory that cannot be searched is typed, and 'Nothing' where the
+  -- listing gives none, which readDir reads later as @readFileType@ does.
+  readDirEntries :: Text -> m [(Text, Maybe Text)]
 
   importFile :: Text -> m NixValue
 
@@ -1885,7 +1894,8 @@ instance MonadEval PureEval where
   doesPathExist _ _ = pure False
   resolveSearchPathEntry = pure . Just
   searchPathCandidate _ = pure Nothing
-  listDirectory _ = throwEvalError "builtins.readDir: not available in pure evaluation"
+  listDirectory _ = throwEvalError "builtins.path: a filtered copy is not available in pure evaluation"
+  readDirEntries _ = throwEvalError "builtins.readDir: not available in pure evaluation"
   importFile _ = throwEvalError "import: not available in pure evaluation"
   getEnvVar _ = pure ""
   getCurrentTime = pure 0
