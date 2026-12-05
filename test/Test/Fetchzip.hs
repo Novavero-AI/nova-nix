@@ -36,7 +36,7 @@ import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import Test.Archive (archiveOf, directory, executable, file, hardLink, narEntryOf)
-import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, forceRemoveIfExists, runTest, runTestM, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, builderFailedMessage, forceRemoveIfExists, runTest, runTestM, testDrvPath, testLogger)
 import qualified Test.QuickCheck as QC
 import Test.Zip (Ending (..), Member (..), OffsetField (..), deflated, directoryMember, gitArchive, stored, withCentralMode, withMode, zipEnding, zipOf)
 
@@ -332,15 +332,18 @@ testFetchzipBuild = do
       other -> Fail ("expected a build of the output, got: " <> T.pack (show other))
       where
         narBytes = NAR.serialise (narEntryOf expected)
-    -- The build failed as a builder that exited 1 does, its error, which
-    -- holds the phrase, in the build log; and registered nothing, and left
-    -- neither the output nor its build directory.
+    -- The build failed as a builder that exited 1 does, reported as upstream
+    -- reports one, its error, which holds the phrase, in the build log; and
+    -- registered nothing, and left neither the output nor its build
+    -- directory.
     threwWith phrase = threwAs (const phrase)
     -- The same, the phrase given the server's address, which the URLs the
     -- build tried begin with.
     threwAs phraseFor b = case builtResult b of
-      BuildFailure "builder failed" 1
-        | underError (phraseFor (builtBase b)) `T.isInfixOf` loggedText b -> nothingLeft b
+      BuildFailure msg 1
+        | msg == builderFailedMessage testDrvPath "failed with exit code 1" [builtPath b],
+          underError (phraseFor (builtBase b)) `T.isInfixOf` loggedText b ->
+            nothingLeft b
       other -> Fail ("expected a builtin's error naming " <> phraseFor (builtBase b) <> " in the log, got: " <> T.pack (show (other, builtLog b)))
     -- The build failed with a message holding the phrase, for a tree its
     -- hash refuses, which is found once the builtin has ended: nothing in

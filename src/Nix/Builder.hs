@@ -74,6 +74,12 @@ module Nix.Builder
     BuildResult (..),
     BuildStop (..),
     stopReported,
+    BuilderEnding (..),
+    StatusReading (..),
+    hostStatusReading,
+    endingOfStatus,
+    exitText,
+    endingText,
     buildDerivation,
     checkDerivation,
     buildWithDeps,
@@ -143,7 +149,7 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word32)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
-import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), buGid, buUid, giveToBuildUser, invokingUserIds, killBuildUser, openStoreToBuildUsers, runAsBuildUser, runAsInvoker, withBuildUser, worldWritableAncestor, worldWritableMessage)
+import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), buGid, buUid, giveToBuildUser, invokingUserIds, killBuildUser, openStoreToBuildUsers, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
@@ -162,7 +168,7 @@ import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hash
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
 import Nix.Logger (ActivityStart (..), Logger, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), RequestOutcome, SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, checkedOutputPath, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), RequestOutcome, SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, cannotBuildMessage, checkedOutputPath, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
@@ -482,10 +488,12 @@ buildDerivation config store drv drvPath =
 
 -- | Why a build stopped short of what it was for.
 data BuildStop
-  = -- | With the message and exit code a 'BuildFailure' reports.
+  = -- | An error reported bare, with its message and the exit code a
+    -- 'BuildFailure' reports: any stop that is not a builder's status, a
+    -- builder that could not be started among them ('builderStop').
     BuildStop !Text !Int
-  | -- | The builder, or a builtin builder, ran and failed, with the
-    -- message and its exit code.
+  | -- | The builder, or a builtin builder, ran and failed, with upstream's
+    -- report of it ('cannotBuildMessage') and its exit code.
     BuilderFailed !Text !Int
   | -- | A fixed-output derivation's output was refused, with why.  It
     -- exits as a build that stops otherwise does ('stopReported').
@@ -902,7 +910,7 @@ builtinRun logger builtin buildDir outputDirs = do
 -- the code does.  An output refused is refused as one a builder made is.
 builtinFailed :: Logger -> BuiltinFailure -> IO BuilderFailure
 builtinFailed logger = \case
-  BuiltinThrew message -> BuilderExited builtinFailureStatus <$ logOutput logger (errorOutput message)
+  BuiltinThrew message -> BuilderEnded (ExitedWith builtinFailureStatus) <$ logOutput logger (errorOutput message)
   BuiltinRefused refusal -> pure (BuilderOutputRefused refusal)
 
 -- | The refusal of a builtin builder for a name nova-nix has no builtin
@@ -1121,7 +1129,7 @@ runPlannedBuild config context drv run identity buildDir plans finish = do
           -- to take it back out: an unregistered tree there is invisible to
           -- the database and would only confuse the next run.
           clearScratch
-          pure (Left (builderStop failure))
+          Left <$> builderStop context drv failure
         Right finished -> pure finished
     )
     `onException` cleanupUnlessCommitted
@@ -1186,7 +1194,7 @@ runSpawnedBuilder config context drv identity placement buildDir plans continue 
     -- of each where it is on disk.
     layout = BuildLayout (inPlace buildDir) [(opName p, inPlace (scratchPathOf config p)) | p <- plans] buildDir
     unsandboxed = case builderInvocation config drv layout of
-      Left reason -> pure (Left (BuilderRefused 1 reason))
+      Left reason -> pure (Left (BuilderRefused reason))
       Right invocation -> do
         writeBuilderFiles identity invocation
         ran <- endingBuildUser identity (runBuilderAs (buildLogger context) identity invocation)
@@ -1227,10 +1235,7 @@ runBuilderAs logger identity invocation = case identity of
     started run = do
       environment <- builderEnvironment invocation
       ran <- run (invProgram invocation) (invArgs invocation) (map TE.encodeUtf8 environment) (invWorkDir invocation)
-      pure $ case ran of
-        Left reason -> Left (BuilderRefused 1 reason)
-        Right ExitSuccess -> Right ()
-        Right (ExitFailure code) -> Left (BuilderExited code)
+      pure (either (Left . BuilderRefused) builderExit ran)
 
 -- | The ids a builder runs as outside its sandbox.
 builderIdsOf :: BuilderIdentity -> IO BuilderIds
@@ -1292,7 +1297,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
                   piBuilderIds = builderIds
                 }
         case builderInvocation config drv seenLayout of
-          Left reason -> pure (Left (BuilderRefused 1 reason))
+          Left reason -> pure (Left (BuilderRefused reason))
           Right invocation -> do
             environment <- builderEnvironment invocation
             case sandboxPlan (planInputs (map TE.encodeUtf8 environment)) of
@@ -1398,7 +1403,7 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
               dprAncestry = dpAncestry darwinPaths,
               dprExtra = doExtraProfile options
             }
-  invocation <- liftEither (first (BuilderRefused 1) (builderInvocation config drv layout))
+  invocation <- liftEither (first BuilderRefused (builderInvocation config drv layout))
   environment <- liftIO (builderEnvironment invocation)
   tmpDir <- liftIO $ case identity of
     AsInvoker -> pure realBuild
@@ -1412,14 +1417,15 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
 -- | Why the builder step of a build failed, with the exit code the
 -- build reports.
 data BuilderFailure
-  = -- | The builder ran and exited unsuccessfully, as a builtin that
-    -- threw does ('builtinFailed').  What it wrote is already in the build
-    -- log, which the failure does not repeat: upstream adds the log's last
-    -- lines to a failure only when its logger has not printed them, and
-    -- this logger prints every line.
-    BuilderExited !Int
-  | -- | The builder did not run, for the reason given.
-    BuilderRefused !Int !Text
+  = -- | The builder ran and ended unsuccessfully, as a builtin that threw
+    -- does ('builtinFailed').  What it wrote is already in the build log,
+    -- which the failure does not repeat: the command line prints every
+    -- line of it, and adds no tail of it to the failure, as upstream does
+    -- not when its logger prints the log ('cannotBuildMessage').
+    BuilderEnded !BuilderEnding
+  | -- | The builder could not be started, for the reason given: a step of
+    -- its setup failed, or its program or arguments cannot be passed on.
+    BuilderRefused !Text
   | -- | The builder ended, and what it made is refused, as a fixed output
     -- is that its derivation's hash does not accept.
     BuilderOutputRefused !OutputRefusal
@@ -1430,14 +1436,92 @@ data BuilderFailure
     -- builder ended, for the reason given ('killBuildUser').
     BuilderNotEnded !Text
 
--- | The stop a failed builder step reports.
-builderStop :: BuilderFailure -> BuildStop
-builderStop failure = case failure of
-  BuilderExited code -> BuilderFailed "builder failed" code
-  BuilderRefused code reason -> BuilderFailed ("builder failed: " <> reason) code
-  BuilderOutputRefused refusal -> FixedOutputRefused refusal
-  BuilderSandboxFailed reason -> BuildStop reason 1
-  BuilderNotEnded reason -> BuildStop reason 1
+-- | The stop a failed builder step reports.  A builder that ran and failed
+-- is the derivation's build that cannot be done, in upstream's report of
+-- it ('cannotBuildMessage').  The other failures are reported as they are,
+-- bare, exiting 1: a builder that could not be started, whose sandbox
+-- could not be made or whose build user's processes could not be killed
+-- is, as upstream reports it, an error raised while the build is set up or
+-- finished, not a builder's status.
+builderStop :: BuildContext -> Derivation -> BuilderFailure -> IO BuildStop
+builderStop context drv failure = case failure of
+  BuilderEnded ending -> (\ended -> BuilderFailed (cannotBuild ("builder " <> ended)) (endingStatus ending)) <$> endingText hostStatusReading ending
+  BuilderRefused reason -> pure (BuildStop reason 1)
+  BuilderOutputRefused refusal -> pure (FixedOutputRefused refusal)
+  BuilderSandboxFailed reason -> pure (BuildStop reason 1)
+  BuilderNotEnded reason -> pure (BuildStop reason 1)
+  where
+    cannotBuild = cannotBuildMessage (bxDrvPath context) (Just drv)
+
+-- | How a builder that did not succeed ended.
+data BuilderEnding
+  = -- | It exited with this status.
+    ExitedWith !Int
+  | -- | A signal with this number ended it.
+    SignalledBy !Int
+  deriving (Eq, Show)
+
+-- | How a platform reports a process that did not succeed, as one status.
+data StatusReading
+  = -- | A status below zero is the negative of the number of the signal
+    -- that ended the process, as the process library reports one and as
+    -- the sandbox helper, which ends on the builder's signal, leaves it.
+    NegatedSignals
+  | -- | A status is an exit code, whatever its sign: Windows has no
+    -- signals, and a process that crashed exits with an error code such as
+    -- @0xC0000005@, which a status of a signed integer holds as a negative
+    -- number, printed as upstream prints it with @%d@.
+    ExitCodes
+  deriving (Eq, Show)
+
+-- | How the status of a process that did not succeed is read on this
+-- platform.
+hostStatusReading :: StatusReading
+hostStatusReading
+  | isWindows = ExitCodes
+  | otherwise = NegatedSignals
+
+-- | How a builder ended, given its status that is not success, as the
+-- platform reads one.
+endingOfStatus :: StatusReading -> Int -> BuilderEnding
+endingOfStatus reading status = case reading of
+  NegatedSignals | status < 0 -> SignalledBy (negate status)
+  _ -> ExitedWith status
+
+-- | How a builder's exit leaves the build: not at all when it succeeded,
+-- and otherwise by how it ended ('endingOfStatus').
+builderExit :: ExitCode -> Either BuilderFailure ()
+builderExit = \case
+  ExitSuccess -> Right ()
+  ExitFailure status -> Left (BuilderEnded (endingOfStatus hostStatusReading status))
+
+-- | The exit code a build that ended so reports: a status as it is, and a
+-- signal as the negative of its number.
+endingStatus :: BuilderEnding -> Int
+endingStatus = \case
+  ExitedWith status -> status
+  SignalledBy signal -> negate signal
+
+-- | How upstream words a builder's end when it failed, on the platform
+-- that reads statuses as given: the exit code it exited with
+-- ('exitText'), or the signal that ended it with the system's description
+-- of that signal.
+endingText :: StatusReading -> BuilderEnding -> IO Text
+endingText reading = \case
+  ExitedWith status -> pure (exitText reading status)
+  SignalledBy signal -> (\description -> "failed due to signal " <> T.pack (show signal) <> " (" <> description <> ")") <$> signalDescription signal
+
+-- | How upstream words a builder's exit with a status, @failed with exit
+-- code 3@, on the platform that reads statuses as the 'StatusReading'
+-- says.  A Windows build's exit code has no @failed@ before it, as
+-- upstream's Windows report has none: matching those words is the only
+-- reason it differs from the others.
+exitText :: StatusReading -> Int -> Text
+exitText reading status = exitCodeWords <> T.pack (show status)
+  where
+    exitCodeWords = case reading of
+      NegatedSignals -> "failed with exit code "
+      ExitCodes -> "with exit code "
 
 -- | Decode a derivation's builder path and arguments from their identity
 -- bytes to the 'Text' the process-spawn boundary needs.  @Left@ names the
@@ -1993,9 +2077,7 @@ runBuilder logger invocation = do
         -- 'runAsInvoker' reaps its builder before it unwinds.
         (streamBuildLog fromBuilder logger *> Proc.waitForProcess process)
           `onException` uninterruptibleMask_ (Proc.terminateProcess process *> void (Proc.waitForProcess process))
-  pure $ case exitCode of
-    ExitSuccess -> Right ()
-    ExitFailure code -> Left (BuilderExited code)
+  pure (builderExit exitCode)
 
 -- | A builder's string as exec takes it, a C string: its text up to the
 -- first NUL, as upstream's execve takes each argument and each
@@ -2044,8 +2126,7 @@ runSandboxedBuilder logger helper plan outcomeOf invocation = do
   run <- runHelper logger helper plan (invWorkDir invocation) (invProgram invocation : invArgs invocation)
   pure $ case outcomeOf program (hrDelivered run) (hrExit run) (hrStatus run) of
     SetupIncomplete reason -> Left (BuilderSandboxFailed reason)
-    BuilderRan ExitSuccess -> Right ()
-    BuilderRan (ExitFailure code) -> Left (BuilderExited code)
+    BuilderRan exit -> builderExit exit
 
 -- | Create the appropriate process spec for the builder.
 --
@@ -3256,18 +3337,17 @@ substituteFromCaches :: BuildConfig -> Store -> [StorePath] -> IO ClosureOutcome
 substituteFromCaches config store paths =
   evalStateT (substituteClosure (substEffects config store) paths) emptyCacheMemo
 
--- | Build one derivation, naming it in any failure.
+-- | Build one derivation, a failure as the realisation takes it
+-- ('failedBuild').
 buildReporting :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either FailedBuild ())
 buildReporting config store drv drvPath = bimap (failedBuild drv) (const ()) <$> buildOutputs config store drv drvPath
 
--- | A stopped build as the realisation takes it: the report naming the
--- derivation, and what upstream's worker records of the failure for its
--- exit status.  A builder that fails is a permanent failure when upstream
+-- | A stopped build as the realisation takes it: the message it stopped
+-- with, and what upstream's worker records of the failure for its exit
+-- status.  A builder that fails is a permanent failure when upstream
 -- sandboxes the derivation, and a transient one, which it records
--- nothing of, otherwise (@buildDone@ in derivation-goal.cc at 2.24.9,
--- derivation-building-goal.cc at 2.36.0).  Upstream sandboxes every
--- derivation but a fixed-output or an impure one
--- (@DerivationType::isSandboxed@), and nova-nix has no impure ones.  A
+-- nothing of, otherwise.  Upstream sandboxes every derivation but a
+-- fixed-output or an impure one, and nova-nix has no impure ones.  A
 -- fixed output whose hash differs, or that references a store path, is a
 -- hash mismatch ('verifyFixedOutput').
 failedBuild :: Derivation -> BuildStop -> FailedBuild
@@ -3277,14 +3357,7 @@ failedBuild drv stop = case stop of
   BuilderFailed _ _ | isNothing (fixedOutput drv) -> BuilderStopped PermanentFault report
   _ -> BuilderStopped UnrecordedFault report
   where
-    report = stopReport drv stop
-
--- | A stopped build as the realisation reports it, naming the derivation.
-stopReport :: Derivation -> BuildStop -> Text
-stopReport drv stop =
-  "building " <> formatDrvName drv <> " failed: exit " <> T.pack (show code) <> ": " <> message
-  where
-    (message, code) = stopReported stop
+    report = fst (stopReported stop)
 
 -- | Format a status tag for display.
 statusTag :: Realised -> Text

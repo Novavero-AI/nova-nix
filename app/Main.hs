@@ -59,6 +59,7 @@ import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation
 import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
 import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), bashProgram, developHost, shellArguments, shellEnvironment, shellModeFor)
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes)
+import Nix.ErrorText (errorPrefix)
 import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), attrSetElems, attrSetLookup, compileSource, deepForce, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, sessionNames, typeName)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
@@ -78,7 +79,7 @@ import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
-import Nix.Logger (Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, handleLogger, logWarning)
+import Nix.Logger (Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, handleLogger, indentedUnder, logWarning)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
 import Nix.Parser.ParseError (renderParseError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
@@ -793,11 +794,12 @@ reportStop stop = case stop of
   AddRefused reason -> do
     TIO.hPutStrLn stderr ("error: " <> reason)
     exitWith (ExitFailure 1)
-  -- The status printed is the status exited with, upstream's for what
-  -- failed ('Nix.Realise.realiseFailureStatus').
+  -- Reported as upstream reports an error, its lines after the first
+  -- indented under it, and exited with upstream's status for what failed
+  -- ('Nix.Realise.realiseFailureStatus'), which is not printed.
   BuildStopped stopped -> do
     let (msg, code) = stopReported stopped
-    TIO.hPutStrLn stderr ("build failed (exit " <> T.pack (show code) <> "): " <> msg)
+    BS.hPut stderr (indentedUnder (TE.encodeUtf8 errorPrefix) (TE.encodeUtf8 msg) <> "\n")
     exitWith (ExitFailure code)
   LinkRefused err -> failWith ("build: " <> err)
 
