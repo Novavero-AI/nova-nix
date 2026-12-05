@@ -810,6 +810,18 @@ check "a string read from the store carries the references it names" "builtins.a
 check "a derivation given such a string depends on what it names" "(derivation { name = \"parity-read\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; t = builtins.readFile ($namesOne); }).drvPath"
 echo
 
+echo "== what fetchurl and fetchTarball read a URL as =="
+# An argument that is not a set is read with forceStringNoCtx (fetchTree.cc),
+# so a value that is not a string is refused, in the same words at every
+# release, and so is a string with context, which names its context as 2.36.0
+# displays it from 2.34.0.
+refused "fetchurl of an integer" 'builtins.fetchurl 1'
+refused "fetchTarball of null" 'builtins.fetchTarball null'
+if upstreamAtLeast 2.34.0; then
+  refused "fetchurl of a string with context" 'builtins.fetchurl (builtins.toFile "u" "https://example.org/x")'
+fi
+echo
+
 echo "== what a fetcher returns =="
 # A fetched store path is a string carrying itself as context
 # (allowAndSetStorePathString in fetchTree.cc's fetch), and so is fetchGit's
