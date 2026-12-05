@@ -231,12 +231,16 @@ nixCompare forceFn (VList clA) (VList clB) = do
   as <- map Thunk <$> clistThunks clA
   bs <- map Thunk <$> clistThunks clB
   listCompare forceFn as bs
--- Upstream's @CompareValues@ (primops.cc at 2.24.9).  2.33.2 appends the
--- two values; 2.24.9 does not.
-nixCompare _ left right
-  | typeOfValue left == typeOfValue right =
-      throwEvalError (incomparable <> "; values of that type are incomparable")
-  | otherwise = throwEvalError incomparable
+-- Upstream's @CompareValues@ (primops.cc), with the two values as an
+-- error prints them, as 2.33.0 and later append them.
+nixCompare _ left right = do
+  shownLeft <- printValue PrintForError left
+  shownRight <- printValue PrintForError right
+  let values = "values are " <> shownLeft <> " and " <> shownRight
+  throwEvalError $
+    if typeOfValue left == typeOfValue right
+      then incomparable <> "; values of that type are incomparable (" <> values <> ")"
+      else incomparable <> "; " <> values
   where
     incomparable = "cannot compare " <> typeName left <> " with " <> typeName right
 
