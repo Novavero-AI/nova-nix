@@ -156,7 +156,8 @@ testDaemonStore = do
               `andThen` assertEqual "defaults" (sent False False 0) (clientSettings noneAssigned defaultNixConfig)
               `andThen` assertEqual "zero set" (sent False False 0) (clientSettings noneAssigned defaultNixConfig {ncCores = Just 0})
               `andThen` assertEqual "overrides" ((sent True True 2) {Ops.csOverrides = Map.fromList [("sandbox", "false"), ("substituters", "https://cache.example")]}) (clientSettings assigned overridden)
-              `andThen` assertEqual "unset cores" 0 Ops.unsetCores,
+              `andThen` assertEqual "unset cores" 0 Ops.unsetCores
+              `andThen` assertEqual "not substituting" False (Ops.csUseSubstitutes (clientSettings noneAssigned defaultNixConfig {ncSubstitute = False})),
       runTest "a connection that cannot be made or opened, and a refusal, are worded as upstream words them" $
         let socketAddress = DefaultSocket "/s"
             named = NamedSocket "/run/s"

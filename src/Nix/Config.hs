@@ -215,6 +215,10 @@ data NixConfig = NixConfig
     ncRequireSigs :: !Bool,
     -- | Upstream @fallback@: build from source when a substitute fails.
     ncFallback :: !Bool,
+    -- | Upstream's @substitute@: whether anything is substituted.  When it
+    -- is false every missing path is built, as upstream's worker then
+    -- has no substituter.
+    ncSubstitute :: !Bool,
     -- | Upstream @always-allow-substitutes@: substitute a derivation
     -- whatever its @allowSubstitutes@ attribute says.
     ncAlwaysAllowSubstitutes :: !Bool,
@@ -342,6 +346,7 @@ defaultNixConfig =
       ncSecretKeyFiles = [],
       ncRequireSigs = True,
       ncFallback = False,
+      ncSubstitute = True,
       ncAlwaysAllowSubstitutes = False,
       ncCores = Nothing,
       ncMaxCallDepth = defaultMaxCallDepth,
@@ -844,6 +849,7 @@ resolveName name =
       | n == trustedSubstitutersKey || n == trustedSubstitutersAlias = Just (ListSetting TrustedSubstitutersField)
       | n == allowedUrisKey = Just (ListSetting AllowedUrisField)
       | n == fallbackKey || n == fallbackAlias = Just (BoolSetting FallbackField)
+      | n == substituteKey || n == substituteAlias = Just (BoolSetting SubstituteField)
       | n == alwaysAllowSubstitutesKey = Just (BoolSetting AlwaysAllowSubstitutesField)
       | n == restrictEvalKey = Just (BoolSetting RestrictEvalField)
       | n == pureEvalKey = Just (BoolSetting PureEvalField)
@@ -908,6 +914,7 @@ data WordsField = TrustedUsersField | AllowedUsersField | SecretKeyFilesField
 -- | The Boolean settings.
 data BoolField
   = FallbackField
+  | SubstituteField
   | AlwaysAllowSubstitutesField
   | RestrictEvalField
   | PureEvalField
@@ -1008,6 +1015,7 @@ scalarFieldKey DownloadAttemptsField = downloadAttemptsKey
 
 boolFieldKey :: BoolField -> ByteString
 boolFieldKey FallbackField = fallbackKey
+boolFieldKey SubstituteField = substituteKey
 boolFieldKey AlwaysAllowSubstitutesField = alwaysAllowSubstitutesKey
 boolFieldKey RestrictEvalField = restrictEvalKey
 boolFieldKey PureEvalField = pureEvalKey
@@ -1025,6 +1033,7 @@ boolFieldKey RequireSigsField = requireSigsKey
 -- find while no source has set it.
 getBool :: BoolField -> NixConfig -> Maybe Bool
 getBool FallbackField = Just . ncFallback
+getBool SubstituteField = Just . ncSubstitute
 getBool AlwaysAllowSubstitutesField = Just . ncAlwaysAllowSubstitutes
 getBool RestrictEvalField = Just . ncRestrictEval
 getBool PureEvalField = Just . ncPureEval
@@ -1040,6 +1049,7 @@ getBool RequireSigsField = Just . ncRequireSigs
 
 setBool :: BoolField -> Bool -> NixConfig -> NixConfig
 setBool FallbackField v config = config {ncFallback = v}
+setBool SubstituteField v config = config {ncSubstitute = v}
 setBool AlwaysAllowSubstitutesField v config = config {ncAlwaysAllowSubstitutes = v}
 setBool RestrictEvalField v config = config {ncRestrictEval = v}
 setBool PureEvalField v config = config {ncPureEval = v}
@@ -1275,7 +1285,8 @@ data Carriage
     -- setting of upstream's store library or its file transfer.
     Sent !Declared
   | -- | As a field of the @SetOptions@ message, where upstream's client
-    -- takes it out of its overrides: keep-failed, fallback and cores.
+    -- takes it out of its overrides: keep-failed, fallback, cores and
+    -- substitute.
     InOptions
   | -- | Not at all: the client's own.  These are the settings of
     -- upstream's other configuration objects (the evaluator's, which says
@@ -1349,6 +1360,7 @@ wordsCarriage SecretKeyFilesField = everySystem
 -- but Windows and @darwin-log-sandbox-violations@ on macOS alone.
 boolCarriage :: BoolField -> Carriage
 boolCarriage FallbackField = InOptions
+boolCarriage SubstituteField = InOptions
 boolCarriage AlwaysAllowSubstitutesField = everySystem
 boolCarriage RestrictEvalField = ClientsOwn
 boolCarriage PureEvalField = ClientsOwn
@@ -1433,6 +1445,10 @@ requireSigsKey = "require-sigs"
 fallbackKey, fallbackAlias :: ByteString
 fallbackKey = "fallback"
 fallbackAlias = "build-fallback"
+
+substituteKey, substituteAlias :: ByteString
+substituteKey = "substitute"
+substituteAlias = "build-use-substitutes"
 
 coresKey, coresAlias :: ByteString
 coresKey = "cores"

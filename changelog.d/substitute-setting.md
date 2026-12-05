@@ -1,0 +1,1 @@
+- **nix.conf's `substitute` setting, and its old name `build-use-substitutes`, is read: with `substitute = false` nothing is substituted and every missing path is built, as upstream does.** It was ignored, so a substituter was still used. A client sends the setting to a daemon in its options message, and a daemon takes a client's choice over its own, as upstream's do.
