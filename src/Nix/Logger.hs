@@ -8,7 +8,9 @@
 -- ('withActivity'), so a daemon can pass each on to its client as
 -- upstream's daemon passes on its logger's calls.  'handleLogger'
 -- writes them to a handle, a build line filtered for the terminal as
--- upstream's default logger filters one ('filterLogLine').
+-- upstream's default logger filters one ('filterLogLine').  A message
+-- upstream's logger lays out under a lead, as an error is, is laid out
+-- here the same way ('indentedUnder').
 module Nix.Logger
   ( -- * Loggers
     Logger (..),
@@ -26,6 +28,16 @@ module Nix.Logger
     EscapeFilter (..),
     filterLogLine,
     escapeFilterFor,
+
+    -- * Colours
+    ansiBold,
+    ansiRed,
+    ansiGreen,
+    ansiMagenta,
+    ansiNormal,
+
+    -- * Message layout
+    indentedUnder,
   )
 where
 
@@ -271,3 +283,39 @@ dumbTerm = "dumb"
 -- | The variables whose presence, whatever their value, turns colour off.
 noColourVars :: [BS.ByteString]
 noColourVars = ["NO_COLOR", "NOCOLOR"]
+
+-- ---------------------------------------------------------------------------
+-- Colours
+-- ---------------------------------------------------------------------------
+
+-- | The escapes upstream sets text in bold, red, green or magenta, and
+-- back to plain with ('ansiNormal'): an error's lead is red, and an
+-- argument of its message magenta.
+ansiBold, ansiRed, ansiGreen, ansiMagenta, ansiNormal :: Text
+ansiBold = "\ESC[1m"
+ansiRed = "\ESC[31;1m"
+ansiGreen = "\ESC[32;1m"
+ansiMagenta = "\ESC[35;1m"
+ansiNormal = "\ESC[0m"
+
+-- ---------------------------------------------------------------------------
+-- Message layout
+-- ---------------------------------------------------------------------------
+
+-- | A message laid out as upstream's logger lays out an error or a warning
+-- under its lead (@error: @, @warning: @): the lead starts the first line,
+-- each line after it is indented as wide as the lead shows, and every
+-- line, however short, is without the whitespace that ends it.  The text
+-- is cut of its own trailing whitespace first, and an empty one has no
+-- line, not even the lead.  The lead may hold colour escapes, which take
+-- no width.
+indentedUnder :: BS.ByteString -> BS.ByteString -> BS.ByteString
+indentedUnder lead message = BS.intercalate "\n" (zipWith under (lead : repeat indent) (BS8.split '\n' (chomp message)))
+  where
+    indent = BS8.replicate (BS.length (filterLogLine DropEscapes lead)) ' '
+    under start line = chomp (start <> line)
+
+-- | Text without the whitespace that ends it, as upstream trims it: a
+-- space, a line feed, a carriage return or a tab.
+chomp :: BS.ByteString -> BS.ByteString
+chomp = BS.dropWhileEnd (`BS.elem` " \n\r\t")

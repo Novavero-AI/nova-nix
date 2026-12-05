@@ -18,7 +18,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
-import Nix.Builder (BuildConfig (..), BuildResult (..), buildDerivation, defaultBuildConfig)
+import Nix.Builder (BuildConfig (..), BuildResult (..), defaultBuildConfig)
 import Nix.Builder.BuildDir (buildDirFor)
 import Nix.Builder.Fetchzip (Root (..), rootFor, rootedTree)
 import Nix.Builder.Unpack (UnpackLimits (..), defaultUnpackLimits)
@@ -36,7 +36,7 @@ import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import Test.Archive (archiveOf, directory, executable, file, hardLink, narEntryOf)
-import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, runTest, runTestM, testDrvPath, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, forceRemoveIfExists, runTest, runTestM, testLogger)
 import qualified Test.QuickCheck as QC
 import Test.Zip (Ending (..), Member (..), OffsetField (..), deflated, directoryMember, gitArchive, stored, withCentralMode, withMode, zipEnding, zipOf)
 
@@ -118,6 +118,8 @@ testFetchzipRoot = do
 -- | What a build of a @builtin:fetchzip@ derivation left behind.
 data Built = Built
   { builtResult :: !BuildResult,
+    -- | The lines the build logged, a builtin's error among them.
+    builtLog :: ![ByteString],
     -- | The output's store path.
     builtPath :: !StorePath,
     -- | The paths the server was asked for, in order.
@@ -206,7 +208,7 @@ buildFetchzipWith limits label paths flaky attrs (ingestion, algo) declared =
                       drvEnv = env
                     }
                 dest = storePathToFilePath storeDir sp
-            result <- buildDerivation config store drv testDrvPath
+            (result, logged) <- buildRecording config store drv
             seen <- requests
             info <- queryPathInfo (stDB store) sp
             present <- Dir.doesPathExist dest
@@ -218,7 +220,7 @@ buildFetchzipWith limits label paths flaky attrs (ingestion, algo) declared =
                   pure (Just found)
                 else pure Nothing
             scratchGone <- not <$> Dir.doesPathExist (buildDirFor storeDir sp)
-            pure (Right (Built result sp seen (piNarHash <$> info) present onDisk scratchGone base))
+            pure (Right (Built result logged sp seen (piNarHash <$> info) present onDisk scratchGone base))
   where
     route path earlier
       | path `elem` flaky && earlier == 0 = Send (httpResponse "500 Internal Server Error" "try again")
@@ -244,27 +246,27 @@ testFetchzipBuild = do
         $ succeeded (dir [("only.txt", TreeFile False "just this")]),
       runTestM "an archive of several top-level entries is refused under stripRoot, in nixpkgs' words and naming the URL, and leaves nothing"
         $ built "two-tops" ["/flat.zip"] [] strip recursive (dir [])
-        $ refusedAs (\base -> "unpacking " <> base <> "/flat.zip: error: zip file must contain a single file or directory.\nhint: Pass stripRoot=false; to fetchzip to assume flat list of files."),
+        $ threwAs (\base -> "unpacking " <> base <> "/flat.zip: error: zip file must contain a single file or directory.\nhint: Pass stripRoot=false; to fetchzip to assume flat list of files."),
       runTestM "a zip with no entry is refused, whether or not the root is stripped, as unzip refuses it" $ do
-        stripped <- built "empty-strip" ["/empty.zip"] [] strip recursive (dir []) (refusedWith "zipfile is empty")
-        kept <- built "empty-keep" ["/empty.zip"] [] [] recursive (dir []) (refusedWith "zipfile is empty")
+        stripped <- built "empty-strip" ["/empty.zip"] [] strip recursive (dir []) (threwWith "zipfile is empty")
+        kept <- built "empty-keep" ["/empty.zip"] [] [] recursive (dir []) (threwWith "zipfile is empty")
         pure (stripped `andThen` kept),
       runTestM "an archive of one symbolic link is refused under stripRoot, and kept in a directory without it" $ do
         let linked = dir [("l", TreeSymlink "target")]
-        stripped <- built "lone-link-strip" ["/lone-link.zip"] [] strip recursive (dir []) (refusedWith "zip file's only entry is a symbolic link")
+        stripped <- built "lone-link-strip" ["/lone-link.zip"] [] strip recursive (dir []) (threwWith "zip file's only entry is a symbolic link")
         kept <- built "lone-link-keep" ["/lone-link.zip"] [] [] recursive linked (succeeded linked)
         pure (stripped `andThen` kept),
       runTestM "a zip whose modes only its central directory holds, as Git's archive writes it, keeps its executable and its link" $
         built "git-archive" ["/git.zip"] [] strip recursive gitTree (succeeded gitTree),
       runTestM "an archive that writes past the extraction budget is refused at the file, and leaves nothing" $ do
         outcome <- buildFetchzipWith defaultUnpackLimits {ulMaxBytes = 10} "budget-bytes" ["/big.zip"] [] [] recursive (dir [("big.bin", TreeFile False (BS.replicate 100 0x62))])
-        pure (either (Fail . ("setup: " <>)) (refusedWith "extraction exceeds the size budget at: big.bin") outcome),
+        pure (either (Fail . ("setup: " <>)) (threwWith "extraction exceeds the size budget at: big.bin") outcome),
       runTestM "an archive whose hard links copy more bytes than the budget allows is refused at the link, and leaves nothing" $ do
         outcome <- buildFetchzipWith defaultUnpackLimits {ulMaxBytes = 10} "budget-links" ["/linked.tar.gz"] [] [] recursive (dir [])
-        pure (either (Fail . ("setup: " <>)) (refusedWith "extraction exceeds the size budget at: l1") outcome),
+        pure (either (Fail . ("setup: " <>)) (threwWith "extraction exceeds the size budget at: l1") outcome),
       runTestM "an archive that lists more entries than the budget is refused, and leaves nothing" $ do
         outcome <- buildFetchzipWith defaultUnpackLimits {ulMaxEntries = 1} "budget-entries" ["/flat.zip"] [] [] recursive (dir [])
-        pure (either (Fail . ("setup: " <>)) (refusedWith "extraction exceeds the entry budget at: b.txt") outcome),
+        pure (either (Fail . ("setup: " <>)) (threwWith "extraction exceeds the entry budget at: b.txt") outcome),
       runTestM "a zip whose central directory names an offset past the archive's end fails that URL, and the next is tried" $
         built "far-offset" ["/far-offset.zip", "/pkg.zip"] [] strip recursive packageTree $ \b ->
           succeeded packageTree b `andThen` assertEqual "requests" ["/far-offset.zip", "/pkg.zip"] (builtRequests b),
@@ -278,12 +280,20 @@ testFetchzipBuild = do
       runTestM "a tree with another hash moves to the next URL" $
         built "mirror" ["/single.zip", "/pkg.zip"] [] strip recursive packageTree $ \b ->
           succeeded packageTree b `andThen` assertEqual "requests" ["/single.zip", "/pkg.zip"] (builtRequests b),
+      runTestM "a tree the hash refuses, after an archive that cannot be unpacked, is the build's failure, both URLs named" $
+        built "refused-last" ["/not-an-archive", "/pkg.zip"] [] strip recursive (dir [("other", TreeFile False "tree")]) $ \b ->
+          refusedWith ("builtin:fetchzip: unpacking " <> builtBase b <> "/not-an-archive") b
+            `andThen` refusedWith ("builtin:fetchzip: hash mismatch for " <> builtBase b <> "/pkg.zip") b,
+      runTestM "an archive that cannot be unpacked, after a tree the hash refuses, is a builtin's error in the build log, both URLs named" $
+        built "refused-first" ["/pkg.zip", "/not-an-archive"] [] strip recursive (dir [("other", TreeFile False "tree")]) $ \b ->
+          threwAs (\base -> "builtin:fetchzip: hash mismatch for " <> base <> "/pkg.zip") b
+            `andThen` threwAs (\base -> "builtin:fetchzip: unpacking " <> base <> "/not-an-archive") b,
       runTestM "a body that is no archive is refused as an unrecognized format, naming the URL"
         $ built "not-an-archive" ["/not-an-archive"] [] strip recursive (dir [])
-        $ refusedAs (\base -> "builtin:fetchzip: unpacking " <> base <> "/not-an-archive: failed to open archive: Unrecognized archive format"),
+        $ threwAs (\base -> "builtin:fetchzip: unpacking " <> base <> "/not-an-archive: failed to open archive: Unrecognized archive format"),
       runTestM "each URL whose archive cannot be unpacked is named on a line of its own"
         $ built "unpack-urls" ["/not-an-archive", "/empty.zip"] [] strip recursive (dir [])
-        $ refusedAs
+        $ threwAs
           ( \base ->
               T.intercalate
                 "\n"
@@ -293,16 +303,16 @@ testFetchzipBuild = do
           ),
       runTestM "the line of context a failure carries comes after the URL and before its message"
         $ built "dangling-link" ["/dangling-link.tar.gz"] [] [] recursive (dir [])
-        $ refusedAs (\base -> "unpacking " <> base <> "/dangling-link.tar.gz:\n\x2026 while creating a hard link from '/l' to '/x'\ntarget does not exist"),
+        $ threwAs (\base -> "unpacking " <> base <> "/dangling-link.tar.gz:\n\x2026 while creating a hard link from '/l' to '/x'\ntarget does not exist"),
       runTestM "a zip whose directory lists one local header twice is refused as unzip refuses it, and leaves nothing"
         $ built "shared-header" ["/shared-header.zip"] [] [] recursive (dir [])
-        $ refusedAs (\base -> "unpacking " <> base <> "/shared-header.zip: invalid zip file with overlapped components (possible zip bomb)"),
+        $ threwAs (\base -> "unpacking " <> base <> "/shared-header.zip: invalid zip file with overlapped components (possible zip bomb)"),
       runTestM "a server error is retried, then the archive unpacks" $
         built "retry" ["/pkg.zip"] ["/pkg.zip"] strip recursive packageTree $ \b ->
           succeeded packageTree b `andThen` assertEqual "requests" ["/pkg.zip", "/pkg.zip"] (builtRequests b),
       runTestM "a flat hash is refused before any request, since the output is a tree" $
         built "flat-hash" ["/pkg.zip"] [] strip (FlatIngestion, "sha256") packageTree $ \b ->
-          refusedWith "hash must be recursive" b `andThen` assertEqual "requests" [] (builtRequests b)
+          threwWith "hash must be recursive" b `andThen` assertEqual "requests" [] (builtRequests b)
     ]
   where
     strip = [("stripRoot", "1")]
@@ -322,13 +332,26 @@ testFetchzipBuild = do
       other -> Fail ("expected a build of the output, got: " <> T.pack (show other))
       where
         narBytes = NAR.serialise (narEntryOf expected)
-    -- The build failed with a message holding the phrase, registered
-    -- nothing, and left neither the output nor its build directory.
-    refusedWith phrase = refusedAs (const phrase)
+    -- The build failed as a builder that exited 1 does, its error, which
+    -- holds the phrase, in the build log; and registered nothing, and left
+    -- neither the output nor its build directory.
+    threwWith phrase = threwAs (const phrase)
     -- The same, the phrase given the server's address, which the URLs the
     -- build tried begin with.
-    refusedAs phraseFor b = case builtResult b of
-      BuildFailure msg _
-        | phraseFor (builtBase b) `T.isInfixOf` msg ->
-            assertEqual "registered, present, scratch gone" (Nothing, False, True) (builtRegistered b, builtPresent b, builtScratchGone b)
-      other -> Fail ("expected a refusal naming " <> phraseFor (builtBase b) <> ", got: " <> T.pack (show other))
+    threwAs phraseFor b = case builtResult b of
+      BuildFailure "builder failed" 1
+        | underError (phraseFor (builtBase b)) `T.isInfixOf` loggedText b -> nothingLeft b
+      other -> Fail ("expected a builtin's error naming " <> phraseFor (builtBase b) <> " in the log, got: " <> T.pack (show (other, builtLog b)))
+    -- The build failed with a message holding the phrase, for a tree its
+    -- hash refuses, which is found once the builtin has ended: nothing in
+    -- the build log, and nothing left.
+    refusedWith phrase b = case builtResult b of
+      BuildFailure msg 1
+        | phrase `T.isInfixOf` msg && null (builtLog b) -> nothingLeft b
+      other -> Fail ("expected a refusal naming " <> phrase <> ", got: " <> T.pack (show (other, builtLog b)))
+    nothingLeft b = assertEqual "registered, present, scratch gone" (Nothing, False, True) (builtRegistered b, builtPresent b, builtScratchGone b)
+    loggedText = T.intercalate "\n" . map TE.decodeUtf8Lenient . builtLog
+    -- A message as the build log holds it: the lines after the first are
+    -- indented as wide as the @error:@ that leads the first.
+    underError = T.replace "\n" ("\n" <> T.replicate errorLeadWidth " ")
+    errorLeadWidth = T.length "error: "

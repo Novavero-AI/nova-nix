@@ -179,7 +179,7 @@ testInterruptsPropagate = do
           corruptGzipOutcome <- runBuiltinUnpack storeDir defaultUnpackLimits (unpacking corruptGzip) [("out", root </> "corrupt-gzip-out")]
           missingOutcome <- runBuiltinUnpack storeDir defaultUnpackLimits (unpacking missing) [("out", root </> "missing-out")]
           pure $ case (corruptGzipOutcome, missingOutcome) of
-            (Left (1, corruptGzipMsg), Left (1, missingMsg))
+            (Left corruptGzipMsg, Left missingMsg)
               | "corrupt.tar.gz" `T.isInfixOf` corruptGzipMsg
                   && not ("unsupported archive format" `T.isInfixOf` corruptGzipMsg)
                   && "missing.tar" `T.isInfixOf` missingMsg ->

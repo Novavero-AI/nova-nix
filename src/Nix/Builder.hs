@@ -1,6 +1,5 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE TupleSections #-}
 
 -- | Derivation builder - executes build recipes.
 --
@@ -148,7 +147,7 @@ import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), buGid, buUid
 import Nix.Builder.Buildenv (builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
-import Nix.Builder.Log (openLogPipe, streamBuildLog)
+import Nix.Builder.Log (errorOutput, logOutput, messageArgument, openLogPipe, streamBuildLog)
 import Nix.Builder.Sandbox (BuilderIds (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxHome, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, unavailableMessage)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelper, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack)
@@ -165,7 +164,6 @@ import Nix.Logger (ActivityStart (..), Logger, logMessage, logWarning, withActiv
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), RequestOutcome, SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, checkedOutputPath, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
-import Nix.Store.EntryName (shownBytes)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
@@ -817,8 +815,9 @@ failedBuildsFor config run = case run of
 -- is made.
 data BuilderRun
   = -- | In this process, a builtin, given its build directory and where
-    -- each output, by name, is on disk.
-    RunsBuiltin !(FilePath -> [(Text, FilePath)] -> IO (Either (Int, Text) ()))
+    -- each output, by name, is on disk.  Its failure is how it ends
+    -- ('builtinRun').
+    RunsBuiltin !(FilePath -> [(Text, FilePath)] -> IO (Either BuilderFailure ()))
   | -- | Spawned, where 'placementFor' put it.
     RunsSpawned !Placement
 
@@ -843,23 +842,61 @@ data Placement
 builderRunFor :: BuildConfig -> BuildContext -> Derivation -> IO (Either Text BuilderRun)
 builderRunFor config context drv = case drvBuilder drv of
   b
-    | b == builtinFetchurlBuilder -> builtin (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) drv)
-    | b == builtinFetchzipBuilder -> pure (Right (RunsBuiltin (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) drv)))
-    | b == builtinUnpackBuilder -> builtin (runBuiltinUnpack (bcStoreDir config) (bcUnpackLimits config) drv)
-    | b == builtinBuildenvBuilder -> builtin (runBuiltinBuildenv (buildLogger context) (bcStoreDir config) drv)
-    | Just name <- BS.stripPrefix builtinPrefix b -> builtin (const (pure (Left (unsupportedBuiltin name))))
+    | b == builtinFetchurlBuilder -> builtin (const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) drv))
+    | b == builtinFetchzipBuilder -> builtin (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) drv)
+    | b == builtinUnpackBuilder -> builtin (const (thrown (runBuiltinUnpack (bcStoreDir config) (bcUnpackLimits config) drv)))
+    | b == builtinBuildenvBuilder -> builtin (const (thrown (runBuiltinBuildenv (buildLogger context) (bcStoreDir config) drv)))
+    | Just name <- BS.stripPrefix builtinPrefix b -> builtin (\_ _ -> pure (Left (unsupportedBuiltin name)))
   _ -> fmap RunsSpawned <$> placementFor config context drv
   where
-    builtin = pure . Right . RunsBuiltin . const
+    builtin = pure . Right . RunsBuiltin . builtinRun (buildLogger context)
+    -- A builtin of nova-nix's that fails with a message in its own words.
+    thrown inProcess outputDirs = first (BuiltinThrew . TE.encodeUtf8) <$> inProcess outputDirs
 
--- | A builtin builder's refusal for a name nova-nix has no builtin of: exit
--- code 1 and upstream's message, which quotes what follows
--- 'builtinPrefix'.  A name that reads as UTF-8 is quoted as upstream
--- quotes it; one that does not is shown, in place of the quoted name, as
--- an escaped literal ('shownBytes'): a message is 'Text', and the literal
--- neither drops nor invents a byte.
-unsupportedBuiltin :: BS.ByteString -> (Int, Text)
-unsupportedBuiltin name = (1, "unsupported builtin builder " <> shownBytes name)
+-- | How a builtin failed.
+data BuiltinFailure
+  = -- | It threw an error, as upstream's builtins do, which ends its builder
+    -- process with 'builtinFailureStatus': the error's message, bytes,
+    -- since it may hold any, such as the name of a builtin there is none
+    -- of.
+    BuiltinThrew !BS.ByteString
+  | -- | It made an output its derivation's hash refuses, which upstream
+    -- finds only once the builder has ended, when it registers the outputs.
+    BuiltinRefused !OutputRefusal
+
+-- | The exit code of upstream's builder process when a builtin it runs
+-- throws.
+builtinFailureStatus :: Int
+builtinFailureStatus = 1
+
+-- | An error a builtin throws, in its own words.
+threw :: Text -> Either BuiltinFailure a
+threw = Left . BuiltinThrew . TE.encodeUtf8
+
+-- | A builtin as the build runs it.  Whatever it raises is an error it
+-- threw, as upstream's builder process takes any exception of its
+-- builtin, except an asynchronous one, which ends the build ('catchSync').
+builtinRun :: Logger -> (FilePath -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())) -> FilePath -> [(Text, FilePath)] -> IO (Either BuilderFailure ())
+builtinRun logger builtin buildDir outputDirs = do
+  outcome <- builtin buildDir outputDirs `catchSync` (pure . Left . raised)
+  either (fmap Left . builtinFailed logger) (pure . Right) outcome
+  where
+    raised = BuiltinThrew . TE.encodeUtf8 . T.pack . displayException
+
+-- | How a build ends when its builtin failed.  An error it threw is
+-- written to the build log, where upstream's builder process writes it, on
+-- its standard error, and the build fails as a builder that exited with
+-- the code does.  An output refused is refused as one a builder made is.
+builtinFailed :: Logger -> BuiltinFailure -> IO BuilderFailure
+builtinFailed logger = \case
+  BuiltinThrew message -> BuilderExited builtinFailureStatus <$ logOutput logger (errorOutput message)
+  BuiltinRefused refusal -> pure (BuilderOutputRefused refusal)
+
+-- | The refusal of a builtin builder for a name nova-nix has no builtin
+-- of: the message of upstream's error, which quotes what follows
+-- 'builtinPrefix' as it is, bytes, since the log holds bytes.
+unsupportedBuiltin :: BS.ByteString -> BuiltinFailure
+unsupportedBuiltin name = BuiltinThrew ("unsupported builtin builder '" <> messageArgument name <> "'")
 
 -- | Where in its build directory a builder works: a builder in the Linux
 -- sandbox in the directory inside it that the sandbox shows at
@@ -1063,7 +1100,7 @@ runPlannedBuild config context drv run identity buildDir plans finish = do
       --    where 'placementFor' put it, and what follows it runs while
       --    its outputs are where it left them.
       ran <- case run of
-        RunsBuiltin builtin -> builtin buildDir outputDirs >>= either (pure . Left . uncurry BuilderRefused) (\() -> Right <$> afterBuilder inStore)
+        RunsBuiltin builtin -> builtin buildDir outputDirs >>= traverse (\() -> afterBuilder inStore)
         RunsSpawned placement -> runSpawnedBuilder config context drv identity placement buildDir plans afterBuilder
       case ran of
         Left failure -> do
@@ -1349,15 +1386,17 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
 -- | Why the builder step of a build failed, with the exit code the
 -- build reports.
 data BuilderFailure
-  = -- | The builder ran and exited unsuccessfully.  What it wrote is
-    -- already in the build log, which upstream's default logger does not
-    -- repeat in the failure: it shows the log's last lines there only
-    -- when it has not been printing them (@log-lines@, derivation-goal.cc
-    -- at 2.24.9).
+  = -- | The builder ran and exited unsuccessfully, as a builtin that
+    -- threw does ('builtinFailed').  What it wrote is already in the build
+    -- log, which the failure does not repeat: upstream adds the log's last
+    -- lines to a failure only when its logger has not printed them, and
+    -- this logger prints every line.
     BuilderExited !Int
-  | -- | The builder did not run, or a builtin builder refused, for the
-    -- reason given.
+  | -- | The builder did not run, for the reason given.
     BuilderRefused !Int !Text
+  | -- | The builder ended, and what it made is refused, as a fixed output
+    -- is that its derivation's hash does not accept.
+    BuilderOutputRefused !OutputRefusal
   | -- | The sandbox could not be made, for the reason given, in upstream's
     -- words ("Nix.Builder.Sandbox").
     BuilderSandboxFailed !Text
@@ -1370,6 +1409,7 @@ builderStop :: BuilderFailure -> BuildStop
 builderStop failure = case failure of
   BuilderExited code -> BuilderFailed "builder failed" code
   BuilderRefused code reason -> BuilderFailed ("builder failed: " <> reason) code
+  BuilderOutputRefused refusal -> FixedOutputRefused refusal
   BuilderSandboxFailed reason -> BuildStop reason 1
   BuilderNotEnded reason -> BuildStop reason 1
 
@@ -2029,37 +2069,33 @@ isWindows = System.Info.os == "mingw32"
 -- retry policy, make the output from what each serves, and verify it
 -- against the derivation's @outputHash@.  Nix's bootstrap fetcher is
 -- baked into the binary because nothing can be fetched before a fetcher
--- exists.  Returns @Either (exit, msg) ()@, which the build reports as a
--- refused builder, so the shared output-registration path is reused
--- unchanged.
+-- exists.  A failure is an error the builtin threw, or an output its
+-- derivation's hash refuses ('BuiltinFailure'), which is a refusal of the
+-- shared output-registration path whenever the builtin finds it first.
 --
--- The output is made as upstream's builtin makes it (@builtinFetchurl@ in
--- fetchurl.cc): the download is the output file, or, when @unpack@ is
--- true, a NAR restored as the output ('Unpacking'); then, when
--- @executable@ is true, the output is made executable ('Marking').  The
--- hash it is held to is the one the derivation declares, in the mode it
--- declares whatever made the output, as upstream's @registerOutputs@
--- holds it ('fixedOutputDigest'): a flat hash needs a regular file its
--- owner may not execute and is of its bytes, and a recursive one is of
--- the output's NAR.  @\<nix\/fetchurl.nix\>@ declares a recursive hash
--- for either attribute.  The store's volume decides how a NAR's names
--- are written and read back.
-runBuiltinFetchurl :: Logger -> FetchRetryPolicy -> CaseSensitivity -> Derivation -> [(Text, FilePath)] -> IO (Either (Int, Text) ())
+-- The output is made as upstream's builtin makes it: the download is the
+-- output file, or, when @unpack@ is true, a NAR restored as the output
+-- ('Unpacking'); then, when @executable@ is true, the output is made
+-- executable ('Marking').  The hash it is held to is the one the
+-- derivation declares, in the mode it declares whatever made the output,
+-- as upstream holds any fixed output when it registers it
+-- ('fixedOutputDigest'): a flat hash needs a regular file its owner may
+-- not execute and is of its bytes, and a recursive one is of the output's
+-- NAR.  @\<nix\/fetchurl.nix\>@ declares a recursive hash for either
+-- attribute.  The store's volume decides how a NAR's names are written
+-- and read back.
+runBuiltinFetchurl :: Logger -> FetchRetryPolicy -> CaseSensitivity -> Derivation -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
 runBuiltinFetchurl logger policy sensitivity drv outputDirs =
   case fetcherPlan fetchurlLabel drv outputDirs of
-    Left refusal -> pure (Left (1, refusal))
+    Left refusal -> pure (threw refusal)
     Right (urls@(firstUrl :| _), outPath, out)
       -- Invalid specifications reject before any network traffic.
       | Nothing <- hexToBytes (doHash out) ->
-          pure (Left (1, malformedExpectedHash fetchurlLabel firstUrl))
+          pure (threw (malformedExpectedHash fetchurlLabel firstUrl))
       | otherwise -> case hashInitWithAlgo algo of
           Nothing ->
-            pure (Left (1, fetchurlLabel <> ": unsupported hash algorithm '" <> algo <> "'"))
-          Just ctx -> do
-            result <- tryFetchUrlsWith (fetchWithRetry outPath out ctx) urls
-            pure $ case result of
-              Left err -> Left (1, err)
-              Right value -> Right value
+            pure (threw (fetchurlLabel <> ": unsupported hash algorithm '" <> algo <> "'"))
+          Just ctx -> first urlsFailed <$> tryFetchUrlsWith (fetchWithRetry outPath out ctx) urls
       where
         algo = snd (splitHashMode (doHashAlgo out))
   where
@@ -2070,22 +2106,25 @@ runBuiltinFetchurl logger policy sensitivity drv outputDirs =
     marking
       | attrIsTrue envExecutable env = MarkExecutable
       | otherwise = LeaveMode
-    fetchWithRetry outPath out ctx url =
-      first attemptFailureMessage <$> retryTransient policy (ioRetryEffects logger) (fetchAndVerify outPath out ctx url)
+    -- Each URL is fetched under the retry policy, and the output it made
+    -- is held to the derivation's hash once, after the retries: a
+    -- mismatch is the server's bytes, not a hiccup, so it is never
+    -- retried, as upstream checks the hash after the transfer layer has
+    -- given up retrying.
+    fetchWithRetry outPath out ctx url = runExceptT $ do
+      writtenDigest <- withExceptT (UrlThrew . attemptFailureMessage) (ExceptT (retryTransient policy (ioRetryEffects logger) (fetchAndMark outPath ctx url)))
+      withExceptT UrlRefused (ExceptT (verifyOutput outPath out url writtenDigest))
     -- Every attempt makes the output from nothing (a restore creates each
     -- node exclusively, so what an earlier attempt left would refuse it)
     -- and hashes from the original context, so a retry never resumes a
     -- torn transfer: upstream resumes from the written offset when the
     -- server accepts ranges and otherwise gives up, which this restart
-    -- subsumes.  An output that cannot be marked or that verifies wrong
-    -- is the server's bytes, not a hiccup: upstream checks the hash after
-    -- the transfer layer has given up retrying, so a mismatch is never
-    -- retried.
-    fetchAndVerify outPath out ctx url = runExceptT $ do
+    -- subsumes.  An output that cannot be marked is the server's bytes,
+    -- not a hiccup, and is not retried either.
+    fetchAndMark outPath ctx url = runExceptT $ do
       liftIO (removePathForcibly outPath)
       writtenDigest <- withExceptT prefixFailure (ExceptT (downloadUrlWith url (makeOutput outPath ctx url)))
-      ExceptT (markOutput outPath)
-      withExceptT FatalFailure (ExceptT (verifyOutput outPath out url writtenDigest))
+      writtenDigest <$ ExceptT (markOutput outPath)
     -- Making the output yields the digest of the bytes written when
     -- they are the output file as it was served.
     makeOutput outPath ctx url body = case unpacking of
@@ -2107,7 +2146,7 @@ runBuiltinFetchurl logger policy sensitivity drv outputDirs =
     -- taken as it streamed to disk; any other output is hashed as it now
     -- is on disk.
     verifyOutput outPath out url writtenDigest = case (splitHashMode (doHashAlgo out), writtenDigest) of
-      ((False, _), Just digest) -> pure (first snd (verifyFetchedDigest fetchurlLabel url out digest))
+      ((False, _), Just digest) -> pure (verifyFetchedDigest fetchurlLabel url out digest)
       _ -> verifyOnDisk fetchurlLabel sensitivity out outPath url
     prefixFailure = prefixAttemptFailure fetchurlLabel
 
@@ -2139,11 +2178,12 @@ prefixAttemptFailure label failure = case failure of
   FatalFailure msg -> FatalFailure (label <> ": " <> msg)
 
 -- | Hold an output as it is on disk to the derivation's fixed-output hash
--- ('fixedOutputDigest'), naming the URL it came from in a mismatch.
-verifyOnDisk :: Text -> CaseSensitivity -> DerivationOutput -> FilePath -> Text -> IO (Either Text ())
+-- ('fixedOutputDigest'), naming the builtin that made it and the URL it
+-- came from in a refusal.
+verifyOnDisk :: Text -> CaseSensitivity -> DerivationOutput -> FilePath -> Text -> IO (Either OutputRefusal ())
 verifyOnDisk label sensitivity out outPath url = do
   digest <- fixedOutputDigest (volumeCaseHack sensitivity) out outPath
-  pure (either (Left . ((label <> ": ") <>)) (first snd . verifyFetchedDigest label url out) digest)
+  pure (either (Left . OutputUnfixable . ((label <> ": ") <>)) (verifyFetchedDigest label url out) digest)
 
 -- ---------------------------------------------------------------------------
 -- Built-in archive fetcher (builtin:fetchzip)
@@ -2159,7 +2199,9 @@ verifyOnDisk label sensitivity out outPath url = do
 -- suit, a tree the store refuses and a tree with another hash each fail the
 -- URL, and the next is tried, as @builtin:fetchurl@ moves on from a download
 -- that fails its hash.  Each of those failures names the URL, as a failed
--- download does ('unpackFailure').  The archive and the files unpacked from
+-- download does ('unpackFailure').  A failure is an error the builtin
+-- threw, or a tree its derivation's hash refuses, as it is of
+-- 'runBuiltinFetchurl' ('BuiltinFailure').  The archive and the files unpacked from
 -- it are in a directory of the build's that each attempt creates if it is
 -- not there and removes when it ends, leaving what it cannot remove in
 -- place ('removeBuildDir'), and the unpacking is held to the extraction
@@ -2168,15 +2210,15 @@ verifyOnDisk label sensitivity out outPath url = do
 -- volume's case sensitivity.  Upstream has no such builtin; nixpkgs'
 -- @fetchzip@ unpacks in a build script ("Nix.Builder.Fetchzip" says why that
 -- is not run here).
-runBuiltinFetchzip :: Logger -> FetchRetryPolicy -> UnpackLimits -> CaseSensitivity -> Derivation -> FilePath -> [(Text, FilePath)] -> IO (Either (Int, Text) ())
+runBuiltinFetchzip :: Logger -> FetchRetryPolicy -> UnpackLimits -> CaseSensitivity -> Derivation -> FilePath -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
 runBuiltinFetchzip logger policy limits sensitivity drv buildDir outputDirs =
   case fetcherPlan fetchzipLabel drv outputDirs of
-    Left refusal -> pure (Left (1, refusal))
+    Left refusal -> pure (threw refusal)
     Right (urls@(firstUrl :| _), outPath, out)
-      | not recursive -> refused "the output hash must be recursive, since the output is a tree"
-      | Nothing <- hexToBytes (doHash out) -> pure (Left (1, malformedExpectedHash fetchzipLabel firstUrl))
-      | Nothing <- hashInitWithAlgo algo -> refused ("unsupported hash algorithm '" <> algo <> "'")
-      | otherwise -> first (1,) <$> tryFetchUrlsWith (fetchWithRetry outPath out) urls
+      | not recursive -> fetchzipThrew "the output hash must be recursive, since the output is a tree"
+      | Nothing <- hexToBytes (doHash out) -> pure (threw (malformedExpectedHash fetchzipLabel firstUrl))
+      | Nothing <- hashInitWithAlgo algo -> fetchzipThrew ("unsupported hash algorithm '" <> algo <> "'")
+      | otherwise -> first urlsFailed <$> tryFetchUrlsWith (fetchWithRetry outPath out) urls
       where
         (recursive, algo) = splitHashMode (doHashAlgo out)
   where
@@ -2184,19 +2226,21 @@ runBuiltinFetchzip logger policy limits sensitivity drv buildDir outputDirs =
     scratch = buildDir </> fetchzipScratchName
     archive = scratch </> fetchzipArchiveName
     allowance = Allowed (ulMaxBytes limits) (ulMaxEntries limits)
-    refused message = pure (Left (1, fetchzipLabel <> ": " <> message))
-    fetchWithRetry outPath out url =
-      first attemptFailureMessage <$> retryTransient policy (ioRetryEffects logger) (fetchAndVerify outPath out url)
+    fetchzipThrew message = pure (threw (fetchzipLabel <> ": " <> message))
+    -- The tree an attempt made is held to the derivation's hash once,
+    -- after the retries: a tree with another hash is not retried, since
+    -- the server would serve the same archive again.
+    fetchWithRetry outPath out url = runExceptT $ do
+      withExceptT (UrlThrew . attemptFailureMessage) (ExceptT (retryTransient policy (ioRetryEffects logger) (fetchAndUnpack outPath url)))
+      withExceptT UrlRefused (ExceptT (verifyOnDisk fetchzipLabel sensitivity out outPath url))
     -- Every attempt starts from no output, as one of 'runBuiltinFetchurl'
-    -- does.  An archive that cannot be unpacked into the output, and a tree
-    -- with another hash, are not retried: the server would serve the same
-    -- archive again.
-    fetchAndVerify outPath out url = runExceptT $ do
+    -- does.  An archive that cannot be unpacked into the output is not
+    -- retried either, for the same reason.
+    fetchAndUnpack outPath url = runExceptT $ do
       liftIO (removePathForcibly outPath)
       withExceptT (prefixAttemptFailure fetchzipLabel) $ ExceptT $ withScratch $ runExceptT $ do
         ExceptT (downloadUrlWith url (writeArchive archive))
         withExceptT (FatalFailure . unpackFailure url) (ExceptT (unpackOutput outPath))
-      withExceptT FatalFailure (ExceptT (verifyOnDisk fetchzipLabel sensitivity out outPath url))
     withScratch = bracket_ (createDirectoryIfMissing True scratch) (removeBuildDir scratch)
     unpackOutput outPath = do
       (warnings, unpacked) <- unpackDirectory allowance scratch archive
@@ -2231,6 +2275,28 @@ restoreTree sensitivity scratch outPath tree = do
         Right _ -> finishNarUnpack sink
     )
     `finally` abortNarUnpack sink
+
+-- | How an attempt to fetch a URL failed.
+data UrlFailure
+  = -- | The output was not made, for the reason given.
+    UrlThrew !Text
+  | -- | The output was made, and its derivation's hash refuses it.
+    UrlRefused !OutputRefusal
+
+-- | The failure of a fetch that tried every URL and had none verified:
+-- what each attempt said, a line to each, and the way the last attempt
+-- failed, which is how the builtin ends.  With one URL, as upstream
+-- fetches, that is the one failure.
+urlsFailed :: NonEmpty UrlFailure -> BuiltinFailure
+urlsFailed failures = case NE.last failures of
+  UrlThrew _ -> BuiltinThrew (TE.encodeUtf8 said)
+  UrlRefused (HashMismatched _) -> BuiltinRefused (HashMismatched said)
+  UrlRefused (OutputUnfixable _) -> BuiltinRefused (OutputUnfixable said)
+  where
+    said = T.intercalate "\n" (map reason (NE.toList failures))
+    reason = \case
+      UrlThrew message -> message
+      UrlRefused refusal -> refusalMessage refusal
 
 -- | What @builtin:fetchurl@ makes its output from: the download as it
 -- is, or the NAR the download holds, restored.  Upstream restores when
@@ -2290,9 +2356,10 @@ fetchUrlsFromEnv env = case Map.lookup envUrls env of
     decode field = first (const ("'" <> field <> "' contains invalid UTF-8")) . TE.decodeUtf8'
 
 -- | Ordered fallback policy, independent of HTTP and files. Only the first
--- successful /verified/ attempt wins; report every failure if none wins.
--- Exceptions propagate, so cancellation cannot start another download.
-tryFetchUrlsWith :: (Monad m) => (Text -> m (Either Text a)) -> NonEmpty Text -> m (Either Text a)
+-- successful /verified/ attempt wins; report every failure, in the order
+-- tried, if none wins.  Exceptions propagate, so cancellation cannot
+-- start another download.
+tryFetchUrlsWith :: (Monad m) => (Text -> m (Either e a)) -> NonEmpty Text -> m (Either (NonEmpty e) a)
 tryFetchUrlsWith attempt = go []
   where
     go !failures (url :| rest) = do
@@ -2300,7 +2367,7 @@ tryFetchUrlsWith attempt = go []
       case result of
         Right value -> pure (Right value)
         Left err -> case NE.nonEmpty rest of
-          Nothing -> pure (Left (T.intercalate "\n" (reverse (err : failures))))
+          Nothing -> pure (Left (NE.reverse (err :| failures)))
           Just urls -> go (err : failures) urls
 
 -- ---------------------------------------------------------------------------
@@ -2369,7 +2436,7 @@ verifyFetchHash url out body
   | otherwise = case (hexToBytes (doHash out), rawHashWithAlgo algo body) of
       (Nothing, _) -> Left (1, malformedExpectedHash fetchurlLabel url)
       (_, Nothing) -> Left (1, fetchurlLabel <> ": unsupported hash algorithm '" <> algo <> "'")
-      (Just _, Just got) -> verifyFetchedDigest fetchurlLabel url out got
+      (Just _, Just got) -> first (\refusal -> (1, refusalMessage refusal)) (verifyFetchedDigest fetchurlLabel url out got)
   where
     (recursive, algo) = splitHashMode (doHashAlgo out)
 
@@ -2377,28 +2444,28 @@ verifyFetchHash url out body
 -- with the derivation's fixed-output hash, naming the builtin that made the
 -- output and the URL it came from:
 -- the digest of the bytes as they were written, or of the output on
--- disk ('fixedOutputDigest').  'verifyFetchHash' is its twin over a
--- buffered body.
-verifyFetchedDigest :: Text -> Text -> DerivationOutput -> BS.ByteString -> Either (Int, Text) ()
+-- disk ('fixedOutputDigest').  A digest that differs is a hash mismatch
+-- ('HashMismatched'), and an expected hash that is no hex is one the
+-- output cannot be held to ('OutputUnfixable').  'verifyFetchHash' is its
+-- twin over a buffered body.
+verifyFetchedDigest :: Text -> Text -> DerivationOutput -> BS.ByteString -> Either OutputRefusal ()
 verifyFetchedDigest label url out got = case hexToBytes (doHash out) of
-  Nothing -> Left (1, malformedExpectedHash label url)
+  Nothing -> Left (OutputUnfixable (malformedExpectedHash label url))
   Just expected
     | expected == got -> Right ()
     | otherwise ->
-        Left
-          ( 1,
-            label
-              <> ": hash mismatch for "
-              <> url
-              <> "\n  expected: "
-              <> algoField
-              <> ":"
-              <> doHash out
-              <> "\n  got:      "
-              <> algoField
-              <> ":"
-              <> bytesToHexText got
-          )
+        Left . HashMismatched $
+          label
+            <> ": hash mismatch for "
+            <> url
+            <> "\n  expected: "
+            <> algoField
+            <> ":"
+            <> doHash out
+            <> "\n  got:      "
+            <> algoField
+            <> ":"
+            <> bytesToHexText got
   where
     algoField = doHashAlgo out
 
