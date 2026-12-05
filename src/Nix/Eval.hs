@@ -135,7 +135,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Word (Word32, Word8)
 import Foreign.Ptr (Ptr)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), drvFile, drvFileATerm, drvFileDerivation, drvFilePath, fixedOutputModulo, inputAddressed, inputAddressedModulo, textToPlatform, toATermForHash)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFile, drvFileATerm, drvFileDerivation, drvFilePath, fixedOutputModulo, inputAddressed, inputAddressedModulo, textToPlatform, toATermForHash)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), encodeStructuredAttrs, structuredAttrsKey)
 import Nix.DrvName (drvNameDash)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
@@ -2646,17 +2646,16 @@ parseContextAttrs attrs = do
   elements <- mapM parseOneCtx (Map.toList attrs)
   pure (StringContext (Set.fromList (concat elements)))
   where
+    -- The key must parse as a store path, checked before its value is
+    -- forced, as upstream's prim_appendContext checks it (context.cc); a
+    -- fabricated identity here would flow into derivation inputs.
     parseOneCtx (pathText, thunk) = do
+      sp <- case parseStorePath defaultStoreDir pathText of
+        Just parsed -> pure parsed
+        Nothing -> throwEvalError ("context key '" <> pathText <> "' is not a store path")
       val <- force thunk
       case val of
         VAttrs inner -> do
-          -- The key must parse as a store path, as upstream requires; a
-          -- fabricated identity here would flow into derivation inputs.
-          sp <- case parseStorePath defaultStoreDir pathText of
-            Just parsed -> pure parsed
-            Nothing ->
-              throwEvalError
-                ("builtins.appendContext: context key is not a store path: " <> pathText)
           hasPath <- getBoolAttr "path" inner
           hasAllOuts <- getBoolAttr "allOutputs" inner
           outNames <- getOutputsList inner
@@ -4864,6 +4863,13 @@ builtinDerivationStrict (VAttrs attrs) = do
         _ -> throwEvalError ("required attribute '" <> key <> "' missing")
   builder <- requiredField builderAttr (dfBuilder fields)
   system <- decodedText fieldContext =<< requiredField systemAttr (dfSystem fields)
+  -- A name ending in .drv names a derivation file, which only a
+  -- text-hashed derivation with the one output out makes; upstream
+  -- refuses the name for any other, next (derivationStrictInternal in
+  -- primops.cc).  Text hashing takes the dynamic-derivations feature, which
+  -- the attributes' pass refuses, so every such name is refused here.
+  when (drvExtension `T.isSuffixOf` drvName) $
+    throwEvalError ("derivation names are allowed to end in '" <> drvExtension <> "' only if they produce a single derivation file")
   let outputNames = NE.toList (dfOutputs fields)
       inputDrvs = Map.unionWith (++) builtInputDrvs deepInputDrvs
       inputSrcs = Set.toList (Set.fromList (extractInputSrcs fullContext) <> deepClosure)
@@ -5086,7 +5092,7 @@ readCommandLine val fields = case val of
   VList cl -> do
     parts <- listThunks cl >>= mapM (force >=> coerceToStoreString)
     pure fields {dfArgs = map fst parts, dfContext = dfContext fields <> foldMap snd parts}
-  _ -> throwEvalError "derivation: 'args' must be a list of strings"
+  _ -> expectedFailure "a list" val
 
 -- | An entry of a derivation that passes its attributes through its
 -- environment: the string upstream's @coerceToString@ makes of the value
@@ -5130,7 +5136,7 @@ readStructuredEntry drvName fieldContext role key val fields
           VList cl -> do
             outputs <- checkedOutputs =<< (listThunks cl >>= mapM (structuredOutputName fieldContext))
             pure entered {dfOutputs = outputs}
-          _ -> throwEvalError "derivation: 'outputs' must be a list of strings"
+          _ -> expectedFailure "a list" val
         FixedOutputEntry field -> structuredStringValue RefuseContext val >>= \bytes -> withFixedOutputField field bytes entered
         PlainEntry -> pure entered
       when (Set.member key structuredDisabledChecks) $

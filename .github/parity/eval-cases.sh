@@ -756,6 +756,14 @@ if upstreamAtLeast 2.32.0; then
 fi
 echo
 
+echo "== what a derivation and appendContext refuse =="
+# The same at every release (primops.cc, context.cc).  Some releases report
+# them at a position, so the message line is the one compared.
+refusedAtPosition "a derivation name ending in .drv" '(derivation { name = "a.drv"; system = "x"; builder = "/bin/sh"; }).drvPath'
+refusedAtPosition "args that are not a list" '(derivation { name = "a"; system = "x"; builder = "/bin/sh"; args = 1; }).drvPath'
+refusedAtPosition "a context key that is not a store path" 'builtins.appendContext "x" { "not-a-store-path" = { path = true; }; }'
+echo
+
 echo "== what makes a derivation fixed-output, and what its hash reads as =="
 # An outputHash makes a derivation fixed-output whatever it holds; an empty
 # one is the all-zero hash of outputHashAlgo's algorithm, with a warning.
