@@ -3000,19 +3000,19 @@ testEvalLists = do
         assertEval "tail-lazy" "builtins.length (builtins.tail [ (throw \"a\") (throw \"b\") ])" (VInt 1),
       runTest "head of a tail" $
         assertEval "head-tail" "builtins.head (builtins.tail [ 1 2 3 ])" (VInt 2),
-      -- The messages 2.24.9 raises: head is its elemAt at index 0 and
-      -- tail has its own (primops.cc), a non-list fails in forceList
-      -- (eval-inline.hh), and tryEval catches neither.  2.26.0 reworded
-      -- both empty-list messages, so nix-instantiate 2.33.2 prints
-      -- "'builtins.head' called on an empty list" and the same for tail.
+      -- The messages upstream raises from 2.26.0 (primops.cc): an empty
+      -- list names the builtin, a non-list fails in forceList
+      -- (eval-inline.hh), and tryEval catches neither.
       runTest "head of an empty list" $
-        assertEvalError "head-empty" "builtins.head [ ]" "list index 0 is out of bounds",
+        assertEvalError "head-empty" "builtins.head [ ]" "'builtins.head' called on an empty list",
       runTest "tail of an empty list" $
-        assertEvalError "tail-empty" "builtins.tail [ ]" "'tail' called on an empty list",
+        assertEvalError "tail-empty" "builtins.tail [ ]" "'builtins.tail' called on an empty list",
       runTest "head of the empty list tail returns" $
-        assertEvalError "head-tail-empty" "builtins.head (builtins.tail [ 1 ])" "list index 0 is out of bounds",
+        assertEvalError "head-tail-empty" "builtins.head (builtins.tail [ 1 ])" "'builtins.head' called on an empty list",
       runTest "tail of the empty list tail returns" $
-        assertEvalError "tail-tail-empty" "builtins.tail (builtins.tail [ 1 ])" "'tail' called on an empty list",
+        assertEvalError "tail-tail-empty" "builtins.tail (builtins.tail [ 1 ])" "'builtins.tail' called on an empty list",
+      runTest "genList of a negative length" $
+        assertEvalError "genList-negative" "builtins.genList (x: x) (-1)" "cannot create list of size -1",
       runTest "head of an integer" $
         assertEvalError "head-int" "builtins.head 1" "expected a list but found an integer: 1",
       runTest "head of a string" $
@@ -3022,7 +3022,7 @@ testEvalLists = do
       runTest "tail of a Boolean" $
         assertEvalError "tail-bool" "builtins.tail true" "expected a list but found a Boolean: true",
       runTest "tryEval does not catch head of an empty list" $
-        assertEvalError "head-empty-tryeval" "builtins.tryEval (builtins.head [ ])" "list index 0 is out of bounds",
+        assertEvalError "head-empty-tryeval" "builtins.tryEval (builtins.head [ ])" "'builtins.head' called on an empty list",
       runTest "tryEval does not catch tail of a non-list" $
         assertEvalError "tail-int-tryeval" "builtins.tryEval (builtins.tail 1)" "expected a list but found an integer: 1",
       runTest "length of an integer" $
@@ -3423,19 +3423,17 @@ testEvalHigherOrder = do
       -- elemAt
       runTest "elemAt valid" $
         assertEval "elemAt" "builtins.elemAt [ 10 20 30 ] 1" (VInt 20),
-      -- The messages 2.24.9 raises (elemAt in primops.cc, forceInt in
-      -- eval.cc, forceList in eval-inline.hh).  The index is forced and
-      -- checked before the list.  2.26.0 reworded the bounds message;
-      -- 2.33.2 prints "'builtins.elemAt' called with index 5 on a list of
-      -- size 2".
+      -- The messages upstream raises from 2.26.0 (prim_elemAt in
+      -- primops.cc, forceInt in eval.cc, forceList in eval-inline.hh).  The
+      -- index is forced and checked before the list.
       runTest "elemAt past the end" $
-        assertEvalError "elemAt-oob" "builtins.elemAt [ 1 2 ] 5" "list index 5 is out of bounds",
+        assertEvalError "elemAt-oob" "builtins.elemAt [ 1 2 ] 5" "'builtins.elemAt' called with index 5 on a list of size 2",
       runTest "elemAt at the length" $
-        assertEvalError "elemAt-length" "builtins.elemAt [ 1 2 ] 2" "list index 2 is out of bounds",
+        assertEvalError "elemAt-length" "builtins.elemAt [ 1 2 ] 2" "'builtins.elemAt' called with index 2 on a list of size 2",
       runTest "elemAt negative index" $
-        assertEvalError "elemAt-negative" "builtins.elemAt [ 1 2 ] (-1)" "list index -1 is out of bounds",
+        assertEvalError "elemAt-negative" "builtins.elemAt [ 1 2 ] (-1)" "'builtins.elemAt' called with index -1 on a list of size 2",
       runTest "elemAt on an empty list" $
-        assertEvalError "elemAt-empty" "builtins.elemAt [ ] 0" "list index 0 is out of bounds",
+        assertEvalError "elemAt-empty" "builtins.elemAt [ ] 0" "'builtins.elemAt' called with index 0 on a list of size 0",
       runTest "elemAt of a non-list" $
         assertEvalError "elemAt-int" "builtins.elemAt 1 0" "expected a list but found an integer: 1",
       runTest "elemAt with a string index" $
