@@ -12,7 +12,7 @@
 --
 -- @
 -- withLocalStore logger (defaultBuildConfig storeDir) {bcSubstitution = RefuseSubstitution} $ \\ops ->
---   withEvalSession (SessionSettings unrestrictedPolicy nixPathSearchPath storeDir "/path/to/project" RegionsCollect (ReadOnlySession (localQueries storeDir) ops) logger) $ \\st ->
+--   withEvalSession (SessionSettings unrestrictedPolicy nixPathSearchPath Nothing storeDir "/path/to/project" RegionsCollect (ReadOnlySession (localQueries storeDir) ops) logger) $ \\st ->
 --     runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
 -- @
 module Nix.Eval.IO
@@ -219,7 +219,8 @@ sourceCopies copies = Map.fromList [(scStorePath copy, scSource copy) | copy <- 
 -- The policy, the time and the search path are fixed as the session
 -- starts ('withEvalSession'), when its base environment is built over them,
 -- as upstream's @EvalState@ takes its settings and lookup path as it is
--- constructed; the module exports no way to change one after.
+-- constructed, and so is the directory of the bundled expressions, which
+-- the state is made with; the module exports no way to change one after.
 --
 -- 'esImportCache' is a shared mutable cache (global across all frames),
 -- holding each file's value in a cell registered as a root
@@ -266,6 +267,10 @@ data EvalState = EvalState
     esStoreDir :: !SP.StoreDir,
     esTimestamp :: !Int64,
     esSearchPaths :: ![Thunk],
+    -- | The directory of the bundled @\<nix/*\>@ expressions
+    -- ('sessionCorepkgs'), which a lookup falls back to after every
+    -- search path entry ('corepkgsDir').
+    esCorepkgs :: !(Maybe BS.ByteString),
     -- | The call frames active around the current evaluation and the
     -- @max-call-depth@ ceiling.  Per frame like 'esBaseDir':
     -- 'withCallFrame' scopes it with 'local', so a failure unwinding
@@ -310,6 +315,12 @@ data SessionSettings = SessionSettings
     -- | The search path, made once the session's arena is live; for
     -- the one @NIX_PATH@ gives, 'nixPathSearchPath'.
     sessionSearchPath :: !(IO [Thunk]),
+    -- | The directory of the bundled @\<nix/*\>@ expressions, by the
+    -- bytes of its name, if there is one.  It is no search path entry:
+    -- as upstream's built-in corepkgs, it answers a name below @nix/@
+    -- that no entry does.  Under a restricting policy the caller allows
+    -- it with 'allowEvalPath', as it allows the search path's roots.
+    sessionCorepkgs :: !(Maybe BS.ByteString),
     -- | Where store objects live.
     sessionStoreDir :: !SP.StoreDir,
     -- | The directory relative paths in the evaluated source resolve
@@ -349,7 +360,8 @@ data SessionStore
 
 -- | Run an action in an evaluation session: the C data layer's arena is
 -- set up when no session holds it already, the session's state is made
--- over the settings ('newEvalStateWith'), and the action runs with it.
+-- over the settings, as 'newEvalStateWith' makes one but with the bundled
+-- expressions they name, and the action runs with it.
 -- As the session ends, by returning or by an exception, it forgets the
 -- roots it registered, and the outermost session tears the arena down,
 -- freeing every C object its evaluations made.  A nested session shares
@@ -360,7 +372,7 @@ withEvalSession settings action = withArena (bracket crootsMark crootsRelease (c
   where
     session = do
       searchPaths <- sessionSearchPath settings
-      newEvalStateWith (sessionLogger settings) (sessionPolicy settings) searchPaths (sessionStore settings) (sessionStoreDir settings) (sessionBaseDir settings) >>= action
+      newSessionState (sessionLogger settings) (sessionPolicy settings) searchPaths (sessionCorepkgs settings) (sessionStore settings) (sessionStoreDir settings) (sessionBaseDir settings) >>= action
     withArena body = do
       live <- arenaLive
       if live then body else withRegions (sessionRegions settings) (bracket_ arenaInit arenaDestroy body)
@@ -395,7 +407,9 @@ nixPathValue =
 -- 'withEvalSession' makes for a new one, and a caller already inside one
 -- can make another with.  The call-depth ceiling and the download retry
 -- policy start at upstream's defaults; a caller with configured ones
--- replaces 'esCallDepth' and 'esFetchRetry'.
+-- replaces 'esCallDepth' and 'esFetchRetry'.  It has no bundled
+-- @\<nix/*\>@ expressions ('corepkgsDir'): a session gets those its
+-- settings name ('sessionCorepkgs').
 --
 -- Under a restricting policy, the roots it should admit are seeded with
 -- 'allowEvalPath' before evaluation starts, as upstream's constructor
@@ -404,7 +418,12 @@ nixPathValue =
 -- the base environment joins, and the search path with it, through
 -- @builtins.nixPath@.
 newEvalStateWith :: Logger -> EvalPolicy -> [Thunk] -> SessionStore -> SP.StoreDir -> FilePath -> IO EvalState
-newEvalStateWith logger policy searchPaths store storeDir baseDir = do
+newEvalStateWith logger policy searchPaths = newSessionState logger policy searchPaths Nothing
+
+-- | 'newEvalStateWith' with the directory of the bundled expressions, if
+-- there is one ('sessionCorepkgs').
+newSessionState :: Logger -> EvalPolicy -> [Thunk] -> Maybe BS.ByteString -> SessionStore -> SP.StoreDir -> FilePath -> IO EvalState
+newSessionState logger policy searchPaths corepkgs store storeDir baseDir = do
   cache <- newIORef Map.empty
   drvCache <- newIORef Map.empty
   drvClosure <- newIORef Map.empty
@@ -432,6 +451,7 @@ newEvalStateWith logger policy searchPaths store storeDir baseDir = do
         esStoreDir = storeDir,
         esTimestamp = now,
         esSearchPaths = searchPaths,
+        esCorepkgs = corepkgs,
         esCallDepth = topLevelCallDepth defaultMaxCallDepth,
         esFetchRetry = defaultFetchRetryPolicy,
         esPolicy = policy,
@@ -1082,6 +1102,8 @@ instance MonadEval EvalIO where
     EvalIO (liftIO (logMessage logger msg))
 
   evalPolicy = EvalIO (asks esPolicy)
+
+  corepkgsDir = EvalIO (asks esCorepkgs)
 
   checkUri uri = do
     st <- EvalIO ask
@@ -1752,14 +1774,15 @@ resolveImportTarget baseDir givenPath = do
           -- Directory import: append /default.nix if target is a
           -- directory, which upstream's resolveExprPath learns from an
           -- lstat, so an absent target is a stat failure.
-          isDir <- sourceIO StatPath (T.pack canonical) (statSource canonical >> Dir.doesDirectoryExist canonical)
+          isDir <- sourceIO StatPath (canonPathValue (T.pack canonical)) (statSource canonical >> Dir.doesDirectoryExist canonical)
           let target = if isDir then canonical </> "default.nix" else canonical
           pure (target, target)
 
 -- | Read the file 'resolveImportTarget' located, failing as an import
--- that cannot read its file fails.
+-- that cannot read its file fails.  A failure names the file as a path
+-- value spells it, with @/@ on every host.
 readImportTarget :: (FilePath, FilePath) -> EvalIO BS.ByteString
-readImportTarget (target, ioTarget) = sourceIO ReadFile (T.pack target) (BS.readFile ioTarget)
+readImportTarget (target, ioTarget) = sourceIO ReadFile (canonPathValue (T.pack target)) (BS.readFile ioTarget)
 
 -- | Classify a filesystem path as @"regular"@, @"directory"@, @"symlink"@,
 -- or @"unknown"@ - matching Nix's @builtins.readDir@ / @readFileType@.

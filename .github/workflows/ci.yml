@@ -736,12 +736,15 @@ jobs:
           got=$(NIX_DATA_DIR="$PWD/data" nova_nix_datadir=/nonexistent "$exe" eval --expr 'builtins.typeOf (import <nix/fetchurl.nix>)')
           [ "$got" = '"lambda"' ] || { echo "expected \"lambda\", got $got" >&2; exit 1; }
 
+          # The lookup gives the file below the data dir without looking for
+          # it, as upstream gives its corepkgs' file, so the import is what
+          # fails.
           echo "== neither present is still a clean error, not a crash =="
           rm -rf "$root/share"
           if nova_nix_datadir=/nonexistent "$exe" eval --expr 'import <nix/fetchurl.nix>' 2>err.txt; then
             echo "expected a failure with no data dir" >&2; exit 1
           fi
-          grep -q "was not found in the Nix search path" err.txt
+          grep -q "nonexistent/nix/fetchurl.nix' does not exist" err.txt || { cat err.txt >&2; exit 1; }
 
       # With nothing setting cores, a builder is told of the CPU limit of
       # the cgroup v2 group nova-nix runs in, as upstream's getMaxCPU reads
@@ -1065,8 +1068,9 @@ jobs:
           cabal-version: ${{ steps.setup.outputs.cabal-version }}
 
       # Installed rather than run from dist-newstyle: the bundled <nix/*>
-      # search-path entry is the cabal data dir, which only exists for an
-      # installed binary - and installing is how the README says to use it.
+      # files a lookup falls back to are in the cabal data dir, which only
+      # exists for an installed binary, and installing is how the README
+      # says to use it.
       - name: Install nova-nix
         run: cabal install exe:nova-nix --install-method=copy --installdir="$env:RUNNER_TEMP\bin" --overwrite-policy=always
 
@@ -1275,8 +1279,8 @@ jobs:
           cabal-version: ${{ steps.setup.outputs.cabal-version }}
 
       # Installed with the sandbox helper beside it, where nova-nix looks
-      # for it.  An installed binary finds the bundled <nix/*> search path
-      # in Cabal's data dir, and nixpkgs' bootstrap files import its
+      # for it.  An installed binary finds the bundled <nix/*> files in
+      # Cabal's data dir, and nixpkgs' bootstrap files import its
       # fetchurl.nix.
       - name: Install nova-nix and its sandbox helper
         run: cabal install exe:nova-nix exe:nova-nix-sandbox --install-method=copy --installdir="$RUNNER_TEMP/bin" --overwrite-policy=always

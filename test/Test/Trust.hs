@@ -28,12 +28,12 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word16, Word32, Word8)
-import Nix.Builtins (parseNixPath)
 import qualified Nix.Cli.Args as Cli
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
 import Nix.Eval (MonadEval (..), NixValue (..), evalParsed, typeName, unrestrictedPolicy)
-import Nix.Eval.IO (evalBaseEnv, newEvalStateWith, runEvalIO)
+import Nix.Eval.CRegion (Regions (..))
+import Nix.Eval.IO (SessionSettings (..), evalBaseEnv, runEvalIO, withEvalSession)
 import Nix.Hash (sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Json (Json (..))
@@ -888,13 +888,16 @@ testTrustWindowsGraphs = do
   putStrLn "trust/pkgs-windows"
   cwd <- Dir.getCurrentDirectory
   storeDir <- evalNixIOStoreDir
-  searchPaths <- parseNixPath (TE.encodeUtf8 (T.pack (cwd </> "data")))
-  st <- newEvalStateWith testLogger unrestrictedPolicy searchPaths (testSessionStore storeDir) storeDir cwd
-  let windows = "(import " <> nixQuotedPath (cwd </> "pkgs" </> "windows") <> ")"
+  -- The package set's fetchurl hands its URL to <nix/fetchurl.nix>, which
+  -- the session answers from the checkout's bundled expressions, as the
+  -- installed binary answers it from its own.
+  let corepkgs = TE.encodeUtf8 (T.pack (cwd </> "data" </> "nix"))
+      settings = SessionSettings unrestrictedPolicy (pure []) (Just corepkgs) storeDir cwd RegionsCollect (testSessionStore storeDir) testLogger
+      windows = "(import " <> nixQuotedPath (cwd </> "pkgs" </> "windows") <> ")"
       source = "builtins.concatStringsSep \" \" [ " <> windows <> ".stage0-pe32.kaem-unwrapped.drvPath " <> windows <> ".hello.drvPath ]"
   outcome <- case parseNix cwd testOrigin (TE.encodeUtf8 source) of
     Left err -> pure (Left (T.pack (show err)))
-    Right parsed -> runEvalIO st $ do
+    Right parsed -> withEvalSession settings $ \st -> runEvalIO st $ do
       value <- evalParsed (pure (evalBaseEnv st)) parsed
       case value of
         VStr bytes _ -> do

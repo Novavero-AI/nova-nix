@@ -145,7 +145,7 @@ import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsPlain, attrsRec, 
 import Nix.Eval.CData (MonadCData)
 import Nix.Eval.CList (CList, clistDrop, clistIndex)
 import Nix.Eval.CStr (cstrText)
-import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPathValue)
+import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValue)
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
 import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
@@ -3710,18 +3710,24 @@ searchPathMiss name = do
       then "cannot look up '<" <> name <> ">' in pure evaluation mode (use '--impure' to override)"
       else "file '" <> name <> "' was not found in the Nix search path (add it using $NIX_PATH or -I)"
 
--- | Iterate search path entries, checking for a match.  A miss is
--- 'searchPathMiss'.  The existence probe is the policy-gated one: a
--- candidate the policy refuses counts as absent, which is stricter than
--- the oracle (2.24.9 probes outside its accessor and would hand the path
--- back) and quieter than 2.33.2 (which refuses from here), and which
--- gives no caller an existence oracle over paths it may not read.
+-- | Iterate search path entries, checking for a match.  After every
+-- entry, a name below @nix/@ is the bundled expressions' file
+-- ('corepkgsFile'), as upstream's @findFile@ gives its built-in
+-- corepkgs' (eval.cc); any other name is a miss, 'searchPathMiss'.
+--
+-- The existence probe is the policy-gated one: a candidate the policy
+-- refuses counts as absent, which is stricter than the oracle (2.24.9
+-- probes outside its accessor and would hand the path back) and quieter
+-- than 2.33.2 (which refuses from here), and which gives no caller an
+-- existence oracle over paths it may not read.
 --
 -- A matching entry's candidate is a path value's text, so one with no
 -- UTF-8 reading is an error where upstream would probe the bytes; a lossy
 -- spelling would probe a different file.
 findFirst :: (MonadEval m) => [(BS.ByteString, BS.ByteString)] -> BS.ByteString -> m Text
-findFirst [] name = searchPathMiss (bytesToTextLossy name)
+findFirst [] name
+  | "nix/" `BS.isPrefixOf` name = corepkgsDir >>= maybe (searchPathMiss (bytesToTextLossy name)) (`corepkgsFile` BS.drop 3 name)
+  | otherwise = searchPathMiss (bytesToTextLossy name)
 findFirst ((prefix, path) : rest) name = case searchPathSuffix prefix name of
   Nothing -> findFirst rest name
   Just suffix -> do
@@ -3730,6 +3736,19 @@ findFirst ((prefix, path) : rest) name = case searchPathSuffix prefix name of
     if exists
       then pure candidate
       else findFirst rest name
+
+-- | The file the bundled @\<nix/*\>@ expressions hold for a name, given
+-- their directory and the name past @nix@, which starts with @/@.  Upstream
+-- gives its corepkgs' file without looking for it, the rest of the name
+-- read as a canonical path from their root, so a @..@ in it never climbs
+-- out (@findFile@ in eval.cc).  Upstream's corepkgs are in memory, so a
+-- path in them prints as @\<nix/...\>@; these are files, so the lookup
+-- gives the file's path.
+corepkgsFile :: (MonadEval m) => BS.ByteString -> BS.ByteString -> m Text
+corepkgsFile dir below = do
+  dirText <- decodedText "builtins.findFile" dir
+  belowText <- decodedText "builtins.findFile" below
+  pure (canonPathValue (dirText <> canonPath belowText))
 
 -- | The part of a looked-up name below a search path prefix that names
 -- it, compared byte for byte: upstream's

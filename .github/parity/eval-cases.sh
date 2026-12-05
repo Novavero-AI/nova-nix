@@ -1091,6 +1091,27 @@ if upstreamAtLeast 2.36.0; then
   echo
 fi
 
+echo "== what a lookup finds after every search path entry =="
+# Upstream's <nix/*> expressions, its built-in corepkgs, are no search path
+# entry: after every entry findFile gives a name below nix/ their file,
+# without looking for it, the rest of the name read from their root, and
+# nothing else is found (EvalState::findFile in eval.cc).  nova-nix's are
+# the files under its data directory's nix directory, the checkout's here,
+# and a path among upstream's prints as <nix/...>, so a row compares what
+# is read through one.
+check "builtins.nixPath holds only the entries given" 'builtins.nixPath'
+withConfig "pure-eval = true" check "under pure-eval builtins.nixPath is empty" 'builtins.nixPath'
+NIX_DATA_DIR="$repoRoot/data" check "a name below nix/ that no entry holds is the bundled file" 'builtins.typeOf (import (builtins.findFile [ ] "nix/fetchurl.nix"))'
+NIX_DATA_DIR="$repoRoot/data" check "an entry not holding the name is passed for the bundled file" "builtins.typeOf (import (builtins.findFile [ { prefix = \"nix\"; path = \"$fixture/sub\"; } ] \"nix/fetchurl.nix\"))"
+NIX_DATA_DIR="$repoRoot/data" check "an entry holding the name answers it first" "builtins.hashFile \"sha256\" (builtins.findFile [ { prefix = \"nix\"; path = \"$fixture\"; } ] \"nix/fetchurl.nix\")"
+NIX_DATA_DIR="$repoRoot/data" check "the bundled file is given without being looked for" 'builtins.pathExists (builtins.findFile [ ] "nix/missing.nix")'
+NIX_DATA_DIR="$repoRoot/data" check "a .. in the name stays among the bundled files" 'builtins.pathExists (builtins.findFile [ ] "nix/../develop/get-env.sh")'
+NIX_DATA_DIR="$repoRoot/data" refused "the rest of the data directory is not found" '<develop/get-env.sh>'
+NIX_DATA_DIR="$repoRoot/data" refused "the bundled files' directory is not found as nix" 'builtins.findFile (builtins.filter (entry: entry.prefix != "nix") builtins.nixPath) "nix"'
+NIX_DATA_DIR="$repoRoot/data" withConfig "pure-eval = true" check "under pure-eval the bundled file reads" 'builtins.typeOf (import <nix/fetchurl.nix>)'
+NIX_DATA_DIR="$repoRoot/data" withConfig "restrict-eval = true" check "under restrict-eval the bundled file reads" 'builtins.typeOf (import (builtins.findFile [ ] "nix/fetchurl.nix"))'
+echo
+
 echo "== what restricted evaluation lists and copies =="
 # Under restrict-eval a directory lists, and a copy of it holds, only the
 # entries the allow list admits (FilteringSourceAccessor::readDirectory in

@@ -25,7 +25,6 @@ module Nix.Builtins
 
     -- * NIX_PATH parsing
     parseNixPath,
-    plainSearchPathEntry,
     splitNixPath,
     searchPathRoots,
     isNixPathPseudoUrl,
@@ -278,32 +277,22 @@ parseNixPath raw
   | BS.null raw = pure []
   | otherwise = mapM parseEntry (splitNixPath raw)
   where
-    parseEntry entry = case BC.break (== '=') entry of
-      (before, after)
-        | BS.null after -> plainSearchPathEntry before
-        | otherwise -> searchPathEntry before (BS.drop 1 after)
+    parseEntry entry = do
+      let (prefix, path) = case BC.break (== '=') entry of
+            (before, after)
+              | BS.null after -> ("", before)
+              | otherwise -> (before, BS.drop 1 after)
+      prefixThunk <- evaluated (mkStrBytes prefix)
+      pathThunk <- evaluated (mkStrBytes path)
+      attrs <- attrSetFromMap SetRoot (Map.fromList [("prefix", prefixThunk), ("path", pathThunk)])
+      evaluated (VAttrs attrs)
 
--- | The search path entry for a path with no prefix: an empty prefix and
--- the path's bytes whole.  Unlike 'parseNixPath', it reads a @=@ or @:@
--- as part of the path.
-plainSearchPathEntry :: (MonadCData m) => ByteString -> m Thunk
-plainSearchPathEntry = searchPathEntry ""
-
--- | A search path entry, @{ prefix, path }@, holding the bytes given.
-searchPathEntry :: (MonadCData m) => ByteString -> ByteString -> m Thunk
-searchPathEntry prefix path = do
-  prefixThunk <- evaluated (mkStrBytes prefix)
-  pathThunk <- evaluated (mkStrBytes path)
-  attrs <- attrSetFromMap SetRoot (Map.fromList [("prefix", prefixThunk), ("path", pathThunk)])
-  evaluated (VAttrs attrs)
-
--- | The @path@ of every search path entry 'parseNixPath' or
--- 'plainSearchPathEntry' produced, for the restricted-mode allow list:
--- upstream allows every lookup path root (@resolveLookupPathPath@ with
--- @initAccessControl@), so the roots are read back from the very list the
--- evaluator will search.  A root is the bytes the entry holds.  An entry
--- that is not an attribute set with a string or path @path@ contributes
--- nothing.
+-- | The @path@ of every search path entry 'parseNixPath' produced, for the
+-- restricted-mode allow list: upstream allows every lookup path root
+-- (@resolveLookupPathPath@ with @initAccessControl@), so the roots are
+-- read back from the very list the evaluator will search.  A root is the
+-- bytes the entry holds.  An entry that is not an attribute set with a
+-- string or path @path@ contributes nothing.
 searchPathRoots :: (MonadCData m) => [Thunk] -> m [ByteString]
 searchPathRoots = fmap catMaybes . mapM entryRoot
   where
