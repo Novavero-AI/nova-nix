@@ -2107,7 +2107,7 @@ filterThunks predFn (thunk : rest) = do
   case result of
     VBool True -> (thunk :) <$> filterThunks predFn rest
     VBool False -> filterThunks predFn rest
-    _ -> throwEvalError "builtins.filter: predicate must return a bool"
+    other -> expectedFailure "a Boolean" other
 
 -- | @prim_genList@ forces the length, then the function, even for a
 -- length of zero (primops.cc at 2.24.9).
@@ -2121,8 +2121,7 @@ builtinGenList funcArg (VInt n)
       -- allocates an int and an app per element.
       fnThunk <- argAsThunk funcArg
       mapM (evaluated . VInt >=> mkApplyThunk fnThunk) [0 .. n - 1] >>= thunksList
-builtinGenList _ other =
-  throwEvalError ("builtins.genList: expected an integer, got " <> typeName other)
+builtinGenList _ other = expectedFailure "an integer" other
 
 -- | @prim_sort@ forces the list, returns an empty one as it is, and forces
 -- the comparator before the elements (primops.cc at 2.24.9).
@@ -2172,7 +2171,7 @@ mergeSorted isLess (x : xs) (y : ys) = do
   case result of
     VBool True -> (y :) <$> mergeSorted isLess (x : xs) ys
     VBool False -> (x :) <$> mergeSorted isLess xs (y : ys)
-    _ -> throwEvalError "builtins.sort: comparator must return a bool"
+    other -> expectedFailure "a Boolean" other
 
 -- | Call the function on each element in turn, each in a call frame of
 -- its own, as @prim_concatMap@ does (primops.cc at 2.24.9), and join the
@@ -2211,7 +2210,7 @@ anyThunk predFn (thunk : rest) = do
   case result of
     VBool True -> pure True
     VBool False -> anyThunk predFn rest
-    _ -> throwEvalError "builtins.any: predicate must return a bool"
+    other -> expectedFailure "a Boolean" other
 
 builtinAll :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinAll predVal listArg = do
@@ -2227,7 +2226,7 @@ allThunk predFn (thunk : rest) = do
   case result of
     VBool True -> allThunk predFn rest
     VBool False -> pure False
-    _ -> throwEvalError "builtins.all: predicate must return a bool"
+    other -> expectedFailure "a Boolean" other
 
 -- | @prim_elem@ forces the list, then compares the needle with each
 -- element through @eqValues@, which forces the needle before the element
@@ -2288,7 +2287,7 @@ partitionThunks predFn = go [] []
       case result of
         VBool True -> go (thunk : rs) ws rest
         VBool False -> go rs (thunk : ws) rest
-        _ -> throwEvalError "builtins.partition: predicate must return a bool"
+        other -> expectedFailure "a Boolean" other
 
 -- | Upstream's @prim_groupBy@ (primops.cc): each element joins the group its
 -- function names, and each group holds its elements in list order.
@@ -2565,8 +2564,7 @@ builtinAddDrvOutputDeps value = do
 -- | Check whether a string has any context elements.
 builtinHasContext :: (MonadEval m) => NixValue -> m NixValue
 builtinHasContext (VStr _ ctx) = pure (VBool (ctx /= emptyContext))
-builtinHasContext other =
-  throwEvalError ("builtins.hasContext: expected a string, got " <> typeName other)
+builtinHasContext other = expectedFailure "a string" other
 
 -- | Return the context of a string as an attrset.
 --
@@ -2577,8 +2575,7 @@ builtinHasContext other =
 builtinGetContext :: (MonadEval m) => NixValue -> m NixValue
 builtinGetContext (VStr _ (StringContext ctx)) =
   traverse contextEntryToAttrs (groupContextByPath (Set.toList ctx)) >>= valuesSet SetGetContext
-builtinGetContext other =
-  throwEvalError ("builtins.getContext: expected a string, got " <> typeName other)
+builtinGetContext other = expectedFailure "a string" other
 
 -- | Intermediate representation for grouping context elements by store path.
 data ContextEntry = ContextEntry
@@ -2959,7 +2956,7 @@ builtinMatch patternVal subjectArg = do
   compiled <- compiledPattern "builtins.match" patternVal
   argValue subjectArg >>= \case
     VStr str _ -> matchWithCompiled compiled str
-    other -> throwEvalError ("builtins.match: expected a string, got " <> typeName other)
+    other -> expectedFailure "a string" other
 
 -- | The pattern of @match@ or @split@, compiled.  Upstream reads the
 -- pattern with @forceStringNoCtx@ and compiles it before it forces the
@@ -3005,7 +3002,7 @@ builtinSplit patternVal subjectArg = do
   compiled <- compiledPattern "builtins.split" patternVal
   argValue subjectArg >>= \case
     VStr str ctx -> splitPieces compiled str ctx >>= valuesList
-    other -> throwEvalError ("builtins.split: expected a string, got " <> typeName other)
+    other -> expectedFailure "a string" other
 
 -- | The elements of @split@'s list for a subject.  A subject the pattern
 -- does not match is the one element, context and all, as upstream
@@ -3270,7 +3267,7 @@ builtinHashString algoVal inputArg = do
     -- The payload IS the hashed bytes - no encode step, so a mid-codepoint
     -- substring hashes to the sha256 of exactly those bytes, as upstream.
     VStr input _ -> pure (mkStr (digest input))
-    other -> throwEvalError ("builtins.hashString: expected a string, got " <> typeName other)
+    other -> expectedFailure "a string" other
 
 digestToHex :: (BA.ByteArrayAccess a) => a -> Text
 digestToHex = bytesToHexText . BA.convert
@@ -3719,7 +3716,7 @@ builtinToFile nameVal contentsArg = do
       -- refs travel through the store path computation, not the eval context.
       let selfContext = maybe emptyContext plainContext (parseStorePath defaultStoreDir storePath)
       pure (VStr (TE.encodeUtf8 storePath) selfContext)
-    other -> throwEvalError ("builtins.toFile: expected a string, got " <> typeName other)
+    other -> expectedFailure "a string" other
 
 -- | The store-path references a toFile output named so may carry: the
 -- contents' plain-path context, in sorted order.  A derivation or
@@ -5391,8 +5388,7 @@ builtinFromTOML (VStr s _) = do
   case parseTOML decoded of
     Right toml -> tomlToNix toml
     Left err -> throwEvalError ("builtins.fromTOML: " <> err)
-builtinFromTOML other =
-  throwEvalError ("builtins.fromTOML: expected a string, got " <> typeName other)
+builtinFromTOML other = expectedFailure "a string" other
 
 -- | Intermediate TOML value before conversion to NixValue.
 data TOMLValue
