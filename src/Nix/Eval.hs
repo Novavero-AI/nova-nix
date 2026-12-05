@@ -3705,19 +3705,26 @@ searchPathMiss name = do
 -- back) and quieter than 2.33.2 (which refuses from here), and which
 -- gives no caller an existence oracle over paths it may not read.
 --
--- A matching entry's candidate is a path value's text, so one with no
--- UTF-8 reading is an error where upstream would probe the bytes; a lossy
--- spelling would probe a different file.
+-- A matching entry whose path names nothing is passed over, with
+-- upstream's warning, before anything below it is looked for
+-- ('searchPathEntryExists'), as upstream's @resolveLookupPathPath@ passes
+-- it over.  The candidate below an entry that is there is a path value's
+-- text, so one with no UTF-8 reading is an error where upstream would
+-- probe the bytes; a lossy spelling would probe a different file.
 findFirst :: (MonadEval m) => [(BS.ByteString, BS.ByteString)] -> BS.ByteString -> m Text
 findFirst [] name = searchPathMiss (bytesToTextLossy name)
 findFirst ((prefix, path) : rest) name = case searchPathSuffix prefix name of
   Nothing -> findFirst rest name
   Just suffix -> do
-    candidate <- canonPathValue <$> decodedText "builtins.findFile" (if BS.null suffix then path else path <> "/" <> suffix)
-    exists <- doesPathExist ExistsAsEntry candidate
-    if exists
-      then pure candidate
-      else findFirst rest name
+    present <- searchPathEntryExists path
+    if not present
+      then findFirst rest name
+      else do
+        candidate <- canonPathValue <$> decodedText "builtins.findFile" (if BS.null suffix then path else path <> "/" <> suffix)
+        exists <- doesPathExist ExistsAsEntry candidate
+        if exists
+          then pure candidate
+          else findFirst rest name
 
 -- | The part of a looked-up name below a search path prefix that names
 -- it, compared byte for byte: upstream's

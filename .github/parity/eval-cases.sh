@@ -338,6 +338,16 @@ check "a primop" 'builtins.map'
 check "a partially applied primop" 'builtins.map (x: x)'
 echo
 
+echo "== a search path entry that is not there =="
+# Passed over with a warning before anything below it is looked for
+# (resolveLookupPathPath in eval.cc).  From 2.27.0 upstream remembers an
+# entry that is not there, so the warning is given once an evaluation;
+# before, it is given at each lookup.
+if upstreamAtLeast 2.27.0; then
+  check "an absent entry is passed over with one warning for two lookups" "let sp = [ { path = \"$fixture/absent-entry\"; } { prefix = \"sub\"; path = \"$fixture\"; } ]; in builtins.deepSeq [ (builtins.findFile sp \"sub\") (builtins.findFile sp \"sub\") ] (builtins.findFile sp \"sub\")"
+fi
+echo
+
 echo "== what + makes of a path it coerces =="
 check "an outPath left of + is its own text, not a store copy" 'let s = { outPath = ./data.txt; } + "x"; in builtins.toJSON [ s (builtins.getContext s) ]'
 echo

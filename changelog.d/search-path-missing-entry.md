@@ -1,0 +1,2 @@
+- **A search path entry whose path names nothing is passed over with upstream's warning, `Nix search path entry '<path>' does not exist, ignoring`, given once an evaluation, before anything below it is looked for, and under restricted evaluation as the evaluation starts.** It was passed over silently, and one whose path had no UTF-8 reading stopped the lookup with `invalid UTF-8 in string` though nothing was there. An entry restricted evaluation refuses is refused, there or not, as upstream's is.
+- **Library API:** `MonadEval` has a new method, `searchPathEntryExists`.
