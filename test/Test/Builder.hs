@@ -40,6 +40,7 @@ module Test.Builder
     testProfileTree,
     testBuildenvDerivations,
     testBuildenvBuildIO,
+    testUnknownBuiltinIO,
     testProfileManifest,
     testProfileGenerations,
     testProfileUpdateIO,
@@ -3231,18 +3232,18 @@ testBuildDirIO = do
           result <- buildDerivation (keeping store) store probe testDrvPath
           built result (assertEqual "the directory after the build" False <$> Dir.doesPathExist (expectedDir store)),
       -- A builtin may hold privileged files, so upstream keeps nothing of
-      -- one; a builder named builtin: that nova-nix does not run in
-      -- process is one too.
+      -- one; a builder named builtin: that nova-nix has no builtin for,
+      -- which it refuses, is one too.
       runTestM "a builtin's build that fails under keep-failed keeps nothing" $
         inStore "keep-builtin" $ \store -> do
           let named builder = failing {drvBuilder = builder, drvArgs = []}
-          inProcess <- buildDerivation (keeping store) store (named "builtin:buildenv") testDrvPath
-          inProcessLeft <- Dir.doesPathExist (expectedDir store)
+          known <- buildDerivation (keeping store) store (named "builtin:buildenv") testDrvPath
+          knownLeft <- Dir.doesPathExist (expectedDir store)
           unknown <- buildDerivation (keeping store) store (named "builtin:nova-nix-test-unknown") testDrvPath
           unknownLeft <- Dir.doesPathExist (expectedDir store)
           pure $
-            assertEqual "the builtin failed" True (isFailure inProcess)
-              `andThen` assertEqual "its directory" False inProcessLeft
+            assertEqual "the builtin failed" True (isFailure known)
+              `andThen` assertEqual "its directory" False knownLeft
               `andThen` assertEqual "the unknown builtin failed" True (isFailure unknown)
               `andThen` assertEqual "its directory" False unknownLeft,
       -- The name is the derivation's, so the next build of it starts where
@@ -4846,6 +4847,49 @@ testBuildenvBuildIO = do
                 references <- queryReferences (stDB store) built
                 pure (assertEqual "references" (Set.fromList (map (T.pack . storePathToFilePath storeDir) [hello, world, manifest])) (Set.fromList references))
             ]
+
+-- | A builder named @builtin:@ for a builtin nova-nix does not have fails
+-- the build as a builder that exits 1 does, with upstream's message for
+-- it, and no program is spawned, since a spawned one would fail with a
+-- different message.  The derivation's platform does not matter, as
+-- upstream checks none of a builtin's.  A name that is not UTF-8 is shown
+-- as an escaped literal, so the message neither drops nor invents a byte.
+testUnknownBuiltinIO :: IO [Bool]
+testUnknownBuiltinIO = do
+  putStrLn "builder/unknown-builtin"
+  withTempStore $ \store -> do
+    let outSP = StorePath (T.replicate 31 "b" <> "d") "unknown-builtin"
+        build platform builder =
+          buildDerivation
+            (defaultBuildConfig (stDir store))
+            store
+            (mkTestBuildDrv "sh" outSP "") {drvBuilder = builder, drvArgs = [], drvPlatform = platform}
+            testDrvPath
+        refusals =
+          [ ("builtin:nonesuch", "builder failed: unsupported builtin builder 'nonesuch'"),
+            -- A name that only begins with a builtin's name is not that builtin.
+            ("builtin:fetchurls", "builder failed: unsupported builtin builder 'fetchurls'"),
+            ("builtin:", "builder failed: unsupported builtin builder ''"),
+            ("builtin:caf\233", "builder failed: unsupported builtin builder 'caf\233'")
+          ]
+        -- 0xFF starts no UTF-8 sequence.
+        notUtf8 = BS.pack [0xFF]
+    named <-
+      traverse
+        ( \(builder, message) ->
+            runTestM ("a derivation whose builder is " <> T.pack (show builder) <> " fails as a builder failing, as upstream's does") $
+              assertEqual "build" (BuildFailure message 1) <$> build currentPlatform (TE.encodeUtf8 builder)
+        )
+        refusals
+    platformFree <-
+      runTestM "a derivation of the builtin platform is refused the same, as upstream checks no builtin's platform" $
+        assertEqual "build" (BuildFailure "builder failed: unsupported builtin builder 'nonesuch'" 1)
+          <$> build (OtherPlatform "builtin") "builtin:nonesuch"
+    unreadable <-
+      runTestM "a builtin builder's name that is not UTF-8 is shown as an escaped literal" $
+        assertEqual "build" (BuildFailure "builder failed: unsupported builtin builder \"\\255\"" 1)
+          <$> build currentPlatform ("builtin:" <> notUtf8)
+    pure (named <> [platformFree, unreadable])
 
 -- ---------------------------------------------------------------------------
 -- Tests: profiles
