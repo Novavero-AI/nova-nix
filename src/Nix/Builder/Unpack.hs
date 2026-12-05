@@ -176,10 +176,9 @@ type DecodeError = Either Tar.FormatError Tar.DecodeLongNamesError
 -- ---------------------------------------------------------------------------
 
 -- | Run a @builtin:unpack@ derivation: extract every archive listed in its
--- @srcs@ env into the @out@ output directory.  Returns
--- @Either (exit, msg) ()@, which "Nix.Builder" reports as a refused
--- builder, so the shared output-validation and registration path there is
--- reused unchanged.
+-- @srcs@ env into the @out@ output directory.  A failure is the message of
+-- the error the builtin threw, which "Nix.Builder" writes to the build
+-- log.
 --
 -- @srcs@ carries eval's canonical @\/nix\/store@ spelling, and the physical
 -- root may live elsewhere - @C:\\nix\\store@ on Windows, where a bare
@@ -187,7 +186,7 @@ type DecodeError = Either Tar.FormatError Tar.DecodeLongNamesError
 -- parsed as a store path and rendered through the store dir rather than
 -- opened verbatim.  For a store at @\/nix\/store@ the rendering is the
 -- identity.
-runBuiltinUnpack :: StoreDir -> UnpackLimits -> Derivation -> [(Text, FilePath)] -> IO (Either (Int, Text) ())
+runBuiltinUnpack :: StoreDir -> UnpackLimits -> Derivation -> [(Text, FilePath)] -> IO (Either Text ())
 runBuiltinUnpack storeDir limits drv outputDirs =
   case (Map.lookup envSrcs (drvEnv drv), lookup unpackOutputName outputDirs) of
     (Nothing, _) -> failure "derivation has no 'srcs'"
@@ -205,12 +204,12 @@ runBuiltinUnpack storeDir limits drv outputDirs =
                 createDirectoryIfMissing True outDir
                 result <- unpackAll outDir omit limits archives
                 pure $ case result of
-                  Left msg -> Left (1, "builtin:unpack: " <> msg)
+                  Left msg -> Left ("builtin:unpack: " <> msg)
                   Right seen -> case Set.toList (Set.difference omit seen) of
                     [] -> Right ()
-                    missing : _ -> Left (1, "builtin:unpack: 'omit' names " <> T.pack (joinMember missing) <> ", which no archive in 'srcs' holds")
+                    missing : _ -> Left ("builtin:unpack: 'omit' names " <> T.pack (joinMember missing) <> ", which no archive in 'srcs' holds")
   where
-    failure msg = pure (Left (1, "builtin:unpack: " <> msg))
+    failure msg = pure (Left ("builtin:unpack: " <> msg))
     resolveSrc word = case parseStorePath defaultStoreDir word of
       Just sp -> Right (storePathToFilePath storeDir sp)
       Nothing -> Left word

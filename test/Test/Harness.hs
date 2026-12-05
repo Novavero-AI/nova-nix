@@ -111,6 +111,7 @@ module Test.Harness
     evalNixWith,
     withEnvVar,
     testLogger,
+    buildRecording,
     genSignatures,
     genContentAddress,
   )
@@ -156,7 +157,7 @@ import Nix.Expr.Types
 import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
 import Nix.Json (Json (..))
-import Nix.Logger (EscapeFilter (..), Logger, handleLogger)
+import Nix.Logger (EscapeFilter (..), Logger (..), handleLogger, plainLogger)
 import Nix.Parser (SourceError (..), parseNix, parseNixInScope, parseNixWithScope, parsedExpr, startupNames)
 import Nix.Push (storePathBasename)
 import Nix.Push.Directory (ed25519SeedBytes)
@@ -1487,6 +1488,16 @@ withEnvVar name value action =
 -- writes them, with every escape sequence dropped from a build line.
 testLogger :: Logger
 testLogger = handleLogger DropEscapes stderr
+
+-- | A build and every line it logged, raw and in order, the store's other
+-- reports going where they went.
+buildRecording :: BuildConfig -> Store -> Derivation -> IO (BuildResult, [BS.ByteString])
+buildRecording config store drv = do
+  recorded <- newIORef []
+  let record line = atomicModifyIORef' recorded (\earlier -> (line : earlier, ()))
+  result <- buildDerivation config store {stLogger = plainLogger (logAt (stLogger store)) record} drv testDrvPath
+  logged <- readIORef recorded
+  pure (result, reverse logged)
 
 -- ---------------------------------------------------------------------------
 -- Generators shared by the daemon and store tests

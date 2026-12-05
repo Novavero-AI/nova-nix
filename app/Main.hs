@@ -78,7 +78,7 @@ import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
-import Nix.Logger (Logger, escapeFilterFor, handleLogger, logWarning)
+import Nix.Logger (Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, handleLogger, logWarning)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
 import Nix.Parser.ParseError (renderParseError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
@@ -2024,13 +2024,6 @@ printJson layout json = do
     Indented -> pure True
     Compact -> pure False
   toStdout (BS.putStr (if indented then renderIndentedJson json else renderJson json <> "\n"))
-
--- | The escapes upstream sets text in bold, red or green, and back with.
-ansiBold, ansiRed, ansiGreen, ansiNormal :: T.Text
-ansiBold = "\ESC[1m"
-ansiRed = "\ESC[31;1m"
-ansiGreen = "\ESC[32;1m"
-ansiNormal = "\ESC[0m"
 
 -- | What @profile list@ prints, as upstream prints it: for each element
 -- its name, in bold, with @(inactive)@, in red, after an inactive one's,

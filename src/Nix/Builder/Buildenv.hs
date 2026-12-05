@@ -211,13 +211,12 @@ derivationsErrorText failure = case failure of
 -- the packages @derivations@ names, giving the logger each warning the
 -- tree gives, and link @manifest.nix@ in it to @manifest@.  Upstream reads
 -- @manifest@ once the tree is made, so a tree that fails is the failure
--- reported when both do.  Returns a failure's exit code and message, which
--- "Nix.Builder" reports as a refused builder, so the shared validation and
--- registration there follow.
-runBuiltinBuildenv :: Logger -> StoreDir -> Derivation -> [(Text, FilePath)] -> IO (Either (Int, Text) ())
+-- reported when both do.  A failure is the message of the error the
+-- builtin threw, which "Nix.Builder" writes to the build log.
+runBuiltinBuildenv :: Logger -> StoreDir -> Derivation -> [(Text, FilePath)] -> IO (Either Text ())
 runBuiltinBuildenv logger storeDir drv outputDirs = first failed <$> runExceptT build
   where
-    failed reason = (1, "builtin:buildenv: " <> reason)
+    failed reason = "builtin:buildenv: " <> reason
     build = do
       outDir <- maybe (throwError "derivation defines no 'out' output") pure (lookup outputName outputDirs)
       liftIO (createDirectoryIfMissing True outDir)

@@ -131,7 +131,7 @@ import Nix.Daemon.Protocol
     putValidPathInfo,
   )
 import Nix.Daemon.Wire (Decoder, getBool, getBytes, getList, getWord32, getWord64, malformed, putBool, putBytes, putNum)
-import Nix.Logger (ActivityStart (..), Level (..))
+import Nix.Logger (ActivityStart (..), Level (..), indentedUnder)
 import Nix.Store.Path (StoreDir, StorePath, parseStorePath, storePathToText)
 #if defined(mingw32_HOST_OS)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes)
@@ -839,16 +839,9 @@ warningLine message = warningPrefix <> message <> "\n"
 -- | A refused value as upstream shows the error that refuses it, at the
 -- warning level: its prefix, then the message with each line after the
 -- first indented to the prefix's width and each line's trailing space
--- dropped.
+-- dropped ('indentedUnder').
 usageWarning :: Text -> ByteString
-usageWarning refusal = BS.intercalate "\n" (zipWith indented (warningPrefix : repeat indent) (BS8.lines (chomp (TE.encodeUtf8 refusal))))
-  where
-    indent = BS8.replicate (BS.length warningPrefix) ' '
-    indented prefix line = chomp (prefix <> line)
-
--- | Bytes without their trailing whitespace, as upstream trims a line.
-chomp :: ByteString -> ByteString
-chomp = BS8.dropWhileEnd (`BS8.elem` " \n\r\t")
+usageWarning refusal = indentedUnder warningPrefix (TE.encodeUtf8 refusal)
 
 warningPrefix :: ByteString
 warningPrefix = "warning: "

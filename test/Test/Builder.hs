@@ -40,6 +40,7 @@ module Test.Builder
     testProfileTree,
     testBuildenvDerivations,
     testBuildenvBuildIO,
+    testBuiltinRaisesIO,
     testUnknownBuiltinIO,
     testProfileManifest,
     testProfileGenerations,
@@ -73,7 +74,7 @@ import qualified Codec.Compression.GZip as GZip
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (async, cancel, poll, wait, waitCatch, withAsync, withAsyncBound)
 import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
-import Control.Exception (AsyncException (..), IOException, bracket, bracket_, catches, finally, fromException, throwIO, toException, try)
+import Control.Exception (AsyncException (..), Exception, IOException, SomeException, bracket, bracket_, catches, finally, fromException, throwIO, toException, try)
 import Control.Monad (guard, replicateM, replicateM_, unless, void, when, (>=>))
 import Control.Monad.Except (runExceptT)
 import Control.Monad.State.Strict (evalStateT)
@@ -113,7 +114,7 @@ import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), Buil
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations)
 import qualified Nix.Builder.Cores as Cores
-import Nix.Builder.Log (emptyPendingLine, endBuildLog, feedBuildLog)
+import Nix.Builder.Log (emptyPendingLine, endBuildLog, errorOutput, feedBuildLog)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, entryComponents, envOmit, envSrcs, resolveLinkTarget)
@@ -128,7 +129,7 @@ import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath,
 import qualified Nix.Hash as Hash
 import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), TransferError (..), defaultFetchRetryPolicy, fetchExceptionFailure, fetchStatusFailure, ioRetryEffects, retryDelayMs, retryTransient, statusError, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
-import Nix.Logger (ActivityStart (..), EscapeFilter (..), Logger (..), filterLogLine, handleLogger, logMessage, logWarning, plainLogger, withActivity)
+import Nix.Logger (ActivityStart (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logMessage, logWarning, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listing (..), Node (..), Package (..), ReadFailure (..), Tree, TreeReader (..), Warning (..), buildEnvFailureText, buildProfile, propagatedTokens, warningText)
@@ -162,7 +163,7 @@ import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, withEnvVar, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, withEnvVar, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (continueProcess, newSession, processSession, withCoreDumpsAllowed, withHangupIgnored, withPseudoTerminal, withUnixListener)
@@ -3414,6 +3415,24 @@ testBuildLogIO = do
         assertEqual "lines" ["done now"] (logLinesOf ["done", " now"]),
       runTest "output ending in a bare carriage return adds no build-log line" $
         assertEqual "lines" [] (logLinesOf ["\r"]),
+      runTest "what a builtin throws is written as upstream's error writes it: a red error: to start, later lines indented under it and each trimmed, and a NUL to end it" $
+        assertEqual
+          "output"
+          [ "\ESC[31;1merror:\ESC[0m boom\n",
+            "\ESC[31;1merror:\ESC[0m one\n       two\n\n       three\n",
+            "\ESC[31;1merror:\ESC[0m a\n       b\n",
+            "\ESC[31;1merror:\ESC[0m a\n",
+            "\n"
+          ]
+          (map errorOutput ["boom", "one\ntwo\n\nthree  \n", "a \t\nb", "a\0b", " \n"]),
+      -- A NUL ends the text where it stands, which the examples cover; a
+      -- message of the law's has none.
+      runTestM "an error's output holds the lines of its message, each trimmed, the first after the lead and the rest indented under it" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll genErrorMessage $ \message ->
+              decodeErrorOutput (errorOutput message) QC.=== Just (map trimmed (BS8.split '\n' (trimmed message)))
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTestM "build-log lines are upstream's, however the output is split into reads" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -3540,6 +3559,9 @@ testBuildLogIO = do
     genLogChunks = QC.listOf (BS.pack <$> QC.listOf genLogByte)
     genLogByte = QC.frequency [(3, QC.elements [logLineFeed, logCarriageReturn]), (5, QC.elements [0x61, 0x62, 0x63]), (1, QC.arbitrary)]
     genEscapeFilter = QC.elements [KeepColour, DropEscapes]
+    -- Weighted to the bytes an error's formatting reads: line ends and the
+    -- whitespace it trims.
+    genErrorMessage = BS.pack . filter (/= 0) <$> QC.listOf (QC.frequency [(3, QC.elements [logLineFeed, 0x20, logCarriageReturn, logTab]), (5, QC.elements [0x61, 0x62]), (1, QC.arbitrary)])
     -- Weighted to the bytes escape sequences, tabs and UTF-8 are read by.
     genEscapeByte =
       QC.frequency
@@ -3549,6 +3571,32 @@ testBuildLogIO = do
           (3, QC.elements [0x61, 0x62]),
           (1, QC.arbitrary)
         ]
+
+-- | The lines of a message that an error's output holds: the output less
+-- its line feed, split into lines, the first less the lead it starts
+-- with and each of the rest less the indent it starts with.  A line left
+-- empty by trimming holds neither.  'Nothing' for an output that is not
+-- laid out so.
+decodeErrorOutput :: BS.ByteString -> Maybe [BS.ByteString]
+decodeErrorOutput output = do
+  body <- BS.stripSuffix "\n" output
+  case BS8.split '\n' body of
+    [] -> Just []
+    first : rest -> (:) <$> leading first <*> traverse indented rest
+  where
+    lead = "\ESC[31;1merror:\ESC[0m "
+    indent = BS8.replicate (BS.length "error: ") ' '
+    leading line
+      | line == trimmed lead = Just BS.empty
+      | otherwise = BS.stripPrefix lead line
+    indented line
+      | BS.null line = Just BS.empty
+      | otherwise = BS.stripPrefix indent line
+
+-- | Text without the whitespace that ends it: a space, a line feed, a
+-- carriage return or a tab.
+trimmed :: BS.ByteString -> BS.ByteString
+trimmed = BS.dropWhileEnd (`BS.elem` " \n\r\t")
 
 -- | The store, its builds writing their lines to a handle, as a build log
 -- with every escape dropped, and its other reports going where they went.
@@ -4104,19 +4152,19 @@ testUnpackBuildIO = do
           omitting members drv = drv {drvEnv = Map.insert envOmit (TE.encodeUtf8 members) (drvEnv drv)}
       let config = defaultBuildConfig storeDir
       seedResult <- buildDerivation config store (mkUnpackDrv seedOut [archiveTools, archiveData]) testDrvPath
-      collideResult <- buildDerivation config store (mkUnpackDrv collideOut [archiveTools, archiveCollide]) testDrvPath
-      escapeResult <- buildDerivation config store (mkUnpackDrv escapeOut [archiveEscape]) testDrvPath
-      rootFileResult <- buildDerivation config store (mkUnpackDrv rootFileOut [archiveRootFile]) testDrvPath
-      escapeSymlinkResult <- buildDerivation config store (mkUnpackDrv escapeSymlinkOut [archiveEscapeSymlink]) testDrvPath
-      escapeHardlinkResult <- buildDerivation config store (mkUnpackDrv escapeHardlinkOut [archiveEscapeHardlink]) testDrvPath
+      collideResult <- buildRecording config store (mkUnpackDrv collideOut [archiveTools, archiveCollide])
+      escapeResult <- buildRecording config store (mkUnpackDrv escapeOut [archiveEscape])
+      rootFileResult <- buildRecording config store (mkUnpackDrv rootFileOut [archiveRootFile])
+      escapeSymlinkResult <- buildRecording config store (mkUnpackDrv escapeSymlinkOut [archiveEscapeSymlink])
+      escapeHardlinkResult <- buildRecording config store (mkUnpackDrv escapeHardlinkOut [archiveEscapeHardlink])
       dirLinkResult <- buildDerivation config store (mkUnpackDrv dirLinkOut [archiveDirLink]) testDrvPath
-      dirLinkCollideResult <- buildDerivation config store (mkUnpackDrv dirLinkCollideOut [archiveDirLinkBase, archiveDirLinkCollide]) testDrvPath
-      hardLinkCollideResult <- buildDerivation config store (mkUnpackDrv hardLinkCollideOut [archiveDirLinkBase, archiveHardLinkCollide]) testDrvPath
+      dirLinkCollideResult <- buildRecording config store (mkUnpackDrv dirLinkCollideOut [archiveDirLinkBase, archiveDirLinkCollide])
+      hardLinkCollideResult <- buildRecording config store (mkUnpackDrv hardLinkCollideOut [archiveDirLinkBase, archiveHardLinkCollide])
       let tinyBudget bytes entries =
             config {bcUnpackLimits = UnpackLimits {ulMaxBytes = bytes, ulMaxEntries = entries}}
-      manyEntriesResult <- buildDerivation (tinyBudget 1000000 4) store (mkUnpackDrv manyEntriesOut [archiveManyEntries]) testDrvPath
-      bigFileResult <- buildDerivation (tinyBudget 64 1000) store (mkUnpackDrv bigFileOut [archiveBigFile]) testDrvPath
-      amplifyResult <- buildDerivation (tinyBudget 100 1000) store (mkUnpackDrv amplifyOut [archiveAmplify]) testDrvPath
+      manyEntriesResult <- buildRecording (tinyBudget 1000000 4) store (mkUnpackDrv manyEntriesOut [archiveManyEntries])
+      bigFileResult <- buildRecording (tinyBudget 64 1000) store (mkUnpackDrv bigFileOut [archiveBigFile])
+      amplifyResult <- buildRecording (tinyBudget 100 1000) store (mkUnpackDrv amplifyOut [archiveAmplify])
       -- This process's own read of the archive, were it still open, would
       -- lock it against a write; on Windows it keeps the file from being
       -- deleted too.  Opened at once, before a collection could finalize
@@ -4124,8 +4172,8 @@ testUnpackBuildIO = do
       amplifyClosed <- try (withBinaryFile archiveAmplify ReadWriteMode (const (pure ())))
       gitHubResult <- buildDerivation config store (mkUnpackDrv gitHubOut [archiveGitHub]) testDrvPath
       omitResult <- buildDerivation config store (omitting "pkg/bin/tool-link.exe ./.hidden" (mkUnpackDrv omitOut [archiveTools, archiveData])) testDrvPath
-      omitMissingResult <- buildDerivation config store (omitting "pkg/bin/tool-link.exe pkg/bin/absent.exe" (mkUnpackDrv omitMissingOut [archiveTools])) testDrvPath
-      omitEscapeResult <- buildDerivation config store (omitting "../evil.txt" (mkUnpackDrv omitEscapeOut [archiveTools])) testDrvPath
+      omitMissingResult <- buildRecording config store (omitting "pkg/bin/tool-link.exe pkg/bin/absent.exe" (mkUnpackDrv omitMissingOut [archiveTools]))
+      omitEscapeResult <- buildRecording config store (omitting "../evil.txt" (mkUnpackDrv omitEscapeOut [archiveTools]))
       seedChecks <- case seedResult of
         BuildFailure msg code ->
           sequence
@@ -4169,29 +4217,24 @@ testUnpackBuildIO = do
               runTest "unpack: real NAR hash registered" $
                 if realNarHash then Pass else Fail (T.pack (show narInfo))
             ]
+      -- A refused archive fails the build as a builder that exited 1 does,
+      -- and the build log's one line is upstream's error: in red, and in
+      -- the unpacker's words, which hold the needle.
+      let rejectedWith needle (res, logged) = case (res, logged) of
+            (BuildFailure "builder failed" 1, [line])
+              | "\ESC[31;1merror:\ESC[0m builtin:unpack: " `BS.isPrefixOf` line && TE.encodeUtf8 needle `BS.isInfixOf` line -> Pass
+            (BuildSuccess _, _) -> Fail "malicious entry unexpectedly built"
+            other -> Fail ("wrong failure, wanting " <> needle <> ": " <> T.pack (show other))
       collideChecks <-
         sequence
           [ runTest "unpack: cross-archive file collision fails loudly" $
-              case collideResult of
-                BuildFailure msg _
-                  | "file collision" `T.isInfixOf` msg -> Pass
-                  | otherwise -> Fail ("wrong failure: " <> msg)
-                BuildSuccess _ -> Fail "collision build unexpectedly succeeded"
+              rejectedWith "file collision" collideResult
           ]
       escapeChecks <-
         sequence
           [ runTest "unpack: path traversal rejected" $
-              case escapeResult of
-                BuildFailure msg _
-                  | "escapes archive root" `T.isInfixOf` msg -> Pass
-                  | otherwise -> Fail ("wrong failure: " <> msg)
-                BuildSuccess _ -> Fail "escape build unexpectedly succeeded"
+              rejectedWith "escapes archive root" escapeResult
           ]
-      let rejectedWith needle res = case res of
-            BuildFailure msg _
-              | needle `T.isInfixOf` msg -> Pass
-              | otherwise -> Fail ("wrong failure: " <> msg)
-            BuildSuccess _ -> Fail "malicious entry unexpectedly built"
       -- Integration: the real unpacker rejects a rooted entry path and an
       -- escaping ('..') symlink/hardlink target, end to end.
       maliciousChecks <-
@@ -4848,48 +4891,103 @@ testBuildenvBuildIO = do
                 pure (assertEqual "references" (Set.fromList (map (T.pack . storePathToFilePath storeDir) [hello, world, manifest])) (Set.fromList references))
             ]
 
+-- | An exception a builtin raises ends the build as an error the builtin
+-- threw does, as upstream's builder process takes any exception of its
+-- builtin: in the build log, as a builder that exited 1.  An asynchronous
+-- one, which is not the builtin's, ends the build, and the log holds
+-- nothing of it.  The exception is raised by the logger the builtin gives
+-- its one warning, for a package that is not a directory.
+testBuiltinRaisesIO :: IO [Bool]
+testBuiltinRaisesIO = do
+  putStrLn "builder/builtin-raises"
+  withTempStore $ \store -> do
+    tmpBase <- getTemporaryDirectory
+    let staged = tmpBase </> "nova-nix-test-builtin-raises"
+        file = StorePath (T.replicate 31 "0" <> "a") "plain-file"
+        environment = StorePath (T.replicate 31 "0" <> "f") "user-environment"
+        canonical = storePathToText defaultStoreDir file
+        drv =
+          Derivation
+            { drvOutputs = [DerivationOutput {doName = "out", doPath = environment, doHashAlgo = "", doHash = ""}],
+              drvInputDrvs = Map.empty,
+              drvInputSrcs = [file],
+              drvPlatform = OtherPlatform "builtin",
+              drvBuilder = builtinBuildenvBuilder,
+              drvArgs = [],
+              drvEnv = Map.fromList [("derivations", TE.encodeUtf8 (T.unwords ["true", "5", "1", canonical])), ("manifest", TE.encodeUtf8 canonical)]
+            }
+        -- The build, with a logger that raises the exception when it is
+        -- told a warning, and what it logged.
+        raising :: (Exception e) => e -> IO (Either SomeException BuildResult, [BS.ByteString])
+        raising exception = do
+          recorded <- newIORef []
+          let record line = atomicModifyIORef' recorded (\earlier -> (line : earlier, ()))
+              logger = plainLogger (\level message -> when (level == LevelWarn) (throwIO exception) *> logAt (stLogger store) level message) record
+          outcome <- try (buildDerivation (defaultBuildConfig (stDir store)) store {stLogger = logger} drv testDrvPath)
+          logged <- readIORef recorded
+          pure (outcome, reverse logged)
+    createDirectoryIfMissing True (takeDirectory staged)
+    BS.writeFile staged "not a directory"
+    addToStore store staged file Nothing []
+    synchronous <-
+      runTestM "an exception a builtin raises is an error in the build log, and the build fails as a builder that exited 1 does" $ do
+        (outcome, logged) <- raising (userError "the logger refused")
+        pure $ case outcome of
+          Right (BuildFailure "builder failed" 1) -> assertEqual "log" ["\ESC[31;1merror:\ESC[0m user error (the logger refused)"] logged
+          other -> Fail ("expected a builder that exited 1, got " <> T.pack (either show show other))
+    asynchronous <-
+      runTestM "an asynchronous exception ends the build, and is not an error of the builtin's" $ do
+        (outcome, logged) <- raising ThreadKilled
+        pure $ case outcome of
+          Left raised | Just ThreadKilled <- fromException raised -> assertEqual "log" [] logged
+          other -> Fail ("expected the exception to end the build, got " <> T.pack (either show show other))
+    pure [synchronous, asynchronous]
+
 -- | A builder named @builtin:@ for a builtin nova-nix does not have fails
--- the build as a builder that exits 1 does, with upstream's message for
--- it, and no program is spawned, since a spawned one would fail with a
--- different message.  The derivation's platform does not matter, as
--- upstream checks none of a builtin's.  A name that is not UTF-8 is shown
--- as an escaped literal, so the message neither drops nor invents a byte.
+-- the build as a builder that exited 1 does, and no program is spawned: a
+-- spawned builder of that name could not report it so.  The build log
+-- holds what upstream's builder process writes when it throws, an error
+-- in red naming the builtin, its name in magenta, as the bytes it is.  The
+-- derivation's platform does not matter, as upstream checks none of a
+-- builtin's.
 testUnknownBuiltinIO :: IO [Bool]
 testUnknownBuiltinIO = do
   putStrLn "builder/unknown-builtin"
   withTempStore $ \store -> do
     let outSP = StorePath (T.replicate 31 "b" <> "d") "unknown-builtin"
         build platform builder =
-          buildDerivation
+          buildRecording
             (defaultBuildConfig (stDir store))
             store
             (mkTestBuildDrv "sh" outSP "") {drvBuilder = builder, drvArgs = [], drvPlatform = platform}
-            testDrvPath
+        -- The first line of what upstream's error writes, up to the name.
+        lead = "\ESC[31;1merror:\ESC[0m unsupported builtin builder '\ESC[35;1m"
+        trail = "\ESC[0m'"
         refusals =
-          [ ("builtin:nonesuch", "builder failed: unsupported builtin builder 'nonesuch'"),
+          [ ("nonesuch", [lead <> "nonesuch" <> trail]),
             -- A name that only begins with a builtin's name is not that builtin.
-            ("builtin:fetchurls", "builder failed: unsupported builtin builder 'fetchurls'"),
-            ("builtin:", "builder failed: unsupported builtin builder ''"),
-            ("builtin:caf\233", "builder failed: unsupported builtin builder 'caf\233'")
+            ("fetchurls", [lead <> "fetchurls" <> trail]),
+            ("", [lead <> trail]),
+            (TE.encodeUtf8 "caf\233", [lead <> TE.encodeUtf8 "caf\233" <> trail]),
+            -- The bytes of a name that is not UTF-8 reach the log as they are.
+            (BS.pack [0xFF], [lead <> BS.pack [0xFF] <> trail]),
+            -- A later line of an error is indented under its first, and a
+            -- C string ends at its first NUL.
+            ("a\nb", [lead <> "a", "       b" <> trail]),
+            ("a\0b", [lead <> "a"])
           ]
-        -- 0xFF starts no UTF-8 sequence.
-        notUtf8 = BS.pack [0xFF]
+        refused = BuildFailure "builder failed" 1
     named <-
       traverse
-        ( \(builder, message) ->
-            runTestM ("a derivation whose builder is " <> T.pack (show builder) <> " fails as a builder failing, as upstream's does") $
-              assertEqual "build" (BuildFailure message 1) <$> build currentPlatform (TE.encodeUtf8 builder)
+        ( \(name, expected) ->
+            runTestM ("a derivation whose builder is builtin: and " <> T.pack (show name) <> " fails as a builder that exited 1, naming the builtin in the build log") $
+              assertEqual "build and log" (refused, expected) <$> build currentPlatform ("builtin:" <> name)
         )
         refusals
     platformFree <-
       runTestM "a derivation of the builtin platform is refused the same, as upstream checks no builtin's platform" $
-        assertEqual "build" (BuildFailure "builder failed: unsupported builtin builder 'nonesuch'" 1)
-          <$> build (OtherPlatform "builtin") "builtin:nonesuch"
-    unreadable <-
-      runTestM "a builtin builder's name that is not UTF-8 is shown as an escaped literal" $
-        assertEqual "build" (BuildFailure "builder failed: unsupported builtin builder \"\\255\"" 1)
-          <$> build currentPlatform ("builtin:" <> notUtf8)
-    pure (named <> [platformFree, unreadable])
+        assertEqual "build and log" (refused, [lead <> "nonesuch" <> trail]) <$> build (OtherPlatform "builtin") "builtin:nonesuch"
+    pure (named <> [platformFree])
 
 -- ---------------------------------------------------------------------------
 -- Tests: profiles
@@ -6323,7 +6421,7 @@ testFetchMirrors = do
         let attempt url = do
               atomicModifyIORef' calls (\seen -> (seen ++ [url], ()))
               pure $ case url of
-                "slow" -> Left "download timeout"
+                "slow" -> Left ("download timeout" :: Text)
                 "corrupt" -> Left "hash mismatch"
                 _ -> Right ("verified" :: Text)
         result <- tryFetchUrlsWith attempt ("slow" :| ["corrupt", "good", "unused"])
@@ -6331,12 +6429,12 @@ testFetchMirrors = do
         pure (assertEqual "ordered attempts" (Right "verified", ["slow", "corrupt", "good"]) (result, seen)),
       runTestM "mirror policy returns every failure in order" $ do
         result <- tryFetchUrlsWith (pure . Left) ("first failure" :| ["second failure"])
-        pure (assertEqual "failures" (Left "first failure\nsecond failure" :: Either Text ()) result),
+        pure (assertEqual "failures" (Left ("first failure" :| ["second failure"]) :: Either (NonEmpty Text) ()) result),
       runTestM "mirror policy does not evaluate candidates after success" $ do
         let attempt "good" = pure (Right "good")
             attempt _ = fail "unused mirror attempted"
         result <- tryFetchUrlsWith attempt ("good" :| ["unused"])
-        pure (assertEqual "first success" (Right "good" :: Either Text Text) result),
+        pure (assertEqual "first success" (Right "good" :: Either (NonEmpty Text) Text) result),
       -- The per-URL retry policy, with its effects injected: upstream's five
       -- attempts and doubling delay from 250 ms, spent on transient failures
       -- only.
@@ -6480,15 +6578,32 @@ testFetchMirrors = do
       -- base delay: a torn transfer and a server error spend all five
       -- attempts before the next mirror; a 404 and a hash mismatch spend one.
       runTestM "HTTP mirrors retry a torn transfer, skip a missing or corrupt one, and stop on success" $
-        httpCase "fallback" False ["/missing", "/bad", "/partial", "/good", "/unused"] True (["/missing", "/bad"] ++ replicate 5 "/partial" ++ ["/good"]),
+        httpCase "fallback" False ["/missing", "/bad", "/partial", "/good", "/unused"] EndsBuilt (["/missing", "/bad"] ++ replicate 5 "/partial" ++ ["/good"]),
       runTestM "HTTP fetch retains single-url compatibility" $
-        httpCase "legacy" True ["/good"] True ["/good"],
+        httpCase "legacy" True ["/good"] EndsBuilt ["/good"],
       runTestM "a server error is retried five times before the next mirror" $
-        httpCase "retried" False ["/error", "/good"] True (replicate 5 "/error" ++ ["/good"]),
+        httpCase "retried" False ["/error", "/good"] EndsBuilt (replicate 5 "/error" ++ ["/good"]),
       runTestM "HTTP failure leaves no output or registration" $
-        httpCase "errors" False ["/error", "/missing"] False (replicate 5 "/error" ++ ["/missing"]),
+        httpCase "errors" False ["/error", "/missing"] EndsThrown (replicate 5 "/error" ++ ["/missing"]),
       runTestM "hash failure leaves no corrupt output or registration" $
-        httpCase "corrupt" False ["/bad", "/partial"] False ("/bad" : replicate 5 "/partial"),
+        httpCase "corrupt" False ["/bad", "/partial"] EndsThrown ("/bad" : replicate 5 "/partial"),
+      -- A file whose hash is refused is not what a failed transfer is: it
+      -- is refused as upstream refuses a fixed output, after the builtin
+      -- has ended, so it is in the failure and not in the build log, and
+      -- the last mirror's way of failing is the build's.
+      runTestM "a fetched file the hash refuses fails the build in its message, not the build log" $
+        httpCase "refused" False ["/bad"] EndsRefused ["/bad"],
+      runTestM "a refused file after a missing mirror is the build's failure, both mirrors named" $
+        httpCase "refused-last" False ["/missing", "/bad"] EndsRefused ["/missing", "/bad"],
+      runTestM "a refused file before a missing mirror is a builtin's error, in the build log" $
+        httpCase "refused-first" False ["/bad", "/missing"] EndsThrown ["/bad", "/missing"],
+      runTestM "a fetched file the hash refuses exits as a hash mismatch does, with upstream's status" $
+        withFetchurlServer $ \base _ _ ->
+          withStore "status" $ \store config sp -> do
+            result <- buildWithDeps config store (fixtureDrv sp (Map.singleton "url" (TE.encodeUtf8 (base <> "/bad")))) testDrvPath
+            pure $ case result of
+              BuildFailure message 102 | "hash mismatch" `T.isInfixOf` message -> Pass
+              other -> Fail ("expected a hash mismatch, got " <> T.pack (show other)),
       runTestM "cancelling a download releases its lock and does not try another mirror" $
         withFetchurlServer $ \base requests requested ->
           withStore "cancel" $ \store config sp -> do
@@ -6531,21 +6646,39 @@ testFetchMirrors = do
           drvArgs = [],
           drvEnv = env
         }
-    httpCase label legacy paths succeeds expectedRequests =
+    httpCase label legacy paths ending expectedRequests =
       withFetchurlServer $ \base requests _ ->
         withStore label $ \store config sp -> do
           let urls = T.unwords (map (base <>) paths)
               env = Map.singleton (if legacy then "url" else "urls") (TE.encodeUtf8 urls)
-          result <- buildDerivation config store (fixtureDrv sp env) testDrvPath
+          (result, logged) <- buildRecording config store (fixtureDrv sp env)
           seen <- requests
           valid <- isValid store sp
           present <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
-          case result of
-            BuildSuccess _
-              | succeeds && valid && present && seen == expectedRequests ->
+          let nothingLeft = not valid && not present && seen == expectedRequests
+              fetchError = "\ESC[31;1merror:\ESC[0m builtin:fetchurl: "
+          case (ending, result) of
+            (EndsBuilt, BuildSuccess _)
+              | valid && present && seen == expectedRequests ->
                   assertEqual "verified output" "hello" <$> BS.readFile (storePathToFilePath (stDir store) sp)
-            BuildFailure msg _ | not succeeds && not valid && not present && seen == expectedRequests && not (T.null msg) -> pure Pass
-            _ -> pure (Fail (T.pack (show (result, seen, valid, present))))
+            -- A fetch no mirror gave fails as a builder that exited 1 does,
+            -- and says why in the build log, as an error in red.
+            (EndsThrown, BuildFailure "builder failed" 1)
+              | nothingLeft && any (fetchError `BS.isPrefixOf`) logged -> pure Pass
+            (EndsRefused, BuildFailure message 1)
+              | nothingLeft && null logged && "hash mismatch" `T.isInfixOf` message -> pure Pass
+            _ -> pure (Fail (T.pack (show (result, logged, seen, valid, present))))
+
+-- | How a mirror case's build ends.
+data FetchEnding
+  = -- | The output is built.
+    EndsBuilt
+  | -- | The builtin throws: the build fails as a builder that exited 1
+    -- does, and its error is in the build log.
+    EndsThrown
+  | -- | The output is refused for its hash: the build fails with the
+    -- refusal, and the build log is empty.
+    EndsRefused
 
 -- | @builtin:fetchurl@ with @unpack@ and @executable@, against a loopback
 -- server: the output each makes, its modes once registered, and the
@@ -6608,16 +6741,16 @@ testFetchurlUnpack = do
                                 drvEnv = env
                               }
                           build = do
-                            result <- buildDerivation config store drv testDrvPath
+                            (result, logged) <- buildRecording config store drv
                             seen <- requests
                             info <- queryPathInfo (stDB store) sp
-                            pure (result, seen, piNarHash <$> info)
+                            pure (result, logged, seen, piNarHash <$> info)
                       check dir sp build
           -- 'fetchIn' for a fetch that builds: check the requests, the
           -- registered NAR hash and the tree on disk.
           fetchCase label paths attrs hashMode declared expectedNar checkTree =
             fetchIn label paths attrs hashMode declared $ \dir sp build -> do
-              (result, seen, narHash) <- build
+              (result, _, seen, narHash) <- build
               case result of
                 BuildSuccess built | built == sp -> do
                   tree <- checkTree (storePathToFilePath dir sp)
@@ -6629,16 +6762,18 @@ testFetchurlUnpack = do
                 other -> pure (Fail ("build: " <> T.pack (show other)))
           -- 'fetchIn' for a fetch upstream refuses with the error given,
           -- once the store's directory is prepared: nothing is
-          -- registered, and nothing is left at the output path.
+          -- registered, and nothing is left at the output path.  The
+          -- refusal is the build's failure, and the build log holds none of
+          -- it, as upstream refuses an output once its builder has ended.
           refusedCase label paths attrs hashMode declared prepare expected =
             fetchIn label paths attrs hashMode declared $ \dir sp build -> do
               () <- prepare dir
-              (result, _, narHash) <- build
+              (result, logged, _, narHash) <- build
               present <- Dir.doesPathExist (storePathToFilePath dir sp)
               pure $ case result of
                 BuildFailure msg _
-                  | expected `T.isInfixOf` msg -> assertEqual "registered, present" (Nothing, False) (narHash, present)
-                other -> Fail ("expected a refusal naming " <> expected <> ", got: " <> T.pack (show other))
+                  | expected `T.isInfixOf` msg && null logged -> assertEqual "registered, present" (Nothing, False) (narHash, present)
+                other -> Fail ("expected a refusal naming " <> expected <> ", got: " <> T.pack (show (other, logged)))
           -- An executable unpack fetch whose first URL serves a NAR whose
           -- root is a symlink beside the output: the file the link names
           -- is left as it was, and the next URL's plain file is made the
@@ -6647,7 +6782,7 @@ testFetchurlUnpack = do
             fetchIn label (linkPath :| ["/plain.nar"]) (("executable", "1") : unpackAttrs) recursiveHash toolNar $ \dir sp build -> do
               let victim = victimIn dir
               BS.writeFile victim "a file outside the output"
-              (result, seen, narHash) <- build
+              (result, _, seen, narHash) <- build
               victimExecutable <- ExecBit.isExecutable victim
               pure
                 ( assertEqual "build" (BuildSuccess sp) result

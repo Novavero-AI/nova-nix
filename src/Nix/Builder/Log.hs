@@ -7,7 +7,10 @@
 -- and hands its logger each line as the line completes.  The line
 -- discipline is pure ('feedBuildLog', 'endBuildLog'); the pipe and the
 -- copy loop are the IO around it, and the logger ("Nix.Logger") decides
--- where a line goes.
+-- where a line goes.  A builtin runs in this process and writes no pipe:
+-- what upstream's builder process would write when it throws is made
+-- here ('errorOutput') and handed to the logger the same way
+-- ('logOutput').
 module Nix.Builder.Log
   ( -- * Line discipline
     PendingLine,
@@ -18,13 +21,19 @@ module Nix.Builder.Log
     -- * Streaming
     openLogPipe,
     streamBuildLog,
+    logOutput,
+
+    -- * What a builtin throws
+    errorOutput,
+    messageArgument,
   )
 where
 
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (for_)
-import Nix.Logger (Logger (..))
+import qualified Data.Text.Encoding as TE
+import Nix.Logger (Logger (..), ansiMagenta, ansiNormal, ansiRed, indentedUnder)
 import qualified System.Process as Proc
 
 #if defined(mingw32_HOST_OS)
@@ -195,3 +204,36 @@ streamBuildLog fromBuilder logger = go emptyPendingLine
 -- do not depend on it.
 readSize :: Int
 readSize = 65536
+
+-- | Hand bytes a builder wrote to the logger as 'streamBuildLog' hands
+-- the output of one that ends where they do: each line they complete, by
+-- the line discipline, then the line left pending if it holds any bytes.
+logOutput :: Logger -> BS.ByteString -> IO ()
+logOutput logger output = do
+  let (complete, pending) = feedBuildLog emptyPendingLine output
+  for_ complete (logBuildLine logger)
+  for_ (endBuildLog pending) (logBuildLine logger)
+
+-- ---------------------------------------------------------------------------
+-- What a builtin throws
+-- ---------------------------------------------------------------------------
+
+-- | What upstream's builder process writes to its standard error when a
+-- builtin throws a plain error with this message: the error's text, which
+-- begins with a red @error:@ and is indented under it where the message
+-- has more lines ('indentedUnder'), then a line feed.  The text is a C
+-- string, so it ends at its first NUL.
+errorOutput :: BS.ByteString -> BS.ByteString
+errorOutput message = BS.takeWhile (/= nul) (indentedUnder errorLead message) <> "\n"
+  where
+    nul = 0
+
+-- | An argument of an upstream error message as the message formats it:
+-- in magenta.
+messageArgument :: BS.ByteString -> BS.ByteString
+messageArgument argument = TE.encodeUtf8 ansiMagenta <> argument <> TE.encodeUtf8 ansiNormal
+
+-- | What starts an error's first line: the word @error@, in red, and a
+-- space.
+errorLead :: BS.ByteString
+errorLead = TE.encodeUtf8 (ansiRed <> "error:" <> ansiNormal <> " ")

@@ -186,7 +186,12 @@ wrote, and the build directory is removed however the build ends.
 `builtin:buildenv` run in nova-nix's own process, none of them in the
 sandbox, where upstream runs its builtins. Any other builder whose name
 starts with `builtin:` is refused, as upstream refuses a builtin it does
-not have, and every other builder is a program, spawned with:
+not have. A builtin that fails ends as upstream's builder process does:
+its error is written to the build log, after a red `error:`, and the
+build fails as a builder that exited 1 does. A `builtin:fetchurl` or
+`builtin:fetchzip` output its derivation's hash refuses is refused as any
+fixed output is, once the builtin has ended. Every other builder is a
+program, spawned with:
 
 - the derivation's environment, its store paths rewritten to the store's
   real directory where that is not `/nix/store`, and its output
