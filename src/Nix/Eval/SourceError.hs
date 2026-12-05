@@ -1,10 +1,12 @@
 -- | The messages upstream gives a failed read of a source path.
 --
--- Nix 2.24.9 reads source paths through @PosixSourceAccessor@, which
--- names the access that failed and the path, then appends @strerror@ as
--- every @SysError@ does.  GHC raises the same failures as 'IOException's
--- whose text names the Haskell function instead, so each access the
--- evaluator makes is tagged and its failure reworded here.
+-- Nix 2.36.0 reads source paths through @UnionSourceAccessor@, which
+-- lstats a path before it reads it, over @PosixDirectorySourceAccessor@
+-- (posix-source-accessor.cc), which names the access that failed and the
+-- path, and appends @strerror@ to a failed system call's.  GHC raises the
+-- same failures as 'IOException's whose text names the Haskell function
+-- instead, so each access the evaluator makes is tagged and its failure
+-- reworded here.
 module Nix.Eval.SourceError
   ( SourceAccess (..),
     sourceErrorMessage,
@@ -14,7 +16,7 @@ where
 import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Foreign.C.Error (Errno (..), eISDIR, eNOTDIR)
+import Foreign.C.Error (Errno (..), eISDIR, eLOOP, eNOTDIR)
 import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
 import System.IO.Error (isDoesNotExistError)
 
@@ -25,12 +27,18 @@ data SourceAccess
     -- @SourceAccessor::lstat@'s @path '%s' does not exist@, anything else
     -- @maybeLstat@'s @getting status of '%s'@.
     StatPath
-  | -- | Opening a file and reading it (@PosixSourceAccessor::readFile@):
-    -- @opening file '%s'@, or @reading from file '%s'@ for a directory,
-    -- which upstream opens and then fails to read.
+  | -- | Opening a file and reading it: an absent path is
+    -- @path '%s' does not exist@, as @UnionSourceAccessor@'s lstat finds it
+    -- (from 2.32.0), a symlink loop @infinite symlink recursion in path
+    -- '%s'@, a directory @file '%s' is not a regular file@, and anything
+    -- else @opening '%s'@ (@PosixDirectorySourceAccessor::readFile@, from
+    -- 2.35.0).
     ReadFile
-  | -- | Listing a directory (@PosixSourceAccessor::readDirectory@):
-    -- @reading directory %s@, the path unquoted.
+  | -- | Listing a directory: an absent path is @path '%s' does not exist@,
+    -- as the lstat before it finds it (from 2.34.0), a symlink loop
+    -- @infinite symlink recursion in path '%s'@, one that is no directory
+    -- @'%s' is not a directory@, and anything else @opening directory '%s'@
+    -- (@PosixDirectorySourceAccessor::readDirectory@, from 2.35.0).
     ReadDirectory
   deriving (Eq, Show)
 
@@ -41,17 +49,22 @@ sourceErrorMessage access path err = case access of
     | isDoesNotExistError err || errnoIs eNOTDIR -> "path '" <> path <> "' does not exist"
     | otherwise -> "getting status of '" <> path <> "': " <> reason
   ReadFile
-    | isDirectory -> "reading from file '" <> path <> "': " <> isDirectoryReason
-    | otherwise -> "opening file '" <> path <> "': " <> reason
-  ReadDirectory -> "reading directory " <> path <> ": " <> reason
+    | isDoesNotExistError err || errnoIs eNOTDIR -> "path '" <> path <> "' does not exist"
+    | errnoIs eLOOP -> loopMessage
+    | isDirectory -> "file '" <> path <> "' is not a regular file"
+    | otherwise -> "opening '" <> path <> "': " <> reason
+  ReadDirectory
+    | isDoesNotExistError err -> "path '" <> path <> "' does not exist"
+    | errnoIs eLOOP -> loopMessage
+    | errnoIs eNOTDIR -> "'" <> path <> "' is not a directory"
+    | otherwise -> "opening directory '" <> path <> "': " <> reason
   where
     errnoIs code = fmap Errno (ioe_errno err) == Just code
     -- An errno-derived IOException carries strerror as its description.
     reason = T.pack (ioe_description err)
-    -- GHC's openFile refuses a directory itself, with no errno and its own
-    -- lower-case wording; upstream's open succeeds and the read fails
-    -- with EISDIR.
+    loopMessage = "infinite symlink recursion in path '" <> path <> "'"
+    -- A read of a directory fails with EISDIR, or GHC's openFile refuses
+    -- the directory itself, with no errno and its own lower-case wording.
     isDirectory =
       errnoIs eISDIR || (ioe_type err == InappropriateType && isNothing (ioe_errno err) && ioe_description err == ghcIsDirectory)
     ghcIsDirectory = "is a directory"
-    isDirectoryReason = "Is a directory"

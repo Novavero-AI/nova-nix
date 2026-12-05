@@ -602,10 +602,13 @@ instance MonadEval EvalIO where
       then readerText (existenceResolution query) path >>= evalStoreTextPath >>= wrapIO . existsAs query
       else pure False
 
+  -- The path is lstat'ed before it is listed, as upstream does, so a path
+  -- through a file is absent rather than no directory.
   listDirectory path = do
     accessPath path
     walked <- readerText ResolveFull path
     dir <- evalStoreTextPath walked
+    sourceIOWith StatPath (resolvedForMessage walked dir) (statSource dir)
     shown <- allowedEntry path
     sourceIOWith ReadDirectory (resolvedForMessage walked dir) $ do
       entries <- Dir.listDirectory dir
