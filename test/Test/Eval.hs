@@ -3886,18 +3886,22 @@ testBatch1 = do
       -- storePath: the hash component is charset-validated like every
       -- other store-path parse boundary ('E' is outside nix-base32), and
       -- refused with upstream's StorePath constructor text (path.cc at
-      -- 2.24.9).
+      -- 2.36.0).
       runTest "storePath rejects a non-base32 hash" $
         assertEvalError
           "storePath-badhash"
           "builtins.storePath \"/nix/store/EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE-x\""
-          "store path 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE-x' contains illegal base-32 character 'E'",
+          "store path basename 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE-x' contains illegal base-32 character 'E'",
       runTest "storePath refuses a path outside the store" $
         assertEvalError "storePath-outside" "builtins.storePath \"/x\"" "path '/x' is not in the Nix store",
       runTest "storePath refuses the store directory itself" $
         assertEvalError "storePath-storedir" "builtins.storePath \"/nix/store/\"" "path '/nix/store' is not in the Nix store",
+      runTest "storePath checks the hash's alphabet before the dash after it" $
+        assertEvalError "storePath-alphabet-first" "builtins.storePath \"/nix/store/e1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q_foo\"" "store path basename 'e1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q_foo' contains illegal base-32 character 'e'",
+      runTest "storePath refuses a hash not followed by a dash" $
+        assertEvalError "storePath-no-dash" "builtins.storePath \"/nix/store/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q_foo\"" "'g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q_foo' can't name a store path because the hash part is not followed by a '-'",
       runTest "storePath refuses a component too short for a hash" $
-        assertEvalError "storePath-short" "builtins.storePath \"/nix/store/x\"" "'x' is too short to be a valid store path",
+        assertEvalError "storePath-short" "builtins.storePath \"/nix/store/x\"" "'x' is too short to be a valid store path basename",
       runTest "storePath refuses an empty name" $
         assertEvalError "storePath-empty-name" "builtins.storePath \"/nix/store/00000000000000000000000000000000-\"" "path '00000000000000000000000000000000-' is not a valid store path: name must not be empty",
       runTest "storePath refuses an illegal name" $

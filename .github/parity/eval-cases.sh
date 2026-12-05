@@ -721,6 +721,19 @@ echo "== what a deprecated hash format name warns of =="
 check "base32, which is warned of as a deprecated alias of nix32" 'builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base32"; }'
 echo
 
+echo "== what storePath refuses of a name that is no store path =="
+# The StorePath constructor's refusals (path.cc): 2.35.2 refuses a hash not
+# followed by a dash, and 2.36.0 calls the name a basename in the others.
+if upstreamAtLeast 2.35.2; then
+  refused "a hash not followed by a dash" 'builtins.storePath "/nix/store/g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q_foo"'
+fi
+if upstreamAtLeast 2.36.0; then
+  refused "a name too short for a hash" 'builtins.storePath "/nix/store/x"'
+  refused "a hash outside nix-base32" 'builtins.storePath "/nix/store/e1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo"'
+  refused "the hash's alphabet before the dash after it" 'builtins.storePath "/nix/store/e1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q_foo"'
+fi
+echo
+
 echo "== what a builtin reading a plain string makes of string context =="
 withContext='builtins.appendContext "a" { "/nix/store/00000000000000000000000000000000-a" = { path = true; }; }'
 # 2.34.0 names the refused context element as it displays one

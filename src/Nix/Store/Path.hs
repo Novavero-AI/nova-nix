@@ -251,16 +251,18 @@ parseStorePathBaseName basename
             _ -> Nothing
 
 -- | Why upstream refuses a base name as a store path: the @BadStorePath@
--- text its @StorePath@ constructor throws (path.cc at 2.24.9), checking
--- the length, then the hash's alphabet, then the name.  'Nothing' when
--- none of those fails, which is every base name 'parseStorePathBaseName'
--- accepts.  Upstream never looks at the character after the hash, so a
--- base name wrong only there is refused here and read by upstream.
+-- text its @StorePath@ constructor throws (path.cc at 2.36.0), checking
+-- the length, then the hash's alphabet, then the dash after the hash,
+-- then the name.  'Nothing' when none of those fails, which is every base
+-- name 'parseStorePathBaseName' accepts.  2.35.2 added the check of the
+-- dash, and 2.36.0 calls the base name one in the first two refusals.
 storePathBaseNameError :: Text -> Maybe Text
 storePathBaseNameError base
-  | T.length base < storePathHashLen + 1 = Just ("'" <> base <> "' is too short to be a valid store path")
+  | T.length base < storePathHashLen + 1 = Just ("'" <> base <> "' is too short to be a valid store path basename")
   | Just c <- T.find (not . isNixBase32Char) (T.take storePathHashLen base) =
-      Just ("store path '" <> base <> "' contains illegal base-32 character '" <> T.singleton c <> "'")
+      Just ("store path basename '" <> base <> "' contains illegal base-32 character '" <> T.singleton c <> "'")
+  | T.take 1 (T.drop storePathHashLen base) /= "-" =
+      Just ("'" <> base <> "' can't name a store path because the hash part is not followed by a '-'")
   | Left err <- checkStorePathName (T.drop (storePathHashLen + 1) base) =
       Just (invalidPathNameText base err)
   | otherwise = Nothing
