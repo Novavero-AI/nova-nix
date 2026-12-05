@@ -7,7 +7,7 @@
 -- order its name was interned in, so that order decides which failure
 -- wins wherever a walk over a set stops at the first, such as the
 -- unexpected argument a call names.  Upstream's @EvalState@ interns these
--- names before it parses anything (nix-instantiate 2.24.9 with its
+-- names before it parses anything (nix-instantiate 2.36.0 with its
 -- default settings): its static symbols as it is constructed, then each
 -- name @createBaseEnv@ installs, then the names of the @derivation@
 -- wrapper, which @createBaseEnv@ parses last.
@@ -39,7 +39,9 @@ startupSymbols =
 -- | The symbols @EvalState@'s constructor interns, in the order its
 -- members are declared (@EvalState@ in eval.hh and eval.cc at 2.24.9;
 -- @StaticEvalSymbols@ in eval.hh at 2.36.0), the order C++ initializes them
--- in: its @sWith@ to @sOutputSpecified@, then its @exprSymbols@.
+-- in: its @sWith@ to @sOutputSpecified@, with @__json@ after
+-- @__structuredAttrs@ from 2.30.0 and @requiredSystemFeatures@ last from
+-- 2.36.0, then its @exprSymbols@.
 staticSymbols :: [Text]
 staticSymbols =
   [ "<with>",
@@ -62,6 +64,7 @@ staticSymbols =
     "right",
     "wrong",
     "__structuredAttrs",
+    "__json",
     "allowedReferences",
     "allowedRequisites",
     "disallowedReferences",
@@ -85,6 +88,7 @@ staticSymbols =
     "path",
     "prefix",
     "outputSpecified",
+    "requiredSystemFeatures",
     "__sub",
     "__lessThan",
     "__mul",
