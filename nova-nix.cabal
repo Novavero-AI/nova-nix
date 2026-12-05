@@ -179,6 +179,7 @@ library
     Nix.Push.Directory
     Nix.Push.Source
     Nix.Realise
+    Nix.Refusal
     Nix.Substituter
     Nix.Trust
     Nix.Trust.Fetch

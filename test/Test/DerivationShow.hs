@@ -578,6 +578,13 @@ testDerivationRefusals = do
       runTest "a method's feature is asked for before the algorithm is read, and the algorithm before the hash" $
         assertEqual "text" (Left (featureOff "dynamic-derivations" " (text-hashed derivation output)")) (outputRead "\"\",\"text:frobnicate\",\"impure\"")
           `andThen` assertEqual "algorithm" (Just True) (either (Just . T.isPrefixOf "unknown hash algorithm 'frobnicate'") (const Nothing) (outputRead "\"\",\"r:frobnicate\",\"impure\"")),
+      runTest "blake3 is refused for its experimental feature, and a name upstream does not know is not one of its algorithms" $
+        assertEqual "blake3" (Left (featureOff "blake3-hashes" "")) (outputRead (quoted fixedPath <> ",\"r:blake3\",\"" <> digestHex <> "\""))
+          `andThen` assertEqual "flat blake3" (Left (featureOff "blake3-hashes" "")) (outputRead (quoted fixedPath <> ",\"blake3\",\"\""))
+          `andThen` assertEqual
+            "unknown"
+            (Left "unknown hash algorithm 'sha3', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'")
+            (outputRead (quoted fixedPath <> ",\"r:sha3\",\"" <> digestHex <> "\"")),
       runTest "a hash with no algorithm is refused, and an output with no path and no hash is not read" $
         assertEqual "hash" (Left "hash specified without hash algorithm") (outputRead (quoted fixedPath <> ",\"\",\"" <> digestHex <> "\""))
           `andThen` assertEqual "deferred" (Left "output 'out' is deferred, which is to say it has no path until it is built, and nova-nix does not read a derivation with one") (outputRead "\"\",\"\",\"\""),

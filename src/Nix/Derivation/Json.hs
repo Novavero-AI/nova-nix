@@ -20,6 +20,7 @@ module Nix.Derivation.Json
   )
 where
 
+import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
@@ -33,6 +34,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, pla
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), readStructuredAttrs, structuredAttrsKey)
 import Nix.Hash (FileIngestionMethod (..), byteToHex, digestByLength, fileIngestionPrefix)
 import Nix.Json (Json (..))
+import Nix.Refusal (refusalText)
 import Nix.Store.Path (StorePath (spName), storePathBasename)
 import qualified NovaCache.Base64 as B64
 
@@ -143,7 +145,7 @@ outputJson :: DerivationOutput -> Either Text Json
 outputJson output
   | T.null (doHashAlgo output) = Right (JsonObject (Map.singleton pathMember (JsonString (storePathBasename (doPath output)))))
   | otherwise = do
-      digest <- digestByLength algo (doHash output)
+      digest <- first refusalText (digestByLength algo (doHash output))
       pure (JsonObject (Map.fromList [(methodMember, JsonString (methodName method)), (hashMember, JsonString (algo <> "-" <> B64.encode digest))]))
   where
     (method, algo) = splitMethod (doHashAlgo output)

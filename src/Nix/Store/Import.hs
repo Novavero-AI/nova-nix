@@ -72,8 +72,9 @@ import qualified Data.Text.Encoding as TE
 import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
-import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest, unknownHashAlgo)
+import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
+import Nix.Refusal (refusalText)
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.Exclusive (openNewBinaryFile)
@@ -297,7 +298,7 @@ data DumpReading
 -- exceptions masked.
 beginDumpAdd :: Store -> Text -> ContentAddressMethod -> Text -> Set StorePath -> IO (Either Text DumpAdd)
 beginDumpAdd store name method algo refs = runExceptT $ do
-  hashing <- maybe (throwError (unknownHashAlgo algo)) pure (hashInitWithAlgo algo)
+  hashing <- maybe (throwError (refusalText (hashAlgoRefusal algo))) pure (hashInitWithAlgo algo)
   liftEither (addressAdmits name method algo refs)
   refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
   traverse_ throwError refusal
@@ -380,7 +381,7 @@ endDumpAdd add = (runExceptT ending >>= either (\reason -> Left reason <$ abando
         ReadingFile handle -> Nothing <$ liftIO (hClose handle)
       let digest = hashFinalizeBytes (daHash add)
       sp <- liftEither (first badStorePathText (dumpPath add digest))
-      address <- maybe (throwError (unknownHashAlgo (daAlgo add))) pure (contentAddressFromParts (daMethod add) (daAlgo add) digest)
+      address <- maybe (throwError (refusalText (hashAlgoRefusal (daAlgo add)))) pure (contentAddressFromParts (daMethod add) (daAlgo add) digest)
       pure (EndedDump add sp address archive)
 
 -- | The path a dump's address makes, given the dump's hash.

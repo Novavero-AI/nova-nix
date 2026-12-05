@@ -130,6 +130,7 @@ import Nix.Logger (Logger, logMessage)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixInScope, parseNixWithScope)
 import Nix.Parser.ParseError (renderParseError)
 import Nix.Realise (ordinaryFailureStatus)
+import Nix.Refusal (refusalText)
 import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, newNarUnpackSink, sinkNarStream, unpackNarEntry, upstreamManagedRefusal)
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
@@ -753,7 +754,7 @@ fetchFlakeInput entry input = do
       fetchFailure (FetchFailure traces message) = foldr addErrorTrace (throwEvalError message) traces
       narHashPin declared = do
         text <- either (const (throwEvalError ("input attribute 'narHash' of '" <> shown <> "' is not valid UTF-8"))) pure declared
-        digest <- either throwEvalError pure (parseNarHash text)
+        digest <- either (throwEvalError . refusalText) pure (parseNarHash text)
         pure (digest, \got -> "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri digest <> "' but got '" <> sri got <> "'")
   case (inputScheme input, textAttr "path", textAttr "url") of
     (Just SchemePath, Just declared, _) -> fetching $ do
@@ -764,7 +765,7 @@ fetchFlakeInput entry input = do
       -- The narHash is read, as upstream's checkLocks reads it, but not
       -- held to.
       stated <- either throwEvalError pure (fst (runChecked (maybeStrAttr "narHash" (inputAttrs input))))
-      traverse_ (either throwEvalError pure . parseNarHash . bytesToTextLossy) stated
+      traverse_ (either (throwEvalError . refusalText) pure . parseNarHash . bytesToTextLossy) stated
       copySource HostSource Fetched path "source" Nothing
     (Just SchemeTarball, _, Just (Right url)) -> fetching $ do
       pin <- traverse narHashPin (textAttr "narHash")

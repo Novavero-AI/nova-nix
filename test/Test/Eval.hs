@@ -4213,7 +4213,7 @@ testBuiltinArgumentOrder = do
     notAnInteger = "expected an integer but found a string: \"x\""
     notASet = "expected a set but found an integer: 1"
     notAFunction = "expected a function but found an integer: 1"
-    unknownNope = "unknown hash algorithm 'nope', expect 'md5', 'sha1', 'sha256', or 'sha512'"
+    unknownNope = "unknown hash algorithm 'nope', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"
 
 -- ---------------------------------------------------------------------------
 -- Tests: Batch 1 - Trivial pure builtins + constants
@@ -8364,7 +8364,8 @@ testUpstreamConformance = do
       toBase16 hash = "builtins.convertHash { hash = \"" <> hash <> "\"; toHashFormat = \"base16\"; }"
       emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       emptySri = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
-      unknownSha3 = "unknown hash algorithm 'sha3', expect 'md5', 'sha1', 'sha256', or 'sha512'"
+      unknownSha3 = "unknown hash algorithm 'sha3', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"
+      blake3Refusal = "experimental Nix feature 'blake3-hashes' is disabled; add '--extra-experimental-features blake3-hashes' to enable it"
       withContext = "(builtins.appendContext \"a\" { \"/nix/store/00000000000000000000000000000000-a\" = { path = true; }; })"
       contextRefusal = "the string 'a' is not allowed to refer to a store path (such as '/nix/store/00000000000000000000000000000000-a')"
       badBase16 = T.replicate 63 "0" <> "g"
@@ -8397,13 +8398,28 @@ testUpstreamConformance = do
           "hash-truncated"
           "builtins.convertHash { hash = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85\"; hashAlgo = \"sha256\"; toHashFormat = \"base16\"; }",
       -- An algorithm name upstream does not know is refused with
-      -- parseHashAlgo's message (hash.cc at 2.24.9), and convertHash parses
+      -- parseHashAlgo's message (hash.cc at 2.36.0), and convertHash parses
       -- hashAlgo before the hash (prim_convertHash in primops.cc).
       runTest "unknown hash algorithm is rejected" $
         assertEvalError
           "hash-bad-algo"
           "builtins.convertHash { hash = \"00\"; hashAlgo = \"sha3\"; toHashFormat = \"base16\"; }"
           unknownSha3,
+      -- blake3 is an algorithm upstream knows, behind an experimental
+      -- feature, which every reader of a name refuses with the feature off.
+      runTest "blake3 is refused for its experimental feature wherever an algorithm is read" $
+        assertEvalError "convertHash" "builtins.convertHash { hash = \"00\"; hashAlgo = \"blake3\"; toHashFormat = \"base16\"; }" blake3Refusal
+          `andThen` assertEvalError "SRI tag" (toBase16 "blake3-AAAA") blake3Refusal
+          `andThen` assertEvalError "tag" (toBase16 "blake3:00") blake3Refusal
+          `andThen` assertEvalError "hashString" "builtins.hashString \"blake3\" \"x\"" blake3Refusal
+          `andThen` assertEvalError
+            "outputHashAlgo"
+            "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputHash = \"00\"; outputHashAlgo = \"blake3\"; }).drvPath"
+            blake3Refusal
+          `andThen` assertEvalError
+            "structured outputHashAlgo"
+            "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; __structuredAttrs = true; outputHash = \"00\"; outputHashAlgo = \"blake3\"; }).drvPath"
+            blake3Refusal,
       -- parseHashFormat warns of the deprecated name as it parses it
       -- (hash.cc).
       emits
@@ -8427,9 +8443,8 @@ testUpstreamConformance = do
         assertEvalError "hashString-bad-algo" "builtins.hashString \"sha3\" \"\"" unknownSha3,
       -- A digest that does not decode to the algorithm's length is
       -- refused with the spelling, the length decoded and the length
-      -- expected (parseLowLevel in hash.cc at 2.36.0, and 2.34.9 alike).
-      -- A character outside the alphabet decodes to nothing, and a nix32
-      -- digest with a bit past its end to a byte too many.
+      -- expected.  A character outside the alphabet decodes to nothing,
+      -- and a nix32 digest with a bit past its end to a byte too many.
       runTest "a base16 digest with a character outside its alphabet is refused" $
         assertEvalError "base16-invalid" (toBase16 ("sha256:" <> badBase16)) ("invalid base16 hash '" <> badBase16 <> "', length 0 != expected length 32"),
       runTest "a nix32 digest with a character outside its alphabet is refused" $
@@ -8527,13 +8542,13 @@ testUpstreamConformance = do
       runTest "convertHash rejects a truncated SRI digest" $
         case evalNix "builtins.convertHash { hash = \"sha256-YWJj\"; toHashFormat = \"base16\"; }" of
           Left err
-            | "invalid SRI hash 'YWJj'" `T.isInfixOf` err -> Pass
+            | "invalid SRI hash 'YWJj', length 3 != expected length 32" `T.isInfixOf` err -> Pass
             | otherwise -> Fail ("expected an SRI length error, got: " <> err)
           Right val -> Fail ("expected failure, got: " <> T.pack (show val)),
       runTest "fixed-output outputHash rejects a truncated SRI digest" $
         case evalNix "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputHash = \"sha256-YWJj\"; }).drvPath" of
           Left err
-            | "invalid SRI hash 'YWJj'" `T.isInfixOf` err -> Pass
+            | "invalid SRI hash 'YWJj', length 3 != expected length 32" `T.isInfixOf` err -> Pass
             | otherwise -> Fail ("expected an SRI length error, got: " <> err)
           Right val -> Fail ("expected failure, got: " <> T.pack (show val)),
       -- An SRI or prefixed outputHash carries its own algorithm tag, and
@@ -8572,7 +8587,7 @@ testUpstreamConformance = do
       runTest "builtins.path pin rejects a truncated SRI digest" $
         case evalNix "builtins.path { path = ./x; sha256 = \"sha256-YWJj\"; }" of
           Left err
-            | "invalid SRI hash 'YWJj'" `T.isInfixOf` err -> Pass
+            | "invalid SRI hash 'YWJj', length 3 != expected length 32" `T.isInfixOf` err -> Pass
             | otherwise -> Fail ("expected an SRI length error, got: " <> err)
           Right val -> Fail ("expected failure, got: " <> T.pack (show val)),
       runTest "builtins.path pin rejects a non-sha256 SRI digest" $
@@ -8605,8 +8620,8 @@ testUpstreamConformance = do
       runTest "a newline in a base64 hash is skipped" $
         assertEval "base64-newline" (toBase16 "sha256-47DEQpj8HBSa+/TImW+5JCeu\\nQeRkm5NMpJWZG3hSuFU=") (mkStr "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
       -- A refused character and a wrong decoded length are one error
-      -- upstream (the Hash constructor in hash.cc at 2.24.9, parseLowLevel
-      -- there at 2.36.0), which drops the decoder's own exception.
+      -- upstream, which drops the decoder's own exception, so a refused
+      -- character is a decoded length of none.
       runTest "a carriage return in an SRI hash is refused" $
         assertEvalError "sri-carriage-return" (toBase16 "sha256-47DEQpj8HBSa+/TImW+5JCeu\\rQeRkm5NMpJWZG3hSuFU=") "invalid SRI hash '47DEQpj8HBSa+/TImW+5JCeu\rQeRkm5NMpJWZG3hSuFU=', length 0 != expected length 32",
       runTest "a character outside the base64 alphabet in an SRI hash is refused" $
@@ -8620,12 +8635,12 @@ testUpstreamConformance = do
       runTest "a '-' after the padding of a prefixed hash is ignored" $
         assertEval "prefixed-dash" (toBase16 "md5:AAAAAAAAAAAAAAAAAAAAAA=-") (mkStr "00000000000000000000000000000000"),
       runTest "a ':' after the padding of an SRI hash makes its tag an unknown algorithm" $
-        assertEvalError "sri-colon" (toBase16 "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:x") "unknown hash algorithm 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=', expect 'md5', 'sha1', 'sha256', or 'sha512'",
+        assertEvalError "sri-colon" (toBase16 "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:x") "unknown hash algorithm 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'",
       runTest "a '-' after the padding of an untagged hash makes its start an unknown algorithm" $
         assertEvalError
           "untagged-dash"
           "builtins.convertHash { hash = \"AAAAAAAAAAAAAAAAAAAAAA=-\"; hashAlgo = \"md5\"; toHashFormat = \"base16\"; }"
-          "unknown hash algorithm 'AAAAAAAAAAAAAAAAAAAAAA=', expect 'md5', 'sha1', 'sha256', or 'sha512'",
+          "unknown hash algorithm 'AAAAAAAAAAAAAAAAAAAAAA=', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'",
       -- Upstream keys a hash's spelling on its length in bytes, so a
       -- character UTF-8 spells in two bytes after the padding of a 24
       -- character md5 base64 hash makes it 25 long.
@@ -10545,6 +10560,8 @@ testRealiseContextIO = do
           -- (prim_hashFile, prim_filterSource and prim_path in primops.cc).
           runTestM "builtins.hashFile refuses an unknown algorithm before it realises its path" $
             failsWith ("unknown hash algorithm 'bogus'" `T.isPrefixOf`) ("builtins.hashFile \"bogus\" " <> outOfTwo),
+          runTestM "builtins.hashFile refuses blake3 for its experimental feature before it realises its path" $
+            failsWith (== "experimental Nix feature 'blake3-hashes' is disabled; add '--extra-experimental-features blake3-hashes' to enable it") ("builtins.hashFile \"blake3\" " <> outOfTwo),
           runTestM "builtins.filterSource forces its filter before it realises its path" $
             failsWith ("expected a function" `T.isPrefixOf`) ("builtins.filterSource 1 " <> outOfTwo),
           runTestM "builtins.path reads every argument before it realises its path" $

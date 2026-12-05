@@ -19,6 +19,7 @@ module Nix.ExperimentalFeature
     impureDerivationsFeature,
     dynamicDerivationsFeature,
     gitHashingFeature,
+    blake3HashesFeature,
 
     -- * Sets
     FeatureSet,
@@ -109,6 +110,10 @@ dynamicDerivationsFeature = ExperimentalFeature "dynamic-derivations"
 -- | @git-hashing@: the Git method of hashing an output.
 gitHashingFeature :: ExperimentalFeature
 gitHashingFeature = ExperimentalFeature "git-hashing"
+
+-- | @blake3-hashes@: the BLAKE3 hash algorithm.
+blake3HashesFeature :: ExperimentalFeature
+blake3HashesFeature = ExperimentalFeature "blake3-hashes"
 
 -- | The name a feature had before upstream stabilized it as a setting,
 -- which the setting refuses with a warning naming the setting.

@@ -105,8 +105,9 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Nix.Derivation.StructuredAttrs (readStructuredAttrs, structuredAttrsKey)
-import Nix.ExperimentalFeature (caDerivationsFeature, dynamicDerivationsFeature, featureName, gitHashingFeature, impureDerivationsFeature, missingFeatureMessage)
+import Nix.ExperimentalFeature (caDerivationsFeature, dynamicDerivationsFeature, gitHashingFeature, impureDerivationsFeature)
 import Nix.Hash (FileIngestionMethod (NarIngestion), digestByLength, fileIngestionPrefix, makeOutputPath, makeTextPath, parseHashAlgo, sha256Digest)
+import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store.Path (StorePath)
 import qualified Nix.Store.Path as SP
 import qualified System.Info as SI
@@ -564,8 +565,8 @@ data ParseFailure
     -- format, in the words that say where.
     FormatFailure !Text
   | -- | The bytes are a derivation upstream refuses for another reason,
-    -- or one nova-nix does not read, in the words that say why.
-    Refused !Text
+    -- or one nova-nix does not read, and why.
+    Refused !Refusal
 
 instance Functor Parser where
   fmap f (Parser p) = Parser $ \input -> case p input of
@@ -667,7 +668,7 @@ pStorePathText = case storePathSpelling of
 -- | A store path as a derivation names it, in its canonical form, or
 -- refused in the words 'canonicalStorePath' gives.
 pStorePath :: Parser StorePath
-pStorePath = pStorePathText >>= either (parserFailWith . Refused) pure . canonicalStorePath
+pStorePath = pStorePathText >>= either (parserFailWith . Refused . Stated) pure . canonicalStorePath
 
 -- | Parse the contents of a quoted string (up to unescaped quote).  Scans
 -- to the next character the format escapes with 'BC.break' so clean spans
@@ -791,21 +792,21 @@ pOutput name = do
 outputOf :: Text -> Text -> Text -> Text -> Either ParseFailure DerivationOutput
 outputOf name pathStr algoField hashVal
   | T.null algoField = case (hashVal, T.null pathStr) of
-      ("", True) -> Left (Refused ("output '" <> name <> "' is deferred, which is to say it has no path until it is built, and nova-nix does not read a derivation with one"))
+      ("", True) -> Left (Refused (Stated ("output '" <> name <> "' is deferred, which is to say it has no path until it is built, and nova-nix does not read a derivation with one")))
       ("", False) -> (\sp -> DerivationOutput name sp "" "") <$> storePath
       _ -> Left (FormatFailure "hash specified without hash algorithm")
-  | T.isPrefixOf gitMethodPrefix algoField = Left (Refused (missingFeatureMessage (featureName gitHashingFeature) Nothing))
-  | T.isPrefixOf textMethodPrefix algoField = Left (Refused (missingFeatureMessage (featureName dynamicDerivationsFeature) (Just "text-hashed derivation output")))
+  | T.isPrefixOf gitMethodPrefix algoField = Left (Refused (NeedsFeature gitHashingFeature Nothing))
+  | T.isPrefixOf textMethodPrefix algoField = Left (Refused (NeedsFeature dynamicDerivationsFeature (Just "text-hashed derivation output")))
   | Left err <- parseHashAlgo algo = Left (Refused err)
-  | hashVal == impureOutputHash = Left (Refused (missingFeatureMessage (featureName impureDerivationsFeature) Nothing))
-  | T.null hashVal = Left (Refused (missingFeatureMessage (featureName caDerivationsFeature) Nothing))
+  | hashVal == impureOutputHash = Left (Refused (NeedsFeature impureDerivationsFeature Nothing))
+  | T.null hashVal = Left (Refused (NeedsFeature caDerivationsFeature Nothing))
   | otherwise = do
       sp <- storePath
       _ <- Bifunctor.first Refused (digestByLength algo hashVal)
       pure (DerivationOutput name sp algoField hashVal)
   where
     algo = fromMaybe algoField (T.stripPrefix (fileIngestionPrefix NarIngestion) algoField)
-    storePath = Bifunctor.first Refused (canonicalStorePath pathStr)
+    storePath = Bifunctor.first (Refused . Stated) (canonicalStorePath pathStr)
 
 -- | The prefixes of the algorithm field that name the Git and the text
 -- methods of hashing an output.
@@ -870,7 +871,7 @@ readStoredDerivation sp bytes
 -- | The words of a failure, with no path.
 failureText :: ParseFailure -> Text
 failureText (FormatFailure err) = err
-failureText (Refused refusal) = refusal
+failureText (Refused refusal) = refusalText refusal
 
 -- | The parse of a derivation's ATerm, with why it failed.  The derivation's
 -- name is the one the caller knows, if it does.
@@ -904,10 +905,10 @@ pATermStart derivationName = do
   Parser $ \afterD -> case BC.uncons afterD of
     Just ('e', _) -> runParser (pString traditionalRest) afterD
     Just ('r', _) -> runParser (pString versionedRest *> (pQuotedString >>= refuseVersion)) afterD
-    _ -> Left (Refused "derivation does not start with 'Derive' or 'DrvWithVersion'")
+    _ -> Left (Refused (Stated "derivation does not start with 'Derive' or 'DrvWithVersion'"))
   where
     refuseVersion version
-      | version == dynamicVersion = parserFailWith (Refused (missingFeatureMessage (featureName dynamicDerivationsFeature) (Just reason)))
+      | version == dynamicVersion = parserFailWith (Refused (NeedsFeature dynamicDerivationsFeature (Just reason)))
       | otherwise = parserFailWith (FormatFailure ("unknown derivation ATerm format version '" <> snippet version <> "'"))
     reason = maybe "" (\known -> "derivation '" <> known <> "', ") derivationName <> "ATerm format version '" <> snippet dynamicVersion <> "'"
 
@@ -929,7 +930,7 @@ pDerivation derivationName = do
   envPairs <- pOrderedMap (\key -> "environment variable '" <> key <> "'") pQuotedText (const pQuotedString)
   let env = Map.fromList envPairs
   for_ (Map.lookup structuredAttrsKey env) $ \encoded ->
-    either (parserFailWith . Refused) (const (pure ())) (readStructuredAttrs encoded)
+    either (parserFailWith . Refused . Stated) (const (pure ())) (readStructuredAttrs encoded)
   pChar ')'
   pure
     Derivation

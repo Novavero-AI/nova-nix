@@ -178,6 +178,7 @@ module Nix.Daemon.Protocol
 where
 
 import Control.Monad (foldM, replicateM, unless, void, when)
+import qualified Data.Bifunctor as Bifunctor
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -196,6 +197,7 @@ import Nix.ExperimentalFeature (missingFeatureMessage)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, digestByLength, hashAlgoBytes, parseAnyHash, parseHashAlgo)
 import Nix.Json (Json (..), expectJson, jsonText, parseJson, renderJson)
 import Nix.Key (colonBase64Message, parseColonBase64, renderColonBase64)
+import Nix.Refusal (refusalText)
 import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, spName, storePathBasename, storePathFromBaseName, storePathNameUpstreamText, storePathToText)
 import qualified NovaCache.Base32 as Nix32
 import Numeric (showHex)
@@ -529,7 +531,7 @@ narHashDigest (NarHash digest) = digest
 -- | A NAR hash, read as upstream's @Hash::parseAny@ reads it with SHA-256
 -- for the algorithm: any spelling of a SHA-256 hash.
 getNarHash :: Decoder NarHash
-getNarHash = getBytes >>= either malformed (pure . NarHash . snd) . parseAnyHash (Just narHashAlgo) . grammarText
+getNarHash = getBytes >>= either (malformed . refusalText) (pure . NarHash . snd) . parseAnyHash (Just narHashAlgo) . grammarText
 
 -- | Write a NAR hash in base16, with no algorithm, as upstream does.
 putNarHash :: NarHash -> Builder
@@ -622,7 +624,7 @@ contentAddressFromParts method algo digest
 parseContentAddress :: Text -> Either Text ContentAddress
 parseContentAddress spelled = do
   (method, algo, digest) <- contentAddressPrefix spelled
-  ContentAddress method algo <$> digestByLength algo digest
+  ContentAddress method algo <$> Bifunctor.first refusalText (digestByLength algo digest)
 
 -- | The method and the algorithm an upload names for the path it makes
 -- (@text:sha256@, @fixed:r:sha256@), as upstream reads them: the spelling
@@ -632,7 +634,7 @@ parseContentAddress spelled = do
 parseContentAddressMethod :: ByteString -> Either Text (ContentAddressMethod, Text)
 parseContentAddressMethod spelled = do
   (method, algo, _) <- contentAddressPrefix (grammarText spelled <> ":")
-  (method, algo) <$ parseHashAlgo algo
+  (method, algo) <$ Bifunctor.first refusalText (parseHashAlgo algo)
 
 -- | A content address's method and algorithm, and the text after the
 -- algorithm's colon, as upstream reads them, its refusals quoting the
