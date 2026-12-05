@@ -802,7 +802,7 @@ check "nar, recursive and flat" 'builtins.toJSON (map (mode: (derivation { name 
 refused "an unknown mode with no outputHash" '(derivation { name = "t"; system = "x86_64-linux"; builder = "/bin/sh"; outputHashMode = "foo"; }).drvPath'
 refused "git, behind its experimental feature" '(derivation { name = "t"; system = "x86_64-linux"; builder = "/bin/sh"; outputHashMode = "git"; }).drvPath'
 # 2.33.0 adds the derivation and its mode to this refusal.
-if ! upstreamAtLeast 2.33.0; then
+if upstreamAtLeast 2.33.0; then
   refused "text, behind its experimental feature" '(derivation { name = "t"; system = "x86_64-linux"; builder = "/bin/sh"; outputHashMode = "text"; }).drvPath'
 fi
 echo

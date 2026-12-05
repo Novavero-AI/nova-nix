@@ -4848,7 +4848,7 @@ builtinDerivationStrict (VAttrs attrs) = do
   -- env vars ($out, ...) are added below in both modes.
   (drvEnvPairs, fields) <- case passing of
     PassAsEnvironment -> do
-      (entries, passed) <- derivationPass drvName nulls readEnvEntry attrsInOrder
+      (entries, passed) <- derivationPass drvName nulls (readEnvEntry drvName) attrsInOrder
       pure (Map.toList entries, passed)
     PassAsStructuredAttrs -> do
       (members, passed) <- derivationPass drvName nulls (readStructuredEntry drvName fieldContext) attrsInOrder
@@ -5114,8 +5114,8 @@ readCommandLine val fields = case val of
 -- keys, the outputs split at whitespace (@derivationStrictInternal@ in
 -- primops.cc), so an @outputHash@ that is not a string is the string it
 -- coerces to.
-readEnvEntry :: (MonadEval m) => DrvEntryRole -> Text -> NixValue -> DrvFields -> m (Maybe BS.ByteString, DrvFields)
-readEnvEntry role _ val fields = do
+readEnvEntry :: (MonadEval m) => Text -> DrvEntryRole -> Text -> NixValue -> DrvFields -> m (Maybe BS.ByteString, DrvFields)
+readEnvEntry drvName role _ val fields = do
   (bytes, ctx) <- coerceToStoreString val
   let entered = fields {dfContext = dfContext fields <> ctx}
   updated <- case role of
@@ -5124,7 +5124,7 @@ readEnvEntry role _ val fields = do
     OutputsEntry -> do
       outputs <- checkedOutputs =<< traverse (decodedText "derivation") (outputTokens bytes)
       pure entered {dfOutputs = outputs}
-    FixedOutputEntry field -> withFixedOutputField field bytes entered
+    FixedOutputEntry field -> withFixedOutputField drvName field bytes entered
     PlainEntry -> pure entered
   pure (Just bytes, updated)
 
@@ -5149,7 +5149,7 @@ readStructuredEntry drvName fieldContext role key val fields
             outputs <- checkedOutputs =<< (listThunks cl >>= mapM (structuredOutputName fieldContext))
             pure entered {dfOutputs = outputs}
           _ -> expectedFailure "a list" val
-        FixedOutputEntry field -> structuredStringValue RefuseContext val >>= \bytes -> withFixedOutputField field bytes entered
+        FixedOutputEntry field -> structuredStringValue RefuseContext val >>= \bytes -> withFixedOutputField drvName field bytes entered
         PlainEntry -> pure entered
       when (Set.member key structuredDisabledChecks) $
         warnMessage (disabledByStructuredAttrs drvName key)
@@ -5159,11 +5159,11 @@ readStructuredEntry drvName fieldContext role key val fields
 -- is read with @parseHashAlgoOpt@ (@derivationStrictInternal@ in primops.cc),
 -- which gives none for a name it does not know, and the mode with
 -- 'outputHashModeMethod', which refuses one it does not take.
-withFixedOutputField :: (MonadEval m) => FixedOutputField -> BS.ByteString -> DrvFields -> m DrvFields
-withFixedOutputField field bytes fields = case field of
+withFixedOutputField :: (MonadEval m) => Text -> FixedOutputField -> BS.ByteString -> DrvFields -> m DrvFields
+withFixedOutputField drvName field bytes fields = case field of
   OutputHashField -> pure fields {dfOutputHash = Just bytes}
   OutputHashAlgoField -> pure fields {dfOutputHashAlgo = knownHashAlgo bytes}
-  OutputHashModeField -> either throwEvalError (\method -> pure fields {dfOutputHashMode = Just method}) (outputHashModeMethod bytes)
+  OutputHashModeField -> either throwEvalError (\method -> pure fields {dfOutputHashMode = Just method}) (outputHashModeMethod drvName bytes)
 
 -- | The method an @outputHashMode@ names, as upstream's @handleHashMode@
 -- reads it (primops.cc) through @ContentAddressMethod::parse@
@@ -5172,22 +5172,27 @@ withFixedOutputField field bytes fields = case field of
 -- a NAR, and @flat@ the file's bytes.  @text@ and @git@ parse there too but
 -- need the @dynamic-derivations@ and @git-hashing@ experimental features,
 -- which nova-nix does not implement, so each is refused as upstream refuses
--- it with its feature off.
-outputHashModeMethod :: BS.ByteString -> Either Text FileIngestionMethod
-outputHashModeMethod mode = case mode of
+-- it with its feature off, @text@ naming the derivation of the given name.
+outputHashModeMethod :: Text -> BS.ByteString -> Either Text FileIngestionMethod
+outputHashModeMethod drvName mode = case mode of
   "nar" -> Right NarIngestion
   "recursive" -> Right NarIngestion
   "flat" -> Right FlatIngestion
-  "text" -> Left (experimentalFeatureDisabled "dynamic-derivations")
+  "text" -> Left (experimentalFeatureDisabledFor "dynamic-derivations" ("text-hashed derivation '" <> drvName <> "', outputHashMode = \"text\""))
   "git" -> Left (experimentalFeatureDisabled "git-hashing")
   _ -> Left ("invalid value '" <> bytesToTextLossy mode <> "' for 'outputHashMode' attribute")
 
 -- | Upstream's refusal of what an experimental feature that is off would
--- allow (@MissingExperimentalFeature@ in experimental-features.cc at
--- 2.24.9).
+-- allow (@MissingExperimentalFeature@ in experimental-features.cc).
 experimentalFeatureDisabled :: Text -> Text
 experimentalFeatureDisabled feature =
   "experimental Nix feature '" <> feature <> "' is disabled; add '--extra-experimental-features " <> feature <> "' to enable it"
+
+-- | 'experimentalFeatureDisabled' with the reason upstream gives, in
+-- parentheses after the feature.
+experimentalFeatureDisabledFor :: Text -> Text -> Text
+experimentalFeatureDisabledFor feature reason =
+  "experimental Nix feature '" <> feature <> "' is disabled (" <> reason <> "); add '--extra-experimental-features " <> feature <> "' to enable it"
 
 -- | The algorithm a name names, as upstream's @parseHashAlgoOpt@ reads it
 -- (hash.cc at 2.24.9): one of the four it knows, or none.
