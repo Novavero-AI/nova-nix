@@ -248,7 +248,7 @@ import Nix.Fetch.Url (Checked, runChecked)
 import Nix.Flake.Ref (flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, hashAlgoBytes, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, parseNarHash, sha256Digest, unknownHashAlgo)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
-import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), parseJsonInto, renderJson)
+import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Parser (ParsedSource)
 import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathBaseNameError, storePathHashLen, storePathNameErrorText, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
@@ -3212,17 +3212,21 @@ valueToJSON (VPath p) = do
 valueToJSON (VLambda {}) = throwEvalError "builtins.toJSON: cannot convert a function to JSON"
 valueToJSON (VBuiltin _ _) = throwEvalError "builtins.toJSON: cannot convert a function to JSON"
 
--- | Upstream reads the string with nlohmann's SAX parser (json-to-value.cc),
--- whose grammar 'parseJsonInto' implements, as it does for the builder's
--- @__json@: strict RFC 8259, so a trailing comma, a raw control character
--- or a lone surrogate is refused.  'NixRange' keeps every integer a 'VInt'
--- can hold.
+-- | Upstream reads the string's bytes with nlohmann's SAX parser
+-- (json-to-value.cc), which 'parseJsonBytesInto' follows, as it does for
+-- the builder's @__json@: strict RFC 8259, so a trailing comma, a raw
+-- control character, a lone surrogate or a string that is not UTF-8 is
+-- refused, with nlohmann's message.  'NixRange' keeps every integer a
+-- 'VInt' can hold.
 builtinFromJSON :: (MonadEval m) => NixValue -> m NixValue
 builtinFromJSON val = do
   s <- structuredStringValue RefuseContext val
-  -- JSON input must be valid UTF-8 (upstream's parser rejects it too).
-  decoded <- decodedText "builtins.fromJSON" s
-  either throwEvalError id (parseJsonInto NixRange fromJSONBuilder decoded)
+  case parseJsonBytesInto NixRange fromJSONBuilder s of
+    Right value -> value
+    -- Upstream's prim_fromJSON adds this line to a refusal of its parser
+    -- (primops.cc); the integer range is its consumer's own error.
+    Left (MalformedJson message) -> addErrorTrace "while decoding a JSON string" (throwEvalError message)
+    Left (IntegerOutOfRange message) -> throwEvalError message
 
 parseHex4 :: Text -> Maybe (Int, Text)
 parseHex4 t
