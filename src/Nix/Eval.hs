@@ -98,7 +98,8 @@ module Nix.Eval
 
     -- * Derivations
     inputModuloHashes,
-    allOutputsClosure,
+    derivationAt,
+    closureDerivations,
 
     -- * Platform
     currentSystemStr,
@@ -4890,10 +4891,11 @@ resolveInputModulo (sp, outs) = do
     Nothing -> do
       mDrv <- readStoreDerivation sp
       case mDrv of
-        Just inputDrv -> do
+        Just (Right inputDrv) -> do
           hex <- derivationModuloHex inputDrv
           cacheDrvHash inputPathText hex
           pure (hex, outs)
+        Just (Left refusal) -> throwEvalError refusal
         Nothing ->
           throwEvalError
             ( "derivation: cannot compute the input-derivation modulo hash for "
@@ -4922,54 +4924,64 @@ derivationModuloHex drv = case fixedOutputModulo drv of
 inputModuloHashes :: (MonadEval m) => Map StorePath [Text] -> m [(Text, [Text])]
 inputModuloHashes = mapM resolveInputModulo . Map.toList
 
--- | The full output-name list of an all-outputs (upstream DrvDeep) reference:
--- every output name of the referenced @.drv@, which upstream's derivationStrict
--- inserts into the consuming derivation's inputDrvs.  Mirrors the
--- 'resolveInputModulo' ladder - an in-session derivation from the recorded
--- ATerm ('lookupSessionDrv'), else a cross-session @.drv@ read from the store
--- ('readStoreDerivation'), else a loud error rather than a dropped reference
--- (which would under-hash the dependent).  Pure evaluation can read neither
--- source, so a dependent carrying an all-outputs reference errors there,
--- consistent with dependent-derivation hashing being an IO-evaluator capability.
-resolveAllOutputNames :: (MonadEval m) => StorePath -> m [Text]
-resolveAllOutputNames sp = map doName . drvOutputs <$> derivationAt sp
-
 -- | The derivation a @.drv@ path names, from this session or the store.
+-- A file the store holds that is not a derivation nova-nix reads fails
+-- as upstream's read of it fails: with the parser's refusal, and for a
+-- file that breaks the format of a derivation, the path before it
+-- ('Nix.Derivation.readStoredDerivation').  A path in neither place fails
+-- with a message saying so.
 derivationAt :: (MonadEval m) => StorePath -> m Derivation
-derivationAt sp = do
-  let drvPathText = storePathToText defaultStoreDir sp
-  session <- lookupSessionDrv drvPathText
+derivationAt sp = derivationRead sp >>= either throwEvalError pure
+
+-- | 'derivationAt', with the failure as a value.
+derivationRead :: (MonadEval m) => StorePath -> m (Either Text Derivation)
+derivationRead sp = do
+  session <- lookupSessionDrv sp
   case session of
-    Just drv -> pure drv
-    Nothing -> do
-      onDisk <- readStoreDerivation sp
-      case onDisk of
-        Just drv -> pure drv
-        Nothing ->
-          throwEvalError
-            ( "derivation: cannot resolve the output names of the all-outputs reference "
-                <> drvPathText
+    Just recorded -> pure recorded
+    Nothing ->
+      fromMaybe
+        ( Left
+            ( "derivation: cannot read "
+                <> storePathToText defaultStoreDir sp
                 <> " - it was not evaluated in this session and its .drv is not "
-                <> "readable from the store (all-outputs references need the IO evaluator)"
+                <> "readable from the store"
             )
+        )
+        <$> readStoreDerivation sp
 
 -- | The filesystem closure of the @.drv@ files an all-outputs context
 -- names, as upstream's derivation primitive takes it for each: every
 -- @.drv@ reachable through @inputDrvs@, every source in their @inputSrcs@,
 -- and the references of each source, which are the ones this session
--- recorded when it wrote it, or else the store's ('storeReferences').
-allOutputsClosure :: (MonadEval m) => [StorePath] -> m (Set.Set StorePath)
-allOutputsClosure = go Set.empty
+-- recorded when it wrote it, or else the store's ('storeReferences'),
+-- with the derivation read for each @.drv@ in it, by its path, so a
+-- caller that wants them does not read each twice.  Each @.drv@ is checked
+-- and read as the walk reaches it.  One that is not valid is refused at
+-- once, as upstream refuses it, @path \'...\' is not valid@ with the path
+-- as the caller names it (the first argument), and one that
+-- cannot be read ends the walk along its inputs, which are not known, and
+-- fails the closure once the walk is done: with the failure of the first
+-- such @.drv@ in the order of the base names, as upstream's reads of them
+-- after its walk report it.  So a path that is not valid is reported
+-- before any read failure.
+closureDerivations :: (MonadEval m) => (StorePath -> Text) -> [StorePath] -> m (Set.Set StorePath, Map StorePath Derivation)
+closureDerivations named roots = do
+  (seen, found) <- go Set.empty Map.empty roots
+  (,) seen <$> traverse (either throwEvalError pure) found
   where
-    go !seen [] = pure seen
-    go !seen (sp : rest)
-      | Set.member sp seen = go seen rest
+    go !seen !found [] = pure (seen, found)
+    go !seen !found (sp : rest)
+      | Set.member sp seen = go seen found rest
       | ".drv" `T.isSuffixOf` spName sp = do
-          drv <- derivationAt sp
-          go (Set.insert sp seen) (Map.keys (drvInputDrvs drv) ++ drvInputSrcs drv ++ rest)
+          valid <- drvPathValid sp
+          unless valid (throwEvalError ("path '" <> named sp <> "' is not valid"))
+          result <- derivationRead sp
+          let inputs = either (const []) (\drv -> Map.keys (drvInputDrvs drv) ++ drvInputSrcs drv) result
+          go (Set.insert sp seen) (Map.insert sp result found) (inputs ++ rest)
       | otherwise = do
           refs <- storeReferences sp >>= either throwEvalError pure
-          go (Set.insert sp seen) (Set.toList refs ++ rest)
+          go (Set.insert sp seen) found (Set.toList refs ++ rest)
 
 -- | Eager derivation computation - @builtins.derivationStrict@.  Forces all
 -- input attrs into env vars (under @__structuredAttrs@, into the one
@@ -5038,11 +5050,11 @@ builtinDerivationStrict (VAttrs attrs) = do
   -- does: every path in it to inputSrcs, every .drv in it to inputDrvs with
   -- ALL its output names.  Merged in BEFORE drvRefs and the modulo
   -- substitution so both the dependent's own .drv hash and its output paths
-  -- account for the reference.
-  deepClosure <- allOutputsClosure allOutputRefs
-  deepInputDrvs <-
-    Map.fromList
-      <$> mapM (\drvSp -> (,) drvSp <$> resolveAllOutputNames drvSp) (filter ((".drv" `T.isSuffixOf`) . spName) (Set.toList deepClosure))
+  -- account for the reference.  A .drv that neither this session nor the
+  -- store can give fails the evaluation: a dropped reference would
+  -- under-hash the dependent.
+  (deepClosure, deepDerivations) <- closureDerivations (storePathToText defaultStoreDir) allOutputRefs
+  let deepInputDrvs = Map.map (map doName . drvOutputs) deepDerivations
   -- Upstream checks both once its pass and the closure are done, the
   -- builder first, and an empty one counts as absent
   -- (derivationStrictInternal in primops.cc).

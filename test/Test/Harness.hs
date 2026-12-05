@@ -80,6 +80,7 @@ module Test.Harness
     narInfoRequest,
     narRequest,
     sessionClosure,
+    spelledDrvPath,
     fixtureGit,
     makeGitFixture,
     evalNixIOStore,
@@ -558,8 +559,8 @@ evalDerivationIOStore storeDir baseDir source = case parseNix baseDir testOrigin
       pathVal <- evalParsed (pure (evalBaseEnv st)) parsed
       case pathVal of
         VStr pathBytes _ -> do
-          recorded <- lookupSessionDrv (bytesText pathBytes)
-          maybe (throwEvalError ("no .drv was recorded for " <> bytesText pathBytes)) pure recorded
+          recorded <- spelledDrvPath (bytesText pathBytes) >>= lookupSessionDrv
+          maybe (throwEvalError ("no .drv was recorded for " <> bytesText pathBytes)) (either throwEvalError pure) recorded
         other -> throwEvalError ("expected a drvPath string, got " <> typeName other)
 
 -- | Run a named IO eval test - single label, no double-wrapping.
@@ -962,6 +963,10 @@ narRequest path = "/nar/" <> TE.encodeUtf8 (spName path) <> ".nar"
 servedNar :: StorePath -> BS.ByteString
 servedNar path = NAR.serialise (NAR.NarRegular False (TE.encodeUtf8 (spName path) <> "\n"))
 
+-- | The store path a @drvPath@ string spells.
+spelledDrvPath :: (MonadEval m) => Text -> m StorePath
+spelledDrvPath spelled = maybe (throwEvalError ("not a store path: " <> spelled)) pure (parseStorePath defaultStoreDir spelled)
+
 -- | Every derivation reachable from @roots@ through input derivations, keyed
 -- by @.drv@ path, as the evaluation session recorded them.
 sessionClosure :: (MonadEval m) => [Text] -> m (Map.Map Text Derivation)
@@ -971,10 +976,11 @@ sessionClosure = go Map.empty
     go seen (path : rest)
       | Map.member path seen = go seen rest
       | otherwise = do
-          recorded <- lookupSessionDrv path
+          recorded <- spelledDrvPath path >>= lookupSessionDrv
           case recorded of
             Nothing -> throwEvalError ("no .drv was recorded for " <> path)
-            Just drv ->
+            Just (Left err) -> throwEvalError err
+            Just (Right drv) ->
               go (Map.insert path drv seen) (map (storePathToText defaultStoreDir) (Map.keys (drvInputDrvs drv)) ++ rest)
 
 -- ---------------------------------------------------------------------------
@@ -1197,7 +1203,7 @@ evalAndBuild storeDir source = do
           Just thunk -> do
             pathVal <- force thunk
             case pathVal of
-              VStr pathBytes _ -> lookupSessionDrv (bytesText pathBytes)
+              VStr pathBytes _ -> spelledDrvPath (bytesText pathBytes) >>= lookupSessionDrv >>= traverse (either throwEvalError pure)
               _ -> pure Nothing
           Nothing -> pure Nothing
       case evalResult of

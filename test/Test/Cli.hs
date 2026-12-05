@@ -19,6 +19,7 @@ module Test.Cli
     testTargetArgsCLI,
     testOutLinkCLI,
     testTrustCLI,
+    testDerivationShowCLI,
     testSubstituterListingsCLI,
     cliJsonPath,
     writeCliJsonFlag,
@@ -47,7 +48,7 @@ import Data.Char (isAsciiLower, isAsciiUpper)
 import Data.Either (isLeft)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
-import Data.List (findIndex, inits, intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub, sort, stripPrefix)
+import Data.List (findIndex, inits, intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub, sort, sortOn, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, maybeToList)
@@ -2393,6 +2394,241 @@ testOutLinkCLI = do
   pure (parses ++ runs)
 
 -- ---------------------------------------------------------------------------
+-- Tests: derivation show
+-- ---------------------------------------------------------------------------
+
+-- | @derivation show@ end to end: a derivation that takes two outputs of
+-- another, printed alone and with @--recursive@, on one line when stdout
+-- is a pipe and over several under @--pretty@; a derivation that reaches
+-- another only through the text of a source it writes; a @.drv@ in the
+-- store named as the target; and the targets it refuses, a store path
+-- that is not a derivation or not valid among them.  The store directory
+-- decides every hash, so the checks read the JSON for what it names and
+-- not for its bytes; the encoder's tests hold the bytes.
+testDerivationShowCLI :: IO [Bool]
+testDerivationShowCLI = do
+  putStrLn "cli/derivation-show"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-cli-derivation-show"
+  ambient <- isolatedStoreEnvironment root
+  let isolatedEnv =
+        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+          : ("XDG_CONFIG_HOME", root </> "config")
+          : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
+      runShowOf target flags =
+        Proc.readCreateProcessWithExitCode
+          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--", "derivation", "show", "--store", root </> "store"] ++ flags ++ target)) {Proc.env = Just isolatedEnv})
+          ""
+      runShow = runShowOf ["--expr", expression]
+      storeDir = StoreDir (root </> "store")
+      storedName = "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-simple-derivation.drv"
+      storedDrv = root </> "store" </> storedName
+      -- The input derivation of the stored .drv, registered once the closure
+      -- of the stored .drv has been asked for without it.
+      inputDrv = StorePath "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "dep2.drv"
+      inputDrvFile = root </> "store" </> "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-dep2.drv"
+      plainFile = StorePath "f015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "plain"
+      -- A store path a derivation is at that the store does not hold.
+      unregisteredName = "b015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-unregistered.drv"
+      unregistered = root </> "store" </> unregisteredName
+      -- A store path the store has no file at.
+      absentName = "h015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-absent.drv"
+      absent = root </> "store" </> absentName
+      -- A derivation whose drvPath is a store path the evaluation did not
+      -- make.
+      namedByDrvPath name = "{ type = \"derivation\"; name = \"n\"; drvPath = \"/nix/store/" <> name <> "\"; }"
+      -- A file in the test data, placed in the store under a path and
+      -- registered, so the store holds it as valid.
+      register store path fixture = do
+        let staged = root </> "stage" </> T.unpack (spName path)
+        createDirectoryIfMissing True (root </> "stage")
+        BS.readFile fixture >>= BS.writeFile staged
+        addToStore store staged path Nothing []
+      dataFile name = "test" </> "data" </> "derivation" </> name
+      -- A derivation for the platform of the machine, which pure
+      -- evaluation does not name, as a target.
+      currentSystemExpression = "derivation { name = \"cs\"; system = builtins.currentSystem; builder = \"/bin/sh\"; }"
+      currentSystemFile = root </> "current-system.nix"
+      expression =
+        "let dep = derivation { name = \"dep\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"true\" ]; outputs = [ \"out\" \"dev\" ]; }; "
+          <> "in derivation { name = \"top\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo ${dep.dev} ${dep.out}\" ]; }"
+      document (code, out, _) = case code of
+        ExitSuccess -> either (const Nothing) Just (parseJson (T.pack out))
+        ExitFailure _ -> Nothing
+      member key json = case json of
+        JsonObject members -> Map.lookup key members
+        _ -> Nothing
+      derivations json = case member "derivations" json of
+        Just (JsonObject byName) -> Map.toList byName
+        _ -> []
+      -- A derivation whose only link to another is the text of a source it
+      -- reads: the source holds the other's @.drv@ path with only its
+      -- output dependency discarded, so the source still references the
+      -- @.drv@ and the recipe names no input derivation.
+      sourceExpression =
+        "let dep = derivation { name = \"dep\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }; "
+          <> "note = builtins.toFile \"note\" (builtins.unsafeDiscardOutputDependency dep.drvPath); "
+          <> "in derivation { name = \"top\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ note ]; }"
+      shownNames json = sort [name | (_, shown) <- derivations json, Just (JsonString name) <- [member "name" shown]]
+      depName = ("-dep.drv" `T.isSuffixOf`)
+      topName = ("-top.drv" `T.isSuffixOf`)
+      inputDrvs derivation = case member "inputs" derivation >>= member "drvs" of
+        Just (JsonObject byName) -> Map.toList byName
+        _ -> []
+      outputNames derivation = case member "outputs" derivation of
+        Just (JsonObject byName) -> Map.keys byName
+        _ -> []
+      outputsTaken input = case member "outputs" input of
+        Just (JsonArray names) -> names
+        _ -> []
+      outcome (code, out, err) = "exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err
+  bracket_
+    (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+    (forceRemoveIfExists root)
+    ( do
+        createDirectoryIfMissing True (root </> "store")
+        store <- openStore testLogger storeDir
+        register store (StorePath "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "simple-derivation.drv") (dataFile "simple-derivation.drv")
+        register store plainFile (dataFile "simple-derivation.json")
+        closeStore store
+        BS.readFile (dataFile "simple-derivation.drv") >>= BS.writeFile unregistered
+        alone <- runShow []
+        pretty <- runShow ["--pretty"]
+        recursive <- runShow ["-r", "--no-pretty"]
+        refused <- runShow ["--json"]
+        TIO.writeFile currentSystemFile (T.pack currentSystemExpression)
+        purely <- runShowOf ["--expr", currentSystemExpression] ["--no-pretty"]
+        impurely <- runShowOf ["--expr", currentSystemExpression] ["--impure", "--no-pretty"]
+        impureThenPure <- runShowOf ["--expr", currentSystemExpression] ["--impure", "--pure-eval", "--no-pretty"]
+        pureThenImpure <- runShowOf ["--expr", currentSystemExpression] ["--pure-eval", "--impure", "--no-pretty"]
+        shownFromFile <- runShowOf [currentSystemFile] ["--no-pretty"]
+        searchPathPurely <- runShowOf ["--expr", "<nixpkgs>"] []
+        throughSource <- runShowOf ["--expr", sourceExpression] ["-r", "--no-pretty"]
+        stored <- runShowOf [storedDrv] ["--no-pretty"]
+        storedClosure <- runShowOf [storedDrv] ["-r"]
+        notValid <- runShowOf [unregistered] []
+        notValidClosure <- runShowOf [unregistered] ["-r"]
+        unregisteredByDrvPath <- runShowOf ["--expr", namedByDrvPath unregisteredName] ["--no-pretty"]
+        absentByDrvPath <- runShowOf ["--expr", namedByDrvPath absentName] ["--no-pretty"]
+        inputStore <- openStore testLogger storeDir
+        register inputStore inputDrv (dataFile "simple-derivation.drv")
+        closeStore inputStore
+        -- The store holds its files read-only, so the one it registered is
+        -- opened for writing to put a derivation there that needs a feature.
+        Dir.getPermissions inputDrvFile >>= Dir.setPermissions inputDrvFile . Dir.setOwnerWritable True
+        BS.readFile (dataFile ("ca" </> "advanced-attributes.drv")) >>= BS.writeFile inputDrvFile
+        floatingInput <- runShowOf [storedDrv] ["-r"]
+        notDrv <- runShowOf [storePathToFilePath storeDir plainFile] []
+        aList <- runShowOf ["--expr", "[ 1 ]"] []
+        aSet <- runShowOf ["--expr", "{ a = 1; }"] []
+        sequence
+          [ runTest "derivation show prints the version and the derivation, with the outputs it takes of its input, on one line" $
+              case (alone, document alone) of
+                ((_, out, _), Just json)
+                  | [(name, top)] <- derivations json,
+                    topName name,
+                    [(input, taken)] <- inputDrvs top ->
+                      assertEqual "version" (Just (JsonInt 4)) (member "version" json)
+                        `andThen` assertEqual "derivation version" (Just (JsonInt 4)) (member "version" top)
+                        `andThen` assertEqual "name" (Just (JsonString "top")) (member "name" top)
+                        `andThen` assertEqual "builder" (Just (JsonString "/bin/sh")) (member "builder" top)
+                        `andThen` assertEqual "outputs" ["out"] (outputNames top)
+                        `andThen` assertEqual "input" True (depName input)
+                        `andThen` assertEqual "taken" [JsonString "dev", JsonString "out"] (outputsTaken taken)
+                        `andThen` assertEqual "lines" (1 :: Int) (length (lines out))
+                        `andThen` assertEqual "newline" True ("\n" `isSuffixOf` out)
+                _ -> Fail (outcome alone),
+            runTest "--pretty prints the same document over several lines" $
+              case (document alone, document pretty) of
+                (Just compact, Just indented)
+                  | compact == indented ->
+                      assertEqual "newline" True ("\n" `isSuffixOf` (\(_, out, _) -> out) pretty)
+                        `andThen` assertEqual "indented" True (length (lines ((\(_, out, _) -> out) pretty)) > 1)
+                _ -> Fail ("compact: " <> outcome alone <> "; pretty: " <> outcome pretty),
+            runTest "--recursive adds the derivation it takes outputs of, which names its own outputs" $
+              case document recursive of
+                Just json
+                  | [(depKey, dep), (_, top)] <- sortOn (topName . fst) (derivations json),
+                    depName depKey ->
+                      assertEqual "top's input" (map fst (inputDrvs top)) [depKey]
+                        `andThen` assertEqual "dep name" (Just (JsonString "dep")) (member "name" dep)
+                        `andThen` assertEqual "dep outputs" ["dev", "out"] (outputNames dep)
+                _ -> Fail (outcome recursive),
+            runTest "derivation show takes no --json" $
+              case refused of
+                (ExitFailure _, "", err) | "unknown derivation show flag: --json" `isInfixOf` err -> Pass
+                _ -> Fail (outcome refused),
+            runTest "an expression is evaluated purely, which has no builtins.currentSystem, and --impure gives it" $
+              case (purely, document impurely) of
+                ((ExitFailure _, "", err), Just json)
+                  | "attribute 'currentSystem' missing" `isInfixOf` err -> assertEqual "names" ["cs"] (shownNames json)
+                _ -> Fail ("pure: " <> outcome purely <> "; impure: " <> outcome impurely),
+            runTest "the later of --impure and --pure-eval stands" $
+              case (impureThenPure, document pureThenImpure) of
+                ((ExitFailure _, "", err), Just json)
+                  | "attribute 'currentSystem' missing" `isInfixOf` err -> assertEqual "names" ["cs"] (shownNames json)
+                _ -> Fail ("impure then pure: " <> outcome impureThenPure <> "; pure then impure: " <> outcome pureThenImpure),
+            runTest "a search path entry in an expression is refused as impure, in upstream's words, and a file is evaluated impurely, as --file is" $
+              case (searchPathPurely, document shownFromFile) of
+                ((ExitFailure _, "", err), Just json)
+                  | "cannot look up '<nixpkgs>' in pure evaluation mode (use '--impure' to override)" `isInfixOf` err -> assertEqual "names" ["cs"] (shownNames json)
+                _ -> Fail ("search path: " <> outcome searchPathPurely <> "; file: " <> outcome shownFromFile),
+            runTest "--recursive follows the references of a source, so a derivation its text names is shown" $
+              case document throughSource of
+                Just json
+                  | [(depKey, dep), (_, top)] <- sortOn (topName . fst) (derivations json),
+                    depName depKey ->
+                      assertEqual "top has no input derivation" [] (inputDrvs top)
+                        `andThen` assertEqual "dep name" (Just (JsonString "dep")) (member "name" dep)
+                _ -> Fail (outcome throughSource),
+            runTest "a target that is a .drv in the store is read from it and shown" $
+              case document stored of
+                Just json
+                  | [(name, drv)] <- derivations json ->
+                      assertEqual "key" (T.pack storedName) name
+                        `andThen` assertEqual "name" (Just (JsonString "simple-derivation")) (member "name" drv)
+                        `andThen` assertEqual "system" (Just (JsonString "wasm-sel4")) (member "system" drv)
+                _ -> Fail (outcome stored),
+            runTest "--recursive on a .drv whose input derivation the store does not hold as valid fails, as not valid, naming it as the store's directory does" $
+              case storedClosure of
+                (ExitFailure _, "", err) | ("path '" <> inputDrvFile <> "' is not valid") `isInfixOf` err -> Pass
+                _ -> Fail (outcome storedClosure),
+            runTest "a .drv the store does not hold as valid is refused as not a valid store path, and with --recursive as not valid" $
+              case (notValid, notValidClosure) of
+                ((ExitFailure _, "", err), (ExitFailure _, "", closureErr))
+                  | ("path '" <> unregistered <> "' is not a valid store path") `isInfixOf` err,
+                    ("path '" <> unregistered <> "' is not valid") `isInfixOf` closureErr,
+                    not ("a valid store path" `isInfixOf` closureErr) ->
+                      Pass
+                _ -> Fail (outcome notValid <> "; " <> outcome notValidClosure),
+            runTest "a .drv a derivation names is refused as not a valid store path when the store does not hold it as valid, whether its file is there or not" $
+              case (unregisteredByDrvPath, absentByDrvPath) of
+                ((ExitFailure _, "", unregisteredErr), (ExitFailure _, "", absentErr))
+                  | ("path '" <> unregistered <> "' is not a valid store path") `isInfixOf` unregisteredErr,
+                    ("path '" <> absent <> "' is not a valid store path") `isInfixOf` absentErr,
+                    not ("cannot read" `isInfixOf` absentErr) ->
+                      Pass
+                _ -> Fail (outcome unregisteredByDrvPath <> "; " <> outcome absentByDrvPath),
+            runTest "--recursive on an input derivation that needs an experimental feature fails for the feature, not as unreadable" $
+              case floatingInput of
+                (ExitFailure _, "", err)
+                  | "experimental Nix feature 'ca-derivations' is disabled" `isInfixOf` err,
+                    not ("cannot read" `isInfixOf` err) ->
+                      Pass
+                _ -> Fail (outcome floatingInput),
+            runTest "a store path that is not a derivation is refused, saying so, and is not evaluated as a file" $
+              case notDrv of
+                (ExitFailure _, "", err) | "which is not a derivation" `isInfixOf` err -> Pass
+                _ -> Fail (outcome notDrv),
+            runTest "a list, or a set that is not a derivation, is refused" $
+              case (aList, aSet) of
+                ((ExitFailure _, "", listErr), (ExitFailure _, "", setErr))
+                  | "result is not a derivation" `isInfixOf` listErr && "result is not a derivation" `isInfixOf` setErr -> Pass
+                _ -> Fail ("list: " <> outcome aList <> "; set: " <> outcome aSet)
+          ]
+    )
+
+-- ---------------------------------------------------------------------------
 -- Tests: trust
 -- ---------------------------------------------------------------------------
 
@@ -2892,6 +3128,7 @@ cliOperands name flagName = case name of
   Ref.DevelopCommand -> expression
   Ref.PrintDevEnvCommand -> expression
   Ref.TrustCommand -> expression
+  Ref.DerivationShowCommand -> expression
   Ref.PushCommand -> ["--cache", "https://cache.example.org", "hash-name"]
   Ref.StoreDeleteCommand -> ["hash-name"]
   Ref.StoreGcCommand -> []
@@ -2915,6 +3152,7 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.DevelopCommand, Cli.CmdDevelop {}) -> True
   (Ref.PrintDevEnvCommand, Cli.CmdPrintDevEnv {}) -> True
   (Ref.TrustCommand, Cli.CmdTrust {}) -> True
+  (Ref.DerivationShowCommand, Cli.CmdDerivationShow {}) -> True
   (Ref.PushCommand, Cli.CmdPush _) -> True
   (Ref.StoreDeleteCommand, Cli.CmdStoreDelete _) -> True
   (Ref.StoreGcCommand, Cli.CmdStoreGc _) -> True

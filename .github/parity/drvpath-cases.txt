@@ -16,6 +16,10 @@ tofile           import ./tofile.nix
 deepContext      import ./deep-context.nix
 fetchgit         import ./fetchgit.nix
 
+# A platform with a line break in it, which a .drv holds as it is, so the
+# path hashes those bytes.
+system-newline   derivation { name = "nl"; system = "x\ny"; builder = "/bin/sh"; }
+
 # nixpkgs imported from a store path: every path literal a derivation
 # names is inside the store, and is copied under its base name as any
 # other path is, the first stage of the bootstrap among them.

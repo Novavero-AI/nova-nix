@@ -1,3 +1,5 @@
+{-# LANGUAGE TupleSections #-}
+
 -- | Nix derivation representation and serialization.
 --
 -- == What is a derivation?
@@ -62,6 +64,7 @@ module Nix.Derivation
     toATerm,
     toATermForHash,
     fromATerm,
+    readStoredDerivation,
 
     -- * The .drv file
     drvExtension,
@@ -83,21 +86,27 @@ module Nix.Derivation
   )
 where
 
+import Control.Monad (unless, when)
+import qualified Data.Bifunctor as Bifunctor
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as LBS
+import Data.Foldable (for_)
 import Data.Function (on)
 import Data.List (sort, sortBy)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
-import Nix.Hash (makeOutputPath, makeTextPath, sha256Digest)
+import Nix.Derivation.StructuredAttrs (readStructuredAttrs, structuredAttrsKey)
+import Nix.ExperimentalFeature (caDerivationsFeature, dynamicDerivationsFeature, featureName, gitHashingFeature, impureDerivationsFeature, missingFeatureMessage)
+import Nix.Hash (FileIngestionMethod (NarIngestion), digestByLength, fileIngestionPrefix, makeOutputPath, makeTextPath, parseHashAlgo, sha256Digest)
 import Nix.Store.Path (StorePath)
 import qualified Nix.Store.Path as SP
 import qualified System.Info as SI
@@ -243,10 +252,8 @@ fixedOutput drv = case drvOutputs drv of
 fixedOutputName :: Text
 fixedOutputName = "out"
 
--- | What an impure derivation's output records as its hash, upstream's
--- @DerivationOutput::Impure@ in a @.drv@ (@parseDerivationOutput@ in
--- derivations.cc at 2.24.9, @parseOutput@ in derivation\/aterm.cc at
--- 2.36.0).
+-- | What the hash field of an impure derivation's output holds in a @.drv@:
+-- the output has no hash fixed beforehand, and says so with this word.
 impureOutputHash :: Text
 impureOutputHash = "impure"
 
@@ -283,7 +290,7 @@ toATermForHash maskOutputs inputSubst drv =
       <> ","
       <> atermInputSrcs (drvInputSrcs drv)
       <> ","
-      <> atermStringT (platformToText (drvPlatform drv))
+      <> atermUnquotedText (platformToText (drvPlatform drv))
       <> ","
       <> atermString (drvBuilder drv)
       <> ","
@@ -306,13 +313,13 @@ atermOutputsWith maskOutputs outs =
   where
     render out =
       "("
-        <> atermStringT (doName out)
+        <> atermUnquotedText (doName out)
         <> ","
-        <> atermStringT (if maskOutputs then "" else SP.storePathToText SP.defaultStoreDir (doPath out))
+        <> atermStorePathText (if maskOutputs then "" else SP.storePathToText SP.defaultStoreDir (doPath out))
         <> ","
-        <> atermStringT (doHashAlgo out)
+        <> atermUnquotedText (doHashAlgo out)
         <> ","
-        <> atermStringT (doHash out)
+        <> atermUnquotedText (doHash out)
         <> ")"
 
 -- | Input-derivations serializer for the modulo substitution: keys are the
@@ -329,7 +336,7 @@ atermInputDrvsSubst subs =
   let merged = Map.fromListWith Set.union [(key, Set.fromList outs) | (key, outs) <- subs]
    in atermList (map render (Map.toAscList merged))
   where
-    render (key, outs) = "(" <> atermStringT key <> "," <> atermList (map atermStringT (Set.toAscList outs)) <> ")"
+    render (key, outs) = "(" <> atermUnquotedText key <> "," <> atermList (map atermUnquotedText (Set.toAscList outs)) <> ")"
 
 -- | Sort and deduplicate output names (matches C++ @std::set<string>@).
 sortNubText :: [Text] -> [Text]
@@ -345,9 +352,9 @@ atermInputDrvs drvs =
 atermInputDrv :: (StorePath, [Text]) -> B.Builder
 atermInputDrv (sp, outs) =
   "("
-    <> atermStringT (SP.storePathToText SP.defaultStoreDir sp)
+    <> atermStorePathText (SP.storePathToText SP.defaultStoreDir sp)
     <> ","
-    <> atermList (map atermStringT (sortNubText outs))
+    <> atermList (map atermUnquotedText (sortNubText outs))
     <> ")"
 
 -- | Serialize input sources: @[path1,path2,...]@
@@ -355,7 +362,7 @@ atermInputDrv (sp, outs) =
 atermInputSrcs :: [StorePath] -> B.Builder
 atermInputSrcs srcs =
   let sorted = sortBy (compare `on` SP.storePathToText SP.defaultStoreDir) srcs
-   in atermList (map (atermStringT . SP.storePathToText SP.defaultStoreDir) sorted)
+   in atermList (map (atermStorePathText . SP.storePathToText SP.defaultStoreDir) sorted)
 
 -- | Bracketed, comma-separated section.
 atermList :: [B.Builder] -> B.Builder
@@ -383,10 +390,42 @@ atermEnvPair (key, val) =
 atermString :: ByteString -> B.Builder
 atermString s = "\"" <> escapeATermBytes s <> "\""
 
--- | ATerm string from Text (names, store paths, hex keys): UTF-8 bytes,
--- then the shared byte-level escaping.
+-- | ATerm string from Text, an environment variable's name or a store
+-- path where the store directory is spelled with backslashes
+-- ('StorePathSpelling'): UTF-8 bytes, then the shared byte-level escaping.
 atermStringT :: Text -> B.Builder
 atermStringT = atermString . TE.encodeUtf8
+
+-- | A string of a field written with no escape: the names of outputs and
+-- of the outputs taken of an input derivation, the platform, the hash
+-- algorithm and hash, and a store path except where the store directory is
+-- spelled with backslashes ('atermStorePathText').  Its bytes are written
+-- as they are.  The reader takes the platform, the names and a store path
+-- with no escape too, so a line break or a tab in the platform or in the
+-- name of an output taken of an input derivation is read back as written,
+-- while a quote or a backslash in either makes a file that is not read
+-- back, as the reader ends the string at the quote and refuses the
+-- backslash.  The hash fields are read as escaped strings, so a backslash
+-- in one is read as an escape.
+atermUnquotedText :: Text -> B.Builder
+atermUnquotedText text = "\"" <> B.byteString (TE.encodeUtf8 text) <> "\""
+
+-- | A store path as the format writes it ('StorePathSpelling').
+atermStorePathText :: Text -> B.Builder
+atermStorePathText = case storePathSpelling of
+  EscapedStorePaths -> atermStringT
+  RawStorePaths -> atermUnquotedText
+
+-- | How a derivation holds a store path: a store directory spelled with a
+-- backslash, as on Windows, makes the path an escaped string like any
+-- other, and everywhere else it is a string with no escape in it.
+data StorePathSpelling = RawStorePaths | EscapedStorePaths
+
+-- | The spelling this platform's store directory needs.
+storePathSpelling :: StorePathSpelling
+storePathSpelling = case SI.os of
+  "mingw32" -> EscapedStorePaths
+  _ -> RawStorePaths
 
 -- | Escape the five ATerm specials; all other bytes pass through verbatim.
 -- Scans for the next special with 'BC.break' so clean spans copy in bulk.
@@ -398,7 +437,6 @@ escapeATermBytes s =
         Just (c, remaining) ->
           B.byteString plain <> escapeOne c <> escapeATermBytes remaining
   where
-    atermSpecial c = c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t'
     escapeOne '\\' = "\\\\"
     escapeOne '"' = "\\\""
     escapeOne '\n' = "\\n"
@@ -406,6 +444,11 @@ escapeATermBytes s =
     escapeOne '\t' = "\\t"
     -- Unreachable: 'BC.break atermSpecial' only stops at the five specials.
     escapeOne c = B.charUtf8 c
+
+-- | Whether a character is written as an escape: the five the format
+-- escapes, which a string holds in no other form.
+atermSpecial :: Char -> Bool
+atermSpecial c = c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t'
 
 -- ---------------------------------------------------------------------------
 -- The .drv file
@@ -511,7 +554,18 @@ inputAddressed name inputHashes drv = do
 -- | Parser state: remaining input bytes.  The @.drv@ on disk is a byte
 -- string; only Text-shaped fields (names, paths, keys) decode, and only
 -- after unescaping.
-newtype Parser a = Parser {runParser :: ByteString -> Either Text (a, ByteString)}
+newtype Parser a = Parser {runParser :: ByteString -> Either ParseFailure (a, ByteString)}
+
+-- | Why a parse stopped.  Reading a derivation from a store path puts the
+-- path before a failure of the first kind and leaves a failure of the
+-- second as it is ('readStoredDerivation'), as upstream does.
+data ParseFailure
+  = -- | The bytes are not a derivation's ATerm, or break a rule of its
+    -- format, in the words that say where.
+    FormatFailure !Text
+  | -- | The bytes are a derivation upstream refuses for another reason,
+    -- or one nova-nix does not read, in the words that say why.
+    Refused !Text
 
 instance Functor Parser where
   fmap f (Parser p) = Parser $ \input -> case p input of
@@ -532,7 +586,15 @@ instance Monad Parser where
     Right (a, rest) -> runParser (f a) rest
 
 parserFail :: Text -> Parser a
-parserFail msg = Parser $ \_ -> Left msg
+parserFail = parserFailWith . malformed
+
+-- | A failure of the ATerm's format, in nova-nix's words.
+malformed :: Text -> ParseFailure
+malformed = FormatFailure . ("ATerm parse error: " <>)
+
+-- | Stop the parse for the reason given.
+parserFailWith :: ParseFailure -> Parser a
+parserFailWith failure = Parser $ \_ -> Left failure
 
 -- | Lossy decode for parse-error snippets only.
 snippet :: ByteString -> Text
@@ -543,18 +605,20 @@ pChar :: Char -> Parser ()
 pChar expected = Parser $ \input ->
   case BC.uncons input of
     Just (c, rest) | c == expected -> Right ((), rest)
-    Just (c, _) -> Left ("expected '" <> T.singleton expected <> "' but got '" <> T.singleton c <> "'")
-    Nothing -> Left ("expected '" <> T.singleton expected <> "' but got end of input")
+    Just (c, _) -> Left (malformed ("expected '" <> T.singleton expected <> "' but got '" <> T.singleton c <> "'"))
+    Nothing -> Left (malformed ("expected '" <> T.singleton expected <> "' but got end of input"))
 
 -- | Consume a specific string prefix.
 pString :: ByteString -> Parser ()
 pString prefix = Parser $ \input ->
   case BS.stripPrefix prefix input of
     Just rest -> Right ((), rest)
-    Nothing -> Left ("expected \"" <> snippet prefix <> "\" at: " <> snippet (BS.take 20 input))
+    Nothing -> Left (malformed ("expected \"" <> snippet prefix <> "\" at: " <> snippet (BS.take 20 input)))
 
 -- | Parse a quoted ATerm string with escape handling; the content is the
--- raw unescaped bytes.
+-- raw unescaped bytes.  The fields whose contents are arbitrary use this:
+-- the builder, its arguments, the environment, and an output's algorithm
+-- and hash.
 pQuotedString :: Parser ByteString
 pQuotedString = do
   pChar '"'
@@ -562,162 +626,320 @@ pQuotedString = do
   pChar '"'
   pure content
 
--- | Like 'pQuotedString' for Text-shaped fields (names, store paths, env
--- keys, platform): strict UTF-8 decode after unescaping, so invalid bytes
--- in a field nova-nix represents as Text are a parse error, never mojibake.
-pQuotedText :: Parser Text
-pQuotedText = do
-  content <- pQuotedString
-  case TE.decodeUtf8' content of
-    Right t -> pure t
-    Left _ -> parserFail ("invalid UTF-8 in ATerm string: " <> snippet (BS.take 40 content))
+-- | A string the format holds with no escape in it, for the fields of
+-- restricted alphabets: output names, store paths, the platform and the
+-- output names an input derivation takes.  An escape in one is a second
+-- encoding of one value, so it is refused.
+pUnquotedString :: Parser ByteString
+pUnquotedString = pChar '"' *> Parser unquoted
+  where
+    unquoted input = case BC.break (== '"') input of
+      (_, rest) | BS.null rest -> Left unterminatedString
+      (content, rest)
+        | BC.elem '\\' content -> Left (FormatFailure "unexpected escape sequence in unquoted string")
+        | otherwise -> Right (content, BS.drop 1 rest)
 
--- | Parse the contents of a quoted string (up to unescaped quote).
--- Scans to the next special byte with 'BC.break' so clean spans are
--- copied in bulk, accumulating reversed chunks (O(n) total).
+-- | Like 'pQuotedString' for Text-shaped fields (names, env keys,
+-- algorithm and hash): strict UTF-8 decode after unescaping, so invalid
+-- bytes in a field nova-nix represents as Text are a parse error, never
+-- mojibake.
+pQuotedText :: Parser Text
+pQuotedText = pQuotedString >>= decodedField
+
+-- | Like 'pUnquotedString' for Text-shaped fields, decoded as 'pQuotedText'
+-- decodes.
+pUnquotedText :: Parser Text
+pUnquotedText = pUnquotedString >>= decodedField
+
+-- | A field's bytes as Text.
+decodedField :: ByteString -> Parser Text
+decodedField content = case TE.decodeUtf8' content of
+  Right t -> pure t
+  Left _ -> parserFail ("invalid UTF-8 in ATerm string: " <> snippet (BS.take 40 content))
+
+-- | The text of a store path field, as the platform's store directory is
+-- spelled ('StorePathSpelling').
+pStorePathText :: Parser Text
+pStorePathText = case storePathSpelling of
+  EscapedStorePaths -> pQuotedText
+  RawStorePaths -> pUnquotedText
+
+-- | A store path as a derivation names it, in its canonical form, or
+-- refused in the words 'canonicalStorePath' gives.
+pStorePath :: Parser StorePath
+pStorePath = pStorePathText >>= either (parserFailWith . Refused) pure . canonicalStorePath
+
+-- | Parse the contents of a quoted string (up to unescaped quote).  Scans
+-- to the next character the format escapes with 'BC.break' so clean spans
+-- are copied in bulk, accumulating reversed chunks (O(n) total).  A quote
+-- ends the string, a backslash starts one of the escapes ('unescape'), and
+-- any other character that is escaped, a line break or a tab, is refused
+-- as it stands.
 pStringContent :: Parser ByteString
 pStringContent = Parser $ \input -> go input []
   where
     go remaining acc =
-      let (plain, rest) = BC.break (\c -> c == '"' || c == '\\') remaining
+      let (plain, rest) = BC.break atermSpecial remaining
        in case BC.uncons rest of
-            Nothing -> Left "unterminated string"
+            Nothing -> Left unterminatedString
             Just ('"', _) -> Right (BS.concat (reverse (plain : acc)), rest)
             Just ('\\', afterSlash) -> case BC.uncons afterSlash of
-              Nothing -> Left "unterminated escape"
-              Just ('\\', rest2) -> go rest2 ("\\" : plain : acc)
-              Just ('"', rest2) -> go rest2 ("\"" : plain : acc)
-              Just ('n', rest2) -> go rest2 ("\n" : plain : acc)
-              Just ('r', rest2) -> go rest2 ("\r" : plain : acc)
-              Just ('t', rest2) -> go rest2 ("\t" : plain : acc)
-              -- A non-standard escape keeps the byte and drops the
-              -- backslash, as upstream's .drv string parser does.
-              Just (c, rest2) -> go rest2 (BC.singleton c : plain : acc)
-            -- Unreachable: BC.break stops only at '"' or '\\'.
-            Just (c, _) -> Left ("pStringContent: impossible break byte '" <> T.singleton c <> "'")
+              Nothing -> Left unterminatedString
+              Just (letter, rest2) -> case unescape letter of
+                Just character -> go rest2 (BC.singleton character : plain : acc)
+                Nothing -> Left (FormatFailure ("unknown escape '\\" <> snippet (BC.singleton letter) <> "'"))
+            Just _ -> Left (FormatFailure "invalid character in string")
 
--- | Parse a comma-separated list enclosed in brackets: @[item,item,...]@
+-- | The character an escape's letter stands for: the inverse of what
+-- 'escapeATermBytes' writes.
+unescape :: Char -> Maybe Char
+unescape letter = case letter of
+  'n' -> Just '\n'
+  'r' -> Just '\r'
+  't' -> Just '\t'
+  '\\' -> Just '\\'
+  '"' -> Just '"'
+  _ -> Nothing
+
+-- | A string that does not end.
+unterminatedString :: ParseFailure
+unterminatedString = FormatFailure "unterminated string in derivation"
+
+-- | Parse a comma-separated list enclosed in brackets: @[item,item,...]@.
+-- An item that does not parse ends the parse with its own failure.
 pList :: Parser a -> Parser [a]
-pList pItem = do
-  pChar '['
-  items <- pSepBy pItem (pChar ',')
-  pChar ']'
-  pure items
+pList pItem = pFoldList () (\() -> (,()) <$> pItem)
 
--- | Parse zero or more items separated by a delimiter.
-pSepBy :: Parser a -> Parser () -> Parser [a]
-pSepBy pItem pSep = Parser $ \input ->
-  case runParser pItem input of
-    Left _ -> Right ([], input) -- empty list
-    Right (first, rest) -> goMore rest [first]
+-- | 'pList' whose item parser is given what the items before it left, and
+-- gives what the items after it are to see.
+pFoldList :: s -> (s -> Parser (a, s)) -> Parser [a]
+pFoldList start pItem = pChar '[' *> items <* pChar ']'
   where
-    goMore remaining acc =
-      case runParser pSep remaining of
-        Left _ -> Right (reverse acc, remaining)
-        Right ((), afterSep) ->
-          case runParser pItem afterSep of
-            Left err -> Left err
-            Right (item, rest2) -> goMore rest2 (item : acc)
+    items = Parser $ \input -> case BC.uncons input of
+      Just (']', _) -> Right ([], input)
+      _ -> more start input []
+    more state input acc = do
+      ((item, next), rest) <- runParser (pItem state) input
+      case BC.uncons rest of
+        Just (',', afterSep) -> more next afterSep (item : acc)
+        _ -> Right (reverse (item : acc), rest)
 
--- | Parse a single output tuple: @(name, path, hashAlgo, hash)@.
+-- | A list of entries @(key,value)@ whose keys ascend, as a derivation
+-- writes one: the format has one encoding of a map, so a key twice, or
+-- after a greater one, is refused, naming the key as the second argument
+-- does.  The check follows the entry's value, before its closing
+-- parenthesis.
+pOrderedMap :: (Ord k) => (k -> Text) -> Parser k -> (k -> Parser v) -> Parser [(k, v)]
+pOrderedMap describe pKey pValue = pFoldList Nothing $ \previous -> do
+  pChar '('
+  key <- pKey
+  pChar ','
+  value <- pValue key
+  checkAscending describe previous key
+  pChar ')'
+  pure ((key, value), Just key)
+
+-- | A list of items that ascend, as 'pOrderedMap' holds its keys to.  The
+-- check follows the item.
+pOrderedSet :: (Ord k) => (k -> Text) -> Parser k -> Parser [k]
+pOrderedSet describe pItem = pFoldList Nothing $ \previous -> do
+  key <- pItem
+  checkAscending describe previous key
+  pure (key, Just key)
+
+-- | Refuse a key that does not come after the one before it.
+checkAscending :: (Ord k) => (k -> Text) -> Maybe k -> k -> Parser ()
+checkAscending describe previous key = case (`compare` key) <$> previous of
+  Just EQ -> parserFailWith (FormatFailure ("duplicate " <> describe key))
+  Just GT -> parserFailWith (FormatFailure (describe key <> " does not appear in a sorted order"))
+  _ -> pure ()
+
+-- | Parse the fields of an output after its name: @path, hashAlgo, hash@.
 -- The output name is validated with the store-name rules at this parse
 -- boundary: it later becomes a filesystem component under the build
--- dir and an environment variable name, and a @.drv@ read from disk
--- is input, not trusted state.
-pOutput :: Parser DerivationOutput
-pOutput = do
-  pChar '('
-  name <- pQuotedText
-  pChar ','
-  pathStr <- pQuotedText
+-- dir and an environment variable name, and a @.drv@ from disk is input,
+-- not trusted state.  The rest of the tuple is read as upstream reads an
+-- output ('outputOf').
+pOutput :: Text -> Parser DerivationOutput
+pOutput name = do
+  pathStr <- pStorePathText
   pChar ','
   hashAlgo <- pQuotedText
   pChar ','
   hashVal <- pQuotedText
-  pChar ')'
   case SP.checkStorePathName name of
     Left err -> parserFail ("invalid output name: " <> SP.storePathNameErrorText err)
-    Right () -> case parseStorePathFromATerm pathStr of
-      Just sp -> pure (DerivationOutput name sp hashAlgo hashVal)
-      Nothing -> parserFail ("invalid output store path: " <> pathStr)
+    Right () -> either parserFailWith pure (outputOf name pathStr hashAlgo hashVal)
 
--- | Parse a store path from an ATerm string.
--- Tries defaultStoreDir first, then Windows store dir.
-parseStorePathFromATerm :: Text -> Maybe StorePath
-parseStorePathFromATerm pathStr =
-  case SP.parseStorePath SP.defaultStoreDir pathStr of
-    Just sp -> Just sp
-    Nothing -> SP.parseStorePath (SP.StoreDir "C:\\nix\\store") pathStr
+-- | An output from its four fields, with upstream's checks in upstream's
+-- order.  An algorithm field names a method by a prefix, @r:@ for a NAR
+-- hash, and @git:@ and @text:@ for methods that need an experimental
+-- feature; a name that is no algorithm is refused.  With an algorithm, a
+-- hash of @impure@ marks an impure output and no hash a floating
+-- content-addressed one, which need features too, and any other hash
+-- fixes the output: its path must be a store path and its hash a digest of
+-- the algorithm's size in one of the spellings a hash takes without a
+-- prefix, each refused in the words upstream refuses it with.  With no
+-- algorithm, a hash is a format error, and the output is input-addressed.
+-- nova-nix implements none of the experimental features, so each refusal
+-- is upstream's with the feature off.  Two things upstream reads are not:
+-- an output with no path, which is one whose path is yet to be known, is
+-- refused as such, and a fixed output's path is not compared with the path
+-- its content address makes, which upstream refuses a derivation for when
+-- they differ, since the name that path is made with is not known to a
+-- parse of the file alone.
+outputOf :: Text -> Text -> Text -> Text -> Either ParseFailure DerivationOutput
+outputOf name pathStr algoField hashVal
+  | T.null algoField = case (hashVal, T.null pathStr) of
+      ("", True) -> Left (Refused ("output '" <> name <> "' is deferred, which is to say it has no path until it is built, and nova-nix does not read a derivation with one"))
+      ("", False) -> (\sp -> DerivationOutput name sp "" "") <$> storePath
+      _ -> Left (FormatFailure "hash specified without hash algorithm")
+  | T.isPrefixOf gitMethodPrefix algoField = Left (Refused (missingFeatureMessage (featureName gitHashingFeature) Nothing))
+  | T.isPrefixOf textMethodPrefix algoField = Left (Refused (missingFeatureMessage (featureName dynamicDerivationsFeature) (Just "text-hashed derivation output")))
+  | Left err <- parseHashAlgo algo = Left (Refused err)
+  | hashVal == impureOutputHash = Left (Refused (missingFeatureMessage (featureName impureDerivationsFeature) Nothing))
+  | T.null hashVal = Left (Refused (missingFeatureMessage (featureName caDerivationsFeature) Nothing))
+  | otherwise = do
+      sp <- storePath
+      _ <- Bifunctor.first Refused (digestByLength algo hashVal)
+      pure (DerivationOutput name sp algoField hashVal)
+  where
+    algo = fromMaybe algoField (T.stripPrefix (fileIngestionPrefix NarIngestion) algoField)
+    storePath = Bifunctor.first Refused (canonicalStorePath pathStr)
 
--- | Parse an input derivation tuple: @(drvPath, [outName1, outName2])@.
-pInputDrv :: Parser (StorePath, [Text])
-pInputDrv = do
-  pChar '('
-  pathStr <- pQuotedText
-  pChar ','
-  outs <- pList pQuotedText
-  pChar ')'
-  case parseStorePathFromATerm pathStr of
-    Just sp -> pure (sp, outs)
-    Nothing -> parserFail ("invalid input drv store path: " <> pathStr)
+-- | The prefixes of the algorithm field that name the Git and the text
+-- methods of hashing an output.
+gitMethodPrefix, textMethodPrefix :: Text
+gitMethodPrefix = "git:"
+textMethodPrefix = "text:"
 
--- | Parse an input source (quoted store path string).
-pInputSrc :: Parser StorePath
-pInputSrc = do
-  pathStr <- pQuotedText
-  case parseStorePathFromATerm pathStr of
-    Just sp -> pure sp
-    Nothing -> parserFail ("invalid input src store path: " <> pathStr)
+-- | The store directories a derivation's paths are written under: the
+-- default one, and the Windows one.
+aTermStoreDirs :: [Text]
+aTermStoreDirs = [SP.defaultStoreDirText, "C:\\nix\\store"]
 
--- | Parse an environment pair: @(key, value)@.  The key is an attr name
--- (Text); the value keeps its raw bytes.
-pEnvPair :: Parser (Text, ByteString)
-pEnvPair = do
-  pChar '('
-  key <- pQuotedText
-  pChar ','
-  val <- pQuotedString
-  pChar ')'
-  pure (key, val)
+-- | A store path as a derivation names it, or the words upstream refuses
+-- it with: a path that is not under a store directory is not in the Nix
+-- store, and what follows the directory is a base name, refused as
+-- 'SP.storePathFromBaseName' refuses one.  Either separator may follow the
+-- directory, as 'SP.parseStorePath' accepts them.
+canonicalStorePath :: Text -> Either Text StorePath
+canonicalStorePath pathStr =
+  case [base | dir <- aTermStoreDirs, sep <- ["/", "\\"], Just base <- [T.stripPrefix (dir <> sep) pathStr]] of
+    base : _ -> SP.storePathFromBaseName base
+    [] -> Left ("path '" <> pathStr <> "' is not in the Nix store")
+
+-- | Parse an input derivation's output names: a set of names written
+-- without escapes, in order.  An entry that names none cannot be told from
+-- no entry, so it is refused.
+pInputDrvOutputs :: StorePath -> Parser [Text]
+pInputDrvOutputs drvPath = do
+  outs <- pOrderedSet (\name -> "set item '" <> name <> "'") pUnquotedText
+  when (null outs) (parserFailWith (FormatFailure ("inputDrvs entry for '" <> SP.storePathToText SP.defaultStoreDir drvPath <> "' specifies no outputs")))
+  pure outs
+
+-- | Parse an input derivation's path, which names a derivation.
+pInputDrvPath :: Parser StorePath
+pInputDrvPath = do
+  sp <- pStorePath
+  unless (drvExtension `T.isSuffixOf` SP.spName sp) (parserFailWith (FormatFailure ("store path '" <> SP.storePathBasename sp <> "' is not a valid derivation path")))
+  pure sp
 
 -- | Parse a full derivation from its ATerm bytes.
 -- Format: @Derive([outputs],[inputDrvs],[inputSrcs],platform,builder,[args],[env])@
 --
 -- Total function: returns @Left@ on any malformed input.
 fromATerm :: ByteString -> Either Text Derivation
-fromATerm input = case runParser pDerivation input of
-  Left err -> Left ("ATerm parse error: " <> err)
+fromATerm = Bifunctor.first failureText . parseATerm Nothing
+
+-- | The derivation in the file of a store path, as upstream reads it: a
+-- failure of the ATerm's format is reported with the path before it, an
+-- empty file as that and a hint at the disk, and a derivation refused for
+-- any other reason in the words it is refused with, as 'fromATerm'
+-- reports it.
+readStoredDerivation :: StorePath -> ByteString -> Either Text Derivation
+readStoredDerivation sp bytes
+  | BS.null bytes = Left (atPath "file is empty (possible filesystem corruption)")
+  | otherwise = Bifunctor.first storedFailureText (parseATerm (Just derivationName) bytes)
+  where
+    derivationName = fromMaybe (SP.spName sp) (T.stripSuffix drvExtension (SP.spName sp))
+    storedFailureText (FormatFailure err) = atPath err
+    storedFailureText refusal = failureText refusal
+    atPath err = "error parsing derivation '" <> SP.storePathToText SP.defaultStoreDir sp <> "': " <> err
+
+-- | The words of a failure, with no path.
+failureText :: ParseFailure -> Text
+failureText (FormatFailure err) = err
+failureText (Refused refusal) = refusal
+
+-- | The parse of a derivation's ATerm, with why it failed.  The derivation's
+-- name is the one the caller knows, if it does.
+parseATerm :: Maybe Text -> ByteString -> Either ParseFailure Derivation
+parseATerm derivationName input = case runParser (pDerivation derivationName) input of
+  Left failure -> Left failure
   Right (drv, remaining)
     | BS.null remaining -> Right drv
-    | otherwise -> Left ("ATerm parse error: unexpected trailing: " <> snippet (BS.take 40 remaining))
+    | otherwise -> Left (malformed ("unexpected trailing: " <> snippet (BS.take 40 remaining)))
 
-pDerivation :: Parser Derivation
-pDerivation = do
-  pString "Derive("
-  outputs <- pList pOutput
+-- | What follows the @D@ that opens the ATerm of a derivation in the
+-- traditional format, and in the format that names a version.
+traditionalRest, versionedRest :: ByteString
+traditionalRest = "erive("
+versionedRest = "rvWithVersion("
+
+-- | The one version the format that names a version has.
+dynamicVersion :: ByteString
+dynamicVersion = "xp-dyn-drv"
+
+-- | The start of a derivation's ATerm.  The traditional format opens with
+-- @Derive(@.  The other names a version of the format: the dynamic
+-- derivations one, which needs a feature nova-nix does not implement, or
+-- one that is not known.  The reason the feature is needed names the
+-- derivation when its name is known.  A @D@ followed by neither an @e@
+-- nor an @r@ is no derivation at all, which is refused in words that name
+-- no path, as a failure of the format is not.
+pATermStart :: Maybe Text -> Parser ()
+pATermStart derivationName = do
+  pChar 'D'
+  Parser $ \afterD -> case BC.uncons afterD of
+    Just ('e', _) -> runParser (pString traditionalRest) afterD
+    Just ('r', _) -> runParser (pString versionedRest *> (pQuotedString >>= refuseVersion)) afterD
+    _ -> Left (Refused "derivation does not start with 'Derive' or 'DrvWithVersion'")
+  where
+    refuseVersion version
+      | version == dynamicVersion = parserFailWith (Refused (missingFeatureMessage (featureName dynamicDerivationsFeature) (Just reason)))
+      | otherwise = parserFailWith (FormatFailure ("unknown derivation ATerm format version '" <> snippet version <> "'"))
+    reason = maybe "" (\known -> "derivation '" <> known <> "', ") derivationName <> "ATerm format version '" <> snippet dynamicVersion <> "'"
+
+pDerivation :: Maybe Text -> Parser Derivation
+pDerivation derivationName = do
+  pATermStart derivationName
+  outputs <- pOrderedMap (\name -> "output name '" <> name <> "'") pUnquotedText pOutput
   pChar ','
-  inputDrvsList <- pList pInputDrv
+  inputDrvs <- pOrderedMap (\sp -> "input derivation '" <> printed sp <> "'") pInputDrvPath pInputDrvOutputs
   pChar ','
-  inputSrcs <- pList pInputSrc
+  inputSrcs <- pOrderedSet (\sp -> "store path '" <> printed sp <> "'") pStorePath
   pChar ','
-  platformStr <- pQuotedText
+  platformStr <- pUnquotedText
   pChar ','
   builder <- pQuotedString
   pChar ','
   args <- pList pQuotedString
   pChar ','
-  envPairs <- pList pEnvPair
+  envPairs <- pOrderedMap (\key -> "environment variable '" <> key <> "'") pQuotedText (const pQuotedString)
+  let env = Map.fromList envPairs
+  for_ (Map.lookup structuredAttrsKey env) $ \encoded ->
+    either (parserFailWith . Refused) (const (pure ())) (readStructuredAttrs encoded)
   pChar ')'
-  let inputDrvs = Map.fromListWith (++) inputDrvsList
-      env = Map.fromList envPairs
-      platform = textToPlatform platformStr
   pure
     Derivation
-      { drvOutputs = outputs,
-        drvInputDrvs = inputDrvs,
+      { drvOutputs = map snd outputs,
+        drvInputDrvs = Map.fromList inputDrvs,
         drvInputSrcs = inputSrcs,
-        drvPlatform = platform,
+        drvPlatform = textToPlatform platformStr,
         drvBuilder = builder,
         drvArgs = args,
         drvEnv = env
       }
+  where
+    printed = SP.storePathToText SP.defaultStoreDir

@@ -1,0 +1,48 @@
+# Cases for derivation-show-cases.sh: a label, any flags the case takes
+# (--impure for both evaluators, or --refused, which expects both to fail in
+# the same words), then an expression for a derivation.  `pkgs` is the pinned
+# nixpkgs for x86_64-linux with no user config or overlays, and a relative
+# path resolves against this directory.
+#
+# Each case is printed twice by each evaluator, once as the derivation alone
+# on one line and once with --recursive and --pretty, so that between them
+# every scope and layout is compared.  A case earns its place by reaching
+# JSON that no other does.
+
+# Two outputs, an argument and an environment value that needs escaping, and
+# an environment value in UTF-8 beyond ASCII and in the control range.
+multi-output   derivation { name = "multi"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo \"hi\" > $out" ]; outputs = [ "out" "dev" ]; note = "tab\there \"quoted\" back\\slash\nnewline"; wide = builtins.fromJSON ''"caf\u00e9 \u20ac \u0001 \u007f \ud83d\ude00"''; }
+
+# Fixed outputs of a flat file and of a tree.
+fixed-flat     derivation { name = "flat"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "true" ]; outputHashMode = "flat"; outputHashAlgo = "sha256"; outputHash = "894517c9163c896ec31a2adbd33c0681fd5f45b2c0ef08a64c92a03fb97f390f"; }
+fixed-nar      derivation { name = "nar"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "true" ]; outputHashMode = "recursive"; outputHashAlgo = "sha512"; outputHash = "sha512-pKvURIxJVi2CgRXROh/M6pJ/UrTVRZKX+LQ+QtqJI4vBNibkPcs43bCCSIkn7JBPtCBXRDmD6IWFF51QVRr+Yg=="; }
+
+# Structured attributes: the __json entry leaves the environment and
+# becomes an object.
+structured     derivation { name = "structured"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "true" ]; __structuredAttrs = true; outputs = [ "out" "dev" ]; flag = false; ratio = 1.5; list = [ 1 "two" null [ ] ]; nested = { b = true; a = [ ]; }; }
+
+# An input derivation taken from at several outputs, and an input source
+# written by evaluation.
+input-drvs     let dep = derivation { name = "dep"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "true" ]; outputs = [ "out" "dev" "doc" ]; }; in derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ${dep.doc} ${dep.out} ${dep.dev} ${builtins.toFile "note.txt" "hello"}" ]; }
+
+# A derivation's drvPath as a source: the shallow one, a plain source that
+# is a .drv, whose own inputs --recursive reaches only through it, and the
+# deep one, whose context also adds the .drv's whole closure as sources and
+# as input derivations.
+drv-source     let inner = derivation { name = "inner"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "true" ]; }; dep = derivation { name = "dep"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ${inner}" ]; }; in derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "true" ]; recipe = builtins.unsafeDiscardOutputDependency dep.drvPath; }
+drv-deep       let inner = derivation { name = "inner"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "true" ]; outputs = [ "out" "dev" ]; }; dep = derivation { name = "dep"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ${inner.dev}" ]; }; in derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "true" ]; recipe = dep.drvPath; }
+
+# A derivation that reaches another only through the text of a source it
+# reads: the source holds the other's .drv path with only its output
+# dependency discarded, so the source still references the .drv, the recipe
+# has no input derivation for it, and --recursive follows the source's
+# references to it.
+source-text    let dep = derivation { name = "dep"; system = "x86_64-linux"; builder = "/bin/sh"; }; note = builtins.toFile "note" (builtins.unsafeDiscardOutputDependency dep.drvPath); in derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ note ]; }
+
+# A real package and its whole bootstrap.  Importing nixpkgs reads the search
+# path, which evaluation refuses unless it is impure.
+hello          --impure  pkgs.hello
+
+# Evaluation is pure unless --impure says otherwise, so the same expression
+# without the flag is refused by both, in the same words.
+pure-default   --refused  pkgs.hello

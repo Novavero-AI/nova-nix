@@ -1472,6 +1472,18 @@ testPathInfo = do
                 not valid ->
                   Pass
             other -> Fail ("expected the refusal, got: " <> T.pack (show (other, valid))),
+      runTestM "a derivation already registered is not read again, as upstream reads only the derivations it adds" $ do
+        let drvPath = at "y" "again.drv"
+            out = at "z" "again-out"
+        inFreshStore $ \db -> do
+          writeDerivation drvPath [("out", out)]
+          registerPath db (registration drvPath [])
+          BS.writeFile (storePathToFilePath dir drvPath) "not a derivation"
+          outcome <- try (registerPath db (registration drvPath []) {prUltimate = Ultimate})
+          derivers <- queryValidDerivers db out
+          pure $ case outcome of
+            Right () | derivers == [pathText drvPath] -> Pass
+            other -> Fail ("expected the registration to go through and keep the outputs, got: " <> T.pack (show (other :: Either IOException (), derivers))),
       runTestM "a hash part finds the valid path it begins, and only that one" $ do
         let found = at "r" "found"
             later = at "s" "later"
@@ -2911,6 +2923,18 @@ testStoreOpsIO = do
                   `andThen` assertEqual "references" [Set.empty, Set.singleton (inStore src), Set.fromList [inStore src, inStore note]] references
                   `andThen` assertEqual "order" (map inStore [src, note, drv]) landed
             (sources, trees, derivations, _) -> pure (Fail ("expected one source, one tree and one derivation, got: " <> T.pack (show (sources, trees, derivations)))),
+        -- A derivation that reads sorts before the one that does not, so a
+        -- write that went in the order of the keys would land the first.
+        runTestM "an add with a derivation that does not read is refused as an unreadable .drv is, and writes nothing" $ do
+          fresh
+          let readable = StorePath (T.replicate 32 "a") "readable.drv"
+              broken = StorePath (T.replicate 32 "b") "broken.drv"
+              recipes = noObjects {eoDerivations = Map.fromList [(storePathToText defaultStoreDir readable, toATerm simpleTestDrv), (storePathToText defaultStoreDir broken, "not a derivation")]}
+          added <- withLocalStore testLogger config (`soAddEvalObjects` recipes)
+          written <- traverse (Dir.doesPathExist . storePathToFilePath storeDir) [readable, broken]
+          pure $
+            assertEqual "added" (Left ("error parsing derivation '" <> storePathToText defaultStoreDir broken <> "': ATerm parse error: expected 'D' but got 'n'")) added
+              `andThen` assertEqual "written" [False, False] written,
         runTestM "an add, a build or a check in a store upstream's database manages is refused before the store is opened" $ do
           fresh
           let planted = StoreDir (root </> "nix" </> "store")

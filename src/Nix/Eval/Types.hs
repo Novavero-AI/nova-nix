@@ -184,7 +184,7 @@ import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolIntern, symbolText)
 import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
 import Nix.Fetch.Archive (FetchFailure)
 import Nix.Parser (ParsedSource)
-import Nix.Store.Path (BadStorePath, StorePath, badStorePathText)
+import Nix.Store.Path (BadStorePath, StorePath, badStorePathText, defaultStoreDir, storePathToText)
 import Nix.Store.Path.Internal (StorePath (StorePath))
 
 -- ---------------------------------------------------------------------------
@@ -1704,22 +1704,26 @@ class (MonadCData m) => MonadEval m where
   -- dependency-aware build.  A no-op in pure evaluators.
   recordDrvAterm :: Text -> ByteString -> m ()
 
-  -- | Read and parse a derivation from its @.drv@ in the store, or 'Nothing'
-  -- if it is absent or unreadable.  Used to resolve an input derivation's
-  -- modulo hash on a cache miss - a cross-session reference, or a path
-  -- fabricated by @builtins.appendContext@ - where the referenced derivation
-  -- was not evaluated this session.  Reading the store is an effect, so this
-  -- is an IO-evaluator capability: pure evaluators return 'Nothing', which
-  -- makes hashing a dependent derivation something only the IO evaluator can do.
-  readStoreDerivation :: StorePath -> m (Maybe Derivation)
+  -- | Read and parse a derivation from its @.drv@ in the store: 'Nothing'
+  -- if the file is absent or unreadable, and 'Left' with the parser's
+  -- refusal if it holds what is not a derivation nova-nix reads.  Used to
+  -- resolve an input derivation's modulo hash on a cache miss - a
+  -- cross-session reference, or a path fabricated by @builtins.appendContext@
+  -- - where the referenced derivation was not evaluated this session.
+  -- Reading the store is an effect, so this is an IO-evaluator capability:
+  -- pure evaluators return 'Nothing', which makes hashing a dependent
+  -- derivation something only the IO evaluator can do.
+  readStoreDerivation :: StorePath -> m (Maybe (Either Text Derivation))
 
   -- | Look up a derivation evaluated earlier THIS session by its @.drv@ store
-  -- path, or 'Nothing' if it was not.  The IO evaluator reads the ATerm it
-  -- recorded bottom-up ('recordDrvAterm'); pure evaluators return 'Nothing'.
-  -- Used to recover a referenced derivation's output names for an all-outputs
-  -- (DrvDeep) context reference without a disk read - the in-session @.drv@ is
-  -- not on disk during evaluation.
-  lookupSessionDrv :: Text -> m (Maybe Derivation)
+  -- path, or 'Nothing' if it was not, with the failure of reading the ATerm
+  -- recorded for it, as a store's file of the path is read
+  -- ('Nix.Derivation.readStoredDerivation').  The IO evaluator reads the
+  -- ATerm it recorded bottom-up ('recordDrvAterm'); pure evaluators return
+  -- 'Nothing'.  Used to recover a referenced derivation's output names for
+  -- an all-outputs (DrvDeep) context reference without a disk read - the
+  -- in-session @.drv@ is not on disk during evaluation.
+  lookupSessionDrv :: StorePath -> m (Maybe (Either Text Derivation))
 
   -- | The references recorded for a store path: those this session
   -- recorded when it wrote the path (a @builtins.toFile@'s text with
@@ -1727,6 +1731,13 @@ class (MonadCData m) => MonadEval m where
   -- none for a path the store does not hold, and the store's failure when
   -- it cannot answer.  Pure evaluators know none.
   storeReferences :: StorePath -> m (Either Text (Set StorePath))
+
+  -- | Whether a @.drv@ path is valid, as upstream's closure of it takes
+  -- validity: this evaluation recorded the derivation, as upstream's has
+  -- added it to the store by the time anything asks, or the store holds
+  -- it.  Pure evaluators hold no store and record no derivation, so they
+  -- cannot say, and refuse.
+  drvPathValid :: StorePath -> m Bool
 
   -- | Realise a string's context before a path reader reads the path it
   -- spells, as upstream's @EvalState::realiseContext@ does: every path it
@@ -1934,6 +1945,12 @@ instance MonadEval PureEval where
   -- output names are never recoverable here either.
   lookupSessionDrv _ = pure Nothing
   storeReferences _ = pure (Right Set.empty)
+  drvPathValid sp =
+    throwEvalError
+      ( "derivation: cannot check "
+          <> storePathToText defaultStoreDir sp
+          <> " - pure evaluation has no store to say whether it is valid (all-outputs references need the IO evaluator)"
+      )
   realiseContext _ = pure (Right ())
 
   -- Pure eval cannot read files: a path coerces to itself (no store copy);

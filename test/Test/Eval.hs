@@ -199,7 +199,7 @@ import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), allOutputsClosure, attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitRemote, gitUrlAttribute, listedBuiltins, mkStr, readThunkValue, runPureEval, sessionNames, typeName, unrestrictedPolicy)
+import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, closureDerivations, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitRemote, gitUrlAttribute, listedBuiltins, mkStr, readThunkValue, runPureEval, sessionNames, typeName, unrestrictedPolicy)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..), envSiteName, setSiteName)
 import Nix.Eval.AttrPath (parseAttrPath, selectAttrPath)
 import Nix.Eval.AutoCall (autoCallFunction)
@@ -10237,6 +10237,17 @@ testRealiseContextIO = do
         pure $ case (computed, written) of
           (Right answer, Right expected) | answer == expected, not computingMade, writtenThere -> Pass
           other -> Fail ("expected the read-write answer and no store, got: " <> T.pack (show (other, computingMade, writtenThere)))
+      -- Store derivations the store holds that cannot be read: one whose
+      -- output has a hash and no algorithm, which breaks the format, and
+      -- one whose output is content-addressed with no fixed hash, which
+      -- needs ca-derivations.
+      brokenFormatName, floatingName :: FilePath
+      brokenFormatName = "1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r6s-parity-import-format.drv"
+      floatingName = "0a1b2c3d4f5g6h7i8j9k0l1m2n3p4q5r-parity-import-floating.drv"
+      brokenFormatPath = "/nix/store/" <> T.pack brokenFormatName
+      floatingPath = "/nix/store/" <> T.pack floatingName
+      derivationWithOutput fields = "Derive([(\"out\"," <> fields <> ")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"out\",\"\")])"
+      importFailure = either (Left . failureMessage) (const (Right ()))
       refusingImports = unrestrictedPolicy {epImportFromDerivation = RefuseImportFromDerivation}
       refusedImport failure =
         "cannot build '/nix/store/" `T.isPrefixOf` failureMessage failure
@@ -10289,6 +10300,8 @@ testRealiseContextIO = do
   BS.writeFile (unStoreDir storeDir </> "9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a") "/nix/store/li68qbzidyw6n6dmrmv2w5c57507x55g-parity-read-b"
   BS.writeFile (unStoreDir storeDir </> "n677c6psmszwxdlw1b657jkc5gfykrry-parity-read-plain") "plain text"
   BS.writeFile (unStoreDir storeDir </> "4s9wp5x2a9n3cb873zpagl1vnlgphgsw-parity-import-drv.drv") "Derive([(\"dev\",\"/nix/store/cbqixlsh7l2zwy39bsbqbz6fk0b8kvbp-parity-import-drv-dev\",\"\",\"\"),(\"out\",\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"builder\",\"/bin/sh\"),(\"dev\",\"/nix/store/cbqixlsh7l2zwy39bsbqbz6fk0b8kvbp-parity-import-drv-dev\"),(\"name\",\"parity-import-drv\"),(\"out\",\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\"),(\"outputs\",\"out dev\"),(\"system\",\"x86_64-linux\")])"
+  BS.writeFile (unStoreDir storeDir </> brokenFormatName) (derivationWithOutput "\"/nix/store/jg3gjcabb9fhk9vlla70f946y4q8rn47-parity-import-drv\",\"\",\"abc\"")
+  BS.writeFile (unStoreDir storeDir </> floatingName) (derivationWithOutput "\"\",\"sha512\",\"\"")
   BL.writeFile tarball . GZip.compress . Tar.write
     =<< either (ioError . userError) (\path -> pure [TarEntry.fileEntry path "{ v = \"from a tarball\"; }\n"]) (TarEntry.toTarPath False "top/default.nix")
   BS.writeFile fetchedFile "fetched bytes\n"
@@ -10363,6 +10376,25 @@ testRealiseContextIO = do
             pure $ case answer of
               Right value | value == mkStr "dev" -> Pass
               other -> Fail ("expected the first output, got: " <> T.pack (show other)),
+          -- A derivation the store holds is read as any is: the failure of
+          -- its format has its path before it, and a refusal for what needs
+          -- an experimental feature has nothing before it.
+          runTestM "import of a derivation that breaks the format of one names the file before the reason" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            answer <- evalWith (readOnlyOver ops) ("import " <> brokenFormatPath)
+            pure $
+              assertEqual
+                "refusal"
+                (Left ("error parsing derivation '" <> brokenFormatPath <> "': hash specified without hash algorithm"))
+                (importFailure answer),
+          runTestM "import of a derivation that needs an experimental feature that is off is refused for the feature, with no file before it" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            answer <- evalWith (readOnlyOver ops) ("import " <> floatingPath)
+            pure $
+              assertEqual
+                "refusal"
+                (Left "experimental Nix feature 'ca-derivations' is disabled; add '--extra-experimental-features ca-derivations' to enable it")
+                (importFailure answer),
           runTestM "a string read from the store whose references the store answers with a failure carries none" $ do
             (ops, _) <- fakeRealiseStore (const True) Nothing
             let failing = ops {soQueries = (soQueries ops) {sqReferences = \_ -> pure (Left "the store cannot answer")}}
@@ -11191,7 +11223,20 @@ testAllOutputsClosure = do
       -- Upstream's walk of a closure fails where the store cannot give a
       -- path's references, and does not take them as none.
       runTest "a source whose references the store cannot give fails the walk with the store's failure" $
-        assertEqual "failure" (Left "the store cannot answer") (closureOf [unreadable])
+        assertEqual "failure" (Left "the store cannot answer") (closureOf [unreadable]),
+      runTest "the derivation of each .drv the closure reaches is given by its path, and none for a source" $
+        assertEqual
+          "derivations"
+          (Right (Map.fromList [(top, derivation [dep] [note, source]), (dep, derivation [] []), (recipe, derivation [deep] []), (deep, derivation [] [])]))
+          (derivationsOf [top]),
+      -- Each .drv is read as the walk reaches it and a failure is raised
+      -- once the walk is done, for the first .drv by base name, as
+      -- upstream reads them after its walk.
+      runTest "a .drv that cannot be read fails the closure after the walk, the first by base name of those that cannot" $
+        assertEqual "walked second, reported first" (Left "the first cannot be read") (closureWithUnreadable [secondUnreadable, firstUnreadable])
+          `andThen` assertEqual "walked first, reported second" (Left "the first cannot be read") (closureWithUnreadable [firstUnreadable, secondUnreadable]),
+      runTest "a .drv that is not valid is refused as the walk reaches it, before a .drv that cannot be read is reported" $
+        assertEqual "invalid" (Left ("path '" <> storePathToText defaultStoreDir invalid <> "' is not valid")) (closureWithUnreadable [firstUnreadable, invalid])
     ]
   where
     top = StorePath (T.replicate 32 "a") "top.drv"
@@ -11223,7 +11268,20 @@ testAllOutputsClosure = do
       (stubEnv held)
         { seReferences = Map.fromList [(note, Right (Set.singleton recipe)), (loop, Right (Set.fromList [loop, source])), (unreadable, Left "the store cannot answer")]
         }
-    closureOf = runStubStoreEvalWith store . allOutputsClosure
+    closureOf = runStubStoreEvalWith store . fmap fst . closureDerivations (storePathToText defaultStoreDir)
+    derivationsOf = runStubStoreEvalWith store . fmap snd . closureDerivations (storePathToText defaultStoreDir)
+    firstUnreadable = StorePath (T.replicate 32 "j") "first.drv"
+    secondUnreadable = StorePath (T.replicate 32 "k") "second.drv"
+    invalid = StorePath (T.replicate 32 "l") "invalid.drv"
+    withUnreadable =
+      (stubEnv Map.empty)
+        { seUnreadable =
+            Map.fromList
+              [ (storePathToText defaultStoreDir firstUnreadable, "the first cannot be read"),
+                (storePathToText defaultStoreDir secondUnreadable, "the second cannot be read")
+              ]
+        }
+    closureWithUnreadable = runStubStoreEvalWith withUnreadable . fmap fst . closureDerivations (storePathToText defaultStoreDir)
 
 -- | A derivation attribute carrying another's drvPath brings that .drv's
 -- whole closure into inputSrcs and inputDrvs, as upstream's
@@ -12472,7 +12530,10 @@ data StubEnv = StubEnv
     -- | What 'storeReferences' answers: the references the store records
     -- for a path, or the failure it answers with.  A path it does not list
     -- has none.
-    seReferences :: !(Map.Map StorePath (Either Text (Set.Set StorePath)))
+    seReferences :: !(Map.Map StorePath (Either Text (Set.Set StorePath))),
+    -- | Derivations the store holds as valid and whose reading fails, by
+    -- canonical @.drv@ path, with the failure.
+    seUnreadable :: !(Map.Map Text Text)
   }
 
 -- | A stub store holding nothing but the given derivations, at the
@@ -12487,7 +12548,8 @@ stubEnv drvs =
       seDirEntries = Map.empty,
       seLinks = Map.empty,
       seFileTypes = Map.empty,
-      seReferences = Map.empty
+      seReferences = Map.empty,
+      seUnreadable = Map.empty
     }
 
 -- | Run a stub evaluation as a value, as 'runPureEval' runs a pure one.
@@ -12580,9 +12642,14 @@ instance MonadEval StubStoreEval where
   lookupDrvHash _ = pure Nothing
   cacheDrvHash _ _ = pure ()
   recordDrvAterm _ _ = pure ()
-  readStoreDerivation sp = stubAnswer (Map.lookup (storePathToText defaultStoreDir sp) . seDrvs)
+  readStoreDerivation sp = stubAnswer $ \env ->
+    let key = storePathToText defaultStoreDir sp
+     in maybe (Right <$> Map.lookup key (seDrvs env)) (Just . Left) (Map.lookup key (seUnreadable env))
   lookupSessionDrv _ = pure Nothing
   storeReferences sp = stubAnswer (Map.findWithDefault (Right Set.empty) sp . seReferences)
+  drvPathValid sp = stubAnswer $ \env ->
+    let key = storePathToText defaultStoreDir sp
+     in Map.member key (seDrvs env) || Map.member key (seUnreadable env)
   realiseContext _ = pure (Right ())
   storeSourcePath = pure
   evalPolicy = pure unrestrictedPolicy

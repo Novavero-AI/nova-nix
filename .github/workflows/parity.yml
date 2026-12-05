@@ -7,8 +7,8 @@ name: Parity
 # of every input derivation, so one matching path validates the whole
 # build-time closure at once.  Beside the evaluator, it checks that upstream
 # substitutes from a binary cache that `nova-nix push` writes to a directory,
-# and that a profile nova-nix keeps goes through the generations upstream's
-# does.
+# that a profile nova-nix keeps goes through the generations upstream's does,
+# and that `derivation show` prints the JSON upstream's does.
 #
 # Linux-only on purpose: it is the one place a real Nix exists to diff
 # against.  The "runs natively on Windows" claim is proven separately by the
@@ -59,17 +59,22 @@ jobs:
         # The oldest pairing held, the current stable channel with the Nix
         # it defaults to, and the newest of both.  Bump a row deliberately,
         # independently of changes to the evaluator, so that a red row
-        # means nova-nix changed.
+        # means nova-nix changed.  The derivation-show rows are the 2.34.9
+        # and 2.36.0 ones, whose Nix prints the derivation JSON of format
+        # version 4; the 2.24.9 row's prints the format before it.
         include:
           - channel: "24.11"
             nix: "2.24.9"
             rev: 50ab793786d9de88ee30ec4e4c24fb4236fc2674
+            derivation-show: false
           - channel: "26.05"
             nix: "2.34.9"
             rev: 6f06d204d8f2d8761d9da78778745974a3216381
+            derivation-show: true
           - channel: unstable
             nix: "2.36.0"
             rev: 619c39f6eac5d1ed6b8f073a9414baf7034b2356
+            derivation-show: true
     # An evaluator that loops on one case would otherwise hold the runner
     # for GitHub's six-hour default.
     timeout-minutes: 30
@@ -181,6 +186,16 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/derivation-cases.sh
+
+      # The JSON of each case's derivation alone and with its closure, from
+      # `nix derivation show` and `nova-nix derivation show`, compared byte
+      # for byte, over small expressions that reach each shape of output and
+      # input and over GNU Hello.  It runs whatever the evaluator cases
+      # found, on the rows whose Nix prints the format nova-nix does.
+      - name: derivation show vs upstream Nix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.derivation-show }}
+        run: |
+          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/derivation-show-cases.sh
 
       # A file:// cache that nova-nix pushes, signed with a key made for the
       # run and then made read-only, which this row's upstream must

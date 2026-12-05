@@ -15,6 +15,10 @@ module Nix.ExperimentalFeature
     flakesFeature,
     nixCommandFeature,
     verifiedFetchesFeature,
+    caDerivationsFeature,
+    impureDerivationsFeature,
+    dynamicDerivationsFeature,
+    gitHashingFeature,
 
     -- * Sets
     FeatureSet,
@@ -87,6 +91,24 @@ nixCommandFeature = ExperimentalFeature "nix-command"
 -- | @verified-fetches@: a Git input's commit signature attributes.
 verifiedFetchesFeature :: ExperimentalFeature
 verifiedFetchesFeature = ExperimentalFeature "verified-fetches"
+
+-- | @ca-derivations@: derivation outputs addressed by their content, with
+-- no hash fixed in advance.
+caDerivationsFeature :: ExperimentalFeature
+caDerivationsFeature = ExperimentalFeature "ca-derivations"
+
+-- | @impure-derivations@: derivations whose outputs are not reproducible.
+impureDerivationsFeature :: ExperimentalFeature
+impureDerivationsFeature = ExperimentalFeature "impure-derivations"
+
+-- | @dynamic-derivations@: outputs hashed as text, and derivations that
+-- depend on the outputs of others.
+dynamicDerivationsFeature :: ExperimentalFeature
+dynamicDerivationsFeature = ExperimentalFeature "dynamic-derivations"
+
+-- | @git-hashing@: the Git method of hashing an output.
+gitHashingFeature :: ExperimentalFeature
+gitHashingFeature = ExperimentalFeature "git-hashing"
 
 -- | The name a feature had before upstream stabilized it as a setting,
 -- which the setting refuses with a warning naming the setting.
