@@ -190,8 +190,11 @@ not have. A builtin that fails ends as upstream's builder process does:
 its error is written to the build log, after a red `error:`, and the
 build fails as a builder that exited 1 does. A `builtin:fetchurl` or
 `builtin:fetchzip` output its derivation's hash refuses is refused as any
-fixed output is, once the builtin has ended. Every other builder is a
-program, spawned with:
+fixed output is, once the builtin has ended. The sandbox is decided for a
+builtin as for any builder, before it runs, so a derivation the sandbox
+refuses is refused as a builtin too, and a system that cannot make the
+sandbox falls back or refuses as it does for a program. Every other
+builder is a program, spawned with:
 
 - the derivation's environment, its store paths rewritten to the store's
   real directory where that is not `/nix/store`, and its output
@@ -273,8 +276,9 @@ directory. The Linux release archive also carries a shell,
 default. A Linux system that cannot make the namespaces builds
 unsandboxed after a warning, or fails the build with `sandbox-fallback`
 off; on macOS a sandbox that cannot be made fails the build, as
-upstream's does. A sandboxed build as root with `build-users-group`
-empty is refused, whatever `sandbox-fallback` says.
+upstream's does. A sandboxed program as root with `build-users-group`
+empty is refused, whatever `sandbox-fallback` says; a builtin runs as the
+user nova-nix runs as and is not.
 
 ## Build users
 

@@ -78,7 +78,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder.Log (openLogPipe, streamBuildLog)
-import Nix.Logger (Logger, logMessage)
+import Nix.Logger (Logger, logWarning)
 import System.Exit (ExitCode (..))
 import System.IO (hClose, hFlush)
 import System.IO.Unsafe (unsafePerformIO)
@@ -150,12 +150,13 @@ probe helper = do
       Right Nothing -> Left (ProbeUnreadable "the sandbox helper's probe failed and said nothing")
       Left reason -> Left (ProbeUnreadable reason)
 
--- | Give the logger the fallback warning ('fallbackWarning'), the first
--- time this process falls back.
-warnFallback :: Logger -> Unavailability -> IO ()
-warnFallback logger cause = do
+-- | Give the logger the fallback warning ('fallbackWarning') for a
+-- backend and the cause of the fallback, as a warning, the first time this
+-- process falls back.
+warnFallback :: Logger -> Maybe SandboxBackend -> Unavailability -> IO ()
+warnFallback logger backend cause = do
   first <- modifyMVar probeCache $ \state -> pure (state {psWarned = True}, not (psWarned state))
-  when first (logMessage logger (fallbackWarning cause))
+  when first (logWarning logger (fallbackWarning backend cause))
 
 -- | Upstream's @isRootUser@ (users.cc at 2.24.9): whether the process
 -- runs as uid 0, which is where @require-drop-supplementary-groups@

@@ -135,6 +135,8 @@ module Nix.Builder.Sandbox
     Unavailability (..),
     unavailabilityCause,
     unavailableMessage,
+    BuilderKind (..),
+    stopsBuilder,
     setupFailureMessage,
     darwinSetupFailureMessage,
     fallbackWarning,
@@ -1668,12 +1670,41 @@ unavailableMessage backend cause = case (backend, cause) of
     ownCause = unavailabilityCause cause <> "; use '--no-sandbox' to disable sandboxing"
     namespacesUnsupported = "this system does not support the kernel namespaces that are required for sandboxing; use '--no-sandbox' to disable sandboxing"
 
+-- | What a build's builder is, as far as the sandbox is concerned.
+data BuilderKind
+  = -- | A program, which the helper starts in the sandbox.
+    ProgramBuilder
+  | -- | A builtin, which runs in nova-nix's own process and never through
+    -- the helper.
+    BuiltinBuilder
+  deriving (Eq, Show)
+
+-- | Whether the sandbox being unavailable stops a builder of the kind.
+-- Upstream decides the sandbox from the system alone, for a builtin as for
+-- a program, so what the probe finds of the system's namespaces, or of
+-- macOS's sandbox, holds for a builtin too.  A helper that cannot be found
+-- or run says nothing of the system, and a builtin never runs through it.
+stopsBuilder :: BuilderKind -> Unavailability -> Bool
+stopsBuilder kind cause = case (kind, cause) of
+  (BuiltinBuilder, HelperNotFound) -> False
+  (BuiltinBuilder, HelperUnrunnable _) -> False
+  _ -> True
+
 -- | The one warning a process prints when its builds fall back to running
--- unsandboxed, naming why.  Upstream says nothing there (@tryLocalBuild@ in
--- LDG), but its root daemon rarely falls back, where nova-nix without one
--- falls back on every stock Ubuntu.
-fallbackWarning :: Unavailability -> Text
-fallbackWarning cause = "warning: building without a sandbox, since " <> unavailabilityCause cause
+-- unsandboxed, without the @warning: @ lead a logger gives it
+-- ('Nix.Logger.logWarning').  Where the probe finds that a Linux system
+-- cannot make the namespaces, the only system and the only cause upstream
+-- falls back on, it is upstream's: it names the setting that lets a build
+-- fall back, and the two ways to silence the warning, and does not say why
+-- the namespaces are unavailable.  Any other fallback is nova-nix's own,
+-- which upstream does not make, and the warning names the cause.
+fallbackWarning :: Maybe SandboxBackend -> Unavailability -> Text
+fallbackWarning backend cause = case (backend, cause) of
+  (Just LinuxBackend, ProbeFailed _) -> namespacesUnavailable
+  (Just LinuxBackend, ProbeUnreadable _) -> namespacesUnavailable
+  _ -> "building without a sandbox, since " <> unavailabilityCause cause
+  where
+    namespacesUnavailable = "auto-disabling sandboxing because the prerequisite namespaces are not available and 'sandbox-fallback' is enabled; use '--no-sandbox' or specify 'sandbox = false' setting to silence this warning"
 
 -- | A failed setup step: the words of the @SysError@ upstream's
 -- @startBuilder@ or @runChild@ throws for the step (LDG), with errno's

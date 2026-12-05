@@ -118,7 +118,7 @@ module Nix.Builder
 where
 
 import Control.Exception (IOException, bracket, bracket_, displayException, finally, onException, try, uninterruptibleMask_)
-import Control.Monad (filterM, foldM, unless, void, when, (<=<))
+import Control.Monad (filterM, foldM, guard, unless, void, when, (<=<))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT)
@@ -148,7 +148,7 @@ import Nix.Builder.Buildenv (builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
 import Nix.Builder.Log (errorOutput, logOutput, messageArgument, openLogPipe, streamBuildLog)
-import Nix.Builder.Sandbox (BuilderIds (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxHome, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, unavailableMessage)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxHome, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelper, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
@@ -831,25 +831,38 @@ data Placement
     -- network.
     PlacedInDarwinSandbox !FilePath !Network
 
--- | Decide how a derivation's builder runs.  A builtin nova-nix has runs in
--- this process, and so does any other builder named with 'builtinPrefix',
--- as a builtin that fails as upstream's builder process fails it
--- ('unsupportedBuiltin'), spawning nothing.  Every other builder is
--- spawned where 'placementFor' puts it, and 'Left' is why it cannot be
--- placed.  @builtin:fetchurl@ restores a NAR's names, and
--- @builtin:fetchzip@ an unpacked tree's, under the store volume's case
--- sensitivity.
+-- | Decide how a derivation's builder runs.  Whatever the builder, the
+-- sandbox is decided first ('placementFor'), as upstream decides it before
+-- it starts any builder, so its refusals, and its warning when it falls
+-- back, are a builtin's too, and 'Left' is the refusal.  A builtin
+-- nova-nix has runs in this process, and so does any other builder named
+-- with 'builtinPrefix', as a builtin that fails as upstream's builder
+-- process fails it ('unsupportedBuiltin'), spawning nothing; neither runs
+-- in the sandbox, as the invoking user, so neither meets the refusal of a
+-- spawned builder that would run as root ('rootRefusalFor').  Every other
+-- builder is spawned where 'placementFor' puts it.  @builtin:fetchurl@
+-- restores a NAR's names, and @builtin:fetchzip@ an unpacked tree's,
+-- under the store volume's case sensitivity.
 builderRunFor :: BuildConfig -> BuildContext -> Derivation -> IO (Either Text BuilderRun)
-builderRunFor config context drv = case drvBuilder drv of
-  b
-    | b == builtinFetchurlBuilder -> builtin (const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) drv))
-    | b == builtinFetchzipBuilder -> builtin (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) drv)
-    | b == builtinUnpackBuilder -> builtin (const (thrown (runBuiltinUnpack (bcStoreDir config) (bcUnpackLimits config) drv)))
-    | b == builtinBuildenvBuilder -> builtin (const (thrown (runBuiltinBuildenv (buildLogger context) (bcStoreDir config) drv)))
-    | Just name <- BS.stripPrefix builtinPrefix b -> builtin (\_ _ -> pure (Left (unsupportedBuiltin name)))
-  _ -> fmap RunsSpawned <$> placementFor config context drv
+builderRunFor config context drv = case inProcessBuiltin config context drv of
+  Just builtin -> fmap (const (RunsBuiltin builtin)) <$> placementFor BuiltinBuilder config context drv
+  Nothing -> do
+    refusal <- rootRefusalFor config context drv
+    maybe (fmap RunsSpawned <$> placementFor ProgramBuilder config context drv) (pure . Left) refusal
+
+-- | A derivation's builtin, which runs in this process: one nova-nix has,
+-- or the refusal of a name it has none of.
+inProcessBuiltin :: BuildConfig -> BuildContext -> Derivation -> Maybe (FilePath -> [(Text, FilePath)] -> IO (Either BuilderFailure ()))
+inProcessBuiltin config context drv =
+  builtinRun (buildLogger context) <$> case drvBuilder drv of
+    b
+      | b == builtinFetchurlBuilder -> Just (const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) drv))
+      | b == builtinFetchzipBuilder -> Just (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) drv)
+      | b == builtinUnpackBuilder -> Just (const (thrown (runBuiltinUnpack (bcStoreDir config) (bcUnpackLimits config) drv)))
+      | b == builtinBuildenvBuilder -> Just (const (thrown (runBuiltinBuildenv (buildLogger context) (bcStoreDir config) drv)))
+      | Just name <- BS.stripPrefix builtinPrefix b -> Just (\_ _ -> pure (Left (unsupportedBuiltin name)))
+    _ -> Nothing
   where
-    builtin = pure . Right . RunsBuiltin . builtinRun (buildLogger context)
     -- A builtin of nova-nix's that fails with a message in its own words.
     thrown inProcess outputDirs = first (BuiltinThrew . TE.encodeUtf8) <$> inProcess outputDirs
 
@@ -1117,35 +1130,48 @@ runPlannedBuild config context drv run identity buildDir plans finish = do
 scratchPathOf :: BuildConfig -> OutputPlan -> FilePath
 scratchPathOf config p = storePathToFilePath (bcStoreDir config) (opScratch p)
 
--- | Where a derivation's spawned builder runs: in the sandbox when the
--- settings and the derivation ask for it ('sandboxUse') and this system
--- can make one, otherwise where its directory and outputs are.  A Linux
--- system that cannot make the sandbox runs the build unsandboxed under
+-- | Where a derivation's builder runs, decided as upstream decides it for
+-- every builder, a builtin's included: in the sandbox when the settings
+-- and the derivation ask for it ('sandboxUse') and this system can make
+-- one, otherwise where its directory and outputs are.  A Linux system
+-- that cannot make the sandbox runs the build unsandboxed under
 -- @sandbox-fallback@, after one warning a process ('warnFallback'), and
 -- refuses it otherwise, as upstream does; on macOS it refuses the build
 -- whatever @sandbox-fallback@ says ('backendFallback'), as upstream does
 -- too.  'Left' is the refusal, in upstream's words ("Nix.Builder.Sandbox").
--- A sandboxed build as root with no build users is refused
--- ('rootRefusal').
-placementFor :: BuildConfig -> BuildContext -> Derivation -> IO (Either Text Placement)
-placementFor config context drv =
+-- A builtin runs in this process whatever the placement, so only a
+-- spawned builder is put where it says, and a builtin is stopped only by
+-- an unavailability that holds for it ('stopsBuilder'): a helper it never
+-- runs through, which is missing, neither refuses it nor makes it warn.
+placementFor :: BuilderKind -> BuildConfig -> BuildContext -> Derivation -> IO (Either Text Placement)
+placementFor kind config context drv =
   case sandboxUse hostSandboxBackend (scMode sandbox) (bxDrvPath context) drv of
     Left reason -> pure (Left reason)
     Right Unsandboxed -> pure (Right PlacedUnsandboxed)
     Right (Sandboxed network) -> do
-      root <- processIsRoot
-      -- Before anything is made, and whatever sandbox-fallback says.
-      if root && bcBuildUsers config == NoBuildUsers
-        then pure (Left rootRefusal)
-        else do
-          available <- sandboxAvailability (scHelper sandbox)
-          case (available, backendFallback hostSandboxBackend (scFallback sandbox)) of
-            (Right (LinuxBackend, helper), _) -> pure (Right (PlacedInLinuxSandbox helper network))
-            (Right (DarwinBackend, helper), _) -> pure (Right (PlacedInDarwinSandbox helper network))
-            (Left cause, FallBackUnsandboxed) -> Right PlacedUnsandboxed <$ warnFallback (buildLogger context) cause
-            (Left cause, RefuseUnsandboxed) -> pure (Left (unavailableMessage hostSandboxBackend cause))
+      available <- sandboxAvailability (scHelper sandbox)
+      case (available, backendFallback hostSandboxBackend (scFallback sandbox)) of
+        (Right (LinuxBackend, helper), _) -> pure (Right (PlacedInLinuxSandbox helper network))
+        (Right (DarwinBackend, helper), _) -> pure (Right (PlacedInDarwinSandbox helper network))
+        (Left cause, _) | not (stopsBuilder kind cause) -> pure (Right PlacedUnsandboxed)
+        (Left cause, FallBackUnsandboxed) -> Right PlacedUnsandboxed <$ warnFallback (buildLogger context) hostSandboxBackend cause
+        (Left cause, RefuseUnsandboxed) -> pure (Left (unavailableMessage hostSandboxBackend cause))
   where
     sandbox = bcSandbox config
+
+-- | nova-nix's refusal of a spawned builder in a sandbox that would run as
+-- root, which upstream has none of: a sandboxed build as root with no
+-- build users ('rootRefusal').  It comes before 'placementFor' looks for
+-- the sandbox, so that nothing is made, and a fallback to running
+-- unsandboxed is no answer to it.
+rootRefusalFor :: BuildConfig -> BuildContext -> Derivation -> IO (Maybe Text)
+rootRefusalFor config context drv =
+  case sandboxUse hostSandboxBackend (scMode (bcSandbox config)) (bxDrvPath context) drv of
+    Right (Sandboxed _)
+      | bcBuildUsers config == NoBuildUsers -> do
+          root <- processIsRoot
+          pure (rootRefusal <$ guard root)
+    _ -> pure Nothing
 
 -- | Run a derivation's spawned builder where 'placementFor' put it, as
 -- whom it runs as.  Once the builder has succeeded, @continue@ runs with
