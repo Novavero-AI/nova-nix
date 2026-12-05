@@ -641,7 +641,7 @@ allowRoot root = case TE.decodeUtf8' root of
     allowClosures (snd (sessionQueries (esStore st))) inStore >>= either (throwEvalError . contextRefusalMessage) pure
   where
     storeBaseName path = mfilter (not . T.null) (T.takeWhile (/= '/') <$> T.stripPrefix (SP.defaultStoreDirText <> "/") path)
-    refuseBaseName base = traverse_ throwEvalError (SP.storePathBaseNameError base)
+    refuseBaseName = either throwEvalError (const (pure ())) . SP.storePathFromBaseName
 
 -- | Allow a path under its given spelling and the one its symlinks resolve
 -- to, giving both.

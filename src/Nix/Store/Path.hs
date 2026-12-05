@@ -53,7 +53,7 @@ module Nix.Store.Path
     parseStorePath,
     parseStorePathPrefix,
     parseStorePathBaseName,
-    storePathBaseNameError,
+    storePathFromBaseName,
 
     -- * Name validation
     StorePathNameError (..),
@@ -231,41 +231,36 @@ parseStorePathPrefix (StoreDir dir) path =
 
 -- | Parse a store path basename like @abc...-name@ - the form narinfo
 -- @References@ and @Deriver@ fields carry on the wire - into a
--- t'StorePath': 32 nix-base32 hash chars, dash, valid non-empty name.
+-- t'StorePath', or 'Nothing' where 'storePathFromBaseName' refuses it.
+parseStorePathBaseName :: Text -> Maybe StorePath
+parseStorePathBaseName = either (const Nothing) Just . storePathFromBaseName
+
+-- | A store path from its basename: 32 nix-base32 hash chars, dash, valid
+-- non-empty name, as upstream's @StorePath@ constructor reads one (path.cc
+-- at 2.36.0), or the @BadStorePath@ text it throws, checking the length,
+-- then the hash's alphabet, then the dash after the hash, then the name.
+-- 2.35.2 added the check of the dash, and 2.36.0 calls the basename one in
+-- the first two refusals.
 --
 -- Both components are charset-checked, as upstream does at its parse
 -- boundary: parsed text can come from a cache, and an unchecked
 -- component (separators, dots, drive colons in the hash or name slot)
 -- would later become a filesystem path via 'storePathToFilePath' that
 -- escapes the store root.
-parseStorePathBaseName :: Text -> Maybe StorePath
-parseStorePathBaseName basename
-  | T.length basename < storePathHashLen + 2 = Nothing
-  | otherwise =
-      let hashPart = T.take storePathHashLen basename
-          afterHash = T.drop storePathHashLen basename
-       in case T.uncons afterHash of
-            Just ('-', name)
-              | T.all isNixBase32Char hashPart && validStorePathName name ->
-                  Just (StorePath hashPart name)
-            _ -> Nothing
-
--- | Why upstream refuses a base name as a store path: the @BadStorePath@
--- text its @StorePath@ constructor throws (path.cc at 2.36.0), checking
--- the length, then the hash's alphabet, then the dash after the hash,
--- then the name.  'Nothing' when none of those fails, which is every base
--- name 'parseStorePathBaseName' accepts.  2.35.2 added the check of the
--- dash, and 2.36.0 calls the base name one in the first two refusals.
-storePathBaseNameError :: Text -> Maybe Text
-storePathBaseNameError base
-  | T.length base < storePathHashLen + 1 = Just ("'" <> base <> "' is too short to be a valid store path basename")
-  | Just c <- T.find (not . isNixBase32Char) (T.take storePathHashLen base) =
-      Just ("store path basename '" <> base <> "' contains illegal base-32 character '" <> T.singleton c <> "'")
-  | T.take 1 (T.drop storePathHashLen base) /= "-" =
-      Just ("'" <> base <> "' can't name a store path because the hash part is not followed by a '-'")
-  | Left err <- checkStorePathName (T.drop (storePathHashLen + 1) base) =
-      Just (invalidPathNameText base err)
-  | otherwise = Nothing
+storePathFromBaseName :: Text -> Either Text StorePath
+storePathFromBaseName base
+  | T.length base < storePathHashLen + 1 = Left ("'" <> base <> "' is too short to be a valid store path basename")
+  | Just c <- T.find (not . isNixBase32Char) hashPart =
+      Left ("store path basename '" <> base <> "' contains illegal base-32 character '" <> T.singleton c <> "'")
+  | T.take 1 afterHash /= "-" =
+      Left ("'" <> base <> "' can't name a store path because the hash part is not followed by a '-'")
+  | otherwise = case checkStorePathName name of
+      Left err -> Left (invalidPathNameText base err)
+      Right () -> Right (StorePath hashPart name)
+  where
+    hashPart = T.take storePathHashLen base
+    afterHash = T.drop storePathHashLen base
+    name = T.drop 1 afterHash
 
 -- | The nix-base32 alphabet: @0-9a-z@ without @e o u t@ (chosen upstream
 -- to avoid accidental words).  Hash components may contain nothing else.

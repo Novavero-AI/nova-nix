@@ -185,7 +185,6 @@ import Data.ByteString.Builder (Builder)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -197,7 +196,7 @@ import Nix.ExperimentalFeature (missingFeatureMessage)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, digestByLength, hashAlgoBytes, parseAnyHash, parseHashAlgo)
 import Nix.Json (Json (..), expectJson, jsonText, parseJson, renderJson)
 import Nix.Key (colonBase64Message, parseColonBase64, renderColonBase64)
-import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, parseStorePathBaseName, spName, storePathBaseNameError, storePathBasename, storePathNameUpstreamText, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, spName, storePathBasename, storePathFromBaseName, storePathNameUpstreamText, storePathToText)
 import qualified NovaCache.Base32 as Nix32
 import Numeric (showHex)
 
@@ -484,13 +483,6 @@ canonicalAbsolute = ("/" <>) . T.intercalate "/" . reverse . foldl' step [] . T.
       "." -> kept
       ".." -> drop 1 kept
       _ -> component : kept
-
--- | A store path from its base name, refused in the words of upstream's
--- @StorePath@ constructor ('storePathBaseNameError').
-storePathFromBaseName :: Text -> Either Text StorePath
-storePathFromBaseName base = maybe (Left refusal) Right (parseStorePathBaseName base)
-  where
-    refusal = fromMaybe ("'" <> base <> "' is not a valid store path") (storePathBaseNameError base)
 
 -- | A store path, or 'Nothing' for the empty string.
 getOptionalStorePath :: StoreDir -> Decoder (Maybe StorePath)
