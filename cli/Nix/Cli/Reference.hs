@@ -97,6 +97,7 @@ data CommandName
   | DevelopCommand
   | PrintDevEnvCommand
   | TrustCommand
+  | DerivationShowCommand
   | PushCommand
   | StoreDeleteCommand
   | StoreGcCommand
@@ -171,6 +172,7 @@ commandWords name = case name of
   DevelopCommand -> ["develop"]
   PrintDevEnvCommand -> ["print-dev-env"]
   TrustCommand -> ["trust"]
+  DerivationShowCommand -> ["derivation", "show"]
   PushCommand -> ["push"]
   StoreDeleteCommand -> ["store", "delete"]
   StoreGcCommand -> ["store", "gc"]
@@ -214,7 +216,7 @@ globalForm =
   CommandEntry
     { commandForms = Form "COMMAND [FLAG...]" "Run one command, with the flags it takes" :| [],
       commandDescription =
-        "nova-nix evaluates Nix expressions, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, pushes store paths to a binary cache, keeps profiles of packages, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
+        "nova-nix evaluates Nix expressions, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
       commandExamples =
         Example "Print the release this binary was built from." ("--version" :| []) []
           :| [Example "Print the commands, flags and settings." ("--help" :| []) []]
@@ -372,6 +374,30 @@ command name = case name of
                      "Input sources: 0",
                      "This reports what the closure relies on, not whether any of it is safe."
                    ]
+               ]
+      }
+  DerivationShowCommand ->
+    CommandEntry
+      { commandForms =
+          Form "PATH" "Print a derivation in a .nix file, a directory's default.nix, or a .drv in the store, as JSON"
+            :| [ Form "'<NAME>'" "Print a derivation in the file the search path finds for NAME as JSON",
+                 Form "--expr 'EXPR'" "Print an inline derivation as JSON"
+               ],
+        commandDescription =
+          "Evaluates " <> targetSource <> ", selects the attribute `-A` names when it is given, and prints the derivation that results as JSON, as `nix derivation show` does. " <> targetCalls <> " A PATH that is a store path ending in `.drv`, or a link to one, is not evaluated: the store must hold it as valid, and the derivation is read from the store. Any other store path, itself or through a link, is refused, where upstream finds the derivation that made it, which this command does not look up. A list, and a set that is not a derivation, are refused, where upstream prints every derivation in them, and so are a string with context and a path value, which upstream accepts. It prints one document, which holds `version`, the format's, 4, and under `derivations` each derivation by its base name, `HASH-NAME.drv`, with upstream's JSON for it: its `name`, `version`, `outputs`, `inputs`, `system`, `builder`, `args` and `env`, and under structured attributes its `structuredAttrs`, which `env` then leaves out. An output is its `path` when it is input-addressed, and when it is fixed its `method`, `flat` or `nar`, and its `hash`, in SRI. `inputs` holds the `srcs`, each a base name, and under `drvs` each input derivation by its base name with the `outputs` taken from it and its `dynamicOutputs`, which are none. Every object's members are in name order. With `--recursive`, or `-r`, it prints every derivation in the derivation's closure too, as upstream does: those reached through input derivations and through the references of input sources, which for a source this evaluation wrote are the paths its text names, and for any other, such as one `builtins.storePath` names, the store's. A derivation evaluation did not compute is read from the store, and one in neither fails the command. The JSON is laid out over several lines when stdout is a terminal and on one otherwise, unless `--pretty` or `--no-pretty` says which, the later of them winning; the command takes no `--json`, as upstream's takes none. A string of the derivation that is not UTF-8, which JSON cannot hold, fails the command with the message nlohmann gives, as it fails upstream's. A `.drv` with an output addressed by its content with no fixed hash, an impure one, or one hashed as text or by Git is refused for the experimental feature each needs, as upstream refuses it with the feature off. A `.drv` with an output whose path is not yet known is refused too, where upstream reads it.",
+        commandExamples =
+          Example
+            "Print a derivation written inline, on one line."
+            ("derivation" :| ["show", "--no-pretty", "--expr", "derivation { name = \"greeting\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo hello > $out\" ]; }"])
+            []
+            :| [ Example
+                   "Print GNU Hello for Windows and every derivation it is built from, from the directory a release unpacks to."
+                   ("derivation" :| ["show", "--recursive", "pkgs/windows/hello.nix"])
+                   [],
+                 Example
+                   "Print GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it."
+                   ("derivation" :| ["show", "--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
+                   []
                ]
       }
   PushCommand ->
@@ -590,6 +616,7 @@ data FlagName
   | ArgStrFlag
   | RestrictEvalFlag
   | PureEvalFlag
+  | ImpureFlag
   | TraceVerboseFlag
   | NoAllowImportFromDerivationFlag
   | ExtraExperimentalFeaturesFlag
@@ -627,6 +654,7 @@ data FlagName
   | ToFlag
   | OlderThanFlag
   | DryRunFlag
+  | RecursiveFlag
   | JsonFlag
   | PrettyFlag
   | NoPrettyFlag
@@ -714,6 +742,8 @@ flag name = case name of
     long "restrict-eval" Nothing "Confine reads to the search path roots and what the evaluation itself writes; fetch only `allowed-uris`" evaluating
   PureEvalFlag ->
     long "pure-eval" Nothing "Confine reads as `--restrict-eval` does, with no search path but the bundled `<nix/*>`, no `currentTime`, `currentSystem` or `storePath`, and pinned fetches only (`allowed-uris` applies only under `--restrict-eval`)" evaluating
+  ImpureFlag ->
+    long "impure" Nothing "Turn pure evaluation off, which `derivation show` has on for `--expr` whatever `pure-eval` says, as `nix derivation show` does; a later `--pure-eval` turns it on again, and a `PATH` or `<NAME>` target is evaluated impurely without the flag, as `nix derivation show --file` is" derivationShowOnly
   TraceVerboseFlag ->
     long "trace-verbose" Nothing "Make `builtins.traceVerbose` behave as `builtins.trace`; without it, the first argument is never forced" evaluating
   NoAllowImportFromDerivationFlag ->
@@ -788,12 +818,14 @@ flag name = case name of
     long "older-than" (Just "AGE") "Delete only the generations older than `AGE`, `N` days written `Nd`, keeping the newest of them" (CommandFlag (ProfileWipeHistoryCommand :| []))
   DryRunFlag ->
     long "dry-run" Nothing "Say what the command would change, and change nothing" (CommandFlag (ProfileRollbackCommand :| [ProfileWipeHistoryCommand]))
+  RecursiveFlag ->
+    short 'r' "recursive" Nothing "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources" derivationShowOnly
   JsonFlag ->
     long "json" Nothing "Print JSON: the environment in place of the script, the profile's `manifest.json` in place of its packages' lines, or the report in place of its lines" jsonCommands
   PrettyFlag ->
-    long "pretty" Nothing "With `--json`, indent the JSON, as when stdout is a terminal" jsonCommands
+    long "pretty" Nothing "Indent the JSON the command prints, as when stdout is a terminal: all of `derivation show`'s output, and what `--json` prints for the others" prettyCommands
   NoPrettyFlag ->
-    long "no-pretty" Nothing "With `--json`, print the JSON on one line, as when stdout is not a terminal" jsonCommands
+    long "no-pretty" Nothing "Print the JSON the command prints on one line, as when stdout is not a terminal: all of `derivation show`'s output, and what `--json` prints for the others" prettyCommands
   ForceTrustedFlag ->
     long "force-trusted" Nothing "Trust every client, without asking who it is" daemonOnly
   ForceUntrustedFlag ->
@@ -803,7 +835,7 @@ flag name = case name of
   SocketPathFlag ->
     long "socket-path" (Just "PATH") "Listen on the socket at `PATH`, or on Windows the named pipe `PATH`, in place of `$NIX_DAEMON_SOCKET_PATH` and the default" daemonOnly
   StoreFlag ->
-    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and takes `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, PushCommand, StoreDeleteCommand, StoreGcCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand]))
+    long "store" (Just "STORE") "Use `STORE`: `auto`, the default, which opens the store directly when its `.nova-nix` directory can be read and written and otherwise goes through the daemon when its socket, or on Windows its pipe, is there; `daemon`, the daemon at its default address; `unix://PATH`, the daemon at that socket, or on Windows `unix://\\\\.\\pipe\\NAME`, that pipe; `local`, the platform store, opened directly; or a store directory, a path with a path separator in it (`./store` for one in the working directory, since a word on its own is refused, as upstream refuses it), which is the store itself, opened directly. Overrides the `store` setting and `NIX_REMOTE`. `daemon` serves a store it opens itself, so it reads this flag alone, and takes `auto` or `local` for the platform store or a store directory. A store that holds paths, none of them under the directory it is opened at, is refused" (CommandFlag (EvalCommand :| [BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, PushCommand, StoreDeleteCommand, StoreGcCommand, ProfileAddCommand, ProfileRemoveCommand, ProfileListCommand, ProfileHistoryCommand, ProfileRollbackCommand, ProfileWipeHistoryCommand, KeyGenerateSecretCommand, KeyConvertSecretToPublicCommand, DaemonCommand]))
   HelpFlag ->
     long "help" Nothing "Print the commands, flags and settings, and exit" GlobalFlag
   VersionFlag ->
@@ -817,16 +849,19 @@ flag name = case name of
     buildOnly = CommandFlag (BuildCommand :| [])
     pushOnly = CommandFlag (PushCommand :| [])
     developOnly = CommandFlag (DevelopCommand :| [])
+    derivationShowOnly = CommandFlag (DerivationShowCommand :| [])
     daemonOnly = CommandFlag (DaemonCommand :| [])
     -- The commands that print JSON with --json.
     jsonCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, ProfileListCommand])
+    -- Those, and the command that prints JSON whatever it is asked.
+    prettyCommands = CommandFlag (PrintDevEnvCommand :| [TrustCommand, DerivationShowCommand, ProfileListCommand])
     -- The commands that select an attribute of what they evaluate, and
     -- those that evaluate.
-    selecting = CommandFlag (BuildCommand :| [DevelopCommand, PrintDevEnvCommand, TrustCommand, ProfileAddCommand])
-    evaluating = CommandFlag (EvalCommand :| [BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, ProfileAddCommand])
+    selecting = CommandFlag (BuildCommand :| [DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
+    evaluating = CommandFlag (EvalCommand :| [BuildCommand, DevelopCommand, PrintDevEnvCommand, TrustCommand, DerivationShowCommand, ProfileAddCommand])
     -- The commands whose builds keep-failed can keep: trust builds only
     -- with builtins, which keep nothing.
-    building = CommandFlag (EvalCommand :| [BuildCommand, DevelopCommand, PrintDevEnvCommand, ProfileAddCommand])
+    building = CommandFlag (EvalCommand :| [BuildCommand, DevelopCommand, PrintDevEnvCommand, DerivationShowCommand, ProfileAddCommand])
 
 -- ---------------------------------------------------------------------------
 -- Configuration

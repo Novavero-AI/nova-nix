@@ -15,6 +15,7 @@ module Test.Derivation
   )
 where
 
+import Control.Monad ((>=>))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Either (isLeft, isRight)
@@ -39,7 +40,7 @@ import Nix.Hash (hashPlaceholder, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJson, parseJsonBytesInto, parseJsonInto, renderJson)
 import Nix.Parser (parseNix)
-import Nix.Store (Store (..), closeStore, isValid, openStore, writeDrv, writeDrvClosure)
+import Nix.Store (Store (..), closeStore, isValid, openStore, readRecordedDerivations, writeDrv, writeDrvClosure)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..), queryReferences, registerPath)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -48,7 +49,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import qualified System.Info as SI
 import qualified System.Process as Proc
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertRight, bytesText, evalDerivationIO, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, genDrvName, genFixturePath, genJson, genTextOf, runTest, runTestIO, runTestM, simpleTestDrv, testBaseDir, testEvalState, testLogger, testOrigin)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertRight, bytesText, evalDerivationIO, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, genDrvName, genFixturePath, genJson, genTextOf, runTest, runTestIO, runTestM, simpleTestDrv, spelledDrvPath, testBaseDir, testEvalState, testLogger, testOrigin)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -202,6 +203,13 @@ testDerivationWrapper = do
           "spine"
           ("let d = " <> throwing <> "; in builtins.toJSON [ (builtins.attrNames d) (map (o: o.outputName) d.all) d.dev.type (builtins.attrNames d.drvAttrs) ]")
           (mkStr "[[\"all\",\"builder\",\"dev\",\"drvAttrs\",\"drvPath\",\"name\",\"out\",\"outPath\",\"outputName\",\"outputs\",\"system\",\"type\",\"x\"],[\"out\",\"dev\"],\"derivation\",[\"builder\",\"name\",\"outputs\",\"system\",\"x\"]]"),
+      -- A closure to walk needs the store to say its .drv files are valid,
+      -- which pure evaluation has none to ask.
+      runTest "a derivation that takes a .drv's closure is refused by pure evaluation, in words that say what it lacks" $
+        assertEvalError
+          "pure-closure"
+          ("(" <> drv "dep = builtins.appendContext \"y\" { \"/nix/store/00000000000000000000000000000000-a.drv\" = { allOutputs = true; }; };" <> ").drvPath")
+          "derivation: cannot check /nix/store/00000000000000000000000000000000-a.drv - pure evaluation has no store to say whether it is valid (all-outputs references need the IO evaluator)",
       -- == forces both sides, then takes one value as equal to itself, so a
       -- function is equal only to itself.  Under the IO evaluator, which
       -- keeps a forced binding's value as upstream's does, where the pure
@@ -571,12 +579,40 @@ testFromATerm = do
                   drvEnv = Map.fromList [("msg", "line1\nline2\ttab\\slash")]
                 }
          in assertEqual "escape round-trip" (Right escapeDrv) (fromATerm (toATerm escapeDrv)),
-      -- A non-standard escape keeps the byte and drops the backslash,
-      -- matching upstream's .drv string parser.
-      runTest "fromATerm drops the backslash on a non-standard escape" $
+      -- The fields of a restricted alphabet are written as they are, as
+      -- upstream writes them: a line break, a carriage return or a tab in
+      -- one is no escape, and the file reads back as it was written, except
+      -- for an output's own name, which the rules for a store path's name
+      -- refuse a tab in.
+      runTest "toATerm writes a platform, an input derivation's output name and an output name as they are, and reads the first two back" $
+        let platformDrv = complexTestDrv {drvPlatform = OtherPlatform "x\ny\tz\r"}
+            inputDrv = StorePath "cccccccccccccccccccccccccccccccc" "dep1.drv"
+            inputOutputDrv = complexTestDrv {drvInputDrvs = Map.singleton inputDrv ["o\nt"]}
+            namedOutputDrv = complexTestDrv {drvOutputs = [DerivationOutput "o\tt" (StorePath "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "pkg") "" ""]}
+         in assertEqual "platform" True ("\"x\ny\tz\r\"" `BS.isInfixOf` toATerm platformDrv)
+              `andThen` assertEqual "platform read back" (Right platformDrv) (fromATerm (toATerm platformDrv))
+              `andThen` assertEqual "input derivation's output" True ("[\"o\nt\"]" `BS.isInfixOf` toATerm inputOutputDrv)
+              `andThen` assertEqual "input derivation's output read back" (Right inputOutputDrv) (fromATerm (toATerm inputOutputDrv))
+              `andThen` assertEqual "output name" True ("(\"o\tt\"," `BS.isInfixOf` toATerm namedOutputDrv)
+              `andThen` assertEqual "output name refused" (Left "ATerm parse error: invalid output name: invalid store path name 'o\tt': contains the illegal character '\\t'") (fromATerm (toATerm namedOutputDrv)),
+      -- A quote or a backslash in one of those fields is written as it is
+      -- too, and no reader takes the file back: the quote ends the string
+      -- and the backslash is refused.
+      runTestM "a derivation whose platform holds a quote does not read back, and a recorded one fails with the reader's words, naming its path" $ do
+        tmpBase <- getTemporaryDirectory
+        recorded <- evalDerivationIO tmpBase "derivation { name = \"quoted\"; system = \"a\\\"b\"; builder = \"/bin/sh\"; }"
+        let named = either (\failure -> ("error parsing derivation '/nix/store/" `T.isPrefixOf` failure) && ("-quoted.drv': ATerm parse error: expected ',' but got 'b'" `T.isSuffixOf` failure)) (const False) recorded
+        pure $
+          assertEqual "backslash" (Left "unexpected escape sequence in unquoted string") (fromATerm (toATerm complexTestDrv {drvPlatform = OtherPlatform "a\\b"}))
+            `andThen` assertEqual "quote" (Left "ATerm parse error: expected ',' but got 'b'") (fromATerm (toATerm complexTestDrv {drvPlatform = OtherPlatform "a\"b"}))
+            `andThen` assertEqual "recorded" True named,
+      runTestM "a derivation whose platform and names hold any character but a quote and a backslash reads back as it was written" $
+        quickCheckPasses (QC.forAll genWrittenDerivation (\drv -> fromATerm (toATerm drv) QC.=== Right drv)),
+      -- An escape the format does not define is refused, as upstream's
+      -- .drv string parser refuses it.
+      runTest "fromATerm refuses an escape the format does not define" $
         let aterm = "Derive([(\"out\",\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[(\"k\",\"a\\xb\")])"
-         in assertRight "nonstandard escape" (fromATerm aterm) $ \drv ->
-              assertEqual "escape dropped" (Just "axb") (Map.lookup "k" (drvEnv drv)),
+         in assertEqual "unknown escape" (Left "unknown escape '\\x'") (fromATerm aterm),
       -- writeDrv writes correct ATerm
       runTestM "writeDrv writes correct ATerm" $ do
         tmpBase <- getTemporaryDirectory
@@ -611,13 +647,13 @@ testFromATerm = do
         -- The source row registers first, as in the build driver, where
         -- materializeEvalSources precedes the closure write.
         registerPath (stDB store) (PathRegistration srcSp "sha256:0" 0 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
-        writeDrvClosure
-          store
-          ( Map.fromList
+        derivations <-
+          either (ioError . userError . T.unpack) pure . readRecordedDerivations $
+            Map.fromList
               [ (storePathToText defaultStoreDir drvASp, toATerm simpleTestDrv),
                 (storePathToText defaultStoreDir drvBSp, toATerm drvB)
               ]
-          )
+        writeDrvClosure store derivations
         validA <- isValid store drvASp
         validB <- isValid store drvBSp
         refsB <- queryReferences (stDB store) drvBSp
@@ -669,6 +705,10 @@ testFromATerm = do
               | "/nix/store/" `BS.isPrefixOf` op -> Pass
             _ -> Fail ("drvEnv keys: " <> T.pack (show (Map.toList (drvEnv drv))))
     ]
+  where
+    quickCheckPasses property = do
+      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
+      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- ---------------------------------------------------------------------------
 -- Tests: input-addressed derivations
@@ -826,6 +866,45 @@ genFillCase = do
           }
     )
 
+-- | A derivation the writer writes and the reader reads back as it was:
+-- every field in the order the reader holds it to, outputs that name store
+-- paths and hashes that are digests.  A platform and the names of an input
+-- derivation's outputs hold any character but a quote and a backslash,
+-- which the format writes as they are, and which neither upstream's reader
+-- nor nova-nix's reads back, so no law holds of a derivation with one.
+genWrittenDerivation :: QC.Gen Derivation
+genWrittenDerivation = do
+  outputNames <- Set.toAscList . Set.fromList <$> QC.resize 3 (QC.listOf1 genDrvName)
+  outputs <- traverse genWrittenOutput outputNames
+  inputDrvs <- Map.fromList <$> QC.resize 3 (QC.listOf ((,) <$> genFixturePath ".drv" <*> (Set.toAscList . Set.fromList <$> QC.resize 3 (QC.listOf1 genUnescapedText))))
+  inputSrcs <- Set.toAscList . Set.fromList <$> QC.resize 3 (QC.listOf (genFixturePath ""))
+  platform <- textToPlatform <$> QC.resize 6 (QC.oneof [genUnescapedText, pure ""])
+  builder <- genFieldBytes
+  args <- QC.resize 3 (QC.listOf genFieldBytes)
+  env <- Map.fromList <$> QC.resize 4 (QC.listOf ((,) <$> genDrvName <*> genFieldBytes))
+  pure
+    Derivation
+      { drvOutputs = outputs,
+        drvInputDrvs = inputDrvs,
+        drvInputSrcs = inputSrcs,
+        drvPlatform = platform,
+        drvBuilder = builder,
+        drvArgs = args,
+        drvEnv = env
+      }
+
+-- | An output the reader reads: input-addressed, or fixed with an algorithm
+-- and a digest of its size.
+genWrittenOutput :: Text -> QC.Gen DerivationOutput
+genWrittenOutput name = do
+  path <- genFixturePath ""
+  (algo, hash) <- QC.oneof [pure ("", ""), (,) <$> QC.elements ["sha256", "r:sha256"] <*> genTextOf 64 "0123456789abcdef"]
+  pure (DerivationOutput name path algo hash)
+
+-- | Text of at least one character, none of them a quote or a backslash.
+genUnescapedText :: QC.Gen Text
+genUnescapedText = T.pack <$> QC.listOf1 (QC.arbitrary `QC.suchThat` (`notElem` ("\"\\" :: String)))
+
 -- | A derivation with each output, and the variable of its name, holding
 -- something else.
 genHolding :: Derivation -> QC.Gen Derivation
@@ -896,8 +975,8 @@ strictCaseAgrees storeDir (StrictCase name source) = case parseNix testBaseDir t
         evalParsed (pure (evalBaseEnv st)) parsed >>= \case
           VStr bytes _ -> pure [T.drop 1 <$> T.breakOn "=" line | line <- T.lines (bytesText bytes)]
           other -> throwEvalError ("expected a string, got " <> typeName other)
-      recorded <- maybe (pure Nothing) lookupSessionDrv (lookup "drvPath" returned)
-      drv <- maybe (throwEvalError "no .drv was recorded") pure recorded
+      recorded <- maybe (pure Nothing) (spelledDrvPath >=> lookupSessionDrv) (lookup "drvPath" returned)
+      drv <- maybe (throwEvalError "no .drv was recorded") (either throwEvalError pure) recorded
       inputHashes <- traverse cachedHash (Map.toList (drvInputDrvs drv))
       pure (returned, drv, inputHashes)
     pure $ case outcome of

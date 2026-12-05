@@ -91,7 +91,7 @@ module Nix.Store.DB
 where
 
 import Control.Exception (IOException, bracketOnError, throwIO, try)
-import Control.Monad (guard, unless, when)
+import Control.Monad (filterM, guard, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
@@ -120,7 +120,7 @@ import Database.SQLite.Simple
   )
 import qualified Database.SQLite3 as SQLite3
 import Nix.Daemon.Protocol (ContentAddress, Signature, parseContentAddress, parseSignature, renderContentAddress, renderSignature)
-import Nix.Derivation (DerivationOutput (..), drvExtension, drvOutputs, fromATerm)
+import Nix.Derivation (DerivationOutput (..), drvExtension, drvOutputs, fromATerm, readStoredDerivation)
 import Nix.Store.Access (checkStateDirectory, createStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, spName, storePathHashLen, storePathToFilePath, storePathToText)
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
@@ -507,9 +507,12 @@ registerPath db reg = registerPaths db [reg]
 -- signatures it was substituted with.
 --
 -- A derivation's outputs are listed in DerivationOutputs from its file in
--- the store, as upstream lists them from the file when it registers one,
--- so the file must be in place: one that cannot be read or parsed refuses
--- the batch with upstream's message, @error parsing derivation ...@.
+-- the store, as upstream lists them from the file when it adds one, so
+-- the file must be in place: one that cannot be read or parsed refuses
+-- the batch with upstream's message, @error parsing derivation ...@.  A
+-- derivation the store holds already is not read again, as upstream
+-- updates what it records for one and reads nothing; the derivations
+-- added are read in path order.
 --
 -- A reference to a path neither registered nor in the batch refuses the
 -- whole batch, recording nothing, with an 'IOError' carrying upstream's
@@ -525,9 +528,10 @@ registerPath db reg = registerPaths db [reg]
 -- later's edges still win.
 registerPaths :: StoreDB -> [PathRegistration] -> IO ()
 registerPaths db regs = withTransaction (sdbConn db) $ do
+  unregistered <- filterM (fmap not . isValidPath db) (Set.toAscList (Set.fromList (filter isDerivation (map prPath regs))))
   mapM_ (insertPathRow db) regs
   mapM_ (insertPathRefs db) (sortOn prPath regs)
-  mapM_ (registerDerivationOutputs db . prPath) (filter (isDerivation . prPath) regs)
+  mapM_ (registerDerivationOutputs db) unregistered
 
 -- | Whether a store path names a derivation, by its name, as upstream
 -- tells one.
@@ -538,8 +542,8 @@ isDerivation sp = drvExtension `T.isSuffixOf` spName sp
 registerDerivationOutputs :: StoreDB -> StorePath -> IO ()
 registerDerivationOutputs db sp = do
   contents <- BS.readFile file
-  case fromATerm contents of
-    Left err -> throwIO (userError ("error parsing derivation '" <> T.unpack (storePathToText defaultStoreDir sp) <> "': " <> T.unpack err))
+  case readStoredDerivation sp contents of
+    Left err -> throwIO (userError (T.unpack err))
     Right drv -> insertDerivationOutputs db (T.pack file) (drvOutputs drv)
   where
     file = storePathToFilePath (sdbDir db) sp

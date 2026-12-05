@@ -82,7 +82,7 @@ import Nix.Daemon.Protocol
     narHashFromDigest,
   )
 import qualified Nix.Daemon.Protocol as Proto
-import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, fromATerm)
+import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, readStoredDerivation)
 import Nix.HostPath (hostPathBytes)
 import Nix.Key (KeyRefusal (..), keyRefusalReason, parsePublicKey, trustedKeys, verifyingKey)
 import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), logWarning)
@@ -213,7 +213,7 @@ connectionStore served daemonConfig store number hold =
         Right True ->
           reading (BS.readFile (storePathToFilePath (stDir store) drvPath)) >>= \case
             Left err -> pure (Left err)
-            Right aterm -> pure $ case fromATerm aterm of
+            Right aterm -> pure $ case readStoredDerivation drvPath aterm of
               Left refusal -> Left (daemonError refusal)
               Right drv -> Right (Map.fromList [(OutputName (doName output), Just (doPath output)) | output <- drvOutputs drv])
     roots censoring =

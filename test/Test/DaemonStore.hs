@@ -136,11 +136,8 @@ testDaemonStore = do
          in assertEqual "order" (Right [late, early, lateByName, earlyByName]) (map (\(path, _, _) -> path) <$> derivationAddOrder (recorded recipes)),
       runTest "a recorded derivation that names no path, or does not parse, is refused in words that name it" $
         let key = storePathToText defaultStoreDir (StorePath (T.replicate 32 "0") "garbled.drv")
-            parseRefused = case derivationAddOrder (Map.singleton key "not a derivation") of
-              Left message -> ("the recorded .drv for " <> key <> " does not parse: ") `T.isPrefixOf` message
-              Right _ -> False
          in assertEqual "no path" (Left "no store path: not a path") (void <$> derivationAddOrder (Map.singleton "not a path" (toATerm (recipe "x" [] []))))
-              `andThen` assertEqual "no parse" True parseRefused
+              `andThen` assertEqual "no parse" (Left ("error parsing derivation '" <> key <> "': ATerm parse error: expected 'D' but got 'n'")) (void <$> derivationAddOrder (Map.singleton key "not a derivation"))
               `andThen` assertEqual "nothing recorded" (Right []) (void <$> derivationAddOrder Map.empty),
       runTest "an evaluation's write is asked for in upstream's spellings, a text alone naming references" $
         assertEqual "text" (Ops.AddToStoreRequest "n" "text:sha256" (Set.singleton fooPath) Ops.NoRepair) (evalWriteRequest (TextWrite "n" (Set.singleton fooPath) "contents"))
@@ -1366,6 +1363,21 @@ servedTests =
                     Left message -> assertEqual "the daemon's words" True (("cannot read derivation '" <> inputKey <> "': ") `T.isPrefixOf` message) `andThen` assertEqual "valid" False held
                     Right () -> Fail "expected the add to be refused"
                 other -> pure (Fail ("expected the named derivation and its input, got: " <> T.pack (show other))),
+      -- The same recipes, and the same words, as the local store's test of
+      -- an add with a derivation that does not read.
+      runTestM "an add with a derivation that does not read is refused as an unreadable .drv is, and sends nothing" $
+        withServedDaemon $ \served ->
+          withDaemonStore (servedConfig served) (servedConnector served) $ \ops ->
+            case recordedDerivation "readable" [] [] of
+              Left failure -> pure (Fail failure)
+              Right readable@(readablePath, _, _) -> do
+                let broken = StorePath (T.replicate 32 "z") "broken.drv"
+                    recipes = noObjects {eoDerivations = Map.insert (storePathToText defaultStoreDir broken) "not a derivation" (derivationMap [readable])}
+                added <- soAddEvalObjects ops recipes
+                held <- isValid (servedStore served) readablePath
+                pure $
+                  assertEqual "added" (Left ("error parsing derivation '" <> storePathToText defaultStoreDir broken <> "': ATerm parse error: expected 'D' but got 'n'")) added
+                    `andThen` assertEqual "held" False held,
       runTestM "a build through the daemon realises the output, gives its builder's lines to the logger and roots ./result" $ do
         shell <- findTestShell
         linked <- symlinksAvailable

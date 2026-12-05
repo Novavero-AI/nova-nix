@@ -57,10 +57,11 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Data.Traversable (for)
 import Nix.Builder (BuildConfig (..), BuildStop (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
 import Nix.Realise (ordinaryFailureStatus)
-import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
+import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
@@ -95,9 +96,10 @@ data StoreOps m = StoreOps
     -- evaluation wrote, each passed over when it is valid, then every
     -- derivation, written unless its file already holds those bytes and
     -- registered again whether or not it was valid.  It says why it
-    -- refuses before anything is written.  A source whose tree cannot be
-    -- read is answered with the words of the access that failed, and what
-    -- was added before it stays added.
+    -- refuses before anything is written, which includes a derivation
+    -- that does not read, as @error parsing derivation@ words it.  A
+    -- source whose tree cannot be read is answered with the words of the
+    -- access that failed, and what was added before it stays added.
     --
     -- A store reached through a daemon ("Nix.Daemon.ClientStore") has the
     -- trees evaluation wrote already, having taken each as it was made
@@ -213,7 +215,8 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- tree cannot be read with the words of the access that failed, and its
 -- other failures are those of 'Nix.Store.materializeEvalSources',
 -- 'Nix.Store.materializeEvalStoreWrites' and 'Nix.Store.writeDrvClosure',
--- which throw.
+-- which throw.  A derivation that does not read is answered, before
+-- anything is written, with the words of 'Nix.Store.readRecordedDerivations'.
 withLocalStore :: Logger -> BuildConfig -> (StoreOps IO -> IO a) -> IO a
 withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir) closeStore (action . localOps)
   where
@@ -299,15 +302,17 @@ nothingToAdd objects = Map.null (eoSources objects) && Map.null (eoStoreWrites o
 -- exception, as a store reached through a daemon answers it.  What was
 -- added before it stays added.  Any other failure of the add still
 -- throws.
-unreadableRefused :: IO () -> IO (Either Text ())
-unreadableRefused add = (Right <$> add) `catch` (\err -> pure (Left (T.pack (displayException (err :: NAR.NarWalkError)))))
+unreadableRefused :: IO (Either Text ()) -> IO (Either Text ())
+unreadableRefused add = add `catch` (\err -> pure (Left (T.pack (displayException (err :: NAR.NarWalkError)))))
 
--- | Add an evaluation's objects to an open store, references first.
-addEvalObjects :: Store -> EvalObjects -> IO ()
-addEvalObjects store objects = do
+-- | Add an evaluation's objects to an open store, references first.  The
+-- derivations are read before anything is written, and one that does not
+-- read ('readRecordedDerivations') refuses the whole add.
+addEvalObjects :: Store -> EvalObjects -> IO (Either Text ())
+addEvalObjects store objects = for (readRecordedDerivations (eoDerivations objects)) $ \derivations -> do
   materializeEvalSources store (eoSources objects)
   materializeEvalStoreWrites store (eoStoreWrites objects)
-  writeDrvClosure store (eoDerivations objects)
+  writeDrvClosure store derivations
 
 -- ---------------------------------------------------------------------------
 -- Opening on first use

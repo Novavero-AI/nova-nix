@@ -191,7 +191,7 @@ import Nix.Daemon.Ops (AddToStoreRequest (..), ClientSettings (..), Repair (..),
 import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
-import Nix.Derivation (Derivation, fromATerm)
+import Nix.Derivation (Derivation)
 import Nix.Eval.Policy (hostPathRules)
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
 import Nix.Hash (makeSourcePath, sha256Digest)
@@ -199,12 +199,12 @@ import Nix.Http (catchSync)
 import Nix.Logger (Logger)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import Nix.Realise (ClosureOutcome (..), ordinaryFailureStatus)
-import Nix.Store (drvReferences)
+import Nix.Store (drvReferences, readRecordedDerivations)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
 import Nix.Store.Ops (BuildStop (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
-import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText, storeTextToFilePath)
+import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
 import Nix.Trust.Fetch (FixedOutputStore (..), otherStop)
 import Nix.Trust.Scan (scanFetched)
 import NovaCache.Hash (NixHash (..), formatNixHash)
@@ -794,16 +794,13 @@ evalWriteRequest = \case
 -- it refers to, sources and input derivations, before itself, the keys
 -- and references in ascending order, and each is placed once, so a cycle,
 -- which no evaluation makes, ends.  A key that names no store path, and
--- an ATerm that does not parse, are the reason it is refused.
+-- an ATerm that does not read, are the reason it is refused, in the words
+-- the local store gives ('readRecordedDerivations').
 derivationAddOrder :: Map Text ByteString -> Either Text [(StorePath, Derivation, ByteString)]
 derivationAddOrder recorded = do
-  parsed <- traverse parseRecorded (Map.toAscList recorded)
+  parsed <- readRecordedDerivations recorded
   let known = Map.fromList [(path, (drv, aterm)) | (path, drv, aterm) <- parsed]
   pure (reverse (snd (foldl' (visit known) (Set.empty, []) (Map.keys known))))
-  where
-    parseRecorded (key, aterm) = case parseStorePath defaultStoreDir key of
-      Nothing -> Left ("no store path: " <> key)
-      Just path -> either (\err -> Left ("the recorded .drv for " <> key <> " does not parse: " <> err)) (\drv -> Right (path, drv, aterm)) (fromATerm aterm)
 
 -- | Place a derivation after what it refers to, given the derivations
 -- known and the paths placed so far with the order they were placed in,

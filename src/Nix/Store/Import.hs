@@ -71,7 +71,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, inputAddressedModulo)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest, unknownHashAlgo)
 import Nix.Logger (Level (..), logTextAt)
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
@@ -590,7 +590,7 @@ addTextToStore store name contents refs = runExceptT $ do
         liftIO (BS.writeFile dest contents)
         liftIO (canonicalizeMetadata dest)
         when (isDerivation sp) $ do
-          drv <- liftEither (parsedDerivation sp contents)
+          drv <- liftEither (readStoredDerivation sp contents)
           ExceptT (checkDerivationOutputs (stDir store) sp drv)
         reg <- liftIO (registrationFor store sp Nothing refs)
         liftIO (registerPath (stDB store) reg {prContentAddress = contentAddressFromParts TextMethod sha256Algo digest})
@@ -669,11 +669,7 @@ readDerivationAt dir sp = do
   contents <- try (BS.readFile (storePathToFilePath dir sp))
   pure $ case contents of
     Left (failure :: IOException) -> Left ("cannot read derivation '" <> storePathToText defaultStoreDir sp <> "': " <> T.pack (displayException failure))
-    Right bytes -> parsedDerivation sp bytes
-
--- | A derivation parsed from its file, or upstream's refusal.
-parsedDerivation :: StorePath -> BS.ByteString -> Either Text Derivation
-parsedDerivation sp bytes = either (\err -> Left ("error parsing derivation '" <> storePathToText defaultStoreDir sp <> "': " <> err)) Right (fromATerm bytes)
+    Right bytes -> readStoredDerivation sp bytes
 
 -- | Whether a store path names a derivation, by its name, as upstream
 -- tells one.

@@ -23,6 +23,9 @@ and `nova-nix build` take the place of `nix-instantiate --eval` and
   the result with the store's, as `nix-build --check` does.
 - **Closure reports.** `trust` lists the fixed-output derivations a closure
   bottoms out in, and which of them run as builders or hold prebuilt code.
+- **Derivation graphs.** `derivation show` prints a derivation, or with
+  `--recursive` every derivation it references, as the JSON that
+  `nix derivation show` prints.
 - **Cache uploads.** `push` uploads store paths and their closures to a
   [nova-cache] server, or writes them to a directory as a signed binary cache,
   which nova-nix and upstream Nix substitute from through a `file://` URL and

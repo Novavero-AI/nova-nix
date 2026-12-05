@@ -124,6 +124,7 @@ library
     Nix.Store.Upstream
     Nix.DependencyGraph
     Nix.Derivation
+    Nix.Derivation.Json
     Nix.Derivation.StructuredAttrs
     Nix.DrvName
     Nix.Develop.Capture
@@ -438,6 +439,7 @@ test-suite nova-nix-test
     Test.DaemonPipe
     Test.DaemonStore
     Test.Derivation
+    Test.DerivationShow
     Test.Eval
     Test.Exceptions
     Test.Fetch

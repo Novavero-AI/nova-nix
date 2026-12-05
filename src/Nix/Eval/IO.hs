@@ -24,6 +24,7 @@ module Nix.Eval.IO
     -- * Sessions
     SessionSettings (..),
     SessionStore (..),
+    sessionQueries,
     withEvalSession,
     nixPathSearchPath,
     resolveSearchPathRoots,
@@ -63,9 +64,10 @@ where
 
 import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catches, displayException, fromException, onException, throwIO, toException, try, tryJust)
 import Control.Monad (foldM, forM, guard, mfilter, unless, void, when, (>=>))
-import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad.Except (ExceptT (..), liftEither, runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ReaderT (..), ask, asks, local)
+import Control.Monad.Trans (lift)
 import Crypto.Random (getRandomBytes)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
@@ -89,7 +91,7 @@ import Foreign.Ptr (castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (IOErrorType (InappropriateType), ioe_errno, ioe_type)
 import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, searchPathRoots)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), readStoredDerivation)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorPrefix, traceMarker)
 import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue, parseFlakeEntry, sessionNames)
@@ -1041,23 +1043,26 @@ instance MonadEval EvalIO where
   -- Read a .drv from the store on a modulo-hash cache miss (a cross-session or
   -- appendContext reference).  Mirrors the build side's readDrvFromStore: map
   -- to the on-disk path, read the raw bytes, parse the ATerm byte-level (env
-  -- values keep arbitrary bytes).  A file that cannot be read or does not
-  -- parse is 'Nothing', which the caller turns into a loud modulo-hash error.
+  -- values keep arbitrary bytes).  A file that cannot be read is 'Nothing',
+  -- which the caller turns into a loud modulo-hash error, and one that does
+  -- not parse is the parser's refusal.
   readStoreDerivation sp = EvalIO $ do
     filePath <- asks ((`storeFilePath` sp) . esStoreDir)
     result <- liftIO (try (BS.readFile filePath) :: IO (Either IOException BS.ByteString))
     pure $ case result of
       Left _ -> Nothing
-      Right bytes -> either (const Nothing) Just (fromATerm bytes)
+      Right bytes -> Just (readStoredDerivation sp bytes)
 
   -- Look up a derivation recorded earlier this session by its .drv path,
   -- reusing the esDrvClosure ATerm map (populated bottom-up by recordDrvAterm).
   -- This recovers an in-session all-outputs reference's output names without a
   -- disk read - the .drv is not written to the store until after evaluation.
-  lookupSessionDrv drvPathText = EvalIO $ do
+  -- The recorded ATerm is read as the file of the path is, under no feature
+  -- (the session holds no configuration for a recipe it wrote itself).
+  lookupSessionDrv sp = EvalIO $ do
     ref <- asks esDrvClosure
     closure <- liftIO (readIORef ref)
-    pure (Map.lookup drvPathText closure >>= either (const Nothing) Just . fromATerm)
+    pure (readStoredDerivation sp <$> Map.lookup (canonicalStorePathText sp) closure)
 
   storeReferences sp = do
     st <- EvalIO ask
@@ -1077,11 +1082,19 @@ instance MonadEval EvalIO where
       synchronous :: SomeException -> Maybe SomeException
       synchronous err = maybe (Just err) (const Nothing) (fromException err :: Maybe SomeAsyncException)
 
+  drvPathValid sp = do
+    st <- EvalIO ask
+    recorded <- EvalIO (liftIO (Map.member (canonicalStorePathText sp) <$> readIORef (esDrvClosure st)))
+    if recorded
+      then pure True
+      else Set.member sp <$> validAmong (snd (sessionQueries (esStore st))) (Set.singleton sp)
+
   -- The store is asked about each path the session cannot answer itself:
   -- what evaluation fetched, or made in a read-write session, needs no
   -- answer.  A path that is not valid is refused before any derivation is
   -- read; each output's path is then read from its derivation, the one
-  -- this session recorded or the store's, and the plan carried out
+  -- this session recorded or the store's, a derivation that does not read
+  -- refusing the realisation, and the plan carried out
   -- ("Nix.Eval.RealiseContext"), after the warning it gives, as upstream
   -- warns before it builds.
   realiseContext ctx = do
@@ -1093,19 +1106,23 @@ instance MonadEval EvalIO where
     valid <- validAmong queries asked
     case firstInvalidPath mode pending valid request of
       Just path -> pure (Left (PathNotValid path))
-      Nothing -> do
-        outputPaths <- Map.fromList . catMaybes <$> traverse outputPathOf (crOutputs request)
-        validOutputs <- validAmong queries (Set.fromList (Map.elems outputPaths))
-        case planRealisation (epImportFromDerivation (esPolicy st)) mode pending (valid <> validOutputs) outputPaths request of
-          Left refusal -> pure (Left refusal)
-          Right plan -> do
-            mapM_ warnMessage (planWarning plan)
-            realisePlan (esStore st) queries plan
+      Nothing -> runExceptT $ do
+        located <- lift (traverse outputPathOf (crOutputs request))
+        outputPaths <- Map.fromList . catMaybes <$> liftEither (sequenceA located)
+        validOutputs <- lift (validAmong queries (Set.fromList (Map.elems outputPaths)))
+        plan <- liftEither (planRealisation (epImportFromDerivation (esPolicy st)) mode pending (valid <> validOutputs) outputPaths request)
+        lift (mapM_ warnMessage (planWarning plan))
+        ExceptT (realisePlan (esStore st) queries plan)
     where
+      -- The path of an output of a derivation, none when the store holds no
+      -- file of the derivation or the derivation has no such output.
       outputPathOf named@(drv, output) = do
-        recorded <- lookupSessionDrv (canonicalStorePathText drv)
+        recorded <- lookupSessionDrv drv
         derivation <- maybe (readStoreDerivation drv) (pure . Just) recorded
-        pure ((,) named . doPath <$> (derivation >>= find ((== output) . doName) . drvOutputs))
+        pure $ case derivation of
+          Just (Left failure) -> Left (RealisationFailed failure)
+          Just (Right found) -> Right ((,) named . doPath <$> find ((== output) . doName) (drvOutputs found))
+          Nothing -> Right Nothing
 
   storeSourcePath rawPath = do
     ref <- EvalIO (asks esSourcePathCache)
@@ -2466,10 +2483,10 @@ allowedEntry dir = do
 
 -- | A store derivation the store holds, as @import@ and @scopedImport@
 -- give it ('importedDerivationValue'), as upstream's @import@ does before
--- it reads any file (primops.cc): a path that is itself a store path ending
--- in @.drv@ and valid.  'Nothing' for any other path, which is read as a
--- source.  A derivation that does not parse is refused under the prefix
--- upstream's @readDerivation@ gives, with this parser's reason.
+-- it reads any file: a path that is itself a store path ending in @.drv@
+-- and valid.  'Nothing' for any other path, which is read as a source.  The
+-- file is read as any store derivation is ('readStoredDerivation'), so a
+-- failure of its format has the path before it and a refusal has not.
 importedDerivation :: Text -> EvalIO (Maybe NixValue)
 importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
   Just sp | ".drv" `T.isSuffixOf` path -> do
@@ -2480,12 +2497,7 @@ importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
       else do
         file <- evalStoreTextPath path
         bytes <- sourceIO ReadFile path (BS.readFile file)
-        let unparsed reason = throwEvalError ("error parsing derivation '" <> path <> "': " <> reason)
-        -- An empty file gets the reason upstream's readDerivation gives it.
-        drv <-
-          if BS.null bytes
-            then unparsed "file is empty (possible filesystem corruption)"
-            else either unparsed pure (fromATerm bytes)
+        drv <- either throwEvalError pure (readStoredDerivation sp bytes)
         toDerivation <- importedDrvToDerivation
         Just <$> importedDerivationValue toDerivation path sp drv
   _ -> pure Nothing

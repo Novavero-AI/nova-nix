@@ -13,12 +13,15 @@ module Nix.Cli.Args
     storeFlagOf,
     Target (..),
     fileTarget,
+    PurityFlag (..),
+    evaluatesPurelyByDefault,
     AutoArg (..),
     OutLink (..),
     outLinkFor,
     DevelopArgs (..),
     DevEnvFormat (..),
     TrustFormat (..),
+    ShownDerivations (..),
     PushArgs (..),
     ProfileSelection (..),
     RemoveSelection (..),
@@ -71,8 +74,9 @@ data CliOpts = CliOpts
     optExecWrappers :: ![String],
     -- | @--restrict-eval@: upstream's restrict-eval, turned on for this run.
     optRestrictEval :: !Bool,
-    -- | @--pure-eval@: upstream's pure-eval, turned on for this run.
-    optPureEval :: !Bool,
+    -- | The last of @--pure-eval@ and @--impure@ given: each assigns
+    -- upstream's pure-eval as it is read, so the later one stands.
+    optPurity :: !PurityFlag,
     -- | @--trace-verbose@: upstream's trace-verbose, turned on for this run.
     optTraceVerbose :: !Bool,
     -- | @--no-allow-import-from-derivation@: upstream's
@@ -120,6 +124,10 @@ data Command
     -- the attribute path when one is given, relies on, in the format
     -- given, with JSON laid out as the layout says.
     CmdTrust !Target !(Maybe String) !TrustFormat !JsonLayout
+  | -- | @derivation show@: print the derivations the selection names, for
+    -- the target's derivation at the attribute path when one is given, as
+    -- JSON laid out as the layout says.
+    CmdDerivationShow !Target !(Maybe String) !ShownDerivations !JsonLayout
   | CmdPush !PushArgs
   | CmdStoreDelete ![String]
   | -- | @store gc@: collect, or with the flag only list the roots.
@@ -165,15 +173,17 @@ data Command
   deriving (Eq, Show)
 
 -- | How a command's @--store@ flag sets the @store@ setting, which only a
--- command that reaches a daemon makes use of.  @develop@, @print-dev-env@
--- and the profile commands that change a profile model upstream's @nix@
--- command, whose flag is the one every setting has ('SettingFlag').  The
--- rest take it as a value alone ('ValueFlag'): @eval@ and @build@ model
--- @nix-instantiate@ and @nix-build@, whose flag does not mark the setting,
--- and the others reach no daemon or have no upstream command.
+-- command that reaches a daemon makes use of.  @develop@, @print-dev-env@,
+-- @derivation show@ and the profile commands that change a profile model
+-- upstream's @nix@ command, whose flag is the one every setting has
+-- ('SettingFlag').  The rest take it as a value alone ('ValueFlag'):
+-- @eval@ and @build@ model @nix-instantiate@ and @nix-build@, whose flag
+-- does not mark the setting, and the others reach no daemon or have no
+-- upstream command.
 storeFlagOf :: Command -> StoreFlag
 storeFlagOf (CmdDevelop {}) = SettingFlag
 storeFlagOf (CmdPrintDevEnv {}) = SettingFlag
+storeFlagOf (CmdDerivationShow {}) = SettingFlag
 storeFlagOf (CmdProfileAdd {}) = SettingFlag
 storeFlagOf (CmdProfileRemove {}) = SettingFlag
 storeFlagOf (CmdEval {}) = ValueFlag
@@ -219,6 +229,26 @@ fileTarget arg = case arg of
   '<' : rest
     | '>' : nameReversed@(_ : _) <- reverse rest -> TargetSearchPath (reverse nameReversed)
   _ -> TargetFile arg
+
+-- | What the command line says about pure evaluation.
+data PurityFlag
+  = -- | Neither @--pure-eval@ nor @--impure@ was given.
+    PurityNotFlagged
+  | -- | @--pure-eval@ was the last of them.
+    FlaggedPure
+  | -- | @--impure@ was the last of them.
+    FlaggedImpure
+  deriving (Eq, Show)
+
+-- | Whether a command evaluates purely when neither the command line nor
+-- the @pure-eval@ setting asks.  @derivation show@ of an expression does,
+-- as upstream's @nix@ commands do, and its @PATH@ and @<NAME>@ targets do
+-- not, as they stand for the file upstream's @--file@ names, which turns
+-- pure evaluation off.  The other commands evaluate as @nix-instantiate@
+-- and @nix-build@ do, which do not either.
+evaluatesPurelyByDefault :: Command -> Bool
+evaluatesPurelyByDefault (CmdDerivationShow (TargetExpr _) _ _ _) = True
+evaluatesPurelyByDefault _ = False
 
 -- | A value the function a target evaluates to is called with, the
 -- argument as 'System.Environment.getArgs' gave it, whose bytes the
@@ -301,10 +331,9 @@ data ListFormat
     ListJson !JsonLayout
   deriving (Eq, Show)
 
--- | How @profile list --json@, @print-dev-env --json@ and @trust --json@
--- lay out their JSON, as upstream's @MixPrintJSON@ chooses (common-args.hh,
--- from 2.34.9): @--pretty@ and @--no-pretty@ set it, the last one given
--- winning.
+-- | How @profile list --json@, @print-dev-env --json@, @trust --json@ and
+-- @derivation show@ lay out their JSON, as upstream chooses it:
+-- @--pretty@ and @--no-pretty@ set it, the last one given winning.
 data JsonLayout
   = -- | Indented when stdout is a terminal, on one line otherwise:
     -- upstream's default.
@@ -385,6 +414,15 @@ data TrustFormat
     TrustJson
   deriving (Eq, Show)
 
+-- | Which derivations @derivation show@ prints.
+data ShownDerivations
+  = -- | The target's derivation alone.
+    TargetDerivation
+  | -- | @--recursive@: the target's derivation and every derivation it
+    -- references.
+    DerivationClosure
+  deriving (Eq, Show)
+
 -- | A command that evaluates one target to a derivation.
 data TargetCommand
   = -- | @build@, which builds it.
@@ -395,6 +433,8 @@ data TargetCommand
     PrintsDevEnv
   | -- | @trust@, which reports what its closure relies on.
     TrustsTarget
+  | -- | @derivation show@, which prints it as JSON.
+    ShowsDerivation
   | -- | @profile add@, which builds it and adds it to a profile.
     AddsToProfile
 
@@ -405,6 +445,7 @@ targetWord kind = case kind of
   DevelopsTarget -> "develop"
   PrintsDevEnv -> "print-dev-env"
   TrustsTarget -> "trust"
+  ShowsDerivation -> "derivation show"
   AddsToProfile -> "profile add"
 
 -- | Whether a target command builds what it evaluates, and so takes the
@@ -418,10 +459,12 @@ buildsTarget kind = case kind of
   DevelopsTarget -> False
   PrintsDevEnv -> False
   TrustsTarget -> False
+  ShowsDerivation -> False
 
 -- | Whether a target command runs builders whose directories
 -- @keep-failed@ can keep.  @trust@ builds only with builtins, which keep
--- nothing, so it takes no flag for the setting.
+-- nothing, so it takes no flag for the setting.  @derivation show@
+-- evaluates as @eval@ does, whose import from derivation can run one.
 runsBuilders :: TargetCommand -> Bool
 runsBuilders kind = case kind of
   BuildsTarget -> True
@@ -429,6 +472,18 @@ runsBuilders kind = case kind of
   DevelopsTarget -> True
   PrintsDevEnv -> True
   TrustsTarget -> False
+  ShowsDerivation -> True
+
+-- | Whether a target command prints JSON laid out by @--pretty@ and
+-- @--no-pretty@ ('JsonLayout').
+printsJson :: TargetCommand -> Bool
+printsJson kind = case kind of
+  PrintsDevEnv -> True
+  TrustsTarget -> True
+  ShowsDerivation -> True
+  BuildsTarget -> False
+  DevelopsTarget -> False
+  AddsToProfile -> False
 
 -- | Arguments to a target command, while the target is still unknown.
 data BuildArgs = BuildArgs
@@ -451,14 +506,17 @@ data BuildArgs = BuildArgs
     baFormat :: !DevEnvFormat,
     -- | What @trust@ prints.  Only @trust@ takes a flag that sets it.
     baTrustFormat :: !TrustFormat,
-    -- | How @print-dev-env@ and @trust@ lay out their JSON.  Only they
-    -- take a flag that sets it.
+    -- | Which derivations @derivation show@ prints.  Only @derivation
+    -- show@ takes a flag that sets it.
+    baShown :: !ShownDerivations,
+    -- | How @print-dev-env@, @trust@ and @derivation show@ lay out their
+    -- JSON.  Only they take a flag that sets it.
     baJsonLayout :: !JsonLayout
   }
 
 -- | Target command arguments before any flag is parsed.
 emptyBuildArgs :: BuildArgs
-emptyBuildArgs = BuildArgs Nothing Nothing defaultOutLink DefaultProfile Nothing emptyDevelopArgs DevEnvScript TrustLines IndentedOnTerminal
+emptyBuildArgs = BuildArgs Nothing Nothing defaultOutLink DefaultProfile Nothing emptyDevelopArgs DevEnvScript TrustLines TargetDerivation IndentedOnTerminal
 
 -- | Arguments to the push command.
 data PushArgs = PushArgs
@@ -481,7 +539,7 @@ emptyPushArgs = PushArgs Nothing Nothing Nothing Nothing False []
 -- silent drop: an unknown or misspelled flag fails the parse, so nothing
 -- after it (a requested @--substituter@, say) is quietly discarded.
 parseArgs :: [String] -> Either String CliOpts
-parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] False False False False False False False False Nothing [] CmdUsage)
+parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -506,7 +564,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     go opts ("--restrict-eval" : rest) =
       go (opts {optRestrictEval = True}) rest
     go opts ("--pure-eval" : rest) =
-      go (opts {optPureEval = True}) rest
+      go (opts {optPurity = FlaggedPure}) rest
     go opts ("--trace-verbose" : rest) =
       go (opts {optTraceVerbose = True}) rest
     go opts ("--no-allow-import-from-derivation" : rest) =
@@ -524,6 +582,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     go opts ("develop" : rest) = goTarget DevelopsTarget opts emptyBuildArgs rest
     go opts ("print-dev-env" : rest) = goTarget PrintsDevEnv opts emptyBuildArgs rest
     go opts ("trust" : rest) = goTarget TrustsTarget opts emptyBuildArgs rest
+    go opts ("derivation" : rest) = goDerivation opts rest
     go opts ("push" : rest) = goPush opts emptyPushArgs rest
     go opts ("store" : rest) = goStore opts rest
     go opts ("profile" : rest) = goProfile opts rest
@@ -553,7 +612,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     goEval opts ("--restrict-eval" : rest) =
       goEval (opts {optRestrictEval = True}) rest
     goEval opts ("--pure-eval" : rest) =
-      goEval (opts {optPureEval = True}) rest
+      goEval (opts {optPurity = FlaggedPure}) rest
     goEval opts ("--trace-verbose" : rest) =
       goEval (opts {optTraceVerbose = True}) rest
     goEval opts ("--no-allow-import-from-derivation" : rest) =
@@ -582,11 +641,11 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     goEval opts (path : rest) =
       go (opts {optCommand = CmdEval (fileTarget path)}) rest
     -- Sub-parser for the target commands (build, develop, print-dev-env,
-    -- trust and profile add): the target, -A, and the shared flags in any
-    -- order, and each command's own flags.  The shared flags are
-    -- handled here rather than deferred back to 'go' so that one can follow
-    -- the file argument, which is where a caller reaches for it, and so
-    -- that -A is still recognised after it.
+    -- trust, derivation show and profile add): the target, -A, and the
+    -- shared flags in any order, and each command's own flags.  The shared
+    -- flags are handled here rather than deferred back to 'go' so that one
+    -- can follow the file argument, which is where a caller reaches for
+    -- it, and so that -A is still recognised after it.
     goTarget kind opts targetArgs [] = finishTarget kind opts targetArgs
     goTarget _ opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goTarget kind opts targetArgs ("--store" : dir : rest) =
@@ -606,7 +665,12 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     goTarget kind opts targetArgs ("--restrict-eval" : rest) =
       goTarget kind (opts {optRestrictEval = True}) targetArgs rest
     goTarget kind opts targetArgs ("--pure-eval" : rest) =
-      goTarget kind (opts {optPureEval = True}) targetArgs rest
+      goTarget kind (opts {optPurity = FlaggedPure}) targetArgs rest
+    -- derivation show evaluates purely unless this says otherwise, as
+    -- upstream's command does; the other commands evaluate impurely, so
+    -- for them there is nothing to turn off and the flag is unknown.
+    goTarget ShowsDerivation opts targetArgs ("--impure" : rest) =
+      goTarget ShowsDerivation (opts {optPurity = FlaggedImpure}) targetArgs rest
     goTarget kind opts targetArgs ("--trace-verbose" : rest) =
       goTarget kind (opts {optTraceVerbose = True}) targetArgs rest
     goTarget kind opts targetArgs ("--no-allow-import-from-derivation" : rest) =
@@ -673,16 +737,18 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
       | flag `elem` setFlags = Left (flag ++ " requires a name and a value")
     goTarget PrintsDevEnv opts targetArgs ("--json" : rest) =
       goTarget PrintsDevEnv opts (targetArgs {baFormat = DevEnvJson}) rest
-    goTarget PrintsDevEnv opts targetArgs ("--pretty" : rest) =
-      goTarget PrintsDevEnv opts (targetArgs {baJsonLayout = Indented}) rest
-    goTarget PrintsDevEnv opts targetArgs ("--no-pretty" : rest) =
-      goTarget PrintsDevEnv opts (targetArgs {baJsonLayout = Compact}) rest
     goTarget TrustsTarget opts targetArgs ("--json" : rest) =
       goTarget TrustsTarget opts (targetArgs {baTrustFormat = TrustJson}) rest
-    goTarget TrustsTarget opts targetArgs ("--pretty" : rest) =
-      goTarget TrustsTarget opts (targetArgs {baJsonLayout = Indented}) rest
-    goTarget TrustsTarget opts targetArgs ("--no-pretty" : rest) =
-      goTarget TrustsTarget opts (targetArgs {baJsonLayout = Compact}) rest
+    -- derivation show's flag for the derivations it references, under both
+    -- spellings.  Its output is always JSON, so it takes no --json, as
+    -- upstream's command takes none.
+    goTarget ShowsDerivation opts targetArgs (flag : rest)
+      | flag `elem` recursiveFlags = goTarget ShowsDerivation opts (targetArgs {baShown = DerivationClosure}) rest
+    -- The layout flags of the commands that print JSON.
+    goTarget kind opts targetArgs (flag : rest)
+      | printsJson kind,
+        Just layout <- lookup flag layoutFlags =
+          goTarget kind opts (targetArgs {baJsonLayout = layout}) rest
     goTarget _ _ _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goTarget _ _ _ (flag : _)
@@ -701,7 +767,13 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
       (Just target, DevelopsTarget) -> Right opts {optCommand = CmdDevelop target (baAttrPath targetArgs) (baDevelop targetArgs)}
       (Just target, PrintsDevEnv) -> Right opts {optCommand = CmdPrintDevEnv target (baAttrPath targetArgs) (baFormat targetArgs) (baJsonLayout targetArgs)}
       (Just target, TrustsTarget) -> Right opts {optCommand = CmdTrust target (baAttrPath targetArgs) (baTrustFormat targetArgs) (baJsonLayout targetArgs)}
+      (Just target, ShowsDerivation) -> Right opts {optCommand = CmdDerivationShow target (baAttrPath targetArgs) (baShown targetArgs) (baJsonLayout targetArgs)}
       (Just target, AddsToProfile) -> Right opts {optCommand = CmdProfileAdd target (baAttrPath targetArgs) (baProfile targetArgs) (baPriority targetArgs)}
+    -- Sub-parser for the commands under derivation.
+    goDerivation _ [] = Left "derivation: expected a subcommand (show)"
+    goDerivation opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
+    goDerivation opts ("show" : rest) = goTarget ShowsDerivation opts emptyBuildArgs rest
+    goDerivation _ (sub : _) = Left ("unknown derivation subcommand: " ++ sub ++ " (expected: show)")
     -- Sub-parser for push: flags and explicit store paths in any order.
     goPush opts pushArgs [] = Right opts {optCommand = CmdPush pushArgs}
     goPush opts _ (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -908,6 +980,10 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     -- Upstream's keep-failed, under nix-build's two spellings; nix build
     -- takes only the long one.
     keepFailedFlags = ["-K", "--keep-failed"]
+    -- The two spellings of derivation show's --recursive.
+    recursiveFlags = ["-r", "--recursive"]
+    -- The flags that set how JSON is laid out, and the layout each sets.
+    layoutFlags = [("--pretty", Indented), ("--no-pretty", Compact)]
     -- develop's flags, under each of upstream's spellings: the short one,
     -- the long one and the name 2.24.9 gave it (the MixEnvironment
     -- constructor in command.cc and the CmdDevelop constructor in develop.cc,

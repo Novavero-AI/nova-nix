@@ -384,6 +384,63 @@
       ]
     },
     {
+      "description": "Evaluates the file `PATH` names, or its `default.nix` when `PATH` is a directory, the file the search path finds for `<NAME>`, or the expression `--expr` gives, selects the attribute `-A` names when it is given, and prints the derivation that results as JSON, as `nix derivation show` does. Before each component of the `-A` path is selected from it, and once the path has selected it, the value is called as `nix-build` calls it, with the arguments from `--arg` and `--argstr` or with none: a set with `__functor` stands for what its functor returns given the set, which is called in turn; a function with a set pattern is called with every argument when it takes `...` and otherwise with those its formals name, its defaults filling the rest, and a formal with neither an argument nor a default fails the command; any other value is left as it is. A PATH that is a store path ending in `.drv`, or a link to one, is not evaluated: the store must hold it as valid, and the derivation is read from the store. Any other store path, itself or through a link, is refused, where upstream finds the derivation that made it, which this command does not look up. A list, and a set that is not a derivation, are refused, where upstream prints every derivation in them, and so are a string with context and a path value, which upstream accepts. It prints one document, which holds `version`, the format's, 4, and under `derivations` each derivation by its base name, `HASH-NAME.drv`, with upstream's JSON for it: its `name`, `version`, `outputs`, `inputs`, `system`, `builder`, `args` and `env`, and under structured attributes its `structuredAttrs`, which `env` then leaves out. An output is its `path` when it is input-addressed, and when it is fixed its `method`, `flat` or `nar`, and its `hash`, in SRI. `inputs` holds the `srcs`, each a base name, and under `drvs` each input derivation by its base name with the `outputs` taken from it and its `dynamicOutputs`, which are none. Every object's members are in name order. With `--recursive`, or `-r`, it prints every derivation in the derivation's closure too, as upstream does: those reached through input derivations and through the references of input sources, which for a source this evaluation wrote are the paths its text names, and for any other, such as one `builtins.storePath` names, the store's. A derivation evaluation did not compute is read from the store, and one in neither fails the command. The JSON is laid out over several lines when stdout is a terminal and on one otherwise, unless `--pretty` or `--no-pretty` says which, the later of them winning; the command takes no `--json`, as upstream's takes none. A string of the derivation that is not UTF-8, which JSON cannot hold, fails the command with the message nlohmann gives, as it fails upstream's. A `.drv` with an output addressed by its content with no fixed hash, an impure one, or one hashed as text or by Git is refused for the experimental feature each needs, as upstream refuses it with the feature off. A `.drv` with an output whose path is not yet known is refused too, where upstream reads it.",
+      "examples": [
+        {
+          "arguments": [
+            "derivation",
+            "show",
+            "--no-pretty",
+            "--expr",
+            "derivation { name = \"greeting\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo hello > $out\" ]; }"
+          ],
+          "command": "nova-nix derivation show --no-pretty --expr 'derivation { name = \"greeting\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo hello > $out\" ]; }'",
+          "description": "Print a derivation written inline, on one line.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "derivation",
+            "show",
+            "--recursive",
+            "pkgs/windows/hello.nix"
+          ],
+          "command": "nova-nix derivation show --recursive pkgs/windows/hello.nix",
+          "description": "Print GNU Hello for Windows and every derivation it is built from, from the directory a release unpacks to.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "derivation",
+            "show",
+            "--nix-path",
+            "nixpkgs=./nixpkgs",
+            "<nixpkgs>",
+            "-A",
+            "hello"
+          ],
+          "command": "nova-nix derivation show --nix-path nixpkgs=./nixpkgs '<nixpkgs>' -A hello",
+          "description": "Print GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix derivation show",
+      "synopsis": [
+        {
+          "summary": "Print a derivation in a .nix file, a directory's default.nix, or a .drv in the store, as JSON",
+          "usage": "nova-nix derivation show PATH"
+        },
+        {
+          "summary": "Print a derivation in the file the search path finds for NAME as JSON",
+          "usage": "nova-nix derivation show '<NAME>'"
+        },
+        {
+          "summary": "Print an inline derivation as JSON",
+          "usage": "nova-nix derivation show --expr 'EXPR'"
+        }
+      ]
+    },
+    {
       "description": "Copies the closure of each `PATH`, or with `--all` every valid path except derivations, to the binary cache at `URL`. A `PATH` is a store path, in full or as its base name; a derivation is refused, since a binary cache serves outputs. Paths the cache already holds are skipped, and every NAR is in place before any narinfo announces it. An `http://` or `https://` `URL` is a nova-cache server, which signs what it receives, and a narinfo is read back to check that the server signed it. A `file://` `URL` names a directory, which gets the layout upstream's `nix copy --to file://` writes, so that any web server can serve it and a substituter can read it through the same `URL`: `nix-cache-info`, a narinfo for each path, signed with the secret key in `--secret-key-file`, and the NARs under `nar/`. The key file is one `key generate-secret` writes, or upstream's `nix key generate-secret` or `nix-store --generate-binary-cache-key`, and a substituter of the cache trusts the public key `key convert-secret-to-public` prints for it. It prints how many paths it pushed and how many the cache already held. Through a daemon (see `--store`) each path's references, NAR hash and deriver are the daemon's, and its files are read from the store's directory, as upstream's client of a daemon on the same machine reads them.",
       "examples": [
         {
@@ -1001,6 +1058,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Evaluate `EXPR` in place of a file; a relative path in it resolves against the working directory",
@@ -1016,6 +1074,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Select a dotted attribute path (`a.b.c`)",
@@ -1090,6 +1149,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Add search path (repeatable, merged with `NIX_PATH`)",
@@ -1106,6 +1166,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Pass the value of `EXPR` as the argument `NAME` to a function the target evaluates to",
@@ -1122,6 +1183,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Pass `STRING`, as a string, as the argument `NAME` to a function the target evaluates to",
@@ -1138,6 +1200,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Confine reads to the search path roots and what the evaluation itself writes; fetch only `allowed-uris`",
@@ -1154,6 +1217,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Confine reads as `--restrict-eval` does, with no search path but the bundled `<nix/*>`, no `currentTime`, `currentSystem` or `storePath`, and pinned fetches only (`allowed-uris` applies only under `--restrict-eval`)",
@@ -1165,11 +1229,23 @@
     {
       "argument": null,
       "commands": [
+        "nova-nix derivation show"
+      ],
+      "description": "Turn pure evaluation off, which `derivation show` has on for `--expr` whatever `pure-eval` says, as `nix derivation show` does; a later `--pure-eval` turns it on again, and a `PATH` or `<NAME>` target is evaluated impurely without the flag, as `nix derivation show --file` is",
+      "name": "--impure",
+      "spellings": [
+        "--impure"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
         "nova-nix eval",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Make `builtins.traceVerbose` behave as `builtins.trace`; without it, the first argument is never forced",
@@ -1186,6 +1262,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Refuse to build or substitute what a path's context names when `import` or another builtin reads the path, even an output already valid",
@@ -1202,6 +1279,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Turn on the experimental features `FEATURES` names, upstream's names separated by spaces, beside those `experimental-features` turns on: `flakes` lets `builtins.parseFlakeRef` and `builtins.flakeRefToString` read a GitHub, GitLab, sourcehut, path or registry reference",
@@ -1218,6 +1296,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Try this binary cache before building",
@@ -1234,6 +1313,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Trust signatures by this public key (`NAME:BASE64`) from any substituter",
@@ -1250,6 +1330,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Build from source if substitution fails",
@@ -1265,6 +1346,7 @@
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Keep the directory of a build that fails, and the rebuild of an output `--check` finds different as `PATH.check`",
@@ -1433,6 +1515,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Enable sandboxing",
@@ -1449,6 +1532,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Disable sandboxing",
@@ -1465,6 +1549,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile add"
       ],
       "description": "Enable sandboxing, but allow builds to disable it",
@@ -1639,6 +1724,18 @@
     {
       "argument": null,
       "commands": [
+        "nova-nix derivation show"
+      ],
+      "description": "Print every derivation in the derivation's closure too: through its input derivations and through the references of its input sources",
+      "name": "--recursive",
+      "spellings": [
+        "-r",
+        "--recursive"
+      ]
+    },
+    {
+      "argument": null,
+      "commands": [
         "nova-nix print-dev-env",
         "nova-nix trust",
         "nova-nix profile list"
@@ -1654,9 +1751,10 @@
       "commands": [
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile list"
       ],
-      "description": "With `--json`, indent the JSON, as when stdout is a terminal",
+      "description": "Indent the JSON the command prints, as when stdout is a terminal: all of `derivation show`'s output, and what `--json` prints for the others",
       "name": "--pretty",
       "spellings": [
         "--pretty"
@@ -1667,9 +1765,10 @@
       "commands": [
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix profile list"
       ],
-      "description": "With `--json`, print the JSON on one line, as when stdout is not a terminal",
+      "description": "Print the JSON the command prints on one line, as when stdout is not a terminal: all of `derivation show`'s output, and what `--json` prints for the others",
       "name": "--no-pretty",
       "spellings": [
         "--no-pretty"
@@ -1727,6 +1826,7 @@
         "nova-nix develop",
         "nova-nix print-dev-env",
         "nova-nix trust",
+        "nova-nix derivation show",
         "nova-nix push",
         "nova-nix store delete",
         "nova-nix store gc",
@@ -1770,7 +1870,7 @@
     }
   ],
   "global": {
-    "description": "nova-nix evaluates Nix expressions, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, pushes store paths to a binary cache, keeps profiles of packages, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
+    "description": "nova-nix evaluates Nix expressions, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
     "examples": [
       {
         "arguments": [

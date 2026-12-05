@@ -2,6 +2,7 @@
 {-# LANGUAGE ExistentialQuantification #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | The Nix store: content-addressed, immutable package storage.
 --
@@ -74,6 +75,7 @@ module Nix.Store
     writeDrv,
     writeDrvAterm,
     writeDrvClosure,
+    readRecordedDerivations,
     drvReferences,
 
     -- * Exclusive creation
@@ -148,7 +150,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts)
-import Nix.Derivation (Derivation (..), fromATerm, toATerm)
+import Nix.Derivation (Derivation (..), readStoredDerivation, toATerm)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest)
 import Nix.HostPath (asciiPath)
 import Nix.Logger (Level (..), Logger, logTextAt)
@@ -615,38 +617,36 @@ sha256Algo = "sha256"
 drvReferences :: Derivation -> [StorePath]
 drvReferences drv = drvInputSrcs drv ++ Map.keys (drvInputDrvs drv)
 
--- | Write every recorded @.drv@ ATerm (keyed by its store-path text) to
--- the store and register the whole closure in one batch: rows all land
--- before edges ('registerPaths'), so references between the closure's
--- own @.drv@ files resolve regardless of map order.  Input SOURCES must
--- already be registered - the build driver runs 'materializeEvalSources'
--- first.
---
--- Keys come from evaluation via 'storePathToText' so they always parse;
--- an unparseable key is skipped defensively.  The ATerm bytes were
--- rendered by evaluation, so a re-parse failure is an invariant break
--- and throws rather than registering a recipe with dropped references.
-writeDrvClosure :: Store -> Map Text BS.ByteString -> IO ()
-writeDrvClosure store closure = do
-  regs <- mapM writeOne (Map.toList closure)
-  registerPaths (stDB store) (catMaybes regs)
+-- | The derivations an evaluation recorded, as a store reads a @.drv@ it
+-- holds ('readStoredDerivation', under no experimental feature): each with
+-- its store path and the ATerm it was read from, in the order of the
+-- keys.  A key that names no store path, and an ATerm that does not read,
+-- are refused with the first one's reason, worded as @error parsing
+-- derivation@ words a broken format.  The whole map is read before
+-- 'writeDrvClosure' writes any of it, so a refusal leaves nothing written.
+-- A platform, or the name of an output taken of an input derivation, that
+-- holds a quote or a backslash is written as it is and read by no reader,
+-- so a derivation with one is refused here.
+readRecordedDerivations :: Map Text BS.ByteString -> Either Text [(StorePath, Derivation, BS.ByteString)]
+readRecordedDerivations = traverse readRecorded . Map.toAscList
   where
-    writeOne (pathText, aterm) =
-      case parseStorePath defaultStoreDir pathText of
-        Nothing -> pure Nothing
-        Just sp -> do
-          writeDrvAterm store sp aterm
-          case fromATerm aterm of
-            Right drv -> (\reg -> Just reg {prContentAddress = textAddress aterm}) <$> registrationFor store sp Nothing (drvReferences drv)
-            Left err ->
-              throwIO
-                ( userError
-                    ( "writeDrvClosure: recorded ATerm for "
-                        <> T.unpack pathText
-                        <> " does not re-parse: "
-                        <> T.unpack err
-                    )
-                )
+    readRecorded (key, aterm) = case parseStorePath defaultStoreDir key of
+      Nothing -> Left ("no store path: " <> key)
+      Just sp -> (sp,,aterm) <$> readStoredDerivation sp aterm
+
+-- | Write every derivation 'readRecordedDerivations' read to the store and
+-- register the whole closure in one batch: rows all land before edges
+-- ('registerPaths'), so references between the closure's own @.drv@ files
+-- resolve regardless of order.  Input SOURCES must already be registered -
+-- the build driver runs 'materializeEvalSources' first.
+writeDrvClosure :: Store -> [(StorePath, Derivation, BS.ByteString)] -> IO ()
+writeDrvClosure store derivations = do
+  regs <- traverse writeOne derivations
+  registerPaths (stDB store) regs
+  where
+    writeOne (sp, drv, aterm) = do
+      writeDrvAterm store sp aterm
+      (\reg -> reg {prContentAddress = textAddress aterm}) <$> registrationFor store sp Nothing (drvReferences drv)
 
 -- ---------------------------------------------------------------------------
 -- Exclusive creation

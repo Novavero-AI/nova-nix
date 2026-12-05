@@ -22,6 +22,7 @@ module Nix.Derivation.StructuredAttrs
     StructuredAttrs (..),
     encodeStructuredAttrs,
     decodeStructuredAttrs,
+    readStructuredAttrs,
 
     -- * What the builder reads
     withOutputPlaceholders,
@@ -31,6 +32,7 @@ module Nix.Derivation.StructuredAttrs
   )
 where
 
+import qualified Data.Bifunctor as Bifunctor
 import Data.ByteString (ByteString)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Int (Int32)
@@ -41,7 +43,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Float (double2Float)
 import Nix.Hash (hashPlaceholder)
-import Nix.Json (Json (..), parseJson, renderJson, renderJsonWith)
+import Nix.Json (Json (..), jsonTypeName, parseJson, parseJsonBytes, refusalText, renderJson, renderJsonWith)
 
 -- | The environment entry holding a structured-attributes derivation's
 -- attributes.
@@ -72,6 +74,17 @@ decodeStructuredAttrs encoded = do
     JsonObject members -> Right (StructuredAttrs members)
     JsonNull -> Right (StructuredAttrs Map.empty)
     _ -> Left "the attributes are not a JSON object"
+
+-- | The attributes a derivation's 'structuredAttrsKey' entry holds, read
+-- as upstream reads the entry when it reads the derivation: the bytes
+-- must be one JSON document, and it must be an object.  A refusal is the
+-- JSON library's own words after a phrase naming the attribute.
+readStructuredAttrs :: ByteString -> Either Text StructuredAttrs
+readStructuredAttrs encoded = Bifunctor.first (("cannot process " <> structuredAttrsKey <> " attribute: ") <>) $ do
+  value <- Bifunctor.first refusalText (parseJsonBytes encoded)
+  case value of
+    JsonObject members -> Right (StructuredAttrs members)
+    other -> Left ("[json.exception.type_error.302] type must be object, but is " <> jsonTypeName other)
 
 -- | Set @outputs@ to an object naming each output's placeholder, as
 -- upstream's @prepareStructuredAttrs@ does; the build rewrites each

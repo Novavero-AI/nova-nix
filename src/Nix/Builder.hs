@@ -159,7 +159,7 @@ import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, 
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
 import Nix.DependencyGraph (DepGraph, TopoResult (..), buildDepGraph, buildDepGraphFrom, topoSort)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform, currentPlatform, extraPlatforms, fixedOutput, fromATerm, platformToText)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform, currentPlatform, extraPlatforms, fixedOutput, platformToText, readStoredDerivation)
 import Nix.Derivation.StructuredAttrs (decodeStructuredAttrs, renderAttrsJson, renderAttrsShell, stringsAttr, structuredAttrsKey, withOutputPlaceholders)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
@@ -3349,7 +3349,7 @@ readDrvFromStore config sp = do
   content <- try (BS.readFile drvFilePath)
   pure $ case content of
     Left (_ :: IOException) -> Left ("cannot read .drv file: " <> T.pack drvFilePath)
-    Right bytes -> fromATerm bytes
+    Right bytes -> readStoredDerivation sp bytes
 
 -- ---------------------------------------------------------------------------
 -- Realisation effects

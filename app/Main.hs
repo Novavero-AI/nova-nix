@@ -41,7 +41,7 @@ import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
 import Nix.Builtins (parseNixPath, parseSearchPathEntry, rootScopeNames)
-import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), Target (..), TrustFormat (..), outLinkFor, parseArgs, storeFlagOf)
+import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), evaluatesPurelyByDefault, outLinkFor, parseArgs, storeFlagOf)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -55,12 +55,13 @@ import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWith
 import Nix.Daemon.StoreChoice (StoreChoice (..), StoreProbe (..), StoreTarget (..), chooseStore, parseStoreTarget, storeOverride, storeReference)
 import Nix.DependencyGraph (DepNode (..), buildDepGraph)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileATerm, drvFileDerivation, drvFilePath, fromATerm)
+import Nix.Derivation.Json (derivationsJson)
 import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptContents, getEnvScriptName, getEnvScriptPath, noEnvironmentMessage)
 import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
 import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), bashProgram, developHost, shellArguments, shellEnvironment, shellModeFor)
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes)
 import Nix.ErrorText (errorPrefix)
-import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), attrSetElems, attrSetLookup, compileSource, deepForce, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, sessionNames, typeName)
+import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, sessionNames, typeName)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
 import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
@@ -105,7 +106,7 @@ import qualified System.Directory.OsPath as OsDir
 import System.Environment (getArgs, getExecutablePath, lookupEnv)
 import System.Exit (ExitCode (..), exitFailure, exitWith)
 import qualified System.File.OsPath as OsFile
-import System.FilePath (takeDirectory, takeFileName, (</>))
+import System.FilePath (dropTrailingPathSeparator, takeDirectory, takeFileName, (</>))
 import System.IO (BufferMode (..), hFlush, hIsTerminalDevice, hPutStrLn, hSetBinaryMode, hSetBuffering, hSetEncoding, stderr, stdin, stdout, utf8)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
 import System.Mem (performMajorGC)
@@ -263,6 +264,7 @@ main = do
     CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand config opts store dataDir target path developArgs
     CmdPrintDevEnv target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> printDevEnvCommand config opts store dataDir target path format layout
     CmdTrust target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> trustCommand config opts store dataDir target path format layout
+    CmdDerivationShow target attrPath shown layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> derivationShowCommand config opts store dataDir target path shown layout
     CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config opts store pushArgs
     CmdStoreDelete paths -> chosenStore >>= openedDirectly "store delete" "delete paths" >>= \storeDir -> storeDeleteCommand storeDir paths
     CmdStoreGc printRoots -> chosenStore >>= openedDirectly "store gc" "collect garbage" >>= \storeDir -> storeGcCommand storeDir printRoots
@@ -384,19 +386,32 @@ exprOrigin = SourceText stringOrigin
 
 -- | The evaluation policy for this run: the config cascade's settings,
 -- with each flag moving its setting from the default.  A flag only moves
--- a setting that way, so a machine configured for pure evaluation, or
--- with import from derivation off, stays that way whatever the command
--- line says, which is the direction a confinement should fail in.
+-- a setting that way, so a machine configured for restricted evaluation,
+-- or with import from derivation off, stays that way whatever the command
+-- line says, which is the direction a confinement should fail in.  Pure
+-- evaluation alone has a flag that turns it off ('pureEvalFor').
 evalPolicyFor :: CliOpts -> NixConfig -> EvalPolicy
 evalPolicyFor opts config =
   EvalPolicy
     { epRestrictEval = optRestrictEval opts || ncRestrictEval config,
-      epPureEval = optPureEval opts || ncPureEval config,
+      epPureEval = pureEvalFor opts config,
       epAllowedUris = ncAllowedUris config,
       epTraceVerbose = optTraceVerbose opts || ncTraceVerbose config,
       epImportFromDerivation = importFromDerivationFor opts config,
       epExperimentalFeatures = ncExperimentalFeatures config
     }
+
+-- | Whether evaluation is pure in this run.  The last of @--pure-eval@ and
+-- @--impure@ on the command line decides.  With neither, the @pure-eval@
+-- setting does, and a command that evaluates purely by default
+-- ('evaluatesPurelyByDefault') is pure whatever the setting says, as
+-- upstream's @nix@ commands are, which set it after they read the
+-- configuration.
+pureEvalFor :: CliOpts -> NixConfig -> Bool
+pureEvalFor opts config = case optPurity opts of
+  FlaggedImpure -> False
+  FlaggedPure -> True
+  PurityNotFlagged -> ncPureEval config || evaluatesPurelyByDefault (optCommand opts)
 
 -- | What @allow-import-from-derivation@ and @trace-import-from-derivation@
 -- say for this run.  Off, by the flag or the configuration, the trace is
@@ -876,6 +891,80 @@ trustCommand config opts store dataDir target attrPath format layout = do
     TrustJson -> printJson layout (trustReportJson report)
   where
     failStopped (message, status) = failWithBytes status ("trust: " <> message)
+
+-- | Print a derivation as JSON, or with @--recursive@ every derivation in
+-- its closure too, as upstream's @nix derivation show@ does
+-- ("Nix.Derivation.Json").  The derivation is the one the target
+-- evaluates to, or the one a target that is a derivation in the store
+-- holds, read from the store once the store says it is valid.  A target
+-- that evaluates to a list or to a set that is not a derivation, to a
+-- string or to a path, is refused ('derivationPath'), and so is a store
+-- path that is not a derivation ('storedTargetNamed'): upstream accepts
+-- each, which this command does not.  The session is read-only
+-- ('withReadOnlySession'), as @trust@'s is.
+derivationShowCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> ShownDerivations -> JsonLayout -> IO ()
+derivationShowCommand config opts store dataDir target attrPath shown layout = do
+  let storeDir = commandStoreDir store
+  named <- storedTargetNamed storeDir target attrPath
+  derivations <- withReadOnlySession config opts store $ \session -> case named of
+    StoredDerivation drvSP -> do
+      cwd <- getCurrentDirectory
+      withCliSession opts config storeDir session dataDir cwd RegionsCollect $ \st -> shownDerivations storeDir st shown drvSP
+    NotInStore -> evalTarget config opts storeDir session dataDir target attrPath $ \st val -> derivationPath val >>= shownDerivations storeDir st shown
+  document <- either (failWith . ("error: " <>)) pure (derivationsJson derivations)
+  printJson layout document
+
+-- | What a target names in the store.
+data StoredTarget
+  = -- | Nothing in it: a file or directory of Nix to evaluate.
+    NotInStore
+  | -- | A derivation, a recipe to read and not a file to evaluate.
+    StoredDerivation !StorePath
+
+-- | How a path that is not valid ends the refusal of it: as a store's read
+-- of a derivation by itself refuses one, and as the computation of the
+-- closure of one does with @--recursive@.
+notValidEnding :: ShownDerivations -> T.Text
+notValidEnding TargetDerivation = "' is not a valid store path"
+notValidEnding DerivationClosure = "' is not valid"
+
+-- | What a target is in the store when it is a store path itself, or a
+-- link to one ('spellingLedTo'): a path inside a store path is a file to
+-- evaluate, as any other.  A store path that is not a derivation is
+-- refused, as upstream finds the derivation that made it, which needs
+-- the store's record of the deriver, and this command does not look it up.
+storedTargetNamed :: StoreDir -> Target -> Maybe T.Text -> IO StoredTarget
+storedTargetNamed storeDir target attrPath = case (target, attrPath) of
+  (TargetFile raw, Nothing) ->
+    spellingLedTo storeDir raw >>= \case
+      Just (sp, spelled)
+        | dropTrailingPathSeparator spelled == storePathToFilePath storeDir sp ->
+            if isDerivationPath sp
+              then pure (StoredDerivation sp)
+              else failError ("'" <> T.pack raw <> "' is the store path '" <> T.pack spelled <> "', which is not a derivation, and showing the derivation that made a store path is not supported")
+      _ -> pure NotInStore
+  _ -> pure NotInStore
+
+-- | The derivations a show prints for the derivation at a path: it alone,
+-- or with @--recursive@ every @.drv@ in its closure.  A store reads a
+-- derivation only where it holds the path as valid, which a derivation the
+-- session made is as well, and a path that is not is refused, named as the
+-- store's directory names it, an inner one of the closure as well as the
+-- root, before it is read.  The closure is the one a
+-- derivation's own inputs take ('closureDerivations'): the input
+-- derivations and sources of each, and the references of each source,
+-- which are the ones the session recorded when it wrote it or else the
+-- store's, so a derivation a source's text names is in it.  Each is read
+-- from the session's records, or from the store, once.
+shownDerivations :: StoreDir -> EvalState -> ShownDerivations -> StorePath -> IO [(StorePath, Derivation)]
+shownDerivations storeDir st shown drvSP = evalOrExit st $ do
+  valid <- drvPathValid drvSP
+  unless valid (throwEvalError ("path '" <> named drvSP <> notValidEnding shown))
+  case shown of
+    TargetDerivation -> (\drv -> [(drvSP, drv)]) <$> derivationAt drvSP
+    DerivationClosure -> Map.toAscList . snd <$> closureDerivations named [drvSP]
+  where
+    named = T.pack . storePathToFilePath storeDir
 
 -- | What trust asks of a store opened directly: an input a builtin fetches
 -- is built, which fetches or substitutes it, under the configuration's
@@ -1697,7 +1786,12 @@ maxLinkFollows = 1024
 -- links until it is in the store, by the store's own spelling; 'Nothing'
 -- when it reaches something in no store.
 storePathLedTo :: StoreDir -> FilePath -> IO (Maybe StorePath)
-storePathLedTo storeDir raw = do
+storePathLedTo storeDir raw = fmap fst <$> spellingLedTo storeDir raw
+
+-- | 'storePathLedTo' with the spelling that is in the store, which
+-- continues past the store path when the argument is inside one.
+spellingLedTo :: StoreDir -> FilePath -> IO (Maybe (StorePath, FilePath))
+spellingLedTo storeDir raw = do
   bytes <- commandLineBytes "PATH" raw
   start <- maybe (failError "PATH is not valid UTF-8, so it names no Windows path") pure (hostPathFromBytes bytes)
   cwd <- OsDir.getCurrentDirectory
@@ -1706,7 +1800,7 @@ storePathLedTo storeDir raw = do
     follow remaining path = do
       spelled <- OP.decodeFS path
       case parseStorePathPrefix storeDir (T.pack spelled) of
-        Just sp -> pure (Just sp)
+        Just sp -> pure (Just (sp, spelled))
         Nothing -> do
           probed <- try (OsDir.pathIsSymbolicLink path)
           case probed of
