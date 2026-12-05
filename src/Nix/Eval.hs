@@ -350,7 +350,9 @@ evalBytecode env bcIdx =
       case condVal of
         VBool True -> cbcArg2 bcIdx >>= evalBytecode env
         VBool False -> cbcArg3 bcIdx >>= evalBytecode env
-        _ -> throwEvalError ("'if' condition must be a Boolean, got " <> typeName condVal)
+        -- Refused as upstream's evalBool refuses it, under the line
+        -- ExprIf::eval gives it (eval.cc).
+        _ -> addErrorTrace "while evaluating a branch condition" (expectedFailure "a Boolean" condVal)
     OpWith -> do
       scopeIdx <- cbcArg1 bcIdx
       bodyIdx <- cbcArg2 bcIdx
@@ -369,7 +371,7 @@ evalBytecode env bcIdx =
         -- A failed assert is catchable by tryEval (upstream
         -- AssertionError); a non-bool condition is a type error.
         VBool False -> throwCatchableError "assertion failed"
-        _ -> throwEvalError ("assertion condition must be a Boolean, got " <> typeName condVal)
+        _ -> addErrorTrace "in the condition of the assert statement" (expectedFailure "a Boolean" condVal)
     OpUnary -> do
       flags_ <- cbcFlags bcIdx
       operandIdx <- cbcArg1 bcIdx
