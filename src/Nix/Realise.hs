@@ -73,6 +73,7 @@ module Nix.Realise
     FailedBuild (..),
     BuildFault (..),
     realiseFailureMessage,
+    cannotBuildMessage,
     realiseFailureStatus,
     realise,
 
@@ -684,6 +685,29 @@ realiseFailureMessage realDir failure = case failure of
   where
     logical = storePathToText defaultStoreDir
     quotedPath path = "\"" <> T.pack path <> "\""
+
+-- | Upstream's report that a derivation cannot be built, for the reason
+-- given, which has no full stop of its own: the derivation named under the
+-- logical store directory, as 'realiseFailureMessage' names one, then the
+-- reason, then the paths of its outputs, each on a line of its own and in
+-- order.  Upstream reports a builder that failed and a dependency that
+-- failed so.  After a builder that failed it adds the last 25 lines of the
+-- build log, and the command that shows all of it, only when its logger
+-- has not printed the log.  The command line prints every line, so no tail
+-- follows there; the daemon sends each line to its client as it comes and
+-- adds no tail, where upstream's daemon adds one.  The message is plain,
+-- without the red upstream puts around the builder's ending and the
+-- magenta around the derivation's name, as upstream's messages are kept
+-- ("Nix.Daemon.Ops"): colour is only in the lines of a build log, which
+-- are a builder's own bytes.
+cannotBuildMessage :: StorePath -> Maybe Derivation -> Text -> Text
+cannotBuildMessage drvPath drv reason =
+  "Cannot build '" <> spelled drvPath <> "'.\nReason: " <> reason <> "." <> foldMap outputPaths drv
+  where
+    spelled = storePathToText defaultStoreDir
+    outputPaths built = case Set.toAscList (Set.fromList (map doPath (drvOutputs built))) of
+      [] -> ""
+      paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
 
 -- | Upstream's exit status for a build whose one failure is a check that
 -- found a difference: the check-mismatch bit and the two bits every status

@@ -9372,10 +9372,11 @@ testRealiseContextIO = do
           -- prim_pathExists catches only a RestrictedPathError
           -- (primops.cc).
           runTestM "builtins.pathExists answers a failed build with the failure, not false" $ do
-            (ops, _) <- fakeRealiseStore (const False) (Just (BuildStop "building two failed: exit 3: builder failed" 1))
+            let reason = "Cannot build 'two.drv'.\nReason: builder failed with exit code 3."
+            (ops, _) <- fakeRealiseStore (const False) (Just (BuildStop reason 1))
             answer <- evalWith (ReadWriteSession ops) ("builtins.pathExists " <> outOfTwo)
             pure $ case answer of
-              Left failure | failureMessage failure == "building two failed: exit 3: builder failed" -> Pass
+              Left failure | failureMessage failure == reason -> Pass
               other -> Fail ("expected the build's failure, got: " <> T.pack (show other)),
           runTestM "builtins.findFile names the entry and the path's base name when the entry's context names a path that is not valid" $
             failsWith

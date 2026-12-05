@@ -1484,11 +1484,12 @@ testCheckCLI = do
                       Pass
                 _ -> Fail ("check: " <> outcome keptChecked <> "; kept: " <> T.pack (show keptRebuild)),
             -- Upstream prints its note when it cleans up after the
-            -- builder, before the failure is reported.
+            -- builder, before the failure is reported, which lays its
+            -- reason under its first line, indented as wide as @error: @.
             runTest "a build that fails under -K keeps the directory its builder worked in and names it before the failure" $
-              case (flagLeft, findIndex ("note: keeping build directory " `isPrefixOf`) (stderrLines flagKeptErr), findIndex ("build failed" `isPrefixOf`) (stderrLines flagKeptErr)) of
+              case (flagLeft, findIndex ("note: keeping build directory " `isPrefixOf`) (stderrLines flagKeptErr), findIndex ("error: Cannot build " `isPrefixOf`) (stderrLines flagKeptErr)) of
                 ([Just "left\n"], Just note, Just failure)
-                  | flagKeptCode == ExitFailure 100 && note < failure -> Pass
+                  | flagKeptCode == ExitFailure 100 && note < failure && listToMaybe (drop (failure + 1) (stderrLines flagKeptErr)) == Just "       Reason: builder failed with exit code 1." -> Pass
                 _ -> Fail (outcome flagKept <> "; left: " <> T.pack (show flagLeft)),
             runTest "a build that fails with keep-failed in nix.conf keeps its directory" $
               if configKeptCode == ExitFailure 100 && configLeft == [Just "left\n"]

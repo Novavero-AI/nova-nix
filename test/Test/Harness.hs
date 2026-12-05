@@ -87,6 +87,9 @@ module Test.Harness
     genFixturePath,
     genTextOf,
     testDrvPath,
+    builderFailedMessage,
+    exitedMessage,
+    exitedReason,
     mkTestBuildDrv,
     hostToolsEnv,
     hostToolsAttrs,
@@ -140,7 +143,7 @@ import Data.Word (Word32, Word64, Word8)
 import qualified GHC.Foreign as GHCForeign
 import GHC.IO.Encoding (getFileSystemEncoding)
 import HttpFixture (Reply (..), httpResponse)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, defaultBuildConfig)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, defaultBuildConfig, exitText, hostStatusReading)
 import Nix.Builtins (builtinEnv, rootScopeNames)
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
@@ -1058,9 +1061,28 @@ genTextOf len alphabet = T.pack <$> QC.vectorOf len (QC.elements alphabet)
 -- ---------------------------------------------------------------------------
 
 -- | The @.drv@ path a builder test hands 'buildDerivation'.  Only a failure
--- message that names the derivation reads it.
+-- message that names the derivation reads it ('builderFailedMessage').
 testDrvPath :: StorePath
 testDrvPath = StorePath (T.replicate 32 "d") "test-build.drv"
+
+-- | What a build reports when its builder ended as given, such as
+-- @failed with exit code 3@, in upstream's words, written out from the
+-- derivation's path, its builder's ending and the paths of its outputs.
+builderFailedMessage :: StorePath -> Text -> [StorePath] -> Text
+builderFailedMessage drvPath ending outputs =
+  "Cannot build '" <> spelled drvPath <> "'.\nReason: builder " <> ending <> ".\nOutput paths:" <> foldMap (("\n  " <>) . spelled) outputs
+  where
+    spelled = storePathToText defaultStoreDir
+
+-- | What a build reports when its builder exited with a status that is
+-- not success, in the words of the platform the tests run on ('exitText').
+exitedMessage :: StorePath -> Int -> [StorePath] -> Text
+exitedMessage drvPath status = builderFailedMessage drvPath (exitText hostStatusReading status)
+
+-- | The line of a build's report that says why its builder failed, when it
+-- exited with a status, in the words of the platform the tests run on.
+exitedReason :: Int -> Text
+exitedReason status = "Reason: builder " <> exitText hostStatusReading status <> "."
 
 -- | Create a minimal Derivation for builder tests.
 -- The shell path is discovered once via 'findTestShell' and threaded through.

@@ -481,13 +481,7 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
 -- | Upstream's report of a derivation not built because one it needs
 -- failed, with the paths of its outputs.
 dependencyFailedMessage :: StorePath -> Maybe Derivation -> Text
-dependencyFailedMessage drvPath drv =
-  "Cannot build '" <> spelled drvPath <> "'.\nReason: 1 dependency failed." <> foldMap outputPaths drv
-  where
-    spelled = storePathToText defaultStoreDir
-    outputPaths built = case Set.toAscList (Set.fromList (map doPath (drvOutputs built))) of
-      [] -> ""
-      paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
+dependencyFailedMessage drvPath drv = Realise.cannotBuildMessage drvPath drv "1 dependency failed"
 
 -- | The error a stopped build is sent as, with the status it exits with.
 stoppedWith :: BuildStop -> DaemonError

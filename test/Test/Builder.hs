@@ -113,8 +113,9 @@ import Foreign.Storable (peek)
 import HttpFixture (Reply (..), httpResponse, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, orderByReferences, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, orderByReferences, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
+import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations)
 import qualified Nix.Builder.Cores as Cores
 import Nix.Builder.Log (emptyPendingLine, endBuildLog, errorOutput, feedBuildLog)
@@ -166,7 +167,7 @@ import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, withEnvVar, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, withEnvVar, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (continueProcess, newSession, processSession, withCoreDumpsAllowed, withHangupIgnored, withPseudoTerminal, withUnixListener)
@@ -318,7 +319,7 @@ testBuildOrchestrator = do
         -- does; on Windows the spawn's failure names it.
         pure $ case result of
           BuildFailure msg _
-            | SI.os /= "mingw32", "exit 1: builder failed" `T.isSuffixOf` msg -> Pass
+            | SI.os /= "mingw32", msg == builderFailedMessage drvSP "failed with exit code 1" (map doPath (drvOutputs drv)) -> Pass
             | "nonexistent-builder" `T.isInfixOf` msg -> Pass
             | otherwise -> Fail ("failed before reaching the builder: " <> msg)
           BuildSuccess _ -> Fail "expected build failure for nonexistent builder",
@@ -2657,7 +2658,7 @@ testLinuxSandboxBody helper busybox = do
               left <- BS.readFile (outer </> "build" </> "left")
               chrootLeft <- Dir.doesPathExist (Spawn.chrootDirFor outer)
               pure $
-                assertEqual "build" (BuildFailure "builder failed" 1) result
+                assertEqual "build" (BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [outputAt 'e']) 1) result
                   `andThen` assertEqual "left" "left\n" left
                   `andThen` assertEqual "the chroot" False chrootLeft,
           -- The rebuild leaves the chroot by a rename of a canonical, so
@@ -3287,7 +3288,7 @@ testBuildDirIO = do
           result <- buildDerivation (keeping store) store failing testDrvPath
           left <- leftIn (expectedDir store)
           mode <- modeOnPosix 0o700 (expectedDir store)
-          pure (assertEqual "build" (BuildFailure "builder failed" 1) result `andThen` assertEqual "left" (Just "left\n") left `andThen` mode),
+          pure (assertEqual "build" (BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [outSP]) 1) result `andThen` assertEqual "left" (Just "left\n") left `andThen` mode),
       runTestM "a build that succeeds under keep-failed removes its directory" $
         inStore "keep-success" $ \store -> do
           result <- buildDerivation (keeping store) store probe testDrvPath
@@ -3529,8 +3530,41 @@ testBuildLogIO = do
         (result, logged) <- buildLogged WriteMode failingDrv
         pure $ case result of
           BuildFailure msg code ->
-            assertEqual "failure and log" ("builder failed", 3, "out-line\nerr-line\n20%\ntail\n") (msg, code, logged)
+            assertEqual "failure and log" (builderFailedMessage testDrvPath "failed with exit code 3" [outPath], 3, "out-line\nerr-line\n20%\ntail\n") (msg, code, logged)
           BuildSuccess _ -> Fail "expected the builder's exit 3 to fail the build",
+      -- A signal that ends the builder is its status as the process
+      -- library gives it, the number negated, and upstream words it by the
+      -- signal and the system's description of it.
+      runTestM "a builder a signal ends fails with the signal and its description" $
+        if SI.os == "mingw32"
+          then pure Pass
+          else do
+            description <- signalDescription 9
+            (result, _) <- buildLogged WriteMode (mkTestBuildDrv shell outPath "kill -9 $$")
+            pure (assertEqual "failure" (BuildFailure (builderFailedMessage testDrvPath ("failed due to signal 9 (" <> description <> ")") [outPath]) (-9)) result),
+      -- Windows has no signals: a process that crashed exits with an error
+      -- code such as 0xC0000005, which the process library gives as a
+      -- negative number, and upstream words as the exit code it is, without
+      -- the @failed@ its other platforms put before it.
+      runTestM "a status is a signal where the platform reports one so, and an exit code on Windows, worded as the code printed" $ do
+        crashed <- endingText ExitCodes (endingOfStatus ExitCodes (-1073741819))
+        exited <- endingText NegatedSignals (endingOfStatus NegatedSignals 3)
+        description <- signalDescription 9
+        signalled <- endingText NegatedSignals (endingOfStatus NegatedSignals (-9))
+        pure $
+          assertEqual "signal" (SignalledBy 9) (endingOfStatus NegatedSignals (-9))
+            `andThen` assertEqual "exit" (ExitedWith 3) (endingOfStatus NegatedSignals 3)
+            `andThen` assertEqual "crash" (ExitedWith (-1073741819)) (endingOfStatus ExitCodes (-1073741819))
+            `andThen` assertEqual "windows exit" (ExitedWith 3) (endingOfStatus ExitCodes 3)
+            `andThen` assertEqual "crash worded" "with exit code -1073741819" crashed
+            `andThen` assertEqual "exit worded" "failed with exit code 3" exited
+            `andThen` assertEqual "signal worded" ("failed due to signal 9 (" <> description <> ")") signalled,
+      -- A builder that cannot be started is an error raised while the build
+      -- is set up, so it is reported bare: no @Cannot build@ lead and no
+      -- builder's status, and the build log is empty.
+      runTestM "a builder that cannot be started is reported bare" $ do
+        (result, logged) <- buildLogged WriteMode ((mkTestBuildDrv shell outPath "exit 0") {drvBuilder = "/bin/\xff"})
+        pure (assertEqual "failure and log" (BuildFailure "cannot spawn builder: the builder path contains invalid UTF-8" 1, "") (result, logged)),
       -- The test holds the output's lock, lets the build go once the
       -- store's logger has its wait, and then holds each line the builder
       -- wrote, in order, with nothing else.
@@ -4281,8 +4315,8 @@ testUnpackBuildIO = do
       -- and the build log's one line is upstream's error: in red, and in
       -- the unpacker's words, which hold the needle.
       let rejectedWith needle (res, logged) = case (res, logged) of
-            (BuildFailure "builder failed" 1, [line])
-              | "\ESC[31;1merror:\ESC[0m builtin:unpack: " `BS.isPrefixOf` line && TE.encodeUtf8 needle `BS.isInfixOf` line -> Pass
+            (BuildFailure msg 1, [line])
+              | "Reason: builder failed with exit code 1." `T.isInfixOf` msg && "\ESC[31;1merror:\ESC[0m builtin:unpack: " `BS.isPrefixOf` line && TE.encodeUtf8 needle `BS.isInfixOf` line -> Pass
             (BuildSuccess _, _) -> Fail "malicious entry unexpectedly built"
             other -> Fail ("wrong failure, wanting " <> needle <> ": " <> T.pack (show other))
       collideChecks <-
@@ -4993,7 +5027,9 @@ testBuiltinRaisesIO = do
       runTestM "an exception a builtin raises is an error in the build log, and the build fails as a builder that exited 1 does" $ do
         (outcome, logged) <- raising (userError "the logger refused")
         pure $ case outcome of
-          Right (BuildFailure "builder failed" 1) -> assertEqual "log" ["\ESC[31;1merror:\ESC[0m user error (the logger refused)"] logged
+          Right result
+            | result == BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [environment]) 1 ->
+                assertEqual "log" ["\ESC[31;1merror:\ESC[0m user error (the logger refused)"] logged
           other -> Fail ("expected a builder that exited 1, got " <> T.pack (either show show other))
     asynchronous <-
       runTestM "an asynchronous exception ends the build, and is not an error of the builtin's" $ do
@@ -5033,7 +5069,7 @@ testBuiltinSandboxIO = do
             )
             builders
         drvText = storePathToText defaultStoreDir testDrvPath
-        ranBuiltin = BuildFailure "builder failed" 1
+        ranBuiltin = BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [outSP]) 1
     noChroot <-
       refusedAs
         (sandboxed Sandbox.FallBackUnsandboxed)
@@ -5120,7 +5156,7 @@ testUnknownBuiltinIO = do
             ("a\nb", [lead <> "a", "       b" <> trail]),
             ("a\0b", [lead <> "a"])
           ]
-        refused = BuildFailure "builder failed" 1
+        refused = BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [outSP]) 1
     named <-
       traverse
         ( \(name, expected) ->
@@ -5969,8 +6005,17 @@ testBuildCheckIO = do
           after <- snapshot store [outSP]
           pure $
             assertEqual "build" (BuildSuccess outSP) built
-              `andThen` assertEqual "check" (BuildFailure "building test-build failed: exit 3: builder failed" 100) checked
+              `andThen` assertEqual "check" (BuildFailure (builderFailedMessage drvSP "failed with exit code 3" [outSP]) 100) checked
               `andThen` assertEqual "store" before after,
+      -- Upstream lists the paths of every output the derivation would make,
+      -- in order, after the reason a builder failed.
+      runTestM "a build whose builder fails lists the paths of every output, in order" $
+        inStore "failing-outputs" $ \store config -> do
+          let devSP = fixture "q" "1" "failing-dev"
+              outSP = fixture "q" "2" "failing"
+              drvSP = fixture "q" "3" "failing.drv"
+          failed <- buildWithDeps config store (twoOutputs "failing" ("out", outSP) ("dev", devSP) "exit 2") drvSP
+          pure (assertEqual "build" (BuildFailure (builderFailedMessage drvSP "failed with exit code 2" [devSP, outSP]) 100) failed),
       -- out records dev's path, which under a check is dev's scratch path
       -- until it is rewritten, and dev is compared first because out
       -- references it.
@@ -6099,7 +6144,7 @@ testBuildCheckIO = do
               `andThen` assertEqual
                 "check"
                 ( BuildFailure
-                    ( "building check-cycle failed: exit 1: cycle detected in build of '"
+                    ( "cycle detected in build of '"
                         <> storePathToText defaultStoreDir drvSP
                         <> "' in the references of output 'dev' from output 'out'"
                     )
@@ -6126,7 +6171,7 @@ testBuildCheckIO = do
           after <- snapshot store [outSP]
           logged <- BS.readFile logPath
           pure $
-            assertEqual "check" (Left (Realise.BuilderStopped Realise.UnrecordedFault "building test-build failed: exit 1: some outputs are unexpectedly invalid")) checked
+            assertEqual "check" (Left (Realise.BuilderStopped Realise.UnrecordedFault "some outputs are unexpectedly invalid")) checked
               `andThen` assertEqual "store" before (withoutLocks after)
               `andThen` assertEqual "log" "" logged,
       runTestM "checkDerivation answers what the rebuild found for a derivation whose outputs are valid" $
@@ -6150,7 +6195,7 @@ testBuildCheckIO = do
           let drvSP = fixture "k" "r" "check-empty.drv"
               drv = (mkTestBuildDrv shell (fixture "k" "s" "unused") "exit 0") {drvOutputs = []}
           checked <- checkDerivation config store drv drvSP
-          pure (assertEqual "check" (Left (Realise.BuilderStopped Realise.UnrecordedFault "building test-build failed: exit 1: no outputs defined")) checked),
+          pure (assertEqual "check" (Left (Realise.BuilderStopped Realise.UnrecordedFault "no outputs defined")) checked),
       -- A check hashes the rebuilt tree as a stream, and registration
       -- hashed the valid one from its whole archive.  The two have to
       -- agree on everything a NAR holds, or a tree that builds the same
@@ -6413,7 +6458,7 @@ testOutputCycleBuildIO = do
       [ runTest "outputs referencing each other fail the build with upstream's message" $
           assertEqual
             "result"
-            (BuildFailure ("building cycle failed: exit 1: cycle detected in build of '/nix/store/" <> hashOf "s" <> "-cycle.drv' in the references of output 'dev' from output 'out'") 1)
+            (BuildFailure ("cycle detected in build of '/nix/store/" <> hashOf "s" <> "-cycle.drv' in the references of output 'dev' from output 'out'") 1)
             cycleResult,
         runTest "outputs referencing each other leave nothing registered or in the store" $
           assertEqual "valid, on disk" ([False, False], [False, False]) (cycleValid, cycleOnDisk),
@@ -6807,8 +6852,8 @@ testFetchMirrors = do
                   assertEqual "verified output" "hello" <$> BS.readFile (storePathToFilePath (stDir store) sp)
             -- A fetch no mirror gave fails as a builder that exited 1 does,
             -- and says why in the build log, as an error in red.
-            (EndsThrown, BuildFailure "builder failed" 1)
-              | nothingLeft && any (fetchError `BS.isPrefixOf`) logged -> pure Pass
+            (EndsThrown, BuildFailure message 1)
+              | nothingLeft && any (fetchError `BS.isPrefixOf`) logged && "Reason: builder failed with exit code 1." `T.isInfixOf` message -> pure Pass
             (EndsRefused, BuildFailure message 1)
               | nothingLeft && null logged && "hash mismatch" `T.isInfixOf` message -> pure Pass
             _ -> pure (Fail (T.pack (show (result, logged, seen, valid, present))))
@@ -8075,7 +8120,7 @@ testBuilder = do
         left <- Dir.doesPathExist leftover
         closeStore store
         forceRemoveIfExists tmpStore
-        pure (assertEqual "build" (BuildFailure "builder failed" 1) result `andThen` assertEqual "the copy left" False left),
+        pure (assertEqual "build" (BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [outSP]) 1) result `andThen` assertEqual "the copy left" False left),
       -- Upstream makes an output canonical before it reads it, so a file
       -- its builder left unreadable is read once it is 0444.
       runTestM "an output is made canonical before it is scanned, so a file its builder left unreadable is read" $

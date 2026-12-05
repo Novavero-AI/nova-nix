@@ -70,6 +70,7 @@ module Nix.Builder.BuildUser
     worldWritableAncestor,
     worldWritableMessage,
     invokingUserIds,
+    signalDescription,
   )
 where
 
@@ -369,6 +370,11 @@ worldWritableAncestor :: FilePath -> IO (Maybe FilePath)
 worldWritableMessage :: FilePath -> Text
 worldWritableMessage path = "Path \"" <> T.pack path <> "\" is world-writable or a symlink. That's not allowed for security."
 
+-- | The system's description of the signal with this number, as upstream
+-- words a process a signal ended.  Windows has no signals, and describes
+-- none.
+signalDescription :: Int -> IO Text
+
 -- | The ids of the user nova-nix runs as: its real uid and gid.  Windows
 -- has none, and answers zero for each.
 invokingUserIds :: IO (Word32, Word32)
@@ -392,6 +398,8 @@ openStoreToBuildUsers _ _ = pure ()
 worldWritableAncestor _ = pure Nothing
 
 invokingUserIds = pure (0, 0)
+
+signalDescription _ = pure ""
 
 -- | Why a build user is refused where there are none.
 unsupported :: Text
@@ -463,12 +471,14 @@ killBuildUser user = alloca $ \statusPtr -> do
       | status == 0 = pure (Right ())
       | status > signalledBase = do
           let signal = status - signalledBase
-          description <- c_nn_signal_text signal >>= peekCString
-          pure (Left (cannot ("failed due to signal " <> T.pack (show signal) <> " (" <> T.pack description <> ")")))
+          description <- signalDescription (fromIntegral signal)
+          pure (Left (cannot ("failed due to signal " <> T.pack (show signal) <> " (" <> description <> ")")))
       | otherwise = pure (Left (cannot ("failed with exit code " <> T.pack (show status))))
     cannot reason = "cannot kill processes for uid '" <> T.pack (show (buUid user)) <> "': " <> reason
     -- What nn_kill_user adds to the number of a signal that ended its child.
     signalledBase = 256
+
+signalDescription signal = T.pack <$> (c_nn_signal_text (fromIntegral signal) >>= peekCString)
 
 giveToBuildUser user path = setOwnerAndGroup path (fromIntegral (buUid user)) (fromIntegral (buGid user))
 
