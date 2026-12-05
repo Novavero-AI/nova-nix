@@ -143,7 +143,7 @@ fakeRealiseEffects failing =
       Realise.reBuild = \drv _ wanted -> do
         let name = fakeDrvName drv
         if Set.member name failing
-          then pure (Left (Realise.BuilderStopped ("building " <> name <> " failed")))
+          then pure (Left (Realise.BuilderStopped Realise.PermanentFault ("building " <> name <> " failed")))
           else do
             fakeEvent (EvBuilt name)
             modify' (\world -> world {fwValid = fwValid world <> Set.fromList (map doPath (drvOutputs drv)), fwBuiltFor = (name, wanted) : fwBuiltFor world})
@@ -154,7 +154,7 @@ fakeRealiseEffects failing =
         unstable <- gets fwUnstable
         pure $
           if Set.member name failing
-            then Left ("building " <> name <> " failed")
+            then Left (Realise.BuilderStopped Realise.PermanentFault ("building " <> name <> " failed"))
             else Right (maybe Realise.OutputsMatch (`Realise.OutputDiffers` Realise.RebuildDiscarded) (find (`Set.member` unstable) (map doPath (drvOutputs drv)))),
       Realise.reReport = \status drv -> fakeEvent (EvReported status (fakeDrvName drv))
     }
@@ -495,7 +495,7 @@ checkLaw checkCase =
     checks = [valid | (valid, EvChecked _) <- steps]
     checked = not (null checks)
     rebuilt
-      | root `elem` ccFailing checkCase = Left (Realise.BuildFailed ("building " <> rootName <> " failed"))
+      | root `elem` ccFailing checkCase = Left (Realise.BuildFailed Realise.PermanentFault ("building " <> rootName <> " failed"))
       | otherwise = maybe (Right ()) (\output -> Left (Realise.NotDeterministic rootDrv (fakePath output) Realise.RebuildDiscarded)) (find (`elem` ccUnstable checkCase) (outputsOf root))
     -- Without a rebuild the check can only have failed.
     resultIsRebuilds
@@ -956,7 +956,7 @@ testRealise = do
                 []
                 []
                 "hello"
-         in assertEqual "realise" (Left (Realise.BuildFailed "building gcc-out failed"), []) (result, realiseWork events),
+         in assertEqual "realise" (Left (Realise.BuildFailed Realise.PermanentFault "building gcc-out failed"), []) (result, realiseWork events),
       -- Upstream's ParsedDerivation::substitutesAllowed, read where
       -- DerivationGoal::haveDerivation reads it: before any cache is asked
       -- about the derivation's own outputs.
@@ -1107,6 +1107,14 @@ testRealise = do
       -- Which output a rebuild finds different, and in what order it
       -- compares them, is the check effect's to say ("builder/check" pins
       -- the real one); the failure only passes its answer on.
+      -- Upstream composes the status from what its worker recorded of the
+      -- failure: a permanent failure 100, a hash mismatch 102, anything it
+      -- records nothing of 1 (build-result.cc at 2.36.0).
+      runTest "a failed build exits with the status upstream composes from what its worker records" $
+        assertEqual "permanent" 100 (Realise.realiseFailureStatus (Realise.BuildFailed Realise.PermanentFault ""))
+          `andThen` assertEqual "hash mismatch" 102 (Realise.realiseFailureStatus (Realise.FixedOutputRejected Realise.HashMismatchFault ""))
+          `andThen` assertEqual "transient" 1 (Realise.realiseFailureStatus (Realise.BuildFailed Realise.UnrecordedFault ""))
+          `andThen` assertEqual "another refusal of a fixed output" 1 (Realise.realiseFailureStatus (Realise.FixedOutputRejected Realise.UnrecordedFault "")),
       runTest "the output the check effect finds different is the one the failure names" $
         let (result, _, _) =
               runCheckIn
@@ -1175,12 +1183,12 @@ testRealise = do
               (result, realiseWork events, length [() | EvQueried path <- events, path == helloOut]),
       runTest "a failed input stops the check before the root is built again" $
         let (result, events, _) = runCheck (Set.singleton "gcc-out") helloAndGcc [] ["hello-out"] "hello"
-         in assertEqual "check" (Left (Realise.BuildFailed "building gcc-out failed"), []) (result, realiseWork events),
+         in assertEqual "check" (Left (Realise.BuildFailed Realise.PermanentFault "building gcc-out failed"), []) (result, realiseWork events),
       runTest "a rebuild that fails stops the check with the builder's report, and the status of a failed build" $
         let (result, events, _) = runCheck (Set.singleton "hello-out") helloAndGcc [] ["hello-out", "gcc-out"] "hello"
-            failed = Realise.BuildFailed "building hello-out failed"
+            failed = Realise.BuildFailed Realise.PermanentFault "building hello-out failed"
          in assertEqual "check" (Left failed, [EvChecked "hello-out"]) (result, realiseWork events)
-              `andThen` assertEqual "status" 1 (Realise.realiseFailureStatus failed),
+              `andThen` assertEqual "status" 100 (Realise.realiseFailureStatus failed),
       -- haveDerivation reads substitutesAllowed for a valid derivation
       -- too once the mode keeps it from returning early.
       runTest "a check reads allowSubstitutes though the outputs are valid, where a build leaves it unread" $
@@ -1192,14 +1200,14 @@ testRealise = do
               (Left ("attribute 'allowSubstitutes' of derivation '" <> helloDrvName <> "' must be a Boolean"), [])
               (messageOf checked, events)
               `andThen` assertEqual "build" (Right ()) built,
-      runTest "only a rebuilt output that differs has a status of its own" $
+      runTest "a rebuilt output that differs and a builder that fails have statuses of their own, and every other failure 1" $
         assertEqual
           "statuses"
-          [104, 1, 1, 1, 1, 1, 1, 1]
+          [104, 100, 1, 1, 1, 1, 1, 1]
           ( map
               Realise.realiseFailureStatus
               [ Realise.NotDeterministic helloDrv helloOut Realise.RebuildDiscarded,
-                Realise.BuildFailed "",
+                Realise.BuildFailed Realise.PermanentFault "",
                 Realise.CacheQueryFailed "",
                 Realise.SubstitutesFailed helloDrv,
                 Realise.InvalidDerivation "",
@@ -1256,17 +1264,17 @@ testRealise = do
                 (Set.singleton "a-out")
                 [fakeNode "a" ["a-out"] [], fakeNode "b" ["b-out"] [], fakeNode "c" ["c-out"] []]
                 [("c", ["c-out"]), ("a", ["a-out"]), ("b", ["b-out"])]
-            leaving = Realise.FailedLeaving (Realise.BuildFailed "building a-out failed") (fakePath "a.drv") (fakePath "b.drv" :| [fakePath "c.drv"])
+            leaving = Realise.FailedLeaving (Realise.BuildFailed Realise.PermanentFault "building a-out failed") (fakePath "a.drv") (fakePath "b.drv" :| [fakePath "c.drv"])
          in assertEqual "requests" (Left leaving, []) (result, realiseWork events)
               `andThen` assertEqual
                 "message"
                 ("build of " <> T.intercalate ", " ["'/nix/store/" <> T.replicate 32 name <> "-" <> name <> ".drv'" | name <- ["a", "b", "c"]] <> " failed")
                 (Realise.requestsFailureMessage defaultStoreDir leaving)
-              `andThen` assertEqual "status" 1 (Realise.requestsFailureStatus leaving),
+              `andThen` assertEqual "status" 100 (Realise.requestsFailureStatus leaving),
       runTest "a request that fails once every other is realised is reported as its own failure" $
         let (result, events, _) =
               runRequests (fakeWorld [] []) (Set.singleton "b-out") [fakeNode "a" ["a-out"] [], fakeNode "b" ["b-out"] []] [("a", ["a-out"]), ("b", ["b-out"])]
-         in assertEqual "requests" (Left (Realise.FailedWith (Realise.BuildFailed "building b-out failed")), [EvBuilt "a-out"]) (result, realiseWork events),
+         in assertEqual "requests" (Left (Realise.FailedWith (Realise.BuildFailed Realise.PermanentFault "building b-out failed")), [EvBuilt "a-out"]) (result, realiseWork events),
       -- The worker's first pass finishes a goal whose outputs are valid
       -- (Worker::run in worker.cc), before any build can fail.
       runTest "a request whose outputs are valid is realised before the others, and a failure does not name it" $
@@ -1274,7 +1282,7 @@ testRealise = do
               runRequests (fakeWorld [] ["z-out"]) (Set.singleton "a-out") [fakeNode "a" ["a-out"] [], fakeNode "z" ["z-out"] []] [("a", ["a-out"]), ("z", ["z-out"])]
          in assertEqual
               "requests"
-              (Left (Realise.FailedWith (Realise.BuildFailed "building a-out failed")), [EvReported Realise.AlreadyValid "z-out"])
+              (Left (Realise.FailedWith (Realise.BuildFailed Realise.PermanentFault "building a-out failed")), [EvReported Realise.AlreadyValid "z-out"])
               (result, [event | event@(EvReported _ _) <- events]),
       -- c's goal is b's input goal, so it is done when d's build fails.
       runTest "a request realised as an input of one that fails is not named among those it leaves" $
@@ -1284,7 +1292,7 @@ testRealise = do
                 (Set.singleton "d-out")
                 [fakeNode "b" ["b-out"] [("c", ["c-out"]), ("d", ["d-out"])], fakeNode "c" ["c-out"] [], fakeNode "d" ["d-out"] []]
                 [("b", ["b-out"]), ("c", ["c-out"])]
-         in assertEqual "requests" (Left (Realise.FailedWith (Realise.BuildFailed "building d-out failed")), [EvBuilt "c-out"]) (result, realiseWork events),
+         in assertEqual "requests" (Left (Realise.FailedWith (Realise.BuildFailed Realise.PermanentFault "building d-out failed")), [EvBuilt "c-out"]) (result, realiseWork events),
       -- A failed query is rethrown out of the worker
       -- (PathSubstitutionGoal::init in substitution-goal.cc at 2.24.9,
       -- PathSubstitutionGoal::substitute at 2.36.0), so buildPaths does
@@ -1349,20 +1357,20 @@ testRealise = do
                   [ (fakePath "b.drv", Realise.RequestRealised Realise.Built),
                     (fakePath "c.drv", Realise.RequestRealised Realise.AlreadyValid),
                     (fakePath "e.drv", Realise.RequestRealised Realise.Substituted),
-                    (fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed "building x-out failed")),
+                    (fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building x-out failed")),
                     (fakePath "z.drv", Realise.RequestRealised Realise.Built)
                   ]
               )
               outcomes,
       runTest "a request built as the input of one that then failed is reported built" $
         let (outcomes, _) = runEach ["x-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x", "z"]
-         in assertEqual "outcomes" (Right (Map.fromList [(fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed "building x-out failed")), (fakePath "z.drv", Realise.RequestRealised Realise.Built)])) outcomes,
+         in assertEqual "outcomes" (Right (Map.fromList [(fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building x-out failed")), (fakePath "z.drv", Realise.RequestRealised Realise.Built)])) outcomes,
       runTest "an input that fails is the failure of its own request, and the request that needed it is not reported" $
         let (outcomes, _) = runEach ["z-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x", "z"]
-         in assertEqual "outcomes" (Right (Map.singleton (fakePath "z.drv") (Realise.RequestFailed (Realise.BuildFailed "building z-out failed")))) outcomes,
+         in assertEqual "outcomes" (Right (Map.singleton (fakePath "z.drv") (Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building z-out failed")))) outcomes,
       runTest "an input no request asked for that fails leaves the request that needed it not realised" $
         let (outcomes, _) = runEach ["z-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x"]
-         in assertEqual "outcomes" (Right (Map.singleton (fakePath "x.drv") (Realise.RequestDependencyFailed (fakePath "z.drv") (Realise.BuildFailed "building z-out failed")))) outcomes,
+         in assertEqual "outcomes" (Right (Map.singleton (fakePath "x.drv") (Realise.RequestDependencyFailed (fakePath "z.drv") (Realise.BuildFailed Realise.PermanentFault "building z-out failed")))) outcomes,
       runTest "a cache that cannot be asked ends the call, as upstream's goal throws then" $
         let settings = Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes
             world = (fakeWorld [] []) {fwUnreachable = Set.singleton (fakePath "x-out")}
@@ -1375,7 +1383,7 @@ testRealise = do
             (outcomes, _) = runState (Realise.realiseEach settings Realise.BuildCheck (fakeRealiseEffects (Set.singleton "b-out")) (DepGraph.DepGraph (Map.fromList nodes)) requests) (fakeWorld [] ["a-out", "b-out", "c-out"])
          in assertEqual
               "outcomes"
-              (Right (Map.fromList [(fakePath "a.drv", Realise.RequestRealised Realise.Checked), (fakePath "b.drv", Realise.RequestFailed (Realise.BuildFailed "building b-out failed"))]))
+              (Right (Map.fromList [(fakePath "a.drv", Realise.RequestRealised Realise.Checked), (fakePath "b.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building b-out failed"))]))
               outcomes,
       runTest "what realising would take: nothing for a valid path, a substitute with what it references, a build with its inputs, and the rest unknown" $
         let (_, topNode) = fakeNode "top" ["top-out"] []

@@ -1383,7 +1383,8 @@ testCheckCLI = do
           ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just (isolatedEnv configText)})
           ""
       nixString text = "\"" <> T.replace "${" "\\${" (T.replace "\"" "\\\"" (T.replace "\\" "\\\\" text)) <> "\""
-      expression name script =
+      expression name script = expressionWith name script ""
+      expressionWith name script extra =
         T.unpack
           ( "derivation { name = "
               <> nixString name
@@ -1391,8 +1392,12 @@ testCheckCLI = do
               <> nixString shell
               <> "; args = [ \"-c\" "
               <> nixString script
-              <> " ]; }"
+              <> " ]; "
+              <> extra
+              <> "}"
           )
+      -- A fixed output that must be empty.
+      emptyFixed = "outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"; "
       -- Its output holds its own path, which a rebuild beside the valid
       -- output writes as the scratch path and the check rewrites.
       same = expression "check-same" "echo $out > $out"
@@ -1405,6 +1410,10 @@ testCheckCLI = do
           "stem=${out%-check-differs}; front=${stem%????????????????}; printf '%s\\n%s\\n' \"$front\" \"${stem#\"$front\"}\" > \"$out\""
       -- It leaves a file where it works, then fails.
       failing = expression "keep-failed" "echo left > left; exit 1"
+      -- A fixed-output derivation whose builder fails, and one whose
+      -- output is not the one its hash fixes.
+      fixedFailing = expressionWith "fixed-failing" "exit 1" emptyFixed
+      fixedMismatched = expressionWith "fixed-mismatched" "echo x > $out" emptyFixed
       buildWith configText source store flags = runCLIWith configText (["build", "--expr", source, "--store", root </> store, "--no-out-link"] ++ flags)
       build = buildWith ""
       printed out = listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') out))))
@@ -1438,6 +1447,8 @@ testCheckCLI = do
         configKept@(configKeptCode, _, configKeptErr) <- buildWith "keep-failed = true\n" failing "failing-config" []
         configLeft <- traverse leftIn (keptDirs configKeptErr)
         removed@(removedCode, _, removedErr) <- build failing "failing-removed" []
+        fixedFailed@(fixedFailedCode, _, _) <- build fixedFailing "fixed-failing" []
+        mismatched@(mismatchedCode, _, mismatchedErr) <- build fixedMismatched "fixed-mismatched" []
         removedLeft <- buildsUnder "failing-removed"
         sequence
           [ runTest "a check that passes exits 0 and prints the path the build printed" $
@@ -1472,16 +1483,25 @@ testCheckCLI = do
             runTest "a build that fails under -K keeps the directory its builder worked in and names it before the failure" $
               case (flagLeft, findIndex ("note: keeping build directory " `isPrefixOf`) (stderrLines flagKeptErr), findIndex ("build failed" `isPrefixOf`) (stderrLines flagKeptErr)) of
                 ([Just "left\n"], Just note, Just failure)
-                  | flagKeptCode == ExitFailure 1 && note < failure -> Pass
+                  | flagKeptCode == ExitFailure 100 && note < failure -> Pass
                 _ -> Fail (outcome flagKept <> "; left: " <> T.pack (show flagLeft)),
             runTest "a build that fails with keep-failed in nix.conf keeps its directory" $
-              if configKeptCode == ExitFailure 1 && configLeft == [Just "left\n"]
+              if configKeptCode == ExitFailure 100 && configLeft == [Just "left\n"]
                 then Pass
                 else Fail (outcome configKept <> "; left: " <> T.pack (show configLeft)),
             runTest "a build that fails without keep-failed keeps no directory and names none" $
-              if removedCode == ExitFailure 1 && null (keptDirs removedErr) && null removedLeft
+              if removedCode == ExitFailure 100 && null (keptDirs removedErr) && null removedLeft
                 then Pass
-                else Fail (outcome removed <> "; left under builds: " <> T.pack (show removedLeft))
+                else Fail (outcome removed <> "; left under builds: " <> T.pack (show removedLeft)),
+            -- Upstream's worker records a failed builder of a derivation it
+            -- sandboxes as a permanent failure and a fixed output of the
+            -- wrong hash as a hash mismatch, and exits with the status it
+            -- composes from them; a fixed-output builder's failure is
+            -- transient, which it records nothing of.
+            runTest "a failed build exits as upstream's worker composes it: 100 for its builder, 1 for a fixed-output builder, 102 for a fixed output of the wrong hash" $
+              assertEqual "input-addressed" (ExitFailure 100) removedCode
+                `andThen` assertEqual ("fixed-output builder: " <> outcome fixedFailed) (ExitFailure 1) fixedFailedCode
+                `andThen` assertEqual ("hash mismatch: " <> outcome mismatched) (ExitFailure 102, True) (mismatchedCode, "hash mismatch" `isInfixOf` mismatchedErr)
           ]
     )
 

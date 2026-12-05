@@ -81,7 +81,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (intToDigit, isDigit)
-import Data.Either (fromLeft, fromRight, isLeft, isRight)
+import Data.Either (fromRight, isLeft, isRight)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
 import qualified Data.Graph as Graph
@@ -2581,7 +2581,7 @@ testLinuxSandboxBody helper busybox = do
                   chrootRoot = Spawn.chrootDirFor (buildDirFor (stDir store) (outputAt 'r')) </> "root"
               built <- buildDerivation (configFor store) store drv testDrvPath
               checked <- checkDerivation (configFor store) {bcSandbox = checking} store drv testDrvPath
-              let reason = fromLeft "the check passed" checked
+              let reason = either failedReport (const "the check passed") checked
               pure $
                 assertEqual "build" (BuildSuccess (outputAt 'r')) built
                   `andThen` assertEqual ("refused in the chroot: " <> reason) True (T.pack chrootRoot `T.isInfixOf` reason && "suspicious ownership or permission" `T.isInfixOf` reason),
@@ -5481,6 +5481,11 @@ testDependentBuildIO = do
 -- Tests: store operations
 -- ---------------------------------------------------------------------------
 
+-- | The report a failed build carries.
+failedReport :: Realise.FailedBuild -> Text
+failedReport (Realise.BuilderStopped _ report) = report
+failedReport (Realise.FixedOutputMismatch _ report) = report
+
 -- | 'buildWithDeps' under 'Realise.BuildCheck', and 'checkDerivation',
 -- against a real store: the builder runs again beside the valid outputs,
 -- what it writes is compared with them, and the rebuild leaves the store
@@ -5666,7 +5671,7 @@ testBuildCheckIO = do
           after <- snapshot store [outSP]
           pure $
             assertEqual "build" (BuildSuccess outSP) built
-              `andThen` assertEqual "check" (BuildFailure "building test-build failed: exit 3: builder failed" 1) checked
+              `andThen` assertEqual "check" (BuildFailure "building test-build failed: exit 3: builder failed" 100) checked
               `andThen` assertEqual "store" before after,
       -- out records dev's path, which under a check is dev's scratch path
       -- until it is rewritten, and dev is compared first because out
@@ -5713,7 +5718,7 @@ testBuildCheckIO = do
             assertEqual "build" (BuildSuccess outSP) built
               `andThen` assertEqual "same" (BuildSuccess outSP) same
               `andThen` ( case other of
-                            BuildFailure message 1 | "hash mismatch" `T.isInfixOf` message -> Pass
+                            BuildFailure message 102 | "hash mismatch" `T.isInfixOf` message -> Pass
                             _ -> Fail ("expected the fixed-output mismatch, got " <> T.pack (show other))
                         )
               `andThen` assertEqual "store" before after,
@@ -5823,7 +5828,7 @@ testBuildCheckIO = do
           after <- snapshot store [outSP]
           logged <- BS.readFile logPath
           pure $
-            assertEqual "check" (Left "building test-build failed: exit 1: some outputs are unexpectedly invalid") checked
+            assertEqual "check" (Left (Realise.BuilderStopped Realise.UnrecordedFault "building test-build failed: exit 1: some outputs are unexpectedly invalid")) checked
               `andThen` assertEqual "store" before (withoutLocks after)
               `andThen` assertEqual "log" "" logged,
       runTestM "checkDerivation answers what the rebuild found for a derivation whose outputs are valid" $
@@ -5847,7 +5852,7 @@ testBuildCheckIO = do
           let drvSP = fixture "k" "r" "check-empty.drv"
               drv = (mkTestBuildDrv shell (fixture "k" "s" "unused") "exit 0") {drvOutputs = []}
           checked <- checkDerivation config store drv drvSP
-          pure (assertEqual "check" (Left "building test-build failed: exit 1: no outputs defined") checked),
+          pure (assertEqual "check" (Left (Realise.BuilderStopped Realise.UnrecordedFault "building test-build failed: exit 1: no outputs defined")) checked),
       -- A check hashes the rebuilt tree as a stream, and registration
       -- hashed the valid one from its whole archive.  The two have to
       -- agree on everything a NAR holds, or a tree that builds the same

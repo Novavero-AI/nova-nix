@@ -71,6 +71,7 @@ module Nix.Realise
     Realised (..),
     RealiseFailure (..),
     FailedBuild (..),
+    BuildFault (..),
     realiseFailureMessage,
     realiseFailureStatus,
     realise,
@@ -577,8 +578,9 @@ data RealiseSettings = RealiseSettings
 
 -- | Why realising a graph stopped.
 data RealiseFailure
-  = -- | A derivation failed to build, with the builder's report.
-    BuildFailed !Text
+  = -- | A derivation failed to build, with what upstream records of that
+    -- and the builder's report.
+    BuildFailed !BuildFault !Text
   | -- | A cache could not be asked about a path ('QueryFailed').
     CacheQueryFailed !Text
   | -- | A substitute for this derivation's outputs, or for something they
@@ -601,19 +603,43 @@ data RealiseFailure
   | -- | A dependent asked this derivation for outputs it does not have,
     -- named in order.
     MissingOutputs !StorePath !(NonEmpty Text)
-  | -- | A fixed-output derivation's output was refused, with the
-    -- builder's report: upstream's @HashMismatch@.
-    FixedOutputRejected !Text
+  | -- | A fixed-output derivation's output was refused, with what
+    -- upstream records of that and the builder's report.
+    FixedOutputRejected !BuildFault !Text
   deriving (Eq, Show)
 
--- | How a derivation's build failed ('reBuild').
+-- | How a derivation's build failed ('reBuild', 'reCheck').
 data FailedBuild
-  = -- | The builder failed, or what it left was refused, with the report.
-    BuilderStopped !Text
+  = -- | The builder failed, or what it left was refused, with what
+    -- upstream records of that and the report.
+    BuilderStopped !BuildFault !Text
   | -- | A fixed output had other contents than the derivation fixes, or
-    -- referenced a store path, with the report.
-    FixedOutputMismatch !Text
+    -- referenced a store path, with what upstream records of that and the
+    -- report.
+    FixedOutputMismatch !BuildFault !Text
   deriving (Eq, Show)
+
+-- | What upstream's worker records of a failed build, which the exit
+-- status of the call is composed from ('realiseFailureStatus'): the
+-- failure statuses @ExitStatusFlags::updateFromStatus@ reads (build-result.cc
+-- at 2.36.0; the flags @Worker@ sets in derivation-goal.cc and
+-- local-derivation-goal.cc at 2.24.9).
+data BuildFault
+  = -- | Upstream's @PermanentFailure@: the builder of a derivation upstream
+    -- sandboxes failed.
+    PermanentFault
+  | -- | Upstream's @HashMismatch@: a fixed output's hash was not the one
+    -- its derivation fixes.
+    HashMismatchFault
+  | -- | Anything else, of which upstream records nothing.
+    UnrecordedFault
+  deriving (Eq, Show)
+
+-- | The failure a failed build stops a realisation with.
+buildFailure :: FailedBuild -> RealiseFailure
+buildFailure = \case
+  BuilderStopped fault report -> BuildFailed fault report
+  FixedOutputMismatch fault report -> FixedOutputRejected fault report
 
 -- | A failure as the build reports it, given the directory the store's
 -- files are in, each in upstream's words: a failed substitute less the
@@ -631,8 +657,8 @@ data FailedBuild
 -- output it made.
 realiseFailureMessage :: StoreDir -> RealiseFailure -> Text
 realiseFailureMessage realDir failure = case failure of
-  BuildFailed report -> report
-  FixedOutputRejected report -> report
+  BuildFailed _ report -> report
+  FixedOutputRejected _ report -> report
   CacheQueryFailed queryFailure -> queryFailure
   InvalidDerivation problem -> problem
   SubstitutesFailed drvPath ->
@@ -665,27 +691,44 @@ realiseFailureMessage realDir failure = case failure of
 checkMismatchStatus :: Int
 checkMismatchStatus = 104
 
+-- | Upstream's exit status for a build whose one failure is a permanent
+-- one: the build-failure bit and the two bits, @0x04 | 0x60@.
+permanentFailureStatus :: Int
+permanentFailureStatus = 100
+
+-- | Upstream's exit status for a build whose one failure is a hash
+-- mismatch: the hash-mismatch bit, the build-failure bit a hash mismatch
+-- also sets, and the two bits, @0x02 | 0x04 | 0x60@.
+hashMismatchStatus :: Int
+hashMismatchStatus = 102
+
 -- | The exit status of a build that failed any other way.
 failureStatus :: Int
 failureStatus = 1
 
--- | The exit status of a build that stopped with this failure.  A check
--- that found a difference exits with upstream's status for one, so a
--- caller can tell it from a build that broke.  Every other failure exits
--- 1, as upstream's does except a failed build's ('BuildFailed'), whose
--- status there says more: 100 when the builder of a derivation that is not
--- fixed-output fails, 102 when a fixed output has the wrong hash.
+-- | The exit status of a build that stopped with this failure, as
+-- upstream composes it from what its worker recorded: a check that found
+-- a difference, a permanent failure and a hash mismatch each exit with
+-- upstream's status for it, so a caller can tell them apart, and every
+-- other failure exits 1.
 realiseFailureStatus :: RealiseFailure -> Int
 realiseFailureStatus failure = case failure of
   NotDeterministic {} -> checkMismatchStatus
-  BuildFailed _ -> failureStatus
-  FixedOutputRejected _ -> failureStatus
+  BuildFailed fault _ -> faultStatus fault
+  FixedOutputRejected fault _ -> faultStatus fault
   CacheQueryFailed _ -> failureStatus
   SubstitutesFailed _ -> failureStatus
   InvalidDerivation _ -> failureStatus
   OutputsNotValid _ -> failureStatus
   MissingDerivation _ -> failureStatus
   MissingOutputs _ _ -> failureStatus
+
+-- | The exit status of a build whose one failure upstream records so.
+faultStatus :: BuildFault -> Int
+faultStatus = \case
+  PermanentFault -> permanentFailureStatus
+  HashMismatchFault -> hashMismatchStatus
+  UnrecordedFault -> failureStatus
 
 -- | How one derivation came to be realised.
 data Realised
@@ -740,7 +783,7 @@ data RealiseEffects s m = RealiseEffects
     -- compare what comes out with what the store holds.  It registers
     -- nothing, and keeps nothing it built but a rebuild that differs,
     -- where the verdict says it was kept.
-    reCheck :: !(Derivation -> StorePath -> m (Either Text CheckVerdict)),
+    reCheck :: !(Derivation -> StorePath -> m (Either FailedBuild CheckVerdict)),
     -- | Report how a derivation was realised.
     reReport :: !(Realised -> Derivation -> m ())
   }
@@ -852,7 +895,7 @@ checkRoot settings effects graph root = case Map.lookup root (unDepGraph graph) 
       inputs <- realiseAll settings effects graph (withOutputs root (outputNames drv) nothingRealised) (Map.toList (dnDeps depNode))
       case inputs of
         Left stopped -> pure (Left stopped)
-        Right _ -> reCheck effects drv root >>= either (pure . rootFailed . BuildFailed) (checked drv)
+        Right _ -> reCheck effects drv root >>= either (pure . rootFailed . buildFailure) (checked drv)
     checked drv OutputsMatch = Right () <$ reReport effects Checked drv
     checked _ (OutputDiffers output differing) = pure (rootFailed (NotDeterministic root output differing))
 
@@ -959,8 +1002,7 @@ realiseNode settings effects graph realised request@(node, wanted) =
             (_, Nothing) -> do
               built <- reBuild effects drv node wanted
               case built of
-                Left (BuilderStopped report) -> pure (failedWith done (BuildFailed report))
-                Left (FixedOutputMismatch report) -> pure (failedWith done (FixedOutputRejected report))
+                Left failed -> pure (failedWith done (buildFailure failed))
                 Right () -> reported Built drv done {roOutputs = Map.insert node (outputNames drv) (roOutputs done)}
 
 -- | The failure a substitution attempt for a derivation stops the build
@@ -1060,8 +1102,8 @@ data FailureReach
 -- (@buildDone@, @outputsSubstitutionTried@ and @loadDerivation@ there).
 failureReach :: RealiseFailure -> FailureReach
 failureReach failure = case failure of
-  BuildFailed _ -> EndsRequest
-  FixedOutputRejected _ -> EndsRequest
+  BuildFailed _ _ -> EndsRequest
+  FixedOutputRejected _ _ -> EndsRequest
   SubstitutesFailed _ -> EndsRequest
   NotDeterministic {} -> EndsRequest
   MissingDerivation _ -> EndsRequest

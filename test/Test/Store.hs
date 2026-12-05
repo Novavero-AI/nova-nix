@@ -4153,7 +4153,7 @@ testStoreWritesUpstreamManaged = do
                   seen <- requests
                   treeKept <- kept store builtPath
                   pure $ case (built, checked, realised) of
-                    (BuildFailure b 1, Left c, BuildFailure r 1) | all (refuses store) [b, c, r], null seen, treeKept -> Pass
+                    (BuildFailure b 1, Left (Realise.BuilderStopped _ c), BuildFailure r 1) | all (refuses store) [b, c, r], null seen, treeKept -> Pass
                     other -> Fail ("expected three refusals and no request, got: " <> T.pack (show (other, seen, treeKept))),
             -- A reference query touches no store, so the narinfo is read;
             -- the fetch is refused before its request.

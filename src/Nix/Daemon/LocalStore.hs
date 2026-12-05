@@ -502,8 +502,8 @@ stoppedWith stop = (daemonError message) {Proto.errExitStatus = fromIntegral sta
 -- | Which of upstream's kinds of failure a realisation's failure is.
 failureKind :: Realise.RealiseFailure -> Proto.FailureStatus
 failureKind = \case
-  Realise.BuildFailed _ -> Proto.PermanentFailure
-  Realise.FixedOutputRejected _ -> Proto.OutputRejected
+  Realise.BuildFailed _ _ -> Proto.PermanentFailure
+  Realise.FixedOutputRejected _ _ -> Proto.OutputRejected
   Realise.NotDeterministic {} -> Proto.NotDeterministic
   Realise.SubstitutesFailed _ -> Proto.TransientFailure
   Realise.CacheQueryFailed _ -> Proto.MiscFailure
