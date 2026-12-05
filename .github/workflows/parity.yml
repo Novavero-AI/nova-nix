@@ -19,12 +19,12 @@ on:
   # Reusable: the publish workflow runs this on the exact tagged commit,
   # so nothing reaches Hackage without the drvPath oracle passing there.
   workflow_call:
-  # Always report, including documentation-only PRs and the merge queue.
-  # A draft pull request runs no job until it is marked ready for review,
-  # as in ci.yml (the comment above its ASCII source), whose pull_request
-  # types these are.  The oracle inputs below are fixed, so upstream churn
-  # cannot change the meaning of this gate between two runs of the same
-  # commit.
+  # Always report, including documentation-only PRs and the merge queue.  A
+  # draft pull request runs no row, and its Parity check fails, until it is
+  # marked ready for review, as in ci.yml (the comment above its ASCII
+  # source), whose pull_request types these are.  The oracle inputs below are
+  # fixed, so upstream churn cannot change the meaning of this gate between
+  # two runs of the same commit.
   push:
     branches: [main]
   pull_request:
@@ -50,7 +50,7 @@ jobs:
     # A push to main by the merge queue carries the commit its merge group's
     # run tested, here as in ci.yml, so the rows skip it.  A push by anyone
     # else reaches main untested and runs them.  A draft pull request runs
-    # none, as it runs no job of ci.yml's.
+    # none (the gate's comment says why its Parity check fails instead).
     if: ${{ !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     strategy:
@@ -209,13 +209,25 @@ jobs:
   gate:
     name: Parity
     needs: [parity]
-    # Skipped with the rows on a push by the merge queue and on a draft,
-    # where always() would otherwise run it and fail it on rows that never
-    # ran.
-    if: ${{ always() && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
+    # Skipped with the rows on a push by the merge queue, where always()
+    # would otherwise run it and fail it on rows that never ran.  Not
+    # skipped on a draft, where a required check that is skipped counts as
+    # passed: a draft marked ready for review could be queued before its new
+    # run reports, on the strength of that.  The first step fails it
+    # instead, as CI passed's does in ci.yml, and ready_for_review starts the
+    # run that replaces the failure.
+    if: ${{ always() && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # The steps after a failed one do not run, so a draft does not reach
+      # the rows' verdict.
+      - name: A draft runs no row
+        if: ${{ github.event.pull_request.draft }}
+        run: |
+          echo "::error::a draft pull request runs no row, so nothing is checked until it is marked ready for review"
+          exit 1
+
       - name: Every row passed
         env:
           ROWS: ${{ needs.parity.result }}

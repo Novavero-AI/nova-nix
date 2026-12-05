@@ -10,7 +10,7 @@ on:
     branches: [main]
   # No base-branch filter, as in ci.yml: a stacked pull request bases on
   # its predecessor, not main, and runs the ladder all the same.  The types
-  # are ci.yml's: a draft runs no job until it is marked ready for review.
+  # are ci.yml's: a draft runs no ladder until it is marked ready for review.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   # seed.yml calls it daily and publish.yml for a release.
@@ -54,10 +54,14 @@ jobs:
   # once a run by .github/cache/ladder-mode.sh, which has the rules, from
   # the event, the ref and, for a pull request, the files it changes:
   #
-  #   skip         a pull request that changes documentation alone.  No
-  #                ladder job runs.  None is a required check, and the
-  #                Stage0 legs in ci.yml, which are, still build their
-  #                chain from the seed.
+  #   skip         a pull request that is light: every file it changes is
+  #                a light path (.github/tier/light-paths.txt), as the
+  #                documentation, the evaluator and the parser are.  No
+  #                ladder job runs.  None is a required check.  The Stage0
+  #                legs in ci.yml, which the required CI passed job needs,
+  #                build their chain from the seed on any pull request that
+  #                is not light, and the merge queue runs them for one that
+  #                is.
   #   substitute   any other pull request, and every push to main.  The
   #                x64 leg takes each rung the public cache holds from it
   #                and builds the ones it lacks: the ones the change alters,
@@ -71,20 +75,20 @@ jobs:
   # A push to main publishes what its x64 leg holds, the rungs it built and
   # the ones it took from the cache: a rung's store path, and so what the
   # cache holds for it, is the same however it was built.  The ARM64 leg
-  # runs in seed mode alone; on every change, Stage0 (Windows ARM64) in
-  # ci.yml runs the seed chain under the x86 emulator.
+  # runs in seed mode alone; on every change but a light pull request's,
+  # which is left to the merge queue, Stage0 (Windows ARM64) in ci.yml runs
+  # the seed chain under the x86 emulator.
   #
-  # A pull request's changed files come from git, which needs no token and
-  # has no page limit.  A pull_request run checks out the merge commit
-  # GitHub makes of the pull request and its base, and that commit's first
-  # parent is the base, so the diff from it to the checkout is what the
-  # change does to the tree the jobs build.
+  # A pull request's changed files come from
+  # .github/tier/changed-paths.sh, and the tier the files make is
+  # .github/tier/classify.sh's to decide, as it is for the Tier job in
+  # ci.yml.
   # ---------------------------------------------------------------------------
   ladder-mode:
     name: Ladder (mode)
     # A draft pull request runs no job here, as it runs none of ci.yml's
-    # (the comment above its ASCII source), and the jobs that need this one
-    # skip with it.
+    # but its failing CI passed (the comment above its ASCII source), and
+    # the jobs that need this one skip with it.
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
@@ -103,13 +107,6 @@ jobs:
       - name: The rules decide their cases
         run: bash .github/cache/ladder-mode-cases.sh
 
-      # --no-renames lists a renamed file under both of its names.  Git's
-      # default lists the new one alone, and a source file renamed to a
-      # document would pass for documentation.  A pull request's checkout
-      # that is no merge commit is refused: its first parent is the commit
-      # before it, not the base, and the diff would be of the last commit
-      # alone.
-      #
       # The legs are the Ladder job's matrix: the x64 leg, which publishes
       # on a push to main, alone in substitute mode, and the ARM64 leg with
       # it in seed mode.  The public cache's address and key go out with
@@ -123,11 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            if ! git rev-parse --verify --quiet HEAD^2 > /dev/null; then
-              echo "::error::the checkout is not a pull request's merge commit, so its first parent is not the base"
-              exit 1
-            fi
-            mode=$(git diff --name-only --no-renames -z HEAD^1 HEAD | bash .github/cache/ladder-mode.sh "$GITHUB_EVENT_NAME" "$GITHUB_REF")
+            mode=$(bash .github/tier/changed-paths.sh | bash .github/cache/ladder-mode.sh "$GITHUB_EVENT_NAME" "$GITHUB_REF")
           else
             mode=$(bash .github/cache/ladder-mode.sh "$GITHUB_EVENT_NAME" "$GITHUB_REF" < /dev/null)
           fi

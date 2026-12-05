@@ -2,7 +2,9 @@
 # The mode ladder-mode.sh prints for each event and ref, and for a pull
 # request's lists of changed files, one case per rule and per edge.  Ladder
 # (mode) runs these before it lets the script decide a run's mode, since a
-# wrong skip is a run that tests nothing and stays green.
+# wrong skip is a run that tests nothing and stays green.  What is light is
+# classify-cases.sh's to pin; the lists here show that a light one skips and
+# any other takes the rungs from the cache.
 #
 # Portable to bash 3.2, which is what macOS ships.
 #
@@ -46,6 +48,20 @@ expect skip pull_request "$PULL" CHANGELOG.md CONTRIBUTING.md
 expect skip pull_request "$PULL" changelog.d/seed-stdenv.md
 expect skip pull_request "$PULL" LICENSE NOTICE
 expect skip pull_request "$PULL" 'READ ME.md'
+expect skip pull_request "$PULL" docs/cli.json
+expect skip pull_request "$PULL" docs/architecture/evaluator.md
+
+# A pull request that changes the evaluator or the parser, with or without
+# documentation, is as light.
+expect skip pull_request "$PULL" src/Nix/Eval.hs
+expect skip pull_request "$PULL" src/Nix/Eval.hs test/Test/Eval.hs
+expect skip pull_request "$PULL" README.md src/Nix/Eval.hs
+expect skip pull_request "$PULL" src/Nix/Parser/Lexer.hs changelog.d/lexer.md
+
+# The evaluator's files that write the store, fetch or realise are not light.
+expect skip pull_request "$PULL" src/Nix/Eval/Context.hs
+expect substitute pull_request "$PULL" src/Nix/Eval/IO.hs
+expect substitute pull_request "$PULL" src/Nix/Eval/RealiseContext.hs src/Nix/Eval.hs
 
 # A pull request that changes anything else takes the rungs from the cache,
 # the builder's sources included.
@@ -63,22 +79,23 @@ expect substitute pull_request "$PULL" test/data/mes.nix
 expect substitute pull_request "$PULL" .github/workflows/ci.yml
 expect substitute pull_request "$PULL" .github/workflows/ladder.yml
 expect substitute pull_request "$PULL" .github/cache/ladder-mode.sh
-expect substitute pull_request "$PULL" docs/cli.json
+expect substitute pull_request "$PULL" .github/tier/light-paths.txt
 expect substitute pull_request "$PULL" .gitattributes
 expect substitute pull_request "$PULL" scripts/assemble-changelog.sh
 expect substitute pull_request "$PULL" 'pkgs/windows/a file.nix'
 
-# One file that is not documentation decides, whatever comes with it.
-expect substitute pull_request "$PULL" README.md src/Nix/Eval.hs
+# One file that is not light decides, whatever comes with it.
+expect substitute pull_request "$PULL" src/Nix/Eval.hs src/Nix/Builder.hs
+expect substitute pull_request "$PULL" README.md src/Nix/Builder.hs
 expect substitute pull_request "$PULL" README.md pkgs/windows/rungs.nix
 expect substitute pull_request "$PULL" changelog.d/seed-stdenv.md nova-nix.cabal
 
 # A name that only resembles a document.
 expect substitute pull_request "$PULL" LICENSE.txt
 
-# Markdown is documentation at the root alone.
+# Markdown is light at the root and in docs/ alone.
+expect skip pull_request "$PULL" docs/notes.md
 expect substitute pull_request "$PULL" pkgs/windows/README.md
-expect substitute pull_request "$PULL" docs/notes.md
 expect substitute pull_request "$PULL" src/README.md
 expect substitute pull_request "$PULL" .github/pull_request_template.md
 
@@ -86,6 +103,7 @@ expect substitute pull_request "$PULL" .github/pull_request_template.md
 expect substitute pull_request "$PULL" NOTES.md src/Notes.md
 expect substitute pull_request "$PULL" README.md pkgs/windows/README.md
 expect skip pull_request "$PULL" README.md OVERVIEW.md
+expect substitute pull_request "$PULL" src/Nix/Eval/Print.hs src/Nix/Print.hs
 
 # A pull request with no changed file runs the ladder.
 expect substitute pull_request "$PULL"
@@ -95,10 +113,10 @@ expect substitute pull_request "$PULL"
 expect substitute pull_request "$PULL" $'README.md\nchangelog.d/name.md'
 
 # A last path that no NUL ends is still read.
-report substitute "$(printf 'README.md\0src/Nix/Eval.hs' | bash "$script" pull_request "$PULL" 2> /dev/null)" 'a last path with no NUL'
+report substitute "$(printf 'README.md\0src/Nix/Builder.hs' | bash "$script" pull_request "$PULL" 2> /dev/null)" 'a last path with no NUL'
 
-# A push to main takes the rungs from the cache, whatever it changes, and
-# documentation alone does not skip it.
+# A push to main takes the rungs from the cache, whatever it changes, and a
+# light change alone does not skip it.
 expect substitute push "$MAIN"
 expect substitute push "$MAIN" README.md
 expect substitute push "$MAIN" src/Nix/Eval.hs
