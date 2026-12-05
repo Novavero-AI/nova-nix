@@ -847,6 +847,23 @@ withNovaStore checkValue "the type of fetchGit's outPath" "builtins.typeOf $fetc
 withNovaStore checkValue "fetchGit of a path, the repository it names" "(builtins.fetchGit ./repo).outPath"
 echo
 
+echo "== what fetchGit makes of its arguments =="
+# Each value is forced in symbol order before the first name the git scheme
+# does not take, by name, is refused (fetchTree.cc, fetchers.cc), and
+# nothing is fetched.  2.25.0 passes over __final as over type, and 2.27.0
+# rewords the type and per-value refusals.
+refused "an argument is forced before an unknown name" 'builtins.fetchGit { url = "https://example.org/r.git"; parityB = throw "b"; parityA = throw "a"; }'
+refused "the first unknown name by name" 'builtins.fetchGit { url = "https://example.org/r.git"; parityD = 1; parityC = 2; }'
+if upstreamAtLeast 2.25.0; then
+  refused "__final is passed over by the scheme's check" 'builtins.fetchGit { url = "https://example.org/r.git"; __final = true; parityE = 1; }'
+fi
+if upstreamAtLeast 2.27.0; then
+  refused "a value fetchTree does not take" 'builtins.fetchGit { url = "https://example.org/r.git"; rev = [ ]; }'
+  refused "a negative integer" 'builtins.fetchGit { url = "https://example.org/r.git"; revCount = -1; }'
+  refused "a type" 'builtins.fetchGit { type = "git"; url = "https://example.org/r.git"; }'
+fi
+echo
+
 echo "== tarballs unpacked as upstream unpacks them =="
 # The tree is the archive's own: a lone top-level directory is its root,
 # and anything else at the top stays.  A macOS archive's AppleDouble
