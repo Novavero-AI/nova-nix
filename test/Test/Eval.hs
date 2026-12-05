@@ -93,6 +93,7 @@ module Test.Eval
     testContextPropagation,
     testContextHelpers,
     testDrvContext,
+    testAllOutputsClosure,
     testUpstreamConformance,
     testEvalFidelity,
     testFromTOML,
@@ -196,9 +197,9 @@ import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathFlakeRef, parseNixPat
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
-import Nix.Derivation (Derivation (..), DerivationOutput (..))
+import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitRemote, gitUrlAttribute, listedBuiltins, mkStr, readThunkValue, runPureEval, sessionNames, typeName, unrestrictedPolicy)
+import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), allOutputsClosure, attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitRemote, gitUrlAttribute, listedBuiltins, mkStr, readThunkValue, runPureEval, sessionNames, typeName, unrestrictedPolicy)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..), envSiteName, setSiteName)
 import Nix.Eval.AttrPath (parseAttrPath, selectAttrPath)
 import Nix.Eval.AutoCall (autoCallFunction)
@@ -10362,6 +10363,31 @@ testRealiseContextIO = do
             pure $ case answer of
               Right value | value == mkStr "dev" -> Pass
               other -> Fail ("expected the first output, got: " <> T.pack (show other)),
+          runTestM "a string read from the store whose references the store answers with a failure carries none" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            let failing = ops {soQueries = (soQueries ops) {sqReferences = \_ -> pure (Left "the store cannot answer")}}
+            answer <- evalWith (readOnlyOver failing) "builtins.hasContext (builtins.readFile /nix/store/9vf1z27jyg6f8cr3j1ivpaglzszhg7hz-parity-read-a)"
+            pure $ case answer of
+              Right (VBool False) -> Pass
+              other -> Fail ("expected a string with no context, got: " <> T.pack (show other)),
+          -- A path value's copy is stored with no references, so the store
+          -- is not asked for them when a file in it is read.
+          runTestM "a file read from the copy of a path value names no reference, and the store is asked nothing" $ do
+            (ops, _) <- fakeRealiseStore (const False) Nothing
+            asked <- newIORef (0 :: Int)
+            let counting = ops {soQueries = (soQueries ops) {sqReferences = \_ -> Right Set.empty <$ modifyIORef' asked (+ 1)}}
+            let contents = BS.replicate 40 0x61
+                copied = "\"${./hash-like}\""
+            BS.writeFile (root </> "hash-like") contents
+            named <- evalWith (ReadWriteSession ops) copied
+            case named of
+              Right (VStr bytes _) | Just sp <- parseStorePath defaultStoreDir (TE.decodeUtf8 bytes) -> BS.writeFile (storePathToFilePath storeDir sp) contents
+              _ -> pure ()
+            answer <- evalWith (ReadWriteSession counting) ("builtins.stringLength (builtins.readFile " <> copied <> ")")
+            count <- readIORef asked
+            pure $ case answer of
+              Right (VInt 40) | count == 0 -> Pass
+              other -> Fail ("expected the file and no question, got " <> T.pack (show count) <> " and " <> T.pack (show other)),
           runTestM "a path value has no context, and the store is asked nothing" $ do
             (ops, calls) <- fakeRealiseStore (const False) Nothing
             answer <- evalWith (ReadWriteSession ops) "builtins.pathExists ./absent"
@@ -11147,6 +11173,57 @@ testStoreLinkReadersIO = do
           ]
       Dir.removePathForcibly root
       pure results
+
+-- | The closure of the @.drv@ files a context names follows each source's
+-- references: a source the session did not write has the ones the store
+-- records, and one of them can be a derivation whose own inputs the
+-- closure then reaches.
+testAllOutputsClosure :: IO [Bool]
+testAllOutputsClosure = do
+  putStrLn "eval/all-outputs-closure"
+  sequence
+    [ runTest "the closure holds the input derivations and sources, and the store's references of a source reach a derivation and its inputs" $
+        assertEqual "closure" (Right (Set.fromList [top, dep, note, recipe, deep, source])) (closureOf [top]),
+      runTest "a source the store records no references for is its own closure" $
+        assertEqual "source" (Right (Set.singleton source)) (closureOf [source]),
+      runTest "a path that references itself is visited once" $
+        assertEqual "cycle" (Right (Set.fromList [loop, source])) (closureOf [loop]),
+      -- Upstream's walk of a closure fails where the store cannot give a
+      -- path's references, and does not take them as none.
+      runTest "a source whose references the store cannot give fails the walk with the store's failure" $
+        assertEqual "failure" (Left "the store cannot answer") (closureOf [unreadable])
+    ]
+  where
+    top = StorePath (T.replicate 32 "a") "top.drv"
+    dep = StorePath (T.replicate 32 "b") "dep.drv"
+    recipe = StorePath (T.replicate 32 "c") "recipe.drv"
+    deep = StorePath (T.replicate 32 "d") "deep.drv"
+    note = StorePath (T.replicate 32 "f") "note"
+    source = StorePath (T.replicate 32 "g") "source.txt"
+    loop = StorePath (T.replicate 32 "h") "loop"
+    unreadable = StorePath (T.replicate 32 "i") "unreadable"
+    derivation inputDrvs inputSrcs =
+      Derivation
+        { drvOutputs = [],
+          drvInputDrvs = Map.fromList [(input, ["out"]) | input <- inputDrvs],
+          drvInputSrcs = inputSrcs,
+          drvPlatform = X86_64_Linux,
+          drvBuilder = "/bin/sh",
+          drvArgs = [],
+          drvEnv = Map.empty
+        }
+    held =
+      Map.fromList
+        [ (storePathToText defaultStoreDir top, derivation [dep] [note, source]),
+          (storePathToText defaultStoreDir dep, derivation [] []),
+          (storePathToText defaultStoreDir recipe, derivation [deep] []),
+          (storePathToText defaultStoreDir deep, derivation [] [])
+        ]
+    store =
+      (stubEnv held)
+        { seReferences = Map.fromList [(note, Right (Set.singleton recipe)), (loop, Right (Set.fromList [loop, source])), (unreadable, Left "the store cannot answer")]
+        }
+    closureOf = runStubStoreEvalWith store . allOutputsClosure
 
 -- | A derivation attribute carrying another's drvPath brings that .drv's
 -- whole closure into inputSrcs and inputDrvs, as upstream's
@@ -12391,7 +12468,11 @@ data StubEnv = StubEnv
     seLinks :: !(Map.Map Text Text),
     -- | The types 'getFileType' serves, by path; any other path is
     -- refused naming it, so a test sees each path asked about.
-    seFileTypes :: !(Map.Map Text Text)
+    seFileTypes :: !(Map.Map Text Text),
+    -- | What 'storeReferences' answers: the references the store records
+    -- for a path, or the failure it answers with.  A path it does not list
+    -- has none.
+    seReferences :: !(Map.Map StorePath (Either Text (Set.Set StorePath)))
   }
 
 -- | A stub store holding nothing but the given derivations, at the
@@ -12405,7 +12486,8 @@ stubEnv drvs =
       seStoreDir = defaultStoreDir,
       seDirEntries = Map.empty,
       seLinks = Map.empty,
-      seFileTypes = Map.empty
+      seFileTypes = Map.empty,
+      seReferences = Map.empty
     }
 
 -- | Run a stub evaluation as a value, as 'runPureEval' runs a pure one.
@@ -12500,8 +12582,7 @@ instance MonadEval StubStoreEval where
   recordDrvAterm _ _ = pure ()
   readStoreDerivation sp = stubAnswer (Map.lookup (storePathToText defaultStoreDir sp) . seDrvs)
   lookupSessionDrv _ = pure Nothing
-  lookupSessionReferences _ = pure Nothing
-  storeReferences _ = pure Set.empty
+  storeReferences sp = stubAnswer (Map.findWithDefault (Right Set.empty) sp . seReferences)
   realiseContext _ = pure (Right ())
   storeSourcePath = pure
   evalPolicy = pure unrestrictedPolicy

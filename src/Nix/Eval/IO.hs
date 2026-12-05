@@ -62,7 +62,7 @@ module Nix.Eval.IO
 where
 
 import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catches, displayException, fromException, onException, throwIO, toException, try, tryJust)
-import Control.Monad (foldM, forM, mfilter, unless, void, when, (>=>))
+import Control.Monad (foldM, forM, guard, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ReaderT (..), ask, asks, local)
@@ -257,6 +257,9 @@ data EvalState = EvalState
     -- | Each path value coerced so far, by its text, with its copy, so a
     -- path literal used across many derivations is hashed only once.
     esSourcePathCache :: !(IORef (Map Text SourceCopy)),
+    -- | The store paths of the copies in 'esSourcePathCache', to tell a
+    -- path that is one of them without reading every copy.
+    esSourceCopyPaths :: !(IORef (Set SP.StorePath)),
     -- | Every store object evaluation made but a path value's copy
     -- ('esSourcePathCache') and a derivation ('esDrvClosure'), store path
     -- to its references, written or, in a read-only session, only named, for
@@ -461,6 +464,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
   storeWriteCache <- newIORef Map.empty
   storeReferenceCache <- newIORef Map.empty
   searchPathEntries <- newIORef Map.empty
+  copyPaths <- newIORef Set.empty
   fetched <- newIORef Set.empty
   allowedPaths <- newIORef noAllowedPaths
   added <- newIORef Set.empty
@@ -475,6 +479,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
         esDrvModuloCache = drvCache,
         esDrvClosure = drvClosure,
         esSourcePathCache = srcCache,
+        esSourceCopyPaths = copyPaths,
         esStoreWriteCache = storeWriteCache,
         esStoreReferences = storeReferenceCache,
         esSearchPathEntries = searchPathEntries,
@@ -1054,26 +1059,20 @@ instance MonadEval EvalIO where
     closure <- liftIO (readIORef ref)
     pure (Map.lookup drvPathText closure >>= either (const Nothing) Just . fromATerm)
 
-  lookupSessionReferences sp = EvalIO $ do
-    ref <- asks esStoreWriteCache
-    writes <- liftIO (readIORef ref)
-    pure (fst <$> Map.lookup (canonicalStorePathText sp) writes)
-
-  storeReferences sp =
-    lookupSessionReferences sp >>= \case
-      Just refs -> pure (Set.fromList refs)
+  storeReferences sp = do
+    st <- EvalIO ask
+    EvalIO (liftIO (sessionReferences st sp)) >>= \case
+      Just refs -> pure (Right (Set.fromList refs))
       Nothing -> do
-        st <- EvalIO ask
         known <- EvalIO (liftIO (readIORef (esStoreReferences st)))
         case Map.lookup sp known of
-          Just refs -> pure refs
+          Just refs -> pure (Right refs)
           Nothing -> do
-            -- Any failure of the store's answer is none, as upstream's
-            -- readFile catches every error its queryPathInfo raises.
             answer <- EvalIO (liftIO (tryJust synchronous (sqReferences (snd (sessionQueries (esStore st))) sp)))
             case answer of
-              Right (Right found) -> found <$ EvalIO (liftIO (modifyIORef' (esStoreReferences st) (Map.insert sp found)))
-              _ -> pure Set.empty
+              Right (Right found) -> Right found <$ EvalIO (liftIO (modifyIORef' (esStoreReferences st) (Map.insert sp found)))
+              Right (Left failure) -> pure (Left failure)
+              Left failure -> pure (Left (T.pack (displayException failure)))
     where
       synchronous :: SomeException -> Maybe SomeException
       synchronous err = maybe (Just err) (const Nothing) (fromException err :: Maybe SomeAsyncException)
@@ -1159,7 +1158,10 @@ instance MonadEval EvalIO where
           else
             -- The copy records the tree it was hashed from, so the build
             -- driver restores that tree rather than the path as written.
-            EvalIO (liftIO (modifyIORef' ref (Map.insert rawPath (SourceCopy sp resolvedText))))
+            do
+              EvalIO (liftIO (modifyIORef' ref (Map.insert rawPath (SourceCopy sp resolvedText))))
+              copyPaths <- EvalIO (asks esSourceCopyPaths)
+              EvalIO (liftIO (modifyIORef' copyPaths (Set.insert sp)))
         -- The copy is readable afterwards, as upstream's copyPathToStore
         -- allows its destination.
         allowPath spText
@@ -1479,6 +1481,18 @@ instance MonadEval EvalIO where
             )
       other ->
         EvalIO (liftIO (cInvariantViolated "nn_thunk_state" ("no thunk has state " ++ show other)))
+
+-- | The references of a store path this session wrote: the ones recorded
+-- with a write, and none for a copy of a path value, which is stored with
+-- none, so the store is not asked about either.  'Nothing' for a path the
+-- session did not write.
+sessionReferences :: EvalState -> SP.StorePath -> IO (Maybe [SP.StorePath])
+sessionReferences st sp = do
+  writes <- readIORef (esStoreWriteCache st)
+  copied <- readIORef (esSourceCopyPaths st)
+  pure $ case Map.lookup (canonicalStorePathText sp) writes of
+    Just (refs, _) -> Just refs
+    Nothing -> [] <$ guard (Set.member sp copied)
 
 -- | Store a forced thunk's NixValue in its C cell.
 -- Scalars (int, float, bool, null) and a builtin with no argument taken
