@@ -40,6 +40,7 @@ printf './data.txt\n' >"$fixture/sub/inner.nix"
 printf '{ p = ./data.txt; }\n' >"$fixture/sub/attrs.nix"
 printf 'p: p\n' >"$fixture/sub/id.nix"
 printf 'builtins.readFile q\n' >"$fixture/sub/readq.nix"
+printf '[ true null ]\n' >"$fixture/usetrue.nix"
 # A position names a file: an expression given on the command line has none.
 printf 'let s = { a = 1; }; in s // { b = 2; }\n' >"$fixture/layered.nix"
 # Indented strings whose whitespace upstream strips.  Tabs and
@@ -297,6 +298,17 @@ echo "== which keys written as a string are names =="
   check "an interpolated plain string is in a rec set's scope" '(rec { ${"a"} = 1; b = a; }).b'
   check "a path through one merges with the name written bare" 'builtins.attrNames { ${"a"}.b = 1; a.c = 2; }.a'
 }
+echo
+
+echo "== true, false and null are names =="
+# Upstream's lexer reads them as identifiers its base environment binds, so
+# any binding shadows them and a with does not (lexer.l, createBaseEnv in
+# primops.cc).
+check "a let shadows true" 'let true = 1; in true'
+check "a recursive set shadows false" 'rec { false = 3; x = false; }.x'
+check "a lambda's formal named true" '(true: true) 6'
+check "a with does not shadow true" 'with { true = 4; }; true'
+check "a scopedImport scope shadows true" 'builtins.scopedImport { true = 5; } ./usetrue.nix'
 echo
 
 echo "== which keywords are attribute names =="
