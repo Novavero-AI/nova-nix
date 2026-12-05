@@ -9833,6 +9833,17 @@ testBuilderInterningIO = do
         "fromJSON interns the names in a value a repeated name replaces"
         "let j = builtins.fromJSON \"{\\\"zc\\\": {\\\"zb\\\": 1}, \\\"zc\\\": 2, \\\"za\\\": 3}\"; in builtins.seq j (({ }: null) (builtins.listToAttrs [ { name = \"za\"; value = 1; } { name = \"zb\"; value = 2; } ]))"
         [unexpected "zb"],
+      -- catAttrs interns its name before it forces its list, as
+      -- upstream's prim_catAttrs does (primops.cc), whatever the list
+      -- holds.
+      emits
+        "catAttrs interns its name, given an empty list too"
+        "builtins.seq (builtins.catAttrs \"zb\" [ ]) (({ }: null) (builtins.listToAttrs [ { name = \"za\"; value = 1; } { name = \"zb\"; value = 2; } ]))"
+        [unexpected "zb"],
+      emits
+        "catAttrs interns its name before it forces its list"
+        "builtins.seq (builtins.catAttrs \"zb\" (builtins.attrValues (builtins.listToAttrs [ { name = \"za\"; value = { }; } ]))) (({ }: null) (builtins.listToAttrs [ { name = \"za\"; value = 1; } { name = \"zb\"; value = 2; } ]))"
+        [unexpected "zb"],
       emits
         "== decides at the pair whose name listToAttrs met first"
         "builtins.listToAttrs [ { name = \"zb\"; value = throw \"b\"; } { name = \"za\"; value = 1; } ] == builtins.listToAttrs [ { name = \"zb\"; value = 1; } { name = \"za\"; value = throw \"a\"; } ]"

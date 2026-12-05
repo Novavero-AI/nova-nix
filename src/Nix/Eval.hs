@@ -2077,17 +2077,18 @@ intersectSets left right = do
     keepIfInLeft kept name entry = maybe kept (const (Map.insert name entry kept)) <$> attrSetLookupSymbol name left
 
 -- | Upstream's @prim_catAttrs@ (primops.cc): the name, read as an attribute
--- name, then the list.
+-- name and interned before the list is forced, whatever the list holds,
+-- then the list.
 builtinCatAttrs :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinCatAttrs nameVal listArg = do
-  name <- attrNameOf "builtins.catAttrs" nameVal
+  name <- attrNameOf "builtins.catAttrs" nameVal >>= symbolIntern
   argValue listArg >>= \case
     VList cl -> listThunks cl >>= catAttrsCollect name >>= thunksList
     other -> expectedFailure "a list" other
 
 -- | Collect values for a given key from a list of attrsets.
 -- Tail-recursive with accumulator to avoid stack overflow on large lists.
-catAttrsCollect :: (MonadEval m) => Text -> [Thunk] -> m [Thunk]
+catAttrsCollect :: (MonadEval m) => Symbol -> [Thunk] -> m [Thunk]
 catAttrsCollect key = go []
   where
     go !acc [] = pure (reverse acc)
@@ -2095,7 +2096,7 @@ catAttrsCollect key = go []
       val <- force thunk
       case val of
         VAttrs attrs ->
-          attrSetLookup key attrs >>= \case
+          attrSetLookupSymbol key attrs >>= \case
             Just found -> go (found : acc) rest
             Nothing -> go acc rest
         other -> expectedFailure "a set" other
