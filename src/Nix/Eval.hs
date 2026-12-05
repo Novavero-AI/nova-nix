@@ -3839,10 +3839,11 @@ flakeRefStep step = do
 -- Builtin implementations - network fetchers
 -- ---------------------------------------------------------------------------
 
+-- | A set gives the URL and the pin, and any other argument is the URL,
+-- read as upstream's @fetch@ reads it, with @forceStringNoCtx@
+-- (fetchTree.cc), so a value that is not a string, or a string with
+-- context, is refused in that function's words.
 builtinFetchurl :: (MonadEval m) => NixValue -> m NixValue
-builtinFetchurl (VStr url _) = do
-  urlText <- decodedText "builtins.fetchurl" url
-  fetchUrlSimple urlText Nothing Nothing
 builtinFetchurl (VAttrs attrs) = do
   url <- forceAttrStr "builtins.fetchurl" "url" attrs
   -- The pin is read with the arguments, before anything is fetched, as
@@ -3850,20 +3851,20 @@ builtinFetchurl (VAttrs attrs) = do
   sha256 <- traverse decodeSha256Pin =<< forceOptionalAttrStr attrs "sha256"
   name <- attrSetLookup "name" attrs >>= traverse (force >=> structuredStringValue RefuseContext >=> decodedText "builtins.fetchurl")
   fetchUrlSimple url sha256 name
-builtinFetchurl other =
-  throwEvalError ("builtins.fetchurl: expected a string or set, got " <> typeName other)
+builtinFetchurl other = do
+  url <- structuredStringValue RefuseContext other >>= decodedText "builtins.fetchurl"
+  fetchUrlSimple url Nothing Nothing
 
+-- | Its argument is read as @fetchurl@'s is ('builtinFetchurl').
 builtinFetchTarball :: (MonadEval m) => NixValue -> m NixValue
-builtinFetchTarball (VStr url _) = do
-  urlText <- decodedText "builtins.fetchTarball" url
-  fetchAndExtractTarball urlText Nothing tarballSourceName
 builtinFetchTarball (VAttrs attrs) = do
   url <- forceAttrStr "builtins.fetchTarball" "url" attrs
   sha256 <- traverse decodeSha256Pin =<< forceOptionalAttrStr attrs "sha256"
   nameOverride <- forceOptionalAttrStr attrs "name"
   fetchAndExtractTarball url sha256 (fromMaybe tarballSourceName nameOverride)
-builtinFetchTarball other =
-  throwEvalError ("builtins.fetchTarball: expected a string or set, got " <> typeName other)
+builtinFetchTarball other = do
+  url <- structuredStringValue RefuseContext other >>= decodedText "builtins.fetchTarball"
+  fetchAndExtractTarball url Nothing tarballSourceName
 
 -- | Upstream's default store name for fetched source trees.
 tarballSourceName :: Text
