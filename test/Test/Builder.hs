@@ -121,7 +121,7 @@ import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import HttpFixture (Reply (..), httpResponse, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, hostStatusReading, orderByReferences, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
@@ -137,6 +137,7 @@ import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, platformToText)
 import Nix.Eval (NixValue (..))
+import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
@@ -194,6 +195,28 @@ testBuildOrchestrator = do
     [ -- BuildConfig has caches field
       runTest "defaultBuildConfig has empty caches" $
         assertEqual "empty-caches" [] (bcCaches (defaultBuildConfig defaultStoreDir)),
+      -- nova-nix implements no experimental feature, so a .drv that needs
+      -- one is refused whatever the configuration, and the configuration
+      -- decides what the refusal says.
+      runTestM "a .drv a build reads is refused as off or as unimplemented by the configuration's features" $ do
+        tmpBase <- getTemporaryDirectory
+        let root = tmpBase </> "nova-nix-test-drv-features"
+            storeDir = StoreDir root
+            floating = StorePath (T.replicate 31 "0" <> "1") "ca.drv"
+            aterm = "Derive([(\"out\",\"\",\"sha512\",\"\")],[],[],\"my-system\",\"/bin/bash\",[],[(\"out\",\"\")])"
+            readWith features = readDrvFromStore (defaultBuildConfig storeDir) {bcExperimentalFeatures = parseFeatures features} floating
+        forceRemoveIfExists root
+        createDirectoryIfMissing True root
+        BS.writeFile (storePathToFilePath storeDir floating) aterm
+        off <- readWith ""
+        on <- readWith "ca-derivations"
+        other <- readWith "impure-derivations"
+        forceRemoveIfExists root
+        pure
+          ( assertEqual "off" (Left "experimental Nix feature 'ca-derivations' is disabled; add '--extra-experimental-features ca-derivations' to enable it") (void off)
+              `andThen` assertEqual "on" (Left "experimental Nix feature 'ca-derivations' is enabled, but nova-nix does not implement it") (void on)
+              `andThen` assertEqual "another feature on" (void off) (void other)
+          ),
       -- Upstream's shape is a product token with the version; the comment
       -- after it is ours.  What bot mitigation keys on is that there is one.
       runTest "the User-Agent is a nova-nix product token with a version" $

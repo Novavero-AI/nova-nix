@@ -240,7 +240,7 @@ import Nix.Eval.Types
     warnMessage,
     withScopeAt,
   )
-import Nix.ExperimentalFeature (flakesFeature, missingFeatureMessage, requireFeature, verifiedFetchesFeature)
+import Nix.ExperimentalFeature (ExperimentalFeature, FeatureSet, caDerivationsFeature, dynamicDerivationsFeature, flakesFeature, gitHashingFeature, impureDerivationsFeature, requireFeature, verifiedFetchesFeature)
 import Nix.Expr.Print (builderText)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types
@@ -259,7 +259,7 @@ import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, 
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Parser (InternedNames (..), ParsedSource)
-import Nix.Refusal (Refusal, refusalText)
+import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
 import qualified NovaCache.Base32 as Nix32
@@ -4167,7 +4167,8 @@ fetchAndExtractTarball url pin name = do
 fetchTarballInput :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
 fetchTarballInput url pin name = do
   policy <- evalPolicy
-  let (rendered, warnings) = runChecked (inputFromAttrs (InputContext (epExperimentalFeatures policy) hostPathRules) attrs >>= inputToUrlString hostPathRules [])
+  let ctx = InputContext (epExperimentalFeatures policy) hostPathRules
+      (rendered, warnings) = runChecked (inputFromAttrs ctx attrs >>= inputToUrlString ctx [])
       shown = either (const url) bytesToTextLossy rendered
       inputLine = fetchingInput shown
       mismatch expected got =
@@ -4396,30 +4397,35 @@ fetchGit given input = do
   when (epPureEval policy) $ do
     -- Locked is a revision that is not the null one (the git scheme's
     -- isLocked at 2.36.0).
-    rev <- inputAttr inputRev input
+    rev <- inputFeatureAttr inputRev input
     unless (maybe False (not . isNullRev) rev) $ do
-      narHash <- inputAttr inputNarHash input
+      narHash <- inputFeatureAttr inputNarHash input
       shown <- inputUrlText input
       if isJust narHash
         then warnMessage ("Input '" <> shown <> "' is unlocked (e.g. lacks a Git revision) but is checked by NAR hash. This is not reproducible and will break after garbage collection or when shared.")
         else throwEvalError ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" <> shown <> "'")
   checkUri =<< inputUrlText input
-  inputStep (\ctx -> refuseFinalInput (icPathRules ctx) input)
+  inputStep (`refuseFinalInput` input)
   shown <- inputUrlText input
-  rev <- addErrorTrace (fetchingInput shown) (inputAttr inputRev input >>= traverse (either throwEvalError pure . checkGitRev))
+  rev <- addErrorTrace (fetchingInput shown) (inputFeatureAttr inputRev input >>= traverse (either throwEvalError pure . checkGitRev))
   case filter (`notElem` fetchGitSupportedAttrs) given of
     unimplemented : _ -> throwEvalError ("builtins.fetchGit: nova-nix does not implement the git attribute '" <> unimplemented <> "'")
     [] -> pure ()
-  narHash <- addErrorTrace (fetchingInput shown) (inputAttr inputNarHash input >>= traverse (decodedText "builtins.fetchGit"))
+  narHash <- addErrorTrace (fetchingInput shown) (inputFeatureAttr inputNarHash input >>= traverse (decodedText "builtins.fetchGit"))
   fetchGitArgs rev narHash input >>= fetchGitRevision shown
 
 -- | What an input's attributes give under a reader of them.
 inputAttr :: (MonadEval m) => (Attrs -> Checked a) -> Input -> m a
-inputAttr reader input = inputStep (const (reader (inputAttrs input)))
+inputAttr reader = inputFeatureAttr (const reader)
+
+-- | 'inputAttr' for a reader that words what it refuses under the
+-- session's experimental features.
+inputFeatureAttr :: (MonadEval m) => (FeatureSet -> Attrs -> Checked a) -> Input -> m a
+inputFeatureAttr reader input = inputStep (\ctx -> reader (icFeatures ctx) (inputAttrs input))
 
 -- | An input's URL, as upstream's @Input::to_string@ names the input.
 inputUrlText :: (MonadEval m) => Input -> m Text
-inputUrlText input = inputStep (\ctx -> bytesToTextLossy <$> inputToUrlString (icPathRules ctx) [] input)
+inputUrlText input = inputStep (\ctx -> bytesToTextLossy <$> inputToUrlString ctx [] input)
 
 -- | Upstream's line of context for what fails as an input is fetched
 -- (@Input::getAccessor@ in fetchers.cc), naming it by its URL.
@@ -4430,11 +4436,11 @@ fetchingInput shown = "while fetching the input '" <> shown <> "'"
 -- internal @fetchFinalTree@ fetches (fetchTree.cc): one whose @__final@
 -- is true, named by its URL.  A @__final@ that is not a Boolean is
 -- refused as the input's attributes refuse one.
-refuseFinalInput :: PathRules -> Input -> Checked ()
-refuseFinalInput rules input = do
+refuseFinalInput :: InputContext -> Input -> Checked ()
+refuseFinalInput ctx input = do
   final <- maybeBoolAttr "__final" (inputAttrs input)
   when (final == Just True) $ do
-    url <- inputToUrlString rules [] input
+    url <- inputToUrlString ctx [] input
     refuse ("input '" <> bytesToTextLossy url <> "' is not allowed to use the '__final' attribute")
 
 -- | What nova-nix's fetch reads of a git input's attributes once the
@@ -5205,7 +5211,7 @@ data DrvAttrUse
     -- asks for a kind of derivation the named experimental feature
     -- allows, which nova-nix does not have.  In neither the environment
     -- nor the JSON object.
-    FeatureRequest !Text
+    FeatureRequest !ExperimentalFeature
   | -- | An environment entry or JSON member, which may also be read as one
     -- of the derivation's fields.
     Entry !DrvEntryRole
@@ -5220,8 +5226,8 @@ data FixedOutputField = OutputHashField | OutputHashAlgoField | OutputHashModeFi
 drvAttrUse :: Text -> DrvAttrUse
 drvAttrUse key
   | key == argsAttr = CommandLine
-  | key == contentAddressedAttr = FeatureRequest "ca-derivations"
-  | key == impureAttr = FeatureRequest "impure-derivations"
+  | key == contentAddressedAttr = FeatureRequest caDerivationsFeature
+  | key == impureAttr = FeatureRequest impureDerivationsFeature
   | key == builderAttr = Entry BuilderEntry
   | key == systemAttr = Entry SystemEntry
   | key == outputsAttr = Entry OutputsEntry
@@ -5285,7 +5291,7 @@ derivationPass drvName nulls readEntry = foldM step (Map.empty, initial)
             (,) entries <$> readCommandLine val fields
           FeatureRequest feature -> do
             requested <- force thunk >>= expectBool
-            when requested $ throwEvalError (missingFeatureMessage feature Nothing)
+            when requested $ throwReadRefusal (NeedsFeature feature Nothing)
             pure (entries, fields)
           Entry role -> do
             (entry, updated) <- readEntry role key thunk fields
@@ -5360,24 +5366,22 @@ withFixedOutputField :: (MonadEval m) => Text -> FixedOutputField -> BS.ByteStri
 withFixedOutputField drvName field bytes fields = case field of
   OutputHashField -> pure fields {dfOutputHash = Just bytes}
   OutputHashAlgoField -> (\algo -> fields {dfOutputHashAlgo = algo}) <$> refusing (knownHashAlgo bytes)
-  OutputHashModeField -> either throwEvalError (\method -> pure fields {dfOutputHashMode = Just method}) (outputHashModeMethod drvName bytes)
+  OutputHashModeField -> (\method -> fields {dfOutputHashMode = Just method}) <$> refusing (outputHashModeMethod drvName bytes)
 
--- | The method an @outputHashMode@ names, as upstream's @handleHashMode@
--- reads it (primops.cc) through @ContentAddressMethod::parse@
--- (content-address.cc) and @parseFileIngestionMethod@
--- (file-content-address.cc): @nar@, and @recursive@ as its older name, hash
--- a NAR, and @flat@ the file's bytes.  @text@ and @git@ parse there too but
--- need the @dynamic-derivations@ and @git-hashing@ experimental features,
--- which nova-nix does not implement, so each is refused as upstream refuses
--- it with its feature off, @text@ naming the derivation of the given name.
-outputHashModeMethod :: Text -> BS.ByteString -> Either Text FileIngestionMethod
+-- | The method an @outputHashMode@ names, as upstream reads it: @nar@, and
+-- @recursive@ as its older name, hash a NAR, and @flat@ the file's bytes.
+-- @text@ and @git@ are modes upstream knows too but needs the
+-- @dynamic-derivations@ and @git-hashing@ experimental features for, which
+-- nova-nix does not implement, so each is refused for its feature, @text@
+-- with the reason upstream gives, which names the derivation.
+outputHashModeMethod :: Text -> BS.ByteString -> Either Refusal FileIngestionMethod
 outputHashModeMethod drvName mode = case mode of
   "nar" -> Right NarIngestion
   "recursive" -> Right NarIngestion
   "flat" -> Right FlatIngestion
-  "text" -> Left (missingFeatureMessage "dynamic-derivations" (Just ("text-hashed derivation '" <> drvName <> "', outputHashMode = \"text\"")))
-  "git" -> Left (missingFeatureMessage "git-hashing" Nothing)
-  _ -> Left ("invalid value '" <> bytesToTextLossy mode <> "' for 'outputHashMode' attribute")
+  "text" -> Left (NeedsFeature dynamicDerivationsFeature (Just ("text-hashed derivation '" <> drvName <> "', outputHashMode = \"text\"")))
+  "git" -> Left (NeedsFeature gitHashingFeature Nothing)
+  _ -> Left (Stated ("invalid value '" <> bytesToTextLossy mode <> "' for 'outputHashMode' attribute"))
 
 -- | The algorithm a name names, as upstream's derivation primitive reads an
 -- output's: one of the four nova-nix hashes with, none for a name upstream
@@ -5522,10 +5526,17 @@ builtinHashFile algoVal pathArg = do
   bytes <- readFileBytes =<< realisePath "builtins.hashFile" =<< argValue pathArg
   pure (mkStr (digest bytes))
 
--- | Raise a refusal as the evaluation's error, in the words upstream says
--- it with every experimental feature off.
+-- | Raise a 'Refusal' as the evaluation's error, in the words the
+-- experimental features the configuration enables give it: upstream's when
+-- the feature it needs is off, and nova-nix's own when it is on.
+throwReadRefusal :: (MonadEval m) => Refusal -> m a
+throwReadRefusal refusal = do
+  policy <- evalPolicy
+  throwEvalError (refusalText (epExperimentalFeatures policy) refusal)
+
+-- | The value of an answer, or its refusal raised ('throwReadRefusal').
 refusing :: (MonadEval m) => Either Refusal a -> m a
-refusing = either (throwEvalError . refusalText) pure
+refusing = either throwReadRefusal pure
 
 -- | The base-16 digest an algorithm's name selects, or why none is
 -- ('hashAlgoRefusal').

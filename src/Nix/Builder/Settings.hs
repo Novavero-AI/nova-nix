@@ -41,9 +41,8 @@ import Nix.Builder.Sandbox (DropGroups (..), SandboxConfig (..), SandboxFallback
 import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes)
 import Nix.Config (DefaultUse (..), NixConfig (..), PathSetValue (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.ExperimentalFeature (featureEnabled, nixCommandFeature)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
-import Nix.Realise (Fallback (..), LogCommand (..), SubstitutesSetting (..))
+import Nix.Realise (Fallback (..), SubstitutesSetting (..))
 import Nix.Store.Path (StoreDir)
 import Nix.Substituter (CacheConfig (..), RequireSigs (..))
 import Paths_nova_nix (getBinDir)
@@ -118,18 +117,10 @@ settingsBuildConfig defaults config storeDir =
       bcBuildUsers = buildUsersFor privilege (mdUserPool defaults) (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config)),
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
       bcLogLines = ncLogLines config,
-      bcLogCommand = settingsLogCommand config
+      bcExperimentalFeatures = ncExperimentalFeatures config
     }
   where
     privilege = mdPrivilege defaults
-
--- | The command a failed build's report names to show the whole log:
--- upstream's @nix log@ with its @nix-command@ experimental feature
--- enabled, and otherwise @nix-store -l@.
-settingsLogCommand :: NixConfig -> LogCommand
-settingsLogCommand config
-  | featureEnabled nixCommandFeature (ncExperimentalFeatures config) = NixLog
-  | otherwise = NixStoreLog
 
 -- | The cores a builder is told of: the configured @cores@, or the
 -- machine's default where it is 0 or nothing sets it, as upstream's

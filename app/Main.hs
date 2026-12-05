@@ -984,7 +984,8 @@ localFixedOutputs config opts store =
         { bcCaches = configToCaches settings,
           bcFallback = settingsFallback settings,
           bcSubstitutes = settingsSubstitutes settings,
-          bcFetchRetry = settingsFetchRetry settings
+          bcFetchRetry = settingsFetchRetry settings,
+          bcExperimentalFeatures = ncExperimentalFeatures config
         }
     built = \case
       BuildSuccess _ -> Right ()

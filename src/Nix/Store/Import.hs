@@ -72,6 +72,7 @@ import qualified Data.Text.Encoding as TE
 import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
+import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
 import Nix.Refusal (refusalText)
@@ -295,10 +296,12 @@ data DumpReading
 -- made in the store, where the dump is written as it arrives
 -- ('feedDumpAdd').  The add begun holds that directory until it ends or
 -- is given up ('abandonDumpAdd'), so a caller begins it with asynchronous
--- exceptions masked.
+-- exceptions masked.  The store holds no configuration, so an algorithm
+-- that needs an experimental feature is refused as it is with every
+-- feature off.
 beginDumpAdd :: Store -> Text -> ContentAddressMethod -> Text -> Set StorePath -> IO (Either Text DumpAdd)
 beginDumpAdd store name method algo refs = runExceptT $ do
-  hashing <- maybe (throwError (refusalText (hashAlgoRefusal algo))) pure (hashInitWithAlgo algo)
+  hashing <- maybe (throwError (refusalText noFeatures (hashAlgoRefusal algo))) pure (hashInitWithAlgo algo)
   liftEither (addressAdmits name method algo refs)
   refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
   traverse_ throwError refusal
@@ -381,7 +384,7 @@ endDumpAdd add = (runExceptT ending >>= either (\reason -> Left reason <$ abando
         ReadingFile handle -> Nothing <$ liftIO (hClose handle)
       let digest = hashFinalizeBytes (daHash add)
       sp <- liftEither (first badStorePathText (dumpPath add digest))
-      address <- maybe (throwError (refusalText (hashAlgoRefusal (daAlgo add)))) pure (contentAddressFromParts (daMethod add) (daAlgo add) digest)
+      address <- maybe (throwError (refusalText noFeatures (hashAlgoRefusal (daAlgo add)))) pure (contentAddressFromParts (daMethod add) (daAlgo add) digest)
       pure (EndedDump add sp address archive)
 
 -- | The path a dump's address makes, given the dump's hash.
@@ -591,7 +594,7 @@ addTextToStore store name contents refs = runExceptT $ do
         liftIO (BS.writeFile dest contents)
         liftIO (canonicalizeMetadata dest)
         when (isDerivation sp) $ do
-          drv <- liftEither (readStoredDerivation sp contents)
+          drv <- liftEither (readStoredDerivation noFeatures sp contents)
           ExceptT (checkDerivationOutputs (stDir store) sp drv)
         reg <- liftIO (registrationFor store sp Nothing refs)
         liftIO (registerPath (stDB store) reg {prContentAddress = contentAddressFromParts TextMethod sha256Algo digest})
@@ -670,7 +673,7 @@ readDerivationAt dir sp = do
   contents <- try (BS.readFile (storePathToFilePath dir sp))
   pure $ case contents of
     Left (failure :: IOException) -> Left ("cannot read derivation '" <> storePathToText defaultStoreDir sp <> "': " <> T.pack (displayException failure))
-    Right bytes -> readStoredDerivation sp bytes
+    Right bytes -> readStoredDerivation noFeatures sp bytes
 
 -- | Whether a store path names a derivation, by its name, as upstream
 -- tells one.

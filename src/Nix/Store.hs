@@ -151,6 +151,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts)
 import Nix.Derivation (Derivation (..), readStoredDerivation, toATerm)
+import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest)
 import Nix.HostPath (asciiPath)
 import Nix.Logger (Level (..), Logger, logTextAt)
@@ -632,7 +633,7 @@ readRecordedDerivations = traverse readRecorded . Map.toAscList
   where
     readRecorded (key, aterm) = case parseStorePath defaultStoreDir key of
       Nothing -> Left ("no store path: " <> key)
-      Just sp -> (sp,,aterm) <$> readStoredDerivation sp aterm
+      Just sp -> (sp,,aterm) <$> readStoredDerivation noFeatures sp aterm
 
 -- | Write every derivation 'readRecordedDerivations' read to the store and
 -- register the whole closure in one batch: rows all land before edges

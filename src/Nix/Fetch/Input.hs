@@ -156,11 +156,11 @@ schemeFromUrl ctx tree scheme url = case scheme of
   SchemeFile -> pure (curlFromUrl scheme tree url)
   SchemeTarball -> pure (curlFromUrl scheme tree url)
   SchemeGit -> traverse (gitFromAttrs ctx) (gitUrlAttrs url)
-  SchemeGitHub -> forgeFromUrl scheme url
-  SchemeGitLab -> forgeFromUrl scheme url
-  SchemeSourceHut -> forgeFromUrl scheme url
+  SchemeGitHub -> forgeFromUrl (icFeatures ctx) scheme url
+  SchemeGitLab -> forgeFromUrl (icFeatures ctx) scheme url
+  SchemeSourceHut -> forgeFromUrl (icFeatures ctx) scheme url
   SchemeMercurial -> traverse mercurialFromAttrs (mercurialUrlAttrs url)
-  SchemeIndirect -> indirectFromUrl url
+  SchemeIndirect -> indirectFromUrl (icFeatures ctx) url
   SchemePath -> pathFromUrl ctx url
 
 -- | A string attribute.
@@ -262,8 +262,8 @@ gitFromAttrs ctx attrs = do
 -- | The forge schemes' reading of a URL: @OWNER\/REPO@ and an optional
 -- revision or ref, the empty path segments skipped; then the @rev@,
 -- @ref@, @host@ and @narHash@ parameters, any other refused.
-forgeFromUrl :: Scheme -> ParsedUrl -> Checked (Maybe Attrs)
-forgeFromUrl scheme url
+forgeFromUrl :: FeatureSet -> Scheme -> ParsedUrl -> Checked (Maybe Attrs)
+forgeFromUrl features scheme url
   | urlScheme url /= TE.encodeUtf8 (schemeName scheme) = pure Nothing
   | otherwise = case urlPathSegments url of
       owner : repo : rest -> do
@@ -272,7 +272,7 @@ forgeFromUrl scheme url
               [single] | isRev single -> Map.singleton "rev" (str single)
               _ -> Map.singleton "ref" (str (BS.intercalate "/" rest))
         withQuery <- foldlM addParam fromPath (Map.toList (urlQuery url))
-        Just <$> forgeFromAttrs (Map.union (Map.fromList [typeAttr scheme, ("owner", str owner), ("repo", str repo)]) withQuery)
+        Just <$> forgeFromAttrs features (Map.union (Map.fromList [typeAttr scheme, ("owner", str owner), ("repo", str repo)]) withQuery)
       _ -> refuse ("URL " <> quotedUrl url <> " is invalid")
   where
     addParam acc (name, value)
@@ -289,8 +289,8 @@ forgeFromUrl scheme url
 -- | The forge schemes' check of their attributes: an owner and a repo, a
 -- revision or a ref and not both, a revision that is a SHA-1, a legal
 -- ref, and a host of letters, digits, dots and dashes.
-forgeFromAttrs :: Attrs -> Checked Attrs
-forgeFromAttrs attrs = do
+forgeFromAttrs :: FeatureSet -> Attrs -> Checked Attrs
+forgeFromAttrs features attrs = do
   _ <- strAttr "owner" attrs
   _ <- strAttr "repo" attrs
   ref <- maybeStrAttr "ref" attrs
@@ -299,7 +299,7 @@ forgeFromAttrs attrs = do
     (Just r, Just v) ->
       refuse ("input " <> attrsJsonText attrs <> " contains both a commit hash ('" <> bytesToTextLossy v <> "') and a branch/tag name ('" <> bytesToTextLossy r <> "')")
     _ -> pure ()
-  mapM_ (parseHashAs (Just sha1Algo)) rev
+  mapM_ (parseHashAs features (Just sha1Algo)) rev
   forM_ ref $ \r -> unless (isLegalRefName r) (refuse ("input " <> attrsJsonText attrs <> " contains an invalid branch/tag name"))
   maybeStrAttr "host" attrs >>= mapM_ (\host -> unless (BC.all isHostChar host) (refuse ("input " <> attrsJsonText attrs <> " contains an invalid instance host")))
   pure attrs
@@ -331,20 +331,20 @@ mercurialFromAttrs attrs = do
 -- | The indirect scheme's reading of a @flake:@ URL: an id, then a
 -- revision or a ref, or a ref and a revision, the empty path segments
 -- skipped.  Its query is not read.
-indirectFromUrl :: ParsedUrl -> Checked (Maybe Attrs)
-indirectFromUrl url
+indirectFromUrl :: FeatureSet -> ParsedUrl -> Checked (Maybe Attrs)
+indirectFromUrl features url
   | urlScheme url /= "flake" = pure Nothing
   | otherwise = do
       (flakeId, ref, rev) <- case urlPathSegments url of
         [flakeId] -> pure (flakeId, Nothing, Nothing)
         [flakeId, second]
-          | isRev second -> (\digest -> (flakeId, Nothing, Just digest)) <$> parseHashAs (Just sha1Algo) second
+          | isRev second -> (\digest -> (flakeId, Nothing, Just digest)) <$> parseHashAs features (Just sha1Algo) second
           | isLegalRefName second -> pure (flakeId, Just second, Nothing)
           | otherwise -> refuse ("in flake URL " <> quotedUrl url <> ", '" <> bytesToTextLossy second <> "' is not a commit hash or branch/tag name")
         [flakeId, second, third] -> do
           unless (isLegalRefName second) $ refuse ("in flake URL " <> quotedUrl url <> ", '" <> bytesToTextLossy second <> "' is not a branch/tag name")
           unless (isRev third) $ refuse ("in flake URL " <> quotedUrl url <> ", '" <> bytesToTextLossy third <> "' is not a commit hash")
-          (\digest -> (flakeId, Just second, Just digest)) <$> parseHashAs (Just sha1Algo) third
+          (\digest -> (flakeId, Just second, Just digest)) <$> parseHashAs features (Just sha1Algo) third
         _ -> refuse ("GitHub URL " <> quotedUrl url <> " is invalid")
       unless (isFlakeId flakeId) $ refuse ("'" <> bytesToTextLossy flakeId <> "' is not a valid flake ID")
       pure . Just . Map.fromList $
@@ -447,9 +447,9 @@ schemeFromAttrs ctx scheme attrs = case scheme of
   SchemeFile -> pure attrs
   SchemeTarball -> pure attrs
   SchemeGit -> gitFromAttrs ctx attrs
-  SchemeGitHub -> forgeFromAttrs attrs
-  SchemeGitLab -> forgeFromAttrs attrs
-  SchemeSourceHut -> forgeFromAttrs attrs
+  SchemeGitHub -> forgeFromAttrs (icFeatures ctx) attrs
+  SchemeGitLab -> forgeFromAttrs (icFeatures ctx) attrs
+  SchemeSourceHut -> forgeFromAttrs (icFeatures ctx) attrs
   SchemeMercurial -> mercurialFromAttrs attrs
   SchemeIndirect -> do
     flakeId <- strAttr "id" attrs
@@ -472,14 +472,14 @@ fixupInput (Input _ attrs) = do
 
 -- | An input's URL, as its scheme's @toURL@ writes it.  An input no scheme
 -- reads has none.
-inputToUrl :: PathRules -> Input -> Checked ParsedUrl
-inputToUrl rules (Input scheme attrs) = case scheme of
+inputToUrl :: InputContext -> Input -> Checked ParsedUrl
+inputToUrl ctx (Input scheme attrs) = case scheme of
   Nothing -> refuse ("cannot show unsupported input '" <> attrsJsonText attrs <> "'")
   Just SchemeFile -> curlToUrl
   Just SchemeTarball -> curlToUrl
   Just SchemeGit -> do
     url <- strAttr "url" attrs >>= parseUrl Strict
-    rev <- inputRev attrs
+    rev <- inputRev (icFeatures ctx) attrs
     ref <- maybeStrAttr "ref" attrs
     flags <- traverse (\name -> (,) name <$> maybeBoolAttr name attrs) ["shallow", "lfs", "submodules", "exportIgnore", "verifyCommit"]
     keys <- publicKeys attrs
@@ -502,47 +502,47 @@ inputToUrl rules (Input scheme attrs) = case scheme of
   Just SchemeSourceHut -> forgeToUrl SchemeSourceHut
   Just SchemeMercurial -> do
     url <- strAttr "url" attrs >>= parseUrl Strict
-    rev <- inputRev attrs
+    rev <- inputRev (icFeatures ctx) attrs
     ref <- maybeStrAttr "ref" attrs
     let params = [("rev", gitRev digest) | Just (_, digest) <- [rev]] ++ [("ref", r) | Just r <- [ref]]
     pure url {urlScheme = "hg+" <> urlScheme url, urlQuery = Map.union (Map.fromList params) (urlQuery url)}
   Just SchemeIndirect -> do
     flakeId <- strAttr "id" attrs
     ref <- maybeStrAttr "ref" attrs
-    rev <- inputRev attrs
+    rev <- inputRev (icFeatures ctx) attrs
     pure (ParsedUrl "flake" Nothing ([flakeId] ++ maybe [] pure ref ++ [gitRev digest | Just (_, digest) <- [rev]]) Map.empty BS.empty)
   Just SchemePath -> do
     path <- strAttr "path" attrs
     let query = foldr Map.delete (attrsToQuery attrs) ["path", "type", "__final"]
-    pure (ParsedUrl "path" Nothing (pathToUrlPath rules path) query BS.empty)
+    pure (ParsedUrl "path" Nothing (pathToUrlPath (icPathRules ctx) path) query BS.empty)
   where
     curlToUrl = do
       url <- strAttr "url" attrs >>= parseUrl Strict
-      narHash <- inputNarHash attrs
+      narHash <- inputNarHash (icFeatures ctx) attrs
       pure url {urlQuery = maybe id (Map.insert "narHash") narHash (urlQuery url)}
     forgeToUrl forge = do
       owner <- strAttr "owner" attrs
       repo <- strAttr "repo" attrs
       ref <- maybeStrAttr "ref" attrs
-      rev <- inputRev attrs
-      narHash <- inputNarHash attrs
+      rev <- inputRev (icFeatures ctx) attrs
+      narHash <- inputNarHash (icFeatures ctx) attrs
       host <- maybeStrAttr "host" attrs
       let query = Map.fromList ([("narHash", h) | Just h <- [narHash]] ++ [("host", h) | Just h <- [host]])
       pure (ParsedUrl (TE.encodeUtf8 (schemeName forge)) Nothing ([owner, repo] ++ maybe [] pure ref ++ [gitRev digest | Just (_, digest) <- [rev]]) query BS.empty)
 
 -- | An input's URL with extra parameters, a name the URL has already
--- keeping its own value, as upstream's @Input::toURLString@ adds them.
-inputToUrlString :: PathRules -> [(ByteString, ByteString)] -> Input -> Checked ByteString
-inputToUrlString rules extra input = do
-  url <- inputToUrl rules input
+-- keeping its own value, as upstream adds them.
+inputToUrlString :: InputContext -> [(ByteString, ByteString)] -> Input -> Checked ByteString
+inputToUrlString ctx extra input = do
+  url <- inputToUrl ctx input
   pure (renderUrl url {urlQuery = Map.union (urlQuery url) (Map.fromList extra)})
 
--- | The input's revision, as upstream's @Input::getRev@ reads it: a hash
--- with its algorithm named, else a SHA-1, in any spelling of either.  Its
--- algorithm and its digest.
-inputRev :: Attrs -> Checked (Maybe (Text, ByteString))
-inputRev attrs =
-  maybeStrAttr "rev" attrs >>= traverse (\rev -> either (const (hashAs (Just sha1Algo) rev)) pure (parseAnyHash Nothing (bytesToTextLossy rev)))
+-- | The input's revision, as upstream reads it: a hash with its algorithm
+-- named, else a SHA-1, in any spelling of either.  Its algorithm and its
+-- digest.
+inputRev :: FeatureSet -> Attrs -> Checked (Maybe (Text, ByteString))
+inputRev features attrs =
+  maybeStrAttr "rev" attrs >>= traverse (\rev -> either (const (hashAs features (Just sha1Algo) rev)) pure (parseAnyHash Nothing (bytesToTextLossy rev)))
 
 -- | Whether a revision 'inputRev' read is the revision of no commit,
 -- upstream's @nullRev@ (git.cc): the SHA-1 digest of zeros.  A digest of
@@ -550,13 +550,12 @@ inputRev attrs =
 isNullRev :: (Text, ByteString) -> Bool
 isNullRev (algo, digest) = algo == sha1Algo && BS.all (== 0) digest
 
--- | The input's NAR hash in SRI, as upstream's @Input::getNarHash@ reads
--- it and writes it back: an SRI SHA-256, or the empty string for a
--- digest of zeros.
-inputNarHash :: Attrs -> Checked (Maybe ByteString)
-inputNarHash attrs =
+-- | The input's NAR hash in SRI, as upstream reads it and writes it back:
+-- an SRI SHA-256, or the empty string for a digest of zeros.
+inputNarHash :: FeatureSet -> Attrs -> Checked (Maybe ByteString)
+inputNarHash features attrs =
   maybeStrAttr "narHash" attrs
-    >>= traverse (either (refuse . refusalText) (pure . sri) . parseNarHash . bytesToTextLossy)
+    >>= traverse (either (refuse . refusalText features) (pure . sri) . parseNarHash . bytesToTextLossy)
   where
     sri digest = "sha256-" <> TE.encodeUtf8 (B64.encode digest)
 
@@ -568,14 +567,14 @@ gitRev = TE.encodeUtf8 . bytesToHexText
 sha1Algo :: Text
 sha1Algo = "sha1"
 
--- | A hash read as upstream's @Hash::parseAny@ reads one, its digest.
-parseHashAs :: Maybe Text -> ByteString -> Checked ByteString
-parseHashAs algo hash = snd <$> hashAs algo hash
+-- | A hash in any spelling 'parseAnyHash' reads, its digest.
+parseHashAs :: FeatureSet -> Maybe Text -> ByteString -> Checked ByteString
+parseHashAs features algo hash = snd <$> hashAs features algo hash
 
--- | A hash read as upstream's @Hash::parseAny@ reads one, its algorithm
--- and its digest.
-hashAs :: Maybe Text -> ByteString -> Checked (Text, ByteString)
-hashAs algo hash = either (refuse . refusalText) pure (parseAnyHash algo (bytesToTextLossy hash))
+-- | A hash in any spelling 'parseAnyHash' reads, its algorithm and its
+-- digest.
+hashAs :: FeatureSet -> Maybe Text -> ByteString -> Checked (Text, ByteString)
+hashAs features algo hash = either (refuse . refusalText features) pure (parseAnyHash algo (bytesToTextLossy hash))
 
 -- | A Git input's signing key: its type and the key.
 data PublicKey = PublicKey !ByteString !ByteString

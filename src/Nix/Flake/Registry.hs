@@ -183,8 +183,8 @@ items value = case value of
 -- hundred times is.  Registries apply to a direct input too.  The @dir@
 -- the last replacing entry set aside must be a string, as
 -- @FlakeRef::resolve@ reads it; a search path entry uses no @dir@.
-lookupInRegistries :: PathRules -> [[RegistryEntry]] -> Input -> Either Text Input
-lookupInRegistries rules registries = go (1 :: Int) Map.empty
+lookupInRegistries :: InputContext -> [[RegistryEntry]] -> Input -> Either Text Input
+lookupInRegistries ctx registries = go (1 :: Int) Map.empty
   where
     go pass extra input
       | pass > 100 = shown input >>= \text -> Left ("cycle detected in flake registry for '" <> text <> "'")
@@ -197,7 +197,7 @@ lookupInRegistries rules registries = go (1 :: Int) Map.empty
     firstMatch input (entry : rest)
       | reExact entry = if reFrom entry == input then Just (Right (reTo entry), reExtraAttrs entry) else firstMatch input rest
       | contains (reFrom entry) input =
-          Just (applyOverrides rules (override "ref" (reFrom entry) input) (override "rev" (reFrom entry) input) (reTo entry), reExtraAttrs entry)
+          Just (applyOverrides ctx (override "ref" (reFrom entry) input) (override "rev" (reFrom entry) input) (reTo entry), reExtraAttrs entry)
       | otherwise = firstMatch input rest
     -- An input's attribute for the replacement to take, when the entry's
     -- input has none of its own.
@@ -210,7 +210,7 @@ lookupInRegistries rules registries = go (1 :: Int) Map.empty
     -- Upstream's Input::contains: the same input, or the same once the
     -- other's ref and rev are dropped.
     contains from input = from == input || from == input {inputAttrs = Map.delete "ref" (Map.delete "rev" (inputAttrs input))}
-    shown = showInput rules
+    shown = showInput ctx
 
 -- | An input with a @ref@ and a @rev@ set, as upstream's schemes set them
 -- (@applyOverrides@): an indirect or Mercurial input takes both; a Git
@@ -219,21 +219,21 @@ lookupInRegistries rules registries = go (1 :: Int) Map.empty
 -- the other it had, and is refused given both; a path, tarball or file
 -- input, and one of a scheme nova-nix does not know, is refused given
 -- either, the @ref@ first.
-applyOverrides :: PathRules -> Maybe ByteString -> Maybe ByteString -> Input -> Either Text Input
-applyOverrides rules ref rev input = case inputScheme input of
+applyOverrides :: InputContext -> Maybe ByteString -> Maybe ByteString -> Input -> Either Text Input
+applyOverrides ctx ref rev input = case inputScheme input of
   Just scheme
     | scheme `elem` [SchemeIndirect, SchemeMercurial] -> Right overridden
     | scheme == SchemeGit -> case (attr "ref" overridden, attr "rev" overridden) of
-        (Nothing, Just _) -> showInput rules overridden >>= \text -> Left ("Git input '" <> text <> "' has a commit hash but no branch/tag name")
+        (Nothing, Just _) -> showInput ctx overridden >>= \text -> Left ("Git input '" <> text <> "' has a commit hash but no branch/tag name")
         _ -> Right overridden
     | scheme `elem` [SchemeGitHub, SchemeGitLab, SchemeSourceHut] -> case (ref, rev) of
-        (Just r, Just h) -> showInput rules input >>= \text -> Left ("cannot apply both a commit hash (" <> bytesToTextLossy h <> ") and a branch/tag name ('" <> bytesToTextLossy r <> "') to input '" <> text <> "'")
+        (Just r, Just h) -> showInput ctx input >>= \text -> Left ("cannot apply both a commit hash (" <> bytesToTextLossy h <> ") and a branch/tag name ('" <> bytesToTextLossy r <> "') to input '" <> text <> "'")
         (Just r, Nothing) -> Right (replacing "ref" r "rev")
         (Nothing, Just h) -> Right (replacing "rev" h "ref")
         (Nothing, Nothing) -> Right input
   _
-    | Just value <- ref -> showInput rules input >>= \text -> Left ("don't know how to set branch/tag name of input '" <> text <> "' to '" <> bytesToTextLossy value <> "'")
-    | Just value <- rev -> showInput rules input >>= \text -> Left ("don't know how to set revision of input '" <> text <> "' to '" <> bytesToTextLossy value <> "'")
+    | Just value <- ref -> showInput ctx input >>= \text -> Left ("don't know how to set branch/tag name of input '" <> text <> "' to '" <> bytesToTextLossy value <> "'")
+    | Just value <- rev -> showInput ctx input >>= \text -> Left ("don't know how to set revision of input '" <> text <> "' to '" <> bytesToTextLossy value <> "'")
     | otherwise -> Right input
   where
     overridden = input {inputAttrs = set "ref" ref (set "rev" rev (inputAttrs input))}
@@ -246,5 +246,5 @@ applyOverrides rules ref rev input = case inputScheme input of
 -- | An input as upstream's @Input::to_string@ shows it: its URL, or, for
 -- an input of a scheme nova-nix does not know, upstream's refusal to show
 -- it.
-showInput :: PathRules -> Input -> Either Text Text
-showInput rules input = bytesToTextLossy <$> fst (runChecked (inputToUrlString rules [] input))
+showInput :: InputContext -> Input -> Either Text Text
+showInput ctx input = bytesToTextLossy <$> fst (runChecked (inputToUrlString ctx [] input))

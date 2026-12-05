@@ -121,6 +121,7 @@ import Database.SQLite.Simple
 import qualified Database.SQLite3 as SQLite3
 import Nix.Daemon.Protocol (ContentAddress, Signature, parseContentAddress, parseSignature, renderContentAddress, renderSignature)
 import Nix.Derivation (DerivationOutput (..), drvExtension, drvOutputs, fromATerm, readStoredDerivation)
+import Nix.ExperimentalFeature (noFeatures)
 import Nix.Store.Access (checkStateDirectory, createStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, spName, storePathHashLen, storePathToFilePath, storePathToText)
 import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
@@ -509,7 +510,9 @@ registerPath db reg = registerPaths db [reg]
 -- A derivation's outputs are listed in DerivationOutputs from its file in
 -- the store, as upstream lists them from the file when it adds one, so
 -- the file must be in place: one that cannot be read or parsed refuses
--- the batch with upstream's message, @error parsing derivation ...@.  A
+-- the batch with upstream's message, @error parsing derivation ...@.  The
+-- store holds no configuration, so a derivation that needs an experimental
+-- feature is refused as it is with every feature off.  A
 -- derivation the store holds already is not read again, as upstream
 -- updates what it records for one and reads nothing; the derivations
 -- added are read in path order.
@@ -542,7 +545,7 @@ isDerivation sp = drvExtension `T.isSuffixOf` spName sp
 registerDerivationOutputs :: StoreDB -> StorePath -> IO ()
 registerDerivationOutputs db sp = do
   contents <- BS.readFile file
-  case readStoredDerivation sp contents of
+  case readStoredDerivation noFeatures sp contents of
     Left err -> throwIO (userError (T.unpack err))
     Right drv -> insertDerivationOutputs db (T.pack file) (drvOutputs drv)
   where

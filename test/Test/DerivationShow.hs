@@ -23,6 +23,7 @@ import qualified Nix.Cli.Args as Cli
 import Nix.Cli.Reference (renderIndentedJson)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), fromATerm, readStoredDerivation)
 import Nix.Derivation.Json (derivationsJson)
+import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Json (Json (..), parseJson, renderJson)
 import Nix.Store.Path.Internal (StorePath (..))
 import Numeric (showHex)
@@ -541,7 +542,7 @@ testDerivationFormat = do
           `andThen` assertEqual "array" (Left arrayRefusal) (refusedRead plain {envSection = "[(\"__json\",\"[1]\"),(\"out\",\"\")]"})
           `andThen` assertEqual "null" (Left "cannot process __json attribute: [json.exception.type_error.302] type must be object, but is null") (refusedRead plain {envSection = "[(\"__json\",\"null\")]"})
           `andThen` assertEqual "syntax" (Left syntaxRefusal) (refusedRead plain {envSection = "[(\"__json\",\"{\")]"})
-          `andThen` assertEqual "stored" (Left arrayRefusal) (readStoredDerivation storedPath (atermOf plain {envSection = "[(\"__json\",\"[1]\"),(\"out\",\"\")]"}))
+          `andThen` assertEqual "stored" (Left arrayRefusal) (readStoredDerivation noFeatures storedPath (atermOf plain {envSection = "[(\"__json\",\"[1]\"),(\"out\",\"\")]"}))
           `andThen` assertEqual "after the order of the environment" (Left "environment variable '__json' does not appear in a sorted order") (refusedRead plain {envSection = "[(\"out\",\"\"),(\"__json\",\"[1]\")]"})
     ]
   where
@@ -557,7 +558,8 @@ testDerivationFormat = do
 -- order: an output addressed by its content with no fixed hash (the ca
 -- goldens), an impure one, one hashed as text or by Git, a name that is no
 -- algorithm, and a hash with no algorithm.  Each experimental feature is
--- off, as nova-nix implements none.
+-- off unless a case turns it on: nova-nix implements none, so a feature
+-- that is on is refused as one it does not implement.
 testDerivationRefusals :: IO [Bool]
 testDerivationRefusals = do
   putStrLn "derivation-refusals"
@@ -585,6 +587,15 @@ testDerivationRefusals = do
             "unknown"
             (Left "unknown hash algorithm 'sha3', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'")
             (outputRead (quoted fixedPath <> ",\"r:sha3\",\"" <> digestHex <> "\"")),
+      runTest "a feature that is on is refused as one nova-nix does not implement, and only the one that is on" $
+        assertEqual "ca" (Left (unimplemented "ca-derivations")) (outputReadWith "ca-derivations" "\"\",\"sha512\",\"\"")
+          `andThen` assertEqual "ca golden" (Left (unimplemented "ca-derivations")) (readStoredDerivation (parseFeatures "ca-derivations") storedPath floating)
+          `andThen` assertEqual "impure" (Left (unimplemented "impure-derivations")) (outputReadWith "impure-derivations" "\"\",\"r:sha256\",\"impure\"")
+          `andThen` assertEqual "text" (Left (unimplemented "dynamic-derivations")) (outputReadWith "dynamic-derivations" ("\"\",\"text:sha256\",\"" <> digestHex <> "\""))
+          `andThen` assertEqual "git" (Left (unimplemented "git-hashing")) (outputReadWith "git-hashing" ("\"\",\"git:sha1\",\"" <> digestHex <> "\""))
+          `andThen` assertEqual "blake3" (Left (unimplemented "blake3-hashes")) (outputReadWith "blake3-hashes" (quoted fixedPath <> ",\"r:blake3\",\"" <> digestHex <> "\""))
+          `andThen` assertEqual "another feature on" (Left (featureOff "ca-derivations" "")) (outputReadWith "impure-derivations dynamic-derivations" "\"\",\"sha512\",\"\"")
+          `andThen` assertEqual "text off, another on" (Left (featureOff "dynamic-derivations" " (text-hashed derivation output)")) (outputReadWith "git-hashing" ("\"\",\"text:sha256\",\"" <> digestHex <> "\"")),
       runTest "a hash with no algorithm is refused, and an output with no path and no hash is not read" $
         assertEqual "hash" (Left "hash specified without hash algorithm") (outputRead (quoted fixedPath <> ",\"\",\"" <> digestHex <> "\""))
           `andThen` assertEqual "deferred" (Left "output 'out' is deferred, which is to say it has no path until it is built, and nova-nix does not read a derivation with one") (outputRead "\"\",\"\",\"\""),
@@ -606,6 +617,7 @@ testDerivationRefusals = do
       runTest "a file that names a version of the format needs dynamic-derivations, naming the derivation when it is read from a store path, and a version that is not known is a failure of the format" $
         assertEqual "stored" (Left (featureOff "dynamic-derivations" " (derivation 'm', ATerm format version 'xp-dyn-drv')")) (storedRead versioned)
           `andThen` assertEqual "unnamed" (Left (featureOff "dynamic-derivations" " (ATerm format version 'xp-dyn-drv')")) (fromATerm versioned)
+          `andThen` assertEqual "on" (Left (unimplemented "dynamic-derivations")) (readStoredDerivation (parseFeatures "dynamic-derivations") storedPath versioned)
           `andThen` assertEqual "unknown" (Left (atPath "unknown derivation ATerm format version 'v2'")) (storedRead "DrvWithVersion(\"v2\",[])")
           `andThen` assertEqual "escaped" (Left (atPath "unknown derivation ATerm format version 'a\"b'")) (storedRead "DrvWithVersion(\"a\\\"b\",[])"),
       runTest "a D followed by neither an e nor an r is no derivation, refused with no path before the words, and any other start is a failure of the format" $
@@ -629,14 +641,17 @@ testDerivationRefusals = do
   where
     outputRead fields = fromATerm (derivation fields)
     pathRead path = outputRead (quoted path <> ",\"r:sha256\",\"" <> digestHex <> "\"")
-    storedRead = readStoredDerivation (StorePath "3zjkafzyrkj5v2ipdaryfpsmsrgp5s1y" "m.drv")
+    storedRead = readStoredDerivation noFeatures storedPath
+    storedPath = StorePath "3zjkafzyrkj5v2ipdaryfpsmsrgp5s1y" "m.drv"
     versioned = "DrvWithVersion(\"xp-dyn-drv\"," <> BS.drop (BS.length "Derive(") (derivation (quoted fixedPath <> ",\"\",\"\""))
     atPath err = "error parsing derivation '/nix/store/3zjkafzyrkj5v2ipdaryfpsmsrgp5s1y-m.drv': " <> err
     noDerivation = "derivation does not start with 'Derive' or 'DrvWithVersion'"
+    outputReadWith features fields = readStoredDerivation (parseFeatures features) storedPath (derivation fields)
     derivation fields = "Derive([(\"out\"," <> TE.encodeUtf8 fields <> ")],[],[],\"my-system\",\"/bin/bash\",[],[(\"out\",\"\")])"
     quoted path = "\"" <> path <> "\""
     fixedPath = "/nix/store/3zjkafzyrkj5v2ipdaryfpsmsrgp5s1y-m"
     fixedStorePath = StorePath "3zjkafzyrkj5v2ipdaryfpsmsrgp5s1y" "m"
+    unimplemented feature = "experimental Nix feature '" <> feature <> "' is enabled, but nova-nix does not implement it"
     featureOff feature reason = "experimental Nix feature '" <> feature <> "' is disabled" <> reason <> "; add '--extra-experimental-features " <> feature <> "' to enable it"
 
 -- ---------------------------------------------------------------------------

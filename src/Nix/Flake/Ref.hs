@@ -149,7 +149,7 @@ flakeRefAttrs (FlakeRef input subdir)
 -- | A flake reference as its URL, with @dir@ for a subdirectory.
 flakeRefToString :: InputContext -> FlakeRef -> Checked ByteString
 flakeRefToString ctx (FlakeRef input subdir) =
-  inputToUrlString (icPathRules ctx) [(dirParam, subdir) | not (BS.null subdir)] input
+  inputToUrlString ctx [(dirParam, subdir) | not (BS.null subdir)] input
 
 -- | The attribute naming a flake's subdirectory.
 dirKey :: Text

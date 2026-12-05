@@ -213,7 +213,7 @@ connectionStore served daemonConfig store number hold =
         Right True ->
           reading (BS.readFile (storePathToFilePath (stDir store) drvPath)) >>= \case
             Left err -> pure (Left err)
-            Right aterm -> pure $ case readStoredDerivation drvPath aterm of
+            Right aterm -> pure $ case readStoredDerivation (ncExperimentalFeatures daemonConfig) drvPath aterm of
               Left refusal -> Left (daemonError refusal)
               Right drv -> Right (Map.fromList [(OutputName (doName output), Just (doPath output)) | output <- drvOutputs drv])
     roots censoring =
