@@ -789,8 +789,8 @@ reportStop stop = case stop of
   AddRefused reason -> do
     TIO.hPutStrLn stderr ("error: " <> reason)
     exitWith (ExitFailure 1)
-  -- The status printed is the status exited with: 1, or upstream's 104
-  -- for a check that found an output different.
+  -- The status printed is the status exited with, upstream's for what
+  -- failed ('Nix.Realise.realiseFailureStatus').
   BuildStopped stopped -> do
     let (msg, code) = stopReported stopped
     TIO.hPutStrLn stderr ("build failed (exit " <> T.pack (show code) <> "): " <> msg)

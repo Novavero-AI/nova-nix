@@ -118,7 +118,7 @@ module Nix.Builder
 where
 
 import Control.Exception (IOException, bracket, displayException, finally, onException, try, uninterruptibleMask_)
-import Control.Monad (filterM, foldM, unless, void, when)
+import Control.Monad (filterM, foldM, unless, void, when, (<=<))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT)
@@ -133,7 +133,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isNothing, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -159,7 +159,7 @@ import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hash
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
 import Nix.Logger (ActivityStart (..), Logger, logMessage, withActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), RequestOutcome, SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, checkedOutputPath, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), RequestOutcome, SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, checkedOutputPath, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
@@ -473,18 +473,35 @@ buildDerivation config store drv drvPath =
 data BuildStop
   = -- | With the message and exit code a 'BuildFailure' reports.
     BuildStop !Text !Int
-  | -- | A fixed-output derivation's output was refused, having other
-    -- contents than the derivation fixes or referencing a store path,
-    -- with the message: upstream's @HashMismatch@.  It exits as a build
-    -- that stops otherwise does ('stopReported').
-    FixedOutputRefused !Text
+  | -- | The builder, or a builtin builder, ran and failed, with the
+    -- message and its exit code.
+    BuilderFailed !Text !Int
+  | -- | A fixed-output derivation's output was refused, with why.  It
+    -- exits as a build that stops otherwise does ('stopReported').
+    FixedOutputRefused !OutputRefusal
   deriving (Eq, Show)
+
+-- | Why a fixed output was refused ('verifyFixedOutput').
+data OutputRefusal
+  = -- | Its hash is not the one its derivation fixes, or it references a
+    -- store path, with the refusal: upstream's @HashMismatch@.
+    HashMismatched !Text
+  | -- | It cannot be held to a hash, with the refusal.
+    OutputUnfixable !Text
+  deriving (Eq, Show)
+
+-- | A refused fixed output's message.
+refusalMessage :: OutputRefusal -> Text
+refusalMessage = \case
+  HashMismatched message -> message
+  OutputUnfixable message -> message
 
 -- | The message and exit code a stopped build reports.
 stopReported :: BuildStop -> (Text, Int)
 stopReported = \case
   BuildStop message code -> (message, code)
-  FixedOutputRefused message -> (message, refusedOutputStatus)
+  BuilderFailed message code -> (message, code)
+  FixedOutputRefused refusal -> (refusalMessage refusal, refusedOutputStatus)
 
 -- | The exit code of a build whose fixed output was refused, as of one
 -- that stops any other way.
@@ -532,9 +549,9 @@ buildOutputs config store drv drvPath =
 -- valid, so there is nothing to compare a rebuild with; or the store is
 -- one upstream Nix's database may also manage, refused before anything
 -- is touched ("Nix.Store.Upstream").
-checkDerivation :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either Text CheckVerdict)
+checkDerivation :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either FailedBuild CheckVerdict)
 checkDerivation config store drv drvPath =
-  first (stopReport drv) <$> checkOutputs config store drv drvPath
+  first (failedBuild drv) <$> checkOutputs config store drv drvPath
 
 -- | 'checkDerivation', under the outputs' path locks, which upstream holds
 -- through a check as through any build (@DerivationGoal::tryToBuild@ at
@@ -1323,8 +1340,8 @@ data BuilderFailure
 -- | The stop a failed builder step reports.
 builderStop :: BuilderFailure -> BuildStop
 builderStop failure = case failure of
-  BuilderExited code -> BuildStop "builder failed" code
-  BuilderRefused code reason -> BuildStop ("builder failed: " <> reason) code
+  BuilderExited code -> BuilderFailed "builder failed" code
+  BuilderRefused code reason -> BuilderFailed ("builder failed: " <> reason) code
   BuilderSandboxFailed reason -> BuildStop reason 1
   BuilderNotEnded reason -> BuildStop reason 1
 
@@ -2561,7 +2578,7 @@ compareOutput caseHack drvPath (built, recorded) = do
 -- upstream marks an output it built, and a fixed output has the content
 -- address it was checked against ('fixedOutputAddress').  'Left' is why a
 -- fixed output was refused.
-placeOutput :: Store -> StorePath -> Maybe Text -> ScannedOutput -> IO (Either Text (Maybe PathRegistration))
+placeOutput :: Store -> StorePath -> Maybe Text -> ScannedOutput -> IO (Either OutputRefusal (Maybe PathRegistration))
 placeOutput store drvPath deriver scanned = case scanned of
   AlreadyRegistered -> pure (Right Nothing)
   NeedsRegistering (BuiltOutput output outDir refs) -> do
@@ -2662,22 +2679,28 @@ orderByReferences references nodes =
 -- local-derivation-goal.cc at 2.24.9).  Its path comes from its content
 -- alone, which a reference would leave incomplete.  Upstream registers such
 -- an output under the path its references give it before it fails the build;
--- nova-nix registers nothing, as for a hash that does not match.
-verifyFixedOutput :: NAR.CaseHack -> StorePath -> DerivationOutput -> [StorePath] -> FilePath -> IO (Either Text ())
+-- nova-nix registers nothing, as for a hash that does not match.  The
+-- refusal is a hash mismatch ('HashMismatched'), as upstream records it
+-- from 2.32.0 (@checkOutputs@ in derivation-check.cc); 2.24.9 records one
+-- only when the hash differs as well.
+verifyFixedOutput :: NAR.CaseHack -> StorePath -> DerivationOutput -> [StorePath] -> FilePath -> IO (Either OutputRefusal ())
 verifyFixedOutput caseHack drvPath out refs placedPath
   | T.null (doHashAlgo out) = pure (Right ())
-  | otherwise = (>>= unreferenced) <$> fixedOutputDigest caseHack out placedPath
+  | otherwise = (checked <=< first OutputUnfixable) <$> fixedOutputDigest caseHack out placedPath
   where
-    unreferenced got
-      | null refs = matches got
-      | otherwise = Left ("illegal path references in fixed-output derivation '" <> storePathToText defaultStoreDir drvPath <> "'")
+    checked got = case (refs, mismatch got) of
+      ([], Nothing) -> Right ()
+      ([], Just refusal) -> Left refusal
+      (_, _) -> Left (HashMismatched illegalReferences)
+    illegalReferences = "illegal path references in fixed-output derivation '" <> storePathToText defaultStoreDir drvPath <> "'"
     subject = fixedOutputSubject out
-    matches got = case hexToBytes (doHash out) of
-      Nothing -> Left (subject <> ": malformed expected hash")
+    -- Why the digest is not the one the derivation fixes, if it is not.
+    mismatch got = case hexToBytes (doHash out) of
+      Nothing -> Just (OutputUnfixable (subject <> ": malformed expected hash"))
       Just expected
-        | expected == got -> Right ()
+        | expected == got -> Nothing
         | otherwise ->
-            Left
+            Just . HashMismatched $
               ( subject
                   <> ": hash mismatch\n  expected: "
                   <> doHashAlgo out
@@ -2786,12 +2809,14 @@ dedupStorePaths = Map.elems . Map.fromList . map (\sp -> (spHash sp, sp))
 --
 -- Returns 'BuildSuccess' with the root output path on success, or
 -- 'BuildFailure' with the status the build exits with
--- ('realiseFailureStatus'): 104 if a check found an output different, and
--- 1 for any other failure: a derivation fails to build, a substitute fails
--- under 'NoFallback', a cache cannot be asked, a derivation's attributes
--- cannot be read, a check has no valid output to compare with, a
--- dependent asks for an output a derivation does not have, or the graph
--- cannot be read or holds a cycle.
+-- ('realiseFailureStatus'): 104 if a check found an output different, 100
+-- if the builder of a derivation that is not fixed-output failed, 102 if a
+-- fixed output was not the one its derivation fixes, and 1 for any other
+-- failure: another build failure, a substitute that fails under
+-- 'NoFallback', a cache that cannot be asked, a derivation's attributes
+-- that cannot be read, a check with no valid output to compare with, a
+-- dependent asking for an output a derivation does not have, or a graph
+-- that cannot be read or holds a cycle.
 --
 -- A store upstream Nix's database may also manage is refused, with
 -- status 1, before anything is read or any cache asked
@@ -2870,8 +2895,8 @@ realiseWithoutWriting logger config valid reason = realiseRequestsWith config ef
                 seNextOffer = const . refused,
                 seFetch = \_ batch -> pure (NotFetched (fmap (\(path, _) -> (path, DeliveryFailed)) batch))
               },
-          reBuild = \_ _ _ -> pure (Left (BuilderStopped reason)),
-          reCheck = \_ _ -> pure (Left reason),
+          reBuild = \_ _ _ -> pure (Left (BuilderStopped UnrecordedFault reason)),
+          reCheck = \_ _ -> pure (Left (BuilderStopped UnrecordedFault reason)),
           reReport = \status drv -> liftIO (logRealised logger status drv)
         }
 
@@ -3006,11 +3031,26 @@ substituteFromCaches config store paths =
 
 -- | Build one derivation, naming it in any failure.
 buildReporting :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either FailedBuild ())
-buildReporting config store drv drvPath = bimap failure (const ()) <$> buildOutputs config store drv drvPath
+buildReporting config store drv drvPath = bimap (failedBuild drv) (const ()) <$> buildOutputs config store drv drvPath
+
+-- | A stopped build as the realisation takes it: the report naming the
+-- derivation, and what upstream's worker records of the failure for its
+-- exit status.  A builder that fails is a permanent failure when upstream
+-- sandboxes the derivation, and a transient one, which it records
+-- nothing of, otherwise (@buildDone@ in derivation-goal.cc at 2.24.9,
+-- derivation-building-goal.cc at 2.36.0).  Upstream sandboxes every
+-- derivation but a fixed-output or an impure one
+-- (@DerivationType::isSandboxed@), and nova-nix has no impure ones.  A
+-- fixed output whose hash differs, or that references a store path, is a
+-- hash mismatch ('verifyFixedOutput').
+failedBuild :: Derivation -> BuildStop -> FailedBuild
+failedBuild drv stop = case stop of
+  FixedOutputRefused (HashMismatched _) -> FixedOutputMismatch HashMismatchFault report
+  FixedOutputRefused (OutputUnfixable _) -> FixedOutputMismatch UnrecordedFault report
+  BuilderFailed _ _ | isNothing (fixedOutput drv) -> BuilderStopped PermanentFault report
+  _ -> BuilderStopped UnrecordedFault report
   where
-    failure stop = case stop of
-      FixedOutputRefused _ -> FixedOutputMismatch (stopReport drv stop)
-      BuildStop _ _ -> BuilderStopped (stopReport drv stop)
+    report = stopReport drv stop
 
 -- | A stopped build as the realisation reports it, naming the derivation.
 stopReport :: Derivation -> BuildStop -> Text
