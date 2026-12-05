@@ -578,6 +578,18 @@ if upstreamAtLeast 2.25.0; then
 fi
 echo
 
+echo "== what fromJSON refuses =="
+# nlohmann's exception text, with the line and column its lexer stopped at,
+# under the line prim_fromJSON adds, the same at every release.
+refused "a trailing comma" 'builtins.fromJSON "[1,]"' "decoding a JSON string"
+refused "a missing name separator" 'builtins.fromJSON "{\"a\" 1}"'
+refused "an escape JSON does not define" 'builtins.fromJSON "\"\\x\""'
+refused "a second line" 'builtins.fromJSON "[1,\n x]"'
+refused "a lone surrogate" 'builtins.fromJSON "\"\\ud800\""'
+refused "a float past the double range" 'builtins.fromJSON "1e999"'
+refused "an empty document" 'builtins.fromJSON ""'
+echo
+
 echo "== where parseDrvName splits a name =="
 # Upstream splits at the first dash that a byte other than a letter
 # follows (DrvName in names.cc), not only a digit.

@@ -113,7 +113,7 @@ import Data.Word (Word64)
 import Nix.DependencyGraph (DepGraph (..), DepNode (..))
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
 import Nix.Derivation.StructuredAttrs (structuredAttrsKey)
-import Nix.Json (Json (..), expectJson, parseJson)
+import Nix.Json (Json (..), expectJson, parseJsonBytes, refusalText)
 import Nix.Store.Path (StoreDir, StorePath (spName), defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
 
 -- ---------------------------------------------------------------------------
@@ -424,14 +424,15 @@ data DerivationAttrs
   deriving (Eq, Show)
 
 -- | Upstream's @ParsedDerivation@ constructor at 2.24.9, for the derivation
--- at a @.drv@ path: structured attributes are parsed as JSON, and ones that
--- are not JSON are an error naming the derivation.  Upstream constructs one
+-- at a @.drv@ path: structured attributes are parsed as JSON, their bytes
+-- as nlohmann reads them, and ones that are not JSON are an error naming
+-- the derivation.  Upstream constructs one
 -- for every derivation it has a goal for, before it looks at the outputs
 -- (@DerivationGoal::haveDerivation@).
 derivationAttrs :: StorePath -> Derivation -> Either Text DerivationAttrs
 derivationAttrs drvPath drv = case Map.lookup structuredAttrsKey env of
   Nothing -> Right (AttrsInEnvironment env)
-  Just encoded -> AttrsInJson <$> first unreadable (first (const "invalid UTF-8") (TE.decodeUtf8' encoded) >>= parseJson)
+  Just encoded -> AttrsInJson <$> first (unreadable . refusalText) (parseJsonBytes encoded)
   where
     env = drvEnv drv
     unreadable reason =

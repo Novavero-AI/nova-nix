@@ -5,11 +5,12 @@
 -- @.attrs.json@ file its builder reads are all nlohmann's @dump()@ with no
 -- indentation.  A derivation's @__json@ is hashed into its store path, so
 -- 'renderJson' is identity, not presentation: every byte of it is
--- nlohmann's.  'parseJson' is the way back, for the builder, which reads
--- @__json@ out of a @.drv@ the way upstream's @nlohmann::json::parse@ does.
--- 'parseJsonInto' hands each value to a t'JsonBuilder' as it reads it, an
--- object's members in document order, for @builtins.fromJSON@, which
--- upstream reads through nlohmann's SAX interface.
+-- nlohmann's.  'parseJsonBytes' is the way back, for the builder, which
+-- reads @__json@ out of a @.drv@ the way upstream's @nlohmann::json::parse@
+-- does.  'parseJsonBytesInto' hands each value to a t'JsonBuilder' as it
+-- reads it, an object's members in document order, for
+-- @builtins.fromJSON@, which upstream reads through nlohmann's SAX
+-- interface.  'parseJson' and 'parseJsonInto' read text the same way.
 module Nix.Json
   ( -- * Values
     Json (..),
@@ -29,13 +30,20 @@ module Nix.Json
     parseJson,
     parseJsonWith,
     parseJsonInto,
+    parseJsonBytes,
+    parseJsonBytesInto,
+    JsonRefusal (..),
+    refusalText,
   )
 where
 
+import Control.Monad (foldM)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
+import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (chr, isDigit, ord)
+import Data.Char (chr, ord)
 import Data.Int (Int64)
 import Data.List (intersperse)
 import Data.Map.Strict (Map)
@@ -44,7 +52,8 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Word (Word64)
+import Data.Text.Encoding.Error (lenientDecode)
+import Data.Word (Word64, Word8)
 import Numeric (floatToDigits, showHex)
 import Text.Read (readMaybe)
 
@@ -267,8 +276,7 @@ jsonBuilder =
 -- | Read one JSON document as nlohmann's @parse@ does: a single value with
 -- optional whitespace around it, a leading byte order mark skipped, and
 -- nothing after it.  A member name given twice keeps its last value, as
--- nlohmann's DOM parser assigns it.  The input is 'Text' because nlohmann
--- rejects a document that is not UTF-8; decoding it is that check.
+-- nlohmann's DOM parser assigns it.
 parseJson :: Text -> Either Text Json
 parseJson = parseJsonWith NlohmannRange
 
@@ -279,143 +287,328 @@ parseJsonWith range = parseJsonInto range jsonBuilder
 -- | 'parseJsonWith' handing each value it reads to a builder, as
 -- nlohmann's SAX interface does, rather than making a 'Json'.
 parseJsonInto :: IntegerRange -> JsonBuilder a -> Text -> Either Text a
-parseJsonInto range builder input = do
-  (value, rest) <- parseValue range builder (skipSpace (dropByteOrderMark input))
-  let trailing = skipSpace rest
-  if T.null trailing
-    then Right value
-    else Left ("unexpected content after the JSON value: " <> excerpt trailing)
+parseJsonInto range builder = either (Left . refusalText) Right . parseJsonBytesInto range builder . TE.encodeUtf8
+
+-- | Why a document was refused.
+data JsonRefusal
+  = -- | nlohmann's parser refused it, with the text of its exception: a
+    -- @parse_error@, or an @out_of_range@ for a float past the double
+    -- range.
+    MalformedJson !Text
+  | -- | Under 'NixRange', it holds an integer past the Nix integer range,
+    -- which upstream's SAX consumer refuses in its own words.
+    IntegerOutOfRange !Text
+  deriving (Eq, Show)
+
+-- | A refusal's message.
+refusalText :: JsonRefusal -> Text
+refusalText refusal = case refusal of
+  MalformedJson message -> message
+  IntegerOutOfRange message -> message
+
+-- | 'parseJson' over the document's bytes ('parseJsonBytesInto').
+parseJsonBytes :: ByteString -> Either JsonRefusal Json
+parseJsonBytes = parseJsonBytesInto NlohmannRange jsonBuilder
+
+-- | 'parseJsonInto' over the document's bytes, read as nlohmann's lexer
+-- and parser read them (lexer.hpp and parser.hpp, the same at 3.11.3 and
+-- 3.12.0): a string's bytes must be UTF-8, and a malformed document is
+-- refused with the text of nlohmann's exception, which upstream's
+-- @builtins.fromJSON@ and its builder report as it is.
+parseJsonBytesInto :: IntegerRange -> JsonBuilder a -> ByteString -> Either JsonRefusal a
+parseJsonBytesInto range builder input = do
+  let (firstToken, afterFirst) = scanFirst input
+  (value, afterValue) <- parseValue range builder input firstToken afterFirst
+  case scan input afterValue of
+    (EndOfInput, _) -> Right value
+    (other, afterOther) -> Left (MalformedJson (syntaxError input afterOther other (Just "end of input") "value"))
+
+-- | A value a parse made and where the lexer stands after it, the value
+-- forced, so a parse leaves no thunk of a builder's behind it.
+built :: a -> Cursor -> Either JsonRefusal (a, Cursor)
+built !value cursor = Right (value, cursor)
+
+-- | One value, from its first token, as nlohmann's @sax_parse_internal@
+-- reads it, and where the lexer stands after it.
+parseValue :: IntegerRange -> JsonBuilder a -> ByteString -> Token -> Cursor -> Either JsonRefusal (a, Cursor)
+parseValue range builder input = value
   where
-    dropByteOrderMark t = fromMaybe t (T.stripPrefix (T.singleton byteOrderMark) t)
+    value token cursor = case token of
+      BeginObject -> object cursor
+      BeginArray -> array cursor
+      StringToken s -> built (buildString builder s) cursor
+      NumberToken n -> number n cursor
+      LiteralTrue -> built (buildBool builder True) cursor
+      LiteralFalse -> built (buildBool builder False) cursor
+      LiteralNull -> built (buildNull builder) cursor
+      LexError _ -> Left (MalformedJson (syntaxError input cursor token Nothing "value"))
+      EndOfInput
+        | charactersRead cursor == 1 -> Left (MalformedJson (parseErrorAt input cursor emptyInputMessage))
+      _ -> Left (MalformedJson (syntaxError input cursor token (Just "'[', '{', or a literal") "value"))
+    array cursor = case scan input cursor of
+      (EndArray, afterEnd) -> built (buildArray builder []) afterEnd
+      (token, afterToken) -> elements [] token afterToken
+    elements acc token cursor = do
+      (element, afterElement) <- value token cursor
+      case scan input afterElement of
+        (ValueSeparator, afterSeparator) -> uncurry (elements (element : acc)) (scan input afterSeparator)
+        (EndArray, afterEnd) -> built (buildArray builder (reverse (element : acc))) afterEnd
+        (other, afterOther) -> Left (MalformedJson (syntaxError input afterOther other (Just "']'") "array"))
+    object cursor = case scan input cursor of
+      (EndObject, afterEnd) -> built (buildObject builder []) afterEnd
+      (token, afterToken) -> members [] token afterToken
+    members acc keyToken cursor = case keyToken of
+      StringToken name -> case scan input cursor of
+        (NameSeparator, afterSeparator) -> do
+          (member, afterMember) <- uncurry value (scan input afterSeparator)
+          let gathered = (name, member) : acc
+          case scan input afterMember of
+            (ValueSeparator, afterComma) -> uncurry (members gathered) (scan input afterComma)
+            (EndObject, afterEnd) -> built (buildObject builder (reverse gathered)) afterEnd
+            (other, afterOther) -> Left (MalformedJson (syntaxError input afterOther other (Just "'}'") "object"))
+        (other, afterOther) -> Left (MalformedJson (syntaxError input afterOther other (Just "':'") "object separator"))
+      other -> Left (MalformedJson (syntaxError input cursor other (Just "string literal") "object key"))
+    -- An integer past the signed 64-bit range is upstream's own refusal
+    -- under 'NixRange', and a float past the double range nlohmann's
+    -- out_of_range 406, naming the number as written.
+    number n cursor = case n of
+      UnsignedNumber u
+        | range == NixRange && u > toInteger (maxBound :: Int64) ->
+            Left (IntegerOutOfRange ("unsigned json number " <> T.pack (show u) <> " outside of Nix integer range"))
+        | otherwise -> built (buildInt builder u) cursor
+      SignedNumber s -> built (buildInt builder s) cursor
+      FloatNumber d
+        | isInfinite d -> Left (MalformedJson ("[json.exception.out_of_range.406] number overflow parsing '" <> tokenString input cursor <> "'"))
+        | otherwise -> built (buildFloat builder d) cursor
 
--- | A value a parse made and the input after it, the value forced, so a
--- parse leaves no thunk of a builder's behind it.
-built :: a -> Text -> Either Text (a, Text)
-built !value rest = Right (value, rest)
+-- | Where nlohmann's lexer stands, which its errors report: how many bytes
+-- it has read, whether its last read found the end of the input, which it
+-- counts as one character more, and where the token string it quotes
+-- begins.  That string is every byte read since the last string or number
+-- began, or since the start, as the lexer clears it only there.  The lexer
+-- puts back the byte after a number, and putting back a newline leaves the
+-- column it counts at 0 until it reads the newline again (@unget@ in
+-- lexer.hpp), which an error at that number shows.
+data Cursor = Cursor
+  { cuRead :: !Int,
+    cuAtEnd :: !Bool,
+    cuQuoted :: !Int,
+    cuPutBackNewline :: !Bool
+  }
 
--- | U+FEFF, which nlohmann skips at the start of a document.
-byteOrderMark :: Char
-byteOrderMark = '\xFEFF'
+-- | A token of nlohmann's lexer, or its error.
+data Token
+  = BeginArray
+  | EndArray
+  | BeginObject
+  | EndObject
+  | NameSeparator
+  | ValueSeparator
+  | LiteralTrue
+  | LiteralFalse
+  | LiteralNull
+  | StringToken !Text
+  | NumberToken !NumberValue
+  | EndOfInput
+  | -- | What the lexer could not read, in its words.
+    LexError !Text
+
+-- | A number as nlohmann's lexer types it: unsigned 64-bit without a sign,
+-- signed 64-bit with one, and a float with a fraction or an exponent or
+-- past either range (strtoull, strtoll and strtod, which 'readMaybe'
+-- matches: correctly rounded, infinite past the double range).
+data NumberValue
+  = UnsignedNumber !Integer
+  | SignedNumber !Integer
+  | FloatNumber !Double
+
+-- | A token as nlohmann's @token_type_name@ names it.
+tokenName :: Token -> Text
+tokenName token = case token of
+  BeginArray -> "'['"
+  EndArray -> "']'"
+  BeginObject -> "'{'"
+  EndObject -> "'}'"
+  NameSeparator -> "':'"
+  ValueSeparator -> "','"
+  LiteralTrue -> "true literal"
+  LiteralFalse -> "false literal"
+  LiteralNull -> "null literal"
+  StringToken _ -> "string literal"
+  NumberToken _ -> "number literal"
+  EndOfInput -> "end of input"
+  LexError _ -> "<parse error>"
+
+-- | The characters the lexer counts as read, the end of the input one.
+charactersRead :: Cursor -> Int
+charactersRead cursor = cuRead cursor + fromEnum (cuAtEnd cursor)
+
+-- | Where the lexer stands after reading the byte at an index, which past
+-- the input finds its end.
+readAt :: ByteString -> Int -> Int -> Cursor
+readAt input index quoted
+  | index < BS.length input = Cursor (index + 1) False quoted False
+  | otherwise = Cursor (BS.length input) True quoted False
+
+-- | The first token, after nlohmann's check of a byte order mark: a
+-- document whose first byte is 0xEF must start with the whole mark, which
+-- is passed over.
+scanFirst :: ByteString -> (Token, Cursor)
+scanFirst input = case BS.indexMaybe input 0 of
+  Just 0xEF -> mark 1 [0xBB, 0xBF]
+  _ -> scan input (Cursor 0 False 0 False)
+  where
+    mark index [] = scan input (Cursor index False 0 False)
+    mark index (expected : rest)
+      | BS.indexMaybe input index == Just expected = mark (index + 1) rest
+      | otherwise = (LexError "invalid BOM; must be 0xEF 0xBB 0xBF if given", readAt input index 0)
+
+-- | The token after the one that ended at a cursor, past JSON's
+-- whitespace, as nlohmann's @scan@ reads it.  A NUL byte ends the input,
+-- as nlohmann has it.
+scan :: ByteString -> Cursor -> (Token, Cursor)
+scan input (Cursor start _ quoted _) = case BS.indexMaybe input at of
+  Nothing -> (EndOfInput, here)
+  Just byte -> case byte of
+    0x5B -> (BeginArray, here)
+    0x5D -> (EndArray, here)
+    0x7B -> (BeginObject, here)
+    0x7D -> (EndObject, here)
+    0x3A -> (NameSeparator, here)
+    0x2C -> (ValueSeparator, here)
+    0x74 -> literal "true" LiteralTrue
+    0x66 -> literal "false" LiteralFalse
+    0x6E -> literal "null" LiteralNull
+    0x22 -> scanString input at
+    0x2D -> scanNumber input at
+    0x00 -> (EndOfInput, here)
+    _
+      | isDigitByte byte -> scanNumber input at
+      | otherwise -> (LexError "invalid literal", here)
+  where
+    at = start + BS.length (BS.takeWhile isJsonSpace (BS.drop start input))
+    here = readAt input at quoted
+    literal word token =
+      case [index | (index, expected) <- zip [at + 1 ..] (BS.unpack (BS.drop 1 word)), BS.indexMaybe input index /= Just expected] of
+        [] -> (token, Cursor (at + BS.length word) False quoted False)
+        index : _ -> (LexError "invalid literal", readAt input index quoted)
 
 -- | JSON's insignificant whitespace: space, tab, newline, carriage return.
-skipSpace :: Text -> Text
-skipSpace = T.dropWhile (\c -> c == ' ' || c == '\t' || c == '\n' || c == '\r')
+isJsonSpace :: Word8 -> Bool
+isJsonSpace byte = byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
 
--- | The start of the input a parse stopped at, for an error message.
-excerpt :: Text -> Text
-excerpt t
-  | T.null t = "end of input"
-  | otherwise = "'" <> T.take excerptLength t <> "'"
+-- | An ASCII digit.
+isDigitByte :: Word8 -> Bool
+isDigitByte byte = byte >= 0x30 && byte <= 0x39
 
--- | How much of the offending input an error quotes.
-excerptLength :: Int
-excerptLength = 20
-
--- | One value, its leading whitespace already skipped.
-parseValue :: IntegerRange -> JsonBuilder a -> Text -> Either Text (a, Text)
-parseValue range builder t = case T.uncons t of
-  Nothing -> Left "unexpected end of input, expected a JSON value"
-  Just ('{', rest) -> parseObject range builder (skipSpace rest)
-  Just ('[', rest) -> parseArray range builder (skipSpace rest)
-  Just ('"', rest) -> do
-    (s, afterString) <- parseString rest
-    built (buildString builder s) afterString
-  Just ('t', _) -> literal "true" (buildBool builder True)
-  Just ('f', _) -> literal "false" (buildBool builder False)
-  Just ('n', _) -> literal "null" (buildNull builder)
-  Just (c, _)
-    | c == '-' || isDigit c -> parseNumber range builder t
-  Just _ -> Left ("unexpected " <> excerpt t <> ", expected a JSON value")
+-- | A string from its opening quote at an index, as nlohmann's
+-- @scan_string@ reads it, the token string starting at the quote: a
+-- control character must arrive escaped, an escape must be one JSON
+-- defines, a @\\u@ escape naming a UTF-16 high surrogate must be followed
+-- by one naming a low surrogate, and every other byte must be UTF-8.
+scanString :: ByteString -> Int -> (Token, Cursor)
+scanString input open = go [] (open + 1) (open + 1)
   where
-    literal word value = case T.stripPrefix word t of
-      Just rest -> built value rest
-      Nothing -> Left ("invalid literal " <> excerpt t)
+    failAt index message = (LexError ("invalid string: " <> message), readAt input index open)
+    -- The bytes from the run's start to the index are held as they are,
+    -- and taken as one slice where an escape or the closing quote ends
+    -- the run.
+    go chunks runStart index =
+      let next = index + BS.length (BS.takeWhile isPlainStringByte (BS.drop index input))
+          run = BS.take (next - runStart) (BS.drop runStart input)
+          gathered = if BS.null run then chunks else run : chunks
+       in case BS.indexMaybe input next of
+            Nothing -> failAt next "missing closing quote"
+            Just 0x22 -> (StringToken (TE.decodeUtf8With lenientDecode (BS.concat (reverse gathered))), Cursor (next + 1) False open False)
+            Just 0x5C -> escape gathered (next + 1)
+            Just byte
+              | byte < 0x20 -> failAt next (controlCharacterMessage byte)
+              | otherwise -> utf8Sequence chunks runStart next byte
+    escape chunks index = case BS.indexMaybe input index >>= escapedByte of
+      Just decoded -> go (BS.singleton decoded : chunks) (index + 1) (index + 1)
+      Nothing
+        | BS.indexMaybe input index == Just 0x75 -> unicode chunks index
+        | otherwise -> failAt index "forbidden character after backslash"
+    -- The escape's @u@ is at the index; its four hex digits follow.
+    unicode chunks u = case codeUnitAt input (u + 1) of
+      Left bad -> failAt bad hexDigitsMessage
+      Right unit
+        | isHighSurrogate unit -> lowHalf chunks unit (u + 5)
+        | isLowSurrogate unit -> failAt (u + 4) "surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF"
+        | otherwise -> go (codePointBytes unit : chunks) (u + 5) (u + 5)
+    lowHalf chunks high index
+      | BS.indexMaybe input index /= Just 0x5C = failAt index surrogatePairMessage
+      | BS.indexMaybe input (index + 1) /= Just 0x75 = failAt (index + 1) surrogatePairMessage
+      | otherwise = case codeUnitAt input (index + 2) of
+          Left bad -> failAt bad hexDigitsMessage
+          Right low
+            | isLowSurrogate low -> go (codePointBytes (surrogateBase + (high - highSurrogateMin) * surrogateSpan + (low - lowSurrogateMin)) : chunks) (index + 6) (index + 6)
+            | otherwise -> failAt (index + 5) surrogatePairMessage
+    utf8Sequence chunks runStart lead leadByte = case continuationRanges leadByte of
+      Nothing -> failAt lead "ill-formed UTF-8 byte"
+      Just ranges ->
+        case [index | (index, (low, high)) <- zip [lead + 1 ..] ranges, not (maybe False (\byte -> byte >= low && byte <= high) (BS.indexMaybe input index))] of
+          bad : _ -> failAt bad "ill-formed UTF-8 byte"
+          [] -> go chunks runStart (lead + 1 + length ranges)
+    hexDigitsMessage = "'\\u' must be followed by 4 hex digits"
+    surrogatePairMessage = "surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF"
+    isHighSurrogate unit = unit >= highSurrogateMin && unit < lowSurrogateMin
+    isLowSurrogate unit = unit >= lowSurrogateMin && unit < lowSurrogateMin + surrogateSpan
 
--- | The elements of an array, after its @[@ and any whitespace.
-parseArray :: IntegerRange -> JsonBuilder a -> Text -> Either Text (a, Text)
-parseArray range builder t = case T.uncons t of
-  Just (']', rest) -> built (buildArray builder []) rest
-  _ -> elements [] t
-  where
-    elements !acc s = do
-      (value, rest) <- parseValue range builder s
-      let after = skipSpace rest
-      case T.uncons after of
-        Just (',', more) -> elements (value : acc) (skipSpace more)
-        Just (']', more) -> built (buildArray builder (reverse (value : acc))) more
-        _ -> Left ("unexpected " <> excerpt after <> " in an array, expected ',' or ']'")
+-- | A byte a string holds as it is: printable ASCII but the quote and the
+-- backslash.
+isPlainStringByte :: Word8 -> Bool
+isPlainStringByte byte = byte >= 0x20 && byte < 0x80 && byte /= 0x22 && byte /= 0x5C
 
--- | The members of an object, after its @{@ and any whitespace, in
--- document order, a name given twice each time it appears.
-parseObject :: IntegerRange -> JsonBuilder a -> Text -> Either Text (a, Text)
-parseObject range builder t = case T.uncons t of
-  Just ('}', rest) -> built (buildObject builder []) rest
-  _ -> members [] t
-  where
-    members !acc s = case T.uncons s of
-      Just ('"', afterQuote) -> do
-        (name, afterName) <- parseString afterQuote
-        let beforeColon = skipSpace afterName
-        case T.uncons beforeColon of
-          Just (':', afterColon) -> do
-            (value, afterValue) <- parseValue range builder (skipSpace afterColon)
-            let gathered = (name, value) : acc
-                after = skipSpace afterValue
-            case T.uncons after of
-              Just (',', more) -> members gathered (skipSpace more)
-              Just ('}', more) -> built (buildObject builder (reverse gathered)) more
-              _ -> Left ("unexpected " <> excerpt after <> " in an object, expected ',' or '}'")
-          _ -> Left ("unexpected " <> excerpt beforeColon <> " after a member name, expected ':'")
-      _ -> Left ("unexpected " <> excerpt s <> " in an object, expected a member name")
+-- | The byte a one-character escape stands for.
+escapedByte :: Word8 -> Maybe Word8
+escapedByte byte = case byte of
+  0x22 -> Just 0x22
+  0x5C -> Just 0x5C
+  0x2F -> Just 0x2F
+  0x62 -> Just 0x08
+  0x66 -> Just 0x0C
+  0x6E -> Just 0x0A
+  0x72 -> Just 0x0D
+  0x74 -> Just 0x09
+  _ -> Nothing
 
--- | The rest of a string after its opening quote.  A control character
--- must arrive escaped; nlohmann rejects one written raw.
-parseString :: Text -> Either Text (Text, Text)
-parseString = collect []
+-- | The bytes that may follow a UTF-8 lead byte, one range for each, as
+-- nlohmann's lexer checks them, which admits no overlong form and no
+-- surrogate; 'Nothing' for a byte that leads no sequence.
+continuationRanges :: Word8 -> Maybe [(Word8, Word8)]
+continuationRanges lead
+  | lead >= 0xC2 && lead <= 0xDF = Just [continuation]
+  | lead == 0xE0 = Just [(0xA0, 0xBF), continuation]
+  | (lead >= 0xE1 && lead <= 0xEC) || lead == 0xEE || lead == 0xEF = Just [continuation, continuation]
+  | lead == 0xED = Just [(0x80, 0x9F), continuation]
+  | lead == 0xF0 = Just [(0x90, 0xBF), continuation, continuation]
+  | lead >= 0xF1 && lead <= 0xF3 = Just [continuation, continuation, continuation]
+  | lead == 0xF4 = Just [(0x80, 0x8F), continuation, continuation]
+  | otherwise = Nothing
   where
-    collect !chunks t =
-      let (plain, rest) = T.break special t
-          gathered = plain : chunks
-       in case T.uncons rest of
-            Nothing -> Left "unterminated string"
-            Just ('"', more) -> Right (T.concat (reverse gathered), more)
-            Just ('\\', more) -> do
-              (decoded, afterEscape) <- parseEscape more
-              collect (decoded : gathered) afterEscape
-            Just (c, _) -> Left ("control character U+" <> hex4 (ord c) <> " must be escaped")
-    special c = c == '"' || c == '\\' || c < ' '
-    hex4 n = T.justifyRight 4 '0' (T.toUpper (T.pack (showHex n "")))
+    continuation = (0x80, 0xBF)
 
--- | One escape sequence, after its backslash.  A @\\u@ escape naming a
--- UTF-16 high surrogate must be followed by one naming a low surrogate,
--- and a low surrogate alone is an error, as nlohmann's lexer has it.
-parseEscape :: Text -> Either Text (Text, Text)
-parseEscape t = case T.uncons t of
-  Just ('"', rest) -> Right ("\"", rest)
-  Just ('\\', rest) -> Right ("\\", rest)
-  Just ('/', rest) -> Right ("/", rest)
-  Just ('b', rest) -> Right ("\b", rest)
-  Just ('f', rest) -> Right ("\f", rest)
-  Just ('n', rest) -> Right ("\n", rest)
-  Just ('r', rest) -> Right ("\r", rest)
-  Just ('t', rest) -> Right ("\t", rest)
-  Just ('u', rest) -> do
-    (unit, afterUnit) <- codeUnit rest
-    codePoint unit afterUnit
-  _ -> Left ("invalid escape \\" <> T.take 1 t)
+-- | nlohmann's refusal of a control character written raw in a string,
+-- naming it and its escapes.
+controlCharacterMessage :: Word8 -> Text
+controlCharacterMessage byte =
+  "control character U+" <> code <> " (" <> name <> ") must be escaped to \\u" <> code <> maybe "" (" or " <>) (lookup byte shortEscapes)
   where
-    codePoint unit afterUnit
-      | isHighSurrogate unit = case T.stripPrefix "\\u" afterUnit of
-          Just afterMarker -> do
-            (low, afterLow) <- codeUnit afterMarker
-            if isLowSurrogate low
-              then Right (T.singleton (chr (surrogateBase + (unit - highSurrogateMin) * surrogateSpan + (low - lowSurrogateMin))), afterLow)
-              else Left "a high surrogate must be followed by a low surrogate"
-          Nothing -> Left "a high surrogate must be followed by a low surrogate"
-      | isLowSurrogate unit = Left "a low surrogate must follow a high surrogate"
-      | otherwise = Right (T.singleton (chr unit), afterUnit)
-    isHighSurrogate u = u >= highSurrogateMin && u < lowSurrogateMin
-    isLowSurrogate u = u >= lowSurrogateMin && u < lowSurrogateMin + surrogateSpan
+    code = hex4 (fromIntegral byte)
+    name = case drop (fromIntegral byte) controlCharacterNames of
+      known : _ -> known
+      [] -> code
+    shortEscapes = [(0x08, "\\b"), (0x09, "\\t"), (0x0A, "\\n"), (0x0C, "\\f"), (0x0D, "\\r")]
+
+-- | The ASCII names of the control characters U+0000 to U+001F.
+controlCharacterNames :: [Text]
+controlCharacterNames =
+  ["NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI", "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US"]
+
+-- | A number four upper-case hex digits wide.
+hex4 :: Int -> Text
+hex4 n = T.justifyRight 4 '0' (T.toUpper (T.pack (showHex n "")))
 
 -- | UTF-16 surrogate ranges: high surrogates from U+D800, low from U+DC00,
 -- each 0x400 wide, a pair naming a code point from U+10000.
@@ -425,68 +618,107 @@ lowSurrogateMin = 0xDC00
 surrogateSpan = 0x400
 surrogateBase = 0x10000
 
--- | The four hex digits of a @\\u@ escape, either case.
-codeUnit :: Text -> Either Text (Int, Text)
-codeUnit t =
-  let (digits, rest) = T.splitAt 4 t
-   in case traverse hexValue (T.unpack digits) of
-        Just values
-          | length values == 4 -> Right (foldl' (\acc v -> acc * 16 + v) 0 values, rest)
-        _ -> Left ("invalid \\u escape " <> excerpt t)
+-- | The four hex digits of a @\\u@ escape from an index, either case, or
+-- the index of the first byte that is not one.
+codeUnitAt :: ByteString -> Int -> Either Int Int
+codeUnitAt input start = foldM step 0 [start .. start + 3]
   where
-    hexValue c
-      | isDigit c = Just (ord c - ord '0')
-      | c >= 'a' && c <= 'f' = Just (ord c - ord 'a' + 10)
-      | c >= 'A' && c <= 'F' = Just (ord c - ord 'A' + 10)
+    step acc index = maybe (Left index) (\digit -> Right (acc * 16 + digit)) (BS.indexMaybe input index >>= hexDigitValue)
+    hexDigitValue byte
+      | isDigitByte byte = Just (fromIntegral byte - 0x30)
+      | byte >= 0x61 && byte <= 0x66 = Just (fromIntegral byte - 0x57)
+      | byte >= 0x41 && byte <= 0x46 = Just (fromIntegral byte - 0x37)
       | otherwise = Nothing
 
--- | A number, as nlohmann's lexer scans it: an optional minus, an integer
--- part with no leading zero, an optional fraction and exponent.  One with
--- neither is an integer while it fits nlohmann's integer types (strtoll
--- below zero, strtoull above) and a float past them, as nlohmann falls
--- back; any other is a float (strtod, which 'readMaybe' matches: correctly
--- rounded, infinite past the double range).  An infinite one is an error,
--- nlohmann's out_of_range 406.
-parseNumber :: IntegerRange -> JsonBuilder a -> Text -> Either Text (a, Text)
-parseNumber range builder t = do
-  let (sign, afterSign) = case T.stripPrefix "-" t of
-        Just rest -> ("-", rest)
-        Nothing -> ("", t)
-  (integral, afterIntegral) <- integerPart afterSign
-  (fraction, afterFraction) <- optionalPart "." afterIntegral
-  (exponentText, afterExponent) <- exponentPart afterFraction
-  let lexeme = sign <> integral <> fraction <> exponentText
-      asFloat = case readMaybe (T.unpack lexeme) of
-        Just d
-          | isInfinite d -> Left ("number overflow parsing '" <> lexeme <> "'")
-          | otherwise -> built (buildFloat builder d) afterExponent
-        Nothing -> Left ("invalid number " <> excerpt t)
-  if T.null fraction && T.null exponentText
-    then case readMaybe (T.unpack lexeme) of
-      Just n
-        | n >= toInteger (minBound :: Int64) && n <= toInteger (maxBound :: Int64) -> built (buildInt builder n) afterExponent
-        | n > toInteger (maxBound :: Int64) && n <= toInteger (maxBound :: Word64) -> case range of
-            NlohmannRange -> built (buildInt builder n) afterExponent
-            NixRange -> Left ("unsigned json number " <> T.pack (show n) <> " outside of Nix integer range")
-      _ -> asFloat
-    else asFloat
+-- | A code point's UTF-8 bytes.  Every code point a @\\u@ escape or a
+-- surrogate pair names is a scalar value.
+codePointBytes :: Int -> ByteString
+codePointBytes = TE.encodeUtf8 . T.singleton . chr
+
+-- | A number from its first byte at an index, as nlohmann's @scan_number@
+-- reads it, the token string starting there: an optional minus, an
+-- integer part with no leading zero, an optional fraction and exponent.
+-- The byte after it is read and put back, so the number ends the cursor.
+scanNumber :: ByteString -> Int -> (Token, Cursor)
+scanNumber input start = case BS.indexMaybe input start of
+  Just 0x2D
+    | BS.indexMaybe input (start + 1) == Just 0x30 -> fractionOrExponent (start + 2)
+    | digitAt (start + 1) -> fractionOrExponent (digitsFrom (start + 1))
+    | otherwise -> failAt (start + 1) "expected digit after '-'"
+  Just 0x30 -> fractionOrExponent (start + 1)
+  _ -> fractionOrExponent (digitsFrom start)
   where
-    integerPart s = case T.uncons s of
-      Just ('0', rest) -> Right ("0", rest)
-      Just (c, _)
-        | isDigit c -> Right (T.span isDigit s)
-      _ -> Left ("invalid number " <> excerpt t)
-    optionalPart marker s = case T.stripPrefix marker s of
-      Nothing -> Right ("", s)
-      Just rest -> digitsAfter marker rest
-    exponentPart s = case T.uncons s of
-      Just (e, rest)
-        | e == 'e' || e == 'E' -> case T.uncons rest of
-            Just (signChar, afterSignChar)
-              | signChar == '+' || signChar == '-' -> digitsAfter (T.pack [e, signChar]) afterSignChar
-            _ -> digitsAfter (T.singleton e) rest
-      _ -> Right ("", s)
-    digitsAfter marker s = case T.span isDigit s of
-      (digits, rest)
-        | T.null digits -> Left ("invalid number " <> excerpt t)
-        | otherwise -> Right (marker <> digits, rest)
+    failAt index message = (LexError ("invalid number; " <> message), readAt input index start)
+    digitAt index = maybe False isDigitByte (BS.indexMaybe input index)
+    digitsFrom index = index + BS.length (BS.takeWhile isDigitByte (BS.drop index input))
+    isExponentMark byte = byte == 0x65 || byte == 0x45
+    fractionOrExponent index = case BS.indexMaybe input index of
+      Just 0x2E
+        | digitAt (index + 1) -> exponentOrEnd (digitsFrom (index + 1))
+        | otherwise -> failAt (index + 1) "expected digit after '.'"
+      _ -> exponentOrEnd index
+    exponentOrEnd index = case BS.indexMaybe input index of
+      Just mark | isExponentMark mark -> exponentPart (index + 1)
+      _ -> done index
+    exponentPart index = case BS.indexMaybe input index of
+      Just sign
+        | sign == 0x2B || sign == 0x2D ->
+            if digitAt (index + 1)
+              then done (digitsFrom (index + 1))
+              else failAt (index + 1) "expected digit after exponent sign"
+      _
+        | digitAt index -> done (digitsFrom index)
+        | otherwise -> failAt index "expected '+', '-', or digit after exponent"
+    done end = (NumberToken (numberValue (BS.take (end - start) (BS.drop start input))), Cursor end False start (BS.indexMaybe input end == Just 0x0A))
+
+-- | The value of a number nlohmann's lexer has read.  One with neither a
+-- fraction nor an exponent is an integer while it fits nlohmann's integer
+-- types (strtoll below zero, strtoull above) and a float past them, as
+-- nlohmann falls back.
+numberValue :: ByteString -> NumberValue
+numberValue lexeme
+  | BS.any (\byte -> byte == 0x2E || byte == 0x65 || byte == 0x45) lexeme = asFloat
+  | otherwise = case readMaybe written :: Maybe Integer of
+      Just n
+        | BS.isPrefixOf "-" lexeme && n >= toInteger (minBound :: Int64) -> SignedNumber n
+        | not (BS.isPrefixOf "-" lexeme) && n <= toInteger (maxBound :: Word64) -> UnsignedNumber n
+      _ -> asFloat
+  where
+    written = BS8.unpack lexeme
+    asFloat = FloatNumber (fromMaybe (0 / 0) (readMaybe written))
+
+-- | nlohmann's @parse_error@ 101 where the lexer stands: the line,
+-- counted from 1, and the characters read on it.
+parseErrorAt :: ByteString -> Cursor -> Text -> Text
+parseErrorAt input cursor message =
+  "[json.exception.parse_error.101] parse error at line " <> T.pack (show (BS.count 0x0A readBytes + 1)) <> ", column " <> T.pack (show column) <> ": " <> message
+  where
+    readBytes = BS.take (cuRead cursor) input
+    column
+      | cuPutBackNewline cursor = 0
+      | otherwise = BS.length (BS.takeWhileEnd (/= 0x0A) readBytes) + fromEnum (cuAtEnd cursor)
+
+-- | nlohmann's @exception_message@: the context the parser was in, the
+-- token it found, or the lexer's error and the token string, and the
+-- token it expected, if it names one.
+syntaxError :: ByteString -> Cursor -> Token -> Maybe Text -> Text -> Text
+syntaxError input cursor found expected context =
+  parseErrorAt input cursor ("syntax error while parsing " <> context <> " - " <> foundText <> maybe "" ("; expected " <>) expected)
+  where
+    foundText = case found of
+      LexError message -> message <> "; last read: '" <> tokenString input cursor <> "'"
+      other -> "unexpected " <> tokenName other
+
+-- | nlohmann's refusal of a document with nothing in it.
+emptyInputMessage :: Text
+emptyInputMessage = "attempting to parse an empty input; check that your input string or stream contains the expected JSON"
+
+-- | The token string an error quotes, each control character written as
+-- @<U+XXXX>@ (nlohmann's @get_token_string@).
+tokenString :: ByteString -> Cursor -> Text
+tokenString input cursor =
+  TE.decodeUtf8With lenientDecode (BS.concatMap escaped (BS.take (cuRead cursor - cuQuoted cursor) (BS.drop (cuQuoted cursor) input)))
+  where
+    escaped byte
+      | byte <= 0x1F = TE.encodeUtf8 ("<U+" <> hex4 (fromIntegral byte) <> ">")
+      | otherwise = BS.singleton byte

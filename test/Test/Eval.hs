@@ -4156,29 +4156,35 @@ testBatch5 = do
       runTest "fromJSON skips a leading byte order mark" $
         assertEval "fromJSON-bom" "builtins.fromJSON \"\65279 1\"" (VInt 1),
       runTest "fromJSON refuses an unterminated string" $
-        assertEvalError "fromJSON-unterminated" "builtins.fromJSON ''\"abc''" "unterminated string",
+        assertEvalError "fromJSON-unterminated" "builtins.fromJSON ''\"abc''" "[json.exception.parse_error.101] parse error at line 1, column 5: syntax error while parsing value - invalid string: missing closing quote; last read: '\"abc'",
       runTest "fromJSON refuses a trailing comma in an array" $
-        assertEvalError "fromJSON-array-comma" "builtins.fromJSON \"[1,]\"" "unexpected ']', expected a JSON value",
+        assertEvalError "fromJSON-array-comma" "builtins.fromJSON \"[1,]\"" "[json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected ']'; expected '[', '{', or a literal",
       runTest "fromJSON refuses a trailing comma in an object" $
-        assertEvalError "fromJSON-object-comma" "builtins.fromJSON ''{\"a\":1,}''" "unexpected '}' in an object, expected a member name",
+        assertEvalError "fromJSON-object-comma" "builtins.fromJSON ''{\"a\":1,}''" "[json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing object key - unexpected '}'; expected string literal",
       runTest "fromJSON refuses a leading zero" $
-        assertEvalError "fromJSON-leading-zero" "builtins.fromJSON \"01\"" "unexpected content after the JSON value: '1'",
+        assertEvalError "fromJSON-leading-zero" "builtins.fromJSON \"01\"" "[json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - unexpected number literal; expected end of input",
       runTest "fromJSON refuses a raw control character in a string" $
-        assertEvalError "fromJSON-raw-tab" "builtins.fromJSON \"\\\"a\\tb\\\"\"" "control character U+0009 must be escaped",
+        assertEvalError "fromJSON-raw-tab" "builtins.fromJSON \"\\\"a\\tb\\\"\"" "[json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid string: control character U+0009 (HT) must be escaped to \\u0009 or \\t; last read: '\"a<U+0009>'",
       runTest "fromJSON refuses a \\u escape short of four hex digits" $
-        assertEvalError "fromJSON-short-u" "builtins.fromJSON ''\"\\u12\"''" "invalid \\u escape '12\"'",
+        assertEvalError "fromJSON-short-u" "builtins.fromJSON ''\"\\u12\"''" "[json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing value - invalid string: '\\u' must be followed by 4 hex digits; last read: '\"\\u12\"'",
       runTest "fromJSON refuses a lone high surrogate" $
-        assertEvalError "fromJSON-lone-high" "builtins.fromJSON ''\"\\ud800\"''" "a high surrogate must be followed by a low surrogate",
+        assertEvalError "fromJSON-lone-high" "builtins.fromJSON ''\"\\ud800\"''" "[json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing value - invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF; last read: '\"\\ud800\"'",
       runTest "fromJSON refuses a lone low surrogate" $
-        assertEvalError "fromJSON-lone-low" "builtins.fromJSON ''\"\\udc00\"''" "a low surrogate must follow a high surrogate",
+        assertEvalError "fromJSON-lone-low" "builtins.fromJSON ''\"\\udc00\"''" "[json.exception.parse_error.101] parse error at line 1, column 7: syntax error while parsing value - invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF; last read: '\"\\udc00'",
       runTest "fromJSON refuses an unknown escape" $
-        assertEvalError "fromJSON-bad-escape" "builtins.fromJSON ''\"a\\x\"''" "invalid escape \\x",
+        assertEvalError "fromJSON-bad-escape" "builtins.fromJSON ''\"a\\x\"''" "[json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid string: forbidden character after backslash; last read: '\"a\\x'",
       runTest "fromJSON refuses a number past the double range" $
-        assertEvalError "fromJSON-overflow" "builtins.fromJSON \"1e400\"" "number overflow parsing '1e400'",
+        assertEvalError "fromJSON-overflow" "builtins.fromJSON \"1e400\"" "[json.exception.out_of_range.406] number overflow parsing '1e400'",
       runTest "fromJSON refuses whitespace JSON does not define" $
-        assertEvalError "fromJSON-nbsp" "builtins.fromJSON \"\160 1\"" "unexpected '\160 1', expected a JSON value",
+        assertEvalError "fromJSON-nbsp" "builtins.fromJSON \"\160 1\"" "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '\65533'",
+      runTest "fromJSON reports the line and the column nlohmann's lexer counts" $
+        assertEvalError "fromJSON-lines" "builtins.fromJSON \"[1,\\n x]\"" "[json.exception.parse_error.101] parse error at line 2, column 2: syntax error while parsing value - invalid literal; last read: '1,<U+000A> x'"
+          `andThen` assertEvalError "fromJSON-number-newline" "builtins.fromJSON \"{1\\n}\"" "[json.exception.parse_error.101] parse error at line 1, column 0: syntax error while parsing object key - unexpected number literal; expected string literal"
+          `andThen` assertEvalError "fromJSON-empty" "builtins.fromJSON \"\"" "[json.exception.parse_error.101] parse error at line 1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON",
+      failsInChild "fromJSON's parser refuses under upstream's line" "builtins.fromJSON \"[1,]\"" (EvalFailure ["while decoding a JSON string"] "[json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected ']'; expected '[', '{', or a literal"),
+      failsInChild "fromJSON refuses an integer past the Nix range without that line" "builtins.fromJSON \"9223372036854775808\"" (EvalFailure [] "unsigned json number 9223372036854775808 outside of Nix integer range"),
       runTest "fromJSON refuses a vertical tab around a value" $
-        assertEvalError "fromJSON-vt" "builtins.fromJSON \"\v1\"" "unexpected '\v1', expected a JSON value",
+        assertEvalError "fromJSON-vt" "builtins.fromJSON \"\v1\"" "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '<U+000B>'",
       -- hashString
       runTest "hashString sha256" $
         assertEval "hash-sha256" "builtins.hashString \"sha256\" \"hello\"" (mkStr "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),

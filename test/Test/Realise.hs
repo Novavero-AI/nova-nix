@@ -1036,14 +1036,14 @@ testRealise = do
               [(label, heeding env) | (label, env, _) <- cases],
       runTest "structured attributes that are not JSON are an error naming the derivation" $
         assertEqual "not-json" (Left True) (either (Left . T.isPrefixOf unreadable) Right (heeding (structured "{")))
-          `andThen` assertEqual "not-utf8" (Left (unreadable <> "invalid UTF-8")) (heeding (structured "\xff")),
+          `andThen` assertEqual "not-utf8" (Left (unreadable <> "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '\65533'")) (heeding (structured "\xff")),
       -- Upstream's ParsedDerivation constructor runs for every derivation
       -- it has a goal for, before the outputs are looked at and whatever
       -- always-allow-substitutes says.
       runTest "they stop the build though the outputs are valid, and under always-allow-substitutes" $
         let nodes = [fakeNodeWith (structured "\xff") "hello" ["hello-out"] []]
             stopped (result, events, _) = (either (Left . Realise.realiseFailureMessage defaultStoreDir) Right result, events)
-            refused = (Left (unreadable <> "invalid UTF-8"), [])
+            refused = (Left (unreadable <> "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '\65533'"), [])
          in assertEqual "valid" refused (stopped (runRealise Set.empty nodes [] ["hello-out"] "hello"))
               `andThen` assertEqual
                 "always"
