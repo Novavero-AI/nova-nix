@@ -544,6 +544,25 @@ testPathLocks = do
           (Nothing, Just _) -> Pass
           (Just _, _) -> Fail "a second handle acquired a held lock"
           (Nothing, Nothing) -> Fail "release did not free the lock",
+      -- A lock file is created readable and writable by its owner alone,
+      -- as upstream's openLockFile creates one, so no other user can open
+      -- it to hold the lock.  Windows has no mode to read.
+      runTestM "a path lock's file and the store's gc.lock are their owner's alone" $ do
+        tmpBase <- getTemporaryDirectory
+        let lockRoot = tmpBase </> "nova-nix-test-lock-mode"
+            dir = StoreDir lockRoot
+            sp = StorePath (T.replicate 32 "a") "lockee"
+            storeRoot = StoreDir (lockRoot </> "store")
+        forceRemoveIfExists lockRoot
+        createDirectoryIfMissing True lockRoot
+        acquirePathLock testLogger dir sp >>= releasePathLock
+        openStore testLogger storeRoot >>= closeStore
+        modes <- mapM (fmap (fmap nsPermissions) . nodeStatus) [storePathToFilePath dir sp <> ".lock", gcLockFilePath storeRoot]
+        forceRemoveIfExists lockRoot
+        pure $ case modes of
+          [Nothing, Nothing] -> Pass
+          [Just 0o600, Just 0o600] -> Pass
+          _ -> Fail ("lock file modes " <> T.pack (show modes) <> ", wanted 0600"),
       -- The already-valid short-circuit: a path registered by the time
       -- its substitute is fetched is adopted as SubstAlreadyValid with no
       -- NAR request and no disk writes, and the lock is released.

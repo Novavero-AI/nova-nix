@@ -1,0 +1,1 @@
+- **On Linux and macOS, lock files are created readable and writable by their owner alone (0600), as upstream creates them, so another user cannot open one to hold its lock and stall nova-nix.** A path's `.lock`, the store's `gc.lock` and a profile's lock were created at the default mode, readable by every user.
