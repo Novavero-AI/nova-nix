@@ -1893,26 +1893,26 @@ builtinAttrValues (VAttrs attrs) = attrSetElems attrs >>= thunksList
 builtinAttrValues other =
   expectedFailure "a set" other
 
--- | Upstream's @prim_listToAttrs@ (primops.cc at 2.24.9): the
--- elements are read first to last, and the first element with a name
--- gives its attribute, so a later element with the same name is read only
--- as far as its name.  Each failure carries the line of context upstream
--- gives it.
+-- | Upstream's @prim_listToAttrs@ (primops.cc at 2.30.0 and later): every
+-- element's name is read first to last, then the first element with each
+-- name has its @value@ read, in the order of the names' symbols, so a
+-- later element with the same name is read only as far as its name, and a
+-- missing @value@ is found in symbol order once every name is read.  Each
+-- failure carries the line of context upstream gives it.
 builtinListToAttrs :: (MonadEval m) => NixValue -> m NixValue
-builtinListToAttrs (VList cl) =
-  listThunks cl >>= foldM addListToAttrsElement Map.empty >>= fmap VAttrs . attrSetFromSymbolEntries SetListToAttrs
+builtinListToAttrs (VList cl) = do
+  named <- listThunks cl >>= mapM listToAttrsName
+  let firsts = Map.fromListWith (\_ earlier -> earlier) named
+  Map.traverseWithKey (const listToAttrsValue) firsts >>= fmap VAttrs . attrSetFromSymbolEntries SetListToAttrs
 builtinListToAttrs other =
   addErrorTrace "while evaluating the argument passed to builtins.listToAttrs" (expectedFailure "a list" other)
 
--- | Add one element of @listToAttrs@'s list to the attributes the elements
--- before it made, whose names are the names seen.  The element is forced
--- to a set and its @name@ read and interned, before the next element is
--- read, as upstream interns it (@prim_listToAttrs@ in primops.cc), so
--- names new to the symbol table take their place in list order.  A name
--- already seen keeps its attribute, and a new one takes the element's
--- @value@, unforced, at that attribute's position, as upstream inserts it.
-addListToAttrsElement :: (MonadEval m) => Map Symbol AttrEntry -> Thunk -> m (Map Symbol AttrEntry)
-addListToAttrsElement !made thunk = do
+-- | One element of @listToAttrs@'s list, forced to a set, with its @name@
+-- read and interned before the next element is read, as upstream interns
+-- it (@prim_listToAttrs@ in primops.cc), so names new to the symbol table
+-- take their place in list order.
+listToAttrsName :: (MonadEval m) => Thunk -> m (Symbol, AttrSet)
+listToAttrsName thunk = do
   attrs <-
     force thunk >>= \case
       VAttrs attrs -> pure attrs
@@ -1922,8 +1922,12 @@ addListToAttrsElement !made thunk = do
     addErrorTrace "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs" $
       force nameThunk >>= attrNameOf "builtins.listToAttrs: attribute name"
   sym <- symbolIntern name
-  let newEntry = attrSetLookupEntry "value" attrs >>= maybe (missingPairAttr "value") pure
-  Map.alterF (maybe (Just <$> newEntry) (pure . Just)) sym made
+  pure (sym, attrs)
+
+-- | The attribute an element gives: its @value@, unforced, at that
+-- attribute's position, as upstream inserts it.
+listToAttrsValue :: (MonadEval m) => AttrSet -> m AttrEntry
+listToAttrsValue attrs = attrSetLookupEntry "value" attrs >>= maybe (missingPairAttr "value") pure
 
 -- | A @listToAttrs@ element without the attribute, refused as upstream's
 -- @getAttr@ (primops.cc at 2.24.9, @EvalState::getAttr@ in eval.cc at

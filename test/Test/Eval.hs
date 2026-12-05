@@ -3551,6 +3551,9 @@ testEvalHigherOrder = do
         assertEvalError "listToAttrs-repeat-name" "builtins.listToAttrs [ { name = \"a\"; value = 1; } { name = throw \"n\"; } ]" "n",
       runTest "listToAttrs refuses an element without a name" $
         assertEvalError "listToAttrs-no-name" "builtins.listToAttrs [ { name = \"a\"; value = 1; } { value = 2; } ]" "attribute 'name' missing",
+      -- Every name is read before any value, as 2.30.0 and later read them.
+      runTest "listToAttrs reads every name before an element's value" $
+        assertEvalError "listToAttrs-names-first" "builtins.listToAttrs [ { name = \"a\"; } { name = throw \"x\"; value = 1; } ]" "x",
       runTest "listToAttrs refuses a first element of a name without a value" $
         assertEvalError "listToAttrs-no-value" "builtins.listToAttrs [ { name = \"a\"; } { name = \"a\"; value = 1; } ]" "attribute 'value' missing",
       runTest "listToAttrs refuses an element that is not a set" $
