@@ -8852,7 +8852,7 @@ testTargetArgs = do
             "Nix attempted to evaluate a function as a top level expression; in",
             "this case it must have its arguments supplied either by default",
             "values, or passed explicitly with '--arg' or '--argstr'. See",
-            "https://nixos.org/manual/nix/stable/language/constructs.html#functions."
+            "https://nix.dev/manual/nix/stable/language/syntax.html#functions."
           ]
       parsed = fmap Cli.optCommand . Cli.parseArgs
       autoArgsOf = fmap Cli.optAutoArgs . Cli.parseArgs

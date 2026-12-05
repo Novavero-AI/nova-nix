@@ -65,7 +65,8 @@ autoCallFunction args fun = case fun of
       missing : more -> throwEvalError (missingArgumentMessage (symbolText (minimum (missing :| more))))
 
 -- | Upstream's @MissingArgumentError@ for a formal no argument or default
--- fills (@autoCallFunction@ in eval.cc at 2.24.9).
+-- fills (@autoCallFunction@ in eval.cc), linking the manual where 2.31.0
+-- and later do.
 missingArgumentMessage :: Text -> Text
 missingArgumentMessage name =
   T.intercalate
@@ -74,5 +75,5 @@ missingArgumentMessage name =
       "Nix attempted to evaluate a function as a top level expression; in",
       "this case it must have its arguments supplied either by default",
       "values, or passed explicitly with '--arg' or '--argstr'. See",
-      "https://nixos.org/manual/nix/stable/language/constructs.html#functions."
+      "https://nix.dev/manual/nix/stable/language/syntax.html#functions."
     ]
