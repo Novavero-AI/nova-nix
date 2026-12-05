@@ -6103,7 +6103,26 @@ testBatchF = do
       runTest "fetchGit pure error" $
         assertEvalFail "fetchGit-pure" "builtins.fetchGit \"http://example.com\"",
       runTest "fetchGit type error" $
-        assertEvalFail "fetchGit-err" "builtins.fetchGit 42"
+        assertEvalFail "fetchGit-err" "builtins.fetchGit 42",
+      -- A set's values are forced in symbol order, each checked as
+      -- upstream's fetchTree checks it, before the first name the git
+      -- scheme does not take, by name, is refused (fetchTree.cc,
+      -- fetchers.cc at 2.36.0).  The names are this test's own, so no
+      -- other test interns them first.
+      runTest "fetchGit forces its arguments in symbol order before it refuses a name" $
+        assertEvalError "fetchGit-forced-first" "builtins.fetchGit { url = \"https://example.org/r.git\"; fetchGitOrderB = throw \"b\"; fetchGitOrderA = throw \"a\"; }" "b"
+          `andThen` assertEvalError "fetchGit-unknown-name" "builtins.fetchGit { url = \"https://example.org/r.git\"; fetchGitNameB = 1; fetchGitNameA = 2; }" "input attribute 'fetchGitNameA' not supported by scheme 'git'",
+      runTest "fetchGit refuses an argument fetchTree does not take in upstream's words" $
+        assertEvalError "fetchGit-type" "builtins.fetchGit { type = \"git\"; url = \"https://example.org/r.git\"; }" "unexpected argument 'type'"
+          `andThen` assertEvalError "fetchGit-list" "builtins.fetchGit { url = \"https://example.org/r.git\"; rev = [ ]; }" "argument 'rev' to 'fetchGit' is a list while a string, Boolean or integer is expected"
+          `andThen` assertEvalError "fetchGit-negative" "builtins.fetchGit { url = \"https://example.org/r.git\"; revCount = -1; }" "negative value given for 'fetchGit' argument 'revCount': -1"
+          `andThen` assertEvalError "fetchGit-public-keys" "builtins.fetchGit { url = \"https://example.org/r.git\"; publicKeys = [ ]; }" "experimental Nix feature 'verified-fetches' is disabled; add '--extra-experimental-features verified-fetches' to enable it",
+      -- The scheme's check passes over __final, as it does type, so the
+      -- unknown name after it is the one refused.
+      runTest "fetchGit passes over __final when it refuses an unknown name" $
+        assertEvalError "fetchGit-final" "builtins.fetchGit { url = \"https://example.org/r.git\"; __final = true; fetchGitFinalZ = 1; }" "input attribute 'fetchGitFinalZ' not supported by scheme 'git'",
+      runTest "fetchGit refuses a git attribute it does not implement" $
+        assertEvalError "fetchGit-lfs" "builtins.fetchGit { url = \"https://example.org/r.git\"; lfs = true; }" "builtins.fetchGit: nova-nix does not implement the git attribute 'lfs'"
     ]
 
 -- ---------------------------------------------------------------------------
