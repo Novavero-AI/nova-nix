@@ -454,7 +454,7 @@ testTrust = do
             (gccOut, Trust.ContentFacts [codeAt Trust.PeImage (Trust.ArchiveMember "bin/gcc.exe")] [Trust.UnreadFile Nothing "tar archive stops reading: truncated"]),
             (helloSrcOut, noCode)
           ]
-      report = Trust.trustReport facts graph root
+      report = Trust.trustReport facts graph [root]
       builtOut = trustPath '9' "tool"
       built = trustPath 'a' "tool.drv"
       user = trustPath 'b' "user.drv"
@@ -486,7 +486,7 @@ testTrust = do
       path = storePathToText defaultStoreDir
       -- stage0-pe32's archive holds a copy of the seed, by its bytes.
       seedCopy = Trust.FoundCode Trust.PeImage (Trust.ArchiveMember "stage0-pe32/bootstrap-seeds/PE32/i386/hex0-seed.exe") (trustHashOf seedOut)
-      smallReport = Trust.trustReport smallFacts small root
+      smallReport = Trust.trustReport smallFacts small [root]
       smallJson = Trust.trustReportJson smallReport
       -- A member of an input of the small report's JSON form.
       inputField name out = jsonMember "fixedOutputInputs" smallJson >>= jsonMember (path out) >>= jsonMember name
@@ -550,7 +550,7 @@ testTrust = do
         assertEqual
           "inputs"
           (sort [seed, hex0, stage0Archive, bash, runtime, gcc, crt, helloSrc])
-          (sort (map (DepGraph.dnDrvPath . fst) (Trust.fixedOutputInputs graph root))),
+          (sort (map (DepGraph.dnDrvPath . fst) (Trust.fixedOutputInputs graph [root]))),
       runTest "each fixed-output input lands in the class its facts give it" $
         assertEqual
           "classes"
@@ -590,19 +590,19 @@ testTrust = do
                   (built, trustDrv builtOut Nothing "/bin/sh" [seed] []),
                   (user, trustDrv rootOut Nothing (trustText builtOut <> "/bin/tool") [built] [])
                 ]
-         in assertEqual "run as builders" [] (trustRunAsBuilders (Trust.trustReport Map.empty made user))
-              `andThen` assertEqual "outside" (Map.singleton "/bin/sh" 1) (Trust.trOutsideBuilders (Trust.trustReport Map.empty made user)),
+         in assertEqual "run as builders" [] (trustRunAsBuilders (Trust.trustReport Map.empty made [user]))
+              `andThen` assertEqual "outside" (Map.singleton "/bin/sh" 1) (Trust.trOutsideBuilders (Trust.trustReport Map.empty made [user])),
       runTest "a builder whose path in its store path is not UTF-8 is still in that store path" $
         let made =
               trustGraph
                 [ (built, trustDrv builtOut (Just (trustHashOf builtOut)) "builtin:fetchurl" [] []),
                   (user, trustDrv rootOut Nothing nonUtf8Builder [built] [])
                 ]
-         in assertEqual "run as builders" [built] (trustRunAsBuilders (Trust.trustReport Map.empty made user)),
+         in assertEqual "run as builders" [built] (trustRunAsBuilders (Trust.trustReport Map.empty made [user])),
       runTest "a builder in a store path the closure does not provide is outside it, and one in its sources is a source builder" $
         let foreignGraph = trustGraph [(user, trustDrv rootOut Nothing foreignBuilder [] [])]
-            sourceReport = Trust.trustReport Map.empty (trustGraph [(user, trustDrv rootOut Nothing (trustText setup) [] [setup])]) user
-         in assertEqual "foreign" (Map.singleton foreignBuilder 1) (Trust.trOutsideBuilders (Trust.trustReport Map.empty foreignGraph user))
+            sourceReport = Trust.trustReport Map.empty (trustGraph [(user, trustDrv rootOut Nothing (trustText setup) [] [setup])]) [user]
+         in assertEqual "foreign" (Map.singleton foreignBuilder 1) (Trust.trOutsideBuilders (Trust.trustReport Map.empty foreignGraph [user]))
               `andThen` assertEqual "source outside" Map.empty (Trust.trOutsideBuilders sourceReport)
               `andThen` assertEqual "source builder" (Map.singleton (trustText setup) 1) (Trust.trSourceBuilders sourceReport),
       runTest "only a fixed-output derivation a builtin fetches with no input is fetched by trust" $
@@ -687,7 +687,7 @@ testTrust = do
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
             QC.forAll genTrustCase $ \(nodes, _, rootPath, caseFacts) ->
               QC.within 2000000 $
-                let caseReport = Trust.trustReport caseFacts (trustGraph nodes) rootPath
+                let caseReport = Trust.trustReport caseFacts (trustGraph nodes) [rootPath]
                     named = case jsonMember "fixedOutputInputs" (Trust.trustReportJson caseReport) of
                       Just (JsonObject inputs) -> Map.map (jsonMember "class") inputs
                       _ -> Map.empty
@@ -699,7 +699,7 @@ testTrust = do
             QC.forAll genTrustCase $ \(nodes, fixedHere, rootPath, caseFacts) ->
               QC.within 2000000 $
                 let caseGraph = trustGraph nodes
-                    caseReport = Trust.trustReport caseFacts caseGraph rootPath
+                    caseReport = Trust.trustReport caseFacts caseGraph [rootPath]
                     expected = sort (Set.toList (Set.intersection fixedHere (trustReachable caseGraph rootPath)))
                     counts = [readMaybe (T.unpack (T.takeWhileEnd isDigit line)) | line <- Trust.renderTrustReport caseReport, "Fixed-output inputs" `T.isPrefixOf` line]
                  in sort (map Trust.inputDrvPath (Trust.trInputs caseReport)) QC.=== expected
@@ -711,7 +711,7 @@ testTrust = do
             QC.forAll genTrustCase $ \(nodes, _, rootPath, caseFacts) ->
               QC.within 2000000 $
                 let caseGraph = trustGraph nodes
-                 in trustRunAsBuilders (Trust.trustReport caseFacts caseGraph rootPath) QC.=== trustRunAsBuilders (Trust.trustReport Map.empty caseGraph rootPath)
+                 in trustRunAsBuilders (Trust.trustReport caseFacts caseGraph [rootPath]) QC.=== trustRunAsBuilders (Trust.trustReport Map.empty caseGraph [rootPath])
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     ]
 
@@ -856,7 +856,7 @@ testTrustScanIO = do
                   `andThen` assertEqual
                     "class"
                     [Trust.HoldsPrebuiltCode]
-                    (map Trust.inputClass (Trust.trInputs (Trust.trustReport (Map.singleton crtOut crtFacts) crtGraph crtDrv))),
+                    (map Trust.inputClass (Trust.trInputs (Trust.trustReport (Map.singleton crtOut crtFacts) crtGraph [crtDrv]))),
               runTest "a fetched ar archive is one file of prebuilt code, whatever its name" $
                 assertEqual "library" (oneCodeOf Trust.ArArchive Trust.FetchedFile trustAr) libraryFacts,
               runTest "an archive inside an archive is not opened" $
@@ -911,8 +911,8 @@ testTrustWindowsGraphs = do
       | Just kaem <- parseStorePath defaultStoreDir kaemText,
         Just helloDrv <- parseStorePath defaultStoreDir helloText -> do
           let graph = DepGraph.DepGraph (Map.fromList [(sp, DepGraph.DepNode sp drv (Map.map Set.fromList (drvInputDrvs drv))) | (text, drv) <- Map.toList closure, Just sp <- [parseStorePath defaultStoreDir text]])
-              kaemReport = Trust.trustReport Map.empty graph kaem
-              helloReport = Trust.trustReport Map.empty graph helloDrv
+              kaemReport = Trust.trustReport Map.empty graph [kaem]
+              helloReport = Trust.trustReport Map.empty graph [helloDrv]
               ranNames report = sort [spName (Trust.inputOutput input) | input <- Trust.trInputs report, Trust.inputClass input == Trust.RunAsBuilder]
               ranDirectly report = sort [spName (Trust.inputOutput input) | input <- Trust.trInputs report, not (Map.null (Trust.inputBuilders input))]
               treeBuilders report = Set.fromList (concatMap (Map.keys . Trust.inputTreeBuilders) (Trust.trInputs report))

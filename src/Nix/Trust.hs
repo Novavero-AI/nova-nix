@@ -391,24 +391,24 @@ data ContentFacts = ContentFacts
 fixedOutputPath :: Derivation -> Maybe StorePath
 fixedOutputPath = fmap doPath . fixedOutput
 
--- | The derivations of the root's closure, keyed by @.drv@ path, and
+-- | The derivations of the roots' closure, keyed by @.drv@ path, and
 -- among them the fixed-output ones, each with its fixed output.
 data Walk = Walk
   { walkNodes :: !(Map StorePath DepNode),
     walkFixed :: !(Map StorePath (DepNode, DerivationOutput))
   }
 
--- | The derivations of the root's closure: the root and every derivation
--- it depends on, directly or not, that the graph holds.
-walkClosure :: DepGraph -> StorePath -> Walk
-walkClosure graph root = Walk nodes (Map.mapMaybe (\node -> (node,) <$> fixedOutput (dnDerivation node)) nodes)
+-- | The derivations of the roots' closure: each root and every derivation
+-- any depends on, directly or not, that the graph holds.
+walkClosure :: DepGraph -> [StorePath] -> Walk
+walkClosure graph roots = Walk nodes (Map.mapMaybe (\node -> (node,) <$> fixedOutput (dnDerivation node)) nodes)
   where
-    nodes = Map.restrictKeys (unDepGraph graph) (Set.insert root (transitiveDeps graph root))
+    nodes = Map.restrictKeys (unDepGraph graph) (Set.unions [Set.insert root (transitiveDeps graph root) | root <- roots])
 
--- | The fixed-output derivations of the root's closure, each with its
+-- | The fixed-output derivations of the roots' closure, each with its
 -- output, in @.drv@ path order.
-fixedOutputInputs :: DepGraph -> StorePath -> [(DepNode, StorePath)]
-fixedOutputInputs graph root = [(node, doPath out) | (node, out) <- Map.elems (walkFixed (walkClosure graph root))]
+fixedOutputInputs :: DepGraph -> [StorePath] -> [(DepNode, StorePath)]
+fixedOutputInputs graph roots = [(node, doPath out) | (node, out) <- Map.elems (walkFixed (walkClosure graph roots))]
 
 -- | What every builder of a builtin derivation starts with: upstream's
 -- marker for a builder the Nix process runs itself.
@@ -586,14 +586,14 @@ data TrustReport = TrustReport
   }
   deriving (Eq, Show)
 
--- | What the closure of the root relies on, given what scans found in the
+-- | What the closure of the roots relies on, given what scans found in the
 -- outputs of its fixed-output inputs, keyed by output path.  An input
 -- whose output the facts do not hold is not in the store.  Every
 -- derivation of the closure counts, a fixed-output one included: a fixed
 -- output built by running a fetched seed shows the seed run as its
 -- builder.
-trustReport :: Map StorePath ContentFacts -> DepGraph -> StorePath -> TrustReport
-trustReport facts graph root =
+trustReport :: Map StorePath ContentFacts -> DepGraph -> [StorePath] -> TrustReport
+trustReport facts graph roots =
   TrustReport
     { trInputs = inputs,
       trOutsideBuilders = tally [drvBuilder drv | (drv, OutsideUse) <- uses],
@@ -612,7 +612,7 @@ trustReport facts graph root =
     }
   where
     inputs = sortOn (\input -> (spName (inputOutput input), inputOutput input)) (map inputFor (Map.toList (walkFixed walk)))
-    walk = walkClosure graph root
+    walk = walkClosure graph roots
     closureDrvs = map dnDerivation (Map.elems (walkNodes walk))
     sources = Set.fromList (concatMap drvInputSrcs closureDrvs)
     owners = Map.fromList [(doPath out, path) | (path, node) <- Map.toList (walkNodes walk), out <- drvOutputs (dnDerivation node)]
