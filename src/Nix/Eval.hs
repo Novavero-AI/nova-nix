@@ -98,6 +98,7 @@ module Nix.Eval
 
     -- * Derivations
     inputModuloHashes,
+    allOutputsClosure,
 
     -- * Platform
     currentSystemStr,
@@ -3716,7 +3717,10 @@ fileReferences path bytes
       resolved <- resolveSymlinks path
       case parseStorePathPrefix defaultStoreDir resolved of
         Nothing -> pure Set.empty
-        Just sp -> Set.filter named <$> storeReferences sp
+        -- A path whose references the store cannot give has none, as
+        -- upstream's readFile takes none when its query of the path's
+        -- info fails, whatever the failure.
+        Just sp -> either (const Set.empty) (Set.filter named) <$> storeReferences sp
   where
     named ref = TE.encodeUtf8 (spHash ref) `BS.isInfixOf` bytes
     holdsHashRun = hashRunIn bytes
@@ -4950,10 +4954,10 @@ derivationAt sp = do
             )
 
 -- | The filesystem closure of the @.drv@ files an all-outputs context
--- names, as upstream's derivationStrict takes it for each
--- (@computeFSClosure@ in @derivationStrictInternal@, primops.cc): every
+-- names, as upstream's derivation primitive takes it for each: every
 -- @.drv@ reachable through @inputDrvs@, every source in their @inputSrcs@,
--- and the references this session recorded for a source it wrote.
+-- and the references of each source, which are the ones this session
+-- recorded when it wrote it, or else the store's ('storeReferences').
 allOutputsClosure :: (MonadEval m) => [StorePath] -> m (Set.Set StorePath)
 allOutputsClosure = go Set.empty
   where
@@ -4964,8 +4968,8 @@ allOutputsClosure = go Set.empty
           drv <- derivationAt sp
           go (Set.insert sp seen) (Map.keys (drvInputDrvs drv) ++ drvInputSrcs drv ++ rest)
       | otherwise = do
-          refs <- fromMaybe [] <$> lookupSessionReferences sp
-          go (Set.insert sp seen) (refs ++ rest)
+          refs <- storeReferences sp >>= either throwEvalError pure
+          go (Set.insert sp seen) (Set.toList refs ++ rest)
 
 -- | Eager derivation computation - @builtins.derivationStrict@.  Forces all
 -- input attrs into env vars (under @__structuredAttrs@, into the one
