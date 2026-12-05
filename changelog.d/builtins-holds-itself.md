@@ -1,0 +1,1 @@
+- **`builtins` holds itself under `builtins`, as upstream's does, so `builtins.builtins` is `builtins`.** It was missing, so `builtins ? builtins` was `false`. `builtins.toXML` takes a call frame at every level, as upstream's does, so writing a set that holds itself fails with `stack overflow; max-call-depth exceeded` rather than running on.
