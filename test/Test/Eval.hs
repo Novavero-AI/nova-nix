@@ -3365,6 +3365,26 @@ testEvalHigherOrder = do
         assertEval "filter" "builtins.filter (x: x == 2) [ 1 2 3 ] == [ 2 ]" (VBool True),
       runTest "filter none" $
         assertEval "filter-none" "builtins.filter (x: false) [ 1 2 ] == [ ]" (VBool True),
+      -- A predicate's or comparator's result that is not a Boolean, and an
+      -- argument that is not the string or integer a builtin reads, are
+      -- refused as upstream's forceBool, forceString and forceInt refuse
+      -- them, with the value (eval.cc, primops.cc).
+      runTest "a predicate's result that is not a Boolean" $
+        assertEvalError "filter-result" "builtins.filter (x: \"a${\"b\"}\") [ 1 ]" "expected a Boolean but found a string: \"ab\""
+          `andThen` assertEvalError "any-result" "builtins.any (x: 1) [ 1 ]" "expected a Boolean but found an integer: 1"
+          `andThen` assertEvalError "all-result" "builtins.all (x: 1) [ 1 ]" "expected a Boolean but found an integer: 1"
+          `andThen` assertEvalError "partition-result" "builtins.partition (x: 1) [ 1 ]" "expected a Boolean but found an integer: 1"
+          `andThen` assertEvalError "sort-result" "builtins.sort (a: b: null) [ 1 2 ]" "expected a Boolean but found null: null",
+      runTest "an argument that is not a string" $
+        assertEvalError "hashString-int" "builtins.hashString \"sha256\" 1" "expected a string but found an integer: 1"
+          `andThen` assertEvalError "match-int" "builtins.match \"a\" 1" "expected a string but found an integer: 1"
+          `andThen` assertEvalError "split-int" "builtins.split \"a\" 1" "expected a string but found an integer: 1"
+          `andThen` assertEvalError "toFile-int" "builtins.toFile \"a\" 1" "expected a string but found an integer: 1"
+          `andThen` assertEvalError "fromTOML-int" "builtins.fromTOML 1" "expected a string but found an integer: 1"
+          `andThen` assertEvalError "getContext-int" "builtins.getContext 1" "expected a string but found an integer: 1"
+          `andThen` assertEvalError "hasContext-int" "builtins.hasContext 1" "expected a string but found an integer: 1",
+      runTest "genList of a length that is not an integer" $
+        assertEvalError "genList-float" "builtins.genList (x: x) 1.5" "expected an integer but found a float: 1.5",
       -- foldl'
       runTest "foldl' sum" $
         assertEval "foldl-sum" "builtins.foldl' (a: b: a + b) 0 [ 1 2 3 ]" (VInt 6),

@@ -566,6 +566,16 @@ echo "== where parseDrvName splits a name =="
 check "a dash before a byte that is neither a letter nor a digit" 'let v = map builtins.parseDrvName [ "foo-.bar" "foo--bar" "foo-_1" "foo-+x-1" "foo- 1" ]; in builtins.deepSeq v v'
 echo
 
+echo "== what a predicate's result or an argument of the wrong type refuses =="
+# forceBool, forceString and forceInt name the type wanted and the value
+# found, in the same words at every release (eval.cc).  Some releases
+# report them at a position, so the message line is the one compared.
+refusedAtPosition "a filter predicate's result that is not a Boolean" 'builtins.filter (x: 1) [ 1 ]'
+refusedAtPosition "a sort comparator's result that is not a Boolean" 'builtins.sort (a: b: null) [ 1 2 ]'
+refusedAtPosition "hashString of an integer" 'builtins.hashString "sha256" 1'
+refusedAtPosition "genList of a float length" 'builtins.genList (x: x) 1.5'
+echo
+
 echo "== what throw and abort make of their message =="
 check "throw coerces a set's __toString, and stays catchable" '(builtins.tryEval (throw { __toString = self: "m"; })).success'
 refused "throw coerces a set's outPath" 'throw { outPath = "from outPath"; }'
