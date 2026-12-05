@@ -115,6 +115,7 @@ import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, 
 import Nix.Http (FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
+import Nix.Parser.ParseError (renderParseError)
 import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, newNarUnpackSink, sinkNarStream, unpackNarEntry, upstreamManagedRefusal)
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
@@ -616,7 +617,7 @@ instance MonadEval EvalIO where
         source <- readImportTarget (target, ioTarget)
         let fileDir = takeDirectory target
         case parseNixWithScope (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
-          Left err -> rejectSource "import" target err
+          Left err -> rejectSource err
           Right parsed -> do
             -- local sets new base dir for nested imports - pure, exception-safe
             let nested =
@@ -805,7 +806,7 @@ instance MonadEval EvalIO where
     scopeNames <- attrSetKeys scope
     let fileDir = takeDirectory target
     case parseNixWithScope (Set.union (Set.fromList scopeNames) (rootScopeNames policy)) fileDir (SourceFile (T.pack target)) source of
-      Left err -> rejectSource "scopedImport" target err
+      Left err -> rejectSource err
       Right parsed -> do
         -- No import cache for scoped imports (different scopes = different results)
         EvalIO
@@ -1629,11 +1630,12 @@ canonicalStorePathText = SP.storePathToText SP.defaultStoreDir
 
 -- | Fail an import whose file does not parse or bind.  Both are uncatchable,
 -- as upstream's ParseError and UndefinedVarError are to @builtins.tryEval@.
--- An unbound variable reads exactly as upstream's message does; a syntax
--- error keeps the parser's detail behind the builtin and file it came from.
-rejectSource :: Text -> FilePath -> SourceError -> EvalIO a
-rejectSource builtinName target err = throwEvalError $ case err of
-  SyntaxError syntax -> builtinName <> " " <> T.pack target <> ": " <> T.pack (show syntax)
+-- An unbound variable reads exactly as upstream's message does, and a
+-- syntax error is laid out as upstream lays one out, its position naming
+-- the file ('renderParseError').
+rejectSource :: SourceError -> EvalIO a
+rejectSource err = throwEvalError $ case err of
+  SyntaxError syntax -> renderParseError syntax
   UndefinedVariable name -> undefinedVariableMessage name
 
 -- | Resolve an import's raw path to the value-domain target (the import

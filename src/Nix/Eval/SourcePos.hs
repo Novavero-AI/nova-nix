@@ -26,6 +26,7 @@ module Nix.Eval.SourcePos
     RecordedPos (..),
     lookupPos,
     printPos,
+    stringOrigin,
   )
 where
 

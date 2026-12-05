@@ -70,6 +70,7 @@ import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), SessionSettings (..), SessionStore (..), allowEvalPath, evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, runEvalIOTraced, sourceCopies, withEvalSession)
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (printAmbiguous)
+import Nix.Eval.SourcePos (stringOrigin)
 import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
@@ -79,6 +80,7 @@ import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
 import Nix.Logger (Logger, escapeFilterFor, handleLogger, logWarning)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
+import Nix.Parser.ParseError (renderParseError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
 import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
 import Nix.Profile.Tree (buildEnvFailureText)
@@ -353,10 +355,10 @@ directoryExprFile :: FilePath
 directoryExprFile = "default.nix"
 
 -- | Where @--expr@ and @--arg@ source comes from: text with no file to
--- point at, which its parse errors name @<expr>@ and its positions name
--- no file.
+-- point at, which its parse errors name as upstream names it and its
+-- positions name no file.
 exprOrigin :: SourceOrigin
-exprOrigin = SourceText "<expr>"
+exprOrigin = SourceText stringOrigin
 
 -- | The evaluation policy for this run: the config cascade's settings,
 -- with each flag moving its setting from the default.  A flag only moves
@@ -2127,7 +2129,7 @@ failWith msg = do
 -- evaluation error upstream, raised before evaluation starts, and reads as
 -- one here.
 failSource :: SourceError -> IO a
-failSource (SyntaxError err) = failWith ("parse error: " <> T.pack (show err))
+failSource (SyntaxError err) = failError (renderParseError err)
 failSource (UndefinedVariable name) = failWith ("error: " <> undefinedVariableMessage name)
 
 -- ---------------------------------------------------------------------------
