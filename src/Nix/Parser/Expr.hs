@@ -34,10 +34,14 @@ where
 
 import Control.Monad (foldM, when)
 import Data.ByteString (ByteString)
+import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.Expr.Print (printSrcPos, printSymbol)
 import Nix.Expr.Types
 import Nix.Parser.Internal
 import Nix.Parser.Lexer (Token (..))
@@ -542,20 +546,16 @@ parseAttrSet isRec =
   (\bs -> EAttrs isRec bs NoCaptureInfo) <$> parseBindings
 
 parseBindings :: Parser [Binding]
-parseBindings = go [] >>= normalizeBindings
+parseBindings = go noneDefined
   where
-    go acc = do
+    go defined = do
       tok <- peek
       case tok of
         TokRBrace -> do
           _ <- advance
-          pure (reverse acc)
-        TokInherit -> do
-          inherited <- parseInherit
-          go (reverse inherited ++ acc)
-        _ -> do
-          binding <- parseNamedBinding
-          go (binding : acc)
+          pure (definedBindings defined)
+        TokInherit -> parseInherit >>= foldM defineBinding defined >>= go
+        _ -> parseNamedBinding >>= defineBinding defined >>= go
 
 -- ---------------------------------------------------------------------------
 -- Binding normalization (upstream parser.y addAttr semantics)
@@ -574,8 +574,12 @@ data NormEntry
 -- | How a name was defined, for duplicate checking.
 data DefKind = DefStatic | DefInherit
 
--- | Normalize a binding list the way upstream's parser (@addAttr@) does,
--- over bindings 'parseNamedBinding' has already hoisted to one key each:
+-- | Define a binding of the set or let being read, the way upstream's
+-- parser (@addAttr@) does as each binding's rule reduces, so a duplicate
+-- is refused before the parser reads anything after it, a nested
+-- literal's included; the lexer runs ahead of it, so a lexical error
+-- later in the source is reported first.  The bindings are those
+-- 'parseNamedBinding' has already hoisted to one key each:
 --
 -- * two definitions of one key merge recursively when BOTH values are
 --   attrset literals - so @a.b = 1; a.c = 2;@ and @a = { b = 1; }; a.c = 2;@
@@ -585,54 +589,99 @@ data DefKind = DefStatic | DefInherit
 --   position and each merged binding its own, as upstream's do;
 -- * any other duplicate definition is a parse error, as upstream
 --   (@a = 1; a = 2;@, an @inherit@ name reused, merging into a
---   non-literal value).
+--   non-literal value), at the duplicate's position and naming the
+--   attribute's whole path and where it was first defined, as upstream's
+--   @dupAttr@ (parser-state.hh).
 --
 -- After normalization every static top-level key appears exactly once -
 -- which also makes the positional (slot-based) eval path applicable to
 -- sets and lets that use nested attrpaths.
-normalizeBindings :: [Binding] -> Parser [Binding]
-normalizeBindings bindings =
-  case normalizeBindingList bindings of
-    Left err -> parseError err
-    Right normalized -> pure normalized
+--
+-- Whether a binding is a duplicate does not depend on the order a merge
+-- reads the merged literal's bindings in, but which duplicate is reported
+-- first does: upstream's reads them in its map's order ('interningOrder').
+-- So a binding is defined with the literal's own order, and only one that
+-- fails is defined again in upstream's, for the duplicate it reports.
+defineBinding :: Defined -> Binding -> Parser Defined
+defineBinding defined binding = case defineIn id [] defined binding of
+  Right ok -> pure ok
+  Left _ -> do
+    order <- interningOrder
+    either (uncurry failAt) pure (defineIn order [] defined binding)
 
--- | Pure core of 'normalizeBindings'; recurses into merged literals.
-normalizeBindingList :: [Binding] -> Either Text [Binding]
-normalizeBindingList bindings = do
-  (entriesRev, _defined) <- foldM step ([], Map.empty) bindings
-  pure (map renderEntry (reverse entriesRev))
+-- | The order upstream's merge reads a set literal's bindings in
+-- (@addAttr@ in parser-state.hh): its map's, by each name's symbol, which
+-- is the order the names were first interned, as 'recordName' records it.
+-- A binding with a dynamic name comes after them, as upstream holds those
+-- apart, and an inherit clause is placed by its first name.
+interningOrder :: Parser ([Binding] -> [Binding])
+interningOrder = Parser $ \st ->
+  let firstSeen = Map.fromListWith (\_ first -> first) (zip (reverse (psNames st)) [0 :: Int ..])
+      rank = maybe maxBound (\name -> Map.findWithDefault maxBound name firstSeen) . bindingName
+      order bindings = sortOn rank [b | b <- bindings, isJust (bindingName b)] ++ [b | b <- bindings, isNothing (bindingName b)]
+   in Right (order, st)
   where
-    step :: ([NormEntry], Map Text DefKind) -> Binding -> Either Text ([NormEntry], Map Text DefKind)
-    step (entries, defined) binding = case binding of
-      NamedBinding pos (StaticKey key) value ->
-        case Map.lookup key defined of
-          Nothing ->
-            Right (StaticEntry pos key value : entries, Map.insert key DefStatic defined)
-          Just DefStatic -> do
-            updated <- mergeIntoEntries key value entries
-            Right (updated, defined)
-          Just DefInherit -> Left (duplicateAttr key)
-      b@(NamedBinding {}) -> Right (DynamicEntry b : entries, defined)
-      b@(Inherit _ name _) -> inheritEntry b [name]
-      b@(InheritFrom _ names) -> inheritEntry b [name | InheritedName _ name <- names]
-      where
-        -- One name at a time, so a name repeated within the clause is a
-        -- duplicate too, as upstream's per-name dupAttr check makes it.
-        inheritEntry b names = do
-          updated <- foldM defineInherited defined names
-          Right (InheritEntry b : entries, updated)
-        defineInherited acc name
-          | Map.member name acc = Left (duplicateAttr name)
-          | otherwise = Right (Map.insert name DefInherit acc)
+    bindingName (NamedBinding _ (StaticKey name) _) = Just name
+    bindingName (Inherit _ name _) = Just name
+    bindingName (InheritFrom _ (InheritedName _ name : _)) = Just name
+    bindingName _ = Nothing
+
+-- | The bindings of one list defined so far: their entries, newest first,
+-- and how and where each static name was first defined.
+data Defined = Defined ![NormEntry] !(Map Text (DefKind, SrcPos))
+
+-- | A list with nothing defined yet.
+noneDefined :: Defined
+noneDefined = Defined [] Map.empty
+
+-- | The normalized bindings, in the order they were first defined.
+definedBindings :: Defined -> [Binding]
+definedBindings (Defined entriesRev _) = map renderEntry (reverse entriesRev)
+  where
+    renderEntry (StaticEntry pos key value) = NamedBinding pos (StaticKey key) value
+    renderEntry (InheritEntry b) = b
+    renderEntry (DynamicEntry b) = b
+
+-- | A whole list normalized at once, the bindings of a merged literal at
+-- the given attribute path.
+normalizeBindingList :: ([Binding] -> [Binding]) -> [Text] -> [Binding] -> Either (SrcPos, Text) [Binding]
+normalizeBindingList order path bindings = definedBindings <$> foldM (defineIn order path) noneDefined bindings
+
+-- | Define one more binding of the set at the given attribute path; a
+-- merge recurses into the merged literals, reading the new literal's
+-- bindings in @order@.  A duplicate is refused with its position and the
+-- message.
+defineIn :: ([Binding] -> [Binding]) -> [Text] -> Defined -> Binding -> Either (SrcPos, Text) Defined
+defineIn order path (Defined entries defined) binding = case binding of
+  NamedBinding pos (StaticKey key) value ->
+    case Map.lookup key defined of
+      Nothing ->
+        Right (Defined (StaticEntry pos key value : entries) (Map.insert key (DefStatic, pos) defined))
+      Just (DefStatic, _) -> do
+        updated <- mergeIntoEntries pos key value entries
+        Right (Defined updated defined)
+      Just (DefInherit, firstPos) -> Left (duplicateAttr pos firstPos key)
+  b@(NamedBinding {}) -> Right (Defined (DynamicEntry b : entries) defined)
+  b@(Inherit pos name _) -> inheritEntry b [(pos, name)]
+  b@(InheritFrom _ names) -> inheritEntry b [(pos, name) | InheritedName pos name <- names]
+  where
+    -- One name at a time, so a name repeated within the clause is a
+    -- duplicate too, as upstream's per-name dupAttr check makes it.
+    inheritEntry b names = do
+      updated <- foldM defineInherited defined names
+      Right (Defined (InheritEntry b : entries) updated)
+    defineInherited acc (pos, name) = case Map.lookup name acc of
+      Just (_, firstPos) -> Left (duplicateAttr pos firstPos name)
+      Nothing -> Right (Map.insert name (DefInherit, pos) acc)
 
     -- Replace the existing entry for @key@ with the merged value.
-    mergeIntoEntries key newValue entries = case entries of
-      [] -> Left (duplicateAttr key)
+    mergeIntoEntries pos key newValue existing = case existing of
+      [] -> Left (duplicateAttr pos pos key)
       (StaticEntry existingPos existingKey existingValue : rest)
         | existingKey == key -> do
-            merged <- mergeAttrValues key existingValue newValue
+            merged <- mergeAttrValues pos existingPos key existingValue newValue
             Right (StaticEntry existingPos existingKey merged : rest)
-      (entry : rest) -> (entry :) <$> mergeIntoEntries key newValue rest
+      (entry : rest) -> (entry :) <$> mergeIntoEntries pos key newValue rest
 
     -- Upstream's addAttr (parser-state.hh) merges ANY two attrset
     -- literals without consulting ->recursive on either side: the
@@ -640,16 +689,13 @@ normalizeBindingList bindings = do
     -- set's marker is DISCARDED (upstream's own comment documents the
     -- discard).  The merged binding list is re-normalized so inner
     -- duplicates are caught.
-    mergeAttrValues _ (EAttrs existingRec existingBindings _) (EAttrs _ newBindings _) =
+    mergeAttrValues _ _ key (EAttrs existingRec existingBindings _) (EAttrs _ newBindings _) =
       (\merged -> EAttrs existingRec merged NoCaptureInfo)
-        <$> normalizeBindingList (existingBindings ++ newBindings)
-    mergeAttrValues key _ _ = Left (duplicateAttr key)
+        <$> normalizeBindingList order (path ++ [key]) (existingBindings ++ order newBindings)
+    mergeAttrValues pos firstPos key _ _ = Left (duplicateAttr pos firstPos key)
 
-    renderEntry (StaticEntry pos key value) = NamedBinding pos (StaticKey key) value
-    renderEntry (InheritEntry b) = b
-    renderEntry (DynamicEntry b) = b
-
-    duplicateAttr key = "attribute '" <> key <> "' already defined"
+    duplicateAttr pos firstPos key =
+      (pos, "attribute '" <> T.intercalate "." (map printSymbol (path ++ [key])) <> "' already defined at " <> printSrcPos firstPos)
 
 -- | @a.b.c = v;@ as one binding under its first key, the rest of the
 -- path hoisted into nested set literals, one per level: @a = { b = { c =
@@ -845,18 +891,14 @@ parseLet = do
     isDynamic _ = False
 
 parseLetBindings :: Parser [Binding]
-parseLetBindings = go [] >>= normalizeBindings
+parseLetBindings = go noneDefined
   where
-    go acc = do
+    go defined = do
       tok <- peek
       case tok of
-        TokIn -> pure (reverse acc)
-        TokInherit -> do
-          inherited <- parseInherit
-          go (reverse inherited ++ acc)
-        _ -> do
-          binding <- parseNamedBinding
-          go (binding : acc)
+        TokIn -> pure (definedBindings defined)
+        TokInherit -> parseInherit >>= foldM defineBinding defined >>= go
+        _ -> parseNamedBinding >>= defineBinding defined >>= go
 
 parseIf :: Parser Expr
 parseIf = do
