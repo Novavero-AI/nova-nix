@@ -86,10 +86,10 @@ import Foreign.C.Error (Errno (..), eACCES, ePERM)
 import Foreign.Ptr (castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (ioe_errno)
-import Nix.Builtins (builtinEnv, builtinEnvWithScope, parseNixPath, rootScopeNames)
+import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, parseNixPath, rootScopeNames)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath)
+import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue)
 import Nix.Eval.Arena (arenaDestroy, arenaInit)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
@@ -603,41 +603,7 @@ instance MonadEval EvalIO where
       entries <- Dir.listDirectory dir
       mapM (classifyEntry dir) entries
 
-  importFile rawPath = do
-    baseDir <- EvalIO (asks esBaseDir)
-    baseEnv <- EvalIO (asks esBaseEnv)
-    policy <- EvalIO (asks esPolicy)
-    -- Resolved, and so checked, before the cache is consulted, as
-    -- upstream resolves the file before its fileEvalCache lookup: a
-    -- cached import is no more readable than a fresh one.
-    (target, ioTarget) <- resolveImportTarget baseDir rawPath
-    -- Check import cache (readIORef cannot throw, no wrapIO needed)
-    cacheRef <- EvalIO (asks esImportCache)
-    cache <- EvalIO (liftIO (readIORef cacheRef))
-    case Map.lookup target cache of
-      Just (Thunk cell) -> readComputed cell
-      Nothing -> do
-        source <- readImportTarget (target, ioTarget)
-        let fileDir = takeDirectory target
-        case parseNixWithScope (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
-          Left err -> rejectSource "import" target err
-          Right parsed -> do
-            -- local sets new base dir for nested imports - pure, exception-safe
-            let nested =
-                  EvalIO
-                    ( local
-                        (\s -> s {esBaseDir = fileDir})
-                        (unEvalIO (evalParsed (pure baseEnv) parsed))
-                    )
-            result <- nested
-            -- Every file's value is cached, kept in a cell registered as
-            -- a root, as upstream's fileEvalCache keeps every file it
-            -- evaluates (evalFile in eval.cc): a later import of the
-            -- file is the same value.
-            cell <- evaluated result
-            crootsAddThunk (unThunk cell)
-            wrapIO (modifyIORef' cacheRef (Map.insert target cell))
-            pure result
+  importFile rawPath = importedDerivation rawPath >>= maybe (importSource rawPath) pure
 
   -- Upstream's getEnv answers empty under either setting
   -- (@prim_getEnv@: @restrictEval || pureEval ? "" : getEnv(name)@).
@@ -800,23 +766,7 @@ instance MonadEval EvalIO where
     allowPath storePath
     pure storePath
 
-  scopedImportFile scope rawPath = do
-    baseDir <- EvalIO (asks esBaseDir)
-    baseEnv <- EvalIO (asks esBaseEnv)
-    policy <- EvalIO (asks esPolicy)
-    located@(target, _) <- resolveImportTarget baseDir rawPath
-    source <- readImportTarget located
-    scopeNames <- attrSetKeys scope
-    let fileDir = takeDirectory target
-    case parseNixWithScope (Set.union (Set.fromList scopeNames) (rootScopeNames policy)) fileDir (SourceFile (T.pack target)) source of
-      Left err -> rejectSource "scopedImport" target err
-      Right parsed -> do
-        -- No import cache for scoped imports (different scopes = different results)
-        EvalIO
-          ( local
-              (\s -> s {esBaseDir = fileDir})
-              (unEvalIO (evalParsed (builtinEnvWithScope baseEnv scope) parsed))
-          )
+  scopedImportFile readScope rawPath = importedDerivation rawPath >>= maybe (readScope >>= (`scopedImportSource` rawPath)) pure
 
   readFileBytes path = do
     accessPath path
@@ -1823,6 +1773,92 @@ serialiseSource path caseHack resolved = do
   isFile <- wrapIO (Dir.doesFileExist resolved)
   let walk = ExecBit.serialiseFromPath caseHack resolved
   if not isLink && isFile then sourceIO ReadFile path walk else wrapIO walk
+
+-- | A store derivation the store holds, as @import@ and @scopedImport@
+-- give it ('importedDerivationValue'), as upstream's @import@ does before
+-- it reads any file (primops.cc): a path that is itself a store path ending
+-- in @.drv@ and valid.  'Nothing' for any other path, which is read as a
+-- source.  A derivation that does not parse is refused under the prefix
+-- upstream's @readDerivation@ gives, with this parser's reason.
+importedDerivation :: Text -> EvalIO (Maybe NixValue)
+importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
+  Just sp | ".drv" `T.isSuffixOf` path -> do
+    st <- EvalIO ask
+    held <- Set.member sp <$> validAmong (snd (sessionQueries (esStore st))) (Set.singleton sp)
+    if not held
+      then pure Nothing
+      else do
+        file <- evalStoreTextPath path
+        bytes <- sourceIO ReadFile path (BS.readFile file)
+        let unparsed reason = throwEvalError ("error parsing derivation '" <> path <> "': " <> reason)
+        -- An empty file gets the reason upstream's readDerivation gives it.
+        drv <-
+          if BS.null bytes
+            then unparsed "file is empty (possible filesystem corruption)"
+            else either unparsed pure (fromATerm bytes)
+        toDerivation <- importedDrvToDerivation
+        Just <$> importedDerivationValue toDerivation path sp drv
+  _ -> pure Nothing
+
+-- | @import@ of a source file: resolved, read, parsed and evaluated, its
+-- value cached by file.
+importSource :: Text -> EvalIO NixValue
+importSource rawPath = do
+  baseDir <- EvalIO (asks esBaseDir)
+  baseEnv <- EvalIO (asks esBaseEnv)
+  policy <- EvalIO (asks esPolicy)
+  -- Resolved, and so checked, before the cache is consulted, as
+  -- upstream resolves the file before its fileEvalCache lookup: a
+  -- cached import is no more readable than a fresh one.
+  (target, ioTarget) <- resolveImportTarget baseDir rawPath
+  -- Check import cache (readIORef cannot throw, no wrapIO needed)
+  cacheRef <- EvalIO (asks esImportCache)
+  cache <- EvalIO (liftIO (readIORef cacheRef))
+  case Map.lookup target cache of
+    Just (Thunk cell) -> readComputed cell
+    Nothing -> do
+      source <- readImportTarget (target, ioTarget)
+      let fileDir = takeDirectory target
+      case parseNixWithScope (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
+        Left err -> rejectSource "import" target err
+        Right parsed -> do
+          -- local sets new base dir for nested imports - pure, exception-safe
+          let nested =
+                EvalIO
+                  ( local
+                      (\s -> s {esBaseDir = fileDir})
+                      (unEvalIO (evalParsed (pure baseEnv) parsed))
+                  )
+          result <- nested
+          -- Every file's value is cached, kept in a cell registered as
+          -- a root, as upstream's fileEvalCache keeps every file it
+          -- evaluates (evalFile in eval.cc): a later import of the
+          -- file is the same value.
+          cell <- evaluated result
+          crootsAddThunk (unThunk cell)
+          wrapIO (modifyIORef' cacheRef (Map.insert target cell))
+          pure result
+
+-- | @scopedImport@ of a source file: read, parsed with the scope's names
+-- over the base environment's, and evaluated, uncached.
+scopedImportSource :: AttrSet -> Text -> EvalIO NixValue
+scopedImportSource scope rawPath = do
+  baseDir <- EvalIO (asks esBaseDir)
+  baseEnv <- EvalIO (asks esBaseEnv)
+  policy <- EvalIO (asks esPolicy)
+  located@(target, _) <- resolveImportTarget baseDir rawPath
+  source <- readImportTarget located
+  scopeNames <- attrSetKeys scope
+  let fileDir = takeDirectory target
+  case parseNixWithScope (Set.union (Set.fromList scopeNames) (rootScopeNames policy)) fileDir (SourceFile (T.pack target)) source of
+    Left err -> rejectSource "scopedImport" target err
+    Right parsed -> do
+      -- No import cache for scoped imports (different scopes = different results)
+      EvalIO
+        ( local
+            (\s -> s {esBaseDir = fileDir})
+            (unEvalIO (evalParsed (builtinEnvWithScope baseEnv scope) parsed))
+        )
 
 -- | Run an IO evaluation, returning @Left@ with the failure's message on
 -- error.

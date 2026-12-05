@@ -1523,8 +1523,9 @@ class (MonadCData m) => MonadEval m where
   writeToStore :: Text -> ByteString -> [StorePath] -> m Text
 
   -- | Import a file with a set's names bound over the builtins, each to
-  -- its value in the set.
-  scopedImportFile :: AttrSet -> Text -> m NixValue
+  -- its value in the set.  The set is read only once the path is known to
+  -- be no store derivation, which upstream's @import@ gives without it.
+  scopedImportFile :: m AttrSet -> Text -> m NixValue
 
   -- | Read raw bytes from a file.  Used by @builtins.hashFile@.
   readFileBytes :: Text -> m ByteString

@@ -65,6 +65,7 @@ module Nix.Eval
     evalBytecode,
     force,
     deepForce,
+    importedDerivationValue,
 
     -- * Helpers (for Builtins)
     typeName,
@@ -117,7 +118,7 @@ import Data.Either (partitionEithers)
 import Data.Foldable (toList)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int64)
-import Data.List (sort)
+import Data.List (sort, sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
@@ -3494,6 +3495,27 @@ absolutePathString s
 builtinImport :: (MonadEval m) => NixValue -> m NixValue
 builtinImport val = importFile =<< realisePath "import" val
 
+-- | The value @import@ gives a derivation the store holds, as upstream's
+-- @derivationToValue@ makes it (primops.cc): @toDerivation@, upstream's
+-- @imported-drv-to-derivation.nix@, applied to a set of the derivation's
+-- path, with its whole closure as context, its @name@, the names of its
+-- @outputs@, and each output's path, with that output as context.  A
+-- result that is not a set is refused under upstream's line.
+importedDerivationValue :: (MonadEval m) => Thunk -> Text -> StorePath -> Derivation -> m NixValue
+importedDerivationValue toDerivation drvPathText drvStorePath drv = do
+  let outputs = sortOn doName (drvOutputs drv)
+      outputPath out =
+        VStr (TE.encodeUtf8 (storePathToText defaultStoreDir (doPath out))) (StringContext (Set.singleton (SCDrvOutput drvStorePath (doName out))))
+  drvPath <- evaluated (VStr (TE.encodeUtf8 drvPathText) (StringContext (Set.singleton (SCAllOutputs drvStorePath))))
+  name <- evaluated (mkStrBytes (Map.findWithDefault "" "name" (drvEnv drv)))
+  outputNames <- mapM (evaluated . mkStr . doName) outputs >>= thunksList >>= evaluated
+  outputPaths <- mapM (\out -> (doName out,) <$> evaluated (outputPath out)) outputs
+  set <- attrSetFromMap SetImportedDerivation (Map.fromList ([("drvPath", drvPath), ("name", name), ("outputs", outputNames)] ++ outputPaths))
+  function <- force toDerivation
+  applyValue function (VAttrs set) >>= \case
+    result@(VAttrs _) -> pure result
+    other -> addErrorTrace "while calling imported-drv-to-derivation.nix" (expectedFailure "a set" other)
+
 builtinReadFile :: (MonadEval m) => NixValue -> m NixValue
 builtinReadFile val = do
   p <- realisePath "builtins.readFile" val
@@ -3749,10 +3771,12 @@ toFileRefs fileName ctx = case [element | element <- inUpstreamOrder ctx, not (i
 builtinScopedImport :: (MonadEval m) => BuiltinArg -> NixValue -> m NixValue
 builtinScopedImport scopeArg pathVal = do
   p <- realisePath "builtins.scopedImport" pathVal
-  scopeVal <- argValue scopeArg
-  case scopeVal of
-    VAttrs attrs -> scopedImportFile attrs p
-    other -> expectedFailure "a set" other
+  scopedImportFile readScope p
+  where
+    readScope =
+      argValue scopeArg >>= \case
+        VAttrs attrs -> pure attrs
+        other -> expectedFailure "a set" other
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - flake references
