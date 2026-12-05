@@ -4711,7 +4711,7 @@ testDerivationTraceIO = do
         "a structured attribute with no JSON form is named in the failure's trace"
         ( derivationFailure
             "system = \"s\"; name = \"x\"; __structuredAttrs = true; foo = x: x;"
-            (EvalFailure ["while evaluating attribute 'foo' of derivation 'x'"] "builtins.toJSON: cannot convert a function to JSON")
+            (EvalFailure ["while evaluating attribute 'foo' of derivation 'x'"] "cannot convert a function to JSON")
         ),
       -- prim_derivationStrict adds its own line outside forceStringNoCtx's.
       runTestM
@@ -7270,6 +7270,19 @@ testEvalFidelity = do
       -- PureEval tryEval must NOT catch abort - it propagates (matches C++ Nix)
       runTest "tryEval does not catch abort" $
         assertEvalFail "tryeval-abort" "(builtins.tryEval (builtins.abort \"x\")).success",
+      -- getAttr, toJSON and a regex refuse in upstream's words
+      -- (primops.cc, value-to-json.cc).
+      failsInChild "getAttr of a missing attribute is refused under upstream's line" "builtins.getAttr \"x\" { }" (EvalFailure ["in the attribute set under consideration"] "attribute 'x' missing"),
+      runTest "getAttr names a missing attribute as a symbol prints" $
+        assertEvalError "getAttr-quoted" "builtins.getAttr \"a b\" { }" "attribute '\"a b\"' missing"
+          `andThen` assertEvalError "getAttr-empty" "builtins.getAttr \"\" { }" "attribute '\"\"' missing",
+      runTest "toJSON of a function is refused naming its type, in upstream's words" $
+        assertEvalError "toJSON-function" "builtins.toJSON (x: x)" "cannot convert a function to JSON"
+          `andThen` assertEvalError "toJSON-primop" "builtins.toJSON [ builtins.map ]" "cannot convert the built-in function 'map' to JSON"
+          `andThen` assertEvalError "toJSON-partial" "builtins.toJSON (builtins.map (x: x))" "cannot convert the partially applied built-in function 'map' to JSON",
+      runTest "an invalid regular expression is refused in upstream's words" $
+        assertEvalError "match-invalid" "builtins.match \"(\" \"a\"" "invalid regular expression '('"
+          `andThen` assertEvalError "split-invalid" "builtins.split \"(\" \"a\"" "invalid regular expression '('",
       runTest "every builtin builtins lists is in it" $
         let missing = [n | n <- map builtinName listedBuiltins, evalNix ("builtins ? \"" <> n <> "\"") /= Right (VBool True)]
          in if null missing then Pass else Fail ("not exposed: " <> T.intercalate ", " missing),
