@@ -32,6 +32,14 @@ clang            pkgs.clang
 aarch64-hello    pkgs.pkgsCross.aarch64-multiplatform.hello
 mingwW64-hello   pkgs.pkgsCross.mingwW64.hello
 
+# The Darwin systems a macOS build substitutes for, the stdenv bootstrap
+# and the SDK and frameworks curl reaches: evaluating for another system is
+# pure, so the Linux oracle checks it.  nixpkgs from 26.11 refuses
+# x86_64-darwin with a throw, so that case compares the refusal there.
+aarch64-darwin   (import <nixpkgs> { system = "aarch64-darwin"; config = { }; overlays = [ ]; }).hello
+darwin-curl      (import <nixpkgs> { system = "aarch64-darwin"; config = { }; overlays = [ ]; }).curl
+x86_64-darwin    let attempt = builtins.tryEval (import <nixpkgs> { system = "x86_64-darwin"; config = { }; overlays = [ ]; }).hello; in if attempt.success then attempt.value else { drvPath = "refused"; }
+
 # Inputs selected by output name, across many multi-output packages.
 curl             pkgs.curl
 systemd          pkgs.systemd
