@@ -138,6 +138,7 @@ module Test.Eval
     testCallErrorsIO,
     testFirstArgumentOrderIO,
     testEmptyHashIO,
+    testUnimplementedFeaturesIO,
     testTraceVerboseOff,
     testClassIFollowups,
     testClassIFollowupsIO,
@@ -8397,9 +8398,8 @@ testUpstreamConformance = do
         assertEvalFail
           "hash-truncated"
           "builtins.convertHash { hash = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85\"; hashAlgo = \"sha256\"; toHashFormat = \"base16\"; }",
-      -- An algorithm name upstream does not know is refused with
-      -- parseHashAlgo's message (hash.cc at 2.36.0), and convertHash parses
-      -- hashAlgo before the hash (prim_convertHash in primops.cc).
+      -- An algorithm name upstream does not know is refused with its list of
+      -- the names it does, and convertHash reads hashAlgo before the hash.
       runTest "unknown hash algorithm is rejected" $
         assertEvalError
           "hash-bad-algo"
@@ -10410,6 +10410,14 @@ testRealiseContextIO = do
                 "refusal"
                 (Left "experimental Nix feature 'ca-derivations' is disabled; add '--extra-experimental-features ca-derivations' to enable it")
                 (importFailure answer),
+          runTestM "import of a derivation that needs an experimental feature that is on is refused as one nova-nix does not implement" $ do
+            (ops, _) <- fakeRealiseStore (const True) Nothing
+            answer <- evalUnder unrestrictedPolicy {epExperimentalFeatures = parseFeatures "ca-derivations"} (readOnlyOver ops) ("import " <> floatingPath)
+            pure $
+              assertEqual
+                "refusal"
+                (Left "experimental Nix feature 'ca-derivations' is enabled, but nova-nix does not implement it")
+                (importFailure answer),
           runTestM "a string read from the store whose references the store answers with a failure carries none" $ do
             (ops, _) <- fakeRealiseStore (const True) Nothing
             let failing = ops {soQueries = (soQueries ops) {sqReferences = \_ -> pure (Left "the store cannot answer")}}
@@ -12398,6 +12406,45 @@ testFirstArgumentOrderIO = do
       emits "deepSeq applied to one argument first forces it on the second" "let f = builtins.deepSeq { a = throw \"a\"; }; in f (throw \"b\")" ["error: a"],
       emits "deepSeq mapped over a list forces its first argument first" "builtins.elemAt (map (builtins.deepSeq { a = throw \"a\"; }) [ (throw \"b\") ]) 0" ["error: a"],
       emits "trace inside deepSeq sees the forced value" "let x = { a = 1 + 1; }; in builtins.deepSeq x (builtins.trace x 1)" ["trace: { a = 2; }"]
+    ]
+
+-- | What the evaluator says of a kind of derivation, a way of hashing, or
+-- an algorithm that an experimental feature allows and nova-nix does not
+-- implement: upstream's refusal while the configuration has the feature
+-- off, and a refusal that names the feature as enabled when it has it on,
+-- for the feature that is on and for no other.
+testUnimplementedFeaturesIO :: IO [Bool]
+testUnimplementedFeaturesIO = do
+  putStrLn "eval/unimplemented-features"
+  storeDir <- evalNixIOStoreDir
+  let evalWith features source = do
+        let policy = unrestrictedPolicy {epExperimentalFeatures = parseFeatures features}
+        st <- newEvalStateWith testLogger policy [] (testSessionStore storeDir) storeDir testBaseDir
+        evalNixIOIn st testBaseDir source
+      refusal label features source expected =
+        runTestM label (assertEqual label (Left expected) <$> evalWith features source)
+      unimplemented feature = "experimental Nix feature '" <> feature <> "' is enabled, but nova-nix does not implement it"
+      disabled feature = "experimental Nix feature '" <> feature <> "' is disabled; add '--extra-experimental-features " <> feature <> "' to enable it"
+      disabledBecause reason feature = "experimental Nix feature '" <> feature <> "' is disabled (" <> reason <> "); add '--extra-experimental-features " <> feature <> "' to enable it"
+      drv fields = "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; " <> fields <> " }).drvPath"
+      pinned = "outputHash = \"sha256-" <> T.replicate 43 "A" <> "=\"; "
+  sequence
+    [ refusal "__contentAddressed is refused as off with ca-derivations off" "" (drv "__contentAddressed = true;") (disabled "ca-derivations"),
+      refusal "__contentAddressed is refused as unimplemented with ca-derivations on" "ca-derivations" (drv "__contentAddressed = true;") (unimplemented "ca-derivations"),
+      refusal "__contentAddressed is refused as off when only another feature is on" "impure-derivations flakes" (drv "__contentAddressed = true;") (disabled "ca-derivations"),
+      refusal "__impure is refused as unimplemented with impure-derivations on" "impure-derivations" (drv "__impure = true;") (unimplemented "impure-derivations"),
+      refusal "__impure is refused as off when only ca-derivations is on" "ca-derivations" (drv "__impure = true;") (disabled "impure-derivations"),
+      refusal "a text mode is refused as unimplemented with dynamic-derivations on" "dynamic-derivations" (drv (pinned <> "outputHashMode = \"text\";")) (unimplemented "dynamic-derivations"),
+      refusal "a text mode is refused as off with only git-hashing on" "git-hashing" (drv (pinned <> "outputHashMode = \"text\";")) (disabledBecause "text-hashed derivation 't', outputHashMode = \"text\"" "dynamic-derivations"),
+      refusal "a git mode is refused as unimplemented with git-hashing on" "git-hashing" (drv (pinned <> "outputHashMode = \"git\";")) (unimplemented "git-hashing"),
+      refusal "a git mode is refused as off with git-hashing off" "" (drv (pinned <> "outputHashMode = \"git\";")) (disabled "git-hashing"),
+      refusal "outputHashAlgo blake3 is refused as unimplemented with blake3-hashes on" "blake3-hashes" (drv "outputHashAlgo = \"blake3\";") (unimplemented "blake3-hashes"),
+      refusal "outputHashAlgo blake3 is refused as off with blake3-hashes off" "" (drv "outputHashAlgo = \"blake3\";") (disabled "blake3-hashes"),
+      refusal "hashString blake3 is refused as unimplemented with blake3-hashes on" "blake3-hashes" "builtins.hashString \"blake3\" \"\"" (unimplemented "blake3-hashes"),
+      refusal "hashString blake3 is refused as off with blake3-hashes off" "" "builtins.hashString \"blake3\" \"\"" (disabled "blake3-hashes"),
+      refusal "convertHash with blake3 is refused as unimplemented with blake3-hashes on" "blake3-hashes" "builtins.convertHash { hash = \"\"; hashAlgo = \"blake3\"; toHashFormat = \"sri\"; }" (unimplemented "blake3-hashes"),
+      refusal "a hash tagged blake3 is refused as unimplemented with blake3-hashes on" "blake3-hashes" "builtins.convertHash { hash = \"blake3:00\"; toHashFormat = \"sri\"; }" (unimplemented "blake3-hashes"),
+      refusal "an unknown algorithm is the same with every feature on" "blake3-hashes ca-derivations" "builtins.hashString \"nope\" \"\"" "unknown hash algorithm 'nope', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"
     ]
 
 -- | An empty hash is the all-zero digest of the algorithm its context

@@ -162,6 +162,7 @@ import Nix.DependencyGraph (DepGraph, TopoResult (..), buildDepGraph, buildDepGr
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform, currentPlatform, extraPlatforms, fixedOutput, platformToText, readStoredDerivation)
 import Nix.Derivation.StructuredAttrs (decodeStructuredAttrs, renderAttrsJson, renderAttrsShell, stringsAttr, structuredAttrsKey, withOutputPlaceholders)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.ExperimentalFeature (FeatureSet, featureEnabled, nixCommandFeature, noFeatures)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
@@ -408,8 +409,15 @@ data BuildConfig = BuildConfig
     -- shows where its logger does not print the log: upstream's
     -- @log-lines@.
     bcLogLines :: !Word64,
-    -- | The command that report names to show the whole log.
-    bcLogCommand :: !LogCommand
+    -- | The experimental features the configuration enables, which a
+    -- @.drv@ read for a build is held to ('readStoredDerivation'): none of
+    -- the features a @.drv@ can need (content-addressed and impure outputs,
+    -- text and Git hashing, BLAKE3, dynamic derivations) is implemented, so
+    -- a @.drv@ that needs one is refused whether the feature is on or off,
+    -- and the setting decides what the refusal says.  They also decide the
+    -- command a failed build's report names to show the whole log
+    -- ('logCommandFor').
+    bcExperimentalFeatures :: !FeatureSet
   }
   deriving (Eq, Show)
 
@@ -453,7 +461,7 @@ defaultBuildConfig dir =
       bcBuildUsers = NoBuildUsers,
       bcFailedBuilds = RemoveFailed,
       bcLogLines = defaultLogLines,
-      bcLogCommand = NixStoreLog
+      bcExperimentalFeatures = noFeatures
     }
 
 -- | The cores 'defaultBuildConfig' tells a builder of: one, which is what
@@ -1115,7 +1123,15 @@ buildLogger = stLogger . bxStore
 logTailReport :: BuildConfig -> Logger -> StorePath -> IO [BS.ByteString] -> IO BS.ByteString
 logTailReport config logger drvPath readTail = case logBuildDisplay logger of
   PrintsBuildLog -> pure BS.empty
-  OmitsBuildLog -> buildLogTailMessage (bcLogCommand config) drvPath <$> readTail
+  OmitsBuildLog -> buildLogTailMessage (logCommandFor (bcExperimentalFeatures config)) drvPath <$> readTail
+
+-- | The command a failed build's report names to show the whole log:
+-- upstream's @nix log@ with its @nix-command@ experimental feature
+-- enabled, and otherwise @nix-store -l@.
+logCommandFor :: FeatureSet -> LogCommand
+logCommandFor features
+  | featureEnabled nixCommandFeature features = NixLog
+  | otherwise = NixStoreLog
 
 -- | The build, once every output knows where it is written and where it
 -- belongs and the builder where it runs: run the builder, then @finish@
@@ -3349,7 +3365,7 @@ readDrvFromStore config sp = do
   content <- try (BS.readFile drvFilePath)
   pure $ case content of
     Left (_ :: IOException) -> Left ("cannot read .drv file: " <> T.pack drvFilePath)
-    Right bytes -> readStoredDerivation sp bytes
+    Right bytes -> readStoredDerivation (bcExperimentalFeatures config) sp bytes
 
 -- ---------------------------------------------------------------------------
 -- Realisation effects

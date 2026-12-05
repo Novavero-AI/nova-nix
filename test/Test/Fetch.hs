@@ -290,8 +290,9 @@ fetchedPath rules url = do
 renderedGitInput :: PathRules -> ByteString -> Checked ByteString
 renderedGitInput rules url = do
   fixed <- fetchGitUrl rules url
-  input <- inputFromAttrs (InputContext noFeatures rules) (Map.fromList [("type", AttrString "git"), ("url", AttrString (renderUrl fixed)), ("exportIgnore", AttrBool True)])
-  inputToUrlString rules [] input
+  let ctx = InputContext noFeatures rules
+  input <- inputFromAttrs ctx (Map.fromList [("type", AttrString "git"), ("url", AttrString (renderUrl fixed)), ("exportIgnore", AttrBool True)])
+  inputToUrlString ctx [] input
 
 -- | A URL the grammar admits, its parts as a parse of its rendering
 -- gives them back: a scheme that is not a file URL's, a path that starts
@@ -567,7 +568,7 @@ readingOf bytes = let (entries, warnings) = readRegistry flakesOn "r" bytes in (
 lookedUp :: [[RegistryEntry]] -> ByteString -> Either Text Text
 lookedUp registries ref = do
   flakeRef <- fst (runChecked (parseFlakeRef flakesOn AllowFile ref))
-  lookupInRegistries PosixPaths registries (flakeInput flakeRef) >>= showInput PosixPaths
+  lookupInRegistries flakesOn registries (flakeInput flakeRef) >>= showInput flakesOn
 
 -- | A Git revision for the tests: forty hex digits.
 someRev :: ByteString
@@ -722,7 +723,7 @@ testFlakeRegistry = do
         assertEqual
           "shown"
           (Left "cannot show unsupported input '{\"type\":\"nosuch\"}'")
-          (showInput PosixPaths (Input Nothing (Map.fromList [("type", AttrString "nosuch")]))),
+          (showInput featuresOff (Input Nothing (Map.fromList [("type", AttrString "nosuch")]))),
       runTest "the global registry is none, a file at an absolute path, or a URL, as each platform's rules root a path" $
         let file = fmap RegistryFile . hostPathFromBytes
          in assertEqual

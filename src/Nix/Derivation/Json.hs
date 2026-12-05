@@ -32,6 +32,7 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word8)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, platformToText)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), readStructuredAttrs, structuredAttrsKey)
+import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), byteToHex, digestByLength, fileIngestionPrefix)
 import Nix.Json (Json (..))
 import Nix.Refusal (refusalText)
@@ -140,12 +141,14 @@ inputsJson drv =
 -- ---------------------------------------------------------------------------
 
 -- | An output as upstream writes it: its path when it is input-addressed,
--- and its method and hash, the hash in SRI, when it is fixed.
+-- and its method and hash, the hash in SRI, when it is fixed.  The
+-- algorithm is one the derivation's reading accepted, so no experimental
+-- feature decides how it is read here.
 outputJson :: DerivationOutput -> Either Text Json
 outputJson output
   | T.null (doHashAlgo output) = Right (JsonObject (Map.singleton pathMember (JsonString (storePathBasename (doPath output)))))
   | otherwise = do
-      digest <- first refusalText (digestByLength algo (doHash output))
+      digest <- first (refusalText noFeatures) (digestByLength algo (doHash output))
       pure (JsonObject (Map.fromList [(methodMember, JsonString (methodName method)), (hashMember, JsonString (algo <> "-" <> B64.encode digest))]))
   where
     (method, algo) = splitMethod (doHashAlgo output)

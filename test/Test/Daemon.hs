@@ -66,7 +66,7 @@ import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.Daemon.Wire as Wire
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Platform (..), drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Environment (argumentBytes)
-import Nix.ExperimentalFeature (parseFeatures)
+import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), defaultDownloadAttempts)
@@ -2460,10 +2460,10 @@ testDaemonBuilds = do
             pure $ case decodeWhole (textsThenEnd (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
               Right (texts, Right _) -> assertEqual "the lines sent" ["error: " <> BS.intercalate "\n       " (BS.split 10 report)] texts
               other -> Fail ("expected the input's failure sent as an error, got " <> T.pack (show other)),
-        runTest "a connection's log-lines and nix-command give the build configuration what a failed build's report adds of the log" $
-          let built config = (\c -> (bcLogLines c, bcLogCommand c)) (settingsBuildConfig testDefaults config defaultStoreDir)
-           in assertEqual "default" (25, Realise.NixStoreLog) (built defaultNixConfig)
-                `andThen` assertEqual "set" (7, Realise.NixLog) (built defaultNixConfig {ncLogLines = 7, ncExperimentalFeatures = parseFeatures "nix-command"}),
+        runTest "a connection's log-lines and experimental features give the build configuration what a failed build's report adds of the log" $
+          let built config = (\c -> (bcLogLines c, bcExperimentalFeatures c)) (settingsBuildConfig testDefaults config defaultStoreDir)
+           in assertEqual "default" (25, noFeatures) (built defaultNixConfig)
+                `andThen` assertEqual "set" (7, parseFeatures "nix-command") (built defaultNixConfig {ncLogLines = 7, ncExperimentalFeatures = parseFeatures "nix-command"}),
         -- What a builder made and the store refuses is a rejected output,
         -- not the builder's failure.
         runTestM "a builder that ends well and leaves no output is reported as a rejected output" $

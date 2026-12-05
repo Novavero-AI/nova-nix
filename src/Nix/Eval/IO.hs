@@ -112,6 +112,7 @@ import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), addErrorTrace, attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
+import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
@@ -727,8 +728,16 @@ resolveFlakeEntry :: BS.ByteString -> BS.ByteString -> EvalIO BS.ByteString
 resolveFlakeEntry entry ref = do
   flakeRef <- parseFlakeEntry ref
   registries <- flakeRegistries
-  input <- either throwEvalError pure (lookupInRegistries hostPathRules registries (flakeInput flakeRef))
+  ctx <- flakeInputContext
+  input <- either throwEvalError pure (lookupInRegistries ctx registries (flakeInput flakeRef))
   TE.encodeUtf8 <$> fetchFlakeInput entry input
+
+-- | What the session reads an input under: its experimental features, and
+-- the host's rules for what a path is.
+flakeInputContext :: EvalIO InputContext
+flakeInputContext = do
+  st <- EvalIO ask
+  pure (InputContext (epExperimentalFeatures (esPolicy st)) hostPathRules)
 
 -- | The store path of a flake input, fetched as upstream's lazy fetch and
 -- @fetchToStore@ fetch it for the lookup path hook, a failure under a
@@ -748,13 +757,14 @@ resolveFlakeEntry entry ref = do
 -- refused, naming the entry as written and the input.
 fetchFlakeInput :: BS.ByteString -> Input -> EvalIO Text
 fetchFlakeInput entry input = do
-  shown <- either throwEvalError pure (showInput hostPathRules input)
+  ctx <- flakeInputContext
+  shown <- either throwEvalError pure (showInput ctx input)
   let fetching = addErrorTrace ("while fetching the input '" <> shown <> "'")
       name = maybe "source" (fromRight "source") (textAttr "name")
       fetchFailure (FetchFailure traces message) = foldr addErrorTrace (throwEvalError message) traces
       narHashPin declared = do
         text <- either (const (throwEvalError ("input attribute 'narHash' of '" <> shown <> "' is not valid UTF-8"))) pure declared
-        digest <- either (throwEvalError . refusalText) pure (parseNarHash text)
+        digest <- either (throwEvalError . refusalText (icFeatures ctx)) pure (parseNarHash text)
         pure (digest, \got -> "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri digest <> "' but got '" <> sri got <> "'")
   case (inputScheme input, textAttr "path", textAttr "url") of
     (Just SchemePath, Just declared, _) -> fetching $ do
@@ -765,7 +775,7 @@ fetchFlakeInput entry input = do
       -- The narHash is read, as upstream's checkLocks reads it, but not
       -- held to.
       stated <- either throwEvalError pure (fst (runChecked (maybeStrAttr "narHash" (inputAttrs input))))
-      traverse_ (either (throwEvalError . refusalText) pure . parseNarHash . bytesToTextLossy) stated
+      traverse_ (either (throwEvalError . refusalText (icFeatures ctx)) pure . parseNarHash . bytesToTextLossy) stated
       copySource HostSource Fetched path "source" Nothing
     (Just SchemeTarball, _, Just (Right url)) -> fetching $ do
       pin <- traverse narHashPin (textAttr "narHash")
@@ -799,7 +809,7 @@ fetchFlakeInput entry input = do
 flakeRegistries :: EvalIO [[RegistryEntry]]
 flakeRegistries = do
   st <- EvalIO ask
-  let ctx = InputContext (epExperimentalFeatures (esPolicy st)) hostPathRules
+  ctx <- flakeInputContext
   forM (zip [0 :: Int ..] (esFlakeRegistries st)) $ \(place, source) -> do
     known <- EvalIO (liftIO (readIORef (esRegistryEntries st)))
     case Map.lookup place known of
@@ -1049,10 +1059,11 @@ instance MonadEval EvalIO where
   -- not parse is the parser's refusal.
   readStoreDerivation sp = EvalIO $ do
     filePath <- asks ((`storeFilePath` sp) . esStoreDir)
+    features <- asks (epExperimentalFeatures . esPolicy)
     result <- liftIO (try (BS.readFile filePath) :: IO (Either IOException BS.ByteString))
     pure $ case result of
       Left _ -> Nothing
-      Right bytes -> Just (readStoredDerivation sp bytes)
+      Right bytes -> Just (readStoredDerivation features sp bytes)
 
   -- Look up a derivation recorded earlier this session by its .drv path,
   -- reusing the esDrvClosure ATerm map (populated bottom-up by recordDrvAterm).
@@ -1063,7 +1074,7 @@ instance MonadEval EvalIO where
   lookupSessionDrv sp = EvalIO $ do
     ref <- asks esDrvClosure
     closure <- liftIO (readIORef ref)
-    pure (readStoredDerivation sp <$> Map.lookup (canonicalStorePathText sp) closure)
+    pure (readStoredDerivation noFeatures sp <$> Map.lookup (canonicalStorePathText sp) closure)
 
   storeReferences sp = do
     st <- EvalIO ask
@@ -2486,8 +2497,9 @@ allowedEntry dir = do
 -- give it ('importedDerivationValue'), as upstream's @import@ does before
 -- it reads any file: a path that is itself a store path ending in @.drv@
 -- and valid.  'Nothing' for any other path, which is read as a source.  The
--- file is read as any store derivation is ('readStoredDerivation'), so a
--- failure of its format has the path before it and a refusal has not.
+-- file is read as any store derivation is ('readStoredDerivation') under
+-- the session's experimental features, so a failure of its format has the
+-- path before it and a refusal has not.
 importedDerivation :: Text -> EvalIO (Maybe NixValue)
 importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
   Just sp | ".drv" `T.isSuffixOf` path -> do
@@ -2498,7 +2510,7 @@ importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
       else do
         file <- evalStoreTextPath path
         bytes <- sourceIO ReadFile path (BS.readFile file)
-        drv <- either throwEvalError pure (readStoredDerivation sp bytes)
+        drv <- either throwEvalError pure (readStoredDerivation (epExperimentalFeatures (esPolicy st)) sp bytes)
         toDerivation <- importedDrvToDerivation
         Just <$> importedDerivationValue toDerivation path sp drv
   _ -> pure Nothing

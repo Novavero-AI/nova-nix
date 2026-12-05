@@ -105,7 +105,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Nix.Derivation.StructuredAttrs (readStructuredAttrs, structuredAttrsKey)
-import Nix.ExperimentalFeature (caDerivationsFeature, dynamicDerivationsFeature, gitHashingFeature, impureDerivationsFeature)
+import Nix.ExperimentalFeature (FeatureSet, caDerivationsFeature, dynamicDerivationsFeature, gitHashingFeature, impureDerivationsFeature, noFeatures)
 import Nix.Hash (FileIngestionMethod (NarIngestion), digestByLength, fileIngestionPrefix, makeOutputPath, makeTextPath, parseHashAlgo, sha256Digest)
 import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store.Path (StorePath)
@@ -782,13 +782,13 @@ pOutput name = do
 -- the algorithm's size in one of the spellings a hash takes without a
 -- prefix, each refused in the words upstream refuses it with.  With no
 -- algorithm, a hash is a format error, and the output is input-addressed.
--- nova-nix implements none of the experimental features, so each refusal
--- is upstream's with the feature off.  Two things upstream reads are not:
--- an output with no path, which is one whose path is yet to be known, is
--- refused as such, and a fixed output's path is not compared with the path
--- its content address makes, which upstream refuses a derivation for when
--- they differ, since the name that path is made with is not known to a
--- parse of the file alone.
+-- nova-nix implements none of these features, so each is refused as
+-- upstream refuses it with the feature off, and as not implemented when it
+-- is on.  Two things upstream reads are not: an output with no path, which
+-- is one whose path is yet to be known, is refused as such, and a fixed
+-- output's path is not compared with the path its content address makes,
+-- which upstream refuses a derivation for when they differ, since the name
+-- that path is made with is not known to a parse of the file alone.
 outputOf :: Text -> Text -> Text -> Text -> Either ParseFailure DerivationOutput
 outputOf name pathStr algoField hashVal
   | T.null algoField = case (hashVal, T.null pathStr) of
@@ -849,29 +849,32 @@ pInputDrvPath = do
 -- | Parse a full derivation from its ATerm bytes.
 -- Format: @Derive([outputs],[inputDrvs],[inputSrcs],platform,builder,[args],[env])@
 --
--- Total function: returns @Left@ on any malformed input.
+-- Total function: returns @Left@ on any malformed input.  What needs an
+-- experimental feature is refused as with every feature off, which is what
+-- a reader that holds no configuration says ('readStoredDerivation' reads
+-- under one).
 fromATerm :: ByteString -> Either Text Derivation
-fromATerm = Bifunctor.first failureText . parseATerm Nothing
+fromATerm = Bifunctor.first (failureText noFeatures) . parseATerm Nothing
 
 -- | The derivation in the file of a store path, as upstream reads it: a
 -- failure of the ATerm's format is reported with the path before it, an
 -- empty file as that and a hint at the disk, and a derivation refused for
--- any other reason in the words it is refused with, as 'fromATerm'
--- reports it.
-readStoredDerivation :: StorePath -> ByteString -> Either Text Derivation
-readStoredDerivation sp bytes
+-- any other reason in the words it is refused with, as 'fromATerm' reports
+-- it.
+readStoredDerivation :: FeatureSet -> StorePath -> ByteString -> Either Text Derivation
+readStoredDerivation features sp bytes
   | BS.null bytes = Left (atPath "file is empty (possible filesystem corruption)")
   | otherwise = Bifunctor.first storedFailureText (parseATerm (Just derivationName) bytes)
   where
     derivationName = fromMaybe (SP.spName sp) (T.stripSuffix drvExtension (SP.spName sp))
     storedFailureText (FormatFailure err) = atPath err
-    storedFailureText refusal = failureText refusal
+    storedFailureText refusal = failureText features refusal
     atPath err = "error parsing derivation '" <> SP.storePathToText SP.defaultStoreDir sp <> "': " <> err
 
 -- | The words of a failure, with no path.
-failureText :: ParseFailure -> Text
-failureText (FormatFailure err) = err
-failureText (Refused refusal) = refusalText refusal
+failureText :: FeatureSet -> ParseFailure -> Text
+failureText _ (FormatFailure err) = err
+failureText features (Refused refusal) = refusalText features refusal
 
 -- | The parse of a derivation's ATerm, with why it failed.  The derivation's
 -- name is the one the caller knows, if it does.

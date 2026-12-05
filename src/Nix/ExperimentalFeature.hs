@@ -1,13 +1,12 @@
 -- | Upstream's experimental features: the names its
--- @experimental-features@ setting takes (experimental-features.cc at
--- 2.36.0), the set a configuration enables, and the refusal of what needs
--- a feature that is off.
+-- @experimental-features@ setting takes, the set a configuration enables,
+-- and the refusals of what needs a feature: upstream's when it is off, and
+-- nova-nix's own when it is on.
 --
 -- A feature is one upstream knows by name; a name it does not know is
--- dropped from the set with a warning, as upstream's setting parses it
--- (configuration.cc).  nova-nix implements few of them: a feature turned
--- on is held whatever nova-nix does with it, so a check reads the set as
--- upstream's would.
+-- dropped from the set with a warning, as upstream's setting drops it.
+-- nova-nix implements few of them: a feature turned on is held whatever
+-- nova-nix does with it, so a check reads the set as upstream's would.
 module Nix.ExperimentalFeature
   ( -- * Features
     ExperimentalFeature,
@@ -33,6 +32,7 @@ module Nix.ExperimentalFeature
     -- * Refusals
     requireFeature,
     missingFeatureMessage,
+    unimplementedFeatureMessage,
   )
 where
 
@@ -187,3 +187,9 @@ missingFeatureMessage name reason =
     <> "; add '--extra-experimental-features "
     <> name
     <> "' to enable it"
+
+-- | What nova-nix says of a feature that is on and that it does not
+-- implement: upstream would honour the setting, and nova-nix cannot.
+unimplementedFeatureMessage :: ExperimentalFeature -> Text
+unimplementedFeatureMessage feature =
+  "experimental Nix feature '" <> featureName feature <> "' is enabled, but nova-nix does not implement it"

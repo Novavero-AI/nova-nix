@@ -193,7 +193,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64, Word8)
 import Nix.Daemon.Wire (Decoder, getBool, getBytes, getCount, getInt64, getList, getWord32, getWord64, getWord8, malformed, putBool, putBytes, putList, putNum)
-import Nix.ExperimentalFeature (missingFeatureMessage)
+import Nix.ExperimentalFeature (missingFeatureMessage, noFeatures)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, digestByLength, hashAlgoBytes, parseAnyHash, parseHashAlgo)
 import Nix.Json (Json (..), expectJson, jsonText, parseJson, renderJson)
 import Nix.Key (colonBase64Message, parseColonBase64, renderColonBase64)
@@ -528,10 +528,12 @@ narHashFromDigest digest
 narHashDigest :: NarHash -> ByteString
 narHashDigest (NarHash digest) = digest
 
--- | A NAR hash, read as upstream's @Hash::parseAny@ reads it with SHA-256
--- for the algorithm: any spelling of a SHA-256 hash.
+-- | A NAR hash: any spelling of a SHA-256 hash that 'parseAnyHash' reads,
+-- with SHA-256 for the algorithm a spelling does not name.  A wire decoder
+-- holds no configuration, so an algorithm that needs an experimental
+-- feature is refused as it is with every feature off.
 getNarHash :: Decoder NarHash
-getNarHash = getBytes >>= either (malformed . refusalText) (pure . NarHash . snd) . parseAnyHash (Just narHashAlgo) . grammarText
+getNarHash = getBytes >>= either (malformed . refusalText noFeatures) (pure . NarHash . snd) . parseAnyHash (Just narHashAlgo) . grammarText
 
 -- | Write a NAR hash in base16, with no algorithm, as upstream does.
 putNarHash :: NarHash -> Builder
@@ -616,15 +618,16 @@ contentAddressFromParts method algo digest
   | hashAlgoBytes algo == Just (BS.length digest) = Just (ContentAddress method algo digest)
   | otherwise = Nothing
 
--- | A content address from its spelling, as upstream's
--- @ContentAddress::parse@ reads it (content-address.cc at 2.35.4): @text:@
--- or @fixed:@ with @r:@ for a NAR, the algorithm, and the digest in any
--- unprefixed spelling but SRI.  The @git:@ method needs upstream's
--- @git-hashing@ experimental feature, which nova-nix does not have.
+-- | A content address from its spelling: @text:@ or @fixed:@ with @r:@ for
+-- a NAR, the algorithm, and the digest in any unprefixed spelling but SRI.
+-- The @git:@ method needs the @git-hashing@ experimental feature, which
+-- nova-nix does not have.  The reading holds no configuration, so an
+-- algorithm that needs a feature is refused as it is with every feature
+-- off.
 parseContentAddress :: Text -> Either Text ContentAddress
 parseContentAddress spelled = do
   (method, algo, digest) <- contentAddressPrefix spelled
-  ContentAddress method algo <$> Bifunctor.first refusalText (digestByLength algo digest)
+  ContentAddress method algo <$> Bifunctor.first (refusalText noFeatures) (digestByLength algo digest)
 
 -- | The method and the algorithm an upload names for the path it makes
 -- (@text:sha256@, @fixed:r:sha256@), as upstream reads them: the spelling
@@ -634,7 +637,7 @@ parseContentAddress spelled = do
 parseContentAddressMethod :: ByteString -> Either Text (ContentAddressMethod, Text)
 parseContentAddressMethod spelled = do
   (method, algo, _) <- contentAddressPrefix (grammarText spelled <> ":")
-  (method, algo) <$ Bifunctor.first refusalText (parseHashAlgo algo)
+  (method, algo) <$ Bifunctor.first (refusalText noFeatures) (parseHashAlgo algo)
 
 -- | A content address's method and algorithm, and the text after the
 -- algorithm's colon, as upstream reads them, its refusals quoting the
