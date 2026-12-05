@@ -521,6 +521,10 @@ echo
 # Neither evaluator interns these names at startup.
 echo "== the order a builtin interns the names of a set it builds =="
 refusedAtPosition "listToAttrs in list order" '({ }: null) (builtins.listToAttrs [ { name = "zb"; value = 1; } { name = "za"; value = 2; } ])' "from call site"
+# From 2.30.0 every name is read before any element's value.
+if upstreamAtLeast 2.30.0; then
+  refused "listToAttrs reads every name before an element's value" 'builtins.listToAttrs [ { name = "a"; } { name = throw "x"; value = 1; } ]'
+fi
 refusedAtPosition "groupBy in the order its function names the groups" '({ }: null) (builtins.groupBy (x: x) [ "zb" "za" ])' "from call site"
 refusedAtPosition "fromJSON in document order" '({ }: null) (builtins.fromJSON "{\"zb\": 1, \"za\": 2}")' "from call site"
 refusedAtPosition "fromJSON a member's name before the names in its value" '({ }: null) (let j = builtins.fromJSON "{\"zb\": {\"za\": 1}}"; in j // builtins.head (builtins.attrValues j))' "from call site"
