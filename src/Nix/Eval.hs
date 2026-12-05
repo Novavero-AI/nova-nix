@@ -75,14 +75,12 @@ module Nix.Eval
     deferApply,
 
     -- * Fetcher transport validation (pure, exported for tests)
-    FetchGitArgs (..),
     checkGitUrl,
     checkGitRef,
     checkGitRev,
-    gitInputUrl,
 
     -- * What a fetch hands its tool (exported for tests)
-    localFileUrl,
+    gitUrlAttribute,
     gitRemote,
 
     -- * Remembered fetches (pure, exported for tests)
@@ -115,7 +113,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (chr, digitToInt, intToDigit, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isOctDigit, ord, toUpper)
+import Data.Char (chr, digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isOctDigit)
 import Data.Either (partitionEithers)
 import Data.Foldable (toList)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
@@ -132,7 +130,6 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Text.Read as TR
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
@@ -153,7 +150,7 @@ import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), 
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
 import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
 import Nix.Eval.Operator (addToFloat, addToInteger, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, nixEqual, primAdd, primDiv, primMul, primSub)
-import Nix.Eval.Policy (fileUrlPrefix, hostPathRules, isAbsolutePath)
+import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printSymbol, printValue, printValueFrom)
 import Nix.Eval.RealiseContext (PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, printPos)
@@ -247,11 +244,12 @@ import Nix.Expr.Types
     overridesName,
   )
 import Nix.Fetch.Archive (FetchFailure (..))
-import Nix.Fetch.Attrs (AttrValue (..))
-import Nix.Fetch.Input (InputContext (..), TreeRequirement (..), inputFromAttrs, inputToUrlString)
-import Nix.Fetch.Url (Checked, resolvePseudoUrl, runChecked)
+import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeStrAttr, strAttr)
+import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputToUrlString, isRev, matchesRefRegex)
+import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
+import qualified Nix.Fetch.Url as Url
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
-import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, hashAlgoBytes, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, parseNarHash, sha256Digest, unknownHashAlgo)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, hashAlgoBytes, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, sha256Digest, unknownHashAlgo)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Parser (InternedNames (..), ParsedSource)
@@ -3850,7 +3848,7 @@ parseFlakeEntry :: (MonadEval m) => BS.ByteString -> m FlakeRef
 parseFlakeEntry ref = do
   policy <- evalPolicy
   either throwEvalError pure (requireFeature flakesFeature (epExperimentalFeatures policy))
-  flakeRefStep (\ctx -> parseFlakeRef ctx AllowFile ref)
+  inputStep (\ctx -> parseFlakeRef ctx AllowFile ref)
 
 -- | The part of a looked-up name below a search path prefix that names
 -- it, compared byte for byte: upstream's
@@ -3928,7 +3926,7 @@ builtinScopedImport scopeArg pathVal = do
 builtinParseFlakeRef :: (MonadEval m) => NixValue -> m NixValue
 builtinParseFlakeRef val = do
   ref <- addErrorTrace "while evaluating the argument passed to builtins.parseFlakeRef" (structuredStringValue RefuseContext val)
-  attrs <- flakeRefStep (\ctx -> flakeRefAttrs <$> parseFlakeRef ctx RequireTree ref)
+  attrs <- inputStep (\ctx -> flakeRefAttrs <$> parseFlakeRef ctx RequireTree ref)
   valuesSet SetParseFlakeRef (Map.map attrValue attrs)
   where
     attrValue attr = case attr of
@@ -3943,7 +3941,7 @@ builtinParseFlakeRef val = do
 builtinFlakeRefToString :: (MonadEval m) => NixValue -> m NixValue
 builtinFlakeRefToString (VAttrs set) = do
   attrs <- attrSetFoldM collect Map.empty set
-  mkStrBytes <$> flakeRefStep (\ctx -> flakeRefFromAttrs ctx attrs >>= flakeRefToString ctx)
+  mkStrBytes <$> inputStep (\ctx -> flakeRefFromAttrs ctx attrs >>= flakeRefToString ctx)
   where
     collect acc name entry = do
       let attrName = symbolText name
@@ -3959,11 +3957,11 @@ builtinFlakeRefToString (VAttrs set) = do
 builtinFlakeRefToString other =
   addErrorTrace "while evaluating the argument passed to builtins.flakeRefToString" (expectedFailure "a set" other)
 
--- | Run a reading of flake references under the session's experimental
--- features and the host's path rules, giving its warnings as upstream
--- gives them and failing with its refusal.
-flakeRefStep :: (MonadEval m) => (InputContext -> Checked a) -> m a
-flakeRefStep step = do
+-- | Run a reading of fetcher inputs or flake references under the
+-- session's experimental features and the host's path rules, giving its
+-- warnings as upstream gives them and failing with its refusal.
+inputStep :: (MonadEval m) => (InputContext -> Checked a) -> m a
+inputStep step = do
   policy <- evalPolicy
   let (result, warnings) = runChecked (step (InputContext (epExperimentalFeatures policy) hostPathRules))
   mapM_ warnMessage warnings
@@ -4077,7 +4075,7 @@ fetchTarballInput url pin name = do
   policy <- evalPolicy
   let (rendered, warnings) = runChecked (inputFromAttrs (InputContext (epExperimentalFeatures policy) hostPathRules) attrs >>= inputToUrlString hostPathRules [])
       shown = either (const url) bytesToTextLossy rendered
-      inputLine = "while fetching the input '" <> shown <> "'"
+      inputLine = fetchingInput shown
       mismatch expected got =
         "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri expected <> "' but got '" <> sri got <> "'"
   mapM_ warnMessage warnings
@@ -4102,41 +4100,25 @@ fetchTarballInput url pin name = do
 allowedGitSchemes :: [Text]
 allowedGitSchemes = ["http", "https", "ssh", "git", "file"]
 
--- | Validate a fetchGit URL's transport before anything spawns.  git's
--- transport-helper syntax (@\<helper\>::\<address\>@) makes the helper
--- name a command to run as the transport (@ext::@ runs a shell command,
--- @fd::@ reads a descriptor), so evaluating an expression carrying such
--- a URL would execute it.  Accepted: an allowlisted explicit scheme, an
--- scp-like remote, or a local path.  Left carries the eval-error text.
+-- | Validate a git input's URL, as 'Url.fetchGitUrl' and the input make
+-- it, before anything spawns: its scheme must be one of
+-- 'allowedGitSchemes', and but for @file@, whose URL may name a relative
+-- path, @\/\/@ must follow its colon.  git's transport-helper syntax
+-- (@\<helper\>::\<address\>@) makes the helper's name a command git
+-- runs as the transport (@ext::@ runs a shell command), and it parses as
+-- a URL whose scheme is the helper's name, as @http::x@ or
+-- @ext::file:\/\/\/x@ do, so it is refused here, named by what precedes its
+-- address.  Left carries the eval-error text.
 checkGitUrl :: Text -> Either Text Text
 checkGitUrl url
-  | T.null url = Left "builtins.fetchGit: empty url"
-  | not (T.null schemeRest),
-    schemeShaped scheme,
-    T.toLower scheme `elem` allowedGitSchemes =
-      Right url
-  | not (T.null schemeRest) = Left (disallowed scheme)
-  | Just helper <- helperPrefix = Left (disallowed helper)
-  | otherwise = Right url
+  | T.toLower scheme == "file" = Right url
+  | T.toLower scheme `elem` allowedGitSchemes, "//" `T.isPrefixOf` T.drop 1 afterScheme = Right url
+  | otherwise = Left ("builtins.fetchGit: transport '" <> transport <> "' is not allowed in url: " <> url)
   where
-    (scheme, schemeRest) = T.breakOn "://" url
-    -- RFC 3986 scheme shape; anything else before :// is not a scheme.
-    schemeShaped s = case T.uncons s of
-      Just (leading, rest) -> asciiAlpha leading && T.all schemeChar rest
-      Nothing -> False
-    schemeChar c = asciiAlpha c || isDigit c || c == '+' || c == '-' || c == '.'
-    asciiAlpha c = isAsciiLower c || isAsciiUpper c
-    -- <helper>:: counts only when the prefix is shaped like a helper
-    -- name; "[::1]"-style scp hosts contain :: but are not helpers.
-    helperPrefix = case T.breakOn "::" url of
-      (prefix, rest)
-        | not (T.null rest),
-          T.null prefix || T.all helperChar prefix ->
-            Just prefix
-      _ -> Nothing
-    helperChar c = asciiAlpha c || isDigit c || c == '-' || c == '_'
-    disallowed t =
-      "builtins.fetchGit: transport '" <> t <> "' is not allowed in url: " <> url
+    (scheme, afterScheme) = T.breakOn ":" url
+    transport = case T.breakOn "://" url of
+      (beforeAddress, rest) | not (T.null rest) -> beforeAddress
+      _ -> scheme
 
 -- | What @git fetch@ asks for when the caller pinned no @ref@: the
 -- remote's default branch.
@@ -4148,41 +4130,25 @@ defaultFetchRef = "HEAD"
 fetchHeadRef :: Text
 fetchHeadRef = "FETCH_HEAD"
 
--- | Characters upstream's @refRegexS@ allows after the first one.
-gitRefTrailingPunctuation :: [Char]
-gitRefTrailingPunctuation = "_./@+-"
-
 -- | Validate a @ref@ against upstream's @refRegexS@
--- (@[a-zA-Z0-9\@][a-zA-Z0-9_.\/\@+-]*@).  The leading class excludes
--- @-@, and that is the load-bearing part: git parses options after the
--- remote name, so a @ref@ of @--upload-pack=\<cmd\>@ names the command
--- git runs as the transport.  Left carries the eval-error text.
+-- (@[a-zA-Z0-9\@][a-zA-Z0-9_.\/\@+-]*@, 'matchesRefRegex').  The leading
+-- class excludes @-@, and that is the load-bearing part: git parses
+-- options after the remote name, so a @ref@ of @--upload-pack=\<cmd\>@
+-- names the command git runs as the transport.  Left carries the
+-- eval-error text.
 checkGitRef :: Text -> Either Text Text
-checkGitRef ref = case T.uncons ref of
-  Just (leading, rest)
-    | refLeadChar leading,
-      T.all refChar rest ->
-        Right ref
-  _ -> Left ("builtins.fetchGit: ref is not a valid git ref name: " <> ref)
-  where
-    refLeadChar c = asciiAlphaNum c || c == '@'
-    refChar c = asciiAlphaNum c || c `elem` gitRefTrailingPunctuation
-    asciiAlphaNum c = isAsciiLower c || isAsciiUpper c || isDigit c
+checkGitRef ref
+  | matchesRefRegex (TE.encodeUtf8 ref) = Right ref
+  | otherwise = Left ("builtins.fetchGit: ref is not a valid git ref name: " <> ref)
 
--- | Hex characters in a full SHA-1.
-gitRevHexLength :: Int
-gitRevHexLength = 40
-
--- | Validate a @rev@ against upstream's @revRegexS@ (@[0-9a-fA-F]{40}@).
--- Upstream parses it as a SHA-1 @Hash@ before it reaches git, which
--- rejects a tag or an abbreviated prefix as well as a leading @-@: a
--- \"pinned\" fetch that still resolves through git's DWIM rules is not
+-- | Validate a @rev@ against upstream's @revRegexS@ (@[0-9a-fA-F]{40}@,
+-- 'isRev').  Upstream parses it as a SHA-1 @Hash@ before it reaches git,
+-- which rejects a tag or an abbreviated prefix as well as a leading @-@:
+-- a \"pinned\" fetch that still resolves through git's DWIM rules is not
 -- pinned.  Left carries the eval-error text.
 checkGitRev :: Text -> Either Text Text
 checkGitRev rev
-  | T.length rev == gitRevHexLength,
-    T.all isHexDigit rev =
-      Right rev
+  | isRev (TE.encodeUtf8 rev) = Right rev
   | otherwise = Left ("builtins.fetchGit: rev is not a full SHA-1: " <> rev)
 
 -- | @-c@ config pinning the clone to 'allowedGitSchemes': every
@@ -4205,8 +4171,10 @@ gitTransportConfig =
   ]
     ++ concat [["-c", "protocol." <> scheme <> ".allow=always"] | scheme <- allowedGitSchemes]
 
--- | The parsed arguments of a @builtins.fetchGit@ call.  A record
--- rather than positional threading: eight independent knobs invite
+-- | What nova-nix's fetch reads of a git input ('fetchGitArgs'): the
+-- input's URL as @fixGitURL@ makes it, the store name, the ref, the
+-- revision, the three flags and the declared NAR hash in SRI.  A record rather
+-- than positional threading: eight independent knobs invite
 -- transposition, and the names keep every site readable.
 data FetchGitArgs = FetchGitArgs
   { fgaUrl :: !Text,
@@ -4219,83 +4187,158 @@ data FetchGitArgs = FetchGitArgs
     fgaNarHash :: !(Maybe Text)
   }
 
--- | The attributes @builtins.fetchGit@ implements.  Anything outside the
--- set is an error rather than a silent drop - an ignored attribute is
--- exactly how an unhonored pin stays invisible.
+-- | The attributes @builtins.fetchGit@ implements, @__final@ among them,
+-- refused when true as upstream refuses it.  Anything outside the set is
+-- refused rather than dropped, since an ignored attribute is exactly how
+-- an unhonored pin stays invisible.
 fetchGitSupportedAttrs :: [Text]
-fetchGitSupportedAttrs = ["url", "name", "ref", "rev", "submodules", "shallow", "allRefs", "narHash"]
-
--- | The attributes upstream's git scheme takes (@GitInputScheme::allowedAttrs@
--- in git.cc at 2.36.0); a name outside them is refused in upstream's words.
-gitSchemeAttrs :: [Text]
-gitSchemeAttrs =
-  [ "url",
-    "ref",
-    "rev",
-    "shallow",
-    "submodules",
-    "lfs",
-    "exportIgnore",
-    "lastModified",
-    "revCount",
-    "narHash",
-    "allRefs",
-    "name",
-    "dirtyRev",
-    "dirtyShortRev",
-    "verifyCommit",
-    "keytype",
-    "publicKey",
-    "publicKeys"
-  ]
+fetchGitSupportedAttrs = ["url", "name", "ref", "rev", "submodules", "shallow", "allRefs", "narHash", "__final"]
 
 -- | A set is read for its attributes, and any other argument is the URL,
--- coerced as upstream's @fetchTree@ coerces it (fetchTree.cc): without a
--- copy, so a path names the repository where it is.
+-- coerced as upstream's @fetchTree@ coerces it (fetchTree.cc at 2.36.0):
+-- without a copy, so a path names the repository where it is, and under
+-- upstream's line of context.  Either way the input is read from what is
+-- collected ('fetchGitInput').
 builtinFetchGit :: (MonadEval m) => NixValue -> m NixValue
 builtinFetchGit (VAttrs attrs) = fetchGitAttrs attrs
 builtinFetchGit other = do
-  (rawUrl, _) <- coerceToString False force applyValue coercePathVerbatim other
-  url <- decodedText "builtins.fetchGit" rawUrl
-  fetchGit
-    FetchGitArgs
-      { fgaUrl = url,
-        fgaName = "source",
-        fgaRef = Nothing,
-        fgaRev = Nothing,
-        fgaSubmodules = False,
-        fgaShallow = False,
-        fgaAllRefs = False,
-        fgaNarHash = Nothing
-      }
+  (url, _) <- addErrorTrace "while evaluating the first argument passed to 'fetchGit'" (coerceToString False force applyValue coercePathVerbatim other)
+  gitUrl <- gitUrlAttribute hostPathRules url
+  fetchGitInput (Map.singleton "url" (AttrString gitUrl))
 
 -- | @builtins.fetchGit@ given a set of attributes, read as upstream's
 -- @fetchTree@ reads one (fetchTree.cc at 2.36.0): a @type@ is refused,
--- each value is forced in symbol order and must be a string, a path, a
--- Boolean or an integer that is not negative, and then the first name, by
--- name, that the git scheme does not take is refused (@Input::fromAttrs@
--- in fetchers.cc), which passes over @__final@ as it does @type@.  A name the scheme takes that nova-nix does not
--- implement is refused after that, in nova-nix's words.
+-- and each value is collected in symbol order into the input's
+-- attributes ('collectFetchGitArgument').
 fetchGitAttrs :: (MonadEval m) => AttrSet -> m NixValue
 fetchGitAttrs attrs = do
   typed <- isJust <$> attrSetLookup "type" attrs
   when typed (throwEvalError "unexpected argument 'type'")
-  names <- sort <$> attrSetFoldM (\acc name entry -> (symbolText name : acc) <$ checkFetchArgument (symbolText name) (entryThunk entry)) [] attrs
-  case filter (\name -> name /= "__final" && name `notElem` gitSchemeAttrs) names of
-    unknown : _ -> throwEvalError ("input attribute '" <> unknown <> "' not supported by scheme 'git'")
-    [] -> pure ()
-  case filter (`notElem` fetchGitSupportedAttrs) names of
+  attrSetFoldM collectFetchGitArgument Map.empty attrs >>= fetchGitInput
+
+-- | One argument of @fetchGit@, collected into the input's attributes as
+-- upstream's @fetchTree@ collects each (fetchTree.cc at 2.36.0): forced;
+-- a string or a path as its text, without a copy, the URL as
+-- 'gitUrlAttribute' makes it; a Boolean; an integer that is not negative;
+-- and @publicKeys@, which takes any value JSON can hold, as its JSON,
+-- only under the @verified-fetches@ feature.
+collectFetchGitArgument :: (MonadEval m) => Attrs -> Symbol -> AttrEntry -> m Attrs
+collectFetchGitArgument collected symbol entry = do
+  value <- force (entryThunk entry)
+  attr <- case value of
+    VStr {} -> textual value
+    VPath {} -> textual value
+    VBool b -> pure (AttrBool b)
+    VInt n
+      | n < 0 -> throwEvalError ("negative value given for 'fetchGit' argument '" <> name <> "': " <> T.pack (show n))
+      | otherwise -> pure (AttrInt (fromIntegral n))
+    other
+      | name == "publicKeys" -> do
+          policy <- evalPolicy
+          either throwEvalError pure (requireFeature verifiedFetchesFeature (epExperimentalFeatures policy))
+          AttrString . renderJson . fst <$> valueToJSON other
+      | otherwise -> throwEvalError ("argument '" <> name <> "' to 'fetchGit' is " <> typeName other <> " while a string, Boolean or integer is expected")
+  pure (Map.insert name attr collected)
+  where
+    name = symbolText symbol
+    textual value = do
+      (text, _) <- coerceToString False force applyValue coercePathVerbatim value
+      AttrString <$> if name == "url" then gitUrlAttribute hostPathRules text else pure text
+
+-- | The @url@ attribute @fetchTree@ collects for @fetchGit@ from a URL or
+-- a path under the path rules given (fetchTree.cc): the URL @fixGitURL@
+-- makes, as @builtins.fetchGit@ reads it ('Url.fetchGitUrl').  A rooted
+-- path with no drive is first named on the drive the evaluator reads it
+-- on ('qualifyPath'), as a path is wherever it reaches the file system.
+gitUrlAttribute :: (MonadEval m) => PathRules -> BS.ByteString -> m BS.ByteString
+gitUrlAttribute rules url = do
+  qualified <- qualifyPath =<< decodedText "builtins.fetchGit" url
+  inputStep (const (renderUrl <$> Url.fetchGitUrl rules (TE.encodeUtf8 qualified)))
+
+-- | @builtins.fetchGit@ once its argument is collected into attributes
+-- (fetchTree.cc): @exportIgnore@ set as @fetchGit@ sets it
+-- ('withExportIgnore'), and the input read from them as the git scheme
+-- reads one ('inputFromAttrs') and fetched ('fetchGit').
+fetchGitInput :: (MonadEval m) => Attrs -> m NixValue
+fetchGitInput given = do
+  input <- inputStep (\ctx -> withExportIgnore given >>= inputFromAttrs ctx . Map.insert "type" (AttrString "git"))
+  fetchGit (Map.keys given) input
+
+-- | @fetchGit@'s own default (fetchTree.cc): @exportIgnore@ on, unless
+-- it is given or submodules are asked for.
+withExportIgnore :: Attrs -> Checked Attrs
+withExportIgnore attrs
+  | Map.member "exportIgnore" attrs = pure attrs
+  | otherwise = do
+      submodules <- maybeBoolAttr "submodules" attrs
+      pure (if submodules == Just True then attrs else Map.insert "exportIgnore" (AttrBool True) attrs)
+
+-- | A git input fetched as upstream's @fetchTree@ fetches one
+-- (fetchTree.cc at 2.36.0), named by its URL ('inputUrlText'): in pure
+-- mode one with no revision is refused, the URL passes the URI gate, and
+-- one that says it is final is refused ('refuseFinalInput').  Then the
+-- fetch starts: a name the call gave that nova-nix does not implement is
+-- refused, the NAR hash is read under upstream's line naming the input
+-- (@Input::getAccessor@ in fetchers.cc), the rest of what the fetch reads
+-- after it ('fetchGitArgs'), and the revision is fetched
+-- ('fetchGitRevision').
+fetchGit :: (MonadEval m) => [Text] -> Input -> m NixValue
+fetchGit given input = do
+  policy <- evalPolicy
+  when (epPureEval policy) $ do
+    rev <- inputAttr (maybeStrAttr "rev") input
+    when (isNothing rev) $ do
+      shown <- inputUrlText input
+      throwEvalError ("in pure evaluation mode, 'fetchGit' will not fetch unlocked input '" <> shown <> "'")
+  checkUri =<< inputUrlText input
+  inputStep (\ctx -> refuseFinalInput (icPathRules ctx) input)
+  case filter (`notElem` fetchGitSupportedAttrs) given of
     unimplemented : _ -> throwEvalError ("builtins.fetchGit: nova-nix does not implement the git attribute '" <> unimplemented <> "'")
     [] -> pure ()
-  url <- forceAttrStr "builtins.fetchGit" "url" attrs
-  name <- fromMaybe "source" <$> forceOptionalAttrStr attrs "name"
-  ref <- forceOptionalAttrStr attrs "ref"
-  rev <- forceOptionalAttrStr attrs "rev"
-  submodules <- forceOptionalAttrBool "builtins.fetchGit" attrs "submodules" False
-  shallow <- forceOptionalAttrBool "builtins.fetchGit" attrs "shallow" False
-  allRefs <- forceOptionalAttrBool "builtins.fetchGit" attrs "allRefs" False
-  narHash <- forceOptionalAttrStr attrs "narHash"
-  fetchGit
+  shown <- inputUrlText input
+  narHash <- addErrorTrace (fetchingInput shown) (inputAttr inputNarHash input >>= traverse (decodedText "builtins.fetchGit"))
+  fetchGitArgs narHash input >>= fetchGitRevision shown
+
+-- | What an input's attributes give under a reader of them.
+inputAttr :: (MonadEval m) => (Attrs -> Checked a) -> Input -> m a
+inputAttr reader input = inputStep (const (reader (inputAttrs input)))
+
+-- | An input's URL, as upstream's @Input::to_string@ names the input.
+inputUrlText :: (MonadEval m) => Input -> m Text
+inputUrlText input = inputStep (\ctx -> bytesToTextLossy <$> inputToUrlString (icPathRules ctx) [] input)
+
+-- | Upstream's line of context for what fails as an input is fetched
+-- (@Input::getAccessor@ in fetchers.cc), naming it by its URL.
+fetchingInput :: Text -> Text
+fetchingInput shown = "while fetching the input '" <> shown <> "'"
+
+-- | Upstream's refusal of an input that says it is final, which only its
+-- internal @fetchFinalTree@ fetches (fetchTree.cc): one whose @__final@
+-- is true, named by its URL.  A @__final@ that is not a Boolean is
+-- refused as the input's attributes refuse one.
+refuseFinalInput :: PathRules -> Input -> Checked ()
+refuseFinalInput rules input = do
+  final <- maybeBoolAttr "__final" (inputAttrs input)
+  when (final == Just True) $ do
+    url <- inputToUrlString rules [] input
+    refuse ("input '" <> bytesToTextLossy url <> "' is not allowed to use the '__final' attribute")
+
+-- | What nova-nix's fetch reads of a git input's attributes once the
+-- fetch starts, where upstream's git scheme reads them as it fetches,
+-- the declared NAR hash, in SRI, given.
+fetchGitArgs :: (MonadEval m) => Maybe Text -> Input -> m FetchGitArgs
+fetchGitArgs narHash input = do
+  url <- text =<< attr (strAttr "url")
+  -- The name, which the cache is keyed by, and the NAR hash are read
+  -- before the clone, where 2.36.0 reads them after it: when the clone
+  -- itself would fail, a refusal of either comes here instead.
+  name <- maybe (pure "source") text =<< attr (maybeStrAttr "name")
+  ref <- traverse text =<< attr (maybeStrAttr "ref")
+  rev <- traverse text =<< attr (maybeStrAttr "rev")
+  submodules <- fromMaybe False <$> attr (maybeBoolAttr "submodules")
+  shallow <- fromMaybe False <$> attr (maybeBoolAttr "shallow")
+  allRefs <- fromMaybe False <$> attr (maybeBoolAttr "allRefs")
+  pure
     FetchGitArgs
       { fgaUrl = url,
         fgaName = name,
@@ -4306,204 +4349,54 @@ fetchGitAttrs attrs = do
         fgaAllRefs = allRefs,
         fgaNarHash = narHash
       }
-
--- | One argument of @fetchGit@, forced as upstream's @fetchTree@ forces
--- each: a string, a path, a Boolean or an integer that is not negative,
--- and @publicKeys@, which takes any value JSON can hold, only under the
--- @verified-fetches@ feature.
-checkFetchArgument :: (MonadEval m) => Text -> Thunk -> m ()
-checkFetchArgument name thunk =
-  force thunk >>= \case
-    VStr {} -> pure ()
-    VPath {} -> pure ()
-    VBool {} -> pure ()
-    VInt n
-      | n < 0 -> throwEvalError ("negative value given for 'fetchGit' argument '" <> name <> "': " <> T.pack (show n))
-      | otherwise -> pure ()
-    other
-      | name == "publicKeys" -> do
-          policy <- evalPolicy
-          either throwEvalError pure (requireFeature verifiedFetchesFeature (epExperimentalFeatures policy))
-          void (valueToJSON other)
-      | otherwise -> throwEvalError ("argument '" <> name <> "' to 'fetchGit' is " <> typeName other <> " while a string, Boolean or integer is expected")
-
--- | Fetch one revision into the store; returns upstream's @fetchGit@
--- attrset (@outPath@, @rev@, @shortRev@, @revCount@, @submodules@,
--- @lastModified@, @lastModifiedDate@, @narHash@).  @ref@ and @rev@ are
--- validated to upstream's shapes before they reach git (see
--- 'checkGitRef' and 'checkGitRev'); neither may lead with @-@.
-fetchGit :: (MonadEval m) => FetchGitArgs -> m NixValue
-fetchGit args =
-  case (,,) <$> checkGitUrl (fgaUrl args) <*> traverse checkGitRef (fgaRef args) <*> traverse checkGitRev (fgaRev args) of
-    Left err -> throwEvalError err
-    Right (url, checkedRef, checkedRev) -> do
-      let name = fgaName args
-          submodules = fgaSubmodules args
-          shallow = fgaShallow args
-          inputUrl = gitInputUrl args {fgaUrl = url, fgaRef = checkedRef, fgaRev = checkedRev}
-      -- Upstream's order (fetchTree.cc): the pure-mode lock check, then
-      -- the URI gate, before anything is fetched or remembered.  A rev
-      -- is what locks a git input at 2.24.9 (GitInputScheme::isLocked).
-      policy <- evalPolicy
-      when (epPureEval policy && isNothing checkedRev) $
-        throwEvalError ("in pure evaluation mode, 'fetchGit' will not fetch unlocked input '" <> inputUrl <> "'")
-      checkUri inputUrl
-      -- A declared narHash is parsed before anything is fetched, as
-      -- Input::fetchToStore reads it first (fetchers.cc at 2.24.9).
-      declaredNarHash <- traverse (either throwEvalError pure . parseNarHash) (fgaNarHash args)
-      -- Only a pinned rev is cached: a bare ref means "whatever this branch
-      -- points at now", which a note taken earlier cannot answer.
-      cached <- case checkedRev of
-        Nothing -> pure Nothing
-        Just rev -> do
-          entry <- lookupFetchCache (fetchCacheKey url name rev submodules shallow)
-          case entry >>= decodeFetchCache of
-            Nothing -> pure Nothing
-            Just fields -> do
-              -- The note is only good while the tree it names is still
-              -- there, and a hit has to re-record the write the fetch it
-              -- stands in for would have recorded: on disk and registered
-              -- are different facts, and a derivation naming an
-              -- unregistered outPath fails to build.
-              adopted <- adoptStorePath (fcStorePath fields)
-              pure (if adopted then Just fields else Nothing)
-      fields <- case cached of
-        Just hit -> pure hit
-        Nothing -> fetchGitUncached args {fgaUrl = url} checkedRef checkedRev
-      -- A declared narHash pins the tree; a mismatch is an error on the
-      -- hit and fresh paths alike, never a silent recompute.  The hashes
-      -- are compared, not their spellings, as checkLocks compares them
-      -- (fetchers.cc), and the pin is reported in SRI.  Upstream's
-      -- orientation: "expected" is what the fetch produced, "got" is the
-      -- declared pin (observed from nix-instantiate 2.33.2).
-      case declaredNarHash of
-        Nothing -> pure ()
-        Just declared ->
-          unless (base64ToBytes (fcNarHash fields) == Just declared) $
-            throwEvalError
-              ("builtins.fetchGit: NAR hash mismatch in '" <> url <> "', expected 'sha256-" <> fcNarHash fields <> "' but got 'sha256-" <> bytesToBase64 declared <> "'")
-      fetchGitResult submodules fields
-
--- | The URL upstream renders a @fetchGit@ input as
--- (@fetchers::Input::toURLString@ at 2.24.9): the url after @fixGitURL@
--- (an scp-like @user\@host:path@ becomes @ssh://user\@host/path@, a bare
--- path becomes @file://@ plus the path), its scheme prefixed @git+@ unless
--- it is @git@ already, and the query carrying the input's attributes in
--- key order as @ParsedURL::to_string@ sorts them: @exportIgnore=1@ (which
--- @fetchGit@ sets unless submodules are on), @ref@, @rev@, @shallow=1@,
--- @submodules=1@.  This is the string @checkURI@ matches @allowed-uris@
--- against and the one the pure-mode refusal names, so an operator's
--- prefix has to be written for this form (@git+https://...@), as it does
--- upstream.
-gitInputUrl :: FetchGitArgs -> Text
-gitInputUrl args =
-  let fixed = fixGitUrl (fgaUrl args)
-      (scheme, afterScheme) = T.breakOn ":" fixed
-      (authority, afterAuthority) = case T.stripPrefix "://" afterScheme of
-        Just rest -> let (host, more) = T.break (\c -> c == '/' || c == '?' || c == '#') rest in (Just host, more)
-        Nothing -> (Nothing, T.drop 1 afterScheme)
-      (pathPart, afterPath) = T.break (\c -> c == '?' || c == '#') afterAuthority
-      (queryPart, fragmentPart) = case T.uncons afterPath of
-        Just ('?', rest) -> T.break (== '#') rest
-        _ -> ("", afterPath)
-      urlQuery = Map.fromList (map queryPair (filter (not . T.null) (T.splitOn "&" queryPart)))
-      queryPair pair =
-        let (k, v) = T.breakOn "=" pair
-         in (percentDecode k, percentDecode (T.drop 1 v))
-      pins =
-        catMaybes
-          [ ("rev",) . T.toLower <$> fgaRev args,
-            ("ref",) <$> fgaRef args,
-            ("shallow", "1") <$ guardFlag (fgaShallow args),
-            ("submodules", "1") <$ guardFlag (fgaSubmodules args),
-            ("exportIgnore", "1") <$ guardFlag (not (fgaSubmodules args))
-          ]
-      query = Map.union (Map.fromList pins) urlQuery
-      renderedScheme = if scheme == gitScheme then scheme else "git+" <> scheme
-      renderedQuery
-        | Map.null query = ""
-        | otherwise = "?" <> T.intercalate "&" [percentEncode queryKeep k <> "=" <> percentEncode queryKeep v | (k, v) <- Map.toAscList query]
-      renderedFragment = case T.stripPrefix "#" fragmentPart of
-        Just fragment | not (T.null fragment) -> "#" <> percentEncode "" (percentDecode fragment)
-        _ -> ""
-   in renderedScheme
-        <> ":"
-        <> maybe "" ("//" <>) authority
-        <> percentEncode pathKeep (percentDecode pathPart)
-        <> renderedQuery
-        <> renderedFragment
   where
-    guardFlag flag = if flag then Just () else Nothing
+    attr reader = inputAttr reader input
+    text = decodedText "builtins.fetchGit"
 
--- | The one scheme upstream leaves without a @git+@ prefix.
-gitScheme :: Text
-gitScheme = "git"
-
--- | Characters @ParsedURL::to_string@ leaves unencoded in a path and in a
--- query (@allowedInPath@ and @allowedInQuery@ in url.cc).
-pathKeep, queryKeep :: Text
-pathKeep = ":@/"
-queryKeep = ":@/?"
-
--- | Upstream @fixGitURL@ (url.cc at 2.24.9): an scp-like remote not
--- starting with @/@ (@([^\/]*)\@(.*):(.*)@, the first group as long as a
--- match allows, the second greedy) is rewritten to @ssh://@; a @file:@ URL
--- and anything with @://@ pass through; a bare path becomes a @file://@
--- URL.
-fixGitUrl :: Text -> Text
-fixGitUrl url
-  | not (T.isPrefixOf "/" url),
-    Just (user, hostAndPath) <- scpSplit url =
-      let (host, path) = T.breakOnEnd ":" hostAndPath
-       in "ssh://" <> user <> "@" <> T.dropEnd 1 host <> "/" <> path
-  | T.isPrefixOf "file:" url = url
-  | not (T.isInfixOf "://" url) = "file://" <> url
-  | otherwise = url
-  where
-    -- The longest slash-free prefix ending at an '@' whose remainder still
-    -- carries a ':' is what the regex's backtracking selects.
-    scpSplit u =
-      let slashFree = T.takeWhile (/= '/') u
-          candidates = [i | (i, c) <- zip [0 ..] (T.unpack slashFree), c == '@']
-          viable i = T.any (== ':') (T.drop (i + 1) u)
-       in case reverse (filter viable candidates) of
-            (i : _) -> Just (T.take i u, T.drop (i + 1) u)
-            [] -> Nothing
-
--- | @percentEncode@ from url.cc: unreserved characters and the kept set
--- pass, every other byte of the UTF-8 form becomes @%XX@.
-percentEncode :: Text -> Text -> Text
-percentEncode keep = T.concat . map encodeByte . BS.unpack . TE.encodeUtf8
-  where
-    encodeByte byte
-      | unreserved byte || T.any (== chr (fromIntegral byte)) keep = T.singleton (chr (fromIntegral byte))
-      | otherwise = T.pack ('%' : hexPair byte)
-    unreserved byte =
-      let c = chr (fromIntegral byte)
-       in isAsciiLower c || isAsciiUpper c || isDigit c || c `elem` unreservedPunctuation
-    hexPair byte = map (toUpper . intToDigit) [fromIntegral byte `div` hexBase, fromIntegral byte `mod` hexBase]
-
--- | The unreserved punctuation of RFC 3986, kept as is.
-unreservedPunctuation :: [Char]
-unreservedPunctuation = "-._~"
-
-hexBase :: Int
-hexBase = 16
-
--- | @percentDecode@ from url.cc, over the UTF-8 bytes.  A malformed escape
--- is kept literally; upstream throws BadURL there, which this renderer
--- has no reason to reproduce for an error message's sake.
-percentDecode :: Text -> Text
-percentDecode = TE.decodeUtf8With lenientDecode . BS.pack . go . BS.unpack . TE.encodeUtf8
-  where
-    go (percent : hi : lo : rest)
-      | percent == percentByte,
-        isHexDigit (chr (fromIntegral hi)),
-        isHexDigit (chr (fromIntegral lo)) =
-          fromIntegral (digitToInt (chr (fromIntegral hi)) * hexBase + digitToInt (chr (fromIntegral lo))) : go rest
-    go (byte : rest) = byte : go rest
-    go [] = []
-    percentByte = fromIntegral (ord '%')
+-- | Fetch one revision of the input named first into the store; returns
+-- upstream's @fetchGit@ attrset (@outPath@, @rev@, @shortRev@,
+-- @revCount@, @submodules@, @lastModified@, @lastModifiedDate@,
+-- @narHash@).  The URL's transport, @ref@ and @rev@ are validated before
+-- they reach git (see 'checkGitUrl', 'checkGitRef' and 'checkGitRev');
+-- neither of the last two may lead with @-@.  What fails as the tree is
+-- fetched does so under upstream's line naming the input
+-- ('fetchingInput').
+fetchGitRevision :: (MonadEval m) => Text -> FetchGitArgs -> m NixValue
+fetchGitRevision shown args = do
+  fields <- addErrorTrace (fetchingInput shown) $
+    case (,,) <$> checkGitUrl (fgaUrl args) <*> traverse checkGitRef (fgaRef args) <*> traverse checkGitRev (fgaRev args) of
+      Left err -> throwEvalError err
+      Right (url, checkedRef, checkedRev) -> do
+        -- Only a pinned rev is cached: a bare ref means "whatever this
+        -- branch points at now", which a note taken earlier cannot
+        -- answer.
+        cached <- case checkedRev of
+          Nothing -> pure Nothing
+          Just rev -> do
+            entry <- lookupFetchCache (fetchCacheKey url (fgaName args) rev (fgaSubmodules args) (fgaShallow args))
+            case entry >>= decodeFetchCache of
+              Nothing -> pure Nothing
+              Just fields -> do
+                -- The note is only good while the tree it names is still
+                -- there, and a hit has to re-record the write the fetch
+                -- it stands in for would have recorded: on disk and
+                -- registered are different facts, and a derivation naming
+                -- an unregistered outPath fails to build.
+                adopted <- adoptStorePath (fcStorePath fields)
+                pure (if adopted then Just fields else Nothing)
+        case cached of
+          Just hit -> pure hit
+          Nothing -> fetchGitUncached args {fgaUrl = url} checkedRef checkedRev
+  -- A declared narHash pins the tree; a mismatch is an error on the hit
+  -- and fresh paths alike, never a silent recompute.  The two are
+  -- compared in SRI, which spells one hash one way, and refused under no
+  -- line, as @checkLocks@ in fetchers.cc at 2.36.0 refuses them: "expected"
+  -- is what the fetch produced and "got" the declared pin.
+  forM_ (fgaNarHash args) $ \declared ->
+    let produced = "sha256-" <> fcNarHash fields
+     in unless (produced == declared) $
+          throwEvalError ("NAR hash mismatch in input '" <> shown <> "', expected '" <> produced <> "' but got '" <> declared <> "'")
+  fetchGitResult (fgaSubmodules args) fields
 
 -- | The fetch-everything refspec @allRefs@ selects, upstream's exact
 -- spelling: every remote ref lands under the same local name, so a
@@ -4561,7 +4454,7 @@ fetchGitInClone args checkedRef checkedRev cloneDir = do
         (Just pinned, _, _) -> pinned
         (Nothing, True, Just ref) -> ref
         _ -> fetchHeadRef
-  remote <- gitRemote url
+  remote <- gitRemote hostPathRules url
   _ <- git ["init", "--quiet", "."]
   _ <- git ["remote", "add", "origin", "--", remote]
   -- @--@ before the remote: git keeps parsing options after it, so
@@ -4598,7 +4491,7 @@ fetchGitInClone args checkedRef checkedRev cloneDir = do
             fcLastModified = lastModified,
             fcNarHash = bytesToBase64 narHash
           }
-  -- Remembered only for a pinned revision; see fetchGit.  @allRefs@ is
+  -- Remembered only for a pinned revision; see fetchGitRevision.  @allRefs@ is
   -- deliberately not in the key: it changes only whether a fetch can
   -- succeed, never what a given revision's entry holds.
   case checkedRev of
@@ -4657,8 +4550,10 @@ fetchGitResult submodules fields =
 
 -- | What a remembered fetch is filed under.  Everything that decides what
 -- comes back is in the key, so a hit cannot describe a different fetch: the
--- URL, the store name, the revision, whether submodules were taken, and
--- whether the clone was shallow.
+-- URL, as @fixGitURL@ makes it, so every spelling of one repository shares
+-- its entries, as upstream's Git cache is keyed by the location derived
+-- from that URL (git.cc); the store name; the revision; whether submodules
+-- were taken; and whether the clone was shallow.
 --
 -- @shallow@ is in the key even though it cannot change the tree, because it
 -- decides @revCount@: a shallow fetch reports 0 where a full clone of the
@@ -4737,15 +4632,27 @@ gitRun ctx cloneDir args = do
     then pure (T.strip out)
     else throwEvalError (ctx <> ": git " <> T.unwords args <> " failed: " <> err)
 
--- | The remote git is handed for a fetch's url: a local path, bare or as
--- a file URL, named on the drive the evaluator reads it on, where git,
--- run in the scratch clone, would read it on that directory's drive.  A
--- url with any other scheme, or an scp-like remote, is handed over as
--- given.
-gitRemote :: (MonadEval m) => Text -> m Text
-gitRemote url
-  | T.isInfixOf "://" url = localFileUrl url
-  | otherwise = qualifyPath url
+-- | The remote git is handed for a git input's URL under the path rules
+-- given, as upstream's git scheme hands git one (@getRepoInfo@ in
+-- git.cc): a @file@ URL's path ('Url.gitUrlPath'), made absolute against
+-- the current directory with upstream's warning when it is relative, and
+-- named on the drive the evaluator reads it on ('qualifyPath'), where
+-- git, run in the scratch clone, would read it on that directory's drive;
+-- and any other URL as it is.
+gitRemote :: (MonadEval m) => PathRules -> Text -> m Text
+gitRemote rules url = do
+  parsed <- inputStep (const (Url.parseUrl Url.Strict (TE.encodeUtf8 url)))
+  if Url.urlScheme parsed /= "file"
+    then pure url
+    else do
+      path <- decodedText "builtins.fetchGit" =<< inputStep (const (Url.gitUrlPath rules (Url.urlPath parsed)))
+      absolute <-
+        if "/" `T.isPrefixOf` path || Url.isAbsoluteHostPath rules (TE.encodeUtf8 path)
+          then pure path
+          else do
+            warnMessage ("Fetching Git repository '" <> url <> "', which uses a path relative to the current directory. This is not supported and will stop working in a future release. See https://github.com/NixOS/nix/issues/12281 for details.")
+            (<> ("/" <> path)) <$> currentDirectory
+      qualifyPath absolute
 
 -- | Strip every @.git@ entry (clone's own, and each submodule's) before the
 -- tree is copied to the store.  Walked directly, not shelled out to
@@ -4809,16 +4716,6 @@ heldPinnedPath name method (Just pin) = do
   held <- pinnedFetchHeld sp
   pure (if held then Just (storePathToText defaultStoreDir sp) else Nothing)
 
--- | The URL @builtins.fetchGit@ hands git: a @file://@ URL's path named on
--- the drive the evaluator reads it on ('qualifyPath'), so git reads the
--- repository 'checkUri' checked rather than one on its own current drive.  A
--- drive it gains is spelled @file://C:/...@, the form 'checkUri' reads as
--- that drive's path.  Any other URL is handed over as given.
-localFileUrl :: (MonadEval m) => Text -> m Text
-localFileUrl url = case T.stripPrefix fileUrlPrefix url of
-  Just path -> (fileUrlPrefix <>) <$> qualifyPath path
-  Nothing -> pure url
-
 -- | Upstream's pure-mode rule for @fetchurl@ and @fetchTarball@
 -- (fetchTree.cc): without a @sha256@ the fetch is refused, since its
 -- result would be whatever the network answers today.
@@ -4857,52 +4754,6 @@ fetchHashMismatch url expected got =
 -- zero, with upstream's warning.
 decodeSha256Pin :: (MonadEval m) => Text -> m BS.ByteString
 decodeSha256Pin s = snd <$> newHashAllowEmpty (Just "sha256") s
-
--- | Force a required string attribute from an attrset, using full Nix string
--- coercion (VStr, VPath, VInt, VBool, VAttrs via __toString/outPath).
--- A coercion failure (or a throwing attr value) propagates with its own
--- message, as upstream's does.
--- The Text result decodes strictly: callers use it as a name, URL, or
--- platform string, none of which may carry invalid UTF-8 here.
-forceAttrStr :: (MonadEval m) => Text -> Text -> AttrSet -> m Text
-forceAttrStr builtin key attrs = do
-  bytes <- forceAttrBytes builtin key attrs
-  decodedText builtin bytes
-
--- | Like 'forceAttrStr' but returns the coerced RAW BYTES.
-forceAttrBytes :: (MonadEval m) => Text -> Text -> AttrSet -> m BS.ByteString
-forceAttrBytes builtin key attrs =
-  attrSetLookup key attrs >>= \case
-    Nothing -> throwEvalError (builtin <> ": missing required attribute '" <> key <> "'")
-    Just thunk -> do
-      val <- force thunk
-      (s, _ctx) <- coerceToString True force applyValue coercePathVerbatim val
-      pure s
-
--- | Force an optional string attribute via full Nix coercion.  A present
--- but uncoercible (or throwing) value is an error, not 'Nothing'.
-forceOptionalAttrStr :: (MonadEval m) => AttrSet -> Text -> m (Maybe Text)
-forceOptionalAttrStr attrs key = attrSetLookup key attrs >>= traverse forceAttrValueStr
-
--- | An attribute's value forced and coerced to a string, as
--- 'forceOptionalAttrStr' reads one it finds.
-forceAttrValueStr :: (MonadEval m) => Thunk -> m Text
-forceAttrValueStr thunk = do
-  val <- force thunk
-  (s, _ctx) <- coerceToString True force applyValue coercePathVerbatim val
-  decodedText "string attribute" s
-
--- | Force an optional boolean attribute; present but non-boolean is an error,
--- not a silent coercion.
-forceOptionalAttrBool :: (MonadEval m) => Text -> AttrSet -> Text -> Bool -> m Bool
-forceOptionalAttrBool builtin attrs key def =
-  attrSetLookup key attrs >>= \case
-    Nothing -> pure def
-    Just thunk -> do
-      val <- force thunk
-      case val of
-        VBool b -> pure b
-        other -> throwEvalError (builtin <> ": attribute '" <> key <> "' should be a bool, but is " <> typeName other)
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - derivation construction

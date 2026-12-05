@@ -1092,6 +1092,8 @@ instance MonadEval EvalIO where
 
   getCurrentTime = EvalIO (asks esTimestamp)
 
+  currentDirectory = EvalIO (liftIO (canonPathValue . T.pack <$> Dir.getCurrentDirectory))
+
   writeToStore name contents refs = do
     -- Upstream's text-path scheme via makeTextPath - the same scheme .drv
     -- paths use, so it is parity-validated: type @text:<refs>@, flat

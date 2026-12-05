@@ -191,7 +191,7 @@ import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), FetchGitArgs (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitInputUrl, gitRemote, listedBuiltins, localFileUrl, mkStr, readThunkValue, runPureEval, sessionNames, typeName, unrestrictedPolicy)
+import Nix.Eval (BuiltinArg (..), EvalPolicy (..), FetchCache (..), MonadEval (..), NixValue (..), StringContext (..), StringContextElement (..), Thunk (..), attrSetFromMap, attrSetLookup, attrSetNull, attrSetSize, checkGitRef, checkGitRev, checkGitUrl, decodeFetchCache, deepForce, emptyContext, emptyEnv, encodeFetchCache, eval, evalParsed, evaluated, fetchCacheKey, force, gitRemote, gitUrlAttribute, listedBuiltins, mkStr, readThunkValue, runPureEval, sessionNames, typeName, unrestrictedPolicy)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..), envSiteName, setSiteName)
 import Nix.Eval.AttrPath (parseAttrPath, selectAttrPath)
 import Nix.Eval.AutoCall (autoCallFunction)
@@ -214,7 +214,7 @@ import qualified Nix.Eval.Context as Context
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..))
 import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, resolveSearchPathRoots, runEvalIO, runEvalIOTraced, sourceCopies)
 import Nix.Eval.Operator (evalUpdate)
-import Nix.Eval.Policy (ImportFromDerivation (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
+import Nix.Eval.Policy (ImportFromDerivation (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, findFileRefusalMessage, planRealisation, referenceClosure)
@@ -229,6 +229,7 @@ import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
 import Nix.Expr.Types
 import Nix.Fetch.Url (resolvePseudoUrl)
+import qualified Nix.Fetch.Url as Url
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (hostPathFromBytes)
@@ -6792,7 +6793,34 @@ testBatchF = do
       runTest "fetchGit passes over __final when it refuses an unknown name" $
         assertEvalError "fetchGit-final" "builtins.fetchGit { url = \"https://example.org/r.git\"; __final = true; fetchGitFinalZ = 1; }" "input attribute 'fetchGitFinalZ' not supported by scheme 'git'",
       runTest "fetchGit refuses a git attribute it does not implement" $
-        assertEvalError "fetchGit-lfs" "builtins.fetchGit { url = \"https://example.org/r.git\"; lfs = true; }" "builtins.fetchGit: nova-nix does not implement the git attribute 'lfs'"
+        assertEvalError "fetchGit-lfs" "builtins.fetchGit { url = \"https://example.org/r.git\"; lfs = true; }" "builtins.fetchGit: nova-nix does not implement the git attribute 'lfs'",
+      -- The input is read from the attributes fetchTree collects, with
+      -- the exportIgnore fetchGit adds, as the git scheme reads one
+      -- (fetchers.cc, git.cc at 2.36.0).
+      runTest "fetchGit reads its input as the git scheme reads one" $
+        assertEvalError "fetchGit-ref-type" "builtins.fetchGit { url = \"https://example.invalid/r.git\"; ref = 5; }" "input attribute 'ref' is not a string {\"exportIgnore\":true,\"ref\":5,\"type\":\"git\",\"url\":\"https://example.invalid/r.git\"}"
+          `andThen` assertEvalError "fetchGit-url-type" "builtins.fetchGit { url = 5; }" "input attribute 'url' is not a string {\"exportIgnore\":true,\"type\":\"git\",\"url\":5}"
+          `andThen` assertEvalError "fetchGit-no-url" "builtins.fetchGit { name = \"x\"; }" "input attribute 'url' is missing"
+          `andThen` assertEvalError "fetchGit-bad-ref" "builtins.fetchGit { url = \"https://example.invalid/r.git\"; ref = \"a..b\"; }" "invalid Git branch/tag name 'a..b'"
+          `andThen` assertEvalError "fetchGit-dash-ref" "builtins.fetchGit { url = \"https://example.invalid/r.git\"; ref = \"-x\"; }" "invalid Git branch/tag name '-x'"
+          `andThen` assertEvalError "fetchGit-submodules-first" "builtins.fetchGit { url = \"https://example.invalid/r.git\"; submodules = \"yes\"; fetchGitAfterSubmodules = 1; }" "input attribute 'submodules' is not a Boolean",
+      -- The URL is collected as fixGitURL makes it, at its turn, so one it
+      -- refuses is refused before a later value is forced.
+      runTest "fetchGit reads its URL as fixGitURL makes it, at its turn" $
+        assertEvalError "fetchGit-url-scheme" "builtins.fetchGit { url = \"rel\"; fetchGitAfterUrl = throw \"later\"; }" "'rel' doesn't have a scheme",
+      -- A URL argument is the input's url, read as a set's is (fetchTree.cc
+      -- at 2.36.0), under upstream's line of context.
+      runTest "fetchGit reads a URL argument as a set's url" $
+        assertEvalError "fetchGit-string-scheme" "builtins.fetchGit \"./repo\"" "'./repo' doesn't have a scheme"
+          `andThen` assertEvalError "fetchGit-string-invalid" "builtins.fetchGit \"https://example.invalid/a b\"" "'https://example.invalid/a b' is not a valid URL: leftover",
+      failsInChild "fetchGit reads a URL argument under upstream's line" "builtins.fetchGit 1" (EvalFailure ["while evaluating the first argument passed to 'fetchGit'"] "cannot coerce an integer to a string: 1"),
+      -- An input that says it is final is refused, named by its URL
+      -- (fetchTree.cc), and a __final that is not a Boolean as the
+      -- input's attributes refuse one.
+      runTest "fetchGit refuses an input that says it is final" $
+        assertEvalError "fetchGit-final-true" "builtins.fetchGit { url = \"https://example.invalid/r.git\"; __final = true; }" "input 'git+https://example.invalid/r.git?exportIgnore=1' is not allowed to use the '__final' attribute"
+          `andThen` assertEvalError "fetchGit-final-flags" "builtins.fetchGit { url = \"https://example.invalid/r.git\"; __final = true; submodules = true; shallow = true; }" "input 'git+https://example.invalid/r.git?shallow=1&submodules=1' is not allowed to use the '__final' attribute"
+          `andThen` assertEvalError "fetchGit-final-type" "builtins.fetchGit { url = \"https://example.invalid/r.git\"; __final = \"x\"; }" "input attribute '__final' is not a Boolean"
     ]
 
 -- | Upstream's refusal of a fetch's store name for an illegal character
@@ -8137,14 +8165,16 @@ testFetchGitTransport :: IO [Bool]
 testFetchGitTransport = do
   putStrLn "eval/fetchgit-transport"
   sequence
-    [ runTest "allowed schemes pass" $
+    [ -- checkGitUrl sees a git input's URL, which has a scheme.
+      runTest "allowed schemes pass" $
         assertEqual
           "schemes"
           [ Right "https://example.com/repo.git",
             Right "http://example.com/repo.git",
             Right "ssh://git@example.com/repo.git",
             Right "git://example.com/repo.git",
-            Right "file:///srv/repo"
+            Right "file:///srv/repo",
+            Right "file:repo"
           ]
           ( map
               checkGitUrl
@@ -8152,44 +8182,44 @@ testFetchGitTransport = do
                 "http://example.com/repo.git",
                 "ssh://git@example.com/repo.git",
                 "git://example.com/repo.git",
-                "file:///srv/repo"
+                "file:///srv/repo",
+                "file:repo"
               ]
           ),
       runTest "scheme match is case-insensitive" $
         assertEqual "upper" (Right "HTTPS://example.com/r") (checkGitUrl "HTTPS://example.com/r"),
-      runTest "scp-like remotes and local paths pass" $
-        assertEqual
-          "plain"
-          [ Right "git@github.com:owner/repo.git",
-            Right "user@[::1]:repo",
-            Right "/srv/repo",
-            Right "./repo",
-            Right "C:\\src\\repo"
-          ]
-          ( map
-              checkGitUrl
-              [ "git@github.com:owner/repo.git",
-                "user@[::1]:repo",
-                "/srv/repo",
-                "./repo",
-                "C:\\src\\repo"
-              ]
-          ),
+      runTest "an unknown scheme is rejected" $
+        assertEqual "hg" (Left "builtins.fetchGit: transport 'hg' is not allowed in url: hg://example.com/repo") (checkGitUrl "hg://example.com/repo")
+          `andThen` assertEqual "ftp" (Left "builtins.fetchGit: transport 'ftp' is not allowed in url: ftp://example.com/repo") (checkGitUrl "ftp://example.com/repo"),
+      -- A helper's syntax parses as a URL whose scheme is the helper's
+      -- name, an allowed scheme's included, and git would run that
+      -- helper: it is refused, named by what precedes its address.
       runTest "helper transports are rejected" $
-        let rejected = ["ext::sh -c 'printf x'", "fd::17", "my-helper_2::payload", "::payload"]
-         in case [url | url <- rejected, either (const False) (const True) (checkGitUrl url)] of
-              [] -> Pass
-              slipped -> Fail ("helper urls accepted: " <> T.pack (show slipped)),
-      runTest "an unknown explicit scheme is rejected" $
-        assertLeft "hg scheme" (checkGitUrl "hg://example.com/repo"),
-      runTest "the empty url is rejected" $
-        assertLeft "empty" (checkGitUrl ""),
-      runTestM "fetchGit refuses a helper transport at eval time" $ do
-        outcome <- evalNixIO "." "builtins.fetchGit { url = \"ext::printf x\"; }"
+        assertEqual
+          "helpers"
+          [ Left "builtins.fetchGit: transport 'ext::file' is not allowed in url: ext::file:///x",
+            Left "builtins.fetchGit: transport 'http' is not allowed in url: http::x",
+            Left "builtins.fetchGit: transport 'https::http' is not allowed in url: https::http://h/r",
+            Left "builtins.fetchGit: transport 'ssh' is not allowed in url: ssh::x",
+            Left "builtins.fetchGit: transport 'git' is not allowed in url: git::x",
+            Left "builtins.fetchGit: transport '' is not allowed in url: ::x",
+            Left "builtins.fetchGit: transport 'fd' is not allowed in url: fd::17",
+            Left "builtins.fetchGit: transport 'my-helper_2' is not allowed in url: my-helper_2::payload"
+          ]
+          (map checkGitUrl ["ext::file:///x", "http::x", "https::http://h/r", "ssh::x", "git::x", "::x", "fd::17", "my-helper_2::payload"]),
+      runTestM "fetchGit refuses a helper named as an allowed scheme before git runs" $ do
+        outcome <- evalNixIO "." "builtins.fetchGit \"https::file:///nova-nix-test-no-such-repo\""
         pure $ case outcome of
-          Left err
-            | "transport" `T.isInfixOf` err -> Pass
-            | otherwise -> Fail ("wrong error: " <> err)
+          Left err -> assertEqual "helper" "builtins.fetchGit: transport 'https::file' is not allowed in url: https::file:///nova-nix-test-no-such-repo" err
+          Right _ -> Fail "helper transport url evaluated",
+      -- fixGitURL reads a helper's syntax with no :// after it, as
+      -- ext::printf x is, as an SCP-style URL (url.cc at 2.36.0), so that
+      -- one reaches git as an SSH URL: the URI gate names the input by it,
+      -- before anything runs.
+      runTestM "fetchGit reads a helper transport as an SSH URL" $ do
+        outcome <- evalPolicyIO restrictedPolicy [] [] "." "builtins.fetchGit { url = \"ext::printf x\"; }"
+        pure $ case outcome of
+          Left err -> assertEqual "helper" "access to URI 'git+ssh://ext/:printf%20x?exportIgnore=1' is forbidden in restricted mode" err
           Right _ -> Fail "helper transport url evaluated",
       -- A ref reaching git as an option is command execution: git parses
       -- options after the remote name, and --upload-pack names the
@@ -8230,12 +8260,13 @@ testFetchGitTransport = do
          in case [rev | rev <- accepted, either (const True) (const False) (checkGitRev rev)] of
               [] -> Pass
               refused -> Fail ("revs refused: " <> T.pack (show refused)),
+      -- The git scheme refuses a ref of one level that starts with a dash
+      -- as it reads the input, as libgit2 does under 2.36.0, before git
+      -- runs.
       runTestM "fetchGit refuses an option-shaped ref at eval time" $ do
         outcome <- evalNixIO "." "builtins.fetchGit { url = \"/srv/repo\"; ref = \"--upload-pack=id\"; }"
         pure $ case outcome of
-          Left err
-            | "ref is not a valid git ref name" `T.isInfixOf` err -> Pass
-            | otherwise -> Fail ("wrong error: " <> err)
+          Left err -> assertEqual "option-shaped ref" "invalid Git branch/tag name '--upload-pack=id'" err
           Right _ -> Fail "option-shaped ref evaluated"
     ]
 
@@ -8333,6 +8364,9 @@ testFetchGitPins = do
       repoDir = tmpBase </> "nova-nix-test-pins-repo"
       cacheHome = tmpBase </> "nova-nix-test-pins-cache"
       urlText = T.concatMap (\c -> if c == '\\' then "\\\\" else T.singleton c) (T.pack repoDir)
+      -- The repository's file URL, its path encoded as fixGitURL encodes
+      -- one.
+      fileUrl = bytesText (Url.renderUrl (Url.ParsedUrl "file" (Just Url.emptyAuthority) (Url.pathToUrlPath hostPathRules (TE.encodeUtf8 (T.pack repoDir))) Map.empty ""))
       evalHere = evalNixIOStore (StoreDir tmpStore) "."
       fetchWith extra = evalHere ("builtins.fetchGit { url = \"" <> urlText <> "\"; " <> extra <> "}")
   forceRemoveIfExists tmpStore
@@ -8363,6 +8397,18 @@ testFetchGitPins = do
           pure $
             either (Fail . ("the fetch by path failed: " <>)) (const Pass) (fetched byPath)
               `andThen` assertEqual "outPath" (fetched byString) (fetched byPath),
+        -- The input's URL is what the fetch reads (getRepoInfo in git.cc),
+        -- so a file URL and a git+file URL name the repository a path
+        -- names.
+        runTestM "fetchGit takes a repository's file and git+file URLs" $ do
+          let outPathOf source = evalHere ("(" <> source <> ").outPath")
+          byString <- outPathOf ("builtins.fetchGit \"" <> urlText <> "\"")
+          byFile <- outPathOf ("builtins.fetchGit { url = \"" <> fileUrl <> "\"; }")
+          byGitFile <- outPathOf ("builtins.fetchGit \"git+" <> fileUrl <> "\"")
+          pure $
+            either (Fail . ("the fetch by path failed: " <>)) (const Pass) byString
+              `andThen` assertEqual "file" byString byFile
+              `andThen` assertEqual "git+file" byString byGitFile,
         runTestM "an unsupported fetchGit attribute is refused" $ do
           outcome <- fetchWith "bogus = 1; "
           pure $ case outcome of
@@ -8370,15 +8416,43 @@ testFetchGitPins = do
               | "attribute 'bogus' not supported" `T.isInfixOf` err -> Pass
               | otherwise -> Fail ("wrong error: " <> err)
             Right _ -> Fail "an unsupported attribute was silently dropped",
-        runTestM "a mismatched narHash pin is an error" $ case shas of
+        -- The pin is held to the tree once it is fetched, and a mismatch
+        -- names the input as upstream names it (checkLocks in fetchers.cc
+        -- at 2.36.0): what the fetch produced, then the pin.
+        runTestM "a mismatched narHash pin is an error naming the input" $ case shas of
           (sha : _) -> do
-            outcome <- fetchWith ("rev = \"" <> sha <> "\"; narHash = \"sha256-" <> T.replicate 43 "A" <> "=\"; ")
+            let pin = "sha256-" <> T.replicate 43 "A" <> "="
+            outcome <- fetchWith ("rev = \"" <> sha <> "\"; narHash = \"" <> pin <> "\"; ")
             pure $ case outcome of
               Left err
-                | "NAR hash mismatch" `T.isInfixOf` err -> Pass
+                | ("NAR hash mismatch in input 'git+" <> fileUrl <> "?exportIgnore=1&rev=" <> sha <> "', expected 'sha256-") `T.isPrefixOf` err,
+                  ("' but got '" <> pin <> "'") `T.isSuffixOf` err ->
+                    Pass
                 | otherwise -> Fail ("wrong error: " <> err)
               Right _ -> Fail "a bogus narHash pin was silently ignored"
           [] -> pure (Fail "fixture returned no commits"),
+        -- The NAR hash is read under upstream's line naming the input, and
+        -- before the name, which upstream reads as it stores the tree.
+        runTestM "fetchGit reads the NAR hash under the line naming the input, before the name" $ do
+          outcome <- evalNixIOTraced "." ("builtins.fetchGit { url = \"" <> urlText <> "\"; narHash = \"parity\"; name = 1; }")
+          pure $ case outcome of
+            Left failure -> assertEqual "traced" (EvalFailure ["while fetching the input 'git+" <> fileUrl <> "?exportIgnore=1'"] "hash 'parity' is not SRI") failure
+            Right val -> Fail ("expected a refusal, got " <> T.pack (show val)),
+        -- What fails as the tree is fetched does so under the same line.
+        runTestM "a fetch that fails does so under the line naming the input" $ do
+          outcome <- evalNixIOTraced "." "builtins.fetchGit \"file:///nova-nix-test-no-such-repo\""
+          pure $ case outcome of
+            Left failure -> assertEqual "trace" ["while fetching the input 'git+file:///nova-nix-test-no-such-repo?exportIgnore=1'"] (failureTrace failure)
+            Right val -> Fail ("expected a refusal, got " <> T.pack (show val)),
+        -- A file URL with a relative path names the repository there
+        -- under the current directory, with upstream's warning (getRepoInfo
+        -- in git.cc), as git, run in a scratch clone, would not.
+        runTestM "fetchGit takes a file URL relative to the current directory" $ do
+          byPath <- evalHere ("(builtins.fetchGit \"" <> urlText <> "\").outPath")
+          relative <- Dir.withCurrentDirectory tmpBase (evalHere "(builtins.fetchGit \"file:nova-nix-test-pins-repo\").outPath")
+          pure $
+            either (Fail . ("the fetch by path failed: " <>)) (const Pass) byPath
+              `andThen` assertEqual "relative" byPath relative,
         -- The second fetch of the same rev is a cache hit, so a matching
         -- pin passing here proves the check runs on the hit path too.
         runTestM "a matching narHash pin passes, including on a cache hit" $ case shas of
@@ -11134,6 +11208,7 @@ instance MonadEval StubStoreEval where
   importFile _ = throwEvalError "import: not available in the stub evaluator"
   getEnvVar _ = pure ""
   getCurrentTime = pure 0
+  currentDirectory = throwEvalError "currentDirectory: not available in the stub evaluator"
   writeToStore _ _ _ = throwEvalError "toFile: not available in the stub evaluator"
   scopedImportFile _ _ = throwEvalError "scopedImport: not available in the stub evaluator"
   readFileBytes _ = throwEvalError "readFile: not available in the stub evaluator"
@@ -12065,43 +12140,46 @@ testEvalPolicyRules = do
       runTest "the path refusal names pure mode when it is on" $
         assertEqual "pure" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy "/etc")
           `andThen` assertEqual "both" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy {epRestrictEval = True} "/etc"),
-      -- Input::toURLString for a git input (strings observed from
-      -- nix-instantiate 2.33.2, whose renderer is 2.24.9's)
-      runTest "an https url renders with git+ and exportIgnore" $
-        assertEqual "https" "git+https://github.com/NixOS/patchelf.git?exportIgnore=1" (gitInputUrl (gitInput "https://github.com/NixOS/patchelf.git")),
-      runTest "a ref follows exportIgnore in key order" $
-        assertEqual "ref" "git+https://github.com/NixOS/patchelf.git?exportIgnore=1&ref=master" (gitInputUrl (gitInput "https://github.com/NixOS/patchelf.git") {fgaRef = Just "master"}),
-      runTest "a rev renders lowercase after ref" $
-        assertEqual "rev" "git+https://h/r?exportIgnore=1&ref=main&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (gitInputUrl (gitInput "https://h/r") {fgaRef = Just "main", fgaRev = Just "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
-      runTest "shallow renders as a flag" $
-        assertEqual "shallow" "git+ssh://git@github.com/NixOS/patchelf.git?exportIgnore=1&shallow=1" (gitInputUrl (gitInput "ssh://git@github.com/NixOS/patchelf.git") {fgaShallow = True}),
-      runTest "submodules replaces exportIgnore" $
-        assertEqual "submodules" "git+https://h/r?submodules=1" (gitInputUrl (gitInput "https://h/r") {fgaSubmodules = True}),
-      runTest "a bare path becomes a file URL" $
-        assertEqual "path" "git+file:///p/repo?exportIgnore=1" (gitInputUrl (gitInput "/p/repo")),
-      runTest "an scp-like remote becomes ssh" $
-        assertEqual "scp" "git+ssh://git@github.com/NixOS/patchelf.git?exportIgnore=1" (gitInputUrl (gitInput "git@github.com:NixOS/patchelf.git")),
-      runTest "the git scheme keeps its name" $
-        assertEqual "git" "git://h/r?exportIgnore=1" (gitInputUrl (gitInput "git://h/r")),
-      runTest "a path is percent-encoded as upstream encodes it" $
-        assertEqual "space" "git+file:///p/my%20repo?exportIgnore=1" (gitInputUrl (gitInput "/p/my repo")),
-      -- What fetchGit hands git: a local path on the drive the evaluator
-      -- reads it on, in the file://C:/ form the URI gate reads.
-      runTest "a file URL with no drive reaches the tool on the store's drive" $
-        assertEqual "file" (Right "file://C:/probe/f.txt") (onWindowsStore (localFileUrl "file:///probe/f.txt"))
-          `andThen` assertEqual "drive" (Right "file://D:/probe/f.txt") (onWindowsStore (localFileUrl "file://D:/probe/f.txt"))
-          `andThen` assertEqual "rootless" (Right "file://probe/f.txt") (onWindowsStore (localFileUrl "file://probe/f.txt"))
-          `andThen` assertEqual "store" (Right "file:///nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x") (onWindowsStore (localFileUrl "file:///nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x"))
-          `andThen` assertEqual "https" (Right "https://h/x") (onWindowsStore (localFileUrl "https://h/x"))
-          `andThen` assertEqual "posix" (Right "file:///probe/f.txt") (onPosixStore (localFileUrl "file:///probe/f.txt")),
-      runTest "a local git remote with no drive reaches git on the store's drive" $
-        assertEqual "bare" (Right "C:/probe/repo") (onWindowsStore (gitRemote "/probe/repo"))
-          `andThen` assertEqual "file" (Right "file://C:/probe/repo") (onWindowsStore (gitRemote "file:///probe/repo"))
-          `andThen` assertEqual "scp" (Right "git@github.com:NixOS/patchelf.git") (onWindowsStore (gitRemote "git@github.com:NixOS/patchelf.git"))
-          `andThen` assertEqual "unc" (Right "//server/share/repo") (onWindowsStore (gitRemote "//server/share/repo"))
-          `andThen` assertEqual "unc-url" (Right "file:////server/share/repo") (onWindowsStore (gitRemote "file:////server/share/repo"))
-          `andThen` assertEqual "https" (Right "https://h/r") (onWindowsStore (gitRemote "https://h/r"))
-          `andThen` assertEqual "posix" (Right "/probe/repo") (onPosixStore (gitRemote "/probe/repo")),
+      -- What fetchGit hands git for the input's URL (getRepoInfo in
+      -- git.cc): a file URL's path on the drive the evaluator reads it
+      -- on, and any other URL as it is.
+      -- What fetchGit collects as the url of a URL or path it is given
+      -- ('gitUrlAttribute') and then hands git ('gitRemote'), under each
+      -- host's path rules on a store there: a path is a file URL and
+      -- reaches git as itself, on the store's drive when it has none; on
+      -- Windows a UNC path and a file URL whose authority is a drive or a
+      -- UNC server name the path they name (RFC 8089); store text stays
+      -- store text; and any other URL reaches git as it is.
+      runTest "a fetchGit url is collected, and reaches git as the path or URL it names" $
+        let reaches stub rules url expected =
+              assertEqual (bytesText url) (Right expected) (stub (gitUrlAttribute rules url >>= \attr -> (,) attr <$> gitRemote rules (bytesText attr)))
+            store = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x" :: Text
+         in foldr
+              andThen
+              Pass
+              [ reaches onWindowsStore WindowsPaths "C:/src/repo" ("file:///C:/src/repo", "C:/src/repo"),
+                reaches onWindowsStore WindowsPaths "C:\\src\\repo" ("file:///C:/src/repo", "C:/src/repo"),
+                reaches onWindowsStore WindowsPaths "/src/repo" ("file:///C:/src/repo", "C:/src/repo"),
+                reaches onWindowsStore WindowsPaths "C:/src/my repo" ("file:///C:/src/my%20repo", "C:/src/my repo"),
+                reaches onWindowsStore WindowsPaths "//server/share/repo" ("file:////server/share/repo", "//server/share/repo"),
+                reaches onWindowsStore WindowsPaths "\\\\server\\share\\repo" ("file:////server/share/repo", "//server/share/repo"),
+                reaches onWindowsStore WindowsPaths "//server" ("file:////server", "//server"),
+                reaches onWindowsStore WindowsPaths "file:////server/share/repo" ("file:////server/share/repo", "//server/share/repo"),
+                reaches onWindowsStore WindowsPaths "file://server/share/repo" ("file:////server/share/repo", "//server/share/repo"),
+                reaches onWindowsStore WindowsPaths "git+file://server/share/repo" ("file:////server/share/repo", "//server/share/repo"),
+                reaches onWindowsStore WindowsPaths "file://D:/probe/repo" ("file:///D:/probe/repo", "D:/probe/repo"),
+                reaches onWindowsStore WindowsPaths "file:///probe/repo" ("file:///probe/repo", "C:/probe/repo"),
+                reaches onWindowsStore WindowsPaths (TE.encodeUtf8 store) (TE.encodeUtf8 ("file://" <> store), store),
+                reaches onUncStore WindowsPaths "/src/repo" ("file:///src/repo", "/src/repo"),
+                reaches onWindowsStore WindowsPaths "https://h/r" ("https://h/r", "https://h/r"),
+                reaches onWindowsStore WindowsPaths "ssh://git@github.com/NixOS/patchelf.git" ("ssh://git@github.com/NixOS/patchelf.git", "ssh://git@github.com/NixOS/patchelf.git"),
+                reaches onPosixStore PosixPaths "/p/my repo" ("file:///p/my%20repo", "/p/my repo"),
+                reaches onPosixStore PosixPaths "//x/y" ("file:///x/y", "/x/y"),
+                reaches onPosixStore PosixPaths (TE.encodeUtf8 store) (TE.encodeUtf8 ("file://" <> store), store)
+              ]
+              `andThen` assertEqual "localhost" (Left "file:// URL 'file://localhost/C:/x' has unexpected authority 'localhost'") (onWindowsStore (gitUrlAttribute WindowsPaths "file://localhost/C:/x"))
+              `andThen` assertEqual "unparsed" (Left "'file://server/a b' is not a valid URL: leftover") (onWindowsStore (gitUrlAttribute WindowsPaths "file://server/a b"))
+              `andThen` assertEqual "posix-host" (Left "file:// URL 'file://server/share/repo' has unexpected authority 'server'") (onPosixStore (gitUrlAttribute PosixPaths "file://server/share/repo")),
       -- nix.conf
       runTest "pure-eval and restrict-eval parse upstream's Boolean spellings" $
         assertEqual "true" (Right True) (cfgPure ["pure-eval = true"])
@@ -12134,18 +12212,8 @@ testEvalPolicyRules = do
     ]
   where
     onWindowsStore = runStubStoreEvalWith (stubEnv Map.empty) {seStoreDir = windowsStoreDir}
+    onUncStore = runStubStoreEvalWith (stubEnv Map.empty) {seStoreDir = StoreDir "\\\\server\\share\\nix\\store"}
     onPosixStore = runStubStoreEvalWith (stubEnv Map.empty)
-    gitInput url =
-      FetchGitArgs
-        { fgaUrl = url,
-          fgaName = "source",
-          fgaRef = Nothing,
-          fgaRev = Nothing,
-          fgaSubmodules = False,
-          fgaShallow = False,
-          fgaAllRefs = False,
-          fgaNarHash = Nothing
-        }
 
 -- | 'evalNixIO' under a policy: the roots are allowed first, and the
 -- search path is what the caller passes, as the CLI would pass it.  The
@@ -12212,7 +12280,10 @@ testEvalPolicyIO = do
         runTestM label $ assertRight label <$> action <*> pure (assertEqual label expected)
       expectRightWith label check action =
         runTestM label $ (\r -> assertRight label r check) <$> action
-      repoUrl = "git+file://" <> pathText repo <> "?exportIgnore=1"
+      -- A path's file URL, as fixGitURL makes one: rooted, then a drive
+      -- when the path has one.
+      fileUrl p = "file:///" <> T.dropWhile (== '/') (pathText p)
+      repoUrl = "git+" <> fileUrl repo <> "?exportIgnore=1"
       unrestricted = run unrestrictedPolicy []
       symlinkMessage p = "path '" <> pathText p <> "' is a symlink"
       -- A tree whose one allowed path lies 66 levels below its root, and
@@ -12401,7 +12472,7 @@ testEvalPolicyIO = do
                 Left err | "is forbidden" `T.isInfixOf` err -> Fail ("the gate refused an allowed URI: " <> err)
                 _ -> Pass,
             expectLeft "fetchGit of an allowed path is still a URI, checked in its git+file form" ("access to URI '" <> repoUrl <> "' is forbidden in restricted mode") (restricted ("builtins.fetchGit " <> quoted repo)),
-            expectRight "an allowed git+file prefix admits the fetch and its tree is readable afterwards" (mkStr "in repo\n") (withUris ["git+file://" <> pathText allowed] ("builtins.readFile ((builtins.fetchGit " <> quoted repo <> ").outPath + \"/f.txt\")")),
+            expectRight "an allowed git+file prefix admits the fetch and its tree is readable afterwards" (mkStr "in repo\n") (withUris ["git+" <> fileUrl allowed] ("builtins.readFile ((builtins.fetchGit " <> quoted repo <> ").outPath + \"/f.txt\")")),
             -- restricted: the search path
             expectRight "a search path root is where <name> resolves and reads" (VInt 7) (parseNixPath (TE.encodeUtf8 ("allowed=" <> pathText allowed)) >>= \searchPaths -> evalPolicyIO restrictedPolicy [pathText allowed] searchPaths allowed "import <allowed/y.nix>"),
             expectLeft "a search path miss carries the NIX_PATH hint and is catchable" "file 'nope' was not found in the Nix search path (add it using $NIX_PATH or -I)" (restricted "<nope>"),
@@ -12421,6 +12492,30 @@ testEvalPolicyIO = do
             expectLeft "fetchTarball names a channel by the tarball it resolves to" "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument" (pureRun "builtins.fetchTarball { url = \"channel:parity\"; name = \"\"; }"),
             expectLeft "fetchGit without a rev is unlocked in pure mode" ("in pure evaluation mode, 'fetchGit' will not fetch unlocked input '" <> repoUrl <> "'") (pureRun ("builtins.fetchGit " <> quoted repo)),
             expectRight "fetchGit with a rev is locked and fetches in pure mode" (mkStr "in repo\n") (pureRun ("builtins.readFile ((builtins.fetchGit { url = " <> quoted repo <> "; rev = \"" <> rev <> "\"; }).outPath + \"/f.txt\")")),
+            -- A final input is refused after the lock check and the URI
+            -- gate (fetchTree.cc), and an input that is not final fetches.
+            expectLeft "fetchGit refuses an unlocked input in pure mode before a final one" ("in pure evaluation mode, 'fetchGit' will not fetch unlocked input '" <> repoUrl <> "'") (pureRun ("builtins.fetchGit { url = " <> quoted repo <> "; __final = true; }")),
+            expectLeft "fetchGit checks a final input's URI before it refuses the input" ("access to URI '" <> repoUrl <> "' is forbidden in restricted mode") (restricted ("builtins.fetchGit { url = " <> quoted repo <> "; __final = true; }")),
+            expectLeft "fetchGit refuses a locked final input in pure mode" ("input 'git+https://example.invalid/r.git?exportIgnore=1&rev=" <> rev <> "' is not allowed to use the '__final' attribute") (pureRun ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> rev <> "\"; __final = true; }")),
+            expectRight "fetchGit fetches an input that says it is not final" (mkStr "in repo\n") (unrestricted ("builtins.readFile ((builtins.fetchGit { url = " <> quoted repo <> "; __final = false; }).outPath + \"/f.txt\")")),
+            -- The input is named by its URL as upstream renders it
+            -- (Input::toURLString at 2.36.0): an SCP-style URL as an SSH
+            -- one, a git+ transport as itself, the path as encoded, and
+            -- the attributes as parameters.
+            expectLeft "fetchGit names an SCP-style input by its SSH URL" "access to URI 'git+ssh://git@example.invalid/r.git?exportIgnore=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"git@example.invalid:r.git\"; }"),
+            expectLeft "fetchGit takes a git+https URL" "access to URI 'git+https://example.invalid/r.git?exportIgnore=1' is forbidden in restricted mode" (restricted "builtins.fetchGit \"git+https://example.invalid/r.git\""),
+            expectLeft "fetchGit names an input by its URL as upstream encodes it" "access to URI 'git+https://example.invalid/a%2Fb?exportIgnore=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"https://example.invalid/a%2fb\"; }"),
+            expectLeft "fetchGit names an input with its attributes" "access to URI 'git+https://h/r?exportIgnore=1&ref=main&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&shallow=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"https://h/r\"; ref = \"main\"; rev = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"; shallow = true; }"),
+            expectLeft "submodules stand in for exportIgnore, and the git scheme keeps its name" "access to URI 'git://h/r?submodules=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"git://h/r\"; submodules = true; }"),
+            -- What the fetch reads, the name, the NAR hash and an attribute
+            -- nova-nix does not implement, waits for the fetch: after the
+            -- lock check, the URI gate and the final input's refusal.
+            expectLeft "fetchGit checks the URI before it reads the name" "access to URI 'git+https://example.invalid/r.git?exportIgnore=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"https://example.invalid/r.git\"; name = 1; }"),
+            expectLeft "fetchGit checks the URI before it reads the NAR hash" "access to URI 'git+https://example.invalid/r.git?exportIgnore=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"https://example.invalid/r.git\"; narHash = 5; }"),
+            expectLeft "fetchGit checks the URI before it refuses an attribute it does not implement" "access to URI 'git+https://example.invalid/r.git?exportIgnore=1&lfs=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"https://example.invalid/r.git\"; lfs = true; }"),
+            expectLeft "fetchGit refuses an exportIgnore that is not a Boolean as it names the input" "input attribute 'exportIgnore' is not a Boolean" (restricted "builtins.fetchGit { url = \"https://example.invalid/r.git\"; exportIgnore = \"x\"; }"),
+            expectLeft "fetchGit refuses an unlocked input in pure mode before it reads the name" "in pure evaluation mode, 'fetchGit' will not fetch unlocked input 'git+https://example.invalid/r.git?exportIgnore=1'" (pureRun "builtins.fetchGit { url = \"https://example.invalid/r.git\"; name = 1; }"),
+            expectLeft "fetchGit refuses a final input before it reads the name or refuses what it does not implement" ("input 'git+https://example.invalid/r.git?exportIgnore=1&lfs=1&rev=" <> rev <> "' is not allowed to use the '__final' attribute") (pureRun ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> rev <> "\"; __final = true; lfs = true; name = 1; }")),
             expectLeft "a home-relative literal cannot resolve in pure mode" "the path '~/x' can not be resolved in pure mode" (pureRun "~/x"),
             expectRight "pure mode's getEnv answers empty" (mkStr "") (pureRun "builtins.getEnv \"PATH\""),
             expectRight "a path literal is a value, read or not" (mkStr (pathText (outside </> "secret.txt"))) (pureRun ("builtins.toString " <> lit (outside </> "secret.txt"))),
