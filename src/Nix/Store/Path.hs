@@ -72,9 +72,12 @@ module Nix.Store.Path
   )
 where
 
+import qualified Data.ByteString as BS
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Nix.Store.Path.Internal (StorePath (..))
 import System.FilePath (isPathSeparator, (</>))
 import qualified System.Info
@@ -358,12 +361,15 @@ storePathNameReasonText reason = case reason of
 
 -- | Upstream's own text for a rejected name, the message of the
 -- @BadStorePathName@ its @checkName@ throws (path.cc at 2.24.9), which its
--- callers embed in theirs.
+-- callers embed in theirs.  @checkName@ reads the name byte by byte, so an
+-- illegal character is named by its first byte; one that is not UTF-8 on
+-- its own, the first of a character past ASCII, is shown as a message
+-- shows every such byte, read leniently.
 storePathNameUpstreamText :: StorePathNameError -> Text
 storePathNameUpstreamText (StorePathNameError name reason) = case reason of
   NameEmpty -> "name must not be empty"
   NameTooLong _ -> quoted <> " must be no longer than " <> T.pack (show maxStorePathNameLen) <> " characters"
-  NameIllegalChar c -> quoted <> " contains illegal character '" <> T.singleton c <> "'"
+  NameIllegalChar c -> quoted <> " contains illegal character '" <> TE.decodeUtf8With lenientDecode (BS.take 1 (TE.encodeUtf8 (T.singleton c))) <> "'"
   NameDotSegment segment
     | segment == name -> quoted <> " is not valid"
     | otherwise -> quoted <> " is not valid: first dash-separated component must not be '" <> segment <> "'"

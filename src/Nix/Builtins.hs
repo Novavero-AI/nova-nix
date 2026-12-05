@@ -30,7 +30,6 @@ module Nix.Builtins
     splitNixPath,
     searchPathRoots,
     isNixPathDownload,
-    nixPathDownloadUrl,
     nixPathFlakeRef,
   )
 where
@@ -400,18 +399,11 @@ nixPathBareSchemes = ["channel", "flake"]
 nixPathFlakeRef :: ByteString -> Maybe ByteString
 nixPathFlakeRef = BS.stripPrefix "flake:"
 
--- | The URL upstream downloads for an entry it downloads
--- ('isNixPathDownload'): @EvalSettings::resolvePseudoUrl@
--- (eval-settings.cc at 2.36.0) names
--- @https:\/\/channels.nixos.org\/NAME\/nixexprs.tar.xz@ for @channel:NAME@
--- and takes any other entry as its URL.
-nixPathDownloadUrl :: ByteString -> ByteString
-nixPathDownloadUrl path = maybe path (\name -> "https://channels.nixos.org/" <> name <> "/nixexprs.tar.xz") (BS.stripPrefix "channel:" path)
-
 -- | Whether upstream downloads a search path entry's path before it looks
 -- for it on this filesystem: @EvalSettings::isPseudoUrl@ (a @channel:@
 -- prefix, or one of 'nixPathUrlSchemes' before @://@,
--- src/libexpr/eval-settings.cc at Nix 2.24.9).
+-- src/libexpr/eval-settings.cc at Nix 2.24.9), from the URL
+-- 'Nix.Fetch.Url.resolvePseudoUrl' makes of it.
 isNixPathDownload :: ByteString -> Bool
 isNixPathDownload path =
   "channel:" `BS.isPrefixOf` path

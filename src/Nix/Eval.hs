@@ -249,13 +249,13 @@ import Nix.Expr.Types
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..))
 import Nix.Fetch.Input (InputContext (..), TreeRequirement (..), inputFromAttrs, inputToUrlString)
-import Nix.Fetch.Url (Checked, runChecked)
+import Nix.Fetch.Url (Checked, resolvePseudoUrl, runChecked)
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
 import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, hashAlgoBytes, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, parseNarHash, sha256Digest, unknownHashAlgo)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Parser (InternedNames (..), ParsedSource)
-import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameErrorText, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
+import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
@@ -3973,47 +3973,97 @@ flakeRefStep step = do
 -- Builtin implementations - network fetchers
 -- ---------------------------------------------------------------------------
 
--- | A set gives the URL and the pin, and any other argument is the URL,
--- read as upstream's @fetch@ reads it, with @forceStringNoCtx@
--- (fetchTree.cc), so a value that is not a string, or a string with
--- context, is refused in that function's words.
+-- | @builtins.fetchurl@: its argument read and checked as upstream's
+-- @fetch@ reads and checks it ('fetchRequest'), then the file fetched.
 builtinFetchurl :: (MonadEval m) => NixValue -> m NixValue
-builtinFetchurl (VAttrs attrs) = do
-  url <- forceAttrStr "builtins.fetchurl" "url" attrs
-  -- The pin is read with the arguments, before anything is fetched, as
-  -- upstream's fetch in fetchTree.cc reads it.
-  sha256 <- traverse decodeSha256Pin =<< forceOptionalAttrStr attrs "sha256"
-  name <- attrSetLookup "name" attrs >>= traverse (force >=> structuredStringValue RefuseContext >=> decodedText "builtins.fetchurl")
-  fetchUrlSimple url sha256 name
-builtinFetchurl other = do
-  url <- structuredStringValue RefuseContext other >>= decodedText "builtins.fetchurl"
-  fetchUrlSimple url Nothing Nothing
+builtinFetchurl arg = do
+  (url, pin, name) <- fetchRequest "fetchurl" "" id arg
+  fetchUrlSimple url pin name
 
--- | Its argument is read as @fetchurl@'s is ('builtinFetchurl').
+-- | @builtins.fetchTarball@: its argument read and checked as
+-- @fetchurl@'s is, a @channel:@ URL resolved ('resolvePseudoUrl') and its
+-- store name @source@ unless one is given, then the tree fetched and
+-- unpacked.
 builtinFetchTarball :: (MonadEval m) => NixValue -> m NixValue
-builtinFetchTarball (VAttrs attrs) = do
-  url <- forceAttrStr "builtins.fetchTarball" "url" attrs
-  sha256 <- traverse decodeSha256Pin =<< forceOptionalAttrStr attrs "sha256"
-  nameOverride <- forceOptionalAttrStr attrs "name"
-  fetchAndExtractTarball url sha256 (fromMaybe tarballSourceName nameOverride)
-builtinFetchTarball other = do
-  url <- structuredStringValue RefuseContext other >>= decodedText "builtins.fetchTarball"
-  fetchAndExtractTarball url Nothing tarballSourceName
+builtinFetchTarball arg = do
+  (url, pin, name) <- fetchRequest "fetchTarball" tarballSourceName resolvePseudoUrl arg
+  fetchAndExtractTarball url pin name
 
 -- | Upstream's default store name for fetched source trees.
 tarballSourceName :: Text
 tarballSourceName = "source"
 
--- | @builtins.fetchTarball@ after its arguments are read: the URI gate,
--- pure mode's hash requirement, and the path a pin names when the store
--- holds it already; then a @tarball@ input of the URL, the name and the
--- pin as its @narHash@, fetched and unpacked as upstream unpacks one,
--- with its NAR held to the pin before anything is written.  A failure of
--- the fetch carries a line naming the input, as upstream's does.
+-- | Upstream's @fetch@ (fetchTree.cc) up to its early exit, for the
+-- fetcher named first, whose own store name is the second, and which
+-- resolves the URL it reads with the third: a set's attributes read in
+-- symbol order ('readFetchAttribute') and a URL required of them, or any
+-- other argument read as the URL; the URL resolved; the URI gate; the
+-- store name, the one given or else the fetcher's own, or the URL's base
+-- name when that is empty, refused in upstream's words, which say how the
+-- argument was given, when no store path may have it; and pure mode's
+-- hash requirement.  Gives the URL, the pin and the name.
+fetchRequest :: (MonadEval m) => Text -> Text -> (Text -> Text) -> NixValue -> m (Text, Maybe BS.ByteString, Text)
+fetchRequest who own resolve arg = do
+  args <- case arg of
+    VAttrs attrs -> attrSetFoldM (readFetchAttribute who) noFetchArguments attrs
+    other -> (\url -> noFetchArguments {faUrl = Just url}) <$> fetchString who "the url we should fetch" (pure other)
+  url <- maybe (throwEvalError "'url' argument required") (pure . resolve) (faUrl args)
+  checkUri url
+  let name = case fromMaybe own (faName args) of
+        "" -> urlBaseName url
+        given -> given
+      advice
+        | isJust (faName args) = "Please change the value for the 'name' attribute passed to '" <> who <> "', so that it can create a valid store path."
+        | VAttrs _ <- arg = "Please add a valid 'name' attribute to the argument for '" <> who <> "', so that it can create a valid store path."
+        | otherwise = "Please pass an attribute set with 'url' and 'name' attributes to '" <> who <> "',  so that it can create a valid store path."
+  case checkStorePathName name of
+    Left err -> throwEvalError ("invalid store path name when fetching URL '" <> url <> "': " <> storePathNameUpstreamText err <> ". " <> advice)
+    Right () -> pure ()
+  requireFetchPin who (faPin args)
+  pure (url, faPin args, name)
+
+-- | What upstream's @fetch@ has read of a set of arguments
+-- (fetchTree.cc): the URL, the pin and the name, each once its
+-- attribute is read.
+data FetchArguments = FetchArguments
+  { faUrl :: !(Maybe Text),
+    faPin :: !(Maybe BS.ByteString),
+    faName :: !(Maybe Text)
+  }
+
+-- | The arguments before any is read.
+noFetchArguments :: FetchArguments
+noFetchArguments = FetchArguments Nothing Nothing Nothing
+
+-- | One attribute of a set given to @fetchurl@ or @fetchTarball@, read
+-- at its turn as upstream's @fetch@ reads it (fetchTree.cc): @url@,
+-- @sha256@ and @name@ each a string with no context, the pin decoded as
+-- it is read, and any other name refused.
+readFetchAttribute :: (MonadEval m) => Text -> FetchArguments -> Symbol -> AttrEntry -> m FetchArguments
+readFetchAttribute who args name entry = case symbolText name of
+  "url" -> (\url -> args {faUrl = Just url}) <$> string "the url we should fetch"
+  "sha256" -> (\pin -> args {faPin = Just pin}) <$> (decodeSha256Pin =<< string "the sha256 of the content we should fetch")
+  "name" -> (\named -> args {faName = Just named}) <$> string "the name of the content we should fetch"
+  key -> throwEvalError ("unsupported argument '" <> key <> "' to '" <> who <> "'")
+  where
+    string what = fetchString who what (force (entryThunk entry))
+
+-- | A string upstream's @fetch@ reads with @forceStringNoCtx@
+-- (fetchTree.cc): forced, and refused unless it is a string with no
+-- context, under the line of context saying what it is.
+fetchString :: (MonadEval m) => Text -> Text -> m NixValue -> m Text
+fetchString who what value =
+  addErrorTrace ("while evaluating " <> what) (value >>= structuredStringValue RefuseContext)
+    >>= decodedText ("builtins." <> who)
+
+-- | @builtins.fetchTarball@ once 'fetchRequest' has read and checked its
+-- argument: the path a pin names when the store holds it already; else
+-- a @tarball@ input of the URL, the name and the pin as its @narHash@,
+-- fetched and unpacked as upstream unpacks one, with its NAR held to the
+-- pin before anything is written.  A failure of the fetch carries a line
+-- naming the input, as upstream's does.
 fetchAndExtractTarball :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
 fetchAndExtractTarball url pin name = do
-  checkUri url
-  requireFetchPin "fetchTarball" pin
   held <- heldPinnedPath name NarIngestion pin
   maybe (fetchTarballInput url pin name) (pure . storePathString) held
 
@@ -4720,24 +4770,11 @@ decodeDecimal ctx t = case TR.decimal t of
   Right (n, rest) | T.null rest -> pure n
   _ -> throwEvalError (ctx <> ": expected a decimal integer from git, got " <> t)
 
--- | Fetch a URL, optionally verifying its hash, under the name given or,
--- when none or an empty one is, the URL's base name, as upstream names
--- it.
-fetchUrlSimple :: (MonadEval m) => Text -> Maybe BS.ByteString -> Maybe Text -> m NixValue
-fetchUrlSimple url pin given = do
-  -- Upstream's order (fetchTree.cc, fetch()): the URI gate, then the
-  -- name, then pure mode's hash requirement, all before the download.
-  checkUri url
-  -- An unusable name fails here, before the download side effect.
-  -- Upstream rejects the same names when it adds the fetched file to the
-  -- store.
-  let name = case given of
-        Just named | not (T.null named) -> named
-        _ -> urlBaseName url
-  case checkStorePathName name of
-    Left err -> throwEvalError ("builtins.fetchurl: " <> storePathNameErrorText err)
-    Right () -> pure ()
-  requireFetchPin "fetchurl" pin
+-- | @builtins.fetchurl@ once 'fetchRequest' has read and checked its
+-- argument: the path a pin names when the store holds it already; else
+-- the URL downloaded under the name, its hash held to the pin.
+fetchUrlSimple :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
+fetchUrlSimple url pin name = do
   held <- heldPinnedPath name FlatIngestion pin
   case held of
     Just storePath -> pure (storePathString storePath)
