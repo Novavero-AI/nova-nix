@@ -255,7 +255,7 @@ import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIn
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Parser (InternedNames (..), ParsedSource)
-import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathBaseNameError, storePathHashLen, storePathNameErrorText, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
+import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameErrorText, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
@@ -3734,15 +3734,12 @@ builtinStorePath arg = do
 --
 -- A path outside the store is upstream's @isInStore@ refusal; one inside
 -- it whose component is no store path is its @StorePath@ constructor's
--- ('storePathBaseNameError').
+-- ('storePathFromBaseName').
 validateStorePath :: (MonadEval m) => StringContext -> Text -> m NixValue
 validateStorePath context p = case T.stripPrefix storeDirPrefix p of
   Just rest
-    | not (T.null rest) -> case parseStorePathBaseName base of
-        Just sp -> pure (VStr (TE.encodeUtf8 p) (context <> plainContext sp))
-        Nothing -> throwEvalError (fromMaybe ("'" <> base <> "' is not a valid store path") (storePathBaseNameError base))
-    where
-      base = T.takeWhile (/= '/') rest
+    | not (T.null rest) ->
+        either throwEvalError (\sp -> pure (VStr (TE.encodeUtf8 p) (context <> plainContext sp))) (storePathFromBaseName (T.takeWhile (/= '/') rest))
   _ -> throwEvalError ("path '" <> p <> "' is not in the Nix store")
 
 -- ---------------------------------------------------------------------------
