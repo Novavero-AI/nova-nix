@@ -639,6 +639,11 @@ refusedAtPosition "a select names a missing keyword attribute as a string" '{ a 
 refusedAtPosition "a select names a missing dynamic attribute as a string" '{ a = 1; }.${"1x"}'
 echo
 
+echo "== what builtins holds =="
+# addConstant installs builtins in the set it is building too (eval.cc).
+check "builtins holds itself" 'builtins.builtins == builtins && builtins.builtins.builtins ? map'
+echo
+
 # The argument a call names is the first of its kind in symbol order, and
 # a name's place there is where the evaluator first interned it: these
 # names at startup, in another order than the source gives them and, but

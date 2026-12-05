@@ -32,6 +32,7 @@ module Nix.Builtins
   )
 where
 
+import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -45,14 +46,15 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Foreign.Ptr (castPtr)
 import Nix.Eval (Env (..), NixValue (..), Thunk (..), attrSetFromMap, attrSetLookup, currentSystemStr, deferApply, evaluated, listedBuiltins, readThunkValue)
 import Nix.Eval.AllocSite (EnvSite (EnvRoot), SetSite (SetRoot))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName, builtinNamed)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CData (MonadCData, cdataIO)
 import Nix.Eval.CStatus (cInvariantViolated)
-import Nix.Eval.CThunk (cthunkPrimop)
-import Nix.Eval.Types (AttrSet, EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
+import Nix.Eval.CThunk (cthunkPrimop, cthunkSetComputedAttrs)
+import Nix.Eval.Types (AttrSet (..), EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
 import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
 import Nix.Parser (SourceOrigin (..), parseNixWithScope, parsedExpr)
 import Nix.Store.Path (defaultStoreDirText)
@@ -83,11 +85,9 @@ import Nix.Store.Path (defaultStoreDirText)
 builtinEnv :: (MonadCData m) => EvalPolicy -> Int64 -> [Thunk] -> m Env
 builtinEnv policy timestamp searchPaths = do
   builtinsSet <- builtinsAttrSet policy timestamp searchPaths
-  let bind name
-        | name == "builtins" = evaluated (VAttrs builtinsSet)
-        | otherwise = do
-            let unprefixed = fromMaybe name (T.stripPrefix "__" name)
-            attrSetLookup unprefixed builtinsSet >>= maybe (unlisted unprefixed) pure
+  let bind name = do
+        let unprefixed = fromMaybe name (T.stripPrefix "__" name)
+        attrSetLookup unprefixed builtinsSet >>= maybe (unlisted unprefixed) pure
       unlisted unprefixed = case builtinNamed unprefixed of
         Just builtin -> builtinFunction builtin
         Nothing -> cdataIO (cInvariantViolated "builtinEnv" ("the root name " ++ show unprefixed ++ " is neither in builtins nor a builtin"))
@@ -121,12 +121,21 @@ builtinFunction = fmap Thunk . cthunkPrimop . builtinIndex
 builtinEnvWithScope :: (MonadCData m) => Env -> AttrSet -> m Env
 builtinEnvWithScope base = newScopeEnv EnvRoot (Just base)
 
--- | The @builtins@ attribute set: every builtin it lists and the constants.
+-- | The @builtins@ attribute set: every builtin it lists, the constants,
+-- and itself under @builtins@, as upstream's @addConstant@ installs the
+-- set it is building there too (eval.cc), so @builtins.builtins@ is the
+-- set.  Its cell is made pending and filled with the set once the set is
+-- built, before anything can read it.
 builtinsAttrSet :: (MonadCData m) => EvalPolicy -> Int64 -> [Thunk] -> m AttrSet
 builtinsAttrSet policy timestamp searchPaths = do
   standard <- standardEntries policy timestamp searchPaths
   functions <- sequenceA (Map.fromList [(builtinName builtin, builtinFunction builtin) | builtin <- listedBuiltins])
-  attrSetFromMap SetRoot (Map.union functions standard)
+  itself <- abortingThunk "the builtins set was read before it was built"
+  set <- attrSetFromMap SetRoot (Map.insert "builtins" itself (Map.union functions standard))
+  filled <- cthunkSetComputedAttrs (unThunk itself) (castPtr (unAttrSet set))
+  unless filled $
+    cdataIO (cInvariantViolated "builtinsAttrSet" "the builtins set's own cell was computed before the set was built")
+  pure set
 
 -- | The constants beside the builtin functions.  @currentTime@ and @currentSystem@
 -- are upstream's @impureOnly@ constants and are absent under @pure-eval@
