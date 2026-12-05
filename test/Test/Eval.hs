@@ -3776,9 +3776,13 @@ testBatch1 = do
       -- upstream does - a fabricated identity would flow into
       -- derivation inputs.
       runTest "appendContext rejects a non-store-path key" $
-        assertEvalFail
+        assertEvalError
           "appendContext-badkey"
-          "builtins.appendContext \"x\" { \"not-a-store-path\" = { path = true; }; }",
+          "builtins.appendContext \"x\" { \"not-a-store-path\" = { path = true; }; }"
+          "context key 'not-a-store-path' is not a store path",
+      runTest "appendContext checks a key before it forces the key's value" $
+        assertEvalError "appendContext-key-first" "builtins.appendContext \"x\" { \"bad\" = throw \"v\"; }" "context key 'bad' is not a store path"
+          `andThen` assertEvalError "appendContext-key-before-set" "builtins.appendContext \"x\" { \"bad\" = 1; }" "context key 'bad' is not a store path",
       runTest "appendContext accepts a store-path key" $
         assertEval
           "appendContext-ok"
@@ -4386,6 +4390,15 @@ testDerivationFields = do
           "ca-impure-false"
           (drvWith ("name = \"d\"; " <> plain <> " __contentAddressed = false; __impure = false;") <> " == " <> drvWith ("name = \"d\"; " <> plain))
           (VBool True),
+      -- Only a text-hashed derivation with the one output out may have a
+      -- name ending in .drv, checked once the builder and the system are
+      -- (derivationStrictInternal in primops.cc).
+      fails "a name ending in .drv is refused" (drvWith "name = \"a.drv\"; system = \"x\"; builder = \"/bin/sh\";") "derivation names are allowed to end in '.drv' only if they produce a single derivation file",
+      fails "a name ending in .drv is checked after the builder" (drvWith "name = \"a.drv\"; system = \"x\";") "required attribute 'builder' missing",
+      fails "args that are not a list are refused as forceList refuses them" (drvWith "name = \"a\"; system = \"x\"; builder = \"/bin/sh\"; args = 1;") "expected a list but found an integer: 1",
+      -- derivationStrict itself, as the derivation wrapper maps over the
+      -- outputs first.
+      fails "structured outputs that are not a list are refused as forceList refuses them" "(builtins.derivationStrict { name = \"a\"; system = \"x\"; builder = \"/bin/sh\"; __structuredAttrs = true; outputs = 1; }).drvPath" "expected a list but found an integer: 1",
       -- Upstream forces every attribute in name order, reading args, the
       -- builder, the system and the outputs at their keys, and looks for
       -- the builder and the system only after that pass
