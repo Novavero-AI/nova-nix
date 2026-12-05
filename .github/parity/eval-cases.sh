@@ -299,6 +299,20 @@ echo "== which keys written as a string are names =="
 }
 echo
 
+echo "== what a recursive set's __overrides does =="
+# Forced as the set is evaluated, each of its attributes replaces the one
+# the set binds, for the set and its siblings, or is added; then the
+# dynamic names (ExprAttrs::eval in eval.cc).
+check "__overrides replaces a binding for the set and its siblings, and adds the others" 'builtins.toJSON (rec { __overrides = { a = 2; c = 5; }; a = 1; b = a; })'
+# The ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+check "__overrides applies before a dynamic name" 'builtins.toJSON (rec { __overrides = { a = 2; }; a = 1; b = a; ${"d" + ""} = a; e = with { }; a; })'
+check "__overrides reaches what is made while it is forced" '(rec { __overrides = with { }; { a = 2; c = a + 0; }; a = 1; }).c'
+refused "a throwing __overrides, whatever is read" '(rec { __overrides = throw "o"; a = 1; }).a'
+# shellcheck disable=SC2016
+refused "an __overrides that is not a set, under its line" '(rec { __overrides = 1; a = 1; }).a' 'the `__overrides` attribute'
+echo
+
 echo "== which keywords are attribute names =="
 check "true, false and null, which upstream reads as identifiers" 'let s = { true = 1; false = 2; null = 3; }; in s.true + s.false + s.null'
 unparsed "if as a binding's name" '{ if = 1; }'
