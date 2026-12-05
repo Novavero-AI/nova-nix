@@ -101,6 +101,12 @@ module Nix.Eval
     derivationAt,
     closureDerivations,
 
+    -- * Reading a derivation's attributes
+    forceStringNoCtx,
+    forceBool,
+    coerceToStorePath,
+    decodedText,
+
     -- * Platform
     currentSystemStr,
   )
@@ -5290,7 +5296,7 @@ derivationPass drvName nulls readEntry = foldM step (Map.empty, initial)
             val <- force thunk
             (,) entries <$> readCommandLine val fields
           FeatureRequest feature -> do
-            requested <- force thunk >>= expectBool
+            requested <- forceBool thunk
             when requested $ throwReadRefusal (NeedsFeature feature Nothing)
             pure (entries, fields)
           Entry role -> do
@@ -5509,6 +5515,27 @@ traceIfPresent attrs key line action = do
 expectBool :: (MonadEval m) => NixValue -> m Bool
 expectBool (VBool b) = pure b
 expectBool other = expectedFailure "a Boolean" other
+
+-- | A thunk's value, which must be a Boolean ('expectBool').
+forceBool :: (MonadEval m) => Thunk -> m Bool
+forceBool = force >=> expectBool
+
+-- | A thunk's value, which must be a string with no context
+-- ('structuredStringValue'), and is never a value coerced to one.
+forceStringNoCtx :: (MonadEval m) => Thunk -> m BS.ByteString
+forceStringNoCtx = force >=> structuredStringValue RefuseContext
+
+-- | The store path a value spells, the value given as the action that
+-- forces it ('coerceToString'): coerced to a string as a string coerces
+-- with neither the coercions that only some contexts allow nor the copy of
+-- a path to the store, then read as the path of a store object, which a
+-- string that is none is refused as.  A string that is not UTF-8 spells no
+-- store path, and is refused as such.
+coerceToStorePath :: (MonadEval m) => m NixValue -> m StorePath
+coerceToStorePath forced = do
+  (bytes, _) <- coerceToString False force applyCell coercePathVerbatim forced
+  spelled <- decodedText "a store path" bytes
+  maybe (throwEvalError ("path '" <> spelled <> "' is not in the Nix store")) pure (parseStorePath defaultStoreDir spelled)
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - hashFile, readFileType

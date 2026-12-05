@@ -284,17 +284,23 @@ defaultOutLink = OutLinkAt "result"
 unsuffixedOutput :: T.Text
 unsuffixedOutput = "out"
 
--- | The link a build of the named output creates, if any: the out-link's
--- path for the output @out@, and the path with @-NAME@ appended for any
--- other, as nix-build names its links (@main_nix_build@ in nix-build.cc).
--- nix-build also appends @-2@, @-3@ and so on for the second and later
--- derivations it builds; a build here builds one.
-outLinkFor :: OutLink -> T.Text -> Maybe FilePath
-outLinkFor outLink outputName = case outLink of
+-- | The link a build creates for the named output of a derivation, if any,
+-- given how many derivations were built before it, those it shares a
+-- @.drv@ with counted once: the out-link's path for the output @out@ of the
+-- first, the path with @-NAME@ appended for any other output, and with
+-- @-2@, @-3@ and so on after the path for the second and later
+-- derivations, as nix-build names its links.
+outLinkFor :: OutLink -> Int -> T.Text -> Maybe FilePath
+outLinkFor outLink earlier outputName = case outLink of
   NoOutLink -> Nothing
-  OutLinkAt path
-    | outputName == unsuffixedOutput -> Just path
-    | otherwise -> Just (path <> "-" <> T.unpack outputName)
+  OutLinkAt path -> Just (path <> numbered <> named)
+  where
+    numbered
+      | earlier > 0 = "-" <> show (earlier + 1)
+      | otherwise = ""
+    named
+      | outputName == unsuffixedOutput = ""
+      | otherwise = "-" <> T.unpack outputName
 
 -- | The profile a profile command works on.
 data ProfileSelection

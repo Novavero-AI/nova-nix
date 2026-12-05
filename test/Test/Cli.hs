@@ -1696,6 +1696,11 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
   parseRefused <- develop store ["-u", "X", "-s", "X", "1", "--command", "true"]
   commandless <- develop store ["--command"]
   notBash <- run (target "develop" "/bin/sh" marker <> ["--store", root </> "refused-store", "--command", "true"])
+  let pair = "let mk = n: derivation { name = n; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }; in "
+  twoPrinted <- run ["print-dev-env", "--store", store, "--expr", pair <> "{ s = { recurseForDerivations = true; a = mk \"a\"; b = mk \"b\"; }; }", "-A", "s"]
+  nonePrinted <- run ["print-dev-env", "--store", store, "--expr", "{ }"]
+  twoDeveloped <- run ["develop", "--store", store, "--expr", pair <> "[ (mk \"a\") (mk \"b\") ]", "--command", "true"]
+  stringPrinted <- run ["print-dev-env", "--store", store, "--expr", "\"s\""]
   printed@(_, printedOut, _) <- run (target "print-dev-env" bash marker <> ["--store", store])
   let printedScript = root </> "printed.sh"
   BS.writeFile printedScript (TE.encodeUtf8 (T.pack printedOut))
@@ -1751,6 +1756,11 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
         refusedWith "error: --unset-env-var does not make sense with --ignore-env" unsetIgnored
           `andThen` refusedWith "error: --keep-env-var does not make sense without --ignore-env" keptWithout
           `andThen` refusedWith "error: you cannot use both '--command' and '--phase'" both,
+      runTest "a target that holds other than one derivation is refused in upstream's words" $
+        refusedWith "error: 's' needs to evaluate to a single derivation, but it evaluated to 2 derivations" twoPrinted
+          `andThen` refusedWith "error: '' needs to evaluate to a single derivation, but it evaluated to 0 derivations" nonePrinted
+          `andThen` refusedWith "error: '' needs to evaluate to a single derivation, but it evaluated to 2 derivations" twoDeveloped
+          `andThen` refusedWith "error: expression does not evaluate to a derivation (or a set or list of those)" stringPrinted,
       runTest "a script that cannot be made is refused before the flags, as upstream makes the script first" $
         refusedWith "error: bash variable is not a string" scriptFirst,
       runTest "a shell that cannot start is reported in upstream's words" $
@@ -2308,6 +2318,16 @@ testOutLinkCLI = do
           )
       buildIn dir store flags = runIn dir (["build", "--expr", expression, "--store", root </> store] ++ flags)
       collectIn dir store = runIn dir ["store", "gc", "--store", root </> store]
+      -- A list of three derivations whose first two are one.
+      multiple =
+        T.unpack
+          ( "let mk = n: derivation { name = n; system = builtins.currentSystem; builder = "
+              <> nixQuotedPath (T.unpack shell)
+              <> "; args = [ \"-c\" \"echo ${n} > $out\" ]; }; in [ (mk \"one\") (mk \"one\") (mk \"two\") ]"
+          )
+      printedAll (code, out, _) = case code of
+        ExitSuccess -> filter (not . null) (lines (filter (/= '\r') out))
+        ExitFailure _ -> []
       printed (code, out, _) = case code of
         ExitSuccess -> listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') out))))
         ExitFailure _ -> Nothing
@@ -2332,10 +2352,12 @@ testOutLinkCLI = do
         runTest "a second --out-link replaces the first, as nix-build's later flag wins" $
           assertEqual "two links" (Right (buildOf (Cli.OutLinkAt "b"))) (parsed ["build", "-o", "a", "--expr", "1", "--out-link", "b"]),
         runTest "an output other than out is linked with -NAME appended to the out-link, as nix-build names it" $
-          assertEqual "out" (Just "result") (Cli.outLinkFor (Cli.OutLinkAt "result") "out")
-            `andThen` assertEqual "dev" (Just "result-dev") (Cli.outLinkFor (Cli.OutLinkAt "result") "dev")
-            `andThen` assertEqual "a path" (Just ("links" </> "hello-bin")) (Cli.outLinkFor (Cli.OutLinkAt ("links" </> "hello")) "bin")
-            `andThen` assertEqual "no link" Nothing (Cli.outLinkFor Cli.NoOutLink "dev")
+          assertEqual "out" (Just "result") (Cli.outLinkFor (Cli.OutLinkAt "result") 0 "out")
+            `andThen` assertEqual "dev" (Just "result-dev") (Cli.outLinkFor (Cli.OutLinkAt "result") 0 "dev")
+            `andThen` assertEqual "second" (Just "result-2") (Cli.outLinkFor (Cli.OutLinkAt "result") 1 "out")
+            `andThen` assertEqual "third, an output" (Just "result-3-dev") (Cli.outLinkFor (Cli.OutLinkAt "result") 2 "dev")
+            `andThen` assertEqual "a path" (Just ("links" </> "hello-bin")) (Cli.outLinkFor (Cli.OutLinkAt ("links" </> "hello")) 0 "bin")
+            `andThen` assertEqual "no link" Nothing (Cli.outLinkFor Cli.NoOutLink 3 "dev")
       ]
   runs <-
     bracket_
@@ -2350,6 +2372,13 @@ testOutLinkCLI = do
                 devBuilt <- buildIn linkedDir "linked-store" ["-A", "dev"]
                 outLink <- linkTarget (linkedDir </> "result")
                 devLink <- linkTarget (linkedDir </> "result-dev")
+                -- Three derivations found, the first twice over: a line each,
+                -- and a link for each derivation, numbered by how many
+                -- distinct ones came before it.
+                multiBuilt <- runIn linkedDir ["build", "--expr", multiple, "--store", root </> "linked-store"]
+                firstLink <- linkTarget (linkedDir </> "result")
+                secondLink <- linkTarget (linkedDir </> "result-2")
+                thirdLink <- linkTarget (linkedDir </> "result-3")
                 collected@(collectedCode, _, _) <- collectIn linkedDir "linked-store"
                 kept <- traverse Dir.doesPathExist (catMaybes [printed outBuilt, printed devBuilt])
                 sequence
@@ -2361,6 +2390,15 @@ testOutLinkCLI = do
                       case printed devBuilt of
                         Just path | devLink == Just path -> Pass
                         _ -> Fail (outcome devBuilt <> "; link: " <> T.pack (show devLink)),
+                    runTest "build of a list prints a path for each derivation found and links each as nix-build numbers them" $
+                      case printedAll multiBuilt of
+                        [one, again, two]
+                          | one == again,
+                            one /= two ->
+                              assertEqual "first" (Just one) firstLink
+                                `andThen` assertEqual "second" (Just two) secondLink
+                                `andThen` assertEqual "no third" Nothing thirdLink
+                        _ -> Fail (outcome multiBuilt),
                     runTest "store gc keeps the outputs a build's links root" $
                       if collectedCode == ExitSuccess && kept == [True, True]
                         then Pass
@@ -2431,6 +2469,11 @@ testDerivationShowCLI = do
       -- A store path a derivation is at that the store does not hold.
       unregisteredName = "b015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-unregistered.drv"
       unregistered = root </> "store" </> unregisteredName
+      -- A derivation the store holds as valid whose file, put there once it
+      -- was registered, is not one, and whose path sorts before the
+      -- unregistered one's, which a list names first.
+      garbageDrv = StorePath "a015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "garbage.drv"
+      garbageFile = storePathToFilePath storeDir garbageDrv
       -- A store path the store has no file at.
       absentName = "h015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-absent.drv"
       absent = root </> "store" </> absentName
@@ -2469,6 +2512,16 @@ testDerivationShowCLI = do
         "let dep = derivation { name = \"dep\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }; "
           <> "note = builtins.toFile \"note\" (builtins.unsafeDiscardOutputDependency dep.drvPath); "
           <> "in derivation { name = \"top\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ note ]; }"
+      -- The same two derivations as members of a set and of a list, and a
+      -- set that searches inside only the member that asks for it.
+      sharedDerivations =
+        "let dep = derivation { name = \"dep\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"true\" ]; outputs = [ \"out\" \"dev\" ]; }; "
+          <> "top = derivation { name = \"top\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo ${dep.dev} ${dep.out}\" ]; }; in "
+      setExpression = sharedDerivations <> "{ z = top; a = dep; }"
+      -- A set whose one member needs a derivation the set does not hold.
+      closureSetExpression = sharedDerivations <> "{ only = top; }"
+      listExpression = sharedDerivations <> "[ top dep top ]"
+      nestedExpression = sharedDerivations <> "{ searched = { recurseForDerivations = true; one = dep; }; skipped = { two = top; }; }"
       shownNames json = sort [name | (_, shown) <- derivations json, Just (JsonString name) <- [member "name" shown]]
       depName = ("-dep.drv" `T.isSuffixOf`)
       topName = ("-top.drv" `T.isSuffixOf`)
@@ -2481,6 +2534,7 @@ testDerivationShowCLI = do
       outputsTaken input = case member "outputs" input of
         Just (JsonArray names) -> names
         _ -> []
+      expressionRefusal = "expression does not evaluate to a derivation (or a set or list of those)"
       outcome (code, out, err) = "exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err
   bracket_
     (forceRemoveIfExists root >> createDirectoryIfMissing True root)
@@ -2490,8 +2544,13 @@ testDerivationShowCLI = do
         store <- openStore testLogger storeDir
         register store (StorePath "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "simple-derivation.drv") (dataFile "simple-derivation.drv")
         register store plainFile (dataFile "simple-derivation.json")
+        register store garbageDrv (dataFile "simple-derivation.drv")
         closeStore store
         BS.readFile (dataFile "simple-derivation.drv") >>= BS.writeFile unregistered
+        -- The store holds its files read-only, so the one it registered is
+        -- opened for writing to put something that is no derivation there.
+        Dir.getPermissions garbageFile >>= Dir.setPermissions garbageFile . Dir.setOwnerWritable True
+        BS.readFile (dataFile "simple-derivation.json") >>= BS.writeFile garbageFile
         alone <- runShow []
         pretty <- runShow ["--pretty"]
         recursive <- runShow ["-r", "--no-pretty"]
@@ -2510,6 +2569,7 @@ testDerivationShowCLI = do
         notValidClosure <- runShowOf [unregistered] ["-r"]
         unregisteredByDrvPath <- runShowOf ["--expr", namedByDrvPath unregisteredName] ["--no-pretty"]
         absentByDrvPath <- runShowOf ["--expr", namedByDrvPath absentName] ["--no-pretty"]
+        inOrder <- runShowOf ["--expr", "[ " <> namedByDrvPath unregisteredName <> " " <> namedByDrvPath (T.unpack (spHash garbageDrv) <> "-garbage.drv") <> " ]"] ["--no-pretty"]
         inputStore <- openStore testLogger storeDir
         register inputStore inputDrv (dataFile "simple-derivation.drv")
         closeStore inputStore
@@ -2520,7 +2580,14 @@ testDerivationShowCLI = do
         floatingInput <- runShowOf [storedDrv] ["-r"]
         notDrv <- runShowOf [storePathToFilePath storeDir plainFile] []
         aList <- runShowOf ["--expr", "[ 1 ]"] []
-        aSet <- runShowOf ["--expr", "{ a = 1; }"] []
+        aSet <- runShowOf ["--expr", "{ a = 1; }"] ["--no-pretty"]
+        aString <- runShowOf ["--expr", "\"s\""] []
+        inSet <- runShowOf ["--expr", setExpression] ["--no-pretty"]
+        inClosureSet <- runShowOf ["--expr", closureSetExpression] ["--no-pretty"]
+        inClosureSetClosure <- runShowOf ["--expr", closureSetExpression] ["-r", "--no-pretty"]
+        inList <- runShowOf ["--expr", listExpression] ["--no-pretty"]
+        inNested <- runShowOf ["--expr", nestedExpression] ["--no-pretty"]
+        inNestedAttr <- runShowOf ["--expr", nestedExpression] ["--no-pretty", "-A", "skipped"]
         sequence
           [ runTest "derivation show prints the version and the derivation, with the outputs it takes of its input, on one line" $
               case (alone, document alone) of
@@ -2609,6 +2676,14 @@ testDerivationShowCLI = do
                     not ("cannot read" `isInfixOf` absentErr) ->
                       Pass
                 _ -> Fail (outcome unregisteredByDrvPath <> "; " <> outcome absentByDrvPath),
+            runTest "the derivations a target holds are taken in path order, checked and read in turn, so one that is valid and unreadable is reported before one that is not valid, whichever the target names first" $
+              case inOrder of
+                (ExitFailure _, "", err)
+                  | "error parsing derivation '/nix/store/" `isInfixOf` err,
+                    "-garbage.drv'" `isInfixOf` err,
+                    not ("is not a valid store path" `isInfixOf` err) ->
+                      Pass
+                _ -> Fail (outcome inOrder),
             runTest "--recursive on an input derivation that needs an experimental feature fails for the feature, not as unreadable" $
               case floatingInput of
                 (ExitFailure _, "", err)
@@ -2620,11 +2695,33 @@ testDerivationShowCLI = do
               case notDrv of
                 (ExitFailure _, "", err) | "which is not a derivation" `isInfixOf` err -> Pass
                 _ -> Fail (outcome notDrv),
-            runTest "a list, or a set that is not a derivation, is refused" $
-              case (aList, aSet) of
-                ((ExitFailure _, "", listErr), (ExitFailure _, "", setErr))
-                  | "result is not a derivation" `isInfixOf` listErr && "result is not a derivation" `isInfixOf` setErr -> Pass
-                _ -> Fail ("list: " <> outcome aList <> "; set: " <> outcome aSet)
+            runTest "a set or a list gives every derivation in it, each once, whatever its order" $
+              case (document inSet, document inList) of
+                (Just set, Just list) ->
+                  assertEqual "set" ["dep", "top"] (shownNames set)
+                    `andThen` assertEqual "list" ["dep", "top"] (shownNames list)
+                _ -> Fail ("set: " <> outcome inSet <> "; list: " <> outcome inList),
+            runTest "--recursive adds to the derivations of a set the ones they take, which the set does not hold" $
+              case (document inClosureSet, document inClosureSetClosure) of
+                (Just direct, Just closure) ->
+                  assertEqual "without --recursive" ["top"] (shownNames direct)
+                    `andThen` assertEqual "with --recursive" ["dep", "top"] (shownNames closure)
+                _ -> Fail ("set: " <> outcome inClosureSet <> "; closure: " <> outcome inClosureSetClosure),
+            runTest "a set is searched inside only where it says recurseForDerivations, and -A selects the set first" $
+              case (document inNested, document inNestedAttr) of
+                (Just whole, Just attr) ->
+                  assertEqual "whole" ["dep"] (shownNames whole)
+                    `andThen` assertEqual "-A skipped" ["top"] (shownNames attr)
+                _ -> Fail ("whole: " <> outcome inNested <> "; -A: " <> outcome inNestedAttr),
+            runTest "a set that holds no derivation shows none" $
+              case document aSet of
+                Just json -> assertEqual "derivations" [] (derivations json)
+                Nothing -> Fail (outcome aSet),
+            runTest "a value that is neither a derivation nor a set or list of them is refused in upstream's words" $
+              case (aList, aString) of
+                ((ExitFailure _, "", listErr), (ExitFailure _, "", stringErr))
+                  | expressionRefusal `isInfixOf` listErr && expressionRefusal `isInfixOf` stringErr -> Pass
+                _ -> Fail ("list: " <> outcome aList <> "; string: " <> outcome aString)
           ]
     )
 
@@ -2692,7 +2789,7 @@ testTrustCLI = do
         | target == "/nar/made.nar" = Send (httpResponse "200 OK" madeNar)
         | target == "/wrong" = Send (httpResponse "200 OK" sentBytes)
         | otherwise = Send (httpResponse "404 Not Found" "missing")
-  (code, out, err, seen, (jsonCode, jsonOut, jsonErr), (mismatchCode, _, mismatchErr)) <-
+  (code, out, err, seen, (jsonCode, jsonOut, jsonErr), (mismatchCode, _, mismatchErr), (listCode, listOut, listErr)) <-
     bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $
       withHttpServer route $ \base requests _ -> do
         let trustRun source store flags =
@@ -2703,7 +2800,10 @@ testTrustCLI = do
         seen <- requests
         jsonRun <- trustRun (expression base) "store" ["--json", "--no-pretty"]
         mismatchRun <- trustRun (mismatching base) "mismatch-store" []
-        pure (code, out, err, seen, jsonRun, mismatchRun)
+        -- A list of two derivations that share nothing: the report is of
+        -- both closures together.
+        listRun <- trustRun ("[ " <> hostBuilt "made.txt" madeBytes <> " " <> hostBuilt "unheld.txt" unheldBytes <> " ]") "store" ["--json", "--no-pretty"]
+        pure (code, out, err, seen, jsonRun, mismatchRun, listRun)
   let path = storePathToText defaultStoreDir
       asked = [narInfoTarget madeOut, "/nar/made.nar", narInfoTarget unheldOut]
   sequence
@@ -2786,7 +2886,23 @@ testTrustCLI = do
                     (Just (JsonObject (Map.singleton "/bin/sh" (JsonInt 2))), Just (JsonObject (Map.singleton "builtin:fetchurl" (JsonInt 2))))
                     (member "buildersOutsideClosure" report, member "builtinBuilders" report)
           (ExitSuccess, Left failure) -> Fail ("not JSON: " <> failure)
-          _ -> Fail ("exited " <> T.pack (show jsonCode) <> ": " <> T.pack jsonErr)
+          _ -> Fail ("exited " <> T.pack (show jsonCode) <> ": " <> T.pack jsonErr),
+      runTest "trust of a list reports the closures of every derivation in it together" $
+        case (listCode, parseJson (T.strip (T.pack listOut))) of
+          (ExitSuccess, Right report) ->
+            let classes = case member "fixedOutputInputs" report of
+                  Just (JsonObject inputs) -> Map.map (member "class") inputs
+                  _ -> Map.empty
+             in assertEqual
+                  "classes"
+                  ( Map.fromList
+                      [ (path madeOut, Just (JsonString "holdsNoPrebuiltCode")),
+                        (path unheldOut, Just (JsonString "notFullyRead"))
+                      ]
+                  )
+                  classes
+          (ExitSuccess, Left failure) -> Fail ("not JSON: " <> failure)
+          _ -> Fail ("exited " <> T.pack (show listCode) <> ": " <> T.pack listErr)
     ]
   where
     member name value = case value of

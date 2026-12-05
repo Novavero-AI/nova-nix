@@ -5065,6 +5065,7 @@ testDerivationFields = do
       fails "__contentAddressed set to true needs ca-derivations" (drvWith ("name = \"d\"; " <> plain <> " __contentAddressed = true;")) (disabled "ca-derivations"),
       fails "__impure set to true needs impure-derivations" (drvWith ("name = \"d\"; " <> plain <> " __impure = true;")) (disabled "impure-derivations"),
       fails "__contentAddressed is read as a Boolean" (drvWith ("name = \"d\"; " <> plain <> " __contentAddressed = 1;")) "expected a Boolean but found an integer: 1",
+      fails "__impure is read as a Boolean" (drvWith ("name = \"d\"; " <> plain <> " __impure = \"yes\";")) "expected a Boolean but found a string: \"yes\"",
       runTest "__contentAddressed and __impure set to false leave the derivation as it is without them" $
         assertEval
           "ca-impure-false"
