@@ -137,10 +137,20 @@ addFeatures (FeatureSet held earlier) (FeatureSet features warnings) = FeatureSe
 requireFeature :: ExperimentalFeature -> FeatureSet -> Either Text ()
 requireFeature feature set
   | featureEnabled feature set = Right ()
-  | otherwise = Left (missingFeatureMessage feature)
+  | otherwise = Left (missingFeatureMessage (featureName feature) Nothing)
 
--- | Upstream's refusal of what needs a feature that is off
--- (@MissingExperimentalFeature@ in experimental-features.cc).
-missingFeatureMessage :: ExperimentalFeature -> Text
-missingFeatureMessage feature =
-  "experimental Nix feature '" <> featureName feature <> "' is disabled; add '--extra-experimental-features " <> featureName feature <> "' to enable it"
+-- | Upstream's refusal of what needs the feature of the given name while it
+-- is off, with the reason it was needed in parentheses when upstream gives
+-- one (@MissingExperimentalFeature@ in experimental-features.cc at 2.36.0).
+-- It takes the name, as 'featureName' spells it, so a caller that names a
+-- feature it holds no t'ExperimentalFeature' for is refused in the same
+-- words.
+missingFeatureMessage :: Text -> Maybe Text -> Text
+missingFeatureMessage name reason =
+  "experimental Nix feature '"
+    <> name
+    <> "' is disabled"
+    <> maybe "" (\why -> " (" <> why <> ")") reason
+    <> "; add '--extra-experimental-features "
+    <> name
+    <> "' to enable it"

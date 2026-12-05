@@ -193,6 +193,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word32, Word64, Word8)
 import Nix.Daemon.Wire (Decoder, getBool, getBytes, getCount, getInt64, getList, getWord32, getWord64, getWord8, malformed, putBool, putBytes, putList, putNum)
+import Nix.ExperimentalFeature (missingFeatureMessage)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, digestByLength, hashAlgoBytes, parseAnyHash, parseHashAlgo)
 import Nix.Json (Json (..), expectJson, jsonText, parseJson, renderJson)
 import Nix.Key (colonBase64Message, parseColonBase64, renderColonBase64)
@@ -651,7 +652,7 @@ contentAddressPrefix spelled = case T.breakOn ":" spelled of
         "text" -> hashed TextMethod afterPrefix
         "fixed"
           | Just afterMethod <- T.stripPrefix "r:" afterPrefix -> hashed (FixedMethod NarIngestion) afterMethod
-          | "git:" `T.isPrefixOf` afterPrefix -> Left (missingExperimentalFeature "git-hashing" Nothing)
+          | "git:" `T.isPrefixOf` afterPrefix -> Left (missingFeatureMessage "git-hashing" Nothing)
           | otherwise -> hashed (FixedMethod FlatIngestion) afterPrefix
         _ -> Left ("content address prefix '" <> prefix <> "' is unrecognized. Recogonized prefixes are 'text' or 'fixed'")
   _ -> Left ("not a content address because it is not in the form '<prefix>:<rest>': " <> spelled)
@@ -670,18 +671,6 @@ renderContentAddress (ContentAddress method algo digest) = prefix <> algo <> ":"
       TextMethod -> "text:"
       FixedMethod FlatIngestion -> "fixed:"
       FixedMethod NarIngestion -> "fixed:r:"
-
--- | Upstream's refusal for an experimental feature it has not been given,
--- with the reason it needed it, if it gives one.
-missingExperimentalFeature :: Text -> Maybe Text -> Text
-missingExperimentalFeature feature reason =
-  "experimental Nix feature '"
-    <> feature
-    <> "' is disabled"
-    <> maybe "" (\why -> " (" <> why <> ")") reason
-    <> "; add '--extra-experimental-features "
-    <> feature
-    <> "' to enable it"
 
 -- | A content address.
 getContentAddress :: Decoder ContentAddress
@@ -870,7 +859,7 @@ parseLegacy storeDir spelled = case BS.break (== bang) spelled of
           (outputs, more)
             | BS.null more -> DerivedBuilt drv <$> parseOutputsSpec outputs
             | otherwise ->
-                Left (missingExperimentalFeature "dynamic-derivations" (Just ("building output '" <> grammarText outputs <> "' of '" <> storePathBasename drv <> "'")))
+                Left (missingFeatureMessage "dynamic-derivations" (Just ("building output '" <> grammarText outputs <> "' of '" <> storePathBasename drv <> "'")))
 
 -- | Which outputs a derived path asks for from 1.30, as upstream's
 -- @OutputsSpec::parse@ reads them: @*@, or names separated by commas,
