@@ -60,6 +60,7 @@ module Nix.Eval
 
     -- * Evaluation
     eval,
+    sessionNames,
     evalParsed,
     compileSource,
     evalBytecode,
@@ -157,7 +158,7 @@ import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printSymbol, printValu
 import Nix.Eval.RealiseContext (PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, printPos)
 import Nix.Eval.StringInterp (StringChunk (..), coerceToString, concatChunks, formatNixFloat, stripIndentedChunks)
-import Nix.Eval.Symbol (Symbol (..), symbolIntern, symbolText)
+import Nix.Eval.Symbol (Symbol (..), symbolIntern, symbolText, symbolsInterned)
 import Nix.Eval.Types
   ( AttrEntry (..),
     AttrSet (..),
@@ -253,7 +254,7 @@ import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToStri
 import Nix.Hash (FileIngestionMethod (..), base64ToBytes, bytesToHexText, fileIngestionPrefix, hashAlgoBytes, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, parseNarHash, sha256Digest, unknownHashAlgo)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
-import Nix.Parser (ParsedSource)
+import Nix.Parser (InternedNames (..), ParsedSource)
 import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathBaseNameError, storePathHashLen, storePathNameErrorText, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
 import qualified NovaCache.Base32 as Nix32
@@ -272,6 +273,14 @@ import Text.Regex.TDFA.ByteString ()
 -- goes through 'evalParsed', which interns them in upstream's order.
 eval :: (MonadEval m) => Env -> Expr -> m NixValue
 eval env expr = compile expr >>= evalBytecode env
+
+-- | The session's symbol table as it stands, for a parse that interns
+-- into it ('Nix.Parser.parseNixWithScope'), as upstream parses into its
+-- evaluator's table: what the session has parsed and evaluated so far
+-- placed the names it holds.  It is read only while the session lasts
+-- ('Nix.Eval.Symbol.symbolsInterned').
+sessionNames :: (MonadCData m) => m InternedNames
+sessionNames = (\interned -> InternedNames (fmap unSymbol . interned)) <$> symbolsInterned
 
 -- | Evaluate parsed source in the environment the action builds: its
 -- names are interned in the order upstream's parser interns them, it

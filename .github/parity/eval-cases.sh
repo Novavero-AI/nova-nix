@@ -208,6 +208,15 @@ unparsed() {
   fi
 }
 
+# A setting added to whatever NIX_CONFIG already holds, for one call.
+newline=$'\n'
+withConfig() {
+  local NIX_CONFIG="${NIX_CONFIG:+$NIX_CONFIG$newline}$1"
+  export NIX_CONFIG
+  shift
+  "$@"
+}
+
 # Whether the Nix under comparison is at least the named release, for a
 # behaviour upstream changed and nova-nix follows.
 upstreamVersion=$(nix-instantiate --version 2>&1 | head -n1 | sed 's/.* //')
@@ -501,9 +510,9 @@ unparsed "a duplicate before a later one in a nested set" '{ a = 1; a = 2; b = {
 # The ${ is Nix's interpolation, not the shell's.
 # shellcheck disable=SC2016
 unparsed "a duplicate in a let before a later dynamic name" 'let a = 1; a = 2; ${"x" + ""} = 3; in a'
-# Two merged sets are merged through addAttr itself from 2.25.4, so a
-# duplicate inside them is refused at its second definition; before, at
-# its first.
+# Two merged sets are merged through addAttr itself from 2.24.12 and
+# 2.25.4, so a duplicate inside them is refused at its second definition;
+# before, at its first.
 unparsed "a duplicate before a later syntax error" '{ a = 1; a = 2; b = ; }'
 if upstreamAtLeast 2.25.4; then
   unparsed "a duplicate inside merged sets" '{ a = { b = 1; }; a = { b = 2; }; }'
@@ -511,6 +520,22 @@ if upstreamAtLeast 2.25.4; then
   # interned, its map's.
   unparsed "of two duplicates in a merge, the one interned first" '{ a = { qq = 1; pp = 1; }; a = { pp = 2; qq = 2; }; }'
   unparsed "of two duplicates in a merge, the one interned first, before the set" '{ zz = 0; a = { qq = 1; zz = 1; }; a = { qq = 2; zz = 2; }; }'
+  # The evaluator interns its startup names before it parses anything.
+  unparsed "of two duplicates in a merge, one named at startup" '{ a = { zz = 1; name = 1; }; a = { zz = 2; name = 2; }; }'
+  unparsed "of two duplicates in a merge, one a builtin's name" '{ a = { zz = 1; map = 1; }; a = { zz = 2; map = 2; }; }'
+  # An inherited name is read on its own, in its symbol's place.
+  unparsed "of two inherited duplicates in a merge, the one interned first" '{ a = { p = 1; q = 1; }; a = { inherit ({}) q p; }; }'
+  # A file is parsed into the symbol table the evaluation has filled so
+  # far, so a name interned before the import, parsed or evaluated, comes
+  # before one the file names first.
+  printf '{ a = { pp = 1; zz = 1; }; a = { pp = 2; zz = 2; }; }\n' >"$fixture/merged-twice.nix"
+  refusedAtPosition "of two duplicates in an imported merge, the one parsed before the import" 'let s = { zz = 1; }; in import ./merged-twice.nix'
+  refusedAtPosition "of two duplicates in an imported merge, the one evaluated before the import" 'builtins.seq (builtins.listToAttrs [ { name = "zz"; value = 1; } ]) (import ./merged-twice.nix)'
+  refusedAtPosition "of two duplicates in an imported merge, the file's first" 'import ./merged-twice.nix'
+  # Under pure-eval the impure-only constants are not installed, so their
+  # names are not interned as the evaluator starts (addConstant in eval.cc).
+  withConfig "pure-eval = true" unparsed "of two duplicates in a merge under pure-eval, the program's before currentTime" '{ a = { zz = 1; currentTime = 1; }; a = { zz = 2; currentTime = 2; }; }'
+  unparsed "of two duplicates in a merge, currentTime named at startup" '{ a = { zz = 1; currentTime = 1; }; a = { zz = 2; currentTime = 2; }; }'
 fi
 echo
 
@@ -681,6 +706,10 @@ fi
 refusedAtPosition "a primop's name before the derivation wrapper's" '({ }: null) { commonAttrs = 1; toString = 2; }' "from call site"
 refusedAtPosition "the empty name as a static symbol" '({ }: null) { zz = 1; "" = 2; }' "from call site"
 refusedAtPosition "the first missing argument in symbol order" '({ aa, value }: 1) { }' "from call site"
+# addConstant installs an impure-only constant, and interns its names,
+# only outside pure-eval (eval.cc).
+refusedAtPosition "an impure-only constant's name at startup" '({ zz, currentTime }: 1) { }' "from call site"
+withConfig "pure-eval = true" refusedAtPosition "no impure-only constant's name at startup under pure-eval" '({ zz, currentTime }: 1) { }' "from call site"
 # __json is a static symbol from 2.30.0, requiredSystemFeatures from 2.36.0.
 # Each comes after a name that precedes it in name order, so only symbol
 # order puts it first.
@@ -1108,14 +1137,6 @@ ifdHash=$(nix-hash --type sha256 --flat "$ifdOutput")
 ifdDrv="derivation { name = \"parity-ifd-settings\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \"$ifdHash\"; }"
 (cd "$fixture" && nix-instantiate -E "$ifdDrv" >/dev/null)
 nix-store --add-fixed sha256 "$ifdOutput" >/dev/null
-# A setting added to whatever NIX_CONFIG already holds, for one call.
-newline=$'\n'
-withConfig() {
-  local NIX_CONFIG="${NIX_CONFIG:+$NIX_CONFIG$newline}$1"
-  export NIX_CONFIG
-  shift
-  "$@"
-}
 # With the derivation and its output valid, both evaluators import from it
 # and build nothing.
 check "an import from a derivation whose output is valid" "import ($ifdDrv)"

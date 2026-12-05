@@ -59,7 +59,7 @@ import Nix.Eval.CThunk (cthunkBool, cthunkGetBool, cthunkGetInt, cthunkMarkBlack
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, compileFormalsToEval, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, reassembleInt64)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..), LambdaName (..))
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, newPosRecorder, noPos, printPos, recordPos)
-import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern, symbolLen, symbolText)
+import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern, symbolLen, symbolText, symbolsInterned)
 import Nix.Eval.Types (AttrEntry (..), AttrSet (..), Env (..), attrSetAllPairs, attrSetFindName, attrSetFoldM, attrSetKeys, attrSetLookupSymbolEntry, attrSetMapWithKey, attrSetMemberSymbol, attrSetToMap, newEnv, readComputed, tieFrame, pattern ThunkComputed, pattern ValueBool, pattern ValueNull)
 import Nix.Expr.Types
 import Nix.Parser (parseNix)
@@ -114,18 +114,21 @@ servedLine = "served without an exception"
 -- outside every session would be freed by the next session's end under
 -- whoever held it.  One runs a whole session first, so both ends of the
 -- window are covered.  One reads a symbol, which the table answers
--- outside the window as it answers an id it does not hold.  Two read
--- the shared @null@, @true@ and @false@ thunks, which must be valid in
--- every window: were they arena cells behind a process-lifetime CAF,
--- forcing one outside the window would poison it with
--- 'ArenaNotInitialized' for every later arena, and forcing one inside a
--- session would leave it pointing into memory the session's end frees,
--- a use-after-free the ASan job reports.  One evaluates an empty string
--- before anything else in a fresh arena: its payload of no words sits
--- at data offset 0, which the store does not hold yet, so a read there
--- fails the store's bounds assertion.  The last three show that a
--- session tears the arena down as it returns and as an exception leaves
--- it, and that a nested session leaves the arena to the one around it.
+-- outside the window as it answers an id it does not hold.  One takes a
+-- lookup of the names interned so far outside the window, and one uses
+-- a lookup taken in a session after the session ends, which the table
+-- answers apart from a name it does not hold.  Two read the shared
+-- @null@, @true@ and @false@ thunks, which must be valid in every
+-- window: were they arena cells behind a process-lifetime CAF, forcing
+-- one outside the window would poison it with 'ArenaNotInitialized' for
+-- every later arena, and forcing one inside a session would leave it
+-- pointing into memory the session's end frees, a use-after-free the
+-- ASan job reports.  One evaluates an empty string before anything else
+-- in a fresh arena: its payload of no words sits at data offset 0,
+-- which the store does not hold yet, so a read there fails the store's
+-- bounds assertion.  The last three show that a session tears the arena
+-- down as it returns and as an exception leaves it, and that a nested
+-- session leaves the arena to the one around it.
 arenaGuardPaths :: [ArenaGuardPath]
 arenaGuardPaths =
   [ noArena "compile" "nn_bc_emit" evalNamelessProgram,
@@ -143,6 +146,8 @@ arenaGuardPaths =
     noArena "context-string" "nn_ctxstr_new" (void (cctxstrNew nullPtr 0)),
     noArena "after-session" "nn_bc_emit" (inTestSession (pure ()) >> evalNamelessProgram),
     noArena "symbol-read" "nn_symbol_text" (void (evaluate (symbolText (Symbol 1)))),
+    noArena "symbol-lookup" "nn_symbol_find" (void symbolsInterned),
+    noArena "symbol-lookup-after-session" "nn_symbol_find" (inTestSession symbolsInterned >>= \interned -> void (evaluate (interned "a"))),
     ArenaGuardPath
       { guardName = "constants-outside-window",
         guardClaim = "the null, true and false thunks read correctly outside every session and in a later one",
@@ -352,6 +357,19 @@ testSymbol = do
       runTestM "symbolLen correct" $ do
         sym <- symbolIntern "outputs"
         pure (assertEqual "len" 7 (symbolLen sym)),
+      -- A lookup taken at one point answers for the names interned by
+      -- then, and only those, however much is interned after.
+      runTestM "symbolsInterned finds the names interned before it was taken, and no later one" $ do
+        held <- symbolIntern "symbolsInternedHeld"
+        empty <- symbolIntern ""
+        interned <- symbolsInterned
+        later <- symbolIntern "symbolsInternedLater"
+        latest <- symbolsInterned
+        pure $
+          assertEqual
+            "lookups"
+            (Just held, Just empty, Nothing, Nothing, Just later)
+            (interned "symbolsInternedHeld", interned "", interned "symbolsInternedLater", interned "symbolsInternedNever", latest "symbolsInternedLater"),
       runTestM "empty string interns" $ do
         sym <- symbolIntern ""
         pure (assertEqual "text and length" ("", 0) (symbolText sym, symbolLen sym)),

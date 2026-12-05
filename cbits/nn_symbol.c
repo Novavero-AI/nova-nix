@@ -143,6 +143,31 @@ static int slots_grow(void)
     return 0;
 }
 
+/* --- Probe --- */
+
+/* The id the table holds the string under, or 0, with the slot the
+ * probe stopped at: the string's, or the empty one an insert takes. */
+static uint32_t probe(const char *str, size_t len, uint32_t hash, uint32_t *slot)
+{
+    uint32_t idx = hash & g_sym.slots_mask;
+    for (;;) {
+        uint32_t id = g_sym.slots[idx].id;
+        if (id == 0) break;  /* empty slot: not found */
+
+        if (g_sym.slots[idx].hash == hash) {
+            nn_symbol_entry_t *e = &g_sym.entries[id];
+            if (e->len == len &&
+                memcmp(g_sym.arena + e->offset, str, len) == 0) {
+                *slot = idx;
+                return id;
+            }
+        }
+        idx = (idx + 1) & g_sym.slots_mask;
+    }
+    *slot = idx;
+    return 0;
+}
+
 /* --- Public API --- */
 
 void nn_symbol_init(void)
@@ -203,22 +228,9 @@ nn_symbol_t nn_symbol_intern(const char *str, size_t len)
         str = "";
     }
     uint32_t hash = fnv1a(str, len);
-    uint32_t idx = hash & g_sym.slots_mask;
-
-    /* Probe for existing entry. */
-    for (;;) {
-        uint32_t id = g_sym.slots[idx].id;
-        if (id == 0) break;  /* empty slot - not found */
-
-        if (g_sym.slots[idx].hash == hash) {
-            nn_symbol_entry_t *e = &g_sym.entries[id];
-            if (e->len == len &&
-                memcmp(g_sym.arena + e->offset, str, len) == 0) {
-                return (nn_symbol_t)id;
-            }
-        }
-        idx = (idx + 1) & g_sym.slots_mask;
-    }
+    uint32_t idx;
+    uint32_t found = probe(str, len, hash, &idx);
+    if (found != 0) return (nn_symbol_t)found;
 
     /* Not found - insert.  Everything the insert needs is reserved before
      * any of it is committed, so a refusal leaves the table as it was.
@@ -251,6 +263,20 @@ nn_symbol_t nn_symbol_intern(const char *str, size_t len)
     g_sym.slots[idx].id = new_id;
 
     return (nn_symbol_t)new_id;
+}
+
+nn_symbol_t nn_symbol_find(const char *str, size_t len)
+{
+    uint32_t idx;
+    /* No table outside the init .. destroy window, which is said apart
+     * from a string the table does not hold, and a length past uint32_t
+     * is held by none, as nn_symbol_intern refuses it. */
+    if (!g_sym.slots) return NN_SYMBOL_NO_TABLE;
+    if ((uint64_t)len > UINT32_MAX) return NN_SYMBOL_INVALID;
+    if (len == 0) {
+        str = "";
+    }
+    return (nn_symbol_t)probe(str, len, fnv1a(str, len), &idx);
 }
 
 const char *nn_symbol_text(nn_symbol_t sym)

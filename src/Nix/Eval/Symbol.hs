@@ -23,6 +23,7 @@ module Nix.Eval.Symbol
 
     -- * Core operations
     symbolIntern,
+    symbolsInterned,
     symbolText,
     symbolLen,
 
@@ -32,6 +33,7 @@ module Nix.Eval.Symbol
 where
 
 import Control.Exception (throwIO)
+import Control.Monad (unless, when)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Foreign as TF
@@ -59,6 +61,9 @@ invalidSymbolId = 0
 foreign import ccall unsafe "nn_symbol_intern"
   c_nn_symbol_intern :: Ptr CChar -> CSize -> IO Word32
 
+foreign import ccall unsafe "nn_symbol_find"
+  c_nn_symbol_find :: Ptr CChar -> CSize -> IO Word32
+
 foreign import ccall unsafe "nn_symbol_text"
   c_nn_symbol_text :: Word32 -> IO (Ptr CChar)
 
@@ -79,6 +84,32 @@ symbolIntern :: (MonadCData m) => Text -> m Symbol
 symbolIntern txt =
   cdataIO . TF.withCStringLen txt $ \(ptr, len) ->
     checkedSymbol =<< c_nn_symbol_intern ptr (fromIntegral len)
+
+-- | The table as it stands, as a lookup: the t'Symbol' of each name
+-- interned so far, and 'Nothing' for every other, one interned later
+-- included.  A lookup interns nothing.  The table only grows and keeps
+-- each name's symbol until the arena is destroyed, so the lookup answers
+-- the same whenever it runs before then, as a parse that consults it
+-- lazily needs ('Nix.Parser.parseNixWithScope'): it reads the session's
+-- table only while that session lasts.  Taking the lookup outside an
+-- evaluation session, and using it once the arena is torn down, raises
+-- 'ArenaNotInitialized', as reading a symbol there does; used in a later
+-- session, it would read that session's table.
+symbolsInterned :: (MonadCData m) => m (Text -> Maybe Symbol)
+symbolsInterned = cdataIO $ do
+  live <- arenaLive
+  unless live $ throwIO (ArenaNotInitialized "nn_symbol_find")
+  count <- c_nn_symbol_count
+  pure $ \name -> readImmutable . cdataIO . TF.withCStringLen name $ \(ptr, len) -> do
+    sid <- c_nn_symbol_find ptr (fromIntegral len)
+    when (sid == noSymbolTable) $ throwIO (ArenaNotInitialized "nn_symbol_find")
+    pure (if sid == invalidSymbolId || sid > count then Nothing else Just (Symbol sid))
+
+-- | @NN_SYMBOL_NO_TABLE@: what the lookup answers outside the table's
+-- init .. destroy window.  Must stay in lockstep with
+-- @cbits\/nn_symbol.h@.
+noSymbolTable :: Word32
+noSymbolTable = maxBound
 
 -- | Reject the interner's failure sentinel before it can become a
 -- t'Symbol': wrapped it would read back as the empty string.  The table

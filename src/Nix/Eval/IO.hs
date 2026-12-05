@@ -91,7 +91,7 @@ import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, i
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorPrefix, traceMarker)
-import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue, parseFlakeEntry)
+import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue, parseFlakeEntry, sessionNames)
 import Nix.Eval.Arena (arenaDestroy, arenaInit)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
@@ -378,14 +378,16 @@ data SessionStore
     ReadWriteSession !(StoreOps IO)
 
 -- | Run an action in an evaluation session: the C data layer's arena is
--- set up when no session holds it already, the session's state is made
--- over the settings, as 'newEvalStateWith' makes one but with the bundled
--- expressions they name, and the action runs with it.
--- As the session ends, by returning or by an exception, it forgets the
--- roots it registered, and the outermost session tears the arena down,
--- freeing every C object its evaluations made.  A nested session shares
--- the arena of the session around it.  Nothing made in a session is used
--- after it ends: no value, environment or thunk outlives its arena.
+-- set up under the session's policy when no session holds it already,
+-- the session's state is made over the settings, as 'newEvalStateWith'
+-- makes one but with the bundled expressions they name, and the action
+-- runs with it.  As the session ends, by returning or by an exception, it
+-- forgets the roots it registered, and the outermost session tears the
+-- arena down, freeing every C object its evaluations made.  A nested
+-- session shares the arena of the session around it, and with it the
+-- names that session interned as it started.  Nothing made in a session
+-- is used after it ends: no value, environment or thunk outlives its
+-- arena.
 withEvalSession :: SessionSettings -> (EvalState -> IO a) -> IO a
 withEvalSession settings action = withArena (bracket crootsMark crootsRelease (const session))
   where
@@ -394,7 +396,7 @@ withEvalSession settings action = withArena (bracket crootsMark crootsRelease (c
       newSessionState (sessionLogger settings) (sessionPolicy settings) searchPaths (sessionCorepkgs settings) (sessionFlakeRegistries settings) (sessionStore settings) (sessionStoreDir settings) (sessionBaseDir settings) >>= action
     withArena body = do
       live <- arenaLive
-      if live then body else withRegions (sessionRegions settings) (bracket_ arenaInit arenaDestroy body)
+      if live then body else withRegions (sessionRegions settings) (bracket_ (arenaInit (sessionPolicy settings)) arenaDestroy body)
 
 -- | The search path @NIX_PATH@ gives ('nixPathValue').
 nixPathSearchPath :: IO [Thunk]
@@ -2223,8 +2225,9 @@ importSource rawPath = do
     Just (Thunk cell) -> readComputed cell
     Nothing -> do
       source <- readImportTarget (target, ioTarget)
+      interned <- sessionNames
       let fileDir = takeDirectory target
-      case parseNixWithScope (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
+      case parseNixWithScope interned (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
         Left err -> rejectSource err
         Right parsed -> do
           -- local sets new base dir for nested imports - pure, exception-safe
@@ -2254,8 +2257,9 @@ scopedImportSource scope rawPath = do
   located@(target, _) <- resolveImportTarget baseDir rawPath
   source <- readImportTarget located
   scopeNames <- attrSetKeys scope
+  interned <- sessionNames
   let fileDir = takeDirectory target
-  case parseNixInScope (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
+  case parseNixInScope interned (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
     Left err -> rejectSource err
     Right parsed -> do
       -- No import cache for scoped imports (different scopes = different results)

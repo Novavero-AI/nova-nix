@@ -41,14 +41,22 @@
 --
 -- == Lifecycle
 --
--- Parsing is pure and touches none of the C data layer, so it runs in an
--- evaluation session or outside one.  Evaluating the resulting 'Expr'
--- runs in a session ('Nix.Eval.IO.withEvalSession').
+-- Parsing is pure, and reads the C data layer only through the symbol
+-- table it is given: a session's ('Nix.Eval.sessionNames'), which it
+-- reads only while that session lasts, or a new evaluator's
+-- ('startupNames'), which is no more than a list.  So a parse into a new
+-- evaluator's table runs in an evaluation session or outside one, and one
+-- into a session's runs within it.  Evaluating the resulting 'Expr' runs
+-- in a session ('Nix.Eval.IO.withEvalSession').
 module Nix.Parser
   ( -- * Parsing
     parseNix,
     parseNixWithScope,
     parseNixInScope,
+
+    -- * Symbol tables
+    InternedNames (..),
+    startupNames,
 
     -- * Parsed source
     ParsedSource,
@@ -70,14 +78,18 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
+import Data.Containers.ListUtils (nubOrd)
+import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import Data.Text (Text)
 import Data.Word (Word32, Word8)
+import Nix.Eval.Policy (EvalPolicy, unrestrictedPolicy)
+import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Expr.ClosureTrim (trimClosures)
 import Nix.Expr.Resolve (resolveRelativePaths, resolveVars, resolveVarsIn, staticGlobalNames)
 import Nix.Expr.Types (Expr, SourceOrigin (..), sourceName)
 import Nix.Parser.Expr (parseTopLevel)
-import Nix.Parser.Internal (ParseState (..), runParser)
+import Nix.Parser.Internal (InternedNames (..), ParseState (..), runParser)
 import Nix.Parser.Lexer (positionAfter, tokenize)
 import Nix.Parser.ParseError (ParseError (..))
 
@@ -112,8 +124,10 @@ data SourceError
     UndefinedVariable !Text
   deriving (Eq, Show)
 
--- | Parse a Nix expression from source bytes and bind its variables
--- against the root environment's names under the default policy
+-- | Parse a Nix expression from source bytes, as the first parse of a new
+-- evaluator under the default policy, whose symbol table holds the names
+-- it interns as it starts ('startupNames'), and bind its variables
+-- against the root environment's names under that policy
 -- ('staticGlobalNames').
 --
 -- The input is the full file contents, as read from disk: a leading byte
@@ -134,30 +148,45 @@ data SourceError
 -- behind it (@--expr@) pass the working directory, which is what upstream
 -- parses against.
 parseNix :: FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
-parseNix = parseNixWithScope staticGlobalNames
+parseNix = parseNixWithScope (startupNames unrestrictedPolicy) staticGlobalNames
 
--- | 'parseNix' against the names the environment the source is evaluated in
--- binds, which is upstream's @parse@ given a static environment: the root
--- environment's under the policy in force ('Nix.Builtins.rootScopeNames').
--- Every one binds like a global, so a @with@ in the source cannot shadow it.
-parseNixWithScope :: Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
-parseNixWithScope globals = parsedWith (resolveVars globals)
+-- | 'parseNix' into the symbol table the evaluator holds as the parse
+-- begins, and against the names the environment the source is evaluated
+-- in binds, which is upstream's @parse@ given its evaluator and a static
+-- environment.  The table orders the names a merge of two set literals
+-- reads, so it decides which of two duplicates there is refused: an
+-- evaluation session's table as it stands ('Nix.Eval.sessionNames'),
+-- whose names include those interned by whatever it parsed and evaluated
+-- before.  The names are the root environment's under the policy in force
+-- ('Nix.Builtins.rootScopeNames').  Every one binds like a global, so a
+-- @with@ in the source cannot shadow it.
+parseNixWithScope :: InternedNames -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parseNixWithScope interned globals = parsedWith interned (resolveVars globals)
 
 -- | 'parseNixWithScope' with a @scopedImport@ scope's attributes over the
 -- root environment's names, which upstream binds in a static environment
 -- of their own over the base one ('resolveVarsIn').
-parseNixInScope :: Set Text -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
-parseNixInScope scope globals = parsedWith (resolveVarsIn scope globals)
+parseNixInScope :: InternedNames -> Set Text -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parseNixInScope interned scope globals = parsedWith interned (resolveVarsIn scope globals)
 
--- | Parse source bytes and bind its variables with @resolve@.
-parsedWith :: (Expr -> Either Text Expr) -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
-parsedWith resolve baseDir origin source = do
+-- | Parse source bytes into the symbol table given and bind its variables
+-- with @resolve@.
+parsedWith :: InternedNames -> (Expr -> Either Text Expr) -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parsedWith interned resolve baseDir origin source = do
   utf8 <- first SyntaxError (sourceUtf8 (sourceName origin) source)
   tokens <- first SyntaxError (tokenize (sourceName origin) utf8)
-  let st = ParseState {psTokens = tokens, psOrigin = origin, psNames = []}
+  let st = ParseState {psTokens = tokens, psOrigin = origin, psInterned = interned, psNames = [], psFirstNoted = Map.empty}
   (expr, final) <- first SyntaxError (runParser parseTopLevel st)
   resolved <- first UndefinedVariable (resolve expr)
   pure (ParsedSource (reverse (psNames final)) (resolveRelativePaths baseDir (trimClosures resolved)))
+
+-- | The names a new evaluator's symbol table holds under a policy before
+-- it parses anything ('startupSymbols'), as an evaluation session's table
+-- holds them when it starts ('Nix.Eval.Arena.arenaInit').
+startupNames :: EvalPolicy -> InternedNames
+startupNames policy = InternedNames (`Map.lookup` places)
+  where
+    places = Map.fromList (zip (nubOrd (startupSymbols policy)) [1 :: Word32 ..])
 
 -- ---------------------------------------------------------------------------
 -- Encoding detection

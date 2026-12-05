@@ -2023,11 +2023,15 @@ testTargetArgsCLI = do
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
+      cliArgs args = ["run", "-v0", "exe:nova-nix", "--"] ++ args
       runCLIWith environment args =
         Proc.readCreateProcessWithExitCode
-          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just environment})
+          ((Proc.proc "cabal" (cliArgs args)) {Proc.env = Just environment})
           ""
       runCLI = runCLIWith isolatedEnv
+      -- Read as bytes: a message's position may name a guillemet-quoted
+      -- origin, which the locale's encoding need not decode.
+      runCLIBytes args = runWithBytes "cabal" isolatedEnv (cliArgs args) ""
       build args = runCLI (["build", "--store", root </> "store", "--no-out-link"] ++ args)
       builder = nixQuotedPath (T.unpack shell)
       derivationWriting name content = "derivation { name = " <> name <> "; system = builtins.currentSystem; builder = " <> builder <> "; args = [ \"-c\" \"printf " <> content <> " > $out\" ]; }"
@@ -2084,6 +2088,7 @@ testTargetArgsCLI = do
         functor <- runCLI ["eval", "--arg", "x", "1", at "functor.nix"]
         strictCalled <- runCLI ["eval", "--strict", "--arg", "x", "1", "--expr", "{ x }: { a = x + 1; }"]
         lazyCalled <- runCLI ["eval", "--arg", "x", "1", "--expr", "{ x }: { a = x + 1; }"]
+        (mergedCode, _, mergedErr) <- runCLIBytes ["eval", "--arg", "x", "{ zz = 1; }", "--arg", "y", "{ a = { pp = 1; zz = 1; }; a = { pp = 2; zz = 2; }; }", "--expr", "{ x, y }: 1"]
         aterm <- runCLI ["eval", "--aterm", at "pkg"]
         storeOutput <- build ["--expr", T.unpack storeDerivation]
         let storeBase = maybe "" takeFileName (printed storeOutput)
@@ -2193,6 +2198,14 @@ testTargetArgsCLI = do
                 prints "11" functor,
               runTest "--strict evaluates the whole of what the call gives" $
                 prints "{ a = 2; }" strictCalled `andThen` prints "{ a = <CODE>; }" lazyCalled,
+              -- Each --arg expression is parsed into the symbol table the
+              -- ones before it filled, as upstream's getAutoArgs parses
+              -- them, so a merge in y meets the name x interned first.
+              runTest "an --arg expression is parsed after the names of the ones before it are interned" $
+                assertEqual
+                  "merge"
+                  (ExitFailure 1, map TE.encodeUtf8 ["error: attribute 'a.zz' already defined at \x00ABstring\x00BB:1:17", "       at \x00ABstring\x00BB:1:42:"])
+                  (mergedCode, BS8.lines (BS8.filter (/= '\r') mergedErr)),
               runTest "--aterm takes a file target and calls its function with the defaults" $
                 case printed aterm of
                   Just line | "Derive(" `isPrefixOf` line, "-pkg\"" `isInfixOf` line -> Pass
@@ -3605,6 +3618,11 @@ testEvalPolicyCLI = do
     (forceRemoveIfExists root)
     $ sequence
       [ expectOut "--pure-eval hides currentTime" "" ["eval", "--pure-eval", "--expr", "builtins ? currentTime"] "false",
+        -- addConstant installs an impureOnly constant, and so interns its
+        -- names as the evaluator starts, only outside pure-eval (eval.cc),
+        -- so under it a program's own names come first.
+        expectErr "--pure-eval interns no currentTime at startup, so a merge meets the program's name first" "" ["eval", "--pure-eval", "--expr", "{ a = { zz = 1; currentTime = 1; }; a = { zz = 2; currentTime = 2; }; }"] "attribute 'a.zz' already defined",
+        expectErr "--pure-eval interns no currentTime at startup, so a call misses the program's name first" "" ["eval", "--pure-eval", "--expr", "({ zz, currentTime }: 1) { }"] "called without required argument 'zz'",
         expectOut "--restrict-eval empties getEnv" "" ["eval", "--restrict-eval", "--expr", "builtins.getEnv \"HOME\""] "\"\"",
         expectOut "pure-eval from NIX_CONFIG" "pure-eval = true\n" ["eval", "--expr", "builtins ? currentSystem"] "false",
         expectOut "a --nix-path root is readable under --restrict-eval" "" ["eval", "--restrict-eval", "--nix-path", "allowed=" ++ allowed, "--expr", "builtins.readFile <allowed/data.txt>"] "\"hello\\n\"",
