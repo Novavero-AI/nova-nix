@@ -255,10 +255,11 @@ import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inp
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
-import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, hashAlgoBytes, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, sha256Digest, unknownHashAlgo)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Parser (InternedNames (..), ParsedSource)
+import Nix.Refusal (Refusal, refusalText)
 import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
 import qualified NovaCache.Base32 as Nix32
@@ -3354,7 +3355,7 @@ builtinHashString algoVal inputArg = do
   algoName <- decodedText "builtins.hashString" =<< structuredStringValue RefuseContext algoVal
   -- The algorithm is checked before the string is forced, as upstream
   -- checks it.
-  digest <- maybe (throwEvalError (unknownHashAlgo algoName)) pure (hexDigestOf algoName)
+  digest <- refusing (hexDigestOf algoName)
   argValue inputArg >>= \case
     -- The payload IS the hashed bytes - no encode step, so a mid-codepoint
     -- substring hashes to the sha256 of exactly those bytes, as upstream.
@@ -5352,13 +5353,13 @@ readStructuredEntry drvName fieldContext role key thunk fields
       pure (Just json, updated)
 
 -- | A fixed-output field read from its attribute's string.  The algorithm
--- is read with @parseHashAlgoOpt@ (@derivationStrictInternal@ in primops.cc),
--- which gives none for a name it does not know, and the mode with
--- 'outputHashModeMethod', which refuses one it does not take.
+-- is read as upstream's derivation primitive reads it ('knownHashAlgo'),
+-- and the mode with 'outputHashModeMethod', which refuses one it does not
+-- take.
 withFixedOutputField :: (MonadEval m) => Text -> FixedOutputField -> BS.ByteString -> DrvFields -> m DrvFields
 withFixedOutputField drvName field bytes fields = case field of
   OutputHashField -> pure fields {dfOutputHash = Just bytes}
-  OutputHashAlgoField -> pure fields {dfOutputHashAlgo = knownHashAlgo bytes}
+  OutputHashAlgoField -> (\algo -> fields {dfOutputHashAlgo = algo}) <$> refusing (knownHashAlgo bytes)
   OutputHashModeField -> either throwEvalError (\method -> pure fields {dfOutputHashMode = Just method}) (outputHashModeMethod drvName bytes)
 
 -- | The method an @outputHashMode@ names, as upstream's @handleHashMode@
@@ -5378,10 +5379,14 @@ outputHashModeMethod drvName mode = case mode of
   "git" -> Left (missingFeatureMessage "git-hashing" Nothing)
   _ -> Left ("invalid value '" <> bytesToTextLossy mode <> "' for 'outputHashMode' attribute")
 
--- | The algorithm a name names, as upstream's @parseHashAlgoOpt@ reads it
--- (hash.cc at 2.24.9): one of the four it knows, or none.
-knownHashAlgo :: BS.ByteString -> Maybe Text
-knownHashAlgo bytes = either (const Nothing) (\algo -> algo <$ hashAlgoBytes algo) (TE.decodeUtf8' bytes)
+-- | The algorithm a name names, as upstream's derivation primitive reads an
+-- output's: one of the four nova-nix hashes with, none for a name upstream
+-- does not know, and for @blake3@ the refusal of the experimental feature
+-- it needs.
+knownHashAlgo :: BS.ByteString -> Either Refusal (Maybe Text)
+knownHashAlgo bytes = case TE.decodeUtf8' bytes of
+  Left _ -> Right Nothing
+  Right algo -> (algo <$) <$> parseHashAlgoOpt algo
 
 -- | Upstream's @handleOutputs@ (primops.cc): the names in order, a repeated
 -- name and the name drvPath refused, as the result set already carries a
@@ -5513,18 +5518,24 @@ expectBool other = expectedFailure "a Boolean" other
 builtinHashFile :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinHashFile algoVal pathArg = do
   algoName <- decodedText "builtins.hashFile" =<< structuredStringValue RefuseContext algoVal
-  digest <- maybe (throwEvalError (unknownHashAlgo algoName)) pure (hexDigestOf algoName)
+  digest <- refusing (hexDigestOf algoName)
   bytes <- readFileBytes =<< realisePath "builtins.hashFile" =<< argValue pathArg
   pure (mkStr (digest bytes))
 
--- | The base-16 digest an algorithm's name selects, if it names one.
-hexDigestOf :: Text -> Maybe (BS.ByteString -> Text)
-hexDigestOf = \case
-  "sha256" -> Just (\bytes -> digestToHex (CH.hash bytes :: CH.Digest CH.SHA256))
-  "sha512" -> Just (\bytes -> digestToHex (CH.hash bytes :: CH.Digest CH.SHA512))
-  "sha1" -> Just (\bytes -> digestToHex (CH.hash bytes :: CH.Digest CH.SHA1))
-  "md5" -> Just (\bytes -> digestToHex (CH.hash bytes :: CH.Digest CH.MD5))
-  _ -> Nothing
+-- | Raise a refusal as the evaluation's error, in the words upstream says
+-- it with every experimental feature off.
+refusing :: (MonadEval m) => Either Refusal a -> m a
+refusing = either (throwEvalError . refusalText) pure
+
+-- | The base-16 digest an algorithm's name selects, or why none is
+-- ('hashAlgoRefusal').
+hexDigestOf :: Text -> Either Refusal (BS.ByteString -> Text)
+hexDigestOf algo = case algo of
+  "sha256" -> Right (\bytes -> digestToHex (CH.hash bytes :: CH.Digest CH.SHA256))
+  "sha512" -> Right (\bytes -> digestToHex (CH.hash bytes :: CH.Digest CH.SHA512))
+  "sha1" -> Right (\bytes -> digestToHex (CH.hash bytes :: CH.Digest CH.SHA1))
+  "md5" -> Right (\bytes -> digestToHex (CH.hash bytes :: CH.Digest CH.MD5))
+  _ -> Left (hashAlgoRefusal algo)
 
 -- | @builtins.readFileType path@ - classify a filesystem entry.
 -- Returns @"regular"@, @"directory"@, @"symlink"@, or @"unknown"@.
@@ -5548,7 +5559,7 @@ builtinConvertHash (VAttrs attrs) = do
     if hasAlgo
       then do
         algo <- requireStrAttr "convertHash" "hashAlgo" attrs
-        Just algo <$ either throwEvalError pure (parseHashAlgo algo)
+        Just algo <$ refusing (parseHashAlgo algo)
       else pure Nothing
   -- toHashFormat is parsed before the hash is decoded, so an unknown
   -- format is refused whatever the hash holds.
@@ -5558,7 +5569,7 @@ builtinConvertHash (VAttrs attrs) = do
   -- decoded, as upstream's parseHashFormatOpt warns (hash.cc).
   when (toFmt == "base32") $
     warnMessage "\"base32\" is a deprecated alias for hash format \"nix32\"."
-  (algo, rawBytes) <- either throwEvalError pure (parseAnyHash expected hashVal)
+  (algo, rawBytes) <- refusing (parseAnyHash expected hashVal)
   pure (mkStr (render algo rawBytes))
 builtinConvertHash other =
   expectedFailure "a set" other
@@ -5585,10 +5596,11 @@ newHashAllowEmpty expected original
   | T.null original = case expected of
       Nothing -> throwEvalError "empty hash requires explicit hash algorithm"
       Just algo -> do
-        zero <- either throwEvalError (\size -> pure (BS.replicate size 0)) (parseHashAlgo algo)
+        size <- refusing (parseHashAlgo algo)
+        let zero = BS.replicate size 0
         warnMessage ("found empty hash, assuming '" <> algo <> "-" <> bytesToBase64 zero <> "'")
         pure (algo, zero)
-  | otherwise = either throwEvalError pure (parseAnyHash expected original)
+  | otherwise = refusing (parseAnyHash expected original)
 
 -- | Require a string attribute from an attrset, read as upstream's
 -- @forceStringNoCtx@ reads it ('structuredStringValue'): a string, never

@@ -632,14 +632,16 @@ testDaemonProtocol = do
               `andThen` assertEqual "prefix" (wireRefusal "content address prefix 'flat' is unrecognized. Recogonized prefixes are 'text' or 'fixed'") (readCa "flat:sha256:x")
               `andThen` assertEqual "no hash" (wireRefusal "content address hash must be in form '<algo>:<hash>', but found: text:sha256") (readCa "text:sha256")
               `andThen` assertEqual "git" (wireRefusal "experimental Nix feature 'git-hashing' is disabled; add '--extra-experimental-features git-hashing' to enable it") (readCa "fixed:git:sha1:x")
-              `andThen` assertEqual "algorithm" (wireRefusal "unknown hash algorithm 'sha3', expect 'md5', 'sha1', 'sha256', or 'sha512'") (readCa "fixed:r:sha3:x"),
+              `andThen` assertEqual "algorithm" (wireRefusal "unknown hash algorithm 'sha3', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'") (readCa "fixed:r:sha3:x")
+              `andThen` assertEqual "blake3" (wireRefusal "experimental Nix feature 'blake3-hashes' is disabled; add '--extra-experimental-features blake3-hashes' to enable it") (readCa "fixed:r:blake3:x"),
       runTest "an upload's method and algorithm are read as upstream reads them, a refusal quoting the colon they are read with" $
         assertEqual "text" (Right (Proto.TextMethod, "sha256")) (Proto.parseContentAddressMethod "text:sha256")
           `andThen` assertEqual "recursive" (Right (Proto.FixedMethod NarIngestion, "sha256")) (Proto.parseContentAddressMethod "fixed:r:sha256")
           `andThen` assertEqual "flat, what follows ignored" (Right (Proto.FixedMethod FlatIngestion, "md5")) (Proto.parseContentAddressMethod "fixed:md5:ignored")
           `andThen` assertEqual "git" (Left "experimental Nix feature 'git-hashing' is disabled; add '--extra-experimental-features git-hashing' to enable it") (Proto.parseContentAddressMethod "fixed:git:sha1")
           `andThen` assertEqual "no algorithm" (Left "content address hash must be in form '<algo>:<hash>', but found: text:") (Proto.parseContentAddressMethod "text")
-          `andThen` assertEqual "algorithm" (Left "unknown hash algorithm 'sha3', expect 'md5', 'sha1', 'sha256', or 'sha512'") (Proto.parseContentAddressMethod "text:sha3")
+          `andThen` assertEqual "algorithm" (Left "unknown hash algorithm 'sha3', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'") (Proto.parseContentAddressMethod "text:sha3")
+          `andThen` assertEqual "blake3" (Left "experimental Nix feature 'blake3-hashes' is disabled; add '--extra-experimental-features blake3-hashes' to enable it") (Proto.parseContentAddressMethod "fixed:blake3")
           `andThen` assertEqual "prefix" (Left "content address prefix 'bogus' is unrecognized. Recogonized prefixes are 'text' or 'fixed'") (Proto.parseContentAddressMethod "bogus:sha256"),
       runTest "a content address's base64 digest ends at its padding, whatever bytes follow it, as upstream reads it" $
         assertEqual

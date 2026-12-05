@@ -51,6 +51,7 @@ import Nix.Fetch.Attrs (AttrValue (..), Attrs, attrsJsonText, attrsToQuery, mayb
 import Nix.Fetch.Url (Checked, Leniency (..), ParsedUrl (..), UrlScheme (..), authHost, bytesToTextLossy, fixGitUrl, parseUrl, parseUrlScheme, pathToUrlPath, refuse, renderAuthority, renderUrl, urlPathSegments, urlPathToPath)
 import Nix.Hash (bytesToHexText, parseAnyHash, parseNarHash)
 import Nix.Json (Json (..), parseJson, renderJson)
+import Nix.Refusal (refusalText)
 import qualified NovaCache.Base64 as B64
 
 -- ---------------------------------------------------------------------------
@@ -555,7 +556,7 @@ isNullRev (algo, digest) = algo == sha1Algo && BS.all (== 0) digest
 inputNarHash :: Attrs -> Checked (Maybe ByteString)
 inputNarHash attrs =
   maybeStrAttr "narHash" attrs
-    >>= traverse (either refuse (pure . sri) . parseNarHash . bytesToTextLossy)
+    >>= traverse (either (refuse . refusalText) (pure . sri) . parseNarHash . bytesToTextLossy)
   where
     sri digest = "sha256-" <> TE.encodeUtf8 (B64.encode digest)
 
@@ -574,7 +575,7 @@ parseHashAs algo hash = snd <$> hashAs algo hash
 -- | A hash read as upstream's @Hash::parseAny@ reads one, its algorithm
 -- and its digest.
 hashAs :: Maybe Text -> ByteString -> Checked (Text, ByteString)
-hashAs algo hash = either refuse pure (parseAnyHash algo (bytesToTextLossy hash))
+hashAs algo hash = either (refuse . refusalText) pure (parseAnyHash algo (bytesToTextLossy hash))
 
 -- | A Git input's signing key: its type and the key.
 data PublicKey = PublicKey !ByteString !ByteString

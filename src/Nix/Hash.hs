@@ -58,7 +58,8 @@ module Nix.Hash
     base64HashLen,
 
     -- * Hash spellings
-    unknownHashAlgo,
+    hashAlgoRefusal,
+    parseHashAlgoOpt,
     parseHashAlgo,
     parseAnyHash,
     parseSriHash,
@@ -97,6 +98,8 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word8)
+import Nix.ExperimentalFeature (blake3HashesFeature)
+import Nix.Refusal (Refusal (..))
 import Nix.Store.Path (BadStorePath (BadStorePath), StoreDir (..), StorePath, checkStorePathName, defaultStoreDir, nix32DigitValue, storePathToText)
 import Nix.Store.Path.Internal (StorePath (StorePath))
 import qualified NovaCache.Base32 as Nix32
@@ -189,8 +192,7 @@ hexToBytes t
     pairs (hi : lo : rest) = fromIntegral (digitToInt hi * 16 + digitToInt lo) : pairs rest
     pairs [_] = [] -- unreachable: even length checked above
 
--- | Decode base64 as upstream's @base64Decode@ does (util.cc at 2.24.9,
--- @base64::decode@ in base-n.cc at 2.36.0).  Reading stops at the first @=@,
+-- | Decode base64 as upstream does.  Reading stops at the first @=@,
 -- so nothing after it is read; a newline is skipped; any other character
 -- outside the standard alphabet, a carriage return among them, refuses the
 -- input; and the bits left after the last whole byte are dropped, whatever
@@ -325,10 +327,10 @@ hashAlgoBytes algo = case algo of
   "sha512" -> Just 64
   _ -> Nothing
 
--- The three spelling lengths of an @n@-byte digest, mirroring upstream
--- (@hash.cc@ @base16Len@\/@base32Len@\/@base64Len@).  For every supported
--- digest size the three lengths are pairwise distinct, which is what makes
--- length-keyed hash-format detection sound.
+-- The three spelling lengths of an @n@-byte digest: the characters it takes
+-- in base16, nix-base32 and padded base64.  For every supported digest size
+-- the three lengths are pairwise distinct, which is what makes length-keyed
+-- hash-format detection sound.
 
 -- | Character length of an @n@-byte digest spelled in base-16.
 hexHashLen :: Int -> Int
@@ -348,57 +350,74 @@ base64HashLen n = 4 * ((n + 2) `div` 3)
 -- A hash read from text, in each spelling upstream accepts.
 -- ---------------------------------------------------------------------------
 
--- | Upstream's refusal of an algorithm name it does not know
--- (@parseHashAlgo@ in hash.cc at 2.24.9).
-unknownHashAlgo :: Text -> Text
-unknownHashAlgo algo = "unknown hash algorithm '" <> algo <> "', expect 'md5', 'sha1', 'sha256', or 'sha512'"
+-- | The name of the algorithm upstream hashes with once its
+-- @blake3-hashes@ experimental feature is on, which nova-nix does not
+-- implement.
+blake3Algo :: Text
+blake3Algo = "blake3"
 
--- | The digest size in bytes of an algorithm upstream knows, or upstream's
--- refusal of the name (@parseHashAlgo@ in hash.cc at 2.24.9).
-parseHashAlgo :: Text -> Either Text Int
-parseHashAlgo algo = maybe (Left (unknownHashAlgo algo)) Right (hashAlgoBytes algo)
+-- | Why nova-nix has no digest for an algorithm name: @blake3@ needs an
+-- experimental feature, which nova-nix does not implement whether a
+-- configuration enables it or not, and any other name is not one upstream
+-- knows.
+hashAlgoRefusal :: Text -> Refusal
+hashAlgoRefusal algo
+  | algo == blake3Algo = NeedsFeature blake3HashesFeature Nothing
+  | otherwise = UnknownAlgo algo
 
--- | Parse a hash as upstream's @Hash::parseAny@ does (hash.cc at 2.24.9).
--- The algorithm is the one the hash's own tag names, else @expected@; when
--- both are given they must be the same.  @expected@ is a name 'parseHashAlgo'
--- accepts.
-parseAnyHash :: Maybe Text -> Text -> Either Text (Text, BS.ByteString)
+-- | The digest size in bytes of an algorithm nova-nix hashes with, none
+-- for a name upstream does not know, and the refusal of @blake3@, which
+-- upstream knows and nova-nix does not implement.
+parseHashAlgoOpt :: Text -> Either Refusal (Maybe Int)
+parseHashAlgoOpt algo
+  | algo == blake3Algo = Left (hashAlgoRefusal algo)
+  | otherwise = Right (hashAlgoBytes algo)
+
+-- | The digest size in bytes of an algorithm nova-nix hashes with, or why
+-- there is none.
+parseHashAlgo :: Text -> Either Refusal Int
+parseHashAlgo algo = parseHashAlgoOpt algo >>= maybe (Left (hashAlgoRefusal algo)) Right
+
+-- | Parse a hash as upstream parses one whose algorithm its own tag may
+-- name.  The algorithm is the one the tag names, else @expected@; when
+-- both are given they must be the same.  @expected@ is a name
+-- 'parseHashAlgo' accepts.
+parseAnyHash :: Maybe Text -> Text -> Either Refusal (Text, BS.ByteString)
 parseAnyHash expected original =
   hashSpelling original >>= \case
     SriHash algo digest -> agreeing algo (sriDigest algo digest)
     PrefixedHash algo digest -> agreeing algo (digestByLength algo digest)
     UntaggedHash -> case expected of
       Just algo -> (algo,) <$> digestByLength algo original
-      Nothing -> Left ("hash '" <> original <> "' does not include a type, nor is the type otherwise known from context")
+      Nothing -> Left (Stated ("hash '" <> original <> "' does not include a type, nor is the type otherwise known from context"))
   where
     agreeing algo decoded = case expected of
-      Just want | want /= algo -> Left ("hash '" <> original <> "' should have type '" <> want <> "'")
+      Just want | want /= algo -> Left (Stated ("hash '" <> original <> "' should have type '" <> want <> "'"))
       _ -> (algo,) <$> decoded
 
--- | Parse an SRI hash as upstream's @Hash::parseSRI@ does (hash.cc): the
--- algorithm before the first @-@ and a base64 digest after it.  A hash in
--- any other spelling is refused.
-parseSriHash :: Text -> Either Text (Text, BS.ByteString)
+-- | Parse an SRI hash as upstream does: the algorithm before the first
+-- @-@ and a base64 digest after it.  A hash in any other spelling is
+-- refused.
+parseSriHash :: Text -> Either Refusal (Text, BS.ByteString)
 parseSriHash original = case T.breakOn "-" original of
   (algo, rest) | Just digest <- T.stripPrefix "-" rest -> (algo,) <$> sriDigest algo digest
-  _ -> Left ("hash '" <> original <> "' is not SRI")
+  _ -> Left (Stated ("hash '" <> original <> "' is not SRI"))
 
--- | A declared @narHash@'s SHA-256 digest, read as upstream's
--- @Input::getNarHash@ reads it (fetchers.cc): an SRI hash, which must be
--- SHA-256, or the empty string, which is a digest whose every byte is zero.
-parseNarHash :: Text -> Either Text BS.ByteString
+-- | A declared @narHash@'s SHA-256 digest, read as upstream's fetchers
+-- read it: an SRI hash, which must be SHA-256, or the empty string, which
+-- is a digest whose every byte is zero.
+parseNarHash :: Text -> Either Refusal BS.ByteString
 parseNarHash declared
   | T.null declared = Right (BS.replicate sha256DigestSize 0)
   | otherwise =
       parseSriHash declared >>= \case
         ("sha256", digest) -> Right digest
-        _ -> Left "narHash must use SHA-256"
+        _ -> Left (Stated "narHash must use SHA-256")
   where
     sha256DigestSize = 32
 
--- | Decode a digest that is not SRI, keyed by its length as upstream's
--- @Hash@ constructor keys it (hash.cc at 2.24.9, @baseFromSize@ there at
--- 2.36.0): an algorithm's base16, nix32, and base64 spellings have pairwise
+-- | Decode a digest that is not SRI, keyed by its length as upstream keys
+-- it: an algorithm's base16, nix32, and base64 spellings have pairwise
 -- distinct lengths, so the input length selects the decoder and every other
 -- length is an error.  Trying decoders in sequence instead mis-reads edge
 -- inputs - an all-hex-digit string of nix32 length is a nix32 hash, and a
@@ -407,7 +426,7 @@ parseNarHash declared
 -- it, not in characters: base64 decoding ignores what follows the padding,
 -- and a character there that UTF-8 spells in more than one byte must still
 -- make the length wrong.
-digestByLength :: Text -> Text -> Either Text BS.ByteString
+digestByLength :: Text -> Text -> Either Refusal BS.ByteString
 digestByLength algo s = parseHashAlgo algo >>= byLength
   where
     len = BS.length (encodeUtf8 s)
@@ -415,46 +434,45 @@ digestByLength algo s = parseHashAlgo algo >>= byLength
       | len == hexHashLen size = sizedDigest "base16" size s (hexToBytes s)
       | len == nix32HashLen size = sizedDigest "nix32" size s (nix32ToBytes s)
       | len == base64HashLen size = sizedDigest "Base64" size s (base64ToBytes s)
-      | otherwise = Left ("hash '" <> s <> "' has wrong length for hash algorithm '" <> algo <> "'")
+      | otherwise = Left (Stated ("hash '" <> s <> "' has wrong length for hash algorithm '" <> algo <> "'"))
 
--- | Decode an SRI digest, base64 of whatever length, as upstream's
--- @Hash::parseSRI@ does (hash.cc).
-sriDigest :: Text -> Text -> Either Text BS.ByteString
+-- | Decode an SRI digest, base64 of whatever length, as upstream does for
+-- a hash that names its algorithm with a dash.
+sriDigest :: Text -> Text -> Either Refusal BS.ByteString
 sriDigest algo b64 = do
   size <- parseHashAlgo algo
   sizedDigest "SRI" size b64 (base64ToBytes b64)
 
--- | A decoded digest of the algorithm's size, or upstream's refusal of
--- the spelling it was decoded from, which names the spelling, @base16@,
--- @nix32@, @Base64@ or @SRI@, the length decoded and the length the
--- algorithm has (@parseLowLevel@ in hash.cc at 2.36.0; 2.24.14 names the
--- spelling otherwise and gives no lengths).  A spelling its decoder
--- refuses, for a character outside the alphabet, has length 0: upstream
--- catches the decoder's exception without rethrowing it and checks the
--- length of the empty result.
-sizedDigest :: Text -> Int -> Text -> Maybe BS.ByteString -> Either Text BS.ByteString
+-- | A decoded digest of the algorithm's size, or the refusal of the
+-- spelling it was decoded from, in upstream's words: the spelling's name,
+-- @base16@, @nix32@, @Base64@ or @SRI@, the digest, the length decoded and
+-- the length the algorithm has.  A spelling its decoder refuses, for a
+-- character outside the alphabet, has length 0: upstream drops the
+-- decoder's failure and checks the length of the empty result.
+sizedDigest :: Text -> Int -> Text -> Maybe BS.ByteString -> Either Refusal BS.ByteString
 sizedDigest spelling size encoded decoded = case decoded of
   Just bytes | BS.length bytes == size -> Right bytes
   _ ->
     Left
-      ( "invalid "
-          <> spelling
-          <> " hash '"
-          <> encoded
-          <> "', length "
-          <> T.pack (show (maybe 0 BS.length decoded))
-          <> " != expected length "
-          <> T.pack (show size)
+      ( Stated
+          ( "invalid "
+              <> spelling
+              <> " hash '"
+              <> encoded
+              <> "', length "
+              <> T.pack (show (maybe 0 BS.length decoded))
+              <> " != expected length "
+              <> T.pack (show size)
+          )
       )
 
--- | Decode nix32 as upstream's @BaseNix32::decode@ does (base-nix-32.cc at
--- 2.36.0): the last character holds the lowest five bits, and a character
--- outside the alphabet refuses the input.  The result has a byte for
--- every eight bits the characters reach, and one more where the first
--- character holds a set bit past them.  "NovaCache.Base32"'s decoder
--- refuses such a digit, where upstream's takes it and the length
--- 'sizedDigest' then reports is one more than the algorithm's, so a
--- digest is decoded here.
+-- | Decode nix32 as upstream does: the last character holds the lowest
+-- five bits, and a character outside the alphabet refuses the input.  The
+-- result has a byte for every eight bits the characters reach, and one
+-- more where the first character holds a set bit past them.
+-- "NovaCache.Base32"'s decoder refuses such a digit, where upstream's takes
+-- it and the length 'sizedDigest' then reports is one more than the
+-- algorithm's, so a digest is decoded here.
 nix32ToBytes :: Text -> Maybe BS.ByteString
 nix32ToBytes encoded = bytesOf <$> traverse digit (reverse (T.unpack encoded))
   where
@@ -478,14 +496,13 @@ data HashSpelling
   | -- | No tag: the algorithm comes from context.
     UntaggedHash
 
--- | Split a hash string's algorithm tag off as upstream's
--- @getParsedTypeAndSRI@ does (hash.cc at 2.24.9): at the first
+-- | Split a hash string's algorithm tag off as upstream does: at the first
 -- @:@, else at the first @-@, which marks SRI.  The tag is everything
 -- before the separator, and one that names no known algorithm is an
 -- error.  Base64 decoding ignores what follows the padding, so this split
 -- is what refuses a separator there: @sha256-...=:x@ names the algorithm
 -- @sha256-...=@.
-hashSpelling :: Text -> Either Text HashSpelling
+hashSpelling :: Text -> Either Refusal HashSpelling
 hashSpelling s
   | Just (tag, digest) <- splitTag ":" = tagged PrefixedHash tag digest
   | Just (tag, digest) <- splitTag "-" = tagged SriHash tag digest
