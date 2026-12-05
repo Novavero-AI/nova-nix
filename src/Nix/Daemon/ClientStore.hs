@@ -461,7 +461,7 @@ clientSettings assigned config =
       csMaxSilentTime = noSilentTimeLimit,
       csVerboseBuild = True,
       csBuildCores = fromMaybe unsetCores (ncCores config),
-      csUseSubstitutes = True,
+      csUseSubstitutes = ncSubstitute config,
       csOverrides = storeSettingOverrides assigned config
     }
 

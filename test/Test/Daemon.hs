@@ -78,6 +78,7 @@ import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Substituter (CacheConfig (..))
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as CHash
@@ -2323,7 +2324,19 @@ testDaemonBuilds = do
                 let (applied, _) = Ops.applyClientSettings Proto.Trusted (client cores) current
                  in bcCores (settingsBuildConfig testDefaults {mdCores = 5} (Ops.connConfig applied) defaultStoreDir)
            in assertEqual "zero" 5 (buildCores Ops.unsetCores)
-                `andThen` assertEqual "set" 3 (buildCores 3)
+                `andThen` assertEqual "set" 3 (buildCores 3),
+        -- Upstream's daemon takes the client's substitute flag over its
+        -- own setting, and a trusted client's override after it; the
+        -- worker then has no substituter (daemon.cc, the worker's goals).
+        runTest "a connection substitutes as its client says, over the daemon's setting, and with substitute false has no cache" $
+          let current substitutes = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncSubstitute = substitutes, ncSubstituters = ["https://cache.example"]} Nothing
+              client = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True 0
+              caches substitutes sent overrides =
+                let (applied, _) = Ops.applyClientSettings Proto.Trusted (client sent overrides) (current substitutes)
+                 in map ccUrl (bcCaches (settingsBuildConfig testDefaults (Ops.connConfig applied) defaultStoreDir))
+           in assertEqual "the client's off over the daemon's on" [] (caches True False Map.empty)
+                `andThen` assertEqual "the client's on over the daemon's off" ["https://cache.example"] (caches False True Map.empty)
+                `andThen` assertEqual "an override after the flag" [] (caches True True (Map.singleton "substitute" "false"))
       ]
   shell <- findTestShell
   served <-

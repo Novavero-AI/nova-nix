@@ -2868,6 +2868,7 @@ testNixConfig = do
       secretKeyFiles = fmap ncSecretKeyFiles . resolveTexts
       requireSigs = fmap ncRequireSigs . resolveTexts
       fallback = fmap ncFallback . resolveTexts
+      substitute = fmap ncSubstitute . resolveTexts
       keepFailed = fmap ncKeepFailed . resolveTexts
       alwaysAllowSubstitutes = fmap ncAlwaysAllowSubstitutes . resolveTexts
       uris = fmap ncAllowedUris . resolveTexts
@@ -2935,6 +2936,11 @@ testNixConfig = do
           `andThen` assertEqual "typo" (Left "Boolean setting 'fallback' has invalid value 'ture'") (fallback ["fallback = ture"]),
       runTest "an invalid build-fallback is refused naming fallback, as upstream's error names the setting" $
         assertEqual "alias-typo" (Left "Boolean setting 'fallback' has invalid value 'maybe'") (fallback ["build-fallback = maybe"]),
+      runTest "substitute is a Boolean, on by default, and build-use-substitutes aliases it" $
+        assertEqual "default" (Right True) (substitute [])
+          `andThen` assertEqual "off" (Right False) (substitute ["substitute = false"])
+          `andThen` assertEqual "alias" (Right False) (substitute ["build-use-substitutes = 0"])
+          `andThen` assertEqual "refused" (Left "Boolean setting 'substitute' has invalid value 'maybe'") (substitute ["build-use-substitutes = maybe"]),
       runTest "keep-failed is a Boolean, off by default" $
         assertEqual "default" (Right False) (keepFailed [])
           `andThen` assertEqual "on" (Right True) (keepFailed ["keep-failed = yes"])
@@ -3240,6 +3246,7 @@ testNixConfig = do
                   ("download-attempts", "4"),
                   ("cores", "3"),
                   ("fallback", "true"),
+                  ("substitute", "false"),
                   ("experimental-features", "nix-command"),
                   ("use-xdg-base-directories", "true"),
                   ("max-call-depth", "7"),
