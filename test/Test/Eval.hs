@@ -55,6 +55,7 @@ module Test.Eval
     testErrorContext,
     testErrorContextIO,
     testListToAttrsTraceIO,
+    testMissingAttrTraceIO,
     testBlackholeRecoveryIO,
     testPathFilterIO,
     testInterpolatedSymlinkIO,
@@ -4458,9 +4459,17 @@ testBatch7 = do
           (VInt 1),
       runTest "genericClosure missing startSet" $
         assertEvalFail "closure-nostart" "builtins.genericClosure { operator = x: [ ]; }",
+      -- prim_genericClosure forces its operator with forceFunction under a
+      -- line of its own (primops.cc), once its start set is not empty.
+      failsInChild "genericClosure refuses an operator that is not a function under its line" "builtins.genericClosure { startSet = [ 1 ]; operator = 1; }" (EvalFailure [operatorLine] "expected a function but found an integer: 1"),
+      failsInChild "genericClosure forces its operator under its line" "builtins.genericClosure { startSet = [ { key = 1; } ]; operator = throw \"op\"; }" (EvalFailure [operatorLine] "op"),
+      runTest "genericClosure of an empty start set never forces its operator" $
+        assertEval "closure-empty-operator" "builtins.genericClosure { startSet = [ ]; operator = 1; } == [ ]" (VBool True),
       runTest "genericClosure type error" $
         assertEvalFail "closure-tyerr" "builtins.genericClosure 42"
     ]
+  where
+    operatorLine = "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure"
 
 -- ---------------------------------------------------------------------------
 -- Tests: import and IO builtins (pure)
@@ -5045,6 +5054,31 @@ testListToAttrsTraceIO = do
       listToAttrsFailure "a name that is not a string" "[ { name = 1; value = 1; } ]" (EvalFailure [nameLine] "expected a string but found an integer: 1"),
       listToAttrsFailure "a name that fails to evaluate" "[ { name = throw \"n\"; value = 1; } ]" (EvalFailure [nameLine] "n"),
       listToAttrsFailure "a first element of a name without a value" "[ { name = \"a\"; } ]" (EvalFailure [pairLine] "attribute 'value' missing")
+    ]
+
+-- | A builtin that reads a required attribute through upstream's
+-- @EvalState::getAttr@ (eval.cc) refuses a missing one with its message
+-- under the line the builtin gives it, genericClosure's key under the
+-- element it reads (primops.cc at 2.36.0).  Only the IO evaluator keeps
+-- the lines.
+testMissingAttrTraceIO :: IO [Bool]
+testMissingAttrTraceIO = do
+  putStrLn "eval/missing-attr-trace"
+  tmpBase <- getTemporaryDirectory
+  let fails label source expected = runTestM label $ do
+        result <- evalNixIOTraced tmpBase source
+        pure $ case result of
+          Left failure -> assertEqual label expected failure
+          Right val -> Fail ("expected a failure, got " <> T.pack (show val))
+      closureLine = "in the attrset passed as argument to builtins.genericClosure"
+  sequence
+    [ fails "genericClosure without a start set" "builtins.genericClosure { operator = x: [ ]; }" (EvalFailure [closureLine] "attribute 'startSet' missing"),
+      fails "genericClosure without an operator" "builtins.genericClosure { startSet = [ { key = 1; } ]; }" (EvalFailure [closureLine] "attribute 'operator' missing"),
+      runTestIO "genericClosure of an empty start set needs no operator" tmpBase "builtins.genericClosure { startSet = [ ]; } == [ ]" (VBool True),
+      fails "a genericClosure element without a key" "builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: [ { a = 1; } ]; }" (EvalFailure ["in genericClosure element { a = 1; }"] "attribute 'key' missing"),
+      fails "a genericClosure element that is not a set" "builtins.genericClosure { startSet = [ 1 ]; operator = x: [ ]; }" (EvalFailure ["in genericClosure element 1"] "expected a set but found an integer: 1"),
+      fails "derivationStrict without a name" "derivationStrict { }" (EvalFailure ["in the attrset passed as argument to builtins.derivationStrict"] "attribute 'name' missing"),
+      fails "a search path entry without a path" "builtins.findFile [ { prefix = \"x\"; } ] \"x\"" (EvalFailure ["in an element of the __nixPath"] "attribute 'path' missing")
     ]
 
 -- | Regression: a thunk whose force throws a catchable error (builtins.throw,
