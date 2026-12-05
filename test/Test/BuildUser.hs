@@ -66,7 +66,7 @@ import System.FileLock (SharedExclusive (Exclusive), tryLockFile, unlockFile)
 import System.IO (hPutStrLn, stderr)
 import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, setFileMode, setOwnerAndGroup)
 import qualified System.Posix.User.ByteString as User
-import Test.Builder (linuxSandboxConfig)
+import Test.Builder (linuxSandboxConfig, nonesuchBuiltinDrv, nonesuchBuiltinLog)
 import Test.Harness (TestResult (..), andThen, assertEqual, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger)
 import Text.Read (readMaybe)
 
@@ -353,6 +353,17 @@ rootChecks helper busybox root group = do
               Builder.BuildFailure message _ -> assertEqual "refusal" True ("needs build users" `T.isInfixOf` message)
               Builder.BuildSuccess _ -> Fail "a sandboxed build ran as root"
           else runTest "a sandboxed build as root with no build users (skipped: no sandbox helper on Linux here)" Pass,
+        -- A builtin runs in this process as the invoking user, so the
+        -- refusal of a sandboxed builder that would run as root does not
+        -- reach it: it ends in its own words, in the build log.
+        if sandboxAvailable
+          then runTestM "a builtin as root with no build users is not refused, and ends in its own words" $ do
+            logged <- newIORef []
+            let recording = store {stLogger = plainLogger (\_ _ -> pure ()) (\line -> modifyIORef' logged (line :))}
+            built <- Builder.buildDerivation ((sandboxed store) {Builder.bcBuildUsers = NoBuildUsers}) recording (nonesuchBuiltinDrv (outPath 'e' "builtin")) testDrvPath
+            written <- reverse <$> readIORef logged
+            pure (assertEqual "build and log" (Builder.BuildFailure "builder failed" 1, nonesuchBuiltinLog) (built, written))
+          else runTest "a builtin as root with no build users (skipped: no sandbox helper on Linux here)" Pass,
         runTestM "an output holding a node another user owns fails the build, naming the node, which is left as it was" $ do
           let foreignDir = root </> "foreign"
               foreignFile = foreignDir </> "file"

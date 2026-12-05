@@ -941,8 +941,8 @@ jobs:
 
       # An installed nova-nix finds the helper beside it, and no profile
       # names that copy, so with the restriction on, which the step asserts,
-      # a sandboxed build runs unsandboxed after one warning naming the
-      # cause, or with sandbox-fallback off fails in upstream's words.  As
+      # a sandboxed build runs unsandboxed after one warning, in upstream's
+      # words, or with sandbox-fallback off fails in upstream's words.  As
       # root, which the restriction does not reach, a sandboxed build with
       # build-users-group empty is refused, since it would build as root.
       - name: Without a profile, a sandboxed build falls back, or fails with sandbox-fallback off, and as root is refused (Linux)
@@ -959,7 +959,7 @@ jobs:
           expr='derivation { name = "fallback"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo ok > $out" ]; }'
           out=$(NIX_CONFIG='sandbox = true' "$bin/nova-nix" --store "$(mktemp -d)" build --no-out-link --expr "$expr" 2>fallback.txt | tail -n 1)
           cat fallback.txt
-          grep -qF "warning: building without a sandbox, since AppArmor restricts unprivileged user namespaces" fallback.txt
+          grep -qF "warning: auto-disabling sandboxing because the prerequisite namespaces are not available and 'sandbox-fallback' is enabled; use '--no-sandbox' or specify 'sandbox = false' setting to silence this warning" fallback.txt
           [ "$(cat "$out")" = ok ]
           if NIX_CONFIG=$'sandbox = true\nsandbox-fallback = false' "$bin/nova-nix" --store "$(mktemp -d)" build --no-out-link --expr "$expr" 2>refused.txt; then
             echo "::error::a sandboxed build without the namespaces ran with sandbox-fallback off"

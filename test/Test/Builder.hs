@@ -41,6 +41,7 @@ module Test.Builder
     testBuildenvDerivations,
     testBuildenvBuildIO,
     testBuiltinRaisesIO,
+    testBuiltinSandboxIO,
     testUnknownBuiltinIO,
     testProfileManifest,
     testProfileGenerations,
@@ -58,9 +59,11 @@ module Test.Builder
     testBuilder,
     testFlatOutputFormIO,
 
-    -- * What the Windows sandbox tests share
+    -- * What the sandbox tests share
     sandboxHelperVar,
     linuxSandboxConfig,
+    nonesuchBuiltinDrv,
+    nonesuchBuiltinLog,
     processWaitMicros,
     startWaitMicros,
     waitUntil,
@@ -854,11 +857,21 @@ testSandboxPure = do
          in assertEqual "record" (Sandbox.SetupIncomplete "while setting up the build environment: cannot set host name: Operation not permitted") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
               `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
               `andThen` assertEqual "undelivered" (Sandbox.SetupIncomplete "the sandbox helper ended before it read its plan: broken pipe") (outcome (Left "broken pipe") (ExitFailure 1) ""),
-      runTest "a system without the namespaces is refused in upstream's words, and a fallback warns naming the cause" $
+      runTest "a system without the namespaces is refused in upstream's words, and a fallback warns in upstream's words on Linux and names its cause elsewhere" $
         let apparmor = Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeAppArmor 0 Nothing)
+            upstreamWarning = "auto-disabling sandboxing because the prerequisite namespaces are not available and 'sandbox-fallback' is enabled; use '--no-sandbox' or specify 'sandbox = false' setting to silence this warning"
          in assertEqual "refusal" "this system does not support the kernel namespaces that are required for sandboxing; use '--no-sandbox' to disable sandboxing" (Sandbox.unavailableMessage (Just Sandbox.LinuxBackend) apparmor)
-              `andThen` assertEqual "warning" "warning: building without a sandbox, since AppArmor restricts unprivileged user namespaces ('/proc/sys/kernel/apparmor_restrict_unprivileged_userns' is 1), and no AppArmor profile lets nova-nix-sandbox use them" (Sandbox.fallbackWarning apparmor)
+              `andThen` assertEqual "warning" upstreamWarning (Sandbox.fallbackWarning (Just Sandbox.LinuxBackend) apparmor)
+              `andThen` assertEqual "warning, an unreadable probe" upstreamWarning (Sandbox.fallbackWarning (Just Sandbox.LinuxBackend) (Sandbox.ProbeUnreadable "unreadable"))
+              `andThen` assertEqual "a missing helper names its cause on Linux" "building without a sandbox, since the sandbox helper 'nova-nix-sandbox' was not found beside nova-nix" (Sandbox.fallbackWarning (Just Sandbox.LinuxBackend) Sandbox.HelperNotFound)
+              `andThen` assertEqual "a helper that cannot run names its cause on Linux" "building without a sandbox, since the sandbox helper could not be run: no such file" (Sandbox.fallbackWarning (Just Sandbox.LinuxBackend) (Sandbox.HelperUnrunnable "no such file"))
+              `andThen` assertEqual "macOS names the cause" "building without a sandbox, since the sandbox helper 'nova-nix-sandbox' was not found beside nova-nix" (Sandbox.fallbackWarning (Just Sandbox.DarwinBackend) Sandbox.HelperNotFound)
+              `andThen` assertEqual "no backend names the cause" "building without a sandbox, since sandboxing builds is not supported on this platform" (Sandbox.fallbackWarning Nothing Sandbox.PlatformUnsupported)
               `andThen` assertEqual "no helper" "the sandbox helper 'nova-nix-sandbox' was not found beside nova-nix; use '--no-sandbox' to disable sandboxing" (Sandbox.unavailableMessage (Just Sandbox.LinuxBackend) Sandbox.HelperNotFound),
+      runTest "a missing helper stops a program and no builtin, and what the probe finds of the system stops both" $
+        let causes = [Sandbox.PlatformUnsupported, Sandbox.HelperNotFound, Sandbox.HelperUnrunnable "x", Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeUserns 1 Nothing), Sandbox.ProbeUnreadable "x"]
+         in assertEqual "program" [True, True, True, True, True] (map (Sandbox.stopsBuilder Sandbox.ProgramBuilder) causes)
+              `andThen` assertEqual "builtin" [True, False, False, True, True] (map (Sandbox.stopsBuilder Sandbox.BuiltinBuilder) causes),
       runTest "a sandbox path that is not absolute, or leads out of the sandbox, is refused before the plan is made" $
         let refusal target = Left ("the sandbox path '" <> target <> "' is not an absolute path without a '..' component, so it names no path in the sandbox")
             planWith paths = Sandbox.sandboxPlan sandboxPlanInputs {Sandbox.piSandboxPaths = paths}
@@ -1828,24 +1841,65 @@ linuxSandboxConfig helper busyboxBytes =
 sandboxFallbackChildFlag :: String
 sandboxFallbackChildFlag = "--sandbox-fallback-child"
 
--- | Run two builds that fall back to running unsandboxed, exiting 0 when
--- both succeed.  The warnings go to standard error, which the parent
--- reads, and the builders' lines to standard output.
+-- | Run a builtin and two builds that fall back to running unsandboxed,
+-- exiting 0 when both builds succeed.  The builtin is the first build,
+-- and it ends in its own words; a helper that is missing is no concern of
+-- a builtin, so the first build that is a program is the one that warns.
+-- The messages go to standard error, each behind the level it was given
+-- at, which the parent reads, and the builders' lines to standard output.
 sandboxFallbackChild :: FilePath -> IO ()
 sandboxFallbackChild storeRoot = do
   shell <- findTestShell
   let config store = (defaultBuildConfig (stDir store)) {bcSandbox = Sandbox.defaultSandboxConfig {Sandbox.scMode = Sandbox.SandboxEnabled}}
       outPath letter = StorePath (T.replicate 31 "f" <> T.singleton letter) "fallback"
-  results <- bracket (openStore testLogger (StoreDir storeRoot)) closeStore $ \store ->
-    traverse (\letter -> buildDerivation (config store) (buildLogTo stdout store) (mkTestBuildDrv shell (outPath letter) "echo ran > $out") testDrvPath) ['1', '2']
-  traverse_ (TIO.hPutStrLn stderr) [msg | BuildFailure msg _ <- results]
-  case [() | BuildSuccess _ <- results] of
+      levelled = plainLogger (\level message -> TIO.hPutStrLn stderr (T.pack (show level) <> ": " <> message)) (const (pure ()))
+  spawned <- bracket (openStore levelled (StoreDir storeRoot)) closeStore $ \store -> do
+    let built drv = buildDerivation (config store) (buildLogTo stdout store) drv testDrvPath
+    _ <- built (nonesuchBuiltinDrv (outPath '0'))
+    traverse (\letter -> built (mkTestBuildDrv shell (outPath letter) "echo ran > $out")) ['1', '2']
+  traverse_ (TIO.hPutStrLn stderr) [msg | BuildFailure msg _ <- spawned]
+  case [() | BuildSuccess _ <- spawned] of
     [_, _] -> pure ()
     _ -> exitFailure
 
+-- | Run an action with the path of a POSIX shell script that stands for a
+-- sandbox helper, given the body that follows its @#!/bin/sh@ line: the
+-- body is what the helper does when the probe runs it.
+withProbingHelper :: BS.ByteString -> (FilePath -> IO a) -> IO a
+withProbingHelper body action = do
+  tmpBase <- getTemporaryDirectory
+  let dir = tmpBase </> "nova-nix-test-probing-helper"
+      helper = dir </> "nova-nix-sandbox"
+  bracket_
+    (forceRemoveIfExists dir >> createDirectoryIfMissing True dir)
+    (forceRemoveIfExists dir)
+    ( do
+        BS.writeFile helper ("#!/bin/sh\n" <> body)
+        Dir.setPermissions helper (Dir.setOwnerExecutable True (Dir.setOwnerReadable True Dir.emptyPermissions))
+        action helper
+    )
+
+-- | A derivation whose builder is a builtin nova-nix has none of, which
+-- runs in this process and ends in its own words, whatever the sandbox
+-- is: its error, in the build log, is the proof that it ran.
+nonesuchBuiltinDrv :: StorePath -> Derivation
+nonesuchBuiltinDrv out = (mkTestBuildDrv "sh" out "") {drvBuilder = "builtin:nonesuch", drvArgs = [], drvPlatform = OtherPlatform "builtin"}
+
+-- | The build log of a build of 'nonesuchBuiltinDrv': upstream's error,
+-- in red, naming the builtin in magenta.
+nonesuchBuiltinLog :: [BS.ByteString]
+nonesuchBuiltinLog = ["\ESC[31;1merror:\ESC[0m unsupported builtin builder '\ESC[35;1mnonesuch\ESC[0m'"]
+
+-- | The line of that log with its colours dropped, as a build log written
+-- to a handle shows it.
+nonesuchBuiltinLine :: Text
+nonesuchBuiltinLine = "error: unsupported builtin builder 'nonesuch'"
+
 -- | A process falls back to running its builds unsandboxed after one
--- warning, however many builds fall back; on macOS, where upstream reads
--- no @sandbox-fallback@, each fails instead.
+-- warning, however many builds fall back; a builtin runs in this process
+-- and is stopped by no missing helper, so it neither warns nor fails
+-- where a program does.  On macOS, where upstream reads no
+-- @sandbox-fallback@, each program fails instead.
 testSandboxFallbackIO :: IO [Bool]
 testSandboxFallbackIO = do
   putStrLn "builder/sandbox-fallback"
@@ -1853,17 +1907,23 @@ testSandboxFallbackIO = do
   self <- getExecutablePath
   let storeRoot = tmpBase </> "nova-nix-test-sandbox-fallback"
   bracket_ (forceRemoveIfExists storeRoot) (forceRemoveIfExists storeRoot) $ do
-    (code, _, err) <- Proc.readProcessWithExitCode self [sandboxFallbackChildFlag, storeRoot] ""
-    let warnings = filter ("warning: building without a sandbox, since " `T.isPrefixOf`) (T.lines (T.pack err))
+    (code, out, err) <- Proc.readProcessWithExitCode self [sandboxFallbackChildFlag, storeRoot] ""
+    let cause = maybe Sandbox.PlatformUnsupported (const Sandbox.HelperNotFound) Sandbox.hostSandboxBackend
+        warnings = filter (== "LevelWarn: warning: " <> Sandbox.fallbackWarning Sandbox.hostSandboxBackend cause) (T.lines (T.pack err))
         refusals = filter (== "the sandbox helper 'nova-nix-sandbox' was not found beside nova-nix; use '--no-sandbox' to disable sandboxing") (T.lines (T.pack err))
     sequence
       [ case SI.os of
           "darwin" ->
-            runTest "on macOS two builds that cannot be sandboxed fail, though sandbox-fallback is on" $
-              assertEqual "exit" (ExitFailure 1) code `andThen` assertEqual "warnings" 0 (length warnings) `andThen` assertEqual "refusals" 2 (length refusals)
+            runTest "on macOS two builds that cannot be sandboxed fail, though sandbox-fallback is on, and the builtin runs" $
+              assertEqual "exit" (ExitFailure 1) code
+                `andThen` assertEqual "warnings" 0 (length warnings)
+                `andThen` assertEqual "refusals" 2 (length refusals)
+                `andThen` assertEqual "the builtin's error" True (nonesuchBuiltinLine `elem` T.lines (T.pack out))
           _ ->
-            runTest "two builds that fall back print one warning" $
-              assertEqual "exit" ExitSuccess code `andThen` assertEqual "warnings" 1 (length warnings)
+            runTest "a builtin and two builds that fall back print one warning, and the builtin runs" $
+              assertEqual "exit" ExitSuccess code
+                `andThen` assertEqual "warnings" 1 (length warnings)
+                `andThen` assertEqual "the builtin's error" True (nonesuchBuiltinLine `elem` T.lines (T.pack out))
       ]
 
 -- | The sandbox the macOS sandbox tests build in: on, with no fallback,
@@ -4942,6 +5002,90 @@ testBuiltinRaisesIO = do
           Left raised | Just ThreadKilled <- fromException raised -> assertEqual "log" [] logged
           other -> Fail ("expected the exception to end the build, got " <> T.pack (either show show other))
     pure [synchronous, asynchronous]
+
+-- | The sandbox's refusals reach a builtin too, since upstream decides the
+-- sandbox before it starts any builder: before the builtin runs, so
+-- before its own checks, and with the builtin's name unread.  A known
+-- builtin that would fail on its own and a name nova-nix has none for
+-- are refused the same, the build log empty.  A builtin still runs in
+-- this process, outside the sandbox, whether the sandbox is available,
+-- which a helper that passes its probe stands for, or falls back, and a
+-- helper that is missing, which it never runs through, refuses it
+-- nothing.
+testBuiltinSandboxIO :: IO [Bool]
+testBuiltinSandboxIO = do
+  putStrLn "builder/builtin-sandbox"
+  withTempStore $ \store -> do
+    let outSP = StorePath (T.replicate 31 "b" <> "d") "builtin-sandbox"
+        sandboxedBy helper fallback = (defaultBuildConfig (stDir store)) {bcSandbox = Sandbox.defaultSandboxConfig {Sandbox.scMode = Sandbox.SandboxEnabled, Sandbox.scFallback = fallback, Sandbox.scHelper = helper}}
+        sandboxed = sandboxedBy Nothing
+        builtinDrv builder attrs =
+          let plain = mkTestBuildDrv "sh" outSP ""
+           in plain {drvBuilder = builder, drvArgs = [], drvPlatform = OtherPlatform "builtin", drvEnv = Map.union (Map.fromList attrs) (drvEnv plain)}
+        -- The builtins nova-nix has but would fail on their own, for want
+        -- of their attributes, and one it has none of.
+        builders = ["builtin:buildenv", "builtin:fetchzip", "builtin:nonesuch"]
+        refusedAs config attrs message =
+          traverse
+            ( \builder ->
+                runTestM (TE.decodeLatin1 builder <> " is refused before it runs: " <> message) $
+                  assertEqual "build and log" (BuildFailure message 1, []) <$> buildRecording config store (builtinDrv builder attrs)
+            )
+            builders
+        drvText = storePathToText defaultStoreDir testDrvPath
+        ranBuiltin = BuildFailure "builder failed" 1
+    noChroot <-
+      refusedAs
+        (sandboxed Sandbox.FallBackUnsandboxed)
+        [("__noChroot", "1")]
+        ("derivation '" <> drvText <> "' has '__noChroot' set, but that's not allowed when 'sandbox' is 'true'")
+    profile <-
+      if SI.os == "darwin"
+        then
+          refusedAs
+            (sandboxed Sandbox.FallBackUnsandboxed)
+            [("__sandboxProfile", "(allow default)")]
+            ("derivation '" <> drvText <> "' specifies a sandbox profile, but this is only allowed when 'sandbox' is 'relaxed'")
+        else pure []
+    -- A helper whose probe fails stands for a system that cannot make the
+    -- sandbox: macOS refuses whatever sandbox-fallback says, and Linux
+    -- does where it is off.
+    unavailable <-
+      if SI.os == "mingw32"
+        then pure []
+        else withProbingHelper "printf 'userns 1 -1\\n'\nexit 1" $ \helper ->
+          refusedAs
+            (sandboxedBy (Just helper) Sandbox.RefuseUnsandboxed)
+            []
+            (if SI.os == "darwin" then "while setting up the build environment: failed to configure sandbox" else "this system does not support the kernel namespaces that are required for sandboxing; use '--no-sandbox' to disable sandboxing")
+    -- No helper is given, which a builtin, never run through it, does not
+    -- mind: it runs in this process and ends in its own words, whatever
+    -- sandbox-fallback says.
+    missing <-
+      if SI.os == "mingw32"
+        then pure []
+        else
+          sequence
+            [ runTestM "a builtin runs in this process when no helper is found, though sandbox-fallback is off" $
+                assertEqual "build and log" (ranBuiltin, nonesuchBuiltinLog) <$> buildRecording (sandboxed Sandbox.RefuseUnsandboxed) store (nonesuchBuiltinDrv outSP)
+            ]
+    -- A program that exits 0 at once is a helper whose probe passes, so
+    -- the sandbox is available and no fallback is asked for.  Were the
+    -- builtin run through it, nothing would end in its own words.
+    available <- do
+      passing <- if SI.os == "mingw32" then pure Nothing else Dir.findExecutable "true"
+      traverse
+        ( \helper ->
+            let config = sandboxedBy (Just helper) Sandbox.RefuseUnsandboxed
+             in sequence
+                  [ runTestM "builtin:fetchzip runs in this process when the sandbox is available, and ends in its own words" $
+                      assertEqual "build and log" (ranBuiltin, ["\ESC[31;1merror:\ESC[0m builtin:fetchzip: derivation has no 'url' or 'urls'"]) <$> buildRecording config store (builtinDrv "builtin:fetchzip" []),
+                    runTestM "a builtin nova-nix has none of runs in this process when the sandbox is available, and ends in its own words" $
+                      assertEqual "build and log" (ranBuiltin, nonesuchBuiltinLog) <$> buildRecording config store (nonesuchBuiltinDrv outSP)
+                  ]
+        )
+        (maybeToList passing)
+    pure (noChroot <> profile <> unavailable <> missing <> concat available)
 
 -- | A builder named @builtin:@ for a builtin nova-nix does not have fails
 -- the build as a builder that exited 1 does, and no program is spawned: a
