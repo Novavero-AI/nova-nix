@@ -477,6 +477,15 @@ refused "a select reads a name before the value it selects from" '{ a = throw "x
 refused "abort reports the message it was given" 'abort "boom"'
 echo
 
+echo "== what the one overflowing division refuses =="
+# 2.25.0 names the operands, as for any overflow (prim_div in primops.cc);
+# 2.24.9 words its own check.  Some releases report it at a position, so the
+# message line is the one compared.
+if upstreamAtLeast 2.25.0; then
+  refusedAtPosition "minBound divided by -1" 'builtins.div (-9223372036854775807 - 1) (-1)'
+fi
+echo
+
 # Upstream prints a function's name as its binding spells it, and an
 # argument's or attribute's name as it prints a symbol: bare when it is an
 # identifier, otherwise as a string literal.  A formal is always an

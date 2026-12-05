@@ -1,0 +1,1 @@
+- **Dividing the smallest integer by -1 is refused with upstream's `integer overflow in dividing -9223372036854775808 / -1`, as Nix 2.25.0 and later word it.** It gave Nix 2.24.9's `overflow in integer division`.

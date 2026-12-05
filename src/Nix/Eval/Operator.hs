@@ -116,8 +116,8 @@ addToFloat a right = case right of
 -- | Checked Int64 arithmetic: integer overflow is an eval error, never a
 -- two's-complement wrap.  Computed in Integer and bounds-checked.  2.24.9
 -- leaves overflow to C++ signed arithmetic, which is undefined; upstream
--- checks it from 2.25, and its message is followed.  Division is the
--- exception, see 'divisionOverflowMessage'.
+-- checks it from 2.25, and its message is followed, as it is for the one
+-- overflowing division ('checkedDiv').
 checkedIntOp :: Text -> Text -> (Integer -> Integer -> Integer) -> Int64 -> Int64 -> Either Text Int64
 checkedIntOp verb symbol op a b
   | wide < toInteger (minBound :: Int64) || wide > toInteger (maxBound :: Int64) =
@@ -130,12 +130,6 @@ checkedIntOp verb symbol op a b
 overflowMessage :: Text -> Text -> Int64 -> Int64 -> Text
 overflowMessage verb symbol a b =
   "integer overflow in " <> verb <> " " <> T.pack (show a) <> " " <> symbol <> " " <> T.pack (show b)
-
--- | @minBound / -1@, the one overflowing division.  2.24.9 checks it
--- itself (prim_div), so its message wins over 2.25's
--- @integer overflow in dividing a / b@.
-divisionOverflowMessage :: Text
-divisionOverflowMessage = "overflow in integer division"
 
 checkedAdd :: Int64 -> Int64 -> Either Text Int64
 checkedAdd = checkedIntOp "adding" "+" (+)
@@ -203,10 +197,14 @@ primDiv left right = expectFloat right >>= divideBy
       | isFloat left || isFloat right = VFloat . (/ divisor) <$> expectFloat left
       | otherwise = either throwEvalError (pure . VInt) =<< (checkedDiv <$> expectInt left <*> expectInt right)
 
+-- | Integer division truncating toward zero.  @minBound / -1@ is the one
+-- division that overflows; 2.24.9 refuses it as
+-- @overflow in integer division@, and from 2.25.0 upstream names the
+-- operands as it does for any overflow (prim_div in primops.cc).
 checkedDiv :: Int64 -> Int64 -> Either Text Int64
 checkedDiv a b
   | b == 0 = Left divisionByZeroMessage
-  | a == minBound && b == -1 = Left divisionOverflowMessage
+  | a == minBound && b == -1 = Left (overflowMessage "dividing" "/" a b)
   | otherwise = Right (quot a b)
 
 divisionByZeroMessage :: Text

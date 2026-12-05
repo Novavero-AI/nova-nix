@@ -326,9 +326,9 @@ testEvalArithmetic = do
         assertEval "float-add" "1.5 + 2.5" (VFloat 4.0),
       -- Integer overflow is an eval error, never a two's-complement wrap;
       -- the boundary itself still computes.  The messages are upstream's
-      -- from 2.25 on, as nix-instantiate 2.33.2 prints them (2.24.9 leaves
-      -- overflow to undefined C++ signed arithmetic), except division's,
-      -- which 2.24.9 checks itself and 2.25 rewords.
+      -- from 2.25.0 on, as nix-instantiate 2.36.0 prints them (2.24.9
+      -- leaves overflow to undefined C++ signed arithmetic and words its
+      -- check of division its own way).
       runTest "add overflow fails" $
         assertEvalError "add-overflow" "9223372036854775807 + 1" "integer overflow in adding 9223372036854775807 + 1",
       runTest "sub overflow fails" $
@@ -336,9 +336,9 @@ testEvalArithmetic = do
       runTest "mul overflow fails" $
         assertEvalError "mul-overflow" "builtins.mul 9223372036854775807 2" "integer overflow in multiplying 9223372036854775807 * 2",
       runTest "div minBound by -1 overflows" $
-        assertEvalError "div-overflow" "((-9223372036854775807) - 1) / (-1)" "overflow in integer division",
+        assertEvalError "div-overflow" "((-9223372036854775807) - 1) / (-1)" "integer overflow in dividing -9223372036854775808 / -1",
       runTest "builtins.div minBound by -1 overflows" $
-        assertEvalError "builtin-div-overflow" "builtins.div ((-9223372036854775807) - 1) (-1)" "overflow in integer division",
+        assertEvalError "builtin-div-overflow" "builtins.div ((-9223372036854775807) - 1) (-1)" "integer overflow in dividing -9223372036854775808 / -1",
       runTest "negate minBound overflows as 0 - n" $
         assertEvalError "neg-overflow" "-((-9223372036854775807) - 1)" "integer overflow in subtracting 0 - -9223372036854775808",
       -- Unary minus is __sub 0 e upstream (parser.y at 2.24.9).
