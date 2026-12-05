@@ -238,7 +238,7 @@ import Nix.Eval.Types
     warnMessage,
     withScopeAt,
   )
-import Nix.ExperimentalFeature (featureEnabled, flakesFeature, requireFeature, verifiedFetchesFeature)
+import Nix.ExperimentalFeature (flakesFeature, missingFeatureMessage, requireFeature, verifiedFetchesFeature)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types
   ( BinaryOp (..),
@@ -4276,9 +4276,8 @@ checkFetchArgument name thunk =
     other
       | name == "publicKeys" -> do
           policy <- evalPolicy
-          if featureEnabled verifiedFetchesFeature (epExperimentalFeatures policy)
-            then void (valueToJSON other)
-            else throwEvalError (experimentalFeatureDisabled "verified-fetches")
+          either throwEvalError pure (requireFeature verifiedFetchesFeature (epExperimentalFeatures policy))
+          void (valueToJSON other)
       | otherwise -> throwEvalError ("argument '" <> name <> "' to 'fetchGit' is " <> typeName other <> " while a string, Boolean or integer is expected")
 
 -- | Fetch one revision into the store; returns upstream's @fetchGit@
@@ -5269,7 +5268,7 @@ derivationPass drvName nulls readEntry = foldM step (Map.empty, initial)
         (_, _, CommandLine) -> (,) entries <$> readCommandLine val fields
         (_, _, FeatureRequest feature) -> do
           requested <- expectBool val
-          when requested $ throwEvalError (experimentalFeatureDisabled feature)
+          when requested $ throwEvalError (missingFeatureMessage feature Nothing)
           pure (entries, fields)
         (_, _, Entry role) -> do
           (entry, updated) <- readEntry role key val fields
@@ -5358,21 +5357,9 @@ outputHashModeMethod drvName mode = case mode of
   "nar" -> Right NarIngestion
   "recursive" -> Right NarIngestion
   "flat" -> Right FlatIngestion
-  "text" -> Left (experimentalFeatureDisabledFor "dynamic-derivations" ("text-hashed derivation '" <> drvName <> "', outputHashMode = \"text\""))
-  "git" -> Left (experimentalFeatureDisabled "git-hashing")
+  "text" -> Left (missingFeatureMessage "dynamic-derivations" (Just ("text-hashed derivation '" <> drvName <> "', outputHashMode = \"text\"")))
+  "git" -> Left (missingFeatureMessage "git-hashing" Nothing)
   _ -> Left ("invalid value '" <> bytesToTextLossy mode <> "' for 'outputHashMode' attribute")
-
--- | Upstream's refusal of what an experimental feature that is off would
--- allow (@MissingExperimentalFeature@ in experimental-features.cc).
-experimentalFeatureDisabled :: Text -> Text
-experimentalFeatureDisabled feature =
-  "experimental Nix feature '" <> feature <> "' is disabled; add '--extra-experimental-features " <> feature <> "' to enable it"
-
--- | 'experimentalFeatureDisabled' with the reason upstream gives, in
--- parentheses after the feature.
-experimentalFeatureDisabledFor :: Text -> Text -> Text
-experimentalFeatureDisabledFor feature reason =
-  "experimental Nix feature '" <> feature <> "' is disabled (" <> reason <> "); add '--extra-experimental-features " <> feature <> "' to enable it"
 
 -- | The algorithm a name names, as upstream's @parseHashAlgoOpt@ reads it
 -- (hash.cc at 2.24.9): one of the four it knows, or none.
