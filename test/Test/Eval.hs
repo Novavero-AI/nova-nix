@@ -1717,13 +1717,20 @@ testCensus = do
       runTestM "eval writes a census to the file NOVA_NIX_C_STATS names, and none when it is empty" $ do
         let root = censusRoot
             target = root </> "census.txt"
-            run value =
+            runOn expr value =
               Proc.readCreateProcessWithExitCode
-                (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "eval", "--strict", "--expr", "builtins.genList (i: { inherit i; }) 3"])
+                (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "eval", "--strict", "--expr", expr])
                   { Proc.env = Just (("NOVA_NIX_C_STATS", value) : filter ((/= "NOVA_NIX_C_STATS") . fst) ambient)
                   }
                 ""
+            run = runOn "builtins.genList (i: { inherit i; }) 3"
         bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $ do
+          -- What a session allocates as it starts, which an evaluation of
+          -- null alone shows, the cell the builtins set holds itself in
+          -- among it.
+          _ <- runOn "null" target
+          setupApps <- (\lines' -> [n | [key, value] <- map BS8.words lines', key == "apps.allocated.count", Just n <- [wholeNumber value]]) . BS8.lines <$> BS.readFile target
+          Dir.removeFile target
           (code, out, _) <- run target
           written <- BS8.lines <$> BS.readFile target
           Dir.removeFile target
@@ -1754,7 +1761,7 @@ testCensus = do
               -- genList defers one application per element, cells of
               -- its own and no env, each of which calls the lambda,
               -- which makes one set.
-              `andThen` assertEqual "genList's applications" [3] (named "apps.allocated.count")
+              `andThen` assertEqual "genList's applications" [3] (zipWith (-) (named "apps.allocated.count") setupApps)
               `andThen` assertEqual "the lambda's calls" [3] (named "envs.site.call.count")
               `andThen` assertEqual "the literal sets" [3] (named "attrsets.site.literal.count")
     ]
@@ -1862,14 +1869,21 @@ sitesOfEval baseDir source =
 
 -- | The deferred applications evaluating a source allocates, by the
 -- census's count before and after, under the IO evaluator as
--- 'countsOfEval' runs it.
+-- 'countsOfEval' runs it, beyond those a session allocates as it starts,
+-- which an evaluation of @null@ alone shows: the cell the builtins set
+-- holds itself in is one.
 appsOfEval :: FilePath -> Text -> IO (Either Text Word64)
 appsOfEval baseDir source = do
-  before <- censusOf []
-  outcome <- evalNixIO baseDir source
-  after <- censusOf []
-  let count census = fromMaybe 0 (figuresCount (kindApps (censusAllocated census)))
-  pure (outcome >> ((-) <$> fmap count after <*> fmap count before))
+  setup <- allocatedBy "null"
+  made <- allocatedBy source
+  pure ((-) <$> made <*> setup)
+  where
+    allocatedBy expr = do
+      before <- censusOf []
+      outcome <- evalNixIO baseDir expr
+      after <- censusOf []
+      let count census = fromMaybe 0 (figuresCount (kindApps (censusAllocated census)))
+      pure (outcome >> ((-) <$> fmap count after <*> fmap count before))
 
 -- | The region collector ("Nix.Eval.CRegion"), which the suite's own
 -- session runs.
@@ -7312,6 +7326,14 @@ testEvalFidelity = do
       -- PureEval tryEval must NOT catch abort - it propagates (matches C++ Nix)
       runTest "tryEval does not catch abort" $
         assertEvalFail "tryeval-abort" "(builtins.tryEval (builtins.abort \"x\")).success",
+      -- addConstant installs builtins in the set it is building too
+      -- (eval.cc), so the set holds itself.
+      runTest "builtins holds itself under builtins" $
+        assertEval "builtins-itself" "builtins.builtins == builtins && builtins.builtins.builtins ? map && builtins.attrNames builtins.builtins == builtins.attrNames builtins" (VBool True),
+      -- toXML takes a call frame at every level, as upstream's does, so
+      -- the set that holds itself is too deep.
+      runTest "toXML of builtins is too deep" $
+        assertEvalError "toXML-builtins" "builtins.toXML builtins" "stack overflow; max-call-depth exceeded",
       runTest "every builtin builtins lists is in it" $
         let missing = [n | n <- map builtinName listedBuiltins, evalNix ("builtins ? \"" <> n <> "\"") /= Right (VBool True)]
          in if null missing then Pass else Fail ("not exposed: " <> T.intercalate ", " missing),

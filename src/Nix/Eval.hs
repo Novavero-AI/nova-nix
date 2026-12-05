@@ -5978,9 +5978,11 @@ type XmlAttr = (BS.ByteString, BS.ByteString)
 
 -- | Write one value as the element upstream writes for it, at the given
 -- depth (an element's depth is the number of elements open around it, and
--- each level indents two spaces).
+-- each level indents two spaces).  Each value takes a call frame, as
+-- upstream's @printValueAsXML@ takes one at every level (value-to-xml.cc),
+-- so a set that holds itself, @builtins@ among them, fails as too deep.
 valueToXML :: (MonadEval m) => Int -> XmlWritten -> NixValue -> m (BB.Builder, XmlWritten)
-valueToXML depth written val = case val of
+valueToXML depth written val = withCallFrame $ case val of
   VInt n -> leaf "int" [("value", BC.pack (show n))]
   VBool b -> leaf "bool" [("value", if b then "true" else "false")]
   VStr s ctx ->
