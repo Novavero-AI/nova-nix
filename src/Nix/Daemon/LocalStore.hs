@@ -70,7 +70,7 @@ import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEac
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
 import Nix.Daemon.Connection (ConnectionEnd, ServerConfig (..), Transport, serveConnection)
-import Nix.Daemon.Ops (CheckSigs (..), ClientSettings (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, logVerbosity, storeActivity)
+import Nix.Daemon.Ops (CheckSigs (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, logVerbosity, storeActivity)
 import Nix.Daemon.Protocol
   ( DaemonError,
     OutputName (..),
@@ -322,16 +322,12 @@ data Working = Working !BuildConfig !Store
 
 -- | The store as an operation uses it: reporting to the client, and
 -- building under the configuration the connection's settings give
--- ('storeSettings'), with no cache when the client said not to
+-- ('storeSettings'), which has no cache when the client said not to
 -- substitute, as upstream's worker has none then.
 operationStore :: ServedStore -> NixConfig -> Store -> Work IO -> Working
 operationStore served daemonConfig store w = Working config store {stLogger = tunnelLogger served (workReport w)}
   where
-    settings = workSettings w
-    configured = settingsBuildConfig (ssDefaults served) (storeSettings daemonConfig settings) (stDir store)
-    config
-      | maybe True csUseSubstitutes (connClient settings) = configured
-      | otherwise = configured {bcCaches = []}
+    config = settingsBuildConfig (ssDefaults served) (storeSettings daemonConfig (workSettings w)) (stDir store)
 
 -- | The settings a connection's store works under, given the daemon's:
 -- the connection's, with the daemon's own @require-sigs@.  Upstream's

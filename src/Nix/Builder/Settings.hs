@@ -166,6 +166,10 @@ substituterPriority = 50
 -- the signature gate), as upstream's @substituters@ and
 -- @trusted-public-keys@ are independent.
 --
+-- Under @substitute = false@ there is none, as upstream's worker gives a
+-- substitution no substituter then and a derivation's outputs no
+-- substitution at all.
+--
 -- A substituter listed again is dropped and the first listing keeps its
 -- place, as upstream drops one it already has before it opens them, so a
 -- cache is not asked a second time for a path it failed to deliver.  Two
@@ -175,16 +179,18 @@ substituterPriority = 50
 -- one substituter there and two here; one with a trailing slash and one
 -- without are two in both.
 configToCaches :: NixConfig -> [CacheConfig]
-configToCaches config =
-  [ CacheConfig
-      { ccUrl = url,
-        ccPublicKeys = ncTrustedPublicKeys config,
-        ccSecretKeyFiles = ncSecretKeyFiles config,
-        ccRequireSigs = if ncRequireSigs config then RequireSigs else AcceptUnsigned,
-        ccPriority = substituterPriority
-      }
-  | url <- nubOrd (ncSubstituters config)
-  ]
+configToCaches config
+  | not (ncSubstitute config) = []
+  | otherwise =
+      [ CacheConfig
+          { ccUrl = url,
+            ccPublicKeys = ncTrustedPublicKeys config,
+            ccSecretKeyFiles = ncSecretKeyFiles config,
+            ccRequireSigs = if ncRequireSigs config then RequireSigs else AcceptUnsigned,
+            ccPriority = substituterPriority
+          }
+      | url <- nubOrd (ncSubstituters config)
+      ]
 
 -- ---------------------------------------------------------------------------
 -- The sandbox

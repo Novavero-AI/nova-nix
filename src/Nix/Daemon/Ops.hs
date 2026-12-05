@@ -779,7 +779,8 @@ applyClientSettings trust client current =
       (connConfig current)
         { ncKeepFailed = csKeepFailed client,
           ncFallback = csTryFallback client,
-          ncCores = Just (csBuildCores client)
+          ncCores = Just (csBuildCores client),
+          ncSubstitute = csUseSubstitutes client
         }
     (configured, warnings) = foldl' override (fixed, []) (Map.toAscList (csOverrides client))
     override (config, said) (name, value)
