@@ -298,6 +298,22 @@ echo "== which keys written as a string are names =="
 }
 echo
 
+echo "== how an operator refuses an operand of the wrong type =="
+# evalBool and concatLists' forceList (eval-inline.hh, eval.cc), under the
+# line naming the operand, which 2.36.0 words anew.  Before 2.36.0 evalBool
+# reports the Boolean refusals at the operator's position, so the message
+# line is the one compared.
+refusedAtPosition "an && operand that is not a Boolean" '1 && true'
+refusedAtPosition "an || operand that is not a Boolean" 'false || 1'
+refusedAtPosition "an -> operand that is not a Boolean" 'true -> 1'
+refused "a ! argument that is not a Boolean" '!1'
+refused "a ++ operand that is not a list, the left first, under its line" '"a" ++ 1' "elements to concatenate"
+if upstreamAtLeast 2.36.0; then
+  refused "an && operand that is not a Boolean, under its line" '1 && true' "operand of '&&'"
+  refused "a ! argument that is not a Boolean, under its line" '!1' "argument of '!'"
+fi
+echo
+
 echo "== which keywords are attribute names =="
 check "true, false and null, which upstream reads as identifiers" 'let s = { true = 1; false = 2; null = 3; }; in s.true + s.false + s.null'
 unparsed "if as a binding's name" '{ if = 1; }'
