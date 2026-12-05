@@ -27,11 +27,12 @@ fi
 # Both evaluators run with this as the working directory, so an absolute
 # path in one output is the same absolute path in the other.
 # nova-nix's store under it holds read-only trees, so the cleanup makes it
-# writable before removing it.  What checkValue's evaluators print on
-# stderr is kept apart, outside the tree.
+# writable before removing it, and a directory a section left unsearchable
+# searchable first.  What checkValue's evaluators print on stderr is kept
+# apart, outside the tree.
 fixture=$(mktemp -d)
 streams=$(mktemp -d)
-trap 'chmod -R u+w "$fixture" 2>/dev/null; rm -rf "$fixture" "$streams"' EXIT
+trap 'chmod u+x "$fixture/locked" 2>/dev/null; chmod -R u+w "$fixture" 2>/dev/null; rm -rf "$fixture" "$streams"' EXIT
 mkdir -p "$fixture/sub"
 printf 'outer\n' >"$fixture/data.txt"
 printf 'inner\n' >"$fixture/sub/data.txt"
@@ -421,6 +422,57 @@ fi
 if upstreamAtLeast 2.35.0; then
   refused "readFile of a directory" 'builtins.readFile ./sub'
   refused "readDir of a file" 'builtins.readDir ./data.txt'
+fi
+echo
+
+echo "== a read below a directory that cannot be searched =="
+# The accessor opens the directory above a path (openParentAndUpsert in
+# posix-source-accessor.cc): for reading from 2.35.0, with O_PATH on Linux
+# from 2.35.2, and from 2.35.5 for traversal alone (traversableDirAccessMode
+# in unix-modes.hh, O_SEARCH where the host has it).  From 2.35.5 a
+# directory that cannot be searched stops a read there in the words the
+# host's traversal gives; on macOS earlier releases fail the lstat of the
+# entry in it.  readDir types the entries of such a directory from its
+# listing from 2.30.0, where 2.24.9 lstats each.  A search path entry's
+# own path is looked for as what is below it is (resolveLookupPathPath in
+# eval.cc), so an entry below the directory stops a lookup there, though
+# a later entry holds the name, and restricted evaluation, which looks for
+# each root as it starts, fails the start on one.  A path flake's tree is
+# read through an accessor made over its path, which opens it by its
+# whole path (makeFSSourceAccessor in posix-source-accessor.cc).  Root is
+# refused no search, so nothing is compared under it.  The directory is
+# searchable again, and gone, before the next section.
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$fixture/locked/sub" "$fixture/locked/d" "$fixture/beside-locked"
+  printf 'f\n' >"$fixture/locked/f"
+  printf 'f\n' >"$fixture/locked/sub/f"
+  printf 'g\n' >"$fixture/beside-locked/g"
+  ln -s "$fixture/locked/sub" "$fixture/into-locked"
+  chmod u-x "$fixture/locked"
+  if upstreamAtLeast 2.30.0; then
+    check "readDir of it types its entries" 'builtins.readDir ./locked'
+  fi
+  if upstreamAtLeast 2.35.5; then
+    refused "readFile of an entry" 'builtins.readFile ./locked/f'
+    refused "readFile deeper down" 'builtins.readFile ./locked/sub/f'
+    refused "readDir of an entry" 'builtins.readDir ./locked/d'
+    refused "pathExists of an entry" 'builtins.pathExists ./locked/f'
+    refused "a copy of an entry" 'builtins.path { path = ./locked/f; }'
+    refused "readFileType deeper down" 'builtins.readFileType ./locked/sub/f'
+    refused "findFile of an entry" 'builtins.findFile [ { prefix = "x"; path = ./locked; } ] "x/f"'
+    refused "findFile through an entry below it, though a later one holds the name" "builtins.findFile [ { prefix = \"x\"; path = \"$fixture/locked/sub\"; } { prefix = \"x\"; path = \"$fixture/beside-locked\"; } ] \"x/g\""
+    refused "findFile through an entry that is a link into it" "builtins.findFile [ { prefix = \"x\"; path = \"$fixture/into-locked\"; } { prefix = \"x\"; path = \"$fixture/beside-locked\"; } ] \"x/g\""
+    NIX_PATH="x=$fixture/locked/sub:x=$fixture/beside-locked" refused "a lookup through a root below it" '<x/g>'
+    # Restricted evaluation allows a root as it is spelled, so the roots
+    # are spelled with the fixture's own symlinks resolved (macOS keeps
+    # temporary directories under /var, a link), as a lookup reaches them.
+    physical=$(cd "$fixture" && pwd -P)
+    NIX_PATH="x=$physical/locked/f" withConfig "restrict-eval = true" refused "under restrict-eval a root below it fails the start" '1'
+    NIX_PATH="x=$physical/locked" withConfig "restrict-eval = true" check "under restrict-eval a root that is the directory itself starts" '1'
+    withConfig "experimental-features = nix-command flakes${newline}flake-registry =" refused "a path flake below it is refused as its path is opened" "builtins.findFile [ { prefix = \"x\"; path = \"flake:path:$fixture/locked/sub\"; } ] \"x\""
+  fi
+  chmod u+x "$fixture/locked"
+  rm -rf "$fixture/locked" "$fixture/beside-locked" "$fixture/into-locked"
 fi
 echo
 
@@ -1324,7 +1376,8 @@ NIX_PATH="t=file://$fixture/parity.tar.gz" withNovaStore checkValue "a URL entry
 NIX_PATH="t=file://$fixture/absent.tar.gz" withNovaStore checkValue "a URL entry whose download fails is passed over" '(builtins.tryEval <t>).success'
 # A path flake is fetched as upstream's path input fetches it: a relative
 # one is refused.  From 2.36.0 one that is not there is refused before
-# anything is read, and one that is a symlink is archived as the link, so
+# anything is read, one below a symlink loop as the open of the directory
+# above it, and one that is a symlink is archived as the link, so
 # what is found through an absolute one is its target on the host and a
 # relative one leads nowhere from the store; 2.24.14 words the first
 # otherwise and copies the target's tree.  A file: URL in a flake: entry
@@ -1333,6 +1386,9 @@ flakesOn="experimental-features = nix-command flakes${newline}flake-registry ="
 withConfig "$flakesOn" refused "a relative path flake is refused" 'builtins.findFile [ { prefix = "p"; path = "flake:path:user"; } ] "p"'
 if upstreamAtLeast 2.36.0; then
   withConfig "$flakesOn" refused "a path flake that is not there is refused" "builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$fixture/absent-flake\"; } ] \"p\""
+  ln -s flake-loop "$fixture/flake-loop"
+  withConfig "$flakesOn" refused "a path flake below a symlink loop is refused as the open above it" "builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$fixture/flake-loop/x\"; } ] \"p\""
+  rm "$fixture/flake-loop"
   ln -s "$fixture/sub" "$fixture/absolute-link-to-sub"
   withConfig "$flakesOn" withNovaStore checkValue "a path flake that is a symlink is archived as the link" "toString (builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$fixture/absolute-link-to-sub\"; } ] \"p\")"
   withConfig "$flakesOn" refused "a path flake that is a relative symlink leads nowhere from the store" "builtins.findFile [ { prefix = \"p\"; path = \"flake:path:$fixture/link-to-dir\"; } ] \"p\""

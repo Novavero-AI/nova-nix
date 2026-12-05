@@ -59,7 +59,7 @@ module Nix.Eval.IO
   )
 where
 
-import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catchJust, catches, displayException, fromException, onException, throwIO, toException, try, tryJust)
+import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catches, displayException, fromException, onException, throwIO, toException, try, tryJust)
 import Control.Monad (foldM, forM, mfilter, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -71,7 +71,7 @@ import Data.Either (fromRight, isRight)
 import Data.Foldable (traverse_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
-import Data.List (find, sortOn)
+import Data.List (find, inits, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
@@ -83,7 +83,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Void (absurd)
 import Data.Word (Word32)
-import Foreign.C.Error (Errno (..), eACCES, eNOTDIR, ePERM)
+import Foreign.C.Error (Errno (..), eNOTDIR)
 import Foreign.Ptr (castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (ioe_errno)
@@ -104,9 +104,10 @@ import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthun
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPath, canonPathValue)
 import Nix.Eval.Context (contextRequest)
+import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
 import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinComponents, linkTarget, noAllowedPaths, pathComponents, pathsRestricted, storeRootPrefix, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
-import Nix.Eval.SourceError (SourceAccess (..), notRegularFileMessage, sourceErrorMessage)
+import Nix.Eval.SourceError (Reach (..), SourceAccess (..), hostTraversal, notRegularFileMessage, openingFileMessage, refusedSearch, sourceErrorMessage, unsearchedMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), addErrorTrace, attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
@@ -583,12 +584,15 @@ resolveEntry access entry = do
       pure (if present then Just root else Nothing)
 
 -- | Whether something is at a search path entry's absolute path, every
--- symlink followed.  Under the access check the path itself is refused
--- unless the policy allows it, there or not, as upstream's @checkAccess@
--- refuses it, so no answer is kept; its bytes are checked through their
--- UTF-8 reading, U+FFFD where they have none, which no allowed path holds,
--- so a path with no UTF-8 reading below an allowed root is allowed.  A
--- root the session starts with is looked for without the check.
+-- symlink followed, as upstream's @resolveLookupPathPath@ (eval.cc) asks
+-- @pathExists@ of it: below a directory that cannot be searched the
+-- lookup fails there ('foundThroughLinks'), as an access does.  Under the
+-- access check the path itself is refused unless the policy allows it,
+-- there or not, as upstream's @checkAccess@ refuses it, so no answer is
+-- kept; its bytes are checked through their UTF-8 reading, U+FFFD where
+-- they have none, which no allowed path holds, so a path with no UTF-8
+-- reading below an allowed root is allowed.  A root the session starts
+-- with is looked for without the check.
 searchPathRootExists :: EntryAccess -> BS.ByteString -> EvalIO Bool
 searchPathRootExists access root = do
   reachable <- case access of
@@ -596,9 +600,12 @@ searchPathRootExists access root = do
     StartingRoot -> pure True
   case TE.decodeUtf8' root of
     Right _
-      | reachable -> readerText ResolveFull canonical >>= evalStoreTextPath >>= wrapIO . Dir.doesPathExist
+      | reachable -> do
+          walked <- readerText ResolveFull canonical
+          native <- evalStoreTextPath walked
+          sourceIOWith StatPath (pure walked) (foundThroughLinks Dir.doesPathExist Dir.canonicalizePath lstatExists native)
       | otherwise -> pure False
-    Left _ -> maybe (pure False) (wrapIO . OsDir.doesPathExist) (hostPathFromBytes root)
+    Left _ -> maybe (pure False) (sourceIO StatPath canonical . foundThroughLinks OsDir.doesPathExist OsDir.canonicalizePath (lstatAnswer . OsDir.pathIsSymbolicLink)) (hostPathFromBytes root)
   where
     canonical = canonPathValue (bytesToTextLossy root)
 
@@ -666,8 +673,11 @@ resolveFlakeEntry entry ref = do
 -- | The store path of a flake input, fetched as upstream's lazy fetch and
 -- @fetchToStore@ fetch it for the lookup path hook, a failure under a
 -- line naming the input: a @path@ input's path made canonical lexically,
--- as upstream's @getAbsPath@ makes it before anything is read, and
--- archived as it is, a symlink as a symlink, past the access checks and
+-- as upstream's @getAbsPath@ makes it before anything is read, refused
+-- when it cannot be reached as upstream's open of the root of the
+-- accessor it reads it through refuses it ('openingFileMessage'), and
+-- archived as it is, a symlink as a symlink,
+-- past the access checks and
 -- from the host's file system, as upstream reads it through the host's
 -- accessor, as @source@, its @narHash@ read but not held to, as 2.36.0
 -- leaves it; a @tarball@
@@ -690,8 +700,8 @@ fetchFlakeInput entry input = do
     (Just SchemePath, Just declared, _) -> fetching $ do
       path <- canonPathValue <$> either (const (throwEvalError ("cannot fetch input '" <> shown <> "': its path has no UTF-8 reading"))) pure declared
       unless (isAbsolutePath path) $ throwEvalError ("cannot fetch input '" <> shown <> "' because it uses a relative path")
-      there <- wrapIO (lstatExists (T.unpack path))
-      unless there $ throwEvalError ("opening file \"" <> path <> "\": No such file or directory")
+      opened <- wrapIO (try (statSource (T.unpack path)))
+      either (throwEvalError . openingFileMessage path) pure opened
       -- The narHash is read, as upstream's checkLocks reads it, but not
       -- held to.
       stated <- either throwEvalError pure (fst (runChecked (maybeStrAttr "narHash" (inputAttrs input))))
@@ -892,35 +902,33 @@ instance MonadEval EvalIO where
   -- stat as prim_pathExists does: a plain path is resolved through its
   -- ancestors only and lstat'ed in place, so a symlink exists whatever
   -- it points at; a path that must be a directory is resolved fully and
-  -- must stat as one.
+  -- must stat as one.  A path below a directory that cannot be searched
+  -- fails as the walk fails there.
   doesPathExist query path = do
     allowed <- pathAllowed (existenceResolution query) path
     if allowed
-      then readerText (existenceResolution query) path >>= evalStoreTextPath >>= wrapIO . existsAs query
+      then do
+        walked <- readerText (existenceResolution query) path
+        native <- evalStoreTextPath walked
+        sourceIOWith StatPath (pure walked) (existsAs query native)
       else pure False
 
   resolveSearchPathEntry = resolveEntry CheckedEntry
 
   -- Upstream follows every symlink in the candidate, takes it when it is
   -- there and allowed, and refuses it when it is not allowed, there or
-  -- not (findFile in eval.cc).
+  -- not (findFile in eval.cc).  Below a directory that cannot be searched
+  -- the lookup fails there, as pathExists does.
   searchPathCandidate candidate = do
     resolved <- walkedText ResolveFull candidate
     accessPathDirect resolved
-    present <- evalStoreTextPath resolved >>= wrapIO . Dir.doesPathExist
+    native <- evalStoreTextPath resolved
+    present <- sourceIOWith StatPath (pure resolved) (lstatExists native)
     pure (if present then Just resolved else Nothing)
 
-  -- The path is lstat'ed before it is listed, as upstream does, so a path
-  -- through a file is absent rather than no directory.
-  listDirectory path = do
-    accessPath path
-    walked <- readerText ResolveFull path
-    dir <- evalStoreTextPath walked
-    sourceIOWith StatPath (resolvedForMessage walked dir) (statSource dir)
-    shown <- allowedEntry path
-    sourceIOWith ReadDirectory (resolvedForMessage walked dir) $ do
-      entries <- Dir.listDirectory dir
-      mapM (classifyEntry dir) (filter shown entries)
+  listDirectory = listingOf statedEntries
+
+  readDirEntries = listingOf listedEntries
 
   importFile rawPath = importedDerivation rawPath >>= maybe (importSource rawPath) pure
 
@@ -1133,7 +1141,7 @@ instance MonadEval EvalIO where
   getFileType path = do
     accessPathDirect path
     refuseSymlinkedAncestor path
-    evalStoreTextPath path >>= \resolved -> sourceIO StatPath path (classifyPath resolved)
+    evalStoreTextPath path >>= \resolved -> sourceIOReached InPlace StatPath (pure path) (classifyPath resolved)
 
   runProcess cmd cmdArgs stdinText = wrapIO $ do
     let cp =
@@ -1661,19 +1669,39 @@ existenceResolution ExistsAsDirectory = ResolveFull
 existenceResolution ExistsAsEntry = ResolveAncestors
 
 -- | The stat a 'PathExistence' query ends in: a directory through every
--- symlink, or an entry of any kind in place.
+-- symlink ('foundThroughLinks'), or an entry of any kind in place.
 existsAs :: PathExistence -> FilePath -> IO Bool
-existsAs ExistsAsDirectory = Dir.doesDirectoryExist
 existsAs ExistsAsEntry = lstatExists
+existsAs ExistsAsDirectory = foundThroughLinks Dir.doesDirectoryExist Dir.canonicalizePath lstatExists
+
+-- | Whether the host's test finds what it looks for at a path through
+-- every symlink.  What is not found is told from what a directory on the
+-- way cannot reach only then: the path, resolved as far as it resolves by
+-- the given canonicalization, is lstat'ed by the given lstat, which raises
+-- a refused search ('lstatAnswer').
+foundThroughLinks :: (path -> IO Bool) -> (path -> IO path) -> (path -> IO Bool) -> path -> IO Bool
+foundThroughLinks found resolve lstat path =
+  found path >>= \case
+    True -> pure True
+    False -> False <$ (resolve path >>= lstat)
 
 -- | Whether an entry is at the path, a dangling symlink included: an
 -- lstat, as upstream's @maybeLstat@ is.  'Dir.pathIsSymbolicLink' is the
--- lstat the directory package exposes, and it throws for a missing path,
--- so any failure is absence, as it is for 'Dir.doesPathExist'.
+-- lstat the directory package exposes, and it throws for a missing path.
 lstatExists :: FilePath -> IO Bool
-lstatExists fp = do
-  outcome <- try (Dir.pathIsSymbolicLink fp) :: IO (Either IOException Bool)
-  pure (isRight outcome)
+lstatExists = lstatAnswer . Dir.pathIsSymbolicLink
+
+-- | What an lstat answers of whether an entry is there: one refused for
+-- want of search permission is raised, as upstream's open of the
+-- directory it cannot search raises ('refusedSearch'); any other failure
+-- is absence, as it is for 'Dir.doesPathExist'.
+lstatAnswer :: IO a -> IO Bool
+lstatAnswer lstat =
+  try lstat >>= \case
+    Right _ -> pure True
+    Left err
+      | refusedSearch err -> throwIO err
+      | otherwise -> pure False
 
 -- | Upstream's @coerceToPath@ refusal of a relative string.  The builtins
 -- refuse one before it gets here; the gate repeats the refusal because
@@ -1996,39 +2024,19 @@ resolveImportTarget baseDir givenPath = do
 readImportTarget :: (FilePath, FilePath) -> EvalIO BS.ByteString
 readImportTarget (target, ioTarget) = sourceIO ReadFile (canonPathValue (T.pack target)) (BS.readFile ioTarget)
 
--- | Classify a filesystem path as @"regular"@, @"directory"@, @"symlink"@,
--- or @"unknown"@ - matching Nix's @builtins.readDir@ / @readFileType@.
-classifyPath :: FilePath -> IO Text
-classifyPath fp =
-  firstMatch
-    "unknown"
-    [ (Dir.pathIsSymbolicLink fp, "symlink"),
-      (Dir.doesDirectoryExist fp, "directory"),
-      (Dir.doesFileExist fp, "regular")
-    ]
-
--- | Return the label of the first predicate that holds, or the default.
-firstMatch :: Text -> [(IO Bool, Text)] -> IO Text
-firstMatch def [] = pure def
-firstMatch def ((test, label) : rest) =
-  test >>= \case
-    True -> pure label
-    False -> firstMatch def rest
-
--- | Classify a directory entry (name relative to parent) as upstream's
--- @readDirectory@ types one (@PosixSourceAccessor::readDirectory@ in
--- posix-source-accessor.cc at 2.24.9): an entry whose lstat is refused with
--- @EACCES@ or @EPERM@ (@permission_denied@, @operation_not_permitted@) has
--- no type, and any other failure fails the listing.  A directory that can
--- be read but not searched refuses every entry's lstat this way.
-classifyEntry :: FilePath -> FilePath -> IO (Text, Maybe Text)
-classifyEntry parentDir name = do
-  ty <- catchJust refusedStat (Just <$> classifyPath (parentDir </> name)) (\() -> pure Nothing)
-  pure (T.pack name, ty)
-  where
-    refusedStat err
-      | fmap Errno (ioe_errno err) `elem` [Just eACCES, Just ePERM] = Just ()
-      | otherwise = Nothing
+-- | A directory's entries, typed as the listing given types them
+-- ('listedEntries' or 'statedEntries'), the entries restricted evaluation
+-- hides left out ('allowedEntry').  The directory is lstat'ed before it is
+-- listed, as upstream does, so a path through a file is absent rather
+-- than no directory.
+listingOf :: ((FilePath -> Bool) -> FilePath -> IO [(FilePath, Maybe Text)]) -> Text -> EvalIO [(Text, Maybe Text)]
+listingOf entries path = do
+  accessPath path
+  walked <- readerText ResolveFull path
+  dir <- evalStoreTextPath walked
+  sourceIOWith StatPath (resolvedForMessage walked dir) (statSource dir)
+  shown <- allowedEntry path
+  sourceIOWith ReadDirectory (resolvedForMessage walked dir) (map (first T.pack) <$> entries shown dir)
 
 -- | Convert IO exceptions to eval errors.
 -- Guards against double-wrapping: if the exception is already a
@@ -2053,25 +2061,62 @@ exceptionText err = case fromException err of
   Just ioErr | isUserError ioErr -> T.pack (ioeGetErrorString ioErr)
   _ -> T.pack (displayException err)
 
--- | 'wrapIO' for an access to a source path: an 'IOException' becomes
--- the message upstream gives that access ('sourceErrorMessage'), naming
--- the path as given.  A 'userError' is no failed access but a refusal in
--- its own words, such as the walk's of an entry a NAR cannot hold, so it
--- reaches 'wrapIO' as it was raised.
+-- | 'wrapIO' for an access to a source path upstream reaches through its
+-- symlink walk: an 'IOException' becomes the message upstream gives that
+-- access ('sourceErrorMessage'), naming the path as given.  A 'userError'
+-- is no failed access but a refusal in its own words, such as the walk's
+-- of an entry a NAR cannot hold, so it reaches 'wrapIO' as it was raised.
 sourceIO :: SourceAccess -> Text -> IO a -> EvalIO a
 sourceIO access path = sourceIOWith access (pure path)
 
 -- | 'sourceIO' with the path to name computed once the access has failed,
 -- so a successful read pays nothing for it.
 sourceIOWith :: SourceAccess -> IO Text -> IO a -> EvalIO a
-sourceIOWith access shownPath action = wrapIO (action `catch` reworded)
+sourceIOWith = sourceIOReached Walked
+
+-- | 'sourceIOWith' for a path reached as the 'Reach' says.  A failure for
+-- want of permission is first traced to a directory on the way that
+-- cannot be searched ('unsearchedPrefix'), where upstream's access stops
+-- before it reaches the path ('unsearchedMessage').  The search runs only
+-- once the failure is caught, so a successful read pays nothing for it.
+sourceIOReached :: Reach -> SourceAccess -> IO Text -> IO a -> EvalIO a
+sourceIOReached reach access shownPath action = do
+  storeDir <- EvalIO (asks esStoreDir)
+  wrapIO (action `catch` reworded storeDir)
   where
-    reworded :: IOException -> IO b
-    reworded err
+    reworded :: SP.StoreDir -> IOException -> IO b
+    reworded storeDir err
       | isUserError err = throwIO err
       | otherwise = do
           shown <- shownPath
-          throwIO (NixEvalError ErrorUncatchable (untracedFailure (sourceErrorMessage access shown err)))
+          stop <- if refusedSearch err then unsearchedPrefix reach storeDir shown else pure Nothing
+          let message = maybe (sourceErrorMessage access shown err) (uncurry (unsearchedMessage hostTraversal reach shown)) stop
+          throwIO (NixEvalError ErrorUncatchable (untracedFailure message))
+
+-- | Where upstream's access to a path stops on a directory it cannot
+-- search: the first prefix of the path whose lstat is refused
+-- ('refusedSearch'), the directory above it the first that cannot be
+-- searched, with that refusal, or 'Nothing' when no prefix is refused and
+-- the access failed on the path itself.  A walked path is first resolved
+-- as far as it resolves ('resolvedForMessage'), as upstream's walk follows
+-- each link it meets; a path reached in place is taken as it is given.
+-- Every prefix is lstat'ed where the evaluation reads it, the store's
+-- through the store it was given, as upstream's walk lstats each through
+-- the host's root accessor (@rootFS@ in eval.cc); a prefix that is not
+-- there, the host's @\/nix@ above a store kept elsewhere, is passed over,
+-- as the union then asks the store's accessor.
+unsearchedPrefix :: Reach -> SP.StoreDir -> Text -> IO (Maybe (Text, IOException))
+unsearchedPrefix reach storeDir shown = do
+  walked <- case reach of
+    Walked -> resolvedForMessage shown (SP.storeTextToFilePath storeDir shown)
+    InPlace -> pure shown
+  firstRefused (map joinComponents (drop 1 (inits (pathComponents walked))))
+  where
+    firstRefused [] = pure Nothing
+    firstRefused (prefix : rest) =
+      try (statSource (SP.storeTextToFilePath storeDir prefix)) >>= \case
+        Left err | refusedSearch err -> pure (Just (prefix, err))
+        _ -> firstRefused rest
 
 -- | A path with its symlinks resolved, as upstream names one it reached
 -- through realisePath (readFile, hashFile and readDir resolve fully),

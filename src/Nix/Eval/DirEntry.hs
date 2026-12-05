@@ -1,0 +1,107 @@
+{-# LANGUAGE CPP #-}
+{-# LANGUAGE LambdaCase #-}
+
+-- | The entries of a directory, each with the type upstream gives it:
+-- @"regular"@, @"directory"@, @"symlink"@ or @"unknown"@, or none.
+--
+-- Upstream types an entry two ways.  @builtins.readDir@ takes the type
+-- the listing gives each entry (@d_type@ from @readdir@ in
+-- @PosixDirectorySourceAccessor::readDirectory@, posix-source-accessor.cc
+-- at 2.36.0, and from 2.30.0 through @std::filesystem@'s cached entry
+-- type), with none where the listing gives none, so even an entry of a
+-- directory that can be read but not searched is typed.  A tree walk
+-- types each entry it visits by an lstat (@callPathFilter@ in primops.cc,
+-- @dumpPath@ in archive.cc), which fails where the directory cannot be
+-- searched.
+module Nix.Eval.DirEntry
+  ( listedEntries,
+    statedEntries,
+    classifyPath,
+  )
+where
+
+#if defined(mingw32_HOST_OS)
+import Control.Exception (catchJust)
+#else
+import Control.Exception (bracket, catchJust)
+#endif
+import Data.Text (Text)
+import Nix.Eval.SourceError (refusedSearch)
+import qualified System.Directory as Dir
+import System.FilePath ((</>))
+#if !defined(mingw32_HOST_OS)
+import System.Posix.Directory (closeDirStream, openDirStream)
+import System.Posix.Directory.Internals (DirType, dirEntName, dirEntType, isBlockDeviceType, isCharacterDeviceType, isDirectoryType, isNamedPipeType, isRegularFileType, isSocketType, isSymbolicLinkType, readDirStreamWith)
+import System.Posix.Internals (peekFilePath)
+#endif
+
+-- | The entries of a directory the predicate keeps, each with the type
+-- its listing gives it, as @builtins.readDir@ has them, and none where
+-- the listing gives none (@DT_UNKNOWN@), which readDir reads later as
+-- @readFileType@ would.
+--
+-- On Windows nova-nix differs from upstream.  Upstream types an entry from
+-- the attributes its listing gives (@FILE_ID_BOTH_DIR_INFO@: a reparse
+-- point a symlink, a directory a directory, anything else a regular
+-- file), so it never leaves one untyped or calls one unknown.  The
+-- directory package's listing gives no attributes, and the Win32
+-- package's find record keeps them unexported, so each entry is typed as
+-- 'statedEntries' types it: one that reads as neither a link, a directory
+-- nor a file is @"unknown"@ where upstream says @"regular"@, and one whose
+-- lstat is refused has no type.
+listedEntries :: (FilePath -> Bool) -> FilePath -> IO [(FilePath, Maybe Text)]
+#if defined(mingw32_HOST_OS)
+listedEntries = statedEntries
+#else
+listedEntries keep dir = bracket (openDirStream dir) closeDirStream (collect [])
+  where
+    collect acc stream =
+      readDirStreamWith entry stream >>= \case
+        Nothing -> pure (reverse acc)
+        Just (name, ty)
+          | name == "." || name == ".." || not (keep name) -> collect acc stream
+          | otherwise -> collect ((name, ty) : acc) stream
+    entry ent = (,) <$> (dirEntName ent >>= peekFilePath) <*> (listedType <$> dirEntType ent)
+
+-- | The type upstream gives an entry whose @d_type@ is the one given: a
+-- device, pipe or socket is @"unknown"@ (@fileTypeToString@ in
+-- primops.cc), and one the listing does not name, @DT_UNKNOWN@ among
+-- them, has none.
+listedType :: DirType -> Maybe Text
+listedType ty
+  | isRegularFileType ty = Just "regular"
+  | isDirectoryType ty = Just "directory"
+  | isSymbolicLinkType ty = Just "symlink"
+  | any ($ ty) [isCharacterDeviceType, isBlockDeviceType, isNamedPipeType, isSocketType] = Just "unknown"
+  | otherwise = Nothing
+#endif
+
+-- | The entries of a directory the predicate keeps, each typed by an lstat
+-- of it ('classifyPath'), as a tree walk types an entry it visits, and
+-- none where that lstat is refused for want of permission
+-- ('refusedSearch'), so the walk fails where it reads the type, as
+-- upstream's lstat fails there.  Any other failure fails the listing.
+statedEntries :: (FilePath -> Bool) -> FilePath -> IO [(FilePath, Maybe Text)]
+statedEntries keep dir = Dir.listDirectory dir >>= mapM typed . filter keep
+  where
+    typed name = (,) name <$> catchJust refused (Just <$> classifyPath (dir </> name)) (\() -> pure Nothing)
+    refused err = if refusedSearch err then Just () else Nothing
+
+-- | Classify a filesystem path as @"regular"@, @"directory"@, @"symlink"@,
+-- or @"unknown"@, as @builtins.readFileType@ does.
+classifyPath :: FilePath -> IO Text
+classifyPath fp =
+  firstMatch
+    "unknown"
+    [ (Dir.pathIsSymbolicLink fp, "symlink"),
+      (Dir.doesDirectoryExist fp, "directory"),
+      (Dir.doesFileExist fp, "regular")
+    ]
+
+-- | Return the label of the first predicate that holds, or the default.
+firstMatch :: Text -> [(IO Bool, Text)] -> IO Text
+firstMatch def [] = pure def
+firstMatch def ((test, label) : rest) =
+  test >>= \case
+    True -> pure label
+    False -> firstMatch def rest

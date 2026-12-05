@@ -61,7 +61,9 @@ module Test.Eval
     testInterpolatedSymlinkIO,
     testSourceErrorMessage,
     testSourceReadErrorsIO,
-    testReadDirUntypedEntriesIO,
+    testReadDirEntryTypesIO,
+    testReadDirUntypedEntries,
+    testUnsearchableSourceIO,
     testPathSymlinkIO,
     testPathFilterSymlinkIO,
     testImportIO,
@@ -210,13 +212,13 @@ import Nix.Eval.Compile (BcBindings (..), BcShares (..), SiblingVar (..), compil
 import Nix.Eval.Context (contextRequest)
 import qualified Nix.Eval.Context as Context
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..))
-import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, runEvalIO, runEvalIOTraced, sourceCopies)
+import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, resolveSearchPathRoots, runEvalIO, runEvalIOTraced, sourceCopies)
 import Nix.Eval.Operator (evalUpdate)
 import Nix.Eval.Policy (ImportFromDerivation (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, findFileRefusalMessage, planRealisation, referenceClosure)
-import Nix.Eval.SourceError (SourceAccess (..), sourceErrorMessage)
+import Nix.Eval.SourceError (Reach (..), SourceAccess (..), Traversal (..), hostTraversal, openingFileMessage, sourceErrorMessage, unsearchedMessage)
 import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
@@ -5238,6 +5240,8 @@ testSourceErrorMessage = do
       loop = errnoFailure OtherError eLOOP "Too many levels of symbolic links"
       -- GHC's openFile refuses a directory itself, with no errno.
       ghcDirectory = IOError Nothing InappropriateType "openFile" "is a directory" Nothing (Just "/d/dir")
+      stops label traversal reach path expected =
+        runTest label (assertEqual label expected (unsearchedMessage traversal reach path "/d/x" denied))
       says label access path err expected =
         runTest label (assertEqual label expected (sourceErrorMessage access path err))
   sequence
@@ -5252,7 +5256,34 @@ testSourceErrorMessage = do
       says "listing through a symlink loop" ReadDirectory "/d/loop" loop "infinite symlink recursion in path '/d/loop'",
       says "listing an absent directory" ReadDirectory "/d/nope" absent "path '/d/nope' does not exist",
       says "listing a file" ReadDirectory "/d/file" notDirectory "'/d/file' is not a directory",
-      says "listing a directory refused" ReadDirectory "/d/x" denied "opening directory '/d/x': Permission denied"
+      says "listing a directory refused" ReadDirectory "/d/x" denied "opening directory '/d/x': Permission denied",
+      -- The root an accessor is made over, which cannot be reached: the
+      -- reason is the failure's own, in the host's words, as Windows has
+      -- its own for a failure, and a symlink loop on the way is refused
+      -- as the open of the directory above the root.
+      runTest "an accessor's root that cannot be reached is refused with the failure's reason, below a symlink loop as the open above it" $
+        assertEqual
+          "opening-file"
+          [ "opening file \"/d/nope\": No such file or directory",
+            "opening file \"/d/nope\": The system cannot find the file specified.",
+            "opening file \"/d/x\": Permission denied",
+            "opening file \"/d/file/x\": Not a directory",
+            "opening \"/d/loop/x\": Too many levels of symbolic links"
+          ]
+          [ openingFileMessage "/d/nope" absent,
+            openingFileMessage "/d/nope" (errnoFailure NoSuchThing eNOENT "The system cannot find the file specified."),
+            openingFileMessage "/d/x" denied,
+            openingFileMessage "/d/file/x" notDirectory,
+            openingFileMessage "/d/loop/x" loop
+          ],
+      -- An access stopped by a directory that cannot be searched, /d/x
+      -- the first prefix of the path whose lstat is refused.
+      stops "a walk stops opening the directory it cannot search" SearchOpen Walked "/d/x/y" "opening directory '/d': Permission denied",
+      stops "a walk under O_PATH stops stating the entry in it" PathOpen Walked "/d/x/y" "getting status of \"/d/x\": Permission denied",
+      stops "an access in place opens the directory above its path" SearchOpen InPlace "/d/x/y" "opening directory '/d/x': Permission denied",
+      stops "an access in place under O_PATH opens it too, through the directory it cannot search" PathOpen InPlace "/d/x/y" "opening directory '/d/x': Permission denied",
+      stops "an access in place to an entry of that directory opens it" SearchOpen InPlace "/d/x" "opening directory '/d': Permission denied",
+      stops "an access in place under O_PATH to an entry of that directory states it" PathOpen InPlace "/d/x" "getting status of \"/d/x\": Permission denied"
     ]
 
 -- | The same failures through the IO evaluator, against a real tree.
@@ -5331,28 +5362,33 @@ testSourceReadErrorsBody = do
   pure results
 
 -- | readDir over a directory that can be read but not searched, so that
--- every entry's lstat is refused.  Upstream's readDirectory gives such an
--- entry no type and prim_readDir binds it to a deferred readFileType of
--- its path under the directory with its symlinks resolved
--- (posix-source-accessor.cc and primops.cc at 2.24.9): the listing names
--- every entry, and only forcing one fails, as readFileType on it fails.
+-- every entry's lstat is refused.  From 2.30.0 upstream types each entry
+-- from the directory's listing (@d_type@, read by
+-- @PosixDirectorySourceAccessor::readDirectory@ in posix-source-accessor.cc
+-- at 2.36.0), so readDir types them all without an lstat, as 2.34.9,
+-- 2.35.6 and 2.36.0 do ('Nix.Eval.DirEntry.listedEntries'), where 2.24.9
+-- lstats each and defers the type of one it cannot.  readFileType of an
+-- entry still fails where the directory stops it ('unsearchedMessage').
 -- The owner keeps read permission and loses search; where that does not
 -- refuse the lstat (Windows, where the mode does not govern a lookup, or
 -- root) the group is skipped.
-testReadDirUntypedEntriesIO :: IO [Bool]
-testReadDirUntypedEntriesIO = do
-  putStrLn "eval/readdir-untyped-entries-io"
+testReadDirEntryTypesIO :: IO [Bool]
+testReadDirEntryTypesIO = do
+  putStrLn "eval/readdir-entry-types-io"
   -- The temporary directory's own symlinks resolved (macOS keeps it under
   -- /var, a link), so the only link in play is the one made below.
   tmpBase <- Dir.canonicalizePath =<< getTemporaryDirectory
-  let root = tmpBase </> "nova-nix-test-readdir-untyped"
+  let root = tmpBase </> "nova-nix-test-readdir-entry-types"
       locked = root </> "locked"
       pathValue p = "(/. + " <> nixQuotedPath p <> ")"
-      lockedValue = pathValue locked
       searchable = Dir.setOwnerReadable True (Dir.setOwnerSearchable True (Dir.setOwnerWritable True Dir.emptyPermissions))
       unsearchable = Dir.setOwnerReadable True Dir.emptyPermissions
-      refused = "getting status of '" <> T.pack (locked </> "file") <> "': Permission denied"
+      refused = case hostTraversal of
+        SearchOpen -> "opening directory '" <> T.pack locked <> "': Permission denied"
+        PathOpen -> "getting status of \"" <> T.pack (locked </> "file") <> "\": Permission denied"
+      typed = "{ file = \"regular\"; link = \"symlink\"; sub = \"directory\"; }"
       evalHere = evalNixIO tmpBase
+      listsTyped label dir = runTestIO label tmpBase ("builtins.readDir " <> pathValue dir <> " == " <> typed) (VBool True)
   -- A run that died while the directory was unsearchable left it so, and
   -- it cannot be emptied until it is searchable again.
   leftLocked <- Dir.doesDirectoryExist locked
@@ -5360,21 +5396,14 @@ testReadDirUntypedEntriesIO = do
   Dir.removePathForcibly root
   createDirectoryIfMissing True (locked </> "sub")
   BS.writeFile (locked </> "file") "f"
+  Dir.createFileLink "file" (locked </> "link")
   Dir.createDirectoryLink "locked" (root </> "link")
   let checks =
-        [ runTestM "readDir names every entry of a directory whose entries cannot be stat'ed" $ do
-            outcome <- evalHere ("builtins.attrNames (builtins.readDir " <> lockedValue <> ") == [ \"file\" \"sub\" ]")
-            pure $ case outcome of
-              Right (VBool True) -> Pass
-              Right other -> Fail ("expected the names file and sub, got " <> T.pack (show other))
-              Left err -> Fail ("readDir failed: " <> err),
-          runTestM "forcing an entry readDir could not type fails as readFileType on it does" $ do
-            forced <- evalHere ("(builtins.readDir " <> lockedValue <> ").file")
+        [ listsTyped "readDir types every entry of a directory whose entries cannot be stat'ed, from its listing" locked,
+          listsTyped "readDir through a link types the entries of the directory it resolves to" (root </> "link"),
+          runTestM "readFileType of an entry fails where the directory stops it" $ do
             direct <- evalHere ("builtins.readFileType " <> pathValue (locked </> "file"))
-            pure (assertEqual "readdir-forced" (Left refused, Left refused) (void forced, void direct)),
-          runTestM "readDir through a link defers readFileType of the entry under the resolved directory" $ do
-            forced <- evalHere ("(builtins.readDir " <> pathValue (root </> "link") <> ").file")
-            pure (assertEqual "readdir-forced-link" (Left refused) (void forced))
+            pure (assertEqual "readfiletype-entry" (Left refused) (void direct))
         ]
       probeThenCheck = do
         probe <- try (Dir.pathIsSymbolicLink (locked </> "file")) :: IO (Either IOException Bool)
@@ -5384,6 +5413,134 @@ testReadDirUntypedEntriesIO = do
   -- Search permission is restored however the checks end, and the tree
   -- removed after it.
   bracket_ (Dir.setPermissions locked unsearchable) (Dir.setPermissions locked searchable) probeThenCheck
+    `finally` Dir.removePathForcibly root
+
+-- | An entry the listing gives no type (@DT_UNKNOWN@) is bound to a
+-- deferred readFileType of its path under the directory with its symlinks
+-- resolved, as @prim_readDir@ binds it (primops.cc at 2.36.0).  The stub's
+-- listing of @\/d@, which resolves to @\/real@, leaves @a@ untyped, and its
+-- readFileType answers only the paths it is given, refusing any other by
+-- name: listing the names reads no type, and forcing @a@ reads the type of
+-- @\/real\/a@.
+testReadDirUntypedEntries :: IO [Bool]
+testReadDirUntypedEntries = do
+  putStrLn "eval/readdir-untyped-entries"
+  let listing = (stubEnv Map.empty) {seDirEntries = Map.singleton "/d" [("a", Nothing), ("b", Just "regular")], seLinks = Map.singleton "/d" "/real"}
+      typed = listing {seFileTypes = Map.singleton "/real/a" "directory"}
+      evaluates label env source expected =
+        runTest label (assertRight label (evalNixStubWith env source) (assertEqual label expected))
+  sequence
+    [ evaluates "listing the names reads no entry's type" listing "builtins.attrNames (builtins.readDir /d) == [ \"a\" \"b\" ]" (VBool True),
+      evaluates "an entry the listing types is that type" listing "(builtins.readDir /d).b" (mkStr "regular"),
+      evaluates "an untyped entry reads its type under the resolved directory once forced" typed "(builtins.readDir /d).a" (mkStr "directory")
+    ]
+
+-- | A read of a source path below a directory that cannot be searched
+-- stops where upstream's accessor stops (@PosixDirectorySourceAccessor@
+-- in posix-source-accessor.cc at 2.36.0), in the words the host's
+-- traversal gives ('unsearchedMessage'): a read through the symlink walk
+-- at the first directory it cannot search, a store path's spelled as the
+-- store path is, and readFileType at the directory above its path.  The
+-- owner keeps read permission on the directory and loses search; where
+-- that does not refuse a lookup (Windows, where the mode does not govern
+-- one, or root) the group is skipped.
+testUnsearchableSourceIO :: IO [Bool]
+testUnsearchableSourceIO = do
+  putStrLn "eval/unsearchable-source-io"
+  -- The temporary directory's own symlinks resolved (macOS keeps it under
+  -- /var, a link), so the only link in play is the one made below.
+  tmpBase <- Dir.canonicalizePath =<< getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-unsearchable-source"
+      locked = root </> "locked"
+      searchable = Dir.setOwnerReadable True (Dir.setOwnerSearchable True (Dir.setOwnerWritable True Dir.emptyPermissions))
+      unsearchable = Dir.setOwnerReadable True Dir.emptyPermissions
+      at p = "(/. + " <> nixQuotedPath p <> ")"
+      under name = locked </> name
+      -- A store kept apart from the platform's, holding a store path with
+      -- a locked directory of its own.
+      store = root </> "store"
+      storePath = "/nix/store/00000000000000000000000000000000-other"
+      storeLocked = store </> "00000000000000000000000000000000-other" </> "locked"
+      lockedDirs = [locked, storeLocked]
+      -- Where a walk to an entry of a locked directory stops: opening the
+      -- directory, or under O_PATH stating the entry in it.
+      stopsIn dir entry = case hostTraversal of
+        SearchOpen -> "opening directory '" <> dir <> "': Permission denied"
+        PathOpen -> "getting status of \"" <> dir <> "/" <> entry <> "\": Permission denied"
+      stopsAt = stopsIn (T.pack locked)
+      fails label source expected = runTestM label (assertEvalErrorIO root label source expected)
+      -- Two entries for one prefix, the second holding what the lookup
+      -- asks for, so passing over the first would answer.
+      twoEntries first = "[ { prefix = \"x\"; path = " <> first <> "; } { prefix = \"x\"; path = " <> at (root </> "real") <> "; } ]"
+      withFlakes = evalPolicyIO unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] [] root
+      -- A session started with one search path entry, its roots resolved
+      -- as the CLI resolves them as it starts.
+      startsWith policy entry = do
+        storeDir <- evalNixIOStoreDir
+        searchPaths <- parseNixPath (TE.encodeUtf8 ("x=" <> T.pack entry))
+        st <- newEvalStateWith testLogger policy searchPaths (testSessionStore storeDir) storeDir root
+        runEvalIO st resolveSearchPathRoots
+  -- A run that died while a directory was unsearchable left it so, and it
+  -- cannot be emptied until it is searchable again.
+  forM_ lockedDirs $ \dir -> do
+    leftLocked <- Dir.doesDirectoryExist dir
+    when leftLocked (Dir.setPermissions dir searchable)
+  Dir.removePathForcibly root
+  createDirectoryIfMissing True storeLocked
+  BS.writeFile (storeLocked </> "f") "f"
+  createDirectoryIfMissing True (under "sub")
+  createDirectoryIfMissing True (under "d")
+  BS.writeFile (under "f") "f"
+  BS.writeFile (under "f.nix") "1"
+  BS.writeFile (under "sub" </> "f") "f"
+  Dir.createDirectoryLink "locked" (root </> "link")
+  createDirectoryIfMissing True (root </> "real")
+  BS.writeFile (root </> "real" </> "g") "g"
+  let checks =
+        [ fails "readFile of an entry" ("builtins.readFile " <> at (under "f")) (stopsAt "f"),
+          fails "readFile deeper down stops at the same directory" ("builtins.readFile " <> at (under "sub" </> "f")) (stopsAt "sub"),
+          fails "hashFile of an entry" ("builtins.hashFile \"sha256\" " <> at (under "f")) (stopsAt "f"),
+          fails "readDir of an entry" ("builtins.readDir " <> at (under "d")) (stopsAt "d"),
+          fails "pathExists of an entry is refused, not false" ("builtins.pathExists " <> at (under "f")) (stopsAt "f"),
+          fails "pathExists of an entry that must be a directory" ("builtins.pathExists (toString " <> at (under "d") <> " + \"/\")") (stopsAt "d"),
+          fails "pathExists through a link of an entry that must be a directory" ("builtins.pathExists (toString " <> at (root </> "link") <> " + \"/d/\")") (stopsAt "d"),
+          fails "import of an entry" ("import " <> at (under "f.nix")) (stopsAt "f.nix"),
+          fails "a copy of an entry" ("builtins.path { path = " <> at (under "f") <> "; }") (stopsAt "f"),
+          fails "readFile through a link names the directory it resolves to" ("builtins.readFile " <> at (root </> "link" </> "f")) (stopsAt "f"),
+          fails "readFileType of an entry" ("builtins.readFileType " <> at (under "f")) (stopsAt "f"),
+          fails "readFileType deeper down names the directory above its path" ("builtins.readFileType " <> at (under "sub" </> "f")) ("opening directory '" <> T.pack (under "sub") <> "': Permission denied"),
+          fails "findFile of an entry is refused, not missed" ("builtins.findFile [ { prefix = \"x\"; path = " <> at locked <> "; } ] \"x/f\"") (stopsAt "f"),
+          -- An entry's own path is looked for as a candidate is
+          -- (resolveLookupPathPath in eval.cc), through its symlinks.
+          fails "findFile through an entry below the directory is refused, not passed over" ("builtins.findFile " <> twoEntries (at (under "sub")) <> " \"x/g\"") (stopsAt "sub"),
+          fails "findFile through an entry that is a link into the directory is refused" ("builtins.findFile " <> twoEntries ("(" <> at (root </> "link") <> " + \"/sub\")") <> " \"x/g\"") (stopsAt "sub"),
+          -- A path flake's tree is read through an accessor made over its
+          -- path, which opens it by its whole path (makeFSSourceAccessor
+          -- in posix-source-accessor.cc).
+          runTestM "a path flake below the directory is refused as its path is opened" $ do
+            outcome <- withFlakes ("builtins.findFile [ { prefix = \"x\"; path = \"flake:path:" <> T.pack (under "sub") <> "\"; } ] \"x\"")
+            pure (assertEqual "path-flake" (Left ("opening file \"" <> T.pack (under "sub") <> "\": Permission denied")) (void outcome)),
+          -- Restricted evaluation resolves each root as it starts, as
+          -- upstream's constructor does, so one below the directory fails
+          -- the start, and the directory itself, which can be stat'ed, does
+          -- not; unrestricted evaluation resolves none as it starts.
+          runTestM "a restricted start fails on a root below the directory, and not on the directory" $ do
+            below <- startsWith restrictedPolicy (under "f")
+            itself <- startsWith restrictedPolicy locked
+            unrestricted <- startsWith unrestrictedPolicy (under "f")
+            pure (assertEqual "starts" (Left (stopsAt "f"), Right (), Right ()) (below, itself, unrestricted)),
+          runTestM "an entry of a store path names the directory as the store path spells it" $ do
+            outcome <- evalNixIOStore (StoreDir store) root ("builtins.readFile \"" <> storePath <> "/locked/f\"")
+            pure (assertEqual "store-entry" (Left (stopsIn (storePath <> "/locked") "f")) (void outcome))
+        ]
+      probeThenCheck = do
+        probe <- try (Dir.pathIsSymbolicLink (under "f")) :: IO (Either IOException Bool)
+        case probe of
+          Right _ -> [] <$ putStrLn "  SKIP  a directory without search permission lets its entries be stat'ed here"
+          Left _ -> sequence checks
+  -- Search permission is restored however the checks end, and the tree
+  -- removed after it.
+  bracket_ (forM_ lockedDirs (`Dir.setPermissions` unsearchable)) (forM_ lockedDirs (`Dir.setPermissions` searchable)) probeThenCheck
     `finally` Dir.removePathForcibly root
 
 -- | Watchdog for a deep force or print that ends because it remembers
@@ -10849,13 +11006,31 @@ data StubEnv = StubEnv
     -- cannot tell which one the code under test asked about.
     seAdoptable :: !(Set.Set Text),
     -- | The store directory 'qualifyPath' names paths against.
-    seStoreDir :: !StoreDir
+    seStoreDir :: !StoreDir,
+    -- | The listings 'readDirEntries' serves, by directory; any other
+    -- directory is refused.
+    seDirEntries :: !(Map.Map Text [(Text, Maybe Text)]),
+    -- | The paths 'resolveSymlinks' resolves to another; any other path
+    -- resolves to itself.
+    seLinks :: !(Map.Map Text Text),
+    -- | The types 'getFileType' serves, by path; any other path is
+    -- refused naming it, so a test sees each path asked about.
+    seFileTypes :: !(Map.Map Text Text)
   }
 
 -- | A stub store holding nothing but the given derivations, at the
 -- default store directory.
 stubEnv :: Map.Map Text Derivation -> StubEnv
-stubEnv drvs = StubEnv {seDrvs = drvs, seFetchCache = Map.empty, seAdoptable = Set.empty, seStoreDir = defaultStoreDir}
+stubEnv drvs =
+  StubEnv
+    { seDrvs = drvs,
+      seFetchCache = Map.empty,
+      seAdoptable = Set.empty,
+      seStoreDir = defaultStoreDir,
+      seDirEntries = Map.empty,
+      seLinks = Map.empty,
+      seFileTypes = Map.empty
+    }
 
 -- | Run a stub evaluation as a value, as 'runPureEval' runs a pure one.
 runStubStoreEvalWith :: StubEnv -> StubStoreEval a -> Either Text a
@@ -10910,14 +11085,15 @@ instance MonadEval StubStoreEval where
   doesPathExist _ _ = pure False
   resolveSearchPathEntry = pure . Just
   searchPathCandidate _ = pure Nothing
-  listDirectory _ = throwEvalError "readDir: not available in the stub evaluator"
+  listDirectory _ = throwEvalError "builtins.path: a filtered copy is not available in the stub evaluator"
+  readDirEntries dir = stubAnswer (Map.lookup dir . seDirEntries) >>= maybe (throwEvalError ("readDir: no listing of " <> dir <> " in the stub evaluator")) pure
   importFile _ = throwEvalError "import: not available in the stub evaluator"
   getEnvVar _ = pure ""
   getCurrentTime = pure 0
   writeToStore _ _ _ = throwEvalError "toFile: not available in the stub evaluator"
   scopedImportFile _ _ = throwEvalError "scopedImport: not available in the stub evaluator"
   readFileBytes _ = throwEvalError "readFile: not available in the stub evaluator"
-  getFileType _ = throwEvalError "readFileType: not available in the stub evaluator"
+  getFileType path = stubAnswer (Map.lookup path . seFileTypes) >>= maybe (throwEvalError ("readFileType: no type of " <> path <> " in the stub evaluator")) pure
   runProcess _ _ _ = throwEvalError "runProcess: not available in the stub evaluator"
   createScratchDir _ = throwEvalError "createScratchDir: not available in the stub evaluator"
   removeScratchDir _ = pure ()
@@ -10929,7 +11105,7 @@ instance MonadEval StubStoreEval where
   writeFetchCache _ _ = pure ()
   isExecutableFile _ = throwEvalError "builtins.path: not available in the stub evaluator"
   readSymlinkTarget _ = throwEvalError "builtins.path: not available in the stub evaluator"
-  resolveSymlinks = pure
+  resolveSymlinks path = stubAnswer (Map.findWithDefault path path . seLinks)
   addSourceNar _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
