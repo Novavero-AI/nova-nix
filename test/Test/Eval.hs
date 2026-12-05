@@ -636,7 +636,14 @@ testEvalIfAssert = do
       runTest "assert pass" $
         assertEval "assert-pass" "assert true; 42" (VInt 42),
       runTest "assert fail" $
-        assertEvalFail "assert-fail" "assert false; 42"
+        assertEvalFail "assert-fail" "assert false; 42",
+      -- A condition that is not a Boolean is refused as upstream's evalBool
+      -- refuses it, under the line its construct gives (eval.cc), and
+      -- tryEval does not catch it.
+      failsInChild "an if condition that is not a Boolean" "if 1 then 1 else 2" (EvalFailure ["while evaluating a branch condition"] "expected a Boolean but found an integer: 1"),
+      failsInChild "an assert condition that is not a Boolean" "assert \"a\"; 1" (EvalFailure ["in the condition of the assert statement"] "expected a Boolean but found a string: \"a\""),
+      runTest "tryEval does not catch an if condition that is not a Boolean" $
+        assertEvalError "if-int-tryeval" "builtins.tryEval (if null then 1 else 2)" "expected a Boolean but found null: null"
     ]
 
 -- ---------------------------------------------------------------------------

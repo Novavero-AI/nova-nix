@@ -433,6 +433,14 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== what an if or assert condition that is not a Boolean refuses =="
+# evalBool's message under the line each construct gives, in the same
+# words at every release (eval.cc).  Some releases report the message at a
+# position, so the message line is the one compared.
+refusedAtPosition "an if condition that is not a Boolean" 'if 1 then 1 else 2' "branch condition"
+refusedAtPosition "an assert condition that is not a Boolean" 'assert "a"; 1' "assert statement"
+echo
+
 echo "== how tightly operators bind =="
 # Inside a let, since an expression that starts with a dash reads as a flag
 # on the command line.

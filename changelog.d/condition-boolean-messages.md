@@ -1,0 +1,1 @@
+- **An `if` or `assert` condition that is not a Boolean is refused with upstream's message, such as `expected a Boolean but found an integer: 1`, under the line `while evaluating a branch condition` or `in the condition of the assert statement`.** It gave nova-nix's own `'if' condition must be a Boolean, got an integer`.
