@@ -25,12 +25,12 @@ module Nix.Fetch.Input
 
     -- * Attributes every input reads alike
     inputRev,
+    isNullRev,
     inputNarHash,
 
     -- * Git names
     isLegalRefName,
     matchesRefRegex,
-    isRev,
   )
 where
 
@@ -487,7 +487,7 @@ inputToUrl rules (Input scheme attrs) = case scheme of
           [] -> []
           _ -> [("publicKeys", renderJson (JsonArray (map publicKeyJson keys)))]
         params =
-          [("rev", gitRev digest) | Just digest <- [rev]]
+          [("rev", gitRev digest) | Just (_, digest) <- [rev]]
             ++ [("ref", r) | Just r <- [ref]]
             ++ [(TE.encodeUtf8 name, "1") | (name, Just True) <- flags]
             ++ keyParams
@@ -503,13 +503,13 @@ inputToUrl rules (Input scheme attrs) = case scheme of
     url <- strAttr "url" attrs >>= parseUrl Strict
     rev <- inputRev attrs
     ref <- maybeStrAttr "ref" attrs
-    let params = [("rev", gitRev digest) | Just digest <- [rev]] ++ [("ref", r) | Just r <- [ref]]
+    let params = [("rev", gitRev digest) | Just (_, digest) <- [rev]] ++ [("ref", r) | Just r <- [ref]]
     pure url {urlScheme = "hg+" <> urlScheme url, urlQuery = Map.union (Map.fromList params) (urlQuery url)}
   Just SchemeIndirect -> do
     flakeId <- strAttr "id" attrs
     ref <- maybeStrAttr "ref" attrs
     rev <- inputRev attrs
-    pure (ParsedUrl "flake" Nothing ([flakeId] ++ maybe [] pure ref ++ [gitRev digest | Just digest <- [rev]]) Map.empty BS.empty)
+    pure (ParsedUrl "flake" Nothing ([flakeId] ++ maybe [] pure ref ++ [gitRev digest | Just (_, digest) <- [rev]]) Map.empty BS.empty)
   Just SchemePath -> do
     path <- strAttr "path" attrs
     let query = foldr Map.delete (attrsToQuery attrs) ["path", "type", "__final"]
@@ -527,7 +527,7 @@ inputToUrl rules (Input scheme attrs) = case scheme of
       narHash <- inputNarHash attrs
       host <- maybeStrAttr "host" attrs
       let query = Map.fromList ([("narHash", h) | Just h <- [narHash]] ++ [("host", h) | Just h <- [host]])
-      pure (ParsedUrl (TE.encodeUtf8 (schemeName forge)) Nothing ([owner, repo] ++ maybe [] pure ref ++ [gitRev digest | Just digest <- [rev]]) query BS.empty)
+      pure (ParsedUrl (TE.encodeUtf8 (schemeName forge)) Nothing ([owner, repo] ++ maybe [] pure ref ++ [gitRev digest | Just (_, digest) <- [rev]]) query BS.empty)
 
 -- | An input's URL with extra parameters, a name the URL has already
 -- keeping its own value, as upstream's @Input::toURLString@ adds them.
@@ -537,10 +537,17 @@ inputToUrlString rules extra input = do
   pure (renderUrl url {urlQuery = Map.union (urlQuery url) (Map.fromList extra)})
 
 -- | The input's revision, as upstream's @Input::getRev@ reads it: a hash
--- with its algorithm named, else a SHA-1.
-inputRev :: Attrs -> Checked (Maybe ByteString)
+-- with its algorithm named, else a SHA-1, in any spelling of either.  Its
+-- algorithm and its digest.
+inputRev :: Attrs -> Checked (Maybe (Text, ByteString))
 inputRev attrs =
-  maybeStrAttr "rev" attrs >>= traverse (\rev -> either (const (parseHashAs (Just sha1Algo) rev)) (pure . snd) (parseAnyHash Nothing (bytesToTextLossy rev)))
+  maybeStrAttr "rev" attrs >>= traverse (\rev -> either (const (hashAs (Just sha1Algo) rev)) pure (parseAnyHash Nothing (bytesToTextLossy rev)))
+
+-- | Whether a revision 'inputRev' read is the revision of no commit,
+-- upstream's @nullRev@ (git.cc): the SHA-1 digest of zeros.  A digest of
+-- zeros under another algorithm is not it.
+isNullRev :: (Text, ByteString) -> Bool
+isNullRev (algo, digest) = algo == sha1Algo && BS.all (== 0) digest
 
 -- | The input's NAR hash in SRI, as upstream's @Input::getNarHash@ reads
 -- it and writes it back: an SRI SHA-256, or the empty string for a
@@ -562,7 +569,12 @@ sha1Algo = "sha1"
 
 -- | A hash read as upstream's @Hash::parseAny@ reads one, its digest.
 parseHashAs :: Maybe Text -> ByteString -> Checked ByteString
-parseHashAs algo hash = either refuse (pure . snd) (parseAnyHash algo (bytesToTextLossy hash))
+parseHashAs algo hash = snd <$> hashAs algo hash
+
+-- | A hash read as upstream's @Hash::parseAny@ reads one, its algorithm
+-- and its digest.
+hashAs :: Maybe Text -> ByteString -> Checked (Text, ByteString)
+hashAs algo hash = either refuse pure (parseAnyHash algo (bytesToTextLossy hash))
 
 -- | A Git input's signing key: its type and the key.
 data PublicKey = PublicKey !ByteString !ByteString

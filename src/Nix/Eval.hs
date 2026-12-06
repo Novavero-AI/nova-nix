@@ -247,7 +247,7 @@ import Nix.Expr.Types
   )
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeStrAttr, strAttr)
-import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isRev, matchesRefRegex)
+import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isNullRev, matchesRefRegex)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
@@ -4181,15 +4181,25 @@ checkGitRef ref
   | matchesRefRegex (TE.encodeUtf8 ref) = Right ref
   | otherwise = Left ("builtins.fetchGit: ref is not a valid git ref name: " <> ref)
 
--- | Validate a @rev@ against upstream's @revRegexS@ (@[0-9a-fA-F]{40}@,
--- 'isRev').  Upstream parses it as a SHA-1 @Hash@ before it reaches git,
--- which rejects a tag or an abbreviated prefix as well as a leading @-@:
--- a \"pinned\" fetch that still resolves through git's DWIM rules is not
--- pinned.  Left carries the eval-error text.
-checkGitRev :: Text -> Either Text Text
-checkGitRev rev
-  | isRev (TE.encodeUtf8 rev) = Right rev
-  | otherwise = Left ("builtins.fetchGit: rev is not a full SHA-1: " <> rev)
+-- | The object ID git is handed for an input's revision, the algorithm
+-- and the digest 'inputRev' read of it: the digest in hex, when the
+-- algorithm is one Git has.  Upstream reads a revision as a hash in any
+-- spelling and refuses one that is neither SHA-1 nor SHA-256 before
+-- anything else as the fetch starts (@checkHashAlgorithm@, the first
+-- statement of @getRepoInfo@ in git.cc at 2.36.0).  So what reaches git
+-- is the hex of a whole digest, never a tag, an abbreviated prefix or a
+-- word with a leading @-@: a \"pinned\" fetch that still resolves through
+-- git's DWIM rules is not pinned.  Left carries the eval-error text.
+checkGitRev :: (Text, BS.ByteString) -> Either Text Text
+checkGitRev (algo, digest)
+  | algo `elem` gitHashAlgos = Right hex
+  | otherwise = Left ("Hash '" <> algo <> ":" <> hex <> "' is not supported by Git. Supported types are sha1 and sha256.")
+  where
+    hex = bytesToHexText digest
+
+-- | The hash algorithms Git names its objects by.
+gitHashAlgos :: [Text]
+gitHashAlgos = ["sha1", "sha256"]
 
 -- | @-c@ config pinning the clone to 'allowedGitSchemes': every
 -- transport defaults to never, each allowed scheme is re-enabled.  This
@@ -4213,9 +4223,10 @@ gitTransportConfig =
 
 -- | What nova-nix's fetch reads of a git input ('fetchGitArgs'): the
 -- input's URL as @fixGitURL@ makes it, the store name, the ref, the
--- revision, the three flags and the declared NAR hash in SRI.  A record rather
--- than positional threading: eight independent knobs invite
--- transposition, and the names keep every site readable.
+-- revision in the hex git is handed, the three flags and the declared NAR
+-- hash in SRI.  A record rather than positional threading: eight
+-- independent knobs invite transposition, and the names keep every site
+-- readable.
 data FetchGitArgs = FetchGitArgs
   { fgaUrl :: !Text,
     fgaName :: !Text,
@@ -4317,12 +4328,14 @@ withExportIgnore attrs
 -- (fetchTree.cc at 2.36.0), named by its URL ('inputUrlText'): in pure
 -- mode one that is not locked is refused, or fetched with a warning when a
 -- NAR hash checks it; the URL passes the URI gate; and one that says it
--- is final is refused ('refuseFinalInput').  Then the fetch starts: a
--- name the call gave that nova-nix does not implement is refused, the NAR
--- hash is read under upstream's line naming the input
--- (@Input::getAccessor@ in fetchers.cc), the rest of what the fetch reads
--- after it ('fetchGitArgs'), and the revision is fetched
--- ('fetchGitRevision').
+-- is final is refused ('refuseFinalInput').  Then the fetch starts,
+-- under upstream's line naming the input (@Input::getAccessor@ in
+-- fetchers.cc): the revision is refused first when its algorithm is not
+-- one Git has ('checkGitRev'), as upstream's fetch begins with that
+-- check; a name the call gave that nova-nix does not implement is
+-- refused, under no line; the NAR hash is read under the line; then the
+-- rest of what the fetch reads ('fetchGitArgs'), and the revision is
+-- fetched ('fetchGitRevision').
 fetchGit :: (MonadEval m) => [Text] -> Input -> m NixValue
 fetchGit given input = do
   policy <- evalPolicy
@@ -4330,7 +4343,7 @@ fetchGit given input = do
     -- Locked is a revision that is not the null one (the git scheme's
     -- isLocked at 2.36.0).
     rev <- inputAttr inputRev input
-    unless (maybe False (BS.any (/= 0)) rev) $ do
+    unless (maybe False (not . isNullRev) rev) $ do
       narHash <- inputAttr inputNarHash input
       shown <- inputUrlText input
       if isJust narHash
@@ -4338,12 +4351,13 @@ fetchGit given input = do
         else throwEvalError ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" <> shown <> "'")
   checkUri =<< inputUrlText input
   inputStep (\ctx -> refuseFinalInput (icPathRules ctx) input)
+  shown <- inputUrlText input
+  rev <- addErrorTrace (fetchingInput shown) (inputAttr inputRev input >>= traverse (either throwEvalError pure . checkGitRev))
   case filter (`notElem` fetchGitSupportedAttrs) given of
     unimplemented : _ -> throwEvalError ("builtins.fetchGit: nova-nix does not implement the git attribute '" <> unimplemented <> "'")
     [] -> pure ()
-  shown <- inputUrlText input
   narHash <- addErrorTrace (fetchingInput shown) (inputAttr inputNarHash input >>= traverse (decodedText "builtins.fetchGit"))
-  fetchGitArgs narHash input >>= fetchGitRevision shown
+  fetchGitArgs rev narHash input >>= fetchGitRevision shown
 
 -- | What an input's attributes give under a reader of them.
 inputAttr :: (MonadEval m) => (Attrs -> Checked a) -> Input -> m a
@@ -4371,16 +4385,16 @@ refuseFinalInput rules input = do
 
 -- | What nova-nix's fetch reads of a git input's attributes once the
 -- fetch starts, where upstream's git scheme reads them as it fetches,
--- the declared NAR hash, in SRI, given.
-fetchGitArgs :: (MonadEval m) => Maybe Text -> Input -> m FetchGitArgs
-fetchGitArgs narHash input = do
+-- the revision in the hex git is handed and the declared NAR hash in
+-- SRI given.
+fetchGitArgs :: (MonadEval m) => Maybe Text -> Maybe Text -> Input -> m FetchGitArgs
+fetchGitArgs rev narHash input = do
   url <- text =<< attr (strAttr "url")
   -- The name, which the cache is keyed by, and the NAR hash are read
   -- before the clone, where 2.36.0 reads them after it: when the clone
   -- itself would fail, a refusal of either comes here instead.
   name <- maybe (pure "source") text =<< attr (maybeStrAttr "name")
   ref <- traverse text =<< attr (maybeStrAttr "ref")
-  rev <- traverse text =<< attr (maybeStrAttr "rev")
   submodules <- fromMaybe False <$> attr (maybeBoolAttr "submodules")
   shallow <- fromMaybe False <$> attr (maybeBoolAttr "shallow")
   allRefs <- fromMaybe False <$> attr (maybeBoolAttr "allRefs")
@@ -4402,21 +4416,21 @@ fetchGitArgs narHash input = do
 -- | Fetch one revision of the input named first into the store; returns
 -- upstream's @fetchGit@ attrset (@outPath@, @rev@, @shortRev@,
 -- @revCount@, @submodules@, @lastModified@, @lastModifiedDate@,
--- @narHash@).  The URL's transport, @ref@ and @rev@ are validated before
--- they reach git (see 'checkGitUrl', 'checkGitRef' and 'checkGitRev');
--- neither of the last two may lead with @-@.  What fails as the tree is
--- fetched does so under upstream's line naming the input
--- ('fetchingInput').
+-- @narHash@).  The URL's transport and @ref@ are validated before they
+-- reach git ('checkGitUrl', 'checkGitRef'), and @rev@ reaches it as the
+-- hex of its digest ('checkGitRev'); neither of the last two may lead
+-- with @-@.  What fails as the tree is fetched does so under upstream's
+-- line naming the input ('fetchingInput').
 fetchGitRevision :: (MonadEval m) => Text -> FetchGitArgs -> m NixValue
 fetchGitRevision shown args = do
   fields <- addErrorTrace (fetchingInput shown) $
-    case (,,) <$> checkGitUrl (fgaUrl args) <*> traverse checkGitRef (fgaRef args) <*> traverse checkGitRev (fgaRev args) of
+    case (,) <$> checkGitUrl (fgaUrl args) <*> traverse checkGitRef (fgaRef args) of
       Left err -> throwEvalError err
-      Right (url, checkedRef, checkedRev) -> do
+      Right (url, checkedRef) -> do
         -- Only a pinned rev is cached: a bare ref means "whatever this
         -- branch points at now", which a note taken earlier cannot
         -- answer.
-        cached <- case checkedRev of
+        cached <- case fgaRev args of
           Nothing -> pure Nothing
           Just rev -> do
             entry <- lookupFetchCache (fetchCacheKey url (fgaName args) rev (fgaSubmodules args) (fgaShallow args))
@@ -4432,7 +4446,7 @@ fetchGitRevision shown args = do
                 pure (if adopted then Just fields else Nothing)
         case cached of
           Just hit -> pure hit
-          Nothing -> fetchGitUncached args {fgaUrl = url} checkedRef checkedRev
+          Nothing -> fetchGitUncached args {fgaUrl = url} checkedRef
   -- A declared narHash pins the tree; a mismatch is an error on the hit
   -- and fresh paths alike, never a silent recompute.  The two are
   -- compared in SRI, which spells one hash one way, and refused under no
@@ -4452,20 +4466,20 @@ allRefsFetchSpec :: Text
 allRefsFetchSpec = "refs/*:refs/*"
 
 -- | The fetch itself, when nothing is remembered about it.  @checkedRef@
--- and @checkedRev@ have already passed 'checkGitRef'\/'checkGitRev'.
+-- has already passed 'checkGitRef', and the revision 'checkGitRev'.
 -- The scratch clone is removed on success once the tree is copied out,
 -- and by 'onEvalError' when any step throws: a failing fetch must not
 -- leave the clone behind.
-fetchGitUncached :: (MonadEval m) => FetchGitArgs -> Maybe Text -> Maybe Text -> m FetchCache
-fetchGitUncached args checkedRef checkedRev = do
+fetchGitUncached :: (MonadEval m) => FetchGitArgs -> Maybe Text -> m FetchCache
+fetchGitUncached args checkedRef = do
   cloneDir <- createScratchDir "nova-nix-fetchgit-"
-  fetchGitInClone args checkedRef checkedRev cloneDir
+  fetchGitInClone args checkedRef cloneDir
     `onEvalError` removeScratchDir cloneDir
 
 -- | Every step of an uncached fetch that can throw, run under
 -- 'fetchGitUncached'\'s scratch-dir cleanup.
-fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Maybe Text -> Maybe Text -> Text -> m FetchCache
-fetchGitInClone args checkedRef checkedRev cloneDir = do
+fetchGitInClone :: (MonadEval m) => FetchGitArgs -> Maybe Text -> Text -> m FetchCache
+fetchGitInClone args checkedRef cloneDir = do
   let ctx = "builtins.fetchGit"
       git = gitRun ctx cloneDir
       url = fgaUrl args
@@ -4490,13 +4504,13 @@ fetchGitInClone args checkedRef checkedRev cloneDir = do
       -- @allRefs = true@ is the caller's way around it.
       fetchTarget
         | fgaAllRefs args = allRefsFetchSpec
-        | Just pinned <- checkedRev = pinned
+        | Just pinned <- fgaRev args = pinned
         | otherwise = fromMaybe defaultFetchRef checkedRef
       -- The pinned rev when there is one; under an allRefs fetch with
       -- only a ref, that ref (FETCH_HEAD after a refs/* fetch is
       -- whichever ref arrived last, not the named one); otherwise
       -- whatever the fetch brought down.
-      checkoutTarget = case (checkedRev, fgaAllRefs args, checkedRef) of
+      checkoutTarget = case (fgaRev args, fgaAllRefs args, checkedRef) of
         (Just pinned, _, _) -> pinned
         (Nothing, True, Just ref) -> ref
         _ -> fetchHeadRef
@@ -4540,7 +4554,7 @@ fetchGitInClone args checkedRef checkedRev cloneDir = do
   -- Remembered only for a pinned revision; see fetchGitRevision.  @allRefs@ is
   -- deliberately not in the key: it changes only whether a fetch can
   -- succeed, never what a given revision's entry holds.
-  case checkedRev of
+  case fgaRev args of
     Nothing -> pure ()
     Just pinned -> writeFetchCache (fetchCacheKey url name pinned submodules shallow) (encodeFetchCache fields)
   pure fields
