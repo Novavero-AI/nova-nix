@@ -3163,7 +3163,7 @@ buildWithDeps config store rootDrv rootDrvPath = do
 buildRequests :: BuildConfig -> Store -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
 buildRequests config store requests = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
-  maybe (realiseRequestsWith (stLogger store) config (realiseEffects config store) requests) (\reason -> pure (Left (BuildStop reason 1))) refusal
+  maybe (realiseRequestsWith (stLogger store) config (realiseEffects config store) requests) (\reason -> pure (Left (BuildStop reason ordinaryFailureStatus))) refusal
 
 -- | Realise several derivations the store holds as 'buildRequests' does,
 -- or under 'BuildCheck' check each, and say how each one asked for ended
@@ -3269,8 +3269,8 @@ checkStored config store drvPath = do
 outcomeStop :: BuildConfig -> Derivation -> StorePath -> RequestOutcome -> Either BuildStop ()
 outcomeStop config drv drvPath = \case
   RequestRealised _ -> Right ()
-  RequestFailed failure -> Left (failureStop config failure)
-  RequestDependencyFailed _ cause -> Left (BuildStop (dependencyFailedMessage drvPath (Just drv)) (realiseFailureStatus cause))
+  RequestFailed failure _ -> Left (failureStop config failure)
+  RequestDependencyFailed _ cause _ -> Left (BuildStop (dependencyFailedMessage drvPath (Just drv)) (realiseFailureStatus cause))
 
 -- | A graph that was read and holds no cycle, or the stop a build reports
 -- for it.

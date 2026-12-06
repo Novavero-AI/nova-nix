@@ -463,8 +463,8 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
       RequestRealised Realise.Substituted -> succeededWith Proto.Substituted outputs
       RequestRealised Realise.Built -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
       RequestRealised Realise.Checked -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
-      RequestFailed failure -> failedAs (failureKind failure) (TE.encodeUtf8 (realiseFailureMessage (stDir store) failure))
-      RequestDependencyFailed _ _ -> failedAs Proto.DependencyFailed (TE.encodeUtf8 (Realise.dependencyFailedMessage drvPath drv))
+      RequestFailed failure _ -> failedAs (failureKind failure) (TE.encodeUtf8 (realiseFailureMessage (stDir store) failure))
+      RequestDependencyFailed {} -> failedAs Proto.DependencyFailed (TE.encodeUtf8 (Realise.dependencyFailedMessage drvPath drv))
       where
         outputs = foldMap (realisations spec) drv
     failedAs status message = noTimes (Proto.Failed (Proto.Failure status message False))
