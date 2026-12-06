@@ -61,7 +61,6 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import qualified Data.Text.IO as TIO
 import Data.Word (Word32, Word64)
 import qualified DirDacl
 import Foreign.C.Error (Errno (..), eINVAL)
@@ -804,7 +803,7 @@ runCommand fixture slot change command = do
 capturingBuildLog :: (Logger -> IO a) -> IO (a, BS.ByteString)
 capturingBuildLog action = do
   kept <- newIORef []
-  let logger = plainLogger (const TIO.putStrLn) (\line -> atomicModifyIORef' kept (\earlier -> (line : earlier, ())))
+  let logger = plainLogger (const BS8.putStrLn) (\line -> atomicModifyIORef' kept (\earlier -> (line : earlier, ())))
   result <- action logger
   delivered <- readIORef kept
   pure (result, BS.concat [line <> "\n" | line <- reverse delivered])

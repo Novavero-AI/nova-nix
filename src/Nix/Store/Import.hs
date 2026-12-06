@@ -74,7 +74,7 @@ import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, inputAddressedModulo)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest, unknownHashAlgo)
-import Nix.Logger (Level (..), Logger (..))
+import Nix.Logger (Level (..), logTextAt)
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Access (DirAccess (OwnerAccess), createDirectoryWith)
 import Nix.Store.Exclusive (openNewBinaryFile)
@@ -122,7 +122,7 @@ admitNar store requirement claim = runExceptT $ do
     RequireSignature keys -> case addressMakesPath sp (prReferences claim) <$> prContentAddress claim of
       Just MakesItsPath -> pure ()
       Just (MakesNoPath refusal) -> throwError refusal
-      Just MakesAnotherPath -> liftIO (logAt (stLogger store) LevelError (notContentAddressed sp)) >> signedOrRefused keys narHash
+      Just MakesAnotherPath -> liftIO (logTextAt (stLogger store) LevelError (notContentAddressed sp)) >> signedOrRefused keys narHash
       Nothing -> signedOrRefused keys narHash
   refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
   traverse_ throwError refusal

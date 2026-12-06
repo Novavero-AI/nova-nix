@@ -67,7 +67,7 @@ import Nix.Hash (FileIngestionMethod (..), compressHash, makeFixedOutputPath, ma
 import qualified Nix.Hash as Hash
 import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
-import Nix.Logger (Level (..), plainLogger)
+import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), plainLogger)
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
@@ -101,7 +101,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, builderFailedMessage, bytesText, canonicalAs, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, findTestShell, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, walkWatchdogMicros, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, bytesText, canonicalAs, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, textLogger, walkWatchdogMicros, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -963,7 +963,7 @@ caseOnlyPairBuild base srcExpr = do
       built <- evalAndBuild (StoreDir tmpStore) source
       verdict <- case built of
         Left err -> pure (Fail err)
-        Right (BuildFailure msg _, store) -> Fail msg <$ closeStore store
+        Right (BuildFailure msg _, store) -> Fail (bytesText msg) <$ closeStore store
         Right (BuildSuccess outSP, store) -> do
           let stored = storePathToFilePath (stDir store) caseOnlyPairPath
           names <- sort <$> Dir.listDirectory stored
@@ -2954,13 +2954,13 @@ testStoreOpsIO = do
                   }
               spelled = storePathToText defaultStoreDir
           errors <- newIORef []
-          let logger = plainLogger (\level message -> when (level == LevelError) (modifyIORef' errors (message :))) (const (pure ()))
+          let logger = textLogger (\level message -> when (level == LevelError) (modifyIORef' errors (message :))) (const (pure ()))
           stopped <- withLocalStore logger config $ \ops ->
             soAddEvalObjects ops recipes *> soBuild ops [(failingDrv, Set.singleton "out"), (idleDrv, Set.singleton "out")]
           logged <- reverse <$> readIORef errors
           pure $
-            assertEqual "logged" ["error: " <> T.replace "\n" "\n       " (builderFailedMessage failingDrv "failed with exit code 3" [failingOut])] logged
-              `andThen` assertEqual "stopped" (Left (BuildStop ("build of '" <> spelled failingDrv <> "', '" <> spelled idleDrv <> "' failed") 100)) stopped,
+            assertEqual "logged" ["error: " <> T.replace "\n" "\n       " (exitedMessage failingDrv 3 [failingOut])] logged
+              `andThen` assertEqual "stopped" (Left (RealisationStopped (TE.encodeUtf8 ("build of '" <> spelled failingDrv <> "', '" <> spelled idleDrv <> "' failed")) 100)) stopped,
         runTestM "a build or a check through the store's operations stops as buildWithDeps stops, and builds and checks what it does" $ do
           fresh
           let failingOut = StorePath (T.replicate 32 "f") "ops-failing"
@@ -2984,12 +2984,25 @@ testStoreOpsIO = do
           pure $ case (directBuild, directCheck) of
             (BuildFailure buildMsg buildCode, BuildFailure checkMsg checkCode) ->
               assertEqual "added" (Right ()) added
-                `andThen` assertEqual "stopped" (Left (BuildStop buildMsg buildCode)) stopped
-                `andThen` assertEqual "unchecked" (Left (BuildStop checkMsg checkCode)) unchecked
+                `andThen` assertEqual "stopped" (Left (RealisationStopped buildMsg buildCode)) stopped
+                `andThen` assertEqual "unchecked" (Left (RealisationStopped checkMsg checkCode)) unchecked
                 `andThen` assertEqual "built" (Right ()) built
                 `andThen` assertEqual "checked" (Right ()) checked
                 `andThen` assertEqual "value" (Right "built" :: Either IOException Text) value
-            other -> Fail ("expected buildWithDeps to fail to build and to check, got: " <> T.pack (show other))
+            other -> Fail ("expected buildWithDeps to fail to build and to check, got: " <> T.pack (show other)),
+        -- The lines are the builder's own bytes, which the result holds as
+        -- written.
+        runTestM "a build that fails reports a line of its builder's log that is not UTF-8 as the byte the builder wrote" $ do
+          fresh
+          let quiet = (plainLogger (\_ _ -> pure ()) (const (pure ()))) {logBuildDisplay = OmitsBuildLog}
+              out = StorePath (T.replicate 32 "j") "ops-bytes"
+              drvPath = StorePath (T.replicate 32 "k") "ops-bytes.drv"
+          result <-
+            bracket (openStore testLogger storeDir) closeStore $ \store ->
+              buildWithDeps config store {stLogger = quiet} (mkTestBuildDrv shell out "printf 'caf\\351\\n'; exit 3") drvPath
+          pure $ case result of
+            BuildFailure report 100 -> assertEqual "the line" True ("Last 1 log lines:\n> caf\xE9\n" `BS.isInfixOf` report)
+            other -> Fail ("expected the build to fail with the status 100, got: " <> T.pack (show other))
       ]
   forceRemoveIfExists root
   pure results
@@ -3553,7 +3566,7 @@ withLogged store act = fmap (map snd) <$> withLeveled store act
 withLeveled :: Store -> (Store -> IO a) -> IO (a, [(Level, Text)])
 withLeveled store act = do
   recorded <- newIORef []
-  let recording = plainLogger (\level message -> modifyIORef' recorded ((level, message) :)) (const (pure ()))
+  let recording = textLogger (\level message -> modifyIORef' recorded ((level, message) :)) (const (pure ()))
   result <- act store {stLogger = recording}
   (,) result . reverse <$> readIORef recorded
 
@@ -4172,7 +4185,7 @@ testStoreWritesUpstreamManaged = do
                   seen <- requests
                   treeKept <- kept store builtPath
                   pure $ case (built, checked, realised) of
-                    (BuildFailure b 1, Left (Realise.BuildThrew c), BuildFailure r 1) | all (refuses store) [b, c, r], null seen, treeKept -> Pass
+                    (BuildFailure b 1, Left (Realise.BuildThrew c), BuildFailure r 1) | all (refuses store) [bytesText b, TE.decodeUtf8Lenient c, bytesText r], null seen, treeKept -> Pass
                     other -> Fail ("expected three refusals and no request, got: " <> T.pack (show (other, seen, treeKept))),
             -- Upstream's read-only store refuses to build, and a goal that
             -- cannot be built for throws, so the call ends with the refusal
@@ -4183,7 +4196,7 @@ testStoreWritesUpstreamManaged = do
                     held = [(testDrvPath, buildDrv {drvEnv = Map.insert "allowSubstitutes" "" (drvEnv buildDrv)}), (dependentDrvPath, dependentDrv)]
                     release = mapM_ (Dir.removeFile . storePathToFilePath dir . fst) held
                 errors <- newIORef []
-                let logger = plainLogger (\level message -> when (level == LevelError) (atomicModifyIORef' errors (\earlier -> (message : earlier, ())))) (const (pure ()))
+                let logger = textLogger (\level message -> when (level == LevelError) (atomicModifyIORef' errors (\earlier -> (message : earlier, ())))) (const (pure ()))
                 realised <-
                   ( do
                       mapM_ (\(path, drv) -> BS.writeFile (storePathToFilePath dir path) (toATerm drv)) held
@@ -4192,7 +4205,7 @@ testStoreWritesUpstreamManaged = do
                     `finally` release
                 logged <- readIORef errors
                 pure $ case realised of
-                  Left (BuildStop message 1) | refuses store message, null logged -> Pass
+                  Left (RealisationStopped message 1) | refuses store (TE.decodeUtf8Lenient message), null logged -> Pass
                   other -> Fail ("expected the refusal alone, got: " <> T.pack (show (other, logged))),
             -- A reference query touches no store, so the narinfo is read;
             -- the fetch is refused before its request.

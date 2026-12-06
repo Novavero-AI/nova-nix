@@ -79,7 +79,7 @@ import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
-import Nix.Logger (Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, handleLogger, indentedUnder, logWarning)
+import Nix.Logger (Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logWarning)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
 import Nix.Parser.ParseError (renderParseError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
@@ -790,15 +790,13 @@ buildCommand config opts store dataDir target attrPath outLink = do
 reportStop :: BuildCommandStop -> IO a
 reportStop stop = case stop of
   -- Reported as a refusal an add throws is ('reportIOFailure').
-  AddRefused reason -> do
-    TIO.hPutStrLn stderr ("error: " <> reason)
-    exitWith (ExitFailure 1)
+  AddRefused reason -> failWith ("error: " <> reason)
   -- Reported as upstream reports an error, its lines after the first
   -- indented under it, and exited with upstream's status for what failed
   -- ('Nix.Realise.realiseFailureStatus'), which is not printed.
   BuildStopped stopped -> do
     let (msg, code) = stopReported stopped
-    BS.hPut stderr (indentedUnder (TE.encodeUtf8 errorPrefix) (TE.encodeUtf8 msg) <> "\n")
+    printError (indentedUnder (TE.encodeUtf8 errorPrefix) msg)
     exitWithStatus code
   LinkRefused err -> failWith ("build: " <> err)
 
@@ -877,7 +875,7 @@ trustCommand config opts store dataDir target attrPath format layout = do
     TrustLines -> toStdout (mapM_ TIO.putStrLn (renderTrustReport report))
     TrustJson -> printJson layout (trustReportJson report)
   where
-    failStopped (message, status) = failWithStatus status ("trust: " <> message)
+    failStopped (message, status) = failWithBytes status ("trust: " <> message)
 
 -- | What trust asks of a store opened directly: an input a builtin fetches
 -- is built, which fetches or substitutes it, under the configuration's
@@ -901,7 +899,7 @@ localFixedOutputs config opts store =
         }
     built = \case
       BuildSuccess _ -> Right ()
-      BuildFailure message status -> Left (BuildStop message status)
+      BuildFailure message status -> Left (RealisationStopped message status)
 
 -- | The @.drv@ store path of an evaluated derivation value: a set with
 -- @type = "derivation"@ whose @drvPath@ has been forced
@@ -2140,9 +2138,23 @@ failWith = failWithStatus ordinaryFailureStatus
 
 -- | Print an error to stderr and exit with a status.
 failWithStatus :: Int -> T.Text -> IO a
-failWithStatus status msg = do
-  TIO.hPutStrLn stderr msg
+failWithStatus status = failWithBytes status . TE.encodeUtf8
+
+-- | 'failWithStatus' for a message that is bytes, as a report of a build is
+-- that holds lines a builder wrote.
+failWithBytes :: Int -> BS.ByteString -> IO a
+failWithBytes status msg = do
+  printError msg
   exitWithStatus status
+
+-- | Print an error's text on a line of its own to standard error, as
+-- upstream's logger prints a message: filtered for what standard error is
+-- ('filterLogLine'), since the text may hold lines a builder wrote, which
+-- can hold escape sequences.
+printError :: BS.ByteString -> IO ()
+printError text = do
+  escapes <- escapeFilterFor stderr
+  BS.hPut stderr (filterLogLine escapes text <> "\n")
 
 -- | Exit with the status a failure reports ('statusExitCode').
 exitWithStatus :: Int -> IO a

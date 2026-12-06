@@ -42,9 +42,11 @@ import qualified Nix.Daemon.Connection as Conn
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Hash (sha256Digest)
-import Nix.Logger (ActivityStart (..), Level (..), Logger (..), plainLogger)
+import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), handleLogger, plainLogger)
 import Nix.Store.Path (StoreDir, defaultStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
+import System.Directory (getTemporaryDirectory, removeFile)
+import System.IO (hClose, openBinaryTempFile)
 import qualified System.Info as SI
 import System.Timeout (timeout)
 import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
@@ -71,7 +73,7 @@ testDaemonClient = do
             Proto.StderrStartActivity started {Proto.actId = Proto.ActivityId 8, Proto.actType = Proto.ActivityType 100},
             Proto.StderrResult (Proto.ActivityId 7) Proto.resBuildLogLine [Proto.FieldString "built a line"],
             Proto.StderrResult unknown Proto.resBuildLogLine [Proto.FieldString "an unknown activity's line"],
-            Proto.StderrResult (Proto.ActivityId 7) Proto.resPostBuildLogLine [Proto.FieldString "hooked"],
+            Proto.StderrResult (Proto.ActivityId 7) Proto.resPostBuildLogLine [Proto.FieldString "hooked caf\xE9"],
             Proto.StderrResult (Proto.ActivityId 7) (Proto.ResultType 105) [Proto.FieldInt 1],
             Proto.StderrStopActivity (Proto.ActivityId 8),
             Proto.StderrStopActivity (Proto.ActivityId 7),
@@ -83,15 +85,26 @@ testDaemonClient = do
             LoggedStart building,
             LoggedActivityLine building "built a line",
             LoggedBuildLine "an unknown activity's line",
-            LoggedMessage LevelInfo "post-build-hook: hooked",
+            LoggedMessage LevelInfo "post-build-hook: hooked caf\xE9",
             LoggedStop building,
             LoggedBuildLine "after the stop"
           ]
           <$> events,
-      runTest "a message of the daemon's is what a logger takes of it, and a line is shown without its trailing whitespace and with any byte that is not UTF-8 replaced" $
+      -- What a daemon logs is a message of the client's logger like any
+      -- other, so a logger that writes to a terminal filters it, and writes
+      -- the bytes of it that are not text as they are.
+      runTestM "a message of the daemon's is written by a handle's logger filtered, with the bytes it holds" $ do
+        tmpBase <- getTemporaryDirectory
+        (messagesFile, messagesHandle) <- openBinaryTempFile tmpBase "nova-nix-test-relay"
+        relay <- Client.newRelay defaultStoreDir (handleLogger DropEscapes messagesHandle)
+        Client.relayMessage relay (Proto.StderrNext "\ESC[31;1merror:\ESC[0m caf\xE9\n")
+        hClose messagesHandle
+        written <- BS.readFile messagesFile <* removeFile messagesFile
+        pure (assertEqual "written" "error: caf\xE9\n" written),
+      runTest "a message of the daemon's is what a logger takes of it, and a line is shown without its trailing whitespace and with every byte it holds" $
         let started = Ops.storeActivity defaultStoreDir (Proto.ActivityId 3) (Substituting fooPath "https://cache.example")
             relayedAs = Client.relayed defaultStoreDir
-         in assertEqual "message" (Client.RelayedMessage "caf\xFFFD") (relayedAs (Proto.StderrNext "caf\xE9 \t\r\n  "))
+         in assertEqual "message" (Client.RelayedMessage "caf\xE9") (relayedAs (Proto.StderrNext "caf\xE9 \t\r\n  "))
               `andThen` assertEqual "start" (Client.RelayedStart 3 (Substituting fooPath "https://cache.example")) (relayedAs (Proto.StderrStartActivity started))
               `andThen` assertEqual "another kind" Client.RelayedNothing (relayedAs (Proto.StderrStartActivity started {Proto.actType = Proto.ActivityType 100}))
               `andThen` assertEqual "result of another kind" Client.RelayedNothing (relayedAs (Proto.StderrResult (Proto.ActivityId 3) (Proto.ResultType 105) [Proto.FieldInt 1]))
@@ -600,7 +613,7 @@ standing thread =
 -- | What a logger was given, as the calls the store makes.
 data Logged
   = -- | A message, at a level.
-    LoggedMessage !Level !Text
+    LoggedMessage !Level !BS.ByteString
   | -- | A build line given to the logger itself, not to an activity.
     LoggedBuildLine !BS.ByteString
   | -- | An activity started.
@@ -621,6 +634,7 @@ eventLogger = do
         Logger
           { logAt = \level message -> record (LoggedMessage level message),
             logErrorInfo = record . LoggedMessage LevelError,
+            logBuildDisplay = PrintsBuildLog,
             logBuildLine = record . LoggedBuildLine,
             logActivity = \start -> do
               record (LoggedStart start)

@@ -67,7 +67,7 @@ import System.IO (hPutStrLn, stderr)
 import System.Posix.Files (fileMode, fileOwner, getSymbolicLinkStatus, setFileMode, setOwnerAndGroup)
 import qualified System.Posix.User.ByteString as User
 import Test.Builder (linuxSandboxConfig, nonesuchBuiltinDrv, nonesuchBuiltinLog)
-import Test.Harness (TestResult (..), andThen, assertEqual, builderFailedMessage, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, exitedMessage, failedText, mkTestBuildDrv, runTest, runTestM, testDrvPath, testLogger, textLogger)
 import Text.Read (readMaybe)
 
 #endif
@@ -350,7 +350,7 @@ rootChecks helper busybox root group = do
           then runTestM "a sandboxed build as root with no build users is refused" $ do
             built <- build ((sandboxed store) {Builder.bcBuildUsers = NoBuildUsers}) store (outPath 'c' "refused") "echo ran > $out"
             pure $ case built of
-              Builder.BuildFailure message _ -> assertEqual "refusal" True ("needs build users" `T.isInfixOf` message)
+              Builder.BuildFailure message _ -> assertEqual "refusal" True ("needs build users" `T.isInfixOf` bytesText message)
               Builder.BuildSuccess _ -> Fail "a sandboxed build ran as root"
           else runTest "a sandboxed build as root with no build users (skipped: no sandbox helper on Linux here)" Pass,
         -- A builtin runs in this process as the invoking user, so the
@@ -363,7 +363,7 @@ rootChecks helper busybox root group = do
             let sp = outPath 'e' "builtin"
             built <- Builder.buildDerivation ((sandboxed store) {Builder.bcBuildUsers = NoBuildUsers}) recording (nonesuchBuiltinDrv sp) testDrvPath
             written <- reverse <$> readIORef logged
-            pure (assertEqual "build and log" (Builder.BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [sp]) 1, nonesuchBuiltinLog) (built, written))
+            pure (assertEqual "build and log" (failedText (exitedMessage testDrvPath 1 [sp]) 1, nonesuchBuiltinLog) (built, written))
           else runTest "a builtin as root with no build users (skipped: no sandbox helper on Linux here)" Pass,
         runTestM "an output holding a node another user owns fails the build, naming the node, which is left as it was" $ do
           let foreignDir = root </> "foreign"
@@ -380,7 +380,7 @@ rootChecks helper busybox root group = do
           after <- getSymbolicLinkStatus foreignFile
           pure $ case built of
             Builder.BuildFailure message _ ->
-              assertEqual "named" True (("invalid ownership on file '" <> T.pack (onDisk sp </> "linked") <> "'") `T.isInfixOf` message)
+              assertEqual "named" True (("invalid ownership on file '" <> T.pack (onDisk sp </> "linked") <> "'") `T.isInfixOf` bytesText message)
                 `andThen` assertEqual "still another's" (User.userID nobody) (fileOwner after)
                 `andThen` assertEqual "its mode" 0o666 (fileMode after .&. 0o777)
             Builder.BuildSuccess _ -> Fail "an output holding another user's file was registered",
@@ -391,7 +391,7 @@ rootChecks helper busybox root group = do
           built <- bracket (openStore testLogger (StoreDir (open </> "store"))) closeStore $ \openedStore ->
             build (unsandboxed openedStore) openedStore (outPath 'h' "under-open") "echo ran > $out"
           pure $ case built of
-            Builder.BuildFailure message _ -> assertEqual "refusal" True (worldWritableMessage open `T.isInfixOf` message)
+            Builder.BuildFailure message _ -> assertEqual "refusal" True (worldWritableMessage open `T.isInfixOf` bytesText message)
             Builder.BuildSuccess _ -> Fail "a build below a directory every user may write ran",
         runTestM "a process a build leaves behind is killed once the build ends" $ do
           let sp = outPath 'f' "leftover"
@@ -408,7 +408,7 @@ rootChecks helper busybox root group = do
           logged <- newIORef []
           let drvText = storePathToText defaultStoreDir testDrvPath
               logger =
-                plainLogger
+                textLogger
                   ( \_ message -> do
                       modifyIORef' logged (message :)
                       when (message == waitingForBuildUserMessage drvText) (void (tryPutMVar waiting ()))
@@ -434,10 +434,10 @@ rootChecks helper busybox root group = do
   where
     succeeded built check = case built of
       Builder.BuildSuccess _ -> check
-      Builder.BuildFailure message code -> pure (Fail ("the build failed (" <> T.pack (show code) <> "): " <> message))
+      Builder.BuildFailure message code -> pure (Fail ("the build failed (" <> T.pack (show code) <> "): " <> bytesText message))
     succeededWith built = case built of
       Builder.BuildSuccess _ -> Pass
-      Builder.BuildFailure message code -> Fail ("the build failed (" <> T.pack (show code) <> "): " <> message)
+      Builder.BuildFailure message code -> Fail ("the build failed (" <> T.pack (show code) <> "): " <> bytesText message)
 
 -- | The uids of a group's members.
 memberUids :: BS.ByteString -> IO [Word32]

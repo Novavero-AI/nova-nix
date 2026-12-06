@@ -21,6 +21,7 @@ import Data.Maybe (catMaybes, listToMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
 import qualified Nix.Realise as Realise
@@ -146,7 +147,7 @@ fakeRealiseEffects failing =
       Realise.reBuild = \drv _ wanted -> do
         let name = fakeDrvName drv
         if Set.member name failing
-          then pure (Left (Realise.BuilderStopped Realise.PermanentFault ("building " <> name <> " failed")))
+          then pure (Left (Realise.BuilderStopped Realise.PermanentFault (TE.encodeUtf8 ("building " <> name <> " failed"))))
           else do
             fakeEvent (EvBuilt name)
             modify' (\world -> world {fwValid = fwValid world <> Set.fromList (map doPath (drvOutputs drv)), fwBuiltFor = (name, wanted) : fwBuiltFor world})
@@ -157,7 +158,7 @@ fakeRealiseEffects failing =
         unstable <- gets fwUnstable
         pure $
           if Set.member name failing
-            then Left (Realise.BuilderStopped Realise.PermanentFault ("building " <> name <> " failed"))
+            then Left (Realise.BuilderStopped Realise.PermanentFault (TE.encodeUtf8 ("building " <> name <> " failed")))
             else Right (maybe Realise.OutputsMatch (`Realise.OutputDiffers` Realise.RebuildDiscarded) (find (`Set.member` unstable) (map doPath (drvOutputs drv)))),
       Realise.reReport = \status drv -> fakeEvent (EvReported status (fakeDrvName drv))
     }
@@ -166,6 +167,20 @@ fakeDrvName :: Derivation -> Text
 fakeDrvName drv = case drvOutputs drv of
   (out : _) -> spName (doPath out)
   [] -> ""
+
+-- | A failure's message, a call's, and what a call logs, as text, for the
+-- messages these tests compare, which hold nothing outside ASCII.
+failureText :: StoreDir -> Realise.RealiseFailure -> Text
+failureText realDir = TE.decodeUtf8Lenient . Realise.realiseFailureMessage realDir
+
+requestsFailureText :: StoreDir -> Realise.RequestsFailure -> Text
+requestsFailureText realDir = TE.decodeUtf8Lenient . Realise.requestsFailureMessage realDir
+
+requestsLogText :: StoreDir -> Realise.RequestsFailure -> [Text]
+requestsLogText realDir = map TE.decodeUtf8Lenient . Realise.requestsFailureLog realDir
+
+outcomeLogText :: StoreDir -> Realise.RequestOutcome -> [Text]
+outcomeLogText realDir = map TE.decodeUtf8Lenient . Realise.requestOutcomeLog realDir
 
 -- | A store path with a name-derived hash, so a failure reads as names.
 fakePath :: Text -> StorePath
@@ -503,7 +518,7 @@ checkLaw checkCase =
     checks = [valid | (valid, EvChecked _) <- steps]
     checked = not (null checks)
     rebuilt
-      | root `elem` ccFailing checkCase = Left (Realise.BuildFailed Realise.PermanentFault ("building " <> rootName <> " failed"))
+      | root `elem` ccFailing checkCase = Left (Realise.BuildFailed Realise.PermanentFault (TE.encodeUtf8 ("building " <> rootName <> " failed")))
       | otherwise = maybe (Right ()) (\output -> Left (Realise.NotDeterministic rootDrv (fakePath output) Realise.RebuildDiscarded)) (find (`elem` ccUnstable checkCase) (outputsOf root))
     -- Without a rebuild the check can only have failed.
     resultIsRebuilds
@@ -591,7 +606,7 @@ loneRequestLaw checkCase =
     -- effects give that say where: a build names its node by its first
     -- output, and a failed substitute its derivation.
     arisesInRoot failure = case failure of
-      Realise.BuildFailed _ report -> Just ((T.stripPrefix "building " report >>= T.stripSuffix " failed") == listToMaybe (checkCaseOutputs (ccTwoOutputs checkCase) rootNode))
+      Realise.BuildFailed _ report -> Just ((BS.stripPrefix "building " report >>= BS.stripSuffix " failed") == (TE.encodeUtf8 <$> listToMaybe (checkCaseOutputs (ccTwoOutputs checkCase) rootNode)))
       Realise.SubstitutesFailed drvPath -> Just (drvPath == rootDrv)
       _ -> Nothing
     rootNode = maximum (0 : Map.keys (ccDeps checkCase))
@@ -1035,7 +1050,7 @@ testRealise = do
          in assertEqual
               "realise"
               (Left ("attribute 'allowSubstitutes' of derivation '" <> helloDrvName <> "' must be a Boolean"), [])
-              (either (Left . Realise.realiseFailureMessage defaultStoreDir) Right result, realiseWork events),
+              (either (Left . failureText defaultStoreDir) Right result, realiseWork events),
       runTest "with several outputs it builds them all and asks no cache about any" $
         let (result, events, valid) =
               runRealise
@@ -1080,7 +1095,7 @@ testRealise = do
       -- always-allow-substitutes says.
       runTest "they stop the build though the outputs are valid, and under always-allow-substitutes" $
         let nodes = [fakeNodeWith (structured "\xff") "hello" ["hello-out"] []]
-            stopped (result, events, _) = (either (Left . Realise.realiseFailureMessage defaultStoreDir) Right result, events)
+            stopped (result, events, _) = (either (Left . failureText defaultStoreDir) Right result, events)
             refused = (Left (unreadable <> "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '\65533'"), [])
          in assertEqual "valid" refused (stopped (runRealise Set.empty nodes [] ["hello-out"] "hello"))
               `andThen` assertEqual
@@ -1122,14 +1137,14 @@ testRealise = do
               `andThen` assertEqual
                 "message"
                 ("derivation '" <> helloDrvText <> "' may not be deterministic: output \"" <> T.pack (storePathToFilePath defaultStoreDir helloOut) <> "\" differs")
-                (Realise.realiseFailureMessage defaultStoreDir differs)
+                (failureText defaultStoreDir differs)
               `andThen` assertEqual "status" 104 (Realise.realiseFailureStatus differs),
       -- printStorePath for the derivation, toRealPath for the output.
       runTest "the output that differs is named where the store's files are, and the derivation under the store's own directory" $
         assertEqual
           "message"
           ("derivation '" <> helloDrvText <> "' may not be deterministic: output \"" <> T.pack (storePathToFilePath elsewhere helloOut) <> "\" differs")
-          (Realise.realiseFailureMessage elsewhere (Realise.NotDeterministic helloDrv helloOut Realise.RebuildDiscarded)),
+          (failureText elsewhere (Realise.NotDeterministic helloDrv helloOut Realise.RebuildDiscarded)),
       -- Upstream under keep-failed moves the rebuild to the output's path
       -- with .check after it, which its message names, and the status is
       -- the same.
@@ -1139,9 +1154,28 @@ testRealise = do
          in assertEqual
               "message"
               ("derivation '" <> helloDrvText <> "' may not be deterministic: output \"" <> outPath <> "\" differs from \"" <> outPath <> ".check\"")
-              (Realise.realiseFailureMessage elsewhere kept)
+              (failureText elsewhere kept)
               `andThen` assertEqual "path" (T.unpack outPath <> ".check") (Realise.checkedOutputPath elsewhere helloOut)
               `andThen` assertEqual "status" 104 (Realise.realiseFailureStatus kept),
+      -- Upstream adds the count of the lines, each after "> ", and the
+      -- command that shows the whole log, which is nix-store -l unless the
+      -- nix-command feature is on, and adds nothing for a log with no line.
+      runTest "the tail of a build log is added as upstream words it, naming the command that shows all of it" $
+        let drv = fakePath "b.drv"
+            spelled = TE.encodeUtf8 ("/nix/store/" <> T.replicate 32 "b" <> "-b.drv")
+         in assertEqual "no line" "" (Realise.buildLogTailMessage Realise.NixLog drv [])
+              `andThen` assertEqual
+                "one line"
+                ("\nLast 1 log lines:\n> only\nFor full logs, run:\n  nix log " <> spelled)
+                (Realise.buildLogTailMessage Realise.NixLog drv ["only"])
+              `andThen` assertEqual
+                "lines, without nix-command"
+                ("\nLast 2 log lines:\n> first\n> second\nFor full logs, run:\n  nix-store -l " <> spelled)
+                (Realise.buildLogTailMessage Realise.NixStoreLog drv ["first", "second"])
+              `andThen` assertEqual
+                "a line that is not UTF-8"
+                ("\nLast 1 log lines:\n> caf\xE9\nFor full logs, run:\n  nix-store -l " <> spelled)
+                (Realise.buildLogTailMessage Realise.NixStoreLog drv ["caf\xE9"]),
       -- Which output a rebuild finds different, and in what order it
       -- compares them, is the check effect's to say ("builder/check" pins
       -- the real one); the failure only passes its answer on.
@@ -1309,7 +1343,7 @@ testRealise = do
               `andThen` assertEqual
                 "message"
                 ("build of " <> T.intercalate ", " ["'/nix/store/" <> T.replicate 32 name <> "-" <> name <> ".drv'" | name <- ["a", "b", "c"]] <> " failed")
-                (Realise.requestsFailureMessage defaultStoreDir leaving)
+                (requestsFailureText defaultStoreDir leaving)
               `andThen` assertEqual "status" 100 (Realise.requestsFailureStatus leaving),
       runTest "a request that fails once every other is realised is reported as its own failure" $
         let (result, events, _) =
@@ -1340,7 +1374,7 @@ testRealise = do
               `andThen` assertEqual
                 "message"
                 ("Cannot build '/nix/store/" <> T.replicate 32 "b" <> "-b.drv'.\nReason: 1 dependency failed.\nOutput paths:\n  /nix/store/" <> T.replicate 32 "b" <> "-b-out")
-                (Realise.requestsFailureMessage defaultStoreDir beneath)
+                (requestsFailureText defaultStoreDir beneath)
               `andThen` assertEqual "status" 100 (Realise.requestsFailureStatus beneath),
       -- Upstream's worker logs the failure that left requests unrealised
       -- before it fails naming them, and, for a request not built because
@@ -1351,11 +1385,11 @@ testRealise = do
             request = fakePath "b.drv"
             others = fakePath "z.drv" :| []
             drv = DepGraph.dnDerivation (snd (fakeNode "b" ["b-out"] []))
-         in assertEqual "own" ["building d-out failed"] (Realise.requestsFailureLog defaultStoreDir (Realise.FailedLeaving cause Realise.InRequest request others []))
+         in assertEqual "own" ["building d-out failed"] (requestsLogText defaultStoreDir (Realise.FailedLeaving cause Realise.InRequest request others []))
               `andThen` assertEqual
                 "input"
                 ["building d-out failed", Realise.dependencyFailedMessage request (Just drv)]
-                (Realise.requestsFailureLog defaultStoreDir (Realise.FailedLeaving cause (Realise.InInput drv) request others [Realise.GoalFailed cause])),
+                (requestsLogText defaultStoreDir (Realise.FailedLeaving cause (Realise.InInput drv) request others [Realise.GoalFailed cause])),
       runTest "a request that fails in an input no request asked for, with another request unrealised, is reported as failing beneath it, naming both" $
         let nodes = [fakeNode "b" ["b-out"] [("d", ["d-out"])], fakeNode "d" ["d-out"] [], fakeNode "z" ["z-out"] []]
             (result, _, _) = runRequests (fakeWorld [] []) (Set.singleton "d-out") nodes [("b", ["b-out"]), ("z", ["z-out"])]
@@ -1376,11 +1410,11 @@ testRealise = do
         let cause = Realise.BuildFailed Realise.PermanentFault "building d-out failed"
             request = fakePath "b.drv"
             drv = DepGraph.dnDerivation (snd (fakeNode "b" ["b-out"] []))
-         in assertEqual "beneath" ["building d-out failed"] (Realise.requestsFailureLog defaultStoreDir (Realise.FailedBeneath request drv cause [Realise.GoalFailed cause]))
-              `andThen` assertEqual "its own" [] (Realise.requestsFailureLog defaultStoreDir (Realise.FailedWith cause))
-              `andThen` assertEqual "outcome beneath" ["building d-out failed"] (Realise.requestOutcomeLog defaultStoreDir (Realise.RequestDependencyFailed (fakePath "d.drv") cause [Realise.GoalFailed cause]))
-              `andThen` assertEqual "outcome failed" [] (Realise.requestOutcomeLog defaultStoreDir (Realise.RequestFailed cause []))
-              `andThen` assertEqual "outcome realised" [] (Realise.requestOutcomeLog defaultStoreDir (Realise.RequestRealised Realise.Built)),
+         in assertEqual "beneath" ["building d-out failed"] (requestsLogText defaultStoreDir (Realise.FailedBeneath request drv cause [Realise.GoalFailed cause]))
+              `andThen` assertEqual "its own" [] (requestsLogText defaultStoreDir (Realise.FailedWith cause))
+              `andThen` assertEqual "outcome beneath" ["building d-out failed"] (outcomeLogText defaultStoreDir (Realise.RequestDependencyFailed (fakePath "d.drv") cause [Realise.GoalFailed cause]))
+              `andThen` assertEqual "outcome failed" [] (outcomeLogText defaultStoreDir (Realise.RequestFailed cause []))
+              `andThen` assertEqual "outcome realised" [] (outcomeLogText defaultStoreDir (Realise.RequestRealised Realise.Built)),
       -- A failure rises through each derivation that waited on it, and the
       -- goal of each logs the report that its derivation was not built,
       -- innermost first, before the call fails with the request's own.
@@ -1390,15 +1424,15 @@ testRealise = do
             failed = Realise.BuildFailed Realise.PermanentFault "building b-out failed"
             beneath = Realise.FailedBeneath (fakePath "r.drv") (derivationOf "r") failed [Realise.GoalFailed failed, Realise.GoalNotBuilt (fakePath "a.drv") (derivationOf "a")]
          in assertEqual "requests" (Left beneath) result
-              `andThen` assertEqual "log" ["building b-out failed", Realise.dependencyFailedMessage (fakePath "a.drv") (Just (derivationOf "a"))] (Realise.requestsFailureLog defaultStoreDir beneath)
-              `andThen` assertEqual "message" (Realise.dependencyFailedMessage (fakePath "r.drv") (Just (derivationOf "r"))) (Realise.requestsFailureMessage defaultStoreDir beneath),
+              `andThen` assertEqual "log" ["building b-out failed", Realise.dependencyFailedMessage (fakePath "a.drv") (Just (derivationOf "a"))] (requestsLogText defaultStoreDir beneath)
+              `andThen` assertEqual "message" (Realise.dependencyFailedMessage (fakePath "r.drv") (Just (derivationOf "r"))) (requestsFailureText defaultStoreDir beneath),
       runTest "a request's outcome logs a report for each derivation its input's failure rose through" $
         let nodes = [fakeNode "r" ["r-out"] [("a", ["a-out"])], fakeNode "a" ["a-out"] [("b", ["b-out"])], fakeNode "b" ["b-out"] []]
             (outcomes, _) = runEach ["b-out"] nodes ["r"]
             failed = Realise.BuildFailed Realise.PermanentFault "building b-out failed"
             outcome = Realise.RequestDependencyFailed (fakePath "b.drv") failed [Realise.GoalFailed failed, Realise.GoalNotBuilt (fakePath "a.drv") (derivationOf "a")]
          in assertEqual "outcomes" (Right (Map.singleton (fakePath "r.drv") outcome)) outcomes
-              `andThen` assertEqual "log" ["building b-out failed", Realise.dependencyFailedMessage (fakePath "a.drv") (Just (derivationOf "a"))] (Realise.requestOutcomeLog defaultStoreDir outcome),
+              `andThen` assertEqual "log" ["building b-out failed", Realise.dependencyFailedMessage (fakePath "a.drv") (Just (derivationOf "a"))] (outcomeLogText defaultStoreDir outcome),
       -- Another goal waits on a request's goal when that request's
       -- derivation is an input of another request, so the goal logs its
       -- failure as it fails, and the call logs it again naming the requests
@@ -1407,7 +1441,7 @@ testRealise = do
       runTest "a failure of a request that another request waits on is logged by its goal and again by the call" $
         let failed = Realise.BuildFailed Realise.PermanentFault "building b-out failed"
             failedA = Realise.BuildFailed Realise.PermanentFault "building a-out failed"
-            logged = either (Realise.requestsFailureLog defaultStoreDir) (const [])
+            logged = either (requestsLogText defaultStoreDir) (const [])
             ownInput = [fakeNode "a" ["a-out"] [("b", ["b-out"])], fakeNode "b" ["b-out"] []]
             asInput = [fakeNode "a" ["a-out"] [], fakeNode "b" ["b-out"] [("a", ["a-out"])]]
             (waitsOn, _, _) = runRequests (fakeWorld [] []) (Set.singleton "b-out") ownInput [("a", ["a-out"]), ("b", ["b-out"])]
@@ -1430,7 +1464,7 @@ testRealise = do
             leaving = Realise.FailedLeaving failed (Realise.InInput (derivationOf "b")) (fakePath "b.drv") (fakePath "a.drv" :| []) [Realise.GoalFailed failed, notBuilt]
             report = Realise.dependencyFailedMessage (fakePath "b.drv") (Just (derivationOf "b"))
          in assertEqual "requests" (Left leaving) result
-              `andThen` assertEqual "log" ["building c-out failed", report, report] (Realise.requestsFailureLog defaultStoreDir leaving),
+              `andThen` assertEqual "log" ["building c-out failed", report, report] (requestsLogText defaultStoreDir leaving),
       -- An error a build is ended by that upstream's goals throw is not a
       -- goal's failure: it leaves the call as it is, though it arose in an
       -- input, and no request is reported not built for it.
@@ -1445,7 +1479,7 @@ testRealise = do
             (each, _) = runState (Realise.realiseEach settings Realise.BuildNormal effects graph requests) (fakeWorld [] [])
          in assertEqual "requests" (Left (Realise.FailedWith thrown)) required
               `andThen` assertEqual "each" (Left thrown) each
-              `andThen` assertEqual "message" "the sandbox could not be made" (Realise.realiseFailureMessage defaultStoreDir thrown)
+              `andThen` assertEqual "message" "the sandbox could not be made" (failureText defaultStoreDir thrown)
               `andThen` assertEqual "status" 1 (Realise.realiseFailureStatus thrown),
       -- A failed query is rethrown out of the worker
       -- (PathSubstitutionGoal::init in substitution-goal.cc at 2.24.9,
@@ -1471,7 +1505,7 @@ testRealise = do
               `andThen` assertEqual
                 "message"
                 (Left ("derivation '/nix/store/" <> T.replicate 32 "b" <> "-b.drv' does not have wanted outputs 'b-man'"))
-                (either (Left . Realise.requestsFailureMessage defaultStoreDir) Right result),
+                (either (Left . requestsFailureText defaultStoreDir) Right result),
       -- Upstream's worker takes its goals by key, the derivation's name
       -- and then its path (DerivationGoal::key in derivation-goal.cc):
       -- here the name and the path disagree.
@@ -1611,7 +1645,7 @@ testRealise = do
       ]
     helloDrvText = "/nix/store/" <> helloDrvName
     notValid = "some outputs of '" <> helloDrvText <> "' are not valid, so checking is not possible"
-    messageOf = either (Left . Realise.realiseFailureMessage defaultStoreDir) Right
+    messageOf = either (Left . failureText defaultStoreDir) Right
     -- Where a store's files are when they are not under its logical
     -- directory.
     elsewhere = StoreDir "elsewhere"

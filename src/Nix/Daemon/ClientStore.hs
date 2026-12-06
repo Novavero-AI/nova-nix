@@ -661,12 +661,13 @@ buildRequested session requests = case targets of
 buildThrough :: StoreSession -> [DerivedPath] -> Proto.BuildMode -> IO (Either BuildStop ())
 buildThrough session targets mode = first buildStop <$> operate session (buildPaths targets mode)
 
--- | A failed operation as the stop a build reports: the daemon's message
--- and status, or the reason the connection failed with the status of
--- every other stop.
+-- | A failed operation as the stop a build reports: the daemon's message,
+-- as the bytes it sent since it may hold lines a builder wrote, and its
+-- status, or the reason the connection failed with the status of every
+-- other stop.
 buildStop :: DaemonOpFailure -> BuildStop
 buildStop = \case
-  DaemonRefused refusal -> BuildStop (daemonErrorText refusal) (fromIntegral (errExitStatus refusal))
+  DaemonRefused refusal -> RealisationStopped (errMessage refusal) (fromIntegral (errExitStatus refusal))
   LinkFailed reason -> BuildStop reason ordinaryFailureStatus
 
 -- | How an out-link is rooted through the daemon: its path rooted for the

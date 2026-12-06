@@ -66,10 +66,11 @@ import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.Daemon.Wire as Wire
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Platform (..), drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Environment (argumentBytes)
+import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), defaultDownloadAttempts)
-import Nix.Logger (ActivityStart (..), Logger, plainLogger)
+import Nix.Logger (ActivityStart (..), Logger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, isValid, openStore)
@@ -91,7 +92,7 @@ import System.FilePath ((</>))
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, builderFailedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, exitedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable, textLogger)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -2096,7 +2097,7 @@ withServedStore body = do
   forceRemoveIfExists root
   Dir.createDirectoryIfMissing True (root </> "store")
   logged <- newIORef []
-  let logger = plainLogger (\_ message -> atomicModifyIORef' logged (\messages -> (message : messages, ()))) (const (pure ()))
+  let logger = textLogger (\_ message -> atomicModifyIORef' logged (\messages -> (message : messages, ()))) (const (pure ()))
   result <- bracket (openStore logger (StoreDir (root </> "store"))) closeStore $ \store -> do
     registerPath (stDB store) (PathRegistration fooPath (Hash.formatNixHash (Hash.hashBytes (narOf fooPath))) (BS.length (narOf fooPath)) Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
     served <- newServedStore testDefaults store
@@ -2431,6 +2432,36 @@ testDaemonBuilds = do
             pure $ case decodeWhole (textsThenEnd (Wire.getWord64 :: Wire.Decoder Word64)) reply of
               Right (texts, Left message) -> assertEqual "the lines sent" [failingError] texts `andThen` assertEqual "the error" (dependencyReport shell) message
               other -> Fail ("expected the check to fail as not made, got " <> T.pack (show other)),
+        -- Upstream's daemon, whose logger does not print the log, adds the
+        -- last lines of it and the command that shows it all to the report
+        -- of a failed builder: as many as log-lines says, none for 0, and
+        -- nix-store -l unless the nix-command feature is on.
+        runTestM "a failed build's report holds the tail of the builder's log, as many lines as log-lines says, naming nix-store -l or nix log" $ do
+          let drv = mkTestBuildDrv shell builtPath "echo one; echo two; echo three; exit 1"
+              report tailText = TE.encodeUtf8 (exitedMessage builtDrvPath 1 [builtPath] <> tailText)
+              tailOf count command lines_ = "\nLast " <> count <> " log lines:\n" <> lines_ <> "For full logs, run:\n  " <> command <> " " <> storePathToText defaultStoreDir builtDrvPath
+          whole <- failedMessageUnder buildableConfig drv (report (tailOf "3" "nix-store -l" "> one\n> two\n> three\n"))
+          limited <- failedMessageUnder buildableConfig {ncLogLines = 1, ncExperimentalFeatures = parseFeatures "nix-command"} drv (report (tailOf "1" "nix log" "> three\n"))
+          none <- failedMessageUnder buildableConfig {ncLogLines = 0} drv (report "")
+          pure (whole `andThen` limited `andThen` none),
+        -- The lines are the builder's own bytes, which the report holds as
+        -- written, whether the client is sent the result or an error.
+        runTestM "a failed build's report holds a line of the tail that is not UTF-8 as its bytes" $ do
+          let drv = mkTestBuildDrv shell builtPath "printf 'caf\\351\\n'; exit 1"
+              expected = TE.encodeUtf8 (exitedMessage builtDrvPath 1 [builtPath]) <> "\nLast 1 log lines:\n> caf\xE9\nFor full logs, run:\n  nix-store -l " <> TE.encodeUtf8 (storePathToText defaultStoreDir builtDrvPath)
+          failedMessageUnder buildableConfig drv expected,
+        runTestM "an input's failure that holds a line that is not UTF-8 is sent as an error with its bytes" $
+          withBuildableDrv (dependentDrv shell) $ \store serve -> do
+            holdDerivation (stDB store) (stDir store) failingDrvPath (mkTestBuildDrv shell failingPath "printf 'caf\\351\\n'; exit 1")
+            (_, reply) <- serve [le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+            let report = TE.encodeUtf8 (exitedMessage failingDrvPath 1 [failingPath]) <> "\nLast 1 log lines:\n> caf\xE9\nFor full logs, run:\n  nix-store -l " <> TE.encodeUtf8 (storePathToText defaultStoreDir failingDrvPath)
+            pure $ case decodeWhole (textsThenEnd (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+              Right (texts, Right _) -> assertEqual "the lines sent" ["error: " <> BS.intercalate "\n       " (BS.split 10 report)] texts
+              other -> Fail ("expected the input's failure sent as an error, got " <> T.pack (show other)),
+        runTest "a connection's log-lines and nix-command give the build configuration what a failed build's report adds of the log" $
+          let built config = (\c -> (bcLogLines c, bcLogCommand c)) (settingsBuildConfig testDefaults config defaultStoreDir)
+           in assertEqual "default" (25, Realise.NixStoreLog) (built defaultNixConfig)
+                `andThen` assertEqual "set" (7, Realise.NixLog) (built defaultNixConfig {ncLogLines = 7, ncExperimentalFeatures = parseFeatures "nix-command"}),
         -- What a builder made and the store refuses is a rejected output,
         -- not the builder's failure.
         runTestM "a builder that ends well and leaves no output is reported as a rejected output" $
@@ -2446,7 +2477,7 @@ testDaemonBuilds = do
             let dir = stDir store
                 refusal = Realise.realiseFailureMessage dir (Realise.MissingOutputs builtDrvPath ("absent" :| []))
             (_, reply) <- serve [le64 46 <> wstrs [pathOnWire builtDrvPath <> "!absent"] <> le64 0]
-            pure (assertEqual "refused" (msgError (TE.encodeUtf8 refusal)) reply),
+            pure (assertEqual "refused" (msgError refusal) reply),
         runTestM "a repair is refused before anything is substituted or built" $
           withBuildable shell $ \_ serve -> do
             (_, reply) <- serve [le64 9 <> wstrs [pathOnWire missingPath] <> le64 1]
@@ -2553,6 +2584,13 @@ testDaemonBuilds = do
       pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
         Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure status _ _)) _ _ _ _ _)] -> assertEqual "kind" expected status
         other -> Fail ("expected a failed result, got " <> T.pack (show other))
+    -- The message of the failure of a build of the held derivation, asked
+    -- for with results under settings.
+    failedMessageUnder config drv expected = withBuildableUnder config drv $ \_ serve -> do
+      (_, reply) <- serve [le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+      pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+        Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure _ message _)) _ _ _ _ _)] -> assertEqual "message" expected message
+        other -> Fail ("expected a failed result, got " <> T.pack (show other))
     -- A derivation that needs an input, which fails, and what a daemon
     -- reports of the request for it.
     failingDrvPath = StorePath "0000000000000000000000000000000f" "failing.drv"
@@ -2561,7 +2599,7 @@ testDaemonBuilds = do
     dependentDrv shell = (mkTestBuildDrv shell builtPath "echo built > $out") {drvInputDrvs = Map.singleton failingDrvPath ["out"]}
     dependencyReport shell = TE.encodeUtf8 (Realise.dependencyFailedMessage builtDrvPath (Just (dependentDrv shell)))
     -- The input's report laid out under an error's lead, no line feed after.
-    failingError = TE.encodeUtf8 ("error: " <> T.replace "\n" "\n       " (builderFailedMessage failingDrvPath "failed with exit code 1" [failingPath]))
+    failingError = TE.encodeUtf8 ("error: " <> T.replace "\n" "\n       " (exitedMessage failingDrvPath 1 [failingPath]))
     -- The lines of text a daemon sent as it worked, then how its work
     -- ended: the error it failed with, or the reply to the request.
     textsThenEnd reply = go []
@@ -2649,11 +2687,14 @@ withBuildable shell = withBuildableDrv (mkTestBuildDrv shell builtPath "echo hi;
 -- | 'withBuildable' for a derivation given, held as the one 'builtDrvPath'
 -- names.
 withBuildableDrv :: Derivation -> (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
-withBuildableDrv drv body =
+withBuildableDrv = withBuildableUnder buildableConfig
+
+-- | 'withBuildableDrv' under the settings given.
+withBuildableUnder :: NixConfig -> Derivation -> (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
+withBuildableUnder config drv body =
   withServedStore $ \_ store served _ _ -> do
     holdDerivation (stDB store) (stDir store) builtDrvPath drv
-    let config = buildableConfig
-        serve requests = do
+    let serve requests = do
           (transport, written) <- memoryTransport (clientHello 38 : requests)
           ended <- serveLocal served (servedConfig config) Proto.Trusted transport
           (,) ended . BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written

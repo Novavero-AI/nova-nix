@@ -74,6 +74,8 @@ module Nix.Realise
     BuildFault (..),
     realiseFailureMessage,
     cannotBuildMessage,
+    LogCommand (..),
+    buildLogTailMessage,
     dependencyFailedMessage,
     realiseFailureStatus,
     faultStatus,
@@ -109,6 +111,7 @@ import Data.Bifunctor (bimap, first)
 import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import Data.Functor ((<&>))
 import Data.List (find, sortOn)
 import Data.List.NonEmpty (NonEmpty)
@@ -592,8 +595,9 @@ data RealiseSettings = RealiseSettings
 -- | Why realising a graph stopped.
 data RealiseFailure
   = -- | A derivation failed to build, with what upstream records of that
-    -- and the builder's report.
-    BuildFailed !BuildFault !Text
+    -- and the builder's report, as bytes, since it may end in lines a
+    -- builder wrote ('buildLogTailMessage').
+    BuildFailed !BuildFault !ByteString
   | -- | A cache could not be asked about a path ('QueryFailed').
     CacheQueryFailed !Text
   | -- | A substitute for this derivation's outputs, or for something they
@@ -620,24 +624,25 @@ data RealiseFailure
     -- upstream records of that and the builder's report.
     FixedOutputRejected !BuildFault !Text
   | -- | An error ended the build that upstream's goals throw, as a build
-    -- that could not be set up or finished does, with its message.  It
-    -- ends the call ('failureReach').
-    BuildErrored !Text
+    -- that could not be set up or finished does, with its message, as
+    -- bytes.  It ends the call ('failureReach').
+    BuildErrored !ByteString
   deriving (Eq, Show)
 
 -- | How a derivation's build failed ('reBuild', 'reCheck').
 data FailedBuild
   = -- | The builder failed, or what it left was refused, with what
-    -- upstream records of that and the report.
-    BuilderStopped !BuildFault !Text
+    -- upstream records of that and the report, as bytes
+    -- ('BuildFailed').
+    BuilderStopped !BuildFault !ByteString
   | -- | A fixed output had other contents than the derivation fixes, or
     -- referenced a store path, with what upstream records of that and the
     -- report.
     FixedOutputMismatch !BuildFault !Text
   | -- | An error that upstream's goals throw ended the build, with its
-    -- message: the build could not be set up or finished, which is not a
-    -- builder's failure.
-    BuildThrew !Text
+    -- message, as bytes: the build could not be set up or finished, which
+    -- is not a builder's failure.
+    BuildThrew !ByteString
   deriving (Eq, Show)
 
 -- | What upstream's worker records of a failed build, which the exit
@@ -681,32 +686,34 @@ buildFailure = \case
 -- its files are in moves.  The output that differs is named where its
 -- files are, as upstream names it, which is also how a build prints the
 -- output it made.
-realiseFailureMessage :: StoreDir -> RealiseFailure -> Text
+realiseFailureMessage :: StoreDir -> RealiseFailure -> ByteString
 realiseFailureMessage realDir failure = case failure of
   BuildFailed _ report -> report
-  FixedOutputRejected _ report -> report
+  FixedOutputRejected _ report -> TE.encodeUtf8 report
   BuildErrored report -> report
-  CacheQueryFailed queryFailure -> queryFailure
-  InvalidDerivation problem -> problem
+  CacheQueryFailed queryFailure -> TE.encodeUtf8 queryFailure
+  InvalidDerivation problem -> TE.encodeUtf8 problem
   SubstitutesFailed drvPath ->
-    "some substitutes for the outputs of derivation '"
-      <> logical drvPath
-      <> "' failed (usually happens due to networking issues); try '--fallback' to build derivation from source"
+    TE.encodeUtf8 $
+      "some substitutes for the outputs of derivation '"
+        <> logical drvPath
+        <> "' failed (usually happens due to networking issues); try '--fallback' to build derivation from source"
   OutputsNotValid drvPath ->
-    "some outputs of '" <> logical drvPath <> "' are not valid, so checking is not possible"
+    TE.encodeUtf8 ("some outputs of '" <> logical drvPath <> "' are not valid, so checking is not possible")
   NotDeterministic drvPath output rebuild ->
-    "derivation '"
-      <> logical drvPath
-      <> "' may not be deterministic: output "
-      <> quotedPath (storePathToFilePath realDir output)
-      <> " differs"
-      <> case rebuild of
-        RebuildDiscarded -> ""
-        RebuildKept -> " from " <> quotedPath (checkedOutputPath realDir output)
+    TE.encodeUtf8 $
+      "derivation '"
+        <> logical drvPath
+        <> "' may not be deterministic: output "
+        <> quotedPath (storePathToFilePath realDir output)
+        <> " differs"
+        <> case rebuild of
+          RebuildDiscarded -> ""
+          RebuildKept -> " from " <> quotedPath (checkedOutputPath realDir output)
   MissingDerivation drvPath ->
-    "cannot build missing derivation '" <> logical drvPath <> "'"
+    TE.encodeUtf8 ("cannot build missing derivation '" <> logical drvPath <> "'")
   MissingOutputs drvPath names ->
-    "derivation '" <> logical drvPath <> "' does not have wanted outputs " <> T.intercalate ", " ["'" <> name <> "'" | name <- NE.toList names]
+    TE.encodeUtf8 ("derivation '" <> logical drvPath <> "' does not have wanted outputs " <> T.intercalate ", " ["'" <> name <> "'" | name <- NE.toList names])
   where
     logical = storePathToText defaultStoreDir
     quotedPath path = "\"" <> T.pack path <> "\""
@@ -716,15 +723,13 @@ realiseFailureMessage realDir failure = case failure of
 -- logical store directory, as 'realiseFailureMessage' names one, then the
 -- reason, then the paths of its outputs, each on a line of its own and in
 -- order.  Upstream reports a builder that failed and a dependency that
--- failed so.  After a builder that failed it adds the last 25 lines of the
--- build log, and the command that shows all of it, only when its logger
--- has not printed the log.  The command line prints every line, so no tail
--- follows there; the daemon sends each line to its client as it comes and
--- adds no tail, where upstream's daemon adds one.  The message is plain,
--- without the red upstream puts around the builder's ending and the
--- magenta around the derivation's name, as upstream's messages are kept
--- ("Nix.Daemon.Ops"): colour is only in the lines of a build log, which
--- are a builder's own bytes.
+-- failed so.  After a builder that failed it adds the tail of the build
+-- log ('buildLogTailMessage'), only when its logger has not printed the
+-- log: the command line prints every line, so no tail follows there, and
+-- a daemon's report has one.  The message is plain, as the messages
+-- nova-nix composes are ("Nix.Daemon.Ops"): upstream puts red around the
+-- builder's ending and magenta around the derivation's name, and neither
+-- is here.  The tail's lines are a builder's own bytes and keep theirs.
 cannotBuildMessage :: StorePath -> Maybe Derivation -> Text -> Text
 cannotBuildMessage drvPath drv reason =
   "Cannot build '" <> spelled drvPath <> "'.\nReason: " <> reason <> "." <> foldMap outputPaths drv
@@ -733,6 +738,40 @@ cannotBuildMessage drvPath drv reason =
     outputPaths built = case Set.toAscList (Set.fromList (map doPath (drvOutputs built))) of
       [] -> ""
       paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
+
+-- | The command that shows a build's whole log: upstream's @nix log@ when
+-- its @nix-command@ experimental feature is enabled, and otherwise
+-- @nix-store -l@.
+data LogCommand
+  = NixLog
+  | NixStoreLog
+  deriving (Eq, Show)
+
+-- | What upstream adds to the report that a builder failed when its logger
+-- has not printed the build log, given the command that shows the log, the
+-- derivation and the last lines of its log, oldest first: a line that
+-- counts them, each of them after @> @, and the command, which names the
+-- derivation under the logical store directory, on a line of its own.
+-- Nothing is added where the builder wrote no line.  A line is the
+-- builder's own bytes and goes into the report as they are, which is why
+-- a report is bytes.  The command is plain, as the rest of the report is
+-- ('cannotBuildMessage').
+buildLogTailMessage :: LogCommand -> StorePath -> [ByteString] -> ByteString
+buildLogTailMessage command drvPath = \case
+  [] -> ""
+  tailLines ->
+    "\nLast "
+      <> BS8.pack (show (length tailLines))
+      <> " log lines:\n"
+      <> foldMap (\line -> "> " <> line <> "\n") tailLines
+      <> "For full logs, run:\n  "
+      <> commandName
+      <> " "
+      <> TE.encodeUtf8 (storePathToText defaultStoreDir drvPath)
+  where
+    commandName = case command of
+      NixLog -> "nix log"
+      NixStoreLog -> "nix-store -l"
 
 -- | Upstream's report that a derivation was not built because one it needs
 -- failed ('cannotBuildMessage').  It counts the dependencies that failed:
@@ -1165,10 +1204,10 @@ data GoalError
 
 -- | The text of an error a goal logs, given the directory the store's
 -- files are in ('realiseFailureMessage').
-goalErrorText :: StoreDir -> GoalError -> Text
+goalErrorText :: StoreDir -> GoalError -> ByteString
 goalErrorText realDir = \case
   GoalFailed failure -> realiseFailureMessage realDir failure
-  GoalNotBuilt drvPath drv -> dependencyFailedMessage drvPath (Just drv)
+  GoalNotBuilt drvPath drv -> TE.encodeUtf8 (dependencyFailedMessage drvPath (Just drv))
 
 -- | A failure as the call reports it, given the directory the store's
 -- files are in: the failure's own message ('realiseFailureMessage'), or
@@ -1176,13 +1215,13 @@ goalErrorText realDir = \case
 -- and the others it left unfinished in the order of their paths, as
 -- upstream's sorted set of them lists them, each under the logical store
 -- directory.  The failure that left them is what upstream logs before it.
-requestsFailureMessage :: StoreDir -> RequestsFailure -> Text
+requestsFailureMessage :: StoreDir -> RequestsFailure -> ByteString
 requestsFailureMessage realDir (FailedWith failure) = realiseFailureMessage realDir failure
 requestsFailureMessage _ (FailedLeaving _ _ failed others _) =
-  "build of " <> T.intercalate ", " (map quoted (Set.toAscList (Set.fromList (failed : NE.toList others)))) <> " failed"
+  TE.encodeUtf8 ("build of " <> T.intercalate ", " (map quoted (Set.toAscList (Set.fromList (failed : NE.toList others)))) <> " failed")
   where
     quoted drvPath = "'" <> storePathToText defaultStoreDir drvPath <> "'"
-requestsFailureMessage _ (FailedBeneath request drv _ _) = dependencyFailedMessage request (Just drv)
+requestsFailureMessage _ (FailedBeneath request drv _ _) = TE.encodeUtf8 (dependencyFailedMessage request (Just drv))
 
 -- | The exit status of a call that stopped with this failure: the
 -- failure's own ('realiseFailureStatus'), however it is reported.
@@ -1208,7 +1247,7 @@ requestsFailureStatus (FailedBeneath _ _ failure _) = realiseFailureStatus failu
 -- worker never finished, the failure it records for it, which has no
 -- message; nothing is logged for those here.  The directory is the one the
 -- store's files are in ('realiseFailureMessage').
-requestsFailureLog :: StoreDir -> RequestsFailure -> [Text]
+requestsFailureLog :: StoreDir -> RequestsFailure -> [ByteString]
 requestsFailureLog realDir failure = map (goalErrorText realDir) $ case failure of
   FailedWith _ -> []
   FailedBeneath _ _ _ logged -> logged
@@ -1316,7 +1355,7 @@ data RequestOutcome
 
 -- | What a request's ending logs, as errors, as 'requestsFailureLog' does
 -- for a call: what the goals logged as the failure rose.
-requestOutcomeLog :: StoreDir -> RequestOutcome -> [Text]
+requestOutcomeLog :: StoreDir -> RequestOutcome -> [ByteString]
 requestOutcomeLog realDir = \case
   RequestDependencyFailed _ _ logged -> map (goalErrorText realDir) logged
   RequestFailed _ logged -> map (goalErrorText realDir) logged

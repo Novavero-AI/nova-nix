@@ -32,7 +32,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, ioRetryEffects)
-import Nix.Logger (Level (..), plainLogger)
+import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
 import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, trySetCaseSensitiveDir, volumeCaseHack)
@@ -53,7 +53,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermis
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, forceRemoveIfExists, narInfoRequest, narRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, servedPaths, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, failedText, forceRemoveIfExists, narInfoRequest, narRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, servedPaths, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1401,7 +1401,7 @@ testSubstituter = do
         tmpBase <- getTemporaryDirectory
         logged <- newIORef []
         let tmpStore = tmpBase </> "nova-nix-test-unpack-misaddressed"
-            recording = plainLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+            recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
             sp = StorePath (T.replicate 32 "f") "misaddressed"
             spelled = storePathToText defaultStoreDir sp
             rawNar = NAR.serialise (NAR.NarDirectory [("data.txt", NAR.NarRegular False "claims too much")])
@@ -1810,7 +1810,7 @@ testSubstituterRetry = do
               runTestM "a reference query passes over a narinfo no trusted key signed, with upstream's warning" $
                 withHttpServer (route (const unsignedNarInfo) (const narOk)) $ \base _ _ -> do
                   logged <- newIORef []
-                  let recording = plainLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+                  let recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
                   offer <- evalStateT (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback [trustingCache base 40] sp) Subst.emptyCacheMemo
                   said <- readIORef logged
                   pure $
@@ -1895,7 +1895,7 @@ testSubstituterRetry = do
               runTestM "under fallback a narinfo whose content address makes no path stops the build instead of building" $
                 withHttpServer (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \base _ _ -> do
                   (result, substituted, built) <- realiseFrom "no-path-fallback" [trustingCache base 40] (\config -> config {bcFallback = Realise.BuildFromSource})
-                  pure (assertEqual "stopped" (BuildFailure (base <> ": retry: " <> fixedRefusal) 1, False, False) (result, substituted, built)),
+                  pure (assertEqual "stopped" (failedText (base <> ": retry: " <> fixedRefusal) 1, False, False) (result, substituted, built)),
               -- Upstream rethrows a failed narinfo query unless fallback is
               -- set, so a later cache holding the path is never asked.
               runTestM "a reference query stops at a failing cache" $
@@ -1933,7 +1933,7 @@ testSubstituterRetry = do
                   pure
                     ( assertEqual
                         "stopped"
-                        ( BuildFailure
+                        ( failedText
                             ( "some substitutes for the outputs of derivation '/nix/store/"
                                 <> T.replicate 32 "d"
                                 <> "-retry.drv' failed (usually happens due to networking issues); try '--fallback' to build derivation from source"
@@ -1972,7 +1972,7 @@ testSubstituterRetry = do
                   pure
                     ( assertEqual
                         "stopped"
-                        (BuildFailure (base <> ": retry: HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo") 1, False, False, replicate 5 narInfoPath)
+                        (failedText (base <> ": retry: HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo") 1, False, False, replicate 5 narInfoPath)
                         (result, substituted, built, seen)
                     ),
               runTestM "under fallback a narinfo that fails builds from source instead" $
@@ -2140,7 +2140,7 @@ testSubstituterRetry = do
         logged <- newIORef []
         let root = tmpBase </> ("nova-nix-test-subst-registered-" ++ label)
             storeDir = StoreDir root
-            recording = plainLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+            recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
             caches = [cache base]
             config = (defaultBuildConfig storeDir) {bcCaches = caches}
         bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $

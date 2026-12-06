@@ -866,6 +866,11 @@
         "name": "filetransfer-retry-attempts"
       },
       {
+        "description": "How many of the last lines of a failed build's log its failure report adds, where the log is not printed as the builder writes it, as a daemon's is not (default 25)",
+        "flag": null,
+        "name": "log-lines"
+      },
+      {
         "description": "Turn on restricted evaluation",
         "flag": "--restrict-eval",
         "name": "restrict-eval"

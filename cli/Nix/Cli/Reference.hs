@@ -74,6 +74,7 @@ import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Nix.Builder.Log (defaultLogLines)
 import qualified Nix.Config as Config
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.HostPath (hostPathText)
@@ -870,6 +871,7 @@ configuration =
                Setting "cores" "The `NIX_BUILD_CORES` a builder is given, `0` giving the default count: the CPU limit of the process's cgroup on Linux, otherwise the hardware threads (default `0`)" Nothing,
                Setting "max-call-depth" ("How many function calls may be active around a new one before evaluation refuses it (default " <> T.pack (show defaultMaxCallDepth) <> ")") Nothing,
                Setting "filetransfer-retry-attempts" ("How many times a download or upload is tried, a failure a retry could outlive being tried again; also named `download-attempts` (default " <> T.pack (show defaultDownloadAttempts) <> ")") Nothing,
+               Setting "log-lines" ("How many of the last lines of a failed build's log its failure report adds, where the log is not printed as the builder writes it, as a daemon's is not (default " <> T.pack (show defaultLogLines) <> ")") Nothing,
                Setting "restrict-eval" "Turn on restricted evaluation" (Just RestrictEvalFlag),
                Setting "pure-eval" "Turn on pure evaluation" (Just PureEvalFlag),
                Setting "allowed-uris" "URI prefixes a fetch may reach under `restrict-eval`" Nothing,

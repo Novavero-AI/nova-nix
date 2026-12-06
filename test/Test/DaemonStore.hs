@@ -974,10 +974,27 @@ memoryTests narHash =
         cannot <- withDaemonStore (storeConfig unusedDir) unreachable $ \ops -> soBuild ops [(fooPath, Set.singleton "out")]
         let stopped = [LoggedStart building, LoggedActivityLine building "the builder says", LoggedStop building]
         pure $
-          assertEqual "current" (Left (BuildStop "builder for the derivation failed" 1), Left (BuildStop "builder for the derivation failed" 1)) current
-            `andThen` assertEqual "older" (Left (BuildStop "builder for the derivation failed" 104), Left (BuildStop "builder for the derivation failed" 104)) older
+          assertEqual "current" (Left (RealisationStopped "builder for the derivation failed" 1), Left (RealisationStopped "builder for the derivation failed" 1)) current
+            `andThen` assertEqual "older" (Left (RealisationStopped "builder for the derivation failed" 104), Left (RealisationStopped "builder for the derivation failed" 104)) older
             `andThen` assertEqual "each operation's activity started, given its line and stopped" (stopped <> stopped) currentLogged
             `andThen` assertEqual "cannot ask" (Left (BuildStop (connectFailureText (dscAddress (storeConfig unusedDir)) "Connection refused") 1)) cannot,
+      -- A daemon's report of a failed builder holds the last lines of the
+      -- builder's log, which are the builder's bytes, and the client reports
+      -- them as they came: a build, a check and a fetch each stop with them.
+      runTestM "a build the daemon fails with a message that is not UTF-8 stops with its bytes, as a build, a check and a fetch" $
+        case recordedDerivation "fetched" [] [] of
+          Left bad -> pure (Fail bad)
+          Right (drvPath, drv, aterm) -> do
+            let report = "builder for the derivation failed\nLast 1 log lines:\n> caf\xE9\n"
+                node = DepNode drvPath drv Map.empty
+            daemon <- newFakeDaemon narHash contentPath []
+            modifyIORef' (fakeHeld daemon) (\held -> held {heldBuildFailure = Just (Ops.daemonErrorBytes report)})
+            (built, checked) <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops -> (,) <$> soBuild ops [(fooPath, Set.singleton "out")] <*> soCheck ops fooPath
+            fetched <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Right aterm)) (`fosFetch` node)
+            pure $
+              assertEqual "build" (Left (RealisationStopped report 1)) built
+                `andThen` assertEqual "check" (Left (RealisationStopped report 1)) checked
+                `andThen` assertEqual "fetch" (Left (RealisationStopped report 1)) fetched,
       runTestM "a session's settings carry the overrides a source set, and no override a source did not set" $ do
         let configured = defaultNixConfig {ncSandbox = Just SandboxRelaxed, ncSubstituters = ["https://cache.example"], ncRestrictEval = True, ncKeepFailed = True, ncSandboxPaths = PathSetValue KeepsDefault (Set.singleton "/bin/sh"), ncRequireSigs = False}
             assigned = replacedSettings ["sandbox", "substituters", "restrict-eval", "keep-failed", "sandbox-paths"]
@@ -1105,8 +1122,8 @@ pushTrustTests narHash =
                 `andThen` assertEqual "held" (Right ()) skipped
                 `andThen` assertEqual "not uploaded again" [] (heldUploads skippedState)
                 `andThen` assertEqual "built when held" buildsAll (heldBuilds skippedState)
-                `andThen` assertEqual "a build the daemon fails" (Left (BuildStop "the builder failed" 1)) refused
-                `andThen` assertEqual "a build a daemon older than protocol 1.26 fails, with the status it sends" (Left (BuildStop "the builder failed" 102)) refusedWithStatus
+                `andThen` assertEqual "a build the daemon fails" (Left (RealisationStopped "the builder failed" 1)) refused
+                `andThen` assertEqual "a build a daemon older than protocol 1.26 fails, with the status it sends" (Left (RealisationStopped "the builder failed" 102)) refusedWithStatus
                 `andThen` assertEqual "no recorded derivation" (Left (BuildStop "no .drv was recorded" 1)) unknown
                 `andThen` assertEqual "nothing asked of the daemon" ([], [], (0, 0)) (heldCalls unrecordedState, heldBuilds unrecordedState, unrecordedDials),
       runTestM "a substitution through the daemon roots the path first, asks nothing more for one the daemon holds, and ends as the daemon's result for any other says, never asking which substituters offer a path" $ do

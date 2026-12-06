@@ -24,6 +24,11 @@ module Nix.Builder.Log
     streamBuildLog,
     logOutput,
 
+    -- * The tail of a build log
+    defaultLogLines,
+    withLogTail,
+    keepLast,
+
     -- * What a builder's process writes when it fails
     childErrorStatus,
     errorOutput,
@@ -34,8 +39,12 @@ where
 
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
-import Data.Foldable (for_)
+import Data.Foldable (for_, toList)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.Sequence (Seq, (|>))
+import qualified Data.Sequence as Seq
 import qualified Data.Text.Encoding as TE
+import Data.Word (Word64)
 import Nix.Builder.Sandbox (errnoDescription)
 import Nix.Logger (Logger (..), ansiMagenta, ansiNormal, ansiRed, indentedUnder)
 import qualified System.Process as Proc
@@ -217,6 +226,33 @@ logOutput logger output = do
   let (complete, pending) = feedBuildLog emptyPendingLine output
   for_ complete (logBuildLine logger)
   for_ (endBuildLog pending) (logBuildLine logger)
+
+-- ---------------------------------------------------------------------------
+-- The tail of a build log
+-- ---------------------------------------------------------------------------
+
+-- | How many of the last lines of a failed build's log its report shows
+-- unless @log-lines@ says otherwise: upstream's default.
+defaultLogLines :: Word64
+defaultLogLines = 25
+
+-- | A logger that also keeps the last lines a builder writes through it,
+-- as many as the limit says, and an action that reads the lines kept so
+-- far, oldest first.  Each line is kept as the logger is given it,
+-- unfiltered, and goes on to the logger it wraps.
+withLogTail :: Word64 -> Logger -> IO (Logger, IO [BS.ByteString])
+withLogTail limit logger = do
+  kept <- newIORef Seq.empty
+  let keep line = atomicModifyIORef' kept (\earlier -> (keepLast limit line earlier, ()))
+  pure (logger {logBuildLine = \line -> keep line *> logBuildLine logger line}, toList <$> readIORef kept)
+
+-- | A sequence with an element added at its end and then cut at its front
+-- to hold no more than the limit, which a sequence's length cannot pass:
+-- a limit above what an @Int@ counts keeps every element.
+keepLast :: Word64 -> a -> Seq a -> Seq a
+keepLast limit line earlier = Seq.drop (Seq.length earlier + 1 - held) (earlier |> line)
+  where
+    held = fromIntegral (min limit (fromIntegral (maxBound :: Int)))
 
 -- ---------------------------------------------------------------------------
 -- What a builtin throws

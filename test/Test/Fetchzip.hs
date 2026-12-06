@@ -36,7 +36,7 @@ import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import Test.Archive (archiveOf, directory, executable, file, hardLink, narEntryOf)
-import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, builderFailedMessage, forceRemoveIfExists, hashMismatchMessage, runTest, runTestM, testDrvPath, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, bytesText, exitedMessage, forceRemoveIfExists, hashMismatchMessage, runTest, runTestM, testDrvPath, testLogger)
 import qualified Test.QuickCheck as QC
 import Test.Zip (Ending (..), Member (..), OffsetField (..), deflated, directoryMember, gitArchive, stored, withCentralMode, withMode, zipEnding, zipOf)
 
@@ -347,7 +347,7 @@ testFetchzipBuild = do
     -- build tried begin with.
     threwAs phraseFor b = case builtResult b of
       BuildFailure msg 1
-        | msg == builderFailedMessage testDrvPath "failed with exit code 1" [builtPath b],
+        | bytesText msg == exitedMessage testDrvPath 1 [builtPath b],
           underError (phraseFor (builtBase b)) `T.isInfixOf` loggedText b ->
             nothingLeft b
       other -> Fail ("expected a builtin's error naming " <> phraseFor (builtBase b) <> " in the log, got: " <> T.pack (show (other, builtLog b)))
@@ -356,12 +356,12 @@ testFetchzipBuild = do
     -- the build log, and nothing left.
     refusedWith phrase b = case builtResult b of
       BuildFailure msg 1
-        | phrase `T.isInfixOf` msg && null (builtLog b) -> nothingLeft b
+        | phrase `T.isInfixOf` bytesText msg && null (builtLog b) -> nothingLeft b
       other -> Fail ("expected a refusal naming " <> phrase <> ", got: " <> T.pack (show (other, builtLog b)))
     -- The same, for a message the build fails with as it is.
     refusedAs message b = case builtResult b of
       BuildFailure msg 1
-        | msg == message && null (builtLog b) -> nothingLeft b
+        | bytesText msg == message && null (builtLog b) -> nothingLeft b
       ended -> Fail ("expected a refusal as " <> message <> ", got: " <> T.pack (show (ended, builtLog b)))
     nothingLeft b = assertEqual "registered, present, scratch gone" (Nothing, False, True) (builtRegistered b, builtPresent b, builtScratchGone b)
     loggedText = T.intercalate "\n" . map TE.decodeUtf8Lenient . builtLog

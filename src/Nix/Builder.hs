@@ -128,6 +128,7 @@ import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, w
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT)
 import Data.Bifunctor (bimap, first)
+import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Char (isAscii, isSpace, toLower, toUpper)
 import Data.Foldable (for_, traverse_)
@@ -145,14 +146,14 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
 import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), buGid, buUid, giveToBuildUser, invokingUserIds, killBuildUser, openStoreToBuildUsers, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
 import Nix.Builder.Buildenv (builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
-import Nix.Builder.Log (childErrorStatus, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog)
+import Nix.Builder.Log (childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxHome, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelper, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack)
@@ -165,9 +166,9 @@ import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
-import Nix.Logger (ActivityStart (..), Logger, logError, logMessage, logWarning, withActivity)
+import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), Registration (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), Registration (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
@@ -400,7 +401,13 @@ data BuildConfig = BuildConfig
     -- @keep-failed@: its directory ("Nix.Builder.BuildDir"), unless its
     -- builder is a builtin, and for a check that found an output
     -- different, the rebuild of that output ('checkDerivation').
-    bcFailedBuilds :: !FailedBuilds
+    bcFailedBuilds :: !FailedBuilds,
+    -- | How many of the last lines of a failed builder's log its report
+    -- shows where its logger does not print the log: upstream's
+    -- @log-lines@.
+    bcLogLines :: !Word64,
+    -- | The command that report names to show the whole log.
+    bcLogCommand :: !LogCommand
   }
   deriving (Eq, Show)
 
@@ -442,7 +449,9 @@ defaultBuildConfig dir =
       bcFetchRetry = defaultFetchRetryPolicy,
       bcSandbox = defaultSandboxConfig,
       bcBuildUsers = NoBuildUsers,
-      bcFailedBuilds = RemoveFailed
+      bcFailedBuilds = RemoveFailed,
+      bcLogLines = defaultLogLines,
+      bcLogCommand = NixStoreLog
     }
 
 -- | The cores 'defaultBuildConfig' tells a builder of: one, which is what
@@ -457,8 +466,9 @@ data BuildResult
   | -- | Build failed, with its report and a code: the one the builder ended
     -- with where it ran and failed ('buildDerivation'), and otherwise the
     -- status the failure makes a command exit with ('buildWithDeps',
-    -- 'realiseFailureStatus').
-    BuildFailure !Text !Int
+    -- 'realiseFailureStatus').  The report is bytes, as it may end in lines
+    -- the builder wrote ('buildLogTailMessage').
+    BuildFailure !ByteString !Int
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------
@@ -497,10 +507,12 @@ data BuildStop
     BuildStop !Text !Int
   | -- | The builder, or a builtin builder, ran and failed, with what
     -- upstream records of that ('BuildFault'), its report of it
-    -- ('cannotBuildMessage') and how the builder ended.  A command that
-    -- stops so exits with the status of the fault, and 'BuildFailure'
-    -- reports the builder's own code ('stopReported', 'stoppedResult').
-    BuilderFailed !BuildFault !Text !BuilderEnding
+    -- ('cannotBuildMessage'), as bytes since it may end in lines the
+    -- builder wrote ('buildLogTailMessage'), and how the builder ended.
+    -- A command that stops so exits with the status of the fault, and
+    -- 'BuildFailure' reports the builder's own code ('stopReported',
+    -- 'stoppedResult').
+    BuilderFailed !BuildFault !ByteString !BuilderEnding
   | -- | The builder ended well and what it made is refused, for something
     -- other than its hash, with why: an output it did not make, one that
     -- cannot be scanned or placed, or outputs that reference each other in
@@ -510,6 +522,11 @@ data BuildStop
   | -- | A fixed-output derivation's output was refused, with why.  It
     -- exits as a build that stops otherwise does ('stopReported').
     FixedOutputRefused !OutputRefusal
+  | -- | A realisation failed, with the failure's report, as bytes
+    -- ('realiseFailureMessage'), and the status it exits with
+    -- ('realiseFailureStatus'); or a daemon refused a build, with its
+    -- message, as the bytes it sent, and its status.
+    RealisationStopped !ByteString !Int
   deriving (Eq, Show)
 
 -- | Why a fixed output was refused ('verifyFixedOutput').
@@ -527,13 +544,15 @@ refusalMessage = \case
   HashMismatched message -> message
   OutputUnfixable message -> message
 
--- | The message and the status a command that stopped so exits with.
-stopReported :: BuildStop -> (Text, Int)
+-- | The message and the status a command that stopped so exits with.  The
+-- message is bytes, as upstream's is, since a builder's lines may be in it.
+stopReported :: BuildStop -> (ByteString, Int)
 stopReported = \case
-  BuildStop message code -> (message, code)
+  BuildStop message code -> (TE.encodeUtf8 message, code)
   BuilderFailed fault message _ -> (message, faultStatus fault)
-  OutputsRejected message -> (message, ordinaryFailureStatus)
-  FixedOutputRefused refusal -> (refusalMessage refusal, ordinaryFailureStatus)
+  OutputsRejected message -> (TE.encodeUtf8 message, ordinaryFailureStatus)
+  FixedOutputRefused refusal -> (TE.encodeUtf8 (refusalMessage refusal), ordinaryFailureStatus)
+  RealisationStopped message code -> (message, code)
 
 -- | The build result a stopped build reports: the message, and the code
 -- the builder ended with where it ran and failed, otherwise the status the
@@ -544,6 +563,7 @@ stoppedResult stop = case stop of
   BuildStop {} -> reported
   OutputsRejected {} -> reported
   FixedOutputRefused {} -> reported
+  RealisationStopped {} -> reported
   where
     reported = uncurry BuildFailure (stopReported stop)
 
@@ -787,7 +807,8 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
   --    directory it works, refusing a sandbox that cannot be had before
   --    a directory is made, as upstream refuses one before it makes its
   --    own.
-  let context = BuildContext store drvPath inputPaths
+  (logged, readTail) <- liftIO (withLogTail (bcLogLines config) (stLogger store))
+  let context = BuildContext store {stLogger = logged} drvPath inputPaths (logTailReport config logged drvPath readTail)
   run <- withExceptT stopped (ExceptT (builderRunFor config context drv))
   -- 4. Take the build user the builder runs as, if it runs as one
   --    ('asBuilder'), then create the build directory, empty, the
@@ -1062,12 +1083,26 @@ spawnFor host config drv
 data BuildContext = BuildContext
   { bxStore :: !Store,
     bxDrvPath :: !StorePath,
-    bxInputs :: !(Set StorePath)
+    bxInputs :: !(Set StorePath),
+    -- | What the builder's log adds to the report that it failed: its last
+    -- lines and the command that shows all of it, or nothing where the
+    -- logger prints the log ('logTailReport').
+    bxLogReport :: !(IO BS.ByteString)
   }
 
 -- | Where a build reports: its store's logger.
 buildLogger :: BuildContext -> Logger
 buildLogger = stLogger . bxStore
+
+-- | What a builder's log adds to the report that it failed, given the
+-- logger the build wrote its log to, the derivation and what reads the
+-- last lines it wrote: the lines and the command that shows all of them
+-- ('buildLogTailMessage'), or nothing where the logger prints the log.
+-- The lines go into the report as the bytes the builder wrote.
+logTailReport :: BuildConfig -> Logger -> StorePath -> IO [BS.ByteString] -> IO BS.ByteString
+logTailReport config logger drvPath readTail = case logBuildDisplay logger of
+  PrintsBuildLog -> pure BS.empty
+  OmitsBuildLog -> buildLogTailMessage (bcLogCommand config) drvPath <$> readTail
 
 -- | The build, once every output knows where it is written and where it
 -- belongs and the builder where it runs: run the builder, then @finish@
@@ -1430,9 +1465,8 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
 data BuilderFailure
   = -- | The builder ran and ended unsuccessfully, as a builtin that threw
     -- does ('builtinFailed').  What it wrote is already in the build log,
-    -- which the failure does not repeat: the command line prints every
-    -- line of it, and adds no tail of it to the failure, as upstream does
-    -- not when its logger prints the log ('cannotBuildMessage').
+    -- and the report adds the last lines of it only where the logger does
+    -- not print the log, as upstream's does ('logTailReport').
     BuilderEnded !BuilderEnding
   | -- | The builder could not be started, for the reason given: a step of
     -- its setup failed, or its program or arguments cannot be passed on.
@@ -1456,7 +1490,10 @@ data BuilderFailure
 -- finished, not a builder's status.
 builderStop :: BuildContext -> Derivation -> BuilderFailure -> IO BuildStop
 builderStop context drv failure = case failure of
-  BuilderEnded ending -> (\ended -> BuilderFailed (builderFault drv) (cannotBuild ("builder " <> ended)) ending) <$> endingText hostStatusReading ending
+  BuilderEnded ending -> do
+    ended <- endingText hostStatusReading ending
+    logTail <- bxLogReport context
+    pure (BuilderFailed (builderFault drv) (TE.encodeUtf8 (cannotBuild ("builder " <> ended)) <> logTail) ending)
   BuilderRefused reason -> pure (BuildStop reason ordinaryFailureStatus)
   BuilderOutputRefused refusal -> pure (FixedOutputRefused refusal)
   BuilderSandboxFailed reason -> pure (BuildStop reason ordinaryFailureStatus)
@@ -3134,7 +3171,7 @@ dedupStorePaths = Map.elems . Map.fromList . map (\sp -> (spHash sp, sp))
 buildWithDeps :: BuildConfig -> Store -> Derivation -> StorePath -> IO BuildResult
 buildWithDeps config store rootDrv rootDrvPath = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
-  maybe realiseRoot (\reason -> pure (BuildFailure reason ordinaryFailureStatus)) refusal
+  maybe realiseRoot (\reason -> pure (BuildFailure (TE.encodeUtf8 reason) ordinaryFailureStatus)) refusal
   where
     realiseRoot = do
       graph <- acyclicGraph <$> buildDepGraph (readDrvFromStore config) rootDrv rootDrvPath
@@ -3142,11 +3179,11 @@ buildWithDeps config store rootDrv rootDrvPath = do
     realiseGraph depGraph = do
       result <- evalStateT (realise (realiseSettings config) (bcMode config) (realiseEffects config store) depGraph rootDrvPath) emptyCacheMemo
       case result of
-        Left failure -> pure (BuildFailure (realiseFailureMessage (bcStoreDir config) failure) (realiseFailureStatus failure))
+        Left failure -> pure (stoppedResult (failureStop config failure))
         Right () ->
           case drvOutputs rootDrv of
             (firstOut : _) -> pure (BuildSuccess (doPath firstOut))
-            [] -> pure (BuildFailure noOutputsMessage ordinaryFailureStatus)
+            [] -> pure (BuildFailure (TE.encodeUtf8 noOutputsMessage) ordinaryFailureStatus)
 
 -- | Realise several derivations the store holds, each for the outputs a
 -- request names ("Nix.Realise"'s 'realiseRequests'): each requested
@@ -3188,7 +3225,7 @@ buildRequestsEach config mode store requests = do
 
 -- | The stop a failure that ends a call reports.
 failureStop :: BuildConfig -> RealiseFailure -> BuildStop
-failureStop config failure = BuildStop (realiseFailureMessage (bcStoreDir config) failure) (realiseFailureStatus failure)
+failureStop config failure = RealisationStopped (realiseFailureMessage (bcStoreDir config) failure) (realiseFailureStatus failure)
 
 -- | Realise requests as 'buildRequests' does where nothing may be written:
 -- in a store upstream Nix's database also manages, for an evaluation that
@@ -3212,8 +3249,8 @@ realiseWithoutWriting logger config valid reason = realiseRequestsWith logger co
                 seNextOffer = const . refused,
                 seFetch = \_ batch -> pure (NotFetched (fmap (\(path, _) -> (path, DeliveryFailed)) batch))
               },
-          reBuild = \_ _ _ -> pure (Left (BuildThrew reason)),
-          reCheck = \_ _ -> pure (Left (BuildThrew reason)),
+          reBuild = \_ _ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
+          reCheck = \_ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
           reReport = \status drv -> liftIO (logRealised logger status drv)
         }
 
@@ -3230,7 +3267,7 @@ realiseRequestsWith logger config effects requests = do
     realiseIn depGraph = do
       result <- evalStateT (realiseRequests (realiseSettings config) effects depGraph requests) emptyCacheMemo
       either (traverse_ (logError logger) . requestsFailureLog (bcStoreDir config)) pure result
-      pure (first (\failure -> BuildStop (requestsFailureMessage (bcStoreDir config) failure) (requestsFailureStatus failure)) result)
+      pure (first (\failure -> RealisationStopped (requestsFailureMessage (bcStoreDir config) failure) (requestsFailureStatus failure)) result)
 
 -- | Check one derivation the store holds, every output of it, as
 -- 'buildWithDeps' does under 'BuildCheck', whatever 'bcMode' says: its
@@ -3391,13 +3428,14 @@ buildReporting config store drv drvPath = bimap failedBuild (const ()) <$> build
 -- or its outputs.
 failedBuild :: BuildStop -> FailedBuild
 failedBuild stop = case stop of
-  FixedOutputRefused (HashMismatched _) -> FixedOutputMismatch HashMismatchFault report
-  FixedOutputRefused (OutputUnfixable _) -> FixedOutputMismatch OutputRejectedFault report
-  BuilderFailed fault _ _ -> BuilderStopped fault report
-  OutputsRejected _ -> BuilderStopped OutputRejectedFault report
-  BuildStop _ _ -> BuildThrew report
-  where
-    report = fst (stopReported stop)
+  FixedOutputRefused (HashMismatched message) -> FixedOutputMismatch HashMismatchFault message
+  FixedOutputRefused (OutputUnfixable message) -> FixedOutputMismatch OutputRejectedFault message
+  BuilderFailed fault report _ -> BuilderStopped fault report
+  OutputsRejected message -> BuilderStopped OutputRejectedFault (TE.encodeUtf8 message)
+  BuildStop message _ -> BuildThrew (TE.encodeUtf8 message)
+  -- A realisation's stop does not come of one build; it is an error that
+  -- ended the call, as any other.
+  RealisationStopped report _ -> BuildThrew report
 
 -- | Format a status tag for display.
 statusTag :: Realised -> Text
