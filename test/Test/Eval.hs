@@ -8347,9 +8347,20 @@ testFetchGitTransport = do
          in case [ref | ref <- accepted, either (const True) (const False) (checkGitRef ref)] of
               [] -> Pass
               refused -> Fail ("refs refused: " <> T.pack (show refused)),
-      runTest "a rev must be a full SHA-1" $
+      -- A rev reaches git as the hex of its digest, when it is a hash of
+      -- an algorithm Git has (checkHashAlgorithm in git.cc at 2.36.0).
+      runTest "a rev of SHA-1 or SHA-256 reaches git as its digest in hex" $
+        assertEqual "sha1" (Right (T.replicate 20 "ab")) (checkGitRev ("sha1", BS.replicate 20 0xAB))
+          `andThen` assertEqual "sha256" (Right (T.replicate 32 "0f")) (checkGitRev ("sha256", BS.replicate 32 0x0F)),
+      runTest "a rev of an algorithm Git does not have is refused in upstream's words" $
+        assertEqual "md5" (Left ("Hash 'md5:" <> T.replicate 16 "ab" <> "' is not supported by Git. Supported types are sha1 and sha256.")) (checkGitRev ("md5", BS.replicate 16 0xAB)),
+      -- A rev that is no hash is refused as the input is read
+      -- (Input::getRev in fetchers.cc), so git never sees a tag, an
+      -- abbreviated prefix or an option.
+      runTestM "a rev that is no hash is refused before any fetch" $ do
         let rejected =
               [ "--upload-pack=touch /tmp/pwned",
+                "-x",
                 "dcb93b58",
                 "v1.0",
                 "main",
@@ -8357,14 +8368,12 @@ testFetchGitTransport = do
                 T.replicate 40 "g",
                 T.replicate 41 "a"
               ]
-         in case [rev | rev <- rejected, either (const False) (const True) (checkGitRev rev)] of
-              [] -> Pass
-              slipped -> Fail ("revs accepted: " <> T.pack (show slipped)),
-      runTest "a full SHA-1 is accepted in either case" $
-        let accepted = [T.replicate 40 "a", T.replicate 40 "F", "dcb93b58bd982ab64323bac2a8c11b138d6b55e5"]
-         in case [rev | rev <- accepted, either (const True) (const False) (checkGitRev rev)] of
-              [] -> Pass
-              refused -> Fail ("revs refused: " <> T.pack (show refused)),
+            refusedUnfetched rev =
+              evalNixIOTraced "." ("builtins.fetchGit { url = \"file:///nova-nix-test-no-such-repo\"; rev = \"" <> rev <> "\"; }") <&> \case
+                Left failure -> null (failureTrace failure)
+                Right _ -> False
+        slipped <- filterM (fmap not . refusedUnfetched) rejected
+        pure (assertEqual "revs that reached the fetch" [] slipped),
       -- The git scheme refuses a ref of one level that starts with a dash
       -- as it reads the input, as libgit2 does under 2.36.0, before git
       -- runs.
@@ -8521,6 +8530,35 @@ testFetchGitPins = do
               | "attribute 'bogus' not supported" `T.isInfixOf` err -> Pass
               | otherwise -> Fail ("wrong error: " <> err)
             Right _ -> Fail "an unsupported attribute was silently dropped",
+        -- A rev is read as Input::getRev reads it (fetchers.cc at 2.36.0):
+        -- a hash with its algorithm named, else a SHA-1, in base-16,
+        -- nix32, base-64 or SRI, and the result names it in hex.
+        runTestM "fetchGit takes a rev in any spelling of its SHA-1" $ case shas of
+          (sha : _) | Just digest <- Hash.hexToBytes sha -> do
+            let spellings =
+                  [ T.toUpper sha,
+                    "sha1:" <> sha,
+                    Nix32.encode digest,
+                    "sha1:" <> Nix32.encode digest,
+                    B64.encode digest,
+                    "sha1:" <> B64.encode digest,
+                    "sha1-" <> B64.encode digest
+                  ]
+                fetchedRev spelling =
+                  fetchWith ("rev = \"" <> spelling <> "\"; ") >>= \case
+                    Left err -> pure (Left err)
+                    Right val -> Right . lookup "rev" <$> fetchGitFields val ["rev"]
+            fetched <- traverse fetchedRev spellings
+            pure (assertEqual "revs" (map (const (Right (Just (VStr (TE.encodeUtf8 sha) mempty)))) spellings) fetched)
+          _ -> pure (Fail "fixture returned no commit in hex"),
+        -- A rev of another algorithm is refused as the fetch starts, under
+        -- the line naming the input (getRepoInfo in git.cc).
+        runTestM "fetchGit refuses a rev of an algorithm Git does not have, under the line naming the input" $ do
+          let md5 = T.replicate 16 "ab"
+          outcome <- evalNixIOTraced "." ("builtins.fetchGit { url = \"" <> urlText <> "\"; rev = \"md5:" <> md5 <> "\"; }")
+          pure $ case outcome of
+            Left failure -> assertEqual "traced" (EvalFailure ["while fetching the input 'git+" <> fileUrl <> "?exportIgnore=1&rev=" <> md5 <> "'"] ("Hash 'md5:" <> md5 <> "' is not supported by Git. Supported types are sha1 and sha256.")) failure
+            Right val -> Fail ("expected a refusal, got " <> T.pack (show val)),
         -- The pin is held to the tree once it is fetched, and a mismatch
         -- names the input as upstream names it (checkLocks in fetchers.cc
         -- at 2.36.0): what the fetch produced, then the pin.
@@ -12380,6 +12418,7 @@ testEvalPolicyIO = do
       pureRun = run purePolicy [pathText allowed]
       pureRestricted = run restrictedPolicy {epPureEval = True} [pathText allowed]
       nullRev = T.replicate 40 "0"
+      unsupportedByGit hash = "Hash '" <> hash <> "' is not supported by Git. Supported types are sha1 and sha256."
       withUris uris = run restrictedPolicy {epAllowedUris = uris} [pathText allowed]
       expectLeft label expected action =
         runTestM label $ do
@@ -12640,6 +12679,18 @@ testEvalPolicyIO = do
             expectLeft "fetchGit reads the NAR hash in pure mode before it refuses an unlocked input" "hash 'x' is not SRI" (pureRun ("builtins.fetchGit { url = " <> quoted repo <> "; narHash = \"x\"; }")),
             expectLeft "fetchGit refuses the null revision in pure mode as unlocked" ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input 'git+https://example.invalid/r.git?exportIgnore=1&rev=" <> nullRev <> "'") (pureRun ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> nullRev <> "\"; }")),
             expectLeft "fetchGit fetches the null revision in pure mode when a NAR hash checks it" ("access to URI 'git+https://example.invalid/r.git?exportIgnore=1&rev=" <> nullRev <> "' is forbidden in restricted mode") (pureRestricted ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> nullRev <> "\"; narHash = \"sha256-" <> T.replicate 43 "A" <> "=\"; }")),
+            -- The null revision is the SHA-1 of zeros (nullRev in git.cc):
+            -- a digest of zeros under another algorithm is a revision, so
+            -- the input is locked and goes on to the URI gate or the fetch.
+            expectLeft "a SHA-256 of zeros is a locked revision in pure mode" ("access to URI 'git+https://example.invalid/r.git?exportIgnore=1&rev=" <> T.replicate 64 "0" <> "' is forbidden in restricted mode") (pureRestricted ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"sha256:" <> T.replicate 64 "0" <> "\"; }")),
+            expectLeft "an MD5 of zeros is a locked revision in pure mode, refused as the fetch starts" (unsupportedByGit ("md5:" <> T.replicate 32 "0")) (pureRun ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"md5:" <> T.replicate 32 "0" <> "\"; }")),
+            -- The fetch begins by refusing a revision of an algorithm Git
+            -- does not have (the first statement of getRepoInfo in git.cc),
+            -- before an attribute nova-nix does not implement is refused,
+            -- the NAR hash read or the ref checked.
+            expectLeft "fetchGit refuses a revision's algorithm before an attribute it does not implement" (unsupportedByGit ("md5:" <> T.replicate 32 "a")) (unrestricted ("builtins.fetchGit { url = " <> quoted repo <> "; lfs = true; rev = \"md5:" <> T.replicate 32 "a" <> "\"; }")),
+            expectLeft "fetchGit refuses a revision's algorithm before it reads the NAR hash" (unsupportedByGit ("md5:" <> T.replicate 32 "a")) (unrestricted ("builtins.fetchGit { url = " <> quoted repo <> "; narHash = \"x\"; rev = \"md5:" <> T.replicate 32 "a" <> "\"; }")),
+            expectLeft "fetchGit refuses a revision's algorithm before it checks the ref" (unsupportedByGit ("md5:" <> T.replicate 32 "a")) (unrestricted ("builtins.fetchGit { url = " <> quoted repo <> "; ref = \"\233\"; rev = \"md5:" <> T.replicate 32 "a" <> "\"; }")),
             expectLeft "fetchGit refuses a final input before it reads the name or refuses what it does not implement" ("input 'git+https://example.invalid/r.git?exportIgnore=1&lfs=1&rev=" <> rev <> "' is not allowed to use the '__final' attribute") (pureRun ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> rev <> "\"; __final = true; lfs = true; name = 1; }")),
             expectLeft "a home-relative literal cannot resolve in pure mode" "the path '~/x' can not be resolved in pure mode" (pureRun "~/x"),
             expectRight "pure mode's getEnv answers empty" (mkStr "") (pureRun "builtins.getEnv \"PATH\""),

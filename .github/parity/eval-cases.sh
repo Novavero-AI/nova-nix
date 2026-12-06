@@ -1197,6 +1197,26 @@ withNovaStore checkValue "the type of what fetchTarball returns" "builtins.typeO
 withNovaStore checkValue "fetchGit's outPath" "$fetchedRepo"
 withNovaStore checkValue "the type of fetchGit's outPath" "builtins.typeOf $fetchedRepo"
 withNovaStore checkValue "fetchGit of a path, the repository it names" "(builtins.fetchGit ./repo).outPath"
+# A rev is read as a hash in any spelling, one with its algorithm named or
+# a SHA-1 (Input::getRev in fetchers.cc), and the result names it in hex.
+# One of an algorithm Git does not have is refused as the fetch starts
+# (getRepoInfo in git.cc).
+fetchedRev=$(git -C "$fixture/repo" rev-parse HEAD)
+for format in base16 nix32 base64 sri; do
+  spelled="builtins.convertHash { hash = \"$fetchedRev\"; hashAlgo = \"sha1\"; toHashFormat = \"$format\"; }"
+  withNovaStore checkValue "fetchGit of a rev in $format" "(builtins.fetchGit { url = \"$fixture/repo\"; rev = $spelled; }).rev"
+  if [ "$format" != sri ]; then
+    withNovaStore checkValue "fetchGit of a rev in $format after its algorithm" "(builtins.fetchGit { url = \"$fixture/repo\"; rev = \"sha1:\" + $spelled; }).rev"
+  fi
+done
+refused "fetchGit of a rev of an algorithm Git does not have, under the line naming the input" "builtins.fetchGit { url = \"$fixture/repo\"; rev = \"md5:d41d8cd98f00b204e9800998ecf8427e\"; }" "'git+file://$fixture/repo?exportIgnore=1&rev=d41d8cd98f00b204e9800998ecf8427e'"
+refused "fetchGit of a rev that is no hash" "builtins.fetchGit { url = \"$fixture/repo\"; rev = \"main\"; }"
+# The algorithm is the first thing the fetch checks, as 2.34.9 and 2.36.0
+# check it; 2.24 reads the NAR hash before it, and has no lfs attribute.
+if upstreamAtLeast 2.34.0; then
+  refused "fetchGit refuses a rev's algorithm before it reads the NAR hash" "builtins.fetchGit { url = \"$fixture/repo\"; narHash = \"x\"; rev = \"md5:d41d8cd98f00b204e9800998ecf8427e\"; }"
+  refused "fetchGit refuses a rev's algorithm before it reads lfs" "builtins.fetchGit { url = \"$fixture/repo\"; lfs = true; rev = \"md5:d41d8cd98f00b204e9800998ecf8427e\"; }"
+fi
 # A file URL with a relative path names the repository there under the
 # current directory, with a warning (getRepoInfo in git.cc), as 2.34.9 and
 # 2.24.14 do; 2.24.9, which CI runs, comes before the warning, and what it
@@ -1681,6 +1701,7 @@ fi
 if upstreamAtLeast 2.34.0; then
   withConfig "pure-eval = true" refused "fetchGit refuses an unlocked input in pure mode" 'builtins.fetchGit { url = "https://example.invalid/r.git"; }'
   withConfig "pure-eval = true" refused "fetchGit reads the NAR hash before it refuses an unlocked input" 'builtins.fetchGit { url = "https://example.invalid/r.git"; narHash = "parity"; }'
+  withConfig "pure-eval = true" refused "fetchGit takes a digest of zeros under another algorithm as a locked revision" 'builtins.fetchGit { url = "https://example.invalid/r.git"; rev = "md5:00000000000000000000000000000000"; }'
   withConfig "pure-eval = true" withConfig "restrict-eval = true" refused "fetchGit refuses the null revision as unlocked" 'builtins.fetchGit { url = "https://example.invalid/r.git"; rev = "0000000000000000000000000000000000000000"; }'
   withConfig "pure-eval = true" withConfig "restrict-eval = true" refused "fetchGit warns of the null revision a NAR hash checks" 'builtins.fetchGit { url = "https://example.invalid/r.git"; rev = "0000000000000000000000000000000000000000"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }' "when shared."
   withConfig "pure-eval = true" withConfig "restrict-eval = true" refused "fetchGit warns of an unlocked input a NAR hash checks" 'builtins.fetchGit { url = "https://example.invalid/r.git"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }' "when shared."
