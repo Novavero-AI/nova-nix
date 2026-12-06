@@ -75,6 +75,7 @@ library
     Nix.Eval.Policy
     Nix.Eval.RealiseContext
     Nix.Eval.Operator
+    Nix.Eval.OrderedKeys
     Nix.Eval.Print
     Nix.Eval.SourceError
     Nix.Eval.SourcePos

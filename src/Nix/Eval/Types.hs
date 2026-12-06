@@ -130,6 +130,7 @@ module Nix.Eval.Types
     -- * Evaluation monad
     MonadEval (..),
     addErrorTrace,
+    evalFails,
     warnMessage,
     PathExistence (..),
     EvalPolicy (..),
@@ -1483,6 +1484,14 @@ class (MonadCData m) => MonadEval m where
   -- primops.cc at 2.36.0).
   addEvaluatedTrace :: (Text -> Text) -> m Text -> m a -> m a
 
+  -- | @handleEvalFailure handler action@ runs the action; a failure
+  -- escaping it (a throw, an eval error or an abort) runs the handler in
+  -- the action's place, given the action that raises that failure again
+  -- as it was, as a C++ @catch (Error &)@ holds the error it may rethrow.
+  -- For a builtin whose upstream primop catches an error to look at what
+  -- failed before it rethrows, or to go on without it.
+  handleEvalFailure :: (m a -> m a) -> m a -> m a
+
   -- | Run an application one call frame deeper, or refuse it with
   -- upstream's "stack overflow; max-call-depth exceeded" when the frames
   -- already active exceed the ceiling ('Nix.Eval.CallDepth.enterCallFrame'
@@ -1807,6 +1816,11 @@ storePathOrThrow = either (throwEvalError . badStorePathText) pure
 addErrorTrace :: (MonadEval m) => Text -> m a -> m a
 addErrorTrace line = addEvaluatedTrace (const line) (pure line)
 
+-- | Whether the action fails, its failure dropped, as a C++
+-- @catch (Error &)@ that does not rethrow drops one.
+evalFails :: (MonadEval m) => m a -> m Bool
+evalFails action = handleEvalFailure (const (pure True)) (False <$ action)
+
 -- | Error raised during pure evaluation.  'PThrow' (@builtins.throw@, a
 -- failed @assert@) is the only kind @tryEval@ catches; 'PError' (type
 -- errors, missing attributes) and 'PAbort' (@abort@, infinite recursion)
@@ -1889,6 +1903,12 @@ instance MonadEval PureEval where
     PureEval $ \depth ->
       action depth >>= \case
         Left failure -> Left failure <$ line depth
+        Right a -> pure (Right a)
+
+  handleEvalFailure handler (PureEval action) =
+    PureEval $ \depth ->
+      action depth >>= \case
+        Left failure -> let PureEval handled = handler (pureFailure failure) in handled depth
         Right a -> pure (Right a)
 
   -- The reader scopes the frame: the action runs one deeper, and whatever

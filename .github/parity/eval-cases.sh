@@ -838,6 +838,32 @@ if upstreamAtLeast 2.33.0; then
 fi
 echo
 
+echo "== which keys genericClosure takes as one =="
+# The keys seen are held in a map ordered as lessThan orders values
+# (CompareValues in primops.cc), so keys that order the same are one key,
+# and two it cannot order are refused where an insertion compares them:
+# with the key at the root of the map first, and under the element of the
+# least key the new one cannot be ordered with.  The values in the message
+# and the lines naming the two elements are 2.33.0's.
+check "genericClosure takes an integer and the float equal to it as one key, the first it met" 'let kept = map (e: builtins.typeOf e.key) (builtins.genericClosure { startSet = [ { key = 1; } { key = 1.0; } { key = 2.0; } { key = 2; } ]; operator = x: [ ]; }); in builtins.deepSeq kept kept'
+check "genericClosure takes one key of a type that has no order" 'builtins.genericClosure { startSet = [ { key = null; } ]; operator = x: [ ]; }'
+# The last two keys cannot be ordered, the float equal to the integer past
+# 2^53 before a number and a string, and are never compared: the third
+# goes left of the first, where the second went right.
+check "genericClosure takes a key it cannot order with one it is not compared with" 'builtins.genericClosure { startSet = [ { key = [ 9007199254740992 7 ]; } { key = [ 9007199254740993 "s" ]; } { key = [ 9007199254740992.0 5 ]; } ]; operator = x: [ ]; }'
+if upstreamAtLeast 2.33.0; then
+  refused "genericClosure refuses keys of two types, under the element compared" 'builtins.genericClosure { startSet = [ { key = 1; } { key = "a"; } ]; operator = x: [ ]; }' 'comparing element { key = "a"; }'
+  refused "genericClosure refuses keys of two types, under the element compared with" 'builtins.genericClosure { startSet = [ { key = 1; } { key = "a"; } ]; operator = x: [ ]; }' "with element { key = 1; }"
+  refused "genericClosure refuses two keys of a type that has no order" 'builtins.genericClosure { startSet = [ { key = { }; } { key = { }; } ]; operator = x: [ ]; }' "with element { key = { }; }"
+  refused "genericClosure compares a key with the root of its map, and names the least key" 'builtins.genericClosure { startSet = [ { key = 1; } { key = 2; } { key = 3; } { key = "a"; } ]; operator = x: [ ]; }' "with element { key = 1; }"
+  refused "genericClosure compares a key with the root a rotation to the right left" 'builtins.genericClosure { startSet = [ { key = 3; } { key = 2; } { key = 1; } { key = "a"; } ]; operator = x: [ ]; }' "with element { key = 1; }"
+  refused "genericClosure compares a key with the root a rotation right then left left" 'builtins.genericClosure { startSet = [ { key = 1; } { key = 3; } { key = 2; } { key = "a"; } ]; operator = x: [ ]; }' "with element { key = 1; }"
+  refused "genericClosure compares a key with the root a rotation left then right left" 'builtins.genericClosure { startSet = [ { key = 3; } { key = 1; } { key = 2; } { key = "a"; } ]; operator = x: [ ]; }' "with element { key = 1; }"
+  refused "genericClosure prints the elements once it has compared the key with each key seen" 'builtins.genericClosure { startSet = [ { key = [ { a = 9007199254740992; } 1 ]; } { key = [ { a = 9007199254740992.0; } 0 ]; } { key = [ { a = 9007199254740993; } (1 + 1) ]; } ]; operator = x: [ ]; }' "comparing element { key = [ { a = 9007199254740993; } 2 ]; }"
+  refused "genericClosure compares a key with the keys on its way down the map" 'builtins.genericClosure { startSet = [ { key = [ 2 1 ]; } { key = [ 1 "x" ]; } { key = [ 3 1 ]; } { key = [ 1 5 ]; } ]; operator = x: [ ]; }' 'with element { key = [ 1 "x" ]; }'
+fi
+echo
+
 echo "== what fromJSON reads =="
 check "every escape JSON defines" 'builtins.toJSON (builtins.fromJSON "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\ud83d\\ude00\"")'
 check "numbers at the Nix integer bounds" 'builtins.fromJSON "[ -0, 1E2, -9223372036854775808, 9223372036854775807, 18446744073709551616, 1.5e-3 ]"'

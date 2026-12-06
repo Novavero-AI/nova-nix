@@ -214,6 +214,7 @@ import qualified Nix.Eval.Context as Context
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..))
 import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, resolveSearchPathRoots, runEvalIO, runEvalIOTraced, sourceCopies)
 import Nix.Eval.Operator (evalUpdate)
+import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (ImportFromDerivation (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
@@ -4473,10 +4474,85 @@ testBatch7 = do
       runTest "genericClosure of an empty start set never forces its operator" $
         assertEval "closure-empty-operator" "builtins.genericClosure { startSet = [ ]; operator = 1; } == [ ]" (VBool True),
       runTest "genericClosure type error" $
-        assertEvalFail "closure-tyerr" "builtins.genericClosure 42"
+        assertEvalFail "closure-tyerr" "builtins.genericClosure 42",
+      -- prim_genericClosure holds the keys it has seen in a std::map
+      -- ordered by CompareValues (primops.cc at 2.36.0), so keys order
+      -- the same as lessThan orders them, and two it cannot order are
+      -- refused under the two elements, the second the element of the
+      -- least key the new one cannot be ordered with.
+      runTest "genericClosure takes an integer and the float equal to it as one key" $
+        assertEval "closure-int-float" "map (e: builtins.typeOf e.key) (builtins.genericClosure { startSet = [ { key = 1; } { key = 1.0; } { key = 2.0; } { key = 2; } ]; operator = x: [ ]; }) == [ \"int\" \"float\" ]" (VBool True),
+      runTest "genericClosure takes one key of a type that has no order" $
+        assertEval "closure-lone-null" "builtins.genericClosure { startSet = [ { key = null; } ]; operator = x: [ ]; } == [ { key = null; } ]" (VBool True),
+      runTest "genericClosure keeps elements in the order it met their keys" $
+        assertEval "closure-order" "map (e: e.key) (builtins.genericClosure { startSet = [ { key = 5; } { key = 3; } { key = 8; } { key = 3; } { key = 1; } { key = 5; } ]; operator = x: [ ]; }) == [ 5 3 8 1 ]" (VBool True),
+      failsInChild "genericClosure refuses keys of two types" (closureOf "{ key = 1; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 1"),
+      failsInChild "genericClosure refuses two keys of a type that has no order" (closureOf "{ key = { }; } { key = { }; }") (EvalFailure ["while comparing element { key = { }; }", "with element { key = { }; }"] "cannot compare a set with a set; values of that type are incomparable (values are { } and { })"),
+      failsInChild "genericClosure compares a key with the root of its map first" (closureOf "{ key = 1; } { key = 2; } { key = 3; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2"),
+      -- Each way a tree of three keys is rebalanced leaves the middle key
+      -- at the root, the one a fourth key meets first.
+      failsInChild "genericClosure compares a key with the root a rotation to the right left" (closureOf "{ key = 3; } { key = 2; } { key = 1; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2"),
+      failsInChild "genericClosure compares a key with the root a rotation right then left left" (closureOf "{ key = 1; } { key = 3; } { key = 2; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2"),
+      failsInChild "genericClosure compares a key with the root a rotation left then right left" (closureOf "{ key = 3; } { key = 1; } { key = 2; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2"),
+      -- The elements are printed once the key has been compared with each
+      -- key seen, which here forces the key's second element: the float
+      -- equals both integers, so the third key is refused at the root,
+      -- its second element unforced, and then compared whole with the
+      -- second key.
+      failsInChild "genericClosure prints the elements once it has compared the key with each key seen" (closureOf "{ key = [ { a = 9007199254740992; } 1 ]; } { key = [ { a = 9007199254740992.0; } 0 ]; } { key = [ { a = 9007199254740993; } (1 + 1) ]; }") (EvalFailure ["while comparing element { key = [ { a = 9007199254740993; } 2 ]; }", "with element { key = [ { a = 9007199254740992; } 1 ]; }"] "cannot compare a set with a set; values of that type are incomparable (values are { a = 9007199254740993; } and { a = 9007199254740992; })"),
+      failsInChild "genericClosure compares a key with the keys on its way down the map" (closureOf "{ key = [ 2 1 ]; } { key = [ 1 \"x\" ]; } { key = [ 3 1 ]; } { key = [ 1 5 ]; }") (EvalFailure ["while comparing element { key = [ 1 5 ]; }", "with element { key = [ 1 \"x\" ]; }"] "cannot compare an integer with a string; values are 5 and \"x\""),
+      -- The second and third keys cannot be ordered: the float equals
+      -- the integer past 2^53, so their second elements would be
+      -- compared.  The third goes left of the first, where the second
+      -- went right, and the two never meet.
+      runTest "genericClosure takes a key it cannot order with one off its way down the map" $
+        assertEval "closure-unordered-unmet" "builtins.length (builtins.genericClosure { startSet = [ { key = [ 9007199254740992 7 ]; } { key = [ 9007199254740993 \"s\" ]; } { key = [ 9007199254740992.0 5 ]; } ]; operator = x: [ ]; })" (VInt 3),
+      runTestM "the keys seen come out in order, one of each" $ do
+        (keys, _) <- insertedInOrder [5, 3, 8, 3, 1, 5, 9, 2 :: Int]
+        pure (assertEqual "ordered-keys" [1, 2, 3, 5, 8, 9] (map fst (keysInOrder keys))),
+      -- libstdc++'s _M_get_insert_unique_pos (stl_tree.h) over the tree
+      -- CLRS's RB-INSERT-FIXUP leaves of 1 to 7: 2 at the root over 1 and
+      -- 4, 4 over 3 and 6, 6 over 5 and 7.
+      runTestM "a new key is compared down from the root, then with the last key it was not below" $ do
+        (keys, _) <- insertedInOrder [1 .. 7 :: Int]
+        (_, compared) <- insertedInto keys [8]
+        pure (assertEqual "ordered-keys-new" [(8, 2), (8, 4), (8, 6), (8, 7), (7, 8)] compared),
+      runTestM "a key held already is compared to the bottom, then with itself" $ do
+        (keys, _) <- insertedInOrder [1 .. 7 :: Int]
+        (kept, compared) <- insertedInto keys [4]
+        pure (assertEqual "ordered-keys-held" ([1 .. 7], [(4, 2), (4, 4), (4, 6), (4, 5), (4, 4)]) (map fst (keysInOrder kept), compared)),
+      -- The mirror of that tree, of 7 down to 1: 6 at the root over 4 and
+      -- 7, 4 over 2 and 5, 2 over 1 and 3.  A key below them all is never
+      -- above one, so no last comparison is made.
+      runTestM "a new key is compared down a tree rebalanced to the right" $ do
+        (keys, _) <- insertedInOrder [7, 6 .. 1 :: Int]
+        (_, compared) <- insertedInto keys [0]
+        pure (assertEqual "ordered-keys-descending" [(0, 6), (0, 4), (0, 2), (0, 1)] compared),
+      -- A key between its parent and its grandparent comes to the root
+      -- over the two.
+      runTestM "a key between the two above it is rotated twice to the root" $ do
+        (rightThenLeft, _) <- insertedInOrder [1, 3, 2 :: Int]
+        (_, above) <- insertedInto rightThenLeft [4]
+        (leftThenRight, _) <- insertedInOrder [3, 1, 2 :: Int]
+        (_, below) <- insertedInto leftThenRight [0]
+        pure (assertEqual "ordered-keys-zigzag" ([(4, 2), (4, 3), (3, 4)], [(0, 2), (0, 1)]) (above, below)),
+      runTestM "a key is compared with a number of keys logarithmic in those seen" $ do
+        (keys, _) <- insertedInOrder [1 .. 4095 :: Int]
+        (_, compared) <- insertedInto keys [4096]
+        -- A red-black tree of n keys is at most 2 * log2 (n + 1) deep.
+        pure (if length compared <= 2 * 12 + 1 then Pass else Fail ("compared " <> T.pack (show (length compared)) <> " times"))
     ]
   where
     operatorLine = "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure"
+    closureOf elements = "builtins.genericClosure { startSet = [ " <> elements <> " ]; operator = x: [ ]; }"
+    insertedInOrder = insertedInto noKeys
+    -- The keys given added to those held, with every comparison made.
+    insertedInto :: OrderedKeys Int () -> [Int] -> IO (OrderedKeys Int (), [(Int, Int)])
+    insertedInto held added = do
+      compared <- newIORef []
+      let below a b = (a < b) <$ modifyIORef' compared ((a, b) :)
+      keys <- foldM (\keys key -> fromMaybe keys <$> insertKey below key () keys) held added
+      (,) keys . reverse <$> readIORef compared
 
 -- ---------------------------------------------------------------------------
 -- Tests: import and IO builtins (pure)
@@ -11198,6 +11274,10 @@ instance MonadEval StubStoreEval where
   addEvaluatedTrace _ (StubStoreEval line) (StubStoreEval action) = StubStoreEval $ \env ->
     action env >>= \case
       Left failure -> Left failure <$ line env
+      Right val -> pure (Right val)
+  handleEvalFailure handler (StubStoreEval action) = StubStoreEval $ \env ->
+    action env >>= \case
+      Left failure -> let StubStoreEval handled = handler (stubFailure failure) in handled env
       Right val -> pure (Right val)
 
   -- The stub keeps no call depth: it exists to answer store questions,
