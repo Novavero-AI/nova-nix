@@ -61,7 +61,7 @@ module Nix.Eval.IO
 where
 
 import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catches, displayException, fromException, onException, throwIO, toException, try, tryJust)
-import Control.Monad (foldM, forM, mfilter, unless, void, when)
+import Control.Monad (foldM, forM, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ReaderT (..), ask, asks, local)
@@ -75,19 +75,18 @@ import Data.Int (Int64)
 import Data.List (find, inits, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import Data.Void (absurd)
+import Data.Void (Void, absurd)
 import Data.Word (Word32)
-import Foreign.C.Error (Errno (..), eNOTDIR)
 import Foreign.Ptr (castPtr)
 import GHC.Exts (oneShot)
-import GHC.IO.Exception (ioe_errno)
+import GHC.IO.Exception (IOErrorType (InappropriateType), ioe_errno, ioe_type)
 import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, searchPathRoots)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), fromATerm)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
@@ -106,9 +105,9 @@ import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLe
 import Nix.Eval.CanonPath (canonBaseName, canonPath, canonPathValue)
 import Nix.Eval.Context (contextRequest)
 import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
-import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinComponents, linkTarget, noAllowedPaths, pathComponents, pathsRestricted, storeRootPrefix, uriAccess, walkPath)
+import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinComponents, joinUnder, noAllowedPaths, pathComponents, pathsRestricted, readTarget, storeRootPrefix, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
-import Nix.Eval.SourceError (Reach (..), SourceAccess (..), hostTraversal, notRegularFileMessage, openingFileMessage, refusedSearch, sourceErrorMessage, unsearchedMessage)
+import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, unsearchedMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), addErrorTrace, attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
@@ -143,7 +142,7 @@ import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import System.Exit (ExitCode (..))
 import System.FilePath (isRelative, takeDirectory, (</>))
-import System.IO.Error (ioeGetErrorString, isDoesNotExistError, isUserError)
+import System.IO.Error (ioeGetErrorString, isUserError)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 
@@ -578,41 +577,68 @@ resolveEntry access entry = do
       EvalIO (liftIO (modifyIORef' (esSearchPathEntries st) (Map.insert entry resolved)))
       pure resolved
   where
+    -- A root no host path spells names nothing on this host, so it is
+    -- not there, and is neither allowed nor walked: on Windows, whose
+    -- paths are UTF-16, bytes with no UTF-8 reading are such a root, and
+    -- on POSIX, whose paths are bytes, none is.
     lookForPath st = do
       root <- wrapIO (searchPathRootBytes (esStoreDir st) entry)
-      case access of
-        StartingRoot -> allowRoot root
-        CheckedEntry -> pure ()
-      present <- searchPathRootExists access root
+      present <-
+        if isJust (hostPathFromBytes root)
+          then do
+            search <- case access of
+              StartingRoot -> allowRoot root
+              CheckedEntry -> pure FilteredSearch
+            searchPathRootExists search root
+          else pure False
       unless present $
         warnMessage ("Nix search path entry '" <> bytesToTextLossy entry <> "' does not exist, ignoring")
       pure (if present then Just root else Nothing)
 
+-- | How a search path root is looked for once it is absolute: through
+-- the policy's access check, which is upstream's own rule, or past it,
+-- for a root allowed under the spelling its links resolve to
+-- ('allowRoot'), which the walk then reaches whatever it passes on the
+-- way.
+data RootSearch = FilteredSearch | OpenSearch
+
 -- | Whether something is at a search path entry's absolute path, every
 -- symlink followed, as upstream's @resolveLookupPathPath@ (eval.cc) asks
 -- @pathExists@ of it: below a directory that cannot be searched the
--- lookup fails there ('foundThroughLinks'), as an access does.  Under the
--- access check the path itself is refused unless the policy allows it,
--- there or not, as upstream's @checkAccess@ refuses it, so no answer is
--- kept; its bytes are checked through their UTF-8 reading, U+FFFD where
--- they have none, which no allowed path holds, so a path with no UTF-8
--- reading below an allowed root is allowed.  A root the session starts
--- with is looked for without the check.
-searchPathRootExists :: EntryAccess -> BS.ByteString -> EvalIO Bool
-searchPathRootExists access root = do
-  reachable <- case access of
-    CheckedEntry -> accessPathDirect canonical >> pathAllowed ResolveFull canonical
-    StartingRoot -> pure True
-  case TE.decodeUtf8' root of
-    Right _
-      | reachable -> do
-          walked <- readerText ResolveFull canonical
-          native <- evalStoreTextPath walked
-          sourceIOWith StatPath (pure walked) (foundThroughLinks Dir.doesPathExist Dir.canonicalizePath lstatExists native)
-      | otherwise -> pure False
-    Left _ -> maybe (pure False) (sourceIO StatPath canonical . foundThroughLinks OsDir.doesPathExist OsDir.canonicalizePath (lstatAnswer . OsDir.pathIsSymbolicLink)) (hostPathFromBytes root)
+-- lookup fails there, as the walk does ('linkAt').  The links are
+-- followed by the readers' own walk over the root's bytes
+-- ('walkLinks'), so a root with no UTF-8 reading is walked like any
+-- other ('throughText').  Through the access check the path itself is
+-- refused unless the policy allows it, there or not, as upstream's
+-- @checkAccess@ refuses it, so no answer is kept, and then upstream's
+-- filtering accessor decides (@FilteringSourceAccessor::maybeLstat@ and
+-- @pathExists@ in filtering-source-accessor.cc): a link whose target
+-- the policy does not allow leads nowhere, so the root is not there,
+-- and links that go round inside what is allowed are refused as a loop.
+searchPathRootExists :: RootSearch -> BS.ByteString -> EvalIO Bool
+searchPathRootExists search root = do
+  st <- EvalIO ask
+  let start = throughText (locatedPath st) root
+  reachable <- case search of
+    FilteredSearch -> rootAllowed st start
+    OpenSearch -> pure True
+  if reachable
+    then walkLinks ResolveFull neverRefused start >>= walkedHolds Dir.doesPathExist . either absurd id
+    else pure False
   where
-    canonical = canonPathValue (bytesToTextLossy root)
+    rootAllowed st start
+      | pathsRestricted (esPolicy st) = do
+          allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
+          accessWalkedDirect start
+          isRight <$> walkLinks ResolveFull (refusalOutside st allowed) start
+      | otherwise = pure True
+
+-- | Bytes held from outside the value domain, a search path root or a
+-- registry file's path, as a walk starts from them: rewritten as the
+-- path value that spells them when they have a UTF-8 reading, and the
+-- bytes they are when they have none, which no text could give back.
+throughText :: (Text -> Text) -> BS.ByteString -> BS.ByteString
+throughText rewritten bytes = either (const bytes) (TE.encodeUtf8 . rewritten) (TE.decodeUtf8' bytes)
 
 -- | The store path of what an entry upstream downloads names, downloaded
 -- from its URL ('resolvePseudoUrl') and unpacked as upstream's
@@ -635,33 +661,53 @@ downloadEntry entry = case TE.decodeUtf8' entry of
 -- reached through a symlinked directory (macOS's @/tmp@ is
 -- @/private/tmp@) is checked under the resolved spelling, where upstream
 -- allows only the given one and refuses the read, a mismatch between its
--- own allow list and walk rather than a rule worth keeping.  A root with
--- no UTF-8 reading allows nothing: allowed paths are text, so no read can
--- name it, and a lossy spelling would allow a different path.
-allowRoot :: BS.ByteString -> EvalIO ()
+-- own allow list and walk rather than a rule worth keeping.  The answer
+-- is how the root is then looked for.  One with a resolved spelling is
+-- reached whatever its links pass, and this is where nova-nix reads
+-- what upstream does not: upstream looks for the root through its
+-- filtering accessor, so a root whose links pass a place the policy
+-- does not allow is not there to it, and here it is read under the
+-- spelling they resolve to.  That holds for every root the walk
+-- resolves, so for a chain of links up to the walk's bound, past the
+-- host's own, and for a target that passes a name that is not there
+-- and leaves it again with @..@, which the walk resolves lexically
+-- and a host that looked the name up would not.  A root with no
+-- resolved spelling, its links a loop or leading to a path no text
+-- spells, is allowed as upstream allows it, under the given spelling
+-- alone, and looked for as upstream looks.  A root with no UTF-8
+-- reading allows nothing: allowed paths are text, so no read can name
+-- it, and a lossy spelling would allow a different path.
+allowRoot :: BS.ByteString -> EvalIO RootSearch
 allowRoot root = case TE.decodeUtf8' root of
-  Left _ -> pure ()
+  Left _ -> pure OpenSearch
   Right text -> do
-    spellings <- allowSpellings text
+    (given, resolved) <- allowSpellings text
     st <- EvalIO ask
     -- A given root in the store directory names a store path, as
     -- upstream's toStorePath reads it, and one that cannot fails the
     -- start in its words; the resolved spelling is this evaluator's own
     -- and names one only when it can.
     traverse_ refuseBaseName (storeBaseName (canonPathValue text))
-    let inStore = mapMaybe (SP.parseStorePathPrefix SP.defaultStoreDir) spellings
+    let inStore = mapMaybe (SP.parseStorePathPrefix SP.defaultStoreDir) (given : maybeToList resolved)
     allowClosures (snd (sessionQueries (esStore st))) inStore >>= either (throwEvalError . contextRefusalMessage) pure
+    pure (if isJust resolved then OpenSearch else FilteredSearch)
   where
     storeBaseName path = mfilter (not . T.null) (T.takeWhile (/= '/') <$> T.stripPrefix (SP.defaultStoreDirText <> "/") path)
     refuseBaseName = either throwEvalError (const (pure ())) . SP.storePathFromBaseName
 
--- | Allow a path under its given spelling and the one its symlinks resolve
--- to, giving both.
-allowSpellings :: Text -> EvalIO [Text]
+-- | Allow an absolute path under its given spelling and the one its
+-- symlinks resolve to, giving the given one and the resolved one.  The
+-- links are followed by the readers' own walk ('walkPath'), so the
+-- spelling allowed is the one a read comes to.  A path whose links go
+-- past the walk's bound has no resolved spelling, and neither has one
+-- they lead to that no text spells.
+allowSpellings :: Text -> EvalIO (Text, Maybe Text)
 allowSpellings given = do
-  resolved <- wrapIO (Dir.canonicalizePath (T.unpack given))
-  let spellings = map canonPathValue [given, T.pack resolved]
-  spellings <$ mapM_ allowPath spellings
+  st <- EvalIO ask
+  walked <- walkPath hostPathRules ResolveFull neverRefused linkAt (TE.encodeUtf8 (locatedPath st given))
+  let resolved = either (const Nothing) (either (const Nothing) Just . TE.decodeUtf8') walked
+      canonical = canonPathValue given
+  (canonical, resolved) <$ mapM_ allowPath (canonical : maybeToList resolved)
 
 -- | The store path a @flake:@ search path entry resolves to, as upstream's
 -- lookup path hook for the scheme resolves one (common-eval-args.cc in
@@ -755,20 +801,23 @@ flakeRegistries = do
         pure entries
   where
     registryEntries ctx (RegistryFile given) = do
-      path <- resolvedRegistryPath given
-      let file = T.unpack path
-          cannotRead reason = [] <$ warnMessage ("cannot read flake registry '" <> path <> "': error: " <> reason)
+      (path, found) <- resolvedRegistryPath given
+      -- Bytes that name no file on this host name a registry that is
+      -- not there.
+      maybe (pure []) (wrapIO . OP.decodeFS >=> entriesIn ctx path) found
+    registryEntries ctx (RegistryUrl url) =
+      fetchUrlBytes url >>= either throwEvalError (withWarnings . readRegistry ctx url)
+    entriesIn ctx path file = do
+      let cannotRead reason = [] <$ warnMessage ("cannot read flake registry '" <> path <> "': error: " <> reason)
       wrapIO (try (isRegularNode file)) >>= \case
         Left failure
-          | isDoesNotExistError failure || fmap Errno (ioe_errno failure) == Just eNOTDIR -> pure []
+          | absentPath failure -> pure []
           | otherwise -> throwEvalError (sourceErrorMessage StatPath path failure)
         Right False -> cannotRead (notRegularFileMessage path)
         Right True ->
           wrapIO (try (BS.readFile file)) >>= \case
             Left failure -> cannotRead (sourceErrorMessage ReadFile path failure)
             Right bytes -> withWarnings (readRegistry ctx path bytes)
-    registryEntries ctx (RegistryUrl url) =
-      fetchUrlBytes url >>= either throwEvalError (withWarnings . readRegistry ctx url)
     withWarnings (entries, warnings) = entries <$ mapM_ warnMessage warnings
 
 -- ---------------------------------------------------------------------------
@@ -932,10 +981,7 @@ instance MonadEval EvalIO where
   doesPathExist query path = do
     allowed <- pathAllowed (existenceResolution query) path
     if allowed
-      then do
-        walked <- readerText (existenceResolution query) path
-        native <- evalStoreTextPath walked
-        sourceIOWith StatPath (pure walked) (existsAs query native)
+      then walkedPath (existenceResolution query) path >>= existsAs query
       else pure False
 
   resolveSearchPathEntry = resolveEntry CheckedEntry
@@ -945,10 +991,12 @@ instance MonadEval EvalIO where
   -- not (findFile in eval.cc).  Below a directory that cannot be searched
   -- the lookup fails there, as pathExists does.
   searchPathCandidate candidate = do
-    resolved <- walkedText ResolveFull candidate
+    walked <- walkedPath ResolveFull candidate
+    -- The answer is a path value, text, so a path no text spells is
+    -- named by its lossy reading.
+    let resolved = bytesToTextLossy walked
     accessPathDirect resolved
-    native <- evalStoreTextPath resolved
-    present <- sourceIOWith StatPath (pure resolved) (lstatExists native)
+    present <- walkedHolds Dir.doesPathExist walked
     pure (if present then Just resolved else Nothing)
 
   listDirectory = listingOf statedEntries
@@ -1084,13 +1132,14 @@ instance MonadEval EvalIO where
         -- 2.24.9 resolved the path in full (copyPathToStore in eval.cc) and
         -- copied what a link points to; nova-nix follows the newest release.
         accessPathResolving ResolveAncestors rawPath
-        resolvedText <- resolvedAncestors rawPath
+        walked <- walkedPath ResolveAncestors rawPath
+        let resolvedText = bytesToTextLossy walked
         -- Read where the text names it and under the case-hack its
         -- volume needs, as copyPathToStore reads: a path inside the
         -- store is copied too, and store text names the store this
         -- evaluation was given, not the canonical directory.
         caseHack <- readCaseHack resolvedText
-        resolvedSource <- evalStoreTextPath resolvedText
+        resolvedSource <- walkedSource walked
         (entry, leftOut) <- serialiseSource CheckedSource resolvedText caseHack resolvedSource
         let nar = NAR.serialise entry
             narDigest = sha256Digest nar
@@ -1155,9 +1204,8 @@ instance MonadEval EvalIO where
 
   readFileBytes path = do
     accessPath path
-    walked <- readerText ResolveFull path
-    resolved <- evalStoreTextPath walked
-    sourceIOWith ReadFile (resolvedForMessage walked resolved) (BS.readFile resolved)
+    walked <- walkedPath ResolveFull path
+    sourceWalked ReadFile walked BS.readFile
 
   -- An lstat of the path itself, no symlink walk: upstream's readFileType
   -- realises its argument without resolution, the allow list checks the
@@ -1168,7 +1216,7 @@ instance MonadEval EvalIO where
   getFileType path = do
     accessPathDirect path
     refuseSymlinkedAncestor path
-    evalStoreTextPath path >>= \resolved -> sourceIOReached InPlace StatPath (pure path) (classifyPath resolved)
+    evalStoreTextPath path >>= \resolved -> sourceIOReached InPlace StatPath (TE.encodeUtf8 path) (classifyPath resolved)
 
   runProcess cmd cmdArgs stdinText = wrapIO $ do
     let cp =
@@ -1189,13 +1237,11 @@ instance MonadEval EvalIO where
     -- The evaluator's own scratch area, not ambient filesystem: what a
     -- fetch lands there is read back under the same rule that makes a
     -- fetched store path readable afterwards.  Allowed under its resolved
-    -- spelling too, because the walk follows symlinks and a temp dir can
-    -- sit behind one (macOS's /var is /private/var), and under the given
-    -- spelling so the walk may traverse the link's own ancestors.
-    resolved <- wrapIO (Dir.canonicalizePath (T.unpack dir))
-    allowPath dir
-    allowPath (T.pack resolved)
-    pure dir
+    -- spelling too, the one the readers' walk comes to, because a temp
+    -- dir can sit behind a symlink (macOS's /var is /private/var), and
+    -- under the given spelling so the walk may traverse the link's own
+    -- ancestors.
+    dir <$ allowSpellings dir
 
   removeScratchDir dir = wrapIO (Dir.removePathForcibly (T.unpack dir))
 
@@ -1348,7 +1394,9 @@ instance MonadEval EvalIO where
   -- says why).
   resolveSymlinks path = do
     accessPath path
-    walkedText ResolveFull path
+    -- The answer is a path value, text, so a path no text spells is
+    -- given by its lossy reading.
+    bytesToTextLossy <$> walkedPath ResolveFull path
 
   resolvePathLiteral path = do
     baseDir <- EvalIO (asks esBaseDir)
@@ -1605,37 +1653,25 @@ accessPathResolving mode path = do
     allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
     walkAllowed mode st allowed path >>= either throwEvalError pure
 
--- | Path-value text with the links among its ancestors followed and its
--- own last component left alone, upstream's
--- @resolveSymlinks(SymlinkResolution::Ancestors)@, walked in the value
--- domain ('walkLinks'): each link is read through the store mapping, so
--- store text stays canonical, and every other path is walked on the
--- drive its read opens ('locatedPath').
-resolvedAncestors :: Text -> EvalIO Text
-resolvedAncestors = walkedText ResolveAncestors
-
--- | Path-value text with its links followed as the mode says, each read
--- through the store mapping ('walkLinks').
-walkedText :: SymlinkResolution -> Text -> EvalIO Text
-walkedText mode path = do
+-- | A path value with its links followed as the mode says, each read
+-- through the store mapping ('linkAt'), which is how a reader comes to
+-- the file it opens: upstream follows the links itself before it reads
+-- (@SourceAccessor::resolveSymlinks@, as @realisePath@ and @pathExists@
+-- in primops.cc run it), so a chain is as long as its bound lets it be
+-- and not longer, where a host that followed them would stop at its
+-- own, and a query that answers a Boolean still refuses a loop.  The
+-- answer is the path's bytes: a link's target is the bytes the link
+-- holds, which text may not spell, and the file is the one those bytes
+-- name ('walkedFilePath').  Store text stays canonical, and every other
+-- path is walked on the drive its read opens ('locatedPath').  From
+-- 2.34.9 upstream reads through the union of the host and its store
+-- (@rootFS@ in eval.cc), and here store text names the store the
+-- evaluation was given, so a path below a link into the store reads
+-- that store's tree.
+walkedPath :: SymlinkResolution -> Text -> EvalIO BS.ByteString
+walkedPath mode path = do
   st <- EvalIO ask
-  either absurd id <$> walkLinks mode (\_ _ -> Right ()) st (locatedPath st path)
-
--- | Path-value text as a reader opens it, its links followed as the mode
--- says.  The host follows a link to an absolute store path to the
--- platform's store directory, @\/nix\/store@ or, for a link on its drive,
--- @C:\\nix\\store@, which is this evaluation's store when the store is
--- there, so there the text is handed on as it is and the read costs
--- nothing more.  Elsewhere (@--store@, a Mac without Nix) the links are
--- followed here ('walkedText'), as upstream from 2.34.9 reads through the
--- union of the host and its store (@rootFS@ in eval.cc), so a path below
--- a link into the store reads the store's tree.
-readerText :: SymlinkResolution -> Text -> EvalIO Text
-readerText mode path = do
-  st <- EvalIO ask
-  if esStoreDir st == SP.platformStoreDir
-    then pure path
-    else walkedText mode path
+  either absurd id <$> walkLinks mode neverRefused (TE.encodeUtf8 (locatedPath st path))
 
 -- | Refuse a read unless the path itself is allowed, no symlink walk: the
 -- check upstream's accessor makes on an lstat or readlink of the path it
@@ -1649,6 +1685,21 @@ accessPathDirect path = do
     unless (isAbsolutePath canonical) $ throwEvalError (relativePathMessage path)
     unless (isAllowedPath allowed canonical) $
       throwEvalError (forbiddenPathMessage (esPolicy st) canonical)
+
+-- | 'accessPathDirect' of a path a walk carries, as its bytes.
+accessWalkedDirect :: BS.ByteString -> EvalIO ()
+accessWalkedDirect path = do
+  st <- EvalIO ask
+  when (pathsRestricted (esPolicy st)) $ do
+    allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
+    either throwEvalError pure (refusalOutside st allowed (bytesComponents path) path)
+
+-- | The policy's refusal of a prefix a walk has come to, as its
+-- components and as its bytes, unless the allow list admits it.
+refusalOutside :: EvalState -> AllowedPaths -> [BS.ByteString] -> BS.ByteString -> Either Text ()
+refusalOutside st allowed prefix prefixBytes
+  | isAllowedPrefix allowed prefix = Right ()
+  | otherwise = Left (forbiddenPathMessage (esPolicy st) (bytesToTextLossy prefixBytes))
 
 -- | Whether the walk would admit the path, for the one reader that
 -- answers a Boolean instead of refusing.
@@ -1675,12 +1726,13 @@ refuseSymlinkedAncestor :: Text -> EvalIO ()
 refuseSymlinkedAncestor path = do
   st <- EvalIO ask
   let canonical = canonPathValue path
-      beneathRoot ancestor = not (storeRootPrefix (pathComponents canonical) (pathComponents ancestor))
+      beneathRoot ancestor = not (storeRootPrefix (componentBytes canonical) (componentBytes ancestor))
+      componentBytes = bytesComponents . TE.encodeUtf8
   mapM_ (check st) (filter beneathRoot (strictAncestors canonical))
   where
     check st ancestor = do
-      target <- EvalIO (liftIO (symlinkTargetAt st ancestor))
-      when (isJust target) $
+      isLink <- EvalIO (liftIO (linkIsAt (esStoreDir st) (TE.encodeUtf8 ancestor)))
+      when isLink $
         throwEvalError ("path '" <> ancestor <> "' is a symlink")
 
 -- | A canonical path's ancestors below the root, deepest first.
@@ -1696,40 +1748,16 @@ existenceResolution :: PathExistence -> SymlinkResolution
 existenceResolution ExistsAsDirectory = ResolveFull
 existenceResolution ExistsAsEntry = ResolveAncestors
 
--- | The stat a 'PathExistence' query ends in: a directory through every
--- symlink ('foundThroughLinks'), or an entry of any kind in place.
-existsAs :: PathExistence -> FilePath -> IO Bool
-existsAs ExistsAsEntry = lstatExists
-existsAs ExistsAsDirectory = foundThroughLinks Dir.doesDirectoryExist Dir.canonicalizePath lstatExists
-
--- | Whether the host's test finds what it looks for at a path through
--- every symlink.  What is not found is told from what a directory on the
--- way cannot reach only then: the path, resolved as far as it resolves by
--- the given canonicalization, is lstat'ed by the given lstat, which raises
--- a refused search ('lstatAnswer').
-foundThroughLinks :: (path -> IO Bool) -> (path -> IO path) -> (path -> IO Bool) -> path -> IO Bool
-foundThroughLinks found resolve lstat path =
-  found path >>= \case
-    True -> pure True
-    False -> False <$ (resolve path >>= lstat)
-
--- | Whether an entry is at the path, a dangling symlink included: an
--- lstat, as upstream's @maybeLstat@ is.  'Dir.pathIsSymbolicLink' is the
--- lstat the directory package exposes, and it throws for a missing path.
-lstatExists :: FilePath -> IO Bool
-lstatExists = lstatAnswer . Dir.pathIsSymbolicLink
-
--- | What an lstat answers of whether an entry is there: one refused for
--- want of search permission is raised, as upstream's open of the
--- directory it cannot search raises ('refusedSearch'); any other failure
--- is absence, as it is for 'Dir.doesPathExist'.
-lstatAnswer :: IO a -> IO Bool
-lstatAnswer lstat =
-  try lstat >>= \case
-    Right _ -> pure True
-    Left err
-      | refusedSearch err -> throwIO err
-      | otherwise -> pure False
+-- | The stat a 'PathExistence' query ends in, of a path walked as the
+-- query walks it ('existenceResolution'), upstream's @maybeLstat@ of it
+-- (@prim_pathExists@ in primops.cc).  An entry is found in place by an
+-- lstat of its own, the one prefix its walk has not asked about, which
+-- fails as the walk's lstats fail ('statWalked').  A directory's walk
+-- has asked about the path already, so what is left is whether a
+-- directory is there.
+existsAs :: PathExistence -> BS.ByteString -> EvalIO Bool
+existsAs ExistsAsEntry = fmap isJust . statWalked hostLstat
+existsAs ExistsAsDirectory = walkedHolds Dir.doesDirectoryExist
 
 -- | Upstream's @coerceToPath@ refusal of a relative string.  The builtins
 -- refuse one before it gets here; the gate repeats the refusal because
@@ -1745,25 +1773,30 @@ relativePathMessage path = "string '" <> path <> "' doesn't represent an absolut
 walkAllowed :: SymlinkResolution -> EvalState -> AllowedPaths -> Text -> EvalIO (Either Text ())
 walkAllowed mode st allowed path
   | not (isAbsolutePath canonical) = pure (Left (relativePathMessage path))
-  | otherwise = void <$> walkLinks mode refusalAt st canonical
+  | otherwise = void <$> walkLinks mode (refusalOutside st allowed) (TE.encodeUtf8 canonical)
   where
     canonical = locatedPath st path
-    refusalAt prefix prefixText
-      | isAllowedPrefix allowed prefix = Right ()
-      | otherwise = Left (forbiddenPathMessage (esPolicy st) prefixText)
+
+-- | The walk of a path's bytes through its symlinks ('walkLinksWith'),
+-- each link read through the store mapping ('linkAt').  The access
+-- check and the readers walk alike, with the one reader, so the path
+-- checked is the path read, and a link the walk cannot follow stops
+-- both ('followedLink').
+walkLinks :: SymlinkResolution -> ([BS.ByteString] -> BS.ByteString -> Either e ()) -> BS.ByteString -> EvalIO (Either e BS.ByteString)
+walkLinks = walkLinksWith linkAt
+
+-- | A check that refuses no prefix, for a walk that only follows links.
+neverRefused :: [BS.ByteString] -> BS.ByteString -> Either Void ()
+neverRefused _ _ = Right ()
 
 -- | The walk of a path through its symlinks ('walkPath') under the
--- host's rules, each link read through the store mapping
--- ('symlinkTargetAt').  A chain of links past upstream's bound is
--- refused as upstream refuses it.
-walkLinks :: SymlinkResolution -> ([Text] -> Text -> Either e ()) -> EvalState -> Text -> EvalIO (Either e Text)
-walkLinks mode refusalAt st = walkLinksWith (symlinkTargetAt st) mode refusalAt
-
--- | 'walkLinks' with each link read by the reader given.
-walkLinksWith :: (Text -> IO (Maybe Text)) -> SymlinkResolution -> ([Text] -> Text -> Either e ()) -> Text -> EvalIO (Either e Text)
-walkLinksWith readLink mode refusalAt canonical =
-  walkPath hostPathRules mode refusalAt (EvalIO . liftIO . readLink) canonical >>= \case
-    Left WalkLoops -> throwEvalError ("infinite symlink recursion in path '" <> canonical <> "'")
+-- host's rules, each link read by the reader given.  A chain of links
+-- past upstream's bound is refused as upstream refuses it, naming the
+-- path by its UTF-8 reading, U+FFFD where it has none.
+walkLinksWith :: (BS.ByteString -> EvalIO (Maybe BS.ByteString)) -> SymlinkResolution -> ([BS.ByteString] -> BS.ByteString -> Either e ()) -> BS.ByteString -> EvalIO (Either e BS.ByteString)
+walkLinksWith readLink mode refusalAt path =
+  walkPath hostPathRules mode refusalAt readLink path >>= \case
+    Left WalkLoops -> throwEvalError ("infinite symlink recursion in path '" <> bytesToTextLossy path <> "'")
     Left (WalkRefused refusal) -> pure (Left refusal)
     Right resolved -> pure (Right resolved)
 
@@ -1771,36 +1804,155 @@ walkLinksWith readLink mode refusalAt canonical =
 -- symlink in it followed on the host's file system, past the access
 -- checks and with no store mapping, as @SourcePath::resolveSymlinks@
 -- follows them, and a chain of links past upstream's bound an error
--- naming the path.
-resolvedRegistryPath :: OP.OsPath -> EvalIO Text
-resolvedRegistryPath given
-  | isAbsolutePath canonical = either absurd id <$> walkLinksWith (hostSymlinkTarget . T.unpack) ResolveFull (\_ _ -> Right ()) canonical
-  | otherwise = pure canonical
+-- naming the path.  The answer is the path as a message names it and
+-- the file its bytes name, if they name one on this host.
+resolvedRegistryPath :: OP.OsPath -> EvalIO (Text, Maybe OP.OsPath)
+resolvedRegistryPath given = case hostPathBytes given of
+  Just bytes | isAbsolutePath canonical -> do
+    walked <- either absurd id <$> walkLinksWith hostLinkAt ResolveFull neverRefused (throughText canonPathValue bytes)
+    pure (bytesToTextLossy walked, hostPathFromBytes walked)
+  _ -> pure (canonical, Just given)
   where
     canonical = canonPathValue (hostPathText given)
+    hostLinkAt walked = statAt (pure . hostPathFromBytes) hostLink walked >>= maybe (pure Nothing) (followedLink walked)
 
--- | The target of the symlink at a path value, read through the store
--- mapping, or 'Nothing' when there is no symlink there.  A path that
--- does not exist is simply not a symlink; the read that follows reports
--- it missing.  On Windows a reparse point whose target no path value
--- spells, a volume mount point among them, is not taken for a link
--- ('linkTarget'): the read that follows lets Windows resolve it, as a
--- POSIX read crosses a mount.
-symlinkTargetAt :: EvalState -> Text -> IO (Maybe Text)
-symlinkTargetAt st = hostSymlinkTarget . SP.storeTextToFilePath (esStoreDir st)
+-- | The target of the link at a walked path for a walk to follow, read
+-- through the store mapping ('walkedOsPath'), or 'Nothing' where there
+-- is none to follow: nothing is there, or what is there is no link
+-- ('hostLink').  The lstat is upstream's @maybeLstat@ of the prefix, so
+-- one that fails otherwise fails the walk there, as upstream's walk
+-- fails ('statAt'), and so does a link the walk cannot follow
+-- ('followedLink').
+linkAt :: BS.ByteString -> EvalIO (Maybe BS.ByteString)
+linkAt walked = statWalked hostLink walked >>= maybe (pure Nothing) (followedLink walked)
 
--- | The target of the symlink at a host path, as 'symlinkTargetAt' reads
--- one once a path value is mapped to the host.
-hostSymlinkTarget :: FilePath -> IO (Maybe Text)
-hostSymlinkTarget fsPath = do
-  outcome <-
-    try
-      ( do
-          isLink <- Dir.pathIsSymbolicLink fsPath
-          if isLink then Just . T.pack <$> Dir.getSymbolicLinkTarget fsPath else pure Nothing
-      ) ::
-      IO (Either IOException (Maybe Text))
-  pure (mfilter (isJust . linkTarget hostPathRules) (fromRight Nothing outcome))
+-- | What a walk does with the link read at a path it has come to: a
+-- target is followed, and what is no link is passed over.  A link whose
+-- target the host holds in a form no bytes spell ('LinkUnspelled') is
+-- refused, naming the link: the walk cannot follow it and the host
+-- would, so passing over it would let the read that follows go where
+-- nothing was checked.
+followedLink :: BS.ByteString -> LinkRead -> EvalIO (Maybe BS.ByteString)
+followedLink walked = \case
+  NoLink -> pure Nothing
+  LinkTo target -> pure (Just target)
+  LinkUnspelled -> throwEvalError ("the target of the symlink '" <> bytesToTextLossy walked <> "' has no UTF-8 form")
+
+-- | An lstat of the host path a walked path names through the store
+-- mapping ('statAt', 'walkedOsPath').
+statWalked :: (OP.OsPath -> IO (Maybe a)) -> BS.ByteString -> EvalIO (Maybe a)
+statWalked stat walked = do
+  storeDir <- EvalIO (asks esStoreDir)
+  statAt (walkedOsPath storeDir) stat walked
+
+-- | An lstat of the host path a walked path names, by the lstat given
+-- ('hostLstat', 'hostLink'), which answers 'Nothing' where nothing is
+-- there; bytes that name no host path name nothing there either.  A
+-- failure of the lstat is raised in the words upstream's accessor gives
+-- it at that path ('prefixStatMessage'), naming the path by its UTF-8
+-- reading, U+FFFD where it has none.
+statAt :: (BS.ByteString -> IO (Maybe OP.OsPath)) -> (OP.OsPath -> IO (Maybe a)) -> BS.ByteString -> EvalIO (Maybe a)
+statAt hostPath stat walked =
+  EvalIO (liftIO (hostPath walked >>= maybe (pure (Right Nothing)) (try . stat)))
+    >>= either (throwEvalError . prefixStatMessage hostTraversal (bytesToTextLossy walked)) pure
+
+-- | Whether a link is at a walked path, as far as the host tells: one
+-- whose lstat fails is not known to be a link.
+linkIsAt :: SP.StoreDir -> BS.ByteString -> IO Bool
+linkIsAt storeDir walked = isLink <$> readableLink storeDir walked
+  where
+    isLink found = found `notElem` [Nothing, Just NoLink]
+
+-- | 'hostLink' of a walked path through the store mapping, as far as
+-- the host can be asked: a failed lstat tells of nothing there.
+readableLink :: SP.StoreDir -> BS.ByteString -> IO (Maybe LinkRead)
+readableLink storeDir walked = walkedOsPath storeDir walked >>= maybe (pure Nothing) (fmap (fromRight Nothing) . tryIO . hostLink)
+  where
+    tryIO :: IO a -> IO (Either IOException a)
+    tryIO = try
+
+-- | Whether an entry is at a host path and whether it is a link, by an
+-- lstat, upstream's @maybeLstat@ (posix-source-accessor.cc, and
+-- @maybeFstatat@ in file-system-at.cc, at 2.36.0): 'Nothing' when
+-- nothing is there ('absentPath'), and any other failure raised, as
+-- upstream raises it.  'OsDir.pathIsSymbolicLink' is the lstat the
+-- directory package exposes, and it raises for a missing path.
+hostLstat :: OP.OsPath -> IO (Maybe Bool)
+hostLstat path =
+  try (OsDir.pathIsSymbolicLink path) >>= \case
+    Right isLink -> pure (Just isLink)
+    Left err
+      | absentPath err -> pure Nothing
+      | otherwise -> throwIO err
+
+-- | 'hostLstat' with the link read where there is one: what a walk
+-- finds at a host path ('LinkRead'), or 'Nothing' when nothing is
+-- there.  The target is the bytes the link holds, never the locale's
+-- reading of them ('hostPathBytes', 'readTarget').  On Windows the
+-- directory package's lstat counts every reparse point a link, and its
+-- read of the target refuses one that is neither a symbolic link nor a
+-- junction ('otherReparsePoint'): that is no link, and the read that
+-- follows lets Windows resolve it, as it does a volume mount point
+-- ('readTarget') and as a POSIX read crosses a mount.
+hostLink :: OP.OsPath -> IO (Maybe LinkRead)
+hostLink path =
+  hostLstat path >>= \case
+    Nothing -> pure Nothing
+    Just False -> pure (Just NoLink)
+    Just True -> Just <$> (readTarget hostPathRules . hostPathBytes <$> OsDir.getSymbolicLinkTarget path) `catch` otherKind
+  where
+    otherKind err
+      | otherReparsePoint err = pure NoLink
+      | otherwise = throwIO err
+
+-- | Whether a read of a link's target failed because the reparse point
+-- there is of another kind than a link.  The directory package's
+-- Windows @readSymbolicLink@ raises that itself once the reparse data
+-- is read, as an 'InappropriateType' error with no system error behind
+-- it (System.Directory.Internal.Windows at 1.3.10.0), where a failed
+-- system call's error carries its errno.  No POSIX read of a link
+-- fails so.
+otherReparsePoint :: IOException -> Bool
+otherReparsePoint err = ioe_type err == InappropriateType && isNothing (ioe_errno err)
+
+-- | The host path a walked path's bytes name, or 'Nothing' when they
+-- name none (on Windows, bytes with no UTF-8 reading).  Bytes text
+-- spells go through the store mapping as a path value does
+-- ('SP.storeTextToFilePath').  Any others are mapped as far as text
+-- spells them, and the components below, the first with no UTF-8
+-- reading and all after it, are the bytes they are
+-- ('hostPathFromBytes'), so the file system is handed the bytes the walk
+-- came to.
+walkedOsPath :: SP.StoreDir -> BS.ByteString -> IO (Maybe OP.OsPath)
+walkedOsPath storeDir walked = case TE.decodeUtf8' walked of
+  Right spelled -> Just <$> OP.encodeFS (SP.storeTextToFilePath storeDir spelled)
+  Left _ -> do
+    above <- OP.encodeFS (SP.storeTextToFilePath storeDir (bytesToTextLossy (joinUnder hostPathRules spelledAbove)))
+    pure ((above OP.</>) <$> hostPathFromBytes (BS.intercalate "/" below))
+  where
+    (spelledAbove, below) = span (isRight . TE.decodeUtf8') (bytesComponents walked)
+
+-- | 'walkedOsPath' as the 'FilePath' the readers open.
+walkedFilePath :: SP.StoreDir -> BS.ByteString -> IO (Maybe FilePath)
+walkedFilePath storeDir walked = case TE.decodeUtf8' walked of
+  Right spelled -> pure (Just (SP.storeTextToFilePath storeDir spelled))
+  Left _ -> walkedOsPath storeDir walked >>= traverse OP.decodeFS
+
+-- | The file a walked path names in the store this evaluation was
+-- given ('walkedFilePath'), for a reader to open.  Bytes that name no
+-- host path name nothing that exists, in the words an absent path gets.
+walkedSource :: BS.ByteString -> EvalIO FilePath
+walkedSource walked = do
+  storeDir <- EvalIO (asks esStoreDir)
+  wrapIO (walkedFilePath storeDir walked) >>= maybe (throwEvalError ("path '" <> bytesToTextLossy walked <> "' does not exist")) pure
+
+-- | Whether the host's test holds of the file a walked path names
+-- ('walkedFilePath'), which it does of none where the bytes name no
+-- host path.
+walkedHolds :: (FilePath -> IO Bool) -> BS.ByteString -> EvalIO Bool
+walkedHolds test walked = do
+  storeDir <- EvalIO (asks esStoreDir)
+  wrapIO (walkedFilePath storeDir walked >>= maybe (pure False) test)
 
 -- | Where a recorded fetch is kept: one file per key, under this user's
 -- cache directory, named by the key's own hash. Outside the store on
@@ -2021,7 +2173,7 @@ rejectSource err = throwEvalError $ case err of
 resolveImportTarget :: FilePath -> Text -> EvalIO (FilePath, FilePath)
 resolveImportTarget baseDir givenPath = do
   accessPath givenPath
-  rawPath <- if isAbsolutePath givenPath then readerText ResolveFull givenPath else pure givenPath
+  rawPath <- if isAbsolutePath givenPath then bytesToTextLossy <$> walkedPath ResolveFull givenPath else pure givenPath
   (target, ioTarget) <- locate rawPath
   accessPath (T.pack target)
   pure (target, ioTarget)
@@ -2060,11 +2212,10 @@ readImportTarget (target, ioTarget) = sourceIO ReadFile (canonPathValue (T.pack 
 listingOf :: ((FilePath -> Bool) -> FilePath -> IO [(FilePath, Maybe Text)]) -> Text -> EvalIO [(Text, Maybe Text)]
 listingOf entries path = do
   accessPath path
-  walked <- readerText ResolveFull path
-  dir <- evalStoreTextPath walked
-  sourceIOWith StatPath (resolvedForMessage walked dir) (statSource dir)
+  walked <- walkedPath ResolveFull path
+  sourceWalked StatPath walked statSource
   shown <- allowedEntry path
-  sourceIOWith ReadDirectory (resolvedForMessage walked dir) (map (first T.pack) <$> entries shown dir)
+  sourceWalked ReadDirectory walked (fmap (map (first T.pack)) . entries shown)
 
 -- | Convert IO exceptions to eval errors.
 -- Guards against double-wrapping: if the exception is already a
@@ -2095,29 +2246,43 @@ exceptionText err = case fromException err of
 -- is no failed access but a refusal in its own words, such as the walk's
 -- of an entry a NAR cannot hold, so it reaches 'wrapIO' as it was raised.
 sourceIO :: SourceAccess -> Text -> IO a -> EvalIO a
-sourceIO access path = sourceIOWith access (pure path)
+sourceIO access = sourceIOReached Walked access . TE.encodeUtf8
 
--- | 'sourceIO' with the path to name computed once the access has failed,
--- so a successful read pays nothing for it.
-sourceIOWith :: SourceAccess -> IO Text -> IO a -> EvalIO a
-sourceIOWith = sourceIOReached Walked
+-- | 'wrapIO' for an access to the file a reader's walk came to
+-- ('walkedPath', 'walkedSource'): a failure is the access's own, in
+-- upstream's words for it ('sourceErrorMessage'), naming the path by
+-- its UTF-8 reading, U+FFFD where it has none.  No directory on the way
+-- is looked for behind a failure: the walk has asked about every prefix
+-- of the path and failed where one could not be asked ('linkAt').
+sourceWalked :: SourceAccess -> BS.ByteString -> (FilePath -> IO a) -> EvalIO a
+sourceWalked access walked action = do
+  file <- walkedSource walked
+  wrapIO (action file `catch` reworded)
+  where
+    reworded :: IOException -> IO b
+    reworded err
+      | isUserError err = throwIO err
+      | otherwise = throwIO (NixEvalError ErrorUncatchable (untracedFailure (sourceErrorMessage access (bytesToTextLossy walked) err)))
 
--- | 'sourceIOWith' for a path reached as the 'Reach' says.  A failure for
--- want of permission is first traced to a directory on the way that
--- cannot be searched ('unsearchedPrefix'), where upstream's access stops
--- before it reaches the path ('unsearchedMessage').  The search runs only
--- once the failure is caught, so a successful read pays nothing for it.
-sourceIOReached :: Reach -> SourceAccess -> IO Text -> IO a -> EvalIO a
-sourceIOReached reach access shownPath action = do
+-- | 'sourceIO' for a path, as its bytes, reached as the 'Reach' says,
+-- by an access no walk of the whole path has gone before: a tree's
+-- root, whose own lstat is the copy's, and a path read in place.  A
+-- failure for want of permission is first traced to a directory on the
+-- way that cannot be searched ('unsearchedPrefix'), where upstream's
+-- access stops before it reaches the path ('unsearchedMessage').  The
+-- search runs only once the failure is caught, so a successful read pays
+-- nothing for it.
+sourceIOReached :: Reach -> SourceAccess -> BS.ByteString -> IO a -> EvalIO a
+sourceIOReached reach access reached action = do
   storeDir <- EvalIO (asks esStoreDir)
   wrapIO (action `catch` reworded storeDir)
   where
+    shown = bytesToTextLossy reached
     reworded :: SP.StoreDir -> IOException -> IO b
     reworded storeDir err
       | isUserError err = throwIO err
       | otherwise = do
-          shown <- shownPath
-          stop <- if refusedSearch err then unsearchedPrefix reach storeDir shown else pure Nothing
+          stop <- if refusedSearch err then unsearchedPrefix reach storeDir reached else pure Nothing
           let message = maybe (sourceErrorMessage access shown err) (uncurry (unsearchedMessage hostTraversal reach shown)) stop
           throwIO (NixEvalError ErrorUncatchable (untracedFailure message))
 
@@ -2125,40 +2290,33 @@ sourceIOReached reach access shownPath action = do
 -- search: the first prefix of the path whose lstat is refused
 -- ('refusedSearch'), the directory above it the first that cannot be
 -- searched, with that refusal, or 'Nothing' when no prefix is refused and
--- the access failed on the path itself.  A walked path is first resolved
--- as far as it resolves ('resolvedForMessage'), as upstream's walk follows
--- each link it meets; a path reached in place is taken as it is given.
+-- the access failed on the path itself.  A walked path is one with its
+-- links followed as far as they can be read ('walkPath'), as upstream's
+-- walk follows each link it meets, which leaves a reader's path, walked
+-- already, as it is; a path reached in place is taken as it is given.
 -- Every prefix is lstat'ed where the evaluation reads it, the store's
 -- through the store it was given, as upstream's walk lstats each through
 -- the host's root accessor (@rootFS@ in eval.cc); a prefix that is not
 -- there, the host's @\/nix@ above a store kept elsewhere, is passed over,
 -- as the union then asks the store's accessor.
-unsearchedPrefix :: Reach -> SP.StoreDir -> Text -> IO (Maybe (Text, IOException))
-unsearchedPrefix reach storeDir shown = do
+unsearchedPrefix :: Reach -> SP.StoreDir -> BS.ByteString -> IO (Maybe (Text, IOException))
+unsearchedPrefix reach storeDir reached = do
   walked <- case reach of
-    Walked -> resolvedForMessage shown (SP.storeTextToFilePath storeDir shown)
-    InPlace -> pure shown
-  firstRefused (map joinComponents (drop 1 (inits (pathComponents walked))))
+    Walked -> fromRight reached <$> walkPath hostPathRules ResolveFull neverRefused (fmap (>>= followable) . readableLink storeDir) reached
+    InPlace -> pure reached
+  firstRefused (map (joinUnder hostPathRules) (drop 1 (inits (bytesComponents walked))))
   where
     firstRefused [] = pure Nothing
     firstRefused (prefix : rest) =
-      try (statSource (SP.storeTextToFilePath storeDir prefix)) >>= \case
-        Left err | refusedSearch err -> pure (Just (prefix, err))
+      try (walkedFilePath storeDir prefix >>= traverse_ statSource) >>= \case
+        Left err | refusedSearch err -> pure (Just (bytesToTextLossy prefix, err))
         _ -> firstRefused rest
-
--- | A path with its symlinks resolved, as upstream names one it reached
--- through realisePath (readFile, hashFile and readDir resolve fully),
--- given the value and the native path it opens.  A path the resolution
--- itself cannot walk keeps the spelling given.
-resolvedForMessage :: Text -> FilePath -> IO Text
-resolvedForMessage path native
-  | SP.isCanonicalStoreText path = pure (canonPath path)
-  | otherwise =
-      (canonPathValue . T.pack <$> Dir.canonicalizePath native)
-        `catch` \(_ :: IOException) -> pure path
+    followable = \case
+      LinkTo target -> Just target
+      _ -> Nothing
 
 -- | An lstat that raises for an absent path: 'Dir.pathIsSymbolicLink' is
--- the portable lstat, as 'lstatExists' says.
+-- the lstat the directory package exposes.
 statSource :: FilePath -> IO ()
 statSource = void . Dir.pathIsSymbolicLink
 
@@ -2250,8 +2408,8 @@ allowedEntry dir = do
   if pathsRestricted (esPolicy st)
     then do
       allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
-      parent <- either absurd id <$> walkLinks ResolveFull (\_ _ -> Right ()) st (locatedPath st dir)
-      pure (\name -> isAllowedPath allowed (parent <> "/" <> T.pack name))
+      parent <- walkedPath ResolveFull dir
+      pure (\name -> isAllowedPrefix allowed (bytesComponents parent ++ [TE.encodeUtf8 (T.pack name)]))
     else pure (const True)
 
 -- | A store derivation the store holds, as @import@ and @scopedImport@
@@ -2455,8 +2613,9 @@ copySource reach origin srcPath name pin = do
     -- upstream's copyPathToStore and addPath store path.resolveSymlinks()
     -- under path.baseName(); the walk checks the policy on the way.
     CheckedSource -> do
-      resolvedText <- resolveSymlinks srcPath
-      (,) resolvedText <$> evalStoreTextPath resolvedText
+      accessPath srcPath
+      walked <- walkedPath ResolveFull srcPath
+      (,) (bytesToTextLossy walked) <$> walkedSource walked
     HostSource -> pure (srcPath, T.unpack srcPath)
   caseHack <- readCaseHack shown
   (entry, _) <- serialiseSource reach shown caseHack source

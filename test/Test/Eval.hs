@@ -60,6 +60,7 @@ module Test.Eval
     testBlackholeRecoveryIO,
     testPathFilterIO,
     testInterpolatedSymlinkIO,
+    testReaderLinkWalkIO,
     testSourceErrorMessage,
     testSourceReadErrorsIO,
     testReadDirEntryTypesIO,
@@ -154,7 +155,7 @@ import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, evaluate, finally, try)
-import Control.Monad (filterM, foldM, forM, forM_, replicateM, replicateM_, void, when, zipWithM)
+import Control.Monad (filterM, foldM, forM, forM_, replicateM, replicateM_, unless, void, when, zipWithM)
 import DaemonLink (isolatedStoreEnvironment)
 import Data.Bits (shiftL, shiftR, (.|.))
 import qualified Data.ByteString as BS
@@ -181,7 +182,7 @@ import qualified Data.Time.Clock as Clock
 import Data.Void (absurd)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
-import Foreign.C.Error (Errno (..), eACCES, eISDIR, eLOOP, eNOENT, eNOTDIR)
+import Foreign.C.Error (Errno (..), eACCES, eISDIR, eLOOP, eNAMETOOLONG, eNOENT, eNOTDIR)
 import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
@@ -217,16 +218,16 @@ import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (.
 import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, resolveSearchPathRoots, runEvalIO, runEvalIOTraced, sourceCopies)
 import Nix.Eval.Operator (evalUpdate)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
-import Nix.Eval.Policy (ImportFromDerivation (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
+import Nix.Eval.Policy (ImportFromDerivation (..), LinkRead (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, findFileRefusalMessage, planRealisation, referenceClosure)
-import Nix.Eval.SourceError (Reach (..), SourceAccess (..), Traversal (..), hostTraversal, openingFileMessage, sourceErrorMessage, unsearchedMessage)
+import Nix.Eval.SourceError (Reach (..), SourceAccess (..), Traversal (..), absentPath, hostTraversal, openingFileMessage, prefixStatMessage, sourceErrorMessage, unsearchedMessage)
 import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
-import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), addErrorTrace, attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
+import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), addErrorTrace, attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
 import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
@@ -5733,6 +5734,175 @@ testInterpolatedSymlinkBody = do
   Dir.removePathForcibly dir
   pure results
 
+-- | A reader follows the links of the path it is given itself, as
+-- upstream's resolveSymlinks does before a read (source-accessor.cc): a
+-- loop is refused in upstream's words by a query that answers a Boolean
+-- too, and a chain is followed past the number of links a host follows
+-- in one path (32 on macOS, 40 on Linux, 63 on Windows), up to
+-- upstream's bound of 1024, by each reader on both sides of it.  Each is
+-- compared with nix-instantiate 2.36.0.  A link whose target has no
+-- UTF-8 reading is followed like any other, its target the bytes the
+-- link holds ('byteTargetLinks', 'unspelledTargetLink'): a .. after it
+-- leaves the directory it led to, and a loop through it is the walk's
+-- own.
+--
+-- The store is the platform's, where a host that is handed the path
+-- follows its links itself.  The rows a host answers alike are kept
+-- apart ('boundaryCases'): they are the other side of a bound or of a
+-- rule, and say that it does not reach further than it should.
+testReaderLinkWalkIO :: IO [Bool]
+testReaderLinkWalkIO = do
+  putStrLn "eval/reader-link-walk-io"
+  canLink <- symlinksAvailable
+  if not canLink
+    then do
+      putStrLn "  SKIP  needs symlink privilege"
+      pure []
+    else testReaderLinkWalkBody
+
+testReaderLinkWalkBody :: IO [Bool]
+testReaderLinkWalkBody = do
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  elsewhere <- evalNixIOStoreDir
+  let dir = tmpBase </> "nova-nix-test-reader-link-walk"
+      chainLength = 70 :: Int
+      -- Upstream's bound on the links followed in one path.
+      bound = 1024 :: Int
+      link :: Int -> FilePath
+      link n = dir </> ("chain" <> show n)
+      chain = link chainLength
+      -- chain0 is a link too, so chainN goes through N + 1 of them.
+      within = link (bound - 1)
+      past = link bound
+      loop = dir </> "loop"
+      value = canonPathValue . T.pack
+      loops path = "infinite symlink recursion in path '" <> value path <> "'"
+      entry root name = "builtins.findFile [ { prefix = \"s\"; path = " <> nixQuotedPath root <> "; } ] \"s/" <> name <> "\""
+      hashed = "builtins.hashFile \"sha256\" "
+      hash = Right (mkStr (Hash.bytesToHexText (sha256Digest "hi\n")))
+      found = Right (VPath (value (dir </> "real" </> "f")))
+      cases =
+        [ ("pathExists of a path that must be a directory refuses a loop", "builtins.pathExists (" <> nixQuotedPath loop <> " + \"/\")", Left (loops loop)),
+          ("pathExists below a loop refuses it", "builtins.pathExists " <> nixQuotedPath (loop </> "x"), Left (loops (loop </> "x"))),
+          ("pathExists finds a file below a chain longer than a host follows", "builtins.pathExists " <> nixQuotedPath (chain </> "f"), Right (VBool True)),
+          ("pathExists finds the directory such a chain leads to", "builtins.pathExists (" <> nixQuotedPath chain <> " + \"/\")", Right (VBool True)),
+          ("readFile reads below such a chain", "builtins.readFile " <> nixQuotedPath (chain </> "f"), Right (mkStr "hi\n")),
+          ("readDir lists the directory such a chain leads to", "(builtins.readDir " <> nixQuotedPath chain <> ").f", Right (mkStr "regular")),
+          ("hashFile hashes a file below such a chain", hashed <> nixQuotedPath (chain </> "f"), hash),
+          ("readFile reads below a chain of 1024 links", "builtins.readFile " <> nixQuotedPath (within </> "f"), Right (mkStr "hi\n")),
+          ("pathExists finds a file below a chain of 1024 links", "builtins.pathExists " <> nixQuotedPath (within </> "f"), Right (VBool True)),
+          ("pathExists refuses a chain of 1025 links", "builtins.pathExists " <> nixQuotedPath (past </> "f"), Left (loops (past </> "f"))),
+          ("readDir lists the directory a chain of 1024 links leads to", "(builtins.readDir " <> nixQuotedPath within <> ").f", Right (mkStr "regular")),
+          ("hashFile hashes a file below a chain of 1024 links", hashed <> nixQuotedPath (within </> "f"), hash),
+          ("a search path entry that is a loop fails the lookup", entry loop "x", Left (loops loop)),
+          ("a search path entry that is such a chain finds what is below it", entry chain "f", found),
+          ("a search path entry that is a chain of 1024 links finds what is below it", entry within "f", found),
+          ("a search path entry that is a chain of 1025 links fails the lookup", entry past "f", Left (loops past))
+        ]
+      boundaryCases =
+        [ ("pathExists of a loop finds the link", "builtins.pathExists " <> nixQuotedPath loop, Right (VBool True)),
+          ("readFile refuses a chain of 1025 links", "builtins.readFile " <> nixQuotedPath (past </> "f"), Left (loops (past </> "f"))),
+          ("readDir refuses a chain of 1025 links", "builtins.readDir " <> nixQuotedPath past, Left (loops past)),
+          ("hashFile refuses a chain of 1025 links", hashed <> nixQuotedPath (past </> "f"), Left (loops (past </> "f")))
+        ]
+      byteTargetCases =
+        [ ("readFile follows a link whose target has no UTF-8 reading and comes back out of it", "builtins.readFile " <> nixQuotedPath (dir </> "byteback"), Right (mkStr "hi\n")),
+          ("pathExists below a loop through such a target refuses it", "builtins.pathExists " <> nixQuotedPath (dir </> "byteloop" </> "x"), Left (loops (dir </> "byteloop" </> "x")))
+        ]
+      byteTargetBoundaryCases =
+        [ ("readFile of a link to a missing target with no UTF-8 reading names the target", "builtins.readFile " <> nixQuotedPath (dir </> "bytedangling"), Left ("path '" <> value (dir </> "caf") <> "\xFFFD.txt' does not exist")),
+          ("readDir of such a link names the target", "builtins.readDir " <> nixQuotedPath (dir </> "bytedangling"), Left ("path '" <> value (dir </> "caf") <> "\xFFFD.txt' does not exist")),
+          ("readFile below a loop through such a target refuses it", "builtins.readFile " <> nixQuotedPath (dir </> "byteloop" </> "x"), Left (loops (dir </> "byteloop" </> "x")))
+        ]
+      -- The walk in the IO layer over bytes no text spells.  It needs a
+      -- directory whose name has no UTF-8 reading to lead to, which
+      -- only some hosts can hold: Windows names are text, and APFS
+      -- refuses the name, so of the hosts the suite runs on these run
+      -- on Linux alone.  The same walk over such names is held on every
+      -- host by the pure tests of 'walkPath'.
+      unspelledCases =
+        [ ("readFile reads below a link whose target has no UTF-8 reading", "builtins.readFile " <> nixQuotedPath (dir </> "bytelink" </> "f"), Right (mkStr "hi\n")),
+          ("pathExists finds the directory such a link leads to", "builtins.pathExists (" <> nixQuotedPath (dir </> "bytelink") <> " + \"/\")", Right (VBool True))
+        ]
+      rows run =
+        [ runTestM name (assertEqual name expected <$> evalNixIOStore platformStoreDir dir source)
+        | (name, source, expected) <- run
+        ]
+      -- What an expression gives under restricted evaluation in a session
+      -- started with one search path root, its roots resolved as the CLI
+      -- resolves them as it starts.
+      restrictedRoot root source = do
+        searchPaths <- parseNixPath (TE.encodeUtf8 ("s=" <> T.pack root))
+        st <- newEvalStateWith testLogger restrictedPolicy searchPaths (testSessionStore elsewhere) elsewhere dir
+        started <- runEvalIO st resolveSearchPathRoots
+        either (pure . Left) (const (evalNixIOIn st dir source)) started
+      rooted label root source expected = runTestM label (assertEqual label expected <$> restrictedRoot root source)
+      notFound = "file 's/f' was not found in the Nix search path (add it using $NIX_PATH or -I)"
+      -- A root is allowed under the spelling its links resolve to, by the
+      -- readers' own walk, so a chain is a root as far as a reader
+      -- follows one.  A root with no such spelling is looked for as
+      -- upstream looks: one more link than the bound leads nowhere the
+      -- policy allows, so the root is not there and the session starts.
+      rootCases =
+        [ rooted "a restricted root that is a chain of 1024 links reads what is below it" within "builtins.readFile <s/f>" (Right (mkStr "hi\n")),
+          rooted "a restricted root that is a chain of 1025 links does not fail the start" past "1 + 1" (Right (VInt 2)),
+          rooted "a restricted root that is a chain of 1025 links is not there" past "builtins.readFile <s/f>" (Left notFound)
+        ]
+      -- A chain a host follows too, and a link to itself, which goes
+      -- round inside what is allowed and is refused as a loop.
+      rootBoundaryCases =
+        [ rooted "a restricted root that is a chain longer than a host follows reads what is below it" chain "builtins.readFile <s/f>" (Right (mkStr "hi\n")),
+          rooted "a restricted root that is a link to itself fails the start as a loop" loop "1 + 1" (Left (loops loop))
+        ]
+  forceRemoveIfExists dir
+  createDirectoryIfMissing True (dir </> "real")
+  BS.writeFile (dir </> "real" </> "f") "hi\n"
+  Dir.createDirectoryLink "real" (link 0)
+  forM_ [1 .. bound] $ \n -> Dir.createDirectoryLink ("chain" <> show (n - 1)) (link n)
+  Dir.createFileLink "loop" loop
+  byteTargets <- byteTargetLinks dir
+  unspelled <- unspelledTargetLink dir "bytelink"
+  let run =
+        cases
+          <> boundaryCases
+          <> (if byteTargets then byteTargetCases <> byteTargetBoundaryCases else [])
+          <> (if unspelled then unspelledCases else [])
+  results <- sequence (rows run <> rootCases <> rootBoundaryCases)
+  forceRemoveIfExists dir
+  pure results
+
+-- | In the directory, links whose targets have no UTF-8 reading: one to
+-- a file that is not there, one to a directory below @real@ that is not
+-- there with a link beside it that goes through it and back up to
+-- @real/f@, and one that goes round through itself.  A link holds any
+-- bytes on a POSIX host, whatever names its file system takes, so these
+-- run there; 'False' on Windows, whose targets are text.
+byteTargetLinks :: FilePath -> IO Bool
+byteTargetLinks dir = do
+  parent <- OP.encodeFS dir
+  let links :: [(String, BS.ByteString)]
+      links = [("bytedangling", "caf\233.txt"), ("bytedir", "real/caf\233"), ("byteback", "bytedir/../f"), ("byteloop", "byteloop/caf\233")]
+  case traverse (\(name, target) -> (,) (parent OP.</> asciiPath name) <$> hostPathFromBytes target) links of
+    Nothing -> False <$ putStrLn "  SKIP  link targets with no UTF-8 reading: this host's targets are text"
+    Just made -> True <$ forM_ made (\(link, target) -> OsDir.createFileLink target link)
+
+-- | In the directory, a link of the name given to a directory beside it
+-- whose name has no UTF-8 reading, holding a file @f@, or 'False' where
+-- no such directory can be: Windows names are text, and a file system
+-- may refuse the name (APFS does).
+unspelledTargetLink :: FilePath -> FilePath -> IO Bool
+unspelledTargetLink dir name = case hostPathFromBytes (BS.pack [0x74, 0xFF]) of
+  Nothing -> False <$ putStrLn "  SKIP  a link target with no UTF-8 reading: this host's names are text"
+  Just target -> do
+    parent <- OP.encodeFS dir
+    link <- OP.encodeFS (dir </> name)
+    made <- try (OsDir.createDirectory (parent OP.</> target)) :: IO (Either IOException ())
+    case made of
+      Left _ -> False <$ putStrLn "  SKIP  a link target with no UTF-8 reading: this file system refuses the name"
+      Right () -> do
+        OsDir.copyFile (parent OP.</> asciiPath "real" OP.</> asciiPath "f") (parent OP.</> target OP.</> asciiPath "f")
+        True <$ OsDir.createDirectoryLink target link
+
 -- | A failed source-path access reworded as upstream's
 -- PosixDirectorySourceAccessor words it (2.36.0), from IOExceptions shaped
 -- as GHC raises them.
@@ -5746,12 +5916,15 @@ testSourceErrorMessage = do
       denied = errnoFailure PermissionDenied eACCES "Permission denied"
       isDirectory = errnoFailure InappropriateType eISDIR "Is a directory"
       loop = errnoFailure OtherError eLOOP "Too many levels of symbolic links"
+      tooLong = errnoFailure InvalidArgument eNAMETOOLONG "File name too long"
       -- GHC's openFile refuses a directory itself, with no errno.
       ghcDirectory = IOError Nothing InappropriateType "openFile" "is a directory" Nothing (Just "/d/dir")
       stops label traversal reach path expected =
         runTest label (assertEqual label expected (unsearchedMessage traversal reach path "/d/x" denied))
       says label access path err expected =
         runTest label (assertEqual label expected (sourceErrorMessage access path err))
+      statFails label traversal err expected =
+        runTest label (assertEqual label expected (prefixStatMessage traversal "/d/x" err))
   sequence
     [ says "a stat of an absent path" StatPath "/d/nope" absent "path '/d/nope' does not exist",
       says "a stat through a file is absent too" StatPath "/d/file/x" notDirectory "path '/d/file/x' does not exist",
@@ -5784,6 +5957,14 @@ testSourceErrorMessage = do
             openingFileMessage "/d/file/x" notDirectory,
             openingFileMessage "/d/loop/x" loop
           ],
+      -- The lstat of a prefix a walk has come to, /d/x, which fails
+      -- the walk there unless the prefix is only absent.
+      statFails "a walk's lstat refused for want of search is the open of the directory above" SearchOpen denied "opening directory '/d': Permission denied",
+      statFails "a walk's lstat refused under O_PATH is the stat of the prefix" PathOpen denied "getting status of \"/d/x\": Permission denied",
+      statFails "a walk's lstat that fails otherwise is the stat of the prefix" SearchOpen tooLong "getting status of \"/d/x\": File name too long",
+      statFails "a walk's lstat that fails otherwise is the stat of the prefix under O_PATH too" PathOpen tooLong "getting status of \"/d/x\": File name too long",
+      runTest "an lstat finds nothing at an absent path and at one through a file, and fails at any other failure" $
+        assertEqual "absent" [True, True, False, False] (map absentPath [absent, notDirectory, denied, tooLong]),
       -- An access stopped by a directory that cannot be searched, /d/x
       -- the first prefix of the path whose lstat is refused.
       stops "a walk stops opening the directory it cannot search" SearchOpen Walked "/d/x/y" "opening directory '/d': Permission denied",
@@ -5825,12 +6006,20 @@ testSourceReadErrorsBody = do
   BS.writeFile (chainUnder "deep" 63 </> "f") "f"
   createDirectoryIfMissing True (chainUnder "shallow" 62)
   BS.writeFile (chainUnder "shallow" 62 </> "f") "f"
+  -- Whether the volume gives a directory under a name written in
+  -- another case, as APFS and NTFS do by default.
+  foldsCase <- Dir.doesDirectoryExist (dir </> "REAL")
+  unless foldsCase $ putStrLn "  SKIP  the case a path is written in: this volume does not fold case"
   let resolved = T.pack dir
       given = T.pack dir
       at name = "/. + " <> nixQuotedPath (dir </> name)
       fails label source expected = runTestM label (assertEvalErrorIO dir label source expected)
+      -- A name longer than a file system takes, whose lstat fails
+      -- otherwise than as an absent name's does.
+      long = replicate 300 'x'
+      tooLong = "getting status of \"" <> resolved <> "/" <> T.pack long <> "\": File name too long"
   results <-
-    sequence
+    sequence $
       [ fails "readFile of an absent file" ("builtins.readFile (" <> at "nope" <> ")") ("path '" <> resolved <> "/nope' does not exist"),
         fails "hashFile of an absent file" ("builtins.hashFile \"sha256\" (" <> at "nope" <> ")") ("path '" <> resolved <> "/nope' does not exist"),
         fails "readFile through a file" ("builtins.readFile (" <> at "file/x" <> ")") ("path '" <> resolved <> "/file/x' does not exist"),
@@ -5849,6 +6038,16 @@ testSourceReadErrorsBody = do
         fails "readDir through a link names the resolved path" ("builtins.readDir (" <> at "link/nope" <> ")") ("path '" <> resolved <> "/real/nope' does not exist"),
         fails "import through a link names the resolved path" ("import (" <> at "link/nope" <> ")") ("path '" <> resolved <> "/real/nope' does not exist"),
         fails "readFileType through a link refuses the link" ("builtins.readFileType (" <> at "link/nope" <> ")") ("path '" <> given <> "/link' is a symlink"),
+        -- A walk's lstat that fails otherwise than for an absent name
+        -- fails the read there, as upstream's walk fails, naming the
+        -- prefix it asked about (maybeFstatat in file-system-at.cc at
+        -- 2.36.0), where a host handed the whole path fails its own
+        -- access to the file, or answers that nothing is there.
+        fails "pathExists of a name too long is refused as the stat of the name" ("builtins.pathExists (" <> at long <> ")") tooLong,
+        fails "pathExists below a name too long is refused at the name" ("builtins.pathExists (" <> at (long </> "x") <> ")") tooLong,
+        fails "pathExists of a directory with a name too long is refused at the name" ("builtins.pathExists (toString (" <> at long <> ") + \"/\")") tooLong,
+        fails "readFile below a name too long is refused at the name" ("builtins.readFile (" <> at (long </> "x") <> ")") tooLong,
+        fails "readDir of a name too long is refused as the stat of the name" ("builtins.readDir (" <> at long <> ")") tooLong,
         -- The walk refuses an entry of a type a NAR cannot hold in
         -- upstream's words, as a refusal of its own rather than a failed
         -- read, whether the entry is below the source or is the source.
@@ -5866,6 +6065,16 @@ testSourceReadErrorsBody = do
             Right (VStr _ _) -> Pass
             other -> Fail ("expected the copy's store path, got: " <> T.pack (show other))
       ]
+        -- A failure names the path the walk reached in the spelling it was
+        -- written in: no reader asks the host how the volume spells it.
+        -- Only a volume that folds case tells the two spellings apart.
+        <> [ check
+           | foldsCase,
+             check <-
+               [ fails "readFile names a path in the case it was written in" ("builtins.readFile (" <> at "REAL/nope" <> ")") ("path '" <> resolved <> "/REAL/nope' does not exist"),
+                 fails "readDir names a path in the case it was written in" ("builtins.readDir (" <> at "REAL/nope" <> ")") ("path '" <> resolved <> "/REAL/nope' does not exist")
+               ]
+           ]
   Dir.removePathForcibly dir
   pure results
 
@@ -12601,9 +12810,11 @@ testInStoreCopyIO = do
   forceRemoveIfExists hostLinks
   pure results
 
--- | The walk of a path through its symlinks is pure over path-value
--- text, the host's rules reading only a link's target, so Windows-shaped
--- paths and targets are walked here on every host, over a table of links.
+-- | The walk of a path through its symlinks is pure over the path's
+-- bytes, the host's rules reading only a link's target, so Windows-shaped
+-- paths and targets are walked here on every host, over a table of
+-- links, and so are names and targets no text spells, which only some
+-- hosts' file systems hold.
 testWalkPathRules :: IO [Bool]
 testWalkPathRules = do
   putStrLn "eval/walk-path-rules"
@@ -12613,8 +12824,33 @@ testWalkPathRules = do
           Left WalkLoops -> Left "loops"
           Left (WalkRefused refusal) -> absurd refusal
       walks label rules links path expected =
-        runTest label (assertEqual label (Right expected) (walkOver rules links path :: Either Text Text))
-      store name = "/nix/store/" <> T.replicate 32 name
+        runTest label (assertEqual label (Right expected) (walkOver rules links path :: Either Text BS.ByteString))
+      store name = "/nix/store/" <> BS.concat (replicate 32 name)
+      -- A chain of links, each to the one before, the first to a name
+      -- that is no link.
+      chained :: Int -> [(BS.ByteString, BS.ByteString)]
+      chained count = [("/c/l" <> BS8.pack (show n), "l" <> BS8.pack (show (n - 1))) | n <- [1 .. count]]
+      allowed = allowPathIn "/a/b" noAllowedPaths
+      -- The walk under a check that refuses a prefix outside /a/b by
+      -- its bytes, with every prefix whose link was read, in order.
+      checkedWalk mode links =
+        walkPath PosixPaths mode outside (\prefix -> ([prefix], Map.lookup prefix (Map.fromList links)))
+      outside prefix prefixBytes
+        | Policy.isAllowedPrefix allowed prefix = Right ()
+        | otherwise = Left prefixBytes
+      checks label mode links path expected =
+        runTest label (assertEqual label expected (checkedWalk mode links path :: ([BS.ByteString], Either (WalkStop BS.ByteString) BS.ByteString)))
+      -- Two names that differ in one byte with no UTF-8 reading, so
+      -- text reads both as the same name, with U+FFFD for the byte.
+      nameOne, nameTwo :: BS.ByteString
+      nameOne = "caf\233"
+      nameTwo = "caf\234"
+      twoNames =
+        [ ("/fx/one", nameOne),
+          ("/fx/two", nameTwo),
+          ("/fx/" <> nameOne <> "/g", "/first"),
+          ("/fx/" <> nameTwo <> "/g", "/second")
+        ]
   sequence
     [ -- A rooted value whose first component is a drive, as
       -- /. + "C:\\..." spells one, qualified with the store's drive.
@@ -12632,7 +12868,7 @@ testWalkPathRules = do
       walks
         "a backslashed store-text target is followed from the root under Windows rules"
         WindowsPaths
-        [(store "a" <> "-tree/abslink", T.replace "/" "\\" (store "c" <> "-other"))]
+        [(store "a" <> "-tree/abslink", BS8.map (\c -> if c == '/' then '\\' else c) (store "c" <> "-other"))]
         (store "a" <> "-tree/abslink/f")
         (store "c" <> "-other/f"),
       walks
@@ -12645,14 +12881,85 @@ testWalkPathRules = do
       walks
         "a Windows host link into the store is followed on inside it"
         WindowsPaths
-        [("C:/Users/r/hl", "\\nix\\store\\" <> T.replicate 32 "d" <> "-src"), (store "d" <> "-src/abs", store "c" <> "-other")]
+        [("C:/Users/r/hl", "\\nix\\store\\" <> BS.concat (replicate 32 "d") <> "-src"), (store "d" <> "-src/abs", store "c" <> "-other")]
         "C:/Users/r/hl/abs"
         (store "c" <> "-other"),
       walks "a relative Windows target resumes in the link's directory" WindowsPaths [("C:/a/link", "..\\b")] "C:/a/link/f" "C:/b/f",
       walks "a drive-lettered Windows target restarts at that drive" WindowsPaths [("C:/a/link", "D:\\b")] "C:/a/link/f" "D:/b/f",
       walks "a Windows volume mount point is left in place" WindowsPaths [("C:/m", "Volume{0a1b2c3d-0000-0000-0000-000000000000}\\")] "C:/m/f" "C:/m/f",
       walks "on POSIX a backslash in a target is part of a name" PosixPaths [("/a/link", "b\\c")] "/a/link" "/a/b\\c",
-      runTest "a link to itself loops" (assertEqual "loops" (Left "loops") (walkOver PosixPaths [("/a", "/a")] "/a/f" :: Either Text Text)),
+      -- Windows resolves a rooted target that names no drive on the drive
+      -- of the link itself, which need not be the store's.
+      walks "a rooted Windows target with no drive stays on the link's drive" WindowsPaths [("D:/a/link", "\\dir\\file")] "D:/a/link/f" "D:/dir/file/f",
+      walks "a rooted Windows target with no drive, from a link in the store, names no drive" WindowsPaths [(store "a" <> "-tree/out", "\\dir")] (store "a" <> "-tree/out/f") "/dir/f",
+      walks "a link to a Windows drive root restarts at that drive" WindowsPaths [("C:/a/link", "D:\\")] "C:/a/link/f" "D:/f",
+      walks "a Windows drive root walks to itself" WindowsPaths [] "C:/" "C:/",
+      walks "a .. at a Windows drive root stays on the drive" WindowsPaths [("C:/a/link", "..\\..\\..\\b")] "C:/a/link/f" "C:/b/f",
+      -- A target is the bytes the link holds: one no text spells is
+      -- followed like any other, and a .. after it leaves the directory
+      -- it led to, not the link.
+      walks
+        "a target with no UTF-8 reading is followed, and .. comes back out of it"
+        PosixPaths
+        [("/fx/bad", "real/sub/caf\233"), ("/fx/via", "bad/../g")]
+        "/fx/via"
+        "/fx/real/sub/g",
+      walks "a target with no UTF-8 reading is the path walked to" PosixPaths [("/fx/bad", "caf\233.txt")] "/fx/bad" "/fx/caf\233.txt",
+      runTest "a link to itself loops" (assertEqual "loops" (Left "loops") (walkOver PosixPaths [("/a", "/a")] "/a/f" :: Either Text BS.ByteString)),
+      runTest "a loop through a target with no UTF-8 reading loops" (assertEqual "loops" (Left "loops") (walkOver PosixPaths [("/a", "a/caf\233")] "/a/f" :: Either Text BS.ByteString)),
+      -- Upstream's bound on the links followed in one path.
+      walks "a chain of 1024 links is followed" PosixPaths (chained 1024) "/c/l1024/f" "/c/l0/f",
+      runTest "a chain of 1025 links is refused" (assertEqual "loops" (Left "loops") (walkOver PosixPaths (chained 1025) "/c/l1025/f" :: Either Text BS.ByteString)),
+      -- An allowed path is text, so a component with no UTF-8 reading
+      -- matches none: a path through one is allowed where a prefix
+      -- before it is.
+      runTest "a path through a component with no UTF-8 reading is allowed where a prefix before it is" $
+        assertEqual
+          "allowed"
+          [True, False, True]
+          [ Policy.isAllowedPrefix allowed ["a", "b", "caf\233", "f"],
+            Policy.isAllowedPrefix allowed ["a", "caf\233"],
+            Policy.isAllowedPrefix allowed ["a"]
+          ],
+      -- Names no text spells are told apart by their bytes, as a file
+      -- system tells them, where their text is one name.
+      runTest "two names that differ in a byte with no UTF-8 reading have one reading as text" $
+        assertEqual "lossy" (bytesToTextLossy nameOne) (bytesToTextLossy nameTwo),
+      walks "a link whose target is the first of two such names is followed to that name" PosixPaths twoNames "/fx/one/g" "/first",
+      walks "a link whose target is the second is followed to the other" PosixPaths twoNames "/fx/two/g" "/second",
+      walks "a path through the first of two such names reads the link in that directory" PosixPaths twoNames ("/fx/" <> nameOne <> "/g") "/first",
+      walks "a path through the second reads the link in the other" PosixPaths twoNames ("/fx/" <> nameTwo <> "/g") "/second",
+      walks "under Windows rules two such targets are two names too" WindowsPaths [("C:/fx/one", nameOne), ("C:/fx/" <> nameOne <> "/g", "C:\\first"), ("C:/fx/" <> nameTwo <> "/g", "C:\\second")] "C:/fx/one/g" "C:/first",
+      runTest "an allowed path does not admit a name by the reading it shares with another" $
+        assertEqual
+          "allowed"
+          [False, False, True]
+          ( map
+              (Policy.isAllowedPrefix (allowPathIn ("/fx/" <> bytesToTextLossy nameOne) noAllowedPaths))
+              [["fx", nameOne], ["fx", nameTwo], ["fx", TE.encodeUtf8 (bytesToTextLossy nameOne)]]
+          ),
+      -- Under 'ResolveAncestors' the links above the last component are
+      -- followed and its own is left alone.
+      checks "ancestors are followed and the last component's link is left alone" ResolveAncestors [("/a/b/d", "/a/b/e"), ("/a/b/e/l", "/a/b/m")] "/a/b/d/l" (["/a", "/a/b", "/a/b/d", "/a", "/a/b", "/a/b/e"], Right "/a/b/e/l"),
+      checks "a full walk follows the last component's link too" ResolveFull [("/a/b/l", "x")] "/a/b/l" (["/a", "/a/b", "/a/b/l", "/a/b/x"], Right "/a/b/x"),
+      -- The check is asked about each prefix before its link is read,
+      -- so a prefix it refuses is never read, and a link's target is
+      -- checked where the walk comes to it.
+      checks "a walk is refused at the first prefix the check refuses, which is not read" ResolveFull [] "/a/x/f" (["/a"], Left (WalkRefused "/a/x")),
+      checks "a link's target is checked where the walk follows it" ResolveFull [("/a/b/out", "/etc")] "/a/b/out/f" (["/a", "/a/b", "/a/b/out"], Left (WalkRefused "/etc")),
+      checks "under ancestors the last component is checked in place and its target is not" ResolveAncestors [("/a/b/out", "/etc")] "/a/b/out" (["/a", "/a/b"], Right "/a/b/out"),
+      checks "a target with no UTF-8 reading is checked by its bytes" ResolveFull [("/a/b/out", "/a/" <> nameOne)] "/a/b/out" (["/a", "/a/b", "/a/b/out", "/a"], Left (WalkRefused ("/a/" <> nameOne))),
+      -- A link the host holds no bytes for is never no link.
+      runTest "a link's target the host holds no bytes for is a link the walk cannot follow, not no link" $
+        assertEqual
+          "read"
+          [LinkUnspelled, LinkUnspelled, LinkTo "..\\b", NoLink, LinkTo "b"]
+          [ Policy.readTarget WindowsPaths Nothing,
+            Policy.readTarget PosixPaths Nothing,
+            Policy.readTarget WindowsPaths (Just "..\\b"),
+            Policy.readTarget WindowsPaths (Just "Volume{0a1b2c3d-0000-0000-0000-000000000000}\\"),
+            Policy.readTarget PosixPaths (Just "b")
+          ],
       runTest "linkTarget reads a target by the host's rules" $
         assertEqual
           "targets"

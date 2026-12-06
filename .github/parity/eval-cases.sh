@@ -592,6 +592,68 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== how far a reader follows the links of its path =="
+# A reader resolves the links of its path itself before it reads
+# (SourceAccessor::resolveSymlinks, as realisePath and prim_pathExists in
+# primops.cc run it), so a query that answers a Boolean refuses a loop
+# too, and a chain is followed past the links a host follows in one path
+# (40 on Linux, 32 on macOS), up to upstream's bound of 1024: walk-0 is a
+# link too, so walk-1023 goes through 1024 and walk-1024 through one more.
+# A link's target is the bytes the link holds, so one no text spells is
+# followed like any other.
+ln -s walk-loop "$fixture/walk-loop"
+mkdir -p "$fixture/walk-end"
+printf 'hi\n' >"$fixture/walk-end/f"
+ln -s walk-end "$fixture/walk-0"
+for link in $(seq 1 1024); do
+  ln -s "walk-$((link - 1))" "$fixture/walk-$link"
+done
+ln -s "$(printf 'walk-end/caf\351')" "$fixture/walk-bytes"
+ln -s walk-bytes/../f "$fixture/walk-bytes-back"
+ln -s "$(printf 'walk-bytes-loop/caf\351')" "$fixture/walk-bytes-loop"
+refused "pathExists of a path that must be a directory, through a loop" 'builtins.pathExists (toString ./walk-loop + "/")'
+refused "pathExists below a loop" 'builtins.pathExists ./walk-loop/x'
+check "pathExists below a chain longer than a host follows" 'builtins.pathExists ./walk-70/f'
+check "pathExists of the directory such a chain leads to" 'builtins.pathExists (toString ./walk-70 + "/")'
+check "readFile below such a chain" 'builtins.readFile ./walk-70/f'
+check "readDir of the directory such a chain leads to" 'builtins.readDir ./walk-70'
+check "hashFile below such a chain" 'builtins.hashFile "sha256" ./walk-70/f'
+check "readFile below a chain of 1024 links" 'builtins.readFile ./walk-1023/f'
+check "pathExists below a chain of 1024 links" 'builtins.pathExists ./walk-1023/f'
+refused "pathExists below a chain of 1025 links" 'builtins.pathExists ./walk-1024/f'
+check "readDir of the directory a chain of 1024 links leads to" 'builtins.readDir ./walk-1023'
+check "hashFile below a chain of 1024 links" 'builtins.hashFile "sha256" ./walk-1023/f'
+check "readFile through a link whose target has no UTF-8 reading, and back out of it" 'builtins.readFile ./walk-bytes-back'
+refused "pathExists below a loop through such a target" 'builtins.pathExists ./walk-bytes-loop/x'
+# The other side of a rule above, which a host that follows the links
+# itself answers alike: a loop is an entry where it is not followed, and
+# one link past the bound is refused.
+check "pathExists of a loop" 'builtins.pathExists ./walk-loop'
+refused "readFile below a chain of 1025 links" 'builtins.readFile ./walk-1024/f'
+refused "readDir of a chain of 1025 links" 'builtins.readDir ./walk-1024'
+refused "hashFile below a chain of 1025 links" 'builtins.hashFile "sha256" ./walk-1024/f'
+# At 2.34.9 a search path entry's root is resolved as a reader's path is
+# (resolveLookupPathPath in eval.cc); 2.24.14 hands the host the entry.
+# From 2.34.9 too the lstat of a prefix that fails otherwise than for an
+# absent name is the stat of that name in its directory, the path quoted
+# as maybeFstatat quotes it (file-system-at.cc), where 2.24.14 quotes it
+# another way.  No release between the two was run, so these are held to
+# 2.34.9 and later.
+if upstreamAtLeast 2.34.9; then
+  refused "a search path entry that is a loop" 'builtins.findFile [ { prefix = "s"; path = toString ./walk-loop; } ] "s/x"'
+  check "a search path entry that is such a chain" 'builtins.findFile [ { prefix = "s"; path = toString ./walk-70; } ] "s/f"'
+  check "a search path entry that is a chain of 1024 links" 'builtins.findFile [ { prefix = "s"; path = toString ./walk-1023; } ] "s/f"'
+  refused "a search path entry that is a chain of 1025 links" 'builtins.findFile [ { prefix = "s"; path = toString ./walk-1024; } ] "s/f"'
+  # A name longer than a file system takes: the walk fails at the name,
+  # where a host handed the whole path fails its own access to the file.
+  tooLong=$(printf 'x%.0s' $(seq 1 300))
+  refused "pathExists of a name too long" 'builtins.pathExists (./. + "/'"$tooLong"'")'
+  refused "pathExists below a name too long" 'builtins.pathExists (./. + "/'"$tooLong"'/x")'
+  refused "readFile below a name too long" 'builtins.readFile (./. + "/'"$tooLong"'/x")'
+  refused "readDir of a name too long" 'builtins.readDir (./. + "/'"$tooLong"'")'
+fi
+echo
+
 echo "== what an if or assert condition that is not a Boolean refuses =="
 # evalBool's message under the line each construct gives, in the same
 # words at every release (eval.cc).  Some releases report the message at a
