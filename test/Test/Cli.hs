@@ -1507,7 +1507,7 @@ testCheckCLI = do
             runTest "a failed build exits as upstream's worker composes it: 100 for its builder, 1 for a fixed-output builder, 102 for a fixed output of the wrong hash" $
               assertEqual "input-addressed" (ExitFailure 100) removedCode
                 `andThen` assertEqual ("fixed-output builder: " <> outcome fixedFailed) (ExitFailure 1) fixedFailedCode
-                `andThen` assertEqual ("hash mismatch: " <> outcome mismatched) (ExitFailure 102, True) (mismatchedCode, "hash mismatch" `isInfixOf` mismatchedErr)
+                `andThen` assertEqual ("hash mismatch: " <> outcome mismatched) (ExitFailure 102, True) (mismatchedCode, "error: hash mismatch in fixed-output derivation '" `isInfixOf` mismatchedErr)
           ]
     )
 

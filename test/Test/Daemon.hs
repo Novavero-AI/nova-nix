@@ -91,7 +91,7 @@ import System.FilePath ((</>))
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -2395,7 +2395,7 @@ testDaemonBuilds = do
             reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
             pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
               Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.OutputRejected message _)) _ _ _ _ _)]
-                | "hash mismatch" `BS.isInfixOf` message -> Pass
+                | message == TE.encodeUtf8 (hashMismatchMessage builtDrvPath "sha256" (BS.replicate 32 0) (sha256Digest "other")) -> Pass
               other -> Fail ("expected the output rejected for its hash, got " <> T.pack (show other)),
         runTestM "results asked for an output a derivation does not have are refused, as upstream's goal throws" $
           withBuildable shell $ \store serve -> do

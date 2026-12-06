@@ -56,7 +56,7 @@ import qualified Database.SQLite.Simple as SQL
 import DirDacl (Dacl (..), DaclEntry (..), directoryDacl, entryOwner, processUserSid)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, buildWithDeps, checkDerivation, defaultBuildConfig, verifyFetchHash)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, buildWithDeps, checkDerivation, defaultBuildConfig)
 import Nix.Builder.BuildDir (createBuildDir)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
@@ -3003,41 +3003,8 @@ testHashHelpers = do
           (Hash.hexToBytes "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
           (Hash.rawHashWithAlgo "sha256" BS.empty),
       runTest "rawHashWithAlgo unknown algo rejected" $
-        assertEqual "unknown" Nothing (Hash.rawHashWithAlgo "sha3-256" (BS.pack [1, 2, 3])),
-      -- verifyFetchHash: a buffered body checked as the flat output file
-      -- it makes, through the comparison builtin:fetchurl makes
-      runTest "verifyFetchHash accepts a matching flat hash" $
-        assertEqual
-          "fetch-hash-ok"
-          (Right ())
-          (verifyFetchHash "https://x/f.tar.gz" (fetchOut "sha256" sha256Hello) "hello"),
-      runTest "verifyFetchHash rejects mismatched bytes" $
-        case verifyFetchHash "https://x/f.tar.gz" (fetchOut "sha256" sha256Hello) "world" of
-          Left (_, msg) | "hash mismatch" `T.isInfixOf` msg -> Pass
-          other -> Fail ("expected mismatch rejection, got: " <> T.pack (show other)),
-      runTest "verifyFetchHash rejects a malformed expected hash" $
-        case verifyFetchHash "https://x/f" (fetchOut "sha256" "zz-not-hex") "hello" of
-          Left (_, msg) | "malformed expected hash" `T.isInfixOf` msg -> Pass
-          other -> Fail ("expected malformed-hash rejection, got: " <> T.pack (show other)),
-      runTest "verifyFetchHash rejects an unsupported algorithm" $
-        case verifyFetchHash "https://x/f" (fetchOut "sha3-256" "00") "hello" of
-          Left (_, msg) | "unsupported hash algorithm" `T.isInfixOf` msg -> Pass
-          other -> Fail ("expected unsupported-algo rejection, got: " <> T.pack (show other)),
-      runTest "verifyFetchHash rejects recursive mode rather than comparing flat" $
-        case verifyFetchHash "https://x/f" (fetchOut "r:sha256" sha256Hello) "hello" of
-          Left (_, msg) | "recursive" `T.isInfixOf` msg -> Pass
-          other -> Fail ("expected recursive-mode rejection, got: " <> T.pack (show other))
+        assertEqual "unknown" Nothing (Hash.rawHashWithAlgo "sha3-256" (BS.pack [1, 2, 3]))
     ]
-  where
-    -- sha256 of the ASCII bytes "hello".
-    sha256Hello = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-    fetchOut algo hash =
-      DerivationOutput
-        { doName = "out",
-          doPath = StorePath (T.replicate 32 "f") "fetched",
-          doHashAlgo = algo,
-          doHash = hash
-        }
 
 -- ---------------------------------------------------------------------------
 -- Tests: NAR and hash known-answer vectors

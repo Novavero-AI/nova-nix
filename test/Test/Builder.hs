@@ -167,7 +167,7 @@ import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, withEnvVar, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hashMismatchMessage, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, withEnvVar, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (continueProcess, newSession, processSession, withCoreDumpsAllowed, withHangupIgnored, withPseudoTerminal, withUnixListener)
@@ -6060,10 +6060,10 @@ testBuildCheckIO = do
           pure $
             assertEqual "build" (BuildSuccess outSP) built
               `andThen` assertEqual "same" (BuildSuccess outSP) same
-              `andThen` ( case other of
-                            BuildFailure message 102 | "hash mismatch" `T.isInfixOf` message -> Pass
-                            _ -> Fail ("expected the fixed-output mismatch, got " <> T.pack (show other))
-                        )
+              `andThen` assertEqual
+                "other"
+                (BuildFailure (hashMismatchMessage drvSP "sha256" (sha256Digest "fixed output payload\n") (sha256Digest "tampered content\n")) 102)
+                other
               `andThen` assertEqual "store" before after,
       -- A root that came from a cache has inputs nothing fetched; here
       -- the input's output is deleted to the same effect.
@@ -6775,7 +6775,7 @@ testFetchMirrors = do
       runTestM "HTTP failure leaves no output or registration" $
         httpCase "errors" False ["/error", "/missing"] EndsThrown (replicate 5 "/error" ++ ["/missing"]),
       runTestM "hash failure leaves no corrupt output or registration" $
-        httpCase "corrupt" False ["/bad", "/partial"] EndsThrown ("/bad" : replicate 5 "/partial"),
+        httpCase "corrupt" False ["/bad", "/partial"] EndsRefusedThenThrown ("/bad" : replicate 5 "/partial"),
       -- A file whose hash is refused is not what a failed transfer is: it
       -- is refused as upstream refuses a fixed output, after the builtin
       -- has ended, so it is in the failure and not in the build log, and
@@ -6785,14 +6785,36 @@ testFetchMirrors = do
       runTestM "a refused file after a missing mirror is the build's failure, both mirrors named" $
         httpCase "refused-last" False ["/missing", "/bad"] EndsRefused ["/missing", "/bad"],
       runTestM "a refused file before a missing mirror is a builtin's error, in the build log" $
-        httpCase "refused-first" False ["/bad", "/missing"] EndsThrown ["/bad", "/missing"],
+        httpCase "refused-first" False ["/bad", "/missing"] EndsRefusedThenThrown ["/bad", "/missing"],
       runTestM "a fetched file the hash refuses exits as a hash mismatch does, with upstream's status" $
         withFetchurlServer $ \base _ _ ->
           withStore "status" $ \store config sp -> do
             result <- buildWithDeps config store (fixtureDrv sp (Map.singleton "url" (TE.encodeUtf8 (base <> "/bad")))) testDrvPath
-            pure $ case result of
-              BuildFailure message 102 | "hash mismatch" `T.isInfixOf` message -> Pass
-              other -> Fail ("expected a hash mismatch, got " <> T.pack (show other)),
+            pure (assertEqual "result" (BuildFailure mismatchedMessage 102) result),
+      -- Spelled out, so that what is checked is the message and not the
+      -- helper that words it for the other tests: both hashes in SRI form,
+      -- the algorithm's name and the digest in base 64.
+      runTestM "a fetched file the hash refuses is refused with both hashes in SRI form" $
+        withFetchurlServer $ \base _ _ ->
+          withStore "sri" $ \store config sp -> do
+            result <- buildWithDeps config store (fixtureDrv sp (Map.singleton "url" (TE.encodeUtf8 (base <> "/bad")))) testDrvPath
+            pure (assertEqual "result" (BuildFailure literalMismatch 102) result),
+      -- An expected hash that is no hex, and an algorithm nova-nix has none
+      -- of, are the builtin's own errors, in its build log, before any
+      -- request is made.
+      runTestM "a hash that no download can be held to is a builtin's error, before any request" $
+        withFetchurlServer $ \base requests _ ->
+          withStore "unfixable" $ \store config sp -> do
+            let url = base <> "/good"
+                drvWith algo digest = (fixtureDrv sp (Map.singleton "url" (TE.encodeUtf8 url))) {drvOutputs = [DerivationOutput "out" sp algo digest]}
+                thrown message = (BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [sp]) 1, ["\ESC[31;1merror:\ESC[0m builtin:fetchurl: " <> TE.encodeUtf8 message])
+            malformed <- buildRecording config store (drvWith "sha256" "zz-not-hex")
+            unsupported <- buildRecording config store (drvWith "sha3-256" "00")
+            seen <- requests
+            pure $
+              assertEqual "malformed" (thrown ("malformed expected hash for " <> url)) malformed
+                `andThen` assertEqual "unsupported" (thrown "unsupported hash algorithm 'sha3-256'") unsupported
+                `andThen` assertEqual "requests" [] seen,
       runTestM "cancelling a download releases its lock and does not try another mirror" $
         withFetchurlServer $ \base requests requested ->
           withStore "cancel" $ \store config sp -> do
@@ -6813,6 +6835,15 @@ testFetchMirrors = do
     ]
   where
     hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    -- The refusal of the server's "/bad" body, which is not the hello the
+    -- derivation fixes.
+    mismatchedMessage = hashMismatchMessage testDrvPath "sha256" (sha256Digest "hello") (sha256Digest "wrong and longer than the expected output")
+    -- The same refusal, word for word: the SHA-256 of "hello" and of the
+    -- body the server's "/bad" gives, each in base 64.
+    literalMismatch =
+      "hash mismatch in fixed-output derivation '/nix/store/dddddddddddddddddddddddddddddddd-test-build.drv':\n\
+      \  specified: sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=\n\
+      \     got:    sha256-tbV+mGbPZMFY/RvfB+08WvaXfjFj/Th8G2VJCRreF4c="
     -- What http-client 0.7's body reader raises when the server resets
     -- the connection mid-body.
     connectionReset = mkIOError resourceVanishedErrorType "Network.Socket.recvBuf" Nothing Nothing
@@ -6846,6 +6877,9 @@ testFetchMirrors = do
           present <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
           let nothingLeft = not valid && not present && seen == expectedRequests
               fetchError = "\ESC[31;1merror:\ESC[0m builtin:fetchurl: "
+              refusalLead = "\ESC[31;1merror:\ESC[0m hash mismatch in fixed-output derivation '"
+              -- The width of the error's lead, in spaces, then the line.
+              indentedFetchError = "       builtin:fetchurl: "
           case (ending, result) of
             (EndsBuilt, BuildSuccess _)
               | valid && present && seen == expectedRequests ->
@@ -6855,7 +6889,11 @@ testFetchMirrors = do
             (EndsThrown, BuildFailure message 1)
               | nothingLeft && any (fetchError `BS.isPrefixOf`) logged && "Reason: builder failed with exit code 1." `T.isInfixOf` message -> pure Pass
             (EndsRefused, BuildFailure message 1)
-              | nothingLeft && null logged && "hash mismatch" `T.isInfixOf` message -> pure Pass
+              | nothingLeft && null logged && mismatchedMessage `T.isInfixOf` message -> pure Pass
+            -- A refusal a later mirror's failure follows: the refusal leads
+            -- the error, and the failure is a line indented beneath it.
+            (EndsRefusedThenThrown, BuildFailure message 1)
+              | nothingLeft && any (refusalLead `BS.isPrefixOf`) logged && any (indentedFetchError `BS.isPrefixOf`) logged && "Reason: builder failed with exit code 1." `T.isInfixOf` message -> pure Pass
             _ -> pure (Fail (T.pack (show (result, logged, seen, valid, present))))
 
 -- | How a mirror case's build ends.
@@ -6868,6 +6906,10 @@ data FetchEnding
   | -- | The output is refused for its hash: the build fails with the
     -- refusal, and the build log is empty.
     EndsRefused
+  | -- | A file is refused for its hash and a later mirror fails
+    -- otherwise: the builtin throws, and the build log has the refusal,
+    -- then that mirror's failure.
+    EndsRefusedThenThrown
 
 -- | @builtin:fetchurl@ with @unpack@ and @executable@, against a loopback
 -- server: the output each makes, its modes once registered, and the
@@ -8180,7 +8222,9 @@ testBuilder = do
                 `andThen` assertEqual "the copy left" False leftCopy
                 `andThen` assertEqual "the original" "b" kept,
       -- A fixed output's path comes from its content alone, which a
-      -- reference would leave incomplete.
+      -- reference would leave incomplete.  Its hash is held first, so an
+      -- output that has the wrong hash and a reference is refused for its
+      -- hash.
       runTestM "a fixed output that references a store path is refused, as upstream refuses it" $
         if SI.os == "mingw32"
           then pure Pass
@@ -8189,16 +8233,39 @@ testBuilder = do
             let tmpStore = tmpBase </> "nova-nix-test-builder-fixed-references"
             forceRemoveIfExists tmpStore
             store <- openStore testLogger (StoreDir tmpStore)
-            let outSP = StorePath "ffffffffffffffffffffffffffffff0w" "fixed-references"
-                outPath = storePathToFilePath (stDir store) outSP
-                digest = maybe "" Hash.bytesToHexText (Hash.rawHashWithAlgo "sha256" (TE.encodeUtf8 (T.pack outPath)))
-            result <- buildDerivation (defaultBuildConfig (stDir store)) store (mkFixedOutputDrv shell outSP "printf '%s' \"$out\" > $out" "sha256" digest) testDrvPath
-            registered <- isValid store outSP
+            let config = defaultBuildConfig (stDir store)
+                inputSP = StorePath "ffffffffffffffffffffffffffffff0v" "fixed-references-input"
+                outSP = StorePath "ffffffffffffffffffffffffffffff0w" "fixed-references"
+                inputText = T.pack (storePathToFilePath (stDir store) inputSP)
+                referencing digest = (mkFixedOutputDrv shell outSP ("printf '%s' '" <> inputText <> "' > $out") "sha256" digest) {drvInputSrcs = [inputSP]}
+                digestOf = Hash.bytesToHexText . sha256Digest
+            input <- buildDerivation config store (mkTestBuildDrv shell inputSP "printf input > $out") testDrvPath
+            held <- buildDerivation config store (referencing (digestOf (TE.encodeUtf8 inputText))) testDrvPath
+            heldRegistered <- isValid store outSP
+            wrong <- buildDerivation config store (referencing (digestOf "something else")) testDrvPath
+            wrongRegistered <- isValid store outSP
             closeStore store
             forceRemoveIfExists tmpStore
             pure $
-              assertEqual "result" (BuildFailure ("illegal path references in fixed-output derivation '" <> storePathToText defaultStoreDir testDrvPath <> "'") 1) result
-                `andThen` assertEqual "registered" False registered,
+              assertEqual "input" (BuildSuccess inputSP) input
+                `andThen` assertEqual
+                  "held"
+                  ( BuildFailure
+                      ( "fixed-output derivations must not reference store paths: '"
+                          <> storePathToText defaultStoreDir testDrvPath
+                          <> "' references 1 distinct paths, e.g. '"
+                          <> storePathToText defaultStoreDir inputSP
+                          <> "'"
+                      )
+                      1
+                  )
+                  held
+                `andThen` assertEqual "held, registered" False heldRegistered
+                `andThen` assertEqual
+                  "wrong"
+                  (BuildFailure (hashMismatchMessage testDrvPath "sha256" (sha256Digest "something else") (sha256Digest (TE.encodeUtf8 inputText))) 1)
+                  wrong
+                `andThen` assertEqual "wrong, registered" False wrongRegistered,
       -- The original is made canonical before it is copied, as upstream
       -- makes it, so a file its builder left unreadable is copied.
       runTestM "a fixed recursive output holding a file its builder left unreadable is copied, hashed and registered" $
@@ -8304,19 +8371,9 @@ testBuilder = do
         onDisk <- Dir.doesPathExist (storePathToFilePath (stDir store) outSP)
         closeStore store
         forceRemoveIfExists tmpStore
-        pure $ case result of
-          BuildFailure msg _
-            | "hash mismatch" `T.isInfixOf` msg && not registered && not onDisk -> Pass
-            | otherwise ->
-                Fail
-                  ( "wrong failure shape (valid="
-                      <> T.pack (show registered)
-                      <> ", onDisk="
-                      <> T.pack (show onDisk)
-                      <> "): "
-                      <> msg
-                  )
-          BuildSuccess _ -> Fail "mismatched fixed output registered",
+        pure $
+          assertEqual "result" (BuildFailure (hashMismatchMessage testDrvPath "sha256" (sha256Digest "expected content\n") (sha256Digest "tampered content\n")) 1) result
+            `andThen` assertEqual "registered, on disk" (False, False) (registered, onDisk),
       runTestM "fixed-output recursive tree verifies against its NAR hash" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-fo3"
@@ -8346,15 +8403,14 @@ testBuilder = do
             outSP = StorePath "ffffffffffffffffffffffffffffff04" "fo-rec-bad"
             drv = mkFixedOutputDrv shell outSP "mkdir -p $out && printf 'other bytes\\n' > $out/data.txt" "r:sha256" digest
             config = defaultBuildConfig (stDir store)
+            other = NAR.NarDirectory [("data.txt", NAR.NarRegular False "other bytes\n")]
         result <- buildDerivation config store drv testDrvPath
         registered <- isValid store outSP
         closeStore store
         forceRemoveIfExists tmpStore
-        pure $ case result of
-          BuildFailure msg _
-            | "hash mismatch" `T.isInfixOf` msg && not registered -> Pass
-            | otherwise -> Fail ("wrong failure shape: " <> msg)
-          BuildSuccess _ -> Fail "mismatched fixed output registered",
+        pure $
+          assertEqual "result" (BuildFailure (hashMismatchMessage testDrvPath "sha256" (sha256Digest (NAR.serialise tree)) (sha256Digest (NAR.serialise other))) 1) result
+            `andThen` assertEqual "registered" False registered,
       runTestM "fixed-output flat mode rejects a directory output" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-fo5"
