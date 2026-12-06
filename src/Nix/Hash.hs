@@ -101,6 +101,7 @@ import Nix.Store.Path (BadStorePath (BadStorePath), StoreDir (..), StorePath, ch
 import Nix.Store.Path.Internal (StorePath (StorePath))
 import qualified NovaCache.Base32 as Nix32
 import NovaCache.Hash (formatNixHash, hashBytes, parseNixHash)
+import Numeric (showHex)
 
 -- | SHA-256 hex digest of a ByteString.
 sha256Hex :: BS.ByteString -> Text
@@ -142,12 +143,9 @@ compressHash targetLen digest
 
 -- | Format a single byte as two lowercase hex digits.
 byteToHex :: Word8 -> String
-byteToHex w =
-  let (hi, lo) = quotRem (fromIntegral w :: Int) 16
-      hexDigit n
-        | n < 10 = toEnum (fromEnum '0' + n)
-        | otherwise = toEnum (fromEnum 'a' + n - 10)
-   in [hexDigit hi, hexDigit lo]
+byteToHex w = replicate (2 - length digits) '0' ++ digits
+  where
+    digits = showHex w ""
 
 -- ---------------------------------------------------------------------------
 -- Store path construction - the Nix @makeStorePath@ family

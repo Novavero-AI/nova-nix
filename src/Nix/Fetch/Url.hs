@@ -321,11 +321,11 @@ percentEncode keep = BC.concatMap encodeOne
 
 -- | A byte as @%XX@.
 encodedByte :: Word8 -> ByteString
-encodedByte byte = BC.pack ['%', hexDigit (byte `shiftR` 4), hexDigit (byte .&. 0xf)]
+encodedByte byte = BS.pack [charByte '%', hexDigit (byte `shiftR` 4), hexDigit (byte .&. 0xf)]
   where
     hexDigit nibble
-      | nibble < 10 = toEnum (fromEnum '0' + fromIntegral nibble)
-      | otherwise = toEnum (fromEnum 'A' + fromIntegral nibble - 10)
+      | nibble < 10 = charByte '0' + nibble
+      | otherwise = charByte 'A' + nibble - 10
 
 -- | A character's byte.
 charByte :: Char -> Word8
@@ -358,13 +358,12 @@ decodeEncoded = fmap BS.pack . go . BS.unpack
 -- | A hex digit's value.
 hexValue :: Word8 -> Maybe Word8
 hexValue byte
-  | isHexDigit c = Just (fromIntegral (hexDigitValue c))
+  | within '0' '9' = Just (byte - charByte '0')
+  | within 'a' 'f' = Just (byte - charByte 'a' + 10)
+  | within 'A' 'F' = Just (byte - charByte 'A' + 10)
   | otherwise = Nothing
   where
-    c = toEnum (fromIntegral byte)
-    hexDigitValue d
-      | isDigit d = fromEnum d - fromEnum '0'
-      | otherwise = fromEnum (toLower d) - fromEnum 'a' + 10
+    within lowest highest = charByte lowest <= byte && byte <= charByte highest
 
 -- | Decode a query as upstream's @decodeQuery@ does: leniently, its
 -- spaces and double quotes encoded first; then each @&@-separated
@@ -579,12 +578,9 @@ parseIPv6 s = case breakDouble s of
           initial <- traverse h16 (dropEnd1 parts)
           Just (initial ++ lastGroups)
     h16 g
-      | BS.null g || BS.length g > 4 || not (BC.all isHexDigit g) = Nothing
-      | otherwise = Just (BC.foldl' (\acc c -> acc * 16 + hexDigitInt c) 0 g)
+      | BS.null g || BS.length g > 4 = Nothing
+      | otherwise = foldl' (\acc digit -> acc * 16 + fromIntegral digit) 0 <$> traverse hexValue (BS.unpack g)
     dropEnd1 xs = take (length xs - 1) xs
-    hexDigitInt c
-      | isDigit c = fromEnum c - fromEnum '0'
-      | otherwise = fromEnum (toLower c) - fromEnum 'a' + 10
 
 -- | Whether a literal is RFC 3986's @IPvFuture@: @v@, hex digits, a dot,
 -- then unreserved characters, sub-delimiters and colons.

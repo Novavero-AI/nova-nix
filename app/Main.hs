@@ -1146,7 +1146,7 @@ withCommandLineFeatures opts config = do
   let parsed = map parseFeatures values
   logger <- cliLogger
   mapM_ (logWarning logger) (concatMap featureSetWarnings parsed)
-  pure config {ncExperimentalFeatures = foldl addFeatures (ncExperimentalFeatures config) parsed}
+  pure config {ncExperimentalFeatures = foldl' addFeatures (ncExperimentalFeatures config) parsed}
 
 -- | A variable the CLI reads, as its bytes, the way upstream's
 -- @getEnv@ reads it.  A Windows value holding an unpaired UTF-16
