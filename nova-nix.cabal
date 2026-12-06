@@ -263,6 +263,9 @@ library
   else
     build-depends:
         unix              >= 2.8.8 && < 2.9
+    -- The daemon's socket transport on POSIX, where Nix.Daemon.Pipe serves on Windows.
+    other-modules:
+        Nix.Daemon.Socket
 
   c-sources:
     cbits/nn_symbol.c

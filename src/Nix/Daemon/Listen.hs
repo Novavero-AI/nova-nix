@@ -43,7 +43,7 @@ import Nix.Builder.BuildUser (defaultBuildUsersGroup, processPrivilege)
 import Nix.Config (NixConfig (..))
 import Nix.Daemon.Auth (AuthSettings (..))
 import qualified Nix.Daemon.Auth as Auth
-import Nix.Daemon.Connection (ConnectionEnd (..), Transport (..))
+import Nix.Daemon.Connection (ConnectionEnd (..), Transport)
 import Nix.Daemon.Protocol (Trust (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Logger (Logger, logMessage)
@@ -53,13 +53,11 @@ import Control.Exception (Exception (..), IOException, asyncExceptionFromExcepti
 import Control.Monad (forever, unless, when)
 import Foreign.C.Types (CInt (..))
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import Data.Word (Word32)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), accept, bind, close, defaultProtocol, getPeerCredential, listen, socket, withFdSocket)
-import Network.Socket.ByteString (recv)
-import qualified Network.Socket.ByteString.Lazy as SocketLazy
 import Nix.Daemon.Dial (sunPathSize)
+import Nix.Daemon.Socket (socketTransport)
 import Nix.HostPath (hostPathFromBytes)
 import qualified System.Directory.OsPath as OsDir
 import System.IO.Error (isDoesNotExistError)
@@ -378,19 +376,6 @@ peerOf :: Socket -> IO Auth.Peer
 peerOf conn = do
   (pid, uid, gid) <- getPeerCredential conn
   pure (Auth.Peer (fromIntegral <$> pid) (fromIntegral <$> uid) (fromIntegral <$> gid))
-
--- | How much a read from a client asks for.
-receiveChunkSize :: Int
-receiveChunkSize = 65536
-
--- | A connection's transport over its socket.  A read of nothing is the
--- end of the client's input, which every read after it gives too.
-socketTransport :: Socket -> Transport IO
-socketTransport conn =
-  Transport
-    { transportReceive = (\chunk -> if BS.null chunk then Nothing else Just chunk) <$> recv conn receiveChunkSize,
-      transportSend = SocketLazy.sendAll conn . BB.toLazyByteString
-    }
 
 -- | The system's users and groups, an entry that is not there and one
 -- that cannot be read alike missing.
