@@ -76,6 +76,10 @@ module Nix.Store
     writeDrvClosure,
     drvReferences,
 
+    -- * Exclusive creation
+    withNewTreeFile,
+    createTreeDirectory,
+
     -- * Streaming NAR unpacking
     NarUnpackSink,
     newNarUnpackSink,
@@ -653,10 +657,9 @@ writeDrvClosure store closure = do
 -- landing on the earlier entry.  'onDiskNameKey' predicts which
 -- siblings a folding volume merges, but only the volume knows its own
 -- fold table, so the create is what catches a pair the key misses.
--- Upstream's restore creates the same way (@RestoreSink@ in
--- fs-sink.cc at 2.24.9: @O_CREAT | O_EXCL@ for a regular file, a
--- refused @create_directory@ for a directory), and the refusals carry
--- its words ("Nix.Store.Exclusive").  Symlinks need nothing extra:
+-- Upstream's restore creates the same way, @O_CREAT | O_EXCL@ for a
+-- regular file and a refused create for a directory, and the refusals
+-- carry its words ("Nix.Store.Exclusive").  Symlinks need nothing extra:
 -- @symlink(2)@ and CreateSymbolicLinkW never replace an existing name,
 -- and 'createSymlinkOfKind' words that refusal as upstream does.
 
@@ -671,7 +674,10 @@ refuseTaken describe create = do
   either (const (Left <$> describe)) (pure . Right) attempt
 
 -- | Create a regular file of a materialized tree exclusively and write
--- it through the handle, closed on the way out.
+-- it through the handle, closed on the way out.  A name already taken by
+-- anything, a link included, refuses it, and nothing the entry names is
+-- touched.  The root of an output a builtin writes is made through this
+-- or 'createTreeDirectory'.
 withNewTreeFile :: OsPath -> (Handle -> IO a) -> IO (Either Text a)
 withNewTreeFile path write =
   bracket (openNewTreeFile path) (traverse_ hClose) (traverse write)
@@ -680,10 +686,11 @@ withNewTreeFile path write =
 openNewTreeFile :: OsPath -> IO (Either Text Handle)
 openNewTreeFile path = refuseTaken (fileTakenMessage <$> OP.decodeFS path) (openNewBinaryFile path)
 
--- | Create a directory of a materialized tree exclusively.  Its parent
--- is created first if missing, which only the root can need.  A
--- refusal asks what holds the name, as @create_directory@ does before
--- it chooses between returning false and throwing.
+-- | Create a directory of a materialized tree exclusively: a name
+-- already taken by anything, a link included, refuses it, and nothing the
+-- entry names is touched.  Its parent is created first if missing, which
+-- only the root can need.  A refusal asks what holds the name, since
+-- a directory there and anything else are worded apart ('Occupant').
 createTreeDirectory :: OsPath -> IO (Either Text ())
 createTreeDirectory path = do
   OsDir.createDirectoryIfMissing True (OP.takeDirectory path)

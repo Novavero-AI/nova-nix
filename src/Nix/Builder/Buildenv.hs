@@ -7,10 +7,17 @@
 -- Like @builtin:fetchurl@ and @builtin:unpack@, it runs in this process.
 -- The paths in @derivations@ and @manifest@ are in eval's canonical
 -- @\/nix\/store@ spelling, and each is read and linked as the store spells
--- it on disk ('storePackagePath'), as @builtin:unpack@ renders @srcs@.
+-- it on disk ('storePackagePath'), as @builtin:unpack@ renders @srcs@.  It
+-- reads only the derivation's inputs ("Nix.Store.Inputs"), in every
+-- sandbox mode, and a path outside their closure is as one that is not
+-- there, as it is to a builtin in upstream's Linux sandbox: a link inside a
+-- package that leads out of the closure is skipped with the warning a
+-- dangling link gets, and a package outside it fails the build as an
+-- absent one does.  Its output directory is created exclusively.
 module Nix.Builder.Buildenv
   ( -- * Builder name
     builtinBuildenvBuilder,
+    buildenvLabel,
 
     -- * The derivations attribute
     Element (..),
@@ -41,10 +48,10 @@ import qualified Data.Text.Encoding as TE
 import Nix.Derivation (Derivation (..))
 import Nix.HostPath (asciiPath)
 import Nix.Logger (Logger, logWarning)
-import Nix.Profile.Tree (Built (..), Package (..), buildEnvFailureText, buildProfile, storePackagePath, storeTreeReader, warningText, writeTree)
-import Nix.Store.Path (StoreDir)
-import Nix.Store.Symlink (createSymlinkOfKind)
-import System.Directory (createDirectoryIfMissing)
+import Nix.Profile.Tree (Built (..), Package (..), Reach (..), buildEnvFailureText, buildProfile, reachesDirectory, storePackagePath, storeTreeReader, warningText, writeTree)
+import Nix.Store (createTreeDirectory)
+import Nix.Store.Inputs (InputClosure, inputStoreDir)
+import Nix.Store.Symlink (createSymlinkProbing)
 import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
 import Text.Read (readMaybe)
@@ -57,6 +64,10 @@ import Text.Read (readMaybe)
 -- 'drvBuilder' field it is compared with is.
 builtinBuildenvBuilder :: ByteString
 builtinBuildenvBuilder = "builtin:buildenv"
+
+-- | The builtin's name as the messages that report on it spell it.
+buildenvLabel :: Text
+buildenvLabel = TE.decodeLatin1 builtinBuildenvBuilder
 
 -- | The attribute naming the packages.
 derivationsKey :: Text
@@ -211,24 +222,31 @@ derivationsErrorText failure = case failure of
 -- the packages @derivations@ names, giving the logger each warning the
 -- tree gives, and link @manifest.nix@ in it to @manifest@.  Upstream reads
 -- @manifest@ once the tree is made, so a tree that fails is the failure
--- reported when both do.  A failure is the message of the error the
+-- reported when both do.  Each package, and each file and directory in
+-- one, is read only where the closure of the derivation's inputs holds it,
+-- at the path that resolves it, and is otherwise read as absent, or as a
+-- loop where it is one ('ReachesInputs'); @manifest@ is linked and not
+-- read, as upstream links it, with the flavour of its link probed as the
+-- reach reads the target.  A failure is the message of the error the
 -- builtin threw, which "Nix.Builder" writes to the build log.
-runBuiltinBuildenv :: Logger -> StoreDir -> Derivation -> [(Text, FilePath)] -> IO (Either Text ())
-runBuiltinBuildenv logger storeDir drv outputDirs = first failed <$> runExceptT build
+runBuiltinBuildenv :: Logger -> InputClosure -> Derivation -> [(Text, FilePath)] -> IO (Either Text ())
+runBuiltinBuildenv logger closure drv outputDirs = first failed <$> runExceptT build
   where
-    failed reason = "builtin:buildenv: " <> reason
+    storeDir = inputStoreDir closure
+    reach = ReachesInputs closure
+    failed reason = buildenvLabel <> ": " <> reason
     build = do
       outDir <- maybe (throwError "derivation defines no 'out' output") pure (lookup outputName outputDirs)
-      liftIO (createDirectoryIfMissing True outDir)
+      ExceptT (OP.encodeFS outDir >>= createTreeDirectory)
       elements <- attribute derivationsKey >>= liftEither . first derivationsErrorText . parseDerivations
       packages <- traverse (\(path, priority) -> (`Package` priority) <$> named derivationsKey path) (elementPackages elements)
       out <- liftIO (OP.encodeFS outDir)
-      Built warnings tree <- liftIO (buildProfile (storeTreeReader storeDir) out packages)
+      Built warnings tree <- liftIO (buildProfile (storeTreeReader reach storeDir) out packages)
       liftIO (traverse_ (logWarning logger . warningText) warnings)
       linked <- liftEither (first buildEnvFailureText tree)
-      ExceptT (writeTree out linked)
+      ExceptT (writeTree reach out linked)
       manifest <- attribute manifestKey >>= named manifestKey
-      ExceptT (createSymlinkOfKind (out </> manifestLinkName) manifest)
+      ExceptT (createSymlinkProbing (reachesDirectory reach) (out </> manifestLinkName) manifest)
     attribute :: Text -> ExceptT Text IO ByteString
     attribute key = maybe (throwError ("attribute '" <> key <> "' missing")) pure (Map.lookup key (drvEnv drv))
     named :: Text -> ByteString -> ExceptT Text IO OsPath

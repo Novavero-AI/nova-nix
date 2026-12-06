@@ -83,7 +83,7 @@ import Data.Bits (testBit, (.&.), (.|.))
 import Data.Foldable (traverse_)
 import Nix.Store.Access (ValidNode (..), withValidPathAccess)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
-import Nix.Store.Win32Path (win32FilePath)
+import Nix.Store.Win32Path (fileFlagOpenReparsePoint, win32FilePath)
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import System.IO.Error (doesNotExistErrorType, ioeSetFileName, isDoesNotExistError, mkIOError, modifyIOError)
@@ -420,11 +420,6 @@ nodeModificationTime path = do
 unixEpochTicks, ticksPerSecond :: Int64
 unixEpochTicks = 116444736000000000
 ticksPerSecond = 10000000
-
--- | @FILE_FLAG_OPEN_REPARSE_POINT@ (winbase.h), which "System.Win32.File"
--- does not export: open a symlink rather than what it points to.
-fileFlagOpenReparsePoint :: FileAttributeOrFlag
-fileFlagOpenReparsePoint = 0x00200000
 
 #else
 

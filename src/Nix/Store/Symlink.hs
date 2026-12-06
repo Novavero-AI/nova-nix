@@ -15,6 +15,7 @@ module Nix.Store.Symlink
 
     -- * Creation
     createSymlinkOfKind,
+    createSymlinkProbing,
   )
 where
 
@@ -64,8 +65,13 @@ classifyWalkNode path = do
 -- does it first.  Both paths are 'OsPath's, so on POSIX the link and
 -- its target are the bytes they were spelled from.
 createSymlinkOfKind :: OsPath -> OsPath -> IO (Either Text ())
-createSymlinkOfKind linkPath target = do
-  targetIsDir <- OsDir.doesDirectoryExist (takeDirectory linkPath </> target)
+createSymlinkOfKind = createSymlinkProbing OsDir.doesDirectoryExist
+
+-- | 'createSymlinkOfKind' with the probe of the target given, for a
+-- caller whose reads are limited to some paths and who probes as it reads.
+createSymlinkProbing :: (OsPath -> IO Bool) -> OsPath -> OsPath -> IO (Either Text ())
+createSymlinkProbing isDirectory linkPath target = do
+  targetIsDir <- isDirectory (takeDirectory linkPath </> target)
   result <-
     try $
       if targetIsDir

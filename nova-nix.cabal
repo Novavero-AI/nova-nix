@@ -113,6 +113,7 @@ library
     Nix.Store.GC
     Nix.Store.Handle
     Nix.Store.Import
+    Nix.Store.Inputs
     Nix.Store.Lock
     Nix.Store.Symlink
     Nix.Store.CaseSensitive

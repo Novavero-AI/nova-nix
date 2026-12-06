@@ -54,7 +54,7 @@ module Nix.Store.Import
 where
 
 import Control.Exception (IOException, catch, displayException, finally, mask, onException, try, tryJust)
-import Control.Monad (guard, unless, when)
+import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State.Strict (StateT, evalStateT, gets, modify')
@@ -69,14 +69,13 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, inputAddressedModulo)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest, unknownHashAlgo)
 import Nix.Logger (Level (..), logTextAt)
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
-import Nix.Store.Access (DirAccess (OwnerAccess), createDirectoryWith)
+import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
@@ -85,13 +84,11 @@ import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
-import Numeric (showHex)
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import System.IO (Handle, hClose)
-import System.IO.Error (ioeGetErrorString, isAlreadyExistsError, isUserError)
+import System.IO.Error (ioeGetErrorString, isUserError)
 import qualified System.OsPath as OP
-import System.Random (randomIO)
 
 -- ---------------------------------------------------------------------------
 -- Importing a NAR
@@ -457,17 +454,13 @@ newtype Staging = Staging FilePath
 
 -- | The prefix of a staging directory's name: upstream's for the
 -- directories its store stages a path in.
-stagingPrefix :: FilePath
-stagingPrefix = "tmp-"
+stagingPrefix :: NamePrefix
+stagingPrefix = NamePrefix "tmp-"
 
 -- | Make a staging directory in the store, open to the user nova-nix
 -- runs as alone, under a name nothing else has.
 createStaging :: StoreDir -> IO Staging
-createStaging dir = do
-  number <- randomIO :: IO Word64
-  let path = unStoreDir dir </> stagingPrefix <> showHex number ""
-  created <- tryJust (guard . isAlreadyExistsError) (createDirectoryWith OwnerAccess path)
-  either (const (createStaging dir)) (const (pure (Staging path))) created
+createStaging dir = Staging <$> createPrivateDirectory (unStoreDir dir) stagingPrefix
 
 -- | Where in a staging directory the contents are written.
 stagedTree :: Staging -> FilePath

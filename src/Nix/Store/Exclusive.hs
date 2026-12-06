@@ -9,9 +9,8 @@
 -- sibling it keeps apart but the volume folds lands on the earlier
 -- file and replaces it.  An exclusive create asks the volume itself,
 -- which is the only party that knows, and refuses instead.  Upstream's
--- restore opens every regular file this way (@O_CREAT | O_EXCL@ in
--- @RestoreSink::createRegularFile@, fs-sink.cc at 2.24.9, and
--- @CREATE_NEW@ in its Windows branch by 2.33.2).
+-- restore opens every regular file this way: @O_CREAT | O_EXCL@ on POSIX
+-- and @CREATE_NEW@ on Windows.
 --
 -- @base@ has no exclusive open, so the platform's own call is made
 -- through @unix@ or @Win32@ and the descriptor is handed to the I\/O
@@ -39,7 +38,7 @@ import System.OsPath (OsPath, decodeFS)
 import Control.Exception (bracketOnError)
 import Data.Bits ((.|.))
 import GHC.IO.SubSystem (IoSubSystem (..), ioSubSystem)
-import Nix.Store.Win32Path (win32FilePath)
+import Nix.Store.Win32Path (fileFlagOpenReparsePoint, win32FilePath)
 import System.IO (Handle)
 import System.IO.Error (ioeSetFileName, modifyIOError)
 import System.Win32.File
@@ -84,10 +83,12 @@ import System.Posix.Types (Fd (..))
 -- | Create a regular file and open it for binary writing, failing with
 -- an 'System.IO.Error.isAlreadyExistsError' exception when any entry
 -- already answers to the name, including one the volume's fold table
--- matches to it.  Access and sharing are upstream's restore on Windows
--- (2.33.2), and what @base@ requests for a write under its
--- descriptor-based I\/O manager; the overlapped flag is what the
--- native I\/O manager needs from a handle it adopts.
+-- matches to it and a link, whatever it leads to: the link is opened
+-- itself, not followed, as @O_EXCL@ does not follow one on POSIX.  Access
+-- and sharing are what upstream's restore requests on Windows, which is
+-- also what @base@ requests for a write under its descriptor-based I\/O
+-- manager; the overlapped flag is what the native I\/O manager needs from
+-- a handle it adopts.
 openNewBinaryFile :: OsPath -> IO Handle
 openNewBinaryFile osPath = do
   -- A Windows 'OsPath' is UTF-16, so decoding it is exact.
@@ -107,7 +108,7 @@ openNewBinaryFile osPath = do
       closeHandle
       hANDLEToHandle
   where
-    attributes = case ioSubSystem of
+    attributes = fileFlagOpenReparsePoint .|. case ioSubSystem of
       IoPOSIX -> fILE_ATTRIBUTE_NORMAL
       IoNative -> fILE_ATTRIBUTE_NORMAL .|. fILE_FLAG_OVERLAPPED
 
@@ -153,30 +154,26 @@ data Occupant
   | OccupiedByOther
   deriving (Eq, Show)
 
--- | Upstream's refusal of a regular file whose name is taken
--- (@RestoreSink::createRegularFile@, fs-sink.cc at 2.24.9).  The path
+-- | Upstream's refusal of a regular file whose name is taken.  The path
 -- reaches its formatter as a @std::filesystem::path@, whose stream
 -- insertion goes through @std::quoted@: hence the double quotes inside
 -- the single ones.
 fileTakenMessage :: FilePath -> Text
 fileTakenMessage path = "creating file '" <> cxxQuoted path <> "': " <> existsReason
 
--- 2.24.9 printed the C++ library's filesystem_error text for the two
--- refusals below, which is implementation-defined and differs by
--- platform; 2.25 wrapped it in the messages 2.33.2 prints, which are
--- followed.
+-- Older upstream releases print the C++ library's filesystem_error text
+-- for the two refusals below, which is implementation-defined and differs
+-- by platform; the messages the newer ones print are followed.
 
 -- | Upstream's refusal of a directory whose name is taken: its own
--- error over an existing directory (@RestoreSink::createDirectory@,
--- fs-sink.cc at 2.24.9), and 2.33.2's over anything else.
+-- error over an existing directory, and another over anything else.
 directoryTakenMessage :: Occupant -> FilePath -> Text
 directoryTakenMessage occupant path = case occupant of
   OccupiedByDirectory -> "path '" <> T.pack path <> "' already exists"
   OccupiedByOther -> "creating directory '" <> T.pack path <> "': " <> existsReason
 
 -- | Upstream's refusal of a link whose name is taken, given the link's
--- path and its target (@RestoreSink::createSymlink@, fs-sink.cc at
--- 2.33.2).
+-- path and its target.
 symlinkTakenMessage :: FilePath -> FilePath -> Text
 symlinkTakenMessage linkPath target =
   "creating symlink from '" <> T.pack linkPath <> "' -> '" <> T.pack target <> "': " <> existsReason

@@ -37,12 +37,16 @@ module Test.Builder
     testBuildCores,
     testScrubbedBuildEnvIO,
     testUnpackBuildIO,
+    testInputClosure,
+    testUnpackInputs,
+    testBuiltinOutputs,
     testProfileTree,
     testBuildenvDerivations,
     testBuildenvBuildIO,
     testBuiltinRaisesIO,
     testBuiltinSandboxIO,
     testUnknownBuiltinIO,
+    testBuildenvInputs,
     testProfileManifest,
     testProfileGenerations,
     testProfileUpdateIO,
@@ -53,6 +57,7 @@ module Test.Builder
     testOutputCycleBuildIO,
     testExecWrapper,
     testFetchMirrors,
+    testFetchFileUrl,
     testFetchurlUnpack,
     testSubstituteFromCaches,
     testWantedOutputsIO,
@@ -90,9 +95,9 @@ import Data.Either (fromRight, isLeft, isRight)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
 import qualified Data.Graph as Graph
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int32)
-import Data.List (inits, mapAccumL, partition, sort, stripPrefix)
+import Data.List (inits, isPrefixOf, mapAccumL, nub, partition, sort, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
@@ -103,26 +108,28 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
+import Data.Traversable (for)
 import Data.Tuple (swap)
 import Data.Word (Word32, Word64, Word8)
-import Foreign.C.Error (Errno (..), eACCES, eAGAIN, eINVAL, eIO, eMFILE, eNOENT, eNOTDIR, getErrno)
+import Foreign.C.Error (Errno (..), eACCES, eAGAIN, eINVAL, eIO, eLOOP, eMFILE, eNOENT, eNOTDIR, errnoToIOError, getErrno)
 import Foreign.C.String (withCString)
 import Foreign.C.Types (CChar, CInt (..), CLong (..), CSize (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, free)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
+import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import HttpFixture (Reply (..), httpResponse, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
 import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, hostStatusReading, orderByReferences, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
-import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations)
+import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
 import qualified Nix.Builder.Cores as Cores
 import Nix.Builder.Log (emptyPendingLine, endBuildLog, errorOutput, feedBuildLog, keepLast, withLogTail)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
-import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, entryComponents, envOmit, envSrcs, resolveLinkTarget)
+import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, entryComponents, envOmit, envSrcs, resolveLinkTarget, runBuiltinUnpack)
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -141,11 +148,14 @@ import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listi
 import Nix.Push (PushCompression (..), preparePath, storePathBasename)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), Store (..), acquirePathLock, addToStore, canonicalizeMetadata, closeStore, collectGarbage, freshCopyPath, gcRootsDir, isValid, openStore, pathLockFilePath, releasePathLock, replaceWithCopy, rewriteRegularFile, tryAcquirePathLock, waitingForLockMessage, writeDrv)
+import Nix.Store (DeleteOutcome (..), Store (..), acquirePathLock, addToStore, canonicalizeMetadata, closeStore, collectGarbage, createTreeDirectory, freshCopyPath, gcRootsDir, isValid, openStore, pathLockFilePath, registrationFor, releasePathLock, replaceWithCopy, rewriteRegularFile, tryAcquirePathLock, waitingForLockMessage, withNewTreeFile, writeDrv)
+import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import qualified Nix.Store.Access as Access
 import Nix.Store.CaseSensitive (volumeCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), metaDirName, queryDeriver, queryPathInfo, queryReferences, registerPaths)
+import Nix.Store.EntryName (NameRules (..), hostNameRules)
 import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.Inputs (Entry (..), Resolution (..), failAbsent, hopLimit, inputRoot, isAbsence, loopFailure, notInInputsReason, reachInput, reachInputIfPresent, resolveInput, resolveWith)
 import Nix.Store.Ops (StoreOps (..), StoreQueries (..), withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -160,15 +170,15 @@ import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitFailure)
-import System.FilePath (takeDirectory, takeFileName, (</>))
+import System.FilePath (addTrailingPathSeparator, takeDirectory, takeFileName, (</>))
 import System.IO (Handle, IOMode (..), hClose, hFlush, hGetLine, hPutStrLn, openTempFile, stderr, stdout, withBinaryFile)
-import System.IO.Error (isAlreadyExistsError, mkIOError, resourceVanishedErrorType)
+import System.IO.Error (doesNotExistErrorType, ioeSetErrorString, isAlreadyExistsError, isDoesNotExistError, mkIOError, permissionErrorType, resourceVanishedErrorType, tryIOError)
 import qualified System.Info as SI
 import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, exitedMessage, exitedReason, failedText, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hashMismatchMessage, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, textLogger, withEnvVar, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, exitedMessage, exitedReason, failedText, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hashMismatchMessage, hostToolsEnv, inputClosureOf, inputClosureWith, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, quotedAsCxx, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, textLogger, withEnvVar, withStalledFifo, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (continueProcess, newSession, processSession, withCoreDumpsAllowed, withHangupIgnored, withPseudoTerminal, withUnixListener)
@@ -3396,6 +3406,20 @@ testBuildDirIO = do
             refused "over a directory" overDirectory
               `andThen` assertEqual "the directory's contents" "theirs" theirs
               `andThen` overLink,
+      runTestM "a private directory is made in the given one, under the prefix and a name each call has to itself, open to the user alone on POSIX" $ do
+        let dir = scratch "private"
+            calls = 4 :: Int
+        bracket_ (forceRemoveIfExists dir) (forceRemoveIfExists dir) $ do
+          createDirectoryIfMissing True dir
+          made <- replicateM calls (createPrivateDirectory dir (NamePrefix "private-"))
+          exist <- traverse Dir.doesDirectoryExist made
+          modes <- traverse (modeOnPosix 0o700) made
+          pure $
+            assertEqual "the parent" [dir] (nub (map takeDirectory made))
+              `andThen` assertEqual "the prefix" True (all (("private-" `isPrefixOf`) . takeFileName) made)
+              `andThen` assertEqual "each name" calls (length (nub made))
+              `andThen` assertEqual "each is there" True (and exist)
+              `andThen` foldr andThen Pass modes,
       runTestM "builds of one derivation into two stores run in two directories" $
         inStore "store-a" $ \storeA ->
           inStore "store-b" $ \storeB -> do
@@ -4336,6 +4360,9 @@ testUnpackBuildIO = do
           canonicalSrc file = case parseStorePath storeDir (T.pack file) of
             Just sp -> storePathToText defaultStoreDir sp
             Nothing -> T.pack file
+          -- A builtin reads only its derivation's inputs, so each archive
+          -- a build extracts is one of its input sources.
+          inputSources = mapMaybe (parseStorePath storeDir . T.pack)
           mkUnpackDrv outP srcFiles =
             Derivation
               { drvOutputs =
@@ -4347,7 +4374,7 @@ testUnpackBuildIO = do
                       }
                   ],
                 drvInputDrvs = Map.empty,
-                drvInputSrcs = [],
+                drvInputSrcs = inputSources srcFiles,
                 drvPlatform = currentPlatform,
                 drvBuilder = builtinUnpackBuilder,
                 drvArgs = [],
@@ -4373,6 +4400,28 @@ testUnpackBuildIO = do
           omitEscapeOut = StorePath (T.replicate 30 "0" <> "17") "unpack-omit-escape"
           omitting members drv = drv {drvEnv = Map.insert envOmit (TE.encodeUtf8 members) (drvEnv drv)}
       let config = defaultBuildConfig storeDir
+      registerPlanted
+        store
+        [ (sp, [])
+        | sp <-
+            inputSources
+              [ archiveTools,
+                archiveData,
+                archiveCollide,
+                archiveEscape,
+                archiveRootFile,
+                archiveEscapeSymlink,
+                archiveEscapeHardlink,
+                archiveDirLink,
+                archiveDirLinkBase,
+                archiveDirLinkCollide,
+                archiveHardLinkCollide,
+                archiveManyEntries,
+                archiveBigFile,
+                archiveAmplify,
+                archiveGitHub
+              ]
+        ]
       seedResult <- buildDerivation config store (mkUnpackDrv seedOut [archiveTools, archiveData]) testDrvPath
       collideResult <- buildRecording config store (mkUnpackDrv collideOut [archiveTools, archiveCollide])
       escapeResult <- buildRecording config store (mkUnpackDrv escapeOut [archiveEscape])
@@ -4560,6 +4609,527 @@ testUnpackBuildIO = do
               rejectedWith "'omit': entry path escapes archive root: ../evil.txt" omitEscapeResult
           ]
       pure (seedChecks ++ collideChecks ++ escapeChecks ++ maliciousChecks ++ dirLinkChecks ++ collisionGuardChecks ++ budgetChecks ++ guardChecks ++ gitHubChecks ++ omitChecks ++ omitFailureChecks)
+
+-- ---------------------------------------------------------------------------
+-- Tests: what a builtin may read
+-- ---------------------------------------------------------------------------
+
+-- | Register store paths already on disk, each with the references given,
+-- in the order given: a path's references come before it.
+registerPlanted :: Store -> [(StorePath, [StorePath])] -> IO ()
+registerPlanted store planted = do
+  registrations <- traverse (\(sp, references) -> registrationFor store sp Nothing references) planted
+  registerPaths (stDB store) registrations
+
+-- | A store path of a hash of one letter, which the fixtures name their
+-- input paths by (an output path is a run of zeros ending in a letter).
+lettered :: Char -> Text -> StorePath
+lettered letter = StorePath (T.replicate 32 (T.singleton letter))
+
+-- | The name of a store path's entry in the store's directory.
+entryNameOf :: StorePath -> FilePath
+entryNameOf sp = T.unpack (spHash sp <> "-" <> spName sp)
+
+-- | The words the host gives for a name that is not there, in a directory
+-- that is, asked of the operation itself: strerror's on POSIX, and on
+-- Windows the system's message for the error that operation meets, which
+-- differs by operation (a listing of a directory that is not there and a
+-- read of a file that is not there) and which it writes in the user's
+-- language.
+absentWords :: (FilePath -> IO a) -> FilePath -> IO String
+absentWords operation nothere = either ioe_description (const "the path is there") <$> tryIOError (operation nothere)
+
+-- | A build that ended as one whose builtin threw an error does: it failed
+-- as a builder that exited 1, the error, which holds the reason, is in the
+-- build log, and nothing of the output is registered.
+threwInLog :: Store -> StorePath -> Text -> (BuildResult, [BS.ByteString]) -> IO TestResult
+threwInLog store built reason (result, logged) = case result of
+  BuildFailure message 1
+    | bytesText message == exitedMessage testDrvPath 1 [built],
+      TE.encodeUtf8 reason `BS.isInfixOf` BS.intercalate "\n" logged ->
+        assertEqual "output registered" False <$> isValid store built
+  other -> pure (Fail ("expected a builtin's error naming " <> reason <> " in the build log, got: " <> T.pack (show (other, logged))))
+
+-- | Where a path leads against the closure of a derivation's inputs, which
+-- every in-process builtin's reads go through ("Nix.Store.Inputs"), over a
+-- store of its own: whether the path is spelled in the store, climbs out
+-- of it, or goes through links; that a read goes to the path the
+-- resolution gives; and, over a file system made of a few names, that a
+-- path it calls within the closure has no link left on it.
+testInputClosure :: IO [Bool]
+testInputClosure = do
+  putStrLn "builder/input-closure"
+  canLink <- symlinksAvailable
+  -- The store is under the temp directory with its links resolved. The
+  -- kernel counts the links on the store directory's own path when it
+  -- follows a path and the resolution does not, so a chain is a loop at
+  -- the length the kernel gives only where that path holds no link.
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  let root = tmpBase </> "nova-nix-test-input-closure"
+      storeDir = StoreDir (root </> "store")
+      outside = root </> "outside"
+      outsideFile = outside </> "secret"
+      linkedStore = root </> "linked-store"
+      pkg = lettered 'a' "pkg"
+      sibling = lettered 'b' "sibling"
+      stranger = lettered 'c' "stranger"
+      toSibling = lettered 'd' "to-sibling"
+      toOutside = lettered 'f' "to-outside"
+      toStranger = lettered 'g' "to-stranger"
+      viaSibling = lettered 'h' "via-sibling"
+      at = storePathToFilePath storeDir
+      -- The name of a link in a chain of the given length, whose last
+      -- link leads to a file.
+      chainLink :: Int -> Int -> FilePath
+      chainLink count hop = "chain-" <> show count <> "-" <> show hop
+      -- A name no file system takes as a component.
+      overlong = replicate 300 'x'
+  bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $ do
+    createDirectoryIfMissing True (at pkg </> "sub")
+    createDirectoryIfMissing True outside
+    BS.writeFile (at pkg </> "f") "f"
+    for_ [sibling, stranger] (\sp -> BS.writeFile (at sp) "x")
+    BS.writeFile outsideFile "secret"
+    when canLink $ do
+      for_
+        [ (at pkg </> "to-sibling", ".." </> entryNameOf sibling),
+          (at pkg </> "to-outside", outsideFile),
+          (at pkg </> "to-stranger", ".." </> entryNameOf stranger),
+          (at pkg </> "dangling", "missing"),
+          (at pkg </> "self", "self"),
+          (at pkg </> "ping", "pong"),
+          (at pkg </> "pong", "ping"),
+          (at pkg </> "out-and-back", outside </> "back"),
+          (outside </> "back", at pkg </> "f"),
+          (at pkg </> "into-outside-loop", outside </> "spin"),
+          (outside </> "spin", "spin"),
+          (at pkg </> "above-store", ".." </> ".." </> "outside" </> "secret"),
+          (at pkg </> "absolute-sibling", at sibling),
+          (at pkg </> "through-link", linkedStore </> entryNameOf sibling),
+          (at pkg </> "swap", "f"),
+          (at pkg </> "up-from-file", "f" </> ".."),
+          (at pkg </> "trailing-file", addTrailingPathSeparator "f"),
+          (at pkg </> "trailing-dir", addTrailingPathSeparator "sub"),
+          (at toSibling, entryNameOf sibling),
+          (at toOutside, outsideFile),
+          (at toStranger, entryNameOf stranger),
+          (at viaSibling, entryNameOf toSibling)
+        ]
+        (\(link, target) -> Dir.createFileLink target link)
+      Dir.createDirectoryLink "sub" (at pkg </> "sub-link")
+      Dir.createDirectoryLink (unStoreDir storeDir) linkedStore
+      for_ [hopLimit, hopLimit + 1] $ \count ->
+        for_ [1 .. count] $ \hop ->
+          Dir.createFileLink (if hop == count then "f" else chainLink count (hop + 1)) (at pkg </> chainLink count hop)
+    realStore <- Dir.canonicalizePath (unStoreDir storeDir)
+    closure <- inputClosureOf storeDir [pkg, sibling, toSibling, toOutside, toStranger, viaSibling]
+    absentText <- absentWords BS.readFile (outside </> "not-there")
+    let real sp = realStore </> entryNameOf sp
+        resolution path = OP.encodeFS path >>= resolveInput closure
+        leadsTo label path wanted = runTestM label (assertEqual "resolution" <$> wanted <*> resolution path)
+        within label path expected = leadsTo label path (Within <$> OP.encodeFS expected)
+        beyond label path = leadsTo label path (pure Outside)
+        lacking label path = leadsTo label path (pure Absent)
+        spins label path = leadsTo label path (pure Loop)
+        failureOf path = either (\failure -> Just (isDoesNotExistError failure, ioe_description failure)) (const Nothing) <$> tryIOError (OP.encodeFS path >>= \encoded -> reachInput closure encoded (OP.decodeFS >=> BS.readFile))
+    readsThroughStore <-
+      sequence
+        [ within "a file in an input is where it is" (at pkg </> "f") (real pkg </> "f"),
+          within "a directory in an input is where it is" (at pkg </> "sub") (real pkg </> "sub"),
+          within "an input that is a file is where it is" (at sibling) (real sibling),
+          lacking "a file an input does not hold is absent" (at pkg </> "absent"),
+          lacking "a path that goes on past a file is absent" (at pkg </> "f" </> "g"),
+          lacking "a parent of a file is absent, as the system gives ENOTDIR for it" (at pkg </> "f" </> ".."),
+          lacking "a current directory of a file is absent" (at pkg </> "f" </> "."),
+          lacking "a file with a trailing separator is absent" (addTrailingPathSeparator (at pkg </> "f")),
+          within "a directory with a trailing separator is that directory" (addTrailingPathSeparator (at pkg </> "sub")) (real pkg </> "sub"),
+          within "a path that climbs from an input to another input is that input" (at pkg </> ".." </> entryNameOf sibling) (real sibling),
+          beyond "a store path that is not an input is outside" (at stranger),
+          beyond "the store's directory is outside" (unStoreDir storeDir),
+          beyond "a path beyond the store is outside" outsideFile,
+          beyond "a path that climbs from an input to a store path that is not an input is outside" (at pkg </> ".." </> entryNameOf stranger),
+          runTestM "a path through a directory that is not there is absent, so no path with a component left unresolved is read" $ do
+            let climbing = at pkg </> "absent" </> ".." </> ".." </> entryNameOf stranger
+            resolved <- resolution climbing
+            outcome <- failureOf climbing
+            pure (assertEqual "resolution" Absent resolved `andThen` assertEqual "failure" (Just (True, absentText)) outcome),
+          runTestM "a path outside the closure fails a read as a path that is not there does, in the system's words" $ do
+            outcome <- failureOf outsideFile
+            pure (assertEqual "failure" (Just (True, absentText)) outcome)
+        ]
+    -- A pipe with a writer that never writes stalls a read of it, so a read
+    -- of a name in the store directory would be told by it.
+    probeNotInStore <-
+      if SI.os == "mingw32"
+        then [] <$ putStrLn "  SKIP  a pipe in the store directory needs POSIX"
+        else
+          sequence
+            [ runTestM "a path that is not there fails a read at once in the system's words, whatever is at a name in the store directory" $
+                withStalledFifo (realStore </> ".absent") $ do
+                  outcomes <- for [at pkg </> "absent", outsideFile] (timeout processWaitMicros . failureOf)
+                  pure (assertEqual "failures" (replicate 2 (Just (Just (True, absentText)))) outcomes)
+            ]
+    throughLinks <-
+      if canLink
+        then
+          sequence
+            [ within "a link in an input to another input is that input" (at pkg </> "to-sibling") (real sibling),
+              within "an input that is a link to another input is that input" (at toSibling) (real sibling),
+              within "an input that is a link to an input that is a link to an input is that input" (at viaSibling) (real sibling),
+              within "an absolute link in an input to another input, spelled through the store's directory, is that input" (at pkg </> "absolute-sibling") (real sibling),
+              lacking "a link in an input to a file the input does not hold is absent" (at pkg </> "dangling"),
+              lacking "a link to the parent of a file is absent" (at pkg </> "up-from-file"),
+              lacking "a link to a file with a trailing separator is absent" (at pkg </> "trailing-file"),
+              within "a link to a directory with a trailing separator is that directory" (at pkg </> "trailing-dir") (real pkg </> "sub"),
+              within "a path that climbs out of a directory a link leads to climbs out of the directory it names" (at pkg </> "sub-link" </> ".." </> "f") (real pkg </> "f"),
+              beyond "a link in an input to a file beyond the store is outside" (at pkg </> "to-outside"),
+              beyond "a link in an input to a store path that is not an input is outside" (at pkg </> "to-stranger"),
+              beyond "an input that is a link to a file beyond the store is outside" (at toOutside),
+              beyond "an input that is a link to a store path that is not an input is outside" (at toStranger),
+              beyond "a link that climbs out of the store is outside" (at pkg </> "above-store"),
+              beyond "an absolute link that reaches the store through another link is outside" (at pkg </> "through-link"),
+              beyond "a link that leaves the closure and comes back into it is outside" (at pkg </> "out-and-back"),
+              beyond "a link that leaves the closure into a loop is outside, not a loop" (at pkg </> "into-outside-loop"),
+              spins "a link to itself is a loop" (at pkg </> "self"),
+              spins "two links to each other are a loop" (at pkg </> "ping"),
+              runTestM "a store reached through a link is read as the store it is" $ do
+                throughLink <- inputClosureOf (StoreDir linkedStore) [pkg]
+                resolved <- OP.encodeFS (linkedStore </> entryNameOf pkg </> "f") >>= resolveInput throughLink
+                wanted <- OP.encodeFS (real pkg </> "f")
+                pure (assertEqual "resolution" (Within wanted) resolved),
+              runTestM "an absolute link in an input to another input, spelled through the link the store's directory is given by, is that input" $ do
+                throughLink <- inputClosureOf (StoreDir linkedStore) [pkg, sibling]
+                resolved <- OP.encodeFS (linkedStore </> entryNameOf pkg </> "through-link") >>= resolveInput throughLink
+                wanted <- OP.encodeFS (real sibling)
+                pure (assertEqual "resolution" (Within wanted) resolved),
+              runTestM "a read goes to the path the resolution gave, so a link swapped after it changes nothing" $ do
+                let swapped = at pkg </> "swap"
+                contents <-
+                  OP.encodeFS swapped >>= \encoded -> reachInput closure encoded $ \resolved -> do
+                    Dir.removeFile swapped
+                    Dir.createFileLink outsideFile swapped
+                    OP.decodeFS resolved >>= BS.readFile
+                now <- BS.readFile swapped
+                pure (assertEqual "read" "f" contents `andThen` assertEqual "the link now leads beyond the store" "secret" now),
+              if SI.os == "mingw32"
+                then True <$ putStrLn "  SKIP  a loop's failure is compared with the one POSIX gives for it"
+                else runTestM "a path through a loop fails a read as the system fails one" $ do
+                  let looping = at pkg </> "self"
+                  outcome <- failureOf looping
+                  kernel <- tryIOError (BS.readFile looping)
+                  pure (assertEqual "failure" (Just (False, either ioe_description (const "") kernel)) outcome)
+            ]
+        else [] <$ putStrLn "  SKIP  the link cases need symlink privilege"
+    -- The counts of links and the failures of the status are the system's,
+    -- so each is compared with what a read of the same path does.
+    againstSystem <-
+      if canLink && SI.os /= "mingw32"
+        then
+          sequence
+            [ runTestM "a path through as many links as the system follows is within the closure, as the system reads it" $ do
+                let chain = at pkg </> chainLink hopLimit 1
+                resolved <- resolution chain
+                kernel <- tryIOError (BS.readFile chain)
+                wanted <- OP.encodeFS (real pkg </> "f")
+                pure (assertEqual "resolution" (Within wanted) resolved `andThen` assertEqual "read" (Right "f") kernel),
+              runTestM "a path through one link more is a loop, as the system gives it" $ do
+                let chain = at pkg </> chainLink (hopLimit + 1) 1
+                resolved <- resolution chain
+                kernel <- tryIOError (BS.readFile chain)
+                pure (assertEqual "resolution" Loop resolved `andThen` assertEqual "the system's failure is a loop" True (either ((== Just eLOOP) . fmap Errno . ioe_errno) (const False) kernel)),
+              runTestM "a path that goes on past a file is absent, as the system gives it" $ do
+                kernel <- tryIOError (BS.readFile (at pkg </> "f" </> ".."))
+                pure (assertEqual "the system's failure is an absence" True (either isAbsence (const False) kernel)),
+              runTestM "a link to a file with a trailing separator is absent, as the system gives it" $ do
+                kernel <- tryIOError (BS.readFile (at pkg </> "trailing-file"))
+                pure (assertEqual "the system's failure is an absence" True (either isAbsence (const False) kernel)),
+              runTestM "a failure of the status of a path other than its absence is raised, not read as absence" $ do
+                outcome <- tryIOError (resolution (at pkg </> overlong))
+                pure (assertEqual "failed, and not as an absence" True (either (not . isAbsence) (const False) outcome))
+            ]
+        else [] <$ putStrLn "  SKIP  the system's counts and failures are compared on POSIX"
+    -- Where a directory cannot be removed from its parent, the removal of
+    -- the directory a read was run in fails, which must not stand for how
+    -- the read ended.  A parent that cannot be written to refuses the
+    -- removal to every user but root, so the case is skipped for root, and
+    -- on Windows, where a directory's permissions do not decide it.
+    probeRemoval <- do
+      let parent = root </> "probe-parent"
+          writable allowed = getPermissions parent >>= Dir.setPermissions parent . Dir.setOwnerWritable allowed
+          removalRefused = do
+            let canary = parent </> "canary"
+            createDirectoryIfMissing True canary
+            writable False
+            refused <- tryIOError (Dir.removeDirectory canary)
+            writable True
+            pure (isLeft refused)
+      createDirectoryIfMissing True parent
+      refusing <- if SI.os == "mingw32" then pure False else removalRefused
+      if not refusing
+        then [] <$ putStrLn "  SKIP  a directory that cannot be removed needs POSIX permissions, and a user other than root"
+        else
+          sequence
+            [ runTestM "an interrupt while a read for the failure of a path that is not there runs ends the read as it is, though the directory it ran in cannot be removed" $
+                withEnvVar "TMPDIR" parent $ do
+                  outcome <- try (failAbsent (\_ -> writable False *> throwIO ThreadKilled) :: IO ())
+                  writable True
+                  left <- Dir.listDirectory parent
+                  pure $ case outcome of
+                    Left raised
+                      | Just ThreadKilled <- fromException raised ->
+                          assertEqual "directories left, which the removal could not take" 1 (length (filter (isPrefixOf "nova-nix-absent-") left))
+                    other -> Fail ("expected the interrupt to end the read, got: " <> T.pack (show (other :: Either SomeException ())))
+            ]
+    -- A caller that takes a path that is not there as absence, and says
+    -- nothing of it, is answered with nothing and no read is run for the
+    -- failure's words.  The read the caller gives is run at the probe's
+    -- name for those words ('failAbsent'), so it is run once, at the path
+    -- that is there, and at no other.
+    presence <- do
+      let askWith readAt path = OP.encodeFS path >>= \encoded -> reachInputIfPresent closure encoded readAt
+          readFileAt = askWith (OP.decodeFS >=> BS.readFile)
+      answered <-
+        sequence
+          [ runTestM "a path that is not there, or outside the closure, is answered with nothing, and the read is run only at the path that is there" $ do
+              reached <- newIORef []
+              let recording resolved = atomicModifyIORef' reached (\earlier -> (resolved : earlier, ())) *> (OP.decodeFS resolved >>= BS.readFile)
+              answers <- traverse (askWith recording) [at pkg </> "absent", outsideFile, at pkg </> "f"]
+              paths <- reverse <$> readIORef reached
+              wanted <- OP.encodeFS (real pkg </> "f")
+              pure (assertEqual "answers" [Nothing, Nothing, Just "f"] answers `andThen` assertEqual "paths read" [wanted] paths)
+          ]
+      looped <-
+        if canLink
+          then
+            sequence
+              [ runTestM "a path through a loop fails as the system fails one" $ do
+                  outcome <- tryIOError (readFileAt (at pkg </> "self"))
+                  pure (assertEqual "failure" (Just (ioe_description loopFailure)) (either (Just . ioe_description) (const Nothing) outcome))
+              ]
+          else pure []
+      pure (answered ++ looped)
+    -- A file system of a few names, each path below an input an entry of
+    -- its own, so that links lead among the names and out of them.
+    fakeClosure <- inputClosureOf storeDir [pkg, sibling]
+    windowsClosure <- inputClosureWith WindowsNames storeDir [pkg, sibling]
+    posixClosure <- inputClosureWith PosixNames storeDir [pkg, sibling]
+    spelledStore <- OP.encodeFS (unStoreDir storeDir)
+    let fakeRoot = inputRoot fakeClosure
+        rootParts = OP.splitDirectories fakeRoot
+        topNames = map (asciiPath . entryNameOf) [pkg, sibling, stranger]
+        inputNames = take 2 topNames
+        innerNames = map asciiPath ["a", "b"]
+        -- Names Windows opens as others, or not at all: a trailing dot or
+        -- space, and a device.
+        hazardNames = map asciiPath ["c.", "d ", "nul"]
+        stepNames = innerNames ++ [asciiPath ".."]
+        keyNames = innerNames ++ hazardNames
+        keys = [[top] | top <- topNames] ++ [[top, x] | top <- topNames, x <- keyNames] ++ [[top, x, y] | top <- topNames, x <- keyNames, y <- keyNames]
+        genTarget =
+          QC.oneof
+            [ OP.joinPath <$> QC.resize 4 (QC.listOf1 (QC.frequency [(6, QC.elements (asciiPath "." : stepNames)), (1, QC.elements hazardNames)])),
+              (\prefix comps -> OP.joinPath (prefix : comps)) <$> QC.elements [spelledStore, fakeRoot] <*> QC.resize 4 (QC.listOf (QC.elements (topNames ++ stepNames))),
+              (\comps -> OP.joinPath (OP.takeDirectory fakeRoot : asciiPath "elsewhere" : comps)) <$> QC.resize 2 (QC.listOf (QC.elements innerNames)),
+              -- Targets a host's paths read as a drive, a share or a root
+              -- with no drive, which only Windows treats so.
+              QC.elements (map asciiPath ["\\elsewhere\\x", "C:elsewhere", "C:\\elsewhere", "\\\\server\\share\\x", "\\\\?\\C:\\x", "/elsewhere/x"]),
+              (\comps -> asciiPath "\\" <> OP.joinPath (OP.dropDrive fakeRoot : comps)) <$> QC.resize 3 (QC.listOf (QC.elements (topNames ++ stepNames)))
+            ]
+        genEntry = QC.frequency [(8, pure IsDirectory), (2, pure IsNotDirectory), (2, IsLink <$> genTarget), (1, pure IsMissing), (1, pure IsUnreadableLink)]
+        genFs = Map.fromList <$> traverse (\key -> (,) key <$> genEntry) keys
+        -- Queries mostly go down through the inputs, so that a path within
+        -- the closure comes up often enough to be checked.
+        genQuery = (:) <$> QC.frequency (zip [3, 3, 1] (map pure topNames)) <*> QC.resize 4 (QC.listOf (QC.frequency [(5, QC.elements innerNames), (1, pure (asciiPath "..")), (1, QC.elements hazardNames)]))
+        entryIn fs path = Identity (fromMaybe IsMissing (stripPrefix rootParts (OP.splitDirectories path) >>= (`Map.lookup` fs)))
+        resolveIn over fs = runIdentity . resolveWith over (entryIn fs)
+        -- A path within the closure holds no @.@ or @..@, and every
+        -- component of it is there and none is a link, a file only last.
+        intact fs = go []
+          where
+            go walked comps = case comps of
+              [] -> True
+              component : rest
+                | component `elem` [asciiPath ".", asciiPath ".."] -> False
+                | otherwise -> case Map.lookup (walked ++ [component]) fs of
+                    Just IsDirectory -> go (walked ++ [component]) rest
+                    Just IsNotDirectory -> null rest
+                    _ -> False
+        isWithin resolved = case resolved of
+          Within _ -> True
+          _ -> False
+    let -- The directory of an input holding names Windows rewrites.
+        hazardAt =
+          [ ([asciiPath (entryNameOf pkg)], IsDirectory),
+            ([asciiPath (entryNameOf pkg), asciiPath "ok"], IsDirectory),
+            ([asciiPath (entryNameOf pkg), asciiPath "c."], IsDirectory),
+            ([asciiPath (entryNameOf pkg), asciiPath "ok", asciiPath "d "], IsNotDirectory),
+            ([asciiPath (entryNameOf pkg), asciiPath "nul"], IsNotDirectory)
+          ]
+        hazardIn path = Identity (fromMaybe IsMissing (stripPrefix rootParts (OP.splitDirectories path) >>= (`lookup` hazardAt)))
+        inPkg over comps = runIdentity (resolveWith over hazardIn (OP.joinPath (fakeRoot : asciiPath (entryNameOf pkg) : map asciiPath comps)))
+        isWindowsRules rules = rules == WindowsNames
+        -- Whether a path within the closure holds no name Windows rewrites,
+        -- where the rules are Windows's.
+        unhazardous refusesHazards comps = not refusesHazards || not (any (`elem` hazardNames) comps)
+        lawsOver label over refusesHazards =
+          [ runTestM ("a path within the closure is under an input, every component of it is there, and none is a link, " <> label) $
+              propertyHolds $
+                QC.checkCoverage $
+                  QC.forAll ((,) <$> genFs <*> genQuery) $ \(fs, query) ->
+                    let resolved = resolveIn over fs (OP.joinPath (fakeRoot : query))
+                        sound = case resolved of
+                          Within path -> case stripPrefix rootParts (OP.splitDirectories path) of
+                            Just comps@(top : _) -> top `elem` inputNames && intact fs comps && unhazardous refusesHazards comps
+                            _ -> False
+                          _ -> True
+                     in QC.cover 15 (isWithin resolved) "within the closure" (QC.cover 15 (not (isWithin resolved)) "beyond it, absent or a loop" sound),
+            runTestM ("resolving a path within the closure again leaves it as it is, " <> label) $
+              propertyHolds $
+                QC.forAll ((,) <$> genFs <*> genQuery) $ \(fs, query) ->
+                  case resolveIn over fs (OP.joinPath (fakeRoot : query)) of
+                    Within path -> resolveIn over fs path == Within path
+                    _ -> True
+          ]
+        unreadableAt = [(OP.splitDirectories (asciiPath (entryNameOf pkg)), IsDirectory), ([asciiPath (entryNameOf pkg), asciiPath "l"], IsUnreadableLink)]
+        unreadableIn path = Identity (fromMaybe IsMissing (stripPrefix rootParts (OP.splitDirectories path) >>= (`lookup` unreadableAt)))
+    laws <-
+      sequence $
+        [ runTestM "a link whose target cannot be read leaves the closure, as a path through it does"
+            $ pure
+            $ assertEqual "the link" Outside (runIdentity (resolveWith fakeClosure unreadableIn (OP.joinPath [fakeRoot, asciiPath (entryNameOf pkg), asciiPath "l"])))
+              `andThen` assertEqual "a path through it" Outside (runIdentity (resolveWith fakeClosure unreadableIn (OP.joinPath [fakeRoot, asciiPath (entryNameOf pkg), asciiPath "l", asciiPath "x"]))),
+          runTestM "a read of a path that is not there fails in the words of that read, and a read that does not fail so fails as strerror does" $ do
+            let failing kind description _ = ioError (ioeSetErrorString (mkIOError kind "read" Nothing (Just "probe")) description)
+                outcome operation = either (\failure -> Just (isDoesNotExistError failure, ioe_description failure, show failure)) (const Nothing) <$> tryIOError (failAbsent operation :: IO ())
+                strerror = ioe_description (errnoToIOError "" eNOENT Nothing Nothing)
+            listing <- outcome (failing doesNotExistErrorType "listing words")
+            reading <- outcome (failing doesNotExistErrorType "reading words")
+            succeeding <- outcome (\_ -> pure ())
+            refused <- outcome (failing permissionErrorType "denied words")
+            pure $
+              assertEqual "one operation" (Just (True, "listing words", "does not exist (listing words)")) listing
+                `andThen` assertEqual "another" (Just (True, "reading words", "does not exist (reading words)")) reading
+                `andThen` assertEqual "a read that finds something" (Just (True, strerror, "does not exist (" <> strerror <> ")")) succeeding
+                `andThen` assertEqual "a read that fails otherwise" (Just (True, strerror, "does not exist (" <> strerror <> ")")) refused,
+          runTestM "the read for a path that is not there is run in a directory made for it, empty, outside the store directory, and removed after" $ do
+            seen <- newIORef Nothing
+            let observing path = do
+                  let directory = takeDirectory path
+                  entries <- Dir.listDirectory directory
+                  writeIORef seen (Just (path, entries))
+                  ioError (mkIOError doesNotExistErrorType "read" Nothing (Just path))
+            _ <- tryIOError (failAbsent (OP.decodeFS >=> observing) :: IO ())
+            probed <- readIORef seen
+            case probed of
+              Nothing -> pure (Fail "the read was not run")
+              Just (path, entries) -> do
+                left <- Dir.doesPathExist (takeDirectory path)
+                pure
+                  ( assertEqual "entries in the directory" [] entries
+                      `andThen` assertEqual "in the store directory" False (addTrailingPathSeparator realStore `isPrefixOf` path)
+                      `andThen` assertEqual "left after" False left
+                  ),
+          runTestM "under Windows's rules a name that opening a path rewrites is outside, and under another host's it is an ordinary one"
+            $ pure
+            $ assertEqual "a trailing dot" Outside (inPkg windowsClosure ["c."])
+              `andThen` assertEqual "a device name" Outside (inPkg windowsClosure ["nul"])
+              `andThen` assertEqual "a trailing space below a directory" Outside (inPkg windowsClosure ["ok", "d "])
+              `andThen` assertEqual "an ordinary name" True (isWithin (inPkg windowsClosure ["ok"]))
+              `andThen` assertEqual "a trailing dot, elsewhere" True (isWithin (inPkg posixClosure ["c."]))
+              `andThen` assertEqual "a device name, elsewhere" True (isWithin (inPkg posixClosure ["nul"]))
+        ]
+          ++ lawsOver "on this host" fakeClosure (isWindowsRules hostNameRules)
+          ++ lawsOver "under Windows's rules" windowsClosure True
+    pure (readsThroughStore ++ probeNotInStore ++ throughLinks ++ againstSystem ++ probeRemoval ++ presence ++ laws)
+
+-- | @builtin:unpack@ through the builder, over archives in the store: an
+-- archive the derivation takes as an input is extracted as it always was,
+-- and one it does not take, or a link that leads out of its inputs, or
+-- through a loop, fails the build with nothing registered.
+testUnpackInputs :: IO [Bool]
+testUnpackInputs = do
+  putStrLn "builder/unpack-inputs"
+  canLink <- symlinksAvailable
+  tmpBase <- getTemporaryDirectory
+  let outsideArchive = tmpBase </> "nova-nix-test-unpack-inputs-outside.tar.gz"
+      outsideBack = tmpBase </> "nova-nix-test-unpack-inputs-back.tar.gz"
+      listed = lettered 'a' "listed.tar.gz"
+      stray = lettered 'b' "stray.tar.gz"
+      toOutside = lettered 'c' "to-outside.tar.gz"
+      toListed = lettered 'd' "to-listed.tar.gz"
+      toStray = lettered 'f' "to-stray.tar.gz"
+      backThrough = lettered 'g' "back-through.tar.gz"
+      spinning = lettered 'h' "spinning.tar.gz"
+      dangling = lettered 'j' "dangling.tar.gz"
+      ghost = lettered 'k' "ghost.tar.gz"
+      cleaned = traverse_ forceRemoveIfExists [outsideArchive, outsideBack]
+  bracket_ cleaned cleaned $ withTempStore $ \store -> do
+    let storeDir = stDir store
+        at = storePathToFilePath storeDir
+        archiveOf name = gzipArchive [tarFile name "payload"]
+        output letter = StorePath (T.replicate 31 "0" <> T.singleton letter) "unpack-output"
+        unpacking built inputs srcs =
+          Derivation
+            { drvOutputs = [DerivationOutput {doName = "out", doPath = built, doHashAlgo = "", doHash = ""}],
+              drvInputDrvs = Map.empty,
+              drvInputSrcs = inputs,
+              drvPlatform = currentPlatform,
+              drvBuilder = builtinUnpackBuilder,
+              drvArgs = [],
+              drvEnv = Map.singleton envSrcs (TE.encodeUtf8 (T.unwords (map (storePathToText defaultStoreDir) srcs)))
+            }
+        build built inputs srcs = buildRecording (defaultBuildConfig storeDir) store (unpacking built inputs srcs)
+        -- The build extracted the one file the archive holds.
+        extracted expected (result, _) = case result of
+          BuildSuccess built -> assertEqual "files" [expected] <$> Dir.listDirectory (at built)
+          BuildFailure message _ -> pure (Fail ("build failed: " <> bytesText message))
+        -- The build failed naming the archive as outside the inputs.
+        refused built archive = threwInLog store built (T.pack (at archive) <> ": " <> notInInputsReason)
+    BL.writeFile (at listed) (archiveOf "listed.txt")
+    BL.writeFile (at stray) (archiveOf "stray.txt")
+    BL.writeFile outsideArchive (archiveOf "outside.txt")
+    when canLink $ do
+      Dir.createFileLink outsideArchive (at toOutside)
+      Dir.createFileLink (entryNameOf listed) (at toListed)
+      Dir.createFileLink (entryNameOf stray) (at toStray)
+      Dir.createFileLink outsideBack (at backThrough)
+      Dir.createFileLink (at listed) outsideBack
+      Dir.createFileLink (entryNameOf spinning) (at spinning)
+      Dir.createFileLink (entryNameOf ghost) (at dangling)
+    absentText <- absentWords BS.readFile (tmpBase </> "nova-nix-test-unpack-inputs-not-there")
+    -- The ghost is registered with its link and then removed, so the link
+    -- leads to an input that is not on disk.
+    BL.writeFile (at ghost) (archiveOf "ghost.txt")
+    registerPlanted store ([(listed, []), (stray, []), (ghost, [])] ++ [(sp, []) | canLink, sp <- [toOutside, toStray, backThrough, spinning]] ++ [(toListed, [listed]) | canLink] ++ [(dangling, [ghost]) | canLink])
+    Dir.removeFile (at ghost)
+    direct <-
+      sequence
+        [ runTestM "an archive the derivation takes as an input is extracted" $
+            build (output '1') [listed] [listed] >>= extracted "listed.txt",
+          runTestM "an archive in the store that the derivation does not take is refused, and the build registers nothing" $
+            build (output '2') [listed] [stray] >>= refused (output '2') stray,
+          runTestM "an archive is refused whichever of the sources it is" $
+            build (output '3') [listed] [listed, stray] >>= refused (output '3') stray
+        ]
+    linked <-
+      if canLink
+        then
+          sequence
+            [ runTestM "an input that is a link to another input is extracted as that input is" $
+                build (output '4') [toListed] [toListed] >>= extracted "listed.txt",
+              runTestM "an input that is a link to a file outside the store is refused, and the file is not read" $
+                build (output '5') [toOutside] [toOutside] >>= refused (output '5') toOutside,
+              runTestM "an input that is a link to a store path the derivation does not take is refused" $
+                build (output '6') [toStray] [toStray] >>= refused (output '6') toStray,
+              runTestM "an input that is a link which leaves the closure and comes back into it is refused" $
+                build (output '7') [backThrough] [backThrough] >>= refused (output '7') backThrough,
+              runTestM "an input that is a link to itself fails the build as a loop does" $
+                build (output '8') [spinning] [spinning] >>= threwInLog store (output '8') (T.pack (at spinning) <> ": " <> T.pack (show loopFailure)),
+              runTestM "an input that is a link to a file that is not there fails the build as a missing file does" $
+                build (output '9') [dangling] [dangling] >>= threwInLog store (output '9') (T.pack (at dangling) <> ": does not exist (" <> T.pack absentText <> ")")
+            ]
+        else [] <$ putStrLn "  SKIP  the link cases need symlink privilege"
+    pure (direct ++ linked)
 
 -- ---------------------------------------------------------------------------
 -- Profile trees and builtin:buildenv
@@ -5296,6 +5866,271 @@ testUnknownBuiltinIO = do
       runTestM "a derivation of the builtin platform is refused the same, as upstream checks no builtin's platform" $
         assertEqual "build and log" (refused, [lead <> "nonesuch" <> trail]) <$> build (OtherPlatform "builtin") "builtin:nonesuch"
     pure (named <> [platformFree])
+
+-- | @builtin:buildenv@ through the builder, over packages in the store: a
+-- package the derivation takes as an input, and what a link inside it
+-- leads to when that is an input too, are linked as they always were.  A
+-- path outside the derivation's inputs is as one that is not there: a
+-- link in a package that leads to one, or that leaves them and comes back
+-- in, or leaves them into a loop, is skipped with a dangling link's
+-- warning and left out of the profile, a file naming propagated packages
+-- there is ignored, and a package there fails the build as a missing one
+-- does.  A loop inside them fails the build as the system's own status of
+-- it does.
+testBuildenvInputs :: IO [Bool]
+testBuildenvInputs = do
+  putStrLn "builder/buildenv-inputs"
+  canLink <- symlinksAvailable
+  if not canLink
+    then do
+      putStrLn "  SKIP  cannot create symlinks here (Windows needs Developer Mode or elevation)"
+      pure []
+    else do
+      tmpBase <- getTemporaryDirectory
+      let outside = tmpBase </> "nova-nix-test-buildenv-inputs-outside"
+      bracket_ (forceRemoveIfExists outside) (forceRemoveIfExists outside) $ withTempStore $ \store -> do
+        -- What a listing of a directory that is not there fails with here,
+        -- which is what a package that is not there fails with.
+        absentReason <- T.pack <$> absentWords Dir.listDirectory (tmpBase </> "nova-nix-test-buildenv-inputs-not-there")
+        let storeDir = stDir store
+            at = storePathToFilePath storeDir
+            canonical = storePathToText defaultStoreDir
+            hello = lettered 'a' "hello"
+            world = lettered 'b' "world"
+            stray = lettered 'c' "stray"
+            toWorld = lettered 'd' "to-world"
+            toOutside = lettered 'f' "to-outside"
+            innerWorld = lettered 'g' "inner-world"
+            innerOutside = lettered 'h' "inner-outside"
+            propagatedOutside = lettered 'i' "propagated-outside"
+            manifest = lettered 'j' "manifest.nix"
+            innerOutsideDir = lettered 'k' "inner-outside-dir"
+            innerStray = lettered 'l' "inner-stray"
+            innerRun = lettered 'm' "inner-run"
+            innerLoop = lettered 'n' "inner-loop"
+            innerBack = lettered 'q' "inner-back"
+            innerSpin = lettered 'p' "inner-spin"
+            innerPast = lettered 'r' "inner-past"
+            innerChain = lettered 's' "inner-chain"
+            innerLongChain = lettered 'v' "inner-long-chain"
+            chainName :: Int -> FilePath
+            chainName hop = "c" <> show hop
+            output letter = StorePath (T.replicate 31 "0" <> T.singleton letter) "user-environment"
+            writeStaged path bytes = createDirectoryIfMissing True (takeDirectory path) *> BS.writeFile path bytes
+            propagatedFile = at propagatedOutside </> "nix-support" </> "propagated-user-env-packages"
+            -- Each package lists one file in bin.
+            planted =
+              [ (hello, "hello"),
+                (world, "world"),
+                (stray, "stray")
+              ]
+            drvOf built derivationPaths manifestPath =
+              Derivation
+                { drvOutputs = [DerivationOutput {doName = "out", doPath = built, doHashAlgo = "", doHash = ""}],
+                  drvInputDrvs = Map.empty,
+                  drvInputSrcs = [manifest],
+                  drvPlatform = OtherPlatform "builtin",
+                  drvBuilder = builtinBuildenvBuilder,
+                  drvArgs = [],
+                  drvEnv =
+                    Map.fromList
+                      [ ("derivations", TE.encodeUtf8 (T.unwords (concat [["true", "5", "1", canonical path] | path <- derivationPaths]))),
+                        ("manifest", TE.encodeUtf8 (canonical manifestPath))
+                      ]
+                }
+            -- A build, with the warnings it gave and the lines of its build log.
+            ran built derivationPaths manifestPath = do
+              said <- newIORef []
+              written <- newIORef []
+              let remember ref item = atomicModifyIORef' ref (\earlier -> (item : earlier, ()))
+                  recording = store {stLogger = textLogger (const (remember said)) (remember written)}
+              result <- buildDerivation (defaultBuildConfig storeDir) recording (drvOf built derivationPaths manifestPath) testDrvPath
+              messages <- reverse <$> readIORef said
+              logged <- reverse <$> readIORef written
+              pure (result, filter (T.isPrefixOf "warning: ") messages, logged)
+            buildLogged built derivationPaths manifestPath = (\(result, warnings, _) -> (result, warnings)) <$> ran built derivationPaths manifestPath
+            build built derivationPaths manifestPath = (\(result, _, _) -> result) <$> ran built derivationPaths manifestPath
+            -- The build linked the package's bin at the path given.
+            linkedBin expected result = case result of
+              BuildSuccess built -> assertEqual "bin" expected <$> Dir.getSymbolicLinkTarget (at built </> "bin")
+              BuildFailure message _ -> pure (Fail ("build failed: " <> bytesText message))
+            -- The build made a bin of the names given, and warned once of
+            -- each link given, upstream's warning for a link that leads
+            -- nowhere, which it names by its place in the profile.
+            leftOut names links (result, warnings) = case result of
+              BuildSuccess built -> do
+                entries <- sort <$> Dir.listDirectory (at built </> "bin")
+                let skipped = filter (T.isPrefixOf "warning: skipping dangling symlink '") warnings
+                pure $
+                  assertEqual "bin" names entries
+                    `andThen` assertEqual "warnings" (length links) (length warnings)
+                    `andThen` assertEqual "skipped" True (and [any (T.isSuffixOf (hostPathText (asciiPath "bin" OP.</> asciiPath link) <> "'")) skipped | link <- links])
+              BuildFailure message _ -> pure (Fail ("build failed: " <> bytesText message))
+            -- The build failed with the error holding the text, in the
+            -- build log, and registered nothing.
+            refusedAs built expected (result, _, logged) = threwInLog store built expected (result, logged)
+            -- A package that is not there is a directory that cannot be read.
+            absentPackage path = "cannot read directory \"" <> T.pack (at path) <> "\": " <> absentReason
+            -- A link that is a loop is a path whose status cannot be had.
+            loopStatus path = "getting status of \"" <> T.pack path <> "\": " <> T.pack (ioe_description loopFailure)
+        for_ planted (\(sp, name) -> writeStaged (at sp </> "bin" </> name) (TE.encodeUtf8 (T.pack name)))
+        writeStaged (at manifest) "manifest"
+        writeStaged (outside </> "dir" </> "leaked") "leaked"
+        writeStaged (outside </> "file") (TE.encodeUtf8 (canonical stray))
+        for_ [innerWorld, innerOutside, innerOutsideDir, innerStray, innerRun, innerLoop, innerBack, innerSpin, innerPast, innerChain, innerLongChain] (\sp -> writeStaged (at sp </> "bin" </> "placeholder") "inner")
+        Dir.createFileLink ("placeholder" </> "..") (at innerPast </> "bin" </> "past")
+        for_ [(innerChain, hopLimit), (innerLongChain, hopLimit + 1)] $ \(sp, count) ->
+          for_ [1 .. count] $ \hop ->
+            Dir.createFileLink (if hop == count then "placeholder" else chainName (hop + 1)) (at sp </> "bin" </> chainName hop)
+        writeStaged (at propagatedOutside </> "bin" </> "placeholder") "propagated"
+        createDirectoryIfMissing True (takeDirectory propagatedFile)
+        Dir.createFileLink (at world </> "bin" </> "world") (at innerWorld </> "bin" </> "inner")
+        Dir.createFileLink (outside </> "file") (at innerOutside </> "bin" </> "inner")
+        Dir.createDirectoryLink (outside </> "dir") (at innerOutsideDir </> "bin" </> "dir")
+        Dir.createFileLink (at stray </> "bin" </> "stray") (at innerStray </> "bin" </> "inner")
+        Dir.createFileLink "/run/current-system/sw/bin/nova-nix-test-absent" (at innerRun </> "bin" </> "run")
+        Dir.createFileLink "loop" (at innerLoop </> "bin" </> "loop")
+        Dir.createFileLink (outside </> "back") (at innerBack </> "bin" </> "back")
+        Dir.createFileLink (at world </> "bin" </> "world") (outside </> "back")
+        Dir.createFileLink (outside </> "spin") (at innerSpin </> "bin" </> "spin")
+        Dir.createFileLink "spin" (outside </> "spin")
+        Dir.createFileLink (outside </> "file") propagatedFile
+        Dir.createFileLink (entryNameOf world) (at toWorld)
+        Dir.createDirectoryLink (outside </> "dir") (at toOutside)
+        let taken = [hello, world, toWorld, toOutside, innerWorld, innerOutside, innerOutsideDir, innerStray, innerRun, innerLoop, innerBack, innerSpin, innerPast, innerChain, innerLongChain, propagatedOutside]
+        registerPlanted store (map (,[]) (taken ++ [stray]) ++ [(manifest, taken)])
+        sequence
+          [ runTestM "a package the derivation takes as an input is linked" $
+              build (output '1') [hello] manifest >>= linkedBin (at hello </> "bin"),
+            runTestM "an input that is a link to another input is linked as a package" $
+              build (output '2') [toWorld] manifest >>= linkedBin (at toWorld </> "bin"),
+            -- A directory two packages share is read entry by entry, links
+            -- in it included.
+            runTestM "a link in a package to a file of another input is linked, where the package's directory is shared" $ do
+              result <- build (output '3') [hello, innerWorld] manifest
+              case result of
+                BuildSuccess built -> assertEqual "inner" (at innerWorld </> "bin" </> "inner") <$> Dir.getSymbolicLinkTarget (at built </> "bin" </> "inner")
+                BuildFailure message _ -> pure (Fail ("build failed: " <> bytesText message)),
+            runTestM "a package in the store that the derivation does not take fails the build as a missing package does" $
+              ran (output '4') [stray] manifest >>= refusedAs (output '4') (absentPackage stray),
+            runTestM "a package that is a link to a directory outside the store fails the build as a missing package does, and what is in the directory is not linked" $
+              ran (output '5') [toOutside] manifest >>= refusedAs (output '5') (absentPackage toOutside),
+            runTestM "a link in a package to a file outside the store is skipped with a dangling link's warning, where the package's directory is shared" $
+              buildLogged (output '6') [hello, innerOutside] manifest >>= leftOut ["hello", "placeholder"] ["inner"],
+            runTestM "a link in a package to a directory outside the store is skipped the same way, and nothing in the directory is read" $
+              buildLogged (output '7') [hello, innerOutsideDir] manifest >>= leftOut ["hello", "placeholder"] ["dir"],
+            runTestM "a link in a package to a store path the derivation does not take is skipped the same way" $
+              buildLogged (output '8') [hello, innerStray] manifest >>= leftOut ["hello", "placeholder"] ["inner"],
+            -- The outcome is the same with or without the closure, since the
+            -- link leads nowhere on the system: it guards that such a link
+            -- stays a dangling one and does not become a failure.
+            runTestM "regression guard: an absolute link in a package to a path that is not there is skipped with a dangling link's warning, and the build succeeds" $
+              buildLogged (output '9') [hello, innerRun] manifest >>= leftOut ["hello", "placeholder"] ["run"],
+            runTestM "a link in a package that leaves the inputs and comes back into them is skipped the same way" $
+              buildLogged (output 'c') [hello, innerBack] manifest >>= leftOut ["hello", "placeholder"] ["back"],
+            runTestM "a link in a package that leaves the inputs into a loop is skipped the same way" $
+              buildLogged (output 'd') [hello, innerSpin] manifest >>= leftOut ["hello", "placeholder"] ["spin"],
+            runTestM "a link in a package to the parent of a file is skipped with a dangling link's warning, as the system's status of it is not a directory" $
+              buildLogged (output 'g') [hello, innerPast] manifest >>= leftOut ["hello", "placeholder"] ["past"],
+            runTestM "a chain of links in a package as long as the system follows is linked" $ do
+              result <- build (output 'h') [hello, innerChain] manifest
+              case result of
+                BuildSuccess built -> assertEqual "c1" (at innerChain </> "bin" </> chainName 1) <$> Dir.getSymbolicLinkTarget (at built </> "bin" </> chainName 1)
+                BuildFailure message _ -> pure (Fail ("build failed: " <> bytesText message)),
+            runTestM "a chain of links in a package one longer is a loop and fails the build as the system's status of it does" $
+              ran (output 'i') [hello, innerLongChain] manifest >>= refusedAs (output 'i') (loopStatus (at innerLongChain </> "bin" </> chainName 1)),
+            runTestM "a link in a package that is a loop fails the build as the system's status of it does" $
+              ran (output 'f') [hello, innerLoop] manifest >>= refusedAs (output 'f') (loopStatus (at innerLoop </> "bin" </> "loop")),
+            runTestM "a propagated-user-env-packages file that is a link to a file outside the store is ignored as a missing one is, and the packages it names are not linked" $ do
+              (result, warnings) <- buildLogged (output 'a') [propagatedOutside] manifest
+              linked <- linkedBin (at propagatedOutside </> "bin") result
+              pure (linked `andThen` assertEqual "warnings" [] warnings),
+            -- Upstream links the manifest and does not read it.
+            runTestM "a manifest the derivation does not take is linked without being read" $ do
+              result <- build (output 'b') [hello] stray
+              case result of
+                BuildSuccess built -> assertEqual "manifest.nix" (at stray) <$> Dir.getSymbolicLinkTarget (at built </> "manifest.nix")
+                BuildFailure message _ -> pure (Fail ("build failed: " <> bytesText message))
+          ]
+
+-- | The output of a builtin is created exclusively: a link at the output
+-- path is not followed, whatever it leads to, the build fails in the
+-- store's words, and what the link leads to is left as it was.  The
+-- builtins run on their own, since a build clears an output's path
+-- before it runs one.
+testBuiltinOutputs :: IO [Bool]
+testBuiltinOutputs = do
+  putStrLn "builder/builtin-outputs"
+  canLink <- symlinksAvailable
+  if not canLink
+    then [] <$ putStrLn "  SKIP  a link needs symlink privilege"
+    else do
+      tmpBase <- getTemporaryDirectory
+      let elsewhere = tmpBase </> "nova-nix-test-builtin-outputs-elsewhere"
+      bracket_ (forceRemoveIfExists elsewhere) (forceRemoveIfExists elsewhere) $ withTempStore $ \store -> do
+        let storeDir = stDir store
+            archive = lettered 'a' "archive.tar.gz"
+            package = lettered 'b' "package"
+            manifest = lettered 'c' "manifest.nix"
+            kept = elsewhere </> "kept"
+            absent = elsewhere </> "absent"
+            canonical = storePathToText defaultStoreDir
+            derivation builder env =
+              Derivation
+                { drvOutputs = [],
+                  drvInputDrvs = Map.empty,
+                  drvInputSrcs = [],
+                  drvPlatform = OtherPlatform "builtin",
+                  drvBuilder = builder,
+                  drvArgs = [],
+                  drvEnv = Map.fromList [(key, TE.encodeUtf8 value) | (key, value) <- env]
+                }
+            unpacking = derivation builtinUnpackBuilder [(envSrcs, canonical archive)]
+            buildingEnv = derivation builtinBuildenvBuilder [("derivations", T.unwords ["true", "5", "1", canonical package]), ("manifest", canonical manifest)]
+            outputAt name = unStoreDir storeDir </> name
+            -- A file whose name is taken is refused in upstream's words.
+            fileRefusal path = "creating file '" <> quotedAsCxx path <> "': File exists"
+        createDirectoryIfMissing True elsewhere
+        BS.writeFile kept "kept"
+        closure <- inputClosureOf storeDir [archive, package, manifest]
+        for_ [(outputAt "unpack-out", elsewhere), (outputAt "buildenv-out", absent)] (\(link, target) -> Dir.createDirectoryLink target link)
+        for_ [(outputAt "file-out-kept", kept), (outputAt "file-out-absent", absent)] (\(link, target) -> Dir.createFileLink target link)
+        sequence
+          [ runTestM "builtin:unpack does not follow a link at its output path, and leaves the directory it leads to as it was" $ do
+              result <- runBuiltinUnpack closure defaultUnpackLimits unpacking [("out", outputAt "unpack-out")]
+              left <- Dir.listDirectory elsewhere
+              pure (assertEqual "result" (Left ("builtin:unpack: path '" <> T.pack (outputAt "unpack-out") <> "' already exists")) result `andThen` assertEqual "directory" ["kept"] left),
+            runTestM "builtin:buildenv does not follow a link at its output path, and creates nothing where it leads" $ do
+              result <- runBuiltinBuildenv (stLogger store) closure buildingEnv [("out", outputAt "buildenv-out")]
+              created <- Dir.doesPathExist absent
+              pure (assertEqual "result" (Left ("builtin:buildenv: creating directory '" <> T.pack (outputAt "buildenv-out") <> "': File exists")) result `andThen` assertEqual "created" False created),
+            runTestM "a file output is not created through a link to a file, or through a link to a path that is not there" $ do
+              throughFile <- OP.encodeFS (outputAt "file-out-kept") >>= \path -> withNewTreeFile path (`BS.hPut` "written")
+              throughNothing <- OP.encodeFS (outputAt "file-out-absent") >>= \path -> withNewTreeFile path (`BS.hPut` "written")
+              contents <- BS.readFile kept
+              created <- Dir.doesPathExist absent
+              pure
+                ( assertEqual "link to a file" (Left (fileRefusal (outputAt "file-out-kept"))) throughFile
+                    `andThen` assertEqual "link to nothing" (Left (fileRefusal (outputAt "file-out-absent"))) throughNothing
+                    `andThen` assertEqual "file" "kept" contents
+                    `andThen` assertEqual "created" False created
+                ),
+            runTestM "a directory output is created exclusively where nothing is" $ do
+              made <- OP.encodeFS (outputAt "fresh") >>= createTreeDirectory
+              there <- Dir.doesDirectoryExist (outputAt "fresh")
+              pure (assertEqual "made" (Right ()) made `andThen` assertEqual "directory" True there),
+            runTestM "a directory output is not created through a link to a directory, or through a link to a path that is not there" $ do
+              throughDirectory <- OP.encodeFS (outputAt "unpack-out") >>= createTreeDirectory
+              throughNothing <- OP.encodeFS (outputAt "buildenv-out") >>= createTreeDirectory
+              left <- Dir.listDirectory elsewhere
+              created <- Dir.doesPathExist absent
+              pure
+                ( assertEqual "link to a directory" (Left ("path '" <> T.pack (outputAt "unpack-out") <> "' already exists")) throughDirectory
+                    `andThen` assertEqual "link to nothing" (Left ("creating directory '" <> T.pack (outputAt "buildenv-out") <> "': File exists")) throughNothing
+                    `andThen` assertEqual "directory" ["kept"] left
+                    `andThen` assertEqual "created" False created
+                )
+          ]
 
 -- ---------------------------------------------------------------------------
 -- Tests: profiles
@@ -7039,6 +7874,41 @@ data FetchEnding
     -- otherwise: the builtin throws, and the build log has the refusal,
     -- then that mirror's failure.
     EndsRefusedThenThrown
+
+-- | @builtin:fetchurl@ reads a URL through the HTTP client alone, so a file
+-- URL names no file it reads.  The file holds the bytes the derivation's
+-- hash is of, so a build that read it would succeed.
+testFetchFileUrl :: IO [Bool]
+testFetchFileUrl = do
+  putStrLn "builder/fetch-file-url"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-fetch-file-url"
+      dir = StoreDir (root </> "store")
+      local = root </> "data.txt"
+      digest = sha256Digest "hello"
+  case makeFixedOutputPath "file-url" "sha256" FlatIngestion digest of
+    Left err -> (: []) <$> runTest "a fixed output path" (Fail (T.pack (show err)))
+    Right sp ->
+      bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+        bracket (openStore testLogger dir) closeStore $ \store -> do
+          BS.writeFile local "hello"
+          let drv =
+                Derivation
+                  { drvOutputs = [DerivationOutput "out" sp "sha256" (Hash.bytesToHexText digest)],
+                    drvInputDrvs = Map.empty,
+                    drvInputSrcs = [],
+                    drvPlatform = currentPlatform,
+                    drvBuilder = "builtin:fetchurl",
+                    drvArgs = [],
+                    drvEnv = Map.singleton "url" (TE.encodeUtf8 ("file://" <> T.pack local))
+                  }
+          outcome <- buildRecording (defaultBuildConfig dir) store drv
+          present <- Dir.doesPathExist (storePathToFilePath dir sp)
+          sequence
+            [ runTestM "a file URL reads no file, whatever hash the file's bytes have" $ do
+                threw <- threwInLog store sp "download error fetching file://" outcome
+                pure (threw `andThen` assertEqual "output present" False present)
+            ]
 
 -- | @builtin:fetchurl@ with @unpack@ and @executable@, against a loopback
 -- server: the output each makes, its modes once registered, and the

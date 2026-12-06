@@ -48,6 +48,8 @@ module Test.Harness
     runTestIO,
     nixQuotedPath,
     symlinksAvailable,
+    inputClosureOf,
+    inputClosureWith,
     walkWatchdogMicros,
     positionsFile,
     evalNixInFile,
@@ -63,6 +65,7 @@ module Test.Harness
     withTempStore,
     deleteNamed,
     forceRemoveIfExists,
+    withStalledFifo,
     tarPathOrDie,
     tarDir,
     tarFile,
@@ -124,7 +127,7 @@ module Test.Harness
 where
 
 import qualified Codec.Archive.Tar.Entry as TarEntry
-import Control.Exception (SomeAsyncException (..), SomeException, bracket, fromException, throwIO, try)
+import Control.Exception (SomeAsyncException (..), SomeException, bracket, bracket_, fromException, throwIO, try)
 import Control.Monad (filterM, unless, when)
 import Control.Monad.State.Strict (evalStateT)
 import Data.Bits (shiftR, (.&.))
@@ -169,6 +172,8 @@ import Nix.Push (storePathBasename)
 import Nix.Push.Directory (ed25519SeedBytes)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), Store (..), closeStore, deleteStorePathRaw, materializeEvalSources, materializeEvalStoreWrites, openStore, storeEntryName)
+import Nix.Store.EntryName (NameRules, hostNameRules)
+import Nix.Store.Inputs (InputClosure, newInputClosureWith)
 import Nix.Store.Metadata (storeModificationTime)
 import Nix.Store.Ops (EvalWrites (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToText)
@@ -186,7 +191,7 @@ import System.Environment (getExecutablePath, lookupEnv, unsetEnv)
 import qualified System.Environment.Blank as Blank
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.IO (hPutStrLn, hSetEncoding, hSetNewlineMode, noNewlineTranslation, stderr, utf8)
+import System.IO (IOMode (..), hPutStrLn, hSetEncoding, hSetNewlineMode, noNewlineTranslation, stderr, utf8, withBinaryFile)
 import qualified System.Info as SI
 import qualified System.Process as Proc
 import qualified Test.QuickCheck as QC
@@ -584,6 +589,17 @@ symlinksAvailable = do
     Left _ -> False
     Right () -> True
 
+-- | The closure of the given store paths in a store, which is what a
+-- builtin's reads are held to.  A store directory that cannot be resolved
+-- is an error of the test.
+inputClosureOf :: StoreDir -> [StorePath] -> IO InputClosure
+inputClosureOf = inputClosureWith hostNameRules
+
+-- | 'inputClosureOf' under the given rules for the names a file system
+-- holds, to check what another host's rules decide.
+inputClosureWith :: NameRules -> StoreDir -> [StorePath] -> IO InputClosure
+inputClosureWith rules storeDir paths = newInputClosureWith rules storeDir (Set.fromList paths) >>= either (ioError . userError . T.unpack) pure
+
 -- | Watchdog for cycle-termination tests: with symlinks as leaves every
 -- walk returns promptly, while a regression to link-following recurses
 -- forever - and a hung suite is worse than a failed one.
@@ -733,6 +749,15 @@ withTempStore action = do
 -- 'storeEntryName' refuses it.
 deleteNamed :: Store -> Text -> IO (Either Text DeleteOutcome)
 deleteNamed store = either (pure . Left) (deleteStorePathRaw store) . storeEntryName
+
+-- | Run an action while a FIFO sits at the path with a writer that never
+-- writes, so a read of the path blocks until something interrupts the
+-- reader.  A FIFO with no writer at all reads as empty at once, because
+-- GHC opens a file non-blocking.
+withStalledFifo :: FilePath -> IO a -> IO a
+withStalledFifo path action =
+  bracket_ (Proc.callProcess "mkfifo" [path]) (Dir.removePathForcibly path) $
+    withBinaryFile path ReadWriteMode (const action)
 
 -- | Recursively restore writable permissions then remove.
 -- Needed because addToStore/canonicalizeMetadata makes paths read-only.
