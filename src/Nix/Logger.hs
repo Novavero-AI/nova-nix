@@ -17,6 +17,7 @@ module Nix.Logger
     Level (..),
     logMessage,
     logWarning,
+    logError,
     plainLogger,
     handleLogger,
 
@@ -48,9 +49,11 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import Data.Word (Word8)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.ErrorText (errorPrefix)
 import Nix.Store.Path (StorePath)
 import System.IO (Handle, hIsTerminalDevice)
 
@@ -64,6 +67,11 @@ data Logger = Logger
     -- feed: a wait on a lock, a step of a collection, a warning
     -- ('logMessage', 'logWarning').
     logAt :: !(Level -> Text -> IO ()),
+    -- | An error as upstream's logger reports one, which it hands the
+    -- error's text laid out under the lead ('logError') and no line feed
+    -- after it: a logger that writes lines ends it with one, as it ends any
+    -- message, and a daemon sends it to its client as it is.
+    logErrorInfo :: !(Text -> IO ()),
     -- | A line a builder wrote, as the line completed: its bytes,
     -- unfiltered, without the line feed ("Nix.Builder.Log"), for the
     -- activity this logger reports for.  A logger drops a line it cannot
@@ -94,11 +102,22 @@ logMessage logger = logAt logger LevelInfo
 logWarning :: Logger -> Text -> IO ()
 logWarning logger = logAt logger LevelWarn . ("warning: " <>)
 
+-- | Report an error: the message laid out under upstream's @error: @ lead,
+-- as its logger prints one ('indentedUnder').
+logError :: Logger -> Text -> IO ()
+logError logger = logErrorInfo logger . errorLayout
+
 -- | A logger over a message sink and a build-line sink, whose activities
 -- send their builders' lines to that sink and start and stop with
 -- nothing to say.
 plainLogger :: (Level -> Text -> IO ()) -> (BS.ByteString -> IO ()) -> Logger
-plainLogger message line = Logger {logAt = message, logBuildLine = line, logActivity = const (pure (line, pure ()))}
+plainLogger message line =
+  Logger
+    { logAt = message,
+      logErrorInfo = message LevelError,
+      logBuildLine = line,
+      logActivity = const (pure (line, pure ()))
+    }
 
 -- | A logger writing each message and each build line to a handle, on a
 -- line of its own.  A
@@ -315,7 +334,25 @@ indentedUnder lead message = BS.intercalate "\n" (zipWith under (lead : repeat i
     indent = BS8.replicate (BS.length (filterLogLine DropEscapes lead)) ' '
     under start line = chomp (start <> line)
 
--- | Text without the whitespace that ends it, as upstream trims it: a
--- space, a line feed, a carriage return or a tab.
+-- | An error's message laid out under upstream's @error: @ lead as
+-- 'indentedUnder' lays out bytes: the lead starts the first line and every
+-- line after it is indented as wide as the lead, each without the
+-- whitespace that ends it.  The lead is plain, so its width is its length.
+errorLayout :: Text -> Text
+errorLayout message = T.intercalate "\n" (zipWith under (errorPrefix : repeat indent) (T.lines (chompText message)))
+  where
+    indent = T.replicate (T.length errorPrefix) " "
+    under start line = chompText (start <> line)
+
+-- | The whitespace upstream trims off the end of a message: a space, a
+-- line feed, a carriage return and a tab.
+trailingWhitespace :: [Char]
+trailingWhitespace = " \n\r\t"
+
+-- | Text without the whitespace that ends it.
+chompText :: Text -> Text
+chompText = T.dropWhileEnd (`elem` trailingWhitespace)
+
+-- | Bytes without the whitespace that ends them ('trailingWhitespace').
 chomp :: BS.ByteString -> BS.ByteString
-chomp = BS.dropWhileEnd (`BS.elem` " \n\r\t")
+chomp = BS8.dropWhileEnd (`elem` trailingWhitespace)

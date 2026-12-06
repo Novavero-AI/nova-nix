@@ -91,7 +91,7 @@ import System.FilePath ((</>))
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, builderFailedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1290,9 +1290,14 @@ buildBytes =
     <> (le64 stopWord <> le64 7)
 
 -- | What querying 'noisyPath' reports as it works: a line at the info
--- level, one at a level above it, and a build.
+-- level, one at a level above it, an error, and a build.
 noisyEvents :: [Ops.LogEvent]
-noisyEvents = Ops.LogLine (Proto.Verbosity 3) "checking noisy" : Ops.LogLine (Proto.Verbosity 5) "too quiet to hear" : buildEvents
+noisyEvents = Ops.LogLine (Proto.Verbosity 3) "checking noisy" : Ops.LogLine (Proto.Verbosity 5) "too quiet to hear" : Ops.ErrorLine noisyError : buildEvents
+
+-- | The error 'noisyEvents' reports, which reaches a client as it is, with
+-- no line feed after it, as upstream's daemon sends an error.
+noisyError :: BS.ByteString
+noisyError = "error: the input failed"
 
 -- | A build's result in the scripts: built once, its output at 'fooPath'.
 builtResult :: Proto.BuildResult
@@ -1543,17 +1548,17 @@ testDaemonServer = do
           Conn.ClientClosed
           (askedOnly ["BuildPaths BuildNormal", "BuildPathsWithResults BuildCheck"]),
       scriptTest "a message and an activity the store reports mid-operation reach the client as upstream's daemon forwards them" $ \fx ->
-        assertSession Proto.Trusted 38 (startingStore fx) [reqPath 1 noisyPath] (msgNext "checking noisy\n" <> buildBytes <> msgLast <> le64 1) Conn.ClientClosed (const Pass),
+        assertSession Proto.Trusted 38 (startingStore fx) [reqPath 1 noisyPath] (msgNext "checking noisy\n" <> msgNext noisyError <> buildBytes <> msgLast <> le64 1) Conn.ClientClosed (const Pass),
       scriptTest "before 1.20 an activity's start reaches the client as a line, and the rest of what it reports does not" $ \fx ->
         assertSession
           Proto.Trusted
           19
           (startingStore fx)
           [reqPath 1 noisyPath]
-          (msgNext "checking noisy\n" <> msgNext "building noisy...\n" <> msgLast <> le64 1)
+          (msgNext "checking noisy\n" <> msgNext noisyError <> msgNext "building noisy...\n" <> msgLast <> le64 1)
           Conn.ClientClosed
           (const Pass),
-      scriptTest "a client's verbosity decides which of the store's lines reach it" $ \fx ->
+      scriptTest "a client's verbosity decides which of the store's lines reach it, and an error reaches it at any" $ \fx ->
         assertSession
           Proto.Trusted
           38
@@ -1562,9 +1567,11 @@ testDaemonServer = do
           ( msgLast
               <> msgNext "checking noisy\n"
               <> msgNext "too quiet to hear\n"
+              <> msgNext noisyError
               <> buildBytes
               <> (msgLast <> le64 1)
               <> msgLast
+              <> msgNext noisyError
               <> buildBytes
               <> (msgLast <> le64 1)
           )
@@ -2397,6 +2404,43 @@ testDaemonBuilds = do
               Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.OutputRejected message _)) _ _ _ _ _)]
                 | message == TE.encodeUtf8 (hashMismatchMessage builtDrvPath "sha256" (BS.replicate 32 0) (sha256Digest "other")) -> Pass
               other -> Fail ("expected the output rejected for its hash, got " <> T.pack (show other)),
+        -- Upstream sandboxes every derivation but a fixed-output one, whose
+        -- failed builder is a failure that may pass.
+        runTestM "a builder that fails is reported as a permanent failure, as upstream reports one it sandboxes" $
+          withBuildableDrv (mkTestBuildDrv shell builtPath "exit 1") (failureKindIs Proto.PermanentFailure),
+        runTestM "a fixed output's builder that fails is reported as a transient failure, as upstream reports one it does not sandbox" $
+          withBuildableDrv (mkTestBuildDrv shell builtPath "exit 1") {drvOutputs = [DerivationOutput "out" builtPath "sha256" (T.replicate 64 "0")]} (failureKindIs Proto.TransientFailure),
+        -- Upstream's goal for an input logs the input's failure whatever
+        -- asked for the build, which its daemon sends as an error with no
+        -- line feed after it, and the request ends as not built for it.
+        runTestM "a request not built because its input failed has the input's failure sent as an error, and the report that a dependency failed as its result" $
+          withBuildableDrv (dependentDrv shell) $ \store serve -> do
+            holdDerivation (stDB store) (stDir store) failingDrvPath (failingDrv shell)
+            (_, reply) <- serve [le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+            pure $ case decodeWhole (textsThenEnd (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+              Right (texts, Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.DependencyFailed message _)) _ _ _ _ _)]) ->
+                assertEqual "the lines sent" [failingError] texts `andThen` assertEqual "the result" (dependencyReport shell) message
+              other -> Fail ("expected a result that a dependency failed, got " <> T.pack (show other)),
+        -- A check realises its inputs as a build does, so one that fails
+        -- leaves it not made, with the same report and the same line.
+        runTestM "a check not made because an input failed has the input's failure sent as an error, and ends with the report that a dependency failed" $
+          withBuildableDrv (dependentDrv shell) $ \store serve -> do
+            holdDerivation (stDB store) (stDir store) failingDrvPath (failingDrv shell)
+            registerPath (stDB store) (PathRegistration builtPath (Hash.formatNixHash (Hash.hashBytes "")) 0 Nothing [] NotUltimate Set.empty Nothing RegisteredNow)
+            (_, reply) <- serve [le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 2]
+            pure $ case decodeWhole (textsThenEnd (Wire.getWord64 :: Wire.Decoder Word64)) reply of
+              Right (texts, Left message) -> assertEqual "the lines sent" [failingError] texts `andThen` assertEqual "the error" (dependencyReport shell) message
+              other -> Fail ("expected the check to fail as not made, got " <> T.pack (show other)),
+        -- What a builder made and the store refuses is a rejected output,
+        -- not the builder's failure.
+        runTestM "a builder that ends well and leaves no output is reported as a rejected output" $
+          withBuildableDrv (mkTestBuildDrv shell builtPath "exit 0") (failureKindIs Proto.OutputRejected),
+        -- A build that cannot be set up is an error upstream's goals throw,
+        -- which no result holds: it ends the call.
+        runTestM "a builder that cannot be started ends the call with its error, as one upstream's goal throws" $
+          withBuildableDrv ((mkTestBuildDrv shell builtPath "exit 0") {drvBuilder = "/bin/\xff"}) $ \_ serve -> do
+            (_, reply) <- serve [le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+            pure (assertEqual "the reply ends with the error" True (msgError "cannot spawn builder: the builder path contains invalid UTF-8" `BS.isSuffixOf` reply)),
         runTestM "results asked for an output a derivation does not have are refused, as upstream's goal throws" $
           withBuildable shell $ \store serve -> do
             let dir = stDir store
@@ -2502,6 +2546,32 @@ testDaemonBuilds = do
   pure (basics ++ served)
   where
     spelled = TE.encodeUtf8 . storePathToText defaultStoreDir
+    -- A build of the held derivation, asked for with results, that failed
+    -- with this kind of failure.
+    failureKindIs expected _ serve = do
+      (_, reply) <- serve [le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+      pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+        Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure status _ _)) _ _ _ _ _)] -> assertEqual "kind" expected status
+        other -> Fail ("expected a failed result, got " <> T.pack (show other))
+    -- A derivation that needs an input, which fails, and what a daemon
+    -- reports of the request for it.
+    failingDrvPath = StorePath "0000000000000000000000000000000f" "failing.drv"
+    failingPath = StorePath "0000000000000000000000000000000g" "failing"
+    failingDrv shell = mkTestBuildDrv shell failingPath "exit 1"
+    dependentDrv shell = (mkTestBuildDrv shell builtPath "echo built > $out") {drvInputDrvs = Map.singleton failingDrvPath ["out"]}
+    dependencyReport shell = TE.encodeUtf8 (Realise.dependencyFailedMessage builtDrvPath (Just (dependentDrv shell)))
+    -- The input's report laid out under an error's lead, no line feed after.
+    failingError = TE.encodeUtf8 ("error: " <> T.replace "\n" "\n       " (builderFailedMessage failingDrvPath "failed with exit code 1" [failingPath]))
+    -- The lines of text a daemon sent as it worked, then how its work
+    -- ended: the error it failed with, or the reply to the request.
+    textsThenEnd reply = go []
+      where
+        go texts =
+          Proto.getStderrMessage builtVersion >>= \case
+            Proto.StderrNext line -> go (line : texts)
+            Proto.StderrLast -> (,) (reverse texts) . Right <$> reply
+            Proto.StderrError failure -> pure (reverse texts, Left (Proto.errMessage failure))
+            _ -> go texts
     builtVersion = Proto.Version Proto.latestVersionNumber (Set.fromList (map Proto.Feature serverFeatures))
     builtStart =
       Proto.StderrStartActivity
@@ -2574,9 +2644,14 @@ buildableConfig = defaultNixConfig {ncSandbox = Just SandboxDisabled, ncSubstitu
 -- its connection ended and what it was sent after the handshake.  Builds
 -- run unsandboxed and nothing is substituted, so the test asks no cache.
 withBuildable :: Text -> (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
-withBuildable shell body =
+withBuildable shell = withBuildableDrv (mkTestBuildDrv shell builtPath "echo hi; echo built > $out")
+
+-- | 'withBuildable' for a derivation given, held as the one 'builtDrvPath'
+-- names.
+withBuildableDrv :: Derivation -> (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
+withBuildableDrv drv body =
   withServedStore $ \_ store served _ _ -> do
-    holdDerivation (stDB store) (stDir store) builtDrvPath (mkTestBuildDrv shell builtPath "echo hi; echo built > $out")
+    holdDerivation (stDB store) (stDir store) builtDrvPath drv
     let config = buildableConfig
         serve requests = do
           (transport, written) <- memoryTransport (clientHello 38 : requests)

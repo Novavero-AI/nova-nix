@@ -10,7 +10,8 @@
 -- where a line goes.  A builtin runs in this process and writes no pipe:
 -- what upstream's builder process would write when it throws is made
 -- here ('errorOutput') and handed to the logger the same way
--- ('logOutput').
+-- ('logOutput'), as is what a program's process writes when it cannot be
+-- executed ('execFailureOutput').
 module Nix.Builder.Log
   ( -- * Line discipline
     PendingLine,
@@ -23,8 +24,10 @@ module Nix.Builder.Log
     streamBuildLog,
     logOutput,
 
-    -- * What a builtin throws
+    -- * What a builder's process writes when it fails
+    childErrorStatus,
     errorOutput,
+    execFailureOutput,
     messageArgument,
   )
 where
@@ -33,6 +36,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (for_)
 import qualified Data.Text.Encoding as TE
+import Nix.Builder.Sandbox (errnoDescription)
 import Nix.Logger (Logger (..), ansiMagenta, ansiNormal, ansiRed, indentedUnder)
 import qualified System.Process as Proc
 
@@ -218,6 +222,12 @@ logOutput logger output = do
 -- What a builtin throws
 -- ---------------------------------------------------------------------------
 
+-- | The status upstream's builder process exits with after it writes an
+-- error to the build log: a builtin that throws, or a program it cannot
+-- execute.
+childErrorStatus :: Int
+childErrorStatus = 1
+
 -- | What upstream's builder process writes to its standard error when a
 -- builtin throws a plain error with this message: the error's text, which
 -- begins with a red @error:@ and is indented under it where the message
@@ -227,6 +237,14 @@ errorOutput :: BS.ByteString -> BS.ByteString
 errorOutput message = BS.takeWhile (/= nul) (indentedUnder errorLead message) <> "\n"
   where
     nul = 0
+
+-- | What upstream's builder process writes to the build log when the
+-- program it is to execute, given by its path, cannot be: an error that
+-- names the program and the system's text for why, given the @errno@, each
+-- in magenta as an error shows its arguments.
+execFailureOutput :: BS.ByteString -> Int -> BS.ByteString
+execFailureOutput program errno =
+  errorOutput ("executing '" <> messageArgument program <> "': " <> messageArgument (TE.encodeUtf8 (errnoDescription errno)))
 
 -- | An argument of an upstream error message as the message formats it:
 -- in magenta.

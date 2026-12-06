@@ -870,6 +870,9 @@ data LogEvent
   = -- | A message at a level, without its line feed.  The client is sent
     -- it if its verbosity reaches that level.
     LogLine !Verbosity !ByteString
+  | -- | An error, as upstream's daemon sends one: without a line feed
+    -- after it, if the client's verbosity reaches the error level.
+    ErrorLine !ByteString
   | -- | An activity started.
     ActivityStarted !Activity
   | -- | An activity stopped.

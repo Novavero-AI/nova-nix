@@ -56,7 +56,7 @@ import qualified Database.SQLite.Simple as SQL
 import DirDacl (Dacl (..), DaclEntry (..), directoryDacl, entryOwner, processUserSid)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, buildWithDeps, checkDerivation, defaultBuildConfig)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, checkDerivation, defaultBuildConfig)
 import Nix.Builder.BuildDir (createBuildDir)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
@@ -4147,8 +4147,28 @@ testStoreWritesUpstreamManaged = do
                   seen <- requests
                   treeKept <- kept store builtPath
                   pure $ case (built, checked, realised) of
-                    (BuildFailure b 1, Left (Realise.BuilderStopped _ c), BuildFailure r 1) | all (refuses store) [b, c, r], null seen, treeKept -> Pass
+                    (BuildFailure b 1, Left (Realise.BuildThrew c), BuildFailure r 1) | all (refuses store) [b, c, r], null seen, treeKept -> Pass
                     other -> Fail ("expected three refusals and no request, got: " <> T.pack (show (other, seen, treeKept))),
+            -- Upstream's read-only store refuses to build, and a goal that
+            -- cannot be built for throws, so the call ends with the refusal
+            -- and no goal logs the failure of the input.
+            runTestM "a read-only realisation that must build an input ends with the store's refusal, and logs no failure of the input" $
+              withPlantedStore "store" $ \store config -> do
+                let dir = stDir store
+                    held = [(testDrvPath, buildDrv {drvEnv = Map.insert "allowSubstitutes" "" (drvEnv buildDrv)}), (dependentDrvPath, dependentDrv)]
+                    release = mapM_ (Dir.removeFile . storePathToFilePath dir . fst) held
+                errors <- newIORef []
+                let logger = plainLogger (\level message -> when (level == LevelError) (atomicModifyIORef' errors (\earlier -> (message : earlier, ())))) (const (pure ()))
+                realised <-
+                  ( do
+                      mapM_ (\(path, drv) -> BS.writeFile (storePathToFilePath dir path) (toATerm drv)) held
+                      withLocalStore logger config {bcSubstitution = RefuseSubstitution} $ \ops -> soBuild ops [(dependentDrvPath, Set.singleton "out")]
+                  )
+                    `finally` release
+                logged <- readIORef errors
+                pure $ case realised of
+                  Left (BuildStop message 1) | refuses store message, null logged -> Pass
+                  other -> Fail ("expected the refusal alone, got: " <> T.pack (show (other, logged))),
             -- A reference query touches no store, so the narinfo is read;
             -- the fetch is refused before its request.
             runTestM "fetching a substitute refuses a store upstream's database manages before it asks for the NAR, and leaves its tree" $
@@ -4257,6 +4277,14 @@ testStoreWritesUpstreamManaged = do
     (builder, builderArgs)
       | SI.os == "mingw32" = ("cmd.exe", ["/c", "echo built>%out%"])
       | otherwise = ("/bin/sh", ["-c", "echo built > $out"])
+    -- A derivation that needs 'buildDrv' built.
+    dependentDrvPath = StorePath (T.replicate 32 "y") "upstream-dependent.drv"
+    dependentDrv =
+      buildDrv
+        { drvOutputs = [DerivationOutput "out" (StorePath (T.replicate 32 "z") "upstream-dependent") "" ""],
+          drvInputDrvs = Map.singleton testDrvPath ["out"],
+          drvEnv = Map.insert "allowSubstitutes" "" (drvEnv buildDrv)
+        }
     buildDrv =
       Derivation
         { drvOutputs = [DerivationOutput "out" builtPath "" ""],

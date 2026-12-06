@@ -108,9 +108,9 @@ import qualified GHC.Foreign as GHC
 import GHC.IO.Encoding (getFileSystemEncoding)
 import GHC.IO.FD (fdFD)
 import GHC.IO.Handle.FD (handleToFd)
-import Nix.Builder.Log (openLogPipe, streamBuildLog)
+import Nix.Builder.Log (childErrorStatus, execFailureOutput, logOutput, openLogPipe, streamBuildLog)
 import Nix.Builder.Sandbox (errnoSuffix, setupContext)
-import Nix.Logger (Logger, logBuildLine, logMessage)
+import Nix.Logger (Logger, logMessage)
 import System.Directory (createDirectoryIfMissing)
 import System.FileLock (FileLock, SharedExclusive (Exclusive), tryLockFile, unlockFile)
 import System.FilePath (dropTrailingPathSeparator, takeDirectory, (</>))
@@ -490,10 +490,11 @@ runAsInvoker logger program arguments environment workDir =
 
 -- | Why a builder did not start: a step of its setup failed, given in
 -- upstream's words for the build's failure, or its program could not be
--- executed, given as the line upstream's child writes to the build log.
+-- executed, given as the program, bytes since its name may be any, and the
+-- @errno@ it failed with, which upstream's child writes to the build log.
 data StartFailure
   = SetupFailed !Text
-  | ExecFailed !Text
+  | ExecFailed !ByteString !Int
 
 -- | Run the builder a start begins, given its standard input and its log,
 -- to its end, as 'runAsInvoker' says.
@@ -510,9 +511,9 @@ runStarted logger start =
         spawned <- start input output
         case spawned of
           Left (SetupFailed reason) -> pure (Left reason)
-          -- Upstream's child writes why its exec failed to the build log
-          -- and exits 1.
-          Left (ExecFailed line) -> Right (ExitFailure 1) <$ logBuildLine logger (TE.encodeUtf8 line)
+          -- Upstream's child writes why its exec failed to the build log,
+          -- as an error, and exits 1.
+          Left (ExecFailed program errno) -> Right (ExitFailure childErrorStatus) <$ logOutput logger (execFailureOutput program errno)
           Right pid -> do
             let reap = getProcessStatus True False pid
                 -- An interrupt may come once the group has ended, which
@@ -597,6 +598,7 @@ spawnWith ::
 spawnWith spawn program arguments environment workDir (Fd input) (Fd output) = do
   encoding <- getFileSystemEncoding
   let withPath = GHC.withCString encoding
+  programBytes <- GHC.withCStringLen encoding program BS.packCStringLen
   withPath program $ \cProgram ->
     withMany withPath (baseName program : arguments) $ \cArguments ->
       withArray0 nullPtr cArguments $ \argv ->
@@ -608,10 +610,10 @@ spawnWith spawn program arguments environment workDir (Fd input) (Fd output) = d
                   failure <- spawn cProgram argv envp cWorkDir input output pidPtr stepPtr
                   if failure == 0
                     then Right . fromIntegral <$> peek pidPtr
-                    else Left . startFailure failure <$> peek stepPtr
+                    else Left . startFailure programBytes failure <$> peek stepPtr
   where
-    startFailure failure step
-      | step == execStep = ExecFailed (stepText step <> errnoSuffix (fromIntegral failure))
+    startFailure programBytes failure step
+      | step == execStep = ExecFailed programBytes (fromIntegral failure)
       | otherwise = SetupFailed (setupContext <> stepText step <> errnoSuffix (fromIntegral failure))
     -- NN_SPAWN_EXEC in nn_buildusers.h.
     execStep = 10

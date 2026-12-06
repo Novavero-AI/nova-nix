@@ -130,7 +130,7 @@ import Control.Monad.State.Strict (StateT, evalStateT)
 import Data.Bifunctor (bimap, first)
 import qualified Data.ByteString as BS
 import Data.Char (isAscii, isSpace, toLower, toUpper)
-import Data.Foldable (for_)
+import Data.Foldable (for_, traverse_)
 import Data.Functor ((<&>))
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sortOn, uncons)
@@ -152,8 +152,8 @@ import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), buGid, buUid
 import Nix.Builder.Buildenv (builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
-import Nix.Builder.Log (errorOutput, logOutput, messageArgument, openLogPipe, streamBuildLog)
-import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxHome, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
+import Nix.Builder.Log (childErrorStatus, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxHome, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelper, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
@@ -165,9 +165,9 @@ import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
-import Nix.Logger (ActivityStart (..), Logger, logMessage, logWarning, withActivity)
+import Nix.Logger (ActivityStart (..), Logger, logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseSettings (..), Realised (..), Registration (..), RequestOutcome, SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, cannotBuildMessage, checkedOutputPath, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), Registration (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, noWriteAccessMessage, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
@@ -495,6 +495,12 @@ data BuildStop
   | -- | The builder, or a builtin builder, ran and failed, with upstream's
     -- report of it ('cannotBuildMessage') and its exit code.
     BuilderFailed !Text !Int
+  | -- | The builder ended well and what it made is refused, for something
+    -- other than its hash, with why: an output it did not make, one that
+    -- cannot be scanned or placed, or outputs that reference each other in
+    -- a cycle.  It exits as a build that stops otherwise does
+    -- ('stopReported').
+    OutputsRejected !Text
   | -- | A fixed-output derivation's output was refused, with why.  It
     -- exits as a build that stops otherwise does ('stopReported').
     FixedOutputRefused !OutputRefusal
@@ -520,10 +526,11 @@ stopReported :: BuildStop -> (Text, Int)
 stopReported = \case
   BuildStop message code -> (message, code)
   BuilderFailed message code -> (message, code)
+  OutputsRejected message -> (message, refusedOutputStatus)
   FixedOutputRefused refusal -> (refusalMessage refusal, refusedOutputStatus)
 
--- | The exit code of a build whose fixed output was refused, as of one
--- that stops any other way.
+-- | The exit code of a build whose output was refused, as of one that stops
+-- any other way.
 refusedOutputStatus :: Int
 refusedOutputStatus = 1
 
@@ -877,18 +884,13 @@ inProcessBuiltin config context drv =
 -- | How a builtin failed.
 data BuiltinFailure
   = -- | It threw an error, as upstream's builtins do, which ends its builder
-    -- process with 'builtinFailureStatus': the error's message, bytes,
+    -- process with 'childErrorStatus': the error's message, bytes,
     -- since it may hold any, such as the name of a builtin there is none
     -- of.
     BuiltinThrew !BS.ByteString
   | -- | It made an output its derivation's hash refuses, which upstream
     -- finds only once the builder has ended, when it registers the outputs.
     BuiltinRefused !OutputRefusal
-
--- | The exit code of upstream's builder process when a builtin it runs
--- throws.
-builtinFailureStatus :: Int
-builtinFailureStatus = 1
 
 -- | An error a builtin throws, in its own words.
 threw :: Text -> Either BuiltinFailure a
@@ -910,7 +912,7 @@ builtinRun logger builtin buildDir outputDirs = do
 -- the code does.  An output refused is refused as one a builder made is.
 builtinFailed :: Logger -> BuiltinFailure -> IO BuilderFailure
 builtinFailed logger = \case
-  BuiltinThrew message -> BuilderEnded (ExitedWith builtinFailureStatus) <$ logOutput logger (errorOutput message)
+  BuiltinThrew message -> BuilderEnded (ExitedWith childErrorStatus) <$ logOutput logger (errorOutput message)
   BuiltinRefused refusal -> pure (BuilderOutputRefused refusal)
 
 -- | The refusal of a builtin builder for a name nova-nix has no builtin
@@ -1096,7 +1098,7 @@ runPlannedBuild config context drv run identity buildDir plans finish = do
             -- another.  None were registered, so take those orphaned
             -- trees back out of the store.
             clearScratch
-            pure (Left (BuildStop ("builder succeeded but outputs missing: " <> names) 1))
+            pure (Left (OutputsRejected ("builder succeeded but outputs missing: " <> names)))
           [] -> do
             finished <- finish written commit
             case finished of
@@ -1304,7 +1306,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
               Left reason -> pure (Left (BuilderSandboxFailed reason))
               Right plan -> do
                 writeBuilderFiles identity invocation
-                ran <- endingBuildUser identity (runSandboxedBuilder (buildLogger context) helper (renderPlan plan) (helperOutcome setupStageName . setupFailureMessage plan) invocation)
+                ran <- endingBuildUser identity (runSandboxedBuilder (buildLogger context) helper (renderPlan plan) (helperOutcome StageExec setupStageName . setupFailureMessage plan) invocation)
                 case ran of
                   Left failure -> pure (Left failure)
                   Right () -> do
@@ -1411,7 +1413,7 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
   let buildUser = (\user -> BuilderIds (buUid user) (buGid user)) <$> buildUserOf identity
       plan = DarwinPlan realBuild profile buildUser (darwinParameters realBuild tmpDir (doLocalNetworking options)) (map TE.encodeUtf8 environment)
   liftIO (writeBuilderFiles identity invocation)
-  ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) helper (renderDarwinPlan plan) (helperOutcome darwinStageName . darwinSetupFailureMessage plan) invocation))
+  ExceptT (endingBuildUser identity (runSandboxedBuilder (buildLogger context) helper (renderDarwinPlan plan) (helperOutcome DarwinStageExec darwinStageName . darwinSetupFailureMessage plan) invocation))
   liftIO (continue (Written (scratchPathOf config) (writableByOthers . scratchPathOf config) (outputOwnerOf identity)))
 
 -- | Why the builder step of a build failed, with the exit code the
@@ -2119,14 +2121,18 @@ builderProcessEnv invocation = mapMaybe asPair <$> builderEnvironment invocation
 -- | Run a builder through the sandbox helper ('runHelper'), given the
 -- logger its lines go to, the plan as the helper reads it, with the
 -- builder's environment in it ('builderEnvironment'), and how a run is
--- read for the program it executes ('helperOutcome').
+-- read for the program it executes ('helperOutcome').  A program that
+-- cannot be executed in the sandbox is written to the build log as an
+-- error and ends the builder with a failure status, as it does outside
+-- the sandbox ('runAsInvoker').
 runSandboxedBuilder :: Logger -> FilePath -> BS.ByteString -> (BS.ByteString -> Either Text () -> ExitCode -> BS.ByteString -> HelperOutcome) -> BuilderInvocation -> IO (Either BuilderFailure ())
 runSandboxedBuilder logger helper plan outcomeOf invocation = do
   program <- filePathBytes (invProgram invocation)
   run <- runHelper logger helper plan (invWorkDir invocation) (invProgram invocation : invArgs invocation)
-  pure $ case outcomeOf program (hrDelivered run) (hrExit run) (hrStatus run) of
-    SetupIncomplete reason -> Left (BuilderSandboxFailed reason)
-    BuilderRan exit -> builderExit exit
+  case outcomeOf program (hrDelivered run) (hrExit run) (hrStatus run) of
+    SetupIncomplete reason -> pure (Left (BuilderSandboxFailed reason))
+    ProgramNotExecuted errno -> Left (BuilderEnded (ExitedWith childErrorStatus)) <$ logOutput logger (execFailureOutput program errno)
+    BuilderRan exit -> pure (builderExit exit)
 
 -- | Create the appropriate process spec for the builder.
 --
@@ -2578,7 +2584,7 @@ registerOutputs ::
   Commit ->
   IO (Either BuildStop StorePath)
 registerOutputs store drv drvPath inputPaths plans written commit = runExceptT $ do
-  scanned <- withExceptT scanStop (traverse (scanOutput store scan written) (zip (drvOutputs drv) plans))
+  scanned <- withExceptT OutputsRejected (traverse (scanOutput store scan written) (zip (drvOutputs drv) plans))
   ordered <- liftEither (orderScanned drvPath (siblingsReferenced (drvOutputs drv)) scanned)
   regs <- withExceptT FixedOutputRefused (traverse (ExceptT . placeOutput store drvPath deriver . snd) ordered)
   liftIO (commit (registerPaths (stDB store) (catMaybes regs)))
@@ -2624,7 +2630,7 @@ compareOutputs ::
   Commit ->
   IO (Either BuildStop CheckVerdict)
 compareOutputs failedBuilds store drv drvPath recordedHashes inputPaths plans written _ = runExceptT $ do
-  built <- withExceptT scanStop (traverse rebuilt (zip3 (drvOutputs drv) plans recordedHashes))
+  built <- withExceptT OutputsRejected (traverse rebuilt (zip3 (drvOutputs drv) plans recordedHashes))
   ordered <- liftEither (orderScanned drvPath (siblings . boReferences . fst) built)
   differing <- ExceptT (firstDifference (volumeCaseHack (stCaseSensitivity store)) drvPath (map snd ordered))
   liftIO (maybe (pure OutputsMatch) (differingVerdict failedBuilds store) differing)
@@ -2637,15 +2643,11 @@ compareOutputs failedBuilds store drv drvPath recordedHashes inputPaths plans wr
       scanned <- preparedOutput scan output outDir open (writtenOwner written)
       pure (doName output, (scanned, recorded))
 
--- | The stop a failed scan or placement reports.
-scanStop :: Text -> BuildStop
-scanStop message = BuildStop message 1
-
 -- | Order scanned outputs so that each follows the siblings it references
 -- ('orderByReferences'), or stop the build at a cycle among them.
 orderScanned :: StorePath -> (v -> Set Text) -> [(Text, v)] -> Either BuildStop [(Text, v)]
 orderScanned drvPath references scanned =
-  first (scanStop . outputCycleMessage drvPath) (orderByReferences references (Map.fromList scanned))
+  first (OutputsRejected . outputCycleMessage drvPath) (orderByReferences references (Map.fromList scanned))
 
 -- | Upstream's failure for outputs that reference each other in a cycle
 -- (@registerOutputs@ in local-derivation-goal.cc at 2.24.9,
@@ -3143,14 +3145,16 @@ buildWithDeps config store rootDrv rootDrvPath = do
 buildRequests :: BuildConfig -> Store -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
 buildRequests config store requests = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
-  maybe (realiseRequestsWith config (realiseEffects config store) requests) (\reason -> pure (Left (BuildStop reason 1))) refusal
+  maybe (realiseRequestsWith (stLogger store) config (realiseEffects config store) requests) (\reason -> pure (Left (BuildStop reason 1))) refusal
 
 -- | Realise several derivations the store holds as 'buildRequests' does,
 -- or under 'BuildCheck' check each, and say how each one asked for ended
 -- ("Nix.Realise"'s 'realiseEach'): one left unrealised when another
 -- failed is not there.  A store upstream Nix's database may also manage,
 -- a @.drv@ that cannot be read, a cycle and a failure that ends the call
--- stop it, as they stop 'buildRequests'.
+-- stop it, as they stop 'buildRequests'.  The failure of an input that
+-- left a request unrealised is logged as an error, as 'buildRequests' logs
+-- it, since upstream's goal for it logs it whatever asked for the build.
 buildRequestsEach :: BuildConfig -> BuildMode -> Store -> [(StorePath, Set Text)] -> IO (Either BuildStop (Map StorePath RequestOutcome))
 buildRequestsEach config mode store requests = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
@@ -3158,8 +3162,15 @@ buildRequestsEach config mode store requests = do
   where
     realiseIn = do
       graph <- acyclicGraph <$> buildDepGraphFrom (readDrvFromStore config) (map fst requests)
-      either (pure . Left) (\depGraph -> first stopOf <$> evalStateT (realiseEach (realiseSettings config) mode (realiseEffects config store) depGraph requests) emptyCacheMemo) graph
-    stopOf failure = BuildStop (realiseFailureMessage (bcStoreDir config) failure) (realiseFailureStatus failure)
+      either (pure . Left) realised graph
+    realised depGraph = do
+      outcomes <- first (failureStop config) <$> evalStateT (realiseEach (realiseSettings config) mode (realiseEffects config store) depGraph requests) emptyCacheMemo
+      either (const (pure ())) (traverse_ (traverse_ (logError (stLogger store)) . requestOutcomeLog (bcStoreDir config))) outcomes
+      pure outcomes
+
+-- | The stop a failure that ends a call reports.
+failureStop :: BuildConfig -> RealiseFailure -> BuildStop
+failureStop config failure = BuildStop (realiseFailureMessage (bcStoreDir config) failure) (realiseFailureStatus failure)
 
 -- | Realise requests as 'buildRequests' does where nothing may be written:
 -- in a store upstream Nix's database also manages, for an evaluation that
@@ -3171,7 +3182,7 @@ buildRequestsEach config mode store requests = do
 -- and what the validity answer reads, so a refusal of a substitution comes
 -- before the refusal of the store.
 realiseWithoutWriting :: Logger -> BuildConfig -> (StorePath -> IO Bool) -> Text -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
-realiseWithoutWriting logger config valid reason = realiseRequestsWith config effects
+realiseWithoutWriting logger config valid reason = realiseRequestsWith logger config effects
   where
     refused = pure . QueryFailed . noWriteAccessMessage
     effects =
@@ -3183,36 +3194,65 @@ realiseWithoutWriting logger config valid reason = realiseRequestsWith config ef
                 seNextOffer = const . refused,
                 seFetch = \_ batch -> pure (NotFetched (fmap (\(path, _) -> (path, DeliveryFailed)) batch))
               },
-          reBuild = \_ _ _ -> pure (Left (BuilderStopped UnrecordedFault reason)),
-          reCheck = \_ _ -> pure (Left (BuilderStopped UnrecordedFault reason)),
+          reBuild = \_ _ _ -> pure (Left (BuildThrew reason)),
+          reCheck = \_ _ -> pure (Left (BuildThrew reason)),
           reReport = \status drv -> liftIO (logRealised logger status drv)
         }
 
 -- | Read each requested @.drv@ and every input it reaches from the store,
 -- refuse a cycle among them, and realise the requests over the effects
--- given, with the message and status a build that stops reports.
-realiseRequestsWith :: BuildConfig -> RealiseEffects Substitute Realising -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
-realiseRequestsWith config effects requests = do
+-- given, with the message and status a build that stops reports.  A
+-- request that could not be built because an input failed is reported as
+-- not built for it, after the input's failure, which is logged as an error.
+realiseRequestsWith :: Logger -> BuildConfig -> RealiseEffects Substitute Realising -> [(StorePath, Set Text)] -> IO (Either BuildStop ())
+realiseRequestsWith logger config effects requests = do
   graph <- acyclicGraph <$> buildDepGraphFrom (readDrvFromStore config) (map fst requests)
   either (pure . Left) realiseIn graph
   where
     realiseIn depGraph = do
       result <- evalStateT (realiseRequests (realiseSettings config) effects depGraph requests) emptyCacheMemo
+      either (traverse_ (logError logger) . requestsFailureLog (bcStoreDir config)) pure result
       pure (first (\failure -> BuildStop (requestsFailureMessage (bcStoreDir config) failure) (requestsFailureStatus failure)) result)
 
 -- | Check one derivation the store holds, every output of it, as
 -- 'buildWithDeps' does under 'BuildCheck', whatever 'bcMode' says: its
 -- @.drv@ is read from the store, and a check that passes answers
--- @Right ()@.  A store upstream Nix's database may also manage is
+-- @Right ()@.  A check that could not be made because an input failed
+-- fails as a request that was not built does ('buildRequests'): with the
+-- report that a dependency failed, after the input's failure, which is
+-- logged as an error.  A store upstream Nix's database may also manage is
 -- refused, with status 1, before anything is read ("Nix.Store.Upstream").
 checkStored :: BuildConfig -> Store -> StorePath -> IO (Either BuildStop ())
 checkStored config store drvPath = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
   maybe (readDrvFromStore config drvPath >>= either (pure . Left . unreadableGraph) check) (\reason -> pure (Left (BuildStop reason 1))) refusal
   where
-    check drv = stopOf <$> buildWithDeps config {bcMode = BuildCheck} store drv drvPath
-    stopOf (BuildSuccess _) = Right ()
-    stopOf (BuildFailure message code) = Left (BuildStop message code)
+    check drv = do
+      graph <- acyclicGraph <$> buildDepGraph (readDrvFromStore config) drv drvPath
+      either (pure . Left) (checked drv) graph
+    checked drv depGraph = do
+      let request = (drvPath, Set.fromList (map doName (drvOutputs drv)))
+      realised <- evalStateT (realiseEach (realiseSettings config) BuildCheck (realiseEffects config store) depGraph [request]) emptyCacheMemo
+      case realised of
+        Left failure -> pure (Left (failureStop config failure))
+        Right outcomes -> do
+          traverse_ (traverse_ (logError (stLogger store)) . requestOutcomeLog (bcStoreDir config)) outcomes
+          pure (traverse_ (outcomeStop config drv drvPath) outcomes *> outputsDefined)
+      where
+        outputsDefined
+          | null (drvOutputs drv) = Left (BuildStop noOutputsMessage 1)
+          | otherwise = Right ()
+
+-- | What a request's ending leaves of a call that asked for it alone: it
+-- passes if the request was realised, and otherwise stops with the
+-- failure that ended it, or with the report that it was not built because
+-- an input it needed failed ('dependencyFailedMessage') and the status of
+-- that failure.
+outcomeStop :: BuildConfig -> Derivation -> StorePath -> RequestOutcome -> Either BuildStop ()
+outcomeStop config drv drvPath = \case
+  RequestRealised _ -> Right ()
+  RequestFailed failure -> Left (failureStop config failure)
+  RequestDependencyFailed _ cause -> Left (BuildStop (dependencyFailedMessage drvPath (Just drv)) (realiseFailureStatus cause))
 
 -- | A graph that was read and holds no cycle, or the stop a build reports
 -- for it.
@@ -3324,18 +3364,24 @@ buildReporting config store drv drvPath = bimap (failedBuild drv) (const ()) <$>
 
 -- | A stopped build as the realisation takes it: the message it stopped
 -- with, and what upstream's worker records of the failure for its exit
--- status.  A builder that fails is a permanent failure when upstream
--- sandboxes the derivation, and a transient one, which it records
--- nothing of, otherwise.  Upstream sandboxes every derivation but a
--- fixed-output or an impure one, and nova-nix has no impure ones.  A
--- fixed output whose hash differs, or that references a store path, is a
--- hash mismatch ('verifyFixedOutput').
+-- status and a daemon's result.  A builder that fails is a permanent
+-- failure when upstream sandboxes the derivation, and a transient one,
+-- which it records nothing of, otherwise.  Upstream sandboxes every
+-- derivation but a fixed-output or an impure one, and nova-nix has no
+-- impure ones.  Outputs a builder made and are refused are rejected
+-- outputs, and a fixed output whose hash differs, or that references a
+-- store path, is a hash mismatch ('verifyFixedOutput').  Any other stop is
+-- an error upstream's goals throw, which a build that could not be set up
+-- or finished ends in, and is not a failure of the builder or its outputs.
 failedBuild :: Derivation -> BuildStop -> FailedBuild
 failedBuild drv stop = case stop of
   FixedOutputRefused (HashMismatched _) -> FixedOutputMismatch HashMismatchFault report
-  FixedOutputRefused (OutputUnfixable _) -> FixedOutputMismatch UnrecordedFault report
-  BuilderFailed _ _ | isNothing (fixedOutput drv) -> BuilderStopped PermanentFault report
-  _ -> BuilderStopped UnrecordedFault report
+  FixedOutputRefused (OutputUnfixable _) -> FixedOutputMismatch OutputRejectedFault report
+  BuilderFailed _ _
+    | isNothing (fixedOutput drv) -> BuilderStopped PermanentFault report
+    | otherwise -> BuilderStopped TransientFault report
+  OutputsRejected _ -> BuilderStopped OutputRejectedFault report
+  BuildStop _ _ -> BuildThrew report
   where
     report = fst (stopReported stop)
 
