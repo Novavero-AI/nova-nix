@@ -864,6 +864,7 @@ configuration =
                Setting "require-sigs" "Whether a path that is not content-addressed must be signed by a trusted key to be substituted, or added through the daemon with its signatures checked (default `true`)" Nothing,
                Setting "store" "The store commands use, spelled as `--store` spells it (default: `$NIX_REMOTE`, else `auto`)" (Just StoreFlag),
                Setting "fallback" "Build from source when a substitute fails" (Just FallbackFlag),
+               Setting "substitute" "Whether anything is substituted: with `false` no cache is asked and every missing path is built, and a daemon takes a client's choice over its own (default `true`); also named `build-use-substitutes`" Nothing,
                Setting "keep-failed" "Keep the directory of a build that fails, and the rebuild of an output `--check` finds different as `PATH.check` (default `false`)" (Just KeepFailedFlag),
                Setting "always-allow-substitutes" "Substitute a derivation whose `allowSubstitutes` attribute is false" Nothing,
                Setting "cores" "The `NIX_BUILD_CORES` a builder is given, `0` giving the default count: the CPU limit of the process's cgroup on Linux, otherwise the hardware threads (default `0`)" Nothing,
