@@ -29,6 +29,7 @@ module Nix.Eval.IO
     resolveSearchPathRoots,
 
     -- * Source files
+    ImportTarget (..),
     resolveImportTarget,
     readImportTarget,
 
@@ -102,10 +103,10 @@ import Nix.Eval.CRoots (crootsAddEnv, crootsAddThunk, crootsMark, crootsRelease)
 import Nix.Eval.CStatus (arenaLive, cInvariantViolated)
 import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkState)
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
-import Nix.Eval.CanonPath (canonBaseName, canonPath, canonPathValue)
+import Nix.Eval.CanonPath (canonBaseName, canonPathValue)
 import Nix.Eval.Context (contextRequest)
 import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
-import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinUnder, noAllowedPaths, pathsRestricted, readTarget, symlinkedAncestor, uriAccess, walkPath)
+import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinUnder, noAllowedPaths, pathsRestricted, readTarget, symlinkedAncestor, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), addErrorTrace, attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
@@ -141,7 +142,7 @@ import NovaCache.NAR.Stream (narMaxDepth)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import System.Exit (ExitCode (..))
-import System.FilePath (isRelative, takeDirectory, (</>))
+import System.FilePath (isRelative, pathSeparator, takeDirectory, (</>))
 import System.IO.Error (ioeGetErrorString, isUserError)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
@@ -240,7 +241,7 @@ sourceCopies copies = Map.fromList [(scStorePath copy, scSource copy) | copy <- 
 -- 'esBaseDir' is immutable per frame - @import@ uses 'local' to set it
 -- for nested evaluations, so it is exception-safe with no save\/restore.
 data EvalState = EvalState
-  { esImportCache :: !(IORef (Map FilePath Thunk)),
+  { esImportCache :: !(IORef (Map BS.ByteString Thunk)),
     -- | The base environment every file the session evaluates is
     -- evaluated in, @builtins.nixPath@ the search path in it.
     esBaseEnv :: !Env,
@@ -1390,7 +1391,7 @@ instance MonadEval EvalIO where
   -- (rootFS in EvalState's constructor, eval.cc, 2.34.9 and later): each
   -- link is read through the store this evaluation was given, so a host
   -- link into the store is followed on inside it, and store text keeps its
-  -- canonical spelling, as an import target's does ('resolveImportTarget'
+  -- canonical spelling, as an import target's does ('importTargetPath'
   -- says why).
   resolveSymlinks path = do
     accessPath path
@@ -1685,6 +1686,14 @@ accessPathDirect path = do
     unless (isAbsolutePath canonical) $ throwEvalError (relativePathMessage path)
     unless (isAllowedPath allowed canonical) $
       throwEvalError (forbiddenPathMessage (esPolicy st) canonical)
+
+-- | 'accessPath' of a path a walk carries, as its bytes.
+accessWalked :: BS.ByteString -> EvalIO ()
+accessWalked path = do
+  st <- EvalIO ask
+  when (pathsRestricted (esPolicy st)) $ do
+    allowed <- EvalIO (liftIO (readIORef (esAllowedPaths st)))
+    walkLinks ResolveFull (refusalOutside st allowed) path >>= either throwEvalError (const (pure ()))
 
 -- | 'accessPathDirect' of a path a walk carries, as its bytes.
 accessWalkedDirect :: BS.ByteString -> EvalIO ()
@@ -2155,55 +2164,83 @@ rejectSource err = throwEvalError $ case err of
   SyntaxError syntax -> renderParseError syntax
   UndefinedVariable name -> undefinedVariableMessage name
 
--- | Resolve an import's raw path to the value-domain target (the import
--- cache key, the parse name, and the base dir the file's relative path
--- literals resolve against) and the filesystem location to read, as
--- @import@, @scopedImport@ and a command line's @\<NAME\>@ target find
--- their file, with both the path named and the file resolved checked
--- against the policy: upstream's @resolveExprPath@ walks the path it is
--- handed, and @parseExprFromFile@ walks the file it reads after
--- @default.nix@ has been appended, so a directory whose @default.nix@ is
--- a symlink is refused at the link's target.
---
--- Store text stays canonical in the value domain: 'Dir.canonicalizePath'
--- would attach the working drive to the rooted @/nix@ prefix on Windows,
--- so store text gets lexical canonicalization ('canonPath') only, and
--- its reads resolve through 'evalStoreTextPath'.  Every other path
--- resolves and canonicalizes as the platform path 'evalStoreTextPath'
--- gives it, where the two returned forms coincide.
-resolveImportTarget :: FilePath -> Text -> EvalIO (FilePath, FilePath)
-resolveImportTarget baseDir givenPath = do
-  accessPath givenPath
-  rawPath <- if isAbsolutePath givenPath then bytesToTextLossy <$> walkedPath ResolveFull givenPath else pure givenPath
-  (target, ioTarget) <- locate rawPath
-  accessPath (T.pack target)
-  pure (target, ioTarget)
-  where
-    locate rawPath
-      | SP.isCanonicalStoreText rawPath = do
-          let valueBase = T.unpack (canonPath rawPath)
-          resolvedBase <- evalStoreTextPath (T.pack valueBase)
-          isDir <- sourceIO StatPath (T.pack valueBase) (statSource resolvedBase >> Dir.doesDirectoryExist resolvedBase)
-          -- The value-domain join stays "/" so the canonical spelling survives.
-          let valueTarget = if isDir then valueBase <> "/default.nix" else valueBase
-          resolvedTarget <- evalStoreTextPath (T.pack valueTarget)
-          pure (valueTarget, resolvedTarget)
-      | otherwise = do
-          raw <- evalStoreTextPath rawPath
-          let resolved = if isRelative raw then baseDir </> raw else raw
-          canonical <- wrapIO (Dir.canonicalizePath resolved)
-          -- Directory import: append /default.nix if target is a
-          -- directory, which upstream's resolveExprPath learns from an
-          -- lstat, so an absent target is a stat failure.
-          isDir <- sourceIO StatPath (canonPathValue (T.pack canonical)) (statSource canonical >> Dir.doesDirectoryExist canonical)
-          let target = if isDir then canonical </> "default.nix" else canonical
-          pure (target, target)
+-- | The file an import reads ('resolveImportTarget').
+data ImportTarget = ImportTarget
+  { -- | The file's path as its bytes: what the read walks, and what the
+    -- import's value is kept under.
+    importTargetBytes :: !BS.ByteString,
+    -- | The same path as the value domain names it, text in the host's
+    -- own spelling ('importTargetPath'): the name the file's positions
+    -- carry, and its directory is where the file's relative paths
+    -- start.  A path no text spells is named by its lossy reading,
+    -- U+FFFD where it has none.
+    importTargetName :: !FilePath
+  }
 
--- | Read the file 'resolveImportTarget' located, failing as an import
--- that cannot read its file fails.  A failure names the file as a path
--- value spells it, with @/@ on every host.
-readImportTarget :: (FilePath, FilePath) -> EvalIO BS.ByteString
-readImportTarget (target, ioTarget) = sourceIO ReadFile (canonPathValue (T.pack target)) (BS.readFile ioTarget)
+-- | The file an import of a path reads, as @import@, @scopedImport@ and
+-- a command line's @\<NAME\>@ target find theirs: upstream's
+-- @resolveExprPath@ (eval.cc).  The result names the file as the import
+-- does from then on.
+--
+-- The path is followed while it is itself a link ('followExprLinks'),
+-- each directory above it found with its links followed ('walkLinks')
+-- but kept by the name it was given, so a file reached through a link
+-- to its directory is named through that link.  The following is over
+-- the path's bytes, as a walk is, so a link whose target no text spells
+-- is followed like any other.  What it comes to must be there, and when
+-- it is a directory the file is the @default.nix@ in it.  A relative
+-- path starts from the base directory, as a path literal does.
+--
+-- Under the access check every place upstream's accessor is asked about
+-- is checked here: the walk of each directory above, the lstat and the
+-- read of the link at the path, and the walk of the file read once
+-- @default.nix@ is appended (@parseExprFromFile@), so a directory whose
+-- @default.nix@ is a link is refused at the link's target.
+resolveImportTarget :: FilePath -> Text -> EvalIO ImportTarget
+resolveImportTarget baseDir givenPath = do
+  st <- EvalIO ask
+  let raw = T.unpack givenPath
+      given = TE.encodeUtf8 (locatedPath st (T.pack (if isRelative raw then baseDir </> raw else raw)))
+  followed <- followExprLinks hostPathRules directoryAbove linkOf given
+  ExprPath named found <- either (throwEvalError . tooManyLinks) pure followed
+  isDirectory <- walkedHolds Dir.doesDirectoryExist found
+  -- Joined as components are, so the root's file is /default.nix.
+  let target = if isDirectory then joinUnder hostPathRules (bytesComponents named ++ ["default.nix"]) else named
+  ImportTarget target (importTargetPath (bytesToTextLossy target)) <$ accessWalked target
+  where
+    directoryAbove above = accessWalked above >> (either absurd id <$> walkLinks ResolveFull neverRefused above)
+    -- Upstream lstats the path where its directory was found, which
+    -- fails for one that is not there (@SourceAccessor::lstat@), and
+    -- reads the link it finds.  The lstat is the walk's own
+    -- ('statWalked'), so what a walk passes over as no link is none
+    -- here, and a failure is worded as a walk's is.
+    linkOf found = do
+      accessWalkedDirect found
+      statWalked hostLink found >>= maybe (throwEvalError ("path '" <> bytesToTextLossy found <> "' does not exist")) (followedLink found)
+    tooManyLinks path = "too many symbolic links encountered while traversing the path '" <> bytesToTextLossy path <> "'"
+
+-- | An import target's path-value text as the host spells a path.
+-- Store text names a place in the store the evaluation was given and
+-- not one on the host, so it is the text itself, canonical on every
+-- host; any other path takes the host's separator, the spelling a
+-- position in the file shows.  No link is read: the text names the file
+-- already.
+importTargetPath :: Text -> FilePath
+importTargetPath target
+  | SP.isCanonicalStoreText target = T.unpack target
+  | otherwise = map hostSeparator (T.unpack target)
+  where
+    hostSeparator c = if c == '/' then pathSeparator else c
+
+-- | Read the file 'resolveImportTarget' located, its links followed
+-- first ('walkLinks'), as upstream's @parseExprFromFile@ reads
+-- @path.resolveSymlinks()@ (eval.cc): a @default.nix@ that is a link is
+-- read where the link leads.  A failure names the file reached, as a
+-- path value spells it, with @/@ on every host.
+readImportTarget :: ImportTarget -> EvalIO BS.ByteString
+readImportTarget target = do
+  walked <- either absurd id <$> walkLinks ResolveFull neverRefused (importTargetBytes target)
+  sourceWalked ReadFile walked BS.readFile
 
 -- | A directory's entries, typed as the listing given types them
 -- ('listedEntries' or 'statedEntries'), the entries restricted evaluation
@@ -2449,17 +2486,17 @@ importSource rawPath = do
   -- Resolved, and so checked, before the cache is consulted, as
   -- upstream resolves the file before its fileEvalCache lookup: a
   -- cached import is no more readable than a fresh one.
-  (target, ioTarget) <- resolveImportTarget baseDir rawPath
+  target <- resolveImportTarget baseDir rawPath
   -- Check import cache (readIORef cannot throw, no wrapIO needed)
   cacheRef <- EvalIO (asks esImportCache)
   cache <- EvalIO (liftIO (readIORef cacheRef))
-  case Map.lookup target cache of
+  case Map.lookup (importTargetBytes target) cache of
     Just (Thunk cell) -> readComputed cell
     Nothing -> do
-      source <- readImportTarget (target, ioTarget)
+      source <- readImportTarget target
       interned <- sessionNames
-      let fileDir = takeDirectory target
-      case parseNixWithScope interned (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
+      let fileDir = takeDirectory (importTargetName target)
+      case parseNixWithScope interned (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source of
         Left err -> rejectSource err
         Right parsed -> do
           -- local sets new base dir for nested imports - pure, exception-safe
@@ -2476,7 +2513,7 @@ importSource rawPath = do
           -- file is the same value.
           cell <- evaluated result
           crootsAddThunk (unThunk cell)
-          wrapIO (modifyIORef' cacheRef (Map.insert target cell))
+          wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) cell))
           pure result
 
 -- | @scopedImport@ of a source file: read, parsed with the scope's names
@@ -2486,12 +2523,12 @@ scopedImportSource scope rawPath = do
   baseDir <- EvalIO (asks esBaseDir)
   baseEnv <- EvalIO (asks esBaseEnv)
   policy <- EvalIO (asks esPolicy)
-  located@(target, _) <- resolveImportTarget baseDir rawPath
-  source <- readImportTarget located
+  target <- resolveImportTarget baseDir rawPath
+  source <- readImportTarget target
   scopeNames <- attrSetKeys scope
   interned <- sessionNames
-  let fileDir = takeDirectory target
-  case parseNixInScope interned (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack target)) source of
+  let fileDir = takeDirectory (importTargetName target)
+  case parseNixInScope interned (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source of
     Left err -> rejectSource err
     Right parsed -> do
       -- No import cache for scoped imports (different scopes = different results)

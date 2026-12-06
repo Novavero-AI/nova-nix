@@ -67,7 +67,7 @@ import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), countSites, renderCensus, takeCensus, valueRoots)
 import Nix.Eval.CallDepth (topLevelCallDepth)
-import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sourceCopies, untracedFailure, withEvalSession)
+import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), ImportTarget (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sourceCopies, untracedFailure, withEvalSession)
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (printAmbiguous)
 import Nix.Eval.SourcePos (stringOrigin)
@@ -525,8 +525,8 @@ targetSource _ _ (TargetFile path) = fileSource path
 targetSource cwd st (TargetSearchPath name) = do
   nameBytes <- commandLineBytes "<NAME>" name
   (target, source) <- evalOrExit st $ do
-    located@(target, _) <- findInSearchPath (evalSearchPath st) nameBytes >>= resolveImportTarget cwd
-    (,) target <$> readImportTarget located
+    located <- findInSearchPath (evalSearchPath st) nameBytes >>= resolveImportTarget cwd
+    (,) (importTargetName located) <$> readImportTarget located
   pure (takeDirectory target, SourceFile (T.pack target), source)
 targetSource cwd _ (TargetExpr source) = (,,) cwd exprOrigin <$> commandLineBytes "--expr" source
 

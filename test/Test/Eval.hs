@@ -61,6 +61,7 @@ module Test.Eval
     testPathFilterIO,
     testInterpolatedSymlinkIO,
     testReaderLinkWalkIO,
+    testImportLinksIO,
     testSourceErrorMessage,
     testSourceReadErrorsIO,
     testReadDirEntryTypesIO,
@@ -141,6 +142,7 @@ module Test.Eval
     testClassIFollowupsIO,
     testInStoreCopyIO,
     testWalkPathRules,
+    testImportLinkRules,
     testByteStringSemantics,
     testByteStringSemanticsIO,
     testAbsolutePathStrings,
@@ -163,6 +165,7 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
+import Data.Either (fromRight)
 import Data.Foldable (toList, traverse_)
 import Data.Functor ((<&>))
 import Data.Functor.Identity (Identity (..))
@@ -180,7 +183,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import qualified Data.Text.Read as TR
 import qualified Data.Time.Clock as Clock
-import Data.Void (absurd)
+import Data.Void (Void, absurd)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
 import Foreign.C.Error (Errno (..), eACCES, eISDIR, eLOOP, eNAMETOOLONG, eNOENT, eNOTDIR)
@@ -219,7 +222,7 @@ import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (.
 import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, resolveSearchPathRoots, runEvalIO, runEvalIOTraced, sourceCopies)
 import Nix.Eval.Operator (evalUpdate)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
-import Nix.Eval.Policy (ImportFromDerivation (..), LinkRead (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, symlinkedAncestor, uriAccess, walkPath, windowsLinkTargetJoins)
+import Nix.Eval.Policy (ExprPath (..), ImportFromDerivation (..), LinkRead (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, symlinkedAncestor, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, findFileRefusalMessage, planRealisation, referenceClosure)
@@ -5904,6 +5907,109 @@ unspelledTargetLink dir name = case hostPathFromBytes (BS.pack [0x74, 0xFF]) of
         OsDir.copyFile (parent OP.</> asciiPath "real" OP.</> asciiPath "f") (parent OP.</> target OP.</> asciiPath "f")
         True <$ OsDir.createDirectoryLink target link
 
+-- | An import follows its path while the path is itself a link, as
+-- upstream's resolveExprPath does (eval.cc), and no further: the
+-- directories above keep the names they were given, so the file is
+-- named, and its relative paths start, where the import reached it and
+-- not where the links above it lead.  A link's relative target is taken
+-- beside the link as it is named, and the links are counted against a
+-- bound of the import's own and refused in its words.  The file read is
+-- then one a reader walks, so a default.nix that loops is a walk's
+-- loop, under the name the import gave it.  Each is compared with
+-- nix-instantiate 2.36.0.
+testImportLinksIO :: IO [Bool]
+testImportLinksIO = do
+  putStrLn "eval/import-links-io"
+  canLink <- symlinksAvailable
+  if not canLink
+    then do
+      putStrLn "  SKIP  needs symlink privilege"
+      pure []
+    else testImportLinksBody
+
+testImportLinksBody :: IO [Bool]
+testImportLinksBody = do
+  tmpBase <- getTemporaryDirectory >>= Dir.canonicalizePath
+  elsewhere <- evalNixIOStoreDir
+  let dir = tmpBase </> "nova-nix-test-import-links"
+      followed = 1022 :: Int
+      link :: Int -> FilePath
+      link n = dir </> ("link" <> show n)
+      -- More directory links than a host follows in one path (40 on
+      -- Linux, 32 on macOS).
+      chainLength = 70 :: Int
+      chain :: Int -> FilePath
+      chain n = dir </> ("chain" <> show n)
+      value = canonPathValue . T.pack
+      tooMany path = "too many symbolic links encountered while traversing the path '" <> value path <> "'"
+      loops path = "infinite symlink recursion in path '" <> value path <> "'"
+      importing path = "import " <> nixQuotedPath path
+      cases folds =
+        [ ("import of a link to itself is refused by the import's own bound", importing (dir </> "loop"), Left (tooMany (dir </> "loop"))),
+          ("scopedImport of a link to itself is refused so too", "builtins.scopedImport { } " <> nixQuotedPath (dir </> "loop"), Left (tooMany (dir </> "loop"))),
+          ("import of two links to each other is refused at the one the last round reads", importing (dir </> "loopA"), Left (tooMany (dir </> "loopB"))),
+          ("import below a link to itself names the directory whose walk loops", importing (dir </> "loop" </> "x"), Left (loops (dir </> "loop"))),
+          ("a link's relative target starts beside the link as it is named", importing (dir </> "deep" </> "dl" </> "uplink.nix"), Right (VInt 11)),
+          ("a position in a file below a link to its directory names the link", "(" <> importing (dir </> "dlink" </> "here.nix") <> ").pos", Right (mkStr (T.pack (dir </> "dlink" </> "here.nix")))),
+          ("a relative path in such a file starts below the link", "(" <> importing (dir </> "dlink" </> "here.nix") <> ").here", Right (VPath (value (dir </> "dlink")))),
+          ("a default.nix that loops is refused under the name the import gave it", importing (dir </> "dlink" </> "looped"), Left (loops (dir </> "dlink" </> "looped" </> "default.nix"))),
+          ("a default.nix that leads through a chain longer than a host follows is read", importing (dir </> "through"), Right (VInt 7)),
+          ("a default.nix that dangles is named where it leads", importing (dir </> "dangling"), Left ("path '" <> value (dir </> "dangling" </> "nowhere") <> "' does not exist"))
+        ]
+          -- On a volume that folds case the file keeps the case it was
+          -- written in; on any other there is no such directory.
+          <> [ ("a relative path in a file keeps the case its directory was written in", "(" <> importing (dir </> "REAL" </> "here.nix") <> ").here", Right (VPath (value (dir </> "REAL"))))
+             | folds
+             ]
+      at run (storeLabel, storeDir) =
+        [ runTestM label (assertEqual label expected <$> evalNixIOStore storeDir dir source)
+        | (name, source, expected) <- run,
+          let label = name <> ", with " <> storeLabel
+        ]
+      -- One more link than the bound lets an import follow, and the file
+      -- they lead to named in the refusal.
+      bound (storeLabel, storeDir) =
+        let label = "import follows " <> T.pack (show followed) <> " links of its path and refuses one more, with " <> storeLabel
+         in runTestM label $ do
+              within <- evalNixIOStore storeDir dir (importing (link followed))
+              beyond <- evalNixIOStore storeDir dir (importing (link (followed + 1)))
+              pure (assertEqual label (Right (VInt 7), Left (tooMany (dir </> "real" </> "v.nix"))) (within, beyond))
+      -- A link's target is the bytes the link holds, so one no text
+      -- spells is followed like any other ('byteTargetLinks').  These
+      -- are boundary rows: an import that leaves every link to the
+      -- host's read answers them alike, so they hold the answer still
+      -- and tell of no difference.
+      byteTargetBoundaryCases =
+        [ ("import of a link to a missing target with no UTF-8 reading names the target", importing (dir </> "bytedangling"), Left ("path '" <> value (dir </> "caf") <> "\xFFFD.txt' does not exist")),
+          ("import through a loop of such a target names the directory whose walk loops", importing (dir </> "byteloop"), Left (loops (dir </> "byteloop")))
+        ]
+      hereSource = "{ here = ./.; pos = __curPos.file; }\n"
+      stores = [("the store at the platform's directory", platformStoreDir), ("a store kept elsewhere", elsewhere)]
+  forceRemoveIfExists dir
+  forM_ ["real" </> "looped", "deep", "through", "dangling"] (createDirectoryIfMissing True . (dir </>))
+  BS.writeFile (dir </> "real" </> "v.nix") "7\n"
+  BS.writeFile (dir </> "v.nix") "9\n"
+  BS.writeFile (dir </> "deep" </> "v.nix") "11\n"
+  BS.writeFile (dir </> "real" </> "here.nix") hereSource
+  Dir.createFileLink (".." </> "v.nix") (dir </> "real" </> "uplink.nix")
+  Dir.createFileLink "default.nix" (dir </> "real" </> "looped" </> "default.nix")
+  Dir.createDirectoryLink "real" (dir </> "dlink")
+  Dir.createDirectoryLink (".." </> "real") (dir </> "deep" </> "dl")
+  Dir.createDirectoryLink "real" (chain 0)
+  forM_ [1 .. chainLength] $ \n -> Dir.createDirectoryLink ("chain" <> show (n - 1)) (chain n)
+  Dir.createFileLink (".." </> ("chain" <> show chainLength) </> "v.nix") (dir </> "through" </> "default.nix")
+  Dir.createFileLink "nowhere" (dir </> "dangling" </> "default.nix")
+  Dir.createFileLink ("real" </> "v.nix") (link 1)
+  forM_ [2 .. followed + 1] $ \n -> Dir.createFileLink ("link" <> show (n - 1)) (link n)
+  Dir.createFileLink "loop" (dir </> "loop")
+  Dir.createFileLink "loopB" (dir </> "loopA")
+  Dir.createFileLink "loopA" (dir </> "loopB")
+  folds <- Dir.doesDirectoryExist (dir </> "REAL")
+  byteTargets <- byteTargetLinks dir
+  results <- sequence (map bound stores <> concatMap (at (cases folds <> if byteTargets then byteTargetBoundaryCases else [])) stores)
+  forceRemoveIfExists dir
+  pure results
+
 -- | A failed source-path access reworded as upstream's
 -- PosixDirectorySourceAccessor words it (2.36.0), from IOExceptions shaped
 -- as GHC raises them.
@@ -5937,8 +6043,6 @@ testSourceErrorMessage = do
       says "opening a file refused" ReadFile "/d/x" denied "opening '/d/x': Permission denied",
       says "reading a directory as a file" ReadFile "/d/dir" isDirectory "file '/d/dir' is not a regular file",
       says "GHC's own directory refusal reads as upstream's" ReadFile "/d/dir" ghcDirectory "file '/d/dir' is not a regular file",
-      says "reading through a symlink loop" ReadFile "/d/loop" loop "infinite symlink recursion in path '/d/loop'",
-      says "listing through a symlink loop" ReadDirectory "/d/loop" loop "infinite symlink recursion in path '/d/loop'",
       says "listing an absent directory" ReadDirectory "/d/nope" absent "path '/d/nope' does not exist",
       says "listing a file" ReadDirectory "/d/file" notDirectory "'/d/file' is not a directory",
       says "listing a directory refused" ReadDirectory "/d/x" denied "opening directory '/d/x': Permission denied",
@@ -6575,10 +6679,9 @@ testImportIO = do
         runTestIOFail "import nonexistent -> error" testDir "import ./nonexistent.nix",
         runTestIO "import attrset + select" testDir "(import ./attrset.nix).x" (VInt 1),
         runTestIO "import let/lambda" testDir "import ./uses-arg.nix" (VInt 15),
-        -- A position in an imported file names the file the import read.
-        -- The import runs from the directory's canonical spelling, where
-        -- the path as written (upstream's) and the path with its symlinks
-        -- resolved (the one the import reads here) are the same.
+        -- A position in an imported file names the file as the import
+        -- named it.  The import runs from the directory's canonical
+        -- spelling, which is the one the host gives the expectation.
         do
           canonicalDir <- Dir.canonicalizePath testDir
           file <- Dir.canonicalizePath (canonicalDir </> "positions.nix")
@@ -13060,6 +13163,70 @@ testWalkPathRules = do
             Policy.linkTarget WindowsPaths "C:x",
             Policy.linkTarget WindowsPaths "Volume{0a1b2c3d-0000-0000-0000-000000000000}\\"
           ]
+    ]
+
+-- | The links an import follows in its path are pure over the path's
+-- bytes, as a walk is, so they are followed here over a table of links,
+-- under Windows' rules too on every host.  The directory above a path is
+-- found by a walk over the same table.
+testImportLinkRules :: IO [Bool]
+testImportLinkRules = do
+  putStrLn "eval/import-link-rules"
+  let followOver rules links path = runIdentity (followExprLinks rules (Identity . directory) (Identity . linkAt) path)
+        where
+          linkAt = (`Map.lookup` Map.fromList links)
+          -- The directory above, its links followed.  A rooted path
+          -- that names no drive is read on the store's drive, here C:.
+          directory above
+            | rules == WindowsPaths, above == "/" = "C:/"
+            | otherwise = fromRight above (runIdentity (walkPath rules ResolveFull (\_ _ -> Right ()) (Identity . linkAt) above) :: Either (WalkStop Void) BS.ByteString)
+      follows label rules links path named found =
+        runTest label (assertEqual label (Right (ExprPath named found)) (followOver rules links path))
+      refusedAt label links path stopped =
+        runTest label (assertEqual label (Left stopped) (followOver PosixPaths links path))
+      chain n = [("/c/l" <> BS8.pack (show k), if k == 1 then "f" else "l" <> BS8.pack (show (k - 1))) | k <- [1 .. n :: Int]]
+  sequence
+    [ follows "a path that is no link is named as it is given" PosixPaths [] "/a/f" "/a/f" "/a/f",
+      follows "the root is named as it is" PosixPaths [] "/" "/" "/",
+      follows "a path below a link to a directory keeps the link's name, and is found where the link leads" PosixPaths [("/dlink", "real")] "/dlink/here.nix" "/dlink/here.nix" "/real/here.nix",
+      follows "an absolute target is the path from then on" PosixPaths [("/a/l", "/b/f")] "/a/l" "/b/f" "/b/f",
+      -- A walk would leave the directory by where its link leads, to /v.nix.
+      follows
+        "a relative target starts beside the link as it is named"
+        PosixPaths
+        [("/deep/dl", "../real"), ("/real/up.nix", "../v.nix")]
+        "/deep/dl/up.nix"
+        "/deep/v.nix"
+        "/deep/v.nix",
+      follows "a target that climbs past the root stays at the root" PosixPaths [("/l", "../../x")] "/l" "/x" "/x",
+      follows "a chain of 1022 links is followed to its end" PosixPaths (chain 1022) "/c/l1022" "/c/f" "/c/f",
+      refusedAt "a chain of 1023 links is refused at its end" (chain 1023) "/c/l1023" "/c/f",
+      refusedAt "a link to itself is refused where it is" [("/a/loop", "loop")] "/a/loop" "/a/loop",
+      refusedAt "two links to each other are refused at the one the last round reads" [("/a", "b"), ("/b", "a")] "/a" "/b",
+      follows "the store directory is not read as a link" PosixPaths [("/nix/store", "/elsewhere")] "/nix/store" "/nix/store" "/nix/store",
+      follows "a relative Windows target starts beside the link, on its drive" WindowsPaths [("C:/a/l", "..\\b\\f")] "C:/a/l" "C:/b/f" "C:/b/f",
+      follows "a drive-lettered Windows target starts at that drive" WindowsPaths [("C:/a/l", "D:\\b\\f")] "C:/a/l" "D:/b/f" "D:/b/f",
+      follows "a backslashed store-text target is store text under Windows rules" WindowsPaths [("C:/a/l", "\\nix\\store\\x\\f")] "C:/a/l" "/nix/store/x/f" "/nix/store/x/f",
+      follows "a Windows volume mount point is left in place" WindowsPaths [("C:/m", "Volume{0a1b2c3d-0000-0000-0000-000000000000}\\")] "C:/m" "C:/m" "C:/m",
+      -- A drive is a root: nothing is above it, and it is no link.
+      follows "a Windows drive root is named as it is" WindowsPaths [] "C:/" "C:/" "C:/",
+      follows "a link to a Windows drive root is that root from then on" WindowsPaths [("C:/a/l", "D:\\")] "C:/a/l" "D:/" "D:/",
+      -- /. + "C:\\dir\\f.nix" spells a rooted value with a drive, which
+      -- the store's drive is then put before.
+      follows "a rooted Windows value spelled with a drive names that drive" WindowsPaths [] "C:/C:/dir/f.nix" "C:/dir/f.nix" "C:/dir/f.nix",
+      -- Windows resolves a rooted target that names no drive on the drive
+      -- the link is on, which is where it was found.
+      follows "a rooted Windows target with no drive stays on the link's drive" WindowsPaths [("D:/a/l", "\\dir\\f")] "D:/a/l" "D:/dir/f" "D:/dir/f",
+      follows
+        "a rooted Windows target with no drive is on the drive its link was found on"
+        WindowsPaths
+        [("C:/a", "D:\\b"), ("D:/b/l", "\\dir\\f")]
+        "C:/a/l"
+        "D:/dir/f"
+        "D:/dir/f",
+      follows "a Windows target that climbs past its drive root stays on the drive" WindowsPaths [("C:/l", "..\\..\\x")] "C:/l" "C:/x" "C:/x",
+      -- A target is the bytes the link holds.
+      follows "a target with no UTF-8 reading is the path from then on" PosixPaths [("/a/l", "caf\233.nix")] "/a/l" "/a/caf\233.nix" "/a/caf\233.nix"
     ]
 
 -- ---------------------------------------------------------------------------
