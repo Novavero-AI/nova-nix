@@ -62,7 +62,6 @@ module Nix.Daemon.Client
     setOptions,
     isValidPath,
     queryValidPaths,
-    querySubstitutablePaths,
     queryReferrers,
     queryValidDerivers,
     queryDerivationOutputMap,
@@ -436,10 +435,6 @@ isValidPath path = ask (IsValidPath path) getBool
 -- asked to.
 queryValidPaths :: (Monad m) => Set StorePath -> Substitute -> ClientT m (Set StorePath)
 queryValidPaths paths substitute = storeDirOf >>= ask (QueryValidPaths paths substitute) . getStorePathSet
-
--- | Which of the paths a substituter offers.
-querySubstitutablePaths :: (Monad m) => Set StorePath -> ClientT m (Set StorePath)
-querySubstitutablePaths paths = storeDirOf >>= ask (QuerySubstitutablePaths paths) . getStorePathSet
 
 -- | The valid paths that refer to a path.
 queryReferrers :: (Monad m) => StorePath -> ClientT m (Set StorePath)
