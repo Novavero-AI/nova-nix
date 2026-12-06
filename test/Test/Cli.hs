@@ -73,7 +73,7 @@ import Nix.Develop.Environment (BuildEnvironment (..), Variable (..), parseBuild
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.HostPath (hostPathFromBytes)
+import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
 import Nix.Push.Directory (ed25519SeedBytes)
@@ -95,7 +95,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
-import Test.Harness (TestResult (..), allFailures, andThen, asciiOsPath, assertEqual, assertLeft, assertRight, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -2934,13 +2934,13 @@ testNixConfig = do
       readFrom files path = Identity (maybe (Left Config.ConfigFileMissing) Right (Map.lookup path files))
       resolveWith files paths env = runIdentity (Config.loadConfig (readFrom files) paths env)
       substitutersOf files paths env = ncSubstituters <$> resolveWith files paths env
-      fileMap = Map.mapKeys asciiOsPath . Map.fromList
+      fileMap = Map.mapKeys asciiPath . Map.fromList
       -- The same, over the cascade a 'ConfigLocations' computes.
       substitutersAt files locations env = Config.configFilePaths locations >>= \paths -> substitutersOf files paths env
       firstPathOf locations = listToMaybe <$> Config.configFilePaths locations
       -- Successive texts as successive files, weakest first.
       resolveTexts texts =
-        let paths = [asciiOsPath (root </> "src" </> (show index ++ ".conf")) | index <- [1 .. length texts]]
+        let paths = [asciiPath (root </> "src" </> (show index ++ ".conf")) | index <- [1 .. length texts]]
          in resolveWith (Map.fromList (zip paths texts)) paths Nothing
       subs = fmap ncSubstituters . resolveTexts
       keys = fmap ncTrustedPublicKeys . resolveTexts
@@ -2954,11 +2954,11 @@ testNixConfig = do
       cascade =
         Config.ConfigLocations
           { Config.clConfDir = Nothing,
-            Config.clSystemConfDir = Just (asciiOsPath etcNix),
+            Config.clSystemConfDir = Just (asciiPath etcNix),
             Config.clUserConfFiles = Nothing,
             Config.clNixConfigHome = Nothing,
-            Config.clConfigHome = asciiOsPath configHome,
-            Config.clConfigDirs = map asciiOsPath [etcXdg, etcXdgLocal]
+            Config.clConfigHome = asciiPath configHome,
+            Config.clConfigDirs = map asciiPath [etcXdg, etcXdgLocal]
           }
       cascadeFiles =
         fileMap
@@ -2976,7 +2976,7 @@ testNixConfig = do
       -- The global flake registry and the warnings successive texts as
       -- successive files give.
       loadedRegistry texts =
-        let paths = [asciiOsPath (root </> "src" </> (show index ++ ".conf")) | index <- [1 .. length texts]]
+        let paths = [asciiPath (root </> "src" </> (show index ++ ".conf")) | index <- [1 .. length texts]]
          in fmap (ncFlakeRegistry . fst) <$> runIdentity (Config.loadConfigAssigned (readFrom (Map.fromList (zip paths texts))) paths Nothing)
       ignoredRegistry = "Ignoring setting 'flake-registry' because experimental feature 'flakes' is not enabled"
       -- Bytes with no UTF-8 reading (0xE9, Latin-1's e-acute).  They are
@@ -2985,7 +2985,7 @@ testNixConfig = do
       latin1 = "caf\xE9" :: BS.ByteString
       -- What a lossy decode would open instead: U+FFFD's UTF-8.
       replaced = "caf\xEF\xBF\xBD"
-      nixConfName = asciiOsPath "nix.conf"
+      nixConfName = asciiPath "nix.conf"
   sequence
     [ runTest "parses a whitespace-split substituters list" $
         assertEqual "subs" (Right ["https://a", "https://b"]) (subs ["substituters = https://a https://b"]),
@@ -3132,7 +3132,7 @@ testNixConfig = do
                 [ (systemConf, "substituters = https://a\ninclude site.conf\nextra-substituters = https://c"),
                   (etcNix </> "site.conf", "extra-substituters = https://b")
                 ]
-         in assertEqual "inline" (Right ["https://a", "https://b", "https://c"]) (substitutersOf files [asciiOsPath systemConf] Nothing),
+         in assertEqual "inline" (Right ["https://a", "https://b", "https://c"]) (substitutersOf files [asciiPath systemConf] Nothing),
       runTest "a nested include resolves against the nested file, with .. collapsed" $
         let files =
               fileMap
@@ -3140,28 +3140,28 @@ testNixConfig = do
                   (etcNix </> "sub" </> "one.conf", "include ../two.conf"),
                   (etcNix </> "two.conf", "substituters = https://two")
                 ]
-         in assertEqual "nested" (Right ["https://two"]) (substitutersOf files [asciiOsPath systemConf] Nothing),
+         in assertEqual "nested" (Right ["https://two"]) (substitutersOf files [asciiPath systemConf] Nothing),
       runTest "!include of a file that cannot be read is skipped" $
         let files = fileMap [(systemConf, "substituters = https://a\n!include missing.conf\nextra-substituters = https://b")]
-         in assertEqual "optional" (Right ["https://a", "https://b"]) (substitutersOf files [asciiOsPath systemConf] Nothing),
+         in assertEqual "optional" (Right ["https://a", "https://b"]) (substitutersOf files [asciiPath systemConf] Nothing),
       runTest "include of a missing file is an error in upstream's words, naming both files" $
         let files = fileMap [(systemConf, "include missing.conf")]
             expected = "nix.conf: file '" <> T.pack (etcNix </> "missing.conf") <> "' included from '" <> T.pack systemConf <> "' not found"
-         in assertEqual "required" (Left expected) (substitutersOf files [asciiOsPath systemConf] Nothing),
+         in assertEqual "required" (Left expected) (substitutersOf files [asciiPath systemConf] Nothing),
       -- A file that exists but will not open: upstream drops it, here a
       -- required include of it is an error in its own words.
       runTest "include of a file that exists but cannot be read is an error, not a silent drop" $
         let locked = etcNix </> "locked.conf"
-            readLocked path = Identity (if path == asciiOsPath locked then Left Config.ConfigFileUnreadable else Right "include locked.conf")
+            readLocked path = Identity (if path == asciiPath locked then Left Config.ConfigFileUnreadable else Right "include locked.conf")
             expected = "nix.conf: file '" <> T.pack locked <> "' included from '" <> T.pack systemConf <> "' cannot be read"
-         in assertEqual "unreadable" (Left expected) (ncSubstituters <$> runIdentity (Config.loadConfig readLocked [asciiOsPath systemConf] Nothing)),
+         in assertEqual "unreadable" (Left expected) (ncSubstituters <$> runIdentity (Config.loadConfig readLocked [asciiPath systemConf] Nothing)),
       runTest "!include of a file that exists but cannot be read is skipped" $
         let locked = etcNix </> "locked.conf"
-            readLocked path = Identity (if path == asciiOsPath locked then Left Config.ConfigFileUnreadable else Right "!include locked.conf\nsubstituters = https://a")
-         in assertEqual "unreadable-optional" (Right ["https://a"]) (ncSubstituters <$> runIdentity (Config.loadConfig readLocked [asciiOsPath systemConf] Nothing)),
+            readLocked path = Identity (if path == asciiPath locked then Left Config.ConfigFileUnreadable else Right "!include locked.conf\nsubstituters = https://a")
+         in assertEqual "unreadable-optional" (Right ["https://a"]) (ncSubstituters <$> runIdentity (Config.loadConfig readLocked [asciiPath systemConf] Nothing)),
       runTest "an include cycle is refused rather than followed" $
         let files = fileMap [(systemConf, "include site.conf"), (etcNix </> "site.conf", "include nix.conf")]
-         in assertLeft "cycle" (substitutersOf files [asciiOsPath systemConf] Nothing),
+         in assertLeft "cycle" (substitutersOf files [asciiPath systemConf] Nothing),
       runTest "an include with no path or two paths is a syntax error" $
         assertEqual "arity" [True, True, True] (map (either (const True) (const False) . resolveTexts . pure) ["include", "include a b", "!include"]),
       runTest "a relative include from NIX_CONFIG is refused as not absolute" $
@@ -3175,17 +3175,17 @@ testNixConfig = do
       runTest "an include target with no UTF-8 reading opens the file its bytes name" $
         let target = latin1 <> ".conf"
             including = fileMap [(systemConf, "include " <> target)]
-            decoy = maybe including (\name -> Map.insert (asciiOsPath etcNix OP.</> name) "substituters = https://replacement" including) (hostPathFromBytes (replaced <> ".conf"))
+            decoy = maybe including (\name -> Map.insert (asciiPath etcNix OP.</> name) "substituters = https://replacement" including) (hostPathFromBytes (replaced <> ".conf"))
          in case hostPathFromBytes target of
               Just name ->
-                let files = Map.insert (asciiOsPath etcNix OP.</> name) "substituters = https://latin1" decoy
-                 in assertEqual "include-bytes" (Right ["https://latin1"]) (substitutersOf files [asciiOsPath systemConf] Nothing)
+                let files = Map.insert (asciiPath etcNix OP.</> name) "substituters = https://latin1" decoy
+                 in assertEqual "include-bytes" (Right ["https://latin1"]) (substitutersOf files [asciiPath systemConf] Nothing)
               Nothing ->
                 let expected = "nix.conf: file 'caf\xFFFD.conf' included from '" <> T.pack systemConf <> "' is not valid UTF-8, so it names no Windows file"
-                 in assertEqual "include-bytes-windows" (Left expected) (substitutersOf decoy [asciiOsPath systemConf] Nothing),
+                 in assertEqual "include-bytes-windows" (Left expected) (substitutersOf decoy [asciiPath systemConf] Nothing),
       runTest "!include of a target with no UTF-8 reading that names nothing goes on without it" $
         let files = fileMap [(systemConf, "!include " <> latin1 <> ".conf\nsubstituters = https://a")]
-         in assertEqual "optional-bytes" (Right ["https://a"]) (substitutersOf files [asciiOsPath systemConf] Nothing),
+         in assertEqual "optional-bytes" (Right ["https://a"]) (substitutersOf files [asciiPath systemConf] Nothing),
       -- The directories a cascade names keep their bytes too, so the
       -- system file under such a NIX_CONF_DIR, and an include beside a
       -- file under such a config home, are the files those bytes name.
@@ -3194,26 +3194,26 @@ testNixConfig = do
             located = cascade {Config.clConfDir = Just confDir, Config.clUserConfFiles = Just ""}
          in case hostPathFromBytes confDir of
               Just dir ->
-                let files = Map.fromList [(dir OP.</> nixConfName, "include site.conf"), (dir OP.</> asciiOsPath "site.conf", "substituters = https://conf-dir")]
+                let files = Map.fromList [(dir OP.</> nixConfName, "include site.conf"), (dir OP.</> asciiPath "site.conf", "substituters = https://conf-dir")]
                  in assertEqual "conf-dir-bytes" (Right (Just (dir OP.</> nixConfName)), Right ["https://conf-dir"]) (firstPathOf located, substitutersAt files located Nothing)
               Nothing -> assertLeft "conf-dir-bytes-windows" (firstPathOf located),
       runTest "an include beside a user file under a config home holding such a byte resolves beneath it" $
         case hostPathFromBytes (BS8.pack (configHome ++ "-") <> latin1) of
           Just home ->
             let located = cascade {Config.clSystemConfDir = Nothing, Config.clConfigHome = home, Config.clConfigDirs = []}
-                userDir = home OP.</> asciiOsPath "nix"
-                files = Map.fromList [(userDir OP.</> nixConfName, "include more.conf"), (userDir OP.</> asciiOsPath "more.conf", "substituters = https://home-bytes")]
+                userDir = home OP.</> asciiPath "nix"
+                files = Map.fromList [(userDir OP.</> nixConfName, "include more.conf"), (userDir OP.</> asciiPath "more.conf", "substituters = https://home-bytes")]
              in assertEqual "home-bytes" (Right ["https://home-bytes"]) (substitutersAt files located Nothing)
           Nothing -> assertEqual "home-bytes-windows" "mingw32" SI.os,
       -- The cascade: which files, in which order, and who wins.
       runTest "the cascade is the system file, XDG_CONFIG_DIRS back to front, then the config home" $
-        assertEqual "order" (Right (map asciiOsPath [systemConf, xdgConf etcXdgLocal, xdgConf etcXdg, xdgConf configHome])) (Config.configFilePaths cascade),
+        assertEqual "order" (Right (map asciiPath [systemConf, xdgConf etcXdgLocal, xdgConf etcXdg, xdgConf configHome])) (Config.configFilePaths cascade),
       runTest "the config home beats XDG_CONFIG_DIRS beats the system file" $
         assertEqual "home-wins" (Right ["https://home"]) (substitutersAt cascadeFiles cascade Nothing),
       runTest "the first XDG_CONFIG_DIRS entry beats the later ones" $
-        assertEqual "xdg-first" (Right ["https://xdg"]) (substitutersAt (Map.delete (asciiOsPath (xdgConf configHome)) cascadeFiles) cascade Nothing),
+        assertEqual "xdg-first" (Right ["https://xdg"]) (substitutersAt (Map.delete (asciiPath (xdgConf configHome)) cascadeFiles) cascade Nothing),
       runTest "a listed file that cannot be read is absent, not an error" $
-        assertEqual "absent" (Right ["https://system"]) (substitutersAt (Map.filterWithKey (\path _ -> path == asciiOsPath systemConf) cascadeFiles) cascade Nothing),
+        assertEqual "absent" (Right ["https://system"]) (substitutersAt (Map.filterWithKey (\path _ -> path == asciiPath systemConf) cascadeFiles) cascade Nothing),
       runTest "extra- in a stronger file widens what a weaker file set" $
         let files = fileMap [(systemConf, "trusted-public-keys = k1"), (xdgConf configHome, "extra-trusted-public-keys = k2")]
          in assertEqual "widen-across-files" (Right ["k1", "k2"]) (fmap ncTrustedPublicKeys (Config.configFilePaths cascade >>= \paths -> resolveWith files paths Nothing)),
@@ -3221,35 +3221,35 @@ testNixConfig = do
         assertEqual "env-wins" (Right ["https://env"]) (substitutersAt cascadeFiles cascade (Just "substituters = https://env")),
       runTest "NIX_USER_CONF_FILES replaces the XDG files, first listed strongest" $
         let listed = cascade {Config.clUserConfFiles = Just (listVar [etcNix </> "a.conf", etcNix </> "b.conf"])}
-         in assertEqual "listed" (Right (map asciiOsPath [systemConf, etcNix </> "b.conf", etcNix </> "a.conf"])) (Config.configFilePaths listed),
+         in assertEqual "listed" (Right (map asciiPath [systemConf, etcNix </> "b.conf", etcNix </> "a.conf"])) (Config.configFilePaths listed),
       runTest "NIX_CONFIG_HOME holds the config home's nix.conf itself, ahead of XDG_CONFIG_DIRS" $
         assertEqual
           "nix-config-home"
-          (Right (map asciiOsPath [systemConf, xdgConf etcXdgLocal, xdgConf etcXdg, nixConfigHome </> "nix.conf"]))
+          (Right (map asciiPath [systemConf, xdgConf etcXdgLocal, xdgConf etcXdg, nixConfigHome </> "nix.conf"]))
           (Config.configFilePaths cascade {Config.clNixConfigHome = Just (BS8.pack nixConfigHome)}),
       runTest "NIX_CONFIG_HOME's nix.conf beats XDG_CONFIG_DIRS, and the XDG config home's is not read" $
-        let files = Map.insert (asciiOsPath (nixConfigHome </> "nix.conf")) "substituters = https://nix-config-home" cascadeFiles
+        let files = Map.insert (asciiPath (nixConfigHome </> "nix.conf")) "substituters = https://nix-config-home" cascadeFiles
          in assertEqual "nix-config-home-wins" (Right ["https://nix-config-home"]) (substitutersAt files cascade {Config.clNixConfigHome = Just (BS8.pack nixConfigHome)} Nothing),
       runTest "an empty NIX_CONFIG_HOME is set, and names nix.conf in the working directory" $
         assertEqual
           "nix-config-home-empty"
-          (Right (map asciiOsPath [systemConf, xdgConf etcXdgLocal, xdgConf etcXdg, "nix.conf"]))
+          (Right (map asciiPath [systemConf, xdgConf etcXdgLocal, xdgConf etcXdg, "nix.conf"]))
           (Config.configFilePaths cascade {Config.clNixConfigHome = Just ""}),
       runTest "NIX_USER_CONF_FILES replaces NIX_CONFIG_HOME's file with the rest" $
         let listed = cascade {Config.clUserConfFiles = Just (listVar [etcNix </> "a.conf"]), Config.clNixConfigHome = Just (BS8.pack nixConfigHome)}
-         in assertEqual "listed-over-home" (Right (map asciiOsPath [systemConf, etcNix </> "a.conf"])) (Config.configFilePaths listed),
+         in assertEqual "listed-over-home" (Right (map asciiPath [systemConf, etcNix </> "a.conf"])) (Config.configFilePaths listed),
       runTest "an empty NIX_USER_CONF_FILES names no user files" $
-        assertEqual "none" (Right [asciiOsPath systemConf]) (Config.configFilePaths cascade {Config.clUserConfFiles = Just ""}),
+        assertEqual "none" (Right [asciiPath systemConf]) (Config.configFilePaths cascade {Config.clUserConfFiles = Just ""}),
       runTest "empty NIX_USER_CONF_FILES entries are dropped" $
-        assertEqual "empties" (Right (map asciiOsPath [systemConf, etcNix </> "a.conf"])) (Config.configFilePaths cascade {Config.clUserConfFiles = Just (listVar ["", etcNix </> "a.conf", ""])}),
+        assertEqual "empties" (Right (map asciiPath [systemConf, etcNix </> "a.conf"])) (Config.configFilePaths cascade {Config.clUserConfFiles = Just (listVar ["", etcNix </> "a.conf", ""])}),
       runTest "NIX_CONF_DIR moves the system file" $
-        assertEqual "conf-dir" (Right (Just (asciiOsPath (etcXdg </> "nix.conf")))) (firstPathOf cascade {Config.clConfDir = Just (BS8.pack etcXdg)}),
+        assertEqual "conf-dir" (Right (Just (asciiPath (etcXdg </> "nix.conf")))) (firstPathOf cascade {Config.clConfDir = Just (BS8.pack etcXdg)}),
       runTest "an empty NIX_CONF_DIR is unset" $
-        assertEqual "conf-dir-empty" (Right (Just (asciiOsPath systemConf))) (firstPathOf cascade {Config.clConfDir = Just ""}),
+        assertEqual "conf-dir-empty" (Right (Just (asciiPath systemConf))) (firstPathOf cascade {Config.clConfDir = Just ""}),
       runTest "a relative NIX_CONF_DIR is refused with upstream's complaint" $
         assertEqual "conf-dir-relative" (Left "nix.conf: not an absolute path: 'rel'") (firstPathOf cascade {Config.clConfDir = Just "rel"}),
       runTest "dot and dot-dot in NIX_CONF_DIR collapse, so the system file is named canonically" $
-        assertEqual "conf-dir-canonical" (Right (Just (asciiOsPath systemConf))) (firstPathOf cascade {Config.clConfDir = Just (BS8.pack (root </> "etc" </> "x" </> ".." </> "." </> "nix"))}),
+        assertEqual "conf-dir-canonical" (Right (Just (asciiPath systemConf))) (firstPathOf cascade {Config.clConfDir = Just (BS8.pack (root </> "etc" </> "x" </> ".." </> "." </> "nix"))}),
       -- A UNC directory keeps its server on Windows, where System.FilePath
       -- and std::filesystem both read it as the drive; a doubled POSIX
       -- root is one root, as upstream's canonPath folds it.
@@ -3261,13 +3261,13 @@ testNixConfig = do
             uncConf = takeDirectory expected </> "site.conf"
             files = fileMap [(expected, "include site.conf"), (uncConf, "substituters = https://unc")]
             unc = cascade {Config.clConfDir = Just (BS8.pack dir), Config.clUserConfFiles = Just ""}
-         in assertEqual "unc" (Right (Just (asciiOsPath expected)), Right ["https://unc"]) (firstPathOf unc, substitutersAt files unc Nothing),
+         in assertEqual "unc" (Right (Just (asciiPath expected)), Right ["https://unc"]) (firstPathOf unc, substitutersAt files unc Nothing),
       runTest "a platform with no machine-wide directory has no system file" $
-        assertEqual "no-system-dir" (Right (map asciiOsPath [xdgConf etcXdgLocal, xdgConf etcXdg, xdgConf configHome])) (Config.configFilePaths cascade {Config.clSystemConfDir = Nothing}),
+        assertEqual "no-system-dir" (Right (map asciiPath [xdgConf etcXdgLocal, xdgConf etcXdg, xdgConf configHome])) (Config.configFilePaths cascade {Config.clSystemConfDir = Nothing}),
       runTest "NIX_CONF_DIR names a system file even where the platform has no directory for one" $
-        assertEqual "conf-dir-no-default" (Right (Just (asciiOsPath (etcXdg </> "nix.conf")))) (firstPathOf cascade {Config.clSystemConfDir = Nothing, Config.clConfDir = Just (BS8.pack etcXdg)}),
+        assertEqual "conf-dir-no-default" (Right (Just (asciiPath (etcXdg </> "nix.conf")))) (firstPathOf cascade {Config.clSystemConfDir = Nothing, Config.clConfDir = Just (BS8.pack etcXdg)}),
       runTest "the flake registries are registry.json beside the config home's nix.conf and the system's, NIX_USER_CONF_FILES moving neither" $
-        let registry dir = asciiOsPath (dir </> "registry.json")
+        let registry dir = asciiPath (dir </> "registry.json")
          in assertEqual
               "registries"
               [ Right (registry (configHome </> "nix"), Just (registry etcNix)),
@@ -3328,11 +3328,11 @@ testNixConfig = do
               `andThen` assertEqual "extra-, then plain" (assignedHow [("substituters", Config.Replaced)]) (assigned [("extra-substituters", "https://a"), ("binary-caches", "https://b")])
               `andThen` assertEqual "each setting by itself" (assignedHow [("substituters", Config.Replaced), ("trusted-public-keys", Config.ExtendedOnly)]) (assigned [("substituters", "https://a"), ("extra-trusted-public-keys", "k")]),
       runTest "the settings the sources set are told with the configuration they make, whichever source sets them, and a value no setting takes fails as it does without them" $
-        let files = Map.fromList [(asciiOsPath (root </> "a.conf"), "binary-caches = https://a\nbuild-cores = 2"), (asciiOsPath (root </> "b.conf"), "restrict-eval = yes")]
-            paths = map asciiOsPath [root </> "a.conf", root </> "b.conf"]
+        let files = Map.fromList [(asciiPath (root </> "a.conf"), "binary-caches = https://a\nbuild-cores = 2"), (asciiPath (root </> "b.conf"), "restrict-eval = yes")]
+            paths = map asciiPath [root </> "a.conf", root </> "b.conf"]
             loaded = runIdentity (Config.loadConfigAssigned (readFrom files) paths (Just "extra-substituters = https://b"))
             plain = runIdentity (Config.loadConfig (readFrom files) paths (Just "extra-substituters = https://b"))
-            broken = Map.insert (asciiOsPath (root </> "b.conf")) "restrict-eval = maybe" files
+            broken = Map.insert (asciiPath (root </> "b.conf")) "restrict-eval = maybe" files
          in assertEqual "assigned" (Right (assignedHow [("substituters", Config.Replaced), ("cores", Config.Replaced), ("restrict-eval", Config.Replaced)])) (snd <$> snd loaded)
               `andThen` assertEqual "configuration" plain (fst <$> snd loaded)
               `andThen` assertEqual "refused" (runIdentity (Config.loadConfig (readFrom broken) paths Nothing)) (fst <$> snd (runIdentity (Config.loadConfigAssigned (readFrom broken) paths Nothing))),

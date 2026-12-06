@@ -146,6 +146,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts)
 import Nix.Derivation (Derivation (..), fromATerm, toATerm)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest)
+import Nix.HostPath (asciiPath)
 import Nix.Logger (Level (..), Logger (..))
 import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB
@@ -961,9 +962,8 @@ normalisedComponents path = reverse (foldl' step [] (OP.splitDirectories path))
           (top : rest) | top /= parentDirectory -> rest
           _ -> comp : stack
       | otherwise = comp : stack
-    currentDirectory = OP.pack [dot]
-    parentDirectory = OP.pack [dot, dot]
-    dot = OP.unsafeFromChar '.'
+    currentDirectory = asciiPath "."
+    parentDirectory = asciiPath ".."
 
 -- | Create one unpacked symlink, parents first, with the Windows flavor
 -- read off the target ('createSymlinkOfKind').  A creation failure is

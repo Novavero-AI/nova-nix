@@ -106,7 +106,6 @@ module Test.Harness
     sigTestWrongKeyText,
     sigTestSecretKeyFile,
     signedTestNarInfo,
-    asciiOsPath,
     upstreamBaseEnvNames,
     purePolicy,
     restrictedPolicy,
@@ -183,8 +182,6 @@ import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hPutStrLn, hSetEncoding, hSetNewlineMode, noNewlineTranslation, stderr, utf8)
 import qualified System.Info as SI
-import System.OsPath (OsPath)
-import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import qualified Test.QuickCheck as QC
 
@@ -1322,12 +1319,6 @@ signedTestNarInfo path references url nar = do
           NarInfo.niSigs = [],
           NarInfo.niCA = Nothing
         }
-
--- | A test path as the config expander names it.  Test paths spelled
--- this way are ASCII, which 'OP.unsafeFromChar' narrows to one path unit
--- exactly on every platform.
-asciiOsPath :: FilePath -> OsPath
-asciiOsPath = OP.pack . map OP.unsafeFromChar
 
 -- ---------------------------------------------------------------------------
 -- Tests: resolver static globals stay in sync with the root env

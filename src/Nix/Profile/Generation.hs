@@ -122,7 +122,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Word (Word64)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.HostPath (NarTargets (..), absolutePath, hostNarTargets, hostPathBytes, hostPathFromBytes, hostPathText, narLinkTarget)
+import Nix.HostPath (NarTargets (..), absolutePath, asciiPath, hostNarTargets, hostPathBytes, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Profile.Manifest (Conflict, Manifest, ManifestError, attributeConflict, emptyManifest, manifestPackages, manifestReferences, parseManifest, renderManifest)
 import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), Node (..), Package (..), Tree, buildProfile, storeTreeReader, warningText)
@@ -189,23 +189,23 @@ data ProfileLinkPlace
 stateDirectory :: ProfileEnvironment -> OsPath
 stateDirectory env = case peStateHome env of
   NixStateHome dir -> dir
-  XdgStateHome (Just dir) -> dir </> ascii "nix"
-  XdgStateHome Nothing -> peHome env </> ascii ".local" </> ascii "state" </> ascii "nix"
-  LocalAppDataHome dir -> dir </> ascii "nix" </> ascii "state"
+  XdgStateHome (Just dir) -> dir </> asciiPath "nix"
+  XdgStateHome Nothing -> peHome env </> asciiPath ".local" </> asciiPath "state" </> asciiPath "nix"
+  LocalAppDataHome dir -> dir </> asciiPath "nix" </> asciiPath "state"
 
 -- | The directory a user's profiles are in (@profilesDir@ in profiles.cc).
 profilesDirectory :: ProfileEnvironment -> OsPath
-profilesDirectory env = stateDirectory env </> ascii "profiles"
+profilesDirectory env = stateDirectory env </> asciiPath "profiles"
 
 -- | The link to the default profile.
 profileLinkPath :: ProfileLinkPlace -> ProfileEnvironment -> OsPath
 profileLinkPath place env = case place of
-  HomeProfileLink -> peHome env </> ascii ".nix-profile"
-  StateProfileLink -> stateDirectory env </> ascii "profile"
+  HomeProfileLink -> peHome env </> asciiPath ".nix-profile"
+  StateProfileLink -> stateDirectory env </> asciiPath "profile"
 
 -- | The default profile the link is made to: @profiles\/profile@.
 defaultProfilePath :: ProfileEnvironment -> OsPath
-defaultProfilePath env = profilesDirectory env </> ascii "profile"
+defaultProfilePath env = profilesDirectory env </> asciiPath "profile"
 
 -- | Read where this user's profiles are from the environment, as upstream
 -- does: @NIX_STATE_HOME@, then on Unix @XDG_STATE_HOME@ and on Windows
@@ -259,7 +259,7 @@ readHome _ = do
   cwd <- OsDir.getCurrentDirectory
   pure (absolutePath cwd . fromMaybe defaultUserProfile <$> found)
   where
-    defaultUserProfile = ascii "C:\\Users\\Default"
+    defaultUserProfile = asciiPath "C:\\Users\\Default"
 #else
 -- @HOME@, unless what it names exists and another user owns it, or its
 -- status cannot be read for a reason other than its absence, which
@@ -347,7 +347,7 @@ data Generation = Generation
 -- | The link of a profile's generation: the profile's path with
 -- @-N-link@ appended (@makeName@ in profiles.cc).
 generationName :: OsPath -> GenerationNumber -> OsPath
-generationName profile (GenerationNumber n) = profile <> ascii ("-" <> show n <> "-link")
+generationName profile (GenerationNumber n) = profile <> asciiPath ("-" <> show n <> "-link")
 
 -- | The generation a name in the profile's directory is, given the
 -- profile's own name, as upstream's @parseName@ reads one
@@ -534,11 +534,11 @@ readManifest profile = do
     Right bytes -> pure (first (ManifestFailed path) (parseManifest bytes))
     Left failure
       | isDoesNotExistError failure -> do
-          nixEnv <- OsDir.doesPathExist (profile </> ascii nixEnvManifestFileName)
+          nixEnv <- OsDir.doesPathExist (profile </> asciiPath nixEnvManifestFileName)
           pure (if nixEnv then Left (NixEnvProfile profile) else Right emptyManifest)
       | otherwise -> pure (Left (ProfileIOFailed ("reading file \"" <> hostPathText path <> "\": " <> T.pack (show failure))))
   where
-    path = profile </> ascii manifestFileName
+    path = profile </> asciiPath manifestFileName
 
 -- | Change a profile: read its link and its manifest, apply the change,
 -- make the new generation's store path, then under the profile's lock
@@ -671,7 +671,7 @@ createGeneration ops storeDir profile path = do
 -- cannot be opened, as in a directory that is not there, is the failure.
 withProfileLock :: Logger -> OsPath -> IO (Either ProfileFailure a) -> IO (Either ProfileFailure a)
 withProfileLock logger profile action = do
-  lockPath <- OP.decodeFS (profile <> ascii lockFileSuffix)
+  lockPath <- OP.decodeFS (profile <> asciiPath lockFileSuffix)
   bracket (tryIOError (acquireLockFileWith logger LockExclusive waiting lockPath)) (traverse_ releasePathLock) (either (pure . Left . opening lockPath) (const action))
   where
     waiting = "waiting for lock on profile \"" <> hostPathText profile <> "\""
@@ -943,7 +943,7 @@ replaceLink link target
   | otherwise = viaRename (0 :: Int)
   where
     viaRename n = do
-      let staging = OP.takeDirectory link </> (ascii ("." <> show n <> "_") <> OP.takeFileName link)
+      let staging = OP.takeDirectory link </> (asciiPath ("." <> show n <> "_") <> OP.takeFileName link)
       made <- tryIOError (OsDir.createDirectoryLink target staging)
       case made of
         Left failure
@@ -962,8 +962,3 @@ replaceLink link target
 -- checked on every host.
 onWindows :: Bool
 onWindows = System.Info.os == "mingw32"
-
--- | An 'OsPath' spelled from ASCII, which 'OP.unsafeFromChar' narrows to
--- one path unit per character without loss.
-ascii :: String -> OsPath
-ascii = OP.pack . map OP.unsafeFromChar
