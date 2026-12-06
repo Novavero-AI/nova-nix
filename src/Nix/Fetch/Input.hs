@@ -24,6 +24,7 @@ module Nix.Fetch.Input
     inputToUrlString,
 
     -- * Attributes every input reads alike
+    inputRev,
     inputNarHash,
 
     -- * Git names

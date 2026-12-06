@@ -12269,6 +12269,8 @@ testEvalPolicyIO = do
       run policy roots = evalPolicyIO policy roots [] allowed
       restricted = run restrictedPolicy [pathText allowed]
       pureRun = run purePolicy [pathText allowed]
+      pureRestricted = run restrictedPolicy {epPureEval = True} [pathText allowed]
+      nullRev = T.replicate 40 "0"
       withUris uris = run restrictedPolicy {epAllowedUris = uris} [pathText allowed]
       expectLeft label expected action =
         runTestM label $ do
@@ -12490,11 +12492,11 @@ testEvalPolicyIO = do
             -- An empty name is the base name of the URL a channel resolves
             -- to, which a store path may have.
             expectLeft "fetchTarball names a channel by the tarball it resolves to" "in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument" (pureRun "builtins.fetchTarball { url = \"channel:parity\"; name = \"\"; }"),
-            expectLeft "fetchGit without a rev is unlocked in pure mode" ("in pure evaluation mode, 'fetchGit' will not fetch unlocked input '" <> repoUrl <> "'") (pureRun ("builtins.fetchGit " <> quoted repo)),
+            expectLeft "fetchGit without a rev is unlocked in pure mode" ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" <> repoUrl <> "'") (pureRun ("builtins.fetchGit " <> quoted repo)),
             expectRight "fetchGit with a rev is locked and fetches in pure mode" (mkStr "in repo\n") (pureRun ("builtins.readFile ((builtins.fetchGit { url = " <> quoted repo <> "; rev = \"" <> rev <> "\"; }).outPath + \"/f.txt\")")),
             -- A final input is refused after the lock check and the URI
             -- gate (fetchTree.cc), and an input that is not final fetches.
-            expectLeft "fetchGit refuses an unlocked input in pure mode before a final one" ("in pure evaluation mode, 'fetchGit' will not fetch unlocked input '" <> repoUrl <> "'") (pureRun ("builtins.fetchGit { url = " <> quoted repo <> "; __final = true; }")),
+            expectLeft "fetchGit refuses an unlocked input in pure mode before a final one" ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" <> repoUrl <> "'") (pureRun ("builtins.fetchGit { url = " <> quoted repo <> "; __final = true; }")),
             expectLeft "fetchGit checks a final input's URI before it refuses the input" ("access to URI '" <> repoUrl <> "' is forbidden in restricted mode") (restricted ("builtins.fetchGit { url = " <> quoted repo <> "; __final = true; }")),
             expectLeft "fetchGit refuses a locked final input in pure mode" ("input 'git+https://example.invalid/r.git?exportIgnore=1&rev=" <> rev <> "' is not allowed to use the '__final' attribute") (pureRun ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> rev <> "\"; __final = true; }")),
             expectRight "fetchGit fetches an input that says it is not final" (mkStr "in repo\n") (unrestricted ("builtins.readFile ((builtins.fetchGit { url = " <> quoted repo <> "; __final = false; }).outPath + \"/f.txt\")")),
@@ -12514,7 +12516,21 @@ testEvalPolicyIO = do
             expectLeft "fetchGit checks the URI before it reads the NAR hash" "access to URI 'git+https://example.invalid/r.git?exportIgnore=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"https://example.invalid/r.git\"; narHash = 5; }"),
             expectLeft "fetchGit checks the URI before it refuses an attribute it does not implement" "access to URI 'git+https://example.invalid/r.git?exportIgnore=1&lfs=1' is forbidden in restricted mode" (restricted "builtins.fetchGit { url = \"https://example.invalid/r.git\"; lfs = true; }"),
             expectLeft "fetchGit refuses an exportIgnore that is not a Boolean as it names the input" "input attribute 'exportIgnore' is not a Boolean" (restricted "builtins.fetchGit { url = \"https://example.invalid/r.git\"; exportIgnore = \"x\"; }"),
-            expectLeft "fetchGit refuses an unlocked input in pure mode before it reads the name" "in pure evaluation mode, 'fetchGit' will not fetch unlocked input 'git+https://example.invalid/r.git?exportIgnore=1'" (pureRun "builtins.fetchGit { url = \"https://example.invalid/r.git\"; name = 1; }"),
+            expectLeft "fetchGit refuses an unlocked input in pure mode before it reads the name" "in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input 'git+https://example.invalid/r.git?exportIgnore=1'" (pureRun "builtins.fetchGit { url = \"https://example.invalid/r.git\"; name = 1; }"),
+            -- In pure mode an unlocked input a NAR hash checks is fetched,
+            -- with a warning, and the NAR hash is read before an unlocked
+            -- input is refused; the null revision locks nothing (the git
+            -- scheme's isLocked at 2.36.0).
+            runTestM "fetchGit fetches an unlocked input in pure mode when a NAR hash checks it" $ do
+              pinned <- unrestricted ("(builtins.fetchGit { url = " <> quoted repo <> "; rev = \"" <> rev <> "\"; }).narHash")
+              case pinned of
+                Right (VStr narHash _) -> do
+                  result <- pureRun ("builtins.readFile ((builtins.fetchGit { url = " <> quoted repo <> "; narHash = \"" <> bytesText narHash <> "\"; }).outPath + \"/f.txt\")")
+                  pure (assertRight "checked" result (assertEqual "checked" (mkStr "in repo\n")))
+                other -> pure (Fail ("expected the pinned fetch's narHash, got " <> T.pack (show other))),
+            expectLeft "fetchGit reads the NAR hash in pure mode before it refuses an unlocked input" "hash 'x' is not SRI" (pureRun ("builtins.fetchGit { url = " <> quoted repo <> "; narHash = \"x\"; }")),
+            expectLeft "fetchGit refuses the null revision in pure mode as unlocked" ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input 'git+https://example.invalid/r.git?exportIgnore=1&rev=" <> nullRev <> "'") (pureRun ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> nullRev <> "\"; }")),
+            expectLeft "fetchGit fetches the null revision in pure mode when a NAR hash checks it" ("access to URI 'git+https://example.invalid/r.git?exportIgnore=1&rev=" <> nullRev <> "' is forbidden in restricted mode") (pureRestricted ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> nullRev <> "\"; narHash = \"sha256-" <> T.replicate 43 "A" <> "=\"; }")),
             expectLeft "fetchGit refuses a final input before it reads the name or refuses what it does not implement" ("input 'git+https://example.invalid/r.git?exportIgnore=1&lfs=1&rev=" <> rev <> "' is not allowed to use the '__final' attribute") (pureRun ("builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"" <> rev <> "\"; __final = true; lfs = true; name = 1; }")),
             expectLeft "a home-relative literal cannot resolve in pure mode" "the path '~/x' can not be resolved in pure mode" (pureRun "~/x"),
             expectRight "pure mode's getEnv answers empty" (mkStr "") (pureRun "builtins.getEnv \"PATH\""),
