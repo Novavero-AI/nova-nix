@@ -1516,14 +1516,6 @@ static int passes_over(const tenure_bits_t *t, uint64_t i)
     return !c.full && bit_get(t->tenured, i);
 }
 
-static int is_static(int kind, const void *object)
-{
-    if (kind == NN_GRAPH_THUNK) return nn_thunk_is_static((const nn_thunk_t *)object);
-    if (kind == NN_GRAPH_ENV) return object == nn_env_empty();
-    if (kind == NN_GRAPH_ATTRSET) return object == nn_attrset_empty();
-    return 0;
-}
-
 /* Reach a thunk cell or an env: mark its extent when it is younger than
  * the closing region, one a tenure collector's mark does not pass over,
  * and unmarked, and push it. */
@@ -1600,7 +1592,7 @@ static void visit_object(void *ctx, int kind, const void *object)
 {
     (void)ctx;
     c.examined++;
-    if (is_static(kind, object)) return;
+    if (nn_graph_is_static(kind, object)) return;
     if (kind == NN_GRAPH_THUNK || kind == NN_GRAPH_ENV)
         reach_bump(kind, object);
     else

@@ -18,7 +18,8 @@
  * A NULL pointer is never handed over: an empty slot, an absent parent, a
  * context element without an output.  Statics (the null, true, false and
  * empty list cells, the builtins' cells, the empty env, set and string)
- * are, and the visitor tells them apart.
+ * are, and the visitor tells the objects among them apart with
+ * nn_graph_is_static and the empty string with nn_str_empty.
  */
 
 #ifndef NN_GRAPH_H
@@ -26,7 +27,10 @@
 
 #include <stdint.h>
 
+#include "nn_attrset.h"
+#include "nn_env.h"
 #include "nn_str.h"
+#include "nn_thunk.h"
 
 /* --- Kinds --- */
 
@@ -67,5 +71,20 @@ void nn_graph_children(int kind, const void *object, const nn_graph_visitor_t *v
  * with-scope's thunk for NN_GRAPH_WITH_SCOPES, a cell otherwise.  A NULL
  * entry hands over nothing. */
 void nn_graph_entry(int kind, const void *entry, const nn_graph_visitor_t *visitor, void *ctx);
+
+/* Whether a non-NULL object of an NN_GRAPH_* object kind is a static, not
+ * an allocation: the null, true, false and empty list cells, the builtins'
+ * cells, the empty env or the empty set.  The empty string is not one of
+ * these: a string goes to the visitor's `string`, which tells the empty
+ * one by nn_str_empty.  A walk does not mark or enter a static, as it
+ * holds no pointer; the census by kind counts it in no kind, and the
+ * census of regions counts the pointer to it as examined. */
+static inline int nn_graph_is_static(int kind, const void *object)
+{
+    if (kind == NN_GRAPH_THUNK) return nn_thunk_is_static((const nn_thunk_t *)object);
+    if (kind == NN_GRAPH_ENV) return object == nn_env_empty();
+    if (kind == NN_GRAPH_ATTRSET) return object == nn_attrset_empty();
+    return 0;
+}
 
 #endif /* NN_GRAPH_H */
