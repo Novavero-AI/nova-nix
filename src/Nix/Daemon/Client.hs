@@ -108,7 +108,6 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import Data.Tuple (swap)
 import Data.Word (Word64)
 import Nix.Daemon.Connection (Transport (..))
@@ -153,7 +152,7 @@ import Nix.Daemon.Protocol
     resPostBuildLogLine,
   )
 import Nix.Daemon.Wire (DecodeError (..), Decoder, Decoding (..), feedInput, getBool, getWord64, putFrame, putFrameEnd, startDecoding)
-import Nix.Logger (ActivityStart, Level (..), Logger (..), logMessage)
+import Nix.Logger (ActivityStart, Level (..), Logger (..))
 import Nix.Store.Path (StoreDir, StorePath)
 
 -- ---------------------------------------------------------------------------
@@ -514,7 +513,7 @@ addIndirectRoot = done . AddIndirectRoot
 -- | What a message of the daemon's is to a logger.
 data Relayed
   = -- | A line the daemon logged, its trailing whitespace taken off.
-    RelayedMessage !Text
+    RelayedMessage !ByteString
   | -- | The store's activity the daemon started, under the number it gave
     -- it.
     RelayedStart !Word64 !ActivityStart
@@ -530,11 +529,11 @@ data Relayed
   deriving (Eq, Show)
 
 -- | What a message of the daemon's is to a logger, given the directory its
--- paths are named under.  A line of text is shown with any byte that is not
--- UTF-8 replaced, since a logger takes text.
+-- paths are named under.  A line is kept as the bytes the daemon sent, as a
+-- logger takes bytes, since it may hold what a builder wrote.
 relayed :: StoreDir -> StderrMessage -> Relayed
 relayed storeDir = \case
-  StderrNext line -> RelayedMessage (shown (BS8.dropWhileEnd isTrailingSpace line))
+  StderrNext line -> RelayedMessage (BS8.dropWhileEnd isTrailingSpace line)
   StderrStartActivity activity@Activity {actId = ActivityId number} -> maybe RelayedNothing (RelayedStart number) (activityStart storeDir activity)
   StderrResult (ActivityId number) kind (FieldString line : _)
     | kind == resBuildLogLine -> RelayedLine number line
@@ -574,10 +573,10 @@ newRelay storeDir logger = Relay storeDir logger <$> newIORef Map.empty
 -- call of the logger can still be interrupted.
 relayMessage :: Relay -> StderrMessage -> IO ()
 relayMessage relay message = case relayed (relayStoreDir relay) message of
-  RelayedMessage text -> logAt logger LevelError text
+  RelayedMessage line -> logAt logger LevelError line
   RelayedStart number start -> mask_ (logActivity logger start >>= openActivity relay number)
   RelayedLine number line -> readIORef (relayOpen relay) >>= \held -> maybe (logBuildLine logger line) (\(sink, _) -> sink line) (Map.lookup number held)
-  RelayedHookLine line -> logMessage logger ("post-build-hook: " <> shown line)
+  RelayedHookLine line -> logAt logger LevelInfo ("post-build-hook: " <> line)
   RelayedStop number -> closeActivity relay number
   RelayedNothing -> pure ()
   where
@@ -601,7 +600,3 @@ stopOpenActivities :: Relay -> IO ()
 stopOpenActivities relay = do
   open <- atomicModifyIORef' (relayOpen relay) (Map.empty,)
   traverse_ snd (reverse (Map.elems open))
-
--- | Bytes shown as text, any that are not UTF-8 replaced.
-shown :: ByteString -> Text
-shown = TE.decodeUtf8Lenient

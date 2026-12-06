@@ -4,8 +4,9 @@
 -- substituters and trusted keys name, what a failed substitute leads to,
 -- whether a derivation's @allowSubstitutes@ is heeded, how many times a
 -- download is tried, the cores a builder is told of, how builds are
--- sandboxed, whom they run as and what a failed build keeps, each with
--- upstream's default where no setting gives it.
+-- sandboxed, whom they run as, what a failed build keeps and how many
+-- lines of its log its report shows, each with upstream's default where no
+-- setting gives it.
 --
 -- The defaults that take the machine to find ('machineDefaults') are
 -- found once, and what settings give is then pure
@@ -40,8 +41,9 @@ import Nix.Builder.Sandbox (DropGroups (..), SandboxConfig (..), SandboxFallback
 import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes)
 import Nix.Config (DefaultUse (..), NixConfig (..), PathSetValue (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
+import Nix.ExperimentalFeature (featureEnabled, nixCommandFeature)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
-import Nix.Realise (Fallback (..), SubstitutesSetting (..))
+import Nix.Realise (Fallback (..), LogCommand (..), SubstitutesSetting (..))
 import Nix.Store.Path (StoreDir)
 import Nix.Substituter (CacheConfig (..), RequireSigs (..))
 import Paths_nova_nix (getBinDir)
@@ -114,10 +116,20 @@ settingsBuildConfig defaults config storeDir =
       bcCores = settingsCores defaults config,
       bcSandbox = sandboxConfig defaults config,
       bcBuildUsers = buildUsersFor privilege (mdUserPool defaults) (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config)),
-      bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed
+      bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
+      bcLogLines = ncLogLines config,
+      bcLogCommand = settingsLogCommand config
     }
   where
     privilege = mdPrivilege defaults
+
+-- | The command a failed build's report names to show the whole log:
+-- upstream's @nix log@ with its @nix-command@ experimental feature
+-- enabled, and otherwise @nix-store -l@.
+settingsLogCommand :: NixConfig -> LogCommand
+settingsLogCommand config
+  | featureEnabled nixCommandFeature (ncExperimentalFeatures config) = NixLog
+  | otherwise = NixStoreLog
 
 -- | The cores a builder is told of: the configured @cores@, or the
 -- machine's default where it is 0 or nothing sets it, as upstream's

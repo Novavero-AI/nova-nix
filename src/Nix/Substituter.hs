@@ -174,7 +174,7 @@ import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, TransferError (..), attemptFailureMessage, catchSync, fetchStatusFailure, retryTransient, statusError, transferFailureHandlers, withTransfer, withUserAgent)
 import Nix.Key (keyRefusalReason, trustedKeys)
-import Nix.Logger (Level (..), Logger (..), logMessage, logWarning)
+import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathLock, SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narSizeMismatch, newNarUnpackSink, notContentAddressed, releasePathLock, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
@@ -461,7 +461,7 @@ offerFrom :: Logger -> Retrying -> Fallback -> [OpenedCache] -> StorePath -> Sta
 offerFrom _ _ _ [] _ = pure NotOffered
 offerFrom logger retry fallback (opened : rest) sp = do
   (errors, answer) <- askCache retry opened sp
-  liftIO (traverse_ (logAt logger LevelError) errors)
+  liftIO (traverse_ (logTextAt logger LevelError) errors)
   let next = offerFrom logger retry fallback rest sp
       cache = openedConfig opened
       queryFailure failure = QueryFailed (ccUrl cache <> ": " <> spName sp <> ": " <> failure)

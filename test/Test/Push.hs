@@ -37,7 +37,6 @@ import qualified Nix.Cli.Args as Cli
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy)
-import Nix.Logger (plainLogger)
 import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushSummary (..), checkRecordedNarHash, computeClosure, defaultPartSize, isDerivationPath, loadKeyFile, mkNarInfo, mkPartSize, mkPushArtifact, narFileName, narHashMatches, outputPathsOnly, parsePushCompression, partSizeBytes, planMissing, preparePath, pushPaths, splitParts, storePathBasename, stripHashPrefix)
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), ed25519SeedBytes, loadSecretKeyFile, pushTarget, pushToDirectory, signNarInfo)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
@@ -57,7 +56,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTempor
 import qualified System.Directory as Dir
 import System.FilePath (equalFilePath, (</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, throwawayKey, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, withTempStore)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -810,7 +809,7 @@ testPushDirectory = do
     -- the query's failure, with the warnings the run gave its logger.
     queried fallback caches paths = do
       messages <- newIORef []
-      let logger = plainLogger (\_ message -> modifyIORef' messages (++ [message])) (const (pure ()))
+      let logger = textLogger (\_ message -> modifyIORef' messages (++ [message])) (const (pure ()))
       offers <- evalStateT (traverse (Subst.queryReferencesWith logger defaultFetchRetryPolicy quietEffects fallback caches) paths) Subst.emptyCacheMemo
       (,) (map offeredBy offers) . mapMaybe (T.stripPrefix "warning: ") <$> readIORef messages
     offeredBy offer = case offer of

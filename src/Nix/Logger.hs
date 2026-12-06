@@ -7,14 +7,16 @@
 -- has a level, and a build or a substitution is an activity
 -- ('withActivity'), so a daemon can pass each on to its client as
 -- upstream's daemon passes on its logger's calls.  'handleLogger'
--- writes them to a handle, a build line filtered for the terminal as
--- upstream's default logger filters one ('filterLogLine').  A message
--- upstream's logger lays out under a lead, as an error is, is laid out
--- here the same way ('indentedUnder').
+-- writes them to a handle, a message or a build line filtered for the
+-- terminal as upstream's default logger filters one ('filterLogLine').
+-- A message upstream's logger lays out under a lead, as an error is, is
+-- laid out here the same way ('indentedUnder').
 module Nix.Logger
   ( -- * Loggers
     Logger (..),
+    BuildLogDisplay (..),
     Level (..),
+    logTextAt,
     logMessage,
     logWarning,
     logError,
@@ -49,8 +51,7 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
-import qualified Data.Text as T
-import qualified Data.Text.IO as TIO
+import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorPrefix)
@@ -65,13 +66,16 @@ import System.IO (Handle, hIsTerminalDevice)
 data Logger = Logger
   { -- | A message for the user at a level, one line without its line
     -- feed: a wait on a lock, a step of a collection, a warning
-    -- ('logMessage', 'logWarning').
-    logAt :: !(Level -> Text -> IO ()),
+    -- ('logMessage', 'logWarning').  A message is bytes, as upstream's is,
+    -- since it may hold what a builder wrote.
+    logAt :: !(Level -> BS.ByteString -> IO ()),
     -- | An error as upstream's logger reports one, which it hands the
-    -- error's text laid out under the lead ('logError') and no line feed
+    -- error's bytes laid out under the lead ('logError') and no line feed
     -- after it: a logger that writes lines ends it with one, as it ends any
     -- message, and a daemon sends it to its client as it is.
-    logErrorInfo :: !(Text -> IO ()),
+    logErrorInfo :: !(BS.ByteString -> IO ()),
+    -- | Whether this logger prints a builder's lines as they complete.
+    logBuildDisplay :: !BuildLogDisplay,
     -- | A line a builder wrote, as the line completed: its bytes,
     -- unfiltered, without the line feed ("Nix.Builder.Log"), for the
     -- activity this logger reports for.  A logger drops a line it cannot
@@ -83,6 +87,17 @@ data Logger = Logger
     logActivity :: !(ActivityStart -> IO (BS.ByteString -> IO (), IO ()))
   }
 
+-- | Whether a logger prints the lines a builder writes.  A failed
+-- builder's report adds the last of those lines, and the command that
+-- shows them all, only where the logger does not print them.
+data BuildLogDisplay
+  = -- | It prints each line as it completes, as the command line does.
+    PrintsBuildLog
+  | -- | It does not print them itself: a daemon's sends each to its client
+    -- as a result, which the client may or may not show.
+    OmitsBuildLog
+  deriving (Eq, Show)
+
 -- | How much a message matters, as upstream's levels rank it.
 data Level
   = -- | Upstream's @lvlError@, which every reader is shown.
@@ -93,47 +108,51 @@ data Level
     LevelInfo
   deriving (Eq, Show)
 
+-- | Report a message that is text at a level, as its UTF-8 bytes.
+logTextAt :: Logger -> Level -> Text -> IO ()
+logTextAt logger level = logAt logger level . TE.encodeUtf8
+
 -- | Report a message at upstream's info level, which its command line
 -- shows by default.
 logMessage :: Logger -> Text -> IO ()
-logMessage logger = logAt logger LevelInfo
+logMessage logger = logTextAt logger LevelInfo
 
 -- | Report a warning: the message after upstream's @warning: @ prefix.
 logWarning :: Logger -> Text -> IO ()
-logWarning logger = logAt logger LevelWarn . ("warning: " <>)
+logWarning logger = logTextAt logger LevelWarn . ("warning: " <>)
 
 -- | Report an error: the message laid out under upstream's @error: @ lead,
 -- as its logger prints one ('indentedUnder').
-logError :: Logger -> Text -> IO ()
-logError logger = logErrorInfo logger . errorLayout
+logError :: Logger -> BS.ByteString -> IO ()
+logError logger = logErrorInfo logger . indentedUnder (TE.encodeUtf8 errorPrefix)
 
 -- | A logger over a message sink and a build-line sink, whose activities
 -- send their builders' lines to that sink and start and stop with
 -- nothing to say.
-plainLogger :: (Level -> Text -> IO ()) -> (BS.ByteString -> IO ()) -> Logger
+plainLogger :: (Level -> BS.ByteString -> IO ()) -> (BS.ByteString -> IO ()) -> Logger
 plainLogger message line =
   Logger
     { logAt = message,
       logErrorInfo = message LevelError,
+      logBuildDisplay = PrintsBuildLog,
       logBuildLine = line,
       logActivity = const (pure (line, pure ()))
     }
 
 -- | A logger writing each message and each build line to a handle, on a
--- line of its own.  A
--- build line is filtered ('filterLogLine') and goes out in one write, as
--- upstream's default logger writes one to standard error, and one the
--- handle fails to take is dropped, as upstream's logger ignores a
--- failing write, so a reader that went away does not fail the build.  A
--- message is written as it is, and an activity's start and stop write
--- nothing.  The command line passes standard error, with the filter
+-- line of its own.  Each is filtered ('filterLogLine') and goes out in one
+-- write, as upstream's default logger writes a message or a line to
+-- standard error, and one the handle fails to take is dropped, as
+-- upstream's logger ignores a failing write, so a reader that went away
+-- does not fail the build.  An activity's start and stop write nothing.
+-- The command line passes standard error, with the filter
 -- 'escapeFilterFor' finds for it.
 handleLogger :: EscapeFilter -> Handle -> Logger
-handleLogger escapes handle = plainLogger (const (TIO.hPutStrLn handle)) line
+handleLogger escapes handle = plainLogger (const write) write
   where
-    line bytes = BS.hPut handle (BS8.snoc (filterLogLine escapes bytes) '\n') `catch` dropLine
-    dropLine :: IOException -> IO ()
-    dropLine _ = pure ()
+    write bytes = BS.hPut handle (BS8.snoc (filterLogLine escapes bytes) '\n') `catch` dropWrite
+    dropWrite :: IOException -> IO ()
+    dropWrite _ = pure ()
 
 -- ---------------------------------------------------------------------------
 -- Activities
@@ -169,13 +188,17 @@ data EscapeFilter
     DropEscapes
   deriving (Eq, Show)
 
--- | A build-log line as upstream's default logger writes it to standard
--- error, at no width limit: an escape sequence is dropped unless the
--- filter keeps it, a tab becomes spaces up to the next multiple of
--- eight columns, a bell or carriage return is dropped, and every other
--- byte is kept.  A column is one character as upstream groups one: a
--- UTF-8 lead byte with as many continuation bytes as it announces and
--- as follow it, or any other byte alone.
+-- | A build-log line, or a message of several lines, as upstream's default
+-- logger writes it to standard error, at no width limit: an escape
+-- sequence is dropped unless the filter keeps it, a tab becomes spaces up
+-- to the next multiple of eight columns, a bell or carriage return is
+-- dropped, and every other byte is kept.  A column is one character: a
+-- UTF-8 lead byte with as many continuation bytes as it announces and as
+-- follow it, or any other byte alone, except that a line feed takes no
+-- column, so that the columns of a message count on through its lines.
+-- Every character takes one column, where a terminal gives a wide one two
+-- and a combining mark or a control character none, which moves where a
+-- tab after one stops.
 filterLogLine :: EscapeFilter -> BS.ByteString -> BS.ByteString
 filterLogLine escapes = BL.toStrict . BB.toLazyByteString . go 0
   where
@@ -194,6 +217,7 @@ filterLogLine escapes = BL.toStrict . BB.toLazyByteString . go 0
             let width = tabStop - column `mod` tabStop
              in BB.byteString (BS.replicate width spaceByte) <> go (column + width) rest
         | byte == bellByte || byte == carriageReturnByte -> go column rest
+        | byte == lineFeedByte -> BB.word8 byte <> go column rest
         | otherwise ->
             let continued = BS.takeWhile isContinuation (BS.take (continuationCount byte) rest)
              in BB.word8 byte <> BB.byteString continued <> go (column + 1) (BS.drop (BS.length continued) rest)
@@ -206,6 +230,7 @@ filterLogLine escapes = BL.toStrict . BB.toLazyByteString . go 0
         && byte /= tabByte
         && byte /= bellByte
         && byte /= carriageReturnByte
+        && byte /= lineFeedByte
 
 -- | What an escape sequence does, as far as the filter cares.
 data EscapeKind = ColourEscape | OtherEscape
@@ -246,11 +271,12 @@ within (low, high) byte = low <= byte && byte <= high
 
 -- | The control bytes the filter treats specially, and the space a tab
 -- expands to.
-escapeByte, tabByte, bellByte, carriageReturnByte, spaceByte :: Word8
+escapeByte, tabByte, bellByte, carriageReturnByte, lineFeedByte, spaceByte :: Word8
 escapeByte = 0x1B
 tabByte = 0x09
 bellByte = 0x07
 carriageReturnByte = 0x0D
+lineFeedByte = 0x0A
 spaceByte = 0x20
 
 -- | The byte opening a control sequence after an ESC (@[@), and the
@@ -334,24 +360,10 @@ indentedUnder lead message = BS.intercalate "\n" (zipWith under (lead : repeat i
     indent = BS8.replicate (BS.length (filterLogLine DropEscapes lead)) ' '
     under start line = chomp (start <> line)
 
--- | An error's message laid out under upstream's @error: @ lead as
--- 'indentedUnder' lays out bytes: the lead starts the first line and every
--- line after it is indented as wide as the lead, each without the
--- whitespace that ends it.  The lead is plain, so its width is its length.
-errorLayout :: Text -> Text
-errorLayout message = T.intercalate "\n" (zipWith under (errorPrefix : repeat indent) (T.lines (chompText message)))
-  where
-    indent = T.replicate (T.length errorPrefix) " "
-    under start line = chompText (start <> line)
-
 -- | The whitespace upstream trims off the end of a message: a space, a
 -- line feed, a carriage return and a tab.
 trailingWhitespace :: [Char]
 trailingWhitespace = " \n\r\t"
-
--- | Text without the whitespace that ends it.
-chompText :: Text -> Text
-chompText = T.dropWhileEnd (`elem` trailingWhitespace)
 
 -- | Bytes without the whitespace that ends them ('trailingWhitespace').
 chomp :: BS.ByteString -> BS.ByteString

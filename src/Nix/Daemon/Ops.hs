@@ -15,8 +15,11 @@
 -- daemon as their store.  Any other operation code is refused as
 -- upstream refuses one it does not know.
 --
--- Upstream's messages are kept without the colours its formatter puts
--- around the values it interpolates.
+-- The messages nova-nix composes are plain: upstream's formatter puts
+-- colour around the values it interpolates and around the lead of some of
+-- its reports, and none of it is in a message composed here.  The bytes
+-- written to a build log keep the colour their writer, a builder or a
+-- builtin, put in them.
 module Nix.Daemon.Ops
   ( -- * Requests
     Request (..),
@@ -64,6 +67,7 @@ module Nix.Daemon.Ops
     Intake (..),
     DumpUpload (..),
     daemonError,
+    daemonErrorBytes,
 
     -- * Archives in uploads
     NarBoundary (..),
@@ -1014,7 +1018,12 @@ data DaemonStore m = DaemonStore
 -- | An error with upstream's defaults for one its daemon raises itself:
 -- the error level, no traces, and exit status 1.
 daemonError :: Text -> DaemonError
-daemonError message = DaemonError errorVerbosity (TE.encodeUtf8 message) [] defaultExitStatus
+daemonError = daemonErrorBytes . TE.encodeUtf8
+
+-- | 'daemonError' for a message that is bytes, as a report is that holds
+-- lines a builder wrote.
+daemonErrorBytes :: ByteString -> DaemonError
+daemonErrorBytes message = DaemonError errorVerbosity message [] defaultExitStatus
 
 -- ---------------------------------------------------------------------------
 -- Archives in uploads

@@ -147,7 +147,7 @@ import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, c
 import Nix.Derivation (Derivation (..), fromATerm, toATerm)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest)
 import Nix.HostPath (asciiPath)
-import Nix.Logger (Level (..), Logger (..))
+import Nix.Logger (Level (..), Logger, logTextAt)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB
 import Nix.Store.EntryName (checkEntryName, entryNamePath, hostNameRules, linkTargetPath, shownBytes)
@@ -1376,7 +1376,7 @@ addressRegistrable logger sp refs address = case addressMakesPath sp refs addres
   MakesItsPath -> pure (Right ())
   MakesNoPath refusal -> pure (Left refusal)
   MakesAnotherPath -> do
-    logAt logger LevelError (notContentAddressed sp)
+    logTextAt logger LevelError (notContentAddressed sp)
     pure (Left ("cannot add path '" <> storePathToText defaultStoreDir sp <> "' to the Nix store because it claims to be content-addressed but isn't"))
 
 -- ---------------------------------------------------------------------------

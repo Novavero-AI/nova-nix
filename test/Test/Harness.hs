@@ -115,7 +115,9 @@ module Test.Harness
     evalNixWith,
     withEnvVar,
     testLogger,
+    textLogger,
     buildRecording,
+    failedText,
     genSignatures,
     genContentAddress,
   )
@@ -161,7 +163,7 @@ import Nix.Expr.Types
 import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
 import Nix.Json (Json (..))
-import Nix.Logger (EscapeFilter (..), Logger (..), handleLogger, plainLogger)
+import Nix.Logger (EscapeFilter (..), Level, Logger (..), handleLogger, plainLogger)
 import Nix.Parser (SourceError (..), parseNix, parseNixInScope, parseNixWithScope, parsedExpr, startupNames)
 import Nix.Push (storePathBasename)
 import Nix.Push.Directory (ed25519SeedBytes)
@@ -243,7 +245,9 @@ allFailures results = case [message | Fail message <- results] of
   [] -> Pass
   messages -> Fail (T.intercalate "; " messages)
 
--- | Render string-value bytes in a failure message (display-only decode).
+-- | Decode bytes as text, each byte that is not UTF-8 becoming U+FFFD: the
+-- bytes of a string value in a failure message, and the report of a build,
+-- which is bytes, where an assertion reads it as text.
 bytesText :: BS.ByteString -> Text
 bytesText = TE.decodeUtf8With lenientDecode
 
@@ -1526,6 +1530,12 @@ withEnvVar name value action =
 testLogger :: Logger
 testLogger = handleLogger DropEscapes stderr
 
+-- | 'plainLogger' for a test whose messages are text: each message
+-- reaches the sink as the text its bytes are, any that is not UTF-8
+-- replaced.
+textLogger :: (Level -> Text -> IO ()) -> (BS.ByteString -> IO ()) -> Logger
+textLogger message = plainLogger (\level -> message level . TE.decodeUtf8Lenient)
+
 -- | A build and every line it logged, raw and in order, the store's other
 -- reports going where they went.
 buildRecording :: BuildConfig -> Store -> Derivation -> IO (BuildResult, [BS.ByteString])
@@ -1535,6 +1545,11 @@ buildRecording config store drv = do
   result <- buildDerivation config store {stLogger = plainLogger (logAt (stLogger store)) record} drv testDrvPath
   logged <- readIORef recorded
   pure (result, reverse logged)
+
+-- | A failed build whose report is text, which the suite's reports are
+-- unless a test makes a builder write bytes that are not UTF-8.
+failedText :: Text -> Int -> BuildResult
+failedText message = BuildFailure (TE.encodeUtf8 message)
 
 -- ---------------------------------------------------------------------------
 -- Generators shared by the daemon and store tests

@@ -95,7 +95,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -541,7 +541,7 @@ testE2E = do
             pure Pass
           Right (BuildFailure msg code, store) -> do
             closeStore store
-            pure (Fail ("build failed (" <> T.pack (show code) <> "): " <> msg))
+            pure (Fail ("build failed (" <> T.pack (show code) <> "): " <> bytesText msg))
         forceRemoveIfExists tmpStore
         forceRemoveIfExists (tmpBase </> "nova-nix-e2e-tmp")
         pure ret,
@@ -587,7 +587,7 @@ testE2E = do
                 Just reason <-
                   [ case result of
                       Left err -> Just err
-                      Right (BuildFailure msg _, _) -> Just msg
+                      Right (BuildFailure msg _, _) -> Just (bytesText msg)
                       Right (BuildSuccess _, _) -> Nothing
                   ]
               ]
@@ -661,7 +661,7 @@ testE2E = do
                 built <- evalAndBuild (StoreDir tmpStore) source
                 case built of
                   Left err -> pure (Fail err)
-                  Right (BuildFailure msg _, store) -> Fail msg <$ closeStore store
+                  Right (BuildFailure msg _, store) -> Fail (bytesText msg) <$ closeStore store
                   Right (BuildSuccess _, store) -> do
                     problems <- catMaybes <$> traverse (storedAs store) [reservedNameSourcePath, reservedNameTarballPath]
                     closeStore store
@@ -739,7 +739,7 @@ testE2E = do
             rewritten <- BS.readFile dest
             outcome <- case result of
               Left err -> pure (Fail err)
-              Right (BuildFailure msg _, store) -> closeStore store >> pure (Fail msg)
+              Right (BuildFailure msg _, store) -> closeStore store >> pure (Fail (bytesText msg))
               Right (BuildSuccess _, store) -> do
                 registered <- isValid store sp
                 closeStore store
@@ -780,7 +780,7 @@ testE2E = do
             result <- evalAndBuild (StoreDir tmpStore) expr
             outcome <- case result of
               Left err -> pure (Fail err)
-              Right (BuildFailure msg _, store) -> closeStore store >> pure (Fail msg)
+              Right (BuildFailure msg _, store) -> closeStore store >> pure (Fail (bytesText msg))
               Right (BuildSuccess _, store) -> do
                 -- Strict bytes: a lazy read here holds the file open past
                 -- the cleanup below, and Windows refuses to delete it.
@@ -815,7 +815,7 @@ testE2E = do
           Left err -> pure (Fail err)
           Right (BuildFailure msg code, store) -> do
             closeStore store
-            pure (Fail ("build failed (" <> T.pack (show code) <> "): " <> msg))
+            pure (Fail ("build failed (" <> T.pack (show code) <> "): " <> bytesText msg))
           Right (BuildSuccess sp, store) -> do
             closeStore store
             let outPath = storePathToFilePath (StoreDir tmpStore) sp
@@ -1098,6 +1098,12 @@ runWithBytes exe environment args input =
       code <- Proc.waitForProcess process
       pure (code, out, err)
 
+-- | The line of a failed build's report that says its builder exited with
+-- status 1, in the words of the platform the tests run on, before the
+-- indentation the command prints it under: 'Test.Harness.exitedReason'.
+exitedOneReason :: String
+exitedOneReason = T.unpack (exitedReason 1)
+
 -- ---------------------------------------------------------------------------
 -- Tests: realising a string's context
 -- ---------------------------------------------------------------------------
@@ -1376,12 +1382,12 @@ testImportFromDerivationCLI = do
             -- it; tryEval catches only an assertion.
             runTest "a build that evaluation starts and that fails exits with the status a failed build exits with, from eval, eval --aterm and build" $
               assertEqual "eval" (ExitFailure 100) ifdEvalCode
-                `andThen` assertEqual ("report: " <> outcome ifdEvalRun) True ("Reason: builder failed with exit code 1." `isInfixOf` ifdEvalErr)
+                `andThen` assertEqual ("report: " <> outcome ifdEvalRun) True (exitedOneReason `isInfixOf` ifdEvalErr)
                 `andThen` assertEqual ("eval --aterm: " <> outcome ifdAtermRun) (ExitFailure 100) ifdAtermCode
                 `andThen` assertEqual ("build: " <> outcome ifdBuildRun) (ExitFailure 100) ifdBuildCode
                 `andThen` assertEqual ("fixed output: " <> outcome ifdMismatchedRun) (ExitFailure 102, True) (ifdMismatchedCode, "hash mismatch in fixed-output derivation '" `isInfixOf` ifdMismatchedErr),
             runTest "builtins.tryEval does not catch the failure of a build that evaluation starts" $
-              assertEqual ("tryEval: " <> outcome ifdTriedRun) (ExitFailure 100, True) (ifdTriedCode, "Reason: builder failed with exit code 1." `isInfixOf` ifdTriedErr),
+              assertEqual ("tryEval: " <> outcome ifdTriedRun) (ExitFailure 100, True) (ifdTriedCode, exitedOneReason `isInfixOf` ifdTriedErr),
             runTest "eval refuses an import from a derivation in upstream's words, under its line of context, and makes no store" $
               case lastLine of
                 Just line
@@ -1527,7 +1533,7 @@ testCheckCLI = do
             runTest "a build that fails under -K keeps the directory its builder worked in and names it before the failure" $
               case (flagLeft, findIndex ("note: keeping build directory " `isPrefixOf`) (stderrLines flagKeptErr), findIndex ("error: Cannot build " `isPrefixOf`) (stderrLines flagKeptErr)) of
                 ([Just "left\n"], Just note, Just failure)
-                  | flagKeptCode == ExitFailure 100 && note < failure && listToMaybe (drop (failure + 1) (stderrLines flagKeptErr)) == Just "       Reason: builder failed with exit code 1." -> Pass
+                  | flagKeptCode == ExitFailure 100 && note < failure && listToMaybe (drop (failure + 1) (stderrLines flagKeptErr)) == Just ("       " <> exitedOneReason) -> Pass
                 _ -> Fail (outcome flagKept <> "; left: " <> T.pack (show flagLeft)),
             runTest "a build that fails with keep-failed in nix.conf keeps its directory" $
               if configKeptCode == ExitFailure 100 && configLeft == [Just "left\n"]
@@ -1551,8 +1557,8 @@ testCheckCLI = do
             -- and exits as the input's failed build does.
             runTest "a build whose input fails reports the input's failure, then that the build's own derivation was not built for it" $
               case (dependentCode, cannotBuild dependentErr) of
-                (ExitFailure 100, [(input, "       Reason: builder failed with exit code 1."), (built, "       Reason: 1 dependency failed.")])
-                  | "-dependency-fails.drv'." `isSuffixOf` input && "-dependent.drv'." `isSuffixOf` built -> Pass
+                (ExitFailure 100, [(input, inputReason), (built, "       Reason: 1 dependency failed.")])
+                  | inputReason == "       " <> exitedOneReason && "-dependency-fails.drv'." `isSuffixOf` input && "-dependent.drv'." `isSuffixOf` built -> Pass
                 _ -> Fail (outcome dependentFailed)
           ]
     )
@@ -2962,7 +2968,7 @@ genStoreAssignment =
       assign (pure "sandbox") (QC.elements ["true", "relaxed", "false"]),
       assign (spellings ["sandbox-paths", "build-chroot-dirs", "allowed-impure-host-deps"]) genTokens,
       assign (QC.elements ["sandbox-build-dir", "sandbox-dev-shm-size", "ssl-cert-file", "build-users-group"]) genToken,
-      assign (QC.elements ["filetransfer-retry-attempts", "download-attempts"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99))
+      assign (QC.elements ["filetransfer-retry-attempts", "download-attempts", "log-lines"]) (BS8.pack . show <$> QC.choose (0 :: Int, 99))
     ]
   where
     assign name value = Config.ConfigAssignment <$> name <*> value
@@ -3036,6 +3042,7 @@ testNixConfig = do
       refused = either (const True) (const False) . depthOf
       cores = fmap ncCores . resolveTexts
       attempts = fmap ncDownloadAttempts . resolveTexts
+      logLines = fmap ncLogLines . resolveTexts
       -- The global flake registry and the warnings successive texts as
       -- successive files give.
       loadedRegistry texts =
@@ -3186,6 +3193,22 @@ testNixConfig = do
           "attempts-set"
           (Right [5, 3, 1, 0, 2])
           (traverse attempts [[], ["download-attempts = 3"], ["filetransfer-retry-attempts = 1"], ["download-attempts = 0"], ["filetransfer-retry-attempts = 9", "download-attempts = 2"]]),
+      runTest "the lines of a failed build's log its report shows are upstream's 25 until a source sets them, 0 included" $
+        assertEqual
+          "lines-set"
+          (Right [25, 3, 0, 2])
+          (traverse logLines [[], ["log-lines = 3"], ["log-lines = 0"], ["log-lines = 9", "log-lines = 2"]]),
+      -- Upstream holds the count in a size_t, read as an integer with a
+      -- binary unit letter, up to 2^64 - 1.
+      runTest "log-lines is a count of up to 2^64 - 1, as upstream reads one, with a binary unit letter" $
+        assertEqual
+          "lines-sizes"
+          (Right [1024, 5368709120, 18446744073709551615])
+          (traverse logLines [["log-lines = 1K"], ["log-lines = 5G"], ["log-lines = 18446744073709551615"]])
+          `andThen` assertEqual "lines-past-size" (Left "setting 'log-lines' has invalid value '18446744073709551616'") (logLines ["log-lines = 18446744073709551616"])
+          `andThen` assertEqual "lines-past-size-with-unit" (Left "setting 'log-lines' has invalid value '17179869184G'") (logLines ["log-lines = 17179869184G"]),
+      runTest "an invalid log-lines is refused in upstream's words" $
+        assertEqual "lines-invalid" (Left "setting 'log-lines' has invalid value 'many'") (logLines ["log-lines = many"]),
       runTest "an invalid download-attempts is refused in upstream's words, which name the setting and not the alias" $
         assertEqual "attempts-invalid" (Left "setting 'filetransfer-retry-attempts' has invalid value 'many'") (attempts ["download-attempts = many"]),
       -- Includes.
@@ -3738,6 +3761,10 @@ testEvalPolicyCLI = do
         expectRun "trace-verbose from NIX_CONFIG makes traceVerbose trace" "trace-verbose = true\n" traceVerboseHi (ExitSuccess, ["1"], ["trace: hi"]),
         expectRun "under --trace-verbose traceVerbose forces its first argument" "" ["eval", "--trace-verbose", "--expr", "builtins.traceVerbose (throw \"a\") 1"] (ExitFailure 1, [], ["error: a"]),
         expectRun "under --trace-verbose traceVerbose prints before its second argument fails" "" ["eval", "--trace-verbose", "--expr", "builtins.traceVerbose \"hi\" (throw \"b\")"] (ExitFailure 1, [], ["trace: hi", "error: b"]),
+        -- Upstream's logger filters every message for what standard error
+        -- is, so the escapes in an error's text, which may hold lines a
+        -- builder wrote, are dropped where it is not a terminal.
+        expectRun "an error's text is filtered for what standard error is" "" ["eval", "--expr", "throw (builtins.fromJSON ''\"x\\u001b[31my\\u001b[2Jz\"'')"] (ExitFailure 1, [], ["error: xyz"]),
         -- prim_trace runs only once it has both arguments (callFunction,
         -- eval.cc at 2.24.9), so a partial application forces nothing.
         expectRun "under --trace-verbose a partial traceVerbose leaves its argument unforced" "" ["eval", "--trace-verbose", "--expr", "builtins.seq (builtins.traceVerbose (throw \"a\")) 1"] (ExitSuccess, ["1"], []),

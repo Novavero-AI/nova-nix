@@ -1532,7 +1532,8 @@ realisePlan store queries plan = runExceptT $ do
     realiseThrough build =
       unless (null (planBuilds plan)) $
         ExceptT (first stopped <$> wrapIO (build (planBuilds plan)))
-    stopped = uncurry RealisationBuildFailed . stopReported
+    -- A failure's message here is an evaluation's error, which is text.
+    stopped = uncurry RealisationBuildFailed . first TE.decodeUtf8Lenient . stopReported
 
 -- | Add to a read-write session's store what evaluation has made and not
 -- yet added there, references first ('soAddEvalObjects').  A store that

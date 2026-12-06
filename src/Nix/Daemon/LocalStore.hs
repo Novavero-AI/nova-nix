@@ -70,7 +70,7 @@ import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEac
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
 import Nix.Daemon.Connection (ConnectionEnd, ServerConfig (..), Transport, serveConnection)
-import Nix.Daemon.Ops (CheckSigs (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, logVerbosity, storeActivity)
+import Nix.Daemon.Ops (CheckSigs (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, daemonErrorBytes, logVerbosity, storeActivity)
 import Nix.Daemon.Protocol
   ( DaemonError,
     OutputName (..),
@@ -85,7 +85,7 @@ import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, fromATerm)
 import Nix.HostPath (hostPathBytes)
 import Nix.Key (KeyRefusal (..), keyRefusalReason, parsePublicKey, trustedKeys, verifyingKey)
-import Nix.Logger (Level (..), Logger (..), logWarning)
+import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), logWarning)
 import Nix.Realise (ClosureOutcome (..), MissingPaths (..), OutputSelection (..), RequestOutcome (..), Wanted (..), realiseFailureMessage)
 import qualified Nix.Realise as Realise
 import Nix.Store (SignatureRequirement (..), Store (..), isValid)
@@ -347,8 +347,9 @@ storeSettings daemonConfig settings = (connConfig settings) {ncRequireSigs = ncR
 tunnelLogger :: ServedStore -> (LogEvent -> IO ()) -> Logger
 tunnelLogger served send =
   Logger
-    { logAt = \level -> report . LogLine (logVerbosity level) . TE.encodeUtf8,
-      logErrorInfo = report . ErrorLine . TE.encodeUtf8,
+    { logAt = \level -> report . LogLine (logVerbosity level),
+      logErrorInfo = report . ErrorLine,
+      logBuildDisplay = OmitsBuildLog,
       logBuildLine = report . LogLine (logVerbosity LevelInfo),
       logActivity = \start -> do
         activity <- atomicModifyIORef' (ssNextActivity served) (\next -> (next + 1, Proto.ActivityId next))
@@ -463,7 +464,7 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
       RequestRealised Realise.Substituted -> succeededWith Proto.Substituted outputs
       RequestRealised Realise.Built -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
       RequestRealised Realise.Checked -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
-      RequestFailed failure _ -> failedAs (failureKind failure) (TE.encodeUtf8 (realiseFailureMessage (stDir store) failure))
+      RequestFailed failure _ -> failedAs (failureKind failure) (realiseFailureMessage (stDir store) failure)
       RequestDependencyFailed {} -> failedAs Proto.DependencyFailed (TE.encodeUtf8 (Realise.dependencyFailedMessage drvPath drv))
       where
         outputs = foldMap (realisations spec) drv
@@ -481,7 +482,7 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
 
 -- | The error a stopped build is sent as, with the status it exits with.
 stoppedWith :: BuildStop -> DaemonError
-stoppedWith stop = (daemonError message) {Proto.errExitStatus = fromIntegral status}
+stoppedWith stop = (daemonErrorBytes message) {Proto.errExitStatus = fromIntegral status}
   where
     (message, status) = stopReported stop
 

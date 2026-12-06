@@ -9651,7 +9651,8 @@ testRealiseContextIO = do
           -- catches it but an assertion's catch, which catches only a failed
           -- assertion.
           runTestM "a failed build ends the evaluation with the status it reports, under the lines of context it gathers, and builtins.tryEval does not catch it" $ do
-            let reason = "Cannot build 'two.drv'.\nReason: builder failed with exit code 3."
+            let reason :: Text
+                reason = "Cannot build 'two.drv'.\nReason: builder failed with exit code 3."
                 findFile = "let d = " <> twoOutputs <> "; in builtins.findFile [ { prefix = \"x\"; path = \"${d}\"; } ] \"x\""
                 sources :: [(Text, Text)]
                 sources =
@@ -9663,7 +9664,7 @@ testRealiseContextIO = do
                   Left failure -> Just (failureStatus failure, failureMessage failure, any ("while realising the context of path '" `T.isPrefixOf`) (failureTrace failure))
                   Right _ -> Nothing
             answers <- forM sources $ \(label, source) -> do
-              (ops, _) <- fakeRealiseStore (const False) (Just (BuilderFailed PermanentFault reason (ExitedWith 1)))
+              (ops, _) <- fakeRealiseStore (const False) (Just (BuilderFailed PermanentFault (TE.encodeUtf8 reason) (ExitedWith 1)))
               (,) label . reported <$> evalWith (ReadWriteSession ops) source
             pure $
               assertEqual
@@ -11948,7 +11949,7 @@ testInStoreCopyIO = do
       -- What a build gave: its output checked when it succeeded.
       builtFrom storeDir result check = case result of
         Left err -> pure (Fail err)
-        Right (BuildFailure msg code, store) -> Fail ("build failed (" <> T.pack (show code) <> "): " <> msg) <$ closeStore store
+        Right (BuildFailure msg code, store) -> Fail ("build failed (" <> T.pack (show code) <> "): " <> bytesText msg) <$ closeStore store
         Right (BuildSuccess out, store) -> check (storePathToFilePath (StoreDir storeDir) out) <* closeStore store
       -- A build whose source is the named source expression over a tree
       -- outside the store, which holds a directory, a file and a link to
@@ -12148,7 +12149,7 @@ testInStoreCopyIO = do
                result <- evalAndBuild (StoreDir buildStore) ("import " <> inTree "build.nix" <> " \"" <> nixEscape shell <> "\"")
                outcome <- case result of
                  Left err -> pure (Fail err)
-                 Right (BuildFailure msg code, store) -> Fail ("build failed (" <> T.pack (show code) <> "): " <> msg) <$ closeStore store
+                 Right (BuildFailure msg code, store) -> Fail ("build failed (" <> T.pack (show code) <> "): " <> bytesText msg) <$ closeStore store
                  Right (BuildSuccess out, store) -> do
                    built <- BS.readFile (storePathToFilePath (StoreDir buildStore) out)
                    executable <- ExecBit.isExecutable (storePathToFilePath (StoreDir buildStore) scriptCopy)

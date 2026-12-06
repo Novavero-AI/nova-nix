@@ -22,7 +22,8 @@
 -- what it lets them do (@trusted-users@, @allowed-users@,
 -- @build-users-group@, @trusted-substituters@), and how many times a
 -- download or upload is tried (@filetransfer-retry-attempts@, also
--- named @download-attempts@), and which store a command uses (@store@).
+-- named @download-attempts@), how many lines of a failed build's log its
+-- report shows (@log-lines@), and which store a command uses (@store@).
 --
 -- == The format
 --
@@ -189,7 +190,8 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
-import Data.Word (Word32)
+import Data.Word (Word32, Word64)
+import Nix.Builder.Log (defaultLogLines)
 import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, featureEnabled, featureName, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
@@ -313,7 +315,10 @@ data NixConfig = NixConfig
     ncTrustedSubstituters :: ![Text],
     -- | Upstream's @filetransfer-retry-attempts@: how many times one
     -- download or upload is tried before it fails.
-    ncDownloadAttempts :: !Word32
+    ncDownloadAttempts :: !Word32,
+    -- | Upstream's @log-lines@: how many of the last lines of a failed
+    -- build's log its report shows, which upstream holds in a @size_t@.
+    ncLogLines :: !Word64
   }
   deriving (Eq, Show)
 
@@ -386,7 +391,8 @@ defaultNixConfig =
       ncTrustedUsers = defaultTrustedUsers,
       ncAllowedUsers = ["*"],
       ncTrustedSubstituters = [],
-      ncDownloadAttempts = defaultDownloadAttempts
+      ncDownloadAttempts = defaultDownloadAttempts,
+      ncLogLines = defaultLogLines
     }
 
 -- | The default of @trusted-users@: upstream's @root@, and on Windows,
@@ -754,20 +760,19 @@ parseConfigLines name = fmap catMaybes . traverse (parseLine . BS8.takeWhile (/=
 configTokens :: ByteString -> [ByteString]
 configTokens = filter (not . BS.null) . BS8.splitWith (`BS8.elem` tokenSeparators)
 
--- | Parse an unsigned integer setting the way upstream's
--- @BaseSetting\<unsigned int\>@ does (@string2IntWithUnitPrefix@ over
--- @boost::lexical_cast@, config-impl.hh and util.hh at 2.24.9): decimal
--- digits with an optional leading @+@, then an optional binary unit
--- letter, @K@, @M@, @G@ or @T@ in either case, multiplying by 1024 to
--- that power.  Anything else (a minus sign, a fraction, hex, a number
--- past @unsigned int@) is upstream's @UsageError@, worded as it words it,
--- with no source label: upstream names the setting alone, and the value
--- may have come from @NIX_CONFIG@ rather than a file.
+-- | Parse an unsigned integer setting the way upstream parses one of an
+-- @unsigned int@ or a @size_t@: decimal digits with an optional leading
+-- @+@, then an optional binary unit letter, @K@, @M@, @G@ or @T@ in either
+-- case, multiplying by 1024 to that power.  Anything else (a minus sign, a
+-- fraction, hex, a number past the type) is upstream's @UsageError@,
+-- worded as it words it, with no source label: upstream names the setting
+-- alone, and the value may have come from @NIX_CONFIG@ rather than a file.
 -- One divergence: upstream computes the unit product in 64 bits and
--- narrows it silently, so @5G@ is accepted there as 1073741824; here it
--- is refused like any other value outside the range, since a ceiling
--- that cannot mean what it says must not quietly become another number.
-parseUnsignedSetting :: ByteString -> ByteString -> Either Text Word32
+-- narrows it silently, so @5G@ is accepted there as 1073741824 for an
+-- @unsigned int@, and a product past 64 bits wraps; here it is refused like
+-- any other value outside the range, since a ceiling that cannot mean what
+-- it says must not quietly become another number.
+parseUnsignedSetting :: (Integral n) => ByteString -> ByteString -> Either Text n
 parseUnsignedSetting name value = maybe (Left invalid) Right (unitValue >>= inRange)
   where
     invalid = "setting '" <> shownBytes name <> "' has invalid value '" <> shownBytes value <> "'"
@@ -776,8 +781,10 @@ parseUnsignedSetting name value = maybe (Left invalid) Right (unitValue >>= inRa
       Just (digits, unit) | Just multiplier <- unitMultiplier unit -> (* multiplier) <$> decimalInteger digits
       _ -> decimalInteger unsigned
     inRange n
-      | n <= toInteger (maxBound :: Word32) = Just (fromInteger n)
+      | toInteger narrowed == n = Just narrowed
       | otherwise = Nothing
+      where
+        narrowed = fromInteger n
 
 -- | A whole run of decimal digits as an 'Integer'; anything else, the
 -- empty run included, is 'Nothing'.
@@ -835,6 +842,8 @@ applyAssignment config (ConfigAssignment name value) =
       (\flag -> setBool field flag config) <$> parseBool (boolFieldKey field) value
     Just (ScalarSetting field, _) ->
       (\number -> setScalar field number config) <$> parseUnsignedSetting (scalarFieldKey field) value
+    Just (SizeSetting field, _) ->
+      (\size -> setSize field size config) <$> parseUnsignedSetting (sizeFieldKey field) value
     Just (ModeSetting, _) ->
       (\mode -> config {ncSandbox = Just mode}) <$> parseSandboxMode value
     Just (BytesSetting field, _) -> Right (setBytes field value config)
@@ -904,6 +913,7 @@ resolveName name =
       | n == maxCallDepthKey = Just (ScalarSetting MaxCallDepthField)
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
       | n == downloadAttemptsKey || n == downloadAttemptsAlias = Just (ScalarSetting DownloadAttemptsField)
+      | n == logLinesKey = Just (SizeSetting LogLinesField)
       | n == sandboxKey || n `elem` sandboxAliases = Just ModeSetting
       | n == sandboxFallbackKey = Just (BoolSetting SandboxFallbackField)
       | n == sandboxPathsKey || n `elem` sandboxPathsAliases = Just (PathSetSetting SandboxPathsField)
@@ -925,7 +935,8 @@ resolveName name =
       | otherwise = Nothing
 
 -- | A setting this layer resolves, by the shape of its value: a list of
--- text, a list of tokens kept as bytes, a Boolean, an unsigned integer,
+-- text, a list of tokens kept as bytes, a Boolean, an unsigned integer
+-- of 32 bits or a size of 64,
 -- @sandbox@'s mode, a string kept as bytes, a set of paths, or
 -- @experimental-features@' set of features.
 data Setting
@@ -933,6 +944,7 @@ data Setting
   | WordsSetting !WordsField
   | BoolSetting !BoolField
   | ScalarSetting !ScalarField
+  | SizeSetting !SizeField
   | ModeSetting
   | BytesSetting !BytesField
   | PathSetSetting !PathSetField
@@ -990,6 +1002,10 @@ data BytesField
 
 -- | The scalar settings, which only ever replace.
 data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField
+  deriving (Eq, Show)
+
+-- | The size settings, upstream's @size_t@ ones, which only ever replace.
+data SizeField = LogLinesField
   deriving (Eq, Show)
 
 -- | Whether an assignment replaces the accumulated value or appends to it.
@@ -1056,10 +1072,20 @@ setScalar MaxCallDepthField v config = config {ncMaxCallDepth = v}
 setScalar CoresField v config = config {ncCores = Just v}
 setScalar DownloadAttemptsField v config = config {ncDownloadAttempts = v}
 
+-- | What a size setting holds.
+getSize :: SizeField -> NixConfig -> Word64
+getSize LogLinesField = ncLogLines
+
+setSize :: SizeField -> Word64 -> NixConfig -> NixConfig
+setSize LogLinesField v config = config {ncLogLines = v}
+
 scalarFieldKey :: ScalarField -> ByteString
 scalarFieldKey MaxCallDepthField = maxCallDepthKey
 scalarFieldKey CoresField = coresKey
 scalarFieldKey DownloadAttemptsField = downloadAttemptsKey
+
+sizeFieldKey :: SizeField -> ByteString
+sizeFieldKey LogLinesField = logLinesKey
 
 boolFieldKey :: BoolField -> ByteString
 boolFieldKey FallbackField = fallbackKey
@@ -1287,6 +1313,7 @@ overrideOf config how setting = case setting of
   WordsSetting field -> Just (key, joinTokens (getWords field config))
   BoolSetting field -> named (spellBool <$> getBool field config)
   ScalarSetting field -> named (spellNumber <$> getScalar field config)
+  SizeSetting field -> named (Just (spellNumber (getSize field config)))
   ModeSetting -> named (renderSandboxMode <$> ncSandbox config)
   BytesSetting field -> named (getBytes field config)
   PathSetSetting field -> pathSetOverride key (getPathSet field config)
@@ -1347,7 +1374,7 @@ spellBool :: Bool -> ByteString
 spellBool True = canonicalTrue
 spellBool False = canonicalFalse
 
-spellNumber :: Word32 -> ByteString
+spellNumber :: (Show n) => n -> ByteString
 spellNumber = BS8.pack . show
 
 -- | How a setting reaches a daemon from a client.  Every setting this
@@ -1408,6 +1435,7 @@ carriage setting = case setting of
   WordsSetting field -> wordsCarriage field
   BoolSetting field -> boolCarriage field
   ScalarSetting field -> scalarCarriage field
+  SizeSetting field -> sizeCarriage field
   ModeSetting -> everySystem
   BytesSetting field -> bytesCarriage field
   PathSetSetting field -> pathSetCarriage field
@@ -1452,6 +1480,10 @@ scalarCarriage MaxCallDepthField = ClientsOwn
 scalarCarriage CoresField = InOptions
 scalarCarriage DownloadAttemptsField = everySystem
 
+-- | How a size setting is carried.
+sizeCarriage :: SizeField -> Carriage
+sizeCarriage LogLinesField = everySystem
+
 -- | Upstream declares @sandbox-build-dir@ on Linux and FreeBSD and
 -- @sandbox-dev-shm-size@ on Linux alone.
 bytesCarriage :: BytesField -> Carriage
@@ -1477,6 +1509,7 @@ settingKey setting = case setting of
   WordsSetting field -> wordsFieldKey field
   BoolSetting field -> boolFieldKey field
   ScalarSetting field -> scalarFieldKey field
+  SizeSetting field -> sizeFieldKey field
   ModeSetting -> sandboxKey
   BytesSetting field -> bytesFieldKey field
   PathSetSetting field -> pathSetFieldKey field
@@ -1527,6 +1560,9 @@ substituteAlias = "build-use-substitutes"
 coresKey, coresAlias :: ByteString
 coresKey = "cores"
 coresAlias = "build-cores"
+
+logLinesKey :: ByteString
+logLinesKey = "log-lines"
 
 downloadAttemptsKey, downloadAttemptsAlias :: ByteString
 downloadAttemptsKey = "filetransfer-retry-attempts"

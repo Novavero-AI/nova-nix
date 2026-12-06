@@ -13,6 +13,7 @@ module Nix.ExperimentalFeature
     ExperimentalFeature,
     featureName,
     flakesFeature,
+    nixCommandFeature,
     verifiedFetchesFeature,
 
     -- * Sets
@@ -77,6 +78,11 @@ knownFeatureNames =
 -- | @flakes@: flake references and the fetchers only flakes use.
 flakesFeature :: ExperimentalFeature
 flakesFeature = ExperimentalFeature "flakes"
+
+-- | @nix-command@: the new command line, whose @nix log@ shows a build's
+-- log.
+nixCommandFeature :: ExperimentalFeature
+nixCommandFeature = ExperimentalFeature "nix-command"
 
 -- | @verified-fetches@: a Git input's commit signature attributes.
 verifiedFetchesFeature :: ExperimentalFeature
