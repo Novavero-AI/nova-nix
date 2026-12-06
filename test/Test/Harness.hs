@@ -90,6 +90,7 @@ module Test.Harness
     builderFailedMessage,
     exitedMessage,
     exitedReason,
+    hashMismatchMessage,
     mkTestBuildDrv,
     hostToolsEnv,
     hostToolsAttrs,
@@ -1083,6 +1084,20 @@ exitedMessage drvPath status = builderFailedMessage drvPath (exitText hostStatus
 -- exited with a status, in the words of the platform the tests run on.
 exitedReason :: Int -> Text
 exitedReason status = "Reason: builder " <> exitText hostStatusReading status <> "."
+
+-- | What a build reports when a fixed output's hash is not the one its
+-- derivation fixes, in upstream's words, written out from the derivation's
+-- path, the hash algorithm and the two digests.
+hashMismatchMessage :: StorePath -> Text -> BS.ByteString -> BS.ByteString -> Text
+hashMismatchMessage drvPath algo specified got =
+  "hash mismatch in fixed-output derivation '"
+    <> storePathToText defaultStoreDir drvPath
+    <> "':\n  specified: "
+    <> sri specified
+    <> "\n     got:    "
+    <> sri got
+  where
+    sri digest = algo <> "-" <> B64.encode digest
 
 -- | Create a minimal Derivation for builder tests.
 -- The shell path is discovered once via 'findTestShell' and threaded through.

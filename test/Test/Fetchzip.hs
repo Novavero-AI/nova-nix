@@ -36,7 +36,7 @@ import qualified NovaCache.NAR as NAR
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import Test.Archive (archiveOf, directory, executable, file, hardLink, narEntryOf)
-import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, builderFailedMessage, forceRemoveIfExists, runTest, runTestM, testDrvPath, testLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, buildRecording, builderFailedMessage, forceRemoveIfExists, hashMismatchMessage, runTest, runTestM, testDrvPath, testLogger)
 import qualified Test.QuickCheck as QC
 import Test.Zip (Ending (..), Member (..), OffsetField (..), deflated, directoryMember, gitArchive, stored, withCentralMode, withMode, zipEnding, zipOf)
 
@@ -275,18 +275,18 @@ testFetchzipBuild = do
       runTestM "a zip from a system unzip reads a mode of keeps its executable" $
         built "beos" ["/beos.zip"] [] [] recursive (dir [("run", TreeFile True "#!/bin/sh\n")]) (succeeded (dir [("run", TreeFile True "#!/bin/sh\n")])),
       runTestM "a tree with another hash is refused, naming both, and leaves nothing" $
-        built "wrong-hash" ["/pkg.zip"] [] strip recursive (dir [("other", TreeFile False "tree")]) $ \b ->
-          refusedWith "hash mismatch for" b `andThen` refusedWith "got:" b,
+        built "wrong-hash" ["/pkg.zip"] [] strip recursive anotherTree $ \b ->
+          refusedAs (mismatchedMessage anotherTree) b,
       runTestM "a tree with another hash moves to the next URL" $
         built "mirror" ["/single.zip", "/pkg.zip"] [] strip recursive packageTree $ \b ->
           succeeded packageTree b `andThen` assertEqual "requests" ["/single.zip", "/pkg.zip"] (builtRequests b),
       runTestM "a tree the hash refuses, after an archive that cannot be unpacked, is the build's failure, both URLs named" $
-        built "refused-last" ["/not-an-archive", "/pkg.zip"] [] strip recursive (dir [("other", TreeFile False "tree")]) $ \b ->
+        built "refused-last" ["/not-an-archive", "/pkg.zip"] [] strip recursive anotherTree $ \b ->
           refusedWith ("builtin:fetchzip: unpacking " <> builtBase b <> "/not-an-archive") b
-            `andThen` refusedWith ("builtin:fetchzip: hash mismatch for " <> builtBase b <> "/pkg.zip") b,
+            `andThen` refusedWith (mismatchedMessage anotherTree) b,
       runTestM "an archive that cannot be unpacked, after a tree the hash refuses, is a builtin's error in the build log, both URLs named" $
-        built "refused-first" ["/pkg.zip", "/not-an-archive"] [] strip recursive (dir [("other", TreeFile False "tree")]) $ \b ->
-          threwAs (\base -> "builtin:fetchzip: hash mismatch for " <> base <> "/pkg.zip") b
+        built "refused-first" ["/pkg.zip", "/not-an-archive"] [] strip recursive anotherTree $ \b ->
+          threwAs (const (mismatchedMessage anotherTree)) b
             `andThen` threwAs (\base -> "builtin:fetchzip: unpacking " <> base <> "/not-an-archive") b,
       runTestM "a body that is no archive is refused as an unrecognized format, naming the URL"
         $ built "not-an-archive" ["/not-an-archive"] [] strip recursive (dir [])
@@ -317,6 +317,12 @@ testFetchzipBuild = do
   where
     strip = [("stripRoot", "1")]
     recursive = (NarIngestion, "r:sha256")
+    -- A tree the server's package is not.
+    anotherTree = dir [("other", TreeFile False "tree")]
+    -- The refusal of the package, when the derivation fixes the hash of
+    -- the tree given.
+    mismatchedMessage declared = hashMismatchMessage testDrvPath "sha256" (narDigest declared) (narDigest packageTree)
+    narDigest = sha256Digest . NAR.serialise . narEntryOf
     built label paths flaky attrs hashing declared check = do
       outcome <- buildFetchzip label paths flaky attrs hashing declared
       pure (either (Fail . ("setup: " <>)) check outcome)
@@ -352,6 +358,11 @@ testFetchzipBuild = do
       BuildFailure msg 1
         | phrase `T.isInfixOf` msg && null (builtLog b) -> nothingLeft b
       other -> Fail ("expected a refusal naming " <> phrase <> ", got: " <> T.pack (show (other, builtLog b)))
+    -- The same, for a message the build fails with as it is.
+    refusedAs message b = case builtResult b of
+      BuildFailure msg 1
+        | msg == message && null (builtLog b) -> nothingLeft b
+      ended -> Fail ("expected a refusal as " <> message <> ", got: " <> T.pack (show (ended, builtLog b)))
     nothingLeft b = assertEqual "registered, present, scratch gone" (Nothing, False, True) (builtRegistered b, builtPresent b, builtScratchGone b)
     loggedText = T.intercalate "\n" . map TE.decodeUtf8Lenient . builtLog
     -- A message as the build log holds it: the lines after the first are

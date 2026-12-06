@@ -117,7 +117,6 @@ module Nix.Builder
     rewritePlaceholders,
     scrubAmbient,
     unionEnvs,
-    verifyFetchHash,
     fetchUrlsFromEnv,
     tryFetchUrlsWith,
   )
@@ -164,7 +163,7 @@ import Nix.Derivation.StructuredAttrs (decodeStructuredAttrs, renderAttrsJson, r
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
-import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, rawHashWithAlgo, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
 import Nix.Logger (ActivityStart (..), Logger, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
@@ -176,6 +175,7 @@ import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), 
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, SubstResult (..), Substitute, emptyCacheMemo, fetchSubstituteWith, narStreamFailure, queryNextOfferWith, queryReferencesWith, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
+import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Xz as Xz
@@ -864,8 +864,8 @@ inProcessBuiltin :: BuildConfig -> BuildContext -> Derivation -> Maybe (FilePath
 inProcessBuiltin config context drv =
   builtinRun (buildLogger context) <$> case drvBuilder drv of
     b
-      | b == builtinFetchurlBuilder -> Just (const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) drv))
-      | b == builtinFetchzipBuilder -> Just (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) drv)
+      | b == builtinFetchurlBuilder -> Just (const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv))
+      | b == builtinFetchzipBuilder -> Just (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv)
       | b == builtinUnpackBuilder -> Just (const (thrown (runBuiltinUnpack (bcStoreDir config) (bcUnpackLimits config) drv)))
       | b == builtinBuildenvBuilder -> Just (const (thrown (runBuiltinBuildenv (buildLogger context) (bcStoreDir config) drv)))
       | Just name <- BS.stripPrefix builtinPrefix b -> Just (\_ _ -> pure (Left (unsupportedBuiltin name)))
@@ -2191,8 +2191,8 @@ isWindows = System.Info.os == "mingw32"
 -- NAR.  @\<nix\/fetchurl.nix\>@ declares a recursive hash for either
 -- attribute.  The store's volume decides how a NAR's names are written
 -- and read back.
-runBuiltinFetchurl :: Logger -> FetchRetryPolicy -> CaseSensitivity -> Derivation -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
-runBuiltinFetchurl logger policy sensitivity drv outputDirs =
+runBuiltinFetchurl :: Logger -> FetchRetryPolicy -> CaseSensitivity -> StorePath -> Derivation -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
+runBuiltinFetchurl logger policy sensitivity drvPath drv outputDirs =
   case fetcherPlan fetchurlLabel drv outputDirs of
     Left refusal -> pure (threw refusal)
     Right (urls@(firstUrl :| _), outPath, out)
@@ -2253,8 +2253,8 @@ runBuiltinFetchurl logger policy sensitivity drv outputDirs =
     -- taken as it streamed to disk; any other output is hashed as it now
     -- is on disk.
     verifyOutput outPath out url writtenDigest = case (splitHashMode (doHashAlgo out), writtenDigest) of
-      ((False, _), Just digest) -> pure (verifyFetchedDigest fetchurlLabel url out digest)
-      _ -> verifyOnDisk fetchurlLabel sensitivity out outPath url
+      ((False, _), Just digest) -> pure (verifyFetchedDigest drvPath fetchurlLabel url out digest)
+      _ -> verifyOnDisk drvPath fetchurlLabel sensitivity out outPath url
     prefixFailure = prefixAttemptFailure fetchurlLabel
 
 -- | What a fetching builtin needs of its derivation: the URLs to try, the
@@ -2287,10 +2287,10 @@ prefixAttemptFailure label failure = case failure of
 -- | Hold an output as it is on disk to the derivation's fixed-output hash
 -- ('fixedOutputDigest'), naming the builtin that made it and the URL it
 -- came from in a refusal.
-verifyOnDisk :: Text -> CaseSensitivity -> DerivationOutput -> FilePath -> Text -> IO (Either OutputRefusal ())
-verifyOnDisk label sensitivity out outPath url = do
+verifyOnDisk :: StorePath -> Text -> CaseSensitivity -> DerivationOutput -> FilePath -> Text -> IO (Either OutputRefusal ())
+verifyOnDisk drvPath label sensitivity out outPath url = do
   digest <- fixedOutputDigest (volumeCaseHack sensitivity) out outPath
-  pure (either (Left . OutputUnfixable . ((label <> ": ") <>)) (verifyFetchedDigest label url out) digest)
+  pure (either (Left . OutputUnfixable . ((label <> ": ") <>)) (verifyFetchedDigest drvPath label url out) digest)
 
 -- ---------------------------------------------------------------------------
 -- Built-in archive fetcher (builtin:fetchzip)
@@ -2317,8 +2317,8 @@ verifyOnDisk label sensitivity out outPath url = do
 -- volume's case sensitivity.  Upstream has no such builtin; nixpkgs'
 -- @fetchzip@ unpacks in a build script ("Nix.Builder.Fetchzip" says why that
 -- is not run here).
-runBuiltinFetchzip :: Logger -> FetchRetryPolicy -> UnpackLimits -> CaseSensitivity -> Derivation -> FilePath -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
-runBuiltinFetchzip logger policy limits sensitivity drv buildDir outputDirs =
+runBuiltinFetchzip :: Logger -> FetchRetryPolicy -> UnpackLimits -> CaseSensitivity -> StorePath -> Derivation -> FilePath -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
+runBuiltinFetchzip logger policy limits sensitivity drvPath drv buildDir outputDirs =
   case fetcherPlan fetchzipLabel drv outputDirs of
     Left refusal -> pure (threw refusal)
     Right (urls@(firstUrl :| _), outPath, out)
@@ -2339,7 +2339,7 @@ runBuiltinFetchzip logger policy limits sensitivity drv buildDir outputDirs =
     -- the server would serve the same archive again.
     fetchWithRetry outPath out url = runExceptT $ do
       withExceptT (UrlThrew . attemptFailureMessage) (ExceptT (retryTransient policy (ioRetryEffects logger) (fetchAndUnpack outPath url)))
-      withExceptT UrlRefused (ExceptT (verifyOnDisk fetchzipLabel sensitivity out outPath url))
+      withExceptT UrlRefused (ExceptT (verifyOnDisk drvPath fetchzipLabel sensitivity out outPath url))
     -- Every attempt starts from no output, as one of 'runBuiltinFetchurl'
     -- does.  An archive that cannot be unpacked into the output is not
     -- retried either, for the same reason.
@@ -2529,52 +2529,20 @@ fetchurlXzLimits =
       Xz.xzMaxDecoderMemoryBytes = Xz.defaultXzDecoderMemoryBytes
     }
 
--- | Verify a downloaded body, as the flat output file it makes, against
--- the derivation's fixed-output hash, read from the canonical output
--- spec.  @doHashAlgo@ is @sha256@/@sha512@/... (or @r:sha256@ for
--- recursive); @doHash@ is the base-16 digest eval normalized the user's
--- hash into.  A recursive hash is of the output's NAR, which the body
--- alone does not settle (the builtin may restore it, or mark it
--- executable), so it is refused rather than compared with the body's
--- flat digest.
-verifyFetchHash :: Text -> DerivationOutput -> BS.ByteString -> Either (Int, Text) ()
-verifyFetchHash url out body
-  | recursive = Left (1, fetchurlLabel <> ": a recursive hash is of the output's NAR, not of the downloaded bytes")
-  | otherwise = case (hexToBytes (doHash out), rawHashWithAlgo algo body) of
-      (Nothing, _) -> Left (1, malformedExpectedHash fetchurlLabel url)
-      (_, Nothing) -> Left (1, fetchurlLabel <> ": unsupported hash algorithm '" <> algo <> "'")
-      (Just _, Just got) -> first (\refusal -> (1, refusalMessage refusal)) (verifyFetchedDigest fetchurlLabel url out got)
-  where
-    (recursive, algo) = splitHashMode (doHashAlgo out)
-
 -- | Compare a digest of the output, in its declared algorithm and mode,
--- with the derivation's fixed-output hash, naming the builtin that made the
--- output and the URL it came from:
--- the digest of the bytes as they were written, or of the output on
--- disk ('fixedOutputDigest').  A digest that differs is a hash mismatch
--- ('HashMismatched'), and an expected hash that is no hex is one the
--- output cannot be held to ('OutputUnfixable').  'verifyFetchHash' is its
--- twin over a buffered body.
-verifyFetchedDigest :: Text -> Text -> DerivationOutput -> BS.ByteString -> Either OutputRefusal ()
-verifyFetchedDigest label url out got = case hexToBytes (doHash out) of
+-- with the derivation's fixed-output hash: the digest of the bytes as they
+-- were written, or of the output on disk ('fixedOutputDigest').  A digest
+-- that differs is a hash mismatch ('HashMismatched'), worded as the
+-- refusal of the same output when it is registered is ('hashMismatched'),
+-- and an expected hash that is no hex is one the output cannot be held to
+-- ('OutputUnfixable'), which names the builtin that made the output and the
+-- URL it came from.
+verifyFetchedDigest :: StorePath -> Text -> Text -> DerivationOutput -> BS.ByteString -> Either OutputRefusal ()
+verifyFetchedDigest drvPath label url out got = case hexToBytes (doHash out) of
   Nothing -> Left (OutputUnfixable (malformedExpectedHash label url))
   Just expected
     | expected == got -> Right ()
-    | otherwise ->
-        Left . HashMismatched $
-          label
-            <> ": hash mismatch for "
-            <> url
-            <> "\n  expected: "
-            <> algoField
-            <> ":"
-            <> doHash out
-            <> "\n  got:      "
-            <> algoField
-            <> ":"
-            <> bytesToHexText got
-  where
-    algoField = doHashAlgo out
+    | otherwise -> Left (hashMismatched drvPath out expected got)
 
 -- | Split @outputHashAlgo@ into the recursive-mode marker and the bare
 -- algorithm name (@r:sha256@ is recursive @sha256@).
@@ -2972,53 +2940,65 @@ orderByReferences references nodes =
 -- | Re-check a placed fixed-output output against its declared hash.
 -- A fixed-output derivation declares both its store path and, via the
 -- output spec (@doHashAlgo@ + @doHash@), the exact content the path
--- must carry - but the builder process writes the actual bytes, so the
+-- must carry, but the builder process writes the actual bytes, so the
 -- placed result must reproduce the declared digest before it may
--- register as valid (upstream: the fixed-output check in its
--- registerOutputs).  Flat mode hashes the bytes of an output that must
+-- register as valid.  Flat mode hashes the bytes of an output that must
 -- be a regular file its owner may not execute; recursive (@r:@) mode
 -- hashes the canonical NAR of the placed tree ('fixedOutputDigest').
 -- Non-fixed outputs (empty @doHashAlgo@) pass unchecked.
 --
--- A fixed output that references any store path, itself included, is
--- refused once its digest is taken, in upstream's order: an output its
--- hash mode cannot take fails first, and a reference before a hash that
--- does not match (the @CAFixed@ case of @registerOutputs@ in
--- local-derivation-goal.cc at 2.24.9).  Its path comes from its content
--- alone, which a reference would leave incomplete.  Upstream registers such
--- an output under the path its references give it before it fails the build;
--- nova-nix registers nothing, as for a hash that does not match.  The
--- refusal is a hash mismatch ('HashMismatched'), as upstream records it
--- from 2.32.0 (@checkOutputs@ in derivation-check.cc); 2.24.9 records one
--- only when the hash differs as well.
+-- An output its hash mode cannot take fails first, a hash that does not
+-- match next ('hashMismatched'), and a fixed output that references any
+-- store path, itself included, last ('referencesRefused'): its path comes
+-- from its content alone, which a reference would leave incomplete.  Both
+-- refusals are hash mismatches ('HashMismatched').  Upstream registers an
+-- output it refuses under the path its content gives it before it fails the
+-- build; nova-nix registers nothing.  An output that holds its own path is
+-- hashed with the path in it, where upstream masks it out first.
 verifyFixedOutput :: NAR.CaseHack -> StorePath -> DerivationOutput -> [StorePath] -> FilePath -> IO (Either OutputRefusal ())
 verifyFixedOutput caseHack drvPath out refs placedPath
   | T.null (doHashAlgo out) = pure (Right ())
   | otherwise = (checked <=< first OutputUnfixable) <$> fixedOutputDigest caseHack out placedPath
   where
-    checked got = case (refs, mismatch got) of
-      ([], Nothing) -> Right ()
-      ([], Just refusal) -> Left refusal
-      (_, _) -> Left (HashMismatched illegalReferences)
-    illegalReferences = "illegal path references in fixed-output derivation '" <> storePathToText defaultStoreDir drvPath <> "'"
-    subject = fixedOutputSubject out
+    checked got = case (mismatch got, Set.minView (Set.fromList refs)) of
+      (Just refusal, _) -> Left refusal
+      (Nothing, Just (example, others)) -> Left (referencesRefused drvPath (1 + Set.size others) example)
+      (Nothing, Nothing) -> Right ()
     -- Why the digest is not the one the derivation fixes, if it is not.
     mismatch got = case hexToBytes (doHash out) of
-      Nothing -> Just (OutputUnfixable (subject <> ": malformed expected hash"))
+      Nothing -> Just (OutputUnfixable (fixedOutputSubject out <> ": malformed expected hash"))
       Just expected
         | expected == got -> Nothing
-        | otherwise ->
-            Just . HashMismatched $
-              ( subject
-                  <> ": hash mismatch\n  expected: "
-                  <> doHashAlgo out
-                  <> ":"
-                  <> doHash out
-                  <> "\n  got:      "
-                  <> doHashAlgo out
-                  <> ":"
-                  <> bytesToHexText got
-              )
+        | otherwise -> Just (hashMismatched drvPath out expected got)
+
+-- | The refusal of a fixed output whose hash is not the one its
+-- derivation fixes: the derivation, and the hash it specifies above the
+-- hash the output has, each as @algorithm-base64@.
+hashMismatched :: StorePath -> DerivationOutput -> BS.ByteString -> BS.ByteString -> OutputRefusal
+hashMismatched drvPath out expected got =
+  HashMismatched $
+    "hash mismatch in fixed-output derivation '"
+      <> storePathToText defaultStoreDir drvPath
+      <> "':\n  specified: "
+      <> sri expected
+      <> "\n     got:    "
+      <> sri got
+  where
+    sri digest = snd (splitHashMode (doHashAlgo out)) <> "-" <> B64.encode digest
+
+-- | The refusal of a fixed output that references store paths: the
+-- derivation, how many distinct paths the output references, and the first
+-- of them in path order.
+referencesRefused :: StorePath -> Int -> StorePath -> OutputRefusal
+referencesRefused drvPath distinct example =
+  HashMismatched $
+    "fixed-output derivations must not reference store paths: '"
+      <> storePathToText defaultStoreDir drvPath
+      <> "' references "
+      <> T.pack (show distinct)
+      <> " distinct paths, e.g. '"
+      <> storePathToText defaultStoreDir example
+      <> "'"
 
 -- | A fixed output's digest on disk, in its declared algorithm and mode:
 -- of a flat output's file bytes, or of a recursive output's NAR, read
