@@ -453,8 +453,12 @@ fileUrlPrefix = "file://"
 -- file URL on Windows.  The path is percent-decoded, refused when it
 -- decodes to a NUL or to bytes that are not UTF-8, and canonicalized
 -- lexically, so a dot segment, encoded or not, never steps past what the
--- restricted-mode gate checks ('uriAccess').  A path with no drive is
--- named on the store's drive ('qualifyPathText').
+-- restricted-mode gate checks ('uriAccess').  On a Windows store the
+-- decoded path loses a leading slash that a drive follows
+-- (@file:\/\/\/C:\/...@, the URL upstream writes for a drive's path), as
+-- curl's file reader drops it from the path it has decoded, before the
+-- path is made canonical; a path with no drive is named on the store's
+-- drive ('qualifyPathText').
 fileUrlPath :: StoreDir -> Text -> Maybe (Either Text Text)
 fileUrlPath storeDir url = located . T.takeWhile (`notElem` urlPathEnds) <$> T.stripPrefix fileUrlPrefix url
   where
@@ -463,9 +467,13 @@ fileUrlPath storeDir url = located . T.takeWhile (`notElem` urlPathEnds) <$> T.s
       decoded <- percentDecoded encoded
       if T.null decoded
         then Left "the URL names no file"
-        else Right (qualifyPathText storeDir (canonPathValue decoded))
+        else Right (qualifyPathText storeDir (canonPathValue (fromDrive decoded)))
+    onDrives = isJust (storeDirDrive storeDir)
+    fromDrive path = case T.stripPrefix "/" path of
+      Just afterRoot | onDrives && leadsWithDrive afterRoot -> afterRoot
+      _ -> path
     localPart spelled
-      | isJust (storeDirDrive storeDir) && leadsWithDrive spelled = Right spelled
+      | onDrives && leadsWithDrive spelled = Right spelled
       | otherwise = case T.break (== '/') spelled of
           (authority, path)
             | T.null authority || T.toLower authority == localHostName || authority == loopbackAddress -> Right path

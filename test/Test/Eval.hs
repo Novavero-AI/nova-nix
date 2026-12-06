@@ -11607,7 +11607,10 @@ testEvalPolicyRules = do
               `andThen` assertEqual "posix-drive" (Left "access to URI 'file://C:/a/b/f' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy driveRoot "file://C:/a/b/f"),
       runTest "a file URL with a drive is checked as that drive's path on a Windows store" $
         assertEqual "allowed" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file://C:/a/b/f")
-          `andThen` assertEqual "refused" (Left "access to absolute path 'C:/a/c' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file://C:/a/c"),
+          `andThen` assertEqual "refused" (Left "access to absolute path 'C:/a/c' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file://C:/a/c")
+          `andThen` assertEqual "rooted-allowed" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///C:/a/b/f")
+          `andThen` assertEqual "rooted-refused" (Left "access to absolute path 'C:/a/c' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///C:/a/c")
+          `andThen` assertEqual "rooted-other-drive" (Left "access to absolute path 'D:/a/b/f' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///D:/a/b/f"),
       -- The path a file URL names with no drive is checked on the store's
       -- drive, where the fetch reads it, not on the current one.
       runTest "a path or file URL with no drive is checked on the store's drive" $
@@ -11644,6 +11647,11 @@ testEvalPolicyRules = do
               `andThen` assertEqual "posix-drive" (Just (Left "the URL names the host 'C:', not this machine")) (at "file://C:/x")
               `andThen` assertEqual "windows-drive" (Just (Right "D:/x")) (onWindows "file://D:/x")
               `andThen` assertEqual "windows-driveless" (Just (Right "C:/x")) (onWindows "file:///x")
+              `andThen` assertEqual "windows-rooted-drive" (Just (Right "D:/x")) (onWindows "file:///D:/x")
+              `andThen` assertEqual "windows-local-drive" (Just (Right "D:/x")) (onWindows "file://localhost/D:/x")
+              `andThen` assertEqual "windows-encoded-drive" (Just (Right "D:/x")) (onWindows "file:///%44%3A/x")
+              `andThen` assertEqual "windows-drive-dots" (Just (Right "D:/x")) (onWindows "file:///D:/none/../x")
+              `andThen` assertEqual "posix-rooted-drive" (Just (Right "/D:/x")) (at "file:///D:/x")
               `andThen` assertEqual "other-scheme" Nothing (at "https://h/x"),
       runTest "the path refusal names pure mode when it is on" $
         assertEqual "pure" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy "/etc")
