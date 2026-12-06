@@ -103,6 +103,7 @@ library
     Nix.Eval.EvalFormals
     Nix.Eval.AttrPath
     Nix.Eval.AutoCall
+    Nix.Eval.DerivedPath
     Nix.Eval.GetDrvs
     Nix.Eval.CStatus
     Nix.Eval.CData

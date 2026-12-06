@@ -1747,11 +1747,12 @@ class (MonadCData m) => MonadEval m where
   realiseContext :: StringContext -> m (Either ContextRefusal ())
 
   -- | Compute the store path a source file/directory gets when copied into
-  -- the store (recursive NAR sha256 to a fixed-output path named by the
-  -- path's base name), WITHOUT performing the copy.  Used when a path
-  -- literal is coerced in a derivation argument or environment value.  Pure
-  -- evaluation has no store, so a path there answers itself.
-  storeSourcePath :: Text -> m Text
+  -- the store (recursive NAR sha256 to a fixed-output path), WITHOUT
+  -- performing the copy.  The copy is named as given, or by the path's base
+  -- name when none is.  Used when a path literal is coerced in a derivation
+  -- argument or environment value, and when a path is a command's target.
+  -- Pure evaluation has no store, so a path there answers itself.
+  storeSourcePath :: Maybe Text -> Text -> m Text
 
   -- | The policy this evaluation runs under.  The builtins whose behaviour
   -- upstream changes by setting consult it: @storePath@ is refused and the
@@ -1955,7 +1956,7 @@ instance MonadEval PureEval where
 
   -- Pure eval cannot read files: a path coerces to itself (no store copy);
   -- the real copy-to-store happens only under 'EvalIO'.
-  storeSourcePath = pure
+  storeSourcePath _ = pure
   evalPolicy = pure unrestrictedPolicy
   corepkgsDir = pure Nothing
   checkUri _ = pure ()

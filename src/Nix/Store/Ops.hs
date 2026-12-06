@@ -19,13 +19,15 @@
 -- ('Nix.Store.DB.openStoreDBReadOnly').
 --
 -- In a store upstream Nix's database also manages, nova-nix holds no
--- rows, so the queries count a path there as valid when its tree exists
--- and know no references for it ("Nix.Store.Upstream").  That holds until
--- validity there comes from the store's owner, through a client of
--- upstream's daemon.
+-- rows, so the queries count a path there as valid when its tree exists,
+-- know no references for it and cannot say which derivation made it
+-- ('DeriversUnknown'; "Nix.Store.Upstream").  That holds until validity
+-- there comes from the store's owner, through a client of upstream's
+-- daemon.
 module Nix.Store.Ops
   ( -- * The operations
     StoreQueries (..),
+    Derivers (..),
     StoreOps (..),
     EvalObjects (..),
     nothingToAdd,
@@ -61,7 +63,7 @@ import Data.Traversable (for)
 import Nix.Builder (BuildConfig (..), BuildStop (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
 import Nix.Realise (ordinaryFailureStatus)
-import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
+import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
@@ -80,8 +82,23 @@ data StoreQueries m = StoreQueries
     sqValidPaths :: !(Set StorePath -> m (Set StorePath)),
     -- | The references the store records for a path, none for one it does
     -- not hold, failing on a recorded reference that names no store path.
-    sqReferences :: !(StorePath -> m (Either Text (Set StorePath)))
+    sqReferences :: !(StorePath -> m (Either Text (Set StorePath))),
+    -- | The valid derivations that have an output at a path, whether the
+    -- path is valid or not, as upstream finds them: none for a path no
+    -- valid derivation names, failing on a recorded derivation that names
+    -- no store path.
+    sqValidDerivers :: !(StorePath -> m (Either Text Derivers))
   }
+
+-- | What a store says of the derivations that made a path.
+data Derivers
+  = -- | The store's records are not read, so it cannot say: a store
+    -- upstream Nix's database also manages, which nova-nix holds no rows of.
+    DeriversUnknown
+  | -- | The valid derivations with an output at the path, none when no
+    -- valid derivation names it.
+    Derivers !(Set StorePath)
+  deriving (Eq, Show)
 
 -- | What a command reads from, writes to and builds in a store.
 data StoreOps m = StoreOps
@@ -282,7 +299,12 @@ queriesOf rawDir withDatabase =
         asked $ \dir upstreamManaged ->
           if upstreamManaged
             then pure (Right Set.empty)
-            else withDatabase dir (Right Set.empty) (\db -> fmap Set.fromList . traverse (named dir) <$> queryReferences db path)
+            else withDatabase dir (Right Set.empty) (\db -> fmap Set.fromList . traverse (named "reference" dir) <$> queryReferences db path),
+      sqValidDerivers = \path ->
+        asked $ \dir upstreamManaged ->
+          if upstreamManaged
+            then pure (Right DeriversUnknown)
+            else withDatabase dir (Right (Derivers Set.empty)) (\db -> fmap (Derivers . Set.fromList) . traverse (named "deriver" dir) <$> queryValidDerivers db path)
     }
   where
     asked query = do
@@ -290,7 +312,7 @@ queriesOf rawDir withDatabase =
       upstreamManaged <- isJust <$> upstreamManagedRefusal ReplacesUpstreamPaths dir
       query dir upstreamManaged
     onDisk dir path = (/= WalkAbsent) <$> classifyWalkNode (storePathToFilePath dir path)
-    named dir text = maybe (Left ("unparseable reference in store DB: " <> text)) Right (parseStorePath dir text)
+    named role dir text = maybe (Left ("unparseable " <> role <> " in store DB: " <> text)) Right (parseStorePath dir text)
 
 -- | Whether an evaluation made nothing to add: no source, tree or
 -- derivation.

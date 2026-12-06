@@ -37,7 +37,7 @@
 -- use cannot remove it: each source and derivation an add considers
 -- ('soAddEvalObjects'), each fetched path evaluation adopts ('moHold'),
 -- and each path whose record or files a push or trust relies on (see
--- below).  The other queries ('sqValidPaths', 'sqReferences') root
+-- below).  The other queries ('sqValidPaths', 'sqReferences', 'sqValidDerivers') root
 -- nothing, and the path a pinned fetch names is taken as held on an
 -- unrooted answer of 'sqValidPaths', as upstream's early exit for a
 -- pinned fetch takes it.
@@ -180,6 +180,7 @@ import Nix.Daemon.Client
     openSession,
     queryAllValidPaths,
     queryPathInfo,
+    queryValidDerivers,
     queryValidPaths,
     relayMessage,
     setOptions,
@@ -203,7 +204,7 @@ import Nix.Store (drvReferences, readRecordedDerivations)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
-import Nix.Store.Ops (BuildStop (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
+import Nix.Store.Ops (BuildStop (..), Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
 import Nix.Trust.Fetch (FixedOutputStore (..), otherStop)
 import Nix.Trust.Scan (scanFetched)
@@ -639,7 +640,7 @@ operate session = daemonOperation (ssSession session) (stopOpenActivities (ssRel
 daemonOps :: DaemonStoreConfig -> StoreSession -> StoreOps IO
 daemonOps config session =
   StoreOps
-    { soQueries = StoreQueries {sqValidPaths = validAmong session, sqReferences = referencesOf session},
+    { soQueries = StoreQueries {sqValidPaths = validAmong session, sqReferences = referencesOf session, sqValidDerivers = validDeriversOf session},
       soAddEvalObjects = addEvalObjects config session,
       soAddSourceTree = addSourceTree session,
       soBuild = buildRequested session,
@@ -691,6 +692,10 @@ validAmong session paths
 -- not hold.
 referencesOf :: StoreSession -> StorePath -> IO (Either Text (Set StorePath))
 referencesOf session path = either (Left . opFailureText) (Right . maybe Set.empty upiReferences) <$> operate session (queryPathInfo path)
+
+-- | The valid derivations the daemon knows with an output at a path.
+validDeriversOf :: StoreSession -> StorePath -> IO (Either Text Derivers)
+validDeriversOf session path = bimap opFailureText Derivers <$> operate session (queryValidDerivers path)
 
 -- | Keep a path from collection for the connection's life.
 holdPath :: StoreSession -> StorePath -> IO (Either Text ())

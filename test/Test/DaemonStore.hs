@@ -91,7 +91,7 @@ import Nix.Push.Directory (DirectoryPush (..), ed25519SeedBytes, pushToDirectory
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
 import Nix.Store (GcRoot (..), Store (..), addToStore, closeStore, drvReferences, findRoots, isValid, openStore, queryReferences)
-import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), withLocalStore)
+import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), withLocalStore)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -266,7 +266,10 @@ data Held = Held
     heldBuildFailure :: !(Maybe Proto.DaemonError),
     -- | The result the daemon gives for each opaque path it is asked to
     -- realise, none for a path not here.
-    heldResults :: !(Map.Map StorePath Proto.BuildResult)
+    heldResults :: !(Map.Map StorePath Proto.BuildResult),
+    -- | The valid derivations the daemon knows with an output at a path,
+    -- none for a path not here.
+    heldDerivers :: !(Map.Map StorePath (Set StorePath))
   }
 
 -- | What the daemon in memory was asked: to root a path, which paths it
@@ -351,6 +354,7 @@ fakeDaemonStore narHash pathFor state =
         modifyIORef' state (\held -> held {heldCalls = heldCalls held ++ [InfoQueried path]})
         Right . Map.lookup path . heldValid <$> readIORef state,
       Ops.dsQueryAllValidPaths = \_ -> Right . Map.keysSet . heldValid <$> readIORef state,
+      Ops.dsQueryValidDerivers = \_ path -> Right . Map.findWithDefault Set.empty path . heldDerivers <$> readIORef state,
       Ops.dsQuerySubstitutablePaths = \_ paths -> do
         modifyIORef' state (\held -> held {heldCalls = heldCalls held ++ [OfferQueried paths]})
         pure (Right Set.empty),
@@ -421,7 +425,7 @@ newFakeDaemon narHash = newFakeDaemonServing narHash daemonVersion
 -- | 'newFakeDaemon' offering a version.
 newFakeDaemonServing :: Proto.NarHash -> Proto.Version -> PathFor -> [(StorePath, Set StorePath)] -> IO FakeDaemon
 newFakeDaemonServing narHash version pathFor valid = do
-  state <- newIORef (Held (Map.fromList [(path, sampleInfo narHash references) | (path, references) <- valid]) [] [] [] [] [] [] Nothing Map.empty)
+  state <- newIORef (Held (Map.fromList [(path, sampleInfo narHash references) | (path, references) <- valid]) [] [] [] [] [] [] Nothing Map.empty Map.empty)
   dials <- newDials
   let serve = Conn.serveConnection (serverConfigAt version) Proto.Trusted (fakeDaemonStore narHash pathFor state)
   pure (FakeDaemon state dials (memoryConnector dials serve))
@@ -614,6 +618,13 @@ memoryTests narHash =
         pure $
           assertEqual "answers" (Set.fromList [fooPath, barPath], Right (Set.singleton barPath), Right Set.empty, Right Set.empty) answers
             `andThen` assertEqual "one connection, made and closed" (1, 1) dials,
+      runTestM "the query for a path's valid derivers asks the daemon, which answers none for a path no derivation of its lists" $ do
+        daemon <- newFakeDaemon narHash contentPath []
+        modifyIORef' (fakeHeld daemon) (\held -> held {heldDerivers = Map.singleton fooPath (Set.singleton barPath)})
+        answers <-
+          withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops ->
+            (,) <$> sqValidDerivers (soQueries ops) fooPath <*> sqValidDerivers (soQueries ops) missingPath
+        pure (assertEqual "answers" (Right (Derivers (Set.singleton barPath)), Right (Derivers Set.empty)) answers),
       runTestM "a daemon that cannot be reached fails the operation that tried in upstream's words and every one after in its words for a failed connection, and is not tried again" $ do
         calls <- newIORef (0 :: Int)
         let config = storeConfig unusedDir

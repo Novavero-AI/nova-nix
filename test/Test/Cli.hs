@@ -1674,6 +1674,11 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
       refusedWith message result@(code, _, err)
         | code == ExitFailure 1 && listToMaybe (reverse (lines err)) == Just message = Pass
         | otherwise = Fail (outcome result)
+      -- Refused as an evaluation failure is, with the line naming the
+      -- target before the message, which is the last line.
+      refusedAfterTrace message result@(code, _, err)
+        | code == ExitFailure 1 && listToMaybe (reverse (lines err)) == Just ("       error: " <> message) = Pass
+        | otherwise = Fail (outcome result)
       structuredTemp = root </> "structured-tmp"
       structuredEnv = ("TMPDIR", structuredTemp) : filter ((/= "TMPDIR") . fst) env
       -- A variant's capture is another derivation, with a marker of its
@@ -1701,7 +1706,13 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
   nonePrinted <- run ["print-dev-env", "--store", store, "--expr", "{ }"]
   twoDeveloped <- run ["develop", "--store", store, "--expr", pair <> "[ (mk \"a\") (mk \"b\") ]", "--command", "true"]
   stringPrinted <- run ["print-dev-env", "--store", store, "--expr", "\"s\""]
+  BS.writeFile (root </> "source.txt") "a file a path value copies to the store\n"
+  pathPrinted <- run ["print-dev-env", "--store", store, "--expr", root </> "source.txt"]
   printed@(_, printedOut, _) <- run (target "print-dev-env" bash marker <> ["--store", store])
+  -- The derivation the run above built, named by the path of its .drv as a
+  -- string a later session did not evaluate, which it reads from the store.
+  (_, drvPathOut, _) <- run ["eval", "--store", store, "--expr", "(import " <> fixture <> " { marker = \"" <> marker <> "\"; builder = \"" <> bash <> "\"; }).drvPath"]
+  storedPrinted <- run ["print-dev-env", "--store", store, "--expr", "builtins.storePath " <> filter (/= '\n') drvPathOut]
   let printedScript = root </> "printed.sh"
   BS.writeFile printedScript (TE.encodeUtf8 (T.pack printedOut))
   sourced <- Proc.readCreateProcessWithExitCode (Proc.proc bash ["-c", ". \"$1\" && rmdir \"$NIX_BUILD_TOP\" && printf '%s' \"$greeting\"", "bash", printedScript]) {Proc.env = Just env} ""
@@ -1760,7 +1771,10 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
         refusedWith "error: 's' needs to evaluate to a single derivation, but it evaluated to 2 derivations" twoPrinted
           `andThen` refusedWith "error: '' needs to evaluate to a single derivation, but it evaluated to 0 derivations" nonePrinted
           `andThen` refusedWith "error: '' needs to evaluate to a single derivation, but it evaluated to 2 derivations" twoDeveloped
-          `andThen` refusedWith "error: expression does not evaluate to a derivation (or a set or list of those)" stringPrinted,
+          `andThen` refusedAfterTrace "string 's' has 0 entries in its context. It should only have exactly one entry" stringPrinted
+          `andThen` refusedWith "error: argument '' did not evaluate to a derivation" pathPrinted,
+      runTest "a .drv a string names is read from the store when evaluation did not make it" $
+        assertEqual "stored" (ExitSuccess, printedOut) (fst3 storedPrinted, snd3 storedPrinted),
       runTest "a script that cannot be made is refused before the flags, as upstream makes the script first" $
         refusedWith "error: bash variable is not a string" scriptFirst,
       runTest "a shell that cannot start is reported in upstream's words" $
@@ -2299,6 +2313,7 @@ testOutLinkCLI = do
   let root = tmpBase </> "nova-nix-test-cli-out-link"
   ambient <- isolatedStoreEnvironment root
   let linkedDir = root </> "linked"
+      multipleDir = root </> "multiple"
       unlinkedDir = root </> "unlinked"
       isolatedEnv =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
@@ -2361,7 +2376,7 @@ testOutLinkCLI = do
       ]
   runs <-
     bracket_
-      (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True) [linkedDir, unlinkedDir])
+      (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True) [linkedDir, multipleDir, unlinkedDir])
       (forceRemoveIfExists root)
       ( do
           linked <-
@@ -2374,11 +2389,13 @@ testOutLinkCLI = do
                 devLink <- linkTarget (linkedDir </> "result-dev")
                 -- Three derivations found, the first twice over: a line each,
                 -- and a link for each derivation, numbered by how many
-                -- distinct ones came before it.
-                multiBuilt <- runIn linkedDir ["build", "--expr", multiple, "--store", root </> "linked-store"]
-                firstLink <- linkTarget (linkedDir </> "result")
-                secondLink <- linkTarget (linkedDir </> "result-2")
-                thirdLink <- linkTarget (linkedDir </> "result-3")
+                -- distinct ones came before it.  The links are made in a
+                -- directory of their own, so they do not replace the links
+                -- the collection below must find kept.
+                multiBuilt <- runIn multipleDir ["build", "--expr", multiple, "--store", root </> "linked-store"]
+                firstLink <- linkTarget (multipleDir </> "result")
+                secondLink <- linkTarget (multipleDir </> "result-2")
+                thirdLink <- linkTarget (multipleDir </> "result-3")
                 collected@(collectedCode, _, _) <- collectIn linkedDir "linked-store"
                 kept <- traverse Dir.doesPathExist (catMaybes [printed outBuilt, printed devBuilt])
                 sequence
@@ -2446,6 +2463,7 @@ testOutLinkCLI = do
 testDerivationShowCLI :: IO [Bool]
 testDerivationShowCLI = do
   putStrLn "cli/derivation-show"
+  projectDir <- Dir.getCurrentDirectory
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-derivation-show"
   ambient <- isolatedStoreEnvironment root
@@ -2453,10 +2471,13 @@ testDerivationShowCLI = do
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
-      runShowOf target flags =
+      -- cabal finds the project from the directory it runs in, so a run in
+      -- another directory names the project.
+      runShowIn dir target flags =
         Proc.readCreateProcessWithExitCode
-          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--", "derivation", "show", "--store", root </> "store"] ++ flags ++ target)) {Proc.env = Just isolatedEnv})
+          ((Proc.proc "cabal" (["run", "-v0", "--project-dir", projectDir, "exe:nova-nix", "--", "derivation", "show", "--store", root </> "store"] ++ flags ++ target)) {Proc.env = Just isolatedEnv, Proc.cwd = Just dir})
           ""
+      runShowOf = runShowIn projectDir
       runShow = runShowOf ["--expr", expression]
       storeDir = StoreDir (root </> "store")
       storedName = "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-simple-derivation.drv"
@@ -2466,6 +2487,15 @@ testDerivationShowCLI = do
       inputDrv = StorePath "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "dep2.drv"
       inputDrvFile = root </> "store" </> "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-dep2.drv"
       plainFile = StorePath "f015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "plain"
+      -- A derivation whose one output, which the store need not hold, is at
+      -- a path of another name than its own.
+      madeDrv = StorePath "d015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "advanced-attributes-defaults.drv"
+      -- A second derivation of that output, whose path sorts after the
+      -- first's, which is the one shown.
+      laterDrv = StorePath "g015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "advanced-attributes-defaults.drv"
+      madeOutput = StorePath "1qsc7svv43m4dw2prh6mvyf7cai5czji" "advanced-attributes-defaults"
+      sourceName = "source.txt"
+      sourceFile = root </> sourceName
       -- A store path a derivation is at that the store does not hold.
       unregisteredName = "b015dhfh5l0lp6wxyvdn7bmwhbbr6hr9-unregistered.drv"
       unregistered = root </> "store" </> unregisteredName
@@ -2545,6 +2575,9 @@ testDerivationShowCLI = do
         register store (StorePath "c015dhfh5l0lp6wxyvdn7bmwhbbr6hr9" "simple-derivation.drv") (dataFile "simple-derivation.drv")
         register store plainFile (dataFile "simple-derivation.json")
         register store garbageDrv (dataFile "simple-derivation.drv")
+        register store laterDrv (dataFile ("ia" </> "advanced-attributes-defaults.drv"))
+        register store madeDrv (dataFile ("ia" </> "advanced-attributes-defaults.drv"))
+        BS.writeFile sourceFile "a file a path value copies to the store\n"
         closeStore store
         BS.readFile (dataFile "simple-derivation.drv") >>= BS.writeFile unregistered
         -- The store holds its files read-only, so the one it registered is
@@ -2579,9 +2612,17 @@ testDerivationShowCLI = do
         BS.readFile (dataFile ("ca" </> "advanced-attributes.drv")) >>= BS.writeFile inputDrvFile
         floatingInput <- runShowOf [storedDrv] ["-r"]
         notDrv <- runShowOf [storePathToFilePath storeDir plainFile] []
+        byDeriver <- runShowOf [storePathToFilePath storeDir madeOutput] ["--no-pretty"]
+        byOutput <- runShowOf ["--expr", sharedDerivations <> "top.outPath"] ["--no-pretty"]
+        byInterpolation <- runShowOf ["--expr", sharedDerivations <> "\"${top}\""] ["--no-pretty"]
+        bareString <- runShowOf ["--expr", "\"plain\""] []
+        -- A relative literal, resolved against the working directory: an
+        -- absolute Windows path (C:/...) matches the URI rule and lexes as a
+        -- string, never a path.
+        pathValue <- runShowIn root ["--expr", "./" <> sourceName] ["--impure"]
         aList <- runShowOf ["--expr", "[ 1 ]"] []
         aSet <- runShowOf ["--expr", "{ a = 1; }"] ["--no-pretty"]
-        aString <- runShowOf ["--expr", "\"s\""] []
+        anInteger <- runShowOf ["--expr", "1"] []
         inSet <- runShowOf ["--expr", setExpression] ["--no-pretty"]
         inClosureSet <- runShowOf ["--expr", closureSetExpression] ["--no-pretty"]
         inClosureSetClosure <- runShowOf ["--expr", closureSetExpression] ["-r", "--no-pretty"]
@@ -2691,10 +2732,30 @@ testDerivationShowCLI = do
                     not ("cannot read" `isInfixOf` err) ->
                       Pass
                 _ -> Fail (outcome floatingInput),
-            runTest "a store path that is not a derivation is refused, saying so, and is not evaluated as a file" $
+            runTest "a store path that is not a derivation's, with no valid derivation making it, is refused as upstream refuses it, and is not evaluated as a file" $
               case notDrv of
-                (ExitFailure _, "", err) | "which is not a derivation" `isInfixOf` err -> Pass
+                (ExitFailure _, "", err) | ("'" <> storePathToFilePath storeDir plainFile <> "' does not have a known deriver") `isInfixOf` err -> Pass
                 _ -> Fail (outcome notDrv),
+            runTest "a store path that is an output of valid derivations shows the first of them in path order, whether or not the path is valid" $
+              case document byDeriver of
+                Just json
+                  | [(name, drv)] <- derivations json ->
+                      assertEqual "key" (spHash madeDrv <> "-" <> spName madeDrv) name
+                        `andThen` assertEqual "name" (Just (JsonString "advanced-attributes-defaults")) (member "name" drv)
+                _ -> Fail (outcome byDeriver),
+            runTest "a string that is an output's path with its context shows the derivation the output is of" $
+              case (document byOutput, document byInterpolation) of
+                (Just viaOutPath, Just viaString) ->
+                  assertEqual "outPath" ["top"] (shownNames viaOutPath)
+                    `andThen` assertEqual "interpolated" ["top"] (shownNames viaString)
+                _ -> Fail ("outPath: " <> outcome byOutput <> "; interpolated: " <> outcome byInterpolation),
+            runTest "a string with no context and a path value whose copy no derivation made are refused in upstream's words" $
+              case (bareString, pathValue) of
+                ((ExitFailure _, "", stringErr), (ExitFailure _, "", pathErr))
+                  | "string 'plain' has 0 entries in its context. It should only have exactly one entry" `isInfixOf` stringErr,
+                    "error: '' does not have a known deriver" `isInfixOf` pathErr ->
+                      Pass
+                _ -> Fail ("string: " <> outcome bareString <> "; path: " <> outcome pathValue),
             runTest "a set or a list gives every derivation in it, each once, whatever its order" $
               case (document inSet, document inList) of
                 (Just set, Just list) ->
@@ -2718,10 +2779,10 @@ testDerivationShowCLI = do
                 Just json -> assertEqual "derivations" [] (derivations json)
                 Nothing -> Fail (outcome aSet),
             runTest "a value that is neither a derivation nor a set or list of them is refused in upstream's words" $
-              case (aList, aString) of
-                ((ExitFailure _, "", listErr), (ExitFailure _, "", stringErr))
-                  | expressionRefusal `isInfixOf` listErr && expressionRefusal `isInfixOf` stringErr -> Pass
-                _ -> Fail ("list: " <> outcome aList <> "; string: " <> outcome aString)
+              case (aList, anInteger) of
+                ((ExitFailure _, "", listErr), (ExitFailure _, "", integerErr))
+                  | expressionRefusal `isInfixOf` listErr && expressionRefusal `isInfixOf` integerErr -> Pass
+                _ -> Fail ("list: " <> outcome aList <> "; integer: " <> outcome anInteger)
           ]
     )
 
@@ -2802,7 +2863,7 @@ testTrustCLI = do
         mismatchRun <- trustRun (mismatching base) "mismatch-store" []
         -- A list of two derivations that share nothing: the report is of
         -- both closures together.
-        listRun <- trustRun ("[ " <> hostBuilt "made.txt" madeBytes <> " " <> hostBuilt "unheld.txt" unheldBytes <> " ]") "store" ["--json", "--no-pretty"]
+        listRun <- trustRun ("[ (" <> hostBuilt "made.txt" madeBytes <> ") (" <> hostBuilt "unheld.txt" unheldBytes <> ") ]") "store" ["--json", "--no-pretty"]
         pure (code, out, err, seen, jsonRun, mismatchRun, listRun)
   let path = storePathToText defaultStoreDir
       asked = [narInfoTarget madeOut, "/nar/made.nar", narInfoTarget unheldOut]

@@ -257,7 +257,7 @@ import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, probeCaseSen
 import Nix.Store.DB (dbFileName, metaDirName, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions, storeModificationTime)
-import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, localQueries)
+import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, localQueries)
 import Nix.Store.Path (StoreDir (..), StorePath, badStorePathText, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, isInStoreText, parseStorePath, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import NodeStatus (NodeStatus (..), nodeStatus)
@@ -10061,7 +10061,8 @@ fakeStore writes holds stop = do
           { soQueries =
               StoreQueries
                 { sqValidPaths = \paths -> record (FakeQueried paths) >> Set.fromList <$> filterM held (Set.toList paths),
-                  sqReferences = \_ -> pure (Right Set.empty)
+                  sqReferences = \_ -> pure (Right Set.empty),
+                  sqValidDerivers = \_ -> pure (Right (Derivers Set.empty))
                 },
             soAddEvalObjects = \objects -> Right () <$ (record FakeAdded >> modifyIORef' added (<> objectPaths objects)),
             soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
@@ -10871,7 +10872,7 @@ testRealiseContextIO = do
               other -> Fail ("expected the refusal, got: " <> T.pack (show other)),
           -- nova-nix holds no rows in a store upstream manages, so a tree
           -- there counts as valid (the design's Decided list).
-          runTestM "a read-only query of a store upstream's database manages counts a tree that exists as valid, and opens no database there" $ do
+          runTestM "a read-only query of a store upstream's database manages counts a tree that exists as valid, cannot say what derived it, and opens no database there" $ do
             let upstreamRoot = root </> "upstream"
                 planted = StoreDir (upstreamRoot </> "nix" </> "store")
                 tree = StorePath (T.replicate 32 "t") "tree"
@@ -10881,8 +10882,12 @@ testRealiseContextIO = do
             BS.writeFile upstreamDb ""
             createDirectoryIfMissing True (storePathToFilePath planted tree)
             valid <- sqValidPaths (localQueries planted) (Set.fromList [tree, missing])
+            derivers <- sqValidDerivers (localQueries planted) tree
             opened <- Dir.doesPathExist (unStoreDir planted </> metaDirName)
-            pure (assertEqual "valid and opened" (Set.singleton tree, False) (valid, opened))
+            pure
+              ( assertEqual "valid and opened" (Set.singleton tree, False) (valid, opened)
+                  `andThen` assertEqual "derivers" (Right DeriversUnknown) derivers
+              )
         ]
   forceRemoveIfExists root
   pure (readerResults <> results)
@@ -12716,7 +12721,7 @@ instance MonadEval StubStoreEval where
     let key = storePathToText defaultStoreDir sp
      in Map.member key (seDrvs env) || Map.member key (seUnreadable env)
   realiseContext _ = pure (Right ())
-  storeSourcePath = pure
+  storeSourcePath _ = pure
   evalPolicy = pure unrestrictedPolicy
   corepkgsDir = pure Nothing
   checkUri _ = pure ()

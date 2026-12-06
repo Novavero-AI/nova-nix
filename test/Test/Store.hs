@@ -79,7 +79,7 @@ import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
 import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), Ownership (..), canonicalPermissions, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
-import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
+import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal)
@@ -1460,6 +1460,20 @@ testPathInfo = do
               `andThen` assertEqual "the other output's" [pathText secondDrv] dev
               `andThen` assertEqual "unregistered" RowUnregistered unregistered
               `andThen` assertEqual "remaining" [pathText secondDrv] remaining,
+      runTestM "the store's query for a path's valid derivers gives them as a set, and none for a path no valid derivation lists" $ do
+        let out = at "l" "shared"
+            firstDrv = at "m" "first.drv"
+            secondDrv = at "n" "second.drv"
+            unlisted = at "p" "unlisted"
+        inFreshStore $ \db -> do
+          writeDerivation firstDrv [("out", out)]
+          writeDerivation secondDrv [("out", out)]
+          registerPaths db [registration firstDrv [], registration secondDrv []]
+          derivers <- sqValidDerivers (localQueries dir) out
+          none <- sqValidDerivers (localQueries dir) unlisted
+          pure $
+            assertEqual "both" (Right (Derivers (Set.fromList [firstDrv, secondDrv]))) derivers
+              `andThen` assertEqual "none" (Right (Derivers Set.empty)) none,
       runTestM "a derivation whose file does not parse is refused with upstream's message, and nothing is registered" $ do
         let drvPath = at "q" "broken.drv"
         inFreshStore $ \db -> do

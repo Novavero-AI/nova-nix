@@ -51,7 +51,7 @@ import Nix.Eval.Policy (unrestrictedPolicy)
 import Nix.Eval.SourcePos (PosIdx (..))
 import Nix.Eval.Symbol (Symbol (..))
 import Nix.Logger (EscapeFilter (DropEscapes), handleLogger)
-import Nix.Store.Ops (EvalWrites (..), StoreOps (..), StoreQueries (..))
+import Nix.Store.Ops (Derivers (..), EvalWrites (..), StoreOps (..), StoreQueries (..))
 import Nix.Store.Path (defaultStoreDir)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitWith)
@@ -112,7 +112,7 @@ inSession :: IO a -> IO a
 inSession action = withEvalSession settings (const action)
   where
     settings = SessionSettings unrestrictedPolicy (pure []) Nothing [] defaultStoreDir "/" RegionsOff (ReadOnlySession queries ops) (handleLogger DropEscapes stderr)
-    queries = StoreQueries {sqValidPaths = const (pure mempty), sqReferences = const (pure (Right mempty))}
+    queries = StoreQueries {sqValidPaths = const (pure mempty), sqReferences = const (pure (Right mempty)), sqValidDerivers = const (pure (Right (Derivers mempty)))}
     ops =
       StoreOps
         { soQueries = queries,
