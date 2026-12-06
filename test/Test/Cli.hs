@@ -1140,6 +1140,14 @@ testImportFromDerivationCLI = do
       fixedAttrs = "outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \"" <> Hash.bytesToHexText (sha256Digest substitutedBytes) <> "\";"
       substituted = T.unpack ("let fetched = " <> derivationOf "ifd-fetched.nix" "exit 1" fixedAttrs <> "; in " <> topWriting "(import fetched).v")
       readOnly = "import (derivation { name = \"ifd-read-only\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; })"
+      -- A build that evaluation starts and that fails: one whose builder
+      -- fails, and a fixed output of a hash its derivation does not fix.
+      failingBuild = derivationOf "ifd-fails" "exit 1" ""
+      mismatchedBuild = derivationOf "ifd-mismatched" "echo x > $out" "outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\";"
+      importing derivation = "import (" <> derivation <> ")"
+      -- Forced before the derivation is the result, for the commands that
+      -- print or build one.
+      importedFirst derivation = "builtins.seq (" <> importing derivation <> ") (" <> derivation <> ")"
       -- The file read is in a dependency of the output imported, which the
       -- output's references name: readable only through its closure.  The
       -- output names it by its logical path, which a build in a store kept
@@ -1257,6 +1265,14 @@ testImportFromDerivationCLI = do
         fetched <- contentsOf substitutedOut
         refusedRun@(refusedCode, _, refusedErr) <- runCLI ["eval", "--expr", readOnly, "--store", root </> "read-only"]
         readOnlyStoreMade <- Dir.doesPathExist (root </> "read-only")
+        -- The commands that evaluate and start a build, and the build's
+        -- failure exits each with its status.
+        let failingRun command source store = runCLI (command ++ ["--expr", T.unpack source, "--store", root </> store])
+        ifdEvalRun@(ifdEvalCode, _, ifdEvalErr) <- failingRun ["eval", "--read-write-mode"] (importing failingBuild) "ifd-fails-eval"
+        ifdTriedRun@(ifdTriedCode, _, ifdTriedErr) <- failingRun ["eval", "--read-write-mode"] ("builtins.tryEval (" <> importing failingBuild <> ")") "ifd-fails-tried"
+        ifdAtermRun@(ifdAtermCode, _, _) <- failingRun ["eval", "--aterm"] (importedFirst failingBuild) "ifd-fails-aterm"
+        ifdBuildRun@(ifdBuildCode, _, _) <- failingRun ["build", "--no-out-link"] (importedFirst failingBuild) "ifd-fails-build"
+        ifdMismatchedRun@(ifdMismatchedCode, _, ifdMismatchedErr) <- failingRun ["eval", "--read-write-mode"] (importing mismatchedBuild) "ifd-mismatched"
         let lastLine = lastLineOf refusedErr
         sequence
           [ runTest "build imports and reads an output it builds, and a value forced before the build reads the same after it" $
@@ -1354,6 +1370,18 @@ testImportFromDerivationCLI = do
                 Just run@(_, tarballOut, _) -> if printed tarballOut == Just "\"from a tarball\"" then Pass else Fail (outcome run),
             runTest "eval reads a fetchGit result through its context" $
               if printed gitOut == Just "\"1.2.3\\n\"" then Pass else Fail (outcome gitRun),
+            -- Upstream's realiseContext starts the build with nothing
+            -- between it and the command's exit that catches its failure,
+            -- which carries the status of the build, as the worker gives
+            -- it; tryEval catches only an assertion.
+            runTest "a build that evaluation starts and that fails exits with the status a failed build exits with, from eval, eval --aterm and build" $
+              assertEqual "eval" (ExitFailure 100) ifdEvalCode
+                `andThen` assertEqual ("report: " <> outcome ifdEvalRun) True ("Reason: builder failed with exit code 1." `isInfixOf` ifdEvalErr)
+                `andThen` assertEqual ("eval --aterm: " <> outcome ifdAtermRun) (ExitFailure 100) ifdAtermCode
+                `andThen` assertEqual ("build: " <> outcome ifdBuildRun) (ExitFailure 100) ifdBuildCode
+                `andThen` assertEqual ("fixed output: " <> outcome ifdMismatchedRun) (ExitFailure 102, True) (ifdMismatchedCode, "hash mismatch in fixed-output derivation '" `isInfixOf` ifdMismatchedErr),
+            runTest "builtins.tryEval does not catch the failure of a build that evaluation starts" $
+              assertEqual ("tryEval: " <> outcome ifdTriedRun) (ExitFailure 100, True) (ifdTriedCode, "Reason: builder failed with exit code 1." `isInfixOf` ifdTriedErr),
             runTest "eval refuses an import from a derivation in upstream's words, under its line of context, and makes no store" $
               case lastLine of
                 Just line
@@ -2381,6 +2409,9 @@ testTrustCLI = do
   let archive = BL.toStrict (GZip.compress (Tar.write [tarFile "tool/bin/tool.exe" (BL.fromStrict trustPe), tarFile "tool/bin/run.sh" "#!/bin/sh\necho hi\n"]))
       madeBytes = "what a host program would make\n" :: BS.ByteString
       unheldBytes = "what no cache holds\n" :: BS.ByteString
+      -- What a fetch's derivation fixes, and what the server sends instead.
+      fixedBytes = "what the derivation fixes\n" :: BS.ByteString
+      sentBytes = "what the server sends\n" :: BS.ByteString
       madeNar = NAR.serialise (NAR.NarRegular False madeBytes)
       isolatedEnv =
         ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
@@ -2402,6 +2433,10 @@ testTrustCLI = do
           <> "; unheld = "
           <> hostBuilt "unheld.txt" unheldBytes
           <> "; in derivation { name = \"tool\"; system = \"x86_64-linux\"; builder = \"${seed}\"; args = [ \"${archive}\" \"${made}\" \"${unheld}\" ]; }"
+      mismatching base =
+        "let wrong = "
+          <> fetch base "wrong.txt" "/wrong" fixedBytes
+          <> "; in derivation { name = \"tool\"; system = \"x86_64-linux\"; builder = \"${wrong}\"; args = [ ]; }"
       narInfoTarget out = "/" <> TE.encodeUtf8 (spHash out) <> ".narinfo"
   seedOut <- either (fail . show) pure (makeFixedOutputPath "seed.exe" "sha256" FlatIngestion (sha256Digest trustPe))
   archiveOut <- either (fail . show) pure (makeFixedOutputPath "tool.tar.gz" "sha256" FlatIngestion (sha256Digest archive))
@@ -2413,18 +2448,20 @@ testTrustCLI = do
         | target == "/archive" = Send (httpResponse "200 OK" archive)
         | target == narInfoTarget madeOut = Send (httpResponse "200 OK" (TE.encodeUtf8 madeNarInfo))
         | target == "/nar/made.nar" = Send (httpResponse "200 OK" madeNar)
+        | target == "/wrong" = Send (httpResponse "200 OK" sentBytes)
         | otherwise = Send (httpResponse "404 Not Found" "missing")
-  (code, out, err, seen, (jsonCode, jsonOut, jsonErr)) <-
+  (code, out, err, seen, (jsonCode, jsonOut, jsonErr), (mismatchCode, _, mismatchErr)) <-
     bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $
       withHttpServer route $ \base requests _ -> do
-        let trustRun flags =
+        let trustRun source store flags =
               Proc.readCreateProcessWithExitCode
-                ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--", "trust", "--store", root </> "store", "--substituter", T.unpack base, "--trusted-key", T.unpack trustedKey, "--expr", T.unpack (expression base)] ++ flags)) {Proc.env = Just isolatedEnv})
+                ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--", "trust", "--store", root </> store, "--substituter", T.unpack base, "--trusted-key", T.unpack trustedKey, "--expr", T.unpack source] ++ flags)) {Proc.env = Just isolatedEnv})
                 ""
-        (code, out, err) <- trustRun []
+        (code, out, err) <- trustRun (expression base) "store" []
         seen <- requests
-        jsonRun <- trustRun ["--json", "--no-pretty"]
-        pure (code, out, err, seen, jsonRun)
+        jsonRun <- trustRun (expression base) "store" ["--json", "--no-pretty"]
+        mismatchRun <- trustRun (mismatching base) "mismatch-store" []
+        pure (code, out, err, seen, jsonRun, mismatchRun)
   let path = storePathToText defaultStoreDir
       asked = [narInfoTarget madeOut, "/nar/made.nar", narInfoTarget unheldOut]
   sequence
@@ -2457,6 +2494,13 @@ testTrustCLI = do
               ]
               (map (T.filter (/= '\r')) (T.lines (T.pack out)))
           _ -> Fail ("exited " <> T.pack (show code) <> ": " <> T.pack err),
+      -- A fetch that fails is a build that fails, which exits with the
+      -- status of a fixed output that is not the one its derivation fixes.
+      runTest "trust exits with the status of the build when a fetch fails, 102 for a fixed output that is not the one its derivation fixes" $
+        assertEqual
+          ("exited " <> T.pack (show mismatchCode) <> ": " <> T.pack mismatchErr)
+          (ExitFailure 102, True)
+          (mismatchCode, "trust: " `isPrefixOf` mismatchErr && "hash mismatch in fixed-output derivation '" `isInfixOf` mismatchErr),
       runTest "trust asks the caches for each input no builtin fetches before it reports one as not read" $
         assertEqual "requests" (sort asked) (sort (nub (filter (`elem` asked) seen))),
       runTest "trust --json prints the same report as one JSON document on one line" $

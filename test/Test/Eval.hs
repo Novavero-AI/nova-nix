@@ -152,7 +152,7 @@ import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, evaluate, finally, try)
-import Control.Monad (filterM, foldM, forM_, replicateM, replicateM_, void, when, zipWithM)
+import Control.Monad (filterM, foldM, forM, forM_, replicateM, replicateM_, void, when, zipWithM)
 import DaemonLink (isolatedStoreEnvironment)
 import Data.Bits (shiftL, shiftR, (.|.))
 import qualified Data.ByteString as BS
@@ -184,7 +184,7 @@ import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
-import Nix.Builder (BuildResult (..), BuildStop (..))
+import Nix.Builder (BuildResult (..), BuildStop (..), BuilderEnding (..))
 import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, splitNixPath)
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (NixConfig (..))
@@ -224,7 +224,7 @@ import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
-import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
+import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), addErrorTrace, attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
 import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
@@ -237,6 +237,7 @@ import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Parser (parseNix, parseNixWithScope, parsedExpr, startupNames)
 import qualified Nix.Profile.Manifest as Manifest
+import Nix.Realise (BuildFault (..), ordinaryFailureStatus)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, isValid, materializeEvalSources, openStore, registrationFor)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, probeCaseSensitivity, processCaseHack, volumeCaseHack)
@@ -628,11 +629,11 @@ testEvalLogic = do
       -- An operand of the wrong type is refused as upstream's evalBool and
       -- concatLists refuse it (eval-inline.hh, eval.cc), under the line
       -- naming the operand.
-      failsInChild "an && operand that is not a Boolean is refused under its line" "1 && true" (EvalFailure ["in the left operand of '&&'"] "expected a Boolean but found an integer: 1"),
-      failsInChild "an || operand that is not a Boolean is refused under its line" "false || 1" (EvalFailure ["in the right operand of '||'"] "expected a Boolean but found an integer: 1"),
-      failsInChild "an -> operand that is not a Boolean is refused under its line" "true -> 1" (EvalFailure ["in the right operand of '->'"] "expected a Boolean but found an integer: 1"),
-      failsInChild "a ! argument that is not a Boolean is refused under its line" "!1" (EvalFailure ["in the argument of '!'"] "expected a Boolean but found an integer: 1"),
-      failsInChild "a ++ operand that is not a list is refused under its line, the left first" "\"a\" ++ 1" (EvalFailure ["while evaluating one of the elements to concatenate"] "expected a list but found a string: \"a\""),
+      failsInChild "an && operand that is not a Boolean is refused under its line" "1 && true" (evalFailed ["in the left operand of '&&'"] "expected a Boolean but found an integer: 1"),
+      failsInChild "an || operand that is not a Boolean is refused under its line" "false || 1" (evalFailed ["in the right operand of '||'"] "expected a Boolean but found an integer: 1"),
+      failsInChild "an -> operand that is not a Boolean is refused under its line" "true -> 1" (evalFailed ["in the right operand of '->'"] "expected a Boolean but found an integer: 1"),
+      failsInChild "a ! argument that is not a Boolean is refused under its line" "!1" (evalFailed ["in the argument of '!'"] "expected a Boolean but found an integer: 1"),
+      failsInChild "a ++ operand that is not a list is refused under its line, the left first" "\"a\" ++ 1" (evalFailed ["while evaluating one of the elements to concatenate"] "expected a list but found a string: \"a\""),
       runTest "and short-circuit" $
         assertEval "and-short" "false && true" (VBool False),
       runTest "or true" $
@@ -684,8 +685,8 @@ testEvalIfAssert = do
       -- A condition that is not a Boolean is refused as upstream's evalBool
       -- refuses it, under the line its construct gives (eval.cc), and
       -- tryEval does not catch it.
-      failsInChild "an if condition that is not a Boolean" "if 1 then 1 else 2" (EvalFailure ["while evaluating a branch condition"] "expected a Boolean but found an integer: 1"),
-      failsInChild "an assert condition that is not a Boolean" "assert \"a\"; 1" (EvalFailure ["in the condition of the assert statement"] "expected a Boolean but found a string: \"a\""),
+      failsInChild "an if condition that is not a Boolean" "if 1 then 1 else 2" (evalFailed ["while evaluating a branch condition"] "expected a Boolean but found an integer: 1"),
+      failsInChild "an assert condition that is not a Boolean" "assert \"a\"; 1" (evalFailed ["in the condition of the assert statement"] "expected a Boolean but found a string: \"a\""),
       runTest "tryEval does not catch an if condition that is not a Boolean" $
         assertEvalError "if-int-tryeval" "builtins.tryEval (if null then 1 else 2)" "expected a Boolean but found null: null"
     ]
@@ -1426,8 +1427,8 @@ testEvalRecAttrs = do
           `andThen` assertEvalError "overrides-not-set" "(rec { __overrides = 1; a = 1; }).a" "expected a set but found an integer: 1",
       -- The line naming __overrides is on its refusal as a set alone, as
       -- forceAttrs adds it.
-      failsInChild "a throwing __overrides carries no line of its own" "(rec { __overrides = throw \"o\"; a = 1; }).a" (EvalFailure [] "o"),
-      failsInChild "an __overrides that is not a set is refused under its line" "(rec { __overrides = 1; a = 1; }).a" (EvalFailure ["while evaluating the `__overrides` attribute"] "expected a set but found an integer: 1"),
+      failsInChild "a throwing __overrides carries no line of its own" "(rec { __overrides = throw \"o\"; a = 1; }).a" (evalFailed [] "o"),
+      failsInChild "an __overrides that is not a set is refused under its line" "(rec { __overrides = 1; a = 1; }).a" (evalFailed ["while evaluating the `__overrides` attribute"] "expected a set but found an integer: 1"),
       runTest "a plain set's and a let's __overrides is an ordinary name" $
         assertEval "overrides-plain" "{ __overrides = { a = 2; }; a = 1; }.a + (let __overrides = { a = 2; }; a = 1; in a)" (VInt 2),
       -- A plain inherit inside a fallback (nested-path) rec/let must reference
@@ -4357,8 +4358,8 @@ testBatch5 = do
         assertEvalError "fromJSON-lines" "builtins.fromJSON \"[1,\\n x]\"" "[json.exception.parse_error.101] parse error at line 2, column 2: syntax error while parsing value - invalid literal; last read: '1,<U+000A> x'"
           `andThen` assertEvalError "fromJSON-number-newline" "builtins.fromJSON \"{1\\n}\"" "[json.exception.parse_error.101] parse error at line 1, column 0: syntax error while parsing object key - unexpected number literal; expected string literal"
           `andThen` assertEvalError "fromJSON-empty" "builtins.fromJSON \"\"" "[json.exception.parse_error.101] parse error at line 1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON",
-      failsInChild "fromJSON's parser refuses under upstream's line" "builtins.fromJSON \"[1,]\"" (EvalFailure ["while decoding a JSON string"] "[json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected ']'; expected '[', '{', or a literal"),
-      failsInChild "fromJSON refuses an integer past the Nix range without that line" "builtins.fromJSON \"9223372036854775808\"" (EvalFailure [] "unsigned json number 9223372036854775808 outside of Nix integer range"),
+      failsInChild "fromJSON's parser refuses under upstream's line" "builtins.fromJSON \"[1,]\"" (evalFailed ["while decoding a JSON string"] "[json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected ']'; expected '[', '{', or a literal"),
+      failsInChild "fromJSON refuses an integer past the Nix range without that line" "builtins.fromJSON \"9223372036854775808\"" (evalFailed [] "unsigned json number 9223372036854775808 outside of Nix integer range"),
       runTest "fromJSON refuses a vertical tab around a value" $
         assertEvalError "fromJSON-vt" "builtins.fromJSON \"\v1\"" "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '<U+000B>'",
       -- hashString
@@ -4469,8 +4470,8 @@ testBatch7 = do
         assertEvalFail "closure-nostart" "builtins.genericClosure { operator = x: [ ]; }",
       -- prim_genericClosure forces its operator with forceFunction under a
       -- line of its own (primops.cc), once its start set is not empty.
-      failsInChild "genericClosure refuses an operator that is not a function under its line" "builtins.genericClosure { startSet = [ 1 ]; operator = 1; }" (EvalFailure [operatorLine] "expected a function but found an integer: 1"),
-      failsInChild "genericClosure forces its operator under its line" "builtins.genericClosure { startSet = [ { key = 1; } ]; operator = throw \"op\"; }" (EvalFailure [operatorLine] "op"),
+      failsInChild "genericClosure refuses an operator that is not a function under its line" "builtins.genericClosure { startSet = [ 1 ]; operator = 1; }" (EvalFailure [operatorLine] "expected a function but found an integer: 1" ordinaryFailureStatus),
+      failsInChild "genericClosure forces its operator under its line" "builtins.genericClosure { startSet = [ { key = 1; } ]; operator = throw \"op\"; }" (EvalFailure [operatorLine] "op" ordinaryFailureStatus),
       runTest "genericClosure of an empty start set never forces its operator" $
         assertEval "closure-empty-operator" "builtins.genericClosure { startSet = [ ]; operator = 1; } == [ ]" (VBool True),
       runTest "genericClosure type error" $
@@ -4478,24 +4479,24 @@ testBatch7 = do
       -- prim_genericClosure (primops.cc at 2.36.0) forces its argument as
       -- a set and its start set as a list under a line each, which only
       -- a value of another type gains, not a failure to evaluate it.
-      failsInChild "genericClosure refuses an argument that is not a set under its line" "builtins.genericClosure 1" (EvalFailure ["while evaluating the first argument passed to builtins.genericClosure"] "expected a set but found an integer: 1"),
-      failsInChild "genericClosure of an argument that fails gives no line" "builtins.genericClosure (throw \"x\")" (EvalFailure [] "x"),
-      failsInChild "genericClosure refuses a start set that is not a list under its line" "builtins.genericClosure { startSet = 1; }" (EvalFailure ["while evaluating the 'startSet' attribute passed as argument to builtins.genericClosure"] "expected a list but found an integer: 1"),
-      failsInChild "genericClosure of a start set that fails gives no line" "builtins.genericClosure { startSet = throw \"s\"; }" (EvalFailure [] "s"),
+      failsInChild "genericClosure refuses an argument that is not a set under its line" "builtins.genericClosure 1" (EvalFailure ["while evaluating the first argument passed to builtins.genericClosure"] "expected a set but found an integer: 1" ordinaryFailureStatus),
+      failsInChild "genericClosure of an argument that fails gives no line" "builtins.genericClosure (throw \"x\")" (EvalFailure [] "x" ordinaryFailureStatus),
+      failsInChild "genericClosure refuses a start set that is not a list under its line" "builtins.genericClosure { startSet = 1; }" (EvalFailure ["while evaluating the 'startSet' attribute passed as argument to builtins.genericClosure"] "expected a list but found an integer: 1" ordinaryFailureStatus),
+      failsInChild "genericClosure of a start set that fails gives no line" "builtins.genericClosure { startSet = throw \"s\"; }" (EvalFailure [] "s" ordinaryFailureStatus),
       -- An element that fails to evaluate comes under a line printing it,
       -- as a thunk, having no value; its key's failure under none.
-      failsInChild "a genericClosure element that fails comes under its line, printed as a thunk" (closureOf "(throw \"x\")") (EvalFailure ["in genericClosure element " <> thunkMarker] "x"),
-      failsInChild "a genericClosure element that is the closure's own comes under its line" "let s = builtins.genericClosure { startSet = [ (builtins.head s) ]; operator = x: [ ]; }; in s" (EvalFailure ["in genericClosure element " <> thunkMarker] "infinite recursion encountered"),
-      failsInChild "a genericClosure key that fails gives no line" (closureOf "{ key = throw \"k\"; }") (EvalFailure [] "k"),
+      failsInChild "a genericClosure element that fails comes under its line, printed as a thunk" (closureOf "(throw \"x\")") (EvalFailure ["in genericClosure element " <> thunkMarker] "x" ordinaryFailureStatus),
+      failsInChild "a genericClosure element that is the closure's own comes under its line" "let s = builtins.genericClosure { startSet = [ (builtins.head s) ]; operator = x: [ ]; }; in s" (EvalFailure ["in genericClosure element " <> thunkMarker] "infinite recursion encountered" ordinaryFailureStatus),
+      failsInChild "a genericClosure key that fails gives no line" (closureOf "{ key = throw \"k\"; }") (EvalFailure [] "k" ordinaryFailureStatus),
       -- The operator's call, its result's check as a list and the force
       -- of each element it returns come under a line printing the element
       -- it was called on, as it is once the failure reaches the line.
-      failsInChild "genericClosure calls its operator under a line printing the element" (closureWith "x: throw \"op\"") (EvalFailure [operatorOn "{ key = 1; }"] "op"),
-      failsInChild "genericClosure prints the element as the operator left it" "builtins.genericClosure { startSet = [ { key = 1; a = 1 + 1; b = 1 + 1; } ]; operator = x: builtins.seq x.a (throw \"op\"); }" (EvalFailure [operatorOn ("{ a = 2; b = " <> thunkMarker <> "; key = 1; }")] "op"),
-      failsInChild "genericClosure refuses an operator's result that is not a list under two lines" (closureWith "x: 1") (EvalFailure [operatorOn "{ key = 1; }", "while evaluating the return value of the `operator` passed to builtins.genericClosure"] "expected a list but found an integer: 1"),
-      failsInChild "genericClosure forces the elements an operator returns under the operator's line" (closureWith "x: [ (throw \"e\") ]") (EvalFailure [operatorOn "{ key = 1; }"] "e"),
-      failsInChild "genericClosure forces the elements an operator returns before it calls the operator again" (closureWith "x: if x.key == 1 then [ { key = 2; } (throw \"second\") ] else throw \"first\"") (EvalFailure [operatorOn "{ key = 1; }"] "second"),
-      failsInChild "genericClosure forces an element an operator returns after one whose key it has seen" (closureWith "x: [ { key = 1; } (throw \"after\") ]") (EvalFailure [operatorOn "{ key = 1; }"] "after"),
+      failsInChild "genericClosure calls its operator under a line printing the element" (closureWith "x: throw \"op\"") (EvalFailure [operatorOn "{ key = 1; }"] "op" ordinaryFailureStatus),
+      failsInChild "genericClosure prints the element as the operator left it" "builtins.genericClosure { startSet = [ { key = 1; a = 1 + 1; b = 1 + 1; } ]; operator = x: builtins.seq x.a (throw \"op\"); }" (EvalFailure [operatorOn ("{ a = 2; b = " <> thunkMarker <> "; key = 1; }")] "op" ordinaryFailureStatus),
+      failsInChild "genericClosure refuses an operator's result that is not a list under two lines" (closureWith "x: 1") (EvalFailure [operatorOn "{ key = 1; }", "while evaluating the return value of the `operator` passed to builtins.genericClosure"] "expected a list but found an integer: 1" ordinaryFailureStatus),
+      failsInChild "genericClosure forces the elements an operator returns under the operator's line" (closureWith "x: [ (throw \"e\") ]") (EvalFailure [operatorOn "{ key = 1; }"] "e" ordinaryFailureStatus),
+      failsInChild "genericClosure forces the elements an operator returns before it calls the operator again" (closureWith "x: if x.key == 1 then [ { key = 2; } (throw \"second\") ] else throw \"first\"") (EvalFailure [operatorOn "{ key = 1; }"] "second" ordinaryFailureStatus),
+      failsInChild "genericClosure forces an element an operator returns after one whose key it has seen" (closureWith "x: [ { key = 1; } (throw \"after\") ]") (EvalFailure [operatorOn "{ key = 1; }"] "after" ordinaryFailureStatus),
       runTest "the pure evaluator forces the elements an operator returns before it calls the operator again" $
         assertEvalError "closure-force-returned" (closureWith "x: if x.key == 1 then [ { key = 2; } (throw \"second\") ] else throw \"first\"") "second",
       -- prim_genericClosure holds the keys it has seen in a std::map
@@ -4509,21 +4510,21 @@ testBatch7 = do
         assertEval "closure-lone-null" "builtins.genericClosure { startSet = [ { key = null; } ]; operator = x: [ ]; } == [ { key = null; } ]" (VBool True),
       runTest "genericClosure keeps elements in the order it met their keys" $
         assertEval "closure-order" "map (e: e.key) (builtins.genericClosure { startSet = [ { key = 5; } { key = 3; } { key = 8; } { key = 3; } { key = 1; } { key = 5; } ]; operator = x: [ ]; }) == [ 5 3 8 1 ]" (VBool True),
-      failsInChild "genericClosure refuses keys of two types" (closureOf "{ key = 1; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 1"),
-      failsInChild "genericClosure refuses two keys of a type that has no order" (closureOf "{ key = { }; } { key = { }; }") (EvalFailure ["while comparing element { key = { }; }", "with element { key = { }; }"] "cannot compare a set with a set; values of that type are incomparable (values are { } and { })"),
-      failsInChild "genericClosure compares a key with the root of its map first" (closureOf "{ key = 1; } { key = 2; } { key = 3; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2"),
+      failsInChild "genericClosure refuses keys of two types" (closureOf "{ key = 1; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 1" ordinaryFailureStatus),
+      failsInChild "genericClosure refuses two keys of a type that has no order" (closureOf "{ key = { }; } { key = { }; }") (EvalFailure ["while comparing element { key = { }; }", "with element { key = { }; }"] "cannot compare a set with a set; values of that type are incomparable (values are { } and { })" ordinaryFailureStatus),
+      failsInChild "genericClosure compares a key with the root of its map first" (closureOf "{ key = 1; } { key = 2; } { key = 3; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2" ordinaryFailureStatus),
       -- Each way a tree of three keys is rebalanced leaves the middle key
       -- at the root, the one a fourth key meets first.
-      failsInChild "genericClosure compares a key with the root a rotation to the right left" (closureOf "{ key = 3; } { key = 2; } { key = 1; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2"),
-      failsInChild "genericClosure compares a key with the root a rotation right then left left" (closureOf "{ key = 1; } { key = 3; } { key = 2; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2"),
-      failsInChild "genericClosure compares a key with the root a rotation left then right left" (closureOf "{ key = 3; } { key = 1; } { key = 2; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2"),
+      failsInChild "genericClosure compares a key with the root a rotation to the right left" (closureOf "{ key = 3; } { key = 2; } { key = 1; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2" ordinaryFailureStatus),
+      failsInChild "genericClosure compares a key with the root a rotation right then left left" (closureOf "{ key = 1; } { key = 3; } { key = 2; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2" ordinaryFailureStatus),
+      failsInChild "genericClosure compares a key with the root a rotation left then right left" (closureOf "{ key = 3; } { key = 1; } { key = 2; } { key = \"a\"; }") (EvalFailure ["while comparing element { key = \"a\"; }", "with element { key = 1; }"] "cannot compare a string with an integer; values are \"a\" and 2" ordinaryFailureStatus),
       -- The elements are printed once the key has been compared with each
       -- key seen, which here forces the key's second element: the float
       -- equals both integers, so the third key is refused at the root,
       -- its second element unforced, and then compared whole with the
       -- second key.
-      failsInChild "genericClosure prints the elements once it has compared the key with each key seen" (closureOf "{ key = [ { a = 9007199254740992; } 1 ]; } { key = [ { a = 9007199254740992.0; } 0 ]; } { key = [ { a = 9007199254740993; } (1 + 1) ]; }") (EvalFailure ["while comparing element { key = [ { a = 9007199254740993; } 2 ]; }", "with element { key = [ { a = 9007199254740992; } 1 ]; }"] "cannot compare a set with a set; values of that type are incomparable (values are { a = 9007199254740993; } and { a = 9007199254740992; })"),
-      failsInChild "genericClosure compares a key with the keys on its way down the map" (closureOf "{ key = [ 2 1 ]; } { key = [ 1 \"x\" ]; } { key = [ 3 1 ]; } { key = [ 1 5 ]; }") (EvalFailure ["while comparing element { key = [ 1 5 ]; }", "with element { key = [ 1 \"x\" ]; }"] "cannot compare an integer with a string; values are 5 and \"x\""),
+      failsInChild "genericClosure prints the elements once it has compared the key with each key seen" (closureOf "{ key = [ { a = 9007199254740992; } 1 ]; } { key = [ { a = 9007199254740992.0; } 0 ]; } { key = [ { a = 9007199254740993; } (1 + 1) ]; }") (EvalFailure ["while comparing element { key = [ { a = 9007199254740993; } 2 ]; }", "with element { key = [ { a = 9007199254740992; } 1 ]; }"] "cannot compare a set with a set; values of that type are incomparable (values are { a = 9007199254740993; } and { a = 9007199254740992; })" ordinaryFailureStatus),
+      failsInChild "genericClosure compares a key with the keys on its way down the map" (closureOf "{ key = [ 2 1 ]; } { key = [ 1 \"x\" ]; } { key = [ 3 1 ]; } { key = [ 1 5 ]; }") (EvalFailure ["while comparing element { key = [ 1 5 ]; }", "with element { key = [ 1 \"x\" ]; }"] "cannot compare an integer with a string; values are 5 and \"x\"" ordinaryFailureStatus),
       -- The second and third keys cannot be ordered: the float equals
       -- the integer past 2^53, so their second elements would be
       -- compared.  The third goes left of the first, where the second
@@ -4615,7 +4616,7 @@ evalNixIOWithNixPath baseDir source = do
 -- | 'evalNixIO' keeping a failure whole, its lines of context included.
 evalNixIOTraced :: FilePath -> Text -> IO (Either EvalFailure NixValue)
 evalNixIOTraced baseDir source = case parseNix baseDir testOrigin (TE.encodeUtf8 source) of
-  Left err -> pure (Left (EvalFailure [] (T.pack (show err))))
+  Left err -> pure (Left (evalFailed [] (T.pack (show err))))
   Right parsed -> do
     storeDir <- evalNixIOStoreDir
     st <- testEvalState storeDir baseDir
@@ -4977,20 +4978,20 @@ testDerivationTraceIO = do
         "a failing derivation attribute is named in the failure's trace"
         ( derivationFailure
             "system = \"s\"; name = \"x\"; foo = { };"
-            (EvalFailure ["while evaluating attribute 'foo' of derivation 'x'"] "cannot coerce a set to a string: { }")
+            (evalFailed ["while evaluating attribute 'foo' of derivation 'x'"] "cannot coerce a set to a string: { }")
         ),
       runTestM
         "a structured attribute with no JSON form is named in the failure's trace"
         ( derivationFailure
             "system = \"s\"; name = \"x\"; __structuredAttrs = true; foo = x: x;"
-            (EvalFailure ["while evaluating attribute 'foo' of derivation 'x'"] "cannot convert a function to JSON")
+            (evalFailed ["while evaluating attribute 'foo' of derivation 'x'"] "cannot convert a function to JSON")
         ),
       -- prim_derivationStrict adds its own line outside forceStringNoCtx's.
       runTestM
         "a failing name carries both of upstream's lines"
         ( derivationFailure
             "system = \"s\"; name = throw \"n\";"
-            ( EvalFailure
+            ( evalFailed
                 [ "while evaluating the derivation attribute 'name'",
                   "while evaluating the `name` attribute passed to builtins.derivationStrict"
                 ]
@@ -5001,29 +5002,29 @@ testDerivationTraceIO = do
         "a switch that is not a Boolean is named in the failure's trace"
         ( derivationFailure
             "system = \"s\"; name = \"x\"; __ignoreNulls = 1;"
-            (EvalFailure ["while evaluating the `__ignoreNulls` attribute passed to builtins.derivationStrict"] "expected a Boolean but found an integer: 1")
+            (evalFailed ["while evaluating the `__ignoreNulls` attribute passed to builtins.derivationStrict"] "expected a Boolean but found an integer: 1")
         ),
       runTestM
         "a structured-attributes switch that is not a Boolean is named in the failure's trace"
         ( derivationFailure
             "system = \"s\"; name = \"x\"; __structuredAttrs = 1;"
-            (EvalFailure ["while evaluating the `__structuredAttrs` attribute passed to builtins.derivationStrict"] "expected a Boolean but found an integer: 1")
+            (evalFailed ["while evaluating the `__structuredAttrs` attribute passed to builtins.derivationStrict"] "expected a Boolean but found an integer: 1")
         ),
       runTestM
         "a structured string field that is not a string is named in the failure's trace"
         ( derivationFailure
             "system = \"s\"; name = \"x\"; __structuredAttrs = true; outputHash = 1;"
-            (EvalFailure ["while evaluating attribute 'outputHash' of derivation 'x'"] "expected a string but found an integer: 1")
+            (evalFailed ["while evaluating attribute 'outputHash' of derivation 'x'"] "expected a string but found an integer: 1")
         ),
       runTestM
         "a refused outputHashMode is named in the failure's trace"
         ( derivationFailure
             "system = \"s\"; name = \"x\"; outputHashMode = \"foo\";"
-            (EvalFailure ["while evaluating attribute 'outputHashMode' of derivation 'x'"] "invalid value 'foo' for 'outputHashMode' attribute")
+            (evalFailed ["while evaluating attribute 'outputHashMode' of derivation 'x'"] "invalid value 'foo' for 'outputHashMode' attribute")
         ),
       runTestM
         "a missing attribute is refused without a line naming it"
-        (derivationFailure "name = \"x\";" (EvalFailure [] "required attribute 'system' missing")),
+        (derivationFailure "name = \"x\";" (evalFailed [] "required attribute 'system' missing")),
       runTestM "a failure in a dependency is traced through each derivation, outermost first" $ do
         tmpBase <- getTemporaryDirectory
         result <-
@@ -5048,15 +5049,15 @@ testDerivationTraceIO = do
         assertEqual
           "render-traced"
           "error:\n       \x2026 while evaluating attribute 'foo' of derivation 'x'\n\n       error: a\n       b"
-          (renderEvalFailure (EvalFailure ["while evaluating attribute 'foo' of derivation 'x'"] "a\nb")),
+          (renderEvalFailure (evalFailed ["while evaluating attribute 'foo' of derivation 'x'"] "a\nb")),
       runTest "a failure with no trace renders on the error line" $
-        assertEqual "render-untraced" "error: a\n       b" (renderEvalFailure (EvalFailure [] "a\nb")),
+        assertEqual "render-untraced" "error: a\n       b" (renderEvalFailure (evalFailed [] "a\nb")),
       -- showErrorInfo passes over a trace whose text is empty (error.cc).
       runTest "an empty line of context is left out" $
         assertEqual
           "render-empty-line"
           "error:\n       \x2026 c\n\n       error: x"
-          (renderEvalFailure (EvalFailure ["", "c", ""] "x"))
+          (renderEvalFailure (evalFailed ["", "c", ""] "x"))
     ]
 
 -- | @builtins.addErrorContext@ forces its value and coerces its message
@@ -5107,36 +5108,51 @@ testErrorContextIO = do
       failsWith
         "nested contexts are listed outermost first"
         "builtins.addErrorContext \"outer\" (builtins.addErrorContext \"inner\" (throw \"x\"))"
-        (EvalFailure ["outer", "inner"] "x"),
+        (evalFailed ["outer", "inner"] "x"),
       failsWith
         "a context is outside the lines its value's failure gathered"
         "builtins.addErrorContext \"c\" (derivation { name = \"x\"; system = \"s\"; builder = \"b\"; foo = { }; }).drvPath"
-        (EvalFailure ["c", "while evaluating attribute 'foo' of derivation 'x'"] "cannot coerce a set to a string: { }"),
+        (evalFailed ["c", "while evaluating attribute 'foo' of derivation 'x'"] "cannot coerce a set to a string: { }"),
       failsWith
         "a context is outside the line listToAttrs gives an element that is not a set"
         "builtins.addErrorContext \"c\" (builtins.listToAttrs [ 1 ])"
-        (EvalFailure ["c", "while evaluating an element of the list passed to builtins.listToAttrs"] "expected a set but found an integer: 1"),
+        (evalFailed ["c", "while evaluating an element of the list passed to builtins.listToAttrs"] "expected a set but found an integer: 1"),
       failsWith
         "a message coerces as a set with __toString"
         "builtins.addErrorContext { __toString = _: \"set-ctx\"; } (throw \"x\")"
-        (EvalFailure ["set-ctx"] "x"),
+        (evalFailed ["set-ctx"] "x"),
       failsWith
         "a message that throws leaves the failure, with a line naming the message's own"
         "builtins.addErrorContext (throw \"a\") (throw \"b\")"
-        (EvalFailure ["while evaluating the error message passed to builtins.addErrorContext, another error occurred: a"] "b"),
+        (evalFailed ["while evaluating the error message passed to builtins.addErrorContext, another error occurred: a"] "b"),
       failsWith
         "a message that does not coerce leaves the failure, with a line naming the message's own"
         "builtins.addErrorContext 1 (throw \"b\")"
-        (EvalFailure ["while evaluating the error message passed to builtins.addErrorContext, another error occurred: cannot coerce an integer to a string: 1"] "b"),
+        (evalFailed ["while evaluating the error message passed to builtins.addErrorContext, another error occurred: cannot coerce an integer to a string: 1"] "b"),
       runTestIO "a message that does not coerce leaves a throw catchable" tmpBase "(builtins.tryEval (builtins.addErrorContext 1 (throw \"x\"))).success" (VBool False),
       reports "an empty message adds no line of its own" "builtins.addErrorContext \"\" (throw \"x\")" "error:\n       error: x",
       runTestIO "a throw inside it stays catchable" tmpBase "(builtins.tryEval (builtins.addErrorContext \"c\" (throw \"x\"))).success" (VBool False),
       runTestM "an abort inside it gains the line and escapes tryEval" $
         failure "builtins.tryEval (builtins.addErrorContext \"c\" (builtins.abort \"x\"))" (assertEqual "abort-trace" ["c"] . failureTrace),
+      -- Upstream's catch adds a trace to the error it rethrows, the status
+      -- the error carries among what it keeps, and tryEval's catch passes
+      -- over it.
+      runTestM "a failure with a status of its own keeps it under the lines of context it gathers, and tryEval does not catch it" $ do
+        storeDir <- evalNixIOStoreDir
+        st <- testEvalState storeDir tmpBase
+        let statusFailure = throwEvalErrorWithStatus 100 "the build failed"
+        traced <- runEvalIOTraced st (addErrorTrace "outer" (addErrorTrace "inner" statusFailure))
+        tried <- runEvalIOTraced st (catchEvalError (addErrorTrace "outer" statusFailure))
+        plain <- runEvalIOTraced st (addErrorTrace "outer" (throwEvalError "plain"))
+        pure $
+          assertEqual
+            "failures"
+            (Left (EvalFailure ["outer", "inner"] "the build failed" 100), Left (EvalFailure ["outer"] "the build failed" 100), Left (evalFailed ["outer"] "plain"))
+            (void traced, void tried, void plain),
       failsWith
         "a message that does not coerce leaves an abort escaping tryEval, with a line naming the message's own"
         "builtins.tryEval (builtins.addErrorContext 1 (builtins.abort \"x\"))"
-        (EvalFailure ["while evaluating the error message passed to builtins.addErrorContext, another error occurred: cannot coerce an integer to a string: 1"] "evaluation aborted with the following error message: 'x'")
+        (evalFailed ["while evaluating the error message passed to builtins.addErrorContext, another error occurred: cannot coerce an integer to a string: 1"] "evaluation aborted with the following error message: 'x'")
     ]
 
 -- | The lines of context a failure gathers in listToAttrs, upstream's from
@@ -5156,13 +5172,13 @@ testListToAttrsTraceIO = do
       nameLine = "while evaluating the `name` attribute of an element of the list passed to builtins.listToAttrs"
       pairLine = "in a {name=...; value=...;} pair"
   sequence
-    [ listToAttrsFailure "an argument that is not a list" "1" (EvalFailure ["while evaluating the argument passed to builtins.listToAttrs"] "expected a list but found an integer: 1"),
-      listToAttrsFailure "an element that is not a set" "[ 1 ]" (EvalFailure [elementLine] "expected a set but found an integer: 1"),
-      listToAttrsFailure "an element that fails to evaluate" "[ (throw \"e\") ]" (EvalFailure [] "e"),
-      listToAttrsFailure "an element without a name" "[ { value = 1; } ]" (EvalFailure [pairLine] "attribute 'name' missing"),
-      listToAttrsFailure "a name that is not a string" "[ { name = 1; value = 1; } ]" (EvalFailure [nameLine] "expected a string but found an integer: 1"),
-      listToAttrsFailure "a name that fails to evaluate" "[ { name = throw \"n\"; value = 1; } ]" (EvalFailure [nameLine] "n"),
-      listToAttrsFailure "a first element of a name without a value" "[ { name = \"a\"; } ]" (EvalFailure [pairLine] "attribute 'value' missing")
+    [ listToAttrsFailure "an argument that is not a list" "1" (evalFailed ["while evaluating the argument passed to builtins.listToAttrs"] "expected a list but found an integer: 1"),
+      listToAttrsFailure "an element that is not a set" "[ 1 ]" (evalFailed [elementLine] "expected a set but found an integer: 1"),
+      listToAttrsFailure "an element that fails to evaluate" "[ (throw \"e\") ]" (evalFailed [] "e"),
+      listToAttrsFailure "an element without a name" "[ { value = 1; } ]" (evalFailed [pairLine] "attribute 'name' missing"),
+      listToAttrsFailure "a name that is not a string" "[ { name = 1; value = 1; } ]" (evalFailed [nameLine] "expected a string but found an integer: 1"),
+      listToAttrsFailure "a name that fails to evaluate" "[ { name = throw \"n\"; value = 1; } ]" (evalFailed [nameLine] "n"),
+      listToAttrsFailure "a first element of a name without a value" "[ { name = \"a\"; } ]" (evalFailed [pairLine] "attribute 'value' missing")
     ]
 
 -- | A builtin that reads a required attribute through upstream's
@@ -5181,13 +5197,13 @@ testMissingAttrTraceIO = do
           Right val -> Fail ("expected a failure, got " <> T.pack (show val))
       closureLine = "in the attrset passed as argument to builtins.genericClosure"
   sequence
-    [ fails "genericClosure without a start set" "builtins.genericClosure { operator = x: [ ]; }" (EvalFailure [closureLine] "attribute 'startSet' missing"),
-      fails "genericClosure without an operator" "builtins.genericClosure { startSet = [ { key = 1; } ]; }" (EvalFailure [closureLine] "attribute 'operator' missing"),
+    [ fails "genericClosure without a start set" "builtins.genericClosure { operator = x: [ ]; }" (EvalFailure [closureLine] "attribute 'startSet' missing" ordinaryFailureStatus),
+      fails "genericClosure without an operator" "builtins.genericClosure { startSet = [ { key = 1; } ]; }" (EvalFailure [closureLine] "attribute 'operator' missing" ordinaryFailureStatus),
       runTestIO "genericClosure of an empty start set needs no operator" tmpBase "builtins.genericClosure { startSet = [ ]; } == [ ]" (VBool True),
-      fails "a genericClosure element without a key" "builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: [ { a = 1; } ]; }" (EvalFailure ["in genericClosure element { a = 1; }"] "attribute 'key' missing"),
-      fails "a genericClosure element that is not a set" "builtins.genericClosure { startSet = [ 1 ]; operator = x: [ ]; }" (EvalFailure ["in genericClosure element 1"] "expected a set but found an integer: 1"),
-      fails "derivationStrict without a name" "derivationStrict { }" (EvalFailure ["in the attrset passed as argument to builtins.derivationStrict"] "attribute 'name' missing"),
-      fails "a search path entry without a path" "builtins.findFile [ { prefix = \"x\"; } ] \"x\"" (EvalFailure ["in an element of the __nixPath"] "attribute 'path' missing")
+      fails "a genericClosure element without a key" "builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: [ { a = 1; } ]; }" (EvalFailure ["in genericClosure element { a = 1; }"] "attribute 'key' missing" ordinaryFailureStatus),
+      fails "a genericClosure element that is not a set" "builtins.genericClosure { startSet = [ 1 ]; operator = x: [ ]; }" (EvalFailure ["in genericClosure element 1"] "expected a set but found an integer: 1" ordinaryFailureStatus),
+      fails "derivationStrict without a name" "derivationStrict { }" (EvalFailure ["in the attrset passed as argument to builtins.derivationStrict"] "attribute 'name' missing" ordinaryFailureStatus),
+      fails "a search path entry without a path" "builtins.findFile [ { prefix = \"x\"; } ] \"x\"" (EvalFailure ["in an element of the __nixPath"] "attribute 'path' missing" ordinaryFailureStatus)
     ]
 
 -- | Regression: a thunk whose force throws a catchable error (builtins.throw,
@@ -6870,12 +6886,12 @@ testBatchF = do
       -- Each string is read under upstream's line of context for it, and
       -- the attributes in symbol order, so a name the source holds first
       -- is read first.
-      failsInChild "fetchurl reads a URL argument under upstream's line" "builtins.fetchurl 1" (EvalFailure ["while evaluating the url we should fetch"] "expected a string but found an integer: 1"),
-      failsInChild "fetchTarball reads a set's url under upstream's line" "builtins.fetchTarball { url = throw \"t\"; }" (EvalFailure ["while evaluating the url we should fetch"] "t"),
-      failsInChild "a fetch's sha256 is read under upstream's line" "builtins.fetchurl { url = \"https://example.invalid/x\"; sha256 = 5; }" (EvalFailure ["while evaluating the sha256 of the content we should fetch"] "expected a string but found an integer: 5"),
-      failsInChild "a fetch's name is read under upstream's line, before the url" "builtins.fetchTarball { url = 1; name = 2; }" (EvalFailure ["while evaluating the name of the content we should fetch"] "expected a string but found an integer: 2"),
-      failsInChild "a fetch refuses a name the source holds before its url" "builtins.fetchurl { fetchOrderFirst = 1; url = 1; }" (EvalFailure [] "unsupported argument 'fetchOrderFirst' to 'fetchurl'"),
-      failsInChild "a fetch reads a url the source holds before a name it refuses" "builtins.fetchurl { url = 1; fetchOrderLater = 1; }" (EvalFailure ["while evaluating the url we should fetch"] "expected a string but found an integer: 1"),
+      failsInChild "fetchurl reads a URL argument under upstream's line" "builtins.fetchurl 1" (EvalFailure ["while evaluating the url we should fetch"] "expected a string but found an integer: 1" ordinaryFailureStatus),
+      failsInChild "fetchTarball reads a set's url under upstream's line" "builtins.fetchTarball { url = throw \"t\"; }" (EvalFailure ["while evaluating the url we should fetch"] "t" ordinaryFailureStatus),
+      failsInChild "a fetch's sha256 is read under upstream's line" "builtins.fetchurl { url = \"https://example.invalid/x\"; sha256 = 5; }" (EvalFailure ["while evaluating the sha256 of the content we should fetch"] "expected a string but found an integer: 5" ordinaryFailureStatus),
+      failsInChild "a fetch's name is read under upstream's line, before the url" "builtins.fetchTarball { url = 1; name = 2; }" (EvalFailure ["while evaluating the name of the content we should fetch"] "expected a string but found an integer: 2" ordinaryFailureStatus),
+      failsInChild "a fetch refuses a name the source holds before its url" "builtins.fetchurl { fetchOrderFirst = 1; url = 1; }" (EvalFailure [] "unsupported argument 'fetchOrderFirst' to 'fetchurl'" ordinaryFailureStatus),
+      failsInChild "a fetch reads a url the source holds before a name it refuses" "builtins.fetchurl { url = 1; fetchOrderLater = 1; }" (EvalFailure ["while evaluating the url we should fetch"] "expected a string but found an integer: 1" ordinaryFailureStatus),
       runTest "fetchGit pure error" $
         assertEvalFail "fetchGit-pure" "builtins.fetchGit \"http://example.com\"",
       runTest "fetchGit type error" $
@@ -6918,7 +6934,7 @@ testBatchF = do
       runTest "fetchGit reads a URL argument as a set's url" $
         assertEvalError "fetchGit-string-scheme" "builtins.fetchGit \"./repo\"" "'./repo' doesn't have a scheme"
           `andThen` assertEvalError "fetchGit-string-invalid" "builtins.fetchGit \"https://example.invalid/a b\"" "'https://example.invalid/a b' is not a valid URL: leftover",
-      failsInChild "fetchGit reads a URL argument under upstream's line" "builtins.fetchGit 1" (EvalFailure ["while evaluating the first argument passed to 'fetchGit'"] "cannot coerce an integer to a string: 1"),
+      failsInChild "fetchGit reads a URL argument under upstream's line" "builtins.fetchGit 1" (EvalFailure ["while evaluating the first argument passed to 'fetchGit'"] "cannot coerce an integer to a string: 1" ordinaryFailureStatus),
       -- An input that says it is final is refused, named by its URL
       -- (fetchTree.cc), and a __final that is not a Boolean as the
       -- input's attributes refuse one.
@@ -7977,7 +7993,7 @@ testEvalFidelity = do
         assertEvalFail "tryeval-abort" "(builtins.tryEval (builtins.abort \"x\")).success",
       -- getAttr, toJSON and a regex refuse in upstream's words
       -- (primops.cc, value-to-json.cc).
-      failsInChild "getAttr of a missing attribute is refused under upstream's line" "builtins.getAttr \"x\" { }" (EvalFailure ["in the attribute set under consideration"] "attribute 'x' missing"),
+      failsInChild "getAttr of a missing attribute is refused under upstream's line" "builtins.getAttr \"x\" { }" (evalFailed ["in the attribute set under consideration"] "attribute 'x' missing"),
       runTest "getAttr names a missing attribute as a symbol prints" $
         assertEvalError "getAttr-quoted" "builtins.getAttr \"a b\" { }" "attribute '\"a b\"' missing"
           `andThen` assertEvalError "getAttr-empty" "builtins.getAttr \"\" { }" "attribute '\"\"' missing",
@@ -8557,7 +8573,7 @@ testFetchGitPins = do
           let md5 = T.replicate 16 "ab"
           outcome <- evalNixIOTraced "." ("builtins.fetchGit { url = \"" <> urlText <> "\"; rev = \"md5:" <> md5 <> "\"; }")
           pure $ case outcome of
-            Left failure -> assertEqual "traced" (EvalFailure ["while fetching the input 'git+" <> fileUrl <> "?exportIgnore=1&rev=" <> md5 <> "'"] ("Hash 'md5:" <> md5 <> "' is not supported by Git. Supported types are sha1 and sha256.")) failure
+            Left failure -> assertEqual "traced" (EvalFailure ["while fetching the input 'git+" <> fileUrl <> "?exportIgnore=1&rev=" <> md5 <> "'"] ("Hash 'md5:" <> md5 <> "' is not supported by Git. Supported types are sha1 and sha256.") ordinaryFailureStatus) failure
             Right val -> Fail ("expected a refusal, got " <> T.pack (show val)),
         -- The pin is held to the tree once it is fetched, and a mismatch
         -- names the input as upstream names it (checkLocks in fetchers.cc
@@ -8579,7 +8595,7 @@ testFetchGitPins = do
         runTestM "fetchGit reads the NAR hash under the line naming the input, before the name" $ do
           outcome <- evalNixIOTraced "." ("builtins.fetchGit { url = \"" <> urlText <> "\"; narHash = \"parity\"; name = 1; }")
           pure $ case outcome of
-            Left failure -> assertEqual "traced" (EvalFailure ["while fetching the input 'git+" <> fileUrl <> "?exportIgnore=1'"] "hash 'parity' is not SRI") failure
+            Left failure -> assertEqual "traced" (EvalFailure ["while fetching the input 'git+" <> fileUrl <> "?exportIgnore=1'"] "hash 'parity' is not SRI" ordinaryFailureStatus) failure
             Right val -> Fail ("expected a refusal, got " <> T.pack (show val)),
         -- What fails as the tree is fetched does so under the same line.
         runTestM "a fetch that fails does so under the line naming the input" $ do
@@ -8994,7 +9010,7 @@ readOnlyOver ops = ReadOnlySession (soQueries ops) ops
 -- context included.
 evalTracedIn :: EvalState -> FilePath -> Text -> IO (Either EvalFailure NixValue)
 evalTracedIn st baseDir source = case parseNix baseDir testOrigin (TE.encodeUtf8 source) of
-  Left err -> pure (Left (EvalFailure [] (T.pack (show err))))
+  Left err -> pure (Left (evalFailed [] (T.pack (show err))))
   Right parsed -> runEvalIOTraced st (evalParsed (pure (evalBaseEnv st)) parsed)
 
 -- | The planning of a context's realisation, which a session's store
@@ -9376,8 +9392,32 @@ testRealiseContextIO = do
             (ops, _) <- fakeRealiseStore (const False) (Just (BuildStop reason 1))
             answer <- evalWith (ReadWriteSession ops) ("builtins.pathExists " <> outOfTwo)
             pure $ case answer of
-              Left failure | failureMessage failure == reason -> Pass
+              Left failure | failureMessage failure == reason, failureStatus failure == 1 -> Pass
               other -> Fail ("expected the build's failure, got: " <> T.pack (show other)),
+          -- Upstream's build throws its failure with the status of the
+          -- build, and nothing between the build and the command's exit
+          -- catches it but an assertion's catch, which catches only a failed
+          -- assertion.
+          runTestM "a failed build ends the evaluation with the status it reports, under the lines of context it gathers, and builtins.tryEval does not catch it" $ do
+            let reason = "Cannot build 'two.drv'.\nReason: builder failed with exit code 3."
+                findFile = "let d = " <> twoOutputs <> "; in builtins.findFile [ { prefix = \"x\"; path = \"${d}\"; } ] \"x\""
+                sources :: [(Text, Text)]
+                sources =
+                  [ ("pathExists", "builtins.pathExists " <> outOfTwo),
+                    ("tryEval", "builtins.tryEval (builtins.pathExists " <> outOfTwo <> ")"),
+                    ("findFile", findFile)
+                  ]
+                reported answer = case answer of
+                  Left failure -> Just (failureStatus failure, failureMessage failure, any ("while realising the context of path '" `T.isPrefixOf`) (failureTrace failure))
+                  Right _ -> Nothing
+            answers <- forM sources $ \(label, source) -> do
+              (ops, _) <- fakeRealiseStore (const False) (Just (BuilderFailed PermanentFault reason (ExitedWith 1)))
+              (,) label . reported <$> evalWith (ReadWriteSession ops) source
+            pure $
+              assertEqual
+                "statuses"
+                [("pathExists", Just (100, reason, True)), ("tryEval", Just (100, reason, True)), ("findFile", Just (100, reason, False))]
+                answers,
           runTestM "builtins.findFile names the entry and the path's base name when the entry's context names a path that is not valid" $
             failsWith
               ( \message ->
@@ -10659,10 +10699,15 @@ failsInChild label source expected = runTestM label $ do
   (_, out, _) <- Proc.readCreateProcessWithExitCode (Proc.proc self [failureChildFlag, T.unpack source]) ""
   pure (assertEqual label [show expected] (lines out))
 
+-- | A failure with these lines of context and this message, which exits
+-- with the status of a failure that is not a build's.
+evalFailed :: [Text] -> Text -> EvalFailure
+evalFailed trace message = EvalFailure trace message ordinaryFailureStatus
+
 -- | The failure of a call to a set pattern, with the line of context
 -- upstream adds for the call (@callFunction@ in eval.cc).
 callFailure :: Text -> Text -> EvalFailure
-callFailure function what = EvalFailure ["from call site"] ("function '" <> function <> "' called " <> what)
+callFailure function what = evalFailed ["from call site"] ("function '" <> function <> "' called " <> what)
 
 -- | The symbol table once a session has started: the names upstream 2.36.0
 -- interns as it starts with its default settings, each once, in the
@@ -11040,8 +11085,8 @@ testCallErrorsIO = do
   sequence
     [ fails "an argument missing beside an unexpected one is named first" "({ a }: a) { b = 1; }" (missing "anonymous lambda" "a"),
       fails "a missing argument names the function" "({ a }: a) { }" (missing "anonymous lambda" "a"),
-      fails "a select names the name its set lacks" "{ a = 1; }.b" (EvalFailure [] "attribute 'b' missing"),
-      fails "abort words the message it was given" "abort \"boom\"" (EvalFailure [] "evaluation aborted with the following error message: 'boom'"),
+      fails "a select names the name its set lacks" "{ a = 1; }.b" (evalFailed [] "attribute 'b' missing"),
+      fails "abort words the message it was given" "abort \"boom\"" (evalFailed [] "evaluation aborted with the following error message: 'boom'"),
       runTestM "a call's failure is reported after its line of context" $ do
         result <- evalNixIOTraced tmpBase "({ a }: a) { }"
         pure $ case result of
@@ -11062,10 +11107,10 @@ testCallErrorsIO = do
       fails
         "an argument that is not a set"
         "({ a }: a) 1"
-        (EvalFailure ["from call site", "while evaluating the value passed for the lambda argument"] "expected a set but found an integer: 1"),
-      fails "a select into a value that is not a set" "let v = 1; in v.a" (EvalFailure ["while selecting an attribute"] "expected a set but found an integer: 1"),
-      fails "a select names the name a set deeper in its path lacks" "{ a = { b = 1; }; }.a.c" (EvalFailure [] "attribute 'c' missing"),
-      fails "a select reads a name before forcing the value it selects from" "{ a = throw \"x\"; }.a.${throw \"y\"}" (EvalFailure [] "y"),
+        (evalFailed ["from call site", "while evaluating the value passed for the lambda argument"] "expected a set but found an integer: 1"),
+      fails "a select into a value that is not a set" "let v = 1; in v.a" (evalFailed ["while selecting an attribute"] "expected a set but found an integer: 1"),
+      fails "a select names the name a set deeper in its path lacks" "{ a = { b = 1; }; }.a.c" (evalFailed [] "attribute 'c' missing"),
+      fails "a select reads a name before forcing the value it selects from" "{ a = throw \"x\"; }.a.${throw \"y\"}" (evalFailed [] "y"),
       fails "a function is named by its binding as written" "{ \"a b\" = { a }: a; }.\"a b\" { }" (missing "a b" "a"),
       fails "a function bound to the empty name is named by it" "{ \"\" = { a }: a; }.\"\" { }" (missing "" "a"),
       fails "a missing argument prints bare" "({ a'-b }: 1) { }" (missing "anonymous lambda" "a'-b"),
@@ -11079,10 +11124,10 @@ testCallErrorsIO = do
         "an unexpected argument prints with its quote and interpolation escaped"
         "({ }: null) { \"a\\\"b\\${c\\n\" = 1; }"
         (unexpected "\"a\\\"b\\${c\\n\""),
-      fails "a select names a missing attribute that is not an identifier as a string" "{ a = 1; }.\"b c\"" (EvalFailure [] "attribute '\"b c\"' missing"),
-      fails "a select names a missing keyword attribute as a string" "{ a = 1; }.\"if\"" (EvalFailure [] "attribute '\"if\"' missing"),
-      fails "a select names the missing empty attribute as a string" "{ a = 1; }.\"\"" (EvalFailure [] "attribute '\"\"' missing"),
-      fails "a select names a missing dynamic attribute as a string" "{ a = 1; }.${\"1x\"}" (EvalFailure [] "attribute '\"1x\"' missing"),
+      fails "a select names a missing attribute that is not an identifier as a string" "{ a = 1; }.\"b c\"" (evalFailed [] "attribute '\"b c\"' missing"),
+      fails "a select names a missing keyword attribute as a string" "{ a = 1; }.\"if\"" (evalFailed [] "attribute '\"if\"' missing"),
+      fails "a select names the missing empty attribute as a string" "{ a = 1; }.\"\"" (evalFailed [] "attribute '\"\"' missing"),
+      fails "a select names a missing dynamic attribute as a string" "{ a = 1; }.${\"1x\"}" (evalFailed [] "attribute '\"1x\"' missing"),
       runTestIO "a select into a value that is not a set takes its default" tmpBase "{ a = 1; }.a.b or 2" (VInt 2),
       runTestM "a set pattern's call fails at the first missing argument, else at the first unexpected one, in symbol order" . quickCheckPasses $
         QC.forAll genCall $ \(formals, ellipsis, args) -> QC.ioProperty $ do
@@ -11328,6 +11373,7 @@ instance MonadCData StubStoreEval where
 
 instance MonadEval StubStoreEval where
   throwEvalError msg = stubFailure (StubOther msg)
+  throwEvalErrorWithStatus _ = throwEvalError
   throwCatchableError msg = stubFailure (StubThrow msg)
   abortEvaluation msg = stubFailure (StubOther msg)
   catchEvalError (StubStoreEval action) = StubStoreEval (fmap caught . action)

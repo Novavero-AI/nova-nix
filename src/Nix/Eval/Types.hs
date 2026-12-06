@@ -1450,6 +1450,13 @@ class (MonadCData m) => MonadEval m where
   -- ThrownError\/AssertionError there, and every other EvalError escapes.
   throwEvalError :: Text -> m a
 
+  -- | Raise an error as 'throwEvalError' does, which @builtins.tryEval@
+  -- does not catch, that ends the command with this exit status in place
+  -- of 1: the status of a build the evaluation started and that failed.
+  -- An evaluator with no store builds nothing, so it raises an error as
+  -- 'throwEvalError' does.
+  throwEvalErrorWithStatus :: Int -> Text -> m a
+
   -- | Raise a catchable error - @builtins.throw@, a failed @assert@, and a
   -- search path lookup that matches no entry.  These are the only errors
   -- 'catchEvalError' (tryEval) recovers from.
@@ -1879,6 +1886,7 @@ runPureEval action =
 
 instance MonadEval PureEval where
   throwEvalError = pureFailure . PError
+  throwEvalErrorWithStatus _ = throwEvalError
   throwCatchableError = pureFailure . PThrow
   abortEvaluation = pureFailure . PAbort
 

@@ -210,8 +210,12 @@ data ContextRefusal
   | -- | This output of this derivation is the first the context names,
     -- and @allow-import-from-derivation@ is off.
     ImportFromDerivationOff !StorePath !Text
-  | -- | Adding or realising failed, with the message the failure reports.
+  | -- | Adding what evaluation made, or reading the closures of the
+    -- outputs, failed, with the message the failure reports.
     RealisationFailed !Text
+  | -- | A build the realisation asked for failed, with the message it
+    -- reports and the status the command exits with.
+    RealisationBuildFailed !Text !Int
   deriving (Eq, Show)
 
 -- | A refusal as upstream words it.  A path is named under the logical
@@ -223,6 +227,7 @@ contextRefusalMessage = \case
   PathNotValid path -> "path '" <> storePathToText defaultStoreDir path <> "' is not valid"
   ImportFromDerivationOff drv output -> "cannot build '" <> builtText drv output <> "' during evaluation because the option 'allow-import-from-derivation' is disabled"
   RealisationFailed message -> message
+  RealisationBuildFailed message _ -> message
 
 -- | The warning @trace-import-from-derivation@ gives, naming the first
 -- output a context names (@EvalState::realiseContext@ in primops.cc at
