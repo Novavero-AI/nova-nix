@@ -26,7 +26,7 @@ import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.ExperimentalFeature (addFeatures, featureEnabled, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputToUrlString, isLegalRefName)
-import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), ParsedUrl (..), fetchGitUrl, fixGitUrl, gitUrlPath, parseUrl, pathToUrlPath, percentEncode, renderUrl, runChecked, urlPathToPath)
+import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), ParsedUrl (..), fetchGitUrl, fixGitUrl, gitUrlPath, parseUrl, pathToUrlPath, percentDecode, percentEncode, renderUrl, runChecked, urlPathToPath)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
 import Nix.Flake.Registry (RegistryEntry (..), RegistrySource (..), globalRegistrySource, lookupInRegistries, readRegistry, showInput)
 import Nix.HostPath (hostPathFromBytes)
@@ -56,6 +56,7 @@ testFetchUrls :: IO [Bool]
 testFetchUrls = do
   putStrLn "fetch/urls"
   roundTrip <- property (QC.forAll genUrl (\url -> fst (runChecked (parseUrl Strict (renderUrl url))) == Right url))
+  percentRoundTrip <- property (QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) (\bytes -> fst (runChecked (percentDecode (percentEncode "" bytes))) == Right bytes))
   sequence
     [ runTest "a rendered URL parses back to itself" roundTrip,
       runTest "a URL's parts decode" $
@@ -85,6 +86,9 @@ testFetchUrls = do
           (let (result, warnings) = runChecked (parseUrl Strict "x:y?a&b=1&b=2") in (urlQuery <$> result, warnings)),
       runTest "encoding keeps the unreserved characters and those asked" $
         assertEqual "encoded" "a-._~%2B%2F:@%25" (percentEncode ":@" "a-._~+/:@%"),
+      runTest "decoding reads a hex digit in either case" $
+        assertEqual "decoded" (Right "++~") (fst (runChecked (percentDecode "%2b%2B%7e"))),
+      runTest "decoding inverts encoding for every byte string" percentRoundTrip,
       runTest "an SCP-style Git URL becomes an SSH URL with an absolute path, and warns" $
         let (result, warnings) = runChecked (fixGitUrl PosixPaths "git@github.com:NixOS/nix")
          in assertEqual "url" (Right "ssh://git@github.com/NixOS/nix") (renderUrl <$> result)
