@@ -67,7 +67,7 @@ module Nix.Hash
     digestByLength,
     sriDigest,
 
-    -- * Store path construction (Nix @makeStorePath@ family)
+    -- * Store path construction
     makeStorePath,
     makeTextPath,
     FileIngestionMethod (..),
@@ -114,9 +114,9 @@ sha256Hex bs =
    in T.pack (concatMap byteToHex bytes)
 
 -- | Compress a SHA-256 digest to 20 bytes via XOR-folding and Nix base-32
--- encode.  Matches C++ Nix @compressHash@: bytes beyond the target length
--- are XOR'd back onto the prefix, preserving information from the full
--- digest rather than simply truncating.
+-- encode.  Bytes beyond the target length are XOR'd back onto the prefix
+-- ('compressHash'), preserving information from the full digest rather than
+-- simply truncating.
 truncatedBase32 :: BS.ByteString -> Text
 truncatedBase32 bs =
   let digest = CH.hash bs :: CH.Digest CH.SHA256
@@ -124,16 +124,15 @@ truncatedBase32 bs =
 
 -- | Nix's output placeholder for @builtins.placeholder@: @\/@ followed by the
 -- full SHA-256 of @"nix-output:" <> name@ in Nix base-32 (no truncation, no
--- store-dir prefix).  Matches C++ Nix @hashPlaceholder@.
+-- store-dir prefix).
 hashPlaceholder :: Text -> Text
 hashPlaceholder name =
   "/" <> Nix32.encode (sha256Digest (encodeUtf8 ("nix-output:" <> name)))
 
--- | XOR-fold a hash to @targetLen@ bytes, matching C++ Nix @compressHash@
--- (hash.cc): byte @i@ is XOR'd into position @i mod targetLen@, which is
--- the hash's @targetLen@-byte chunks XOR'd together, a short last chunk
--- into the prefix.  Empty for a length below one, which leaves no
--- position to fold into.
+-- | XOR-fold a hash to @targetLen@ bytes: byte @i@ is XOR'd into position
+-- @i mod targetLen@, which is the hash's @targetLen@-byte chunks XOR'd
+-- together, a short last chunk into the prefix.  Empty for a length below
+-- one, which leaves no position to fold into.
 compressHash :: Int -> BS.ByteString -> BS.ByteString
 compressHash targetLen digest
   | targetLen < 1 = BS.empty
@@ -151,12 +150,13 @@ byteToHex w = replicate (2 - length digits) '0' ++ digits
     digits = showHex w ""
 
 -- ---------------------------------------------------------------------------
--- Store path construction - the Nix @makeStorePath@ family
+-- Store path construction
 --
--- These mirror C++ Nix exactly so nova-nix's computed store paths byte-match
--- @nix-instantiate@.  All hashing is done against the canonical @\/nix\/store@
--- directory ('defaultStoreDir') so paths are host-independent: the same
--- derivation hashes identically on Windows, Linux, and macOS.
+-- These build each path as upstream Nix does, so that nova-nix's computed
+-- store paths are byte for byte the ones upstream computes.  All hashing is
+-- done against the canonical @\/nix\/store@ directory ('defaultStoreDir') so
+-- paths are host-independent: the same derivation hashes identically on
+-- Windows, Linux, and macOS.
 -- ---------------------------------------------------------------------------
 
 -- | Length in bytes a store-path hash is compressed to (160 bits down to 32 base-32
@@ -564,28 +564,26 @@ makeTextPath name contentsDigest refs =
       typ = "text" <> T.concat [":" <> storePathToText defaultStoreDir r | r <- sortedRefs]
    in makeStorePath defaultStoreDir typ contentsDigest name
 
--- | How a fixed output's contents are hashed: upstream's
--- @FileIngestionMethod@ (file-content-address.hh) without the git method its
--- @git-hashing@ experimental feature adds.
+-- | How a fixed output's contents are hashed: as the bytes of a single file
+-- or as the NAR serialisation of a tree.  Hashing by Git, which needs an
+-- experimental feature, is not a method here.
 data FileIngestionMethod
-  = -- | The bytes of a single file (upstream's @Flat@).
+  = -- | The bytes of a single file.
     FlatIngestion
-  | -- | The NAR serialisation of a tree (upstream's @NixArchive@).
+  | -- | The NAR serialisation of a tree.
     NarIngestion
   deriving (Eq, Show)
 
 -- | What a method puts before the algorithm in a fixed output's hash
--- fields and path (upstream's @makeFileIngestionPrefix@,
--- content-address.cc): @r:@ for a NAR hash, and nothing for a flat one,
--- which predates the prefix.
+-- fields and path: @r:@ for a NAR hash, and nothing for a flat one, which
+-- predates the prefix.
 fileIngestionPrefix :: FileIngestionMethod -> Text
 fileIngestionPrefix FlatIngestion = ""
 fileIngestionPrefix NarIngestion = "r:"
 
 -- | Construct a fixed-output store path.  @foHashDigest@ is the raw bytes of
 -- the EXPECTED output hash (e.g. a tarball's SHA-256), taken under
--- @method@.  Mirrors C++ Nix @makeFixedOutputPath@ (store-api.cc at
--- 2.24.9, store-dir-config.cc from 2.34.9):
+-- @method@.  The path is made as follows:
 --
 -- * @sha256@ under 'NarIngestion' yields 'makeSourcePath' with no references
 -- * otherwise, @makeStorePath \"output:out\" sha256(\"fixed:out:\" prefix algo \":\" hex \":\") name@
@@ -602,12 +600,11 @@ makeFixedOutputPath name algo method foHashDigest
        in makeStorePath defaultStoreDir "output:out" innerDigest name
 
 -- | The path of a tree added by the SHA-256 of its NAR, @narDigest@, with
--- the store paths it references: upstream's @makeFixedOutputPath@ under
--- @NixArchive@ and SHA-256 (store-dir-config.cc from 2.34.9, store-api.cc at
--- 2.24.9), whose type is @source@ followed by each reference after a colon,
--- in path order, as @makeType@ beside it appends them.  Upstream's @makeType@
--- also marks a self-reference with @:self@, which no caller here makes.
--- 'Left' on an invalid name, as 'makeStorePath'.
+-- the store paths it references: the path 'makeFixedOutputPath' gives under
+-- 'NarIngestion' and SHA-256.  Its type is @source@ followed by each
+-- reference after a colon, in path order.  A reference to the path itself
+-- would add @:self@ to the type, which no caller here asks for.  'Left' on
+-- an invalid name, as 'makeStorePath'.
 makeSourcePath :: Text -> BS.ByteString -> Set.Set StorePath -> Either BadStorePath StorePath
 makeSourcePath name narDigest refs =
   makeStorePath defaultStoreDir typ narDigest name
@@ -615,11 +612,11 @@ makeSourcePath name narDigest refs =
     typ = "source" <> T.concat [":" <> storePathToText defaultStoreDir r | r <- Set.toAscList refs]
 
 -- | Construct an input-addressed output store path.  @moduloDigest@ is the raw
--- bytes of @hashDerivationModulo@ (masked).  Mirrors C++ Nix @makeOutputPath@:
--- the path name gets an @-<output>@ suffix for non-@out@ outputs.  The
--- composed name is what gets validated - a name and output each clean on
--- their own can still compose past the length limit, so the check belongs
--- here, after composition.  'Left' as 'makeStorePath'.
+-- bytes of the derivation's masked modulo hash.  The path name gets an
+-- @-<output>@ suffix for non-@out@ outputs.  The composed name is what gets
+-- validated - a name and output each clean on their own can still compose
+-- past the length limit, so the check belongs here, after composition.
+-- 'Left' as 'makeStorePath'.
 makeOutputPath :: Text -> BS.ByteString -> Text -> Either BadStorePath StorePath
 makeOutputPath outName moduloDigest drvName =
   let pathName = if outName == "out" then drvName else drvName <> "-" <> outName

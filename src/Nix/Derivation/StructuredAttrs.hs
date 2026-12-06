@@ -14,8 +14,7 @@
 -- attributes themselves: @.attrs.json@, the object as JSON, and
 -- @.attrs.sh@, the part of it bash can hold as @declare@ statements
 -- ('renderAttrsShell').  A derivation is built this way when its
--- environment holds the entry, the test upstream's @ParsedDerivation@
--- makes (@src\/libstore\/parsed-derivations.cc@ at 2.24.9).
+-- environment holds the entry, as upstream builds one.
 module Nix.Derivation.StructuredAttrs
   ( -- * The environment entry
     structuredAttrsKey,

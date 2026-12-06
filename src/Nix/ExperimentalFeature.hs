@@ -53,8 +53,8 @@ newtype ExperimentalFeature = ExperimentalFeature Text
 featureName :: ExperimentalFeature -> Text
 featureName (ExperimentalFeature name) = name
 
--- | The names of upstream's features (@xpFeatureDetails@ in
--- experimental-features.cc at 2.36.0).
+-- | The names of the experimental features nova-nix knows, which are the
+-- ones upstream defines.
 knownFeatureNames :: Set Text
 knownFeatureNames =
   Set.fromList
@@ -172,10 +172,9 @@ requireFeature feature set
   | featureEnabled feature set = Right ()
   | otherwise = Left (missingFeatureMessage (featureName feature) Nothing)
 
--- | Upstream's refusal of what needs the feature of the given name while it
--- is off, with the reason it was needed in parentheses when upstream gives
--- one (@MissingExperimentalFeature@ in experimental-features.cc at 2.36.0).
--- It takes the name, as 'featureName' spells it, so a caller that names a
+-- | The refusal of what needs the feature of the given name while it is
+-- off, in upstream's words, with the reason it was needed in parentheses
+-- when one is given.  It takes the name, as 'featureName' spells it, so a caller that names a
 -- feature it holds no t'ExperimentalFeature' for is refused in the same
 -- words.
 missingFeatureMessage :: Text -> Maybe Text -> Text

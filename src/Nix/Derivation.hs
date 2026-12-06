@@ -233,12 +233,10 @@ data Derivation = Derivation
   deriving (Eq, Show)
 
 -- | The output of a fixed-output derivation: its one output, @out@, with
--- the hash that fixes it, as upstream's derivation type has it
--- (@BasicDerivation::type@ in derivations.cc at 2.24.9, @derivation::type@
--- there at 2.36.0).  A floating content-addressed output names an algorithm
--- and no hash, and an impure one upstream's @impure@ marker; neither is
+-- the hash that fixes it.  A floating content-addressed output names an
+-- algorithm and no hash, and an impure one the @impure@ marker; neither is
 -- fixed.  Nor is a fixed output beside others or named otherwise, whose
--- derivation upstream refuses (the same function).
+-- derivation upstream refuses.
 fixedOutput :: Derivation -> Maybe DerivationOutput
 fixedOutput drv = case drvOutputs drv of
   [out]
@@ -326,12 +324,11 @@ atermOutputsWith maskOutputs outs =
 -- | Input-derivations serializer for the modulo substitution: keys are the
 -- modulo-hash hex strings.  Entries that share a key are merged, unioning
 -- their output-name sets, so the section carries one entry per distinct modulo
--- hash - mirroring upstream @hashDerivationModulo@'s @std::map<Hash, StringSet>@,
--- where two inputs that collapse to the same modulo hash (e.g. two fetches
+-- hash: two inputs that collapse to the same modulo hash (e.g. two fetches
 -- differing only in URL) become a single entry.  'Set.union' makes the merge
 -- order-independent; 'Map.toAscList' and 'Set.toAscList' fix the ascending
--- hex-key and output-name order (hex is lowercase, so this matches the bytewise
--- order of upstream's @std::map<std::string>@).
+-- hex-key and output-name order (hex is lowercase, so this is the bytewise
+-- order).
 atermInputDrvsSubst :: [(Text, [Text])] -> B.Builder
 atermInputDrvsSubst subs =
   let merged = Map.fromListWith Set.union [(key, Set.fromList outs) | (key, outs) <- subs]
@@ -339,7 +336,7 @@ atermInputDrvsSubst subs =
   where
     render (key, outs) = "(" <> atermUnquotedText key <> "," <> atermList (map atermUnquotedText (Set.toAscList outs)) <> ")"
 
--- | Sort and deduplicate output names (matches C++ @std::set<string>@).
+-- | Sort and deduplicate output names, in ascending order.
 sortNubText :: [Text] -> [Text]
 sortNubText = Set.toAscList . Set.fromList
 
@@ -456,10 +453,9 @@ atermSpecial c = c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t'
 -- ---------------------------------------------------------------------------
 
 -- | A derivation and the @.drv@ file it is written as: its ATerm, and the
--- text path that ATerm, its inputs and its name give it, as upstream's
--- @infoForDerivation@ makes them (derivations.cc).  The constructor is not
--- exported, so the bytes are always the derivation's rendering and the path
--- always theirs.
+-- text path that ATerm, its inputs and its name give it.  The constructor
+-- is not exported, so the bytes are always the derivation's rendering and
+-- the path always theirs.
 data DrvFile = DrvFile !Derivation !ByteString !StorePath
   deriving (Eq, Show)
 
@@ -513,22 +509,19 @@ inputAddressedModulo :: [(Text, [Text])] -> Derivation -> ByteString
 inputAddressedModulo inputHashes drv = sha256Digest (toATermForHash False (Just inputHashes) drv)
 
 -- | The @.drv@ file of a derivation named @name@ with every output
--- input-addressed.  Upstream makes one by deferring its outputs with their
--- variables empty, as @derivationStrict@ does (@derivationStrictInternal@
--- in primops.cc) and @nix develop@ does to a fixed or input-addressed
--- target (@getDerivationEnvironment@ in develop.cc), then filling the
--- outputs in (@fillInOutputPaths@ in derivations.cc) and writing the result
--- (@writeDerivation@, from @derivationStrictInternal@).
+-- input-addressed.  Its outputs are deferred with their variables empty, as
+-- the derivation primitive defers them and as @nix develop@ defers those of
+-- a fixed or input-addressed target, then filled in, and the result is
+-- written as a derivation.
 --
 -- @inputHashes@ pairs the modulo hash (hex) of each input derivation with
 -- the outputs taken from it, as 'toATermForHash' substitutes them.  Each
--- output keeps its name and gets the path @makeOutputPath@ gives for
--- upstream's masked @hashDerivationModulo@ in derivations.cc: the
--- hash of the rendering with every output's path, hash fields and variable
--- empty and the input hashes in place of the input derivations.  The
--- variable of each output's name then holds its path.  Whatever the
--- outputs and their variables held before counts for nothing, and the rest
--- of the derivation is kept.
+-- output keeps its name and gets the path @makeOutputPath@ gives for the
+-- masked modulo hash: the hash of the rendering with every output's path,
+-- hash fields and variable empty and the input hashes in place of the input
+-- derivations.  The variable of each output's name then holds its path.
+-- Whatever the outputs and their variables held before counts for nothing,
+-- and the rest of the derivation is kept.
 --
 -- 'Left' on a name the store-path rules refuse: an output's composed name
 -- first, in name order, then @name.drv@, as upstream refuses them.
