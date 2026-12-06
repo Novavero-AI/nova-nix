@@ -93,12 +93,12 @@ data Token
   | -- | A literal chunk of a string: the source's bytes, escapes resolved,
     -- and in a double-quoted string each line ending read as LF.
     TokStringLit !ByteString
-  | -- | Resolved escape text inside an indented string (@'''@, @''$@,
-    -- @''${@, @''\x@).  Kept apart from 'TokStringLit' because upstream's
-    -- lexer.l emits an escape without the hasIndentation mark: the
-    -- indentation scan skips it (it ends a line's leading whitespace
-    -- without being measured) while the strip runs over it as over any
-    -- literal.
+  | -- | Text inside an indented string that upstream's lexer.l emits
+    -- without the hasIndentation mark: a resolved escape (@'''@, @''$@,
+    -- @''\x@), or a @$@ or @'@ it reads as a token of its own.  Kept
+    -- apart from 'TokStringLit' because the indentation scan skips it (it
+    -- ends a line's leading whitespace without being measured) while the
+    -- strip runs over it as over any literal.
     TokStringEsc !ByteString
   | TokInterpOpen
   | TokInterpClose
@@ -445,20 +445,16 @@ lexIndStringMode st acc
       let input = lsInput st
        in case BC.uncons input of
             Just ('\'', rest1) | Just ('\'', rest2) <- BC.uncons rest1 ->
-              -- Check for escape sequences: ''', ''$, ''\x, ''${
+              -- Check for escape sequences: ''', ''$, ''\x
               case BC.uncons rest2 of
                 Just ('\'', _) ->
                   -- ''' escapes a literal '' (two quotes) - Nix's escape for the
                   -- indented-string terminator, not a single quote.
                   let escTok = Located (lsLine st) (lsCol st) (TokStringEsc "''")
                    in lexIndStringMode (consume 3 st) (escTok : acc)
-                Just ('$', rest3)
-                  | Just ('{', _) <- BC.uncons rest3 ->
-                      -- ''${ is a literal ${
-                      let escTok = Located (lsLine st) (lsCol st) (TokStringEsc "${")
-                       in lexIndStringMode (consume 4 st) (escTok : acc)
                 Just ('$', _) ->
-                  -- ''$ (without brace) is a literal $
+                  -- ''$ is a literal $, so ''${ is one and the brace
+                  -- after it, which begins the next literal.
                   let escTok = Located (lsLine st) (lsCol st) (TokStringEsc "$")
                    in lexIndStringMode (consume 3 st) (escTok : acc)
                 Just ('\\', rest3) ->
@@ -495,7 +491,16 @@ lexIndStringMode st acc
                               lsBraceStack = lsBraceDepth st : lsBraceStack st
                             }
                    in lexLoop newSt (tok : acc)
+              | Just ('\'', _) <- BC.uncons rest1 -> aloneAsToken "$"
+            Just ('\'', rest1) | Just ('$', _) <- BC.uncons rest1 -> aloneAsToken "'"
             _ -> lexIndStringLiteral st acc
+  where
+    -- A dollar before a quote and a quote before a dollar pair with
+    -- nothing in upstream's rule for a literal run (lexer.l), so each is
+    -- a token of its own there, without the hasIndentation mark.
+    aloneAsToken byte =
+      let tok = Located (lsLine st) (lsCol st) (TokStringEsc byte)
+       in lexIndStringMode (consume 1 st) (tok : acc)
 
 -- | Lex a literal segment inside a regular string.  A run of bytes the
 -- string grammar gives no meaning is taken whole, and the pieces are
@@ -571,6 +576,13 @@ escapedBytes other = BC.singleton other
 -- so the chunk is identical to the source bytes - scan runs, then slice
 -- once at the end.
 --
+-- The segment ends where upstream's rule for one ends (lexer.l): its run
+-- is of bytes that are neither a dollar nor a quote, of a dollar with the
+-- byte after it unless that is a brace or a quote, and of a quote with
+-- the byte after it unless that is a quote or a dollar.  How many tokens
+-- a string is shows where it is written as an attribute name
+-- ('Nix.Parser.Expr.parseStringAttr').
+--
 -- Raw CR\/CRLF is deliberately NOT normalized here: upstream's indented
 -- string chunks bypass unescapeStr (lexer.l), and stripIndentation treats
 -- CR as ordinary content, so only double-quoted strings normalize line
@@ -596,18 +608,19 @@ lexIndStringLiteral st0 acc = go st0
               -- interpolation (matches lexStringLiteral and Nix).
               | Just '$' <- safeHead rest -> go (consume 2 runSt)
               | Just '{' <- safeHead rest -> finishChunk runSt
+              | Just '\'' <- safeHead rest -> finishChunk runSt
               | otherwise -> go (consume 1 runSt)
             -- The quote, the run's one other end.
             Just (_, rest)
               | Just '\'' <- safeHead rest -> finishChunk runSt
+              | Just '$' <- safeHead rest -> finishChunk runSt
               | otherwise -> go (consume 1 runSt)
-    finishChunk st
-      | BS.null chunk = lexIndStringMode st acc
-      | otherwise =
-          let tok = Located (lsLine st0) (lsCol st0) (TokStringLit chunk)
-           in lexIndStringMode st (tok : acc)
-      where
-        chunk = BS.take (BS.length startInput - BS.length (lsInput st)) startInput
+    -- The mode reads what a run cannot begin with, so a run holds at
+    -- least the byte it was called on.
+    finishChunk st =
+      let chunk = BS.take (BS.length startInput - BS.length (lsInput st)) startInput
+          tok = Located (lsLine st0) (lsCol st0) (TokStringLit chunk)
+       in lexIndStringMode st (tok : acc)
 
 -- | The bytes that end a plain run in an indented string.
 endsIndStringRun :: Char -> Bool

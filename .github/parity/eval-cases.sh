@@ -327,6 +327,25 @@ echo "== which keys written as a string are names =="
   check "an interpolated plain string is in a rec set's scope" '(rec { ${"a"} = 1; b = a; }).b'
   check "a path through one merges with the name written bare" 'builtins.attrNames { ${"a"}.b = 1; a.c = 2; }.a'
 }
+# An indented string is a plain string when stripping its indentation
+# leaves no more than one piece of it, its text or an interpolation of a
+# plain string (stripIndentation in parser-state.hh); each token the lexer
+# makes of the string is a piece, and a dollar before a quote or a quote
+# before a dollar is a token of its own (lexer.l).  A key that stays
+# dynamic is refused where a let or an inherit takes a name alone.
+check "an indented string binds in a let" "let \${''a''} = 1; in a"
+check "an indented string is the name stripping its indentation leaves" "builtins.attrNames { \${''  a''}.b = 1; a.c = 2; }.a"
+check "an indented string of nothing is the empty name" "let \${''''} = 1; in { \${''''} = 3; }.\"\""
+check "an indented string of one escape is a name" "let \${''''\$''} = 1; in 2"
+check "an indented string interpolating a plain string alone is a name" "let \${''  \${\"a\"}''} = 1; in a"
+check "an indented string is inherited" "let a = 1; in { inherit \${''a''}; }.a"
+check "an indented string of a dollar and a quote that pair with other bytes is a name" "let \${''a\$\$'b''} = 1; in 2"
+unparsed "an indented string naming an attribute twice" "{ \${''a''} = 1; a = 2; }"
+unparsed "an indented string with an escape in its text is no name" "let \${''a''\$b''} = 1; in 1"
+unparsed "an indented string with a dollar before a quote is no name" "let \${''a\$'b''} = 1; in 1"
+unparsed "an indented string with a quote before a dollar is no name" "let \${''a'\$b''} = 1; in 1"
+unparsed "an indented string with text beside an interpolation is no name" "let \${''\${\"a\"}  ''} = 1; in 1"
+unparsed "an inherited indented string that is no name" "let a = 1; in { inherit \${''a\${\"\"}b''}; }"
 echo
 
 echo "== how an operator refuses an operand of the wrong type =="
