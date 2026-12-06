@@ -226,7 +226,7 @@ data SourceCopy = SourceCopy
 
 -- | Each copy's store path with the text of the tree it is restored
 -- from: the sources of the t'EvalObjects' a session hands its store.
-sourceCopies :: Map Text SourceCopy -> Map SP.StorePath Text
+sourceCopies :: Map (Text, Text) SourceCopy -> Map SP.StorePath Text
 sourceCopies copies = Map.fromList [(scStorePath copy, scSource copy) | copy <- Map.elems copies]
 
 -- | Shared state for IO evaluation: an evaluation session.
@@ -258,9 +258,10 @@ data EvalState = EvalState
     -- this after evaluation to write every input @.drv@ to the store before
     -- building.
     esDrvClosure :: !(IORef (Map Text BS.ByteString)),
-    -- | Each path value coerced so far, by its text, with its copy, so a
-    -- path literal used across many derivations is hashed only once.
-    esSourcePathCache :: !(IORef (Map Text SourceCopy)),
+    -- | Each path value coerced so far, by its text and the name its copy
+    -- is given, with the copy, so a path literal used across many
+    -- derivations is hashed only once.
+    esSourcePathCache :: !(IORef (Map (Text, Text) SourceCopy)),
     -- | The store paths of the copies in 'esSourcePathCache', to tell a
     -- path that is one of them without reading every copy.
     esSourceCopyPaths :: !(IORef (Set SP.StorePath)),
@@ -1136,19 +1137,20 @@ instance MonadEval EvalIO where
           Just (Right found) -> Right ((,) named . doPath <$> find ((== output) . doName) (drvOutputs found))
           Nothing -> Right Nothing
 
-  storeSourcePath rawPath = do
+  storeSourcePath given rawPath = do
     ref <- EvalIO (asks esSourcePathCache)
-    cached <- EvalIO (liftIO (Map.lookup rawPath <$> readIORef ref))
+    -- Upstream names the copy a coercion makes by the path's base name,
+    -- which for a path value, arriving canonicalized, is its last segment,
+    -- and names the copy of a command's target by the name it asks for.
+    let name = fromMaybe (canonBaseName rawPath) given
+    cached <- EvalIO (liftIO (Map.lookup (rawPath, name) <$> readIORef ref))
     case cached of
       Just hit -> pure (canonicalStorePathText (scStorePath hit))
       Nothing -> do
-        -- Upstream names the copy baseNameOf(canonicalized path); path
-        -- values arrive canonicalized, so the last segment is the name.
-        -- A root, which has none, is refused before its tree is read.
-        -- A name the store-path rules refuse is refused only once the tree
-        -- is hashed, as upstream's is: the refusal names the path the copy
-        -- would have had.
-        let name = canonBaseName rawPath
+        -- A root, which has no base name, is refused before its tree is
+        -- read.  A name the store-path rules refuse is refused only once
+        -- the tree is hashed, as upstream's is: the refusal names the path
+        -- the copy would have had.
         when (T.null name) $
           throwEvalError ("cannot copy '" <> rawPath <> "' to the store: the path has no base name")
         -- The path with the links among its ancestors followed and its
@@ -1188,7 +1190,7 @@ instance MonadEval EvalIO where
             -- The copy records the tree it was hashed from, so the build
             -- driver restores that tree rather than the path as written.
             do
-              EvalIO (liftIO (modifyIORef' ref (Map.insert rawPath (SourceCopy sp resolvedText))))
+              EvalIO (liftIO (modifyIORef' ref (Map.insert (rawPath, name) (SourceCopy sp resolvedText))))
               copyPaths <- EvalIO (asks esSourceCopyPaths)
               EvalIO (liftIO (modifyIORef' copyPaths (Set.insert sp)))
         -- The copy is readable afterwards, as upstream's copyPathToStore

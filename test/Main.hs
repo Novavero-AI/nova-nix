@@ -30,7 +30,7 @@ import Test.Eval (arenaCycleChild, arenaCycleChildFlag, failureChild, failureChi
 import Test.Exceptions (testInterruptsPropagate)
 import Test.Fetch (testExperimentalFeatures, testFetchUrls, testFlakeRefBuiltins, testFlakeRefs, testFlakeRegistry)
 import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
-import Test.GetDrvs (testGetDrvs, testGetDrvsIO)
+import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Key (testKeys)
 import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testShownExpr, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
@@ -318,6 +318,8 @@ runSuite = do
           testDerivationRefusals,
           testGetDrvs,
           testGetDrvsIO,
+          testDerivedTargets,
+          testDerivedTargetsIO,
           testDepGraph,
           testTrust,
           testTrustFetch,

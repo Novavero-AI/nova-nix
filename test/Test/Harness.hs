@@ -176,7 +176,7 @@ import Nix.Store (DeleteOutcome (..), Store (..), closeStore, deleteStorePathRaw
 import Nix.Store.EntryName (NameRules, hostNameRules)
 import Nix.Store.Inputs (InputClosure, newInputClosureWith)
 import Nix.Store.Metadata (storeModificationTime)
-import Nix.Store.Ops (EvalWrites (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
+import Nix.Store.Ops (Derivers (..), EvalWrites (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Substituter as Subst
@@ -530,7 +530,8 @@ eachOpening config =
     { soQueries =
         StoreQueries
           { sqValidPaths = \paths -> withLocalStore testLogger config (\ops -> sqValidPaths (soQueries ops) paths),
-            sqReferences = \path -> withLocalStore testLogger config (\ops -> sqReferences (soQueries ops) path)
+            sqReferences = \path -> withLocalStore testLogger config (\ops -> sqReferences (soQueries ops) path),
+            sqValidDerivers = \path -> withLocalStore testLogger config (\ops -> sqValidDerivers (soQueries ops) path)
           },
       soAddEvalObjects = \objects -> withLocalStore testLogger config (`soAddEvalObjects` objects),
       soAddSourceTree = \name refs entry -> withLocalStore testLogger config (\ops -> soAddSourceTree ops name refs entry),
@@ -1232,7 +1233,7 @@ evalAndBuild storeDir source = do
 unexpectedOps :: StoreOps IO
 unexpectedOps =
   StoreOps
-    { soQueries = StoreQueries {sqValidPaths = \_ -> pure Set.empty, sqReferences = \_ -> pure (Right Set.empty)},
+    { soQueries = StoreQueries {sqValidPaths = \_ -> pure Set.empty, sqReferences = \_ -> pure (Right Set.empty), sqValidDerivers = \_ -> pure (Right (Derivers Set.empty))},
       soAddEvalObjects = \_ -> pure (Left "an add no test asked for"),
       soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
       soBuild = \requests -> pure (Left (BuildStop ("a build no test asked for: " <> T.pack (show requests)) 1)),

@@ -2545,7 +2545,7 @@ sourcePathWithContext :: (MonadEval m) => Text -> m (Text, StringContext)
 sourcePathWithContext p = do
   when (".drv" `T.isSuffixOf` p) $
     throwEvalError "file names are not allowed to end in '.drv'"
-  spText <- storeSourcePath p
+  spText <- storeSourcePath Nothing p
   case parseStorePath defaultStoreDir spText of
     Just sp -> pure (spText, plainContext sp)
     Nothing -> pure (spText, mempty)

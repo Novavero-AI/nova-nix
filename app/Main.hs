@@ -1,5 +1,6 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | nova-nix CLI entry point: parse the argument vector, dispatch one
 -- command, map its outcome to an exit code.
@@ -12,7 +13,7 @@ module Main (main) where
 
 import Control.Applicative ((<|>))
 import Control.Exception (AsyncException (UserInterrupt), bracket, bracketOnError, displayException, finally, handle, handleJust, try)
-import Control.Monad (foldM_, mfilter, unless, void, when, (>=>))
+import Control.Monad (foldM_, forM_, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
@@ -70,8 +71,9 @@ import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), countSites, renderCensus, takeCensus, valueRoots)
 import Nix.Eval.CallDepth (topLevelCallDepth)
+import Nix.Eval.DerivedPath (DerivedTarget (..), singleDerivedTarget)
 import Nix.Eval.GetDrvs (PackageInfo, getDerivations, packageAttrs, queryDrvPath, queryOutputName, requireDrvPath)
-import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), ImportTarget (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sourceCopies, untracedFailure, withEvalSession)
+import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), ImportTarget (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sessionQueries, sourceCopies, untracedFailure, withEvalSession)
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (printAmbiguous)
 import Nix.Eval.SourcePos (stringOrigin)
@@ -97,7 +99,7 @@ import Nix.Signals (interruptOnTermination)
 import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
 import Nix.Store.Access (probeStoreWriting)
 import Nix.Store.DB (metaDirName)
-import Nix.Store.Ops (EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
+import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathToFilePath, storePathToText)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -717,40 +719,10 @@ forceDerivationAttrs val = case val of
       derivationAttrKeys
   _ -> pure ()
 
--- | What a build needs forced: the marker, the path whose closure the
--- build driver writes, and the output it prints and links.
+-- | What @eval --aterm@ forces of a derivation before it reads it: the
+-- marker, the path whose ATerm it prints, and the output name.
 derivationAttrKeys :: [T.Text]
 derivationAttrKeys = ["type", "drvPath", "outputName"]
-
--- | Evaluate a target command's target and select the attribute path, when
--- one is given, with the attributes 'derivationPath' reads forced, and
--- run an action in the session with the state the evaluation recorded
--- and the selected value.  A function is called with the command line's
--- arguments before each component of the path is selected from it, and
--- once the path has selected it, as @nix-build@ calls one.
--- The action reads what the command needs out of them: the session's end
--- frees the value.  A failure is reported and exits.  The value is one
--- derivation, which is what @profile add@ and @eval --aterm@ take; the
--- commands that take every derivation a set or a list holds use
--- 'evalTargetDerivations'.
-evalTarget :: NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> Target -> Maybe T.Text -> (EvalState -> NixValue -> IO a) -> IO a
-evalTarget config opts storeDir store dataDir target attrPath action =
-  withTarget config opts storeDir store dataDir RegionsCollect target $ \st autoArgs parsed -> do
-    let call = autoCallFunction autoArgs
-    selected <- evalOrExit st $ do
-      root <- evalParsed (pure (evalBaseEnv st)) parsed
-      chosen <- case attrPath of
-        Nothing -> pure (Right root)
-        Just path -> selectAttrPath call path root
-      -- Forced after selection, not before: forcing the root leaves the
-      -- selected value's own attributes unforced, and derivationPath
-      -- then reports a real derivation as not being one.
-      traverse (call >=> \val -> val <$ forceDerivationAttrs val) chosen
-    case selected of
-      Left selectionErr -> do
-        TIO.hPutStrLn stderr ("error: " <> selectionErr)
-        exitFailure
-      Right val -> action st val
 
 -- | Evaluate a target command's target, select the attribute path, when
 -- one is given, and run an action in the session with the state the
@@ -762,31 +734,92 @@ evalTarget config opts storeDir store dataDir target attrPath action =
 -- one ('getDerivations').  The action reads what the command needs out of
 -- them, as the session's end frees them.  A failure is reported and exits.
 evalTargetDerivations :: NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> Target -> Maybe T.Text -> (EvalState -> [PackageInfo] -> IO a) -> IO a
-evalTargetDerivations config opts storeDir store dataDir target attrPath action =
+evalTargetDerivations = evalTargetFound (const getDerivations)
+
+-- | What a target evaluates to that a command reading it as upstream's
+-- installables do takes ('evalTargetInstallable').
+data Installed
+  = -- | A path or a string of one store path or output ('singleDerivedTarget').
+    InstalledPath !DerivedTarget
+  | -- | The derivations the value holds ('getDerivations').
+    InstalledPackages ![PackageInfo]
+
+-- | 'evalTargetDerivations' for the commands that read a target as
+-- upstream's installables do: a value that is a path or a string names a
+-- store path or an output as it is ('singleDerivedTarget'), and any other
+-- is searched for derivations.
+evalTargetInstallable :: NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> Target -> Maybe T.Text -> (EvalState -> Installed -> IO a) -> IO a
+evalTargetInstallable = evalTargetFound installable
+  where
+    installable attrPath autoArgs value = singleDerivedTarget attrPath value >>= maybe (InstalledPackages <$> getDerivations autoArgs value) (pure . InstalledPath)
+
+-- | The evaluation 'evalTargetDerivations' and 'evalTargetInstallable'
+-- share: the target evaluated, the attribute path selected, and what the
+-- given function finds in the selected value, which the selection does not
+-- call when the path ends, as upstream's does not: the search calls it
+-- where it needs to.
+evalTargetFound :: (Maybe T.Text -> AutoArgs -> NixValue -> EvalIO r) -> NixConfig -> CliOpts -> StoreDir -> SessionStore -> FilePath -> Target -> Maybe T.Text -> (EvalState -> r -> IO a) -> IO a
+evalTargetFound findIn config opts storeDir store dataDir target attrPath action =
   withTarget config opts storeDir store dataDir RegionsCollect target $ \st autoArgs parsed -> do
     found <- evalOrExit st $ do
       root <- evalParsed (pure (evalBaseEnv st)) parsed
       chosen <- case attrPath of
         Nothing -> pure (Right root)
         Just path -> selectAttrPath (autoCallFunction autoArgs) path root
-      traverse (getDerivations autoArgs) chosen
+      traverse (findIn attrPath autoArgs) chosen
     case found of
       Left selectionErr -> do
         TIO.hPutStrLn stderr ("error: " <> selectionErr)
         exitFailure
-      Right packages -> action st packages
+      Right result -> action st result
 
 -- | The @.drv@ paths of the derivations found, as upstream's installables
 -- give them: each derivation's @drvPath@, which a derivation with none is
 -- refused for, after the outputs it installs are chosen, and the paths of
--- derivations found more than once counted once, in path order.  The target
--- is named as @-A@ names it, none for the target itself.
-installableDrvPaths :: EvalState -> Maybe T.Text -> [PackageInfo] -> IO (Set.Set StorePath)
-installableDrvPaths st attrPath packages = evalOrExit st (Set.fromList <$> traverse drvPathOf packages)
+-- derivations found more than once counted once, in path order.  An
+-- output of a derivation stands for its derivation, and a store path that
+-- is not a derivation's is read as 'derivationOfPath' says.  The target is
+-- named as @-A@ names it, none for the target itself.
+installableDrvPaths :: EvalState -> DeriverUse -> Maybe T.Text -> Installed -> IO (Set.Set StorePath)
+installableDrvPaths st deriverUse attrPath = \case
+  InstalledPackages packages -> Map.keysSet <$> packageOutputs st attrPath packages
+  InstalledPath (BuiltTarget drvSP _) -> pure (Set.singleton drvSP)
+  InstalledPath (OpaqueTarget path) -> Set.singleton <$> derivationOfPath deriverUse (fromMaybe "" attrPath) path
+
+-- | The outputs each derivation found installs, grouped by its @.drv@
+-- path, those of a derivation found more than once together, as upstream's
+-- installables group them.  A derivation with no @drvPath@ is refused.  The
+-- target is named as @-A@ names it, none for the target itself.
+packageOutputs :: EvalState -> Maybe T.Text -> [PackageInfo] -> IO (Map.Map StorePath (Set.Set T.Text))
+packageOutputs st attrPath packages = evalOrExit st (Map.fromListWith Set.union <$> traverse outputsOf packages)
   where
-    drvPathOf package = do
-      found <- queryDrvPath package >>= maybe (throwEvalError ("'" <> fromMaybe "" attrPath <> "' is not a derivation")) pure
-      found <$ installedOutputs (VAttrs (packageAttrs package))
+    outputsOf package = do
+      drvSP <- queryDrvPath package >>= maybe (throwEvalError ("'" <> fromMaybe "" attrPath <> "' is not a derivation")) pure
+      (,) drvSP <$> installedOutputs (VAttrs (packageAttrs package))
+
+-- | What a command does with a store path that is not a derivation's.
+data DeriverUse
+  = -- | Refuse it.
+    NoDeriver
+  | -- | Take the derivation that made it, given the store's valid
+    -- derivers of a path.
+    FindDeriver !(StorePath -> IO (Either T.Text Derivers))
+
+-- | The derivation a store path stands for, as upstream's installables
+-- read an opaque path: a derivation's own path, else the first valid
+-- deriver the store knows of it, in path order, which is refused as having
+-- none when there is none ('FindDeriver'), or else refused ('NoDeriver').
+-- A store whose records nova-nix does not read cannot say, which is
+-- refused as such.  The path is named as the command's target names it.
+derivationOfPath :: DeriverUse -> T.Text -> StorePath -> IO StorePath
+derivationOfPath deriverUse what path
+  | isDerivationPath path = pure path
+  | otherwise = case deriverUse of
+      NoDeriver -> failWith ("error: argument '" <> what <> "' did not evaluate to a derivation")
+      FindDeriver derivers ->
+        derivers path >>= either (failWith . ("error: " <>)) pure >>= \case
+          Derivers found -> maybe (failWith ("error: '" <> what <> "' does not have a known deriver")) pure (Set.lookupMin found)
+          DeriversUnknown -> failWith ("error: '" <> what <> "' is a store path that is not a derivation's, and nova-nix does not read the records of a store that upstream Nix's database also manages, which say which derivation made it; give --store daemon to ask upstream's daemon")
 
 -- | Parse, evaluate, find the derivations the target holds, build the
 -- output each stands for, and print the paths, as @nix-build@ does: one
@@ -962,25 +995,28 @@ trustCommand config opts store dataDir target attrPath format layout = do
 
 -- | Print a derivation as JSON, or with @--recursive@ every derivation in
 -- its closure too, as upstream's @nix derivation show@ does
--- ("Nix.Derivation.Json").  The derivation is the one the target
--- evaluates to, or the one a target that is a derivation in the store
--- holds, read from the store once the store says it is valid.  A target
--- that evaluates to a set or a list gives every derivation in it, each
--- once ('getDerivations').  A target that evaluates to a string or to a
--- path is refused ('getDerivations'), and so is a store path that is not
--- a derivation ('storedTargetNamed'): upstream accepts each, which this
--- command does not.  The session is read-only ('withReadOnlySession'), as
--- @trust@'s is.
+-- ("Nix.Derivation.Json").  The derivations are those the target
+-- evaluates to, each once: every derivation in a set or a list
+-- ('getDerivations'), the derivation an output a string names is of, and
+-- for a path value or a string of a store path that is not a derivation's
+-- the one that made it ('derivationOfPath').  A target that is a store
+-- path is not evaluated: a derivation is read from the store once the
+-- store says it is valid, and any other path stands for its deriver.  The
+-- session is read-only ('withReadOnlySession'), as @trust@'s is.
 derivationShowCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> ShownDerivations -> JsonLayout -> IO ()
 derivationShowCommand config opts store dataDir target attrPath shown layout = do
   let storeDir = commandStoreDir store
   named <- storedTargetNamed storeDir target attrPath
-  derivations <- withReadOnlySession config opts store $ \session -> case named of
-    StoredDerivation drvSP -> do
-      cwd <- getCurrentDirectory
-      withCliSession opts config storeDir session dataDir cwd RegionsCollect $ \st -> shownDerivations storeDir st shown [drvSP]
-    NotInStore -> evalTargetDerivations config opts storeDir session dataDir target attrPath $ \st packages ->
-      installableDrvPaths st attrPath packages >>= shownDerivations storeDir st shown . Set.toAscList
+  derivations <- withReadOnlySession config opts store $ \session -> do
+    let queries = snd (sessionQueries session)
+        deriverUse = FindDeriver (sqValidDerivers queries)
+    case named of
+      StoredPath path -> do
+        drvSP <- derivationOfPath deriverUse (T.pack (storePathToFilePath storeDir path)) path
+        cwd <- getCurrentDirectory
+        withCliSession opts config storeDir session dataDir cwd RegionsCollect $ \st -> shownDerivations storeDir st shown [drvSP]
+      NotInStore -> evalTargetInstallable config opts storeDir session dataDir target attrPath $ \st installed ->
+        installableDrvPaths st deriverUse attrPath installed >>= shownDerivations storeDir st shown . Set.toAscList
   document <- either (failWith . ("error: " <>)) pure (derivationsJson derivations)
   printJson layout document
 
@@ -988,8 +1024,10 @@ derivationShowCommand config opts store dataDir target attrPath shown layout = d
 data StoredTarget
   = -- | Nothing in it: a file or directory of Nix to evaluate.
     NotInStore
-  | -- | A derivation, a recipe to read and not a file to evaluate.
-    StoredDerivation !StorePath
+  | -- | A store path, which a derivation's is a recipe to read and not a
+    -- file to evaluate, and any other stands for the derivation that made
+    -- it.
+    StoredPath !StorePath
 
 -- | How a path that is not valid ends the refusal of it: as a store's read
 -- of a derivation by itself refuses one, and as the computation of the
@@ -1000,18 +1038,13 @@ notValidEnding DerivationClosure = "' is not valid"
 
 -- | What a target is in the store when it is a store path itself, or a
 -- link to one ('spellingLedTo'): a path inside a store path is a file to
--- evaluate, as any other.  A store path that is not a derivation is
--- refused, as upstream finds the derivation that made it, which needs
--- the store's record of the deriver, and this command does not look it up.
+-- evaluate, as any other.
 storedTargetNamed :: StoreDir -> Target -> Maybe T.Text -> IO StoredTarget
 storedTargetNamed storeDir target attrPath = case (target, attrPath) of
   (TargetFile raw, Nothing) ->
     spellingLedTo storeDir raw >>= \case
       Just (sp, spelled)
-        | dropTrailingPathSeparator spelled == storePathToFilePath storeDir sp ->
-            if isDerivationPath sp
-              then pure (StoredDerivation sp)
-              else failError ("'" <> T.pack raw <> "' is the store path '" <> T.pack spelled <> "', which is not a derivation, and showing the derivation that made a store path is not supported")
+        | dropTrailingPathSeparator spelled == storePathToFilePath storeDir sp -> pure (StoredPath sp)
       _ -> pure NotInStore
   _ -> pure NotInStore
 
@@ -1540,9 +1573,9 @@ captureEnvironment commandName config opts store dataDir target attrPath = do
   scriptPath <- either (failWith . ("error: " <>) . badStorePathText) pure (getEnvScriptPath script)
   withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
     (capture, evalObjects) <-
-      evalTargetDerivations config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st packages -> do
-        drvSP <- installableDrvPaths st attrPath packages >>= singleDerivation attrPath
-        drv <- readIORef (esDrvClosure st) >>= (`recordedDerivation` drvSP)
+      evalTargetInstallable config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st installed -> do
+        drvSP <- installableDrvPaths st NoDeriver attrPath installed >>= singleDerivation attrPath
+        drv <- evalOrExit st (derivationAt drvSP)
         name <- maybe (failWith ("error: '" <> storePathToText defaultStoreDir drvSP <> "' is not a derivation's path")) pure (T.stripSuffix drvSuffix (spName drvSP))
         capture <- evalOrExit st (recordCapture script scriptPath name drv) >>= either (failWith . ("error: " <>) . captureFailureMessage) pure
         (,) capture <$> sessionObjects st
@@ -1813,7 +1846,12 @@ profileAddCommand config opts store dataDir target attrPath selection priorityAr
   outcome <- withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
     paths <- addedPaths config opts storeDir dataDir ops target attrPath
     let element = Element paths Active priority Nothing
-    updateProfile logger ops storeDir profile (pure . Changed . addElement (elementIdentifier element) element)
+        -- A target that names nothing to install adds no element, as
+        -- upstream skips an installable that built nothing.
+        adding manifest
+          | Set.null paths = Unchanged
+          | otherwise = Changed (addElement (elementIdentifier element) element manifest)
+    updateProfile logger ops storeDir profile (pure . adding)
   either (failError . profileFailureText storeDir) (const (pure ())) outcome
   where
     storeDir = commandStoreDir store
@@ -1836,22 +1874,25 @@ priorityValue raw = maybe (failError ("'" <> T.pack raw <> "' is not an integer"
       | otherwise = Nothing
 
 -- | The store paths @profile add@ adds: the store path a file argument
--- leads to, in itself or through its links, when no attribute is selected
--- (upstream's @followLinksToStorePath@ in store-api.cc), which must be valid;
--- otherwise the outputs the target's derivation installs
--- ('installedOutputs'), built.
+-- leads to, in itself or through its links, when no attribute is selected,
+-- which must be valid; otherwise what the target names as upstream's
+-- installables read it ('builtOutputs').
 addedPaths :: NixConfig -> CliOpts -> StoreDir -> FilePath -> StoreOps IO -> Target -> Maybe T.Text -> IO (Set.Set StorePath)
 addedPaths config opts storeDir dataDir ops target attrPath = do
   inStore <- case (target, attrPath) of
     (TargetFile raw, Nothing) -> storePathLedTo storeDir raw
     _ -> pure Nothing
   case inStore of
-    Just path -> do
-      held <- sqValidPaths (soQueries ops) (Set.singleton path)
-      if Set.member path held
-        then pure (Set.singleton path)
-        else failError ("path '" <> T.pack (storePathToFilePath storeDir path) <> "' is not valid")
+    Just path -> Set.singleton path <$ requireValid storeDir ops (Set.singleton path)
     Nothing -> builtOutputs config opts storeDir dataDir ops target attrPath
+
+-- | Refuse a path the store does not hold as valid, as upstream's
+-- realisation of a path does.
+requireValid :: StoreDir -> StoreOps IO -> Set.Set StorePath -> IO ()
+requireValid storeDir ops paths = do
+  held <- sqValidPaths (soQueries ops) paths
+  forM_ (Set.toAscList (paths `Set.difference` held)) $ \path ->
+    failError ("path '" <> T.pack (storePathToFilePath storeDir path) <> "' is not valid")
 
 -- | How many links 'storePathLedTo' follows before it gives up, as
 -- upstream's @followLinksToStore@ does (store-api.cc, from 2.34.9).
@@ -1887,21 +1928,36 @@ spellingLedTo storeDir raw = do
             Right False -> pure Nothing
             Left (_ :: IOException) -> pure Nothing
 
--- | Evaluate the target to a derivation and build it for the outputs it
--- installs, as @build@ evaluates and builds one, and give their paths.
+-- | Evaluate the target as upstream's installables read one and build what
+-- it names, as @build@ evaluates and builds, and give the paths: a store
+-- path a path or a string names, which must be valid once what evaluation
+-- made is added, and the outputs each derivation installs
+-- ('installedOutputs'), the derivations grouped by their @.drv@ paths.
 builtOutputs :: NixConfig -> CliOpts -> StoreDir -> FilePath -> StoreOps IO -> Target -> Maybe T.Text -> IO (Set.Set StorePath)
 builtOutputs config opts storeDir dataDir ops target attrPath = do
-  (drvSP, outputs, evalObjects) <-
-    evalTarget config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st val -> do
-      drvSP <- derivationPath val
-      outputs <- evalOrExit st (installedOutputs val)
-      (,,) drvSP outputs <$> sessionObjects st
-  drv <- recordedDerivation (eoDerivations evalObjects) drvSP
-  paths <- traverse (namedOutputPath drv) (Set.toList outputs)
+  (named, built, evalObjects) <-
+    evalTargetInstallable config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st installed -> do
+      (named, built) <- installedBuilds st attrPath installed
+      (,,) named built <$> sessionObjects st
+  paths <- traverse (\(_, drv, outputs) -> traverse (namedOutputPath drv) (Set.toList outputs)) built
   outcome <- runExceptT $ do
     ExceptT (first AddRefused <$> soAddEvalObjects ops evalObjects)
-    ExceptT (first BuildStopped <$> soBuild ops [(drvSP, outputs)])
-  either reportStop (const (pure (Set.fromList paths))) outcome
+    unless (null built) $
+      ExceptT (first BuildStopped <$> soBuild ops [(drvSP, outputs) | (drvSP, _, outputs) <- built])
+  either reportStop pure outcome
+  requireValid storeDir ops named
+  pure (named `Set.union` Set.fromList (concat paths))
+
+-- | What an installable names to build: the store paths a path or a
+-- string names as they are, and the derivations to build, each with its
+-- recipe and the outputs it installs, in the order of their @.drv@ paths.
+installedBuilds :: EvalState -> Maybe T.Text -> Installed -> IO (Set.Set StorePath, [(StorePath, Derivation, Set.Set T.Text)])
+installedBuilds st attrPath = \case
+  InstalledPath (OpaqueTarget path) -> pure (Set.singleton path, [])
+  InstalledPath (BuiltTarget drvSP output) -> (,) Set.empty <$> recipes (Map.singleton drvSP (Set.singleton output))
+  InstalledPackages packages -> (,) Set.empty <$> (packageOutputs st attrPath packages >>= recipes)
+  where
+    recipes grouped = traverse (\(drvSP, outputs) -> (drvSP,,outputs) <$> evalOrExit st (derivationAt drvSP)) (Map.toAscList grouped)
 
 -- | The outputs a derivation found as an installable stands for, chosen as
 -- upstream chooses them: the output @outputName@ names when
