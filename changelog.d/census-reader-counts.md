@@ -1,0 +1,2 @@
+- **Reading a census raises `CInvariantViolated`, naming the reader, when the C side and the Haskell side disagree on how many figures it holds.** The readers of the allocated and reached counts, the region totals, the size classes, the thresholds and the tenure collectors copied the whole C array into a buffer sized by the Haskell count, so a C layout larger than the Haskell one would have written past the buffer, and the site readers clamped to the smaller count and read short without raising.
+- **Library API:** `Nix.Eval.CStatus` exports `checkCount`.

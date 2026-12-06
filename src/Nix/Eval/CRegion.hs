@@ -56,7 +56,7 @@ import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Array (allocaArray)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek, peekElemOff)
-import Nix.Eval.CStatus (CStatusError (..))
+import Nix.Eval.CStatus (CStatusError (..), checkCount)
 
 -- ---------------------------------------------------------------------------
 -- FFI imports
@@ -82,16 +82,16 @@ foreign import ccall unsafe "nn_region_close"
   c_nn_region_close :: IO ()
 
 foreign import ccall unsafe "nn_region_totals"
-  c_nn_region_totals :: Ptr Word64 -> IO ()
+  c_nn_region_totals :: Ptr Word64 -> Word32 -> IO Word32
 
 foreign import ccall unsafe "nn_region_classes"
-  c_nn_region_classes :: Ptr Word64 -> IO ()
+  c_nn_region_classes :: Ptr Word64 -> Word32 -> IO Word32
 
 foreign import ccall unsafe "nn_region_thresholds"
-  c_nn_region_thresholds :: Ptr Word64 -> IO ()
+  c_nn_region_thresholds :: Ptr Word64 -> Word32 -> IO Word32
 
 foreign import ccall unsafe "nn_region_tenure"
-  c_nn_region_tenure :: Word32 -> Ptr Word64 -> IO ()
+  c_nn_region_tenure :: Word32 -> Ptr Word64 -> Word32 -> IO Word32
 
 foreign import ccall unsafe "nn_region_tenure_budget"
   c_nn_region_tenure_budget :: Word32 -> Word64
@@ -119,18 +119,22 @@ totalResurrected = 6
 totalResurrectedBytes = 7
 totalFailed = 8
 
--- | @NN_REGION_SIZE_CLASSES@ and @NN_REGION_CLASS_FIGURES@.
-classCount, classFigures :: Int
+-- | @NN_REGION_SIZE_CLASSES@ and @NN_REGION_CLASS_FIGURES@, and the figures
+-- of every class.
+classCount, classFigures, allClassFigures :: Int
 classCount = 48
 classFigures = 6
+allClassFigures = classCount * classFigures
 
 -- | @NN_REGION_THRESHOLDS@, @NN_REGION_GRAINS@, @NN_REGION_BLOCK_GRAINS@
--- and @NN_REGION_THRESHOLD_FIGURES@: three counts, then a peak per grain.
-thresholdCount, grainCount, blockGrainCount, thresholdFigures :: Int
+-- and @NN_REGION_THRESHOLD_FIGURES@: three counts, then a peak per grain;
+-- and the figures of every threshold.
+thresholdCount, grainCount, blockGrainCount, thresholdFigures, allThresholdFigures :: Int
 thresholdCount = 9
 grainCount = 8
 blockGrainCount = 5
 thresholdFigures = 3 + grainCount
+allThresholdFigures = thresholdCount * thresholdFigures
 
 -- | @NN_REGION_TENURE_VARIANTS@, @NN_REGION_TENURE_THRESHOLD@, and
 -- @NN_REGION_TENURE_FIGURES@: eleven counts, then a peak per grain.
@@ -307,15 +311,14 @@ data RegionFigures = RegionFigures
   deriving (Eq, Show)
 
 -- | The census's figures, read in the session it runs in.  'Left' when
--- one of its tables could not grow and it stopped counting.
+-- one of its tables could not grow and it stopped counting.  Raises
+-- 'CInvariantViolated' naming the reader when the C side and this module
+-- disagree on how many figures a reader holds.
 regionFigures :: IO (Either CStatusError RegionFigures)
 regionFigures =
-  allocaArray totalCount $ \totals ->
-    allocaArray (classCount * classFigures) $ \classes ->
-      allocaArray (thresholdCount * thresholdFigures) $ \thresholds -> do
-        c_nn_region_totals totals
-        c_nn_region_classes classes
-        c_nn_region_thresholds thresholds
+  withFigures totalsReader $ \totals ->
+    withFigures classesReader $ \classes ->
+      withFigures thresholdsReader $ \thresholds -> do
         let total = peekElemOff totals
         failed <- total totalFailed
         if failed /= 0
@@ -358,8 +361,7 @@ regionFigures =
         <*> figure 1
         <*> figure 2
         <*> traverse (figure . (3 +)) [0 .. grainCount - 1]
-    tenure variant = allocaArray tenureFigures $ \tenures -> do
-      c_nn_region_tenure variant tenures
+    tenure variant = withFigures (tenureReader variant) $ \tenures -> do
       let figure = peekElemOff tenures
       Tenure (c_nn_region_tenure_budget variant) (c_nn_region_threshold_bytes tenureThreshold)
         <$> figure 0
@@ -374,6 +376,40 @@ regionFigures =
         <*> figure 9
         <*> figure 10
         <*> traverse (figure . (11 +)) [0 .. grainCount - 1]
+
+-- | A reader of the census.
+data Reader = Reader
+  { -- | Its C function's name.
+    readerSite :: !String,
+    -- | How many figures this module reads from it.
+    readerFigures :: !Int,
+    -- | The function, which fills a buffer for as many figures as it is
+    -- given room for and answers how many it has.
+    readerFill :: !(Ptr Word64 -> Word32 -> IO Word32)
+  }
+
+-- | The readers of the totals, the size classes, the thresholds and one
+-- tenure collector.
+totalsReader, classesReader, thresholdsReader :: Reader
+totalsReader = Reader "nn_region_totals" totalCount c_nn_region_totals
+classesReader = Reader "nn_region_classes" allClassFigures c_nn_region_classes
+thresholdsReader = Reader "nn_region_thresholds" allThresholdFigures c_nn_region_thresholds
+
+-- | The reader of one tenure collector.
+tenureReader :: Word32 -> Reader
+tenureReader variant = Reader "nn_region_tenure" tenureFigures (c_nn_region_tenure variant)
+
+-- | Run an action over the figures a reader fills.  A reader that has
+-- another number of figures than this module reads is a defect, raised as
+-- 'CInvariantViolated' naming it ('checkCount'): a buffer sized by a stale
+-- count is read short when C has grown and past what C wrote when it has
+-- shrunk.
+withFigures :: Reader -> (Ptr Word64 -> IO a) -> IO a
+withFigures reader use =
+  allocaArray (readerFigures reader) $ \buffer -> do
+    answered <- readerFill reader buffer (fromIntegral (readerFigures reader))
+    checkCount (readerSite reader) "figures" (readerFigures reader) answered
+    use buffer
 
 -- | The figures as lines of a name and its values: totals as
 -- @regions.NAME VALUE@, a size class as @regions.class FLOOR CLOSES

@@ -270,14 +270,21 @@ void nn_region_close(void);
 #define NN_REGION_TENURE_PEAK              11  /* the most bytes held at once, at each grain */
 #define NN_REGION_TENURE_FIGURES           (NN_REGION_TENURE_PEAK + NN_REGION_GRAINS)
 
-/* What is allocated outside every region is what the evaluator does
+/* Each reader of the census writes the first `max` of the figures it has
+ * and returns how many it has: NN_REGION_TOTALS totals; the classes'
+ * NN_REGION_SIZE_CLASSES rows of NN_REGION_CLASS_FIGURES figures; the
+ * thresholds' NN_REGION_THRESHOLDS rows of NN_REGION_THRESHOLD_FIGURES;
+ * and NN_REGION_TENURE_FIGURES for a tenure collector below
+ * NN_REGION_TENURE_VARIANTS, none for any other.
+ *
+ * What is allocated outside every region is what the evaluator does
  * between forces, at the top of an evaluation or in a function it calls
  * there, which no close can free; read with no region open, it counts
  * none still open. */
-void nn_region_totals(uint64_t *totals);
-void nn_region_classes(uint64_t *figures);     /* NN_REGION_SIZE_CLASSES rows */
-void nn_region_thresholds(uint64_t *figures);  /* NN_REGION_THRESHOLDS rows */
-void nn_region_tenure(uint32_t variant, uint64_t *figures);  /* NN_REGION_TENURE_FIGURES */
+uint32_t nn_region_totals(uint64_t *totals, uint32_t max);
+uint32_t nn_region_classes(uint64_t *figures, uint32_t max);
+uint32_t nn_region_thresholds(uint64_t *figures, uint32_t max);
+uint32_t nn_region_tenure(uint32_t variant, uint64_t *figures, uint32_t max);
 
 /* The bytes a tenure collector lets closes inside a region tenure before
  * a close marks the region whole, or 0 for none but the outermost. */

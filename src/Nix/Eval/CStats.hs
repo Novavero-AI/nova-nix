@@ -76,7 +76,7 @@ import GHC.Clock (getMonotonicTime)
 import Nix.Eval.AllocSite (EnvSite, SetSite, envSiteIndex, envSiteName, setSiteIndex, setSiteName)
 import Nix.Eval.CCtxStr (CCtxStrPtr)
 import Nix.Eval.CList (CList (..))
-import Nix.Eval.CStatus (CStatusError (..))
+import Nix.Eval.CStatus (CStatusError (..), checkCount)
 import Nix.Eval.CStr (CStrPtr)
 import Nix.Eval.Types (AttrSet (..), BuiltinArg (..), Env (..), HeldBytes (..), NixValue (..), Thunk (..))
 import Numeric (showFFloat)
@@ -95,7 +95,7 @@ foreign import ccall unsafe "nn_stats_end"
   c_nn_stats_end :: IO ()
 
 foreign import ccall unsafe "nn_stats_allocated"
-  c_nn_stats_allocated :: Ptr Word64 -> Ptr Word64 -> IO ()
+  c_nn_stats_allocated :: Ptr Word64 -> Ptr Word64 -> Word32 -> IO Word32
 
 foreign import ccall unsafe "nn_stats_overhead_bytes"
   c_nn_stats_overhead_bytes :: IO Word64
@@ -128,7 +128,7 @@ foreign import ccall safe "nn_stats_mark"
   c_nn_stats_mark :: IO CInt
 
 foreign import ccall unsafe "nn_stats_reached"
-  c_nn_stats_reached :: Ptr Word64 -> Ptr Word64 -> IO ()
+  c_nn_stats_reached :: Ptr Word64 -> Ptr Word64 -> Word32 -> IO Word32
 
 foreign import ccall unsafe "nn_stats_visited"
   c_nn_stats_visited :: Ptr Word64 -> Ptr Word64 -> Ptr Word64 -> IO ()
@@ -198,9 +198,9 @@ instance Applicative PerKind where
 kindIndices :: PerKind Int
 kindIndices = PerKind 0 1 2 3 4 5 6 7 8 9
 
--- | @NN_STATS_KIND_COUNT@: the length of those arrays.
+-- | @NN_STATS_KIND_COUNT@: the length of those arrays, one entry per kind.
 kindCount :: Int
-kindCount = 10
+kindCount = length kindIndices
 
 -- | @NN_STATS_UNCOUNTED@: a count no allocator keeps.
 uncounted :: Word64
@@ -339,12 +339,13 @@ siteCounts = do
   if counting == 0
     then pure Nothing
     else do
-      envs <- readSites envSiteCount c_nn_stats_env_sites
+      envs <- readSites "nn_stats_env_sites" envSiteCount c_nn_stats_env_sites
       sizes <- allocaArray (fromIntegral envSizeBuckets) $ \buf -> do
         buckets <- c_nn_stats_env_sizes buf envSizeBuckets
-        counts <- peekArray (fromIntegral (min buckets envSizeBuckets)) buf
+        checkCount "nn_stats_env_sizes" "size buckets" (fromIntegral envSizeBuckets) buckets
+        counts <- peekArray (fromIntegral envSizeBuckets) buf
         pure (Map.fromList [(bucket i, n) | (i, n) <- zip [0 ..] counts, n /= 0])
-      sets <- readSites setSiteCount c_nn_stats_set_sites
+      sets <- readSites "nn_stats_set_sites" setSiteCount c_nn_stats_set_sites
       Just . SiteCounts (siteMap envSiteIndex envFigures envs) sizes (siteMap setSiteIndex setFigures sets)
         <$> c_nn_stats_update_copied
   where
@@ -369,18 +370,20 @@ envSiteCount, setSiteCount :: Word32
 envSiteCount = fromIntegral (length [minBound .. maxBound :: EnvSite])
 setSiteCount = fromIntegral (length [minBound .. maxBound :: SetSite])
 
--- | Three figures per site, keyed by site number, from a C function that
--- fills three arrays for the first @count@ sites and answers how many it
--- counts.
+-- | Three figures per site, keyed by site number, from the named C
+-- function, which fills three arrays for @count@ sites and answers how
+-- many it counts.  A function that counts another number than @count@ is
+-- a defect, raised as 'CInvariantViolated' naming it ('checkCount').
 readSites ::
+  String ->
   Word32 ->
   (Ptr Word64 -> Ptr Word64 -> Ptr Word64 -> Word32 -> IO Word32) ->
   IO (Map Word32 (Word64, Word64, Word64))
-readSites count fill =
+readSites site count fill =
   allocaArray n $ \first -> allocaArray n $ \second -> allocaArray n $ \third -> do
     counted <- fill first second third count
-    let k = fromIntegral (min counted count)
-    rows <- zip3 <$> peekArray k first <*> peekArray k second <*> peekArray k third
+    checkCount site "sites" n counted
+    rows <- zip3 <$> peekArray n first <*> peekArray n second <*> peekArray n third
     pure (Map.fromList (zip [0 ..] rows))
   where
     n = fromIntegral count
@@ -445,7 +448,9 @@ nameRoot root = case root of
 -- can name are made by actions ("Nix.Eval.CData"), so forcing a root makes
 -- none.
 -- 'Left' when the C side cannot allocate the index, the mark's work
--- stack, or the array it sorts the reached sets' sizes in.
+-- stack, or the array it sorts the reached sets' sizes in.  Raises
+-- 'CInvariantViolated' naming the reader when the C side and this module
+-- disagree on how many figures a reader holds.
 takeCensus :: [CRoot] -> IO (Either CStatusError Census)
 takeCensus roots = do
   started <- getMonotonicTime
@@ -455,13 +460,13 @@ takeCensus roots = do
     else measure started `finally` c_nn_stats_end
   where
     measure started = do
-      allocated <- readFigures c_nn_stats_allocated
+      allocated <- readFigures allocatedReader
       overhead <- c_nn_stats_overhead_bytes
       code <- c_nn_stats_code_bytes
       indexed <- getMonotonicTime
       marked <- markFrom roots
       finished <- getMonotonicTime
-      reached <- readFigures c_nn_stats_reached
+      reached <- readFigures reachedReader
       (objects, bytes, unplaced) <- readVisited
       sizes <- readSetSizes
       sites <- siteCounts
@@ -490,12 +495,30 @@ markFrom roots = do
   mapM_ nameRoot roots
   (== 0) <$> c_nn_stats_mark
 
--- | Figures by kind from a C function that fills a count and a byte
--- array.
-readFigures :: (Ptr Word64 -> Ptr Word64 -> IO ()) -> IO (PerKind Figures)
-readFigures fill =
+-- | A reader of the census by kind.
+data KindReader = KindReader
+  { -- | Its C function's name.
+    kindReaderSite :: !String,
+    -- | The function, which fills a count and a byte array for the first
+    -- kinds it is given room for and answers how many kinds it has.
+    kindReaderFill :: !(Ptr Word64 -> Ptr Word64 -> Word32 -> IO Word32)
+  }
+
+-- | The readers of what is allocated and of what the mark reached.
+allocatedReader, reachedReader :: KindReader
+allocatedReader = KindReader "nn_stats_allocated" c_nn_stats_allocated
+reachedReader = KindReader "nn_stats_reached" c_nn_stats_reached
+
+-- | Figures by kind from a reader.  A reader that has another number of
+-- kinds than this module reads is a defect, raised as
+-- 'CInvariantViolated' naming it ('checkCount'): a buffer sized by a stale
+-- count is read short when C has grown and past what C wrote when it has
+-- shrunk.
+readFigures :: KindReader -> IO (PerKind Figures)
+readFigures reader =
   allocaArray kindCount $ \counts -> allocaArray kindCount $ \bytes -> do
-    fill counts bytes
+    answered <- kindReaderFill reader counts bytes (fromIntegral kindCount)
+    checkCount (kindReaderSite reader) "kinds" kindCount answered
     traverse (\i -> Figures . countOf <$> peekElemOff counts i <*> peekElemOff bytes i) kindIndices
   where
     countOf n

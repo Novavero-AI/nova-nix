@@ -129,13 +129,14 @@ void nn_stats_end(void);
 
 /* --- What is allocated --- */
 
-/* Objects and the bytes they hold, by kind (NN_STATS_KIND_COUNT entries
- * each): for thunk cells, envs and strings every one the evaluation
- * allocated, which a collector reusing lines may have put where others
- * were, and for the tracked kinds those still allocated.  The env count
- * is NN_STATS_UNCOUNTED unless counting by site has covered every env
- * (nn_stats_count_sites). */
-void nn_stats_allocated(uint64_t *counts, uint64_t *bytes);
+/* Objects and the bytes they hold, by kind: for thunk cells, envs and
+ * strings every one the evaluation allocated, which a collector reusing
+ * lines may have put where others were, and for the tracked kinds those
+ * still allocated.  The env count is NN_STATS_UNCOUNTED unless counting
+ * by site has covered every env (nn_stats_count_sites).  Writes the
+ * figures of the first `max` kinds into each array and returns how many
+ * kinds there are (NN_STATS_KIND_COUNT). */
+uint32_t nn_stats_allocated(uint64_t *counts, uint64_t *bytes, uint32_t max);
 
 /* Bytes the allocators hold that no object ever has: block and page
  * headers and the tails past where each block's allocations reached, the
@@ -169,8 +170,9 @@ int nn_stats_mark(void);
 /* Objects the mark has reached and the bytes they hold, by kind.  An
  * env's with-scope array counts in the bytes of the first env over it
  * reached and not in its count; a list's items array counts in the bytes
- * of the first header over it reached. */
-void nn_stats_reached(uint64_t *counts, uint64_t *bytes);
+ * of the first header over it reached.  Writes and returns as
+ * nn_stats_allocated does. */
+uint32_t nn_stats_reached(uint64_t *counts, uint64_t *bytes, uint32_t max);
 
 /* The mark's own work: the objects it has entered (thunks, envs,
  * with-scope arrays, sets, list headers, items arrays, lambdas, partial
