@@ -184,14 +184,19 @@ buildFetchzip = buildFetchzipWith defaultUnpackLimits
 
 -- | 'buildFetchzip' under the extraction budget given.
 buildFetchzipWith :: UnpackLimits -> String -> [ByteString] -> [ByteString] -> [(Text, ByteString)] -> (FileIngestionMethod, Text) -> Tree ByteString -> IO (Either Text Built)
-buildFetchzipWith limits label paths flaky attrs (ingestion, algo) declared =
+buildFetchzipWith limits label paths = buildFetchzipFrom (\base -> map (TE.encodeUtf8 base <>) paths) limits label
+
+-- | 'buildFetchzipWith' for URLs made from the server's address, which are
+-- the server's paths or any other.
+buildFetchzipFrom :: (Text -> [ByteString]) -> UnpackLimits -> String -> [ByteString] -> [(Text, ByteString)] -> (FileIngestionMethod, Text) -> Tree ByteString -> IO (Either Text Built)
+buildFetchzipFrom urlsOf limits label flaky attrs (ingestion, algo) declared =
   withHttpServer route $ \base requests _ -> do
     tmpBase <- Dir.getTemporaryDirectory
     let root = tmpBase </> ("nova-nix-test-fetchzip-" ++ label)
         storeDir = StoreDir (root </> "store")
         config = (defaultBuildConfig storeDir) {bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}, bcUnpackLimits = limits}
         digest = sha256Digest (NAR.serialise (narEntryOf declared))
-        env = Map.fromList (("urls", BS.intercalate " " (map (TE.encodeUtf8 base <>) paths)) : attrs)
+        env = Map.fromList (("urls", BS.intercalate " " (urlsOf base)) : attrs)
     case makeFixedOutputPath "source" "sha256" ingestion digest of
       Left err -> pure (Left (T.pack (show err)))
       Right sp ->
@@ -312,7 +317,13 @@ testFetchzipBuild = do
           succeeded packageTree b `andThen` assertEqual "requests" ["/pkg.zip", "/pkg.zip"] (builtRequests b),
       runTestM "a flat hash is refused before any request, since the output is a tree" $
         built "flat-hash" ["/pkg.zip"] [] strip (FlatIngestion, "sha256") packageTree $ \b ->
-          threwWith "hash must be recursive" b `andThen` assertEqual "requests" [] (builtRequests b)
+          threwWith "hash must be recursive" b `andThen` assertEqual "requests" [] (builtRequests b),
+      -- The archive's tree is the one the derivation declares, so a build
+      -- that read the file would succeed.
+      runTestM "a file URL reads no archive, whatever tree the file holds" $
+        withLocalArchive $ \archivePath -> do
+          outcome <- buildFetchzipFrom (const ["file://" <> BC.pack archivePath]) defaultUnpackLimits "file-url" [] strip recursive packageTree
+          pure (either (Fail . ("setup: " <>)) (threwWith "download error fetching file://") outcome)
     ]
   where
     strip = [("stripRoot", "1")]
@@ -323,6 +334,10 @@ testFetchzipBuild = do
     -- the tree given.
     mismatchedMessage declared = hashMismatchMessage testDrvPath "sha256" (narDigest declared) (narDigest packageTree)
     narDigest = sha256Digest . NAR.serialise . narEntryOf
+    withLocalArchive use = do
+      tmpBase <- Dir.getTemporaryDirectory
+      let archivePath = tmpBase </> "nova-nix-test-fetchzip-local.tar.gz"
+      bracket_ (BS.writeFile archivePath (Map.findWithDefault "" "/pkg.tar.gz" served)) (forceRemoveIfExists archivePath) (use archivePath)
     built label paths flaky attrs hashing declared check = do
       outcome <- buildFetchzip label paths flaky attrs hashing declared
       pure (either (Fail . ("setup: " <>)) check outcome)

@@ -150,13 +150,13 @@ import Data.Word (Word32, Word64)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, removeBuildDir, sandboxedBuildDir, withBuildDir, workDirIn)
 import Nix.Builder.BuildUser (BuildUser, BuildUsers (NoBuildUsers), buGid, buUid, giveToBuildUser, invokingUserIds, killBuildUser, openStoreToBuildUsers, runAsBuildUser, runAsInvoker, signalDescription, withBuildUser, worldWritableAncestor, worldWritableMessage)
-import Nix.Builder.Buildenv (builtinBuildenvBuilder, runBuiltinBuildenv)
+import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBuildenv)
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
 import Nix.Builder.Log (childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
 import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxHome, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelper, sandboxAvailability, sealChroot, warnFallback, withChroot)
-import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack)
+import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
 import Nix.DependencyGraph (DepGraph, TopoResult (..), buildDepGraph, buildDepGraphFrom, topoSort)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform, currentPlatform, extraPlatforms, fixedOutput, fromATerm, platformToText)
@@ -169,8 +169,9 @@ import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, c
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), Registration (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
-import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack)
+import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile)
 import qualified Nix.Store.ExecBit as ExecBit
+import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
@@ -186,6 +187,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, isPathSeparator, takeDirectory, takeFileName, (</>))
 import qualified System.IO
 import qualified System.Info
+import qualified System.OsPath as OP
 import qualified System.Process as Proc
 
 -- ---------------------------------------------------------------------------
@@ -887,7 +889,10 @@ data Placement
 -- spawned builder that would run as root ('rootRefusalFor').  Every other
 -- builder is spawned where 'placementFor' puts it.  @builtin:fetchurl@
 -- restores a NAR's names, and @builtin:fetchzip@ an unpacked tree's,
--- under the store volume's case sensitivity.
+-- under the store volume's case sensitivity.  @builtin:unpack@ and
+-- @builtin:buildenv@ read only the closure of the build's inputs
+-- ("Nix.Store.Inputs"), in every sandbox mode, and every builtin creates
+-- its output exclusively.
 builderRunFor :: BuildConfig -> BuildContext -> Derivation -> IO (Either Text BuilderRun)
 builderRunFor config context drv = case inProcessBuiltin config context drv of
   Just builtin -> fmap (const (RunsBuiltin builtin)) <$> placementFor BuiltinBuilder config context drv
@@ -903,13 +908,21 @@ inProcessBuiltin config context drv =
     b
       | b == builtinFetchurlBuilder -> Just (const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv))
       | b == builtinFetchzipBuilder -> Just (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv)
-      | b == builtinUnpackBuilder -> Just (const (thrown (runBuiltinUnpack (bcStoreDir config) (bcUnpackLimits config) drv)))
-      | b == builtinBuildenvBuilder -> Just (const (thrown (runBuiltinBuildenv (buildLogger context) (bcStoreDir config) drv)))
+      | b == builtinUnpackBuilder -> Just (withInputs unpackLabel (\inputs -> runBuiltinUnpack inputs (bcUnpackLimits config) drv))
+      | b == builtinBuildenvBuilder -> Just (withInputs buildenvLabel (\inputs -> runBuiltinBuildenv (buildLogger context) inputs drv))
       | Just name <- BS.stripPrefix builtinPrefix b -> Just (\_ _ -> pure (Left (unsupportedBuiltin name)))
     _ -> Nothing
   where
     -- A builtin of nova-nix's that fails with a message in its own words.
     thrown inProcess outputDirs = first (BuiltinThrew . TE.encodeUtf8) <$> inProcess outputDirs
+    -- A builtin that reads the build's inputs, given its name as its
+    -- errors spell it and the run over the closure of them.  The store
+    -- directory is resolved once here, as the closure is made, and one
+    -- that cannot be resolved is an error the builtin throws, named as its
+    -- other errors are.
+    withInputs label run _ outputDirs = do
+      made <- newInputClosure (bcStoreDir config) (bxInputs context)
+      either (pure . threw . ((label <> ": ") <>)) (\inputs -> thrown (run inputs) outputDirs) made
 
 -- | How a builtin failed.
 data BuiltinFailure
@@ -2296,7 +2309,7 @@ runBuiltinFetchurl logger policy sensitivity drvPath drv outputDirs =
     -- Making the output yields the digest of the bytes written when
     -- they are the output file as it was served.
     makeOutput outPath ctx url body = case unpacking of
-      KeepDownload -> Right . Just <$> writeBody outPath ctx body
+      KeepDownload -> writeBody outPath ctx body
       RestoreNar -> fmap (const Nothing) <$> restoreNarBody sensitivity outPath (narEncodingOf url) body
     -- The root is read without following a link ('Marking').
     markOutput outPath = case marking of
@@ -2545,10 +2558,12 @@ tryFetchUrlsWith attempt = go []
 -- | Write a response body to the output file as it streams, through the
 -- incremental hash chunk by chunk, so memory stays at chunk size no
 -- matter the download's size, and return the digest of exactly the
--- written bytes.
-writeBody :: FilePath -> IncrementalHash -> HTTP.BodyReader -> IO BS.ByteString
-writeBody outPath ctx0 body =
-  System.IO.withBinaryFile outPath System.IO.WriteMode $ \handle ->
+-- written bytes.  The file is created exclusively, so anything at the
+-- output path refuses it, fatally: a retry clears the path first.
+writeBody :: FilePath -> IncrementalHash -> HTTP.BodyReader -> IO (Either AttemptFailure (Maybe BS.ByteString))
+writeBody outPath ctx0 body = do
+  path <- OP.encodeFS outPath
+  written <- withNewTreeFile path $ \handle ->
     let consume !ctx = do
           chunk <- HTTP.brRead body
           if BS.null chunk
@@ -2557,6 +2572,7 @@ writeBody outPath ctx0 body =
               BS.hPut handle chunk
               consume (hashUpdateChunk ctx chunk)
      in consume ctx0
+  pure (bimap FatalFailure Just written)
 
 -- | Restore the NAR a response body holds as the output, through the
 -- store's streaming restore, as the substituter restores one: names are

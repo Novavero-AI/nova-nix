@@ -125,7 +125,7 @@ import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.HostPath (NarTargets (..), absolutePath, asciiPath, hostNarTargets, hostPathBytes, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Profile.Manifest (Conflict, Manifest, ManifestError, attributeConflict, emptyManifest, manifestPackages, manifestReferences, parseManifest, renderManifest)
-import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), Node (..), Package (..), Tree, buildProfile, storeTreeReader, warningText)
+import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), Node (..), Package (..), Reach (..), Tree, buildProfile, storeTreeReader, warningText)
 import Nix.Store.Handle (canonicalStoreDir)
 import Nix.Store.Lock (LockMode (..), acquireLockFileWith, lockFileSuffix, releasePathLock)
 import Nix.Store.Metadata (nodeModificationTime)
@@ -629,7 +629,7 @@ resolvedStoreDir storeDir = StoreDir . fromRight (unStoreDir storeDir) <$> tryIO
 makeGeneration :: Logger -> StoreOps IO -> StoreDir -> OsPath -> Manifest -> ExceptT ProfileFailure IO StorePath
 makeGeneration logger ops storeDir profile manifest = do
   packages <- liftIO (traverse package (manifestPackages manifest))
-  Built warnings built <- liftIO (buildProfile (storeTreeReader storeDir) profile packages)
+  Built warnings built <- liftIO (buildProfile (storeTreeReader ReachesAnywhere storeDir) profile packages)
   liftIO (mapM_ (logWarning logger . warningText) warnings)
   tree <- case built of
     Right tree -> pure tree

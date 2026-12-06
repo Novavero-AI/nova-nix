@@ -184,17 +184,29 @@ wrote, and the build directory is removed however the build ends.
 
 `builtin:fetchurl`, `builtin:fetchzip`, `builtin:unpack` and
 `builtin:buildenv` run in nova-nix's own process, none of them in the
-sandbox, where upstream runs its builtins. Any other builder whose name
-starts with `builtin:` is refused, as upstream refuses a builtin it does
-not have. A builtin that fails ends as upstream's builder process does:
-its error is written to the build log, after a red `error:`, and the
-build fails as a builder that exited 1 does. A `builtin:fetchurl` or
-`builtin:fetchzip` output its derivation's hash refuses is refused as any
-fixed output is, once the builtin has ended. The sandbox is decided for a
-builtin as for any builder, before it runs, so a derivation the sandbox
-refuses is refused as a builtin too, and a system that cannot make the
-sandbox falls back or refuses as it does for a program. Every other
-builder is a program, spawned with:
+sandbox, where upstream runs its builtins. Each creates its output
+exclusively: the output path is cleared first, and an entry that appears
+there before the create fails the build instead of being written through,
+leaving what a link there names as it was. `builtin:unpack` and
+`builtin:buildenv` read only the files of the derivation's inputs, in every
+sandbox mode: each path is resolved one link at a time
+([`src/Nix/Store/Inputs.hs`]) and read only where the closure of the inputs
+holds the path it resolves to. `builtin:unpack` fails the build on a path
+outside it, and `builtin:buildenv` reads it as absent. Upstream's builtin
+runs as the build user, so it reads what that user can when the sandbox is
+off, and in the Linux sandbox sees only the closure and the sandbox paths.
+The two fetchers read no local file, only the URLs they download through
+the HTTP client. Any other builder whose name starts with `builtin:` is
+refused, as upstream refuses a builtin it does not have. A builtin that
+fails ends as upstream's builder process does: its error is written to the
+build log, after a red `error:`, and the build fails as a builder that
+exited 1 does. A `builtin:fetchurl` or `builtin:fetchzip` output its
+derivation's hash refuses is refused as any fixed output is, once the
+builtin has ended. The sandbox is decided for a builtin as for any
+builder, before it runs, so a derivation the sandbox refuses is refused as
+a builtin too, and a system that cannot make the sandbox falls back or
+refuses as it does for a program. Every other builder is a program,
+spawned with:
 
 - the derivation's environment, its store paths rewritten to the store's
   real directory where that is not `/nix/store`, and its output
@@ -429,6 +441,7 @@ daemon serves the store to users who cannot write it.
 [`src/Nix/Store/DB.hs`]: ../../src/Nix/Store/DB.hs
 [`src/Nix/Store/GC.hs`]: ../../src/Nix/Store/GC.hs
 [`src/Nix/Store/Handle.hs`]: ../../src/Nix/Store/Handle.hs
+[`src/Nix/Store/Inputs.hs`]: ../../src/Nix/Store/Inputs.hs
 [`src/Nix/Store/Lock.hs`]: ../../src/Nix/Store/Lock.hs
 [`src/Nix/Store/Metadata.hs`]: ../../src/Nix/Store/Metadata.hs
 [`src/Nix/Store/Upstream.hs`]: ../../src/Nix/Store/Upstream.hs

@@ -22,7 +22,8 @@
 -- Reading the packages is the only effect, and it reaches the core
 -- through a t'TreeReader', so the core runs over an in-memory store in
 -- tests.  The tree comes back as a value: 'storeTreeReader' reads the
--- packages in a store on disk, and 'writeTree' makes the tree there.
+-- packages in a store on disk, anywhere their links lead or only within a
+-- derivation's inputs ('Reach'), and 'writeTree' makes the tree there.
 --
 -- Upstream lists a directory in @readdir@ order and this lists it sorted.
 -- The tree does not depend on the order, but when several entries
@@ -36,7 +37,9 @@ module Nix.Profile.Tree
     Listing (..),
     EntryKind (..),
     ReadFailure (..),
+    Reach (..),
     storeTreeReader,
+    reachesDirectory,
     storePackagePath,
     propagatedTokens,
 
@@ -56,7 +59,7 @@ module Nix.Profile.Tree
 where
 
 import Control.Applicative ((<|>))
-import Control.Monad (foldM)
+import Control.Monad (foldM, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.State.Strict (StateT, modify', runStateT)
 import Control.Monad.Trans (lift)
@@ -73,13 +76,13 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Foreign.C.Error (Errno (..), eNOTDIR)
-import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
+import GHC.IO.Exception (IOException (ioe_description))
 import Nix.HostPath (asciiPath, hostPathText)
+import Nix.Store.Inputs (InputClosure, isAbsence, isDirectoryInput, reachInput, reachInputIfPresent)
 import Nix.Store.Path (StoreDir, defaultStoreDir, parseStorePath, storePathToFilePath)
-import Nix.Store.Symlink (createSymlinkOfKind)
+import Nix.Store.Symlink (createSymlinkProbing)
 import qualified System.Directory.OsPath as OsDir
-import System.IO.Error (isDoesNotExistError, tryIOError)
+import System.IO.Error (tryIOError)
 import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
 #if defined(mingw32_HOST_OS)
@@ -156,16 +159,55 @@ data EntryKind = DirectoryEntry | NonDirectoryEntry
 newtype ReadFailure = ReadFailure Text
   deriving (Eq, Show)
 
--- | A t'TreeReader' for packages in a store on disk, which names a
--- propagated package as 'storePackagePath' does.
-storeTreeReader :: StoreDir -> TreeReader IO
-storeTreeReader storeDir =
+-- | Where a t'TreeReader' for a store on disk reads.
+data Reach
+  = -- | Wherever a path and the links on it lead.
+    ReachesAnywhere
+  | -- | Only paths a builtin may read ("Nix.Store.Inputs"): each is read
+    -- at the path that resolves it, and one outside the inputs is read as
+    -- a path that is not there, which is what a builtin meets in
+    -- upstream's Linux sandbox.  A builtin runs in nova-nix's own process, so
+    -- the reach holds it to its inputs whether or not the build is
+    -- sandboxed.
+    ReachesInputs !InputClosure
+
+-- | A t'TreeReader' for packages in a store on disk, reading where the
+-- reach says, which names a propagated package as 'storePackagePath' does.
+storeTreeReader :: Reach -> StoreDir -> TreeReader IO
+storeTreeReader reach storeDir =
   TreeReader
-    { trEntries = listEntries,
-      trKind = entryKind,
-      trResolve = \path -> first (readFailure "resolving the links in" path) <$> tryIOError (OsDir.canonicalizePath path),
-      trPropagated = propagatedPackages storeDir
+    { trEntries = listEntries reach,
+      trKind = entryKind reach,
+      trResolve = resolveLinks reach,
+      trPropagated = propagatedPackages reach storeDir
     }
+
+-- | A read of a path, run at the path the reach reads it at: the path
+-- itself, or in a reach of inputs the path that resolves it, where a path
+-- outside them fails as one that is not there does, and a loop as the
+-- system fails one.  It goes inside the handler of each read, so a path
+-- outside the reach meets whatever that read does when its path is
+-- absent.
+reaching :: Reach -> OsPath -> (OsPath -> IO a) -> IO a
+reaching reach path readAt = case reach of
+  ReachesAnywhere -> readAt path
+  ReachesInputs closure -> reachInput closure path readAt
+
+-- | 'reaching' for a caller that takes a path that is not there as
+-- absence and says nothing of it: 'Nothing' for a path outside the
+-- inputs, or not there, without the failure's words.  Where the reach is
+-- anywhere, the read fails as it does, for the caller to take as absence
+-- ('isAbsence').
+reachingIfPresent :: Reach -> OsPath -> (OsPath -> IO a) -> IO (Maybe a)
+reachingIfPresent reach path readAt = case reach of
+  ReachesAnywhere -> Just <$> readAt path
+  ReachesInputs closure -> reachInputIfPresent closure path readAt
+
+-- | Whether a path is a directory, as the reach reads it.
+reachesDirectory :: Reach -> OsPath -> IO Bool
+reachesDirectory reach path = case reach of
+  ReachesAnywhere -> OsDir.doesDirectoryExist path
+  ReachesInputs closure -> isDirectoryInput closure path
 
 -- | The path a package's text names on disk: a store path, in the
 -- canonical @\/nix\/store@ spelling a derivation holds or in the store's
@@ -189,51 +231,57 @@ propagatedTokens = filter (not . BS.null) . BS8.splitWith (\c -> c == ' ' || c =
 -- | List a directory.  A listing that fails where something other than a
 -- directory is at the path is upstream's @ENOTDIR@, which it warns of
 -- rather than fails on.
-listEntries :: OsPath -> IO (Either ReadFailure Listing)
-listEntries dir = do
-  listed <- tryIOError (OsDir.listDirectory dir)
+listEntries :: Reach -> OsPath -> IO (Either ReadFailure Listing)
+listEntries reach dir = do
+  listed <- tryIOError (reaching reach dir OsDir.listDirectory)
   case listed of
     Right names -> pure (Right (Entries names))
     Left failure -> do
-      kind <- entryKind dir
+      kind <- entryKind reach dir
       pure $ case kind of
         Right (Just NonDirectoryEntry) -> Right NotADirectory
         _ -> Left (readFailure "cannot read directory" dir failure)
 
 -- | What is at a path, following links.
-entryKind :: OsPath -> IO (Either ReadFailure (Maybe EntryKind))
-entryKind path = do
-  probed <- tryIOError (followedKind path)
+entryKind :: Reach -> OsPath -> IO (Either ReadFailure (Maybe EntryKind))
+entryKind reach path = do
+  probed <- tryIOError (reachingIfPresent reach path followedKind)
   pure $ case probed of
-    Right kind -> Right (Just kind)
+    Right kind -> Right kind
     Left failure
-      | absent failure -> Right Nothing
+      | isAbsence failure -> Right Nothing
       | otherwise -> Left (readFailure "getting status of" path failure)
+
+-- | A path with every link on it resolved, which a reach of inputs does
+-- as it resolves any path it reads.  It also asks the status of what it
+-- resolves to, so a path that is not there fails with the words of a
+-- status.
+resolveLinks :: Reach -> OsPath -> IO (Either ReadFailure OsPath)
+resolveLinks reach path =
+  first (readFailure "resolving the links in" path)
+    <$> tryIOError
+      ( case reach of
+          ReachesAnywhere -> OsDir.canonicalizePath path
+          ReachesInputs closure -> reachInput closure path (\resolved -> resolved <$ OsDir.pathIsSymbolicLink resolved)
+      )
 
 -- | 'trPropagated' for a package in the store: its file read, split into
 -- 'propagatedTokens', and each token named through 'storePackagePath'.
-propagatedPackages :: StoreDir -> OsPath -> IO (Either ReadFailure [OsPath])
-propagatedPackages storeDir pkg = do
+propagatedPackages :: Reach -> StoreDir -> OsPath -> IO (Either ReadFailure [OsPath])
+propagatedPackages reach storeDir pkg = do
   -- The path is a store path's, which came from a 'FilePath', and the
   -- fixed names below it, so spelling it as one again is exact.
-  contents <- tryIOError (OP.decodeFS file >>= BS.readFile)
+  contents <- tryIOError (reachingIfPresent reach file (OP.decodeFS >=> BS.readFile))
   case contents of
     Left failure
-      | absent failure -> pure (Right [])
+      | isAbsence failure -> pure (Right [])
       | otherwise -> pure (Left (readFailure "reading file" file failure))
-    Right bytes -> sequenceA <$> traverse named (propagatedTokens bytes)
+    Right bytes -> sequenceA <$> traverse named (maybe [] propagatedTokens bytes)
   where
     file = pkg </> asciiPath nixSupportName </> asciiPath propagatedPackagesName
     named token = maybe (Left (notAStorePath token)) Right <$> storePackagePath storeDir token
     notAStorePath token =
       ReadFailure (quoted file <> " names '" <> TE.decodeUtf8Lenient token <> "', which is not a store path")
-
--- | Whether a failure says nothing is at the path: @ENOENT@ or @ENOTDIR@,
--- which upstream's @maybeStat@ and its read of the propagated packages
--- take as absence.  On Windows a failure carries the C runtime's error
--- number for the Win32 one, so the same test holds.
-absent :: IOException -> Bool
-absent failure = isDoesNotExistError failure || fmap Errno (ioe_errno failure) == Just eNOTDIR
 
 -- | A failed read in upstream's form: what was being done, the path, and
 -- the system's reason.
@@ -501,15 +549,16 @@ quoted path = "\"" <> hostPathText path <> "\""
 -- ---------------------------------------------------------------------------
 
 -- | Make the tree's entries in the directory @dir@, which exists.  Each
--- link's Windows flavour is read off its target ('createSymlinkOfKind').
-writeTree :: OsPath -> Tree -> IO (Either Text ())
-writeTree dir tree = runExceptT (traverse_ place (Map.toList tree))
+-- link's Windows flavour is read off its target, as the reach reads it
+-- ('createSymlinkProbing').
+writeTree :: Reach -> OsPath -> Tree -> IO (Either Text ())
+writeTree reach dir tree = runExceptT (traverse_ place (Map.toList tree))
   where
     place (name, node) =
       let path = dir </> name
        in case node of
-            Link target _ -> ExceptT (createSymlinkOfKind path target)
+            Link target _ -> ExceptT (createSymlinkProbing (reachesDirectory reach) path target)
             Directory sub -> do
               ExceptT (first (creating path) <$> tryIOError (OsDir.createDirectory path))
-              ExceptT (writeTree path sub)
+              ExceptT (writeTree reach path sub)
     creating path failure = "creating directory '" <> hostPathText path <> "': " <> T.pack (ioe_description failure)

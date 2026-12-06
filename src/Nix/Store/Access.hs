@@ -121,6 +121,8 @@ module Nix.Store.Access
 
     -- * Creating a directory
     createDirectoryWith,
+    NamePrefix (..),
+    createPrivateDirectory,
     createStoreDirectory,
     createStateDirectory,
     checkStateDirectory,
@@ -159,7 +161,7 @@ module Nix.Store.Access
   )
 where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, try, tryJust)
 import Control.Monad (guard)
 import qualified Crypto.Hash as CH
 import Data.Bits (complement, shiftL, (.&.), (.|.))
@@ -173,9 +175,12 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Read as TR
-import Data.Word (Word16, Word32, Word8)
+import Data.Word (Word16, Word32, Word64, Word8)
 import Numeric (showHex)
+import System.FilePath ((</>))
 import qualified System.FilePath.Windows as Windows
+import System.IO.Error (isAlreadyExistsError)
+import System.Random (randomIO)
 
 #if defined(mingw32_HOST_OS)
 
@@ -192,7 +197,7 @@ import Foreign.Storable (peek)
 import Nix.Store.Win32Path (win32FilePath)
 import System.Directory (doesDirectoryExist)
 import System.FilePath (takeDirectory)
-import System.IO.Error (alreadyExistsErrorType, catchIOError, ioeSetFileName, isAlreadyExistsError, mkIOError, modifyIOError)
+import System.IO.Error (alreadyExistsErrorType, catchIOError, ioeSetFileName, mkIOError, modifyIOError)
 import System.Win32.Info (getFullPathName)
 import System.Win32.Types (ErrCode, failUnlessSuccess, failWith, localFree)
 
@@ -267,6 +272,23 @@ createDirectoryWith access path = Posix.createDirectory path $ case access of
   ParentAccess -> accessModes
   OwnerAccess -> ownerModes
 #endif
+
+-- | The start of the name of a directory 'createPrivateDirectory' makes.
+-- It has a type of its own so that it cannot be given where the directory
+-- the new one goes in is.
+newtype NamePrefix = NamePrefix FilePath
+
+-- | Create a directory in the given one, open to the user nova-nix runs as
+-- alone ('OwnerAccess'), and give its path.  Its name is the prefix and a
+-- random number.  The create fails on a name anything answers to, a
+-- symlink included, and another number is tried then, so the directory
+-- is one this call made.  The given directory must exist.
+createPrivateDirectory :: FilePath -> NamePrefix -> IO FilePath
+createPrivateDirectory parent prefix@(NamePrefix start) = do
+  number <- randomIO :: IO Word64
+  let path = parent </> start <> showHex number ""
+  created <- tryJust (guard . isAlreadyExistsError) (createDirectoryWith OwnerAccess path)
+  either (const (createPrivateDirectory parent prefix)) (const (pure path)) created
 
 -- | Run an action given the step that registering a path takes for each
 -- of its nodes on Windows, given the kind of node it is: the node

@@ -16,7 +16,9 @@
 -- == Derivation interface
 --
 -- * @srcs@ - whitespace-separated archive store paths, extracted in order
---   into the single @out@ output.
+--   into the single @out@ output.  Each is read as the derivation's inputs
+--   ("Nix.Store.Inputs") allow: an archive outside their closure, or a
+--   link that leads out of it, fails the build.
 -- * @omit@ - optional, whitespace-separated paths of archive members left
 --   out of the tree, each as an archive names its entries, from its root.
 --   Each has to be in one of the archives: a path none holds fails the
@@ -36,6 +38,7 @@
 module Nix.Builder.Unpack
   ( -- * Builder name
     builtinUnpackBuilder,
+    unpackLabel,
 
     -- * Derivation environment keys
     envSrcs,
@@ -72,8 +75,10 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Derivation (Derivation (..))
+import Nix.Store (createTreeDirectory)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Path (StoreDir, defaultStoreDir, parseStorePath, storePathToFilePath)
+import Nix.Store.Inputs (InputClosure, Resolution (..), failAbsent, inputStoreDir, loopFailure, notInInputsReason, resolveInput)
+import Nix.Store.Path (defaultStoreDir, parseStorePath, storePathToFilePath)
 import System.Directory
   ( copyFile,
     createDirectoryIfMissing,
@@ -84,6 +89,7 @@ import System.Directory
     listDirectory,
   )
 import System.FilePath (isAbsolute, isPathSeparator, joinPath, splitDirectories, takeDirectory, (</>))
+import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
 -- Named constants
@@ -95,6 +101,10 @@ import System.FilePath (isAbsolute, isPathSeparator, joinPath, splitDirectories,
 -- Bytes, matching the 'drvBuilder' field it is compared against.
 builtinUnpackBuilder :: BS.ByteString
 builtinUnpackBuilder = "builtin:unpack"
+
+-- | The builtin's name as the messages that report on it spell it.
+unpackLabel :: Text
+unpackLabel = TE.decodeLatin1 builtinUnpackBuilder
 
 -- | Derivation environment key holding the whitespace-separated archive
 -- store paths to extract.  Store paths never contain whitespace (store-name
@@ -185,9 +195,11 @@ type DecodeError = Either Tar.FormatError Tar.DecodeLongNamesError
 -- \/-rooted path resolves against the current DRIVE - so each entry is
 -- parsed as a store path and rendered through the store dir rather than
 -- opened verbatim.  For a store at @\/nix\/store@ the rendering is the
--- identity.
-runBuiltinUnpack :: StoreDir -> UnpackLimits -> Derivation -> [(Text, FilePath)] -> IO (Either Text ())
-runBuiltinUnpack storeDir limits drv outputDirs =
+-- identity.  An archive is read only when the closure of the derivation's
+-- inputs holds it, with every link on its path followed ('resolveInput'),
+-- and the output directory is created exclusively ('createTreeDirectory').
+runBuiltinUnpack :: InputClosure -> UnpackLimits -> Derivation -> [(Text, FilePath)] -> IO (Either Text ())
+runBuiltinUnpack closure limits drv outputDirs =
   case (Map.lookup envSrcs (drvEnv drv), lookup unpackOutputName outputDirs) of
     (Nothing, _) -> failure "derivation has no 'srcs'"
     (Just srcsBytes, mOutDir) -> case TE.decodeUtf8' srcsBytes of
@@ -201,17 +213,20 @@ runBuiltinUnpack storeDir limits drv outputDirs =
             (Right archives, Right omit) -> case mOutDir of
               Nothing -> failure "derivation defines no 'out' output"
               Just outDir -> do
-                createDirectoryIfMissing True outDir
-                result <- unpackAll outDir omit limits archives
-                pure $ case result of
-                  Left msg -> Left ("builtin:unpack: " <> msg)
-                  Right seen -> case Set.toList (Set.difference omit seen) of
-                    [] -> Right ()
-                    missing : _ -> Left ("builtin:unpack: 'omit' names " <> T.pack (joinMember missing) <> ", which no archive in 'srcs' holds")
+                created <- OP.encodeFS outDir >>= createTreeDirectory
+                case created of
+                  Left msg -> failure msg
+                  Right () -> do
+                    result <- unpackAll closure outDir omit limits archives
+                    pure $ case result of
+                      Left msg -> Left (unpackLabel <> ": " <> msg)
+                      Right seen -> case Set.toList (Set.difference omit seen) of
+                        [] -> Right ()
+                        missing : _ -> Left (unpackLabel <> ": 'omit' names " <> T.pack (joinMember missing) <> ", which no archive in 'srcs' holds")
   where
-    failure msg = pure (Left ("builtin:unpack: " <> msg))
+    failure msg = pure (Left (unpackLabel <> ": " <> msg))
     resolveSrc word = case parseStorePath defaultStoreDir word of
-      Just sp -> Right (storePathToFilePath storeDir sp)
+      Just sp -> Right (storePathToFilePath (inputStoreDir closure) sp)
       Nothing -> Left word
     omitted = case Map.lookup envOmit (drvEnv drv) of
       Nothing -> Right Set.empty
@@ -227,12 +242,12 @@ runBuiltinUnpack storeDir limits drv outputDirs =
 -- | Extract archives in order, stopping at the first failure, and return
 -- the members of @omit@ they held and left out.  One budget spans all of
 -- them: the caps bound the BUILD's output, not any single archive.
-unpackAll :: FilePath -> Set [FilePath] -> UnpackLimits -> [FilePath] -> IO (Either Text (Set [FilePath]))
-unpackAll outDir omit = go Set.empty
+unpackAll :: InputClosure -> FilePath -> Set [FilePath] -> UnpackLimits -> [FilePath] -> IO (Either Text (Set [FilePath]))
+unpackAll closure outDir omit = go Set.empty
   where
     go seen _ [] = pure (Right seen)
     go seen budget (archive : rest) = do
-      result <- unpackArchive outDir omit budget archive
+      result <- unpackArchive closure outDir omit budget archive
       case result of
         Left err -> pure (Left err)
         Right (remaining, held) -> go (Set.union seen held) remaining rest
@@ -245,24 +260,35 @@ unpackAll outDir omit = go Set.empty
 -- closed, before any of it is decoded, so no handle on it outlives the
 -- extraction, whichever entry stops it: a lazy read would hold the file
 -- open until a collection, and an open file on Windows cannot be deleted.
+-- Its path is resolved first ('resolveInput'), and it is read at the
+-- path that gives, link-free; one the closure of the inputs does not hold
+-- is refused, and one that is not there, or goes through a loop of links,
+-- fails as a read of it does, as any failure to read the archive.
 -- It is decompressed and decoded as the entries are forced, so a failure
 -- surfaces mid-extraction as an exception, and the whole extraction is
 -- wrapped to turn each kind into a clean failure: an 'IOException'
 -- reading the archive or writing the tree, or the 'GZip.DecompressError'
 -- the gzip decoder throws for a corrupt or truncated stream.
-unpackArchive :: FilePath -> Set [FilePath] -> UnpackLimits -> FilePath -> IO (Either Text (UnpackLimits, Set [FilePath]))
-unpackArchive outDir omit budget archivePath =
+unpackArchive :: InputClosure -> FilePath -> Set [FilePath] -> UnpackLimits -> FilePath -> IO (Either Text (UnpackLimits, Set [FilePath]))
+unpackArchive closure outDir omit budget archivePath =
   run
     `catches` [ Handler (\(e :: IOException) -> failed e),
                 Handler (\(e :: GZip.DecompressError) -> failed e)
               ]
   where
     failed e = pure (Left (T.pack archivePath <> ": " <> T.pack (show e)))
+    readArchive resolved = OP.decodeFS resolved >>= BS.readFile
     run = case decoderFor archivePath of
       Nothing -> pure (Left ("unsupported archive format: " <> T.pack archivePath))
       Just decoder -> do
-        raw <- BL.fromStrict <$> BS.readFile archivePath
-        extractEntries outDir omit budget (Tar.decodeLongNames (Tar.read (decoder raw)))
+        resolution <- OP.encodeFS archivePath >>= resolveInput closure
+        case resolution of
+          Absent -> failAbsent readArchive
+          Outside -> pure (Left (T.pack archivePath <> ": " <> notInInputsReason))
+          Loop -> ioError loopFailure
+          Within resolved -> do
+            raw <- BL.fromStrict <$> readArchive resolved
+            extractEntries outDir omit budget (Tar.decodeLongNames (Tar.read (decoder raw)))
 
 -- | Choose a decompressor from the archive file name: @.tar.gz@ (GitHub's
 -- archive of a commit) and plain @.tar@ are supported.

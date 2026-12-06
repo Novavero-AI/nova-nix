@@ -7,7 +7,7 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (asyncThreadId, waitCatch, withAsync)
-import Control.Exception (AsyncException (..), SomeException, bracket, bracket_, fromException, throw, throwIO, throwTo, try)
+import Control.Exception (AsyncException (..), SomeException, bracket, fromException, throw, throwIO, throwTo, try)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as T
@@ -27,13 +27,10 @@ import Nix.Store (closeStore, openStore)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
-import qualified System.Directory as Dir
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath (takeDirectory, (</>))
-import System.IO (IOMode (..), withBinaryFile)
 import qualified System.Info as SI
-import qualified System.Process as Proc
-import Test.Harness (TestResult (..), forceRemoveIfExists, runTestM, testEvalState, testLogger)
+import Test.Harness (TestResult (..), forceRemoveIfExists, inputClosureOf, runTestM, testEvalState, testLogger, withStalledFifo)
 
 -- ---------------------------------------------------------------------------
 -- Tests: an interrupt stops the operation it reaches
@@ -62,15 +59,6 @@ interruptPropagated outcome = case outcome of
     | fromException err == Just UserInterrupt -> Pass
     | otherwise -> Fail ("stopped by another exception: " <> T.pack (show err))
   Right value -> Fail ("the interrupt became a value: " <> T.pack (show value))
-
--- | Run an action while a FIFO sits at the path with a writer that never
--- writes, so a read of the path blocks until something interrupts the
--- reader.  A FIFO with no writer at all reads as empty at once, because
--- GHC opens a file non-blocking.
-withStalledFifo :: FilePath -> IO a -> IO a
-withStalledFifo path action =
-  bracket_ (Proc.callProcess "mkfifo" [path]) (Dir.removePathForcibly path) $
-    withBinaryFile path ReadWriteMode (const action)
 
 -- | Each of these operations has a fallback value for a failure (an
 -- unreadable file, a cache miss, a failed push), and an interrupt stops
@@ -111,6 +99,8 @@ testInterruptsPropagate = do
             drvEnv = Map.empty
           }
       unpacking archive = plainDrv {drvEnv = Map.singleton envSrcs (TE.encodeUtf8 (storePathToText defaultStoreDir archive))}
+      -- The archives are inputs, as a builtin reads only those.
+      inputs = inputClosureOf storeDir
       withCacheHome =
         bracket
           (lookupEnv "XDG_CACHE_HOME" <* setEnv "XDG_CACHE_HOME" cacheHome)
@@ -161,7 +151,8 @@ testInterruptsPropagate = do
           pure (interruptPropagated outcome),
         fifoCase "an interrupt unpacking an archive is not a failed unpack" $ do
           let archive = StorePath (T.replicate 32 "f") "stalled.tar"
-          outcome <- withStalledFifo (inStore archive) (interruptedAfterStall (runBuiltinUnpack storeDir defaultUnpackLimits (unpacking archive) [("out", root </> "stalled-out")]))
+          closure <- inputs [archive]
+          outcome <- withStalledFifo (inStore archive) (interruptedAfterStall (runBuiltinUnpack closure defaultUnpackLimits (unpacking archive) [("out", root </> "stalled-out")]))
           pure (interruptPropagated outcome),
         fifoCase "an interrupt reading an input derivation is not an unreadable one" $ do
           let input = StorePath (T.replicate 32 "g") "stalled-input.drv"
@@ -176,13 +167,15 @@ testInterruptsPropagate = do
           let corruptGzip = StorePath (T.replicate 32 "k") "corrupt.tar.gz"
               missing = StorePath (T.replicate 32 "j") "missing.tar"
           BS.writeFile (inStore corruptGzip) "not a gzip stream"
-          corruptGzipOutcome <- runBuiltinUnpack storeDir defaultUnpackLimits (unpacking corruptGzip) [("out", root </> "corrupt-gzip-out")]
-          missingOutcome <- runBuiltinUnpack storeDir defaultUnpackLimits (unpacking missing) [("out", root </> "missing-out")]
+          closure <- inputs [corruptGzip, missing]
+          corruptGzipOutcome <- runBuiltinUnpack closure defaultUnpackLimits (unpacking corruptGzip) [("out", root </> "corrupt-gzip-out")]
+          missingOutcome <- runBuiltinUnpack closure defaultUnpackLimits (unpacking missing) [("out", root </> "missing-out")]
           pure $ case (corruptGzipOutcome, missingOutcome) of
             (Left corruptGzipMsg, Left missingMsg)
               | "corrupt.tar.gz" `T.isInfixOf` corruptGzipMsg
                   && not ("unsupported archive format" `T.isInfixOf` corruptGzipMsg)
-                  && "missing.tar" `T.isInfixOf` missingMsg ->
+                  && "missing.tar" `T.isInfixOf` missingMsg
+                  && "does not exist" `T.isInfixOf` missingMsg ->
                   Pass
             other -> Fail ("expected both unpacks to fail: " <> T.pack (show other))
       ]
