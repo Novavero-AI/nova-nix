@@ -605,10 +605,10 @@ liveSetOf store extraRoots = do
 -- | Run a collection or a checked delete unless upstream Nix's database
 -- may also manage the store, as the handle spells its directory or as
 -- its links resolve ("Nix.Store.Upstream").  The paths upstream
--- registers have no row here and the roots it keeps are not read, so
--- every one would be deleted as an unregistered tree.  The look reads
--- nothing of this store's, so it runs before the collector lock and a
--- refusal does not wait behind an open handle.
+-- registers have no row here, so no root keeps one and every one would
+-- be deleted as an unregistered tree.  The look reads nothing of this
+-- store's, so it runs before the collector lock and a refusal does not
+-- wait behind an open handle.
 unlessUpstreamManaged :: Store -> IO (Either Text a) -> IO (Either Text a)
 unlessUpstreamManaged store act =
   upstreamManagedRefusal DeletesUpstreamPaths (stDir store) >>= maybe act (pure . Left)

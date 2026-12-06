@@ -85,7 +85,8 @@ upstreamDatabaseRelPath = "db" </> "db.sqlite"
 -- which its refusal names.
 data UpstreamHazard
   = -- | Delete them as unregistered trees: a collection or a checked
-    -- delete, which read this store's roots and not upstream's.
+    -- delete, where no root keeps one, as a root keeps only a path this
+    -- store's database holds.
     DeletesUpstreamPaths
   | -- | Clear them as unregistered leftovers and write its own trees in
     -- their place: a build, a substitution, the restore of evaluation's
@@ -126,14 +127,18 @@ upstreamManagedMessage hazard dir db =
     <> T.pack db
     <> "' also manages the store '"
     <> T.pack dir
-    <> "': the paths it registers have no row in this store's database"
-    <> unreadRoots hazard
-    <> ", so nova-nix would "
+    <> "': the paths it registers have no row in this store's database, so "
+    <> unkept hazard
+    <> "nova-nix would "
     <> hazardVerb hazard
     <> " those paths as unregistered"
   where
-    unreadRoots DeletesUpstreamPaths = " and the roots it keeps are not read"
-    unreadRoots ReplacesUpstreamPaths = ""
+    -- A root keeps a path only when the database has a row for it, so
+    -- none keeps a path upstream registered, not even one of the roots
+    -- upstream's own clients keep, which a store in upstream's directory
+    -- reads.
+    unkept DeletesUpstreamPaths = "no root keeps one and "
+    unkept ReplacesUpstreamPaths = ""
 
 -- | The refusal of a store when upstream Nix's database cannot be looked
 -- for.
