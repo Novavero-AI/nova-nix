@@ -3507,8 +3507,16 @@ testBuildLogIO = do
         assertEqual "lines" ["one", "", "two"] (logLinesOf ["one\n\ntwo\n"]),
       runTest "a CRLF ends a build-log line without its CR" $
         assertEqual "lines" ["one", "two"] (logLinesOf ["one\r\ntwo\r\n"]),
-      runTest "a carriage return redraws the build-log line from its start" $
-        assertEqual "lines" ["30%", "xycdef"] (logLinesOf ["10%\r20%\r30%\n", "abcdef\rxy\n"]),
+      runTest "a carriage return redraws the build-log line from its start, and a line feed ends it where the cursor is" $
+        assertEqual "lines" ["30%", "xy"] (logLinesOf ["10%\r20%\r30%\n", "abcdef\rxy\n"]),
+      runTest "a carriage return's move waits for the byte after it, which may be in a later read" $
+        assertEqual "lines" ["abc"] (logLinesOf ["abc\r", "\n"])
+          `andThen` assertEqual "redrawn" ["X"] (logLinesOf ["abc\r", "X\n"])
+          `andThen` assertEqual "twice" ["X"] (logLinesOf ["abc\r\rX\n"]),
+      runTest "the unterminated last build-log line is cut at the cursor when output ends, and is a line even when the cursor is at its start" $
+        assertEqual "redrawn" ["X"] (logLinesOf ["abc\rX"])
+          `andThen` assertEqual "returned" ["abc"] (logLinesOf ["abc\r"])
+          `andThen` assertEqual "returned twice" [""] (logLinesOf ["abc\r\r"]),
       runTest "an unterminated last build-log line is flushed when output ends" $
         assertEqual "lines" ["done now"] (logLinesOf ["done", " now"]),
       runTest "output ending in a bare carriage return adds no build-log line" $
@@ -3836,17 +3844,22 @@ logLinesOf chunks =
   let (pending, completed) = mapAccumL (\partial chunk -> swap (feedBuildLog partial chunk)) emptyPendingLine chunks
    in concat completed <> maybeToList (endBuildLog pending)
 
--- | Upstream's build-log line discipline, transcribed byte for byte from
--- @DerivationGoal::handleChildOutput@ and @handleEOF@ (derivation-goal.cc
--- at 2.24.9): the oracle the builder's line splitting is held to.
+-- | Upstream's build-log line discipline, as a buffer, a cursor in it and a
+-- carriage return awaiting the byte after it: the oracle the builder's
+-- line splitting is held to.  A line feed, or the end of the output with
+-- any byte in the buffer, ends the line at the cursor.
 upstreamLogLines :: [Word8] -> [[Word8]]
-upstreamLogLines = go [] 0
+upstreamLogLines = go False [] 0
   where
-    go line _ [] = [line | not (null line)]
-    go line pos (byte : rest)
-      | byte == logCarriageReturn = go line 0 rest
-      | byte == logLineFeed = line : go [] 0 rest
-      | otherwise = go (take pos line <> [byte] <> drop (pos + 1) line) (pos + 1) rest
+    go _ line pos [] = [take pos line | not (null line)]
+    go returned line pos (byte : rest)
+      | byte == logCarriageReturn = go True line cursor rest
+      | byte == logLineFeed = take cursor line : go False [] 0 rest
+      | otherwise = go False (take cursor line <> [byte] <> drop (cursor + 1) line) (cursor + 1) rest
+      where
+        cursor
+          | returned && byte /= logLineFeed = 0
+          | otherwise = pos
 
 -- | Upstream's terminal filter at the unlimited width its logger passes,
 -- where a line feed takes no column as no control character does: the
