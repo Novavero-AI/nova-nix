@@ -35,6 +35,7 @@ module Nix.Eval.Print
   ( PrintOptions (..),
     printValue,
     printValueFrom,
+    printCell,
     printAmbiguous,
     printSymbol,
     formatXmlFloat,
@@ -122,6 +123,13 @@ printValue options = printValueFrom options Nothing
 -- @builtins.trace@'s argument (@prim_trace@ in primops.cc).
 printValueFrom :: (MonadCData m) => PrintOptions -> Maybe Thunk -> NixValue -> m Text
 printValueFrom options cell val = evalStateT (printAt options 0 cell val) nothingShown
+
+-- | What a cell holds, read without forcing it, as upstream prints a
+-- @Value@ that may be a thunk still: 'printValueFrom' of its value and
+-- the cell once it has one, and otherwise upstream's marker for a thunk,
+-- or for a thunk whose force is still running.
+printCell :: (MonadCData m) => PrintOptions -> Thunk -> m Text
+printCell options cell = evalStateT (printThunk options 0 cell) nothingShown
 
 -- | A value at a nesting depth, the top-level value being at 0, with the
 -- cell it was read from, which the top-level value has only when

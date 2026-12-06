@@ -152,7 +152,7 @@ import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaN
 import Nix.Eval.Operator (addToFloat, addToInteger, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, nixEqual, primAdd, primDiv, primMul, primSub)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
-import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printSymbol, printValue, printValueFrom)
+import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
 import Nix.Eval.RealiseContext (PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, printPos)
 import Nix.Eval.StringInterp (StringChunk (..), coerceToString, concatChunks, formatNixFloat, stripIndentedChunks)
@@ -3426,11 +3426,13 @@ emitWarning msgVal = case msgVal of
 -- Builtin implementations - graph traversal
 -- ---------------------------------------------------------------------------
 
--- | Upstream's @prim_genericClosure@ (primops.cc at 2.36.0): the start set
--- is read and forced first, and an empty one is the result before the
--- operator is looked up, which is then forced as a function under its
--- line (@forceFunction@, 'expectFunction').  Each attribute missing is
--- refused as @EvalState::getAttr@ refuses it ('missingAttr').
+-- | Upstream's @prim_genericClosure@ (primops.cc at 2.36.0): the argument
+-- is forced as a set and its start set as a list, each refused under a
+-- line of its own when it is another type.  The start set is read and
+-- forced first, and an empty one is the result before the operator is
+-- looked up, which is then forced as a function under its line
+-- (@forceFunction@, 'expectFunction').  Each attribute missing is refused
+-- as @EvalState::getAttr@ refuses it ('missingAttr').
 builtinGenericClosure :: (MonadEval m) => NixValue -> m NixValue
 builtinGenericClosure (VAttrs attrs) = do
   startSetVal <- required "startSet" >>= force
@@ -3443,56 +3445,75 @@ builtinGenericClosure (VAttrs attrs) = do
           operatorVal <-
             addErrorTrace "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure" $
               force operatorThunk >>= expectFunction
-          closureLoop operatorVal (Seq.fromList items) noKeys [] >>= valuesList
-    other -> expectedFailure "a list" other
+          closureLoop operatorVal (Seq.fromList items) noKeys [] >>= thunksList
+    other -> addErrorTrace "while evaluating the 'startSet' attribute passed as argument to builtins.genericClosure" (expectedFailure "a list" other)
   where
     required name = attrSetLookup name attrs >>= maybe (missingAttr "in the attrset passed as argument to builtins.genericClosure" name) pure
 builtinGenericClosure other =
-  expectedFailure "a set" other
+  addErrorTrace "while evaluating the first argument passed to builtins.genericClosure" (expectedFailure "a set" other)
 
 -- | The loop of upstream's genericClosure (primops.cc at 2.36.0) over
 -- its work queue, a sequence so that an append costs the same however
--- long the queue is.  An element is forced and its key read and added to
--- the keys seen ('insertClosureKey'); one whose key was among them is
--- passed over, and any other joins the result, the elements the operator
--- makes of it joining the queue.
+-- long the queue is.  An element is forced and its key read
+-- ('closureElement'), forced and added to the keys seen
+-- ('insertClosureKey'); one whose key was among them is passed over, and
+-- any other joins the result, the elements the operator makes of it
+-- ('operatorElements') joining the queue.  The result holds the elements'
+-- own cells, as upstream's holds their @Value@s.
 closureLoop ::
   (MonadEval m) =>
   NixValue ->
   Seq Thunk ->
   OrderedKeys NixValue NixValue ->
-  [NixValue] ->
-  m [NixValue]
+  [Thunk] ->
+  m [Thunk]
 closureLoop _ Empty _ acc = pure (reverse acc)
-closureLoop operator (thunk :<| rest) seen acc = do
-  item <- force thunk
-  key <- extractKey item
-  insertClosureKey key item seen >>= \case
+closureLoop operator (cell :<| rest) seen acc = do
+  (element, keyCell) <- closureElement cell
+  key <- force keyCell
+  insertClosureKey key element seen >>= \case
     Nothing -> closureLoop operator rest seen acc
     Just seenWithKey -> do
-      newItems <- applyValue operator item
-      case newItems of
-        VList newCl -> do
-          newThunks <- listThunks newCl
-          closureLoop operator (rest <> Seq.fromList newThunks) seenWithKey (item : acc)
-        other -> expectedFailure "a list" other
+      made <- operatorElements operator element
+      closureLoop operator (rest <> Seq.fromList made) seenWithKey (cell : acc)
 
--- | An element's key, as upstream's genericClosure reads it: an element
--- that is not a set, or one without a key, fails under a line printing
--- the element, and the key's own failure under none.  Upstream gives
--- @EvalState::getAttr@ no line of its own here, so only the message is
--- getAttr's ('missingAttrMessage').
-extractKey :: (MonadEval m) => NixValue -> m NixValue
-extractKey item = case item of
-  VAttrs attrs ->
-    attrSetLookup "key" attrs >>= \case
-      Just thunk -> force thunk
-      Nothing -> inElement (throwEvalError (missingAttrMessage "key"))
-  other -> inElement (expectedFailure "a set" other)
-  where
-    inElement failure = do
-      shown <- printValue PrintForError item
-      addErrorTrace ("in genericClosure element " <> shown) failure
+-- | An action under a line of context that ends in an element, printed
+-- once the action has failed, as upstream's @catch@ prints the element
+-- where it adds the line and rethrows: what the action forced of the
+-- element prints as its value, and an element that has none, its own
+-- force having failed, as the printer prints such a cell ('printCell').
+underElementLine :: (MonadEval m) => Text -> m Text -> m a -> m a
+underElementLine lead shownElement = handleEvalFailure $ \failure -> do
+  shown <- shownElement
+  addErrorTrace (lead <> " " <> shown) failure
+
+-- | An element of upstream's genericClosure forced as a set, with the
+-- cell of its key.  The force's failure, an element that is not a set
+-- and one without a key each come under a line printing the element's
+-- cell; forcing the key is the caller's, since its failure comes under
+-- none.  Upstream gives @EvalState::forceAttrs@ and
+-- @EvalState::getAttr@ no line of their own here, so only the messages
+-- are theirs ('expectedFailure', 'missingAttrMessage').
+closureElement :: (MonadEval m) => Thunk -> m (NixValue, Thunk)
+closureElement cell =
+  underElementLine "in genericClosure element" (printCell PrintForError cell) $
+    force cell >>= \case
+      element@(VAttrs attrs) -> attrSetLookup "key" attrs >>= maybe (throwEvalError (missingAttrMessage "key")) (pure . (,) element)
+      other -> expectedFailure "a set" other
+
+-- | The elements the operator of upstream's genericClosure makes of an
+-- element, each forced as the operator returns, before the next element
+-- of the queue is looked at.  The call, a result that is not a list
+-- (refused under a line of its own) and the force of each element all
+-- come under a line printing the element the operator was called on.
+operatorElements :: (MonadEval m) => NixValue -> NixValue -> m [Thunk]
+operatorElements operator element =
+  underElementLine "while calling operator on genericClosure element" (printValue PrintForError element) $
+    applyValue operator element >>= \case
+      VList made -> do
+        cells <- listThunks made
+        cells <$ mapM_ force cells
+      other -> addErrorTrace "while evaluating the return value of the `operator` passed to builtins.genericClosure" (expectedFailure "a list" other)
 
 -- | An element's key added to the keys seen, or 'Nothing' when a key
 -- that orders the same is among them.  Upstream holds the keys in a

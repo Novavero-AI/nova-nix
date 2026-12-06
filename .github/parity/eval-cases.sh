@@ -864,6 +864,31 @@ if upstreamAtLeast 2.33.0; then
 fi
 echo
 
+echo "== the lines genericClosure gives its failures =="
+# The argument and the start set are forced as a set and a list under a
+# line each, which a value of another type gains and a failure to evaluate
+# does not (forceAttrs and forceList, prim_genericClosure in primops.cc).
+refused "genericClosure of an argument that is not a set, under its line" 'builtins.genericClosure 1' "the first argument passed to builtins.genericClosure"
+refused "genericClosure of a start set that is not a list, under its line" 'builtins.genericClosure { startSet = 1; }' "the 'startSet' attribute passed as argument to builtins.genericClosure"
+refused "genericClosure of an operator's result that is not a list, under its line" 'builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: 1; }' 'the return value of the `operator` passed to builtins.genericClosure'
+# Each element an operator returns is forced as it returns, before the
+# operator is called on the next element.
+refused "genericClosure forces the elements an operator returns before it calls the operator again" 'builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: if x.key == 1 then [ { key = 2; } (throw "second") ] else throw "first"; }'
+# The lines printing an element are 2.33.0's: the element an operator was
+# called on, as it is once the failure reaches the line, and an element
+# that fails, which prints as a thunk.  Upstream brackets its
+# marker for a thunk in guillemets (U+00AB, U+00BB), written as escapes
+# to keep this file ASCII.
+if upstreamAtLeast 2.33.0; then
+  thunkMarker=$(printf '\302\253thunk\302\273')
+  refused "genericClosure calls its operator under a line printing the element" 'builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: throw "op"; }' "operator on genericClosure element { key = 1; }"
+  refused "genericClosure prints the element as the operator left it" 'builtins.genericClosure { startSet = [ { key = 1; a = 1 + 1; b = 1 + 1; } ]; operator = x: builtins.seq x.a (throw "op"); }' "element { a = 2; b = $thunkMarker; key = 1; }"
+  refused "genericClosure forces the elements an operator returns under the operator's line" 'builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: [ (throw "e") ]; }' "operator on genericClosure element { key = 1; }"
+  refused "genericClosure forces an element an operator returns after one whose key it has seen" 'builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: [ { key = 1; } (throw "after") ]; }' "operator on genericClosure element { key = 1; }"
+  refused "a genericClosure element that fails, under its line" 'builtins.genericClosure { startSet = [ (throw "x") ]; operator = x: [ ]; }' "in genericClosure element $thunkMarker"
+fi
+echo
+
 echo "== what fromJSON reads =="
 check "every escape JSON defines" 'builtins.toJSON (builtins.fromJSON "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\ud83d\\ude00\"")'
 check "numbers at the Nix integer bounds" 'builtins.fromJSON "[ -0, 1E2, -9223372036854775808, 9223372036854775807, 18446744073709551616, 1.5e-3 ]"'

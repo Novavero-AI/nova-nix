@@ -4475,6 +4475,29 @@ testBatch7 = do
         assertEval "closure-empty-operator" "builtins.genericClosure { startSet = [ ]; operator = 1; } == [ ]" (VBool True),
       runTest "genericClosure type error" $
         assertEvalFail "closure-tyerr" "builtins.genericClosure 42",
+      -- prim_genericClosure (primops.cc at 2.36.0) forces its argument as
+      -- a set and its start set as a list under a line each, which only
+      -- a value of another type gains, not a failure to evaluate it.
+      failsInChild "genericClosure refuses an argument that is not a set under its line" "builtins.genericClosure 1" (EvalFailure ["while evaluating the first argument passed to builtins.genericClosure"] "expected a set but found an integer: 1"),
+      failsInChild "genericClosure of an argument that fails gives no line" "builtins.genericClosure (throw \"x\")" (EvalFailure [] "x"),
+      failsInChild "genericClosure refuses a start set that is not a list under its line" "builtins.genericClosure { startSet = 1; }" (EvalFailure ["while evaluating the 'startSet' attribute passed as argument to builtins.genericClosure"] "expected a list but found an integer: 1"),
+      failsInChild "genericClosure of a start set that fails gives no line" "builtins.genericClosure { startSet = throw \"s\"; }" (EvalFailure [] "s"),
+      -- An element that fails to evaluate comes under a line printing it,
+      -- as a thunk, having no value; its key's failure under none.
+      failsInChild "a genericClosure element that fails comes under its line, printed as a thunk" (closureOf "(throw \"x\")") (EvalFailure ["in genericClosure element " <> thunkMarker] "x"),
+      failsInChild "a genericClosure element that is the closure's own comes under its line" "let s = builtins.genericClosure { startSet = [ (builtins.head s) ]; operator = x: [ ]; }; in s" (EvalFailure ["in genericClosure element " <> thunkMarker] "infinite recursion encountered"),
+      failsInChild "a genericClosure key that fails gives no line" (closureOf "{ key = throw \"k\"; }") (EvalFailure [] "k"),
+      -- The operator's call, its result's check as a list and the force
+      -- of each element it returns come under a line printing the element
+      -- it was called on, as it is once the failure reaches the line.
+      failsInChild "genericClosure calls its operator under a line printing the element" (closureWith "x: throw \"op\"") (EvalFailure [operatorOn "{ key = 1; }"] "op"),
+      failsInChild "genericClosure prints the element as the operator left it" "builtins.genericClosure { startSet = [ { key = 1; a = 1 + 1; b = 1 + 1; } ]; operator = x: builtins.seq x.a (throw \"op\"); }" (EvalFailure [operatorOn ("{ a = 2; b = " <> thunkMarker <> "; key = 1; }")] "op"),
+      failsInChild "genericClosure refuses an operator's result that is not a list under two lines" (closureWith "x: 1") (EvalFailure [operatorOn "{ key = 1; }", "while evaluating the return value of the `operator` passed to builtins.genericClosure"] "expected a list but found an integer: 1"),
+      failsInChild "genericClosure forces the elements an operator returns under the operator's line" (closureWith "x: [ (throw \"e\") ]") (EvalFailure [operatorOn "{ key = 1; }"] "e"),
+      failsInChild "genericClosure forces the elements an operator returns before it calls the operator again" (closureWith "x: if x.key == 1 then [ { key = 2; } (throw \"second\") ] else throw \"first\"") (EvalFailure [operatorOn "{ key = 1; }"] "second"),
+      failsInChild "genericClosure forces an element an operator returns after one whose key it has seen" (closureWith "x: [ { key = 1; } (throw \"after\") ]") (EvalFailure [operatorOn "{ key = 1; }"] "after"),
+      runTest "the pure evaluator forces the elements an operator returns before it calls the operator again" $
+        assertEvalError "closure-force-returned" (closureWith "x: if x.key == 1 then [ { key = 2; } (throw \"second\") ] else throw \"first\"") "second",
       -- prim_genericClosure holds the keys it has seen in a std::map
       -- ordered by CompareValues (primops.cc at 2.36.0), so keys order
       -- the same as lessThan orders them, and two it cannot order are
@@ -4545,6 +4568,9 @@ testBatch7 = do
   where
     operatorLine = "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure"
     closureOf elements = "builtins.genericClosure { startSet = [ " <> elements <> " ]; operator = x: [ ]; }"
+    closureWith operator = "builtins.genericClosure { startSet = [ { key = 1; } ]; operator = " <> operator <> "; }"
+    operatorOn element = "while calling operator on genericClosure element " <> element
+    thunkMarker = "\x00ABthunk\x00BB"
     insertedInOrder = insertedInto noKeys
     -- The keys given added to those held, with every comparison made.
     insertedInto :: OrderedKeys Int () -> [Int] -> IO (OrderedKeys Int (), [(Int, Int)])
