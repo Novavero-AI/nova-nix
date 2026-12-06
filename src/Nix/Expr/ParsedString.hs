@@ -20,6 +20,7 @@ module Nix.Expr.ParsedString
     quotedString,
     indentedString,
     textRuns,
+    partPiece,
     plainStringBytes,
   )
 where
@@ -84,13 +85,19 @@ indentedString parts = case filter (not . emptyText) (stripIndentation (map piec
 textRuns :: [StringPart] -> [Either ByteString Expr]
 textRuns = filter (not . emptyText) . foldr joined []
   where
-    joined part rest = case (pieceOf part, rest) of
+    joined part rest = case (partPiece part, rest) of
       (Left bytes, Left more : others) -> Left (bytes <> more) : others
       (piece, _) -> piece : rest
-    pieceOf (StrLit bytes) = Left bytes
-    pieceOf (StrEsc bytes) = Left bytes
-    pieceOf (StrInterp inner) = Right inner
     emptyText = either BS.null (const False)
+
+-- | A part of a double-quoted string or of a path as a piece of a
+-- concatenation: its text, an escape's text as any other, or the
+-- expression it interpolates.
+partPiece :: StringPart -> Either ByteString Expr
+partPiece = \case
+  StrLit bytes -> Left bytes
+  StrEsc bytes -> Left bytes
+  StrInterp inner -> Right inner
 
 -- | The bytes of an expression upstream's parser builds as one string
 -- (an @ExprString@): a double-quoted or an indented string that comes to

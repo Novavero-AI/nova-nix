@@ -23,7 +23,7 @@ module Test.CData
 where
 
 import Control.Exception (ErrorCall (..), displayException, evaluate, finally, throwIO, try)
-import Control.Monad (foldM, unless, void, when, (>=>))
+import Control.Monad (foldM, forM, unless, void, when, (>=>))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BSU
 import Data.Functor ((<&>))
@@ -47,7 +47,7 @@ import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CAttrSet (CAttrSetStep (..), cattrsetFind, cattrsetFreeze, cattrsetFromNames, cattrsetIndex, cattrsetInsert, cattrsetLookup, cattrsetMember, cattrsetNew, cattrsetRemoveKeys, cattrsetSetValue, cattrsetSize, cattrsetUnion, cattrsetUpdate, cattrsetWalk, cattrsetWalkNext, flatCAttrSet)
-import Nix.Eval.CBytecode (attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringBytes, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
+import Nix.Eval.CBytecode (attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringBytes, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, shownpartPath, shownpartText, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CCtxStr (cctxstrNew)
 import Nix.Eval.CLambda (clambdaAllowExtra, clambdaFormalCount, clambdaFormalsType, clambdaNew, clambdaShape, clambdaShapeAllowExtra, clambdaShapeFormalCount, clambdaShapeFormalsType)
 import Nix.Eval.CList (CList (..), clistFromThunks)
@@ -61,6 +61,7 @@ import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (.
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, newPosRecorder, noPos, printPos, recordPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern, symbolLen, symbolText, symbolsInterned)
 import Nix.Eval.Types (AttrEntry (..), AttrSet (..), Env (..), attrSetAllPairs, attrSetFindName, attrSetFoldM, attrSetKeys, attrSetLookupSymbolEntry, attrSetMapWithKey, attrSetMemberSymbol, attrSetToMap, newEnv, readComputed, tieFrame, pattern ThunkComputed, pattern ValueBool, pattern ValueNull)
+import Nix.Expr.Show (assertion)
 import Nix.Expr.Types
 import Nix.Parser (parseNix)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -1358,6 +1359,12 @@ testBytecodeCorrupt = do
       runTestM "an unknown path part tag is a corrupt-bytecode error" $ do
         partsOff <- dataWords unknownTag [0]
         cbcEmit OpPathStr 0 1 partsOff 0 0 >>= assertCorruptBytecode "string part tag",
+      -- A false condition, so that the assert reads what it prints.
+      runTestM "an unknown tag in an assert's printed condition is a corrupt-bytecode error" $ do
+        condition <- cbcEmit OpLitBool 0 0 0 0 0
+        body <- literalOne
+        partsOff <- dataWords unknownTag [0]
+        cbcEmit OpAssert 0 1 condition body partsOff >>= assertCorruptBytecode "printed condition part tag",
       -- A let of one slot, which no binding fills, with one share.
       runTestM "a share naming a slot past its frame is a corrupt-bytecode error" $ do
         let sharing slot target = do
@@ -1644,18 +1651,22 @@ testBytecodeCompile = do
               then Pass
               else Fail "with structure mismatch"
           ),
+      -- The condition, the body, and the condition as printed: a tag
+      -- and a string of the code's for each part, counted.
       runTestM "compile EAssert" $ do
-        idx <- compileExpr (EAssert (ELit (NixBool True)) (ELit (NixInt 1)))
+        idx <- compileExpr (assertion (EBinary OpEq (ELit (NixPath "/a")) (ELit (NixInt 1))) (ELit (NixInt 2)))
         op <- cbcOpcode idx
-        condIdx <- cbcArg1 idx
-        bodyIdx <- cbcArg2 idx
-        condOp <- cbcOpcode condIdx
-        bodyOp <- cbcOpcode bodyIdx
-        pure
-          ( if op == OpAssert && condOp == OpLitBool && bodyOp == OpLitInt
-              then Pass
-              else Fail "assert structure mismatch"
-          ),
+        condOp <- cbcArg1 idx >>= cbcOpcode
+        bodyOp <- cbcArg2 idx >>= cbcOpcode
+        (count, dataOff) <- cbcCountedPayload idx =<< cbcArg3 idx
+        parts <- forM (take count (iterate (+ 2) dataOff)) $ \off -> do
+          tag <- cbcData off
+          index <- cbcData (off + 1)
+          bytes <- cbcStringBytes index
+          pure (tag, bytes)
+        pure $
+          assertEqual "opcodes" (OpAssert, OpBinary, OpLitInt) (op, condOp, bodyOp)
+            `andThen` assertEqual "printed parts" [(shownpartText, "("), (shownpartPath, "/a"), (shownpartText, " == 1)")] parts,
       runTestM "compile ELambda (FormalName)" $ do
         idx <-
           compileExpr

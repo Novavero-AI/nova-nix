@@ -107,8 +107,8 @@ trimExpr expr = case expr of
     EIf (trimExpr c) (trimExpr t) (trimExpr f)
   EWith scope body ->
     EWith (trimExpr scope) (trimExpr body)
-  EAssert cond body ->
-    EAssert (trimExpr cond) (trimExpr body)
+  EAssert shown cond body ->
+    EAssert shown (trimExpr cond) (trimExpr body)
   EUnary op operand -> EUnary op (trimExpr operand)
   EBinary op l r -> EBinary op (trimExpr l) (trimExpr r)
   EPos {} -> expr
@@ -256,7 +256,7 @@ collectFreeVars depth expr = case expr of
     let (vs1, h1, w1) = collectFreeVars depth scope
         (vs2, h2, w2) = collectFreeVars depth body_
      in (Set.union vs1 vs2, h1 || h2, w1 || w2)
-  EAssert cond body_ ->
+  EAssert _ cond body_ ->
     let (vs1, h1, w1) = collectFreeVars depth cond
         (vs2, h2, w2) = collectFreeVars depth body_
      in (Set.union vs1 vs2, h1 || h2, w1 || w2)
@@ -381,8 +381,8 @@ rewriteBody depth captureMap expr = case expr of
       (rewriteBody depth captureMap f)
   EWith scope body_ ->
     EWith (rewriteBody depth captureMap scope) (rewriteBody depth captureMap body_)
-  EAssert cond body_ ->
-    EAssert (rewriteBody depth captureMap cond) (rewriteBody depth captureMap body_)
+  EAssert shown cond body_ ->
+    EAssert shown (rewriteBody depth captureMap cond) (rewriteBody depth captureMap body_)
   EUnary op operand -> EUnary op (rewriteBody depth captureMap operand)
   EBinary op l r ->
     EBinary op (rewriteBody depth captureMap l) (rewriteBody depth captureMap r)

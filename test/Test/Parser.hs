@@ -5,6 +5,7 @@ module Test.Parser
   ( testExprTypes,
     testLexer,
     testPathTokens,
+    testShownExpr,
     testLineEndings,
     testParserExprs,
     testParserErrors,
@@ -37,6 +38,7 @@ import Nix.Eval (NixValue (..), currentSystemStr, emptyContext, unrestrictedPoli
 import Nix.Eval.CEnv (cenvNameTable)
 import Nix.Eval.Types (AttrSet (..), Env (..), attrSetKeys)
 import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
+import Nix.Expr.Show (assertion, shownExpr)
 import Nix.Expr.Types
 import Nix.Parser (ParseError (..), SourceError (..), parseNix, parsedExpr, parsedNames)
 import Nix.Parser.Lexer (Located (..), Token (..), tokenize)
@@ -613,6 +615,51 @@ upstreamPathTokens = unfoldr $ \rest ->
       _ -> False
 
 -- ---------------------------------------------------------------------------
+-- Tests: Printed expressions
+-- ---------------------------------------------------------------------------
+
+-- | What 'shownExpr' makes of trees no failed assert prints here: the
+-- head piece of an interpolated path, whose slash the piece as written
+-- decides whatever path a host makes of it, and a tree the resolver has
+-- rewritten.  What a failed assert says of a condition is in
+-- "Test.Eval".
+testShownExpr :: IO [Bool]
+testShownExpr = do
+  putStrLn "parser/shown-expr"
+  sequence
+    [ shown "a head piece that ends in a slash is its path and the slash" (EPathStr "./a/" interpolation) [ShownText "(", ShownPath "./a/", ShownText "/ + x)"],
+      shown "a home path's head piece of a tilde and a slash too" (EPathStr "~/" interpolation) [ShownText "(", ShownPath "~/", ShownText "/ + x)"],
+      shown "a head piece that ends in a name has no slash" (EPathStr "./a" interpolation) [ShownText "(", ShownPath "./a", ShownText " + x)"],
+      -- Upstream puts the slash back on a piece longer than one
+      -- character, so the root gains none.  Whatever a host makes of the
+      -- root's path, a drive's root on Windows, the piece as written is
+      -- that one character.
+      shown "the root alone has no slash after it" (EPathStr "/" interpolation) [ShownText "(", ShownPath "/", ShownText " + x)"],
+      shown "each part of a path's text is a string of its own" (EPathStr "/a/" [StrInterp (EVar "x"), StrLit "/", StrLit "/c"]) [ShownText "(", ShownPath "/a/", ShownText "/ + x + \"/\" + \"/c\")"],
+      -- The parser prints a condition before the resolver rewrites it,
+      -- and an assert in a rewritten tree still prints that.
+      resolved "an assert in a resolved tree prints the condition the parser read" "x: assert x; x" "(x: assert x; (0, 0))",
+      resolved "a variable bound to a slot prints as the slot" "x: y: [ x y ]" "(x: (y: [ ((1, 0)) ((0, 0)) ]))",
+      resolved "a variable left to a with prints by its name" "s: with s; a" "(s: (with (0, 0); a))",
+      resolved "the constants print as their names" "[ true false null ]" "[ (true) (false) (null) ]",
+      runTest "an assert holds the paths of its condition as written, a relative one joined to the base directory" $
+        assertRight "parse" (parsedExpr <$> parseNix testBaseDir testOrigin "assert ./a/${\"b\"} == ~/c; 1") $ \case
+          EAssert parts _ _ ->
+            assertEqual
+              "parts"
+              [ShownText "((", ShownPath (T.pack (testBaseDir </> "./a/")), ShownText "/ + \"b\") == ", ShownPath "~/c", ShownText ")"]
+              parts
+          other -> Fail ("expected an assert, got " <> T.pack (show other))
+    ]
+  where
+    interpolation = [StrInterp (EVar "x")]
+    shown label expr expected = runTest label (assertEqual "parts" expected (shownExpr expr))
+    resolved label source expected =
+      runTest label $
+        assertRight "parse" (parsedExpr <$> parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) $ \expr ->
+          assertEqual "parts" [ShownText expected] (shownExpr expr)
+
+-- ---------------------------------------------------------------------------
 -- Tests: Parser expressions
 -- ---------------------------------------------------------------------------
 
@@ -857,7 +904,7 @@ testParserExprs = do
         assertParse
           "assert"
           "assert true; 1"
-          (EAssert (ELit (NixBool True)) (ELit (NixInt 1))),
+          (assertion (ELit (NixBool True)) (ELit (NixInt 1))),
       -- Lists
       runTest "parse empty list" $
         assertParse "empty list" "[ ]" (EList []),

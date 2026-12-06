@@ -105,6 +105,8 @@ import Nix.Eval.CBytecode
     formalNoDefault,
     formalSet,
     formalSharedDefault,
+    shownpartPath,
+    shownpartText,
     spilledCountSentinel,
     strpartInterp,
     strpartLit,
@@ -150,6 +152,7 @@ import Nix.Expr.Types
     Formals (..),
     InheritedName (..),
     NixAtom (..),
+    ShownPart (..),
     SrcPos,
     UnaryOp (..),
     bindsOverrides,
@@ -208,10 +211,12 @@ compileWith recorder = go
       scopeIdx <- go scope
       bodyIdx <- go body
       cbcEmit OpWith 0 0 scopeIdx bodyIdx 0
-    go (EAssert cond body) = do
+    go (EAssert shown cond body) = do
       condIdx <- go cond
       bodyIdx <- go body
-      cbcEmit OpAssert 0 0 condIdx bodyIdx 0
+      parts <- mapM compileShownPart shown
+      (partCount, dataOff) <- emitCounted "assert condition with printed parts" (length shown) (pairWords parts)
+      cbcEmit OpAssert 0 partCount condIdx bodyIdx dataOff
     go (EUnary op operand) = do
       operandIdx <- go operand
       cbcEmit OpUnary (encodeUnaryOp op) 0 operandIdx 0 0
@@ -295,6 +300,16 @@ compileWith recorder = go
     compilePiece (Right expr) = do
       idx <- go expr
       pure (strpartInterp, idx)
+
+    -- \| A part of an assert's printed condition: the index of a string
+    -- of the code's, under the tag of its kind.
+    compileShownPart :: ShownPart -> IO (Word32, Word32)
+    compileShownPart (ShownText bytes) = do
+      index <- cbcEmitString bytes
+      pure (shownpartText, index)
+    compileShownPart (ShownPath path) = do
+      index <- cbcEmitText path
+      pure (shownpartPath, index)
 
     -- -----------------------------------------------------------------
     -- Attribute sets (EAttrs)

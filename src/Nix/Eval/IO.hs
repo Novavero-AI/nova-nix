@@ -905,6 +905,15 @@ instance MonadEval EvalIO where
       Right (Left abort) -> unEvalIO (handler (EvalIO (liftIO (throwIO (abort :: NixAbortError)))))
       Left failure -> unEvalIO (handler (EvalIO (liftIO (throwIO (failure :: NixEvalError)))))
 
+  -- An abort is another exception type and never enters the 'try'.
+  addThrownTrace line (EvalIO action) = EvalIO $ do
+    st <- ask
+    liftIO (try (runReaderT action st)) >>= \case
+      Right val -> pure val
+      Left (NixEvalError ErrorThrown failure) ->
+        liftIO (throwIO (NixEvalError ErrorThrown failure {failureTrace = line : failureTrace failure}))
+      Left uncatchable@(NixEvalError ErrorUncatchable _) -> liftIO (throwIO uncatchable)
+
   withCallFrame (EvalIO action) = EvalIO $ do
     depth <- asks esCallDepth
     either

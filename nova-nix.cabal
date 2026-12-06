@@ -61,6 +61,7 @@ library
     Nix.Expr.ParsedString
     Nix.Expr.Print
     Nix.Expr.Resolve
+    Nix.Expr.Show
     Nix.Expr.Types
     Nix.Parser
     Nix.Parser.Expr

@@ -13,6 +13,7 @@ module Test.Eval
     testEvalLogic,
     testEvalStrings,
     testEvalIfAssert,
+    testAssertionText,
     testEvalLet,
     testEvalAttrs,
     testSharedEmptySet,
@@ -691,6 +692,385 @@ testEvalIfAssert = do
       runTest "tryEval does not catch an if condition that is not a Boolean" $
         assertEvalError "if-int-tryeval" "builtins.tryEval (if null then 1 else 2)" "expected a Boolean but found null: null"
     ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: Eval - what a failed assert says
+-- ---------------------------------------------------------------------------
+
+-- | A failed assert names its condition as upstream's @Expr::show@ prints
+-- it (nixexpr.cc), and one whose condition is an @==@ says where its two
+-- operands differ (@assertEqValues@ in eval.cc).  Every expectation was
+-- read off nix-instantiate 2.36.0 but one: upstream shows a function with
+-- its name and where it is written, and the printer here with neither.
+-- 2.34.9 gives what 2.36.0 does.  So does 2.24.14 but for the last row:
+-- it counts no call depth in a comparison, so it explains that
+-- difference too.
+testAssertionText :: IO [Bool]
+testAssertionText = do
+  putStrLn "eval/assertion-text"
+  conditions <- traverse printedAs printed
+  paths <-
+    sequence
+      [ pathPrinted "a path literal prints as the path its value holds" "./a/../b" "./b" id,
+        pathPrinted "the head piece of an interpolated path keeps its slash" "./a/${x}/c" "./a" (\piece -> "(" <> piece <> "/ + x + \"/c\")"),
+        pathPrinted "each token of an interpolated path's text is a string" "./a/${x}//c" "./a" (\piece -> "(" <> piece <> "/ + x + \"/\" + \"/c\")"),
+        pathPrinted "a token of text before the first interpolation is one too" "./a//${x}" "./a" (\piece -> "(" <> piece <> "/ + \"/\" + x)"),
+        pathPrinted "a head piece that ends in a name has no slash" "./a${x}" "./a" (\piece -> "(" <> piece <> " + x)"),
+        pathPrinted "a head piece of a dot and a slash is the directory and a slash" "./${x}" "./." (\piece -> "(" <> piece <> "/ + x)"),
+        pathPrinted "the root alone gains no slash" "/${x}" "/." (\piece -> "(" <> piece <> " + x)"),
+        pathPrinted "an absolute path prints as it is" "/a/b" "/a/b" id,
+        pathPrinted "an assert inside a condition prints its own condition" "(assert ./p == ./p; 1) == 2" "./p" (\piece -> "(assert (" <> piece <> " == " <> piece <> "); 1 == 2)"),
+        pathPrintedIO "a home path prints as the path under the home directory" "~/a" "~/a" id,
+        pathPrintedIO "a home path's head piece keeps its slash" "~/${x}" "~/." (\piece -> "(" <> piece <> "/ + x)"),
+        importedPathPrinted
+      ]
+  thrown <- do
+    storeDir <- evalNixIOStoreDir
+    st <- testEvalState storeDir "."
+    let traced label action expected = runTestM label (assertEqual label expected <$> runEvalIOTraced st action)
+    sequence
+      [ traced "a throw gains the line" (addThrownTrace "line" (throwCatchableError "x")) (Left (EvalFailure ["line"] "x" ordinaryFailureStatus) :: Either EvalFailure ()),
+        traced "the line goes outside the lines a throw carries" (addThrownTrace "outer" (EvalTypes.addErrorTrace "inner" (throwCatchableError "x"))) (Left (EvalFailure ["outer", "inner"] "x" ordinaryFailureStatus) :: Either EvalFailure ()),
+        traced "a throw under the line is one tryEval catches" (catchEvalError (addThrownTrace "line" (throwCatchableError "x"))) (Right (Left "x" :: Either Text ())),
+        traced "an evaluation error gains no line" (addThrownTrace "line" (throwEvalError "x")) (Left (EvalFailure [] "x" ordinaryFailureStatus) :: Either EvalFailure ()),
+        traced "an abort gains no line" (addThrownTrace "line" (abortEvaluation "x")) (Left (EvalFailure [] "x" ordinaryFailureStatus) :: Either EvalFailure ()),
+        traced "a value passes under the line" (addThrownTrace "line" (pure ())) (Right ()),
+        runTest "a pure throw, which carries no lines, stays the throw it is" $
+          assertEqual "pure" (Left "x" :: Either Text ()) (runPureEval (addThrownTrace "line" (throwCatchableError "x")))
+      ]
+  failures <-
+    sequence
+      [ failsInChild "a false condition is named" "assert false; 1" (EvalFailure [] "assertion 'false' failed" ordinaryFailureStatus),
+        failsInChild "a call that gives false is named" "let f = x: x; in assert f false; 1" (EvalFailure [] "assertion '(f false)' failed" ordinaryFailureStatus),
+        failsInChild "only a condition that is an == is explained" "assert !(1 == 1); 1" (EvalFailure [] "assertion '(! (1 == 1))' failed" ordinaryFailureStatus),
+        differs "two integers" "1 == 2" "(1 == 2)" [] "an integer with value '1' is not equal to an integer with value '2'",
+        differs "an integer and a float" "1 == 1.5" "(1 == 1.5)" [] "an integer with value '1' is not equal to a float with value '1.5'",
+        differs "two values of different types" "1 == \"a\"" "(1 == \"a\")" [] "an integer of value '1' is not equal to a string of value '\"a\"'",
+        differs "a builtin and an integer" "builtins.add == 1" "((builtins).add == 1)" [] "the built-in function 'add' of value '\171primop add\187' is not equal to an integer of value '1'",
+        differs "two Booleans" "true == false" "(true == false)" [] "boolean 'true' is not equal to boolean 'false'",
+        differs "two strings" "\"a\" == \"b\"" "(\"a\" == \"b\")" [] "string '\"a\"' is not equal to string '\"b\"'",
+        differs "two lists of different lengths" "[ 1 ] == [ 1 2 ]" "([ (1) ] == [ (1) (2) ])" [] "list of size '1' is not equal to list of size '2', left hand side is '[ 1 ]', right hand side is '[ 1 2 ]'",
+        differs
+          "an element of an element"
+          "[ 1 [ 2 3 ] ] == [ 1 [ 2 4 ] ]"
+          "([ (1) ([ (2) (3) ]) ] == [ (1) ([ (2) (4) ]) ])"
+          ["while comparing list element 1", "while comparing list element 1"]
+          "an integer with value '3' is not equal to an integer with value '4'",
+        differs
+          "an attribute, under a line for each side written in source"
+          "{ a = 1; } == { a = 2; }"
+          "({ a = 1; } == { a = 2; })"
+          ["while comparing attribute 'a'", "where left hand side is", "where right hand side is"]
+          "an integer with value '1' is not equal to an integer with value '2'",
+        differs
+          "an attribute fromJSON made has no position, and no line for its side"
+          "builtins.fromJSON \"{\\\"a\\\":1}\" == { a = 2; }"
+          "(((builtins).fromJSON \"{\\\"a\\\":1}\") == { a = 2; })"
+          ["while comparing attribute 'a'", "where right hand side is"]
+          "an integer with value '1' is not equal to an integer with value '2'",
+        differs
+          "an attribute whose name is no identifier is quoted"
+          "{ \"a b\" = 1; } == { \"a b\" = 2; }"
+          "({ \"a b\" = 1; } == { \"a b\" = 2; })"
+          ["while comparing attribute '\"a b\"'", "where left hand side is", "where right hand side is"]
+          "an integer with value '1' is not equal to an integer with value '2'",
+        differs "two sets of different sizes" "{ a = 1; b = 2; } == { a = 1; }" "({ a = 1; b = 2; } == { a = 1; })" [] "attribute names of attribute set '{ a = 1; b = 2; }' differs from attribute set '{ a = 1; }'",
+        -- Two sets of one size are walked side by side in the order of
+        -- their names' symbols, which is the order the names were first
+        -- read in, and the first place they differ is the one reported.
+        differs
+          "a name the right set lacks"
+          "{ beta = 1; gamma = 1; } == { alpha = 1; beta = 1; }"
+          "({ beta = 1; gamma = 1; } == { alpha = 1; beta = 1; })"
+          []
+          "attribute name 'gamma' is contained in '{ beta = 1; gamma = 1; }', but not in '{ alpha = 1; beta = 1; }'",
+        failsInChild "differing: a name the left set lacks, read before the left set's names" "let alpha = 1; in assert { beta = 1; gamma = 1; } == { alpha = 1; beta = 1; }; 1" $
+          EvalFailure
+            ["while evaluating the condition of the assertion '({ beta = 1; gamma = 1; } == { alpha = 1; beta = 1; })'"]
+            "attribute name 'alpha' is missing in '{ beta = 1; gamma = 1; }', but is contained in '{ alpha = 1; beta = 1; }'"
+            ordinaryFailureStatus,
+        differs "two functions" "(x: x) == (x: x)" "((x: x) == (x: x))" [] "distinct functions and immediate comparisons of identical functions compare as unequal",
+        differs "a builtin and a function" "builtins.add == (x: x)" "((builtins).add == (x: x))" [] "distinct functions and immediate comparisons of identical functions compare as unequal",
+        differs
+          "two derivations, by their outPaths alone"
+          "{ type = \"derivation\"; outPath = \"/a\"; x = 1; } == { type = \"derivation\"; outPath = \"/b\"; }"
+          "({ outPath = \"/a\"; type = \"derivation\"; x = 1; } == { outPath = \"/b\"; type = \"derivation\"; })"
+          ["while comparing a derivation by its 'outPath' attribute"]
+          "string '\"/a\"' is not equal to string '\"/b\"'",
+        failsInChild "a != is not explained" "assert 1 != 1; 1" (EvalFailure [] "assertion '(1 != 1)' failed" ordinaryFailureStatus),
+        failsInChild "an == under an && is not explained" "assert true && 1 == 2; 1" (EvalFailure [] "assertion '(true && (1 == 2))' failed" ordinaryFailureStatus),
+        differs "two floats" "1.5 == 2.5" "(1.5 == 2.5)" [] "a float with value '1.5' is not equal to a float with value '2.5'",
+        pathsDiffer,
+        differs
+          "a list's element that is not forced shows as a thunk"
+          "[ (1 + 1) ] == [ ]"
+          "([ ((1 + 1)) ] == [ ])"
+          []
+          "list of size '1' is not equal to list of size '0', left hand side is '[ \171thunk\187 ]', right hand side is '[ ]'",
+        -- Upstream shows this one as @\171lambda f \@ FILE:LINE:COLUMN\187@.
+        failsInChild "differing: a function, shown without its name and where it is written" "let f = x: x; in assert f == 1; 1" $
+          EvalFailure
+            ["while evaluating the condition of the assertion '(f == 1)'"]
+            "a function of value '\171lambda\187' is not equal to an integer of value '1'"
+            ordinaryFailureStatus,
+        differs
+          "a derivation and a set that is none, as two sets"
+          "{ type = \"derivation\"; outPath = \"/a\"; } == { outPath = \"/a\"; }"
+          "({ outPath = \"/a\"; type = \"derivation\"; } == { outPath = \"/a\"; })"
+          []
+          "attribute names of attribute set '{ type = \"derivation\"; outPath = \"/a\"; }' differs from attribute set '{ outPath = \"/a\"; }'",
+        emits
+          "the operands of an == are evaluated again to explain it"
+          "assert builtins.trace \"L\" 1 == builtins.trace \"R\" 2; 1"
+          ["trace: L", "trace: R", "trace: L", "trace: R", "error: an integer with value '1' is not equal to an integer with value '2'"],
+        emits
+          "the operands of a condition that is not explained are evaluated once"
+          "assert builtins.trace \"L\" 1 != builtins.trace \"R\" 1; 1"
+          ["trace: L", "trace: R", "error: assertion '(((builtins).trace \"L\" 1) != ((builtins).trace \"R\" 1))' failed"],
+        walksAgree "written apart" (\((_, a), (_, b)) holds -> holds (paren a) (paren b)),
+        walksAgree "held in one list" $ \((i, _), (j, _)) holds ->
+          "let vs = [ " <> T.unwords (map paren walkValues) <> " ]; a = builtins.elemAt vs " <> T.pack (show i) <> "; b = builtins.elemAt vs " <> T.pack (show j) <> "; in " <> holds "a" "b",
+        -- Guards, no rows of the message: the failure of an assert,
+        -- explained or not, stays one tryEval catches.
+        caught "tryEval catches a failed assert" "assert false; 1",
+        caught "tryEval catches an explained one" "assert 1 == 2; 1",
+        -- The comparison takes a level of call depth for each pair, as
+        -- the == before it did, and one more to compare two numbers.  The
+        -- line naming the condition goes on a difference alone.
+        failsAt 6 "a difference between two strings, six lists deep, is explained" ("assert " <> listsOf "\"a\"" 6 <> " == " <> listsOf "\"b\"" 6 <> "; 1") $
+          EvalFailure
+            (("while evaluating the condition of the assertion '(" <> shownListsOf "\"a\"" 6 <> " == " <> shownListsOf "\"b\"" 6 <> ")'") : replicate 6 "while comparing list element 0")
+            "string '\"a\"' is not equal to string '\"b\"'"
+            ordinaryFailureStatus,
+        failsAt 6 "a difference between two integers, six lists deep, runs out of call depth" ("assert " <> listsOf "1" 6 <> " == " <> listsOf "2" 6 <> "; 1") $
+          EvalFailure (replicate 6 "while comparing list element 0") maxCallDepthMessage ordinaryFailureStatus
+      ]
+  pure (conditions <> paths <> thrown <> failures)
+  where
+    -- The condition is never evaluated: it is the right operand of an &&
+    -- whose left is false, with its free names under a with.
+    failing condition = "with { }; assert false && (" <> condition <> "); 1"
+    named written = "assertion '(false && " <> written <> ")' failed"
+    printedAs (condition, written) = runTest ("printed: " <> condition) (assertEvalError condition (failing condition) (named written))
+    -- The literal's text is whatever this host makes of it, so the
+    -- expectation is built from the value the same literal gives.
+    pathPrinted label condition literal written = runTest label $ case evalNix ("toString " <> literal) of
+      Right (VStr text _) -> assertEvalError label (failing condition) (named (written (TE.decodeUtf8 text)))
+      other -> Fail (label <> ": the literal has no text: " <> T.pack (show other))
+    -- 'pathPrinted' under the IO evaluator, which knows the home
+    -- directory.
+    pathPrintedIO label condition literal written = runTestM label $ do
+      text <- evalNixIO "." ("toString " <> literal)
+      case text of
+        Right (VStr bytes _) -> assertEvalErrorIO "." label (failing condition) (named (written (TE.decodeUtf8 bytes)))
+        other -> pure (Fail (label <> ": the literal has no text: " <> T.pack (show other)))
+    -- A literal in an imported file prints as the path it names from
+    -- that file's directory, a directory below the one the import is
+    -- evaluated in.  The path expected is the text of the same literal
+    -- in a second file of that directory, the path this host makes of
+    -- it through whatever links the import resolves on its way to the
+    -- file, and not the one the literal names where the import is
+    -- written.
+    importedPathPrinted = do
+      tmpBase <- getTemporaryDirectory
+      let dir = tmpBase </> "nova-nix-test-assertion-text"
+          label = "a path in an imported file prints as the path it names from that file"
+      bracket_
+        ( do
+            createDirectoryIfMissing True (dir </> "sub")
+            TIO.writeFile (dir </> "sub" </> "lit.nix") (failing "./x == 1" <> "\n")
+            TIO.writeFile (dir </> "sub" </> "text.nix") "toString ./x\n"
+        )
+        (removeIfExists dir)
+        $ runTestM label
+        $ do
+          imported <- evalNixIO dir "import ./sub/text.nix"
+          importing <- evalNixIO dir "toString ./x"
+          case (imported, importing) of
+            (Right (VStr there _), Right (VStr here _))
+              | there /= here -> assertEvalErrorIO dir label "import ./sub/lit.nix" (named ("(" <> TE.decodeUtf8 there <> " == 1)"))
+            outcome -> pure (Fail (label <> ": the literal's text in the two directories: " <> T.pack (show outcome)))
+    differs label condition written context message =
+      failsInChild ("differing: " <> label) ("assert " <> condition <> "; 1") $
+        EvalFailure (("while evaluating the condition of the assertion '" <> written <> "'") : context) message ordinaryFailureStatus
+    -- Two paths, each shown as the text this host makes of its literal.
+    pathsDiffer = do
+      texts <- traverse (\literal -> evalNixIO "." ("toString " <> literal)) ["./a", "./b"]
+      case texts of
+        [Right (VStr left _), Right (VStr right _)] ->
+          let shown = TE.decodeUtf8 left
+              other = TE.decodeUtf8 right
+           in differs "two paths" "./a == ./b" ("(" <> shown <> " == " <> other <> ")") [] ("path '" <> shown <> "' is not equal to path '" <> other <> "'")
+        outcome -> runTest "differing: two paths" (Fail ("the literals have no text: " <> T.pack (show outcome)))
+    -- The explaining walk finds a difference wherever == finds one: over
+    -- every pair of 'walkValues', an assert on a pair == finds equal
+    -- holds, and one on a pair it finds unequal fails with what differs,
+    -- never with the message of a condition left unexplained.  The pairs
+    -- are compared once written apart, so that no two values share a
+    -- cell, and once as elements of one list, where a value meets itself.
+    -- It meets itself as one cell under the IO evaluator alone, which
+    -- keeps what a cell is forced to as upstream's does; the pure one
+    -- evaluates the cell at each force and makes its elements anew.
+    walksAgree label operands = runTestM ("an assert on == explains every pair == finds unequal, over pairs " <> label) $ do
+      storeDir <- evalNixIOStoreDir
+      st <- testEvalState storeDir "."
+      let outcome source = case parseNix "." testOrigin (TE.encodeUtf8 source) of
+            Left err -> pure (Left (EvalFailure [] (T.pack (show err)) ordinaryFailureStatus))
+            Right parsed -> runEvalIOTraced st (evalParsed (pure (evalBaseEnv st)) parsed)
+      outcomes <-
+        traverse
+          ( \pair@((_, a), (_, b)) -> do
+              compared <- outcome (operands pair (\x y -> x <> " == " <> y))
+              asserted <- outcome (operands pair (\x y -> "assert " <> x <> " == " <> y <> "; true"))
+              pure (a <> " == " <> b, compared, asserted)
+          )
+          walkPairs
+      let agrees = \case
+            (Right (VBool True), Right (VBool True)) -> True
+            (Right (VBool False), Left (EvalFailure _ message _)) -> not ("assertion '" `T.isPrefixOf` message)
+            _ -> False
+          wrong = [(pair, compared, asserted) | (pair, compared, asserted) <- outcomes, not (agrees (compared, asserted))]
+      pure $
+        assertEqual "pairs whose assert does not hold where == is true or explain where it is false" [] wrong
+          `andThen` assertEqual "pairs that are equal" (walkEqualPairs label) (length [() | (_, Right (VBool True), _) <- outcomes])
+    walkPairs = [(a, b) | a <- zip [0 :: Int ..] walkValues, b <- zip [0 :: Int ..] walkValues]
+    paren source = "(" <> source <> ")"
+    -- How many of the pairs 2.36.0 finds equal: written apart, each
+    -- value but a function equals itself, an integer equals the float of
+    -- its value, and two derivations are equal by their outPaths; in one
+    -- list a function equals itself where it is an element or an
+    -- attribute, the pair being one cell.  2.34.9 and 2.24.14 agree.
+    walkEqualPairs :: Text -> Int
+    walkEqualPairs = \case
+      "written apart" -> 39
+      _ -> 41
+    -- A value of every type, numbers of both kinds, lists and sets that
+    -- differ in size, in a name and at depth, derivations with and
+    -- without an outPath, and functions alone and inside a value.
+    walkValues :: [Text]
+    walkValues =
+      [ "1",
+        "1.0",
+        "1.5",
+        "2",
+        "\"a\"",
+        "\"b\"",
+        "true",
+        "false",
+        "null",
+        "./a",
+        "./b",
+        "[ ]",
+        "[ 1 ]",
+        "[ 1.0 ]",
+        "[ 2 ]",
+        "[ 1 2 ]",
+        "[ [ 1 ] ]",
+        "[ [ 2 ] ]",
+        "{ }",
+        "{ a = 1; }",
+        "{ a = 1.0; }",
+        "{ a = 2; }",
+        "{ b = 1; }",
+        "{ a = 1; b = 2; }",
+        "{ a = { b = [ 1 ]; }; }",
+        "{ a = { b = [ 2 ]; }; }",
+        "{ type = \"derivation\"; outPath = \"/a\"; }",
+        "{ type = \"derivation\"; outPath = \"/a\"; x = 1; }",
+        "{ type = \"derivation\"; outPath = \"/b\"; }",
+        "{ type = \"derivation\"; }",
+        "{ outPath = \"/a\"; }",
+        "x: x",
+        "builtins.add",
+        "builtins.add 1",
+        "[ (x: x) ]",
+        "{ f = x: x; }"
+      ]
+    caught label source = do
+      result <- evalNixIO "." ("(builtins.tryEval (" <> source <> ")).success")
+      runTest label $ assertRight label result $ assertEqual label (VBool False)
+    failsAt limit label source expected = runTestM label $ case parseNix "." testOrigin (TE.encodeUtf8 source) of
+      Left err -> pure (Fail (label <> ": " <> T.pack (show err)))
+      Right parsed -> do
+        storeDir <- evalNixIOStoreDir
+        st <- testEvalState storeDir "."
+        let ceiling' = st {esCallDepth = topLevelCallDepth limit}
+        result <- runEvalIOTraced ceiling' (evalParsed (pure (evalBaseEnv ceiling')) parsed)
+        pure (assertEqual label (Left expected) (void result))
+    nested :: Text -> (Text -> Text) -> Int -> Text
+    nested leaf wrap levels = iterate wrap leaf !! levels
+    listsOf leaf = nested leaf (\inner -> "[ " <> inner <> " ]")
+    shownListsOf leaf levels = "[ " <> nested ("(" <> leaf <> ")") (\inner -> "([ " <> inner <> " ])") (levels - 1) <> " ]"
+    printed :: [(Text, Text)]
+    printed =
+      [ ("1", "1"),
+        ("1.5", "1.5"),
+        ("1234567.0", "1.23457e+06"),
+        (".5", "0.5"),
+        ("\"a\\nb\"", "\"a\\nb\""),
+        ("\"\\${x}\"", "\"\\${x}\""),
+        ("\"\"", "\"\""),
+        ("\"a${x}b\"", "(\"a\" + x + \"b\")"),
+        ("\"${x}\"", "(x)"),
+        ("''a''", "\"a\""),
+        ("''\n  a\n  b\n''", "\"a\\nb\\n\""),
+        ("''a${x}''", "(\"a\" + x)"),
+        ("''${\"a\"}''", "\"a\""),
+        ("''a''$b''", "(\"a\" + \"$\" + \"b\")"),
+        ("http://example.org/x", "\"http://example.org/x\""),
+        ("<nixpkgs/lib>", "(__findFile __nixPath \"nixpkgs/lib\")"),
+        ("x", "x"),
+        ("true", "true"),
+        ("null", "null"),
+        ("__curPos", "__curPos"),
+        ("x.a.b", "(x).a.b"),
+        ("x.a or 1", "(x).a or (1)"),
+        ("x.\"a b\".${y}", "(x).\"a b\".\"${y}\""),
+        ("x.\"${y}\"", "(x).\"${(y)}\""),
+        ("x.${\"lit\"}", "(x).lit"),
+        ("x ? a.b", "((x) ? a.b)"),
+        ("{ }", "{ }"),
+        ("{ b = 1; a = 2; }", "{ a = 2; b = 1; }"),
+        ("{ a.b = 1; a.c = 2; }", "{ a = { b = 1; c = 2; }; }"),
+        ("{ \"if\" = 1; \"a b\" = 2; B = 3; _a = 4; }", "{ B = 3; _a = 4; \"a b\" = 2; \"if\" = 1; }"),
+        ("{ inherit (x) b; inherit (y) a; c = 1; inherit z; ${d} = 2; }", "{ inherit z; inherit (x) b; inherit (y) a; c = 1; \"${d}\" = 2; }"),
+        ("{ inherit (x) b a; }", "{ inherit (x) a b; }"),
+        ("rec { a = 1; }", "rec { a = 1; }"),
+        ("[ ]", "[ ]"),
+        ("[ 1 x (f y) ]", "[ (1) (x) ((f y)) ]"),
+        ("x: x", "(x: x)"),
+        ("{ }: 1", "({  }: 1)"),
+        ("{ b ? 2, a, ... }: 1", "({ a, b ? 2, ... }: 1)"),
+        ("args@{ ... }: 1", "({ ... } @ args: 1)"),
+        ("f x y", "(f x y)"),
+        ("(f x) y", "(f x y)"),
+        ("f (g x)", "(f (g x))"),
+        ("let b = 1; a = 2; in a", "(let a = 2; b = 1; in a)"),
+        ("let inherit (x) a; in a", "(let inherit (x) a; in a)"),
+        ("with x; y", "(with x; y)"),
+        ("if x then y else z", "(if x then y else z)"),
+        ("assert x; y", "assert x; y"),
+        ("!x", "(! x)"),
+        ("-x", "(__sub 0 x)"),
+        ("x == y", "(x == y)"),
+        ("x != y", "(x != y)"),
+        ("x && y", "(x && y)"),
+        ("x || y", "(x || y)"),
+        ("x -> y", "(x -> y)"),
+        ("x // y", "(x // y)"),
+        ("x ++ y", "(x ++ y)"),
+        ("x + y + z", "((x + y) + z)"),
+        ("x - y", "(__sub x y)"),
+        ("x * y", "(__mul x y)"),
+        ("x / y", "(__div x y)"),
+        ("x < y", "(__lessThan x y)"),
+        ("x <= y", "(! (__lessThan y x))"),
+        ("x > y", "(__lessThan y x)"),
+        ("x >= y", "(! (__lessThan x y))"),
+        ("(x - y) z", "(__sub x y z)"),
+        ("(-x) y", "(__sub 0 x y)"),
+        ("(x + y) z", "((x + y) z)")
+      ]
 
 -- ---------------------------------------------------------------------------
 -- Tests: Eval - Let
@@ -11656,6 +12036,7 @@ instance MonadEval StubStoreEval where
     action env >>= \case
       Left failure -> let StubStoreEval handled = handler (stubFailure failure) in handled env
       Right val -> pure (Right val)
+  addThrownTrace _ action = action
 
   -- The stub keeps no call depth: it exists to answer store questions,
   -- and the ceiling is tested on the evaluators that enforce it.
