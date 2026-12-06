@@ -24,6 +24,10 @@ module Nix.Eval.SourceError
     Reach (..),
     refusedSearch,
     unsearchedMessage,
+
+    -- * A walk's lstat
+    absentPath,
+    prefixStatMessage,
   )
 where
 
@@ -62,10 +66,10 @@ data SourceAccess
 sourceErrorMessage :: SourceAccess -> Text -> IOException -> Text
 sourceErrorMessage access path err = case access of
   StatPath
-    | isDoesNotExistError err || errnoIs eNOTDIR -> "path '" <> path <> "' does not exist"
+    | absentPath err -> "path '" <> path <> "' does not exist"
     | otherwise -> "getting status of '" <> path <> "': " <> reason
   ReadFile
-    | isDoesNotExistError err || errnoIs eNOTDIR -> "path '" <> path <> "' does not exist"
+    | absentPath err -> "path '" <> path <> "' does not exist"
     | errnoIs eLOOP -> loopMessage
     | isDirectory -> notRegularFileMessage path
     | otherwise -> "opening '" <> path <> "': " <> reason
@@ -154,13 +158,41 @@ refusedSearch err = errnoOf err `elem` [Just eACCES, Just ePERM]
 -- (file-system-at.cc) quotes it.
 unsearchedMessage :: Traversal -> Reach -> Text -> Text -> IOException -> Text
 unsearchedMessage traversal reach path refused err
-  | traversal == PathOpen && stated == refused = "getting status of \"" <> stated <> "\": " <> failureReason err
+  | traversal == PathOpen && stated == refused = statingMessage stated err
   | otherwise = openingDirectory (joinComponents (dropLast (pathComponents stated))) err
   where
     stated = case reach of
       Walked -> refused
       InPlace -> path
     dropLast = reverse . drop 1 . reverse
+
+-- | Whether a failed lstat found nothing at its path: @ENOENT@, or
+-- @ENOTDIR@ for a path through a file, which upstream's @maybeLstat@
+-- answers alike, with no stat (posix-source-accessor.cc, and
+-- @maybeFstatat@ in file-system-at.cc, at 2.36.0).
+absentPath :: IOException -> Bool
+absentPath err = isDoesNotExistError err || errnoOf err == Just eNOTDIR
+
+-- | Upstream's message for the lstat of a prefix its symlink walk has
+-- come to, when it fails and the prefix is not simply absent
+-- ('absentPath'), given the prefix and the failure.  The walk has
+-- lstat'ed every prefix above it, so the failure is this prefix's own.
+-- The accessor opens the directory above for traversal and stats the
+-- name in it (@PosixDirectorySourceAccessor::maybeLstat@ in
+-- posix-source-accessor.cc at 2.36.0): a refusal for want of search
+-- permission is the open's where the open needs it
+-- ('unsearchedMessage'), and any other failure, a name too long among
+-- them, is the stat's.
+prefixStatMessage :: Traversal -> Text -> IOException -> Text
+prefixStatMessage traversal prefix err
+  | refusedSearch err = unsearchedMessage traversal Walked prefix prefix err
+  | otherwise = statingMessage prefix err
+
+-- | @getting status of "%s"@, the refusal of a stat by name in an open
+-- directory, the path quoted as @maybeFstatat@ quotes it
+-- (file-system-at.cc at 2.36.0).
+statingMessage :: Text -> IOException -> Text
+statingMessage path err = "getting status of \"" <> path <> "\": " <> failureReason err
 
 -- | @opening directory '%s'@, the accessor's refusal of a directory it
 -- cannot open.

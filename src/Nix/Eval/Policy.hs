@@ -22,7 +22,9 @@
 -- Everything here is pure so each rule can be tested on its own, the
 -- walk of a path through its symlinks included ('walkPath'), which takes
 -- the read of a link as an argument; "Nix.Eval.IO" hands it the
--- filesystem.
+-- filesystem.  The walk is over bytes: a path value is text, but the
+-- names and link targets a file system holds are bytes, and a walk that
+-- finds the file a path names has to carry them as they are.
 module Nix.Eval.Policy
   ( -- * Policy
     EvalPolicy (..),
@@ -40,6 +42,8 @@ module Nix.Eval.Policy
     pathComponents,
     joinComponents,
     isAbsolutePath,
+    bytesComponents,
+    joinUnder,
     storeRootPrefix,
     windowsLinkTargetJoins,
 
@@ -49,6 +53,8 @@ module Nix.Eval.Policy
     SymlinkResolution (..),
     LinkTarget (..),
     linkTarget,
+    LinkRead (..),
+    readTarget,
     WalkStop (..),
     walkPath,
     forbiddenPathMessage,
@@ -60,7 +66,9 @@ module Nix.Eval.Policy
   )
 where
 
+import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
 import Data.List (inits, isPrefixOf)
 import Data.Maybe (isJust)
@@ -160,7 +168,7 @@ modeInformation policy
 -- That order is upstream's @CanonPath@ order (a separator sorts before
 -- every other character), which is what makes "the smallest element at
 -- or after a path is its descendant or nothing is" a correct test.
-newtype AllowedPaths = AllowedPaths (Set [Text])
+newtype AllowedPaths = AllowedPaths (Set [ByteString])
   deriving (Eq, Show)
 
 -- | Nothing allowed yet.
@@ -170,24 +178,27 @@ noAllowedPaths = AllowedPaths Set.empty
 -- | Grant access to a prefix (upstream @allowPrefix@).  The text is
 -- canonicalized first, so the spelling that arrives does not matter.
 allowPathIn :: Text -> AllowedPaths -> AllowedPaths
-allowPathIn path (AllowedPaths allowed) = AllowedPaths (Set.insert (pathComponents path) allowed)
+allowPathIn path (AllowedPaths allowed) = AllowedPaths (Set.insert (textComponents path) allowed)
 
 -- | Upstream @CanonPath::isAllowed@: access is allowed when the path is
 -- within an allowed prefix (the prefix itself included) or when an
 -- allowed prefix is within the path, which keeps the ancestors of an
 -- allowed path reachable.
 isAllowedPath :: AllowedPaths -> Text -> Bool
-isAllowedPath allowed = isAllowedPrefix allowed . pathComponents
+isAllowedPath allowed = isAllowedPrefix allowed . textComponents
 
 -- | Whether a path lies within an allowed prefix, the prefix itself
 -- included, so that every path below it is allowed too: 'isAllowedPath'
 -- without the ancestors of an allowed path.
 isWithinAllowedPath :: AllowedPaths -> Text -> Bool
-isWithinAllowedPath (AllowedPaths allowed) = any (`Set.member` allowed) . inits . pathComponents
+isWithinAllowedPath (AllowedPaths allowed) = any (`Set.member` allowed) . inits . textComponents
 
 -- | 'isAllowedPath' over components, for a caller walking a path one
--- component at a time.
-isAllowedPrefix :: AllowedPaths -> [Text] -> Bool
+-- component at a time.  The components are bytes, as a walk carries
+-- them and as upstream's @CanonPath@ holds them: an allowed path is
+-- text, so a component with no UTF-8 reading matches none, and a path
+-- through one is allowed where a prefix before it is.
+isAllowedPrefix :: AllowedPaths -> [ByteString] -> Bool
 isAllowedPrefix (AllowedPaths allowed) path =
   descendantAllowed || any (`Set.member` allowed) (inits path)
   where
@@ -199,10 +210,12 @@ isAllowedPrefix (AllowedPaths allowed) path =
 -- wherever that is, as upstream's store accessor has the store
 -- directory for its root and looks for links only beneath it, so no
 -- link is read there; under any other path it is a host directory.
-storeRootPrefix :: [Text] -> [Text] -> Bool
+storeRootPrefix :: [ByteString] -> [ByteString] -> Bool
 storeRootPrefix path prefix = prefix `isPrefixOf` storeDirComponents && storeDirComponents `isPrefixOf` path
-  where
-    storeDirComponents = pathComponents defaultStoreDirText
+
+-- | The canonical store directory's components.
+storeDirComponents :: [ByteString]
+storeDirComponents = textComponents defaultStoreDirText
 
 -- | Whether a link target as Windows reports it names a place a path
 -- value can spell.  Windows answers for every reparse point: a volume
@@ -210,8 +223,8 @@ storeRootPrefix path prefix = prefix `isPrefixOf` storeDirComponents && storeDir
 -- @\\??\\@ prefix is stripped) and a remote link's a UNC or device path,
 -- neither of which a path value names, so a walk leaves such a link in
 -- place for the read to follow.
-windowsLinkTargetJoins :: Text -> Bool
-windowsLinkTargetJoins target = not (any (`T.isPrefixOf` target) ["Volume{", "UNC\\", "\\\\"])
+windowsLinkTargetJoins :: ByteString -> Bool
+windowsLinkTargetJoins target = not (any (`BS.isPrefixOf` target) ["Volume{", "UNC\\", "\\\\"])
 
 -- | A canonical path's components: the root has none, and a Windows
 -- drive designator is the first one.
@@ -228,6 +241,31 @@ joinComponents components = case components of
 -- | Whether a component is a Windows drive designator, @X:@.
 isDriveDesignator :: Text -> Bool
 isDriveDesignator d = T.length d == driveDesignatorLength && T.isSuffixOf ":" d
+
+-- | A canonical path's components as the bytes a walk carries: the
+-- UTF-8 of 'pathComponents'.
+textComponents :: Text -> [ByteString]
+textComponents = map TE.encodeUtf8 . pathComponents
+
+-- | The components of a path a walk carries, 'pathComponents' over its
+-- bytes.  Nothing is collapsed: a walk meets @.@ and @..@ itself.
+bytesComponents :: ByteString -> [ByteString]
+bytesComponents = filter (not . BS.null) . BS8.split '/'
+
+-- | The bytes of a component list under the rules given, inverse of
+-- 'bytesComponents': a drive designator leads only a Windows path, and
+-- on POSIX @C:@ is a name like any other.
+joinUnder :: PathRules -> [ByteString] -> ByteString
+joinUnder rules components = case (rules, components) of
+  (WindowsPaths, drive : rest)
+    | isDriveBytes drive -> drive <> "/" <> BS.intercalate "/" rest
+  _ -> "/" <> BS.intercalate "/" components
+
+-- | Whether a component a walk carries is a Windows drive designator.
+isDriveBytes :: ByteString -> Bool
+isDriveBytes component = case BS8.unpack component of
+  [letter, ':'] -> isAsciiLetter letter
+  _ -> False
 
 -- | @X:@
 driveDesignatorLength :: Int
@@ -280,14 +318,16 @@ data SymlinkResolution = ResolveFull | ResolveAncestors
 -- | A link's target as a walk splices it, as components: an absolute one
 -- restarts the walk at the root, a relative one resumes it in the link's
 -- own directory.
-data LinkTarget = AbsoluteTarget [Text] | RelativeTarget [Text]
+data LinkTarget = AbsoluteTarget [ByteString] | RelativeTarget [ByteString]
   deriving (Eq, Show)
 
--- | A link's target text under the host's rules, or 'Nothing' for one no
--- path value names ('windowsLinkTargetJoins'), which a walk leaves in
--- place.  A target leading with a separator is absolute on every host,
--- store text among them, where Windows' own @isAbsolute@ wants a drive.
-linkTarget :: PathRules -> Text -> Maybe LinkTarget
+-- | A link's target, the bytes the link holds, under the host's rules,
+-- or 'Nothing' for one no path names ('windowsLinkTargetJoins'), which
+-- a walk leaves in place.  A target leading with a separator is absolute
+-- on every host, store text among them, where Windows' own @isAbsolute@
+-- wants a drive.  The separators and a drive designator are ASCII, so
+-- the rules read them off the bytes whatever the rest spells.
+linkTarget :: PathRules -> ByteString -> Maybe LinkTarget
 linkTarget rules target = case rules of
   WindowsPaths
     | not (windowsLinkTargetJoins target) -> Nothing
@@ -297,13 +337,35 @@ linkTarget rules target = case rules of
   _ -> Just (RelativeTarget components)
   where
     separates c = c == '/' || (rules == WindowsPaths && c == '\\')
-    components = filter (not . T.null) (T.split separates target)
-    rooted = maybe False (separates . fst) (T.uncons target)
+    components = filter (not . BS.null) (BS8.splitWith separates target)
+    rooted = maybe False (separates . fst) (BS8.uncons target)
     -- @C:@ alone or before a separator; @C:name@ is drive-relative.
-    startsWithDrive = case T.unpack (T.take (driveDesignatorLength + 1) target) of
+    startsWithDrive = case BS8.unpack (BS.take (driveDesignatorLength + 1) target) of
       [letter, ':'] -> isAsciiLetter letter
       [letter, ':', next] -> isAsciiLetter letter && separates next
       _ -> False
+
+-- | What a walk finds where it reads the link at a path.
+data LinkRead
+  = -- | Nothing a walk follows: no link, or one whose target no path
+    -- names ('linkTarget'), which is left in place for the read.
+    NoLink
+  | -- | A link, with its target as the bytes the link holds.
+    LinkTo !ByteString
+  | -- | A link whose target the host holds in a form no bytes spell: on
+    -- Windows, one with an unpaired surrogate.  The walk cannot follow
+    -- it and the host would, so it is never passed over as no link.
+    LinkUnspelled
+  deriving (Eq, Show)
+
+-- | What a walk makes of a link's target, given the bytes the host
+-- holds for it, or 'Nothing' when it holds none.
+readTarget :: PathRules -> Maybe ByteString -> LinkRead
+readTarget rules = maybe LinkUnspelled spelled
+  where
+    spelled target
+      | isJust (linkTarget rules target) = LinkTo target
+      | otherwise = NoLink
 
 -- | Why a walk stopped short of a path: the check's refusal of a prefix,
 -- or a chain of links past upstream's bound.
@@ -312,54 +374,73 @@ data WalkStop e = WalkRefused e | WalkLoops
 
 -- | The symlink-resolving prefix walk of upstream's
 -- @SourceAccessor::resolveSymlinks@ (source-accessor.cc at 2.35.4) over
--- an absolute canonical path, giving the path it resolves to.  Each
--- component is pushed, the check is asked about the prefix so far where
--- upstream's @maybeLstat@ would be, and a link at that prefix, read with
--- the reader given, has its target ('linkTarget') spliced in front of
--- what remains.  The joining is over path-value text alone: the host's
--- rules decide only how a target reads.  Under 'ResolveAncestors' the
--- last component's own link is left alone, as upstream consults
--- @maybeLstat@ only while something remains to resolve.  For a path in
--- the store the canonical store directory and its ancestors stand for
--- the store an evaluation was given, wherever that is, so no link is
--- read there ('storeRootPrefix').
+-- an absolute path, giving the path it resolves to.  The path is its
+-- bytes ('bytesComponents'), a path value's the UTF-8 of its canonical
+-- text, and so is every link target, so a target no text spells is
+-- followed like any other and a @..@ after it leaves the directory it
+-- led to.  Each component is pushed, the check is asked about the prefix
+-- so far where upstream's @maybeLstat@ would be, and a link at that
+-- prefix, read with the reader given, has its target ('linkTarget')
+-- spliced in front of what remains.  The host's rules decide how a
+-- target reads and where a rooted one starts ('restartedAt').  Under
+-- 'ResolveAncestors' the last component's own link is left alone, as
+-- upstream consults @maybeLstat@ only while something remains to
+-- resolve.  For a path in the store the canonical store directory and
+-- its ancestors stand for the store an evaluation was given, wherever
+-- that is, so no link is read there ('storeRootPrefix').
 walkPath ::
   (Monad m) =>
   PathRules ->
   SymlinkResolution ->
-  ([Text] -> Text -> Either e ()) ->
-  (Text -> m (Maybe Text)) ->
-  Text ->
-  m (Either (WalkStop e) Text)
-walkPath rules mode refusalAt readLink canonical = go symlinkFollowLimit [] (pathComponents canonical)
+  ([ByteString] -> ByteString -> Either e ()) ->
+  (ByteString -> m (Maybe ByteString)) ->
+  ByteString ->
+  m (Either (WalkStop e) ByteString)
+walkPath rules mode refusalAt readLink path = go symlinkFollowLimit [] (bytesComponents path)
   where
     go _ done [] = pure (Right (joined (reverse done)))
     go linksLeft done (component : rest)
       | component == "." = go linksLeft done rest
-      | component == ".." = go linksLeft (drop 1 done) rest
+      | component == ".." = go linksLeft (parentReversed rules done) rest
       -- A rooted value whose first component is a drive (@/C:/...@, as
       -- @/. + "C:\\..."@ spells one) names that drive, so it starts the
       -- path again there rather than nesting under the store's drive.
-      | WindowsPaths <- rules, isDriveDesignator component, not (null done) = go linksLeft [] (component : rest)
-      | Left refusal <- refusalAt prefix prefixText = pure (Left (WalkRefused refusal))
+      | WindowsPaths <- rules, isDriveBytes component, not (null done) = go linksLeft [] (component : rest)
+      | Left refusal <- refusalAt prefix (joined prefix) = pure (Left (WalkRefused refusal))
       | otherwise = do
-          target <- if followsLinkAt prefix rest then readLink prefixText else pure Nothing
+          target <- if followsLinkAt prefix rest then readLink (joined prefix) else pure Nothing
           case target >>= linkTarget rules of
             Nothing -> go linksLeft prefixReversed rest
             Just _ | linksLeft <= 0 -> pure (Left WalkLoops)
-            Just (AbsoluteTarget spliced) -> go (linksLeft - 1) [] (spliced ++ rest)
+            Just (AbsoluteTarget spliced) -> go (linksLeft - 1) [] (restartedAt rules prefix spliced ++ rest)
             Just (RelativeTarget spliced) -> go (linksLeft - 1) done (spliced ++ rest)
       where
         prefixReversed = component : done
         prefix = reverse prefixReversed
-        prefixText = joined prefix
     followsLinkAt prefix rest =
       not (storeRootPrefix (prefix ++ rest) prefix) && (mode == ResolveFull || not (null rest))
-    -- A drive designator leads only a Windows path; on POSIX @C:@ is a
-    -- name like any other.
-    joined components = case rules of
-      WindowsPaths -> joinComponents components
-      PosixPaths -> "/" <> T.intercalate "/" components
+    joined = joinUnder rules
+
+-- | The components above the last, of a path kept last component first.
+-- A root is above itself, and on Windows a drive is a root.
+parentReversed :: PathRules -> [ByteString] -> [ByteString]
+parentReversed rules reversed = case (rules, reversed) of
+  (WindowsPaths, [drive]) | isDriveBytes drive -> reversed
+  _ -> drop 1 reversed
+
+-- | Where an absolute target starts, as components, for a link at the
+-- path given.  On Windows a rooted target that names no drive
+-- (@\\dir\\file@) is on the drive of the link itself, as Windows
+-- resolves it, so it takes the drive the link's own path leads with.
+-- Store text is the exception: it names the store an evaluation was
+-- given wherever that is kept, and a link in the store, whose path
+-- leads with no drive, is on the drive every rooted path with none is
+-- read on ('Nix.Store.Path.qualifyPathText').
+restartedAt :: PathRules -> [ByteString] -> [ByteString] -> [ByteString]
+restartedAt rules link target = case (rules, link) of
+  (WindowsPaths, drive : _)
+    | isDriveBytes drive, not (any isDriveBytes (take 1 target)), not (storeDirComponents `isPrefixOf` target) -> drive : target
+  _ -> target
 
 -- | Upstream's bound on symlinks followed while resolving one path.
 symlinkFollowLimit :: Int
