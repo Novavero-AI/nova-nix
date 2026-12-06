@@ -28,6 +28,12 @@ module Nix.Eval.SourceError
     -- * A walk's lstat
     absentPath,
     prefixStatMessage,
+
+    -- * Symlinked ancestors
+    AncestorOpen (..),
+    ancestorOpen,
+    hostAncestorOpen,
+    symlinkedAncestorMessage,
   )
 where
 
@@ -35,6 +41,7 @@ import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Foreign.C.Error (Errno (..), eACCES, eISDIR, eLOOP, eNOTDIR, ePERM)
+import Foreign.C.Types (CInt (..))
 import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
 import Nix.Eval.Policy (joinComponents, pathComponents)
 import System.IO.Error (isDoesNotExistError)
@@ -208,3 +215,49 @@ errnoOf = fmap Errno . ioe_errno
 -- Windows API raised the system's message for its own error.
 failureReason :: IOException -> Text
 failureReason = T.pack . ioe_description
+
+-- | How upstream opens the directory above a path with no symlink on the
+-- way (@openFileEnsureBeneathNoSymlinks@ in file-system-at.cc at 2.36.0),
+-- which decides the ancestor its refusal of a link there names.
+data AncestorOpen
+  = -- | A Linux kernel that answers @openat2@ (Linux 5.6 and later, where
+    -- nothing filters the call): the whole directory in one call under
+    -- @RESOLVE_NO_SYMLINKS@, which fails without saying which component
+    -- was the link.
+    WholeOpen
+  | -- | A kernel that answers @openat2@ with @ENOSYS@, and every host that
+    -- is not Linux: a component at a time, each refused where it is a
+    -- link.
+    ComponentOpen
+  deriving (Eq, Show)
+
+-- | The 'AncestorOpen' upstream settles on, given whether the kernel
+-- answers @openat2@: it tries the call, and from the first @ENOSYS@ the
+-- process opens by component (@linux::openat2@ and
+-- @openFileEnsureBeneathNoSymlinks@ in unix/file-system-at.cc at 2.36.0).
+ancestorOpen :: Bool -> AncestorOpen
+ancestorOpen kernelAnswers
+  | kernelAnswers = WholeOpen
+  | otherwise = ComponentOpen
+
+-- | The 'AncestorOpen' of the host evaluation runs on, asked of its
+-- kernel as upstream asks (@nn_openat2_answers@).  The kernel's answer
+-- does not change while a process runs, so asking again each time gives
+-- what upstream's one remembered answer gives.
+hostAncestorOpen :: IO AncestorOpen
+hostAncestorOpen = ancestorOpen . (/= 0) <$> c_nn_openat2_answers
+
+foreign import ccall unsafe "nn_openat2.h nn_openat2_answers"
+  c_nn_openat2_answers :: IO CInt
+
+-- | Upstream's refusal of a path with a symlink among its ancestors
+-- (@PosixDirectorySourceAccessor::openParent@ in posix-source-accessor.cc
+-- at 2.36.0), given the directory above the path and the first of its
+-- ancestors, from the root, that is a link: an open of the whole
+-- directory names the directory, an open by component the link.
+symlinkedAncestorMessage :: AncestorOpen -> Text -> Text -> Text
+symlinkedAncestorMessage open parent firstLink = "path '" <> named <> "' (or its ancestor) is a symlink"
+  where
+    named = case open of
+      WholeOpen -> parent
+      ComponentOpen -> firstLink

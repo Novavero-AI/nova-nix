@@ -654,6 +654,32 @@ if upstreamAtLeast 2.34.9; then
 fi
 echo
 
+echo "== which symlinked ancestor a read in place names =="
+# readFileType lstats its path where it is, and from 2.35.0 the accessor
+# opens the directory above the path with no symlink on the way and
+# refuses one as the path "(or its ancestor)"
+# (PosixDirectorySourceAccessor::openParent in posix-source-accessor.cc).
+# Which path it names is the host's: the first link from the root where
+# the open goes a component at a time, the directory itself where one
+# openat2 opens it, which is every Linux whose kernel does not answer
+# that call with ENOSYS (openFileEnsureBeneathNoSymlinks in
+# file-system-at.cc).  Before 2.35.0 assertNoSymlinks named the deepest
+# link, in other words.
+mkdir -p "$fixture/ancestor-twice"
+ln -s ancestor-twice "$fixture/ancestor-outer"
+ln -s ../sub "$fixture/ancestor-twice/inner"
+if upstreamAtLeast 2.35.0; then
+  refused "readFileType below a link" 'builtins.readFileType ./link-to-dir/f'
+  refused "readFileType below a link, of a path that is not there" 'builtins.readFileType ./link-to-dir/nope/deeper'
+  refused "readFileType below two links" 'builtins.readFileType ./ancestor-outer/inner/f'
+  refused "readFileType below a link in a directory that is none" 'builtins.readFileType ./ancestor-twice/inner/f'
+fi
+# The other side of the rule above: a link at the end of the path is no
+# ancestor, and is named a symlink.
+check "readFileType of a link" 'builtins.readFileType ./link-to-dir'
+check "readFileType of a link in a directory that is none" 'builtins.readFileType ./ancestor-twice/inner'
+echo
+
 echo "== what an if or assert condition that is not a Boolean refuses =="
 # evalBool's message under the line each construct gives, in the same
 # words at every release (eval.cc).  Some releases report the message at a

@@ -57,6 +57,7 @@ module Nix.Eval.Policy
     readTarget,
     WalkStop (..),
     walkPath,
+    symlinkedAncestor,
     forbiddenPathMessage,
 
     -- * Allowed URIs
@@ -70,7 +71,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
-import Data.List (inits, isPrefixOf)
+import Data.List (inits, isPrefixOf, unsnoc)
 import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -441,6 +442,32 @@ restartedAt rules link target = case (rules, link) of
   (WindowsPaths, drive : _)
     | isDriveBytes drive, not (any isDriveBytes (take 1 target)), not (storeDirComponents `isPrefixOf` target) -> drive : target
   _ -> target
+
+-- | The symlink upstream's accessor refuses above a path it lstats or
+-- reads the link of in place: it opens the directory above the path
+-- with no symlink on the way (@PosixDirectorySourceAccessor::openParent@
+-- in posix-source-accessor.cc at 2.36.0).  Given whether an ancestor is
+-- a link, the answer is the directory above the path and the first of
+-- its ancestors, from the root, that is one, or 'Nothing' when none is.
+-- The ancestors are those below the root, a Windows path's from its
+-- drive's root.  For a path in the store the canonical store directory
+-- and its ancestors are not asked about ('storeRootPrefix'): upstream's
+-- store accessor has the store directory for its root and looks only
+-- beneath it.
+symlinkedAncestor :: (Monad m) => (Text -> m Bool) -> Text -> m (Maybe (Text, Text))
+symlinkedAncestor isLink path = case unsnoc ancestors of
+  Nothing -> pure Nothing
+  Just (_, parent) -> do
+    link <- firstLink ancestors
+    pure ((,) parent <$> link)
+  where
+    components = pathComponents path
+    ancestors = filter beneathRoot [joinComponents (take n components) | n <- [1 .. length components - 1]]
+    beneathRoot ancestor = not (storeRootPrefix (textComponents path) (textComponents ancestor))
+    firstLink [] = pure Nothing
+    firstLink (ancestor : deeper) = do
+      found <- isLink ancestor
+      if found then pure (Just ancestor) else firstLink deeper
 
 -- | Upstream's bound on symlinks followed while resolving one path.
 symlinkFollowLimit :: Int
