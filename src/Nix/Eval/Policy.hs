@@ -20,11 +20,12 @@
 -- 'Nix.Eval.Types.MonadEval'.
 --
 -- Everything here is pure so each rule can be tested on its own, the
--- walk of a path through its symlinks included ('walkPath'), which takes
--- the read of a link as an argument; "Nix.Eval.IO" hands it the
--- filesystem.  The walk is over bytes: a path value is text, but the
--- names and link targets a file system holds are bytes, and a walk that
--- finds the file a path names has to carry them as they are.
+-- walk of a path through its symlinks ('walkPath') and the links an
+-- import follows ('followExprLinks') included, which take the read of a
+-- link as an argument; "Nix.Eval.IO" hands them the filesystem.  Both
+-- are over bytes: a path value is text, but the names and link targets
+-- a file system holds are bytes, and a walk that finds the file a path
+-- names has to carry them as they are.
 module Nix.Eval.Policy
   ( -- * Policy
     EvalPolicy (..),
@@ -58,6 +59,8 @@ module Nix.Eval.Policy
     WalkStop (..),
     walkPath,
     symlinkedAncestor,
+    ExprPath (..),
+    followExprLinks,
     forbiddenPathMessage,
 
     -- * Allowed URIs
@@ -472,6 +475,84 @@ symlinkedAncestor isLink path = case unsnoc ancestors of
 -- | Upstream's bound on symlinks followed while resolving one path.
 symlinkFollowLimit :: Int
 symlinkFollowLimit = 1024
+
+-- | Where the links an import follows leave its path ('followExprLinks').
+data ExprPath = ExprPath
+  { -- | The path as the import names its file from here on: the name
+    -- its positions carry, its value is kept under, and whose directory
+    -- the file's relative paths start from.  The directories above keep
+    -- the names they were given, links or not.
+    exprPathNamed :: !ByteString,
+    -- | Where that name was found: the directory above with its links
+    -- followed, and the name in it, which is no link.
+    exprPathFound :: !ByteString
+  }
+  deriving (Eq, Show)
+
+-- | The links upstream's @resolveExprPath@ (eval.cc at 2.36.0) follows
+-- in the path an import is given, an absolute one as its bytes
+-- ('bytesComponents'): while the
+-- path is itself a link it becomes the link's target, so that the
+-- relative paths in the file start beside the file and not beside a
+-- link to it.  Only the last component is ever followed.  A round takes
+-- the directory above the path with its links followed (the first
+-- action, upstream's @path.parent().resolveSymlinks()@) and reads the
+-- link at the path's name in it (the second, upstream's @lstat@ and
+-- @readLink@ there, which fail when nothing is there).  The target is
+-- taken lexically, as @CanonPath@ takes one, against the directory above
+-- as it is named and not as it was found: a @..@ in it leaves a
+-- directory by the name it was reached by, where a walk
+-- ('walkPath') leaves it by where its links lead.
+--
+-- The rounds are bounded ('exprLinkRounds'), and 'Left' is the path the
+-- bound was reached at.  A target no path names ('linkTarget') is not
+-- followed, and the store directory is not read as a link, as in a walk
+-- ('storeRootPrefix').  A rooted target starts where a walk starts one
+-- ('restartedAt'), from the place the link was found at.  On Windows a
+-- drive is a root, with nothing above it and no link to read, and a
+-- drive met inside a path starts the path again there, as in a walk.
+followExprLinks ::
+  (Monad m) =>
+  PathRules ->
+  (ByteString -> m ByteString) ->
+  (ByteString -> m (Maybe ByteString)) ->
+  ByteString ->
+  m (Either ByteString ExprPath)
+followExprLinks rules resolveDirectory readLink = go (1 :: Int) . lexically [] . bytesComponents
+  where
+    go rounds components = case unsnoc components of
+      Nothing -> pure (Right (ExprPath named named))
+      Just ([], drive)
+        | WindowsPaths <- rules, isDriveBytes drive -> pure (Right (ExprPath named named))
+      Just (above, name)
+        | rounds >= exprLinkRounds -> pure (Left named)
+        | otherwise -> do
+            directory <- resolveDirectory (joinUnder rules above)
+            let foundComponents = bytesComponents directory ++ [name]
+                found = joinUnder rules foundComponents
+            target <- if storeRootPrefix foundComponents foundComponents then pure Nothing else readLink found
+            case target >>= linkTarget rules of
+              Nothing -> pure (Right (ExprPath named found))
+              Just (AbsoluteTarget spliced) -> go (rounds + 1) (lexically [] (restartedAt rules foundComponents spliced))
+              Just (RelativeTarget spliced) -> go (rounds + 1) (lexically above spliced)
+      where
+        named = joinUnder rules components
+    -- Components taken one after another with no link read: @.@ stays
+    -- where it is and @..@ leaves by name, staying at the root there.
+    lexically from = reverse . foldl' step (reverse from)
+    step done component
+      | component == "." = done
+      | component == ".." = parentReversed rules done
+      | WindowsPaths <- rules, isDriveBytes component = [component]
+      | otherwise = component : done
+
+-- | Upstream's bound on the rounds of 'followExprLinks', its
+-- @maxFollow@.  A round is counted before it looks
+-- (@++followCount >= maxFollow@), so the round of that number is the one
+-- refused: a path that is a chain of 1022 links is followed to its end,
+-- and one of 1023 is refused once they are followed.
+exprLinkRounds :: Int
+exprLinkRounds = 1024
 
 -- | Upstream's refusal, from the accessor's error callback in @eval.cc@.
 forbiddenPathMessage :: EvalPolicy -> Text -> Text

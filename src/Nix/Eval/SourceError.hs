@@ -56,15 +56,14 @@ data SourceAccess
     StatPath
   | -- | Opening a file and reading it: an absent path is
     -- @path '%s' does not exist@, as @UnionSourceAccessor@'s lstat finds it
-    -- (from 2.32.0), a symlink loop @infinite symlink recursion in path
-    -- '%s'@, a directory @file '%s' is not a regular file@, and anything
-    -- else @opening '%s'@ (@PosixDirectorySourceAccessor::readFile@, from
-    -- 2.35.0).
+    -- (from 2.32.0), a directory @file '%s' is not a regular file@, and
+    -- anything else @opening '%s'@
+    -- (@PosixDirectorySourceAccessor::readFile@, from 2.35.0).
     ReadFile
   | -- | Listing a directory: an absent path is @path '%s' does not exist@,
-    -- as the lstat before it finds it (from 2.34.0), a symlink loop
-    -- @infinite symlink recursion in path '%s'@, one that is no directory
-    -- @'%s' is not a directory@, and anything else @opening directory '%s'@
+    -- as the lstat before it finds it (from 2.34.0), one that is no
+    -- directory @'%s' is not a directory@, and anything else
+    -- @opening directory '%s'@
     -- (@PosixDirectorySourceAccessor::readDirectory@, from 2.35.0).
     ReadDirectory
   deriving (Eq, Show)
@@ -77,18 +76,15 @@ sourceErrorMessage access path err = case access of
     | otherwise -> "getting status of '" <> path <> "': " <> reason
   ReadFile
     | absentPath err -> "path '" <> path <> "' does not exist"
-    | errnoIs eLOOP -> loopMessage
     | isDirectory -> notRegularFileMessage path
     | otherwise -> "opening '" <> path <> "': " <> reason
   ReadDirectory
     | isDoesNotExistError err -> "path '" <> path <> "' does not exist"
-    | errnoIs eLOOP -> loopMessage
     | errnoIs eNOTDIR -> "'" <> path <> "' is not a directory"
     | otherwise -> openingDirectory path err
   where
     errnoIs code = errnoOf err == Just code
     reason = failureReason err
-    loopMessage = "infinite symlink recursion in path '" <> path <> "'"
     -- A read of a directory fails with EISDIR, or GHC's openFile refuses
     -- the directory itself, with no errno and its own lower-case wording.
     isDirectory =

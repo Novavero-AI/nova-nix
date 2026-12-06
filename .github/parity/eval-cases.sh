@@ -654,6 +654,47 @@ if upstreamAtLeast 2.34.9; then
 fi
 echo
 
+echo "== which links an import follows in its path =="
+# import follows its path while the path is itself a link and no further
+# (resolveExprPath in eval.cc): the directories above keep the names they
+# were given, so a file is named, and its relative paths start, where the
+# import reached it; a link's relative target starts beside the link as it
+# is named; and the links are counted against a bound of the import's own,
+# refused in its words.  The file read is then walked as a reader's path
+# is, so a default.nix that loops is a walk's loop under the name the
+# import gave it, one that leads through a chain is read, and one that
+# dangles is named where it leads.
+mkdir -p "$fixture/walk-end/looped" "$fixture/exprlink-deep" "$fixture/walk-through" "$fixture/walk-dangling"
+printf '{ here = ./.; pos = __curPos.file; }\n' >"$fixture/walk-end/here.nix"
+printf '7\n' >"$fixture/walk-end/v.nix"
+ln -s ../walk-70/v.nix "$fixture/walk-through/default.nix"
+ln -s nowhere "$fixture/walk-dangling/default.nix"
+printf '9\n' >"$fixture/exprlink-v.nix"
+printf '11\n' >"$fixture/exprlink-deep/exprlink-v.nix"
+ln -s ../exprlink-v.nix "$fixture/walk-end/exprlink-up.nix"
+ln -s ../walk-end "$fixture/exprlink-deep/dl"
+ln -s default.nix "$fixture/walk-end/looped/default.nix"
+ln -s exprlink-b "$fixture/exprlink-a"
+ln -s exprlink-a "$fixture/exprlink-b"
+ln -s walk-end/v.nix "$fixture/exprlink-1"
+for link in $(seq 2 1023); do
+  ln -s "exprlink-$((link - 1))" "$fixture/exprlink-$link"
+done
+check "import of a path that is a chain of 1022 links" 'import ./exprlink-1022'
+refused "import of a path that is a chain of 1023 links" 'import ./exprlink-1023'
+refused "import of a link to itself" 'import ./walk-loop'
+refused "scopedImport of a link to itself" 'builtins.scopedImport { } ./walk-loop'
+refused "import of two links to each other" 'import ./exprlink-a'
+refused "import below a link to itself" 'import ./walk-loop/x'
+check "import of a link whose relative target climbs out of a linked directory" 'import ./exprlink-deep/dl/exprlink-up.nix'
+check "a position and a relative path in a file imported below a chain of links" 'let f = import ./walk-70/here.nix; in "${toString f.here} ${f.pos}"'
+refused "import of a directory below a link whose default.nix is a loop" 'import ./walk-0/looped'
+check "import of a directory whose default.nix leads through a chain longer than a host follows" 'import ./walk-through'
+if upstreamAtLeast 2.34.9; then
+  refused "import of a directory whose default.nix dangles, the file it leads to" 'import ./walk-dangling'
+fi
+echo
+
 echo "== which symlinked ancestor a read in place names =="
 # readFileType lstats its path where it is, and from 2.35.0 the accessor
 # opens the directory above the path with no symlink on the way and
