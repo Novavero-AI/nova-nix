@@ -127,7 +127,7 @@ module Nix.Store
 where
 
 import Control.Exception (IOException, bracket, catch, finally, onException, throwIO, try, tryJust)
-import Control.Monad (guard, unless, when)
+import Control.Monad (foldM, guard, unless, when)
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -365,10 +365,13 @@ scanReferences :: [StorePath] -> FilePath -> IO [StorePath]
 scanReferences candidates dir = do
   let candidateSet = Set.fromList [(spHash sp, sp) | sp <- candidates]
       needles = [(TE.encodeUtf8 h, h) | (h, _) <- Set.toList candidateSet]
+      -- The accumulator is forced at each step: a lazy union would keep
+      -- every scanned file's bytes alive in its thunks until the end.
+      scanned !acc unit = do
+        contents <- scanUnitBytes unit
+        pure (Set.union acc (Set.fromList [h | (needle, h) <- needles, needle `BS.isInfixOf` contents]))
   units <- collectScanUnits dir
-  foundHashes <- foldlIO Set.empty units $ \acc unit -> do
-    contents <- scanUnitBytes unit
-    pure (Set.union acc (Set.fromList [h | (needle, h) <- needles, needle `BS.isInfixOf` contents]))
+  foundHashes <- foldM scanned Set.empty units
   pure [sp | (h, sp) <- Set.toList candidateSet, Set.member h foundHashes]
 
 -- | Replace store path hashes across a tree: file bytes, symlink targets and
@@ -558,16 +561,6 @@ collectScanUnits path = do
 scanUnitBytes :: ScanUnit -> IO BS.ByteString
 scanUnitBytes (ScanFile path) = BS.readFile path
 scanUnitBytes (ScanText text) = pure text
-
--- | Strict left fold over a list in IO.  The accumulator is forced to
--- WHNF each step - without it, the scan retains every scanned file's
--- bytes in Set.union thunks until the end (peak memory ~ total tree
--- size).  Set's spine-strict nodes make WHNF force the whole union.
-foldlIO :: a -> [b] -> (a -> b -> IO a) -> IO a
-foldlIO z [] _ = pure z
-foldlIO z (x : xs) f = do
-  !acc <- f z x
-  foldlIO acc xs f
 
 -- | Write an already-serialized derivation ATerm to its store path and make
 -- its metadata canonical ('canonicalizeMetadata'), as upstream Nix adds a
