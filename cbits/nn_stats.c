@@ -649,17 +649,6 @@ static void count_reached(int kind, uint64_t bytes)
     g.visited_bytes += bytes;
 }
 
-/* The null, true, false and empty list cells, the builtins' cells, the
- * empty env and the empty set are statics, not allocations: reached and
- * neither counted nor entered, as they hold no pointer. */
-static int is_static(int kind, const void *object)
-{
-    if (kind == NN_GRAPH_THUNK) return nn_thunk_is_static((const nn_thunk_t *)object);
-    if (kind == NN_GRAPH_ENV) return object == nn_env_empty();
-    if (kind == NN_GRAPH_ATTRSET) return object == nn_attrset_empty();
-    return 0;
-}
-
 /* Reach an object of an NN_GRAPH_* object kind: mark it and push it when
  * it is new. */
 static void reach(int kind, const void *object)
@@ -667,7 +656,7 @@ static void reach(int kind, const void *object)
     uintptr_t p = (uintptr_t)object;
     uint64_t bit;
     uint32_t pos;
-    if (!object || is_static(kind, object)) return;
+    if (!object || nn_graph_is_static(kind, object)) return;
     switch (kind) {
     case NN_GRAPH_THUNK:
         if (!region_find(&g.thunks, p, &bit)) break;
