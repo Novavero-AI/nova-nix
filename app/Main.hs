@@ -22,7 +22,6 @@ import qualified Data.ByteString.Char8 as BC
 import Data.Char (isDigit)
 import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (traverse_)
-import Data.Functor.Identity (Identity (..))
 import Data.IORef (readIORef)
 import Data.Int (Int32)
 import Data.List (find, intercalate, mapAccumL, sort)
@@ -57,14 +56,14 @@ import Nix.Daemon.Ops (ClientSettings (..))
 import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWithPath, latestVersionNumber)
 import Nix.Daemon.StoreChoice (StoreChoice (..), StoreProbe (..), StoreTarget (..), chooseStore, parseStoreTarget, storeOverride, storeReference)
 import Nix.DependencyGraph (DepNode (..), buildDepGraphFrom)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileATerm, drvFileDerivation, drvFilePath, fromATerm)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileATerm, drvFileDerivation, drvFilePath, toATerm)
 import Nix.Derivation.Json (derivationsJson)
 import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptContents, getEnvScriptName, getEnvScriptPath, noEnvironmentMessage)
 import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
 import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), bashProgram, developHost, shellArguments, shellEnvironment, shellModeFor)
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes)
 import Nix.ErrorText (errorPrefix)
-import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, sessionNames, typeName)
+import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, derivationRead, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, sessionNames, typeName)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
 import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
@@ -699,11 +698,9 @@ evalAterm config opts store dataDir target =
       val <- evalParsed (pure (evalBaseEnv st)) parsed >>= autoCallFunction autoArgs
       val <$ forceDerivationAttrs val
     drvSP <- derivationPath val
-    drvClosure <- readIORef (esDrvClosure st)
-    aterm <- recordedAterm drvClosure drvSP
-    -- The recorded bytes, not a re-serialization: these are what the
-    -- path hashes.  BC.putStrLn bypasses the handle encoding, so the
-    -- printed .drv diffs byte-exactly against upstream's.
+    aterm <- derivationAterm st drvSP
+    -- BC.putStrLn bypasses the handle encoding, so the printed .drv
+    -- diffs byte-exactly against upstream's.
     toStdout (BC.putStrLn aterm)
 
 -- | Force the attributes 'derivationPath' goes on to read.  @derivation@
@@ -846,15 +843,16 @@ buildCommand config opts store dataDir target attrPath outLink = do
     -- memory: the build needs only what is read out of it here.  The
     -- full .drv closure (root + every transitive input) recorded during
     -- evaluation is written to the store before building, and the root's
-    -- own recipe is read from the same map, so what is built is what its
-    -- path hashes.
-    (wanted, evalObjects) <-
+    -- own recipe is read from the same record, or from the store when the
+    -- target is a derivation it holds, so what is built is what its path
+    -- hashes.
+    (wanted, outputPaths, evalObjects) <-
       evalTargetDerivations config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st packages -> do
         wanted <- evalOrExit st (traverse builtOutput packages)
-        (,) wanted <$> sessionObjects st
-    -- Resolved before the build, as nix-build resolves the outputs it
-    -- realizes before building anything.
-    outputPaths <- traverse (\(drvSP, outputName) -> recordedDerivation (eoDerivations evalObjects) drvSP >>= (`namedOutputPath` outputName)) wanted
+        -- Resolved before the build, as nix-build resolves the outputs it
+        -- realizes before building anything.
+        outputPaths <- traverse (\(drvSP, outputName) -> evalOrExit st (derivationAt drvSP) >>= (`namedOutputPath` outputName)) wanted
+        (,,) wanted outputPaths <$> sessionObjects st
     let -- The derivations in the order they were found, each once: a
         -- link is named for how many came before its derivation.
         distinct = nubOrd (map fst wanted)
@@ -958,8 +956,9 @@ data BuildCommandStop
 -- derivation's closure, fetch each one nova-nix's builtins fetch alone,
 -- substitute the others from the configured caches, scan the outputs the
 -- store holds, and print what the closure relies on ("Nix.Trust"), as
--- lines or, with @--json@, as one JSON document.  The
--- graph is read from the recipes evaluation recorded.  The evaluation is
+-- lines or, with @--json@, as one JSON document.  The graph is read from
+-- the recipes evaluation recorded, and from the store for a derivation
+-- evaluation did not make ('derivationRead').  The evaluation is
 -- read-only ('withReadOnlySession'), so it writes only what a fetcher
 -- fetches and what a context's realisation builds, and otherwise only the
 -- fetches and substitutions of fixed-output inputs write to the store: a
@@ -973,9 +972,11 @@ data BuildCommandStop
 -- with ('reportStop'), and any other stop with 1.
 trustCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> TrustFormat -> JsonLayout -> IO ()
 trustCommand config opts store dataDir target attrPath format layout = do
-  (drvSPs, drvClosure) <- withReadOnlySession config opts store $ \session -> evalTargetDerivations config opts (commandStoreDir store) session dataDir target attrPath $ \st packages ->
-    (,) <$> evalOrExit st (traverse requireDrvPath packages) <*> readIORef (esDrvClosure st)
-  graph <- either (failWith . ("error: " <>)) pure (runIdentity (buildDepGraphFrom (Identity . recordedRecipe drvClosure) drvSPs))
+  (drvSPs, graphed, drvClosure) <- withReadOnlySession config opts store $ \session -> evalTargetDerivations config opts (commandStoreDir store) session dataDir target attrPath $ \st packages -> do
+    drvSPs <- evalOrExit st (traverse requireDrvPath packages)
+    graphed <- evalOrExit st (buildDepGraphFrom derivationRead drvSPs)
+    (,,) drvSPs graphed <$> readIORef (esDrvClosure st)
+  graph <- either (failWith . ("error: " <>)) pure graphed
   facts <- case fixedOutputInputs graph drvSPs of
     [] -> pure Map.empty
     inputs -> do
@@ -984,7 +985,7 @@ trustCommand config opts store dataDir target attrPath format layout = do
       scanned <- case store of
         LocalCommandStore dir -> bracket (openStore logger dir) closeStore (\opened -> fetchAndScan (localFixedOutputs config opts opened) inputs)
         DaemonCommandStore address dir assigned storeSetting ->
-          withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (recordedAtermBytes drvClosure) (`fetchAndScan` inputs)
+          withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (recordedAterm drvClosure) (`fetchAndScan` inputs)
       either (failStopped . stopReported) pure scanned
   let report = trustReport facts graph drvSPs
   case format of
@@ -1131,24 +1132,17 @@ namedOutputPath drv outputName =
 -- bytes whose hash is the path.  Every derivation computed in a session is
 -- recorded when its @drvPath@ is forced ('esDrvClosure'), so an absent entry
 -- means the path was never computed by this evaluation.
-recordedAtermBytes :: Map.Map T.Text BS.ByteString -> StorePath -> Either T.Text BS.ByteString
-recordedAtermBytes drvClosure drvSP =
-  maybe (Left ("no .drv was recorded for " <> storePathToText defaultStoreDir drvSP)) Right (Map.lookup (storePathToText defaultStoreDir drvSP) drvClosure)
+recordedAterm :: Map.Map T.Text BS.ByteString -> StorePath -> Maybe BS.ByteString
+recordedAterm drvClosure drvSP = Map.lookup (storePathToText defaultStoreDir drvSP) drvClosure
 
--- | The 'Derivation' a recorded ATerm describes ('recordedAtermBytes').
-recordedRecipe :: Map.Map T.Text BS.ByteString -> StorePath -> Either T.Text Derivation
-recordedRecipe drvClosure drvSP =
-  recordedAtermBytes drvClosure drvSP
-    >>= first (("the recorded .drv for " <> storePathToText defaultStoreDir drvSP <> " does not parse: ") <>) . fromATerm
-
--- | 'recordedAtermBytes', failing the command when there is none.
-recordedAterm :: Map.Map T.Text BS.ByteString -> StorePath -> IO BS.ByteString
-recordedAterm drvClosure = either (failWith . ("error: " <>)) pure . recordedAtermBytes drvClosure
-
--- | 'recordedRecipe', failing the command when there is none or it does
--- not parse.
-recordedDerivation :: Map.Map T.Text BS.ByteString -> StorePath -> IO Derivation
-recordedDerivation drvClosure = either (failWith . ("error: " <>)) pure . recordedRecipe drvClosure
+-- | The ATerm @eval --aterm@ prints for a derivation: the bytes evaluation
+-- recorded under its path ('recordedAterm'), which are what the path
+-- hashes, and for a derivation evaluation did not make, the one the store
+-- holds ('derivationAt'), written out.
+derivationAterm :: EvalState -> StorePath -> IO BS.ByteString
+derivationAterm st drvSP = do
+  drvClosure <- readIORef (esDrvClosure st)
+  maybe (toATerm <$> evalOrExit st (derivationAt drvSP)) pure (recordedAterm drvClosure drvSP)
 
 -- ---------------------------------------------------------------------------
 -- The store a command uses

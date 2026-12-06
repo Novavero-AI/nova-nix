@@ -91,7 +91,7 @@ import Nix.Push.Directory (DirectoryPush (..), ed25519SeedBytes, pushToDirectory
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
 import Nix.Store (GcRoot (..), Store (..), addToStore, closeStore, drvReferences, findRoots, isValid, openStore, queryReferences)
-import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), withLocalStore)
+import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -998,7 +998,7 @@ memoryTests narHash =
             daemon <- newFakeDaemon narHash contentPath []
             modifyIORef' (fakeHeld daemon) (\held -> held {heldBuildFailure = Just (Ops.daemonErrorBytes report)})
             (built, checked) <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops -> (,) <$> soBuild ops [(fooPath, Set.singleton "out")] <*> soCheck ops fooPath
-            fetched <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Right aterm)) (`fosFetch` node)
+            fetched <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Just aterm)) (`fosFetch` node)
             pure $
               assertEqual "build" (Left (RealisationStopped report 1)) built
                 `andThen` assertEqual "check" (Left (RealisationStopped report 1)) checked
@@ -1104,8 +1104,8 @@ pushTrustTests narHash =
           Left bad -> pure (Fail bad)
           Right (drvPath, drv, aterm) -> do
             let node = DepNode drvPath drv Map.empty
-                recordedAterm path = if path == drvPath then Right aterm else Left "no .drv was recorded"
-                fetchWith daemon recorder = withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) recorder (`fosFetch` node)
+                recordedAterm path = if path == drvPath then Just aterm else Nothing
+                fetchWith daemon = withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) recordedAterm (`fosFetch` node)
                 buildsAll = [([Proto.DerivedBuilt drvPath Proto.AllOutputs], Proto.BuildNormal)]
                 upload = Upload (TE.encodeUtf8 (spName drvPath)) Proto.TextMethod "sha256" Set.empty aterm
             empty <- newFakeDaemon narHash contentPath []
@@ -1114,14 +1114,11 @@ pushTrustTests narHash =
             modifyIORef' (fakeHeld failing) (\held -> held {heldBuildFailure = Just (Ops.daemonError "the builder failed")})
             sendingStatus <- newFakeDaemonServing narHash (Proto.Version (Proto.VersionNumber 1 25) Set.empty) contentPath []
             modifyIORef' (fakeHeld sendingStatus) (\held -> held {heldBuildFailure = Just (Ops.daemonError "the builder failed") {Proto.errExitStatus = 102}})
-            unrecorded <- newFakeDaemon narHash contentPath []
-            added <- fetchWith empty recordedAterm
-            skipped <- fetchWith holding recordedAterm
-            refused <- fetchWith failing recordedAterm
-            refusedWithStatus <- fetchWith sendingStatus recordedAterm
-            unknown <- fetchWith unrecorded (const (Left "no .drv was recorded"))
-            [addedState, skippedState, unrecordedState] <- traverse (readIORef . fakeHeld) [empty, holding, unrecorded]
-            unrecordedDials <- dialCounts (fakeDials unrecorded)
+            added <- fetchWith empty
+            skipped <- fetchWith holding
+            refused <- fetchWith failing
+            refusedWithStatus <- fetchWith sendingStatus
+            [addedState, skippedState] <- traverse (readIORef . fakeHeld) [empty, holding]
             pure $
               assertEqual "added" (Right ()) added
                 `andThen` assertEqual "uploaded" [upload] (heldUploads addedState)
@@ -1131,9 +1128,36 @@ pushTrustTests narHash =
                 `andThen` assertEqual "not uploaded again" [] (heldUploads skippedState)
                 `andThen` assertEqual "built when held" buildsAll (heldBuilds skippedState)
                 `andThen` assertEqual "a build the daemon fails" (Left (RealisationStopped "the builder failed" 1)) refused
-                `andThen` assertEqual "a build a daemon older than protocol 1.26 fails, with the status it sends" (Left (RealisationStopped "the builder failed" 102)) refusedWithStatus
-                `andThen` assertEqual "no recorded derivation" (Left (BuildStop "no .drv was recorded" 1)) unknown
-                `andThen` assertEqual "nothing asked of the daemon" ([], [], (0, 0)) (heldCalls unrecordedState, heldBuilds unrecordedState, unrecordedDials),
+                `andThen` assertEqual "a build a daemon older than protocol 1.26 fails, with the status it sends" (Left (RealisationStopped "the builder failed" 102)) refusedWithStatus,
+      -- A derivation that evaluation did not make is one the store holds,
+      -- whose recipe the evaluation read, so none was recorded.
+      runTestM "a fetch through the daemon of a derivation evaluation did not make builds it where the daemon holds it, sends it as nova-nix writes it otherwise, and stops where the daemon adds another path than its own" $
+        case recordedDerivation "fetched" [] [] of
+          Left bad -> pure (Fail bad)
+          Right (drvPath, drv, aterm) -> do
+            let node = DepNode drvPath drv Map.empty
+                -- A path the derivation as nova-nix writes it does not make,
+                -- so the daemon, which makes a text's path from its bytes,
+                -- answers another.
+                wrong = StorePath (T.replicate 32 "1") (spName drvPath)
+                fetchWith fetched daemon = withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const Nothing) (`fosFetch` fetched)
+                buildsAll = [([Proto.DerivedBuilt drvPath Proto.AllOutputs], Proto.BuildNormal)]
+            holding <- newFakeDaemon narHash contentPath [(drvPath, Set.empty)]
+            empty <- newFakeDaemon narHash contentPath []
+            another <- newFakeDaemon narHash contentPath []
+            built <- fetchWith node holding
+            sent <- fetchWith node empty
+            refused <- fetchWith (DepNode wrong drv Map.empty) another
+            [builtState, sentState, anotherState] <- traverse (readIORef . fakeHeld) [holding, empty, another]
+            pure $
+              assertEqual "held" (Right ()) built
+                `andThen` assertEqual "not uploaded" [] (heldUploads builtState)
+                `andThen` assertEqual "built when held" buildsAll (heldBuilds builtState)
+                `andThen` assertEqual "sent" (Right ()) sent
+                `andThen` assertEqual "uploaded as written" [Upload (TE.encodeUtf8 (spName drvPath)) Proto.TextMethod "sha256" Set.empty aterm] (heldUploads sentState)
+                `andThen` assertEqual "built" buildsAll (heldBuilds sentState)
+                `andThen` assertEqual "another path" (Left (BuildStop (madeAnotherPath drvPath wrong) 1)) refused
+                `andThen` assertEqual "nothing built" [] (heldBuilds anotherState),
       runTestM "a substitution through the daemon roots the path first, asks nothing more for one the daemon holds, and ends as the daemon's result for any other says, never asking which substituters offer a path" $ do
         let succeeded = lettered '3' "succeeded"
             unoffered = lettered '4' "unoffered"
@@ -1150,7 +1174,7 @@ pushTrustTests narHash =
                 ]
         daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
         modifyIORef' (fakeHeld daemon) (\held -> held {heldResults = results})
-        outcomes <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Left "unused")) (\fixed -> traverse (fosSubstitute fixed) (fooPath : others))
+        outcomes <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const Nothing) (\fixed -> traverse (fosSubstitute fixed) (fooPath : others))
         state <- readIORef (fakeHeld daemon)
         let rootedThenAsked path = [TempRooted path, Queried (Set.singleton path)]
         pure $
@@ -1160,16 +1184,16 @@ pushTrustTests narHash =
             `andThen` assertEqual "no substituter was asked which paths it offers" [] [paths | OfferQueried paths <- heldCalls state],
       runTestM "a substitution through a daemon older than protocol 1.34 fails with the client's reason for a path the daemon does not hold, and a path it holds needs no such answer" $ do
         daemon <- newFakeDaemonServing narHash (Proto.Version (Proto.VersionNumber 1 33) Set.empty) contentPath [(fooPath, Set.empty)]
-        outcomes <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Left "unused")) (\fixed -> traverse (fosSubstitute fixed) [fooPath, barPath])
+        outcomes <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const Nothing) (\fixed -> traverse (fosSubstitute fixed) [fooPath, barPath])
         state <- readIORef (fakeHeld daemon)
         pure $
           assertEqual "outcomes" [Right ClosureComplete, Left "BuildPathsWithResults needs protocol 1.34, which the daemon does not speak"] outcomes
             `andThen` assertEqual "nothing built" [] (heldBuilds state),
       runTestM "a path held is asked of the daemon after it is rooted, and a daemon that cannot be reached is the reason" $ do
         daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
-        held <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Left "unused")) (\fixed -> traverse (fosHeld fixed) [fooPath, barPath])
+        held <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const Nothing) (\fixed -> traverse (fosHeld fixed) [fooPath, barPath])
         state <- readIORef (fakeHeld daemon)
-        unreachable <- withDaemonFixedOutputs (storeConfig unusedDir) (pure (Left "Connection refused")) (const (Left "unused")) (\fixed -> (,) <$> fosHeld fixed fooPath <*> fosSubstitute fixed fooPath)
+        unreachable <- withDaemonFixedOutputs (storeConfig unusedDir) (pure (Left "Connection refused")) (const Nothing) (\fixed -> (,) <$> fosHeld fixed fooPath <*> fosSubstitute fixed fooPath)
         pure $
           assertEqual "held" [Right True, Right False] held
             `andThen` assertEqual "each path rooted, then asked" [TempRooted fooPath, Queried (Set.singleton fooPath), TempRooted barPath, Queried (Set.singleton barPath)] (heldCalls state)
@@ -1429,7 +1453,7 @@ servedTests =
                 (Right ((fetchedPath, fetchedDrv, fetchedAterm), fetchedOutput), Right ((otherPath, otherDrv, otherAterm), otherOutput)) -> do
                   let store = servedStore served
                       inputs = [(DepNode fetchedPath fetchedDrv Map.empty, fetchedOutput), (DepNode otherPath otherDrv Map.empty, otherOutput)]
-                      recordedAterm path = maybe (Left "no .drv was recorded") Right (lookup path [(fetchedPath, fetchedAterm), (otherPath, otherAterm)])
+                      recordedAterm path = lookup path [(fetchedPath, fetchedAterm), (otherPath, otherAterm)]
                   scanned <- withDaemonFixedOutputs (servedConfig served) (servedConnector served) recordedAterm (`fetchAndScan` inputs)
                   held <- traverse (isValid store) [fetchedOutput, otherOutput]
                   fetched <- try (BS.readFile (storePathToFilePath (stDir store) fetchedOutput))
@@ -1450,7 +1474,7 @@ servedTests =
             pushed <- pushedToCache (cacheRoot </> "source") cache secretKey cached
             cacheInfo <- BS.readFile (cache </> cacheInfoFileName)
             withServedDaemonConfigured daemonConfig $ \served -> do
-              outcomes <- withDaemonFixedOutputs (servedConfig served) (servedConnector served) (const (Left "unused")) (\fixed -> traverse (fosSubstitute fixed) [cached, lacking])
+              outcomes <- withDaemonFixedOutputs (servedConfig served) (servedConnector served) (const Nothing) (\fixed -> traverse (fosSubstitute fixed) [cached, lacking])
               held <- traverse (isValid (servedStore served)) [cached, lacking]
               contents <- try (BS.readFile (storePathToFilePath (stDir (servedStore served)) cached </> "data"))
               pure $

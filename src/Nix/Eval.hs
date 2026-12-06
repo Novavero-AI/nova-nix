@@ -99,6 +99,7 @@ module Nix.Eval
     -- * Derivations
     inputModuloHashes,
     derivationAt,
+    derivationRead,
     closureDerivations,
 
     -- * Reading a derivation's attributes
