@@ -1,0 +1,2 @@
+- **In pure evaluation mode `builtins.fetchGit` refuses an input that is not locked in the newest upstream's words, `in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '...'`, and fetches one a `narHash` checks, with upstream's warning that it is unlocked, reading that `narHash` first; a `rev` of forty zeros, the null revision, locks nothing, as upstream's does.** It was refused as `will not fetch unlocked input`, 2.24's words, whatever `narHash` it had, and a null `rev` counted as a lock.
+- **Library API:** `Nix.Fetch.Input` exports `inputRev`.

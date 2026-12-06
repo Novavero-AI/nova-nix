@@ -1605,6 +1605,16 @@ fi
 if upstreamAtLeast 2.35.0; then
   withConfig "restrict-eval = true" refused "fetchGit reads a helper transport as an SSH URL" 'builtins.fetchGit { url = "ext::printf parity"; }'
 fi
+# In pure mode an unlocked input is refused in 2.34.9's words, or, when a
+# NAR hash checks it, fetched with a warning, the NAR hash read first; from
+# 2.34.9 the null revision locks nothing.
+if upstreamAtLeast 2.34.0; then
+  withConfig "pure-eval = true" refused "fetchGit refuses an unlocked input in pure mode" 'builtins.fetchGit { url = "https://example.invalid/r.git"; }'
+  withConfig "pure-eval = true" refused "fetchGit reads the NAR hash before it refuses an unlocked input" 'builtins.fetchGit { url = "https://example.invalid/r.git"; narHash = "parity"; }'
+  withConfig "pure-eval = true" withConfig "restrict-eval = true" refused "fetchGit refuses the null revision as unlocked" 'builtins.fetchGit { url = "https://example.invalid/r.git"; rev = "0000000000000000000000000000000000000000"; }'
+  withConfig "pure-eval = true" withConfig "restrict-eval = true" refused "fetchGit warns of the null revision a NAR hash checks" 'builtins.fetchGit { url = "https://example.invalid/r.git"; rev = "0000000000000000000000000000000000000000"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }' "when shared."
+  withConfig "pure-eval = true" withConfig "restrict-eval = true" refused "fetchGit warns of an unlocked input a NAR hash checks" 'builtins.fetchGit { url = "https://example.invalid/r.git"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }' "when shared."
+fi
 echo
 
 echo "== what restricted evaluation lists and copies =="

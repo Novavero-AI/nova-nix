@@ -245,7 +245,7 @@ import Nix.Expr.Types
   )
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeStrAttr, strAttr)
-import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputToUrlString, isRev, matchesRefRegex)
+import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isRev, matchesRefRegex)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
@@ -4275,10 +4275,11 @@ withExportIgnore attrs
 
 -- | A git input fetched as upstream's @fetchTree@ fetches one
 -- (fetchTree.cc at 2.36.0), named by its URL ('inputUrlText'): in pure
--- mode one with no revision is refused, the URL passes the URI gate, and
--- one that says it is final is refused ('refuseFinalInput').  Then the
--- fetch starts: a name the call gave that nova-nix does not implement is
--- refused, the NAR hash is read under upstream's line naming the input
+-- mode one that is not locked is refused, or fetched with a warning when a
+-- NAR hash checks it; the URL passes the URI gate; and one that says it
+-- is final is refused ('refuseFinalInput').  Then the fetch starts: a
+-- name the call gave that nova-nix does not implement is refused, the NAR
+-- hash is read under upstream's line naming the input
 -- (@Input::getAccessor@ in fetchers.cc), the rest of what the fetch reads
 -- after it ('fetchGitArgs'), and the revision is fetched
 -- ('fetchGitRevision').
@@ -4286,10 +4287,15 @@ fetchGit :: (MonadEval m) => [Text] -> Input -> m NixValue
 fetchGit given input = do
   policy <- evalPolicy
   when (epPureEval policy) $ do
-    rev <- inputAttr (maybeStrAttr "rev") input
-    when (isNothing rev) $ do
+    -- Locked is a revision that is not the null one (the git scheme's
+    -- isLocked at 2.36.0).
+    rev <- inputAttr inputRev input
+    unless (maybe False (BS.any (/= 0)) rev) $ do
+      narHash <- inputAttr inputNarHash input
       shown <- inputUrlText input
-      throwEvalError ("in pure evaluation mode, 'fetchGit' will not fetch unlocked input '" <> shown <> "'")
+      if isJust narHash
+        then warnMessage ("Input '" <> shown <> "' is unlocked (e.g. lacks a Git revision) but is checked by NAR hash. This is not reproducible and will break after garbage collection or when shared.")
+        else throwEvalError ("in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input '" <> shown <> "'")
   checkUri =<< inputUrlText input
   inputStep (\ctx -> refuseFinalInput (icPathRules ctx) input)
   case filter (`notElem` fetchGitSupportedAttrs) given of
