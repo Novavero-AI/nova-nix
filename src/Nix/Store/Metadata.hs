@@ -73,6 +73,7 @@ where
 
 import Data.Int (Int64)
 import Data.Word (Word32)
+import qualified Nix.Store.ExecBit as ExecBit
 
 #if defined(mingw32_HOST_OS)
 
@@ -81,7 +82,6 @@ import Control.Monad (guard)
 import Data.Bits (testBit, (.&.), (.|.))
 import Data.Foldable (traverse_)
 import Nix.Store.Access (ValidNode (..), withValidPathAccess)
-import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Store.Win32Path (win32FilePath)
 import qualified System.Directory as Dir
@@ -206,7 +206,7 @@ metadataChanges node = permissions <> time <> ownership
 -- when its owner may execute it, 'readOnlyPermissions' otherwise.
 canonicalPermissions :: Word32 -> Word32
 canonicalPermissions perms
-  | testBit perms ownerExecuteBit = executablePermissions
+  | testBit perms ExecBit.ownerExecuteBit = executablePermissions
   | otherwise = readOnlyPermissions
 
 -- | A canonical node its owner may not execute: @0444@.
@@ -216,10 +216,6 @@ readOnlyPermissions = 0o444
 -- | A canonical node its owner may execute: @0555@.
 executablePermissions :: Word32
 executablePermissions = 0o555
-
--- | The bit of a mode that lets its owner execute the node (@S_IXUSR@).
-ownerExecuteBit :: Int
-ownerExecuteBit = 6
 
 -- | Every store node's modification time, in seconds since the epoch:
 -- upstream's @mtimeStore@ in posix-fs-canonicalise.cc.
@@ -434,7 +430,7 @@ fileFlagOpenReparsePoint = 0x00200000
 
 isPlainFile path = do
   status <- getSymbolicLinkStatus path
-  pure (isRegularFile status && not (testBit (fileMode status) ownerExecuteBit))
+  pure (isRegularFile status && not (testBit (fileMode status) ExecBit.ownerExecuteBit))
 
 isRegularNode path = isRegularFile <$> getSymbolicLinkStatus path
 
