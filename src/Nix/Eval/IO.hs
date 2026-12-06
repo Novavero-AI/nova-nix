@@ -890,6 +890,16 @@ instance MonadEval EvalIO where
               Left (NixEvalError _ (EvalFailure _ failed)) -> onFailedLine failed
         liftIO (rethrow (EvalFailure (context : trace) msg))
 
+  -- The handler runs after the failure is caught, not in a handler of
+  -- the exception, for the reason the line above is made so.
+  handleEvalFailure handler (EvalIO action) = EvalIO $ do
+    st <- ask
+    result <- liftIO (try (try (runReaderT action st)))
+    case result of
+      Right (Right val) -> pure val
+      Right (Left abort) -> unEvalIO (handler (EvalIO (liftIO (throwIO (abort :: NixAbortError)))))
+      Left failure -> unEvalIO (handler (EvalIO (liftIO (throwIO (failure :: NixEvalError)))))
+
   withCallFrame (EvalIO action) = EvalIO $ do
     depth <- asks esCallDepth
     either

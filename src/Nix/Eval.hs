@@ -150,6 +150,7 @@ import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), 
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
 import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
 import Nix.Eval.Operator (addToFloat, addToInteger, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, nixEqual, primAdd, primDiv, primMul, primSub)
+import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printSymbol, printValue, printValueFrom)
 import Nix.Eval.RealiseContext (PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
@@ -210,6 +211,7 @@ import Nix.Eval.Types
     envLookupResolved,
     envSlotCells,
     envWithScopesRaw,
+    evalFails,
     evaluated,
     fillCAttrSetValues,
     flatCAttrSet,
@@ -3441,37 +3443,38 @@ builtinGenericClosure (VAttrs attrs) = do
           operatorVal <-
             addErrorTrace "while evaluating the 'operator' attribute passed as argument to builtins.genericClosure" $
               force operatorThunk >>= expectFunction
-          closureLoop operatorVal (Seq.fromList items) [] [] >>= valuesList
+          closureLoop operatorVal (Seq.fromList items) noKeys [] >>= valuesList
     other -> expectedFailure "a list" other
   where
     required name = attrSetLookup name attrs >>= maybe (missingAttr "in the attrset passed as argument to builtins.genericClosure" name) pure
 builtinGenericClosure other =
   expectedFailure "a set" other
 
--- | BFS loop for genericClosure.  Uses Data.Sequence for O(1) queue
--- append (a list would make each append O(n)).
--- seenKeys is still a linear scan - Nix value equality is monadic so
--- Set/HashMap is not directly applicable without specialising on key type.
+-- | The loop of upstream's genericClosure (primops.cc at 2.36.0) over
+-- its work queue, a sequence so that an append costs the same however
+-- long the queue is.  An element is forced and its key read and added to
+-- the keys seen ('insertClosureKey'); one whose key was among them is
+-- passed over, and any other joins the result, the elements the operator
+-- makes of it joining the queue.
 closureLoop ::
   (MonadEval m) =>
   NixValue ->
   Seq Thunk ->
-  [NixValue] ->
+  OrderedKeys NixValue NixValue ->
   [NixValue] ->
   m [NixValue]
 closureLoop _ Empty _ acc = pure (reverse acc)
-closureLoop operator (thunk :<| rest) seenKeys acc = do
+closureLoop operator (thunk :<| rest) seen acc = do
   item <- force thunk
   key <- extractKey item
-  alreadySeen <- keyInList key seenKeys
-  if alreadySeen
-    then closureLoop operator rest seenKeys acc
-    else do
+  insertClosureKey key item seen >>= \case
+    Nothing -> closureLoop operator rest seen acc
+    Just seenWithKey -> do
       newItems <- applyValue operator item
       case newItems of
         VList newCl -> do
           newThunks <- listThunks newCl
-          closureLoop operator (rest <> Seq.fromList newThunks) (key : seenKeys) (item : acc)
+          closureLoop operator (rest <> Seq.fromList newThunks) seenWithKey (item : acc)
         other -> expectedFailure "a list" other
 
 -- | An element's key, as upstream's genericClosure reads it: an element
@@ -3491,11 +3494,34 @@ extractKey item = case item of
       shown <- printValue PrintForError item
       addErrorTrace ("in genericClosure element " <> shown) failure
 
-keyInList :: (MonadEval m) => NixValue -> [NixValue] -> m Bool
-keyInList _ [] = pure False
-keyInList key (seen : rest) = do
-  eq <- nixEqual force key seen
-  if eq then pure True else keyInList key rest
+-- | An element's key added to the keys seen, or 'Nothing' when a key
+-- that orders the same is among them.  Upstream holds the keys in a
+-- @std::map@ ordered by @CompareValues@ (primops.cc at 2.36.0), the
+-- comparison of @builtins.lessThan@, so two keys it cannot order are
+-- refused where an insertion compares them.  It catches that failure,
+-- compares the key with each key seen, least first, and rethrows under
+-- two lines: the element whose key it was adding, and the element of the
+-- first key that comparison fails for.  Were no comparison to fail the
+-- second time, it names the first element alone.  The elements are
+-- printed once those comparisons are made, so what they forced of a key
+-- prints as its value.
+insertClosureKey :: (MonadEval m) => NixValue -> NixValue -> OrderedKeys NixValue NixValue -> m (Maybe (OrderedKeys NixValue NixValue))
+insertClosureKey key element seen = handleEvalFailure refused (insertKey ordersBelow key element seen)
+  where
+    ordersBelow = nixCompare force
+    refused failure =
+      firstUnordered (keysInOrder seen) >>= \case
+        Just other -> do
+          shownOther <- printValue PrintForError other
+          shown <- printValue PrintForError element
+          addErrorTrace ("while comparing element " <> shown) (addErrorTrace ("with element " <> shownOther) failure)
+        Nothing -> do
+          shown <- printValue PrintForError element
+          addErrorTrace ("while checking key of element " <> shown) failure
+    firstUnordered [] = pure Nothing
+    firstUnordered ((otherKey, other) : rest) = do
+      unordered <- evalFails (ordersBelow key otherKey)
+      if unordered then pure (Just other) else firstUnordered rest
 
 -- ---------------------------------------------------------------------------
 -- IO builtins (delegate to MonadEval methods)
