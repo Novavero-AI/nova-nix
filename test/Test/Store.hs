@@ -101,7 +101,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, bytesText, canonicalAs, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, findTestShell, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, walkWatchdogMicros, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, builderFailedMessage, bytesText, canonicalAs, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, findTestShell, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, walkWatchdogMicros, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -2936,6 +2936,31 @@ testStoreOpsIO = do
                 `andThen` assertEqual "check" (Left (BuildStop reason 1)) checked
                 `andThen` assertEqual "opened" False opened
             Nothing -> Fail "the planted store was not refused",
+        -- Upstream's worker logs the failure that left a request unrealised
+        -- before it fails the call naming both.
+        runTestM "a call that leaves a request unrealised logs the failure that left it, then fails naming both" $ do
+          fresh
+          let failingOut = StorePath (T.replicate 32 "j") "leaving-failing"
+              failingDrv = StorePath (T.replicate 32 "k") "leaving-failing.drv"
+              idleOut = StorePath (T.replicate 32 "l") "leaving-idle"
+              idleDrv = StorePath (T.replicate 32 "m") "leaving-idle.drv"
+              recipes =
+                noObjects
+                  { eoDerivations =
+                      Map.fromList
+                        [ (storePathToText defaultStoreDir sp, toATerm drv)
+                        | (sp, drv) <- [(failingDrv, mkTestBuildDrv shell failingOut "exit 3"), (idleDrv, mkTestBuildDrv shell idleOut "true")]
+                        ]
+                  }
+              spelled = storePathToText defaultStoreDir
+          errors <- newIORef []
+          let logger = plainLogger (\level message -> when (level == LevelError) (modifyIORef' errors (message :))) (const (pure ()))
+          stopped <- withLocalStore logger config $ \ops ->
+            soAddEvalObjects ops recipes *> soBuild ops [(failingDrv, Set.singleton "out"), (idleDrv, Set.singleton "out")]
+          logged <- reverse <$> readIORef errors
+          pure $
+            assertEqual "logged" ["error: " <> T.replace "\n" "\n       " (builderFailedMessage failingDrv "failed with exit code 3" [failingOut])] logged
+              `andThen` assertEqual "stopped" (Left (BuildStop ("build of '" <> spelled failingDrv <> "', '" <> spelled idleDrv <> "' failed") 100)) stopped,
         runTestM "a build or a check through the store's operations stops as buildWithDeps stops, and builds and checks what it does" $ do
           fresh
           let failingOut = StorePath (T.replicate 32 "f") "ops-failing"

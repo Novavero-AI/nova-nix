@@ -26,6 +26,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
 import qualified Nix.Realise as Realise
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathToFilePath)
 import Nix.Store.Path.Internal (StorePath (..))
+import System.Exit (ExitCode (..))
 import System.Timeout (timeout)
 import Test.Harness (TestResult (..), andThen, assertEqual, genJson, pureDepGraph, runTest, runTestM, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
@@ -174,6 +175,11 @@ fakePath name = StorePath (T.take 32 (T.replicate 32 (T.take 1 name))) name
 -- for the outputs named with each.
 fakeNode :: Text -> [Text] -> [(Text, [Text])] -> (StorePath, DepGraph.DepNode)
 fakeNode = fakeNodeWith Map.empty
+
+-- | The derivation 'fakeNode' makes for a name that has one output named
+-- after it.
+derivationOf :: Text -> Derivation
+derivationOf name = DepGraph.dnDerivation (snd (fakeNode name [name <> "-out"] []))
 
 -- | 'fakeNode' with an environment.
 fakeNodeWith :: Map.Map Text BS.ByteString -> Text -> [Text] -> [(Text, [Text])] -> (StorePath, DepGraph.DepNode)
@@ -592,7 +598,7 @@ loneRequestLaw checkCase =
     rootDerivation = DepGraph.dnDerivation <$> Map.lookup rootDrv (DepGraph.unDepGraph graph)
     reportedWhereItArose = \case
       Right _ -> True
-      Left (Realise.FailedBeneath request drv cause) -> request == rootDrv && Just drv == rootDerivation && arisesInRoot cause /= Just True
+      Left (Realise.FailedBeneath request drv cause _) -> request == rootDrv && Just drv == rootDerivation && arisesInRoot cause /= Just True
       Left (Realise.FailedWith cause) -> arisesInRoot cause /= Just False
       Left (Realise.FailedLeaving {}) -> False
     isBeneath = \case
@@ -602,7 +608,7 @@ loneRequestLaw checkCase =
       Left (Realise.FailedWith cause) -> arisesInRoot cause == Just True
       _ -> False
     withoutBeneath (result, events, valid, built) = (either (Left . beneathAsWith) Right result, events, valid, built)
-    beneathAsWith (Realise.FailedBeneath _ _ failure) = Realise.FailedWith failure
+    beneathAsWith (Realise.FailedBeneath _ _ failure _) = Realise.FailedWith failure
     beneathAsWith other = other
     setup = checkSetup checkCase
     settings = Realise.RealiseSettings (ccFallback checkCase) Realise.HeedAllowSubstitutes
@@ -1298,7 +1304,7 @@ testRealise = do
                 (Set.singleton "a-out")
                 [fakeNode "a" ["a-out"] [], fakeNode "b" ["b-out"] [], fakeNode "c" ["c-out"] []]
                 [("c", ["c-out"]), ("a", ["a-out"]), ("b", ["b-out"])]
-            leaving = Realise.FailedLeaving (Realise.BuildFailed Realise.PermanentFault "building a-out failed") (fakePath "a.drv") (fakePath "b.drv" :| [fakePath "c.drv"])
+            leaving = Realise.FailedLeaving (Realise.BuildFailed Realise.PermanentFault "building a-out failed") Realise.InRequest (fakePath "a.drv") (fakePath "b.drv" :| [fakePath "c.drv"]) []
          in assertEqual "requests" (Left leaving, []) (result, realiseWork events)
               `andThen` assertEqual
                 "message"
@@ -1328,13 +1334,37 @@ testRealise = do
                 (Set.singleton "d-out")
                 [fakeNode "b" ["b-out"] [("c", ["c-out"]), ("d", ["d-out"])], fakeNode "c" ["c-out"] [], fakeNode "d" ["d-out"] []]
                 [("b", ["b-out"]), ("c", ["c-out"])]
-            beneath = Realise.FailedBeneath (fakePath "b.drv") (DepGraph.dnDerivation (snd (fakeNode "b" ["b-out"] []))) (Realise.BuildFailed Realise.PermanentFault "building d-out failed")
+            failed = Realise.BuildFailed Realise.PermanentFault "building d-out failed"
+            beneath = Realise.FailedBeneath (fakePath "b.drv") (DepGraph.dnDerivation (snd (fakeNode "b" ["b-out"] []))) failed [Realise.GoalFailed failed]
          in assertEqual "requests" (Left beneath, [EvBuilt "c-out"]) (result, realiseWork events)
               `andThen` assertEqual
                 "message"
                 ("Cannot build '/nix/store/" <> T.replicate 32 "b" <> "-b.drv'.\nReason: 1 dependency failed.\nOutput paths:\n  /nix/store/" <> T.replicate 32 "b" <> "-b-out")
                 (Realise.requestsFailureMessage defaultStoreDir beneath)
               `andThen` assertEqual "status" 100 (Realise.requestsFailureStatus beneath),
+      -- Upstream's worker logs the failure that left requests unrealised
+      -- before it fails naming them, and, for a request not built because
+      -- an input failed, the report that a dependency failed after the
+      -- input's own failure.
+      runTest "a failure that leaves requests unrealised is logged, and one in an input also the report that the request was not built" $
+        let cause = Realise.BuildFailed Realise.PermanentFault "building d-out failed"
+            request = fakePath "b.drv"
+            others = fakePath "z.drv" :| []
+            drv = DepGraph.dnDerivation (snd (fakeNode "b" ["b-out"] []))
+         in assertEqual "own" ["building d-out failed"] (Realise.requestsFailureLog defaultStoreDir (Realise.FailedLeaving cause Realise.InRequest request others []))
+              `andThen` assertEqual
+                "input"
+                ["building d-out failed", Realise.dependencyFailedMessage request (Just drv)]
+                (Realise.requestsFailureLog defaultStoreDir (Realise.FailedLeaving cause (Realise.InInput drv) request others [Realise.GoalFailed cause])),
+      runTest "a request that fails in an input no request asked for, with another request unrealised, is reported as failing beneath it, naming both" $
+        let nodes = [fakeNode "b" ["b-out"] [("d", ["d-out"])], fakeNode "d" ["d-out"] [], fakeNode "z" ["z-out"] []]
+            (result, _, _) = runRequests (fakeWorld [] []) (Set.singleton "d-out") nodes [("b", ["b-out"]), ("z", ["z-out"])]
+            drv = DepGraph.dnDerivation (snd (fakeNode "b" ["b-out"] []))
+            failed = Realise.BuildFailed Realise.PermanentFault "building d-out failed"
+         in assertEqual
+              "requests"
+              (Left (Realise.FailedLeaving failed (Realise.InInput drv) (fakePath "b.drv") (fakePath "z.drv" :| []) [Realise.GoalFailed failed]))
+              result,
       runTest "a request whose own derivation fails is reported as that failure, not as one beneath it" $
         let (result, _, _) =
               runRequests (fakeWorld [] []) (Set.singleton "b-out") [fakeNode "b" ["b-out"] [("c", ["c-out"])], fakeNode "c" ["c-out"] []] [("b", ["b-out"])]
@@ -1346,11 +1376,61 @@ testRealise = do
         let cause = Realise.BuildFailed Realise.PermanentFault "building d-out failed"
             request = fakePath "b.drv"
             drv = DepGraph.dnDerivation (snd (fakeNode "b" ["b-out"] []))
-         in assertEqual "beneath" ["building d-out failed"] (Realise.requestsFailureLog defaultStoreDir (Realise.FailedBeneath request drv cause))
+         in assertEqual "beneath" ["building d-out failed"] (Realise.requestsFailureLog defaultStoreDir (Realise.FailedBeneath request drv cause [Realise.GoalFailed cause]))
               `andThen` assertEqual "its own" [] (Realise.requestsFailureLog defaultStoreDir (Realise.FailedWith cause))
-              `andThen` assertEqual "outcome beneath" ["building d-out failed"] (Realise.requestOutcomeLog defaultStoreDir (Realise.RequestDependencyFailed (fakePath "d.drv") cause))
-              `andThen` assertEqual "outcome failed" [] (Realise.requestOutcomeLog defaultStoreDir (Realise.RequestFailed cause))
+              `andThen` assertEqual "outcome beneath" ["building d-out failed"] (Realise.requestOutcomeLog defaultStoreDir (Realise.RequestDependencyFailed (fakePath "d.drv") cause [Realise.GoalFailed cause]))
+              `andThen` assertEqual "outcome failed" [] (Realise.requestOutcomeLog defaultStoreDir (Realise.RequestFailed cause []))
               `andThen` assertEqual "outcome realised" [] (Realise.requestOutcomeLog defaultStoreDir (Realise.RequestRealised Realise.Built)),
+      -- A failure rises through each derivation that waited on it, and the
+      -- goal of each logs the report that its derivation was not built,
+      -- innermost first, before the call fails with the request's own.
+      runTest "a failure that rises through derivations between its own and the request's logs a report for each, innermost first" $
+        let nodes = [fakeNode "r" ["r-out"] [("a", ["a-out"])], fakeNode "a" ["a-out"] [("b", ["b-out"])], fakeNode "b" ["b-out"] []]
+            (result, _, _) = runRequests (fakeWorld [] []) (Set.singleton "b-out") nodes [("r", ["r-out"])]
+            failed = Realise.BuildFailed Realise.PermanentFault "building b-out failed"
+            beneath = Realise.FailedBeneath (fakePath "r.drv") (derivationOf "r") failed [Realise.GoalFailed failed, Realise.GoalNotBuilt (fakePath "a.drv") (derivationOf "a")]
+         in assertEqual "requests" (Left beneath) result
+              `andThen` assertEqual "log" ["building b-out failed", Realise.dependencyFailedMessage (fakePath "a.drv") (Just (derivationOf "a"))] (Realise.requestsFailureLog defaultStoreDir beneath)
+              `andThen` assertEqual "message" (Realise.dependencyFailedMessage (fakePath "r.drv") (Just (derivationOf "r"))) (Realise.requestsFailureMessage defaultStoreDir beneath),
+      runTest "a request's outcome logs a report for each derivation its input's failure rose through" $
+        let nodes = [fakeNode "r" ["r-out"] [("a", ["a-out"])], fakeNode "a" ["a-out"] [("b", ["b-out"])], fakeNode "b" ["b-out"] []]
+            (outcomes, _) = runEach ["b-out"] nodes ["r"]
+            failed = Realise.BuildFailed Realise.PermanentFault "building b-out failed"
+            outcome = Realise.RequestDependencyFailed (fakePath "b.drv") failed [Realise.GoalFailed failed, Realise.GoalNotBuilt (fakePath "a.drv") (derivationOf "a")]
+         in assertEqual "outcomes" (Right (Map.singleton (fakePath "r.drv") outcome)) outcomes
+              `andThen` assertEqual "log" ["building b-out failed", Realise.dependencyFailedMessage (fakePath "a.drv") (Just (derivationOf "a"))] (Realise.requestOutcomeLog defaultStoreDir outcome),
+      -- Another goal waits on a request's goal when that request's
+      -- derivation is an input of another request, so the goal logs its
+      -- failure as it fails, and the call logs it again naming the requests
+      -- it left unfinished.  The failure recorded for a request that was
+      -- never finished has no message, and is not logged.
+      runTest "a failure of a request that another request waits on is logged by its goal and again by the call" $
+        let failed = Realise.BuildFailed Realise.PermanentFault "building b-out failed"
+            failedA = Realise.BuildFailed Realise.PermanentFault "building a-out failed"
+            logged = either (Realise.requestsFailureLog defaultStoreDir) (const [])
+            ownInput = [fakeNode "a" ["a-out"] [("b", ["b-out"])], fakeNode "b" ["b-out"] []]
+            asInput = [fakeNode "a" ["a-out"] [], fakeNode "b" ["b-out"] [("a", ["a-out"])]]
+            (waitsOn, _, _) = runRequests (fakeWorld [] []) (Set.singleton "b-out") ownInput [("a", ["a-out"]), ("b", ["b-out"])]
+            (waitedOn, _, _) = runRequests (fakeWorld [] []) (Set.singleton "a-out") asInput [("a", ["a-out"]), ("b", ["b-out"])]
+            (apart, _, _) = runRequests (fakeWorld [] []) (Set.singleton "a-out") [fakeNode "a" ["a-out"] [], fakeNode "b" ["b-out"] []] [("a", ["a-out"]), ("b", ["b-out"])]
+         in assertEqual "the request needs the one that fails" (Left (Realise.FailedLeaving failed Realise.InRequest (fakePath "b.drv") (fakePath "a.drv" :| []) [Realise.GoalFailed failed])) waitsOn
+              `andThen` assertEqual "its log" ["building b-out failed", "building b-out failed"] (logged waitsOn)
+              `andThen` assertEqual "the one that fails is needed by the other" (Left (Realise.FailedLeaving failedA Realise.InRequest (fakePath "a.drv") (fakePath "b.drv" :| []) [Realise.GoalFailed failedA])) waitedOn
+              `andThen` assertEqual "its log" ["building a-out failed", "building a-out failed"] (logged waitedOn)
+              `andThen` assertEqual "nothing waits on the one that fails" ["building a-out failed"] (logged apart),
+      -- The first requested goal to fail ends the worker, so a request
+      -- between the request being realised and the failure is where it ends:
+      -- its goal logs the report that it was not built, since the request
+      -- being realised waits on it, and the call logs it again.
+      runTest "a failure that rises to a request another request waits on ends the call there" $
+        let nodes = [fakeNode "a" ["a-out"] [("b", ["b-out"])], fakeNode "b" ["b-out"] [("c", ["c-out"])], fakeNode "c" ["c-out"] []]
+            (result, _, _) = runRequests (fakeWorld [] []) (Set.singleton "c-out") nodes [("a", ["a-out"]), ("b", ["b-out"])]
+            failed = Realise.BuildFailed Realise.PermanentFault "building c-out failed"
+            notBuilt = Realise.GoalNotBuilt (fakePath "b.drv") (derivationOf "b")
+            leaving = Realise.FailedLeaving failed (Realise.InInput (derivationOf "b")) (fakePath "b.drv") (fakePath "a.drv" :| []) [Realise.GoalFailed failed, notBuilt]
+            report = Realise.dependencyFailedMessage (fakePath "b.drv") (Just (derivationOf "b"))
+         in assertEqual "requests" (Left leaving) result
+              `andThen` assertEqual "log" ["building c-out failed", report, report] (Realise.requestsFailureLog defaultStoreDir leaving),
       -- An error a build is ended by that upstream's goals throw is not a
       -- goal's failure: it leaves the call as it is, though it arose in an
       -- input, and no request is reported not built for it.
@@ -1431,20 +1511,22 @@ testRealise = do
                   [ (fakePath "b.drv", Realise.RequestRealised Realise.Built),
                     (fakePath "c.drv", Realise.RequestRealised Realise.AlreadyValid),
                     (fakePath "e.drv", Realise.RequestRealised Realise.Substituted),
-                    (fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building x-out failed")),
+                    (fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building x-out failed") []),
                     (fakePath "z.drv", Realise.RequestRealised Realise.Built)
                   ]
               )
               outcomes,
       runTest "a request built as the input of one that then failed is reported built" $
         let (outcomes, _) = runEach ["x-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x", "z"]
-         in assertEqual "outcomes" (Right (Map.fromList [(fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building x-out failed")), (fakePath "z.drv", Realise.RequestRealised Realise.Built)])) outcomes,
+         in assertEqual "outcomes" (Right (Map.fromList [(fakePath "x.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building x-out failed") []), (fakePath "z.drv", Realise.RequestRealised Realise.Built)])) outcomes,
       runTest "an input that fails is the failure of its own request, and the request that needed it is not reported" $
         let (outcomes, _) = runEach ["z-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x", "z"]
-         in assertEqual "outcomes" (Right (Map.singleton (fakePath "z.drv") (Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building z-out failed")))) outcomes,
+            failed = Realise.BuildFailed Realise.PermanentFault "building z-out failed"
+         in assertEqual "outcomes" (Right (Map.singleton (fakePath "z.drv") (Realise.RequestFailed failed [Realise.GoalFailed failed]))) outcomes,
       runTest "an input no request asked for that fails leaves the request that needed it not realised" $
         let (outcomes, _) = runEach ["z-out"] [fakeNode "x" ["x-out"] [("z", ["z-out"])], fakeNode "z" ["z-out"] []] ["x"]
-         in assertEqual "outcomes" (Right (Map.singleton (fakePath "x.drv") (Realise.RequestDependencyFailed (fakePath "z.drv") (Realise.BuildFailed Realise.PermanentFault "building z-out failed")))) outcomes,
+            failed = Realise.BuildFailed Realise.PermanentFault "building z-out failed"
+         in assertEqual "outcomes" (Right (Map.singleton (fakePath "x.drv") (Realise.RequestDependencyFailed (fakePath "z.drv") failed [Realise.GoalFailed failed]))) outcomes,
       runTest "a cache that cannot be asked ends the call, as upstream's goal throws then" $
         let settings = Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes
             world = (fakeWorld [] []) {fwUnreachable = Set.singleton (fakePath "x-out")}
@@ -1457,7 +1539,7 @@ testRealise = do
             (outcomes, _) = runState (Realise.realiseEach settings Realise.BuildCheck (fakeRealiseEffects (Set.singleton "b-out")) (DepGraph.DepGraph (Map.fromList nodes)) requests) (fakeWorld [] ["a-out", "b-out", "c-out"])
          in assertEqual
               "outcomes"
-              (Right (Map.fromList [(fakePath "a.drv", Realise.RequestRealised Realise.Checked), (fakePath "b.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building b-out failed"))]))
+              (Right (Map.fromList [(fakePath "a.drv", Realise.RequestRealised Realise.Checked), (fakePath "b.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building b-out failed") [])]))
               outcomes,
       runTest "what realising would take: nothing for a valid path, a substitute with what it references, a build with its inputs, and the rest unknown" $
         let (_, topNode) = fakeNode "top" ["top-out"] []
@@ -1493,7 +1575,11 @@ testRealise = do
          in assertEqual
               "statuses"
               [104, 104]
-              (map Realise.requestsFailureStatus [Realise.FailedWith differs, Realise.FailedLeaving differs helloDrv (fakePath "other.drv" :| [])]),
+              (map Realise.requestsFailureStatus [Realise.FailedWith differs, Realise.FailedLeaving differs Realise.InRequest helloDrv (fakePath "other.drv" :| []) []]),
+      -- A daemon before protocol 1.26 sends the status of its own error,
+      -- which may be zero, and upstream exits with it as it is.
+      runTest "a status of zero exits as a success, and any other as a failure of that status" $
+        assertEqual "exits" [ExitSuccess, ExitFailure 1, ExitFailure 100, ExitFailure 104] (map Realise.statusExitCode [0, 1, 100, 104]),
       -- 'checkLaw', over random graphs of one- and two-output derivations,
       -- caches, valid sets and faults, with each class of case it speaks
       -- about held to a share of the cases generated.

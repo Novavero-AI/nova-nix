@@ -83,6 +83,9 @@ module Nix.Realise
 
     -- * Realising several requests
     RequestsFailure (..),
+    FailureSite (..),
+    GoalError (..),
+    goalErrorText,
     requestsFailureMessage,
     requestsFailureStatus,
     requestsFailureLog,
@@ -107,18 +110,19 @@ import Data.Bool (bool)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Functor ((<&>))
-import Data.List (sortOn)
+import Data.List (find, sortOn)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
-import Nix.DependencyGraph (DepGraph (..), DepNode (..))
+import Nix.DependencyGraph (DepGraph (..), DepNode (..), transitiveDeps)
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
 import Nix.Derivation.StructuredAttrs (structuredAttrsKey)
 import Nix.Json (Json (..), expectJson, parseJsonBytes, refusalText)
@@ -892,12 +896,19 @@ withOutputs :: StorePath -> Set Text -> RealisedOutputs -> RealisedOutputs
 withOutputs node outputs realised = realised {roOutputs = Map.insertWith Set.union node outputs (roOutputs realised)}
 
 -- | Where realising stopped: the derivation whose own realisation
--- failed, why, and what had been realised by then.
-data Stopped = Stopped !StorePath !RealiseFailure !RealisedOutputs
+-- failed, why, what had been realised by then, and the derivations whose
+-- inputs were being realised when it did, outermost first, each of which
+-- waited on the one it needed.
+data Stopped = Stopped !StorePath !RealiseFailure !RealisedOutputs ![DepNode]
 
 -- | Why realising stopped.
 stoppedFailure :: Stopped -> RealiseFailure
-stoppedFailure (Stopped _ failure _) = failure
+stoppedFailure (Stopped _ failure _ _) = failure
+
+-- | Where realising stopped when a derivation, whose input it was, waited
+-- on the input.
+waitingOn :: DepNode -> Stopped -> Stopped
+waitingOn depNode (Stopped failedAt failure progress through) = Stopped failedAt failure progress (depNode : through)
 
 -- | The names of a derivation's outputs.
 outputNames :: Derivation -> Set Text
@@ -941,7 +952,7 @@ checkRoot settings effects graph root = case Map.lookup root (unDepGraph graph) 
      in either (pure . rootFailed . InvalidDerivation) (checkAllowed depNode) $
           derivationAttrs root drv >>= substitutesAllowed (rsSubstitutes settings) root
   where
-    rootFailed failure = Left (Stopped root failure nothingRealised)
+    rootFailed failure = Left (Stopped root failure nothingRealised [])
     checkAllowed depNode allowed = do
       let drv = dnDerivation depNode
           outputs = map doPath (drvOutputs drv)
@@ -958,7 +969,7 @@ checkRoot settings effects graph root = case Map.lookup root (unDepGraph graph) 
       let drv = dnDerivation depNode
       inputs <- realiseAll settings effects graph (withOutputs root (outputNames drv) nothingRealised) (Map.toList (dnDeps depNode))
       case inputs of
-        Left stopped -> pure (Left stopped)
+        Left stopped -> pure (Left (waitingOn depNode stopped))
         Right _ -> reCheck effects drv root >>= either (pure . rootFailed . buildFailure) (checked drv)
     checked drv OutputsMatch = Right () <$ reReport effects Checked drv
     checked _ (OutputDiffers output differing) = pure (rootFailed (NotDeterministic root output differing))
@@ -1035,7 +1046,7 @@ realiseNode ::
 realiseNode settings effects graph realised request@(node, wanted) =
   assess settings effects graph realised request >>= either (pure . failedWith realised) realiseAssessed
   where
-    failedWith done failure = Left (Stopped node failure done)
+    failedWith done failure = Left (Stopped node failure done [])
     seen = withOutputs node wanted realised
     stopFor = substitutionStop (rsFallback settings) node
     reported status drv done = Right done {roStatuses = Map.insert node status (roStatuses done)} <$ reReport effects status drv
@@ -1053,7 +1064,7 @@ realiseNode settings effects graph realised request@(node, wanted) =
       let drv = dnDerivation depNode
       inputs <- realiseAll settings effects graph seen (Map.toList (dnDeps depNode))
       case inputs of
-        Left stopped -> pure (Left stopped)
+        Left stopped -> pure (Left (waitingOn depNode stopped))
         Right done -> do
           -- The inputs may have supplied what the closure lacked, and then
           -- the substitute is still good (upstream's retrySubstitution).
@@ -1105,39 +1116,73 @@ realiseAll settings effects graph realised (request : rest) = do
 -- Realising several requests
 -- ---------------------------------------------------------------------------
 
--- | Why realising several requests stopped, as upstream's
--- @Store::buildPaths@ reports it (entry-points.cc at 2.24.9,
--- @Worker::buildPaths@ there at 2.36.0).
+-- | Why realising several requests stopped, as upstream reports it.  Its
+-- worker ends once a requested goal fails, so a failure rises from the
+-- derivation it arose in through each derivation that waited on it, up to
+-- the first request on the way, which is the request that stopped the
+-- call.
 data RequestsFailure
   = -- | The call failed with this, reported as it is: a failure that ends
     -- the whole call, as one upstream's goals throw does, or one that ended
     -- a request when every other request was realised.
     FailedWith !RealiseFailure
-  | -- | The request for this derivation failed with this, and left the
-    -- requests for these others unrealised.  Upstream logs the failure,
-    -- then fails the call naming every request its worker did not finish.
-    FailedLeaving !RealiseFailure !StorePath !(NonEmpty StorePath)
+  | -- | The request for this derivation stopped the call with this
+    -- failure, from where, and the requests for these others were not
+    -- finished.  Upstream's goals log what they logged as the failure
+    -- rose, and the call logs the failure of the request, then fails
+    -- naming every request its worker did not finish
+    -- ('requestsFailureLog').
+    FailedLeaving !RealiseFailure !FailureSite !StorePath !(NonEmpty StorePath) ![GoalError]
   | -- | The request for this derivation could not be built, because one
     -- it needs, which no request asked for, failed with this, and every
-    -- other request was realised.  Upstream logs that failure, then fails
-    -- the call with the report that the request's derivation was not built
-    -- because a dependency failed ('dependencyFailedMessage').
-    FailedBeneath !StorePath !Derivation !RealiseFailure
+    -- other request was realised.  Upstream's goals log what they logged as
+    -- the failure rose, then the call fails with the report that the
+    -- request's derivation was not built because a dependency failed
+    -- ('dependencyFailedMessage').
+    FailedBeneath !StorePath !Derivation !RealiseFailure ![GoalError]
   deriving (Eq, Show)
+
+-- | Where a failure arose, as the request it stopped is placed to it.
+data FailureSite
+  = -- | In the request's own derivation, which is the one failed.
+    InRequest
+  | -- | In an input no other request asked for, so that the request's
+    -- derivation, which this is, was not built.
+    InInput !Derivation
+  deriving (Eq, Show)
+
+-- | An error an upstream goal logs as it fails while another goal waits on
+-- it, as one does for each derivation a failure rises through: a goal that
+-- nothing waits on, such as the one for a request no other request needs,
+-- logs nothing.
+data GoalError
+  = -- | The failure of the derivation it arose in.
+    GoalFailed !RealiseFailure
+  | -- | The report that a derivation, at this path, was not built because
+    -- a derivation it needs failed ('dependencyFailedMessage').
+    GoalNotBuilt !StorePath !Derivation
+  deriving (Eq, Show)
+
+-- | The text of an error a goal logs, given the directory the store's
+-- files are in ('realiseFailureMessage').
+goalErrorText :: StoreDir -> GoalError -> Text
+goalErrorText realDir = \case
+  GoalFailed failure -> realiseFailureMessage realDir failure
+  GoalNotBuilt drvPath drv -> dependencyFailedMessage drvPath (Just drv)
 
 -- | A failure as the call reports it, given the directory the store's
 -- files are in: the failure's own message ('realiseFailureMessage'), or
 -- upstream's @build of %s failed@, which names the request that failed
--- and the others it left unrealised in the order of their paths, as
+-- and the others it left unfinished in the order of their paths, as
 -- upstream's sorted set of them lists them, each under the logical store
 -- directory.  The failure that left them is what upstream logs before it.
 requestsFailureMessage :: StoreDir -> RequestsFailure -> Text
 requestsFailureMessage realDir (FailedWith failure) = realiseFailureMessage realDir failure
-requestsFailureMessage _ (FailedLeaving _ failed others) =
+requestsFailureMessage _ (FailedLeaving _ _ failed others _) =
   "build of " <> T.intercalate ", " (map quoted (Set.toAscList (Set.fromList (failed : NE.toList others)))) <> " failed"
   where
     quoted drvPath = "'" <> storePathToText defaultStoreDir drvPath <> "'"
-requestsFailureMessage _ (FailedBeneath request drv _) = dependencyFailedMessage request (Just drv)
+requestsFailureMessage _ (FailedBeneath request drv _ _) = dependencyFailedMessage request (Just drv)
 
 -- | The exit status of a call that stopped with this failure: the
 -- failure's own ('realiseFailureStatus'), however it is reported.
@@ -1150,20 +1195,30 @@ requestsFailureMessage _ (FailedBeneath request drv _) = dependencyFailedMessage
 -- gives each of them.
 requestsFailureStatus :: RequestsFailure -> Int
 requestsFailureStatus (FailedWith failure) = realiseFailureStatus failure
-requestsFailureStatus (FailedLeaving failure _ _) = realiseFailureStatus failure
-requestsFailureStatus (FailedBeneath _ _ failure) = realiseFailureStatus failure
+requestsFailureStatus (FailedLeaving failure _ _ _ _) = realiseFailureStatus failure
+requestsFailureStatus (FailedBeneath _ _ failure _) = realiseFailureStatus failure
 
 -- | What a call logs, as errors in this order, before it fails with
--- 'requestsFailureMessage': the failure of an input no request asked for,
--- which upstream's goal for it logs since another goal waits on it, so
--- that the report that the request was not built because of it is not the
--- only word of it.  The directory is the one the store's files are in
--- ('realiseFailureMessage').
+-- 'requestsFailureMessage': what the goals logged as the failure rose, and
+-- then, for a call that leaves requests unfinished, the failure of the
+-- request that stopped it, which is the failure itself or, when it arose
+-- in an input, the report that the request was not built because a
+-- dependency failed.  A call that fails with one failure alone logs
+-- nothing of the second.  Upstream's call also logs, for each request its
+-- worker never finished, the failure it records for it, which has no
+-- message; nothing is logged for those here.  The directory is the one the
+-- store's files are in ('realiseFailureMessage').
 requestsFailureLog :: StoreDir -> RequestsFailure -> [Text]
-requestsFailureLog realDir = \case
-  FailedBeneath _ _ cause -> [realiseFailureMessage realDir cause]
+requestsFailureLog realDir failure = map (goalErrorText realDir) $ case failure of
   FailedWith _ -> []
-  FailedLeaving {} -> []
+  FailedBeneath _ _ _ logged -> logged
+  FailedLeaving cause site request _ logged -> logged ++ [stoppedBy cause site request]
+
+-- | The error the call logs for the request that stopped it.
+stoppedBy :: RealiseFailure -> FailureSite -> StorePath -> GoalError
+stoppedBy cause site request = case site of
+  InRequest -> GoalFailed cause
+  InInput drv -> GoalNotBuilt request drv
 
 -- | How far a failure reaches in upstream's worker.
 data FailureReach
@@ -1176,16 +1231,12 @@ data FailureReach
     -- worker.cc), so it leaves @buildPaths@ as it is.
     EndsCall
 
--- | How far a failure reaches.  A cache that cannot be asked is rethrown
--- (@PathSubstitutionGoal::init@ in substitution-goal.cc at 2.24.9), and
--- attributes that cannot be read, an output a derivation does not have and
--- a check of outputs that are not valid are thrown (@haveDerivation@,
--- @checkPathValidity@ and @outputsSubstitutionTried@ of @DerivationGoal@
--- in derivation-goal.cc at 2.24.9), and so is an error that ends a build
--- other than by its builder's status or its outputs, such as one in its
--- setup, which no goal catches.  A failed build or check, a failed
--- substitute and a derivation that cannot be loaded end their goal
--- (@buildDone@, @outputsSubstitutionTried@ and @loadDerivation@ there).
+-- | How far a failure reaches.  A cache that cannot be asked ends the
+-- call, as do attributes that cannot be read, an output a derivation does
+-- not have, a check of outputs that are not valid, and an error that ends
+-- a build other than by its builder's status or its outputs, such as one
+-- in its setup: no goal catches them.  A failed build or check, a failed
+-- substitute and a derivation that cannot be loaded end their request.
 failureReach :: RealiseFailure -> FailureReach
 failureReach failure = case failure of
   BuildFailed _ _ -> EndsRequest
@@ -1254,20 +1305,22 @@ realiseRequests settings effects graph requests = maybe (Right ()) Left . runSto
 data RequestOutcome
   = -- | Its outputs were realised, as this says.
     RequestRealised !Realised
-  | -- | It failed with this.
-    RequestFailed !RealiseFailure
-  | -- | The derivation at this path, one it needs and no request asked
-    -- for, failed with this, so it was not realised.
-    RequestDependencyFailed !StorePath !RealiseFailure
+  | -- | It failed with this, which its goal logged where another goal
+    -- waited on it.
+    RequestFailed !RealiseFailure ![GoalError]
+  | -- | The derivation at this path, one it needs, failed with this, so it
+    -- was not realised.  The goals logged what these say as the failure
+    -- rose.
+    RequestDependencyFailed !StorePath !RealiseFailure ![GoalError]
   deriving (Eq, Show)
 
 -- | What a request's ending logs, as errors, as 'requestsFailureLog' does
--- for a call: the failure of the input that left it unrealised.
+-- for a call: what the goals logged as the failure rose.
 requestOutcomeLog :: StoreDir -> RequestOutcome -> [Text]
 requestOutcomeLog realDir = \case
-  RequestDependencyFailed _ cause -> [realiseFailureMessage realDir cause]
+  RequestDependencyFailed _ _ logged -> map (goalErrorText realDir) logged
+  RequestFailed _ logged -> map (goalErrorText realDir) logged
   RequestRealised _ -> []
-  RequestFailed _ -> []
 
 -- | Realise several requests as 'realiseRequests' does, and say how each
 -- derivation asked for ended, as upstream's results for them say: realised,
@@ -1298,10 +1351,9 @@ realiseEach settings mode effects graph requests = case mode of
     checkInTurn outcomes [] = pure (Right outcomes)
     checkInTurn outcomes (root : rest) =
       checkRoot settings effects graph root >>= \case
-        Left (Stopped failedAt failure _)
+        Left (Stopped failedAt failure _ through)
           | EndsCall <- failureReach failure -> pure (Left failure)
-          | failedAt == root -> pure (Right (Map.insert root (RequestFailed failure) outcomes))
-          | otherwise -> pure (Right (Map.insert root (RequestDependencyFailed failedAt failure) outcomes))
+          | otherwise -> pure (Right (Map.insert root (failedOutcome (riseOf graph (Set.singleton root) root [] failedAt failure through) failedAt failure) outcomes))
         Right () -> checkInTurn (Map.insert root (RequestRealised Checked) outcomes) rest
 
 -- | The order upstream's worker takes derivations' goals in: by the
@@ -1327,7 +1379,7 @@ realiseRun ::
 realiseRun settings effects graph requests = do
   firstPass <- runExceptT (traverse assessRequest (sortOn (goalOrder . fst) (Map.toList (Map.fromListWith Set.union requests))))
   case firstPass of
-    Left (node, failure) -> pure (RequestsRun (Map.singleton node (RequestFailed failure)) (Just (FailedWith failure)))
+    Left (node, failure) -> pure (RequestsRun (Map.singleton node (RequestFailed failure [])) (Just (FailedWith failure)))
     Right assessments -> do
       let valid = [(request, depNode) | (request, OutputsValid depNode) <- assessments]
       mapM_ (reReport effects AlreadyValid . dnDerivation . snd) valid
@@ -1341,15 +1393,14 @@ realiseRun settings effects graph requests = do
     inTurn _ outcomes [] = pure (RequestsRun outcomes Nothing)
     inTurn realised outcomes ((request@(node, _), _) : rest) =
       realiseNode settings effects graph realised request >>= \case
-        Left (Stopped failedAt failure progress) -> RequestsRun (failedOutcome node failedAt failure (finishedAmong progress rest outcomes)) . Just <$> stoppedAt request rest failedAt failure
+        Left (Stopped failedAt failure progress through) -> do
+          unrealised <- case failureReach failure of
+            EndsCall -> pure []
+            EndsRequest -> map (fst . fst) <$> filterM (fmap not . allValid effects . snd) rest
+          let rising = riseOf graph asked node unrealised failedAt failure through
+              ended = Map.insert (riseRequest rising) (failedOutcome rising failedAt failure) (finishedAmong progress rest outcomes)
+          pure (RequestsRun ended (Just (stoppedWith failure rising)))
         Right advanced -> inTurn advanced (Map.insert node (RequestRealised (statusOf node advanced)) outcomes) rest
-    -- A failure is the request's whose own derivation failed: this one's,
-    -- or an input's another request asked for, which leaves this one
-    -- unfinished, as upstream's worker stops once a requested goal fails;
-    -- an input no request asked for leaves this one not realised.
-    failedOutcome node failedAt failure
-      | failedAt == node || failedAt `Set.member` asked = Map.insert failedAt (RequestFailed failure)
-      | otherwise = Map.insert node (RequestDependencyFailed failedAt failure)
     -- A request with nothing to realise has its outputs valid already.
     statusOf node = Map.findWithDefault AlreadyValid node . roStatuses
     -- The requests after a failure whose outputs were realised already,
@@ -1360,17 +1411,79 @@ realiseRun settings effects graph requests = do
         (\((node, wanted), _) -> if wanted `Set.isSubsetOf` Map.findWithDefault Set.empty node (roOutputs realised) then Map.insert node (RequestRealised (statusOf node realised)) else id)
         outcomes
         rest
-    stoppedAt (node, _) rest failedAt failure = case failureReach failure of
-      EndsCall -> pure (FailedWith failure)
-      EndsRequest -> do
-        unrealised <- filterM (fmap not . allValid effects . snd) rest
-        pure (maybe (reportedAt node failedAt failure) (FailedLeaving failure node) (NE.nonEmpty (map (fst . fst) unrealised)))
-    -- A failure of the request's own derivation, or of one another request
-    -- asked for, is the call's failure as it is; one of an input no request
-    -- asked for is reported beneath the request that needed it.
-    reportedAt node failedAt failure
-      | failedAt == node || failedAt `Set.member` asked = FailedWith failure
-      | otherwise = maybe (FailedWith failure) (\built -> FailedBeneath node (dnDerivation built) failure) (Map.lookup node (unDepGraph graph))
+    -- What a failure that ends a request stops the call with: as it is
+    -- when it ends the whole call, as one upstream's goals throw does;
+    -- otherwise the failure of the request it stopped when every other
+    -- request was realised, or a failure that names the requests it left
+    -- unfinished.
+    stoppedWith failure rising = case failureReach failure of
+      EndsCall -> FailedWith failure
+      EndsRequest -> case (NE.nonEmpty (riseUnfinished rising), riseSite rising) of
+        (Just others, site) -> FailedLeaving failure site (riseRequest rising) others (riseLogged rising)
+        (Nothing, InRequest) -> FailedWith failure
+        (Nothing, InInput drv) -> FailedBeneath (riseRequest rising) drv failure (riseLogged rising)
+
+-- | How a failure rose, in upstream's worker, from the derivation it arose
+-- in to the first request on the way up, where the worker stops because a
+-- requested goal failed.
+data Rise = Rise
+  { -- | The request it stopped: the derivation it arose in when a request
+    -- asked for that, and otherwise the deepest request among those that
+    -- waited on it.
+    riseRequest :: !StorePath,
+    -- | Where it arose, as that request is placed to it.
+    riseSite :: !FailureSite,
+    -- | What the goals logged as it rose.
+    riseLogged :: ![GoalError],
+    -- | The other requests whose goals it left unfinished.
+    riseUnfinished :: ![StorePath]
+  }
+
+-- | How a failure rose, given the graph, the derivations the requests ask
+-- for, the request being realised, the others after it that are not
+-- realised, the derivation it arose in and the failure, and the
+-- derivations that waited on it, outermost first, as a t'Stopped' holds
+-- them.  Each derivation it rose through had a goal that logged as it
+-- failed, since another goal waited on it, and so does the request it
+-- stopped where another goal waits on that: the goal of a request that is
+-- also an input of another request, or of the request being realised when
+-- the failure arose beneath it.  The goals of the other requests that were
+-- not realised were left unfinished.
+--
+-- Upstream keys the goal for a request by the outputs it asks for and an
+-- input's by the one output it needs, so a request is the goal of an input
+-- only when it names that one output alone, and a request for any other
+-- set of outputs is a goal of its own there, which no input waits on.
+-- Here a request is taken for the goal of an input whenever another
+-- request's derivation needs any output of it, whatever outputs the
+-- request names, so such a request's failure is logged by the goal and
+-- again by the call, where upstream's goal for it logs nothing.
+riseOf :: DepGraph -> Set StorePath -> StorePath -> [StorePath] -> StorePath -> RealiseFailure -> [DepNode] -> Rise
+riseOf graph asked node unrealised failedAt failure through =
+  Rise
+    { riseRequest = stopped,
+      riseSite = site,
+      riseLogged = [GoalFailed failure | awaited || risen] ++ map notBuilt between ++ foldMap (\atRequest -> [notBuilt atRequest | awaited]) requestNode,
+      riseUnfinished = [node | stopped /= node] ++ others
+    }
+  where
+    deepestFirst = reverse through
+    stopped = fromMaybe node (find (`Set.member` asked) (failedAt : map dnDrvPath deepestFirst))
+    others = filter (/= stopped) unrealised
+    awaited = stopped /= node || any (Set.member stopped . transitiveDeps graph) others
+    risen = stopped /= failedAt
+    between = if risen then takeWhile ((/= stopped) . dnDrvPath) deepestFirst else []
+    requestNode = if risen then Map.lookup stopped (unDepGraph graph) else Nothing
+    site = maybe InRequest (InInput . dnDerivation) requestNode
+    notBuilt depNode = GoalNotBuilt (dnDrvPath depNode) (dnDerivation depNode)
+
+-- | How a request ended when a failure stopped it: the failure is its own
+-- when it arose in the request's derivation, and otherwise the request was
+-- not realised because a derivation it needs failed.
+failedOutcome :: Rise -> StorePath -> RealiseFailure -> RequestOutcome
+failedOutcome rising failedAt failure
+  | riseRequest rising == failedAt = RequestFailed failure (riseLogged rising)
+  | otherwise = RequestDependencyFailed failedAt failure (riseLogged rising)
 
 -- ---------------------------------------------------------------------------
 -- What realising would take
