@@ -80,6 +80,7 @@ module Test.Eval
     testBatchCIO,
     testBlackhole,
     testCallDepth,
+    testWalkCallDepth,
     testBatchD,
     testBatchE,
     testBatchEIO,
@@ -198,7 +199,7 @@ import Nix.Eval.AutoCall (autoCallFunction)
 import Nix.Eval.Builtin (builtinIndex, builtinName, builtinNamed)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CAttrSet (cattrsetFreeze, cattrsetInsert, cattrsetNew, cattrsetSize, cattrsetUnion, cattrsetUpdate)
-import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcCountedPayload, cbcData, cbcFlags, cbcString)
+import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcFlags, cbcString)
 import Nix.Eval.CData (CData, MonadCData (..), runCDataPure)
 import Nix.Eval.CEnv (cenvParent)
 import Nix.Eval.CList (CList (..), clistDrop, clistFromThunks, clistIndex, clistLen, clistThunks, thunkListToCList)
@@ -6655,13 +6656,13 @@ evalAtCeiling limit source = case parseNix "." testOrigin (TE.encodeUtf8 source)
     runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
 
 -- | The function-call nesting ceiling, upstream's max-call-depth (10000).
--- Every boundary here was read off nix-instantiate 2.33.2 and the 2.24.9
--- source: the count is the frames already active, checked on entry, so
--- 10001 nested lambda calls pass and 10002 fail, and the counter
--- recursion passes at 9999 and fails at 10000, its deepest frame being
--- the @n - 1@ forced inside @f 0@, a builtin call upstream's parser
--- desugars @-@ into.  The cases under a ceiling of 10 pin what costs a
--- frame and what does not, each boundary taken from the same upstream.
+-- Every boundary here was read off nix-instantiate 2.36.0 and its source:
+-- the count is the frames already active, checked on entry, so 10001
+-- nested lambda calls pass and 10002 fail, and the counter recursion
+-- passes at 9999 and fails at 10000, its deepest frame being the @n - 1@
+-- forced inside @f 0@, a builtin call upstream's parser desugars @-@
+-- into.  The cases under a ceiling of 10 pin what costs a frame and what
+-- does not, each boundary taken from the same upstream.
 testCallDepth :: IO [Bool]
 testCallDepth = do
   putStrLn "eval/call-depth"
@@ -6687,28 +6688,35 @@ testCallDepth = do
       failsAt 10 "a greater-than one past the ceiling fails" (wrapped 11 "2 > 1"),
       failsAt 10 "a greater-or-equal one past the ceiling fails" (wrapped 11 "2 >= 1"),
       failsAt 10 "a negation one past the ceiling fails" (wrapped 11 "-1"),
-      passesAt 10 "an equality one past the ceiling passes" (wrapped 11 "1 == 1") (VBool True),
-      passesAt 10 "an inequality one past the ceiling passes" (wrapped 11 "1 != 2") (VBool True),
       passesAt 10 "a not one past the ceiling passes" (wrapped 11 "!true") (VBool False),
       passesAt 10 "an addition one past the ceiling passes" (wrapped 11 "1 + 1") (VInt 2),
-      passesAt 10 "a list concatenation one past the ceiling passes" (wrapped 11 "([1] ++ [2]) == [1 2]") (VBool True),
-      passesAt 10 "an attrset update one past the ceiling passes" (wrapped 11 "({ a = 1; } // { b = 2; }) == { a = 1; b = 2; }") (VBool True),
+      listAt 10 "a list concatenation one past the ceiling passes" (wrapped 11 "[ 1 ] ++ [ 2 ]"),
+      passesAt 10 "an attrset update one past the ceiling passes" (wrapped 11 "({ a = 1; } // { b = 2; }).b") (VInt 2),
+      -- An equality is no call, but upstream's eqValues adds a level of
+      -- its own for the pair it compares.
+      passesAt 10 "an equality at the ceiling passes" (wrapped 10 "1 == 1") (VBool True),
+      failsAt 10 "an equality one past the ceiling fails" (wrapped 11 "1 == 1"),
+      passesAt 10 "an inequality at the ceiling passes" (wrapped 10 "1 != 2") (VBool True),
+      failsAt 10 "an inequality one past the ceiling fails" (wrapped 11 "1 != 2"),
       -- A builtin costs a frame even when partially applied.
       failsAt 10 "a partially applied builtin one past the ceiling fails" (wrapped 11 "builtins.add 0"),
       failsAt 10 "a builtin application one past the ceiling fails" (wrapped 11 "builtins.add 0 0"),
       -- A functor costs two frames: its inner call is a callFunction of its own.
       passesAt 10 "functor nesting of five passes" (functorNesting 5) (VInt 0),
       failsAt 10 "functor nesting of six fails" (functorNesting 6),
-      -- A __toString coercion is a callFunction.
-      passesAt 10 "a __toString coercion at the ceiling passes" (wrapped 10 "\"${s}\"") (mkStr "a"),
-      failsAt 10 "a __toString coercion one past the ceiling fails" (wrapped 11 "\"${s}\""),
+      -- A __toString coercion is three levels deep: the coercion's own,
+      -- then the callFunction, ended before its result is looked at a
+      -- level below the coercion's, and the result's coercion below that.
+      passesAt 10 "a __toString coercion two under the ceiling passes" (wrapped 8 "\"${s}\"") (mkStr "a"),
+      failsAt 10 "a __toString coercion one under the ceiling fails" (wrapped 9 "\"${s}\""),
       -- A higher-order builtin's callback is applied where its result is
       -- forced, not inside the builtin's frame: upstream's prim_map returns
-      -- app values.  Forced by ==, which opens no frame, the callback at
-      -- the ceiling passes; forced by elemAt, a frame deeper, it is
-      -- elemAt's own call that fails.
-      passesAt 10 "a map callback forced at the ceiling passes" (wrapped 10 "(builtins.map f [ 0 ]) == [ 0 ]") (VBool True),
-      failsAt 10 "a map callback forced one past the ceiling fails" (wrapped 11 "(builtins.map f [ 0 ]) == [ 0 ]"),
+      -- app values.  Forced by ==, in the frame of the pair of elements
+      -- below that of the pair of lists, the callback two under the
+      -- ceiling passes; forced by elemAt, a frame deeper, it is elemAt's
+      -- own call that fails.
+      passesAt 10 "a map callback forced by an equality two under the ceiling passes" (wrapped 8 "(builtins.map f [ 0 ]) == [ 0 ]") (VBool True),
+      failsAt 10 "a map callback forced by an equality one under the ceiling fails" (wrapped 9 "(builtins.map f [ 0 ]) == [ 0 ]"),
       passesAt 10 "an elemAt over map under the ceiling passes" (wrapped 9 "builtins.elemAt (builtins.map f [ 0 ]) 0") (VInt 0),
       failsAt 10 "an elemAt over map at the ceiling fails" (wrapped 10 "builtins.elemAt (builtins.map f [ 0 ]) 0"),
       -- mapAttrs and zipAttrsWith apply @f name@ a frame below the value
@@ -6720,8 +6728,8 @@ testCallDepth = do
       -- A sort by builtins.lessThan itself opens no frame per comparison
       -- (upstream's prim_sort bypass); a lambda comparator costs its call
       -- and the < inside it.
-      passesAt 10 "a sort by lessThan at the ceiling passes" (wrapped 10 "builtins.sort builtins.lessThan [ 2 1 ] == [ 1 2 ]") (VBool True),
-      failsAt 10 "a sort by lessThan one past the ceiling fails" (wrapped 11 "builtins.sort builtins.lessThan [ 2 1 ] == [ 1 2 ]"),
+      listAt 10 "a sort by lessThan at the ceiling passes" (wrapped 10 "builtins.sort builtins.lessThan [ 2 1 ]"),
+      failsAt 10 "a sort by lessThan one past the ceiling fails" (wrapped 11 "builtins.sort builtins.lessThan [ 2 1 ]"),
       passesAt 10 "a sort by a lambda two under the ceiling passes" (wrapped 8 "builtins.sort (a: b: a < b) [ 2 1 ] == [ 1 2 ]") (VBool True),
       failsAt 10 "a sort by a lambda one under the ceiling fails" (wrapped 9 "builtins.sort (a: b: a < b) [ 2 1 ] == [ 1 2 ]"),
       passesAt 10 "the counter recursion to 9 passes under a ceiling of 10" (counterRecursion 9) (VInt 9),
@@ -6740,10 +6748,248 @@ testCallDepth = do
     passesAt limit label source expected = do
       result <- evalAtCeiling limit source
       runTest label $ assertRight label result $ assertEqual label expected
+    listAt limit label source = do
+      result <- evalAtCeiling limit source
+      runTest label $ assertRight label result $ \case
+        VList _ -> Pass
+        other -> Fail (label <> ": expected a list but got: " <> T.pack (show other))
     failsAt limit label source = evalAtCeiling limit source >>= runTest label . expectMaxCallDepth label
     wrapped n inner = scope <> T.replicate n "f (" <> inner <> T.replicate n ")"
     functorNesting n = scope <> T.replicate n "g (" <> "0" <> T.replicate n ")"
     scope = "let f = x: x; g = { __functor = self: x: x; }; s = { __toString = self: \"a\"; }; in "
+
+-- | The levels of call depth upstream's walks over a value add: @eqValues@,
+-- @coerceToString@, @peelToStringOutPath@ and @forceValueDeep@ (eval.cc
+-- and eval-inline.hh), @printValueAsJSON@ (value-to-json.cc) and
+-- @printValueAsXML@ (value-to-xml.cc), each adding its level and then
+-- forcing the value it was handed.  Every boundary here was read off
+-- nix-instantiate 2.36.0 under @max-call-depth = 6@: the deepest value a
+-- walk takes, one level more being refused.  The first rows nest a value
+-- in itself, so they count the levels a walk adds per level of the value;
+-- the rows after them hand a walk a value that takes that many calls to
+-- force, so they count the levels active where the walk forces it.
+testWalkCallDepth :: IO [Bool]
+testWalkCallDepth = do
+  putStrLn "eval/walk-call-depth"
+  boundaries <- concat <$> traverse boundary (nestings <> forcings)
+  others <-
+    sequence
+      [ -- addDrvOutputDependencies refuses the string it coerced, so the
+        -- level its coercion forces at shows in which refusal it gives.
+        refusedOtherwiseAt 6 "addDrvOutputDependencies forces its argument three calls deep" ("builtins.addDrvOutputDependencies " <> counted "\"x\"" 3),
+        failsAt 6 "addDrvOutputDependencies refuses its argument four calls deep" ("builtins.addDrvOutputDependencies " <> counted "\"x\"" 4),
+        -- A value that reaches itself runs out of levels under the default
+        -- ceiling, in each walk.
+        cyclic "two sets that each hold themselves, compared" "let x = { a = x; }; y = { a = y; }; in x == y",
+        cyclic "two lists that each hold themselves, compared" "let x = [ x ]; y = [ y ]; in x == y",
+        cyclic "two sets that each hold themselves, asserted equal" "let x = { a = x; }; y = { a = y; }; in assert x == y; 1",
+        cyclic "two lists that each hold themselves, ordered" "let x = [ x ]; y = [ y ]; in x < y",
+        cyclic "a set that is its own outPath, interpolated" "let x = { outPath = x; }; in \"${x}\"",
+        cyclic "a set whose __toString gives it back, interpolated" "let x = { __toString = s: x; }; in \"${x}\"",
+        cyclic "a list that holds itself, coerced" "let x = [ x ]; in toString x",
+        cyclic "a set that is its own outPath, as a path" "let x = { outPath = x; }; in builtins.pathExists x",
+        cyclic "a set that holds itself, as JSON" "let x = { a = x; }; in builtins.toJSON x",
+        cyclic "a list that holds itself, as JSON" "let x = [ x ]; in builtins.toJSON x",
+        cyclic "the refusal is no throw: tryEval does not catch it" "(builtins.tryEval (let x = [ x ]; y = [ y ]; in x == y)).success",
+        -- forceValueDeep enters a value once, so one that holds itself is
+        -- forced, not refused.
+        valueIO "a set that holds itself is forced deeply" "let x = { a = x; }; in builtins.deepSeq x 1" (VInt 1),
+        valueIO "a list that holds itself is forced deeply" "let x = [ x ]; in builtins.deepSeq x 1" (VInt 1),
+        -- eqValues takes one cell as equal to itself, so a needle that is
+        -- an element's cell is found, a function included.
+        valueIO "elem finds a function that is the element's own cell" "let f = x: x; in builtins.elem f [ f ]" (VBool True),
+        valueIO "elem does not find a function that is another cell" "builtins.elem (x: x) [ (x: x) ]" (VBool False),
+        -- The JSON writer peels a set as the coercions do, but a
+        -- __toString on the way must end in a string or a path.
+        refusedIO "toJSON refuses a __toString that gives an integer" "builtins.toJSON { __toString = self: 1; }" "`__toString` should return a string, but got an integer: 1",
+        refusedIO "toJSON refuses a __toString that gives a list" "builtins.toJSON { __toString = self: [ ]; }" "`__toString` should return a string, but got a list: [ ]",
+        refusedIO "toJSON refuses a __toString whose outPath is an integer" "builtins.toJSON { __toString = self: { outPath = 1; }; }" "`__toString` should return a string, but got an integer: 1",
+        refusedIO "toJSON refuses a __toString below an outPath" "builtins.toJSON { outPath = { __toString = self: 1; }; }" "`__toString` should return a string, but got an integer: 1",
+        refusedIO "toJSON refuses a __toString that gives a set with nothing to peel" "builtins.toJSON { __toString = self: { a = 1; }; }" "`__toString` must return a string, but got a set: { a = 1; }",
+        valueIO "toJSON writes an outPath that is no string as the value it is" "builtins.toJSON { outPath = 1; }" (mkStr "1"),
+        valueIO "toJSON writes a set outPath in the place of the set holding it" "builtins.toJSON { outPath.foo = true; }" (mkStr "{\"foo\":true}"),
+        valueIO "toJSON writes a string a __toString gives through an outPath" "builtins.toJSON { __toString = self: { outPath = \"s\"; }; }" (mkStr "\"s\""),
+        valueIO "toJSON writes a path a __toString gives as its own text" "builtins.toJSON { __toString = self: /a/b; }" (mkStr "\"/a/b\""),
+        valueIO "toJSON writes a path below a __toString's outPath as its own text" "builtins.toJSON { __toString = self: { outPath = /a/b; }; }" (mkStr "\"/a/b\""),
+        -- A coercion takes whatever a __toString gives.
+        refusedIO "an interpolation refuses a __toString that gives an integer in the coercion's words" "\"${ { __toString = self: 1; } }\"" "cannot coerce an integer to a string: 1",
+        -- The coercion to a path peels a set the same way.
+        valueIO "a path builtin takes an outPath that is a path" "builtins.pathExists { outPath = /nova-nix-test-absent; }" (VBool False),
+        valueIO "a path builtin takes an outPath below a __toString" "builtins.pathExists { __toString = self: { outPath = /nova-nix-test-absent; }; }" (VBool False),
+        refusedIO "a path builtin refuses an outPath that is a set with nothing to peel" "builtins.pathExists { outPath = { a = 1; }; }" "cannot coerce a set to a string: { a = 1; }",
+        -- baseNameOf coerces its argument itself.
+        valueIO "baseNameOf names a path" "baseNameOf /a/b" (mkStr "b"),
+        valueIO "baseNameOf names an outPath that is a path" "baseNameOf { outPath = /a/b; }" (mkStr "b"),
+        valueIO "baseNameOf drops one trailing slash of a string" "baseNameOf \"a/b/\"" (mkStr "b"),
+        refusedIO "baseNameOf refuses an integer in the coercion's words" "baseNameOf 1" "cannot coerce an integer to a string: 1",
+        valueIO "baseNameOf names a path below two outPaths" "baseNameOf { outPath = { outPath = /a/b; }; }" (mkStr "b"),
+        valueIO "baseNameOf names a path a __toString gives" "baseNameOf { __toString = self: /a/b; }" (mkStr "b"),
+        valueIO "baseNameOf of the root is empty" "baseNameOf /." (mkStr ""),
+        -- The root above the working directory has no name, behind an
+        -- outPath too.  On Windows it is a drive's (C:/), which read as
+        -- text alone would be named C:; elsewhere it is the lone slash
+        -- text names empty as well.
+        rootName "baseNameOf of the root above the working directory is empty" "baseNameOf (up ./.)",
+        rootName "baseNameOf of that root behind an outPath is empty" "baseNameOf { outPath = up ./.; }",
+        -- A concatenation coerces each piece before it evaluates the
+        -- next, a piece of text like any other (ExprConcatStrings::eval in
+        -- eval.cc).  Inside six calls a tryEval runs at the ceiling, so
+        -- the coercion of a piece is refused there: one that starts with
+        -- text is refused before its interpolation is evaluated, and one
+        -- that starts with the interpolation evaluates it first.
+        failsAt 6 "a string that starts with text is refused before its interpolation" (inside 6 ("(builtins.tryEval \"a " <> thrown <> "\").success")),
+        givesAt 6 "a string that starts with an interpolation evaluates it" (inside 6 ("(builtins.tryEval \"" <> thrown <> " a\").success")) (VBool False),
+        failsAt 6 "an indented string that starts with text is refused before its interpolation" (inside 6 ("(builtins.tryEval ''a " <> thrown <> "'').success")),
+        givesAt 6 "an indented string whose leading text is stripped evaluates its interpolation" (inside 6 ("(builtins.tryEval ''  " <> thrown <> "'').success")) (VBool False),
+        failsAt 6 "a path is coerced before what is added to it is evaluated" (inside 6 "(builtins.tryEval (/a + (assert false; \"x\"))).success"),
+        failsAt 6 "the head of an interpolated path is coerced before its interpolation" (inside 6 ("(builtins.tryEval /a/" <> thrown <> ").success")),
+        failsAt 6 "an attribute name that starts with text is refused before its interpolation" (inside 6 ("(builtins.tryEval { \"a" <> thrown <> "\" = 1; }).success")),
+        -- A string that is one value takes no level, and upstream's
+        -- parser makes one of an indented string holding a single plain
+        -- interpolation (stripIndentation in parser-state.hh), where a
+        -- double-quoted one is a concatenation, and so are pieces of
+        -- text an indented string is left with.
+        givesAt 6 "a string with nothing to evaluate is a value where it is held" (inside 7 "\"a\"") (mkStr "a"),
+        givesAt 6 "an indented string of one plain interpolation is a value where it is held" (inside 7 "''${\"a\"}''") (mkStr "a"),
+        failsAt 6 "a double-quoted string of one plain interpolation is coerced" (inside 7 "\"${\"a\"}\""),
+        givesAt 6 "a string with nothing to evaluate takes no level where it is evaluated" (inside 7 "if true then \"a\" else null") (mkStr "a"),
+        givesAt 6 "an indented string of one plain interpolation takes no level where it is evaluated" (inside 7 "if true then ''${\"a\"}'' else null") (mkStr "a"),
+        failsAt 6 "a double-quoted string of one plain interpolation is coerced where it is evaluated" (inside 7 "if true then \"${\"a\"}\" else null"),
+        givesAt 6 "pieces of text are coerced at the ceiling" (inside 6 "''a''$b''") (mkStr "a$b"),
+        failsAt 6 "pieces of text are refused past it" (inside 7 "''a''$b''"),
+        givesAt 6 "a list element that is one string is a value" (inside 6 "builtins.head [ ''a'' ]") (mkStr "a"),
+        failsAt 6 "a list element that is pieces of text is coerced where it is forced" (inside 6 "builtins.head [ ''a''$b'' ]"),
+        -- A substring of no length gives the empty string of a string
+        -- without coercing it (prim_substring in primops.cc).
+        givesAt 6 "a substring of no length does not coerce a string" (inside 6 "builtins.substring 0 0 \"x\"") (mkStr ""),
+        givesAt 6 "nor one that starts past the end" (inside 6 "builtins.substring 5 0 \"x\"") (mkStr ""),
+        failsAt 6 "a substring with a length coerces it" (inside 6 "builtins.substring 0 1 \"x\""),
+        failsAt 6 "a substring of no length coerces a set" (inside 6 "builtins.substring 0 0 { outPath = \"x\"; }")
+      ]
+  pure (boundaries <> others)
+  where
+    boundary (label, deepest, expression) =
+      sequence
+        [ evaluatesAt 6 (label <> ", " <> T.pack (show deepest) <> " deep, evaluates") (expression deepest),
+          failsAt 6 (label <> ", " <> T.pack (show (deepest + 1)) <> " deep, is refused") (expression (deepest + 1))
+        ]
+    evaluatesAt limit label source = do
+      result <- evalAtCeiling limit source
+      runTest label $ assertRight label result (const Pass)
+    failsAt limit label source = evalAtCeiling limit source >>= runTest label . expectMaxCallDepth label
+    givesAt limit label source expected = do
+      result <- evalAtCeiling limit source
+      runTest label $ assertRight label result $ assertEqual label expected
+    rootName label source = do
+      cwd <- Dir.getCurrentDirectory
+      result <- evalNixIO cwd ("let up = p: if dirOf p == p then p else up (dirOf p); in " <> source)
+      runTest label $ assertRight label result $ assertEqual label (mkStr "")
+    refusedOtherwiseAt limit label source = do
+      result <- evalAtCeiling limit source
+      runTest label $ case result of
+        Left err
+          | err == maxCallDepthMessage -> Fail (label <> ": refused at the ceiling")
+          | otherwise -> Pass
+        Right val -> Fail (label <> ": expected a refusal but got: " <> T.pack (show val))
+    cyclic label source = evalNixIO "." source >>= runTest label . expectMaxCallDepth label
+    valueIO label source expected = do
+      result <- evalNixIO "." source
+      runTest label $ assertRight label result $ assertEqual label expected
+    refusedIO label source message = do
+      result <- evalNixIO "." source
+      runTest label $ case result of
+        Left err -> assertEqual label message err
+        Right val -> Fail (label <> ": expected a refusal but got: " <> T.pack (show val))
+    -- An expression evaluated inside a number of nested calls.
+    inside :: Int -> Text -> Text
+    inside calls inner = "let f = x: x; in " <> T.replicate calls "f (" <> inner <> T.replicate calls ")"
+    -- An interpolation that throws what a tryEval catches.
+    thrown :: Text
+    thrown = "${assert false; \"x\"}"
+    -- A leaf wrapped in itself a number of times.
+    nested :: Text -> (Text -> Text) -> Int -> Text
+    nested leaf wrap levels = iterate wrap leaf !! levels
+    lists = nested "[ ]" (\inner -> "[ " <> inner <> " ]")
+    listsOf leaf = nested leaf (\inner -> "[ " <> inner <> " ]")
+    setsOf leaf = nested leaf (\inner -> "{ a = " <> inner <> "; }")
+    outPathsOf leaf = nested leaf (\inner -> "{ outPath = " <> inner <> "; }")
+    toStringsOf leaf = nested leaf (\inner -> "{ __toString = self: " <> inner <> "; }")
+    -- A value that takes a number of nested calls to force.
+    counted :: Text -> Int -> Text
+    counted leaf calls = "(let f = n: if n == 0 then " <> leaf <> " else f (n - 1); in f " <> T.pack (show calls) <> ")"
+    derivationWith body = "(derivation { name = \"x\"; system = \"x\"; builder = \"x\"; " <> body <> " }).drvPath"
+    nestings :: [(Text, Int, Int -> Text)]
+    nestings =
+      [ ("a list compared with its like", 6, \k -> lists k <> " == " <> lists k),
+        ("a list compared with its like by !=", 6, \k -> lists k <> " != " <> lists k),
+        ("a set compared with its like", 6, \k -> setsOf "{ }" k <> " == " <> setsOf "{ }" k),
+        ("two derivations compared by their outPaths", 5, \k -> "{ type = \"derivation\"; outPath = " <> lists k <> "; } == { type = \"derivation\"; outPath = " <> lists k <> "; }"),
+        ("a list ordered against another", 6, \k -> listsOf "1" k <> " < " <> listsOf "2" k),
+        ("a list sought by elem", 5, \k -> "builtins.elem " <> lists k <> " [ " <> lists k <> " ]"),
+        ("a list asserted equal to its like", 6, \k -> "assert " <> lists k <> " == " <> lists k <> "; 1"),
+        ("an outPath interpolated", 5, \k -> "\"${" <> outPathsOf "\"x\"" k <> "}\""),
+        ("a __toString interpolated", 5, \k -> "\"${" <> toStringsOf "\"x\"" k <> "}\""),
+        ("a list coerced by toString", 5, \k -> "toString " <> listsOf "\"x\"" k),
+        ("an outPath as a path", 5, \k -> "builtins.pathExists " <> outPathsOf "\"/\"" k),
+        ("a __toString as a path", 5, \k -> "builtins.pathExists " <> toStringsOf "\"/\"" k),
+        ("a list as JSON", 5, \k -> "builtins.toJSON " <> lists k),
+        ("a set as JSON", 5, \k -> "builtins.toJSON " <> setsOf "1" k),
+        ("an outPath as JSON", 4, \k -> "builtins.toJSON " <> outPathsOf "\"x\"" k),
+        ("a __toString as JSON", 4, \k -> "builtins.toJSON " <> toStringsOf "\"x\"" k),
+        ("a list as XML", 5, \k -> "builtins.toXML " <> lists k),
+        ("a set as XML", 5, \k -> "builtins.toXML " <> setsOf "1" k),
+        ("a list forced deeply", 5, \k -> "builtins.deepSeq " <> lists k <> " 1"),
+        ("a set forced deeply", 5, \k -> "builtins.deepSeq " <> setsOf "1" k <> " 1"),
+        ("a list in a derivation's environment", 5, \k -> derivationWith ("a = " <> listsOf "\"x\"" k <> ";")),
+        ("an outPath in a derivation's environment", 4, \k -> derivationWith ("a = " <> outPathsOf "\"x\"" k <> ";"))
+      ]
+    forcings :: [(Text, Int, Int -> Text)]
+    forcings =
+      [ ("an operand of ==, evaluated before the pair is compared", 5, \k -> counted "1" k <> " == 1"),
+        ("an element == is the first to force", 3, \k -> "[ " <> counted "1" k <> " ] == [ 1 ]"),
+        ("an attribute == is the first to force", 3, \k -> "{ a = " <> counted "1" k <> "; } == { a = 1; }"),
+        ("an element < is the first to force", 3, \k -> "[ " <> counted "1" k <> " ] < [ 2 ]"),
+        ("an element lessThan is the first to force", 3, \k -> "builtins.lessThan [ " <> counted "1" k <> " ] [ 2 ]"),
+        ("a list key genericClosure is the first to force", 2, \k -> "builtins.length (builtins.genericClosure { startSet = [ { key = [ " <> counted "1" k <> " ]; } { key = [ 2 ]; } ]; operator = x: [ ]; })"),
+        ("the needle of elem", 3, \k -> "builtins.elem " <> counted "1" k <> " [ 1 ]"),
+        ("an element of elem's list", 3, \k -> "builtins.elem 1 [ " <> counted "1" k <> " ]"),
+        ("an interpolated part, evaluated before it is coerced", 5, \k -> "\"${" <> counted "\"x\"" k <> "}\""),
+        ("the right operand of +, evaluated before it is coerced", 5, \k -> "\"a\" + " <> counted "\"x\"" k),
+        ("an outPath an interpolation peels", 4, \k -> "\"${ { outPath = " <> counted "\"x\"" k <> "; } }\""),
+        ("an outPath + peels", 4, \k -> "\"a\" + { outPath = " <> counted "\"x\"" k <> "; }"),
+        ("what a __toString gives", 3, \k -> "\"${ { __toString = self: " <> counted "\"x\"" k <> "; } }\""),
+        ("the function a __toString is", 3, \k -> "\"${ { __toString = " <> counted "(self: \"x\")" k <> "; } }\""),
+        ("the argument of toString", 3, \k -> "toString " <> counted "\"x\"" k),
+        ("an element of toString's list", 2, \k -> "toString [ " <> counted "\"x\"" k <> " ]"),
+        ("the argument of stringLength", 3, \k -> "builtins.stringLength " <> counted "\"x\"" k),
+        ("the argument of baseNameOf", 3, \k -> "baseNameOf " <> counted "\"x\"" k),
+        ("an outPath baseNameOf peels", 3, \k -> "baseNameOf { outPath = " <> counted "\"x\"" k <> "; }"),
+        ("the argument of dirOf, forced before it is coerced", 4, \k -> "dirOf " <> counted "\"x\"" k),
+        ("the string of substring", 3, \k -> "builtins.substring 0 1 " <> counted "\"x\"" k),
+        ("the string of a substring of no length, forced where the builtin runs", 4, \k -> "builtins.substring 0 0 " <> counted "\"x\"" k),
+        ("a set a substring of no length is asked of, forced there and then coerced", 4, \k -> "builtins.substring 0 0 " <> counted "{ outPath = \"x\"; }" k),
+        ("an element of concatStringsSep's list", 3, \k -> "builtins.concatStringsSep \"\" [ " <> counted "\"x\"" k <> " ]"),
+        ("the message of throw", 2, \k -> "(builtins.tryEval (throw " <> counted "\"x\"" k <> ")).success"),
+        ("the argument of unsafeDiscardStringContext", 3, \k -> "builtins.unsafeDiscardStringContext " <> counted "\"x\"" k),
+        ("the argument of unsafeDiscardOutputDependency", 3, \k -> "builtins.unsafeDiscardOutputDependency " <> counted "\"x\"" k),
+        ("the path of a findFile entry", 3, \k -> "builtins.findFile [ { prefix = \"x\"; path = " <> counted "./." k <> "; } ] \"x\""),
+        ("the argument of a path builtin, forced before it is peeled", 4, \k -> "builtins.pathExists " <> counted "\"/\"" k),
+        ("an outPath a path builtin peels", 4, \k -> "builtins.pathExists { outPath = " <> counted "\"/\"" k <> "; }"),
+        ("the argument of toJSON", 3, \k -> "builtins.toJSON " <> counted "1" k),
+        ("an element toJSON writes", 2, \k -> "builtins.toJSON [ " <> counted "1" k <> " ]"),
+        ("an attribute toJSON writes", 2, \k -> "builtins.toJSON { a = " <> counted "1" k <> "; }"),
+        ("an outPath toJSON peels", 3, \k -> "builtins.toJSON { outPath = " <> counted "1" k <> "; }"),
+        ("what a __toString gives toJSON", 2, \k -> "builtins.toJSON { __toString = self: " <> counted "\"x\"" k <> "; }"),
+        ("the argument of toXML", 3, \k -> "builtins.toXML " <> counted "1" k),
+        ("an element toXML writes", 2, \k -> "builtins.toXML [ " <> counted "1" k <> " ]"),
+        ("the argument of deepSeq", 3, \k -> "builtins.deepSeq " <> counted "1" k <> " 1"),
+        ("an element deepSeq forces", 2, \k -> "builtins.deepSeq [ " <> counted "1" k <> " ] 1"),
+        ("an attribute of a derivation's environment", 3, \k -> derivationWith ("a = " <> counted "\"x\"" k <> ";")),
+        ("an attribute of a derivation under __ignoreNulls, forced before it is coerced", 4, \k -> derivationWith ("__ignoreNulls = true; a = " <> counted "\"x\"" k <> ";")),
+        ("an element of a derivation's args", 3, \k -> derivationWith ("args = [ " <> counted "\"x\"" k <> " ];")),
+        ("an attribute of a structured derivation", 3, \k -> derivationWith ("__structuredAttrs = true; a = " <> counted "\"x\"" k <> ";")),
+        ("an element in an attribute of a structured derivation", 2, \k -> derivationWith ("__structuredAttrs = true; a = [ " <> counted "\"x\"" k <> " ];"))
+      ]
 
 -- ---------------------------------------------------------------------------
 -- Tests: Batch D - toFile
@@ -10558,14 +10804,22 @@ testStringSharing = do
           Right other -> pure (Fail ("expected a list, got " <> typeName other)),
       runTestM "every cell a string literal makes points at the literal's bytes in the code" $ do
         idx <- compileExpr (EStr [StrLit "zshared literal"])
-        (_, dataOff) <- cbcCountedPayload idx =<< cbcArg1 idx
-        code <- cbcData (dataOff + 1) >>= cbcString
+        code <- cbcArg1 idx >>= cbcString
         cells <- replicateM 2 (cheapThunkBc emptyEnv idx)
         held <- mapM (fmap castPtr . cthunkPayload . unThunk) cells
         values <- mapM readThunkValue cells
         pure $
           assertEqual "the code's string" [code, code] held
             `andThen` assertEqual "values" [Just (mkStr "zshared literal"), Just (mkStr "zshared literal")] values,
+      -- A string upstream's parser makes one value of is a value in the
+      -- cell that holds it, an indented one too, and a concatenation is
+      -- a thunk, pieces of text alone included (ExprString::maybeThunk
+      -- in eval.cc, which ExprConcatStrings has no like of).
+      heldAs "an indented string that is one string is a value where it is held" (EIndStr [StrLit "  zone\n  ztwo"]) (Just (mkStr "zone\nztwo")),
+      heldAs "an indented string of one plain interpolation is a value where it is held" (EIndStr [StrInterp (EStr [StrLit "zinner"])]) (Just (mkStr "zinner")),
+      heldAs "an empty string is a value where it is held" (EStr []) (Just (mkStr "")),
+      heldAs "pieces of text are a thunk where they are held" (EIndStr [StrLit "za", StrEsc "$", StrLit "zb"]) Nothing,
+      heldAs "a string with an interpolation is a thunk where it is held" (EStr [StrLit "za", StrInterp (EStr [StrLit "zb"])]) Nothing,
       runTestM "a URI literal's cell points at the URI's bytes in the code" $ do
         idx <- compileExpr (ELit (NixUri "zuri:shared"))
         code <- cbcArg1 idx >>= cbcString
@@ -10583,6 +10837,11 @@ testStringSharing = do
     ]
   where
     allSame xs = and (zipWith (==) xs (drop 1 xs))
+    -- What the cell made for an expression holds before anything is
+    -- forced: a value, or nothing when it is a thunk.
+    heldAs label expr expected = runTestM label $ do
+      cell <- compileExpr expr >>= cheapThunkBc emptyEnv
+      assertEqual label expected <$> readThunkValue cell
 
 -- | Names are interned in the order upstream's parser interns them, the
 -- order a set's attributes are stored in.  There is no Nix here to run,

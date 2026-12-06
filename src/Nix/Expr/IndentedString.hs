@@ -2,9 +2,10 @@
 -- @ParserState::stripIndentation@ (parser-state.hh, the same from 2.24.9
 -- to 2.36.0) takes it from the pieces its lexer makes of the string.
 --
--- Upstream strips a string once, as it parses it.  Here the evaluator
--- strips the parts of an indented string as it joins them, and the parser
--- strips one written as an attribute name, to see whether what is left
+-- Upstream strips a string once, as it parses it.  Here the pieces are
+-- stripped where what is left of them is asked for
+-- ("Nix.Expr.ParsedString"): as the compiler compiles the string, and as
+-- the parser reads one written as an attribute name, to see whether it
 -- names a static attribute.
 module Nix.Expr.IndentedString
   ( Piece (..),

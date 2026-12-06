@@ -580,8 +580,10 @@ escapedBytes other = BC.singleton other
 -- is of bytes that are neither a dollar nor a quote, of a dollar with the
 -- byte after it unless that is a brace or a quote, and of a quote with
 -- the byte after it unless that is a quote or a dollar.  How many tokens
--- a string is shows where it is written as an attribute name
--- ('Nix.Parser.Expr.parseStringAttr').
+-- a string is decides whether it is one string or a concatenation
+-- ("Nix.Expr.ParsedString"), which shows where it is written as an
+-- attribute name ('Nix.Parser.Expr.parseStringAttr'), in the call depth
+-- its evaluation takes, and in whether a cell holding it is a value.
 --
 -- Raw CR\/CRLF is deliberately NOT normalized here: upstream's indented
 -- string chunks bypass unescapeStr (lexer.l), and stripIndentation treats

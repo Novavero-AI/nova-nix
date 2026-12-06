@@ -15,7 +15,7 @@ module Nix.Eval.Operator
     addToInteger,
     addToFloat,
     nixCompare,
-    nixEqual,
+    thunkPairEqual,
     primAdd,
     primSub,
     primMul,
@@ -255,26 +255,35 @@ listCompare _ [] [] = pure False
 listCompare _ [] (_ : _) = pure True
 listCompare _ (_ : _) [] = pure False
 listCompare forceFn (a : as) (b : bs) = do
-  va <- forceFn a
-  vb <- forceFn b
-  equal <- forcedPairEqual forceFn (a, va) (b, vb)
+  equal <- thunkPairEqual forceFn (a, b)
   if equal
     then listCompare forceFn as bs
-    else nixCompare forceFn va vb
+    else do
+      va <- forceFn a
+      vb <- forceFn b
+      nixCompare forceFn va vb
 
--- | Deep structural equality.  Forces thunks inside lists and
--- attribute sets as needed.
+-- | Deep structural equality of two values already evaluated, as @==@ and
+-- @!=@ have evaluated their operands: upstream's @eqValues@ (eval.cc at
+-- 2.36.0), which adds a level of call depth for each pair it compares.
+-- So do the pairs inside ('thunkPairEqual'), each a frame below the pair
+-- holding it, and two values that each hold themselves run out of frames.
 nixEqual :: (MonadEval m) => Force m -> NixValue -> NixValue -> m Bool
-nixEqual _ (VInt a) (VInt b) = pure (a == b)
-nixEqual _ (VInt a) (VFloat b) = pure (fromIntegral a == b)
-nixEqual _ (VFloat a) (VInt b) = pure (a == fromIntegral b)
-nixEqual _ (VFloat a) (VFloat b) = pure (a == b)
-nixEqual _ (VBool a) (VBool b) = pure (a == b)
-nixEqual _ VNull VNull = pure True
+nixEqual forceFn left right = withCallFrame (forcedEqual forceFn left right)
+
+-- | 'nixEqual' inside the frame taken for the pair: the comparison by
+-- type.  Forces thunks inside lists and attribute sets as needed.
+forcedEqual :: (MonadEval m) => Force m -> NixValue -> NixValue -> m Bool
+forcedEqual _ (VInt a) (VInt b) = pure (a == b)
+forcedEqual _ (VInt a) (VFloat b) = pure (fromIntegral a == b)
+forcedEqual _ (VFloat a) (VInt b) = pure (a == fromIntegral b)
+forcedEqual _ (VFloat a) (VFloat b) = pure (a == b)
+forcedEqual _ (VBool a) (VBool b) = pure (a == b)
+forcedEqual _ VNull VNull = pure True
 -- String equality ignores context (matching real Nix).
-nixEqual _ (VStr a _) (VStr b _) = pure (a == b)
-nixEqual _ (VPath a) (VPath b) = pure (a == b)
-nixEqual forceFn (VList clA) (VList clB) = do
+forcedEqual _ (VStr a _) (VStr b _) = pure (a == b)
+forcedEqual _ (VPath a) (VPath b) = pure (a == b)
+forcedEqual forceFn (VList clA) (VList clB) = do
   lenA <- clistLen clA
   lenB <- clistLen clB
   if lenA /= lenB
@@ -286,7 +295,7 @@ nixEqual forceFn (VList clA) (VList clB) = do
 -- Upstream's @eqValues@ on two sets (eval.cc): two derivations by their
 -- outPaths, then sets of different sizes unequal with no value forced, then
 -- 'attrsEqual'.
-nixEqual forceFn (VAttrs as) (VAttrs bs) = do
+forcedEqual forceFn (VAttrs as) (VAttrs bs) = do
   drvOutPaths <- derivationOutPathPair forceFn as bs
   case drvOutPaths of
     Just outPathPair -> thunkPairEqual forceFn outPathPair
@@ -294,7 +303,7 @@ nixEqual forceFn (VAttrs as) (VAttrs bs) = do
       sizeA <- attrSetSize as
       sizeB <- attrSetSize bs
       if sizeA /= sizeB then pure False else attrsEqual forceFn as bs
-nixEqual _ _ _ = pure False
+forcedEqual _ _ _ = pure False
 
 -- | Upstream's walk over two sets of one size (@eqValues@ in eval.cc):
 -- both in symbol order, each pair's names compared and then its
@@ -359,23 +368,19 @@ listEqual forceFn (a : as) (b : bs) = do
   if eq then listEqual forceFn as bs else pure False
 listEqual _ _ _ = pure False
 
--- | Upstream's @eqValues@ on two thunks (eval.cc): both are forced, the left
--- first, before one is taken as equal to itself, so an error in a value both
--- sides share surfaces.
+-- | Upstream's @eqValues@ on two thunks (eval.cc at 2.36.0): a level of
+-- call depth is added, then both are forced, the left first, so a value
+-- the comparison is the first to force is evaluated a frame below the
+-- pair holding it.  Both are forced before one is taken as equal to
+-- itself, so an error in a value both sides share surfaces.  One thunk is
+-- equal to itself whatever its value, as upstream's @&v1 == &v2@ makes a
+-- function or NaN that both sides share equal; two thunks compare their
+-- values.
 thunkPairEqual :: (MonadEval m) => Force m -> (Thunk, Thunk) -> m Bool
-thunkPairEqual forceFn (a, b) = do
+thunkPairEqual forceFn (a, b) = withCallFrame $ do
   va <- forceFn a
   vb <- forceFn b
-  forcedPairEqual forceFn (a, va) (b, vb)
-
--- | Equality of two thunks already forced, each with its value.  One thunk
--- is equal to itself whatever its value, as upstream's @&v1 == &v2@ makes
--- a function or NaN that both sides share equal; two thunks compare their
--- values.
-forcedPairEqual :: (MonadEval m) => Force m -> (Thunk, NixValue) -> (Thunk, NixValue) -> m Bool
-forcedPairEqual forceFn (a, va) (b, vb)
-  | a == b = pure True
-  | otherwise = nixEqual forceFn va vb
+  if a == b then pure True else forcedEqual forceFn va vb
 
 -- ---------------------------------------------------------------------------
 -- List / attrset operators

@@ -1,22 +1,31 @@
--- | The function-call nesting ceiling: upstream's @max-call-depth@.
+-- | The call depth ceiling: upstream's @max-call-depth@.
 --
--- @EvalState::callFunction@ keeps a count of the frames active around the
--- current evaluation and refuses a new call once that count exceeds
--- @settings.maxCallDepth@ (eval.cc at 2.24.9).  The check runs on entry,
--- before the callee is even forced, so the count is the number of frames
--- ALREADY active: with a ceiling of @n@, @n + 1@ nested calls succeed and
--- the @n + 2@-th is refused.  The default is 10000 (eval-settings.hh).
+-- Upstream keeps a count of the frames active around the current
+-- evaluation and refuses a new one once that count exceeds
+-- @settings.maxCallDepth@ (@EvalState::addCallDepth@, eval-inline.hh at
+-- 2.36.0).  The check runs on entry, before anything inside the frame is
+-- forced, so the count is the number of frames ALREADY active: with a
+-- ceiling of @n@, @n + 1@ nested frames succeed and the @n + 2@-th is
+-- refused.  The default is 10000 (eval-settings.hh).
 --
--- What costs a frame is whatever upstream routes through @callFunction@:
--- every application of a lambda, a builtin (also when partially applied),
--- a functor (two frames, the inner call being a @callFunction@ of its own),
--- a @__toString@ coercion, and the operators upstream's parser desugars
--- into builtin calls (@-@, @*@, @/@, @<@, @<=@, @>@, @>=@ and unary @-@).
--- Forcing a thunk costs nothing, so a value forced inside a frame is
--- evaluated at that frame's depth.  A builtin's deferred application
--- (upstream's app value, as @map@, @genList@, @mapAttrs@ and
--- @zipAttrsWith@ build it) is applied where its result is forced, and the
--- frame opens before its function is forced, so
+-- What costs a frame is whatever upstream adds a level for.  A call does
+-- (@callFunction@): every application of a lambda, a builtin (also when
+-- partially applied), a functor (two frames, the inner call being a
+-- @callFunction@ of its own), a @__toString@ coercion, and the operators
+-- upstream's parser desugars into builtin calls (@-@, @*@, @/@, @<@,
+-- @<=@, @>@, @>=@ and unary @-@).  So does each step of a walk over a
+-- value: a pair @eqValues@ compares, a value @coerceToString@,
+-- @printValueAsJSON@, @printValueAsXML@ or @forceValueDeep@ comes to, and
+-- a set @peelToStringOutPath@ replaces by what its @__toString@ gives or
+-- by its @outPath@ (eval.cc, eval-inline.hh, value-to-json.cc and
+-- value-to-xml.cc at 2.36.0).  A walk's frame opens before the value is
+-- forced, so a value the walk is the first to force is evaluated inside
+-- it.  Forcing a thunk costs nothing by itself, so a value forced inside
+-- a frame is evaluated at that frame's depth.
+--
+-- A builtin's deferred application (upstream's app value, as @map@,
+-- @genList@, @mapAttrs@ and @zipAttrsWith@ build it) is applied where its
+-- result is forced, and the frame opens before its function is forced, so
 -- @mapAttrs@'s @f name value@, two nested app values upstream, runs the
 -- name application a frame below the value application.  A
 -- @builtins.sort@ whose comparator is @builtins.lessThan@ itself opens no
@@ -37,9 +46,10 @@ where
 import Data.Text (Text)
 import Data.Word (Word32)
 
--- | The frames active around the current evaluation, and the ceiling they
--- may not exceed.  'Word32' because upstream's setting is an
--- @unsigned int@, so a configured ceiling has exactly that range.
+-- | The frames active around the current evaluation, calls and steps of
+-- a walk alike, and the ceiling they may not exceed.  'Word32' because
+-- upstream's setting is an @unsigned int@, so a configured ceiling has
+-- exactly that range.
 data CallDepth = CallDepth
   { cdActive :: !Word32,
     cdCeiling :: !Word32
@@ -54,7 +64,7 @@ defaultMaxCallDepth = 10000
 topLevelCallDepth :: Word32 -> CallDepth
 topLevelCallDepth limit = CallDepth {cdActive = 0, cdCeiling = limit}
 
--- | The depth a new call frame runs at, or upstream's error when the frames
+-- | The depth a new frame runs at, or upstream's error when the frames
 -- already active exceed the ceiling.
 enterCallFrame :: CallDepth -> Either Text CallDepth
 enterCallFrame depth@(CallDepth active limit)

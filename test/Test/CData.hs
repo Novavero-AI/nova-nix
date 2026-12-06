@@ -47,7 +47,7 @@ import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CAttrSet (CAttrSetStep (..), cattrsetFind, cattrsetFreeze, cattrsetFromNames, cattrsetIndex, cattrsetInsert, cattrsetLookup, cattrsetMember, cattrsetNew, cattrsetRemoveKeys, cattrsetSetValue, cattrsetSize, cattrsetUnion, cattrsetUpdate, cattrsetWalk, cattrsetWalkNext, flatCAttrSet)
-import Nix.Eval.CBytecode (attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, strpartEsc, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpIndStr, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitUri, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
+import Nix.Eval.CBytecode (attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringBytes, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CCtxStr (cctxstrNew)
 import Nix.Eval.CLambda (clambdaAllowExtra, clambdaFormalCount, clambdaFormalsType, clambdaNew, clambdaShape, clambdaShapeAllowExtra, clambdaShapeFormalCount, clambdaShapeFormalsType)
 import Nix.Eval.CList (CList (..), clistFromThunks)
@@ -1357,16 +1357,7 @@ testBytecodeCorrupt = do
         cbcEmit OpStr 0 1 partsOff 0 0 >>= assertCorruptBytecode "string part tag",
       runTestM "an unknown path part tag is a corrupt-bytecode error" $ do
         partsOff <- dataWords unknownTag [0]
-        cbcEmit OpPathStr 0 1 partsOff 0 0 >>= assertCorruptBytecode "path part tag",
-      -- The compiler writes an escape for any path tree holding one, and
-      -- its bytes are literal text there, as in a string.
-      runTestM "an escape in a path is literal text" $ do
-        literal <- cbcEmitString "/a"
-        escape <- cbcEmitString "b"
-        partsOff <- dataWords strpartLit [literal, strpartEsc, escape]
-        path <- cbcEmit OpPathStr 0 2 partsOff 0 0
-        outcome <- evaluate (runPureEval (evalBytecode emptyEnv path))
-        pure (assertEqual "path" (Right (VPath "/ab")) outcome),
+        cbcEmit OpPathStr 0 1 partsOff 0 0 >>= assertCorruptBytecode "string part tag",
       -- A let of one slot, which no binding fills, with one share.
       runTestM "a share naming a slot past its frame is a corrupt-bytecode error" $ do
         let sharing slot target = do
@@ -1812,7 +1803,7 @@ testBytecodeCompile = do
         op <- cbcOpcode idx
         uri <- cbcArg1 idx >>= cbcStringText
         pure
-          ( if op == OpLitUri && uri == "https://example.com"
+          ( if op == OpLitStr && uri == "https://example.com"
               then Pass
               else Fail "uri mismatch"
           ),
@@ -2000,13 +1991,42 @@ testBytecodeCompile = do
               then Pass
               else Fail "withvar mismatch"
           ),
-      runTestM "compile EIndStr" $ do
-        idx <- compileExpr (EIndStr [StrLit "indented"])
-        op <- cbcOpcode idx
-        count <- cbcShortArg idx
-        pure
-          ( if op == OpIndStr && count == 1
-              then Pass
-              else Fail "indstr mismatch"
-          )
+      -- A string compiles to what upstream's parser builds of it
+      -- (parser.y and stripIndentation in parser-state.hh at 2.36.0): one
+      -- string is a value ready made, and a concatenation the pieces
+      -- left once an indented string is stripped.
+      compiledString "a string with nothing to evaluate is one string" (EStr [StrLit "a"]) "a",
+      compiledString "an indented string with nothing to evaluate is one string" (EIndStr [StrLit "  a\n  b\n"]) "a\nb\n",
+      compiledString "an indented string of one plain interpolation is that string" (EIndStr [StrInterp (EStr [StrLit "a"])]) "a",
+      compiledString "an empty string is one string" (EStr []) "",
+      compiledString "an indented string left empty is one string" (EIndStr [StrLit "  "]) "",
+      compiledPieces "the pieces of an indented string are not joined" OpStr (EIndStr [StrLit "a", StrEsc "$", StrLit "b"]) [Left "a", Left "$", Left "b"],
+      compiledPieces "a piece stripped to nothing is dropped" OpStr (EIndStr [StrLit "  ", StrInterp (ELit (NixInt 1)), StrLit "\n"]) [Right OpLitInt, Left "\n"],
+      compiledPieces "an indented string of one interpolation is a concatenation" OpStr (EIndStr [StrInterp (ELit (NixInt 1))]) [Right OpLitInt],
+      compiledPieces "a run of text between interpolations is one piece" OpStr (EStr [StrLit "a", StrLit "b", StrInterp (ELit (NixInt 1)), StrLit "c"]) [Left "ab", Right OpLitInt, Left "c"],
+      compiledPieces "an empty run between interpolations is no piece" OpStr (EStr [StrInterp (ELit (NixInt 1)), StrLit "", StrInterp (ELit (NixInt 2))]) [Right OpLitInt, Right OpLitInt],
+      -- A path's pieces follow its head, a run of text one piece
+      -- whatever parts the tree holds it in.
+      compiledPieces "a path's head is its first piece" OpPathStr (EPathStr "/a" [StrLit "/", StrInterp (ELit (NixInt 1))]) [Left "/a", Left "/", Right OpLitInt],
+      compiledPieces "an escape in a path's tree is text of its run" OpPathStr (EPathStr "/a" [StrLit "/b", StrEsc "c", StrInterp (ELit (NixInt 1)), StrEsc "d"]) [Left "/a", Left "/bc", Right OpLitInt, Left "d"]
     ]
+  where
+    -- The bytes of the one string an expression compiles to.
+    compiledString label expr expected = runTestM label $ do
+      idx <- compileExpr expr
+      op <- cbcOpcode idx
+      bytes <- cbcArg1 idx >>= cbcStringBytes
+      pure (assertEqual label (OpLitStr, expected) (op, bytes))
+    -- The pieces an expression compiles to under the opcode given: a
+    -- literal one's bytes, and the opcode of an interpolated one's
+    -- expression.
+    compiledPieces label opcode expr expected = runTestM label $ do
+      idx <- compileExpr expr
+      op <- cbcOpcode idx
+      (count, dataOff) <- cbcCountedPayload idx =<< cbcArg1 idx
+      pieces <- traverse piece (take count (iterate (+ 2) dataOff))
+      pure (assertEqual label (opcode, expected) (op, pieces))
+    piece off = do
+      tag <- cbcData off
+      val <- cbcData (off + 1)
+      if tag == strpartLit then Left <$> cbcStringBytes val else Right <$> cbcOpcode val

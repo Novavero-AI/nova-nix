@@ -217,9 +217,9 @@ data Expr
     -- after it.  Evaluates to a path: the pieces concatenate with
     -- no separator, each interpolation coerced as a path segment (a path
     -- contributes its text without a store copy; a string carrying
-    -- store-path context is refused), and the whole is canonicalized -
-    -- the same semantics as the @+@ chain @head + s1 + s2@, which
-    -- upstream desugars it to.
+    -- store-path context is refused), and the whole is canonicalized.
+    -- Upstream's parser makes one @ExprConcatStrings@ of the head and
+    -- the pieces (parser.y).
     EPathStr !Text ![StringPart]
   | -- | Variable reference.
     EVar !Text

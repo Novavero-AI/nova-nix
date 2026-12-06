@@ -58,6 +58,7 @@ library
     Nix.Expr
     Nix.Expr.ClosureTrim
     Nix.Expr.IndentedString
+    Nix.Expr.ParsedString
     Nix.Expr.Print
     Nix.Expr.Resolve
     Nix.Expr.Types

@@ -144,7 +144,6 @@ where
 import Control.Monad (forM_, void, zipWithM_)
 import Data.Bits (bit, complement, shiftL, testBit, (.&.), (.|.))
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -163,7 +162,7 @@ import Nix.Derivation (Derivation)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinAtIndex, builtinIndex, builtinName)
 import Nix.Eval.CAttrSet (CAttrSet, CAttrSetStep (..), FlatCAttrSet, cattrsetEmpty, cattrsetFind, cattrsetFreeze, cattrsetFromNames, cattrsetIndex, cattrsetInsert, cattrsetLookup, cattrsetMember, cattrsetNew, cattrsetRemoveKeys, cattrsetSetValue, cattrsetSize, cattrsetWalk, cattrsetWalkNext, flatCAttrSet)
-import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcCountedPayload, cbcData, cbcOpcode, cbcShortArg, cbcString, cbcStringBytes, strpartLit, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitUri, pattern OpResolvedVar, pattern OpStr, pattern OpVar)
+import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcCountedPayload, cbcOpcode, cbcShortArg, cbcString, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpResolvedVar, pattern OpVar)
 import Nix.Eval.CCtxStr (CCtxStrPtr, cctxstrCtxCount, cctxstrElemHash, cctxstrElemName, cctxstrElemOutput, cctxstrElemTag, cctxstrNew, cctxstrSetAllOutputs, cctxstrSetDrvOutput, cctxstrSetPlain, cctxstrText, pattern SceAllOutputs, pattern SceDrvOutput, pattern ScePlain)
 import Nix.Eval.CData (CData, MonadCData (..), cdataIO, runCDataPure)
 import Nix.Eval.CEnv (NnEnv, cenvEmpty, cenvLookupResolved, cenvNameTable, cenvNew, cenvNewScoped, cenvParent, cenvPushWith, cenvResolveWith, cenvSlotCount, cenvSlots, cenvWithCount, cenvWithOwner, cenvWithScopes)
@@ -1032,11 +1031,7 @@ maybeThunkBc ownSlots env bcIdx =
       flag <- cbcShortArg bcIdx
       pure (Thunk (cthunkBool (flag /= 0)))
     OpLitNull -> pure (Thunk cthunkNull)
-    OpLitUri -> Thunk <$> (cbcArg1 bcIdx >>= cbcString >>= cthunkNewComputedStr)
-    OpStr ->
-      literalStr bcIdx >>= \case
-        Just str -> Thunk <$> cthunkNewComputedStr str
-        Nothing -> mkThunkBc env bcIdx
+    OpLitStr -> Thunk <$> (cbcArg1 bcIdx >>= cbcString >>= cthunkNewComputedStr)
     OpLitPath ->
       constantPathValue bcIdx >>= \case
         Just resolved -> Thunk <$> cthunkNewComputedPath resolved
@@ -1089,48 +1084,6 @@ emptyBcList :: (MonadCData m) => Word32 -> m Bool
 emptyBcList bcIdx = do
   (count, _) <- cbcCountedPayload bcIdx =<< cbcArg1 bcIdx
   pure (count == 0)
-
--- | The string a string expression makes when every part of it is
--- literal, or 'Nothing' when one is an interpolation and producing the
--- value is work.  A string with no interpolation is one literal part,
--- since the lexer joins a run of characters and escapes into one chunk,
--- and its value is that part's own string in the code, which the cell
--- points at rather than a copy, as upstream's @ExprString@ hands out the
--- value it holds (@ExprString::maybeThunk@ in eval.cc).
---
--- Upstream draws this line in the parser: a fully literal string folds into
--- an @ExprString@ carrying a ready-made value, and only a string with
--- interpolation survives as @ExprConcatStrings@.  The split is made here
--- instead by reading the parts back, because this compiler emits one opcode
--- for both shapes.
---
--- Deliberately not extended to @OpIndStr@, whose common indentation is
--- stripped during evaluation rather than in the parser, so its value is not
--- yet a constant at this point.  Upstream can treat one as a constant
--- because its parser has already done that stripping.
-literalStr :: (MonadCData m) => Word32 -> m (Maybe CStrPtr)
-literalStr bcIdx = do
-  (count, dataOff) <- cbcCountedPayload bcIdx =<< cbcArg1 bcIdx
-  partsLiteral count dataOff >>= \case
-    False -> pure Nothing
-    True
-      | count == 1 -> Just <$> (cbcData (dataOff + 1) >>= cbcString)
-      | otherwise -> Just <$> (partsBytes count dataOff >>= cstrNew . BS.concat)
-  where
-    -- Whether each of the parts, the count given from a data offset on,
-    -- is a literal, read before any part is collected.  Each helper takes
-    -- the offset as a strict argument rather than closing over it, so the
-    -- offset is never boxed for a string that is not all literal.
-    partsLiteral 0 !_ = pure True
-    partsLiteral n !off =
-      cbcData off >>= \case
-        tag
-          | tag == strpartLit -> partsLiteral (n - 1 :: Int) (off + 2)
-          | otherwise -> pure False
-    -- The bytes of each literal part, the count given from a data offset
-    -- on.
-    partsBytes 0 !_ = pure []
-    partsBytes n !off = (:) <$> (cbcData (off + 1) >>= cbcStringBytes) <*> partsBytes (n - 1 :: Int) (off + 2)
 
 -- | Wrap an already-computed value as a thunk.
 -- Ints, floats and a builtin with no argument taken are inline in a new
@@ -1492,13 +1445,15 @@ class (MonadCData m) => MonadEval m where
   -- failed before it rethrows, or to go on without it.
   handleEvalFailure :: (m a -> m a) -> m a -> m a
 
-  -- | Run an application one call frame deeper, or refuse it with
-  -- upstream's "stack overflow; max-call-depth exceeded" when the frames
-  -- already active exceed the ceiling ('Nix.Eval.CallDepth.enterCallFrame'
-  -- is the rule).  An eval error, not a throw: upstream raises an
-  -- EvalError, which its tryEval does not catch.  The frame ends with the
-  -- action, on failure too, so an error unwinding through a tryEval
-  -- leaves the count that tryEval was entered at.
+  -- | Run an action one frame of call depth deeper, an application or a
+  -- step of a walk over a value ("Nix.Eval.CallDepth" lists what takes
+  -- one), or refuse it with upstream's "stack overflow; max-call-depth
+  -- exceeded" when the frames already active exceed the ceiling
+  -- ('Nix.Eval.CallDepth.enterCallFrame' is the rule).  An eval error,
+  -- not a throw: upstream raises an EvalError, which its tryEval does not
+  -- catch.  The frame ends with the action, on failure too, so an error
+  -- unwinding through a tryEval leaves the count that tryEval was entered
+  -- at.
   withCallFrame :: m a -> m a
 
   -- | Whether something is at the path, as @builtins.pathExists@ asks

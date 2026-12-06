@@ -1,18 +1,17 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | String coercion and the joining of a string's evaluated parts.
+-- | String coercion.
 --
--- Provides 'coerceToString' (string interpolation and @builtins.toString@),
--- 'concatChunks' (a double-quoted string's parts joined) and
--- 'stripIndentedChunks' (an indented string's parts joined, their common
--- indentation stripped, for the bytecode evaluator).  Force/apply are
--- passed in as parameters to break the import cycle with @Nix.Eval@.
+-- Provides 'coerceToString' (string interpolation and @builtins.toString@)
+-- and 'peelToStringOutPath', which it shares with the coercion to a path
+-- and the JSON writer.  Force/apply are passed in as parameters to break
+-- the import cycle with @Nix.Eval@.
 module Nix.Eval.StringInterp
-  ( StringChunk (..),
-    concatChunks,
-    stripIndentedChunks,
-    CoercePath,
+  ( CoercePath,
     coerceToString,
+    ToStringResult (..),
+    PeelRoute (..),
+    peelToStringOutPath,
     joinCoercedList,
     formatNixFloat,
   )
@@ -27,14 +26,15 @@ import qualified Data.Text.Encoding as TE
 import Nix.Eval.CList (clistLen, clistThunks)
 import Nix.Eval.Print (PrintOptions (..), printValue)
 import Nix.Eval.Types (MonadEval (..), NixValue (..), StringContext, Thunk (..), attrSetLookup, emptyContext, typeName)
-import Nix.Expr.IndentedString (Piece (..), stripIndentation)
 import Numeric (showFFloat)
 
 -- | Force a thunk to a value.
 type Force m = Thunk -> m NixValue
 
--- | Apply a function value to an argument value.
-type Apply m = NixValue -> NixValue -> m NixValue
+-- | Apply the function a cell holds to an argument value, in a call
+-- frame that opens before the function is forced, as upstream's
+-- @callFunction@ forces the function it is given.
+type Apply m = Thunk -> NixValue -> m NixValue
 
 -- | What the caller does with a coerced path: the verbatim text for
 -- non-copying coercions (@builtins.toString@), the source store path
@@ -46,48 +46,6 @@ type Apply m = NixValue -> NixValue -> m NixValue
 -- path written directly would.
 type CoercePath m = Text -> m (ByteString, StringContext)
 
--- | One evaluated part of a string, with the three-way distinction
--- upstream's @stripIndentation@ sees: a literal is measured by the
--- indentation scan and stripped; an escape (@'''@, @''\n@, ...) is
--- stripped but never measured, since upstream's lexer emits it without
--- the hasIndentation mark; an interpolated value is opaque to both and
--- carries the context it was coerced with.
-data StringChunk
-  = ChunkLit !ByteString
-  | ChunkEsc !ByteString
-  | ChunkInterp !ByteString !StringContext
-  deriving (Eq, Show)
-
--- | The bytes a chunk contributes, whatever its kind.
-chunkBytes :: StringChunk -> ByteString
-chunkBytes (ChunkLit t) = t
-chunkBytes (ChunkEsc t) = t
-chunkBytes (ChunkInterp t _) = t
-
--- | The combined context of the interpolated chunks.
-chunksContext :: [StringChunk] -> StringContext
-chunksContext chunks = mconcat [c | ChunkInterp _ c <- chunks]
-
--- | Join evaluated chunks as a double-quoted string does: bytes in order,
--- nothing stripped.
-concatChunks :: [StringChunk] -> (ByteString, StringContext)
-concatChunks chunks = (BS.concat (map chunkBytes chunks), chunksContext chunks)
-
--- | Strip the common indentation from the evaluated parts of an indented
--- string, as upstream's parser strips it from the string as written
--- ('stripIndentation'): a literal is a piece its lexer marks as indented,
--- an escape one it does not, and an interpolated value is opaque.
-stripIndentedChunks :: [StringChunk] -> (ByteString, StringContext)
-stripIndentedChunks chunks =
-  (BS.concat (map pieceBytes (stripIndentation (map piece chunks))), chunksContext chunks)
-  where
-    piece (ChunkLit t) = Indented t
-    piece (ChunkEsc t) = Unindented t
-    piece (ChunkInterp t _) = Spliced t
-    pieceBytes (Indented t) = t
-    pieceBytes (Unindented t) = t
-    pieceBytes (Spliced t) = t
-
 -- | Coerce a Nix value to a (byte) string.
 --
 -- The @coerceMore@ flag mirrors C++ Nix's @coerceToString@ argument: when
@@ -97,41 +55,105 @@ stripIndentedChunks chunks =
 -- Strings, paths, and attribute sets with @__toString@/@outPath@ coerce in
 -- both modes, a list in the permissive one ('joinCoercedList'), and a
 -- function never.
-coerceToString :: (MonadEval m) => Bool -> Force m -> Apply m -> CoercePath m -> NixValue -> m (ByteString, StringContext)
-coerceToString _ _ _ _ (VStr s ctx) = pure (s, ctx)
-coerceToString _ _ _ coercePathFn (VPath p) = coercePathFn p
-coerceToString True _ _ _ (VInt n) = pure (BC.pack (show n), emptyContext)
-coerceToString True _ _ _ (VFloat n) = pure (TE.encodeUtf8 (formatNixFloatFixed n), emptyContext)
-coerceToString True _ _ _ VNull = pure ("", emptyContext)
-coerceToString True _ _ _ (VBool True) = pure ("1", emptyContext)
-coerceToString True _ _ _ (VBool False) = pure ("", emptyContext)
-coerceToString True forceFn applyFn coercePathFn (VList cl) = do
+--
+-- The value comes as the action that gives it forced, which runs inside
+-- the call frame the coercion takes: upstream's @coerceToString@ adds a
+-- level of call depth and then forces its @Value@ (eval.cc at 2.36.0).
+-- So a value the coercion is the first to force is evaluated a frame
+-- below the caller, each element of a list a frame below the list, and a
+-- value that holds itself runs out of frames.  A caller that has the
+-- value already, as an interpolation has evaluated its part, gives it
+-- with 'pure'.
+coerceToString :: (MonadEval m) => Bool -> Force m -> Apply m -> CoercePath m -> m NixValue -> m (ByteString, StringContext)
+coerceToString coerceMore forceFn applyFn coercePathFn forced =
+  withCallFrame (forced >>= coerceForced coerceMore forceFn applyFn coercePathFn)
+
+-- | 'coerceToString' inside the frame it has taken, of the value it has
+-- forced.
+coerceForced :: (MonadEval m) => Bool -> Force m -> Apply m -> CoercePath m -> NixValue -> m (ByteString, StringContext)
+coerceForced _ _ _ _ (VStr s ctx) = pure (s, ctx)
+coerceForced _ _ _ coercePathFn (VPath p) = coercePathFn p
+coerceForced True _ _ _ (VInt n) = pure (BC.pack (show n), emptyContext)
+coerceForced True _ _ _ (VFloat n) = pure (TE.encodeUtf8 (formatNixFloatFixed n), emptyContext)
+coerceForced True _ _ _ VNull = pure ("", emptyContext)
+coerceForced True _ _ _ (VBool True) = pure ("1", emptyContext)
+coerceForced True _ _ _ (VBool False) = pure ("", emptyContext)
+coerceForced True forceFn applyFn coercePathFn (VList cl) = do
   parts <- clistThunks cl >>= mapM element
   pure (joinCoercedList [(bytes, isEmptyList) | (bytes, _, isEmptyList) <- parts], mconcat [ctx | (_, ctx, _) <- parts])
   where
-    element thunk = do
+    element thunk = withCallFrame $ do
       val <- forceFn (Thunk thunk)
-      (bytes, ctx) <- coerceToString True forceFn applyFn coercePathFn val
+      (bytes, ctx) <- coerceForced True forceFn applyFn coercePathFn val
       isEmptyList <- emptyList val
       pure (bytes, ctx, isEmptyList)
     emptyList (VList inner) = (== 0) <$> clistLen inner
     emptyList _ = pure False
--- Attribute sets: try __toString first, then outPath (both modes).
--- The recursion carries the caller's path coercion, so a path-valued
--- @outPath@ lands on the caller's path case, not a fixed one.
-coerceToString coerceMore forceFn applyFn coercePathFn (VAttrs attrs) =
-  attrSetLookup "__toString" attrs >>= \case
-    Just toStrThunk -> do
-      toStrFn <- forceFn toStrThunk
-      result <- applyFn toStrFn (VAttrs attrs)
-      coerceToString coerceMore forceFn applyFn coercePathFn result
-    Nothing ->
-      attrSetLookup "outPath" attrs >>= \case
-        Just outPathThunk -> do
-          outPathVal <- forceFn outPathThunk
-          coerceToString coerceMore forceFn applyFn coercePathFn outPathVal
-        Nothing -> uncoercible (VAttrs attrs)
-coerceToString _ _ _ _ other = uncoercible other
+-- A set is peeled ('peelToStringOutPath'), and what is left is coerced as
+-- a value of its own, a frame below the last one peeled.  The coercion
+-- carries the caller's path case, so a path-valued @outPath@ lands on
+-- it, not on a fixed one.  A set left over has neither attribute.
+coerceForced coerceMore forceFn applyFn coercePathFn value@(VAttrs _) =
+  peelToStringOutPath AnyResult forceFn applyFn value $ \_ -> \case
+    peeled@(VAttrs _) -> uncoercible peeled
+    peeled -> coerceToString coerceMore forceFn applyFn coercePathFn (pure peeled)
+coerceForced _ _ _ _ other = uncoercible other
+
+-- | What the @__toString@ of a set being peeled may give
+-- ('peelToStringOutPath'): upstream's @checkToStringReturn@.
+data ToStringResult
+  = -- | Whatever it gives is handed on, as the coercions to a string and
+    -- to a path take it.
+    AnyResult
+  | -- | What it gives must peel down to a string or a path, as the JSON
+    -- writer requires.
+    StringResult
+  deriving (Eq, Show)
+
+-- | Whether peeling a value called a @__toString@ at any level
+-- ('peelToStringOutPath'): upstream's @cameThroughToString@.
+data PeelRoute
+  = WithoutToString
+  | ThroughToString
+  deriving (Eq, Show)
+
+-- | Upstream's @peelToStringOutPath@ (eval-inline.hh at 2.36.0), which its
+-- coercions to a string and to a path and its JSON writer share: a set
+-- with @__toString@ is replaced by what that function gives of it, one
+-- with @outPath@ by that attribute, forced, and so on until neither is
+-- there, and the continuation takes what is left with the route to it.
+-- Each replacement is looked at a level of call depth below the one
+-- before, and the continuation runs below the last, so a set that is its
+-- own @outPath@, or whose @__toString@ gives it back, runs out of frames.
+-- The @__toString@ call is a call like any other, its frame ended before
+-- the result is looked at.  Under 'StringResult' a route through
+-- @__toString@ must end in a string or a path.
+peelToStringOutPath :: (MonadEval m) => ToStringResult -> Force m -> Apply m -> NixValue -> (PeelRoute -> NixValue -> m a) -> m a
+peelToStringOutPath result forceFn applyFn start done = peel WithoutToString start
+  where
+    peel route value = case value of
+      VAttrs attrs ->
+        attrSetLookup "__toString" attrs >>= \case
+          Just toStringThunk -> do
+            given <- applyFn toStringThunk value
+            withCallFrame (peel ThroughToString given)
+          Nothing ->
+            attrSetLookup "outPath" attrs >>= \case
+              Just outPathThunk -> do
+                outPath <- forceFn outPathThunk
+                withCallFrame (peel route outPath)
+              Nothing
+                | mustBeString route -> notAString "must" value
+                | otherwise -> done route value
+      VStr {} -> done route value
+      VPath {} -> done route value
+      _
+        | mustBeString route -> notAString "should" value
+        | otherwise -> done route value
+    mustBeString route = result == StringResult && route == ThroughToString
+    notAString verb value = do
+      shown <- printValue PrintForError value
+      throwEvalError ("`__toString` " <> verb <> " return a string, but got " <> typeName value <> ": " <> shown)
 
 -- | The coerced elements of a list joined as upstream's @coerceToString@
 -- joins them (eval.cc at 2.24.9): a space after each but the last, except
