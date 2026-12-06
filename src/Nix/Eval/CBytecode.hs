@@ -53,10 +53,9 @@ module Nix.Eval.CBytecode
     pattern OpLitFloat,
     pattern OpLitBool,
     pattern OpLitNull,
-    pattern OpLitUri,
+    pattern OpLitStr,
     pattern OpLitPath,
     pattern OpStr,
-    pattern OpIndStr,
     pattern OpVar,
     pattern OpWithVar,
     pattern OpResolvedVar,
@@ -114,7 +113,6 @@ module Nix.Eval.CBytecode
     -- * String part tags
     strpartLit,
     strpartInterp,
-    strpartEsc,
 
     -- * Binding type tags
     bindNamed,
@@ -344,15 +342,20 @@ pattern OpLitFloat = 1
 pattern OpLitBool = 2
 pattern OpLitNull = 3
 
--- | Literal URI and path opcodes.
-pattern OpLitUri, OpLitPath :: Word8
-pattern OpLitUri = 4
+-- | Literal string and path opcodes.  'OpLitStr' is a string that is one
+-- value, upstream's @ExprString@: a string upstream's parser makes one
+-- value of ("Nix.Expr.ParsedString") or a URI, its bytes a string of the
+-- code's at the first argument.
+pattern OpLitStr, OpLitPath :: Word8
+pattern OpLitStr = 4
 pattern OpLitPath = 5
 
--- | String opcodes: an ordinary @"..."@ string and an indented @\'\'...''@ string.
-pattern OpStr, OpIndStr :: Word8
+-- | The concatenation opcode, upstream's @ExprConcatStrings@ made of a
+-- string: the pieces of a double-quoted or an indented string that is not
+-- one value ("Nix.Expr.ParsedString"), in a counted payload at its first
+-- argument.
+pattern OpStr :: Word8
 pattern OpStr = 6
-pattern OpIndStr = 7
 
 -- | Variable-reference opcodes: a lexical variable, a @with@-scope lookup, and a
 -- resolved (de Bruijn) variable.
@@ -466,13 +469,11 @@ formalNoDefault = 0
 formalDefault = 1
 formalSharedDefault = 2
 
--- | String-part kinds: a literal chunk, an interpolated @${...}@
--- expression, or an indented-string escape (literal text the indentation
--- scan must not measure).
-strpartLit, strpartInterp, strpartEsc :: Word32
+-- | String-part kinds: a literal chunk or an interpolated @${...}@
+-- expression.
+strpartLit, strpartInterp :: Word32
 strpartLit = 0
 strpartInterp = 1
-strpartEsc = 2
 
 -- | Attribute-binding kinds: a @name = value@ binding, one name of an
 -- @inherit@, or an @inherit (from) ...@.

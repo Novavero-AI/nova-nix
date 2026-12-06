@@ -58,6 +58,7 @@ module Nix.Eval.Compile
 where
 
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -105,7 +106,6 @@ import Nix.Eval.CBytecode
     formalSet,
     formalSharedDefault,
     spilledCountSentinel,
-    strpartEsc,
     strpartInterp,
     strpartLit,
     unaryNegate,
@@ -116,7 +116,6 @@ import Nix.Eval.CBytecode
     pattern OpBinary,
     pattern OpHasAttr,
     pattern OpIf,
-    pattern OpIndStr,
     pattern OpLambda,
     pattern OpLet,
     pattern OpList,
@@ -125,7 +124,7 @@ import Nix.Eval.CBytecode
     pattern OpLitInt,
     pattern OpLitNull,
     pattern OpLitPath,
-    pattern OpLitUri,
+    pattern OpLitStr,
     pattern OpPathStr,
     pattern OpPos,
     pattern OpResolvedVar,
@@ -140,6 +139,7 @@ import Nix.Eval.CData (MonadCData)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..), LambdaName (..), lambdaNameFromSymbol, lambdaNameSymbol)
 import Nix.Eval.SourcePos (PosIdx (..), PosRecorder, newPosRecorder, recordPos)
 import Nix.Eval.Symbol (Symbol (..), symbolIntern)
+import Nix.Expr.ParsedString (ParsedString (..), indentedString, quotedString, textRuns)
 import Nix.Expr.Types
   ( AttrKey (..),
     BinaryOp (..),
@@ -151,7 +151,6 @@ import Nix.Expr.Types
     InheritedName (..),
     NixAtom (..),
     SrcPos,
-    StringPart (..),
     UnaryOp (..),
     bindsOverrides,
   )
@@ -179,9 +178,9 @@ compileWith recorder = go
   where
     go :: Expr -> IO Word32
     go (ELit atom) = compileLit atom
-    go (EStr parts) = compileStringParts OpStr parts
-    go (EIndStr parts) = compileStringParts OpIndStr parts
-    go (EPathStr headPiece parts) = compileStringParts OpPathStr (StrLit (TE.encodeUtf8 headPiece) : parts)
+    go (EStr parts) = compileString (quotedString parts)
+    go (EIndStr parts) = compileString (indentedString parts)
+    go (EPathStr headPiece parts) = compilePieces OpPathStr (Left (TE.encodeUtf8 headPiece) : textRuns parts)
     go (EVar name) = compileSymbolOp OpVar name
     go (EWithVar name) = compileSymbolOp OpWithVar name
     go (EResolvedVar level idx) =
@@ -239,7 +238,7 @@ compileWith recorder = go
       cbcEmit OpLitBool 0 (if b then 1 else 0) 0 0 0
     compileLit NixNull =
       cbcEmit OpLitNull 0 0 0 0 0
-    compileLit (NixUri u) = compileTextOp OpLitUri u
+    compileLit (NixUri u) = compileTextOp OpLitStr u
     compileLit (NixPath p) = compileTextOp OpLitPath p
 
     -- \| Emit an instruction whose only operand is an interned symbol.
@@ -268,26 +267,32 @@ compileWith recorder = go
       cbcEmit OpApp 0 0 funcIdx argIdx 0
 
     -- -----------------------------------------------------------------
-    -- Strings (EStr / EIndStr)
+    -- Strings (EStr / EIndStr / EPathStr)
     -- -----------------------------------------------------------------
 
-    compileStringParts :: Word8 -> [StringPart] -> IO Word32
-    compileStringParts op parts = do
-      compiled <- mapM compileOnePart parts
-      (partCount, dataOff) <- emitCounted "string with parts" (length parts) (pairWords compiled)
-      cbcEmit op 0 partCount dataOff 0 0
+    -- \| A string compiles to what upstream's parser builds of it
+    -- ("Nix.Expr.ParsedString"): one string is an 'OpLitStr', a value
+    -- ready made, and a concatenation an 'OpStr' of its pieces.
+    compileString :: ParsedString -> IO Word32
+    compileString (PlainString bytes) = do
+      index <- cbcEmitString bytes
+      cbcEmit OpLitStr 0 0 index 0 0
+    compileString (ConcatenatedString pieces) = compilePieces OpStr pieces
 
-    -- \| A literal part's bytes are a string of the code's, which a value
-    -- the part makes alone points at, as upstream's @ExprString@ holds
-    -- the value its bytes make (nixexpr.hh).
-    compileOnePart :: StringPart -> IO (Word32, Word32)
-    compileOnePart (StrLit bytes) = do
+    compilePieces :: Word8 -> [Either BS.ByteString Expr] -> IO Word32
+    compilePieces op pieces = do
+      compiled <- mapM compilePiece pieces
+      (pieceCount, dataOff) <- emitCounted "string with parts" (length pieces) (pairWords compiled)
+      cbcEmit op 0 pieceCount dataOff 0 0
+
+    -- \| A literal piece's bytes are a string of the code's, as the
+    -- @ExprString@ upstream's parser makes of a piece holds them
+    -- (parser.y).
+    compilePiece :: Either BS.ByteString Expr -> IO (Word32, Word32)
+    compilePiece (Left bytes) = do
       index <- cbcEmitString bytes
       pure (strpartLit, index)
-    compileOnePart (StrEsc bytes) = do
-      index <- cbcEmitString bytes
-      pure (strpartEsc, index)
-    compileOnePart (StrInterp expr) = do
+    compilePiece (Right expr) = do
       idx <- go expr
       pure (strpartInterp, idx)
 

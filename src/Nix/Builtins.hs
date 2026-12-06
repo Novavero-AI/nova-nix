@@ -190,17 +190,16 @@ targetNixVersion = "2.24.9"
 -- @functionArgs@ shows, and the name the @\@@ binds, which @toXML@ shows
 -- too; @outputs@ forced by @map@, then @head@, then @listToAttrs@ over every
 -- name, which decides the error a malformed list raises; and the arguments'
--- own values in the result, which @==@ shows for a function: upstream's
--- forces both sides, then takes one value as equal to itself (@eqValues@,
--- eval.cc at 2.24.9).  nova-nix's @==@ takes a shared thunk as equal
--- without forcing it, which shows more of the sharing, so the wrapper also
--- shares what upstream's does: an output's set is one value in @all@,
--- under its name and as the result, and each output has a @drvPath@ of
--- its own.  The attributes it defines are at this text's lines, which
--- differ from upstream's.  Its identifiers are upstream's (@strict@,
--- @commonAttrs@, @outputsList@ and @x@), which the evaluator interns as
--- it starts ("Nix.Eval.StartupSymbols"), so compiling it interns no name,
--- wherever in an evaluation it compiles.
+-- own values in the result, which @==@ shows for a function: it forces
+-- both sides, then takes one value as equal to itself (@eqValues@,
+-- eval.cc at 2.36.0).  So the wrapper shares what upstream's does: an
+-- output's set is one value in @all@, under its name and as the result,
+-- and each output has a @drvPath@ of its own.  The attributes it defines
+-- are at this text's lines, which differ from upstream's.  Its
+-- identifiers are upstream's (@strict@, @commonAttrs@, @outputsList@ and
+-- @x@), which the evaluator interns as it starts
+-- ("Nix.Eval.StartupSymbols"), so compiling it interns no name, wherever
+-- in an evaluation it compiles.
 derivationWrapperSource :: ByteString
 derivationWrapperSource =
   BC.unlines

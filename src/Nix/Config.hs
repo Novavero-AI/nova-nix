@@ -231,7 +231,8 @@ data NixConfig = NixConfig
     -- machine's ("Nix.Builder.Cores"), which only IO can find, so unset
     -- is 'Nothing' rather than a number.
     ncCores :: !(Maybe Word32),
-    -- | Upstream's @max-call-depth@: how many function calls may be
+    -- | Upstream's @max-call-depth@: how many frames of call depth, calls
+    -- and the steps of a walk over a value ("Nix.Eval.CallDepth"), may be
     -- active around a new one before evaluation refuses it.
     ncMaxCallDepth :: !Word32,
     -- | URI prefixes a fetch may reach under @restrict-eval@.

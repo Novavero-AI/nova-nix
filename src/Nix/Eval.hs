@@ -141,21 +141,22 @@ import Nix.DrvName (drvNameDash)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinName)
 import qualified Nix.Eval.Builtin as Builtin
-import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsPlain, attrsRec, attrsRecOverrides, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcFlags, cbcOpcode, cbcShortArg, cbcString, cbcStringBytes, strpartEsc, strpartInterp, strpartLit, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpIndStr, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitUri, pattern OpPathStr, pattern OpPos, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
+import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsPlain, attrsRec, attrsRecOverrides, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcFlags, cbcOpcode, cbcShortArg, cbcString, cbcStringBytes, strpartInterp, strpartLit, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpPos, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CData (MonadCData)
 import Nix.Eval.CList (CList, clistDrop, clistIndex)
 import Nix.Eval.CStr (cstrText)
+import Nix.Eval.CThunk (CThunkPtr)
 import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValue)
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
 import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
-import Nix.Eval.Operator (addToFloat, addToInteger, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, nixEqual, primAdd, primDiv, primMul, primSub)
+import Nix.Eval.Operator (addToFloat, addToInteger, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
 import Nix.Eval.RealiseContext (PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, printPos)
-import Nix.Eval.StringInterp (StringChunk (..), coerceToString, concatChunks, formatNixFloat, stripIndentedChunks)
+import Nix.Eval.StringInterp (CoercePath, PeelRoute (..), ToStringResult (..), coerceToString, formatNixFloat, peelToStringOutPath)
 import Nix.Eval.Symbol (Symbol (..), symbolIntern, symbolText, symbolsInterned)
 import Nix.Eval.Types
   ( AttrEntry (..),
@@ -336,14 +337,13 @@ evalBytecode env bcIdx =
     OpLitFloat -> VFloat . uncurry reassembleDouble <$> literalWords bcIdx
     OpLitBool -> VBool . (/= 0) <$> cbcShortArg bcIdx
     OpLitNull -> pure VNull
-    OpLitUri -> cbcArg1 bcIdx >>= cbcString >>= heldString
+    OpLitStr -> cbcArg1 bcIdx >>= cbcString >>= heldString
     OpLitPath -> do
       code <- cbcArg1 bcIdx >>= cbcString
       text <- cstrText code
       resolved <- resolvePathLiteral text
       pure (VPathHeld resolved (if resolved == text then HeldStr code else NotHeld))
     OpStr -> evalBcStr env bcIdx
-    OpIndStr -> evalBcIndStr env bcIdx
     OpPathStr -> evalBcPathStr env bcIdx
     OpVar -> cbcArg1 bcIdx >>= evalVar env . Symbol
     OpWithVar -> cbcArg1 bcIdx >>= evalWithVar env . Symbol
@@ -497,14 +497,16 @@ updateOperands bcIdx = do
     _ -> pure (bcIdx :| [])
 
 -- | @+@, as upstream's @ExprConcatStrings::eval@ runs it over two operands
--- (eval.cc at 2.24.9, the same in 2.33.2).  The left operand is evaluated
+-- (eval.cc at 2.24.9, the same in 2.36.0).  The left operand is evaluated
 -- and dealt with before the right is evaluated, and its type alone decides
 -- what @+@ means: an integer or float makes it arithmetic, a path makes the
 -- result a path, and anything else makes it string concatenation, each
 -- operand coerced strictly (no numbers, Booleans, null or lists), with
 -- upstream's message for a value that does not coerce.  So @{} + throw
 -- "b"@ fails on the set without evaluating the throw, and @true + 1@ is a
--- coercion failure, not a refused addition.
+-- coercion failure, not a refused addition.  A path on the left is
+-- coerced like any other left operand, in the coercion's level of call
+-- depth, before the right is evaluated.
 --
 -- Only a string on the left copies a path into the store, as upstream
 -- copies only when the first operand is a string: @"x" + ./src@ carries
@@ -518,20 +520,19 @@ evalAddition evalLeft evalRight =
   evalLeft >>= \case
     VInt a -> evalRight >>= addToInteger a
     VFloat a -> evalRight >>= addToFloat a
-    VPath base -> do
-      (appended, context) <- evalRight >>= coerceToString False force applyValue coercePathVerbatim
-      unless (contextIsEmpty context) $
-        throwEvalError "a string that refers to a store path cannot be appended to a path"
-      text <- decodedText "path concatenation" appended
-      pure (VPath (canonPathValue (base <> text)))
     left -> do
       let coercePath = case left of
             VStr {} -> coercePathToStore
             _ -> coercePathVerbatim
-          coerce = coerceToString False force applyValue coercePath
+          coerce = coerceToString False force applyCell coercePath . pure
       (leftStr, leftCtx) <- coerce left
       (rightStr, rightCtx) <- evalRight >>= coerce
-      pure (VStr (leftStr <> rightStr) (leftCtx <> rightCtx))
+      case left of
+        VPath _ -> do
+          unless (contextIsEmpty rightCtx) $
+            throwEvalError "a string that refers to a store path cannot be appended to a path"
+          VPath . canonPathValue <$> decodedText "path concatenation" (leftStr <> rightStr)
+        _ -> pure (VStr (leftStr <> rightStr) (leftCtx <> rightCtx))
 
 -- | Bytecode short-circuit &&.  An operand that is not a Boolean is refused
 -- as upstream's @evalBool@ refuses it (eval-inline.hh), under the line
@@ -574,40 +575,21 @@ evalShortCircuitImpl env leftIdx rightIdx = do
         _ -> addErrorTrace "in the right operand of '->'" (expectedFailure "a Boolean" rightVal)
     _ -> addErrorTrace "in the left operand of '->'" (expectedFailure "a Boolean" leftVal)
 
--- | Evaluate a string literal from bytecode data buffer.  A string with no
--- interpolation is one literal part, since the lexer joins a run of
--- characters and escapes into one chunk, and its value is that part's
--- string in the code, which a cell storing the value points at: upstream's
--- parser makes it an @ExprString@ holding the value (parser.y), where an
--- interpolated string is an @ExprConcatStrings@.
+-- | Evaluate a concatenation from the bytecode data buffer: a
+-- double-quoted or an indented string upstream's parser makes an
+-- @ExprConcatStrings@ of ("Nix.Expr.ParsedString"), where a string that
+-- is one value is an 'OpLitStr'.  Its pieces are coerced one after
+-- another ('evalBcPieces'), a path among them copied to the store.
 evalBcStr :: (MonadEval m) => Env -> Word32 -> m NixValue
 evalBcStr env bcIdx0 = do
   (count, dataOff) <- countedPayload1 bcIdx0
-  -- The first part's tag is read only when there is one: an empty string
-  -- owns no data word at its offset.
-  literal <- if count == 1 then (== strpartLit) <$> cbcData dataOff else pure False
-  if literal
-    then cbcData (dataOff + 1) >>= cbcString >>= heldString
-    else do
-      chunks <- evalBcStringParts env count dataOff
-      let (text, ctx) = concatChunks chunks
-      pure (VStr text ctx)
+  pieces <- evalBcPieces coercePathToStore env count dataOff
+  pure (VStr (BS.concat (map fst pieces)) (foldMap snd pieces))
 
 -- | An instruction's payload count and data offset, from the offset in
 -- its first argument ('cbcCountedPayload').
 countedPayload1 :: (MonadCData m) => Word32 -> m (Int, Word32)
 countedPayload1 bcIdx = cbcCountedPayload bcIdx =<< cbcArg1 bcIdx
-
--- | Evaluate an indented string literal from bytecode data buffer.  The
--- common indentation is stripped before concatenation, part by part as
--- upstream strips it, so an interpolated multi-line value cannot drag the
--- computed indent down.
-evalBcIndStr :: (MonadEval m) => Env -> Word32 -> m NixValue
-evalBcIndStr env bcIdx0 = do
-  (count, dataOff) <- countedPayload1 bcIdx0
-  chunks <- evalBcStringParts env count dataOff
-  let (text, ctx) = stripIndentedChunks chunks
-  pure (VStr text ctx)
 
 -- | Evaluate an interpolated path literal from the bytecode data
 -- buffer.  The pieces concatenate with no separator, each interpolated
@@ -619,61 +601,35 @@ evalBcIndStr env bcIdx0 = do
 evalBcPathStr :: (MonadEval m) => Env -> Word32 -> m NixValue
 evalBcPathStr env bcIdx0 = do
   (count, dataOff) <- countedPayload1 bcIdx0
-  parts <- evalBcPathParts env count dataOff
-  unless (all (contextIsEmpty . snd) parts) $
+  pieces <- evalBcPieces coercePathVerbatim env count dataOff
+  unless (all (contextIsEmpty . snd) pieces) $
     throwEvalError "a string that refers to a store path cannot be appended to a path"
-  text <- decodedText "path literal" (BS.concat (map fst parts))
+  text <- decodedText "path literal" (BS.concat (map fst pieces))
   VPath <$> resolvePathLiteral text
 
--- | The path-segment walk under 'evalBcPathStr': literal pieces pass
--- through; an interpolated value coerces with upstream's path-segment
--- rules - a context-free string passes, and a path contributes its text
--- WITHOUT a store copy (unlike string interpolation, which copies).  The
--- context comes back with each piece, because a string carrying it is
--- refused only once every piece has coerced: a path value has nowhere to
--- keep the context that holds a store reference alive, and upstream's
--- @ExprConcatStrings::eval@ checks for one after its loop, so a later
--- piece that fails to coerce is the error reported.  Observed from
--- nix-instantiate 2.33.2.
-evalBcPathParts :: (MonadEval m) => Env -> Int -> Word32 -> m [(BS.ByteString, StringContext)]
-evalBcPathParts _ 0 _ = pure []
-evalBcPathParts env n off = do
+-- | The pieces of a concatenation, the count given from a data offset
+-- on, each two words: a tag and, under 'strpartLit', the index of a
+-- string of the code's, or under 'Nix.Eval.CBytecode.strpartInterp' a
+-- bytecode index.  Upstream's @ExprConcatStrings::eval@ (eval.cc at
+-- 2.36.0) evaluates a piece and coerces it before it evaluates the next,
+-- a literal piece like any other, and a coercion takes a level of call
+-- depth.  So a concatenation that starts with text is refused at the
+-- ceiling before anything it interpolates is evaluated.
+--
+-- The context comes back with each piece, since a path refuses a piece
+-- carrying one only once every piece has coerced ('evalBcPathStr').
+evalBcPieces :: (MonadEval m) => CoercePath m -> Env -> Int -> Word32 -> m [(BS.ByteString, StringContext)]
+evalBcPieces _ _ 0 _ = pure []
+evalBcPieces coercePath env n off = do
   tag <- cbcData off
   val <- cbcData (off + 1)
-  part <- decodePart tag val
-  rest <- evalBcPathParts env (n - 1) (off + 2)
-  pure (part : rest)
+  piece <- decodePiece tag val
+  rest <- evalBcPieces coercePath env (n - 1) (off + 2)
+  pure (piece : rest)
   where
-    -- An escape's bytes are literal text in a path, as in a string; the
-    -- parser makes none in a path literal, but the compiler writes one for
-    -- any tree that holds one.
-    decodePart tag val
-      | tag == strpartLit || tag == strpartEsc = (,emptyContext) <$> cbcStringBytes val
-      | tag == strpartInterp = evalBytecode env val >>= coerceToString False force applyValue coercePathVerbatim
-      | otherwise = corruptBytecode "path part tag" tag
-
--- | Evaluate string parts from the bytecode data buffer.  Each part is two
--- words: (tag, value), the index of a string of the code's under
--- 'strpartLit' or 'strpartEsc' and a bytecode index under
--- 'Nix.Eval.CBytecode.strpartInterp'.  The kind survives into the chunk
--- because an indented string strips an escape and an interpolation
--- differently.
-evalBcStringParts :: (MonadEval m) => Env -> Int -> Word32 -> m [StringChunk]
-evalBcStringParts _ 0 _ = pure []
-evalBcStringParts env n off = do
-  tag <- cbcData off
-  val <- cbcData (off + 1)
-  chunk <- decodeChunk tag val
-  rest <- evalBcStringParts env (n - 1) (off + 2)
-  pure (chunk : rest)
-  where
-    decodeChunk tag val
-      | tag == strpartLit = ChunkLit <$> cbcStringBytes val
-      | tag == strpartEsc = ChunkEsc <$> cbcStringBytes val
-      | tag == strpartInterp = do
-          v <- evalBytecode env val
-          (txt, ctx) <- coerceToStringInterp v
-          pure (ChunkInterp txt ctx)
+    decodePiece tag val
+      | tag == strpartLit = cbcStringBytes val >>= withCallFrame . pure . (,emptyContext)
+      | tag == strpartInterp = evalBytecode env val >>= coerceToString False force applyCell coercePath . pure
       | otherwise = corruptBytecode "string part tag" tag
 
 -- | Evaluate a list from bytecode data buffer.
@@ -1578,11 +1534,11 @@ builtinDef builtin = shape builtin
       Builtin.Head -> forced1 builtinHead
       Builtin.Tail -> forced1 builtinTail
       -- String operations (arity 1)
-      Builtin.ToString -> forced1 (fmap (uncurry VStr) . coerceToStringPermissive)
-      Builtin.StringLength -> forced1 builtinStringLength
+      Builtin.ToString -> onUse1 (fmap (uncurry VStr) . coerceToStringPermissive . argValue)
+      Builtin.StringLength -> onUse1 builtinStringLength
       -- Control (arity 1)
-      Builtin.Throw -> forced1 builtinThrow
-      Builtin.Abort -> forced1 builtinAbort
+      Builtin.Throw -> onUse1 builtinThrow
+      Builtin.Abort -> onUse1 builtinAbort
       -- Attr set operations (arity 1)
       Builtin.AttrNames -> forced1 builtinAttrNames
       Builtin.AttrValues -> forced1 builtinAttrValues
@@ -1617,14 +1573,14 @@ builtinDef builtin = shape builtin
       Builtin.Seq -> forced2 builtinSeq
       Builtin.Trace -> onUse2 builtinTrace
       Builtin.Warn -> onUseSecond builtinWarn
-      Builtin.UnsafeDiscardStringContext -> forced1 builtinDiscardContext
-      Builtin.UnsafeDiscardOutputDependency -> forced1 builtinDiscardOutputDep
-      Builtin.AddDrvOutputDependencies -> forced1 builtinAddDrvOutputDeps
+      Builtin.UnsafeDiscardStringContext -> onUse1 builtinDiscardContext
+      Builtin.UnsafeDiscardOutputDependency -> onUse1 builtinDiscardOutputDep
+      Builtin.AddDrvOutputDependencies -> onUse1 builtinAddDrvOutputDeps
       -- String context introspection
       Builtin.HasContext -> forced1 builtinHasContext
       Builtin.GetContext -> forced1 builtinGetContext
       Builtin.AppendContext -> onUseSecond builtinAppendContext
-      Builtin.BaseNameOf -> forced1 builtinBaseNameOf
+      Builtin.BaseNameOf -> onUse1 builtinBaseNameOf
       Builtin.DirOf -> forced1 builtinDirOf
       Builtin.ConcatLists -> forced1 builtinConcatLists
       Builtin.LessThan -> forced2 builtinLessThan
@@ -1648,12 +1604,12 @@ builtinDef builtin = shape builtin
       Builtin.SplitVersion -> forced1 builtinSplitVersion
       Builtin.ParseDrvName -> forced1 builtinParseDrvName
       -- Serialization + hashing
-      Builtin.ToJSON -> forced1 builtinToJSON
+      Builtin.ToJSON -> onUse1 builtinToJSON
       Builtin.FromJSON -> forced1 builtinFromJSON
       Builtin.HashString -> onUseSecond builtinHashString
       -- Error handling + sequencing
       Builtin.TryEval -> onUse1 builtinTryEval
-      Builtin.DeepSeq -> onUseSecond builtinDeepSeq
+      Builtin.DeepSeq -> onUse2 builtinDeepSeq
       -- Graph traversal
       Builtin.GenericClosure -> forced1 builtinGenericClosure
       -- IO builtins (delegate to MonadEval methods)
@@ -1692,7 +1648,7 @@ builtinDef builtin = shape builtin
       -- Hash conversion
       Builtin.ConvertHash -> forced1 builtinConvertHash
       -- XML serialization
-      Builtin.ToXML -> forced1 builtinToXML
+      Builtin.ToXML -> onUse1 builtinToXML
       -- Source filtering + path import
       Builtin.Path -> forced1 builtinPath
       Builtin.FilterSource -> onUseFirst builtinFilterSource
@@ -1744,6 +1700,12 @@ applyBuiltin builtin taken takeArg = case bdArgs definition of
 -- user-supplied functions.
 applyValue :: (MonadEval m) => NixValue -> NixValue -> m NixValue
 applyValue fun arg = withCallFrame (applyForced fun arg)
+
+-- | Apply the function a cell holds to one argument, in a call frame
+-- that opens before the function is forced, as upstream's @callFunction@
+-- forces the function it is given: how a coercion calls a @__toString@.
+applyCell :: (MonadEval m) => Thunk -> NixValue -> m NixValue
+applyCell funThunk arg = withCallFrame (force funThunk >>= (`applyForced` arg))
 
 -- | 'applyValue' inside the caller's frame.
 applyForced :: (MonadEval m) => NixValue -> NixValue -> m NixValue
@@ -1877,8 +1839,8 @@ listElemAt cl idx =
 -- ---------------------------------------------------------------------------
 
 -- | Byte length, as upstream: stringLength of a 2-byte character is 2, not 1.
-builtinStringLength :: (MonadEval m) => NixValue -> m NixValue
-builtinStringLength value = VInt . fromIntegral . BS.length . fst <$> coerceToStringInterp value
+builtinStringLength :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinStringLength arg = VInt . fromIntegral . BS.length . fst <$> coerceToStringInterp (argValue arg)
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - control
@@ -1889,16 +1851,16 @@ builtinStringLength value = VInt . fromIntegral . BS.length . fst <$> coerceToSt
 -- or @outPath@, is a message too, and anything else fails to coerce.
 -- The error channel is Text and display-only (tryEval discards the
 -- message), so the messages decode lossily.
-builtinThrow :: (MonadEval m) => NixValue -> m NixValue
-builtinThrow val = do
-  (msg, _) <- coerceToStringInterp val
+builtinThrow :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinThrow arg = do
+  (msg, _) <- coerceToStringInterp (argValue arg)
   throwCatchableError (bytesToTextLossy msg)
 
 -- | Upstream's @prim_abort@ in primops.cc words the message it was
 -- given.
-builtinAbort :: (MonadEval m) => NixValue -> m NixValue
-builtinAbort val = do
-  (msg, _) <- coerceToStringInterp val
+builtinAbort :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinAbort arg = do
+  (msg, _) <- coerceToStringInterp (argValue arg)
   abortEvaluation ("evaluation aborted with the following error message: '" <> bytesToTextLossy msg <> "'")
 
 -- | @builtins.addErrorContext message value@: the value, forced, and when
@@ -1915,7 +1877,7 @@ builtinAddErrorContext :: (MonadEval m) => BuiltinArg -> BuiltinArg -> m NixValu
 builtinAddErrorContext message value = addEvaluatedTrace failedLine contextLine (argValue value)
   where
     contextLine = do
-      (bytes, _) <- argValue message >>= coerceToString False force applyValue coercePathVerbatim
+      (bytes, _) <- coerceToString False force applyCell coercePathVerbatim (argValue message)
       pure $! bytesToTextLossy bytes
     failedLine reason = "while evaluating the error message passed to builtins.addErrorContext, another error occurred: " <> reason
 
@@ -2291,25 +2253,22 @@ allThunk predFn (thunk : rest) = do
     other -> expectedFailure "a Boolean" other
 
 -- | @prim_elem@ forces the list, then compares the needle with each
--- element through @eqValues@, which forces the needle before the element
--- (primops.cc and eval.cc at 2.24.9), so an empty list never forces it.
+-- element through @eqValues@ (primops.cc and eval.cc at 2.36.0), which
+-- forces the needle before the element inside the frame it takes, so an
+-- empty list never forces the needle, and a needle that is an element's
+-- own cell is that element whatever it holds.
 builtinElem :: (MonadEval m) => BuiltinArg -> NixValue -> m NixValue
-builtinElem needleArg (VList cl) =
-  fmap VBool $
-    listThunks cl >>= \case
-      [] -> pure False
-      thunks -> do
-        needle <- argValue needleArg
-        elemCheck needle thunks
+builtinElem needleArg (VList cl) = do
+  thunks <- listThunks cl
+  needle <- argAsThunk needleArg
+  VBool <$> anyElement needle thunks
+  where
+    anyElement _ [] = pure False
+    anyElement needle (thunk : rest) = do
+      equal <- thunkPairEqual force (needle, thunk)
+      if equal then pure True else anyElement needle rest
 builtinElem _ other =
   expectedFailure "a list" other
-
-elemCheck :: (MonadEval m) => NixValue -> [Thunk] -> m Bool
-elemCheck _ [] = pure False
-elemCheck needle (thunk : rest) = do
-  val <- force thunk
-  eq <- nixEqual force needle val
-  if eq then pure True else elemCheck needle rest
 
 -- | The index is forced and checked before the list: @prim_elemAt@ forces
 -- it with @forceInt@ before its @elemAt@ forces the list (primops.cc at
@@ -2393,13 +2352,11 @@ builtinConcatStringsSep (VStr sep sepCtx) listArg =
       pure (VStr (BS.intercalate sep texts) mergedCtx)
     other -> expectedFailure "a list" other
   where
-    forceToStrCtx thunk = do
-      val <- force thunk
-      -- Nix 2.24's coerceToString defaults copyToStore=true and
-      -- concatStringsSep passes no override, so a path element is copied into
-      -- the store and the result carries its SCPlain context.  Non-string
-      -- scalars still error (coerceMore=False), matching interpolation.
-      coerceToStringInterp val
+    -- Nix 2.24's coerceToString defaults copyToStore=true and
+    -- concatStringsSep passes no override, so a path element is copied into
+    -- the store and the result carries its SCPlain context.  Non-string
+    -- scalars still error (coerceMore=False), matching interpolation.
+    forceToStrCtx thunk = coerceToStringInterp (force thunk)
 builtinConcatStringsSep other _ = expectedFailure "a string" other
 
 -- ---------------------------------------------------------------------------
@@ -2432,22 +2389,34 @@ foldlStrict op acc (thunk : rest) = do
 -- and a slice may fall mid-codepoint (the resulting bytes are the value).
 --
 -- The start is checked before the length is forced, and the length
--- before the string, as upstream checks each.
+-- before the string, as upstream checks each.  A length of zero forces
+-- the third argument where the builtin runs and, when it is a string,
+-- gives the empty string with its context without coercing it
+-- (@prim_substring@ in primops.cc at 2.36.0); any other argument is
+-- forced inside the coercion.
 builtinSubstring :: (MonadEval m) => NixValue -> BuiltinArg -> BuiltinArg -> m NixValue
 builtinSubstring startVal lenArg valueArg = do
   start <- expectInt startVal
   when (start < 0) (throwEvalError "negative start position in 'substring'")
   len <- argValue lenArg >>= expectInt
-  (s, ctx) <- argValue valueArg >>= coerceToStringInterp
-  let startPos = fromIntegral start
-      -- Nix clamps len to available length (negative len means rest of string)
-      available = BS.length s - startPos
-      clampedLen =
-        if len < 0
-          then available
-          else min (fromIntegral len) available
-  -- Context is preserved through substring (matching real Nix).
-  pure (VStr (BS.take clampedLen (BS.drop startPos s)) ctx)
+  if len == 0
+    then
+      argValue valueArg >>= \case
+        VStr _ ctx -> pure (VStr BS.empty ctx)
+        forced -> slice start len (pure forced)
+    else slice start len (argValue valueArg)
+  where
+    slice start len value = do
+      (s, ctx) <- coerceToStringInterp value
+      let startPos = fromIntegral start
+          -- Nix clamps len to available length (negative len means rest of string)
+          available = BS.length s - startPos
+          clampedLen =
+            if len < 0
+              then available
+              else min (fromIntegral len) available
+      -- Context is preserved through substring (matching real Nix).
+      pure (VStr (BS.take clampedLen (BS.drop startPos s)) ctx)
 
 -- ---------------------------------------------------------------------------
 -- Builtin helpers
@@ -2487,16 +2456,16 @@ coercePathToStore p = do
 
 -- | @builtins.toString@'s coercion: permissive, a path verbatim
 -- (upstream's @coerceMore@ without @copyToStore@).
-coerceToStringPermissive :: (MonadEval m) => NixValue -> m (BS.ByteString, StringContext)
-coerceToStringPermissive = coerceToString True force applyValue coercePathVerbatim
+coerceToStringPermissive :: (MonadEval m) => m NixValue -> m (BS.ByteString, StringContext)
+coerceToStringPermissive = coerceToString True force applyCell coercePathVerbatim
 
 -- | Coerce a value to a string for a DERIVATION field (an env value or an
 -- arg).  Like 'coerceToStringPermissive', but a path is copied into
 -- the store: it becomes its source store path, with that path added to the
 -- string context so it lands in the derivation's @inputSrcs@ - matching C++
 -- Nix's copy-to-store coercion of paths in derivation arguments/environment.
-coerceToStoreString :: (MonadEval m) => NixValue -> m (BS.ByteString, StringContext)
-coerceToStoreString = coerceToString True force applyValue coercePathToStore
+coerceToStoreString :: (MonadEval m) => m NixValue -> m (BS.ByteString, StringContext)
+coerceToStoreString = coerceToString True force applyCell coercePathToStore
 
 -- | Upstream's @coerceToString@ at its default arguments (@coerceMore =
 -- false@, @copyToStore = true@): what string interpolation (@"${...}"@) and
@@ -2504,8 +2473,8 @@ coerceToStoreString = coerceToString True force applyValue coercePathToStore
 -- 'coerceToString', but a path literal is copied into the store and replaced
 -- by its source store path (with context), unlike 'builtins.toString', which
 -- does not copy.
-coerceToStringInterp :: (MonadEval m) => NixValue -> m (BS.ByteString, StringContext)
-coerceToStringInterp = coerceToString False force applyValue coercePathToStore
+coerceToStringInterp :: (MonadEval m) => m NixValue -> m (BS.ByteString, StringContext)
+coerceToStringInterp = coerceToString False force applyCell coercePathToStore
 
 -- | The store path a path value coerces to, carrying its SCPlain
 -- context - the copy-to-store coercion shared by interpolation,
@@ -2574,17 +2543,17 @@ intFromDouble ctx rounder f
   where
     rounded = rounder f
 
-builtinDiscardContext :: (MonadEval m) => NixValue -> m NixValue
-builtinDiscardContext value = mkStrBytes . fst <$> coerceToStringInterp value
+builtinDiscardContext :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinDiscardContext arg = mkStrBytes . fst <$> coerceToStringInterp (argValue arg)
 
 -- | @builtins.unsafeDiscardOutputDependency@ - downgrade all-outputs (DrvDeep)
 -- references to a plain (Opaque) reference on the same @.drv@ path, and KEEP
 -- derivation-output (Built) references unchanged, matching upstream.
 -- 'Set.map' also folds a downgraded element into an existing plain
 -- reference on the same path.
-builtinDiscardOutputDep :: (MonadEval m) => NixValue -> m NixValue
-builtinDiscardOutputDep value = do
-  (s, StringContext ctx) <- coerceToStringInterp value
+builtinDiscardOutputDep :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinDiscardOutputDep arg = do
+  (s, StringContext ctx) <- coerceToStringInterp (argValue arg)
   pure (VStr s (StringContext (Set.map downgrade ctx)))
   where
     downgrade (SCAllOutputs sp) = SCPlain sp
@@ -2595,9 +2564,9 @@ builtinDiscardOutputDep value = do
 -- (Opaque) reference to a @.drv@ path into an all-outputs (DrvDeep) reference.
 -- Upstream requires the string's context to have exactly one element and
 -- errors on a derivation-output (Built) element or a non-@.drv@ plain path.
-builtinAddDrvOutputDeps :: (MonadEval m) => NixValue -> m NixValue
-builtinAddDrvOutputDeps value = do
-  (s, StringContext ctx) <- coerceToStringInterp value
+builtinAddDrvOutputDeps :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinAddDrvOutputDeps arg = do
+  (s, StringContext ctx) <- coerceToStringInterp (argValue arg)
   case Set.toList ctx of
     [only] -> VStr s . StringContext . Set.singleton <$> upgrade only
     _ ->
@@ -2743,20 +2712,26 @@ parseContextAttrs attrs = do
         VStr s _ -> decodedText "builtins.appendContext" s
         _ -> throwEvalError "builtins.appendContext: output name must be a string"
 
--- | For a STRING operand the rule is textual, as upstream Nix reads it
+-- | The operand is coerced to a string without a copy, as upstream's
+-- @prim_baseNameOf@ coerces it (primops.cc at 2.36.0), forced inside the
+-- coercion: an outPath or a __toString answers, an integer does not.
+-- The rule is then textual, as upstream reads the string
 -- ('lastComponentBytes'): one trailing @/@ is dropped and everything after
 -- the final @/@ is the name, so a string ending in two or more slashes has
--- an empty one.  For a PATH operand the value may be native-spelled
--- (eval's base dir can be a native Windows path), so the split is
--- separator-aware via 'canonBaseName'.
-builtinBaseNameOf :: (MonadEval m) => NixValue -> m NixValue
-builtinBaseNameOf (VPath p) = pure (mkStr (canonBaseName p))
--- Anything else is coerced to a string without a copy, as upstream's
--- prim_baseNameOf coerces it (primops.cc at 2.24.9): an outPath or a
--- __toString answers, an integer does not.
-builtinBaseNameOf other = do
-  (s, ctx) <- coerceToString False force applyValue coercePathVerbatim other
+-- an empty one.
+--
+-- A path the coercion arrives at, written directly or behind an outPath
+-- or a __toString, coerces to its last component ('canonBaseName'),
+-- which the textual rule leaves as it is, having no slash in it.  The
+-- textual rule alone would misread one path: the only root it knows is a
+-- lone slash, and a root on Windows is a drive's (@C:\/@), whose slash it
+-- would drop as a trailing one and name the drive.
+builtinBaseNameOf :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinBaseNameOf arg = do
+  (s, ctx) <- coerceToString False force applyCell pathBaseName (argValue arg)
   pure (VStr (lastComponentBytes s) ctx)
+  where
+    pathBaseName p = pure (TE.encodeUtf8 (canonBaseName p), emptyContext)
 
 -- | A string operand's base name, as upstream reads one: a single
 -- trailing @/@ is dropped unless it is the whole string, and the name is
@@ -2779,7 +2754,7 @@ builtinDirOf (VPath p) = pure (VPath (canonDirName p))
 -- to a string without a copy, so a set whose outPath is a path gives a
 -- string.
 builtinDirOf other = do
-  (s, ctx) <- coerceToString False force applyValue coercePathVerbatim other
+  (s, ctx) <- coerceToString False force applyCell coercePathVerbatim (pure other)
   pure (VStr (dirComponentBytes s) ctx)
 
 -- | Byte-level dir component for string operands: everything before the
@@ -3204,9 +3179,9 @@ parseName t = maybe (t, "") (\at -> (BS.take at t, BS.drop (at + 1) t)) (drvName
 -- Builtin implementations - serialization + hashing
 -- ---------------------------------------------------------------------------
 
-builtinToJSON :: (MonadEval m) => NixValue -> m NixValue
-builtinToJSON val = do
-  (json, ctx) <- valueToJSON val
+builtinToJSON :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinToJSON arg = do
+  (json, ctx) <- valueToJSON (argValue arg)
   pure (VStr (renderJson json) ctx)
 
 -- | The JSON of a value, with the context of every string it holds.
@@ -3215,52 +3190,63 @@ builtinToJSON val = do
 -- 'Nix.Json.renderJson' writes the result; @builtins.toJSON@ and a
 -- structured-attributes derivation's @__json@ share both halves, as
 -- upstream's share @printValueAsJSON@.
-valueToJSON :: (MonadEval m) => NixValue -> m (Json, StringContext)
-valueToJSON VNull = pure (JsonNull, emptyContext)
-valueToJSON (VBool b) = pure (JsonBool b, emptyContext)
-valueToJSON (VInt n) = pure (JsonInt (toInteger n), emptyContext)
-valueToJSON (VFloat f) = pure (JsonFloat f, emptyContext)
-valueToJSON (VStr s ctx) = do
-  decoded <- decodedText "builtins.toJSON" s
-  pure (JsonString decoded, ctx)
-valueToJSON (VList cl) = do
-  vals <- listThunks cl >>= mapM force
-  results <- mapM valueToJSON vals
-  pure (JsonArray (map fst results), mconcat (map snd results))
--- An attrset is upstream's three-way choice (value-to-json.cc at 2.24.9):
--- a __toString result coerced as tryAttrsToString is called there, with
--- coerceMore and copyToStore both off, so the result must already be a
--- string or a path and a path stays its own absolute text; otherwise the
--- outPath value, converted as any value is, so it need not be a string;
--- otherwise an object.
-valueToJSON (VAttrs attrs) = do
-  hasToString <- attrSetMember "__toString" attrs
-  if hasToString
-    then do
-      (s, ctx) <- coerceToString False force applyValue coercePathVerbatim (VAttrs attrs)
-      decoded <- decodedText "builtins.toJSON" s
-      pure (JsonString decoded, ctx)
-    else
-      attrSetLookup "outPath" attrs >>= \case
-        Just outPathThunk -> force outPathThunk >>= valueToJSON
-        Nothing -> do
-          results <- attrSetToAscList attrs >>= mapM jsonMember
-          pure (JsonObject (Map.fromAscList [(key, json) | (key, json, _) <- results]), mconcat [ctx | (_, _, ctx) <- results])
+--
+-- The value comes as the action that gives it forced, which runs inside
+-- the call frame the writer takes for it: upstream's @printValueAsJSON@
+-- adds a level of call depth and then forces its @Value@
+-- (value-to-json.cc at 2.36.0), for a list's elements and a set's members
+-- as for the value itself, so a value that holds itself runs out of
+-- frames.  A path is copied to the store.
+valueToJSON :: (MonadEval m) => m NixValue -> m (Json, StringContext)
+valueToJSON = jsonOf JsonPathCopied
+
+-- | How the JSON writer writes a path: upstream's @copyToStore@.
+data JsonPath
+  = -- | Its source store path, with that path as context.
+    JsonPathCopied
+  | -- | Its own absolute text.
+    JsonPathVerbatim
+
+-- | 'valueToJSON', given how a path is written.
+jsonOf :: (MonadEval m) => JsonPath -> m NixValue -> m (Json, StringContext)
+jsonOf paths forced =
+  withCallFrame $
+    forced >>= \case
+      VNull -> pure (JsonNull, emptyContext)
+      VBool b -> pure (JsonBool b, emptyContext)
+      VInt n -> pure (JsonInt (toInteger n), emptyContext)
+      VFloat f -> pure (JsonFloat f, emptyContext)
+      VStr s ctx -> do
+        decoded <- decodedText "builtins.toJSON" s
+        pure (JsonString decoded, ctx)
+      VList cl -> do
+        results <- listThunks cl >>= mapM (jsonOf paths . force)
+        pure (JsonArray (map fst results), mconcat (map snd results))
+      -- A set is peeled ('peelToStringOutPath'), a @__toString@ on the way
+      -- having to end in a string or a path.  What is left that is no set
+      -- is written as a value of its own, a path reached through a
+      -- @__toString@ as its own text, upstream's historical quirk; a set
+      -- left is an object, so an @outPath@ that is a set without either
+      -- attribute is written in the place of the set holding it.
+      value@(VAttrs _) ->
+        peelToStringOutPath StringResult force applyCell value $ \route -> \case
+          VAttrs members -> do
+            results <- attrSetToAscList members >>= mapM jsonMember
+            pure (JsonObject (Map.fromAscList [(key, json) | (key, json, _) <- results]), mconcat [ctx | (_, _, ctx) <- results])
+          peeled -> jsonOf (case route of ThroughToString -> JsonPathVerbatim; WithoutToString -> paths) (pure peeled)
+      VPath p -> case paths of
+        JsonPathCopied -> do
+          (spText, ctx) <- sourcePathWithContext p
+          pure (JsonString spText, ctx)
+        JsonPathVerbatim -> pure (JsonString p, emptyContext)
+      -- A function is refused naming its type, as upstream's
+      -- printValueAsJSON does (value-to-json.cc).
+      function@(VLambda {}) -> throwEvalError ("cannot convert " <> typeName function <> " to JSON")
+      function@(VBuiltin _ _) -> throwEvalError ("cannot convert " <> typeName function <> " to JSON")
   where
     jsonMember (key, thunk) = do
-      val <- force thunk
-      (json, ctx) <- valueToJSON val
+      (json, ctx) <- jsonOf paths (force thunk)
       pure (key, json, ctx)
--- A path serializes as its source store path, with context - the same
--- copy-to-store coercion as interpolation (upstream value-to-json.cc
--- serializes paths with copyToStore = true).
-valueToJSON (VPath p) = do
-  (spText, ctx) <- sourcePathWithContext p
-  pure (JsonString spText, ctx)
--- A function is refused naming its type, as upstream's printValueAsJSON
--- does (value-to-json.cc).
-valueToJSON function@(VLambda {}) = throwEvalError ("cannot convert " <> typeName function <> " to JSON")
-valueToJSON function@(VBuiltin _ _) = throwEvalError ("cannot convert " <> typeName function <> " to JSON")
 
 -- | Upstream reads the string's bytes with nlohmann's SAX parser
 -- (json-to-value.cc), which 'parseJsonBytesInto' follows, as it does for
@@ -3342,34 +3328,50 @@ digestToHex = bytesToHexText . BA.convert
 -- second is taken unforced.  'builtinTrace' and 'builtinWarn' take theirs
 -- unforced for the same reason: @prim_trace@ prints and @prim_warn@ warns
 -- before forcing the second.
-builtinDeepSeq :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
-builtinDeepSeq first second = deepForce first >> argValue second
+builtinDeepSeq :: (MonadEval m) => BuiltinArg -> BuiltinArg -> m NixValue
+builtinDeepSeq first second = forced >> argValue second
+  where
+    forced = case first of
+      ArgDeferred thunk -> void (deepForceCell Set.empty thunk)
+      ArgForced value -> deepForce value
 
 -- | Force every value inside a value, through its lists and sets, as
 -- upstream's @forceValueDeep@ does for @builtins.deepSeq@ and
--- @nix-instantiate --eval --strict@ (eval.cc): a list's elements first to
--- last, and a set's values in the order the set holds them, by the symbols
--- of their names, so of two values that fail, the one whose name was
--- interned first fails first.  Upstream enters each @Value@ once, so a value
--- reached twice is forced once and one that holds itself, as a derivation
--- does through its @all@ and output attributes, is not entered without end.
--- The cell holding a value is its identity here: every cell the walk enters
--- is reached from the value handed over, which is older than every force the
--- walk runs, so no close of one frees a cell the walk has entered
--- ("Nix.Eval.CRegion"), and a cell is one value for the whole force.  The
--- value handed over has no cell, so it is not entered by one; what it holds
--- is.
+-- @nix-instantiate --eval --strict@ (eval.cc at 2.36.0): a list's elements
+-- first to last, and a set's values in the order the set holds them, by
+-- the symbols of their names, so of two values that fail, the one whose
+-- name was interned first fails first.  Upstream adds a level of call
+-- depth for each @Value@ it comes to and then enters it once, so a value
+-- reached twice is forced once, one that holds itself, as a derivation
+-- does through its @all@ and output attributes, is not entered without
+-- end, and one nested past the ceiling is refused.  The cell holding a
+-- value is its identity here: every cell the walk enters is reached from
+-- the value handed over, which is older than every force the walk runs, so
+-- no close of one frees a cell the walk has entered ("Nix.Eval.CRegion"),
+-- and a cell is one value for the whole force.  The value handed over
+-- here is evaluated already and has no cell, so it is not entered by
+-- one; what it holds is.
 deepForce :: (MonadEval m) => NixValue -> m ()
-deepForce = void . forceInside Set.empty
+deepForce = void . withCallFrame . deepForceInside Set.empty
+
+-- | 'deepForce' of what a value already entered holds, given the cells
+-- entered so far, giving those entered after.
+deepForceInside :: (MonadEval m) => Set.Set CThunkPtr -> NixValue -> m (Set.Set CThunkPtr)
+deepForceInside entered (VList cl) = listThunks cl >>= foldM deepForceCell entered
+deepForceInside entered (VAttrs attrs) = attrSetFoldM (\seen _ entry -> deepForceCell seen (entryThunk entry)) entered attrs
+deepForceInside entered _ = pure entered
+
+-- | 'deepForce' of the value a cell holds, forced inside the frame taken
+-- for it.  The frame is taken before the cell is looked up among those
+-- entered, as upstream adds its level first.
+deepForceCell :: (MonadEval m) => Set.Set CThunkPtr -> Thunk -> m (Set.Set CThunkPtr)
+deepForceCell entered thunk =
+  withCallFrame $
+    if Set.member cell entered
+      then pure entered
+      else force thunk >>= deepForceInside (Set.insert cell entered)
   where
-    forceInside entered (VList cl) = listThunks cl >>= foldM forceCell entered
-    forceInside entered (VAttrs attrs) = attrSetFoldM (\seen _ entry -> forceCell seen (entryThunk entry)) entered attrs
-    forceInside entered _ = pure entered
-    forceCell entered thunk
-      | Set.member cell entered = pure entered
-      | otherwise = force thunk >>= forceInside (Set.insert cell entered)
-      where
-        cell = unThunk thunk
+    cell = unThunk thunk
 
 -- | @builtins.seq a b@ - evaluate @a@ to WHNF, then return @b@.
 builtinSeq :: (MonadEval m) => NixValue -> NixValue -> m NixValue
@@ -3548,28 +3550,24 @@ insertClosureKey key element seen = handleEvalFailure refused (insertKey ordersB
 -- IO builtins (delegate to MonadEval methods)
 -- ---------------------------------------------------------------------------
 
--- | Upstream's @coerceToPath@ (eval.cc at 2.24.9), which every builtin
--- taking a path runs its argument through: a path is itself, an attribute
--- set's @__toString@ result is coerced again (it may be a path), and any
--- other value is coerced to a string without a copy, which must spell an
--- absolute path.  The string's bytes name a filesystem path, so they
--- decode strictly, the label naming the builtin if they cannot.  The
--- context the coercion gathers comes back with the path.
+-- | Upstream's @coerceToPath@ (eval.cc at 2.36.0), which every builtin
+-- taking a path runs its argument through: the value is peeled
+-- ('peelToStringOutPath'), a path left over is itself, and anything else
+-- is coerced to a string without a copy, which must spell an absolute
+-- path.  The string's bytes name a filesystem path, so they decode
+-- strictly, the label naming the builtin if they cannot.  The context the
+-- coercion gathers comes back with the path.
 coerceToPathWithContext :: (MonadEval m) => Text -> NixValue -> m (Text, StringContext)
-coerceToPathWithContext _ (VPath p) = pure (p, emptyContext)
-coerceToPathWithContext label val@(VAttrs attrs) =
-  attrSetLookup "__toString" attrs >>= \case
-    Just toStringThunk -> do
-      toStringFn <- force toStringThunk
-      coerceToPathWithContext label =<< applyValue toStringFn val
-    Nothing -> coerceToStringAsPath label val
-coerceToPathWithContext label val = coerceToStringAsPath label val
+coerceToPathWithContext label value =
+  peelToStringOutPath AnyResult force applyCell value $ \_ -> \case
+    VPath p -> pure (p, emptyContext)
+    peeled -> coerceToStringAsPath label peeled
 
 -- | The last case of 'coerceToPathWithContext': the value coerced to a
 -- string without a copy, which must spell an absolute path.
 coerceToStringAsPath :: (MonadEval m) => Text -> NixValue -> m (Text, StringContext)
 coerceToStringAsPath label val = do
-  (bytes, ctx) <- coerceToString False force applyValue coercePathVerbatim val
+  (bytes, ctx) <- coerceToString False force applyCell coercePathVerbatim (pure val)
   path <- absolutePathString =<< decodedText label bytes
   pure (path, ctx)
 
@@ -3813,7 +3811,7 @@ forceSearchEntry thunk =
     VAttrs attrs -> do
       prefix <- attrSetLookup "prefix" attrs >>= maybe (pure BS.empty) (force >=> structuredStringValue RefuseContext)
       pathThunk <- attrSetLookup "path" attrs >>= maybe (missingAttr "in an element of the __nixPath" "path") pure
-      (path, ctx) <- force pathThunk >>= coerceToString False force applyValue coercePathVerbatim
+      (path, ctx) <- coerceToString False force applyCell coercePathVerbatim (force pathThunk)
       realiseSearchEntry path ctx
       pure (prefix, path)
     other -> expectedFailure "a set" other
@@ -4253,7 +4251,7 @@ fetchGitSupportedAttrs = ["url", "name", "ref", "rev", "submodules", "shallow", 
 builtinFetchGit :: (MonadEval m) => NixValue -> m NixValue
 builtinFetchGit (VAttrs attrs) = fetchGitAttrs attrs
 builtinFetchGit other = do
-  (url, _) <- addErrorTrace "while evaluating the first argument passed to 'fetchGit'" (coerceToString False force applyValue coercePathVerbatim other)
+  (url, _) <- addErrorTrace "while evaluating the first argument passed to 'fetchGit'" (coerceToString False force applyCell coercePathVerbatim (pure other))
   gitUrl <- gitUrlAttribute hostPathRules url
   fetchGitInput (Map.singleton "url" (AttrString gitUrl))
 
@@ -4287,13 +4285,13 @@ collectFetchGitArgument collected symbol entry = do
       | name == "publicKeys" -> do
           policy <- evalPolicy
           either throwEvalError pure (requireFeature verifiedFetchesFeature (epExperimentalFeatures policy))
-          AttrString . renderJson . fst <$> valueToJSON other
+          AttrString . renderJson . fst <$> valueToJSON (pure other)
       | otherwise -> throwEvalError ("argument '" <> name <> "' to 'fetchGit' is " <> typeName other <> " while a string, Boolean or integer is expected")
   pure (Map.insert name attr collected)
   where
     name = symbolText symbol
     textual value = do
-      (text, _) <- coerceToString False force applyValue coercePathVerbatim value
+      (text, _) <- coerceToString False force applyCell coercePathVerbatim (pure value)
       AttrString <$> if name == "url" then gitUrlAttribute hostPathRules text else pure text
 
 -- | The @url@ attribute @fetchTree@ collects for @fetchGit@ from a URL or
@@ -5188,36 +5186,43 @@ data DrvFields = DrvFields
   }
 
 -- | Upstream's one pass over a derivation's attributes
--- (@derivationStrictInternal@ in primops.cc), given in name order: each is
--- forced, a null one is left out under @__ignoreNulls@, @args@ is read as
--- the builder's command line, @__contentAddressed@ and @__impure@ are
--- refused when true, and every other one is read by the mode's
--- reader into its entry and any field it is at the key of.  Each attribute
--- is processed under upstream's line naming it, and a failure fails the
--- whole derivation, so the first attribute by name that fails is the
--- failure, whatever a later one holds.
+-- (@derivationStrictInternal@ in primops.cc at 2.36.0), given in name
+-- order: under @__ignoreNulls@ each is forced and a null one left out,
+-- @args@ is read as the builder's command line, @__contentAddressed@ and
+-- @__impure@ are refused when true, and every other one is read by the
+-- mode's reader into its entry and any field it is at the key of.  The
+-- reader takes the attribute as its cell, since upstream's forces it
+-- inside the coercion or the JSON writer it reads it with.  Each
+-- attribute is processed under upstream's line naming it, and a failure
+-- fails the whole derivation, so the first attribute by name that fails is
+-- the failure, whatever a later one holds.
 derivationPass ::
   (MonadEval m) =>
   Text ->
   NullAttrs ->
-  (DrvEntryRole -> Text -> NixValue -> DrvFields -> m (Maybe entry, DrvFields)) ->
+  (DrvEntryRole -> Text -> Thunk -> DrvFields -> m (Maybe entry, DrvFields)) ->
   [(Text, Thunk)] ->
   m (Map Text entry, DrvFields)
 derivationPass drvName nulls readEntry = foldM step (Map.empty, initial)
   where
     initial = DrvFields mempty Nothing Nothing ("out" :| []) [] Nothing Nothing Nothing
     step (!entries, !fields) (key, thunk) = addErrorTrace (derivationAttrTrace drvName key) $ do
-      val <- force thunk
-      case (val, nulls, drvAttrUse key) of
-        (VNull, IgnoreNullAttrs, _) -> pure (entries, fields)
-        (_, _, CommandLine) -> (,) entries <$> readCommandLine val fields
-        (_, _, FeatureRequest feature) -> do
-          requested <- expectBool val
-          when requested $ throwEvalError (missingFeatureMessage feature Nothing)
-          pure (entries, fields)
-        (_, _, Entry role) -> do
-          (entry, updated) <- readEntry role key val fields
-          pure (maybe entries (\e -> Map.insert key e entries) entry, updated)
+      leftOut <- case nulls of
+        IgnoreNullAttrs -> isNullVal <$> force thunk
+        KeepNullAttrs -> pure False
+      if leftOut
+        then pure (entries, fields)
+        else case drvAttrUse key of
+          CommandLine -> do
+            val <- force thunk
+            (,) entries <$> readCommandLine val fields
+          FeatureRequest feature -> do
+            requested <- force thunk >>= expectBool
+            when requested $ throwEvalError (missingFeatureMessage feature Nothing)
+            pure (entries, fields)
+          Entry role -> do
+            (entry, updated) <- readEntry role key thunk fields
+            pure (maybe entries (\e -> Map.insert key e entries) entry, updated)
 
 -- | @args@, each element coerced as an environment entry is
 -- (@derivationStrictInternal@ in primops.cc).  A path in it (stdenv's
@@ -5226,7 +5231,7 @@ derivationPass drvName nulls readEntry = foldM step (Map.empty, initial)
 readCommandLine :: (MonadEval m) => NixValue -> DrvFields -> m DrvFields
 readCommandLine val fields = case val of
   VList cl -> do
-    parts <- listThunks cl >>= mapM (force >=> coerceToStoreString)
+    parts <- listThunks cl >>= mapM (coerceToStoreString . force)
     pure fields {dfArgs = map fst parts, dfContext = dfContext fields <> foldMap snd parts}
   _ -> expectedFailure "a list" val
 
@@ -5238,9 +5243,9 @@ readCommandLine val fields = case val of
 -- keys, the outputs split at whitespace (@derivationStrictInternal@ in
 -- primops.cc), so an @outputHash@ that is not a string is the string it
 -- coerces to.
-readEnvEntry :: (MonadEval m) => Text -> DrvEntryRole -> Text -> NixValue -> DrvFields -> m (Maybe BS.ByteString, DrvFields)
-readEnvEntry drvName role _ val fields = do
-  (bytes, ctx) <- coerceToStoreString val
+readEnvEntry :: (MonadEval m) => Text -> DrvEntryRole -> Text -> Thunk -> DrvFields -> m (Maybe BS.ByteString, DrvFields)
+readEnvEntry drvName role _ thunk fields = do
+  (bytes, ctx) <- coerceToStoreString (force thunk)
   let entered = fields {dfContext = dfContext fields <> ctx}
   updated <- case role of
     BuilderEntry -> pure entered {dfBuilder = Just bytes}
@@ -5259,11 +5264,12 @@ readEnvEntry drvName role _ val fields = do
 -- never as values coerced to them (@derivationStrictInternal@ in
 -- primops.cc).  The attribute that chooses structured attributes has no
 -- member.
-readStructuredEntry :: (MonadEval m) => Text -> Text -> DrvEntryRole -> Text -> NixValue -> DrvFields -> m (Maybe Json, DrvFields)
-readStructuredEntry drvName fieldContext role key val fields
+readStructuredEntry :: (MonadEval m) => Text -> Text -> DrvEntryRole -> Text -> Thunk -> DrvFields -> m (Maybe Json, DrvFields)
+readStructuredEntry drvName fieldContext role key thunk fields
   | key == structuredAttrsFlag = pure (Nothing, fields)
   | otherwise = do
-      (json, ctx) <- valueToJSON val
+      (json, ctx) <- valueToJSON (force thunk)
+      val <- force thunk
       let entered = fields {dfContext = dfContext fields <> ctx}
       updated <- case role of
         BuilderEntry -> (\bytes -> entered {dfBuilder = Just bytes}) <$> structuredStringValue AllowContext val
@@ -6093,9 +6099,9 @@ insertArrayTable (k : ks) m =
 -- value with only its five escapes, so invalid UTF-8 passes through raw
 -- rather than erroring (unlike toJSON, whose upstream serializer
 -- validates).
-builtinToXML :: (MonadEval m) => NixValue -> m NixValue
-builtinToXML val = do
-  (body, XmlWritten ctx _) <- valueToXML 1 (XmlWritten emptyContext Set.empty) val
+builtinToXML :: (MonadEval m) => BuiltinArg -> m NixValue
+builtinToXML arg = do
+  (body, XmlWritten ctx _) <- valueToXML 1 (XmlWritten emptyContext Set.empty) (argValue arg)
   let document =
         "<?xml version='1.0' encoding='utf-8'?>\n"
           <> xmlOpen 0 "expr" []
@@ -6115,36 +6121,40 @@ type XmlAttr = (BS.ByteString, BS.ByteString)
 
 -- | Write one value as the element upstream writes for it, at the given
 -- depth (an element's depth is the number of elements open around it, and
--- each level indents two spaces).  Each value takes a call frame, as
--- upstream's @printValueAsXML@ takes one at every level (value-to-xml.cc),
--- so a set that holds itself, @builtins@ among them, fails as too deep.
-valueToXML :: (MonadEval m) => Int -> XmlWritten -> NixValue -> m (BB.Builder, XmlWritten)
-valueToXML depth written val = withCallFrame $ case val of
-  VInt n -> leaf "int" [("value", BC.pack (show n))]
-  VBool b -> leaf "bool" [("value", if b then "true" else "false")]
-  VStr s ctx ->
-    let XmlWritten seenCtx seenDrvs = written
-     in pure (xmlEmpty depth "string" [("value", s)], XmlWritten (seenCtx <> ctx) seenDrvs)
-  VPath p -> leaf "path" [("value", TE.encodeUtf8 p)]
-  VNull -> leaf "null" []
-  VFloat d -> leaf "float" [("value", TE.encodeUtf8 (formatXmlFloat d))]
-  VList cl ->
-    xmlElement depth "list" [] $
-      listThunks cl >>= foldM (writeChild (\thunk inner -> force thunk >>= valueToXML (depth + 1) inner)) (mempty, written)
-  VAttrs attrs -> do
-    identity <- xmlDerivationIdentity attrs
-    case identity of
-      Nothing -> xmlElement depth "attrs" [] (attrsToXML (depth + 1) written attrs)
-      Just (drvAttrs, drvPath) ->
+-- each level indents two spaces).  The value comes as the action that
+-- gives it forced, which runs inside the call frame taken for it, as
+-- upstream's @printValueAsXML@ adds a level of call depth at every level
+-- and then forces its @Value@ (value-to-xml.cc at 2.36.0), so a set that
+-- holds itself, @builtins@ among them, fails as too deep.
+valueToXML :: (MonadEval m) => Int -> XmlWritten -> m NixValue -> m (BB.Builder, XmlWritten)
+valueToXML depth written forced =
+  withCallFrame $
+    forced >>= \case
+      VInt n -> leaf "int" [("value", BC.pack (show n))]
+      VBool b -> leaf "bool" [("value", if b then "true" else "false")]
+      VStr s ctx ->
         let XmlWritten seenCtx seenDrvs = written
-         in xmlElement depth "derivation" drvAttrs $
-              if BS.null drvPath || Set.member drvPath seenDrvs
-                then pure (xmlEmpty (depth + 1) "repeated" [], written)
-                else attrsToXML (depth + 1) (XmlWritten seenCtx (Set.insert drvPath seenDrvs)) attrs
-  VLambda _ formals _ -> xmlElement depth "function" [] (pure (formalsToXML (depth + 1) formals, written))
-  -- A primop, applied in part or not at all, is not a lambda, which
-  -- upstream writes as unevaluated (its FIXME: primops are not serialized).
-  VBuiltin _ _ -> leaf "unevaluated" []
+         in pure (xmlEmpty depth "string" [("value", s)], XmlWritten (seenCtx <> ctx) seenDrvs)
+      VPath p -> leaf "path" [("value", TE.encodeUtf8 p)]
+      VNull -> leaf "null" []
+      VFloat d -> leaf "float" [("value", TE.encodeUtf8 (formatXmlFloat d))]
+      VList cl ->
+        xmlElement depth "list" [] $
+          listThunks cl >>= foldM (writeChild (\thunk inner -> valueToXML (depth + 1) inner (force thunk))) (mempty, written)
+      VAttrs attrs -> do
+        identity <- xmlDerivationIdentity attrs
+        case identity of
+          Nothing -> xmlElement depth "attrs" [] (attrsToXML (depth + 1) written attrs)
+          Just (drvAttrs, drvPath) ->
+            let XmlWritten seenCtx seenDrvs = written
+             in xmlElement depth "derivation" drvAttrs $
+                  if BS.null drvPath || Set.member drvPath seenDrvs
+                    then pure (xmlEmpty (depth + 1) "repeated" [], written)
+                    else attrsToXML (depth + 1) (XmlWritten seenCtx (Set.insert drvPath seenDrvs)) attrs
+      VLambda _ formals _ -> xmlElement depth "function" [] (pure (formalsToXML (depth + 1) formals, written))
+      -- A primop, applied in part or not at all, is not a lambda, which
+      -- upstream writes as unevaluated (its FIXME: primops are not serialized).
+      VBuiltin _ _ -> leaf "unevaluated" []
   where
     leaf name attrs = pure (xmlEmpty depth name attrs, written)
 
@@ -6155,7 +6165,7 @@ attrsToXML depth written attrs =
   attrSetToAscList attrs >>= foldM (writeChild attrToXML) (mempty, written)
   where
     attrToXML (name, thunk) inner =
-      xmlElement depth "attr" [("name", TE.encodeUtf8 name)] (force thunk >>= valueToXML (depth + 1) inner)
+      xmlElement depth "attr" [("name", TE.encodeUtf8 name)] (valueToXML (depth + 1) inner (force thunk))
 
 -- | Append one child's output to what its siblings wrote, threading what
 -- the document has gathered from one to the next.

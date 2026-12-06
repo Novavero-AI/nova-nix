@@ -10,8 +10,9 @@
  * stored in the data buffer, referenced by offset from instructions,
  * and so are the source positions bindings refer to.
  *
- * The bytes of the code's literals (a string's literal parts, a URI, a
- * path, a source file's path) are strings of the code's own (nn_str.h),
+ * The bytes of the code's literals (a string that is one value, the
+ * literal pieces of a concatenation, a URI, a path, a source file's
+ * path) are strings of the code's own (nn_str.h),
  * named by their index in a string table: an instruction or data word
  * holds the index, and nn_bc_string answers the string.  A value a
  * literal evaluates to can point at that string rather than copy it,

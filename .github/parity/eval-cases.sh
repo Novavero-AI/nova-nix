@@ -246,6 +246,10 @@ echo "== what a value shows before it is forced =="
 check "int literals in a list" '[ 1 2 3 ]'
 check "float literals in a list" '[ 1.5 2.5 ]'
 check "string literals in a list" '[ "a" "b" ]'
+# A string the parser makes one value of is a value where it is held, an
+# indented one too, and a concatenation is not, pieces of text alone
+# included (ExprString::maybeThunk in eval.cc).
+check "which strings in a list are values" "[ ''a'' ''a''\$b'' ''\${\"c\"}'' '''' ''  '' \"d\${\"e\"}\" \"\" ]"
 check "bool and null in a list" '[ true false null ]'
 check "path literal in a list" '[ ./data.txt ]'
 check "a nested list" '[ [ 1 2 ] ]'
@@ -1035,6 +1039,117 @@ check "a derivation in full once, then repeated" 'let d = derivation { name = "x
 # The ${ is Nix's interpolation, not the shell's.
 # shellcheck disable=SC2016
 check "the contexts of the strings it writes" 'let d = derivation { name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; }; in builtins.getContext (builtins.toXML { s = "${d}"; inherit d; })'
+echo
+
+echo "== how deep a value may nest where it is compared, coerced or written =="
+# From 2.34.0 upstream adds a level of its call depth for each value these
+# walks come to, and forces the value after it has (eqValues, coerceToString
+# and forceValueDeep in eval.cc, printValueAsJSON in value-to-json.cc,
+# printValueAsXML in value-to-xml.cc), so a value that reaches itself runs
+# out of levels; before it such a value crashed the evaluator.  Upstream
+# reports the refusal at a position, so the message line is the one
+# compared.
+check "elem finds a function that is the element's own cell" 'let f = x: x; in builtins.elem f [ f ]'
+if upstreamAtLeast 2.34.0; then
+  refusedAtPosition "two sets that each hold themselves, compared" 'let x = { a = x; }; y = { a = y; }; in x == y'
+  refusedAtPosition "two lists that each hold themselves, compared" 'let x = [ x ]; y = [ y ]; in x == y'
+  refusedAtPosition "two sets that each hold themselves, asserted equal" 'let x = { a = x; }; y = { a = y; }; in assert x == y; 1'
+  refusedAtPosition "two lists that each hold themselves, ordered" 'let x = [ x ]; y = [ y ]; in x < y'
+  # The ${ is Nix's interpolation, not the shell's.
+  # shellcheck disable=SC2016
+  refusedAtPosition "a set that is its own outPath, interpolated" 'let x = { outPath = x; }; in "${x}"'
+  # shellcheck disable=SC2016
+  refusedAtPosition "a set whose __toString gives it back, interpolated" 'let x = { __toString = s: x; }; in "${x}"'
+  refusedAtPosition "a list that holds itself, coerced" 'let x = [ x ]; in toString x'
+  refusedAtPosition "a set that is its own outPath, as a path" 'let x = { outPath = x; }; in builtins.pathExists x'
+  refusedAtPosition "a set that holds itself, as JSON" 'let x = { a = x; }; in builtins.toJSON x'
+  refusedAtPosition "a list that holds itself, as JSON" 'let x = [ x ]; in builtins.toJSON x'
+  refusedAtPosition "a set that holds itself, as XML" 'let x = { a = x; }; in builtins.toXML x'
+  refusedAtPosition "tryEval does not catch the refusal" '(builtins.tryEval (let x = [ x ]; y = [ y ]; in x == y)).success'
+  check "a set that holds itself is forced deeply, each value once" 'let x = { a = x; }; in builtins.deepSeq x 1'
+  # Under a ceiling of 6, the deepest value each walk takes and the value
+  # one level deeper: a value nested in itself, then a value that takes
+  # that many calls to force, which the walk forces below its own level.
+  five='[ [ [ [ [ [ ] ] ] ] ] ]'
+  six="[ $five ]"
+  seven="[ $six ]"
+  threeCalls='(let f = n: if n == 0 then 1 else f (n - 1); in f 3)'
+  fourCalls='(let f = n: if n == 0 then 1 else f (n - 1); in f 4)'
+  withConfig "max-call-depth = 6" check "a list six deep compares" "$six == $six"
+  withConfig "max-call-depth = 6" refusedAtPosition "a list seven deep does not" "$seven == $seven"
+  withConfig "max-call-depth = 6" check "elem takes a list five deep" "builtins.elem $five [ $five ]"
+  withConfig "max-call-depth = 6" refusedAtPosition "elem refuses a list six deep" "builtins.elem $six [ $six ]"
+  withConfig "max-call-depth = 6" check "toString takes a list five deep" "toString $five"
+  withConfig "max-call-depth = 6" refusedAtPosition "toString refuses a list six deep" "toString $six"
+  withConfig "max-call-depth = 6" check "toJSON takes a list five deep" "builtins.toJSON $five"
+  withConfig "max-call-depth = 6" refusedAtPosition "toJSON refuses a list six deep" "builtins.toJSON $six"
+  withConfig "max-call-depth = 6" check "toXML takes a list five deep" "builtins.toXML $five"
+  withConfig "max-call-depth = 6" refusedAtPosition "toXML refuses a list six deep" "builtins.toXML $six"
+  withConfig "max-call-depth = 6" check "deepSeq takes a list five deep" "builtins.deepSeq $five 1"
+  withConfig "max-call-depth = 6" refusedAtPosition "deepSeq refuses a list six deep" "builtins.deepSeq $six 1"
+  withConfig "max-call-depth = 6" check "== forces an element three calls deep" "[ $threeCalls ] == [ 1 ]"
+  withConfig "max-call-depth = 6" refusedAtPosition "== refuses an element four calls deep" "[ $fourCalls ] == [ 1 ]"
+  withConfig "max-call-depth = 6" check "elem forces its needle three calls deep" "builtins.elem $threeCalls [ 1 ]"
+  withConfig "max-call-depth = 6" refusedAtPosition "elem refuses a needle four calls deep" "builtins.elem $fourCalls [ 1 ]"
+  withConfig "max-call-depth = 6" check "toString forces its argument three calls deep" "toString $threeCalls"
+  withConfig "max-call-depth = 6" refusedAtPosition "toString refuses an argument four calls deep" "toString $fourCalls"
+  withConfig "max-call-depth = 6" check "toJSON forces its argument three calls deep" "builtins.toJSON $threeCalls"
+  withConfig "max-call-depth = 6" refusedAtPosition "toJSON refuses an argument four calls deep" "builtins.toJSON $fourCalls"
+  withConfig "max-call-depth = 6" check "toXML forces its argument three calls deep" "builtins.toXML $threeCalls"
+  withConfig "max-call-depth = 6" refusedAtPosition "toXML refuses an argument four calls deep" "builtins.toXML $fourCalls"
+  withConfig "max-call-depth = 6" check "deepSeq forces its argument three calls deep" "builtins.deepSeq $threeCalls 1"
+  withConfig "max-call-depth = 6" refusedAtPosition "deepSeq refuses an argument four calls deep" "builtins.deepSeq $fourCalls 1"
+  withConfig "max-call-depth = 6" check "a derivation forces an attribute three calls deep" "(derivation { name = \"x\"; system = \"x\"; builder = \"x\"; a = $threeCalls; }).drvPath != \"\""
+  withConfig "max-call-depth = 6" refusedAtPosition "a derivation refuses an attribute four calls deep" "(derivation { name = \"x\"; system = \"x\"; builder = \"x\"; a = $fourCalls; }).drvPath != \"\""
+  # A concatenation coerces each piece before it evaluates the next, a
+  # piece of text like any other (ExprConcatStrings::eval in eval.cc), and
+  # a string its parser makes one value of takes no level.  Inside six
+  # calls a tryEval runs at the ceiling, so what it is given is refused
+  # where its first coercion comes before anything a tryEval catches.
+  insideSix() { printf 'let f = x: x; in f (f (f (f (f (f (%s))))))' "$1"; }
+  insideSeven() { printf 'let f = x: x; in f (f (f (f (f (f (f (%s)))))))' "$1"; }
+  # The ${ and the $b are Nix's, not the shell's.
+  # shellcheck disable=SC2016
+  {
+    withConfig "max-call-depth = 6" refusedAtPosition "a string that starts with text is refused before its interpolation" "$(insideSix '(builtins.tryEval "a ${assert false; "x"}").success')"
+    withConfig "max-call-depth = 6" check "a string that starts with an interpolation evaluates it" "$(insideSix '(builtins.tryEval "${assert false; "x"} a").success')"
+    withConfig "max-call-depth = 6" refusedAtPosition "an indented string that starts with text is refused before its interpolation" "$(insideSix "(builtins.tryEval ''a \${assert false; \"x\"}'').success")"
+    withConfig "max-call-depth = 6" check "an indented string whose leading text is stripped evaluates its interpolation" "$(insideSix "(builtins.tryEval ''  \${assert false; \"x\"}'').success")"
+    withConfig "max-call-depth = 6" refusedAtPosition "a path is coerced before what is added to it is evaluated" "$(insideSix '(builtins.tryEval (/a + (assert false; "x"))).success')"
+    withConfig "max-call-depth = 6" refusedAtPosition "the head of an interpolated path is coerced before its interpolation" "$(insideSix '(builtins.tryEval /a/${assert false; "x"}).success')"
+    withConfig "max-call-depth = 6" check "an indented string of one plain interpolation is a value where it is held" "$(insideSeven "''\${\"a\"}''")"
+    withConfig "max-call-depth = 6" check "an indented string of one plain interpolation takes no level where it is evaluated" "$(insideSeven "if true then ''\${\"a\"}'' else null")"
+    withConfig "max-call-depth = 6" refusedAtPosition "a double-quoted string of one plain interpolation is coerced where it is evaluated" "$(insideSeven 'if true then "${"a"}" else null')"
+    withConfig "max-call-depth = 6" refusedAtPosition "a double-quoted string of one plain interpolation is coerced" "$(insideSeven '"${"a"}"')"
+    withConfig "max-call-depth = 6" check "pieces of text are coerced at the ceiling" "$(insideSix "''a''\$b''")"
+    withConfig "max-call-depth = 6" refusedAtPosition "pieces of text are refused past it" "$(insideSeven "''a''\$b''")"
+  }
+  withConfig "max-call-depth = 6" check "a substring of no length does not coerce a string" "$(insideSix 'builtins.substring 0 0 "x"')"
+  withConfig "max-call-depth = 6" refusedAtPosition "a substring with a length coerces it" "$(insideSix 'builtins.substring 0 1 "x"')"
+  withConfig "max-call-depth = 6" check "a substring of no length forces its string four calls deep" 'builtins.substring 0 0 (let f = n: if n == 0 then "x" else f (n - 1); in f 4)'
+  withConfig "max-call-depth = 6" refusedAtPosition "a substring of no length refuses a string five calls deep" 'builtins.substring 0 0 (let f = n: if n == 0 then "x" else f (n - 1); in f 5)'
+fi
+# From 2.36.0 one function peels a set for the coercions and the JSON
+# writer (peelToStringOutPath in eval-inline.hh): each __toString or
+# outPath it replaces the set by is a level, what is left is coerced or
+# written a level below the last, and for the JSON writer a __toString on
+# the way must end in a string or a path.
+if upstreamAtLeast 2.36.0; then
+  outPaths4='{ outPath = { outPath = { outPath = { outPath = "x"; }; }; }; }'
+  outPaths5="{ outPath = $outPaths4; }"
+  outPaths6="{ outPath = $outPaths5; }"
+  withConfig "max-call-depth = 6" check "a string takes an outPath five deep" "\"\" + $outPaths5"
+  withConfig "max-call-depth = 6" refusedAtPosition "a string refuses an outPath six deep" "\"\" + $outPaths6"
+  withConfig "max-call-depth = 6" check "toJSON takes an outPath four deep" "builtins.toJSON $outPaths4"
+  withConfig "max-call-depth = 6" refusedAtPosition "toJSON refuses an outPath five deep" "builtins.toJSON $outPaths5"
+  withConfig "max-call-depth = 6" check "a string forces an outPath four calls deep" "\"\" + { outPath = (let f = n: if n == 0 then \"x\" else f (n - 1); in f 4); }"
+  withConfig "max-call-depth = 6" refusedAtPosition "a string refuses an outPath five calls deep" "\"\" + { outPath = (let f = n: if n == 0 then \"x\" else f (n - 1); in f 5); }"
+  refusedAtPosition "toJSON of a __toString that gives an integer" 'builtins.toJSON { __toString = self: 1; }'
+  refusedAtPosition "toJSON of a __toString whose outPath is an integer" 'builtins.toJSON { __toString = self: { outPath = 1; }; }'
+  refusedAtPosition "toJSON of a __toString that gives a set with nothing to peel" 'builtins.toJSON { __toString = self: { a = 1; }; }'
+  check "toJSON of an outPath that is no string" 'builtins.toJSON { outPath = 1; }'
+  check "toJSON of a path a __toString gives" 'builtins.toJSON { __toString = self: /a/b; }'
+fi
 echo
 
 echo "== what __contentAddressed and __impure ask for =="
