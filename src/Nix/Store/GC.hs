@@ -741,7 +741,7 @@ collectGarbage store extraRoots = unlessUpstreamManaged store $ withCollectorLoc
           -- dead set would have made its reference live.  Loud, not silent.
           throwIO (userError ("collectGarbage: live paths reference dead ones: " <> show referrers))
         _ -> pure ()
-      freed <- foldlIO 0 (spTrees plan) (deleteTree store)
+      freed <- foldlM (deleteTree store) 0 (spTrees plan)
       pure GcResults {gcrDeleted = spTrees plan, gcrBytesFreed = freed}
 
 -- | Remove a store directory entry's tree, given the bytes freed so far,
@@ -771,16 +771,8 @@ treeBytes path = do
     WalkSymlink -> fromIntegral . BS.length . TE.encodeUtf8 . T.pack <$> getSymbolicLinkTarget path
     WalkDirectory -> do
       entries <- listDirectory path
-      foldlIO 0 entries (\acc entry -> (acc +) <$> treeBytes (path </> entry))
+      foldlM (\ !acc entry -> (acc +) <$> treeBytes (path </> entry)) 0 entries
     WalkAbsent -> pure 0
-
--- | Strict left fold over a list in IO: the accumulator is forced each
--- step so a sweep over a large store builds no thunk chain.
-foldlIO :: a -> [b] -> (a -> b -> IO a) -> IO a
-foldlIO z [] _ = pure z
-foldlIO z (x : xs) f = do
-  !acc <- f z x
-  foldlIO acc xs f
 
 -- | Upstream's @showBytes@ at 2.24.9: mebibytes to two places.
 showFreedBytes :: Integer -> Text
@@ -924,7 +916,7 @@ deleteSpecificPaths store extraRoots targets
             -- one of its paths.  Loud, since the trees would go next.
             RowReferenced referrers -> throwError ("paths outside the delete reference it: " <> T.intercalate ", " referrers)
             _ -> pure ()
-          freed <- liftIO (foldlIO (gcrBytesFreed results) order (deleteTree store))
+          freed <- liftIO (foldlM (deleteTree store) (gcrBytesFreed results) order)
           pure (GcResults (gcrDeleted results <> order) freed, Set.union dead visited)
       if Set.member (pathText sp) deadAfter
         then pure (deleted, deadAfter)
