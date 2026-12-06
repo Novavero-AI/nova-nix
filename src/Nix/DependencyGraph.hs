@@ -178,14 +178,11 @@ kahnLoop ::
   Int ->
   Int ->
   TopoResult
-kahnLoop _ _ queue sorted sortedCount totalNodes
-  | Seq.null queue =
-      if sortedCount == totalNodes
-        then TopoSorted (reverse sorted)
-        else TopoCycle (reverse sorted)
 kahnLoop reverseAdj depCount queue sorted sortedCount totalNodes =
   case Seq.viewl queue of
-    Seq.EmptyL -> TopoSorted (reverse sorted) -- unreachable, guarded above
+    Seq.EmptyL
+      | sortedCount == totalNodes -> TopoSorted (reverse sorted)
+      | otherwise -> TopoCycle (reverse sorted)
     sp Seq.:< rest ->
       let dependents = fromMaybe [] (Map.lookup sp reverseAdj)
           (updatedDepCount, newZero) = decrementDependents depCount dependents
