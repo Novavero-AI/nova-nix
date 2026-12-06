@@ -35,7 +35,7 @@ import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop, SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, stopReported, substituteFromCaches)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, stopReported, substituteFromCaches)
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
@@ -67,7 +67,7 @@ import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), countSites, renderCensus, takeCensus, valueRoots)
 import Nix.Eval.CallDepth (topLevelCallDepth)
-import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sourceCopies, withEvalSession)
+import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sourceCopies, untracedFailure, withEvalSession)
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (printAmbiguous)
 import Nix.Eval.SourcePos (stringOrigin)
@@ -88,7 +88,7 @@ import Nix.Profile.Tree (buildEnvFailureText)
 import Nix.Push (PushCompression (..), PushConfig (..), PushSummary (..), defaultPartSize, isDerivationPath, loadKeyFile, outputPathsOnly, parsePushCompression, pushPaths, storePathBasename)
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), loadSecretKeyFile, pushTarget, pushToDirectory)
 import Nix.Push.Source (PushSource (..), localPushSource)
-import Nix.Realise (BuildMode (..))
+import Nix.Realise (BuildMode (..), ordinaryFailureStatus, statusExitCode)
 import Nix.Signals (interruptOnTermination)
 import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
 import Nix.Store.Access (probeStoreWriting)
@@ -536,13 +536,12 @@ fileSource rawPath = do
   (filePath, source) <- readSourceFile rawPath
   pure (takeDirectory filePath, SourceFile (T.pack filePath), source)
 
--- | Run an evaluation, reporting a failure and exiting.
+-- | Run an evaluation, reporting a failure and exiting with its status:
+-- the status of a build the evaluation started and that failed, or 1.
 evalOrExit :: EvalState -> EvalIO a -> IO a
 evalOrExit st action =
   runEvalIOTraced st action >>= \case
-    Left failure -> do
-      TIO.hPutStrLn stderr (renderEvalFailure failure)
-      exitFailure
+    Left failure -> failWithStatus (failureStatus failure) (renderEvalFailure failure)
     Right value -> pure value
 
 -- | Evaluate a target and print its value.  A function is called first
@@ -800,7 +799,7 @@ reportStop stop = case stop of
   BuildStopped stopped -> do
     let (msg, code) = stopReported stopped
     BS.hPut stderr (indentedUnder (TE.encodeUtf8 errorPrefix) (TE.encodeUtf8 msg) <> "\n")
-    exitWith (ExitFailure code)
+    exitWithStatus code
   LinkRefused err -> failWith ("build: " <> err)
 
 -- | The configuration a command's builds run under: what its settings
@@ -854,7 +853,9 @@ data BuildCommandStop
 -- also manages is refused before those are made, as a build refuses one
 -- ("Nix.Store.Upstream").  A store reached through a daemon has the
 -- daemon fetch and substitute them, and the files of what it holds are
--- read from the store's directory ('withDaemonFixedOutputs').
+-- read from the store's directory ('withDaemonFixedOutputs').  A fetch
+-- that fails stops the command with the status a build's failure exits
+-- with ('reportStop'), and any other stop with 1.
 trustCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> TrustFormat -> JsonLayout -> IO ()
 trustCommand config opts store dataDir target attrPath format layout = do
   (drvSP, drvClosure) <- withReadOnlySession config opts store $ \session -> evalTarget config opts (commandStoreDir store) session dataDir target attrPath $ \st val ->
@@ -870,11 +871,13 @@ trustCommand config opts store dataDir target attrPath format layout = do
         LocalCommandStore dir -> bracket (openStore logger dir) closeStore (\opened -> fetchAndScan (localFixedOutputs config opts opened) inputs)
         DaemonCommandStore address dir assigned storeSetting ->
           withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (recordedAtermBytes drvClosure) (`fetchAndScan` inputs)
-      either (failWith . ("trust: " <>)) pure scanned
+      either (failStopped . stopReported) pure scanned
   let report = trustReport facts graph drvSP
   case format of
     TrustLines -> toStdout (mapM_ TIO.putStrLn (renderTrustReport report))
     TrustJson -> printJson layout (trustReportJson report)
+  where
+    failStopped (message, status) = failWithStatus status ("trust: " <> message)
 
 -- | What trust asks of a store opened directly: an input a builtin fetches
 -- is built, which fetches or substitutes it, under the configuration's
@@ -898,7 +901,7 @@ localFixedOutputs config opts store =
         }
     built = \case
       BuildSuccess _ -> Right ()
-      BuildFailure msg _ -> Left msg
+      BuildFailure message status -> Left (BuildStop message status)
 
 -- | The @.drv@ store path of an evaluated derivation value: a set with
 -- @type = "derivation"@ whose @drvPath@ has been forced
@@ -2094,7 +2097,7 @@ profileFailureText storeDir failure = case failure of
 -- | Fail with an error as upstream prints one: @error: @ and the message,
 -- its later lines indented under the first.
 failError :: T.Text -> IO a
-failError = failWith . renderEvalFailure . EvalFailure []
+failError = failWith . renderEvalFailure . untracedFailure
 
 -- | Resolve push roots: every valid non-derivation path with @--all@, otherwise
 -- each named path.  Named paths may be full store paths in either store-dir
@@ -2131,11 +2134,19 @@ resolvePushRoots source pushArgs
 pushFailed :: T.Text -> T.Text
 pushFailed = ("push failed: " <>)
 
--- | Print an error to stderr and exit.
+-- | Print an error to stderr and exit with status 1.
 failWith :: T.Text -> IO a
-failWith msg = do
+failWith = failWithStatus ordinaryFailureStatus
+
+-- | Print an error to stderr and exit with a status.
+failWithStatus :: Int -> T.Text -> IO a
+failWithStatus status msg = do
   TIO.hPutStrLn stderr msg
-  exitFailure
+  exitWithStatus status
+
+-- | Exit with the status a failure reports ('statusExitCode').
+exitWithStatus :: Int -> IO a
+exitWithStatus = exitWith . statusExitCode
 
 -- | Fail on source that does not parse or bind.  An unbound variable is an
 -- evaluation error upstream, raised before evaluation starts, and reads as

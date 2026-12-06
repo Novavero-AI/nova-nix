@@ -198,14 +198,14 @@ import Nix.Hash (makeSourcePath, sha256Digest)
 import Nix.Http (catchSync)
 import Nix.Logger (Logger)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
-import Nix.Realise (ClosureOutcome (..))
+import Nix.Realise (ClosureOutcome (..), ordinaryFailureStatus)
 import Nix.Store (drvReferences)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
 import Nix.Store.Ops (BuildStop (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText, storeTextToFilePath)
-import Nix.Trust.Fetch (FixedOutputStore (..))
+import Nix.Trust.Fetch (FixedOutputStore (..), otherStop)
 import Nix.Trust.Scan (scanFetched)
 import NovaCache.Hash (NixHash (..), formatNixHash)
 import qualified NovaCache.NAR as NAR
@@ -580,12 +580,13 @@ withDaemonFixedOutputs config connector recordedAterm action = withStoreSession 
 
 -- | Have the daemon fetch an input: its derivation added as a text with no
 -- references, since a derivation a builtin fetches names no input, then
--- built for every output.
-fetchThrough :: DaemonStoreConfig -> StoreSession -> (StorePath -> Either Text ByteString) -> DepNode -> IO (Either Text ())
+-- built for every output.  A build the daemon fails stops it as it stops a
+-- build ('buildStop').
+fetchThrough :: DaemonStoreConfig -> StoreSession -> (StorePath -> Either Text ByteString) -> DepNode -> IO (Either BuildStop ())
 fetchThrough config session recordedAterm node = runExceptT $ do
-  aterm <- liftEither (recordedAterm path)
-  ExceptT (addEvalObjects config session EvalObjects {eoSources = Map.empty, eoStoreWrites = Map.empty, eoDerivations = Map.singleton (storePathToText defaultStoreDir path) aterm})
-  withExceptT opFailureText (ExceptT (operate session (buildPaths [DerivedBuilt path AllOutputs] Proto.BuildNormal)))
+  aterm <- withExceptT otherStop (liftEither (recordedAterm path))
+  withExceptT otherStop (ExceptT (addEvalObjects config session EvalObjects {eoSources = Map.empty, eoStoreWrites = Map.empty, eoDerivations = Map.singleton (storePathToText defaultStoreDir path) aterm}))
+  withExceptT buildStop (ExceptT (operate session (buildPaths [DerivedBuilt path AllOutputs] Proto.BuildNormal)))
   where
     path = dnDrvPath node
 
@@ -666,11 +667,7 @@ buildThrough session targets mode = first buildStop <$> operate session (buildPa
 buildStop :: DaemonOpFailure -> BuildStop
 buildStop = \case
   DaemonRefused refusal -> BuildStop (daemonErrorText refusal) (fromIntegral (errExitStatus refusal))
-  LinkFailed reason -> BuildStop reason connectionFailedStatus
-
--- | The status a build that could not ask the daemon reports.
-connectionFailedStatus :: Int
-connectionFailedStatus = 1
+  LinkFailed reason -> BuildStop reason ordinaryFailureStatus
 
 -- | How an out-link is rooted through the daemon: its path rooted for the
 -- connection while the link is made, and the link's absolute spelling

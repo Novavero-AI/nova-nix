@@ -28,6 +28,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word16, Word32, Word8)
+import Nix.Builder (BuildStop (..))
 import qualified Nix.Cli.Args as Cli
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
@@ -253,7 +254,7 @@ data Asked
 -- substitutions and held checks answer as the functions given say, and
 -- whose scan of a path finds a fact that names it.
 scriptedStore ::
-  (StorePath -> Either Text ()) ->
+  (StorePath -> Either BuildStop ()) ->
   (StorePath -> Either Text ClosureOutcome) ->
   (StorePath -> Either Text Bool) ->
   Fetch.FixedOutputStore (State [Asked])
@@ -292,11 +293,11 @@ drvOf = DepGraph.dnDrvPath . fst
 
 -- | Run 'Fetch.fetchAndScan' over a scripted store, and answer its result
 -- and what the store was asked.
-scripted :: Fetch.FixedOutputStore (State [Asked]) -> [(DepGraph.DepNode, StorePath)] -> (Either Text (Map.Map StorePath Trust.ContentFacts), [Asked])
+scripted :: Fetch.FixedOutputStore (State [Asked]) -> [(DepGraph.DepNode, StorePath)] -> (Either BuildStop (Map.Map StorePath Trust.ContentFacts), [Asked])
 scripted store inputs = runState (Fetch.fetchAndScan store inputs) []
 
--- | The order inputs are made valid and read in, and the words a failure
--- stops it with, over a store that records what it is asked.
+-- | The order inputs are made valid and read in, and the words and status a
+-- failure stops it with, over a store that records what it is asked.
 testTrustFetch :: IO [Bool]
 testTrustFetch = do
   putStrLn "trust/fetch"
@@ -331,8 +332,8 @@ testTrustFetch = do
               ]
               asked
               `andThen` assertEqual "read" (Right (Map.fromList [(output, factsOf output) | output <- map outputOf [substituteA, fetchA, fetchB]])) result,
-      runTest "a failed fetch, a failed substitute, a cache that cannot be asked, and a store that cannot be asked each stop it with their words, and nothing after is asked" $
-        let failingFetch path = if path == drvOf fetchB then Left "the fetch failed" else Right ()
+      runTest "a failed fetch stops it with the words and status of its build, a failed substitute, a cache that cannot be asked, and a store that cannot be asked with their words and status 1, and nothing after is asked" $
+        let failingFetch path = if path == drvOf fetchB then Left (BuildStop "the fetch failed" 102) else Right ()
             substituteAs outcome output = Right (if output == outputOf substituteB then outcome else ClosureComplete)
             unaskable output = if output == outputOf substituteB then Left "the store cannot be asked" else Right ClosureComplete
             heldFails output = if output == outputOf fetchA then Left "the store cannot say" else Right True
@@ -344,11 +345,11 @@ testTrustFetch = do
             (heldResult, heldAsked) = run (const (Right ())) substituted heldFails
             fetches = [AskedFetch (drvOf fetchA), AskedFetch (drvOf fetchB)]
             substitutes = [AskedSubstitute (outputOf substituteA), AskedSubstitute (outputOf substituteB)]
-         in assertEqual "a fetch" (Left "the fetch failed", fetches) (fetchResult, fetchAsked)
-              `andThen` assertEqual "a substitute" (Left (substitutionFailed (outputOf substituteB)), fetches <> substitutes) (failedResult, failedAsked)
-              `andThen` assertEqual "a cache" (Left "the cache cannot be asked", fetches <> substitutes) (queryResult, queryAsked)
-              `andThen` assertEqual "a store asked to substitute" (Left "the store cannot be asked", fetches <> substitutes) (storeResult, storeAsked)
-              `andThen` assertEqual "a store asked what it holds" (Left "the store cannot say", fetches <> substitutes <> [AskedHeld (outputOf substituteA), AskedScan (outputOf substituteA), AskedHeld (outputOf fetchA)]) (heldResult, heldAsked),
+         in assertEqual "a fetch" (Left (BuildStop "the fetch failed" 102), fetches) (fetchResult, fetchAsked)
+              `andThen` assertEqual "a substitute" (Left (BuildStop (substitutionFailed (outputOf substituteB)) 1), fetches <> substitutes) (failedResult, failedAsked)
+              `andThen` assertEqual "a cache" (Left (BuildStop "the cache cannot be asked" 1), fetches <> substitutes) (queryResult, queryAsked)
+              `andThen` assertEqual "a store asked to substitute" (Left (BuildStop "the store cannot be asked" 1), fetches <> substitutes) (storeResult, storeAsked)
+              `andThen` assertEqual "a store asked what it holds" (Left (BuildStop "the store cannot say" 1), fetches <> substitutes <> [AskedHeld (outputOf substituteA), AskedScan (outputOf substituteA), AskedHeld (outputOf fetchA)]) (heldResult, heldAsked),
       runTest "an input no cache offers, or whose references none offers, is left unread and the rest go on" $
         let inputs = [substituteA, substituteB, fetchA, substituteC]
             outcomes output

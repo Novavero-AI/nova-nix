@@ -1074,7 +1074,7 @@ pushTrustTests narHash =
           assertEqual "info" (Left (connectFailureText (dscAddress config) "Connection refused")) info
             `andThen` assertEqual "listing" (Left (previouslyFailedText (dscAddress config))) listed
             `andThen` assertEqual "no connection for a source asked nothing" (0, 0) dials,
-      runTestM "a fetch through the daemon adds the fetch's derivation as a text with no references, unless the daemon holds it, and builds all its outputs" $
+      runTestM "a fetch through the daemon adds the fetch's derivation as a text with no references, unless the daemon holds it, and builds all its outputs, and a build it fails stops as a build does" $
         case recordedDerivation "fetched" [] [] of
           Left bad -> pure (Fail bad)
           Right (drvPath, drv, aterm) -> do
@@ -1087,10 +1087,13 @@ pushTrustTests narHash =
             holding <- newFakeDaemon narHash contentPath [(drvPath, Set.empty)]
             failing <- newFakeDaemon narHash contentPath []
             modifyIORef' (fakeHeld failing) (\held -> held {heldBuildFailure = Just (Ops.daemonError "the builder failed")})
+            sendingStatus <- newFakeDaemonServing narHash (Proto.Version (Proto.VersionNumber 1 25) Set.empty) contentPath []
+            modifyIORef' (fakeHeld sendingStatus) (\held -> held {heldBuildFailure = Just (Ops.daemonError "the builder failed") {Proto.errExitStatus = 102}})
             unrecorded <- newFakeDaemon narHash contentPath []
             added <- fetchWith empty recordedAterm
             skipped <- fetchWith holding recordedAterm
             refused <- fetchWith failing recordedAterm
+            refusedWithStatus <- fetchWith sendingStatus recordedAterm
             unknown <- fetchWith unrecorded (const (Left "no .drv was recorded"))
             [addedState, skippedState, unrecordedState] <- traverse (readIORef . fakeHeld) [empty, holding, unrecorded]
             unrecordedDials <- dialCounts (fakeDials unrecorded)
@@ -1102,8 +1105,9 @@ pushTrustTests narHash =
                 `andThen` assertEqual "held" (Right ()) skipped
                 `andThen` assertEqual "not uploaded again" [] (heldUploads skippedState)
                 `andThen` assertEqual "built when held" buildsAll (heldBuilds skippedState)
-                `andThen` assertEqual "a build the daemon fails" (Left "the builder failed") refused
-                `andThen` assertEqual "no recorded derivation" (Left "no .drv was recorded") unknown
+                `andThen` assertEqual "a build the daemon fails" (Left (BuildStop "the builder failed" 1)) refused
+                `andThen` assertEqual "a build a daemon older than protocol 1.26 fails, with the status it sends" (Left (BuildStop "the builder failed" 102)) refusedWithStatus
+                `andThen` assertEqual "no recorded derivation" (Left (BuildStop "no .drv was recorded" 1)) unknown
                 `andThen` assertEqual "nothing asked of the daemon" ([], [], (0, 0)) (heldCalls unrecordedState, heldBuilds unrecordedState, unrecordedDials),
       runTestM "a substitution through the daemon roots the path first, asks nothing more for one the daemon holds, and ends as the daemon's result for any other says, never asking which substituters offer a path" $ do
         let succeeded = lettered '3' "succeeded"

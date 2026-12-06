@@ -59,6 +59,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Builder (BuildConfig (..), BuildStop (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
+import Nix.Realise (ordinaryFailureStatus)
 import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
@@ -230,14 +231,14 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
             refusing >>= \case
               Nothing -> useStore >>= \store -> buildRequests config store requests
               Just reason -> case bcSubstitution config of
-                SubstituteFromCaches -> pure (Left (BuildStop reason 1))
+                SubstituteFromCaches -> pure (Left (BuildStop reason ordinaryFailureStatus))
                 RefuseSubstitution -> realiseWithoutWriting logger config (heldIn (localQueries dir)) reason requests,
           soCheck = \drvPath -> building (\store -> checkStored config store drvPath),
           soAddOutLinkRoot = \link path -> useStore >>= \store -> addOutLinkRoot store link path,
           soEvalWrites = WrittenInDirectory
         }
       where
-        building run = refusing >>= maybe (useStore >>= run) (pure . Left . (`BuildStop` 1))
+        building run = refusing >>= maybe (useStore >>= run) (pure . Left . (`BuildStop` ordinaryFailureStatus))
         heldIn queries path = Set.member path <$> sqValidPaths queries (Set.singleton path)
 
 -- | The queries of the store in a directory for a session that only

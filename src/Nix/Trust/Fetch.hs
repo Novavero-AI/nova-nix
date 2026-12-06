@@ -10,10 +10,11 @@
 module Nix.Trust.Fetch
   ( FixedOutputStore (..),
     fetchAndScan,
+    otherStop,
   )
 where
 
-import Control.Monad.Except (ExceptT (..), liftEither, runExceptT)
+import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, withExceptT)
 import Control.Monad.Trans (lift)
 import Data.Bool (bool)
 import Data.Foldable (traverse_)
@@ -22,8 +23,9 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
 import Data.Text (Text)
+import Nix.Builder (BuildStop (..))
 import Nix.DependencyGraph (DepNode (..))
-import Nix.Realise (ClosureOutcome (..))
+import Nix.Realise (ClosureOutcome (..), ordinaryFailureStatus)
 import Nix.Store.Path (StorePath, defaultStoreDir, storePathToText)
 import Nix.Trust (ContentFacts, fetchedByBuiltin)
 
@@ -32,8 +34,9 @@ import Nix.Trust (ContentFacts, fetchedByBuiltin)
 -- an outcome, is a 'Left' with the reason.
 data FixedOutputStore m = FixedOutputStore
   { -- | Realise an input 'fetchedByBuiltin' selects, which fetches it or
-    -- substitutes it.  'Left' is why it failed.
-    fosFetch :: !(DepNode -> m (Either Text ())),
+    -- substitutes it.  'Left' is why it failed, with the status the build
+    -- that failed exits with.
+    fosFetch :: !(DepNode -> m (Either BuildStop ())),
     -- | Substitute an input's output with what it references.  'Left' is
     -- why the store could not be asked.
     fosSubstitute :: !(StorePath -> m (Either Text ClosureOutcome)),
@@ -61,18 +64,26 @@ data FixedOutputStore m = FixedOutputStore
 -- asked, there and here.  An input no cache offers, or whose references
 -- no cache offers, does not stop the run: it is not held, so it is not
 -- read, and the report names it as not read.  A failure is the reason
--- alone, for the caller to word.
-fetchAndScan :: (Monad m) => FixedOutputStore m -> [(DepNode, StorePath)] -> m (Either Text (Map StorePath ContentFacts))
+-- and the status the command exits with, for the caller to word: the
+-- status of the build that failed for a fetch, and the status
+-- 'otherStop' gives for every other.
+fetchAndScan :: (Monad m) => FixedOutputStore m -> [(DepNode, StorePath)] -> m (Either BuildStop (Map StorePath ContentFacts))
 fetchAndScan store inputs = runExceptT $ do
   traverse_ (ExceptT . fosFetch store . fst) fetched
   traverse_ (substitute . snd) others
   Map.fromList . catMaybes <$> traverse scan inputs
   where
     (fetched, others) = partition (fetchedByBuiltin . dnDerivation . fst) inputs
-    substitute output = ExceptT (fosSubstitute store output) >>= liftEither . substitutionStop output
+    substitute output = withExceptT otherStop (ExceptT (fosSubstitute store output) >>= liftEither . substitutionStop output)
     scan (_, output) = do
-      held <- ExceptT (fosHeld store output)
+      held <- withExceptT otherStop (ExceptT (fosHeld store output))
       bool (pure Nothing) (Just . (,) output <$> lift (fosScan store output)) held
+
+-- | A stop for a reason no build gave, such as a cache or a store that
+-- cannot be asked or a substitution that failed, which exits with the
+-- status of every error that is not a build's.
+otherStop :: Text -> BuildStop
+otherStop reason = BuildStop reason ordinaryFailureStatus
 
 -- | Whether a substitution's outcome stops the run, and with what words.
 -- An input no cache offers, or whose references no cache offers, does

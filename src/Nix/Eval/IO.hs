@@ -55,6 +55,7 @@ module Nix.Eval.IO
 
     -- * Errors
     EvalFailure (..),
+    untracedFailure,
     renderEvalFailure,
   )
 where
@@ -125,6 +126,7 @@ import Nix.Http (FetchRetryPolicy, attemptFailureMessage, defaultFetchRetryPolic
 import Nix.Logger (Logger, logMessage)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixInScope, parseNixWithScope)
 import Nix.Parser.ParseError (renderParseError)
+import Nix.Realise (ordinaryFailureStatus)
 import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, newNarUnpackSink, sinkNarStream, unpackNarEntry, upstreamManagedRefusal)
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
@@ -156,18 +158,20 @@ import qualified System.Process as Proc
 data EvalErrorKind = ErrorThrown | ErrorUncatchable
   deriving (Eq, Show)
 
--- | A failure's message and the lines of context it gathered unwinding
--- ('Nix.Eval.Types.addErrorTrace'), outermost first: upstream's
--- @ErrorInfo@ message and traces, without positions.
+-- | A failure's message, the lines of context it gathered unwinding
+-- ('Nix.Eval.Types.addErrorTrace'), outermost first, and the status the
+-- command exits with, without positions.
 data EvalFailure = EvalFailure
   { failureTrace :: ![Text],
-    failureMessage :: !Text
+    failureMessage :: !Text,
+    failureStatus :: !Int
   }
   deriving (Eq, Show)
 
--- | A failure with nothing gathered yet.
+-- | A failure with nothing gathered yet, that exits with
+-- 'ordinaryFailureStatus'.
 untracedFailure :: Text -> EvalFailure
-untracedFailure = EvalFailure []
+untracedFailure message = EvalFailure [] message ordinaryFailureStatus
 
 -- | Evaluation error surfaced as an IO exception.
 data NixEvalError = NixEvalError !EvalErrorKind !EvalFailure
@@ -191,7 +195,7 @@ instance Exception NixAbortError
 -- later line is indented to align with it, and each line loses its trailing
 -- whitespace.
 renderEvalFailure :: EvalFailure -> Text
-renderEvalFailure (EvalFailure trace msg) =
+renderEvalFailure (EvalFailure trace msg _) =
   T.intercalate "\n" (zipWith indentLine (errorPrefix : repeat continuation) (T.splitOn "\n" (chomp report)))
   where
     shown = filter (not . T.null) trace
@@ -852,6 +856,7 @@ instance MonadCData EvalIO where
 
 instance MonadEval EvalIO where
   throwEvalError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (untracedFailure msg))))
+  throwEvalErrorWithStatus status msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (EvalFailure [] msg status))))
   throwCatchableError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorThrown (untracedFailure msg))))
   abortEvaluation msg = EvalIO (liftIO (throwIO (NixAbortError (untracedFailure msg))))
 
@@ -882,13 +887,13 @@ instance MonadEval EvalIO where
       Right (Left (NixAbortError failure)) -> retrace st (throwIO . NixAbortError) failure
       Left (NixEvalError kind failure) -> retrace st (throwIO . NixEvalError kind) failure
     where
-      retrace st rethrow (EvalFailure trace msg) = do
+      retrace st rethrow failure = do
         made <- liftIO (try (try (runReaderT line st)))
         let !context = case made of
               Right (Right text) -> text
-              Right (Left (NixAbortError (EvalFailure _ failed))) -> onFailedLine failed
-              Left (NixEvalError _ (EvalFailure _ failed)) -> onFailedLine failed
-        liftIO (rethrow (EvalFailure (context : trace) msg))
+              Right (Left (NixAbortError failed)) -> onFailedLine (failureMessage failed)
+              Left (NixEvalError _ failed) -> onFailedLine (failureMessage failed)
+        liftIO (rethrow failure {failureTrace = context : failureTrace failure})
 
   -- The handler runs after the failure is caught, not in a handler of
   -- the exception, for the reason the line above is made so.
@@ -1527,7 +1532,7 @@ realisePlan store queries plan = runExceptT $ do
     realiseThrough build =
       unless (null (planBuilds plan)) $
         ExceptT (first stopped <$> wrapIO (build (planBuilds plan)))
-    stopped = RealisationFailed . fst . stopReported
+    stopped = uncurry RealisationBuildFailed . stopReported
 
 -- | Add to a read-write session's store what evaluation has made and not
 -- yet added there, references first ('soAddEvalObjects').  A store that

@@ -76,6 +76,9 @@ module Nix.Realise
     cannotBuildMessage,
     dependencyFailedMessage,
     realiseFailureStatus,
+    faultStatus,
+    ordinaryFailureStatus,
+    statusExitCode,
     realise,
 
     -- * Realising several requests
@@ -120,6 +123,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..))
 import Nix.Derivation.StructuredAttrs (structuredAttrsKey)
 import Nix.Json (Json (..), expectJson, parseJsonBytes, refusalText)
 import Nix.Store.Path (StoreDir, StorePath (spName), defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
+import System.Exit (ExitCode (..))
 
 -- ---------------------------------------------------------------------------
 -- Substituting a closure
@@ -734,9 +738,8 @@ dependencyFailedMessage :: StorePath -> Maybe Derivation -> Text
 dependencyFailedMessage drvPath drv = cannotBuildMessage drvPath drv "1 dependency failed"
 
 -- | Upstream's exit status for a build whose one failure is a check that
--- found a difference: the check-mismatch bit and the two bits every status
--- @Worker::failingExitStatus@ composes carries, @0x08 | 0x60@ (worker.cc at
--- 2.24.9).
+-- found a difference: the check-mismatch bit and the two bits every
+-- failing status carries, @0x08 | 0x60@.
 checkMismatchStatus :: Int
 checkMismatchStatus = 104
 
@@ -751,9 +754,19 @@ permanentFailureStatus = 100
 hashMismatchStatus :: Int
 hashMismatchStatus = 102
 
--- | The exit status of a build that failed any other way.
-failureStatus :: Int
-failureStatus = 1
+-- | The exit status of every failure that is not one of a build's recorded
+-- by upstream's worker: an error a command reports bare, a build that
+-- could not be set up, a refused output.
+ordinaryFailureStatus :: Int
+ordinaryFailureStatus = 1
+
+-- | The exit code a command exits with for a failure's status.  A daemon
+-- before protocol 1.26 sends the status of its own error, which may be
+-- zero, and upstream exits with it as it is, a success.
+statusExitCode :: Int -> ExitCode
+statusExitCode status
+  | status == 0 = ExitSuccess
+  | otherwise = ExitFailure status
 
 -- | The exit status of a build that stopped with this failure, as
 -- upstream composes it from what its worker recorded: a check that found
@@ -765,21 +778,21 @@ realiseFailureStatus failure = case failure of
   NotDeterministic {} -> checkMismatchStatus
   BuildFailed fault _ -> faultStatus fault
   FixedOutputRejected fault _ -> faultStatus fault
-  BuildErrored _ -> failureStatus
-  CacheQueryFailed _ -> failureStatus
-  SubstitutesFailed _ -> failureStatus
-  InvalidDerivation _ -> failureStatus
-  OutputsNotValid _ -> failureStatus
-  MissingDerivation _ -> failureStatus
-  MissingOutputs _ _ -> failureStatus
+  BuildErrored _ -> ordinaryFailureStatus
+  CacheQueryFailed _ -> ordinaryFailureStatus
+  SubstitutesFailed _ -> ordinaryFailureStatus
+  InvalidDerivation _ -> ordinaryFailureStatus
+  OutputsNotValid _ -> ordinaryFailureStatus
+  MissingDerivation _ -> ordinaryFailureStatus
+  MissingOutputs _ _ -> ordinaryFailureStatus
 
 -- | The exit status of a build whose one failure upstream records so.
 faultStatus :: BuildFault -> Int
 faultStatus = \case
   PermanentFault -> permanentFailureStatus
   HashMismatchFault -> hashMismatchStatus
-  TransientFault -> failureStatus
-  OutputRejectedFault -> failureStatus
+  TransientFault -> ordinaryFailureStatus
+  OutputRejectedFault -> ordinaryFailureStatus
 
 -- | How one derivation came to be realised.
 data Realised

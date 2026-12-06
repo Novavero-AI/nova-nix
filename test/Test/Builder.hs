@@ -113,7 +113,7 @@ import Foreign.Storable (peek)
 import HttpFixture (Reply (..), httpResponse, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, orderByReferences, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, orderByReferences, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations)
@@ -3561,6 +3561,11 @@ testBuildLogIO = do
           BuildFailure msg code ->
             assertEqual "failure and log" (builderFailedMessage testDrvPath "failed with exit code 3" [outPath], 3, "out-line\nerr-line\n20%\ntail\n") (msg, code, logged)
           BuildSuccess _ -> Fail "expected the builder's exit 3 to fail the build",
+      -- The builder's own code is what a build's result reports, and what
+      -- the failure is recorded as is what the command exits with.
+      runTest "a failed builder's stop reports the status its fault exits with, and its result the builder's own code" $
+        assertEqual "command" ("report", 100) (stopReported (BuilderFailed Realise.PermanentFault "report" (ExitedWith 3)))
+          `andThen` assertEqual "refused" ("refused", 1) (stopReported (BuildStop "refused" 1)),
       -- A signal that ends the builder is its status as the process
       -- library gives it, the number negated, and upstream words it by the
       -- signal and the system's description of it.

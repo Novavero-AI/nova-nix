@@ -154,7 +154,7 @@ import Nix.Eval.Operator (addToFloat, addToInteger, evalBinary, evalUnary, evalU
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
-import Nix.Eval.RealiseContext (PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
+import Nix.Eval.RealiseContext (ContextRefusal (..), PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, printPos)
 import Nix.Eval.StringInterp (CoercePath, PeelRoute (..), ToStringResult (..), coerceToString, formatNixFloat, peelToStringOutPath)
 import Nix.Eval.Symbol (Symbol (..), symbolIntern, symbolText, symbolsInterned)
@@ -3601,7 +3601,14 @@ addingPath path ctx copy =
 -- | Realise a context, failing with the refusal's message when it cannot
 -- be.
 realisedOrRefused :: (MonadEval m) => StringContext -> m ()
-realisedOrRefused ctx = realiseContext ctx >>= either (throwEvalError . contextRefusalMessage) pure
+realisedOrRefused ctx = realiseContext ctx >>= either (throwRefusal contextRefusalMessage) pure
+
+-- | Fail with a refusal as the function words it.  The refusal of a build
+-- that failed ends the command with the status the build reports.
+throwRefusal :: (MonadEval m) => (ContextRefusal -> Text) -> ContextRefusal -> m a
+throwRefusal word refusal = case refusal of
+  RealisationBuildFailed _ status -> throwEvalErrorWithStatus status (word refusal)
+  _ -> throwEvalError (word refusal)
 
 -- | Upstream @coerceToPath@'s rule for a string operand: it must spell an
 -- absolute path, which is then canonicalized like any path value
@@ -3824,7 +3831,7 @@ forceSearchEntry thunk =
 realiseSearchEntry :: (MonadEval m) => BS.ByteString -> StringContext -> m ()
 realiseSearchEntry path ctx =
   unless (contextIsEmpty ctx) $
-    realiseContext ctx >>= either (throwEvalError . findFileRefusalMessage (bytesToTextLossy path)) pure
+    realiseContext ctx >>= either (throwRefusal (findFileRefusalMessage (bytesToTextLossy path))) pure
 
 -- | A lookup that matched no entry.  A CATCHABLE error (upstream raises
 -- ThrownError here): nixpkgs' impure.nix wraps @<nixpkgs-overlays>@ in
