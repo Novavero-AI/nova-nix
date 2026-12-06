@@ -5,136 +5,100 @@
 --
 -- == Roots
 --
--- A root is a store path the collector keeps, together with everything
--- it references transitively.  Roots live under the store's metadata
--- directory, @\<store\>\/.nova-nix\/gcroots@.  Upstream keeps them under
--- its state directory (@\/nix\/var\/nix\/gcroots@); this store has no
--- state directory apart from @.nova-nix@, so its roots are beside its
--- database.  A store copied or moved as one directory takes them along,
--- but its rows still name each path under the old directory's spelling,
--- so at the new one no path is valid (see the spelling section below).
--- Two kinds:
+-- A root is a store path the collector keeps, with everything it
+-- references transitively.  A store's own roots live beside its database,
+-- under @\<store\>\/.nova-nix\/gcroots@, in two kinds:
 --
--- * __Permanent roots__ are entries anywhere under @gcroots@ except
---   @auto@: a symlink whose target lies in the store roots the store
---   path it lies in (the path itself or anything beneath it, upstream's
---   @toStorePath@), and a regular file named @\<hash\>-\<name\>@ roots
---   the path of that name.  Both are upstream's own forms (its
---   @findRoots@ reads a symlink's target and takes a regular file's
---   basename), and the file form is the one that works everywhere,
---   since a symlink on Windows needs Developer Mode.  Nothing in
---   nova-nix creates a permanent root; they are for the operator.
+-- * __Permanent roots__ are the operator's; nothing in nova-nix makes one.
+--   Any entry under @gcroots@ except @auto@ is one: a symlink whose
+--   target lies in the store roots the store path it lies in (the path
+--   itself or anything beneath it), and a regular file named
+--   @\<hash\>-\<name\>@ roots the path of that name, a form that works on
+--   Windows without Developer Mode.
 --
--- * __Indirect roots__ are what @build@ registers for the link it makes
---   to its output ('addOutLinkRoot', upstream's @addPermRoot@): the
---   out-link @PATH -> \<store path\>@, @.\/result@ unless @--out-link@
---   names another path, plus a record
---   @gcroots\/auto\/\<sha256 of PATH\>@ holding the bytes of PATH's
---   absolute spelling.  Upstream's record is a symlink to the out-link;
---   here it is a regular file with the same content, because the record
---   must be writable on every platform the store runs on.  The out-link
---   itself is a native symlink everywhere, with the Developer Mode
---   requirement the README states for symlinks.  A record whose out-link
---   no longer exists is stale and removed by the next walk, as upstream
---   removes its stale @auto@ links; one whose out-link exists but no
---   longer points into the store is simply not a root.
+-- * __Indirect roots__ are made for an out-link ('makeOutLinkRoot'), such
+--   as the @.\/result@ @build@ links to its output: the link
+--   @PATH -> \<store path\>@, and a record @gcroots\/auto\/\<sha256 of PATH\>@
+--   holding the bytes of PATH's absolute spelling.  The record is a
+--   regular file, which every platform the store runs on can write.  A
+--   record whose out-link is gone is stale and the next walk removes it;
+--   one whose out-link no longer points into the store roots nothing.
 --
--- Upstream also finds runtime roots (open files and mapped executables
--- of running processes, through @\/proc@ on Linux and @lsof@ elsewhere)
--- and per-process temporary roots.  Neither exists here: the lock below
--- covers builds in flight, and a program running out of an unrooted
--- store path is not protected.  Upstream's @keep-derivations@, on by
--- default, keeps a @.drv@ while an output that names it as its deriver
--- is live, and @keep-outputs@ keeps a path while a @.drv@ that outputs
--- it is live (gc.cc at 2.24.9).  Neither is implemented here, so a
--- @.drv@ is kept only while something references it, and an unrooted
--- @.drv@ and the sources only it references are collected.
+-- A store in a directory upstream's local store also uses
+-- (@\/nix\/store@, or @\<root\>\/nix\/store@) reads, the same way, the
+-- roots under upstream's @gcroots@ and @profiles@ in its state directory
+-- ('upstreamStateDir'), where upstream's clients keep theirs.
+--
+-- There are no runtime roots (the files running processes have open or
+-- mapped) and no per-process temporary roots: the lock below covers
+-- builds in flight, and a program running out of an unrooted store path
+-- is not protected.  Upstream's @keep-derivations@, on by default, keeps
+-- a @.drv@ while an output that names it as its deriver is live, and
+-- @keep-outputs@ keeps a path while a @.drv@ that outputs it is live.
+-- Neither is implemented here, so a @.drv@ is kept only while something
+-- references it, and an unrooted @.drv@ and the sources only it
+-- references are collected.
 --
 -- == Reachability and the sweep
 --
 -- 'reachableFrom' is the pure walk over the references map: a root is
--- live, and so is everything a live path references.  Every valid path
--- outside that set is dead.  'sweepPlan', also pure, turns the valid
--- set, the live set and the store directory's entries into what to
--- remove: the dead rows, and every directory entry that is neither live
--- nor the metadata directory, which is what upstream's sweep removes
--- too (a dead path's tree, a store-shaped tree with no row from a build
+-- live, and so is everything a live path references.  'sweepPlan', also
+-- pure, turns the valid set, the live set and the store directory's
+-- entries into what to remove: every dead row, and every directory entry
+-- that is neither live nor the metadata directory, as upstream's sweep
+-- removes them (a dead path's tree, a tree with no row from a build
 -- interrupted before registration, junk, and a dead path's lock file).
--- A live path's lock file stays.  Upstream's holders delete their lock
--- files on release, so a leftover one is crash debris its sweep
--- reclaims; here holders never delete ("Nix.Store.Lock"), a live
--- path's lock file is its normal state, and only the path's death makes
--- the file debris.  The collector may delete lock files at all because
--- under the exclusive lock no process has the store open, and every
--- per-path lock in this tool is taken by a process holding a store
--- handle, so no holder or waiter exists for a deleted file to strand.
+-- A live path's lock file stays, as holders never delete one
+-- ("Nix.Store.Lock"), so it is a live path's normal state; a dead path's
+-- is deleted, since under the exclusive lock no holder or waiter exists
+-- for the deletion to strand.  'collectGarbage' unregisters the dead rows
+-- in one transaction and then removes the trees, rows first, for the
+-- reason 'deleteStorePathRaw' gives.
 --
--- 'collectGarbage' is the IO boundary: dead rows go in one database
--- transaction ('unregisterPathRows'), then trees one by one.  Rows
--- before trees for the reason 'deleteStorePathRaw' gives: a
--- tree without a row is inert debris, a row without a tree is a lie
--- existence checks believe.  A dead row with no tree is unregistered
--- without a line or a count: upstream's sweep walks the directory and
--- never meets it, and what is announced and counted here is what
--- upstream announces and counts, the directory entries removed.
+-- == Spellings of the store directory
 --
--- == The store directory's spelling
---
--- The database keys every row by the store directory's spelling at
--- registration ("Nix.Store.DB"), and the collector compares that text
--- with paths derived from the handle's directory.
--- 'Nix.Store.Handle.openStore' canonicalises the spelling, so one
--- directory named two ways keys the same rows, and a store with rows but
--- none under the directory it is opened at is refused at the open
--- ('Nix.Store.DB.storeRowRange').  A database that holds a row under the
--- opened directory and another registered under another spelling (a
--- symlinked parent, or a store used at two directories) would make that
--- row look dead, so the collector and the checked delete refuse when any
--- row lies outside the opened directory ('validPathsUnder') rather than
--- sweep a rooted closure over a text mismatch.
+-- The database keys each row by the store directory's spelling at its
+-- registration, and the collector compares that text with paths derived
+-- from the handle's directory.  'Nix.Store.Handle.openStore' canonicalises
+-- the spelling, so one directory named two ways keys the same rows, and a
+-- store with rows but none under the directory it is opened at, such as
+-- one moved or copied away from where it was made, is refused at the open
+-- ("Nix.Store.DB").  A database with a row under the opened directory
+-- opens, and a row of it registered under another spelling (a store used
+-- at two directories) would look dead and be swept with its tree, so a
+-- collection and a checked delete refuse when any row lies outside the
+-- opened directory ('validPathsUnder').
 --
 -- == A store upstream Nix also manages
 --
--- Upstream registers its paths in its own database and keeps its roots
--- under its own state directory, so in a directory upstream also uses,
--- no row or root here keeps an upstream path, and the sweep would take
--- every one for an unregistered tree.  The collector and the checked
--- delete refuse such a store before the lock is taken, as
--- "Nix.Store.Upstream" recognises it.
+-- Upstream registers its paths in its own database, so in a directory
+-- upstream also uses, one of its paths has no row here, no root here can
+-- keep it, and the sweep would take it for an unregistered tree.  The
+-- collector and the checked delete refuse such a store, as
+-- "Nix.Store.Upstream" recognises it, before the lock is taken.
 --
 -- == Deleting named paths
 --
--- Upstream's @nix-store --delete@ is a collection whose action is
--- @gcDeleteSpecific@ (@opDelete@ at 2.24.9), and the checked delete
--- here is one too: it holds the exclusive lock, reads the roots once,
--- and checks every path it is given against that live set
--- ('deleteStorePaths' for a batch in argument order,
--- 'deleteStorePathRaw' for one path).  The live set is made and
--- consumed inside the call, so a delete always checks the roots of its
--- own store as they stand under the lock it holds.
+-- A checked delete is a collection whose action is to delete the paths
+-- it is given ('deleteStorePaths', 'deleteStorePathRaw'), as upstream's
+-- is: it holds the exclusive lock, reads the roots once, and refuses any
+-- path the live set keeps.
 --
 -- == The lock
 --
--- Upstream serialises collection against writers with a store-wide
--- @gc.lock@, held exclusively by the collector and shared by every
--- writer, plus a socket through which a writer registers roots with a
--- running collector.  nova-nix keeps the lock and drops the socket:
--- every open t'Store' handle holds the shared lock from
--- 'Nix.Store.Handle.openStore' to 'Nix.Store.Handle.closeStore'
--- ("Nix.Store.Handle"), and 'collectGarbage' and the checked delete
--- trade the handle's shared lease for the exclusive lock for the
--- duration.  A collection therefore runs only while no other process has
--- the store open, and a process opening the store while one runs waits
--- for it to finish.  That is coarser than the per-path locks the builder
--- and substituter hold, and deliberately so: a per-path lock covers a
--- path while it is being produced, but not the window between a
--- dependency's registration and the build that consumes it, nor the
--- writers that register without one (the @.drv@ closure, the eval-time
--- store writes).  Under the exclusive lock no writer is active, so the
--- collector takes no per-path lock and creates no lock file.
--- 'findRoots' alone needs only the handle's shared lease: a listing
--- changes nothing another handle reads, and upstream's @--print-roots@
--- takes no collector lock either.
+-- Every open t'Store' handle holds the store-wide lock shared
+-- ("Nix.Store.Handle"), and 'collectGarbage' and a checked delete trade
+-- that lease for the exclusive lock while they run, so a collection runs
+-- only while no other process has the store open, and a process opening
+-- the store waits for it to finish.  That is coarser than the per-path
+-- locks the builder and substituter hold, and deliberately so: a
+-- per-path lock covers a path while it is being produced, not the window
+-- between a dependency's registration and the build that consumes it, nor
+-- the writers that register without one.  Upstream's collector also
+-- serves a socket through which writers register roots with it, which
+-- this store has no need of, as no writer runs during a collection.
+-- 'findRoots' alone needs only the shared lease, since a listing changes
+-- nothing another handle reads.
 module Nix.Store.GC
   ( -- * Roots
     GcRoot (..),
