@@ -68,10 +68,10 @@ import System.Posix.Types (Fd (..))
 -- Line discipline
 -- ---------------------------------------------------------------------------
 
--- | The line a builder is writing, held as a terminal holds it: the
--- bytes left of the cursor, and the bytes from the cursor on, which the
--- next bytes written overwrite.  Upstream's @currentLogLine@ and
--- @currentLogLinePos@ (derivation-goal.hh at 2.24.9).
+-- | The line a builder is writing: the bytes left of the cursor, the bytes
+-- from the cursor on, which the next bytes written overwrite, and whether
+-- a carriage return was the last byte, whose move of the cursor awaits the
+-- byte after it.
 data PendingLine
   = PendingLine
       -- | The bytes left of the cursor in chunks, latest first, each
@@ -79,49 +79,63 @@ data PendingLine
       ![BS.ByteString]
       -- | The bytes from the cursor to the end of the line.
       !BS.ByteString
+      -- | Whether the last byte was a carriage return.
+      !CarriageReturn
+
+-- | Whether a carriage return, the last byte, has moved the cursor yet.  It
+-- moves it to the start of the line unless the byte after it is a line
+-- feed, so it is settled by the next byte, which may arrive in a later
+-- read.
+data CarriageReturn
+  = -- | The last byte was a carriage return, whose move awaits the next byte.
+    ReturnAwaited
+  | -- | The last byte was not one.
+    NoReturnAwaited
 
 -- | No line started yet.
 emptyPendingLine :: PendingLine
-emptyPendingLine = PendingLine [] BS.empty
+emptyPendingLine = PendingLine [] BS.empty NoReturnAwaited
 
 -- | Split builder output into the lines it completes, in order, and the
--- line it leaves pending, by upstream's rule
--- (@DerivationGoal::handleChildOutput@, derivation-goal.cc at 2.24.9):
--- a line feed ends the line, a carriage return moves the cursor back to
--- the start of the line so what follows overwrites it, and any other
--- byte is written at the cursor.  A CRLF therefore ends a line without
--- leaving the CR in it, and a progress counter redrawn after CRs leaves
--- its last state.  The lines do not depend on where the output was
--- split into reads.
+-- line it leaves pending, by upstream's rule: a line feed ends the line at
+-- the cursor, so the bytes beyond the cursor, which a carriage return left
+-- to be overwritten, are not in it; a carriage return moves the cursor
+-- back to the start of the line, so what follows overwrites it, unless a
+-- line feed follows it directly; and any other byte is written at the
+-- cursor.  A CRLF therefore ends a line without leaving the CR in it, and
+-- a progress counter redrawn after CRs leaves its last state.  The lines
+-- do not depend on where the output was split into reads.
 feedBuildLog :: PendingLine -> BS.ByteString -> ([BS.ByteString], PendingLine)
 feedBuildLog = go []
   where
     go done !pending bytes =
       let (run, rest) = BS8.break isControl bytes
-          !written = writeAtCursor run pending
+          !written
+            | BS.null run = pending
+            | otherwise = writeAtCursor run (settleReturn pending)
        in case BS8.uncons rest of
             Nothing -> (reverse done, written)
-            Just ('\r', after) -> go done (toLineStart written) after
+            Just ('\r', after) -> go done (awaitReturn (settleReturn written)) after
             -- The line feed, the only other byte the break stops at.
             Just (_, after) ->
-              let !line = lineBytes written
+              let !line = leftOfCursor written
                in go (line : done) emptyPendingLine after
     isControl c = c == '\n' || c == '\r'
 
--- | The line pending when the builder's output ends, which upstream's
--- @handleEOF@ flushes when it holds any bytes.
+-- | The line pending when the builder's output ends, which upstream
+-- flushes when its buffer holds any bytes: the bytes left of the cursor,
+-- which are none when a carriage return left the cursor at the start of a
+-- line that is not empty.
 endBuildLog :: PendingLine -> Maybe BS.ByteString
 endBuildLog pending
-  | BS.null line = Nothing
-  | otherwise = Just line
-  where
-    line = lineBytes pending
+  | BS.null (lineBytes pending) = Nothing
+  | otherwise = Just (leftOfCursor pending)
 
 -- | Write bytes at the cursor, overwriting as many as they replace.
 writeAtCursor :: BS.ByteString -> PendingLine -> PendingLine
-writeAtCursor !run pending@(PendingLine before fromCursor)
+writeAtCursor !run pending@(PendingLine before fromCursor returned)
   | BS.null run = pending
-  | otherwise = PendingLine (pushChunk run before) (BS.drop (BS.length run) fromCursor)
+  | otherwise = PendingLine (pushChunk run before) (BS.drop (BS.length run) fromCursor) returned
 
 -- | Add the latest chunk left of the cursor, merging it into the chunks
 -- before it while it is at least as long as they are.  A line that
@@ -133,13 +147,25 @@ pushChunk !newer chunks = case chunks of
     | BS.length newer >= BS.length older -> pushChunk (older <> newer) rest
   _ -> newer : chunks
 
--- | Move the cursor to the start of the line, keeping the line.
-toLineStart :: PendingLine -> PendingLine
-toLineStart pending = PendingLine [] (lineBytes pending)
+-- | Settle a carriage return the last byte was, as a byte other than a
+-- line feed after it does: move the cursor to the start of the line,
+-- keeping the line.
+settleReturn :: PendingLine -> PendingLine
+settleReturn pending = case pending of
+  PendingLine _ _ ReturnAwaited -> PendingLine [] (lineBytes pending) NoReturnAwaited
+  PendingLine _ _ NoReturnAwaited -> pending
+
+-- | Note that the byte just read is a carriage return.
+awaitReturn :: PendingLine -> PendingLine
+awaitReturn (PendingLine before fromCursor _) = PendingLine before fromCursor ReturnAwaited
 
 -- | The whole line, cursor or not.
 lineBytes :: PendingLine -> BS.ByteString
-lineBytes (PendingLine before fromCursor) = BS.concat (reverse (fromCursor : before))
+lineBytes (PendingLine before fromCursor _) = BS.concat (reverse (fromCursor : before))
+
+-- | The line as a line feed ends it: the bytes left of the cursor.
+leftOfCursor :: PendingLine -> BS.ByteString
+leftOfCursor (PendingLine before _ _) = BS.concat (reverse before)
 
 -- ---------------------------------------------------------------------------
 -- Streaming
