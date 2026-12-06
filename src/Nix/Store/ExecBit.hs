@@ -10,7 +10,8 @@
 -- carried across copies explicitly since 'Dir.copyFile' drops it. On Unix
 -- this all collapses to the mode bit.
 module Nix.Store.ExecBit
-  ( isExecutable,
+  ( ownerExecuteBit,
+    isExecutable,
     markExecutable,
     markExecutableOsPath,
     copyExecMark,
@@ -32,6 +33,12 @@ import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
 import qualified System.Info
 import System.OsPath (OsPath, decodeFS, encodeFS)
+
+-- | The bit of a POSIX mode that lets the owner execute the node
+-- (@S_IXUSR@), counted from the least significant.  A store node's
+-- canonical mode and a tar header's mode both use it.
+ownerExecuteBit :: Int
+ownerExecuteBit = 6
 
 -- | The alternate data stream whose presence marks a file executable.
 -- Named for this project so it cannot collide with @Zone.Identifier@ or

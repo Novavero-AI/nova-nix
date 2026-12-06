@@ -22,6 +22,10 @@ module Nix.Fetch.Tar
     FileStep (..),
     tarReader,
     bidsAsTar,
+
+    -- * Shared with the zip reader
+    cString,
+    truncatedInput,
   )
 where
 
@@ -35,6 +39,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64, Word8)
 import Nix.Fetch.Url (bytesToTextLossy)
+import Nix.Store.ExecBit (ownerExecuteBit)
 
 -- ---------------------------------------------------------------------------
 -- Entries and events
@@ -138,7 +143,7 @@ fieldBytes (Field offset width) = BS.take width . BS.drop offset
 
 -- | A string field, to its first NUL.
 fieldString :: Field -> ByteString -> ByteString
-fieldString field = BS.takeWhile (/= 0) . fieldBytes field
+fieldString field = cString . fieldBytes field
 
 -- | A numeric field, as libarchive reads one.
 fieldNumber :: Field -> ByteString -> Int64
@@ -396,7 +401,8 @@ bodySize = fieldNumber sizeField
 padded :: Int64 -> Int64
 padded size = size + paddingOf size
 
--- | A string to its first NUL, as libarchive copies a header's body.
+-- | A string to its first NUL, as libarchive copies the bytes it keeps as
+-- a string: a tar header's body, a zip entry's name.
 cString :: ByteString -> ByteString
 cString = BS.takeWhile (/= 0)
 
@@ -711,10 +717,6 @@ entryHeader format pending block rest
     skipBody bytes = skipping (padded size) 0 bytes next (TarFail . TarHeaderFailure Nothing)
     failWith = TarFail . TarHeaderFailure (Just path)
 
--- | The owner's execute bit of a mode.
-ownerExecuteBit :: Int
-ownerExecuteBit = 6
-
 -- | libarchive's file types for the entries upstream refuses, as its
 -- refusal prints them.
 characterDeviceType, blockDeviceType, fifoType :: Int
@@ -764,7 +766,8 @@ skipping needed held leftover next failed = go (needed - held) leftover
            in if BS.null chunk then failed (truncatedInput needed (needed - remaining)) else go remaining chunk
 
 -- | libarchive's words for a request to pass over bytes that the input
--- ends before.
+-- ends before, from the bytes the request asked for and the bytes there
+-- were.
 truncatedInput :: Int64 -> Int64 -> Text
 truncatedInput needed available =
   "Truncated input file (needed " <> T.pack (show needed) <> " bytes, only " <> T.pack (show available) <> " available)"

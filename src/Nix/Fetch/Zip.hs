@@ -120,7 +120,7 @@ import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.C.Types (CUInt (..), CULong (..))
 import Foreign.Ptr (Ptr, castPtr)
 import Nix.Fetch.Cover (Cover, Span, coverAdd, emptyCover, spanOf)
-import Nix.Fetch.Tar (TarEntry (..), TarNode (..))
+import Nix.Fetch.Tar (TarEntry (..), TarNode (..), cString, truncatedInput)
 import Numeric (showHex)
 import Numeric.Natural (Natural)
 import System.IO.Unsafe (unsafeDupablePerformIO)
@@ -487,11 +487,6 @@ unicodePath body local
   | otherwise = local
   where
     unicodeHeaderBytes = 5
-
--- | What libarchive keeps of bytes it copies as a string: those before the
--- first NUL.
-cString :: ByteString -> ByteString
-cString = BS.takeWhile (/= 0)
 
 -- | The mode a header's external file attributes give, by the system that
 -- wrote them: Unix keeps the mode in the high half, MS-DOS has a directory
@@ -1297,7 +1292,7 @@ directoryHeaders reading limit pull correction !collected held = do
       local <- either (throwError . ZipHeaderFailure Nothing) (pure . nameless) (applyExtras reading (BS.take extraBytes (BS.drop (centralHeaderBytes + nameBytes) named)) (centralLocal reading correction fixed))
       when (reading == ReadLikeUnzip && Map.member (localOffset local) collected) (throwError overlapFailure)
       past <- lift (fill pull entryEnd named)
-      when (BS.length past < entryEnd) (throwError (ZipHeaderFailure Nothing (truncatedInput (entryEnd - centralHeaderBytes) (BS.length past - centralHeaderBytes))))
+      when (BS.length past < entryEnd) (throwError (ZipHeaderFailure Nothing (truncatedInput (fromIntegral (entryEnd - centralHeaderBytes)) (fromIntegral (BS.length past - centralHeaderBytes)))))
       directoryHeaders reading limit pull correction (retainEntry limit (localOffset local) local collected) (BS.drop entryEnd past)
 
 -- | A central directory entry without a path.  The entry's own local
@@ -1318,11 +1313,6 @@ retainEntry limit offset entry held = case limit of
   _ -> inserted
   where
     inserted = Map.insertWith (\_ earlier -> earlier) offset entry held
-
--- | libarchive's refusal to skip bytes the archive does not have.
-truncatedInput :: Int -> Int -> Text
-truncatedInput needed available =
-  "Truncated input file (needed " <> T.pack (show needed) <> " bytes, only " <> T.pack (show available) <> " available)"
 
 -- | What a central directory header says of an entry, given how far the
 -- directory is from where its end record puts it, which is not negative.
