@@ -34,6 +34,7 @@ where
 
 import Control.Monad (foldM, when)
 import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -41,6 +42,7 @@ import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.Expr.IndentedString (Piece (..), stripIndentation)
 import Nix.Expr.Print (printSrcPos, printSymbol)
 import Nix.Expr.Types
 import Nix.Parser.Internal
@@ -798,9 +800,8 @@ startsStringAttr _ = False
 -- (@string_parts@ and @expr_simple@ in parser.y), parentheses around either
 -- included, since upstream's parser and this one both make a parenthesized
 -- expression the expression itself (@expr_simple@ in parser.y).  An indented
--- string is one when @stripIndentation@ (parser-state.hh) leaves it a single
--- piece; such a key stays dynamic here, since an indented string is held as
--- its unstripped pieces until it is evaluated.
+-- string is one when @stripIndentation@ (parser-state.hh) leaves it no more
+-- than a single piece that is one ('plainStringBytes').
 parseStringAttr :: Parser AttrKey
 parseStringAttr = do
   pos <- currentPos
@@ -821,14 +822,33 @@ parseStringAttr = do
 
 -- | The bytes of an expression upstream's parser builds as a plain string
 -- (an @ExprString@): a double-quoted string with no interpolation, whose
--- parts become one string (@string_parts@ in parser.y), or a URI
--- (@expr_simple@ in parser.y).
+-- parts become one string (@string_parts@ in parser.y), a URI
+-- (@expr_simple@ in parser.y), or an indented string that
+-- @ParserState::stripIndentation@ (parser-state.hh at 2.36.0) makes one
+-- of.  It strips each piece the lexer made of the string and drops those
+-- left empty; none left is the empty string, and a single piece left is
+-- that piece, a plain string when it is text, or an interpolation of an
+-- expression that is one.  Any more are a concatenation, text alone too:
+-- @\'\'a\'\'$b\'\'@ is three pieces.
 plainStringBytes :: Expr -> Maybe ByteString
 plainStringBytes (EStr parts) = mconcat <$> traverse literalPart parts
   where
     literalPart (StrLit bytes) = Just bytes
     literalPart (StrEsc bytes) = Just bytes
     literalPart (StrInterp _) = Nothing
+plainStringBytes (EIndStr parts) = case filter (not . emptyText) (stripIndentation (map piece parts)) of
+  [] -> Just BS.empty
+  [Indented bytes] -> Just bytes
+  [Unindented bytes] -> Just bytes
+  [Spliced inner] -> plainStringBytes inner
+  _ -> Nothing
+  where
+    piece (StrLit bytes) = Indented bytes
+    piece (StrEsc bytes) = Unindented bytes
+    piece (StrInterp inner) = Spliced inner
+    emptyText (Indented bytes) = BS.null bytes
+    emptyText (Unindented bytes) = BS.null bytes
+    emptyText (Spliced _) = False
 plainStringBytes (ELit (NixUri uri)) = Just (TE.encodeUtf8 uri)
 plainStringBytes _ = Nothing
 

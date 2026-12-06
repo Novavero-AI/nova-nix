@@ -262,6 +262,29 @@ testLexer = do
       runTest "indented string opener stops at a tab" $
         assertRight "lex ind opener tab" (tokenize "<test>" "''\t\na''") $ \toks ->
           assertEqual "tokens" [TokIndStringOpen, TokStringLit "\t\na", TokIndStringClose] (tokenTypes toks),
+      -- A run of an indented string ends where upstream's rule for one
+      -- ends (lexer.l): a dollar pairs with the byte after it unless that
+      -- is a brace or a quote, and a quote with the byte after it unless
+      -- that is a quote or a dollar.  One that pairs with nothing is a
+      -- token of its own, as an escape is.
+      runTest "a dollar before a quote in an indented string is a token of its own" $
+        assertRight "lex ind dollar" (tokenize "<test>" "''a$'b''") $ \toks ->
+          assertEqual "tokens" [TokIndStringOpen, TokStringLit "a", TokStringEsc "$", TokStringLit "'b", TokIndStringClose] (tokenTypes toks),
+      runTest "a quote before a dollar in an indented string is a token of its own" $
+        assertRight "lex ind quote" (tokenize "<test>" "''a'$b''") $ \toks ->
+          assertEqual "tokens" [TokIndStringOpen, TokStringLit "a", TokStringEsc "'", TokStringLit "$b", TokIndStringClose] (tokenTypes toks),
+      runTest "a dollar after a dollar in an indented string is the byte it pairs with" $
+        assertRight "lex ind dollars" (tokenize "<test>" "''a$$'b$$$'c''") $ \toks ->
+          assertEqual "tokens" [TokIndStringOpen, TokStringLit "a$$'b$$", TokStringEsc "$", TokStringLit "'c", TokIndStringClose] (tokenTypes toks),
+      runTest "a dollar and a quote that pair with other bytes stay in the run" $
+        assertRight "lex ind paired" (tokenize "<test>" "''a$b'c $ ' d''") $ \toks ->
+          assertEqual "tokens" [TokIndStringOpen, TokStringLit "a$b'c $ ' d", TokIndStringClose] (tokenTypes toks),
+      runTest "a dollar and a quote alone at the end of an indented string are tokens of their own" $
+        assertRight "lex ind ends" (tokenize "<test>" "[ ''a$'' ''b'${c}'' ]") $ \toks ->
+          assertEqual "tokens" [TokLBracket, TokIndStringOpen, TokStringLit "a", TokStringEsc "$", TokIndStringClose, TokIndStringOpen, TokStringLit "b", TokStringEsc "'", TokInterpOpen, TokIdent "c", TokInterpClose, TokIndStringClose, TokRBracket] (tokenTypes toks),
+      runTest "an escaped dollar before a brace in an indented string is the dollar alone" $
+        assertRight "lex ind escaped dollar" (tokenize "<test>" "''a''${b}''") $ \toks ->
+          assertEqual "tokens" [TokIndStringOpen, TokStringLit "a", TokStringEsc "$", TokStringLit "{b}", TokIndStringClose] (tokenTypes toks),
       runTest "multi-char operators" $
         assertRight "lex ops" (tokenize "<test>" "++ // -> == != && || <= >=") $ \toks ->
           assertEqual
@@ -1015,6 +1038,49 @@ testStringAttrKeys = do
              in parsedAs ("{ ${" <> literal <> "} = 1; }") QC.=== parsedAs ("{ " <> literal <> " = 1; }"),
       runTest "an interpolated name must be UTF-8" $
         assertEqual "error" (Right (1, 3, "attribute name is not valid UTF-8")) (errorAt <$> syntaxErrorOfBytes ("{ ${\"" <> BS.pack [0xFF] <> "\"} = 1; }")),
+      -- An indented string is a plain string to upstream's parser when
+      -- stripIndentation (parser-state.hh at 2.36.0) leaves no more than
+      -- one piece of it: its text, or an interpolation of a plain string.
+      runTest "a key of an indented string is a name" $
+        assertParse "indented" "{ ${''a''} = 1; }" (boundAt "a"),
+      runTest "a key of a parenthesized indented string is a name" $
+        assertParse "indented parenthesized" "{ ${(''a'')} = 1; }" (boundAt "a"),
+      runTest "a key of an indented string is named by what stripping its indentation leaves" $
+        assertParse "indented stripped" "{ ${''\n    a\n   b\n  ''} = 1; }" (boundAt " a\nb\n"),
+      runTest "a key of an indented string of spaces is the empty name" $
+        assertParse "indented spaces" "{ ${''  ''} = 1; }" (boundAt ""),
+      runTest "a key of an indented string of nothing is the empty name" $
+        assertParse "indented empty" "{ ${''''} = 1; }" (boundAt ""),
+      runTest "a key of an indented string of one escape is a name" $
+        assertParse "indented escape" "{ ${''''$''} = 1; }" (boundAt "$"),
+      runTest "a key of an indented string interpolating a plain string alone is a name" $
+        assertParse "indented interpolating" "{ ${''  ${\"a\"}''} = 1; }" (boundAt "a"),
+      runTest "a key of an indented string interpolating an indented string alone is a name" $
+        assertParse "indented nested" "{ ${''${''a''}''} = 1; }" (boundAt "a"),
+      runTest "a key of an indented string binds in a let" $
+        assertEval "indented let" "let ${''  a''} = 1; in a" (VInt 1),
+      runTest "a key of an indented string is inherited" $
+        assertEval "indented inherit" "let a = 1; in { inherit ${''a''}; }.a" (VInt 1),
+      runTest "a path through an indented string merges with the name written bare" $
+        assertEval "indented merge" "{ ${''a''}.b = 1; a.c = 2; }.a.c" (VInt 2),
+      runTest "an indented string naming an attribute twice is a parse error at the second" $
+        assertEqual "error" (Right (1, 17, "attribute 'a' already defined at \x00ABstring\x00BB:1:3")) (errorAt <$> syntaxErrorOf "{ ${''a''} = 1; a = 2; }"),
+      -- Two pieces or more are a concatenation, text alone too: each
+      -- token the lexer makes of the string is a piece.
+      runTest "a key of an indented string with an escape in its text stays dynamic" $
+        assertEqual "error" (Right (1, 1, "dynamic attributes not allowed in let")) (errorAt <$> syntaxErrorOf "let ${''a''$b''} = 1; in 1"),
+      runTest "a key of an indented string with a dollar before a quote stays dynamic" $
+        assertEqual "error" (Right (1, 1, "dynamic attributes not allowed in let")) (errorAt <$> syntaxErrorOf "let ${''a$'b''} = 1; in 1"),
+      runTest "a key of an indented string with a quote before a dollar stays dynamic" $
+        assertEqual "error" (Right (1, 1, "dynamic attributes not allowed in let")) (errorAt <$> syntaxErrorOf "let ${''a'$b''} = 1; in 1"),
+      runTest "a key of an indented string with a dollar and a quote that pair with other bytes is a name" $
+        assertParse "indented paired" "{ ${''a$$'b''} = 1; }" (boundAt "a$$'b"),
+      runTest "a key of an indented string with text beside an interpolation stays dynamic" $
+        assertEqual "error" (Right (1, 1, "dynamic attributes not allowed in let")) (errorAt <$> syntaxErrorOf "let ${''${\"a\"}  ''} = 1; in 1"),
+      runTest "a key of an indented string interpolating what is no plain string stays dynamic" $
+        assertEqual "error" (Right (1, 1, "dynamic attributes not allowed in let")) (errorAt <$> syntaxErrorOf "let ${''${\"a\" + \"\"}''} = 1; in 1"),
+      runTest "an inherited indented string that is dynamic is refused at its start" $
+        assertEqual "error" (Right (1, 25, "dynamic attributes not allowed in inherit")) (errorAt <$> syntaxErrorOf "let a = 1; in { inherit ${''a${\"\"}b''}; }"),
       runTest "a key of an interpolated plain string binds in a let" $
         assertEval "let" "let ${\"a\"} = 1; in a" (VInt 1),
       runTest "a key of a URI binds in a let" $

@@ -64,12 +64,13 @@ data StringPart
     -- double-quoted string, each line ending read as LF), which are the
     -- bytes the value holds whether or not they are UTF-8.
     StrLit !ByteString
-  | -- | Resolved escape bytes inside an indented string (@'''@, @''$@,
-    -- @''${@, @''\x@).  Kept apart from 'StrLit' because upstream's lexer
-    -- emits an escape without the hasIndentation mark: the indentation
-    -- scan skips it (it only ends a line's leading whitespace) while the
-    -- strip runs over it as over any literal, so an escaped newline
-    -- starts a line whose spaces are stripped but were never measured.
+  | -- | Bytes inside an indented string that upstream's lexer emits
+    -- without the hasIndentation mark: a resolved escape (@'''@, @''$@,
+    -- @''\x@), or a @$@ or @'@ it reads as a token of its own.  Kept
+    -- apart from 'StrLit' because the indentation scan skips them (they
+    -- only end a line's leading whitespace) while the strip runs over
+    -- them as over any literal, so an escaped newline starts a line whose
+    -- spaces are stripped but were never measured.
     StrEsc !ByteString
   | -- | Interpolated expression (@${expr}@).
     StrInterp !Expr

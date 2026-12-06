@@ -1,12 +1,12 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | String coercion and indented-string whitespace stripping.
+-- | String coercion and the joining of a string's evaluated parts.
 --
 -- Provides 'coerceToString' (string interpolation and @builtins.toString@),
 -- 'concatChunks' (a double-quoted string's parts joined) and
--- 'stripIndentedChunks' (the indented-string indentation algorithm, applied
--- by the bytecode evaluator).  Force/apply are passed in as parameters to
--- break the import cycle with @Nix.Eval@.
+-- 'stripIndentedChunks' (an indented string's parts joined, their common
+-- indentation stripped, for the bytecode evaluator).  Force/apply are
+-- passed in as parameters to break the import cycle with @Nix.Eval@.
 module Nix.Eval.StringInterp
   ( StringChunk (..),
     concatChunks,
@@ -27,6 +27,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.Eval.CList (clistLen, clistThunks)
 import Nix.Eval.Print (PrintOptions (..), printValue)
 import Nix.Eval.Types (MonadEval (..), NixValue (..), StringContext, Thunk (..), attrSetLookup, emptyContext, typeName)
+import Nix.Expr.IndentedString (Piece (..), stripIndentation)
 import Numeric (showFFloat)
 
 -- | Force a thunk to a value.
@@ -73,109 +74,19 @@ concatChunks :: [StringChunk] -> (ByteString, StringContext)
 concatChunks chunks = (BS.concat (map chunkBytes chunks), chunksContext chunks)
 
 -- | Strip the common indentation from the evaluated parts of an indented
--- string, as upstream's @ParserState::stripIndentation@ (parser-state.hh
--- at 2.24.9, the same through 2.33.2) does at parse time.  Three of its
--- rules are not the obvious ones:
---
--- * The minimum indent starts at 'indentSentinel', and only a character
---   that is neither a space nor a newline lowers it, an escape or an
---   interpolation at line start counting as one.  A string with no such
---   line loses every leading space on every line.
---
--- * Only a space is indentation.  A tab fixes the minimum at its column
---   and stays in the output.
---
--- * Once the last part is stripped, a final line holding only spaces is
---   removed from it, so the closing @''@'s own indentation never reaches
---   the value.  The rule runs on that part's text alone: a string ending
---   in an interpolation keeps whatever follows it.
---
--- Escapes are stripped like literals and skipped by the scan, so an
--- escaped newline starts a line whose spaces are stripped but were never
--- measured; interpolated values are opaque to both passes and leave the
--- line mid-way.  The scan is byte-level via the Char8 view: it only ever
--- compares against space and newline, single bytes in UTF-8 that never
--- occur inside a multi-byte sequence, so multi-byte content passes
--- through untouched.
+-- string, as upstream's parser strips it from the string as written
+-- ('stripIndentation'): a literal is a piece its lexer marks as indented,
+-- an escape one it does not, and an interpolated value is opaque.
 stripIndentedChunks :: [StringChunk] -> (ByteString, StringContext)
 stripIndentedChunks chunks =
-  (BS.concat (chunksStrip (chunksMinIndent chunks) chunks), chunksContext chunks)
-
--- | Upstream's starting minimum (@size_t minIndent = 1000000@): until a
--- line is measured, every leading space is indentation.
-indentSentinel :: Int
-indentSentinel = 1000000
-
--- | Scan state: whether the current line has held only spaces so far,
--- how many, and the minimum measured.
-data ScanState = ScanState !Bool !Int !Int
-
--- | The common indentation of the literal chunks.
-chunksMinIndent :: [StringChunk] -> Int
-chunksMinIndent chunks =
-  let ScanState _ _ measured = foldl' scanChunk (ScanState True 0 indentSentinel) chunks
-   in measured
+  (BS.concat (map pieceBytes (stripIndentation (map piece chunks))), chunksContext chunks)
   where
-    scanChunk st (ChunkLit t) = BC.foldl' scanChar st t
-    scanChunk st _ = endLeadingSpace st
-    scanChar (ScanState True cur minIndent) ' ' = ScanState True (cur + 1) minIndent
-    scanChar (ScanState _ _ minIndent) '\n' = ScanState True 0 minIndent
-    scanChar st@(ScanState True _ _) _ = endLeadingSpace st
-    scanChar st _ = st
-    endLeadingSpace (ScanState True cur minIndent) = ScanState False cur (min minIndent cur)
-    endLeadingSpace st = st
-
--- | Strip state carried across parts: whether the current line has held
--- only spaces so far, and how many of them have been seen.
-data StripState = StripState !Bool !Int
-
--- | Strip @minIndent@ leading spaces from every line of the literal and
--- escape chunks; an interpolated chunk is emitted verbatim.
-chunksStrip :: Int -> [StringChunk] -> [ByteString]
-chunksStrip minIndent = go (StripState True 0)
-  where
-    go _ [] = []
-    go _ (ChunkInterp t _ : rest) = t : go (StripState False 0) rest
-    go st (ChunkLit t : rest) = stripText st t rest
-    go st (ChunkEsc t : rest) = stripText st t rest
-    stripText st t rest =
-      let (stripped, next) = stripLines minIndent st t
-       in finishPart rest stripped : go next rest
-    -- Upstream's @n == 1@: only the last part sheds a final line of spaces.
-    finishPart [] = dropSpaceOnlyLastLine
-    finishPart _ = id
-
--- | Strip one part line by line.  At line start a space is dropped while
--- fewer than @minIndent@ of the line's spaces have been seen (upstream's
--- @curDropped++ >= minIndent@ keeps the rest); a line that is still only
--- spaces at the end of the part hands its count to the next part.
-stripLines :: Int -> StripState -> ByteString -> (ByteString, StripState)
-stripLines minIndent = go []
-  where
-    go acc st t
-      | BS.null t = (BS.concat (reverse acc), st)
-      | otherwise =
-          let (line, afterLine) = BC.break (== '\n') t
-              (kept, lineEnd) = stripLine st line
-           in case BC.uncons afterLine of
-                Just (_, remaining) -> go ("\n" : kept : acc) (StripState True 0) remaining
-                Nothing -> (BS.concat (reverse (kept : acc)), lineEnd)
-    stripLine st@(StripState False _) line = (line, st)
-    stripLine (StripState True seen) line
-      | BS.null content = (BS.drop dropped spaces, StripState True (seen + spaceCount))
-      | otherwise = (BS.drop dropped line, StripState False 0)
-      where
-        (spaces, content) = BC.span (== ' ') line
-        spaceCount = BS.length spaces
-        dropped = max 0 (min spaceCount (minIndent - seen))
-
--- | Remove a final line that holds only spaces, keeping the newline before
--- it (upstream: @find_last_of('\n')@, then nothing but spaces past it).
--- A part with no newline is left alone.
-dropSpaceOnlyLastLine :: ByteString -> ByteString
-dropSpaceOnlyLastLine s = case BC.elemIndexEnd '\n' s of
-  Just p | BC.all (== ' ') (BS.drop (p + 1) s) -> BS.take (p + 1) s
-  _ -> s
+    piece (ChunkLit t) = Indented t
+    piece (ChunkEsc t) = Unindented t
+    piece (ChunkInterp t _) = Spliced t
+    pieceBytes (Indented t) = t
+    pieceBytes (Unindented t) = t
+    pieceBytes (Spliced t) = t
 
 -- | Coerce a Nix value to a (byte) string.
 --
