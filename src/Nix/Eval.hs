@@ -2922,26 +2922,19 @@ builtinReplaceStrings (VList fromCl) toArg inputArg = do
         Nothing -> do
           forced <- forceStr toThunk
           pure (forced, Map.insert i forced memo)
-      step remaining acc memo
-        | BS.null remaining = case findRule remaining of
-            -- At end of string, still check for an empty-from match.
-            Just rule -> do
-              ((to, _), advanced) <- forcedTo memo rule
-              pure (to : acc, advanced)
-            Nothing -> pure (acc, memo)
-        | otherwise = case findRule remaining of
-            Just rule@(_, from, _) -> do
-              ((to, _), advanced) <- forcedTo memo rule
-              if BS.null from
-                then case BS.uncons remaining of
-                  -- empty-from: insert replacement then advance ONE BYTE
-                  Just (byte, after) -> step after (BS.singleton byte : to : acc) advanced
-                  -- Unreachable: the null string is handled by the guard above.
-                  Nothing -> pure (to : acc, advanced)
-                else step (BS.drop (BS.length from) remaining) (to : acc) advanced
-            Nothing -> case BS.uncons remaining of
-              Just (byte, after) -> step after (BS.singleton byte : acc) memo
-              Nothing -> pure (acc, memo)
+      step remaining acc memo = case (BS.uncons remaining, findRule remaining) of
+        (Nothing, Nothing) -> pure (acc, memo)
+        -- At end of string, still check for an empty-from match.
+        (Nothing, Just rule) -> do
+          ((to, _), advanced) <- forcedTo memo rule
+          pure (to : acc, advanced)
+        (Just (byte, after), Nothing) -> step after (BS.singleton byte : acc) memo
+        (Just (byte, after), Just rule@(_, from, _)) -> do
+          ((to, _), advanced) <- forcedTo memo rule
+          if BS.null from
+            then -- empty-from: insert replacement then advance ONE BYTE
+              step after (BS.singleton byte : to : acc) advanced
+            else step (BS.drop (BS.length from) remaining) (to : acc) advanced
   (revChunks, forcedTos) <- step input [] Map.empty
   let mergedCtx = inputCtx <> mconcat (map snd (Map.elems forcedTos))
   pure (VStr (BS.concat (reverse revChunks)) mergedCtx)
