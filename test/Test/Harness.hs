@@ -89,7 +89,6 @@ module Test.Harness
     testDrvPath,
     mkTestBuildDrv,
     hostToolsEnv,
-    withHostTools,
     hostToolsAttrs,
     evalAndBuild,
     unexpectedOps,

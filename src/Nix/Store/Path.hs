@@ -36,7 +36,6 @@ module Nix.Store.Path
     defaultStoreDir,
     defaultStoreDirText,
     platformStoreDir,
-    platformStoreDirText,
     windowsStoreDir,
 
     -- * Store paths
@@ -103,11 +102,6 @@ platformStoreDir :: StoreDir
 platformStoreDir = case System.Info.os of
   "mingw32" -> windowsStoreDir
   _ -> defaultStoreDir
-
--- | Platform-appropriate store directory as 'Text'.
--- Returns @C:\\nix\\store@ on Windows, @\/nix\/store@ on Unix.
-platformStoreDirText :: Text
-platformStoreDirText = T.pack (unStoreDir platformStoreDir)
 
 -- | Default store directory on Windows: @C:\\nix\\store@.
 windowsStoreDir :: StoreDir
