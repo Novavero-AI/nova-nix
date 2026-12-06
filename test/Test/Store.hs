@@ -4033,7 +4033,15 @@ testStoreGCUpstreamManaged = do
           collected <- collectGarbage store Set.empty
           deleted <- deleteNamed store (spHash upstreamPath <> "-" <> spName upstreamPath)
           treeKept <- Dir.doesPathExist (tree </> "data")
-          let names err = all (`T.isInfixOf` err) ["upstream Nix's database", "also manages the store", "db.sqlite", T.pack (unStoreDir opened)]
+          let names err =
+                all
+                  (`T.isInfixOf` err)
+                  [ "upstream Nix's database",
+                    "also manages the store",
+                    "db.sqlite",
+                    T.pack (unStoreDir opened),
+                    "have no row in this store's database, so no root keeps one and nova-nix would delete those paths as unregistered"
+                  ]
           pure $ case (collected, deleted) of
             (Left gcErr, Left delErr) | names gcErr, names delErr, treeKept -> Pass
             other -> Fail ("expected both refusals, got: " <> T.pack (show (other, treeKept))),
