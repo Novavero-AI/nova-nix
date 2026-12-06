@@ -65,7 +65,7 @@ import Nix.Eval.CanonPath (canonPath, canonPathValue)
 import Nix.Eval.IO (EvalState (..), sourceCopies)
 import Nix.Hash (FileIngestionMethod (..), compressHash, makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.HostPath (hostPathBytes, hostPathFromBytes)
+import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
 import Nix.Logger (Level (..), plainLogger)
 import Nix.Push (computeClosure)
@@ -4899,9 +4899,8 @@ testLinkOrdering = do
   let root = "out"
       -- The fixtures are ASCII: one path unit per character, both ways,
       -- on every platform.
-      osPath = OP.pack . map OP.unsafeFromChar
       fromOsPath = map OP.toChar . OP.unpack
-      orderedLinks pending = map (fromOsPath . fst) (orderLinks [(osPath link, osPath target) | (link, target) <- pending])
+      orderedLinks pending = map (fromOsPath . fst) (orderLinks [(asciiPath link, asciiPath target) | (link, target) <- pending])
   sequence
     [ runTest "chain orders targets first" $
         let pending = [(root </> "l1", "l2"), (root </> "l2", "l3"), (root </> "l3", "real")]

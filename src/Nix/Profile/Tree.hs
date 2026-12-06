@@ -75,7 +75,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.C.Error (Errno (..), eNOTDIR)
 import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
-import Nix.HostPath (hostPathText)
+import Nix.HostPath (asciiPath, hostPathText)
 import Nix.Store.Path (StoreDir, defaultStoreDir, parseStorePath, storePathToFilePath)
 import Nix.Store.Symlink (createSymlinkOfKind)
 import qualified System.Directory.OsPath as OsDir
@@ -495,11 +495,6 @@ buildEnvFailureText failure = case failure of
 -- (its @operator\<\<@ in fmt.hh).
 quoted :: OsPath -> Text
 quoted path = "\"" <> hostPathText path <> "\""
-
--- | An 'OsPath' spelled from ASCII, which 'OP.unsafeFromChar' narrows to
--- one path unit per character without loss.
-asciiPath :: String -> OsPath
-asciiPath = OP.pack . map OP.unsafeFromChar
 
 -- ---------------------------------------------------------------------------
 -- Writing the tree

@@ -1,0 +1,1 @@
+- **Library API:** `Nix.HostPath` exports `asciiPath`, defined once where several modules held a copy.

@@ -193,7 +193,7 @@ import Data.Word (Word32)
 import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, featureEnabled, featureName, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
-import Nix.HostPath (hostPathFromBytes, hostPathText)
+import Nix.HostPath (asciiPath, hostPathFromBytes, hostPathText)
 import Nix.Http (defaultDownloadAttempts)
 import qualified System.Info
 import System.OsPath (OsChar, OsPath, OsString, (</>))
@@ -510,12 +510,6 @@ nixConfFileName = asciiPath "nix.conf"
 -- for the system file (libstore's meson.build at 2.24.9).
 nixConfDirName :: OsPath
 nixConfDirName = asciiPath "nix"
-
--- | A path this module spells itself.  'OP.unsafeFromChar' narrows a
--- character to the platform's path unit (a byte, or a UTF-16 unit), which
--- is exact for ASCII on both.
-asciiPath :: String -> OsPath
-asciiPath = OP.pack . map OP.unsafeFromChar
 
 -- ---------------------------------------------------------------------------
 -- Sources and includes

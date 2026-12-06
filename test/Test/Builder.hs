@@ -125,7 +125,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), cu
 import Nix.Eval (NixValue (..))
 import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.HostPath (NarTargets (..), hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
+import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), TransferError (..), defaultFetchRetryPolicy, fetchExceptionFailure, fetchStatusFailure, ioRetryEffects, retryDelayMs, retryTransient, statusError, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
 import Nix.Logger (ActivityStart (..), EscapeFilter (..), Logger (..), filterLogLine, handleLogger, logMessage, logWarning, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
@@ -161,7 +161,7 @@ import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, asciiOsPath, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, withEnvVar, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hostToolsEnv, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, withEnvVar, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (continueProcess, newSession, processSession, withCoreDumpsAllowed, withHangupIgnored, withPseudoTerminal, withUnixListener)
@@ -3766,7 +3766,7 @@ testBuildCores = do
             ("/proc/self/cgroup", unifiedGroup),
             (cpuMaxPath, "300000 100000\n")
           ]
-      limitOver files = runIdentity (Cores.cgroupCoreLimit (\path -> Identity (Map.lookup path (Map.mapKeys asciiOsPath files))))
+      limitOver files = runIdentity (Cores.cgroupCoreLimit (\path -> Identity (Map.lookup path (Map.mapKeys asciiPath files))))
   sequence
     [ -- /proc/mounts, as getmntent reads it.
       runTest "the cgroup2 mount point is found among /proc/mounts' lines" $
@@ -4341,7 +4341,7 @@ fakeChildren (FakeStore nodes) key = [name | (other, _) <- Map.toList nodes, Jus
 
 -- | The path of a package's propagated-user-env-packages file.
 propagatedFileOf :: OsPath -> OsPath
-propagatedFileOf pkg = pkg OP.</> asciiOsPath "nix-support" OP.</> asciiOsPath "propagated-user-env-packages"
+propagatedFileOf pkg = pkg OP.</> asciiPath "nix-support" OP.</> asciiPath "propagated-user-env-packages"
 
 -- | A t'TreeReader' over an in-memory store, following links as @stat@
 -- does, and naming a propagated package by its bytes.
@@ -4369,7 +4369,7 @@ fakeReader store@(FakeStore nodes) =
 
 -- | A path in the in-memory store, from ASCII components under its root.
 fakeTreePath :: [String] -> OsPath
-fakeTreePath = foldl' (\path component -> path OP.</> asciiOsPath component) (asciiOsPath "/s")
+fakeTreePath = foldl' (\path component -> path OP.</> asciiPath component) (asciiPath "/s")
 
 -- | A file in the in-memory store.
 fakeFile :: [String] -> (OsPath, FakeNode)
@@ -4377,7 +4377,7 @@ fakeFile components = (fakeTreePath components, FakeFile "contents")
 
 -- | The directory the tree tests name the tree's own paths under.
 fakeOut :: OsPath
-fakeOut = asciiOsPath "/out"
+fakeOut = asciiPath "/out"
 
 -- | A path's bytes as a propagated-user-env-packages file spells it.
 -- Test paths are ASCII, so its text's UTF-8 is exact.
@@ -4394,7 +4394,7 @@ fakeBuild store = runIdentity . buildProfile (fakeReader store) fakeOut
 
 -- | A directory of the tree, from ASCII names.
 namedTree :: [(String, Node)] -> Tree
-namedTree entries = Map.fromList [(asciiOsPath name, node) | (name, node) <- entries]
+namedTree entries = Map.fromList [(asciiPath name, node) | (name, node) <- entries]
 
 -- | The tree two packages sharing @bin@ make at priority 5, the first
 -- with a program @hello@ and a @share@ directory and the second with a
@@ -4408,12 +4408,12 @@ sharedBinTree first firstBinResolved second =
     [ ( "bin",
         Directory
           ( namedTree
-              [ ("hello", Link (firstBinResolved OP.</> asciiOsPath "hello") 5),
-                ("world", Link (second OP.</> asciiOsPath "bin" OP.</> asciiOsPath "world") 5)
+              [ ("hello", Link (firstBinResolved OP.</> asciiPath "hello") 5),
+                ("world", Link (second OP.</> asciiPath "bin" OP.</> asciiPath "world") 5)
               ]
           )
       ),
-      ("share", Link (first OP.</> asciiOsPath "share") 5)
+      ("share", Link (first OP.</> asciiPath "share") 5)
     ]
 
 -- | Every link target in a tree.
@@ -4522,12 +4522,12 @@ genFakeDirectory roots depth dir = do
     leafNames = ["x", "dir", "log", ".hid", "lnd", "lnf", "gone"]
     entry name
       | name `elem` directoryNames = genFakeDirectory roots (depth - 1) path
-      | name == "lnd" = linkTo <$> QC.elements [root OP.</> asciiOsPath sub | root <- roots, sub <- ["bin", "share"]]
-      | name == "lnf" = linkTo <$> QC.elements [root OP.</> asciiOsPath "x" | root <- roots]
+      | name == "lnd" = linkTo <$> QC.elements [root OP.</> asciiPath sub | root <- roots, sub <- ["bin", "share"]]
+      | name == "lnf" = linkTo <$> QC.elements [root OP.</> asciiPath "x" | root <- roots]
       | name == "gone" = pure (linkTo (fakeTreePath ["nowhere"]))
       | otherwise = pure [(path, FakeFile (BS8.pack name))]
       where
-        path = dir OP.</> asciiOsPath name
+        path = dir OP.</> asciiPath name
         linkTo target = [(path, FakeLink target)]
 
 -- | 'buildProfile' (upstream's buildenv.cc at 2.35.4) over an in-memory
@@ -4644,12 +4644,12 @@ testProfileTree = do
           (Built [] (Right (namedTree [("bin", Directory (namedTree [("other", Link (pkg "b" ["bin", "other"]) 5), ("tool", Link (pkg "a" ["bin", "tool"]) 5)]))])))
           (fakeBuild (fakeStore [fakeFile ["a", ".hidden"], fakeFile ["a", "bin", ".x"], fakeFile ["a", "bin", "tool"], fakeFile ["b", "bin", ".x"], fakeFile ["b", "bin", "other"]]) [Package (pkg "a" []) 5, Package (pkg "b" []) 5]),
       runTest "an entry whose link leads nowhere is skipped with upstream's warning, by its path in the tree" $
-        let dangling = fakeOut OP.</> asciiOsPath "dangling"
+        let dangling = fakeOut OP.</> asciiPath "dangling"
             store = fakeStore [(pkg "a" ["dangling"], FakeLink (fakeTreePath ["missing"])), fakeFile ["a", "bin", "tool"], (pkg "b" ["bin", "broken"], FakeLink (fakeTreePath ["gone"])), fakeFile ["b", "bin", "other"]]
          in assertEqual
               "built"
               ( Built
-                  [DanglingLink dangling, DanglingLink (fakeOut OP.</> asciiOsPath "bin" OP.</> asciiOsPath "broken")]
+                  [DanglingLink dangling, DanglingLink (fakeOut OP.</> asciiPath "bin" OP.</> asciiPath "broken")]
                   (Right (namedTree [("bin", Directory (namedTree [("other", Link (pkg "b" ["bin", "other"]) 5), ("tool", Link (pkg "a" ["bin", "tool"]) 5)]))]))
               )
               (fakeBuild store [Package (pkg "a" []) 5, Package (pkg "b" []) 5])
@@ -4665,9 +4665,9 @@ testProfileTree = do
          in assertEqual "built" (Built [] (Left collision)) (fakeBuild (fakeStore [fakeFile ["a", "share"], fakeFile ["b", "share", "x"]]) [Package (pkg "a" []) 3, Package (pkg "b" []) 5])
               `andThen` assertEqual "message" ("collision between \"" <> hostPathText (pkg "b" ["share"]) <> "\" and non-directory \"" <> hostPathText (pkg "a" ["share"]) <> "\"") (buildEnvFailureText collision),
       runTest "a file where a directory of the tree's own stands fails, in upstream's words" $
-        let collision = FileOverDirectory (pkg "c" ["bin"]) (fakeOut OP.</> asciiOsPath "bin")
+        let collision = FileOverDirectory (pkg "c" ["bin"]) (fakeOut OP.</> asciiPath "bin")
          in assertEqual "built" (Built [] (Left collision)) (fakeBuild (fakeStore [fakeFile ["a", "bin", "x"], fakeFile ["b", "bin", "y"], fakeFile ["c", "bin"]]) [Package (pkg "a" []) 1, Package (pkg "b" []) 2, Package (pkg "c" []) 3])
-              `andThen` assertEqual "message" ("collision between non-directory '" <> hostPathText (pkg "c" ["bin"]) <> "' and directory '" <> hostPathText (fakeOut OP.</> asciiOsPath "bin") <> "'") (buildEnvFailureText collision),
+              `andThen` assertEqual "message" ("collision between non-directory '" <> hostPathText (pkg "c" ["bin"]) <> "' and directory '" <> hostPathText (fakeOut OP.</> asciiPath "bin") <> "'") (buildEnvFailureText collision),
       runTest "a package that is not there fails the build" $
         assertEqual
           "built"
@@ -4838,9 +4838,9 @@ testBuildenvBuildIO = do
                 helloRoot <- onDisk hello
                 worldRoot <- onDisk world
                 manifestPath <- onDisk manifest
-                helloBin <- OsDir.canonicalizePath (helloRoot OP.</> asciiOsPath "bin")
+                helloBin <- OsDir.canonicalizePath (helloRoot OP.</> asciiPath "bin")
                 made <- onDisk built >>= readShape
-                let expected = Map.insert (asciiOsPath "manifest.nix") (ShapeLink manifestPath) (shapeOf (sharedBinTree helloRoot helloBin worldRoot))
+                let expected = Map.insert (asciiPath "manifest.nix") (ShapeLink manifestPath) (shapeOf (sharedBinTree helloRoot helloBin worldRoot))
                 pure (assertEqual "tree" expected made),
               runTestM "its output references the packages and the manifest" $ do
                 references <- queryReferences (stDB store) built
@@ -4899,7 +4899,7 @@ genDatedListing = do
   times <- traverse (const (QC.chooseInt (0, 20))) numbers
   current <- QC.oneof [pure Nothing, Just <$> QC.elements (0 : numbers)]
   cutoff <- QC.chooseInt (0, 21)
-  let entry n t = Gen.DatedGeneration (Gen.Generation (numbered n) (asciiOsPath ("profile-" <> show n <> "-link"))) (Gen.EpochSeconds (fromIntegral t))
+  let entry n t = Gen.DatedGeneration (Gen.Generation (numbered n) (asciiPath ("profile-" <> show n <> "-link"))) (Gen.EpochSeconds (fromIntegral t))
       numbered = Gen.GenerationNumber . fromIntegral
   pure (zipWith entry numbers times, numbered <$> current, Gen.EpochSeconds (fromIntegral cutoff))
 
@@ -4989,7 +4989,7 @@ testProfileManifest = do
           `andThen` assertEqual
             "words"
             "profile manifest \"p/manifest.json\" has unsupported version 4"
-            (Manifest.manifestErrorText (asciiOsPath "p/manifest.json") (Manifest.UnsupportedVersion 4)),
+            (Manifest.manifestErrorText (asciiPath "p/manifest.json") (Manifest.UnsupportedVersion 4)),
       runTest "no elements is an empty profile, and an element must say whether it is active and hold store paths" $
         assertEqual "no elements" (Right Manifest.emptyManifest) (parsed "{\"version\":3}")
           `andThen` assertEqual "no active" (Left (Manifest.MalformedElement "a" "its active is not a Boolean")) (parsed "{\"version\":3,\"elements\":{\"a\":{\"storePaths\":[]}}}")
@@ -5033,17 +5033,17 @@ testProfileManifest = do
         let other = profileFixture 'e' "other-1"
             storeDir = StoreDir "/s"
             manifest = manifestOf [("hello", manifestElement [hello]), ("other", manifestElement [other])]
-            inStore path rest = asciiOsPath (storePathToFilePath storeDir path <> rest)
+            inStore path rest = asciiPath (storePathToFilePath storeDir path <> rest)
             fileA = inStore hello "/bin/x"
             fileB = inStore other "/bin/x"
             spelled = Set.singleton . T.pack . storePathToFilePath storeDir
             resolvedDir = StoreDir "/r"
-            resolvedA = asciiOsPath (storePathToFilePath resolvedDir hello <> "/bin/x")
+            resolvedA = asciiPath (storePathToFilePath resolvedDir hello <> "/bin/x")
          in assertEqual
               "conflict"
               (Just (Manifest.Conflict (Manifest.ConflictSide fileA "hello" (spelled hello)) (Manifest.ConflictSide fileB "other" (spelled other)) 5))
               (Manifest.attributeConflict storeDir storeDir manifest fileA fileB 5)
-              `andThen` assertEqual "neither held" Nothing (Manifest.attributeConflict storeDir storeDir manifest (asciiOsPath "/t/x") (asciiOsPath "/t/y") 5)
+              `andThen` assertEqual "neither held" Nothing (Manifest.attributeConflict storeDir storeDir manifest (asciiPath "/t/x") (asciiPath "/t/y") 5)
               `andThen` assertEqual
                 "a file in a directory the tree expanded, under the store resolved through its links"
                 (Just (Manifest.Conflict (Manifest.ConflictSide resolvedA "hello" (spelled hello)) (Manifest.ConflictSide fileB "other" (spelled other)) 5))
@@ -5082,10 +5082,10 @@ testProfileGenerations :: IO [Bool]
 testProfileGenerations = do
   putStrLn "profile/generations"
   base <- Dir.getTemporaryDirectory >>= OP.encodeFS
-  let profileName = asciiOsPath "profile"
+  let profileName = asciiPath "profile"
       profile = base OP.</> profileName
       number = Gen.GenerationNumber
-      at = (base OP.</>) . asciiOsPath
+      at = (base OP.</>) . asciiPath
       home = at "home"
       environment stateHome = Gen.ProfileEnvironment stateHome home
       generation n = Gen.Generation (number n) (at ("profile-" <> show n <> "-link"))
@@ -5100,41 +5100,41 @@ testProfileGenerations = do
           "names"
           [Just (number 3), Just (number 3), Just (number 3), Just (number 3), Nothing, Nothing, Nothing, Nothing, Nothing, Nothing]
           ( map
-              (Gen.parseGenerationName profileName . asciiOsPath)
+              (Gen.parseGenerationName profileName . asciiPath)
               ["profile-3-link", "profile-3-link.tmp", "profile-+3-link", "profile-03-link", "profile--3-link", "profile-3", "profile-x-link", "profiles-3-link", "profile-18446744073709551616-link", "profile--link"]
           ),
       runTest "a profile's generations are the names of its directory it parses, in order of number" $
         assertEqual
           "generations"
           [generation 1, generation 2, generation 10]
-          (Gen.generationsIn profile (map asciiOsPath ["profile-10-link", "profile", "profile.lock", "profile-2-link", "other-1-link", "profile-1-link"])),
+          (Gen.generationsIn profile (map asciiPath ["profile-10-link", "profile", "profile.lock", "profile-2-link", "other-1-link", "profile-1-link"])),
       runTest "the next generation is one past the newest, or the newest when it already names the path" $
         assertEqual "first" (Gen.NewGeneration (number 1)) (Gen.nextGeneration Nothing target)
           `andThen` assertEqual "the same path" (Gen.ReuseGeneration (generation 3)) (Gen.nextGeneration (Just (generation 3, target)) target)
           `andThen` assertEqual "another path" (Gen.NewGeneration (number 4)) (Gen.nextGeneration (Just (generation 3, at "other")) target),
       runTest "the state directory is NIX_STATE_HOME's, else XDG_STATE_HOME's nix, else the home's .local/state/nix, and on Windows Local AppData's nix\\state" $
         assertEqual "NIX_STATE_HOME" (at "s") (Gen.stateDirectory (environment (Gen.NixStateHome (at "s"))))
-          `andThen` assertEqual "XDG_STATE_HOME" (at "x" OP.</> asciiOsPath "nix") (Gen.stateDirectory (environment (Gen.XdgStateHome (Just (at "x")))))
-          `andThen` assertEqual "the home" (home OP.</> asciiOsPath ".local" OP.</> asciiOsPath "state" OP.</> asciiOsPath "nix") (Gen.stateDirectory (environment (Gen.XdgStateHome Nothing)))
-          `andThen` assertEqual "Local AppData" (at "l" OP.</> asciiOsPath "nix" OP.</> asciiOsPath "state") (Gen.stateDirectory (environment (Gen.LocalAppDataHome (at "l")))),
+          `andThen` assertEqual "XDG_STATE_HOME" (at "x" OP.</> asciiPath "nix") (Gen.stateDirectory (environment (Gen.XdgStateHome (Just (at "x")))))
+          `andThen` assertEqual "the home" (home OP.</> asciiPath ".local" OP.</> asciiPath "state" OP.</> asciiPath "nix") (Gen.stateDirectory (environment (Gen.XdgStateHome Nothing)))
+          `andThen` assertEqual "Local AppData" (at "l" OP.</> asciiPath "nix" OP.</> asciiPath "state") (Gen.stateDirectory (environment (Gen.LocalAppDataHome (at "l")))),
       runTest "profiles are in the state directory's profiles, the default one profile, linked from ~/.nix-profile or with XDG directories <state>/profile" $
         let env = environment (Gen.NixStateHome (at "s"))
-         in assertEqual "profiles" (at "s" OP.</> asciiOsPath "profiles") (Gen.profilesDirectory env)
-              `andThen` assertEqual "default" (at "s" OP.</> asciiOsPath "profiles" OP.</> asciiOsPath "profile") (Gen.defaultProfilePath env)
-              `andThen` assertEqual "home link" (home OP.</> asciiOsPath ".nix-profile") (Gen.profileLinkPath Gen.HomeProfileLink env)
-              `andThen` assertEqual "state link" (at "s" OP.</> asciiOsPath "profile") (Gen.profileLinkPath Gen.StateProfileLink env),
+         in assertEqual "profiles" (at "s" OP.</> asciiPath "profiles") (Gen.profilesDirectory env)
+              `andThen` assertEqual "default" (at "s" OP.</> asciiPath "profiles" OP.</> asciiPath "profile") (Gen.defaultProfilePath env)
+              `andThen` assertEqual "home link" (home OP.</> asciiPath ".nix-profile") (Gen.profileLinkPath Gen.HomeProfileLink env)
+              `andThen` assertEqual "state link" (at "s" OP.</> asciiPath "profile") (Gen.profileLinkPath Gen.StateProfileLink env),
       runTest "a path is made absolute and collapsed without reading a link, as upstream's absPath makes one" $
-        assertEqual "relative" (at "d") (Gen.absolutePath base (asciiOsPath "c" OP.</> asciiOsPath ".." OP.</> asciiOsPath "d"))
-          `andThen` assertEqual "a dot" (at "c") (Gen.absolutePath base (asciiOsPath "." OP.</> asciiOsPath "c"))
-          `andThen` assertEqual "absolute" (at "x") (Gen.absolutePath (at "elsewhere") (at "x" OP.</> asciiOsPath "y" OP.</> asciiOsPath ".."))
+        assertEqual "relative" (at "d") (Gen.absolutePath base (asciiPath "c" OP.</> asciiPath ".." OP.</> asciiPath "d"))
+          `andThen` assertEqual "a dot" (at "c") (Gen.absolutePath base (asciiPath "." OP.</> asciiPath "c"))
+          `andThen` assertEqual "absolute" (at "x") (Gen.absolutePath (at "elsewhere") (at "x" OP.</> asciiPath "y" OP.</> asciiPath ".."))
           -- Windows' temporary directory ends in a separator, which
           -- takeDirectory alone would drop instead of the last component.
-          `andThen` assertEqual "up" (OP.takeDirectory (OP.dropTrailingPathSeparator base)) (Gen.absolutePath base (asciiOsPath "..")),
+          `andThen` assertEqual "up" (OP.takeDirectory (OP.dropTrailingPathSeparator base)) (Gen.absolutePath base (asciiPath "..")),
       runTest "a generation's NAR is its tree and manifest.json, each link's target as the NAR spells it" $
         let tree =
               Map.fromList
-                [ (asciiOsPath "bin", Directory (Map.fromList [(asciiOsPath "hello", Link (asciiOsPath "/s/a/bin/hello") 5)])),
-                  (asciiOsPath "share", Link (asciiOsPath "/s/b/share") 5)
+                [ (asciiPath "bin", Directory (Map.fromList [(asciiPath "hello", Link (asciiPath "/s/a/bin/hello") 5)])),
+                  (asciiPath "share", Link (asciiPath "/s/b/share") 5)
                 ]
             expected =
               NAR.NarDirectory
@@ -5144,7 +5144,7 @@ testProfileGenerations = do
                 ]
          in assertEqual "NAR" (Right (NAR.serialise expected)) (NAR.serialise <$> Gen.generationNar TargetBytes tree "{}"),
       runTest "on Windows a link target's backslashes are written as slashes, as nova-cache's serialiser writes one, and elsewhere its bytes are kept" $
-        let windowsTree = Map.fromList [(asciiOsPath "bin", Link (asciiOsPath "C:\\nix\\store\\a\\bin") 5)]
+        let windowsTree = Map.fromList [(asciiPath "bin", Link (asciiPath "C:\\nix\\store\\a\\bin") 5)]
             windowsNar = NAR.NarDirectory [("bin", NAR.NarSymlink "C:/nix/store/a/bin"), ("manifest.json", NAR.NarRegular False "{}")]
          in assertEqual "slashed" "C:/nix/store/a/bin" (narLinkTarget SlashedTargets "C:\\nix\\store\\a\\bin")
               `andThen` assertEqual "bytes" "a\\b" (narLinkTarget TargetBytes "a\\b")
@@ -5167,15 +5167,15 @@ testProfileGenerations = do
               `andThen` assertEqual "history changes nothing to dry-run" (Left "unknown profile history argument: --dry-run") (parsed ["history", "--dry-run"])
               `andThen` assertEqual "--to with no value" (Left "--to requires a value") (parsed ["rollback", "--to"]),
       runTest "the current generation is the one the profile's link names by its bare name, and none for another target or no link, as upstream reads it" $
-        assertEqual "bare" (Just (number 3)) (Gen.currentGeneration profile (Just (asciiOsPath "profile-3-link")))
-          `andThen` assertEqual "the -link quirk" (Just (number 3)) (Gen.currentGeneration profile (Just (asciiOsPath "profile-3-link.tmp")))
+        assertEqual "bare" (Just (number 3)) (Gen.currentGeneration profile (Just (asciiPath "profile-3-link")))
+          `andThen` assertEqual "the -link quirk" (Just (number 3)) (Gen.currentGeneration profile (Just (asciiPath "profile-3-link.tmp")))
           `andThen` assertEqual "absolute" Nothing (Gen.currentGeneration profile (Just (Gen.generationName profile (number 3))))
-          `andThen` assertEqual "another profile's" Nothing (Gen.currentGeneration profile (Just (asciiOsPath "other-3-link")))
+          `andThen` assertEqual "another profile's" Nothing (Gen.currentGeneration profile (Just (asciiPath "other-3-link")))
           `andThen` assertEqual "no link" Nothing (Gen.currentGeneration profile Nothing),
       runTest "a rollback switches to the newest generation below the current one, or the one --to names, and is refused in upstream's terms otherwise" $
         let listed = map generation [1, 2, 3, 5]
             plan wanted current = Gen.rollbackPlan wanted (number <$> current) listed
-            twoNames = Gen.generationsIn profile (map asciiOsPath ["profile-3-link.tmp", "profile-3-link"])
+            twoNames = Gen.generationsIn profile (map asciiPath ["profile-3-link.tmp", "profile-3-link"])
          in assertEqual "below 5" (Right (generation 3)) (plan Gen.PreviousGeneration (Just 5))
               `andThen` assertEqual "below an unlisted 4" (Right (generation 3)) (plan Gen.PreviousGeneration (Just 4))
               `andThen` assertEqual "below the oldest" (Left (Gen.NoOlderGeneration (Just (number 1)))) (plan Gen.PreviousGeneration (Just 1))
@@ -5256,7 +5256,7 @@ testProfileGenerations = do
                     QC..&&. QC.counterexample "warned" (warned == [numberOf entry | entry <- below, not (madeBefore entry)])
     ]
   where
-    dated n seconds = Gen.DatedGeneration (Gen.Generation (Gen.GenerationNumber n) (asciiOsPath ("profile-" <> show n <> "-link"))) (Gen.EpochSeconds seconds)
+    dated n seconds = Gen.DatedGeneration (Gen.Generation (Gen.GenerationNumber n) (asciiPath ("profile-" <> show n <> "-link"))) (Gen.EpochSeconds seconds)
 
 -- | A profile changed through the library against a store on disk: the
 -- default profile's directory and link made, generations made and
@@ -5279,7 +5279,7 @@ testProfileUpdateIO = do
           hello = profileFixture 'a' "hello-1.0"
           world = profileFixture 'b' "world-1.0"
           writeStaged path bytes = createDirectoryIfMissing True (takeDirectory path) *> BS.writeFile path bytes
-          env = Gen.ProfileEnvironment (Gen.NixStateHome (rootPath OP.</> asciiOsPath "state")) (rootPath OP.</> asciiOsPath "home")
+          env = Gen.ProfileEnvironment (Gen.NixStateHome (rootPath OP.</> asciiPath "state")) (rootPath OP.</> asciiPath "home")
           adding name path manifest = pure (Gen.Changed (Manifest.addElement name (manifestElement [path]) manifest))
           names = fmap (Map.keys . Manifest.manifestElements)
       writeStaged (stage "hello" </> "bin" </> "hello") "hello"
@@ -5292,11 +5292,11 @@ testProfileUpdateIO = do
       firstChanged <- newIORef True
       let osLinkIfThere path = either (\(_ :: IOException) -> Nothing) Just <$> try (OsDir.getSymbolicLinkTarget path)
           profile = Gen.defaultProfilePath env
-          otherProfile = rootPath OP.</> asciiOsPath "other" OP.</> asciiOsPath "profile"
-          nixEnvProfile = rootPath OP.</> asciiOsPath "nix-env-profile"
+          otherProfile = rootPath OP.</> asciiPath "other" OP.</> asciiPath "profile"
+          nixEnvProfile = rootPath OP.</> asciiPath "nix-env-profile"
           sourceNar = fromRight (NAR.NarDirectory []) (Gen.generationNar hostNarTargets Map.empty "{}")
           generations = fmap (map (\(Gen.Generation (Gen.GenerationNumber n) _) -> n))
-      linkTarget <- osLinkIfThere (rootPath OP.</> asciiOsPath "home" OP.</> asciiOsPath ".nix-profile")
+      linkTarget <- osLinkIfThere (rootPath OP.</> asciiPath "home" OP.</> asciiPath ".nix-profile")
       (added, restarted, reused, firstManifest, lastManifest, sourceAdds, sourceRefs) <- withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops -> do
         let -- The first add the store is asked for runs another change of
             -- the profile to completion before it answers, as a command
@@ -5325,7 +5325,7 @@ testProfileUpdateIO = do
         made <- Gen.updateProfile testLogger otherOps (StoreDir (root </> "other-store")) otherProfile (\_ -> pure (Gen.Changed Manifest.emptyManifest))
         withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops -> (,) made <$> Gen.updateProfile testLogger ops storeDir otherProfile (adding "hello" hello)
       missingDirectory <- withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops ->
-        Gen.updateProfile testLogger ops storeDir (rootPath OP.</> asciiOsPath "missing" OP.</> asciiOsPath "profile") (\_ -> pure (Gen.Changed Manifest.emptyManifest))
+        Gen.updateProfile testLogger ops storeDir (rootPath OP.</> asciiPath "missing" OP.</> asciiPath "profile") (\_ -> pure (Gen.Changed Manifest.emptyManifest))
       createDirectoryIfMissing True (root </> "nix-env-tree")
       BS.writeFile (root </> "nix-env-tree" </> "manifest.nix") "[ ]"
       Dir.createDirectoryLink (root </> "nix-env-tree") (root </> "nix-env-profile")
@@ -5342,7 +5342,7 @@ testProfileUpdateIO = do
       let viaDir = stDir viaStore
           alpha = profileFixture 'c' "alpha-1.0"
           beta = profileFixture 'd' "beta-1.0"
-          viaProfile = rootPath OP.</> asciiOsPath "via-profiles" OP.</> asciiOsPath "profile"
+          viaProfile = rootPath OP.</> asciiPath "via-profiles" OP.</> asciiPath "profile"
       writeStaged (stage "alpha" </> "bin" </> "hello") "alpha"
       writeStaged (stage "alpha" </> "bin" </> "a") "a"
       writeStaged (stage "beta" </> "bin" </> "hello") "beta"
@@ -5357,7 +5357,7 @@ testProfileUpdateIO = do
         pure (viaAdded, viaAgain, viaConflict)
       -- A directory standing at a generation's name, with a file in it, in
       -- a profile whose link names generation 2.
-      let wiped = rootPath OP.</> asciiOsPath "wiped" OP.</> asciiOsPath "profile"
+      let wiped = rootPath OP.</> asciiPath "wiped" OP.</> asciiPath "profile"
       createDirectoryIfMissing True (root </> "wiped" </> "profile-1-link")
       BS.writeFile (root </> "wiped" </> "profile-1-link" </> "kept") "kept"
       Dir.createDirectoryLink "profile-2-link" (root </> "wiped" </> "profile")
@@ -5376,7 +5376,7 @@ testProfileUpdateIO = do
           runTest "an add that finds the profile changed while it worked starts again, keeping the other change" $
             case restarted of
               Right (Gen.SwitchedTo (Gen.Generation (Gen.GenerationNumber 3) _)) ->
-                assertEqual "link" (Just (asciiOsPath "profile-3-link")) linked
+                assertEqual "link" (Just (asciiPath "profile-3-link")) linked
                   `andThen` assertEqual "generations" (Right [1, 2, 3]) (generations gens)
                   `andThen` assertEqual "elements" (Right ["again", "hello", "world"]) (names lastManifest)
               other -> Fail (T.pack (show other)),

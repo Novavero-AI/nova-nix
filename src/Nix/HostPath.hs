@@ -28,6 +28,7 @@ module Nix.HostPath
   ( hostPathFromBytes,
     hostPathBytes,
     hostPathText,
+    asciiPath,
     absolutePath,
     NarTargets (..),
     hostNarTargets,
@@ -81,6 +82,15 @@ hostPathText path = maybe (T.pack (map OP.toChar (OP.unpack path))) T.pack (OP.d
 hostPathText = TE.decodeUtf8Lenient . BS8.pack . map OP.toChar . OP.unpack
 #endif
 
+-- | An 'OsPath' spelled from ASCII, for a name this code writes itself.
+-- 'OP.unsafeFromChar' narrows a character to the platform's path unit (a
+-- byte, or a UTF-16 unit), which loses nothing for ASCII on either.  The
+-- argument must be ASCII: a character beyond it is narrowed lossily, its
+-- code point cut to the unit's width and not encoded, so it names a
+-- different path.
+asciiPath :: String -> OsPath
+asciiPath = OP.pack . map OP.unsafeFromChar
+
 -- | A path made absolute against a directory and collapsed, @.@ dropped
 -- and @..@ taking off what precedes it, without reading a link, as
 -- upstream's @absPath@ makes one.  It works on the path's own units, so
@@ -101,8 +111,8 @@ absolutePath base path = OP.joinPath (reverse (foldl' step [] (OP.splitDirectori
 
 -- | The components naming a directory itself and its parent.
 dot, dotDot :: OsPath
-dot = OP.pack [OP.unsafeFromChar '.']
-dotDot = OP.pack (replicate 2 (OP.unsafeFromChar '.'))
+dot = asciiPath "."
+dotDot = asciiPath ".."
 
 -- | How a host's link targets are written in a NAR.
 data NarTargets

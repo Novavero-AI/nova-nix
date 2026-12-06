@@ -39,6 +39,7 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Nix.Derivation (Derivation (..))
+import Nix.HostPath (asciiPath)
 import Nix.Logger (Logger, logWarning)
 import Nix.Profile.Tree (Built (..), Package (..), buildEnvFailureText, buildProfile, storePackagePath, storeTreeReader, warningText, writeTree)
 import Nix.Store.Path (StoreDir)
@@ -69,11 +70,9 @@ manifestKey = "manifest"
 outputName :: Text
 outputName = "out"
 
--- | The name of the link to the manifest, in the output.  ASCII, which
--- 'OP.unsafeFromChar' narrows to one path unit per character without
--- loss.
+-- | The name of the link to the manifest, in the output.
 manifestLinkName :: OsPath
-manifestLinkName = OP.pack (map OP.unsafeFromChar "manifest.nix")
+manifestLinkName = asciiPath "manifest.nix"
 
 -- | The one activity token that makes an element inactive.
 inactiveToken :: ByteString
