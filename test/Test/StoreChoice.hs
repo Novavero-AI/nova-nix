@@ -39,9 +39,9 @@ import DirDacl (processUserSid)
 import Nix.Store.Access (createStateDirectory)
 import Test.WindowsSandbox (makeDirectory)
 #else
-import Control.Exception (IOException, bracket_, try)
+import Control.Exception (bracket_)
 import qualified Data.ByteString.Char8 as BS8
-import System.IO.Error (ioeGetErrorString)
+import System.IO.Error (ioeGetErrorString, tryIOError)
 import System.Posix.Files (createSymbolicLink, setFileMode)
 import System.Posix.User (getEffectiveUserID)
 #endif
@@ -385,7 +385,7 @@ presenceTests root =
           then pure Pass
           else do
             createDirectoryIfMissing True closed
-            tried <- bracket_ (setFileMode closed 0o000) (setFileMode closed 0o755) (tryIO (addressPresence (BS8.pack (closed </> "socket"))))
+            tried <- bracket_ (setFileMode closed 0o000) (setFileMode closed 0o755) (tryIOError (addressPresence (BS8.pack (closed </> "socket"))))
             pure $ case tried of
               Left failure -> assertEqual "the failure" ("getting status of \"" <> closed </> "socket\": Permission denied") (ioeGetErrorString failure)
               Right answer -> Fail ("answered " <> T.pack (show answer))
@@ -394,7 +394,5 @@ presenceTests root =
     file = root </> "file"
     link = root </> "link"
     closed = root </> "closed"
-    tryIO :: IO a -> IO (Either IOException a)
-    tryIO = try
 
 #endif

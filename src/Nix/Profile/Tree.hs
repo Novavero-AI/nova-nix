@@ -56,7 +56,6 @@ module Nix.Profile.Tree
 where
 
 import Control.Applicative ((<|>))
-import Control.Exception (try)
 import Control.Monad (foldM)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.State.Strict (StateT, modify', runStateT)
@@ -80,7 +79,7 @@ import Nix.HostPath (hostPathText)
 import Nix.Store.Path (StoreDir, defaultStoreDir, parseStorePath, storePathToFilePath)
 import Nix.Store.Symlink (createSymlinkOfKind)
 import qualified System.Directory.OsPath as OsDir
-import System.IO.Error (isDoesNotExistError)
+import System.IO.Error (isDoesNotExistError, tryIOError)
 import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
 #if defined(mingw32_HOST_OS)
@@ -164,7 +163,7 @@ storeTreeReader storeDir =
   TreeReader
     { trEntries = listEntries,
       trKind = entryKind,
-      trResolve = \path -> first (readFailure "resolving the links in" path) <$> tryIO (OsDir.canonicalizePath path),
+      trResolve = \path -> first (readFailure "resolving the links in" path) <$> tryIOError (OsDir.canonicalizePath path),
       trPropagated = propagatedPackages storeDir
     }
 
@@ -192,7 +191,7 @@ propagatedTokens = filter (not . BS.null) . BS8.splitWith (\c -> c == ' ' || c =
 -- rather than fails on.
 listEntries :: OsPath -> IO (Either ReadFailure Listing)
 listEntries dir = do
-  listed <- tryIO (OsDir.listDirectory dir)
+  listed <- tryIOError (OsDir.listDirectory dir)
   case listed of
     Right names -> pure (Right (Entries names))
     Left failure -> do
@@ -204,7 +203,7 @@ listEntries dir = do
 -- | What is at a path, following links.
 entryKind :: OsPath -> IO (Either ReadFailure (Maybe EntryKind))
 entryKind path = do
-  probed <- tryIO (followedKind path)
+  probed <- tryIOError (followedKind path)
   pure $ case probed of
     Right kind -> Right (Just kind)
     Left failure
@@ -217,7 +216,7 @@ propagatedPackages :: StoreDir -> OsPath -> IO (Either ReadFailure [OsPath])
 propagatedPackages storeDir pkg = do
   -- The path is a store path's, which came from a 'FilePath', and the
   -- fixed names below it, so spelling it as one again is exact.
-  contents <- tryIO (OP.decodeFS file >>= BS.readFile)
+  contents <- tryIOError (OP.decodeFS file >>= BS.readFile)
   case contents of
     Left failure
       | absent failure -> pure (Right [])
@@ -241,10 +240,6 @@ absent failure = isDoesNotExistError failure || fmap Errno (ioe_errno failure) =
 readFailure :: Text -> OsPath -> IOException -> ReadFailure
 readFailure doing path failure =
   ReadFailure (doing <> " " <> quoted path <> ": " <> T.pack (ioe_description failure))
-
--- | 'try' for the one exception file system calls throw.
-tryIO :: IO a -> IO (Either IOException a)
-tryIO = try
 
 -- | What is at a path once its links are followed, failing as @stat@
 -- does.
@@ -520,6 +515,6 @@ writeTree dir tree = runExceptT (traverse_ place (Map.toList tree))
        in case node of
             Link target _ -> ExceptT (createSymlinkOfKind path target)
             Directory sub -> do
-              ExceptT (first (creating path) <$> tryIO (OsDir.createDirectory path))
+              ExceptT (first (creating path) <$> tryIOError (OsDir.createDirectory path))
               ExceptT (writeTree path sub)
     creating path failure = "creating directory '" <> hostPathText path <> "': " <> T.pack (ioe_description failure)

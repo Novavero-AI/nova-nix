@@ -1,5 +1,4 @@
 {-# LANGUAGE CPP #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | A profile: a link to its current generation, which a switch made here
 -- always makes the newest; each generation a link to a store path holding
@@ -102,7 +101,7 @@ module Nix.Profile.Generation
   )
 where
 
-import Control.Exception (IOException, bracket, catch, mask_, onException, try)
+import Control.Exception (bracket, mask_, onException)
 import Control.Monad (unless, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
@@ -134,7 +133,7 @@ import Nix.Store.Ops (StoreOps (..))
 import Nix.Store.Path (StoreDir (..), StorePath, parseStorePathPrefix, storePathToFilePath)
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory.OsPath as OsDir
-import System.IO.Error (isAlreadyExistsError, isDoesNotExistError)
+import System.IO.Error (catchIOError, isAlreadyExistsError, isDoesNotExistError, tryIOError)
 import qualified System.Info
 import System.OsPath (OsPath, (</>))
 import qualified System.OsPath as OP
@@ -241,9 +240,9 @@ hostStateHome = do
   -- SHGetKnownFolderPath's FOLDERID_LocalAppData names, which upstream
   -- asks (getLocalAppData in windows/known-folders.cc); neither reads
   -- LOCALAPPDATA.
-  found <- try (sHGetFolderPath nullPtr cSIDL_LOCAL_APPDATA nullPtr sHGFP_TYPE_CURRENT)
+  found <- tryIOError (sHGetFolderPath nullPtr cSIDL_LOCAL_APPDATA nullPtr sHGFP_TYPE_CURRENT)
   case found of
-    Left (failure :: IOException) -> pure (Left ("failed to get known folder path: " <> T.pack (show failure)))
+    Left failure -> pure (Left ("failed to get known folder path: " <> T.pack (show failure)))
     Right dir -> Right . LocalAppDataHome <$> OP.encodeFS dir
 #else
 hostStateHome = fmap XdgStateHome <$> variablePath "XDG_STATE_HOME"
@@ -271,13 +270,13 @@ readHome logger = do
   found <- lookupEnvBytes "HOME"
   case found of
     EnvValue bytes -> do
-      probed <- try (getFileStatus bytes)
+      probed <- tryIOError (getFileStatus bytes)
       user <- getEffectiveUserID
       case probed of
         Right status
           | fileOwner status /= user -> passwordHome (Just bytes)
           | otherwise -> pure (homePath bytes)
-        Left (failure :: IOException)
+        Left failure
           | isDoesNotExistError failure || fmap Errno (ioe_errno failure) == Just eNOTDIR -> pure (homePath bytes)
           | otherwise -> do
               logWarning logger ("couldn't stat $HOME ('" <> shown bytes <> "') for reason other than not existing, falling back to the one defined in the 'passwd' file: " <> T.pack (show failure))
@@ -287,7 +286,7 @@ readHome logger = do
     homePath bytes = maybe (Left "HOME names no path") Right (hostPathFromBytes bytes)
     shown = T.pack . BS8.unpack
     passwordHome unowned = do
-      entry <- tryIO (getUserEntryForID =<< getEffectiveUserID)
+      entry <- tryIOError (getUserEntryForID =<< getEffectiveUserID)
       case entry of
         Right found
           | not (BS.null (homeDirectory found)) -> do
@@ -312,19 +311,19 @@ readHome logger = do
 resolveDefaultProfile :: ProfileLinkPlace -> ProfileEnvironment -> IO (Either Text OsPath)
 resolveDefaultProfile place env = do
   made <- case place of
-    StateProfileLink -> first creating <$> tryIO (OsDir.createDirectoryIfMissing True (stateDirectory env))
+    StateProfileLink -> first creating <$> tryIOError (OsDir.createDirectoryIfMissing True (stateDirectory env))
     HomeProfileLink -> pure (Right ())
   case made of
     Left failure -> pure (Left failure)
     Right () -> do
-      resolved <- try $ do
+      resolved <- tryIOError $ do
         OsDir.createDirectoryIfMissing True (profilesDirectory env)
         absent <- linkAbsent link
         linked <- if absent then replaceLink link (defaultProfilePath env) else pure (Right ())
         case linked of
           Left _ -> pure link
           Right () -> absolutePath (OP.takeDirectory link) <$> OsDir.getSymbolicLinkTarget link
-      pure (Right (either (\(_ :: IOException) -> link) id resolved))
+      pure (Right (fromRight link resolved))
   where
     link = profileLinkPath place env
     creating failure = "creating directory \"" <> hostPathText (stateDirectory env) <> "\": " <> T.pack (show failure)
@@ -434,9 +433,9 @@ nextGeneration newest target = case newest of
 -- | A profile's generations, from a listing of its directory.
 listGenerations :: OsPath -> IO (Either ProfileFailure [Generation])
 listGenerations profile = do
-  listed <- try (OsDir.listDirectory dir)
+  listed <- tryIOError (OsDir.listDirectory dir)
   pure $ case listed of
-    Left (failure :: IOException) -> Left (ProfileIOFailed ("cannot read directory \"" <> hostPathText dir <> "\": " <> T.pack (show failure)))
+    Left failure -> Left (ProfileIOFailed ("cannot read directory \"" <> hostPathText dir <> "\": " <> T.pack (show failure)))
     Right names -> Right (generationsIn profile names)
   where
     dir = OP.takeDirectory profile
@@ -530,10 +529,10 @@ data Attempt = Restart | Finished !Updated
 -- only @nix-env@'s @manifest.nix@ describes.
 readManifest :: OsPath -> IO (Either ProfileFailure Manifest)
 readManifest profile = do
-  contents <- try (OP.decodeFS path >>= BS.readFile)
+  contents <- tryIOError (OP.decodeFS path >>= BS.readFile)
   case contents of
     Right bytes -> pure (first (ManifestFailed path) (parseManifest bytes))
-    Left (failure :: IOException)
+    Left failure
       | isDoesNotExistError failure -> do
           nixEnv <- OsDir.doesPathExist (profile </> ascii nixEnvManifestFileName)
           pure (if nixEnv then Left (NixEnvProfile profile) else Right emptyManifest)
@@ -585,12 +584,12 @@ updateProfile logger ops givenStoreDir profile change = canonicalStoreDir givenS
 -- is no link: upstream's @optimisticLockProfile@ in profiles.cc.
 profileToken :: OsPath -> IO (Either ProfileFailure (Maybe OsPath))
 profileToken profile = do
-  absent <- try (linkAbsent profile)
+  absent <- tryIOError (linkAbsent profile)
   case absent of
-    Left (failure :: IOException) -> pure (Left (readingLink failure))
+    Left failure -> pure (Left (readingLink failure))
     Right True -> pure (Right Nothing)
     Right False -> do
-      target <- tryIO (OsDir.getSymbolicLinkTarget profile)
+      target <- tryIOError (OsDir.getSymbolicLinkTarget profile)
       pure (either (Left . readingLink) (Right . Just) target)
   where
     readingLink failure = ProfileIOFailed ("reading symbolic link \"" <> hostPathText profile <> "\": " <> T.pack (show failure))
@@ -603,7 +602,7 @@ profileToken profile = do
 -- refuse.
 checkProfileStore :: StoreDir -> OsPath -> IO (Either ProfileFailure ())
 checkProfileStore storeDir profile = do
-  resolved <- tryIO (OsDir.canonicalizePath profile)
+  resolved <- tryIOError (OsDir.canonicalizePath profile)
   case resolved of
     Left _ -> pure (Right ())
     Right path -> do
@@ -619,7 +618,7 @@ checkProfileStore storeDir profile = do
 -- @canonicalizePath@ resolves one, which is how the tree resolves a link
 -- it expands; the directory as given when it cannot be resolved.
 resolvedStoreDir :: StoreDir -> IO StoreDir
-resolvedStoreDir storeDir = StoreDir . fromRight (unStoreDir storeDir) <$> tryIO (OP.encodeFS (unStoreDir storeDir) >>= OsDir.canonicalizePath >>= OP.decodeFS)
+resolvedStoreDir storeDir = StoreDir . fromRight (unStoreDir storeDir) <$> tryIOError (OP.encodeFS (unStoreDir storeDir) >>= OsDir.canonicalizePath >>= OP.decodeFS)
 
 -- | Make a generation's store path from its manifest: the tree of its
 -- active elements' paths, with the warnings the tree gives logged, and
@@ -661,7 +660,7 @@ createGeneration ops storeDir profile path = do
   where
     withTarget :: Generation -> ExceptT ProfileFailure IO (Generation, OsPath)
     withTarget generation = do
-      linked <- liftIO (tryIO (OsDir.getSymbolicLinkTarget (generationPath generation)))
+      linked <- liftIO (tryIOError (OsDir.getSymbolicLinkTarget (generationPath generation)))
       case linked of
         Left failure -> throwError (ProfileIOFailed ("reading symbolic link \"" <> hostPathText (generationPath generation) <> "\": " <> T.pack (show failure)))
         Right target -> pure (generation, target)
@@ -673,7 +672,7 @@ createGeneration ops storeDir profile path = do
 withProfileLock :: Logger -> OsPath -> IO (Either ProfileFailure a) -> IO (Either ProfileFailure a)
 withProfileLock logger profile action = do
   lockPath <- OP.decodeFS (profile <> ascii lockFileSuffix)
-  bracket (tryIO (acquireLockFileWith logger LockExclusive waiting lockPath)) (traverse_ releasePathLock) (either (pure . Left . opening lockPath) (const action))
+  bracket (tryIOError (acquireLockFileWith logger LockExclusive waiting lockPath)) (traverse_ releasePathLock) (either (pure . Left . opening lockPath) (const action))
   where
     waiting = "waiting for lock on profile \"" <> hostPathText profile <> "\""
     opening lockPath failure = ProfileIOFailed ("opening lock file \"" <> T.pack lockPath <> "\": " <> T.pack (show failure))
@@ -716,7 +715,7 @@ findGenerations profile = runExceptT $ do
     dating :: Generation -> ExceptT ProfileFailure IO DatedGeneration
     dating generation = do
       let path = generationPath generation
-      time <- liftIO (tryIO (OP.decodeFS path >>= nodeModificationTime))
+      time <- liftIO (tryIOError (OP.decodeFS path >>= nodeModificationTime))
       case time of
         Left failure -> throwError (ProfileIOFailed ("getting status of \"" <> hostPathText path <> "\": " <> T.pack (show failure)))
         Right seconds -> pure (DatedGeneration generation (EpochSeconds seconds))
@@ -886,13 +885,13 @@ numberText (GenerationNumber n) = T.pack (show n)
 removeGenerationLink :: OsPath -> IO (Either ProfileFailure ())
 removeGenerationLink path = do
   removed <-
-    try $
+    tryIOError $
       if onWindows
-        then OsDir.removeDirectoryLink path `catch` \(failure :: IOException) -> unless (isDoesNotExistError failure) (OsDir.removeFile path)
+        then OsDir.removeDirectoryLink path `catchIOError` \failure -> unless (isDoesNotExistError failure) (OsDir.removeFile path)
         else OsDir.removeFile path
   pure $ case removed of
     Right () -> Right ()
-    Left (failure :: IOException)
+    Left failure
       | isDoesNotExistError failure -> Right ()
       | otherwise -> Left (ProfileIOFailed ("removing \"" <> hostPathText path <> "\": " <> T.pack (show failure)))
 
@@ -904,10 +903,10 @@ removeGenerationLink path = do
 -- there.
 linkAbsent :: OsPath -> IO Bool
 linkAbsent path = do
-  probed <- try (OsDir.pathIsSymbolicLink path)
+  probed <- tryIOError (OsDir.pathIsSymbolicLink path)
   case probed of
     Right _ -> pure False
-    Left (failure :: IOException)
+    Left failure
       | isDoesNotExistError failure -> pure True
       | otherwise -> ioError failure
 
@@ -935,25 +934,25 @@ replaceLink link target
         else mask_ $ do
           previous <- if isLink then Just <$> OsDir.getSymbolicLinkTarget link else pure Nothing
           when isLink (OsDir.removePathForcibly link)
-          made <- tryIO (OsDir.createDirectoryLink target link)
+          made <- tryIOError (OsDir.createDirectoryLink target link)
           case made of
             Right () -> pure (Right ())
             Left failure -> do
-              traverse_ (\old -> tryIO (OsDir.createDirectoryLink old link)) previous
+              traverse_ (\old -> tryIOError (OsDir.createDirectoryLink old link)) previous
               pure (Left (creatingLink link failure))
   | otherwise = viaRename (0 :: Int)
   where
     viaRename n = do
       let staging = OP.takeDirectory link </> (ascii ("." <> show n <> "_") <> OP.takeFileName link)
-      made <- try (OsDir.createDirectoryLink target staging)
+      made <- tryIOError (OsDir.createDirectoryLink target staging)
       case made of
         Left failure
           | isAlreadyExistsError failure -> viaRename (n + 1)
           | otherwise -> pure (Left (creatingLink staging failure))
         Right () -> do
-          renamed <- try (OsDir.renamePath staging link `onException` OsDir.removeFile staging)
-          pure (first (\failure -> "renaming \"" <> hostPathText staging <> "\" to \"" <> hostPathText link <> "\": " <> T.pack (show (failure :: IOException))) renamed)
-    creatingLink path failure = "creating symlink \"" <> hostPathText path <> "\" -> \"" <> hostPathText target <> "\": " <> T.pack (show (failure :: IOException)) <> windowsHint
+          renamed <- tryIOError (OsDir.renamePath staging link `onException` OsDir.removeFile staging)
+          pure (first (\failure -> "renaming \"" <> hostPathText staging <> "\" to \"" <> hostPathText link <> "\": " <> T.pack (show failure)) renamed)
+    creatingLink path failure = "creating symlink \"" <> hostPathText path <> "\" -> \"" <> hostPathText target <> "\": " <> T.pack (show failure) <> windowsHint
     windowsHint
       | onWindows = " (on Windows this needs Developer Mode or elevation)"
       | otherwise = ""
@@ -963,10 +962,6 @@ replaceLink link target
 -- checked on every host.
 onWindows :: Bool
 onWindows = System.Info.os == "mingw32"
-
--- | 'try' for the one exception file system calls throw.
-tryIO :: IO a -> IO (Either IOException a)
-tryIO = try
 
 -- | An 'OsPath' spelled from ASCII, which 'OP.unsafeFromChar' narrows to
 -- one path unit per character without loss.
