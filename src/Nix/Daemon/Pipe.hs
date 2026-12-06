@@ -134,7 +134,7 @@ import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek)
 import Nix.Daemon.Auth (AccountDatabase (..), AccountKind (..), AccountPeer (..), trustsPipeOwner)
-import Nix.Daemon.Connection (Transport (..))
+import Nix.Daemon.Connection (Transport (..), receiveChunkSize)
 import Nix.Store.Access (Sid, administratorsSid, sidFromText, sidText)
 import Numeric (showHex)
 import System.Win32.Event (setEvent)
@@ -465,10 +465,6 @@ closeConnection (PipeConnection handle) = closeHandle handle
 -- ---------------------------------------------------------------------------
 -- Reading and writing
 -- ---------------------------------------------------------------------------
-
--- | How much a read from the pipe asks for.
-receiveChunkSize :: Int
-receiveChunkSize = 65536
 
 -- | A connection's transport over its end of the pipe.  The other end's
 -- close is the end of input, which every read after it gives too; any

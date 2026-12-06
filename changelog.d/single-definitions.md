@@ -1,1 +1,1 @@
-- **Library API:** `Nix.HostPath` exports `asciiPath`, defined once where several modules held a copy.
+- **Library API:** `Nix.HostPath` exports `asciiPath` and `Nix.Daemon.Connection` exports `receiveChunkSize`, each defined once where several modules held a copy.

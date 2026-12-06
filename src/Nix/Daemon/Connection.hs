@@ -26,6 +26,7 @@
 -- through its t'Transport' and its t'DaemonStore'.
 module Nix.Daemon.Connection
   ( Transport (..),
+    receiveChunkSize,
     ServerConfig (..),
     ConnectionEnd (..),
     serveConnection,
@@ -112,6 +113,11 @@ data Transport m = Transport
     -- | Send bytes to the client, all of them, before returning.
     transportSend :: !(Builder -> m ())
   }
+
+-- | How many bytes one read from a peer asks for, in every t'Transport'
+-- that reads a socket or a pipe.
+receiveChunkSize :: Int
+receiveChunkSize = 65536
 
 -- | What a daemon tells and gives every connection.
 data ServerConfig = ServerConfig

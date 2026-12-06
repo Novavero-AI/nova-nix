@@ -23,19 +23,17 @@ where
 
 import Data.ByteString (ByteString)
 import Data.Text (Text)
-import Nix.Daemon.Connection (Transport (..))
+import Nix.Daemon.Connection (Transport)
 #if !defined(mingw32_HOST_OS)
 import Control.Exception (bracketOnError, try)
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.C.Error (Errno (..), eNOENT, eNOTDIR)
 import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), close, connect, defaultProtocol, socket)
-import Network.Socket.ByteString (recv)
-import qualified Network.Socket.ByteString.Lazy as SocketLazy
+import Nix.Daemon.Socket (socketTransport)
 import System.Posix.Files.ByteString (getSymbolicLinkStatus)
 #endif
 #if defined(mingw32_HOST_OS)
@@ -80,23 +78,13 @@ sunPathSize = 104
 sunPathSize = 108
 #endif
 
-#if !defined(mingw32_HOST_OS)
--- | How much a read from the daemon asks for.
-receiveChunkSize :: Int
-receiveChunkSize = 65536
-#endif
-
 -- | A connection's transport.  A read of nothing is the end of the
 -- daemon's output, which every read after it gives too.
 connectionTransport :: DaemonConnection -> Transport IO
 #if defined(mingw32_HOST_OS)
 connectionTransport (DaemonConnection conn) = Pipe.connectionTransport conn
 #else
-connectionTransport (DaemonConnection conn) =
-  Transport
-    { transportReceive = (\chunk -> if BS.null chunk then Nothing else Just chunk) <$> recv conn receiveChunkSize,
-      transportSend = SocketLazy.sendAll conn . BB.toLazyByteString
-    }
+connectionTransport (DaemonConnection conn) = socketTransport conn
 #endif
 
 -- | Close the connection.
