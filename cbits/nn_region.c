@@ -37,6 +37,7 @@
 #include "nn_attrset.h"
 #include "nn_ctxstr.h"
 #include "nn_env.h"
+#include "nn_figures.h"
 #include "nn_graph.h"
 #include "nn_lambda.h"
 #include "nn_list.h"
@@ -2375,32 +2376,39 @@ void nn_region_close(void)
 
 /* --- Reading the figures --- */
 
-void nn_region_totals(uint64_t *totals)
+uint32_t nn_region_totals(uint64_t *totals, uint32_t max)
 {
+    uint64_t figures[NN_REGION_TOTALS];
     uint64_t allocated = nn_region_mode ? allocated_now() : 0;
-    memcpy(totals, c.totals, sizeof(c.totals));
-    totals[NN_REGION_TOTAL_ALLOCATED] = allocated;
-    totals[NN_REGION_TOTAL_OUTSIDE] = allocated > c.enclosed ? allocated - c.enclosed : 0;
+    memcpy(figures, c.totals, sizeof(figures));
+    figures[NN_REGION_TOTAL_ALLOCATED] = allocated;
+    figures[NN_REGION_TOTAL_OUTSIDE] = allocated > c.enclosed ? allocated - c.enclosed : 0;
+    nn_copy_figures(totals, figures, NN_REGION_TOTALS, max);
+    return NN_REGION_TOTALS;
 }
 
-void nn_region_classes(uint64_t *figures)
+uint32_t nn_region_classes(uint64_t *figures, uint32_t max)
 {
-    memcpy(figures, c.classes, sizeof(c.classes));
+    nn_copy_figures(figures, (const uint64_t *)c.classes, NN_REGION_SIZE_CLASSES * NN_REGION_CLASS_FIGURES, max);
+    return NN_REGION_SIZE_CLASSES * NN_REGION_CLASS_FIGURES;
 }
 
 /* The bytes held now count toward each peak too: nothing has freed them
  * since the last close. */
-void nn_region_thresholds(uint64_t *figures)
+uint32_t nn_region_thresholds(uint64_t *figures, uint32_t max)
 {
     uint64_t now = nn_region_mode ? allocated_now() : 0;
+    uint64_t rows[NN_REGION_THRESHOLDS][NN_REGION_THRESHOLD_FIGURES];
     uint32_t k, g;
-    memcpy(figures, c.thresholds, sizeof(c.thresholds));
+    memcpy(rows, c.thresholds, sizeof(rows));
     for (k = 0; k < NN_REGION_THRESHOLDS; k++) {
         for (g = 0; g < NN_REGION_GRAINS; g++) {
-            uint64_t *peak = &figures[k * NN_REGION_THRESHOLD_FIGURES + NN_REGION_THRESHOLD_PEAK + g];
+            uint64_t *peak = &rows[k][NN_REGION_THRESHOLD_PEAK + g];
             if (now > c.freed[k][g] && now - c.freed[k][g] > *peak) *peak = now - c.freed[k][g];
         }
     }
+    nn_copy_figures(figures, (const uint64_t *)rows, NN_REGION_THRESHOLDS * NN_REGION_THRESHOLD_FIGURES, max);
+    return NN_REGION_THRESHOLDS * NN_REGION_THRESHOLD_FIGURES;
 }
 
 uint64_t nn_region_tenure_budget(uint32_t variant)
@@ -2436,16 +2444,19 @@ uint64_t nn_region_lines_lost(void)
     return lost;
 }
 
-void nn_region_tenure(uint32_t variant, uint64_t *figures)
+uint32_t nn_region_tenure(uint32_t variant, uint64_t *figures, uint32_t max)
 {
     uint64_t now = nn_region_mode ? allocated_now() : 0;
+    uint64_t own[NN_REGION_TENURE_FIGURES];
     const tenure_t *t;
     uint32_t g;
-    if (variant >= NN_REGION_TENURE_VARIANTS) return;
+    if (variant >= NN_REGION_TENURE_VARIANTS) return 0;
     t = &c.t[variant];
-    memcpy(figures, t->figures, sizeof(t->figures));
+    memcpy(own, t->figures, sizeof(own));
     for (g = 0; g < NN_REGION_GRAINS; g++) {
-        uint64_t *peak = &figures[NN_REGION_TENURE_PEAK + g];
+        uint64_t *peak = &own[NN_REGION_TENURE_PEAK + g];
         if (now > t->freed[g] && now - t->freed[g] > *peak) *peak = now - t->freed[g];
     }
+    nn_copy_figures(figures, own, NN_REGION_TENURE_FIGURES, max);
+    return NN_REGION_TENURE_FIGURES;
 }

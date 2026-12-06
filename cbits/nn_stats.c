@@ -34,6 +34,7 @@
 #include "nn_bytecode.h"
 #include "nn_ctxstr.h"
 #include "nn_env.h"
+#include "nn_figures.h"
 #include "nn_graph.h"
 #include "nn_lambda.h"
 #include "nn_list.h"
@@ -186,33 +187,25 @@ void nn_stats_count_update(uint64_t copied)
     sites.update_copied += copied;
 }
 
-/* The first `max` of `n` figures from `from` to `to`.  No copy for none:
- * memcpy takes no NULL, whatever the length. */
-static void copy_figures(uint64_t *to, const uint64_t *from, uint32_t n, uint32_t max)
-{
-    uint32_t k = max < n ? max : n;
-    if (k > 0) memcpy(to, from, (size_t)k * sizeof(uint64_t));
-}
-
 uint32_t nn_stats_env_sites(uint64_t *envs, uint64_t *slots, uint64_t *bytes, uint32_t max)
 {
-    copy_figures(envs, sites.env_count, NN_STATS_ENV_SITES, max);
-    copy_figures(slots, sites.env_slots, NN_STATS_ENV_SITES, max);
-    copy_figures(bytes, sites.env_bytes, NN_STATS_ENV_SITES, max);
+    nn_copy_figures(envs, sites.env_count, NN_STATS_ENV_SITES, max);
+    nn_copy_figures(slots, sites.env_slots, NN_STATS_ENV_SITES, max);
+    nn_copy_figures(bytes, sites.env_bytes, NN_STATS_ENV_SITES, max);
     return NN_STATS_ENV_SITES;
 }
 
 uint32_t nn_stats_env_sizes(uint64_t *envs, uint32_t max)
 {
-    copy_figures(envs, sites.env_sizes, NN_STATS_ENV_SIZES, max);
+    nn_copy_figures(envs, sites.env_sizes, NN_STATS_ENV_SIZES, max);
     return NN_STATS_ENV_SIZES;
 }
 
 uint32_t nn_stats_set_sites(uint64_t *sets, uint64_t *shareable, uint64_t *bytes, uint32_t max)
 {
-    copy_figures(sets, sites.set_count, NN_STATS_SET_SITES, max);
-    copy_figures(shareable, sites.set_shareable, NN_STATS_SET_SITES, max);
-    copy_figures(bytes, sites.set_bytes, NN_STATS_SET_SITES, max);
+    nn_copy_figures(sets, sites.set_count, NN_STATS_SET_SITES, max);
+    nn_copy_figures(shareable, sites.set_shareable, NN_STATS_SET_SITES, max);
+    nn_copy_figures(bytes, sites.set_bytes, NN_STATS_SET_SITES, max);
     return NN_STATS_SET_SITES;
 }
 
@@ -611,10 +604,11 @@ void nn_stats_end(void)
 
 /* --- What is allocated --- */
 
-void nn_stats_allocated(uint64_t *counts, uint64_t *bytes)
+uint32_t nn_stats_allocated(uint64_t *counts, uint64_t *bytes, uint32_t max)
 {
-    memcpy(counts, g.allocated_count, sizeof(g.allocated_count));
-    memcpy(bytes, g.allocated_bytes, sizeof(g.allocated_bytes));
+    nn_copy_figures(counts, g.allocated_count, NN_STATS_KIND_COUNT, max);
+    nn_copy_figures(bytes, g.allocated_bytes, NN_STATS_KIND_COUNT, max);
+    return NN_STATS_KIND_COUNT;
 }
 
 uint64_t nn_stats_overhead_bytes(void) { return g.overhead_bytes; }
@@ -882,10 +876,11 @@ int nn_stats_mark(void)
     return g.failed ? -1 : 0;
 }
 
-void nn_stats_reached(uint64_t *counts, uint64_t *bytes)
+uint32_t nn_stats_reached(uint64_t *counts, uint64_t *bytes, uint32_t max)
 {
-    memcpy(counts, g.reached_count, sizeof(g.reached_count));
-    memcpy(bytes, g.reached_bytes, sizeof(g.reached_bytes));
+    nn_copy_figures(counts, g.reached_count, NN_STATS_KIND_COUNT, max);
+    nn_copy_figures(bytes, g.reached_bytes, NN_STATS_KIND_COUNT, max);
+    return NN_STATS_KIND_COUNT;
 }
 
 void nn_stats_visited(uint64_t *objects, uint64_t *bytes, uint64_t *unplaced)

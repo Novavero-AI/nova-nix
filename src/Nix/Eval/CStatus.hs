@@ -18,8 +18,9 @@
 -- the C side that its own invariants rule out.  A thunk refuses a state
 -- transition the boundary had just made valid, a cell holds a state,
 -- tag, form or builtin index nothing produces, an index the compiler or
--- resolver chose holds nothing, or a string stored from text holds bytes
--- that are not UTF-8.  Each is raised as 'CInvariantViolated' rather
+-- resolver chose holds nothing, a string stored from text holds bytes
+-- that are not UTF-8, or a reader of figures has another number of them
+-- than this library reads.  Each is raised as 'CInvariantViolated' rather
 -- than carried on.
 module Nix.Eval.CStatus
   ( -- * Errors
@@ -29,6 +30,7 @@ module Nix.Eval.CStatus
     checkedCPtr,
     cStatusFailure,
     cInvariantViolated,
+    checkCount,
 
     -- * Arena state
     arenaLive,
@@ -36,6 +38,8 @@ module Nix.Eval.CStatus
 where
 
 import Control.Exception (Exception (..), throwIO)
+import Control.Monad (unless)
+import Data.Word (Word32)
 import Foreign.C.Types (CInt (..))
 import Foreign.Ptr (Ptr, nullPtr)
 
@@ -104,6 +108,16 @@ cStatusFailure site detail = do
 -- is a defect whatever the arena's state, so liveness is not the question.
 cInvariantViolated :: String -> String -> IO a
 cInvariantViolated site detail = throwIO (CInvariantViolated site detail)
+
+-- | Raise 'CInvariantViolated' for a C reader at @site@ unless it answers
+-- that it has @expected@ of @what@, the number this library reads from
+-- it.  Another number means the C side and this library disagree on the
+-- layout: a buffer sized by @expected@ is read short when C has grown,
+-- and read past what C wrote when it has shrunk.
+checkCount :: String -> String -> Int -> Word32 -> IO ()
+checkCount site what expected answered =
+  unless (fromIntegral answered == expected) $
+    cInvariantViolated site ("it has " ++ show answered ++ " " ++ what ++ ", where " ++ show expected ++ " are read")
 
 -- ---------------------------------------------------------------------------
 -- Arena state

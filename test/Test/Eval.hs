@@ -204,7 +204,7 @@ import Nix.Eval.CEnv (cenvParent)
 import Nix.Eval.CList (CList (..), clistDrop, clistFromThunks, clistIndex, clistLen, clistThunks, thunkListToCList)
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), Census (..), EnvSiteFigures (..), EnvSize (..), Figures (..), PerKind (..), SetSiteFigures (..), SiteCounts (..), countSites, envSitesCounted, renderCensus, setSitesCounted, takeCensus, valueRoots)
-import Nix.Eval.CStatus (CStatusError (..))
+import Nix.Eval.CStatus (CStatusError (..), checkCount)
 import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkState)
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPath, canonPathValue)
@@ -1570,7 +1570,10 @@ testCensus = do
   let censusRoot = tmpBase </> "nova-nix-test-census"
   ambient <- isolatedStoreEnvironment censusRoot
   sequence
-    [ runTestM "a census counts each object a graph reaches once, through every slot that holds it" $
+    [ runTestM "a reader that has fewer or more figures than are read raises CInvariantViolated, and one that has as many does not" $ do
+        outcomes <- mapM (try . checkCount "reader" "figures" 3) [2, 3, 4]
+        pure (assertEqual "outcomes" [Left (CInvariantViolated "reader" "it has 2 figures, where 3 are read"), Right (), Left (CInvariantViolated "reader" "it has 4 figures, where 3 are read")] outcomes),
+      runTestM "a census counts each object a graph reaches once, through every slot that holds it" $
         quickCheckPasses $
           QC.forAll genCensusTree $ \tree -> QC.ioProperty $ do
             root <- buildCensusTree tree
