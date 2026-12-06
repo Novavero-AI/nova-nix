@@ -74,6 +74,7 @@ module Nix.Realise
     BuildFault (..),
     realiseFailureMessage,
     cannotBuildMessage,
+    dependencyFailedMessage,
     realiseFailureStatus,
     realise,
 
@@ -81,8 +82,10 @@ module Nix.Realise
     RequestsFailure (..),
     requestsFailureMessage,
     requestsFailureStatus,
+    requestsFailureLog,
     realiseRequests,
     RequestOutcome (..),
+    requestOutcomeLog,
     realiseEach,
 
     -- * What realising would take
@@ -608,6 +611,10 @@ data RealiseFailure
   | -- | A fixed-output derivation's output was refused, with what
     -- upstream records of that and the builder's report.
     FixedOutputRejected !BuildFault !Text
+  | -- | An error ended the build that upstream's goals throw, as a build
+    -- that could not be set up or finished does, with its message.  It
+    -- ends the call ('failureReach').
+    BuildErrored !Text
   deriving (Eq, Show)
 
 -- | How a derivation's build failed ('reBuild', 'reCheck').
@@ -619,22 +626,30 @@ data FailedBuild
     -- referenced a store path, with what upstream records of that and the
     -- report.
     FixedOutputMismatch !BuildFault !Text
+  | -- | An error that upstream's goals throw ended the build, with its
+    -- message: the build could not be set up or finished, which is not a
+    -- builder's failure.
+    BuildThrew !Text
   deriving (Eq, Show)
 
 -- | What upstream's worker records of a failed build, which the exit
--- status of the call is composed from ('realiseFailureStatus'): the
--- failure statuses @ExitStatusFlags::updateFromStatus@ reads (build-result.cc
--- at 2.36.0; the flags @Worker@ sets in derivation-goal.cc and
--- local-derivation-goal.cc at 2.24.9).
+-- status of the call is composed from ('realiseFailureStatus') and the
+-- kind of failure a daemon's result gives it: whether the builder failed
+-- for good, or for a reason that may not recur, whether a fixed output's
+-- hash was wrong, and whether the outputs were refused.
 data BuildFault
   = -- | Upstream's @PermanentFailure@: the builder of a derivation upstream
     -- sandboxes failed.
     PermanentFault
+  | -- | Upstream's @TransientFailure@: the builder of a derivation upstream
+    -- does not sandbox failed, of which it records nothing.
+    TransientFault
   | -- | Upstream's @HashMismatch@: a fixed output's hash was not the one
     -- its derivation fixes.
     HashMismatchFault
-  | -- | Anything else, of which upstream records nothing.
-    UnrecordedFault
+  | -- | Upstream's @OutputRejected@: the builder ended well and what it made
+    -- was refused for another reason, of which upstream records nothing.
+    OutputRejectedFault
   deriving (Eq, Show)
 
 -- | The failure a failed build stops a realisation with.
@@ -642,6 +657,7 @@ buildFailure :: FailedBuild -> RealiseFailure
 buildFailure = \case
   BuilderStopped fault report -> BuildFailed fault report
   FixedOutputMismatch fault report -> FixedOutputRejected fault report
+  BuildThrew report -> BuildErrored report
 
 -- | A failure as the build reports it, given the directory the store's
 -- files are in, each in upstream's words: a failed substitute less the
@@ -661,6 +677,7 @@ realiseFailureMessage :: StoreDir -> RealiseFailure -> Text
 realiseFailureMessage realDir failure = case failure of
   BuildFailed _ report -> report
   FixedOutputRejected _ report -> report
+  BuildErrored report -> report
   CacheQueryFailed queryFailure -> queryFailure
   InvalidDerivation problem -> problem
   SubstitutesFailed drvPath ->
@@ -709,6 +726,13 @@ cannotBuildMessage drvPath drv reason =
       [] -> ""
       paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
 
+-- | Upstream's report that a derivation was not built because one it needs
+-- failed ('cannotBuildMessage').  It counts the dependencies that failed:
+-- a failed goal ends every other its dependent waits on unless
+-- @keep-going@ is set, which nova-nix does not offer, so the count is one.
+dependencyFailedMessage :: StorePath -> Maybe Derivation -> Text
+dependencyFailedMessage drvPath drv = cannotBuildMessage drvPath drv "1 dependency failed"
+
 -- | Upstream's exit status for a build whose one failure is a check that
 -- found a difference: the check-mismatch bit and the two bits every status
 -- @Worker::failingExitStatus@ composes carries, @0x08 | 0x60@ (worker.cc at
@@ -741,6 +765,7 @@ realiseFailureStatus failure = case failure of
   NotDeterministic {} -> checkMismatchStatus
   BuildFailed fault _ -> faultStatus fault
   FixedOutputRejected fault _ -> faultStatus fault
+  BuildErrored _ -> failureStatus
   CacheQueryFailed _ -> failureStatus
   SubstitutesFailed _ -> failureStatus
   InvalidDerivation _ -> failureStatus
@@ -753,7 +778,8 @@ faultStatus :: BuildFault -> Int
 faultStatus = \case
   PermanentFault -> permanentFailureStatus
   HashMismatchFault -> hashMismatchStatus
-  UnrecordedFault -> failureStatus
+  TransientFault -> failureStatus
+  OutputRejectedFault -> failureStatus
 
 -- | How one derivation came to be realised.
 data Realised
@@ -1078,6 +1104,12 @@ data RequestsFailure
     -- requests for these others unrealised.  Upstream logs the failure,
     -- then fails the call naming every request its worker did not finish.
     FailedLeaving !RealiseFailure !StorePath !(NonEmpty StorePath)
+  | -- | The request for this derivation could not be built, because one
+    -- it needs, which no request asked for, failed with this, and every
+    -- other request was realised.  Upstream logs that failure, then fails
+    -- the call with the report that the request's derivation was not built
+    -- because a dependency failed ('dependencyFailedMessage').
+    FailedBeneath !StorePath !Derivation !RealiseFailure
   deriving (Eq, Show)
 
 -- | A failure as the call reports it, given the directory the store's
@@ -1092,6 +1124,7 @@ requestsFailureMessage _ (FailedLeaving _ failed others) =
   "build of " <> T.intercalate ", " (map quoted (Set.toAscList (Set.fromList (failed : NE.toList others)))) <> " failed"
   where
     quoted drvPath = "'" <> storePathToText defaultStoreDir drvPath <> "'"
+requestsFailureMessage _ (FailedBeneath request drv _) = dependencyFailedMessage request (Just drv)
 
 -- | The exit status of a call that stopped with this failure: the
 -- failure's own ('realiseFailureStatus'), however it is reported.
@@ -1105,6 +1138,19 @@ requestsFailureMessage _ (FailedLeaving _ failed others) =
 requestsFailureStatus :: RequestsFailure -> Int
 requestsFailureStatus (FailedWith failure) = realiseFailureStatus failure
 requestsFailureStatus (FailedLeaving failure _ _) = realiseFailureStatus failure
+requestsFailureStatus (FailedBeneath _ _ failure) = realiseFailureStatus failure
+
+-- | What a call logs, as errors in this order, before it fails with
+-- 'requestsFailureMessage': the failure of an input no request asked for,
+-- which upstream's goal for it logs since another goal waits on it, so
+-- that the report that the request was not built because of it is not the
+-- only word of it.  The directory is the one the store's files are in
+-- ('realiseFailureMessage').
+requestsFailureLog :: StoreDir -> RequestsFailure -> [Text]
+requestsFailureLog realDir = \case
+  FailedBeneath _ _ cause -> [realiseFailureMessage realDir cause]
+  FailedWith _ -> []
+  FailedLeaving {} -> []
 
 -- | How far a failure reaches in upstream's worker.
 data FailureReach
@@ -1122,13 +1168,16 @@ data FailureReach
 -- attributes that cannot be read, an output a derivation does not have and
 -- a check of outputs that are not valid are thrown (@haveDerivation@,
 -- @checkPathValidity@ and @outputsSubstitutionTried@ of @DerivationGoal@
--- in derivation-goal.cc at 2.24.9).  A failed build or check, a failed
+-- in derivation-goal.cc at 2.24.9), and so is an error that ends a build
+-- other than by its builder's status or its outputs, such as one in its
+-- setup, which no goal catches.  A failed build or check, a failed
 -- substitute and a derivation that cannot be loaded end their goal
 -- (@buildDone@, @outputsSubstitutionTried@ and @loadDerivation@ there).
 failureReach :: RealiseFailure -> FailureReach
 failureReach failure = case failure of
   BuildFailed _ _ -> EndsRequest
   FixedOutputRejected _ _ -> EndsRequest
+  BuildErrored _ -> EndsCall
   SubstitutesFailed _ -> EndsRequest
   NotDeterministic {} -> EndsRequest
   MissingDerivation _ -> EndsRequest
@@ -1163,7 +1212,9 @@ failureReach failure = case failure of
 -- unless @keep-going@ is set (@Worker::removeGoal@ in worker.cc),
 -- which nova-nix does not offer.  One that upstream's goals throw, such
 -- as a cache that cannot be asked, is reported as it is.  Any other is
--- reported as it is when every other request was realised, and otherwise
+-- reported as it is when every other request was realised, unless it arose
+-- in an input no request asked for, which is reported beneath the request
+-- that needed it ('FailedBeneath'), and otherwise
 -- with the request that failed and each after it whose outputs are not
 -- valid, which upstream's worker had not finished (@Store::buildPaths@ in
 -- entry-points.cc at 2.24.9).  That worker runs the goals that wait for
@@ -1196,6 +1247,14 @@ data RequestOutcome
     -- for, failed with this, so it was not realised.
     RequestDependencyFailed !StorePath !RealiseFailure
   deriving (Eq, Show)
+
+-- | What a request's ending logs, as errors, as 'requestsFailureLog' does
+-- for a call: the failure of the input that left it unrealised.
+requestOutcomeLog :: StoreDir -> RequestOutcome -> [Text]
+requestOutcomeLog realDir = \case
+  RequestDependencyFailed _ cause -> [realiseFailureMessage realDir cause]
+  RequestRealised _ -> []
+  RequestFailed _ -> []
 
 -- | Realise several requests as 'realiseRequests' does, and say how each
 -- derivation asked for ended, as upstream's results for them say: realised,
@@ -1269,7 +1328,7 @@ realiseRun settings effects graph requests = do
     inTurn _ outcomes [] = pure (RequestsRun outcomes Nothing)
     inTurn realised outcomes ((request@(node, _), _) : rest) =
       realiseNode settings effects graph realised request >>= \case
-        Left (Stopped failedAt failure progress) -> RequestsRun (failedOutcome node failedAt failure (finishedAmong progress rest outcomes)) . Just <$> stoppedAt request rest failure
+        Left (Stopped failedAt failure progress) -> RequestsRun (failedOutcome node failedAt failure (finishedAmong progress rest outcomes)) . Just <$> stoppedAt request rest failedAt failure
         Right advanced -> inTurn advanced (Map.insert node (RequestRealised (statusOf node advanced)) outcomes) rest
     -- A failure is the request's whose own derivation failed: this one's,
     -- or an input's another request asked for, which leaves this one
@@ -1288,11 +1347,17 @@ realiseRun settings effects graph requests = do
         (\((node, wanted), _) -> if wanted `Set.isSubsetOf` Map.findWithDefault Set.empty node (roOutputs realised) then Map.insert node (RequestRealised (statusOf node realised)) else id)
         outcomes
         rest
-    stoppedAt (node, _) rest failure = case failureReach failure of
+    stoppedAt (node, _) rest failedAt failure = case failureReach failure of
       EndsCall -> pure (FailedWith failure)
       EndsRequest -> do
         unrealised <- filterM (fmap not . allValid effects . snd) rest
-        pure (maybe (FailedWith failure) (FailedLeaving failure node) (NE.nonEmpty (map (fst . fst) unrealised)))
+        pure (maybe (reportedAt node failedAt failure) (FailedLeaving failure node) (NE.nonEmpty (map (fst . fst) unrealised)))
+    -- A failure of the request's own derivation, or of one another request
+    -- asked for, is the call's failure as it is; one of an input no request
+    -- asked for is reported beneath the request that needed it.
+    reportedAt node failedAt failure
+      | failedAt == node || failedAt `Set.member` asked = FailedWith failure
+      | otherwise = maybe (FailedWith failure) (\built -> FailedBeneath node (dnDerivation built) failure) (Map.lookup node (unDepGraph graph))
 
 -- ---------------------------------------------------------------------------
 -- What realising would take

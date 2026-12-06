@@ -348,6 +348,7 @@ tunnelLogger :: ServedStore -> (LogEvent -> IO ()) -> Logger
 tunnelLogger served send =
   Logger
     { logAt = \level -> report . LogLine (logVerbosity level) . TE.encodeUtf8,
+      logErrorInfo = report . ErrorLine . TE.encodeUtf8,
       logBuildLine = report . LogLine (logVerbosity LevelInfo),
       logActivity = \start -> do
         activity <- atomicModifyIORef' (ssNextActivity served) (\next -> (next + 1, Proto.ActivityId next))
@@ -463,7 +464,7 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
       RequestRealised Realise.Built -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
       RequestRealised Realise.Checked -> (succeededWith Proto.Built outputs) {Proto.brTimesBuilt = 1}
       RequestFailed failure -> failedAs (failureKind failure) (TE.encodeUtf8 (realiseFailureMessage (stDir store) failure))
-      RequestDependencyFailed _ _ -> failedAs Proto.DependencyFailed (TE.encodeUtf8 (dependencyFailedMessage drvPath drv))
+      RequestDependencyFailed _ _ -> failedAs Proto.DependencyFailed (TE.encodeUtf8 (Realise.dependencyFailedMessage drvPath drv))
       where
         outputs = foldMap (realisations spec) drv
     failedAs status message = noTimes (Proto.Failed (Proto.Failure status message False))
@@ -478,29 +479,38 @@ buildPathsWithResults working@(Working config store) targets mode = case mode of
           maybe True (Set.member (OutputName (doName output))) (Proto.outputsSpecNames spec)
         ]
 
--- | Upstream's report of a derivation not built because one it needs
--- failed, with the paths of its outputs.
-dependencyFailedMessage :: StorePath -> Maybe Derivation -> Text
-dependencyFailedMessage drvPath drv = Realise.cannotBuildMessage drvPath drv "1 dependency failed"
-
 -- | The error a stopped build is sent as, with the status it exits with.
 stoppedWith :: BuildStop -> DaemonError
 stoppedWith stop = (daemonError message) {Proto.errExitStatus = fromIntegral status}
   where
     (message, status) = stopReported stop
 
--- | Which of upstream's kinds of failure a realisation's failure is.
+-- | Which of upstream's kinds of failure a realisation's failure is.  A
+-- builder that failed is a permanent failure when upstream sandboxes the
+-- derivation and a transient one when it does not, which is so of a
+-- fixed-output derivation, and an output refused is a rejected output,
+-- whichever of those a build stopped for.  An error that ends the call is
+-- not the failure of a request, and has no kind of its own.
 failureKind :: Realise.RealiseFailure -> Proto.FailureStatus
 failureKind = \case
-  Realise.BuildFailed _ _ -> Proto.PermanentFailure
+  Realise.BuildFailed fault _ -> faultKind fault
   Realise.FixedOutputRejected _ _ -> Proto.OutputRejected
   Realise.NotDeterministic {} -> Proto.NotDeterministic
   Realise.SubstitutesFailed _ -> Proto.TransientFailure
+  Realise.BuildErrored _ -> Proto.MiscFailure
   Realise.CacheQueryFailed _ -> Proto.MiscFailure
   Realise.InvalidDerivation _ -> Proto.MiscFailure
   Realise.OutputsNotValid _ -> Proto.MiscFailure
   Realise.MissingDerivation _ -> Proto.MiscFailure
   Realise.MissingOutputs _ _ -> Proto.MiscFailure
+
+-- | The kind of failure upstream gives what a build recorded.
+faultKind :: Realise.BuildFault -> Proto.FailureStatus
+faultKind = \case
+  Realise.PermanentFault -> Proto.PermanentFailure
+  Realise.TransientFault -> Proto.TransientFailure
+  Realise.HashMismatchFault -> Proto.OutputRejected
+  Realise.OutputRejectedFault -> Proto.OutputRejected
 
 -- | What realising some derived paths asks for: the store paths to make
 -- valid, each derivation with the outputs asked of it, each derivation as

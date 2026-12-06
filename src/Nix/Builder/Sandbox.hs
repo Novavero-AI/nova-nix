@@ -141,6 +141,7 @@ module Nix.Builder.Sandbox
     darwinSetupFailureMessage,
     fallbackWarning,
     setupContext,
+    errnoDescription,
     errnoSuffix,
     HelperOutcome (..),
     helperOutcome,
@@ -1869,28 +1870,41 @@ data HelperOutcome
   = -- | The sandbox was made and the builder ran, and the helper exited
     -- so: as the builder did, or with a failure of its own after it.
     BuilderRan !ExitCode
+  | -- | The sandbox was made, and the builder's program could not be
+    -- executed in it, for the reason the @errno@ gives.  Upstream's child
+    -- is past its setup by then, so it writes why to the build log and
+    -- exits, as the builder it was to start does.
+    ProgramNotExecuted !Int
   | -- | The sandbox was not made, for the reason given.
     SetupIncomplete !Text
   deriving (Eq, Show)
 
--- | Read a run of the helper, given its backend's stage names and its
--- report of a failed step ('setupFailureMessage',
--- 'darwinSetupFailureMessage'), whether the plan reached it, how it
--- exited and what it wrote on its status output.  A record is the step
--- that failed.  With none, the exit is the builder's, which the helper
--- relays, or the helper's own failure after the builder ran, its reason in
--- the build log; unless the plan never reached it: then the helper ended
--- before it could report anything.
-helperOutcome :: (Enum stage, Bounded stage) => (stage -> ByteString) -> (StatusRecord stage -> Text) -> Either Text () -> ExitCode -> ByteString -> HelperOutcome
-helperOutcome stageName failureMessage delivered exitCode status = case parseStatus stageName status of
+-- | Read a run of the helper, given the stage of its backend that
+-- executes the builder's program, the backend's stage names and its report
+-- of a failed step ('setupFailureMessage', 'darwinSetupFailureMessage'),
+-- whether the plan reached it, how it exited and what it wrote on its
+-- status output.  A record is the step that failed, which is the builder's
+-- program not being executed when it is the stage that executes it.  With
+-- none, the exit is the builder's, which the helper relays, or the
+-- helper's own failure after the builder ran, its reason in the build log;
+-- unless the plan never reached it: then the helper ended before it could
+-- report anything.
+helperOutcome :: (Enum stage, Bounded stage, Eq stage) => stage -> (stage -> ByteString) -> (StatusRecord stage -> Text) -> Either Text () -> ExitCode -> ByteString -> HelperOutcome
+helperOutcome execStage stageName failureMessage delivered exitCode status = case parseStatus stageName status of
   Left unreadable -> SetupIncomplete unreadable
-  Right (Just record) -> SetupIncomplete (failureMessage record)
+  Right (Just record)
+    | recordStage record == execStage -> ProgramNotExecuted (recordErrno record)
+    | otherwise -> SetupIncomplete (failureMessage record)
   Right Nothing -> case delivered of
     Left failure -> SetupIncomplete ("the sandbox helper ended before it read its plan: " <> failure)
     Right () -> BuilderRan exitCode
+
+-- | The system's text for an @errno@, as an error that names one gives it.
+errnoDescription :: Int -> Text
+errnoDescription number = T.pack (ioe_description (errnoToIOError "" (Errno (fromIntegral number)) Nothing Nothing))
 
 -- | @": "@ and the system's text for an @errno@, as upstream's @SysError@
 -- appends it, or nothing for none.
 errnoSuffix :: Int -> Text
 errnoSuffix 0 = ""
-errnoSuffix number = ": " <> T.pack (ioe_description (errnoToIOError "" (Errno (fromIntegral number)) Nothing Nothing))
+errnoSuffix number = ": " <> errnoDescription number

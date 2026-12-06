@@ -1419,11 +1419,20 @@ testCheckCLI = do
       -- output is not the one its hash fixes.
       fixedFailing = expressionWith "fixed-failing" "exit 1" emptyFixed
       fixedMismatched = expressionWith "fixed-mismatched" "echo x > $out" emptyFixed
+      -- A derivation whose one input's builder fails.
+      dependent =
+        "let input = "
+          <> expression "dependency-fails" "exit 1"
+          <> "; in "
+          <> expressionWith "dependent" "echo built > $out" "inherit input; "
       buildWith configText source store flags = runCLIWith configText (["build", "--expr", source, "--store", root </> store, "--no-out-link"] ++ flags)
       build = buildWith ""
       printed out = listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') out))))
       outcome (code, out, err) = "exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err
       stderrLines err = lines (filter (/= '\r') err)
+      -- Each report that a derivation cannot be built, as its first line
+      -- and its second.
+      cannotBuild err = [(line, reason) | (line, reason) <- zip (stderrLines err) (drop 1 (stderrLines err)), "error: Cannot build '" `isPrefixOf` line]
       -- The directories upstream's note names, in the order it names them.
       keptDirs err = [dir | line <- stderrLines err, Just quoted <- [stripPrefix "note: keeping build directory \"" line], Just dir <- [stripSuffix "\"" quoted]]
       stripSuffix suffix text = reverse <$> stripPrefix (reverse suffix) (reverse text)
@@ -1454,6 +1463,7 @@ testCheckCLI = do
         removed@(removedCode, _, removedErr) <- build failing "failing-removed" []
         fixedFailed@(fixedFailedCode, _, _) <- build fixedFailing "fixed-failing" []
         mismatched@(mismatchedCode, _, mismatchedErr) <- build fixedMismatched "fixed-mismatched" []
+        dependentFailed@(dependentCode, _, dependentErr) <- build dependent "dependent" []
         removedLeft <- buildsUnder "failing-removed"
         sequence
           [ runTest "a check that passes exits 0 and prints the path the build printed" $
@@ -1507,7 +1517,15 @@ testCheckCLI = do
             runTest "a failed build exits as upstream's worker composes it: 100 for its builder, 1 for a fixed-output builder, 102 for a fixed output of the wrong hash" $
               assertEqual "input-addressed" (ExitFailure 100) removedCode
                 `andThen` assertEqual ("fixed-output builder: " <> outcome fixedFailed) (ExitFailure 1) fixedFailedCode
-                `andThen` assertEqual ("hash mismatch: " <> outcome mismatched) (ExitFailure 102, True) (mismatchedCode, "error: hash mismatch in fixed-output derivation '" `isInfixOf` mismatchedErr)
+                `andThen` assertEqual ("hash mismatch: " <> outcome mismatched) (ExitFailure 102, True) (mismatchedCode, "error: hash mismatch in fixed-output derivation '" `isInfixOf` mismatchedErr),
+            -- Upstream logs the failure of the input, then fails with the
+            -- report that the derivation was not built because one failed,
+            -- and exits as the input's failed build does.
+            runTest "a build whose input fails reports the input's failure, then that the build's own derivation was not built for it" $
+              case (dependentCode, cannotBuild dependentErr) of
+                (ExitFailure 100, [(input, "       Reason: builder failed with exit code 1."), (built, "       Reason: 1 dependency failed.")])
+                  | "-dependency-fails.drv'." `isSuffixOf` input && "-dependent.drv'." `isSuffixOf` built -> Pass
+                _ -> Fail (outcome dependentFailed)
           ]
     )
 

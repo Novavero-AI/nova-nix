@@ -620,6 +620,7 @@ eventLogger = do
       logger =
         Logger
           { logAt = \level message -> record (LoggedMessage level message),
+            logErrorInfo = record . LoggedMessage LevelError,
             logBuildLine = record . LoggedBuildLine,
             logActivity = \start -> do
               record (LoggedStart start)

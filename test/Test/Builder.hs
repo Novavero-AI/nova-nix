@@ -133,7 +133,7 @@ import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath,
 import qualified Nix.Hash as Hash
 import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), TransferError (..), defaultFetchRetryPolicy, fetchExceptionFailure, fetchStatusFailure, ioRetryEffects, retryDelayMs, retryTransient, statusError, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
-import Nix.Logger (ActivityStart (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logMessage, logWarning, plainLogger, withActivity)
+import Nix.Logger (ActivityStart (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logError, logMessage, logWarning, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listing (..), Node (..), Package (..), ReadFailure (..), Tree, TreeReader (..), Warning (..), buildEnvFailureText, buildProfile, propagatedTokens, warningText)
@@ -854,10 +854,11 @@ testSandboxPure = do
               `andThen` assertEqual "exec" "while setting up the build environment: executing '/bin/sh': No such file or directory" (message Sandbox.StageExec 2 Nothing),
       runTest "a run of the helper is a failed step when it reports one, else the builder's exit, unless the plan never reached it" $
         let plan = Sandbox.SandboxPlan "/r" "/build" "50%" Sandbox.PrivateNetwork Sandbox.TolerateKeptGroups (Sandbox.BuilderIds 501 20) [] []
-            outcome = Sandbox.helperOutcome Sandbox.setupStageName (Sandbox.setupFailureMessage plan "/bin/sh")
+            outcome = Sandbox.helperOutcome Sandbox.StageExec Sandbox.setupStageName (Sandbox.setupFailureMessage plan "/bin/sh")
          in assertEqual "record" (Sandbox.SetupIncomplete "while setting up the build environment: cannot set host name: Operation not permitted") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
               `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
-              `andThen` assertEqual "undelivered" (Sandbox.SetupIncomplete "the sandbox helper ended before it read its plan: broken pipe") (outcome (Left "broken pipe") (ExitFailure 1) ""),
+              `andThen` assertEqual "undelivered" (Sandbox.SetupIncomplete "the sandbox helper ended before it read its plan: broken pipe") (outcome (Left "broken pipe") (ExitFailure 1) "")
+              `andThen` assertEqual "a program that cannot be executed is not a setup that failed" (Sandbox.ProgramNotExecuted 2) (outcome (Right ()) (ExitFailure 1) "exec 2 -1\n"),
       runTest "a system without the namespaces is refused in upstream's words, and a fallback warns in upstream's words on Linux and names its cause elsewhere" $
         let apparmor = Sandbox.ProbeFailed (Sandbox.StatusRecord Sandbox.ProbeAppArmor 0 Nothing)
             upstreamWarning = "auto-disabling sandboxing because the prerequisite namespaces are not available and 'sandbox-fallback' is enabled; use '--no-sandbox' or specify 'sandbox = false' setting to silence this warning"
@@ -1068,7 +1069,7 @@ testSandboxPure = do
         let plan = Sandbox.DarwinPlan "/b" "" Nothing [] []
             message stage number = Sandbox.darwinSetupFailureMessage plan "/bin/sh" (Sandbox.StatusRecord stage number Nothing)
             errno (Errno number) = fromIntegral number
-            outcome = Sandbox.helperOutcome Sandbox.darwinStageName (Sandbox.darwinSetupFailureMessage plan "/bin/sh")
+            outcome = Sandbox.helperOutcome Sandbox.DarwinStageExec Sandbox.darwinStageName (Sandbox.darwinSetupFailureMessage plan "/bin/sh")
          in foldr andThen Pass [assertEqual (TE.decodeLatin1 (Sandbox.darwinStageName stage)) (Right (Just (Sandbox.StatusRecord stage 13 Nothing))) (Sandbox.parseStatus Sandbox.darwinStageName (Sandbox.darwinStageName stage <> " 13 -1\n")) | stage <- [minBound .. maxBound]]
               `andThen` assertEqual "sandbox" "while setting up the build environment: failed to configure sandbox" (message Sandbox.DarwinStageSandbox 0)
               `andThen` assertEqual "chdir" "while setting up the build environment: changing into \"/b\": No such file or directory" (message Sandbox.DarwinStageChdir 2)
@@ -1078,7 +1079,8 @@ testSandboxPure = do
               `andThen` assertEqual "the report's pipe" "while setting up the build environment: creating pipe: Too many open files" (message Sandbox.DarwinStageReport (errno eMFILE))
               `andThen` assertEqual "the report, unread" "the sandbox helper cannot read the builder's report of its setup: Input/output error" (message Sandbox.DarwinStageRelay (errno eIO))
               `andThen` assertEqual "a Linux stage" (Sandbox.SetupIncomplete "the sandbox helper wrote a status that cannot be read: 'hostname 1 -1\n'") (outcome (Right ()) (ExitFailure 1) "hostname 1 -1\n")
-              `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) ""),
+              `andThen` assertEqual "builder" (Sandbox.BuilderRan (ExitFailure 3)) (outcome (Right ()) (ExitFailure 3) "")
+              `andThen` assertEqual "a program that cannot be executed is not a setup that failed" (Sandbox.ProgramNotExecuted 13) (outcome (Right ()) (ExitFailure 1) "exec 13 -1\n"),
       runTest "a Windows plan renders as the helper reads it: the backend, the build directory, the token, the slot and the memory cap, then entries" $
         case Access.sidFromText "S-1-5-21-1-2-3-1001" of
           Nothing -> Fail "the slot's SID does not read as one"
@@ -1863,6 +1865,12 @@ sandboxFallbackChild storeRoot = do
     [_, _] -> pure ()
     _ -> exitFailure
 
+-- | The line upstream's builder process writes to the build log when its
+-- program, given by its path, cannot be executed because there is none:
+-- spelled out, with the red @error:@ lead and the magenta arguments.
+execFailureLine :: BS.ByteString -> BS.ByteString
+execFailureLine program = "\ESC[31;1merror:\ESC[0m executing '\ESC[35;1m" <> program <> "\ESC[0m': \ESC[35;1mNo such file or directory\ESC[0m"
+
 -- | Run an action with the path of a POSIX shell script that stands for a
 -- sandbox helper, given the body that follows its @#!/bin/sh@ line: the
 -- body is what the helper does when the probe runs it.
@@ -2202,6 +2210,11 @@ testDarwinSandboxBody helper = do
             pure $
               assertEqual "missing" (BuildFailure "while setting up the build environment: getting attributes of required path '/nonexistent-nova-nix-test: No such file or directory" 1) missing
                 `andThen` assertEqual "mapped" (BuildFailure "while setting up the build environment: can't map \"/bin/sh\" to \"/bin/bash\": mismatched impure paths not supported on Darwin" 1) mapped,
+        runTestM "a builder's program the sandbox cannot execute ends the build as a builder that exited 1 does, the error in the build log" $
+          withSandboxStore $ \store -> do
+            let missing = (drvFor 'k' "") {drvBuilder = "/nonexistent-nova-nix-test/builder", drvArgs = []}
+            recorded <- buildRecording (configFor store) store missing
+            pure (assertEqual "result and log" (BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [outputAt 'k']) 1, [execFailureLine "/nonexistent-nova-nix-test/builder"]) recorded),
         runTestM "under relaxed a derivation's own profile comes last, and one the sandbox refuses fails the build, upstream's line and the sandbox's reason in the log" $
           withSandboxStore $ \store -> do
             secretBytes <- Spawn.filePathBytes (outside </> "secret")
@@ -2245,7 +2258,7 @@ testDarwinSandboxBody helper = do
               `andThen` assertEqual
                 "outcome"
                 (Sandbox.BuilderRan (ExitFailure 7))
-                (Sandbox.helperOutcome Sandbox.darwinStageName (Sandbox.darwinSetupFailureMessage plan "/bin/sh") (Spawn.hrDelivered run) (Spawn.hrExit run) (Spawn.hrStatus run)),
+                (Sandbox.helperOutcome Sandbox.DarwinStageExec Sandbox.darwinStageName (Sandbox.darwinSetupFailureMessage plan "/bin/sh") (Spawn.hrDelivered run) (Spawn.hrExit run) (Spawn.hrStatus run)),
         runTestM "an interrupt ends every process of the build, and leaves no build directory" $
           withSandboxStore $ \store -> do
             let marker = "987655"
@@ -2792,6 +2805,14 @@ testLinuxSandboxBody helper busybox = do
               pure $
                 assertEqual "result" (BuildFailure "while setting up the build environment: getting attributes of path '/nonexistent-nova-nix-test': No such file or directory" 1) result
                   `andThen` assertEqual "chroot left" False left,
+          -- The output's letter is this test's alone: the group shares a store, and a
+          -- derivation whose outputs are all valid in it is adopted without running
+          -- its builder.
+          runTestM "a builder's program the sandbox cannot execute ends the build as a builder that exited 1 does, the error in the build log" $
+            withSandboxStore $ \store -> do
+              let missing = (drvFor 'x' "") {drvBuilder = "/nonexistent-nova-nix-test/builder", drvArgs = []}
+              recorded <- buildRecording (configFor store) store missing
+              pure (assertEqual "result and log" (BuildFailure (builderFailedMessage testDrvPath "failed with exit code 1" [outputAt 'x']) 1, [execFailureLine "/nonexistent-nova-nix-test/builder"]) recorded),
           runTestM "an interrupt returns once no process of the build, and neither its chroot nor its build directory, is left" $
             withSandboxStore $ \store -> do
               let marker = "987654"
@@ -3185,16 +3206,24 @@ testBuilderStartIO = do
                 written <- BS.readFile (storePathToFilePath (stDir store) sp)
                 pure (assertEqual "its first argument" (Just (BS8.pack (takeFileName (T.unpack shell)))) (listToMaybe (BS8.words written)))
               BuildFailure msg code -> pure (failed msg code),
-          runTestM "a builder that cannot be executed fails with exit code 1, saying why as the build log's last line" $
+          -- Upstream's child writes the error as its logger lays an error
+          -- out: a red @error:@ lead, and the program and the system's
+          -- text in magenta.
+          runTestM "a builder that cannot be executed fails with exit code 1, saying why as an error on the build log's last line" $
             inMarkerDir $ do
               let missing = markerDir </> "no-such-builder"
                   drv = (mkTestBuildDrv shell (outAt '5') "") {drvBuilder = BS8.pack missing, drvArgs = []}
               result <- withBinaryFile logFile WriteMode $ \logHandle -> buildDerivation (defaultBuildConfig (stDir store)) (buildLogTo logHandle store) drv testDrvPath
               logged <- BS8.lines <$> BS.readFile logFile
+              (_, recorded) <- buildRecording (defaultBuildConfig (stDir store)) store drv
               pure $ case result of
                 BuildFailure _ code ->
                   assertEqual "exit code" 1 code
-                    `andThen` assertEqual "the log's last line" (Just (BS8.pack ("executing '" <> missing <> "': No such file or directory"))) (listToMaybe (reverse logged))
+                    `andThen` assertEqual "the log's last line" (Just (BS8.pack ("error: executing '" <> missing <> "': No such file or directory"))) (listToMaybe (reverse logged))
+                    `andThen` assertEqual
+                      "the line as the builder wrote it"
+                      ["\ESC[31;1merror:\ESC[0m executing '\ESC[35;1m" <> BS8.pack missing <> "\ESC[0m': \ESC[35;1mNo such file or directory\ESC[0m"]
+                      recorded
                 BuildSuccess _ -> Fail "a builder that does not exist built",
           runTestM "a build whose builder leaves a process running succeeds, and the process is ended" $
             inMarkerDir $ do
@@ -3618,6 +3647,22 @@ testBuildLogIO = do
         hClose messagesHandle
         written <- BS.readFile messagesFile <* Dir.removeFile messagesFile
         pure (assertEqual "written" "warning: careful\nsaid\n" (BS8.filter (/= '\r') written)),
+      runTestM "a handle's logger writes an error after upstream's lead, its later lines indented under it" $ do
+        (messagesFile, messagesHandle) <- openTempFile tmpBase "nova-nix-test-logger-error"
+        let logger = handleLogger DropEscapes messagesHandle
+        logError logger "Cannot build 'x'.\nReason: it failed.\n"
+        hClose messagesHandle
+        written <- BS.readFile messagesFile <* Dir.removeFile messagesFile
+        pure (assertEqual "written" "error: Cannot build 'x'.\n       Reason: it failed.\n" (BS8.filter (/= '\r') written)),
+      -- The layout is of text as it is, so characters beyond ASCII come out
+      -- as they went in, a line of whitespace alone is empty, and the lines
+      -- after the first stand under the lead's width.
+      runTestM "an error's message is laid out under upstream's lead as it is, whatever characters it holds" $ do
+        said <- newIORef []
+        let logger = plainLogger (\level message -> atomicModifyIORef' said (\earlier -> ((level, message) : earlier, ()))) (const (pure ()))
+        logError logger "caf\233: it failed\n  \n\160after\n"
+        reported <- reverse <$> readIORef said
+        pure (assertEqual "reported" [(LevelError, "error: caf\233: it failed\n\n       \160after")] reported),
       runTestM "an activity stops when the action in it throws" $ do
         reports <- newIORef []
         let record report = atomicModifyIORef' reports (\earlier -> (report : earlier, ()))
@@ -5819,6 +5864,7 @@ testDependentBuildIO = do
 failedReport :: Realise.FailedBuild -> Text
 failedReport (Realise.BuilderStopped _ report) = report
 failedReport (Realise.FixedOutputMismatch _ report) = report
+failedReport (Realise.BuildThrew report) = report
 
 -- | 'buildWithDeps' under 'Realise.BuildCheck', and 'checkDerivation',
 -- against a real store: the builder runs again beside the valid outputs,
@@ -6171,7 +6217,7 @@ testBuildCheckIO = do
           after <- snapshot store [outSP]
           logged <- BS.readFile logPath
           pure $
-            assertEqual "check" (Left (Realise.BuilderStopped Realise.UnrecordedFault "some outputs are unexpectedly invalid")) checked
+            assertEqual "check" (Left (Realise.BuildThrew "some outputs are unexpectedly invalid")) checked
               `andThen` assertEqual "store" before (withoutLocks after)
               `andThen` assertEqual "log" "" logged,
       runTestM "checkDerivation answers what the rebuild found for a derivation whose outputs are valid" $
@@ -6195,7 +6241,7 @@ testBuildCheckIO = do
           let drvSP = fixture "k" "r" "check-empty.drv"
               drv = (mkTestBuildDrv shell (fixture "k" "s" "unused") "exit 0") {drvOutputs = []}
           checked <- checkDerivation config store drv drvSP
-          pure (assertEqual "check" (Left (Realise.BuilderStopped Realise.UnrecordedFault "no outputs defined")) checked),
+          pure (assertEqual "check" (Left (Realise.BuildThrew "no outputs defined")) checked),
       -- A check hashes the rebuilt tree as a stream, and registration
       -- hashed the valid one from its whole archive.  The two have to
       -- agree on everything a NAR holds, or a tree that builds the same
