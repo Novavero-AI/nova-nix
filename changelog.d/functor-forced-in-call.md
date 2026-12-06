@@ -1,0 +1,1 @@
+- **A set's `__functor` is forced inside the call it makes, as upstream's `callFunction` forces it.** It was forced a frame above the call, so a functor that takes calls of its own to evaluate passed one level deeper under `max-call-depth` than it does upstream.

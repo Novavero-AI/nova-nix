@@ -685,6 +685,11 @@ echo
 
 echo "== which builtins call a set with __functor =="
 check "a set with __functor is a function to the builtins that call one" 'let f = { __functor = self: x: x > 1; }; v = [ (builtins.filter f [ 1 2 ]) (builtins.any f [ 2 ]) (builtins.partition f [ 1 2 ]) ]; in builtins.deepSeq v v'
+# A functor is forced inside the call it makes (callFunction in eval.cc), so
+# one that takes calls of its own to force has them two levels below the
+# caller's.
+withConfig "max-call-depth = 6" check "a functor that takes three calls to force is called" '{ __functor = (let f = n: if n == 0 then (self: x: x) else f (n - 1); in f 3); } 1'
+withConfig "max-call-depth = 6" refusedAtPosition "a functor that takes four calls to force is refused" '{ __functor = (let f = n: if n == 0 then (self: x: x) else f (n - 1); in f 4); } 1'
 echo
 
 echo "== what partition forces =="

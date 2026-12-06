@@ -1703,7 +1703,8 @@ applyValue fun arg = withCallFrame (applyForced fun arg)
 
 -- | Apply the function a cell holds to one argument, in a call frame
 -- that opens before the function is forced, as upstream's @callFunction@
--- forces the function it is given: how a coercion calls a @__toString@.
+-- forces the function it is given: how a coercion calls a @__toString@
+-- and a call its @__functor@.
 applyCell :: (MonadEval m) => Thunk -> NixValue -> m NixValue
 applyCell funThunk arg = withCallFrame (force funThunk >>= (`applyForced` arg))
 
@@ -1740,15 +1741,16 @@ applyUnforced other _ = notAFunction other
 -- | Call a set with @__functor@, given how to apply what the functor gives
 -- to the argument.  Upstream applies the functor to the set and to the
 -- argument in one nested call, so both bodies run a frame below the
--- caller's: 'applyValue' opens that frame for the self application,
--- and the frame opened here holds the application to the argument.  A set
--- without @__functor@ is not a function.
+-- caller's, and it forces the functor inside that call (@callFunction@ in
+-- eval.cc at 2.36.0): 'applyCell' opens that frame for the self
+-- application and forces the functor in it, and the frame opened here
+-- holds the application to the argument.  A set without @__functor@ is
+-- not a function.
 callFunctor :: (MonadEval m) => NixValue -> AttrSet -> (NixValue -> m NixValue) -> m NixValue
 callFunctor funcVal attrs applyPartial =
   attrSetLookup "__functor" attrs >>= \case
     Just functorThunk -> do
-      functor <- force functorThunk
-      partiallyApplied <- applyValue functor funcVal
+      partiallyApplied <- applyCell functorThunk funcVal
       withCallFrame (applyPartial partiallyApplied)
     Nothing -> notAFunction funcVal
 
