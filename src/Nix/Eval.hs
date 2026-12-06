@@ -141,7 +141,7 @@ import Nix.DrvName (drvNameDash)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinName)
 import qualified Nix.Eval.Builtin as Builtin
-import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsPlain, attrsRec, attrsRecOverrides, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcFlags, cbcOpcode, cbcShortArg, cbcString, cbcStringBytes, strpartInterp, strpartLit, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpPos, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
+import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsPlain, attrsRec, attrsRecOverrides, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcFlags, cbcOpcode, cbcShortArg, cbcString, cbcStringBytes, cbcStringText, shownpartPath, shownpartText, strpartInterp, strpartLit, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpPos, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CData (MonadCData)
 import Nix.Eval.CList (CList, clistDrop, clistIndex)
 import Nix.Eval.CStr (cstrText)
@@ -150,7 +150,7 @@ import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValu
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
 import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
-import Nix.Eval.Operator (addToFloat, addToInteger, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual)
+import Nix.Eval.Operator (addToFloat, addToInteger, assertEqual, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (PrintOptions (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
@@ -239,6 +239,7 @@ import Nix.Eval.Types
     withScopeAt,
   )
 import Nix.ExperimentalFeature (flakesFeature, missingFeatureMessage, requireFeature, verifiedFetchesFeature)
+import Nix.Expr.Print (builderText)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types
   ( BinaryOp (..),
@@ -384,7 +385,7 @@ evalBytecode env bcIdx =
         VBool True -> cbcArg2 bcIdx >>= evalBytecode env
         -- A failed assert is catchable by tryEval (upstream
         -- AssertionError); a non-bool condition is a type error.
-        VBool False -> throwCatchableError "assertion failed"
+        VBool False -> failedAssertion env bcIdx condIdx
         _ -> addErrorTrace "in the condition of the assert statement" (expectedFailure "a Boolean" condVal)
     OpUnary -> do
       flags_ <- cbcFlags bcIdx
@@ -401,6 +402,46 @@ evalBytecode env bcIdx =
     OpBinary -> evalBcBinary env bcIdx
     OpPos -> cbcArg1 bcIdx >>= positionValue . PosIdx
     opcode -> corruptBytecode "opcode" opcode
+
+-- | The failure of an assert whose condition is false, upstream's
+-- @ExprAssert::eval@ (eval.cc at 2.36.0): it names the condition as
+-- upstream prints it ('assertionText').  A condition that is an @==@ is
+-- first explained: both operands are evaluated again and compared for
+-- the first difference ('assertEqual'), which is the failure where there
+-- is one, under a line naming the condition.  Upstream adds that line to
+-- an @AssertionError@ alone, so a failure @builtins.tryEval@ does not
+-- catch, such as the comparison running out of call depth, goes without
+-- it.
+failedAssertion :: (MonadEval m) => Env -> Word32 -> Word32 -> m a
+failedAssertion env bcIdx condIdx = do
+  shown <- assertionText bcIdx
+  opcode <- cbcOpcode condIdx
+  flags_ <- cbcFlags condIdx
+  case (opcode, decodeBinaryOp flags_) of
+    (OpBinary, Just OpEq) -> addThrownTrace ("while evaluating the condition of the assertion '" <> shown <> "'") $ do
+      left <- cbcArg1 condIdx >>= evalBytecode env
+      right <- cbcArg2 condIdx >>= evalBytecode env
+      assertEqual force left right
+    _ -> pure ()
+  throwCatchableError ("assertion '" <> shown <> "' failed")
+
+-- | The condition of the assert at an instruction as upstream's
+-- @Expr::show@ prints it: the parts the parser printed
+-- ('Nix.Expr.Show.shownExpr'), a path literal among them as the path its
+-- value holds ('resolvePathLiteral').
+assertionText :: (MonadEval m) => Word32 -> m Text
+assertionText bcIdx = do
+  (count, dataOff) <- cbcCountedPayload bcIdx =<< cbcArg3 bcIdx
+  builderText . mconcat <$> traverse part (take count (iterate (+ 2) dataOff))
+  where
+    part off = do
+      tag <- cbcData off
+      index <- cbcData (off + 1)
+      shownPart tag index
+    shownPart tag index
+      | tag == shownpartText = BB.byteString <$> cbcStringBytes index
+      | tag == shownpartPath = TE.encodeUtf8Builder <$> (cbcStringText index >>= resolvePathLiteral)
+      | otherwise = corruptBytecode "printed condition part tag" tag
 
 -- | The two 32-bit words of an integer or float literal, low word first.
 literalWords :: (MonadCData m) => Word32 -> m (Word32, Word32)

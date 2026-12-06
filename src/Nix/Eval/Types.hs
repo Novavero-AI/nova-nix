@@ -24,6 +24,7 @@ module Nix.Eval.Types
     attrSetLookupEntry,
     attrSetLookupSymbolEntry,
     attrSetKeys,
+    attrSetEntries,
     attrSetFoldM,
     attrSetFindName,
     attrSetAllPairs,
@@ -500,6 +501,11 @@ attrSetLookupEntry key attrs = do
 -- symbol, not by name ('attrSetFoldM').
 attrSetKeys :: (MonadCData m) => AttrSet -> m [Text]
 attrSetKeys attrs = reverse <$> attrSetFoldM (\names name _ -> pure (symbolText name : names)) [] attrs
+
+-- | A set's attributes, each its name and its entry, in the set's order
+-- ('attrSetFoldM').
+attrSetEntries :: (MonadCData m) => AttrSet -> m [(Symbol, AttrEntry)]
+attrSetEntries attrs = reverse <$> attrSetFoldM (\entries name entry -> pure ((name, entry) : entries)) [] attrs
 
 -- | Fold an action over a set's attributes, each its name and its entry,
 -- first to last by interned symbol, as upstream walks the @Attr@s of a
@@ -1452,6 +1458,14 @@ class (MonadCData m) => MonadEval m where
   -- failed before it rethrows, or to go on without it.
   handleEvalFailure :: (m a -> m a) -> m a -> m a
 
+  -- | @addThrownTrace line action@ runs the action; a failure of the kind
+  -- 'catchEvalError' recovers from gains the line outside the lines it
+  -- carries, and a failure of any other kind escapes as it was.  It is a
+  -- C++ @catch (AssertionError &)@ that adds a trace and rethrows:
+  -- upstream's @ThrownError@ derives from @AssertionError@
+  -- (eval-error.hh), and @builtins.tryEval@ catches that class.
+  addThrownTrace :: Text -> m a -> m a
+
   -- | Run an action one frame of call depth deeper, an application or a
   -- step of a walk over a value ("Nix.Eval.CallDepth" lists what takes
   -- one), or refuse it with upstream's "stack overflow; max-call-depth
@@ -1873,6 +1887,9 @@ instance MonadEval PureEval where
       action depth >>= \case
         Left failure -> let PureEval handled = handler (pureFailure failure) in handled depth
         Right a -> pure (Right a)
+
+  -- A pure failure carries no trace, so the line has nowhere to go.
+  addThrownTrace _ action = action
 
   -- The reader scopes the frame: the action runs one deeper, and whatever
   -- follows it sees the depth it started from, failure or not.

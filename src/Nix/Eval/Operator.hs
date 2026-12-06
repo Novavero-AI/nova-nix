@@ -16,6 +16,7 @@ module Nix.Eval.Operator
     addToFloat,
     nixCompare,
     thunkPairEqual,
+    assertEqual,
     primAdd,
     primSub,
     primMul,
@@ -25,7 +26,8 @@ module Nix.Eval.Operator
   )
 where
 
-import Control.Monad (foldM)
+import Control.Monad (foldM, unless)
+import Data.Foldable (for_)
 import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
@@ -35,15 +37,20 @@ import Nix.Eval.AllocSite (SetSite (SetUpdate))
 import Nix.Eval.CAttrSet (cattrsetUpdate)
 import Nix.Eval.CData (MonadCData)
 import Nix.Eval.CList (clistFromThunks, clistLen, clistThunks)
-import Nix.Eval.Print (PrintOptions (..), printValue)
+import Nix.Eval.Print (PrintOptions (..), printSymbol, printValue)
+import Nix.Eval.SourcePos (noPos)
+import Nix.Eval.Symbol (symbolText)
 import Nix.Eval.Types
-  ( AttrSet (..),
+  ( AttrEntry (..),
+    AttrSet (..),
     MonadEval (..),
     NixValue (..),
     Thunk (..),
     addErrorTrace,
     attrSetAllPairs,
+    attrSetEntries,
     attrSetLookup,
+    attrSetMemberSymbol,
     attrSetSize,
     typeName,
     typeOfValue,
@@ -381,6 +388,116 @@ thunkPairEqual forceFn (a, b) = withCallFrame $ do
   va <- forceFn a
   vb <- forceFn b
   if a == b then pure True else forcedEqual forceFn va vb
+
+-- | Upstream's @assertEqValues@ (eval.cc at 2.36.0), which a failed
+-- @assert a == b@ runs over the two operands to say why they differ: the
+-- walk 'nixEqual' makes, pair for pair and frame for frame, refused at
+-- the first difference with what differs there, under a line of context
+-- for each list element and attribute on the way to it.  The refusal is
+-- one @builtins.tryEval@ catches, as the failed assert is.  Two values
+-- with no difference are left alone.
+assertEqual :: (MonadEval m) => Force m -> NixValue -> NixValue -> m ()
+assertEqual forceFn left right = withCallFrame (assertForcedEqual forceFn left right)
+
+-- | 'assertEqual' on two thunks, as 'thunkPairEqual' compares two: both
+-- forced in a frame of their own, and one thunk no different from
+-- itself.
+assertPairEqual :: (MonadEval m) => Force m -> (Thunk, Thunk) -> m ()
+assertPairEqual forceFn (a, b) = withCallFrame $ do
+  va <- forceFn a
+  vb <- forceFn b
+  unless (a == b) (assertForcedEqual forceFn va vb)
+
+-- | 'assertEqual' inside the frame taken for the pair: upstream's cases
+-- in its order, two numbers first, then two values of different types,
+-- then the two of one type.  One refusal of upstream's has no
+-- counterpart, that of two paths whose accessors differ: a path value
+-- here is its text alone, read through the one filesystem.
+assertForcedEqual :: (MonadEval m) => Force m -> NixValue -> NixValue -> m ()
+assertForcedEqual forceFn left right = case (left, right) of
+  _
+    | isNumber left,
+      isNumber right -> do
+        equal <- nixEqual forceFn left right
+        unless equal (described " with value '")
+  (VBool a, VBool b) -> unless (a == b) (valued "boolean")
+  (VStr a _, VStr b _) -> unless (a == b) (valued "string")
+  (VPath a, VPath b) -> unless (a == b) (valued "path")
+  (VNull, VNull) -> pure ()
+  (VList clA, VList clB) -> do
+    lenA <- clistLen clA
+    lenB <- clistLen clB
+    if lenA /= lenB
+      then do
+        (shownLeft, shownRight) <- shownPair
+        differ ("list of size '" <> decimal lenA <> "' is not equal to list of size '" <> decimal lenB <> "', left hand side is '" <> shownLeft <> "', right hand side is '" <> shownRight <> "'")
+      else do
+        as <- map Thunk <$> clistThunks clA
+        bs <- map Thunk <$> clistThunks clB
+        for_ (zip3 [0 :: Int ..] as bs) $ \(index, a, b) ->
+          addErrorTrace ("while comparing list element " <> decimal index) (assertPairEqual forceFn (a, b))
+  (VAttrs as, VAttrs bs) ->
+    derivationOutPathPair forceFn as bs >>= \case
+      Just outPathPair ->
+        addErrorTrace "while comparing a derivation by its 'outPath' attribute" (assertPairEqual forceFn outPathPair)
+      Nothing -> do
+        sizeA <- attrSetSize as
+        sizeB <- attrSetSize bs
+        if sizeA /= sizeB
+          then do
+            (shownLeft, shownRight) <- shownPair
+            differ ("attribute names of attribute set '" <> shownLeft <> "' differs from attribute set '" <> shownRight <> "'")
+          else do
+            entriesA <- attrSetEntries as
+            entriesB <- attrSetEntries bs
+            for_ (zip entriesA entriesB) (uncurry (assertAttrEqual bs))
+  _
+    | isFunction left,
+      isFunction right ->
+        differ "distinct functions and immediate comparisons of identical functions compare as unequal"
+    | otherwise -> described " of value '"
+  where
+    differ = throwCatchableError
+    shownPair = (,) <$> printValue PrintForError left <*> printValue PrintForError right
+    -- Each value after its type, as upstream's @showType@ names it.
+    described valueLead = do
+      (shownLeft, shownRight) <- shownPair
+      differ (typeName left <> valueLead <> shownLeft <> "' is not equal to " <> typeName right <> valueLead <> shownRight <> "'")
+    -- Each value after the name of the type the two share.
+    valued kind = do
+      (shownLeft, shownRight) <- shownPair
+      differ (kind <> " '" <> shownLeft <> "' is not equal to " <> kind <> " '" <> shownRight <> "'")
+    decimal = T.pack . show
+    isNumber = \case
+      VInt _ -> True
+      VFloat _ -> True
+      _ -> False
+    isFunction = \case
+      VLambda {} -> True
+      VBuiltin {} -> True
+      _ -> False
+    -- The attributes two sets of one size hold at one place in symbol
+    -- order.  Where the names differ, one of the two is missing from the
+    -- other set: the left's from the right, or else, the walk being in
+    -- order, the right's from the left.
+    assertAttrEqual rightSet (nameA, entryA) (nameB, entryB)
+      | nameA /= nameB = do
+          (shownLeft, shownRight) <- shownPair
+          rightHoldsLeft <- attrSetMemberSymbol nameA rightSet
+          if rightHoldsLeft
+            then differ ("attribute name '" <> shownName nameB <> "' is missing in '" <> shownLeft <> "', but is contained in '" <> shownRight <> "'")
+            else differ ("attribute name '" <> shownName nameA <> "' is contained in '" <> shownLeft <> "', but not in '" <> shownRight <> "'")
+      | otherwise =
+          addErrorTrace ("while comparing attribute '" <> shownName nameA <> "'")
+            . sideLine "where left hand side is" entryA
+            . sideLine "where right hand side is" entryB
+            $ assertPairEqual forceFn (entryThunk entryA, entryThunk entryB)
+    shownName = printSymbol . symbolText
+    -- Upstream adds a side's line only where the attribute has a
+    -- position to show under it.
+    sideLine line entry
+      | entryPos entry == noPos = id
+      | otherwise = addErrorTrace line
 
 -- ---------------------------------------------------------------------------
 -- List / attrset operators

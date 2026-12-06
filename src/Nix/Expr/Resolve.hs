@@ -164,8 +164,8 @@ resolve stack expr = case expr of
     -- Push WithBarrier for the body so that unresolved names
     -- inside a with-scope are upgraded to EWithVar.
     EWith <$> resolve stack scope <*> resolve (WithBarrier : stack) body
-  EAssert cond body ->
-    EAssert <$> resolve stack cond <*> resolve stack body
+  EAssert shown cond body ->
+    EAssert shown <$> resolve stack cond <*> resolve stack body
   EUnary op operand -> EUnary op <$> resolve stack operand
   EBinary op l r -> EBinary op <$> resolve stack l <*> resolve stack r
   where
@@ -494,27 +494,14 @@ resolveRelativePaths :: FilePath -> Expr -> Expr
 resolveRelativePaths dir = goExpr
   where
     goExpr expr = case expr of
-      ELit (NixPath p)
-        -- A ~/ literal names a location under the home directory, not one
-        -- relative to this file.  Joining it to the base would bury the
-        -- tilde mid-path, where nothing expands it and the result names
-        -- a directory literally called "~".  The evaluator resolves it
-        -- against HOME instead; upstream does it in the parser and has to
-        -- guard that with a pure-eval check for reading the environment.
-        | homeRelative p -> expr
-        | isRelative (T.unpack p) ->
-            ELit (NixPath (T.pack (dir </> T.unpack p)))
+      ELit (NixPath p) -> ELit (NixPath (goPath p))
       ELit _ -> expr
       EStr parts -> EStr (map goPart parts)
       EIndStr parts -> EIndStr (map goPart parts)
       -- The head piece of an interpolated path is static text and gets
       -- the same absolutization as a plain literal, for the same
       -- closure-capture reason; the interpolated pieces only recurse.
-      EPathStr headPiece rest
-        | not (homeRelative headPiece),
-          isRelative (T.unpack headPiece) ->
-            EPathStr (T.pack (dir </> T.unpack headPiece)) (map goPart rest)
-      EPathStr headPiece parts -> EPathStr headPiece (map goPart parts)
+      EPathStr headPiece parts -> EPathStr (goPath headPiece) (map goPart parts)
       EVar _ -> expr
       EWithVar _ -> expr
       EResolvedVar _ _ -> expr
@@ -529,7 +516,9 @@ resolveRelativePaths dir = goExpr
       ELet bindings body captureInfo -> ELet (map goBinding bindings) (goExpr body) captureInfo
       EIf c t f -> EIf (goExpr c) (goExpr t) (goExpr f)
       EWith scope body -> EWith (goExpr scope) (goExpr body)
-      EAssert cond body -> EAssert (goExpr cond) (goExpr body)
+      -- A path literal in the printed condition is the literal as
+      -- written, and prints as the path it names from this file.
+      EAssert shown cond body -> EAssert (map goShown shown) (goExpr cond) (goExpr body)
       EUnary op e -> EUnary op (goExpr e)
       EBinary op l r -> EBinary op (goExpr l) (goExpr r)
 
@@ -553,5 +542,20 @@ resolveRelativePaths dir = goExpr
       FormalNamedSet n fs ellipsis -> FormalNamedSet n (map goFormal fs) ellipsis
 
     goFormal (Formal n mDef) = Formal n (fmap goExpr mDef)
+
+    goShown part = case part of
+      ShownText _ -> part
+      ShownPath p -> ShownPath (goPath p)
+
+    -- A ~/ literal names a location under the home directory, not one
+    -- relative to this file.  Joining it to the base would bury the
+    -- tilde mid-path, where nothing expands it and the result names
+    -- a directory literally called "~".  The evaluator resolves it
+    -- against HOME instead; upstream does it in the parser and has to
+    -- guard that with a pure-eval check for reading the environment.
+    goPath p
+      | homeRelative p = p
+      | isRelative (T.unpack p) = T.pack (dir </> T.unpack p)
+      | otherwise = p
 
     homeRelative = T.isPrefixOf "~/"

@@ -600,6 +600,79 @@ refusedAtPosition "an if condition that is not a Boolean" 'if 1 then 1 else 2' "
 refusedAtPosition "an assert condition that is not a Boolean" 'assert "a"; 1' "assert statement"
 echo
 
+echo "== what a failed assert says =="
+# The message names the condition as Expr::show prints the tree the parser
+# built of it (nixexpr.cc): every compound expression in parentheses, a
+# set's names in order, and an operator the parser has no node for as the
+# call it makes of it.  The conditions here are never evaluated, each the
+# right operand of an && whose left is false.
+refusedAtPosition "a false condition is named" 'assert false; 1'
+refusedAtPosition "a call that gives false is named" 'let f = x: x; in assert f false; 1'
+refusedAtPosition "arithmetic and ordering print as calls" 'with { }; assert false && (a - b < c * d || -e >= f / g || h > i || j <= k); 1'
+refusedAtPosition "the other operators print as written" 'with { }; assert false && (!a -> b // c == d ++ e || f != g + h + i); 1'
+refusedAtPosition "a call of a call is one call" 'with { }; assert false && ((f x) y == (a - b) c); 1'
+refusedAtPosition "a function's formals are in the order of their names" 'with { }; assert false && ({ b ? 2, a, ... }@args: a) == (x: { }: x); 1'
+refusedAtPosition "let, if, with and assert" 'with { }; assert false && [ (let b = 1; a = 2; in a) (if a then b else c) (with a; b) (assert a; b) ] == [ ]; 1'
+refusedAtPosition "numbers, a URI-like string and a search path" 'with { }; assert false && [ 1 1.5 1234567.0 .5 null true <nix/fetchurl.nix> __curPos ] == [ ]; 1'
+refusedAtPosition "a path is the path its literal holds" 'with { }; assert false && [ ./a/../b /c/d ] == [ ]; 1'
+# The ${ and the $e are Nix's, not the shell's.
+# shellcheck disable=SC2016
+{
+  refusedAtPosition "selections and tests for an attribute" 'with { }; assert false && [ a.b.c (a.b or c) (a ? b.c) a."b c".${d} ] == [ ]; 1'
+  refusedAtPosition "a set's attributes are in the order of their names" 'with { }; assert false && { b = 1; a.c = 2; inherit d; inherit (e) g f; ${h} = 3; "i j" = 4; } == rec { }; 1'
+  refusedAtPosition "a string with an interpolation is a concatenation" 'with { }; assert false && [ "a\nb" "" "a${b}c" "${d}" ] == [ ]; 1'
+  refusedAtPosition "an interpolated path keeps the slash of its head" 'with { }; assert false && /a/${b}/c == /d; 1'
+  refusedAtPosition "each token of an interpolated path's text is a string" 'with { }; assert false && /a/${b}//c == /d; 1'
+  refusedAtPosition "a token of text before a path's first interpolation is one too" 'with { }; assert false && /a//${b} == /d; 1'
+  refusedAtPosition "a head that ends in a name has no slash" 'with { }; assert false && ./a${b} == /d; 1'
+  refusedAtPosition "the root alone before an interpolation gains no slash" 'with { }; assert false && /${b} == /d; 1'
+  refusedAtPosition "a home path before an interpolation keeps its slash" 'with { }; assert false && ~/${b} == /d; 1'
+  refusedAtPosition "a path in an assert inside the condition" 'with { }; assert false && (assert ./p == ./q; 1) == 2; 1'
+  refusedAtPosition "an indented string is the pieces it is stripped to" "with { }; assert false && [ ''a'' ''a\${b}'' ''\${\"c\"}'' ''d''\$e'' ] == [ ]; 1"
+}
+# A condition that is an == is evaluated again to say where its operands
+# differ (assertEqValues in eval.cc), under a line naming the condition.
+# Upstream cuts the lines after it short without --show-trace, so that
+# line and the message are the ones compared.
+refusedAtPosition "two integers" 'assert 1 == 2; 1' "the assertion '(1 == 2)'"
+refusedAtPosition "an integer and a float" 'assert 1 == 1.5; 1' "the assertion '(1 == 1.5)'"
+refusedAtPosition "two values of different types" 'assert 1 == "a"; 1' "the assertion '(1 == \"a\")'"
+refusedAtPosition "a builtin and an integer" 'assert builtins.add == 1; 1' "the assertion '((builtins).add == 1)'"
+refusedAtPosition "two Booleans" 'assert true == false; 1' "the assertion '(true == false)'"
+refusedAtPosition "two strings" 'assert "a" == "b"; 1' "the assertion '(\"a\" == \"b\")'"
+refusedAtPosition "two paths" 'assert /a == /b; 1' "the assertion '(/a == /b)'"
+refusedAtPosition "two paths against the working directory" 'assert ./a == ./b; 1'
+refusedAtPosition "two floats" 'assert 1.5 == 2.5; 1' "the assertion '(1.5 == 2.5)'"
+refusedAtPosition "a list's element that is not forced" 'assert [ (1 + 1) ] == [ ]; 1' "the assertion '([ ((1 + 1)) ] == [ ])'"
+refusedAtPosition "two lists of different lengths" 'assert [ 1 ] == [ 1 2 ]; 1' "the assertion '([ (1) ] == [ (1) (2) ])'"
+refusedAtPosition "an element of an element" 'assert [ 1 [ 2 3 ] ] == [ 1 [ 2 4 ] ]; 1' "the assertion '([ (1) ([ (2) (3) ]) ] == [ (1) ([ (2) (4) ]) ])'"
+refusedAtPosition "an attribute" 'assert { a = 1; } == { a = 2; }; 1' "the assertion '({ a = 1; } == { a = 2; })'"
+refusedAtPosition "two sets of different sizes" 'assert { a = 1; b = 2; } == { a = 1; }; 1' "the assertion '({ a = 1; b = 2; } == { a = 1; })'"
+# Two sets of one size are walked in the order of their names' symbols,
+# the order the names were first read in.
+refusedAtPosition "a name the right set lacks" 'assert { beta = 1; gamma = 1; } == { alpha = 1; beta = 1; }; 1' "the assertion '({ beta = 1; gamma = 1; } == { alpha = 1; beta = 1; })'"
+refusedAtPosition "a name the left set lacks, read before the left set's names" 'let alpha = 1; in assert { beta = 1; gamma = 1; } == { alpha = 1; beta = 1; }; 1' "the assertion '({ beta = 1; gamma = 1; } == { alpha = 1; beta = 1; })'"
+refusedAtPosition "two functions" 'assert (x: x) == (x: x); 1' "the assertion '((x: x) == (x: x))'"
+refusedAtPosition "two derivations, by their outPaths" 'assert { type = "derivation"; outPath = "/a"; x = 1; } == { type = "derivation"; outPath = "/b"; }; 1' "by its 'outPath' attribute"
+refusedAtPosition "a derivation and a set that is none, as two sets" 'assert { type = "derivation"; outPath = "/a"; } == { outPath = "/a"; }; 1' "== { outPath = \"/a\"; })'"
+refusedAtPosition "an assert inside the condition" 'assert (assert 1 == 1; 1) == 2; 1' "the assertion '(assert (1 == 1); 1 == 2)'"
+refusedAtPosition "a condition that is not an == is not explained" 'assert !(1 == 1); 1'
+refusedAtPosition "a != is not explained" 'assert 1 != 1; 1'
+refusedAtPosition "an == under an && is not explained" 'assert true && 1 == 2; 1'
+check "the operands of an == are evaluated again to explain it" '(builtins.tryEval (assert builtins.trace "L" 1 == builtins.trace "R" 2; 1)).success'
+# Coverage.
+check "the operands of a != are evaluated once" '(builtins.tryEval (assert builtins.trace "L" 1 != builtins.trace "R" 1; 1)).success'
+check "tryEval catches a failed assert" '(builtins.tryEval (assert false; 1)).success'
+check "tryEval catches one that is explained" '(builtins.tryEval (assert 1 == 2; 1)).success'
+# The comparison takes a level of call depth for each pair, and from
+# 2.34.0 on one more to compare two numbers.
+sixOf() { printf '[ [ [ [ [ [ %s ] ] ] ] ] ]' "$1"; }
+withConfig "max-call-depth = 6" refusedAtPosition "a difference between two strings six lists deep is explained" "assert $(sixOf '"a"') == $(sixOf '"b"'); 1"
+if upstreamAtLeast 2.34.0; then
+  withConfig "max-call-depth = 6" refusedAtPosition "a difference between two integers six lists deep runs out of call depth" "assert $(sixOf 1) == $(sixOf 2); 1"
+fi
+echo
+
 echo "== where a duplicate attribute is refused =="
 # A duplicate is refused at its second definition (dupAttr in
 # parser-state.hh), as each binding is added, so the first duplicate

@@ -114,6 +114,10 @@ module Nix.Eval.CBytecode
     strpartLit,
     strpartInterp,
 
+    -- * Printed condition part tags
+    shownpartText,
+    shownpartPath,
+
     -- * Binding type tags
     bindNamed,
     bindInherit,
@@ -308,7 +312,8 @@ spilledCountSentinel = 0xFFFF
 
 -- | Read an op's payload count and payload start offset, resolving the
 -- spill convention.  @dataOff@ is the raw offset stored in the op's arg
--- word (arg1 for most counted ops, arg2 for select\/hasAttr paths).
+-- word (arg1 for most counted ops, arg2 for select\/hasAttr paths, arg3
+-- for an assert's printed condition).
 -- The inline case costs one compare.
 cbcCountedPayload :: (MonadCData m) => Word32 -> Word32 -> m (Int, Word32)
 cbcCountedPayload bcIdx dataOff = cdataIO $ do
@@ -474,6 +479,15 @@ formalSharedDefault = 2
 strpartLit, strpartInterp :: Word32
 strpartLit = 0
 strpartInterp = 1
+
+-- | Kinds of a part of an assert's printed condition
+-- ('Nix.Expr.Types.ShownPart'): text, or a path literal as written.  An
+-- @OpAssert@ holds its condition and its body in its first two arguments
+-- and the parts in a counted payload at its third, each two words, a kind
+-- and the index of a string of the code's.
+shownpartText, shownpartPath :: Word32
+shownpartText = 0
+shownpartPath = 1
 
 -- | Attribute-binding kinds: a @name = value@ binding, one name of an
 -- @inherit@, or an @inherit (from) ...@.

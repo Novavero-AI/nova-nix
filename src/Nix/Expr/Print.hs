@@ -1,12 +1,15 @@
--- | How upstream's messages write an attribute name, a string literal and
--- a source position, for the parser and the evaluator alike: neither needs
--- the other's types to name a thing as upstream names it.
+-- | How upstream's messages write an attribute name, a string literal, a
+-- float and a source position, for the parser and the evaluator alike:
+-- neither needs the other's types to name a thing as upstream names it.
 module Nix.Expr.Print
   ( -- * Names and string literals
     printSymbol,
     printIdentifier,
     quotedBytes,
     builderText,
+
+    -- * Floats
+    formatXmlFloat,
 
     -- * Positions
     printSrcPos,
@@ -88,6 +91,87 @@ escapeChar c rest = case c of
 -- | Rendered bytes as message text.
 builderText :: BB.Builder -> Text
 builderText = TE.decodeUtf8With lenientDecode . BL.toStrict . BB.toLazyByteString
+
+-- ---------------------------------------------------------------------------
+-- Floats
+-- ---------------------------------------------------------------------------
+
+-- | Exponent suffix of the XML float layout, as printf writes it: sign
+-- always present, magnitude zero-padded to at least two digits (@+05@,
+-- @-21@).
+signedExponent :: Int -> String
+signedExponent e
+  | e < 0 = '-' : padded (negate e)
+  | otherwise = '+' : padded e
+  where
+    padded n
+      | n < 10 = '0' : show n
+      | otherwise = show n
+
+-- | Format a float as upstream @toXML@ and @printValue@ render one, and
+-- as @Expr::show@ prints a float literal - C++
+-- @operator<<@ on a default-format ostream: 6 significant digits, trailing
+-- zeros stripped, plain decimal only for decimal exponents in [-4, 5],
+-- otherwise @d.ddde+XX@ with a signed exponent of at least two digits.
+-- Rounding is half-even on the exact binary value, matching a
+-- correctly-rounded printf.
+formatXmlFloat :: Double -> Text
+formatXmlFloat d
+  | isNaN d = "nan"
+  | isInfinite d = if d > 0 then "inf" else "-inf"
+  | d == 0 = if isNegativeZero d then "-0" else "0"
+  | d < 0 = "-" <> formatXmlFloat (negate d)
+  | otherwise = T.pack (xmlFloatPositive d)
+
+-- | 6-significant-digit @%g@ layout of a positive finite double.
+xmlFloatPositive :: Double -> String
+xmlFloatPositive d =
+  let exact = toRational d
+      roughExp = decimalExponentOf exact
+      rounded = round (exact * 10 ^^ (xmlSigDigits - 1 - roughExp)) :: Integer
+      -- Rounding can carry into a new leading digit (999999.9 -> 1000000).
+      (sigDigits, pointExp) =
+        if rounded >= 10 ^ xmlSigDigits
+          then (rounded `div` 10, roughExp + 1)
+          else (rounded, roughExp)
+      digits = show sigDigits
+   in if xmlMinFixedExp <= pointExp && pointExp < xmlSigDigits
+        then fixedForm digits pointExp
+        else sciForm digits pointExp
+  where
+    fixedForm digits pointExp
+      | pointExp >= 0 =
+          let (intPart, fracPart) = splitAt (pointExp + 1) digits
+           in joinFraction intPart (stripTrailingZeros fracPart)
+      | otherwise =
+          joinFraction "0" (stripTrailingZeros (replicate (negate pointExp - 1) '0' <> digits))
+    sciForm digits pointExp =
+      joinFraction (take 1 digits) (stripTrailingZeros (drop 1 digits))
+        <> "e"
+        <> signedExponent pointExp
+    joinFraction intPart fracPart
+      | null fracPart = intPart
+      | otherwise = intPart <> "." <> fracPart
+    stripTrailingZeros = reverse . dropWhile (== '0') . reverse
+
+-- | @%g@ default precision: 6 significant digits.
+xmlSigDigits :: Int
+xmlSigDigits = 6
+
+-- | @%g@ switches to scientific below a decimal exponent of -4.
+xmlMinFixedExp :: Int
+xmlMinFixedExp = -4
+
+-- | The decimal exponent @e@ of a positive rational: the unique @e@ with
+-- @10^e <= r < 10^(e+1)@.  A float log gives the estimate; the exact
+-- comparisons correct it, since the log is off by one near powers of ten.
+decimalExponentOf :: Rational -> Int
+decimalExponentOf r = correct (floor (logBase 10 (fromRational r :: Double)))
+  where
+    correct e
+      | 10 ^^ e > r = correct (e - 1)
+      | 10 ^^ (e + 1) <= r = correct (e + 1)
+      | otherwise = e
 
 -- ---------------------------------------------------------------------------
 -- Positions

@@ -41,6 +41,9 @@ module Nix.Expr.Types
 
     -- * String parts (interpolation)
     StringPart (..),
+
+    -- * Printed expressions
+    ShownPart (..),
   )
 where
 
@@ -74,6 +77,22 @@ data StringPart
     StrEsc !ByteString
   | -- | Interpolated expression (@${expr}@).
     StrInterp !Expr
+  deriving (Eq, Show)
+
+-- | A part of an expression as a message prints it
+-- ('Nix.Expr.Show.shownExpr').
+data ShownPart
+  = -- | Text, printed as it is.
+    ShownText !ByteString
+  | -- | A path literal as written, a plain one or the head piece of an
+    -- interpolated one.  It prints as the path its value holds, and it
+    -- comes to that as the literal itself does: a relative one is joined
+    -- to its file's directory
+    -- ('Nix.Expr.Resolve.resolveRelativePaths') and the evaluator
+    -- resolves the rest ('Nix.Eval.Types.resolvePathLiteral').  The
+    -- slash a head piece ends in is no part of that path: where
+    -- upstream prints one it is text after this part.
+    ShownPath !Text
   deriving (Eq, Show)
 
 -- | An attribute key: either a static identifier or a dynamic expression.
@@ -256,8 +275,13 @@ data Expr
     EIf !Expr !Expr !Expr
   | -- | With expression: @with expr; body@.
     EWith !Expr !Expr
-  | -- | Assert: @assert cond; body@.
-    EAssert !Expr !Expr
+  | -- | Assert: @assert cond; body@, after the condition as the message of
+    -- a failed assert prints it.  The first field is what
+    -- 'Nix.Expr.Show.assertion' makes of the condition, which every
+    -- assert is made with, the parser's of the condition as it read it:
+    -- a variable is printed by the name 'Nix.Expr.Resolve.resolveVars'
+    -- replaces.
+    EAssert ![ShownPart] !Expr !Expr
   | -- | Unary operator application.
     EUnary !UnaryOp !Expr
   | -- | Binary operator application.

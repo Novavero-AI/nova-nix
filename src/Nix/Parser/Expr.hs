@@ -43,6 +43,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Expr.ParsedString (plainStringBytes)
 import Nix.Expr.Print (printSrcPos, printSymbol)
+import Nix.Expr.Show (assertion)
 import Nix.Expr.Types
 import Nix.Parser.Internal
 import Nix.Parser.Lexer (Token (..))
@@ -893,7 +894,7 @@ parseAssert = do
   expect TokAssert
   cond <- parseExpr
   expect TokSemicolon
-  EAssert cond <$> parseExpr
+  assertion cond <$> parseExpr
 
 -- ---------------------------------------------------------------------------
 -- Helpers
