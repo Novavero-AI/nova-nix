@@ -6704,6 +6704,10 @@ testCallDepth = do
       -- A functor costs two frames: its inner call is a callFunction of its own.
       passesAt 10 "functor nesting of five passes" (functorNesting 5) (VInt 0),
       failsAt 10 "functor nesting of six fails" (functorNesting 6),
+      -- The functor is forced inside that inner call, so one that takes
+      -- calls of its own to force has them two frames below the caller's.
+      passesAt 6 "a functor that takes three calls to force is called" ("{ __functor = " <> countedFunctor 3 <> "; } 1") (VInt 1),
+      failsAt 6 "a functor that takes four calls to force is refused" ("{ __functor = " <> countedFunctor 4 <> "; } 1"),
       -- A __toString coercion is three levels deep: the coercion's own,
       -- then the callFunction, ended before its result is looked at a
       -- level below the coercion's, and the result's coercion below that.
@@ -6756,6 +6760,8 @@ testCallDepth = do
     failsAt limit label source = evalAtCeiling limit source >>= runTest label . expectMaxCallDepth label
     wrapped n inner = scope <> T.replicate n "f (" <> inner <> T.replicate n ")"
     functorNesting n = scope <> T.replicate n "g (" <> "0" <> T.replicate n ")"
+    countedFunctor :: Int -> Text
+    countedFunctor calls = "(let f = n: if n == 0 then (self: x: x) else f (n - 1); in f " <> T.pack (show calls) <> ")"
     scope = "let f = x: x; g = { __functor = self: x: x; }; s = { __toString = self: \"a\"; }; in "
 
 -- | The levels of call depth upstream's walks over a value add: @eqValues@,
