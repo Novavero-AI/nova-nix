@@ -1169,6 +1169,12 @@ testImportFromDerivationCLI = do
       substitutable = derivationOf "ifd-substitutable" "mkdir $out && printf never > $out/data" ""
       holder = T.unpack ("builtins.seq (" <> unsubstitutable <> ").drvPath (builtins.seq (" <> substitutable <> ").drvPath (" <> derivationOf "ifd-holder" "printf held > $out" "" <> "))")
       readData derivation = T.unpack ("builtins.readFile \"${" <> derivation <> "}/data\"")
+      -- A derivation the store holds that nothing has built: a build of
+      -- something else adds it, as every derivation evaluation recorded
+      -- goes in, so the targets below name it by the path it has there.
+      stored = derivationOf "ifd-stored" "printf stored > $out" ""
+      storedHolder = T.unpack ("builtins.seq (" <> stored <> ").drvPath (" <> derivationOf "ifd-stored-holder" "printf held > $out" "" <> ")")
+      storedDrvPath = T.unpack ("(" <> stored <> ").drvPath")
       stage = root </> "stage"
       tarball = root </> "fetched.tar.gz"
       repo = root </> "repo"
@@ -1228,6 +1234,19 @@ testImportFromDerivationCLI = do
         forM_ (printed drvPathOut) $ \quoted ->
           BS.writeFile (upstreamStore </> takeFileName (filter (/= '"') quoted)) (BS8.pack (filter (`notElem` ("\r\n" :: String)) atermOfSubstitutable))
         upstreamRun@(upstreamCode, _, upstreamErr) <- runCLI ["eval", "--expr", readData substitutable, "--store", upstreamStore]
+        -- A target that imports a derivation the store holds, on the
+        -- commands that read a target's derivation: evaluation records
+        -- none for it.
+        storedHolderRun@(storedHolderCode, _, _) <- build "stored-drv" storedHolder []
+        (_, storedDrvOut, _) <- evalAt "stored-drv" storedDrvPath
+        let storedImport = maybe "" (\quoted -> "import " <> filter (/= '"') quoted) (printed storedDrvOut)
+            storedStore = root </> "stored-drv"
+        storedTrustRun@(storedTrustCode, storedTrustOut, _) <- runCLI ["trust", "--expr", storedImport, "--store", storedStore]
+        directTrustRun@(directTrustCode, directTrustOut, _) <- runCLI ["trust", "--expr", T.unpack stored, "--store", storedStore]
+        storedAtermRun@(storedAtermCode, storedAtermOut, _) <- runCLI ["eval", "--aterm", "--expr", storedImport, "--store", storedStore]
+        directAtermRun@(directAtermCode, directAtermOut, _) <- runCLI ["eval", "--aterm", "--expr", T.unpack stored, "--store", storedStore]
+        storedBuildRun@(storedBuildCode, storedBuildOut, _) <- build "stored-drv" storedImport []
+        storedBuilt <- contentsOf storedBuildOut
         -- What eval writes, read-only by default and under --read-write-mode.
         BS.writeFile (root </> "eval-source.txt") "a source\n"
         let pathExpr = T.unpack ("builtins.path { path = " <> nixString (T.pack (root </> "eval-source.txt")) <> "; }")
@@ -1389,6 +1408,18 @@ testImportFromDerivationCLI = do
                 `andThen` assertEqual ("fixed output: " <> outcome ifdMismatchedRun) (ExitFailure 102, True) (ifdMismatchedCode, "hash mismatch in fixed-output derivation '" `isInfixOf` ifdMismatchedErr),
             runTest "builtins.tryEval does not catch the failure of a build that evaluation starts" $
               assertEqual ("tryEval: " <> outcome ifdTriedRun) (ExitFailure 100, True) (ifdTriedCode, exitedOneReason `isInfixOf` ifdTriedErr),
+            runTest "build builds a derivation the store holds, which an import names" $
+              if storedHolderCode == ExitSuccess && storedBuildCode == ExitSuccess && storedBuilt == Just "stored"
+                then Pass
+                else Fail (outcome storedHolderRun <> "; " <> outcome storedBuildRun),
+            runTest "trust reads the graph of a derivation the store holds as it reads the one evaluation made" $
+              if storedTrustCode == ExitSuccess && directTrustCode == ExitSuccess && storedTrustOut == directTrustOut
+                then Pass
+                else Fail (outcome storedTrustRun <> "; " <> outcome directTrustRun),
+            runTest "eval --aterm prints a derivation the store holds as it prints the one evaluation made" $
+              if storedAtermCode == ExitSuccess && directAtermCode == ExitSuccess && not (null storedAtermOut) && storedAtermOut == directAtermOut
+                then Pass
+                else Fail (outcome storedAtermRun <> "; " <> outcome directAtermRun),
             runTest "eval refuses an import from a derivation in upstream's words, under its line of context, and makes no store" $
               case lastLine of
                 Just line

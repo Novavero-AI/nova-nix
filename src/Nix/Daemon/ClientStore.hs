@@ -192,7 +192,7 @@ import Nix.Daemon.Ops (AddToStoreRequest (..), ClientSettings (..), Repair (..),
 import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
-import Nix.Derivation (Derivation)
+import Nix.Derivation (Derivation, toATerm)
 import Nix.Eval.Policy (hostPathRules)
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
 import Nix.Hash (makeSourcePath, sha256Digest)
@@ -547,8 +547,8 @@ pushedPath info =
 
 -- | Run an action with what trust asks of a store, a t'FixedOutputStore',
 -- through a daemon, over a session that connects when it first asks the
--- daemon something.  The function gives the ATerm recorded for a
--- derivation.
+-- daemon something.  The function gives the ATerm evaluation recorded for a
+-- derivation, none for one it did not make.
 --
 -- A fetch adds the input's derivation, which nothing else refers to, as
 -- 'soAddEvalObjects' adds one, unless the daemon holds it, and has the
@@ -569,7 +569,7 @@ pushedPath info =
 -- does not hold fails with the client's reason.  Each path whose files
 -- are read is rooted before the daemon is asked whether it holds it, and
 -- the files are read from 'dscFileDir'.
-withDaemonFixedOutputs :: DaemonStoreConfig -> Connector -> (StorePath -> Either Text ByteString) -> (FixedOutputStore IO -> IO a) -> IO a
+withDaemonFixedOutputs :: DaemonStoreConfig -> Connector -> (StorePath -> Maybe ByteString) -> (FixedOutputStore IO -> IO a) -> IO a
 withDaemonFixedOutputs config connector recordedAterm action = withStoreSession config connector $ \session ->
   action
     FixedOutputStore
@@ -580,16 +580,20 @@ withDaemonFixedOutputs config connector recordedAterm action = withStoreSession 
       }
 
 -- | Have the daemon fetch an input: its derivation added as a text with no
--- references, since a derivation a builtin fetches names no input, then
--- built for every output.  A build the daemon fails stops it as it stops a
+-- references, since a derivation a builtin fetches names no input, unless
+-- the daemon holds it, then built for every output.  The derivation is sent
+-- as the bytes evaluation recorded for it, which its path hashes, and for
+-- one evaluation did not make, as nova-nix writes it, which the fetch stops
+-- on if the daemon adds another path than the derivation's
+-- ('madeAnotherPath').  A build the daemon fails stops it as it stops a
 -- build ('buildStop').
-fetchThrough :: DaemonStoreConfig -> StoreSession -> (StorePath -> Either Text ByteString) -> DepNode -> IO (Either BuildStop ())
+fetchThrough :: DaemonStoreConfig -> StoreSession -> (StorePath -> Maybe ByteString) -> DepNode -> IO (Either BuildStop ())
 fetchThrough config session recordedAterm node = runExceptT $ do
-  aterm <- withExceptT otherStop (liftEither (recordedAterm path))
   withExceptT otherStop (ExceptT (addEvalObjects config session EvalObjects {eoSources = Map.empty, eoStoreWrites = Map.empty, eoDerivations = Map.singleton (storePathToText defaultStoreDir path) aterm}))
   withExceptT buildStop (ExceptT (operate session (buildPaths [DerivedBuilt path AllOutputs] Proto.BuildNormal)))
   where
     path = dnDrvPath node
+    aterm = fromMaybe (toATerm (dnDerivation node)) (recordedAterm path)
 
 -- | A path rooted for the connection, then whether the daemon holds it,
 -- without substituting it.
