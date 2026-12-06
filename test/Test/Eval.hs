@@ -162,7 +162,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (isAsciiLower, isAsciiUpper, ord)
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit, ord)
 import Data.Foldable (toList, traverse_)
 import Data.Functor ((<&>))
 import Data.Functor.Identity (Identity (..))
@@ -178,6 +178,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
+import qualified Data.Text.Read as TR
 import qualified Data.Time.Clock as Clock
 import Data.Void (absurd)
 import Data.Word (Word32, Word64, Word8)
@@ -218,11 +219,11 @@ import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (.
 import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, resolveSearchPathRoots, runEvalIO, runEvalIOTraced, sourceCopies)
 import Nix.Eval.Operator (evalUpdate)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
-import Nix.Eval.Policy (ImportFromDerivation (..), LinkRead (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, uriAccess, walkPath, windowsLinkTargetJoins)
+import Nix.Eval.Policy (ImportFromDerivation (..), LinkRead (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, symlinkedAncestor, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, findFileRefusalMessage, planRealisation, referenceClosure)
-import Nix.Eval.SourceError (Reach (..), SourceAccess (..), Traversal (..), absentPath, hostTraversal, openingFileMessage, prefixStatMessage, sourceErrorMessage, unsearchedMessage)
+import Nix.Eval.SourceError (AncestorOpen (..), Reach (..), SourceAccess (..), Traversal (..), absentPath, ancestorOpen, hostTraversal, openingFileMessage, prefixStatMessage, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
@@ -5925,6 +5926,9 @@ testSourceErrorMessage = do
         runTest label (assertEqual label expected (sourceErrorMessage access path err))
       statFails label traversal err expected =
         runTest label (assertEqual label expected (prefixStatMessage traversal "/d/x" err))
+      ancestorOf :: [Text] -> Text -> Maybe (Text, Text)
+      ancestorOf links = runIdentity . symlinkedAncestor (Identity . (`elem` links))
+      inStore = "/nix/store/" <> T.replicate 32 "a" <> "-kept"
   sequence
     [ says "a stat of an absent path" StatPath "/d/nope" absent "path '/d/nope' does not exist",
       says "a stat through a file is absent too" StatPath "/d/file/x" notDirectory "path '/d/file/x' does not exist",
@@ -5972,7 +5976,32 @@ testSourceErrorMessage = do
       stops "an access in place opens the directory above its path" SearchOpen InPlace "/d/x/y" "opening directory '/d/x': Permission denied",
       stops "an access in place under O_PATH opens it too, through the directory it cannot search" PathOpen InPlace "/d/x/y" "opening directory '/d/x': Permission denied",
       stops "an access in place to an entry of that directory opens it" SearchOpen InPlace "/d/x" "opening directory '/d': Permission denied",
-      stops "an access in place under O_PATH to an entry of that directory states it" PathOpen InPlace "/d/x" "getting status of \"/d/x\": Permission denied"
+      stops "an access in place under O_PATH to an entry of that directory states it" PathOpen InPlace "/d/x" "getting status of \"/d/x\": Permission denied",
+      -- A symlink above a path is named as the host's open of the
+      -- directory above the path meets it (2.36.0).
+      runTest "an open by component names the first symlinked ancestor" $
+        assertEqual "component" "path '/d/a' (or its ancestor) is a symlink" (symlinkedAncestorMessage ComponentOpen "/d/a/b" "/d/a"),
+      runTest "an open of the whole directory names the directory, whichever ancestor is the link" $
+        assertEqual "whole" "path '/d/a/b' (or its ancestor) is a symlink" (symlinkedAncestorMessage WholeOpen "/d/a/b" "/d/a"),
+      -- The link refused above a path read in place is the first from
+      -- the root, told here over a table of links, a Windows path's
+      -- ancestors from its drive's root.
+      runTest "the first link above a path is found with the directory above the path" $
+        assertEqual "first" (Just ("/d/a/b", "/d/a")) (ancestorOf ["/d/a", "/d/a/b"] "/d/a/b/f"),
+      runTest "a path with no link above it is not refused, a link though it is" $
+        assertEqual "none" Nothing (ancestorOf ["/d/a/b/f"] "/d/a/b/f"),
+      runTest "a Windows path's ancestors are asked about from its drive's root, and no further once a link is found" $
+        assertEqual "asked" (["C:/", "C:/a"], Just ("C:/a/b", "C:/a")) (symlinkedAncestor (\ancestor -> ([ancestor], ancestor == "C:/a")) "C:/a/b/f"),
+      runTest "an open by component names the first link of a Windows path, and one of the whole directory the directory" $
+        assertEqual
+          "windows"
+          (Just ["path 'C:/a' (or its ancestor) is a symlink", "path 'C:/a/b' (or its ancestor) is a symlink"])
+          ((\(parent, link) -> [symlinkedAncestorMessage open parent link | open <- [ComponentOpen, WholeOpen]]) <$> ancestorOf ["C:/a", "C:/a/b"] "C:/a/b/f"),
+      runTest "the store directory and what is above it are not asked about for a path in the store" $
+        assertEqual
+          "store"
+          ([inStore, inStore <> "/ld"], Just (inStore <> "/ld", inStore <> "/ld"))
+          (symlinkedAncestor (\ancestor -> ([ancestor], ancestor `elem` ["/nix", "/nix/store", inStore <> "/ld"])) (inStore <> "/ld/g"))
     ]
 
 -- | The same failures through the IO evaluator, against a real tree.
@@ -5998,6 +6027,9 @@ testSourceReadErrorsBody = do
   createDirectoryIfMissing True (dir </> "real")
   BS.writeFile (dir </> "file") "f"
   Dir.createDirectoryLink "real" (dir </> "link")
+  createDirectoryIfMissing True (dir </> "twice")
+  Dir.createDirectoryLink "twice" (dir </> "outer")
+  Dir.createDirectoryLink (".." </> "real") (dir </> "twice" </> "inner")
   createDirectoryIfMissing True (dir </> "withpipe")
   Proc.callProcess "mkfifo" [dir </> "withpipe" </> "pipe", dir </> "pipe"]
   -- An entry at depth 64 below the root, the root at 0, and one at 63.
@@ -6010,6 +6042,17 @@ testSourceReadErrorsBody = do
   -- another case, as APFS and NTFS do by default.
   foldsCase <- Dir.doesDirectoryExist (dir </> "REAL")
   unless foldsCase $ putStrLn "  SKIP  the case a path is written in: this volume does not fold case"
+  -- A tree in the store the evaluation is given, which the suite keeps
+  -- away from the canonical store directory.
+  storeDir <- evalNixIOStoreDir
+  let keptName = replicate 32 'a' <> "-kept"
+      kept = unStoreDir storeDir </> keptName
+  Dir.removePathForcibly kept
+  createDirectoryIfMissing True (kept </> "real")
+  BS.writeFile (kept </> "real" </> "g") "g"
+  Dir.createDirectoryLink "real" (kept </> "ld")
+  open <- upstreamAncestorOpen
+  when (isNothing open) $ putStrLn "  SKIP  readFileType below two links: the kernel's release cannot be read"
   let resolved = T.pack dir
       given = T.pack dir
       at name = "/. + " <> nixQuotedPath (dir </> name)
@@ -6033,11 +6076,18 @@ testSourceReadErrorsBody = do
         fails "importing an absent path" ("import (" <> at "nope" <> ")") ("path '" <> resolved <> "/nope' does not exist"),
         fails "importing a directory without default.nix" ("import (" <> at "sub" <> ")") ("path '" <> resolved <> "/sub/default.nix' does not exist"),
         -- Through a symlinked directory a read names the resolved path, as
-        -- realisePath resolves it, and readFileType refuses the link.
+        -- realisePath resolves it, and readFileType refuses the link, which
+        -- is the directory above the path too, so every host names it.
         fails "readFile through a link names the resolved path" ("builtins.readFile (" <> at "link/nope" <> ")") ("path '" <> resolved <> "/real/nope' does not exist"),
         fails "readDir through a link names the resolved path" ("builtins.readDir (" <> at "link/nope" <> ")") ("path '" <> resolved <> "/real/nope' does not exist"),
         fails "import through a link names the resolved path" ("import (" <> at "link/nope" <> ")") ("path '" <> resolved <> "/real/nope' does not exist"),
-        fails "readFileType through a link refuses the link" ("builtins.readFileType (" <> at "link/nope" <> ")") ("path '" <> given <> "/link' is a symlink"),
+        fails "readFileType through a link refuses the link" ("builtins.readFileType (" <> at "link/nope" <> ")") ("path '" <> given <> "/link' (or its ancestor) is a symlink"),
+        -- A path in the store is named where the store is kept, as
+        -- upstream's store accessor, rooted there, names it.
+        fails
+          "readFileType through a link in a store kept elsewhere names it where the store is kept"
+          ("builtins.readFileType (/. + \"/nix/store/" <> T.pack keptName <> "/ld/g\")")
+          ("path '" <> canonPathValue (T.pack (kept </> "ld")) <> "' (or its ancestor) is a symlink"),
         -- A walk's lstat that fails otherwise than for an absent name
         -- fails the read there, as upstream's walk fails, naming the
         -- prefix it asked about (maybeFstatat in file-system-at.cc at
@@ -6075,8 +6125,41 @@ testSourceReadErrorsBody = do
                  fails "readDir names a path in the case it was written in" ("builtins.readDir (" <> at "REAL/nope" <> ")") ("path '" <> resolved <> "/REAL/nope' does not exist")
                ]
            ]
+        -- Below two links the refusal names the one the host's open of
+        -- the directory above the path stops at: the first from the root
+        -- where it opens a component at a time, the directory itself
+        -- where one call opens it (openFileEnsureBeneathNoSymlinks in
+        -- file-system-at.cc at 2.36.0).  Which of the two this host does
+        -- is told here from the host, not from the evaluator's own
+        -- question of it ('upstreamAncestorOpen'), and the case is left
+        -- out where the host does not tell.
+        <> [ fails
+               "readFileType below two links names the ancestor the host's open stops at"
+               ("builtins.readFileType (" <> at "outer/inner/f" <> ")")
+               ( case host of
+                   ComponentOpen -> "path '" <> given <> "/outer' (or its ancestor) is a symlink"
+                   WholeOpen -> "path '" <> given <> "/outer/inner' (or its ancestor) is a symlink"
+               )
+           | Just host <- [open]
+           ]
   Dir.removePathForcibly dir
+  Dir.removePathForcibly kept
   pure results
+
+-- | How upstream 2.36.0 opens the directory above a path on this host,
+-- told from what the host is: only Linux has @openat2@, and it has it
+-- from 5.6, by the release its kernel reports.  A kernel of that release
+-- behind a filter that answers the call with @ENOSYS@ would be told
+-- wrongly.  'Nothing' where the kernel's release cannot be read or
+-- holds no version, so the host does not tell.
+upstreamAncestorOpen :: IO (Maybe AncestorOpen)
+upstreamAncestorOpen
+  | SI.os /= "linux" = pure (Just ComponentOpen)
+  | otherwise = do
+      release <- try (TIO.readFile "/proc/sys/kernel/osrelease") :: IO (Either IOException Text)
+      pure $ case map (TR.decimal . T.takeWhile isDigit) . T.splitOn "." <$> release of
+        Right (Right (major, _) : Right (minor, _) : _) -> Just (ancestorOpen ((major, minor) >= (5 :: Int, 6 :: Int)))
+        _ -> Nothing
 
 -- | readDir over a directory that can be read but not searched, so that
 -- every entry's lstat is refused.  From 2.30.0 upstream types each entry
@@ -13563,7 +13646,7 @@ testEvalPolicyIO = do
             other -> Fail (label <> ": expected a refusal ending in " <> expected <> ", got " <> T.pack (show other))
       repoUrl = "git+" <> fileUrl repo <> "?exportIgnore=1"
       unrestricted = run unrestrictedPolicy []
-      symlinkMessage p = "path '" <> pathText p <> "' is a symlink"
+      symlinkMessage p = "path '" <> pathText p <> "' (or its ancestor) is a symlink"
       -- A tree whose one allowed path lies 66 levels below its root, and
       -- trees holding case-hacked names, each under a directory of its
       -- own and copied under the same base name.

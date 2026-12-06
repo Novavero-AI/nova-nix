@@ -69,7 +69,7 @@ import Crypto.Random (getRandomBytes)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.Either (fromRight, isRight)
-import Data.Foldable (traverse_)
+import Data.Foldable (for_, traverse_)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Data.List (find, inits, sortOn)
@@ -105,9 +105,9 @@ import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLe
 import Nix.Eval.CanonPath (canonBaseName, canonPath, canonPathValue)
 import Nix.Eval.Context (contextRequest)
 import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
-import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinComponents, joinUnder, noAllowedPaths, pathComponents, pathsRestricted, readTarget, storeRootPrefix, uriAccess, walkPath)
+import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinUnder, noAllowedPaths, pathsRestricted, readTarget, symlinkedAncestor, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
-import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, unsearchedMessage)
+import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), addErrorTrace, attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
@@ -1712,35 +1712,36 @@ pathAllowed mode path = do
       isRight <$> walkAllowed mode st allowed path
     else pure True
 
--- | Refuse a path with a symlink anywhere above it, naming the deepest
--- one: upstream's posix accessor asserts this on an lstat or readlink of
--- the path it is handed (@PosixSourceAccessor::assertNoSymlinks@ over
--- the parent, at 2.24.9), in every mode, and names the first symlink it
--- meets walking up from the parent.  It looks only beneath its root, and
--- the store's accessor has the store directory for its root
--- (@PosixDirectorySourceAccessor::openParent@ in posix-source-accessor.cc
--- at 2.35.4, @openParentAndUpsert@ at 2.36.0), so the store directory and
--- its ancestors are not looked at for a path in the store
--- ('storeRootPrefix').
+-- | Refuse a path with a symlink anywhere above it: upstream's accessor
+-- opens the directory above a path it lstats or reads the link of with
+-- no symlink on the way (@PosixDirectorySourceAccessor::openParent@ in
+-- posix-source-accessor.cc at 2.36.0), in every mode, and its refusal
+-- names the ancestor the host's open stops at ('symlinkedAncestor',
+-- 'symlinkedAncestorMessage', 'hostAncestorOpen').  An ancestor whose
+-- lstat fails is not known to be a link ('linkIsAt'), and the access
+-- that follows fails where the open of the directory above the path
+-- does.
+--
+-- For a path in the store the canonical store directory and its
+-- ancestors stand for the store the evaluation was given, wherever it
+-- is, and upstream's store accessor, whose root is its store directory,
+-- names what it refuses where that directory is kept, so a path in the
+-- store is named there too.
+-- In pure evaluation that accessor is all upstream reads through.
+-- Otherwise upstream asks the host's accessor first, whose root is @\/@
+-- (@rootFS@ in eval.cc, @UnionSourceAccessor::maybeLstat@), so on a host
+-- whose own @\/nix@ or @\/nix\/store@ is a link it refuses a path in
+-- the store as well, which is not modelled here.
 refuseSymlinkedAncestor :: Text -> EvalIO ()
 refuseSymlinkedAncestor path = do
   st <- EvalIO ask
-  let canonical = canonPathValue path
-      beneathRoot ancestor = not (storeRootPrefix (componentBytes canonical) (componentBytes ancestor))
-      componentBytes = bytesComponents . TE.encodeUtf8
-  mapM_ (check st) (filter beneathRoot (strictAncestors canonical))
-  where
-    check st ancestor = do
-      isLink <- EvalIO (liftIO (linkIsAt (esStoreDir st) (TE.encodeUtf8 ancestor)))
-      when isLink $
-        throwEvalError ("path '" <> ancestor <> "' is a symlink")
-
--- | A canonical path's ancestors below the root, deepest first.
-strictAncestors :: Text -> [Text]
-strictAncestors path =
-  [joinComponents (take n components) | n <- [length components - 1, length components - 2 .. 1]]
-  where
-    components = pathComponents path
+  let physical ancestor
+        | SP.isCanonicalStoreText ancestor = canonPathValue (T.pack (SP.storeTextToFilePath (esStoreDir st) ancestor))
+        | otherwise = ancestor
+  found <- symlinkedAncestor (EvalIO . liftIO . linkIsAt (esStoreDir st) . TE.encodeUtf8) path
+  for_ found $ \(parent, link) -> do
+    open <- EvalIO (liftIO hostAncestorOpen)
+    throwEvalError (symlinkedAncestorMessage open (physical parent) (physical link))
 
 -- | How a 'PathExistence' query walks the path: a directory is demanded
 -- through the final symlink, an entry is found in place.
