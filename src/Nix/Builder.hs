@@ -73,6 +73,7 @@ module Nix.Builder
   ( -- * Build execution
     BuildResult (..),
     BuildStop (..),
+    OutputRefusal (..),
     stopReported,
     BuilderEnding (..),
     StatusReading (..),
