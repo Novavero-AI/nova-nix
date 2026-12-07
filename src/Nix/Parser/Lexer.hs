@@ -78,7 +78,8 @@ data Token
   | TokPath !Text
   | TokSearchPath !Text
   | -- | Interpolated path literal: the head piece opens (its text
-    -- carried), 'TokPathLit' chunks and 'TokInterpOpen'/'TokInterpClose'
+    -- carried), the tokens of the text after it ('TokPathLit', cut as
+    -- upstream's lexer cuts them) and 'TokInterpOpen'/'TokInterpClose'
     -- pairs follow, and 'TokPathEnd' closes.  A path has no closing
     -- delimiter of its own, so the lexer synthesizes the end token at
     -- the first non-path character, the way upstream emits PATH_END.
@@ -875,31 +876,35 @@ identToToken name = TokIdent (asciiText name)
 -- Paths and search paths
 -- ---------------------------------------------------------------------------
 
+-- | A path literal.  One an interpolation follows opens with its head
+-- piece, the first token of its text ('pathTokenLength'), and
+-- 'lexPathMode' reads the rest.  Any other is one token, refused where
+-- it ends in a slash.
 lexPath :: LexState -> [Located] -> Either ParseError [Located]
 lexPath st acc =
   let (pathBytes, after) = BC.span isPathChar (lsInput st)
-      pathText = asciiText pathBytes
       newSt = consume (BS.length pathBytes) st
    in if "${" `BS.isPrefixOf` after
         then
-          -- The literal continues through an interpolation: the head
-          -- piece opens and 'lexPathMode' carries on, upstream's
-          -- INPATH machinery.
-          let tok = Located (lsLine st) (lsCol st) (TokPathInterpStart pathText)
-           in lexPathMode (newSt {lsModes = ModePath : lsModes newSt}) (tok : acc)
+          let headPiece = BS.take (pathTokenLength pathBytes) pathBytes
+              headSt = consume (BS.length headPiece) st
+              tok = Located (lsLine st) (lsCol st) (TokPathInterpStart (asciiText headPiece))
+           in lexPathMode (headSt {lsModes = ModePath : lsModes headSt}) (tok : acc)
         else
           if "/" `BS.isSuffixOf` pathBytes
-            then pathTrailingSlashError st
+            then pathTrailingSlashError (lastPathToken st) newSt
             else
-              let tok = Located (lsLine st) (lsCol st) (TokPath pathText)
+              let tok = Located (lsLine st) (lsCol st) (TokPath (asciiText pathBytes))
                in lexNormalMode newSt (tok : acc)
 
--- | Inside an interpolated path literal, after the head piece: literal
--- chunks, @${@ interpolations, and the synthesized end.  Mirrors the
--- string modes, with two path-specific rules from upstream's lexer: any
--- non-path character ends the literal (there is no closing delimiter),
--- and ending while the last piece ends in @/@ is the "path has a
--- trailing slash" parse error.
+-- | Inside an interpolated path literal, after the head piece: the
+-- tokens of its text, @${@ interpolations, and the synthesized end.
+-- The text is cut where upstream's lexer cuts it ('pathTokenLength'),
+-- so a run of it between two interpolations may be several tokens, and
+-- the parser reads upstream's grammar of them.  Two more rules are
+-- upstream's: any character that is no path character ends the literal
+-- (there is no closing delimiter), and ending after a token that ends
+-- in @/@ is the "path has a trailing slash" parse error.
 lexPathMode :: LexState -> [Located] -> Either ParseError [Located]
 lexPathMode st acc
   | "${" `BS.isPrefixOf` lsInput st =
@@ -917,8 +922,9 @@ lexPathMode st acc
                 }
        in lexLoop newSt (tok : acc)
   | otherwise =
-      let (chunk, after) = BC.span isPathChar (lsInput st)
+      let chunk = BS.take (pathTokenLength (lsInput st)) (lsInput st)
           newSt = consume (BS.length chunk) st
+          tok = Located (lsLine st) (lsCol st) (TokPathLit (asciiText chunk))
           endTok = Located (lsLine newSt) (lsCol newSt) TokPathEnd
           popped = newSt {lsModes = safeTail (lsModes newSt)}
        in if BS.null chunk
@@ -926,28 +932,66 @@ lexPathMode st acc
             -- character: the literal ends right there.
               lexNormalMode popped (endTok : acc)
             else
-              if "${" `BS.isPrefixOf` after
-                then
-                  let tok = Located (lsLine st) (lsCol st) (TokPathLit (asciiText chunk))
-                   in lexPathMode newSt (tok : acc)
+              if continuesPath (lsInput newSt)
+                then lexPathMode newSt (tok : acc)
                 else
                   if "/" `BS.isSuffixOf` chunk
-                    then pathTrailingSlashError st
-                    else
-                      let tok = Located (lsLine st) (lsCol st) (TokPathLit (asciiText chunk))
-                       in lexNormalMode popped (endTok : tok : acc)
+                    then pathTrailingSlashError st newSt
+                    else lexNormalMode popped (endTok : tok : acc)
+  where
+    continuesPath rest = "${" `BS.isPrefixOf` rest || maybe False (isPathChar . fst) (BC.uncons rest)
 
--- | Upstream's INPATH_SLASH error, verbatim: a path literal may not end
--- with @/@, whether plain or after an interpolation.
-pathTrailingSlashError :: LexState -> Either ParseError [Located]
-pathTrailingSlashError st =
+-- | The length of the token at the start of a path's text, as upstream's
+-- lexer cuts it (the PATH, PATH_SEG and PATH_CHAR patterns of lexer.l,
+-- which its INPATH rule takes the longest match of, and of which a PATH
+-- or a PATH_SEG opens a path): names joined by slashes with a name
+-- after every slash but perhaps the last, when there is a slash with a
+-- name after it; or a name, perhaps empty, and the slash after it; or a
+-- name alone.  So @\/a\/\/b@ is @\/a\/@ and @\/b@, and @\/\/@ is two
+-- tokens.  A name is a run of the path characters other than the slash,
+-- which here include the tilde a home path starts with.  Text that
+-- starts with no path character has no token, and the length is 0.
+pathTokenLength :: ByteString -> Int
+pathTokenLength input
+  | segments > 0 = name + segments + (if startsWithSlash (BS.drop segments afterName) then 1 else 0)
+  | startsWithSlash afterName = name + 1
+  | otherwise = name
+  where
+    name = nameLength input
+    afterName = BS.drop name input
+    segments = segmentsLength 0 afterName
+    nameLength = BS.length . BC.takeWhile (\c -> isPathChar c && c /= '/')
+    startsWithSlash = BS.isPrefixOf "/"
+    -- The length of the slashes that each have a name after them, and
+    -- of those names.
+    segmentsLength taken rest = case BC.uncons rest of
+      Just ('/', afterSlash)
+        | segment <- nameLength afterSlash, segment > 0 -> segmentsLength (taken + 1 + segment) (BS.drop segment afterSlash)
+      _ -> taken
+
+-- | The state at the last token of the path text the input starts with.
+lastPathToken :: LexState -> LexState
+lastPathToken st =
+  let next = consume (pathTokenLength (lsInput st)) st
+   in if maybe False (isPathChar . fst) (BC.uncons (lsInput next)) then lastPathToken next else st
+
+-- | Upstream's INPATH_SLASH error: a path literal may not end with @/@,
+-- whether plain or after an interpolation.  It is given the state at the
+-- path's last token and the state after it.  The error is at the
+-- character that ends the path, and at the last token where the input
+-- ends with the path, since upstream's lexer reads no token there to
+-- move its position to.
+pathTrailingSlashError :: LexState -> LexState -> Either ParseError [Located]
+pathTrailingSlashError lastToken after =
   Left
     ParseError
-      { peFile = lsFile st,
-        peLine = lsLine st,
-        peCol = lsCol st,
+      { peFile = lsFile at,
+        peLine = lsLine at,
+        peCol = lsCol at,
         peMessage = "path has a trailing slash"
       }
+  where
+    at = if BS.null (lsInput after) then lastToken else after
 
 lexSearchPath :: LexState -> [Located] -> Either ParseError [Located]
 lexSearchPath st acc =

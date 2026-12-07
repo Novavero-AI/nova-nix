@@ -238,6 +238,32 @@ check "literal read through scopedImport" 'builtins.scopedImport { q = ./data.tx
 check "literal against the working directory" './data.txt'
 echo
 
+echo "== how the text of a path with an interpolation is read =="
+# Upstream's lexer cuts the text into tokens at a slash that no name
+# follows.  A path that ends in a slash is refused at the character that
+# ends it, and at its last token where the input ends with it.  The rows
+# marked coverage hold however the text is cut.
+# shellcheck disable=SC2016
+unparsed "a slash ending a path after an interpolation, at the space" './sub/${"x"}/a/ '
+# shellcheck disable=SC2016
+unparsed "two slashes ending a path after an interpolation, at the space" './sub/${"x"}/a// '
+# shellcheck disable=SC2016
+unparsed "a slash ending a path in a list, at the bracket" '[ ./sub/${"x"}/a/]'
+unparsed "a slash ending a plain path, at the space" './sub/ '
+unparsed "two slashes ending the input, at the second" './sub//'
+unparsed "two slashes ending a plain path, at the space" './sub// '
+# Coverage.
+# shellcheck disable=SC2016
+check "two slashes after an interpolation" './sub/${"x"}//data.txt'
+# shellcheck disable=SC2016
+check "two slashes before the first interpolation" './sub//${"data.txt"}'
+# shellcheck disable=SC2016
+refusedAtPosition "a slash ending a path after an interpolation" './sub/${"x"}/a/ '
+# shellcheck disable=SC2016
+unparsed "a slash ending the input after an interpolation, at the last token" './sub/${"x"}/a/'
+unparsed "a slash ending the input, at the path" './sub/'
+echo
+
 echo "== what baseNameOf makes of a trailing slash =="
 check "baseNameOf drops one trailing slash, not every one" 'let v = [ (baseNameOf "a/") (baseNameOf "a//") (baseNameOf "/") (baseNameOf "/a/") ]; in builtins.deepSeq v v'
 echo

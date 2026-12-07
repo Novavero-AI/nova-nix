@@ -219,7 +219,8 @@ data Expr
     -- contributes its text without a store copy; a string carrying
     -- store-path context is refused), and the whole is canonicalized.
     -- Upstream's parser makes one @ExprConcatStrings@ of the head and
-    -- the pieces (parser.y).
+    -- the pieces (parser.y), and the parser here gives the text among
+    -- them as the tokens upstream's lexer reads, a part each.
     EPathStr !Text ![StringPart]
   | -- | Variable reference.
     EVar !Text

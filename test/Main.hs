@@ -31,7 +31,7 @@ import Test.Fetch (testExperimentalFeatures, testFetchUrls, testFlakeRefBuiltins
 import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Key (testKeys)
-import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParserErrors, testParserExprs, testParserIntegration, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
+import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
 import Test.Pkgs (testBashWindows, testBinutilsNativeX8664Windows, testBinutilsWindows, testBinutilsX8664Windows, testBusyboxWindows, testChecksForbidSubstitutes, testCiGate, testGcc10Windows, testGcc46CxxWindows, testGcc46Windows, testGccCoreWindows, testGccCoreX8664Windows, testGccLatestWindows, testGccNativeX8664Windows, testGccX8664Windows, testGnumakeWindows, testImportCargoLock, testMesWindows, testMingwW64CrtX8664Windows, testMingwW64LatestWindows, testPkgsFetchurl, testPkgsFetchzip, testRustLadderStep, testRustWindows, testSeedStdenvWindows, testStage0Pe32Chain, testStdenvWindows, testTinyccWindows, testUnusedPrebuilt, testWindowsRungs, testWindowsSources, testWorkflowSpellings)
 import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure, testPushSource)
 import Test.Realise (testDepGraph, testRealise)
@@ -212,6 +212,7 @@ runSuite = do
           testEvalHigherOrder,
           testBuiltinArgumentOrder,
           testLexer,
+          testPathTokens,
           testLineEndings,
           testParserExprs,
           testParserErrors,

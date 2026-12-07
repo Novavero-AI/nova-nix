@@ -486,10 +486,15 @@ parseStringParts closer = go []
         _ -> parseError ("unexpected " <> showToken tok <> " in string")
 
 -- | The pieces of an interpolated path literal, after the opening head
--- piece: literal chunks and interpolations until the lexer's
--- synthesized 'TokPathEnd'.  The lexer emits nothing else between the
--- opener and the end, so the trailing case is a defect signal, not a
--- user-facing grammar error.
+-- piece: the tokens of its text and its interpolations until the
+-- lexer's synthesized 'TokPathEnd', each token a part of its own, and
+-- any number of tokens anywhere.  Upstream's grammar takes one token of
+-- text at most before the first interpolation
+-- (@string_parts_interpolated@ in parser.y), but it counts from where its
+-- lexer starts a path, which is not always where this lexer starts one
+-- (@x\/\/\/${a}@ is @x \/\/ \/a@ there), so no count is refused here.
+-- The lexer emits nothing else between the opener and the end, so the
+-- trailing case is a defect signal, not a user-facing grammar error.
 parsePathParts :: Parser [StringPart]
 parsePathParts = go []
   where

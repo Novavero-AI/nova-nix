@@ -73,14 +73,14 @@ indentedString parts = case filter (not . emptyText) (stripIndentation (map piec
 
 -- | The parts of a double-quoted string or of a path as the pieces of a
 -- concatenation: each run of literal parts one piece, and a run that is
--- empty none.  The parser gives a run as one part that is not empty, as
--- upstream's lexer reads a run in a double-quoted string as one token,
--- so the pieces of a parsed tree are its parts.  A tree built by hand
--- may hold a run in several parts, or an empty one, and means the string
--- the parser would have read.  A run in a path upstream's lexer may read
--- as several tokens (@\/\/c@ is two), which are coerced one after
--- another with nothing evaluated between them, so as one piece they
--- evaluate as the tokens do.
+-- empty none.  A run in a double-quoted string the parser gives as one
+-- part that is not empty, as upstream's lexer reads it as one token.  A
+-- run in a path it gives as the tokens upstream's lexer reads of it, a
+-- part each (@\/\/c@ is two), which upstream coerces one after another
+-- with nothing evaluated between them, so joined into one piece they
+-- evaluate as the tokens do.  A tree built by hand may hold any run in
+-- several parts, or an empty one, and means the string the parser would
+-- have read.
 textRuns :: [StringPart] -> [Either ByteString Expr]
 textRuns = filter (not . emptyText) . foldr joined []
   where
