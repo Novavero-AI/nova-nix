@@ -24,10 +24,11 @@ if [ $# -ne 0 ]; then
   exit 2
 fi
 
-# The jobs a light pull request skips: the three the Tier job gates, and
-# Stage0 (Windows) and Stage0 (Windows ARM64), whose need Stage0 (nova-nix)
-# is one of them.  test/Test/Pkgs.hs holds the list to the jobs that follow
-# the Tier job and that the gate needs.
+# The jobs a light pull request skips: Stage0 (nova-nix) and E2E (substitute
+# loop), which the Tier job gates, and E2E (Windows), Stage0 (Windows) and
+# Stage0 (Windows ARM64), which need Stage0 (nova-nix).  test/Test/Pkgs.hs
+# holds the list to the jobs that follow the Tier job and that the gate
+# needs.
 readonly LIGHT_SKIPS="e2e-windows stage0-nova-nix stage0-windows e2e-loop"
 
 # What the verdict says when it cannot read the needs.

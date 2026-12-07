@@ -1,17 +1,18 @@
 # The light paths.  A pull request whose every changed file is light, that
 # is matches a glob here and no glob that excludes it, is light: it skips
-# E2E (Windows), E2E (substitute loop), the Stage0 jobs and the Rust jobs in
-# ci.yml (the Tier job), and the seed ladder (Ladder (mode) in
-# seed-ladder.yml).  Every other job runs on it as on any pull request.
-# What it skips the merge queue runs: the merge group's run of ci.yml runs
-# every job, and the push to main that follows runs the ladder.  A push to
-# main by anyone else runs every job of both.
+# E2E (Windows), E2E (substitute loop) and the Stage0 jobs in ci.yml (the
+# Tier job).  Every other job runs on it as on any pull request.  What it
+# skips the merge queue runs: the merge group's run of ci.yml runs every
+# job.  A push to main by anyone else runs every job.
 #
-# One thing the merge queue does not cover.  E2E (Windows) leaves the Hello
-# build to the seed ladder when a change alters the toolchain's rungs, a
-# light pull request skips the ladder, and the merge queue does not run it,
-# so an evaluator change that alters a rung's derivation is first built from
-# the seed in the ladder's run on main's push.
+# One thing neither the merge queue nor a pull request covers.  When a
+# change alters the derivation of a rung of the native x86_64 toolchain, the
+# public cache holds that rung only after the package set's pin moves to a
+# nova-nix with the change, so E2E (Windows) notes the missing rungs and
+# passes without building Hello.  The package set's nightly canary builds
+# the ladder from the seed with the nova-nix of this repository's main, so an
+# altered rung is first built there, and the cache holds it once the pin
+# moves to that nova-nix.
 #
 # This lists what is light, so a path that no glob matches, a new file
 # included, makes the pull request full.  A rename lists both of its names,
@@ -38,9 +39,9 @@ docs/**
 
 # The evaluator, the parser and the Parity cases that check them against
 # upstream Nix.  The skipped jobs evaluate and build the package set end to
-# end, which a light pull request leaves to the merge queue and, for the
-# ladder, to main's push run; the Build jobs run the tests and Parity runs
-# its cases on every pull request.
+# end, which a light pull request leaves to the merge queue; the Build jobs
+# run the tests and the package set's own, and Parity runs its cases, on
+# every pull request.
 src/Nix/Eval.hs
 src/Nix/Eval/**
 src/Nix/Parser.hs

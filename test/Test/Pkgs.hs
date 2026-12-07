@@ -29,25 +29,22 @@ module Test.Pkgs
     testBashWindows,
     testRustWindows,
     testImportCargoLock,
-    testRustLadderStep,
     testWindowsSources,
     testUnusedPrebuilt,
-    testWindowsRungs,
     testWorkflowSpellings,
     testCiGate,
   )
 where
 
-import Control.Applicative ((<|>))
 import Control.Exception (IOException, displayException, try)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Functor ((<&>))
 import Data.IORef (readIORef)
-import Data.List (findIndex, mapAccumL, nub, sort)
+import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -1155,12 +1152,13 @@ testBusyboxWindows = do
         : crtSources
         ++ concat [[name, name <> "-builder"] | name <- ["busybox-w32-" <> version, "busybox-w32-get-version", "busybox-w32-configure-tools"]]
 
--- | The checks under @test\/data@ that the ladder's CI jobs build, each of
--- which has to forbid substitutes: CI publishes what it builds on main, and
--- a check whose output a cache held would be downloaded where it is meant
--- to run, and would test nothing while its job stayed green.  The one
--- attribute that may be substituted is @run-command.nix@'s hello, a file
--- @writeText@ writes, which takes no attributes.
+-- | The checks under @test\/data@, each of which has to forbid substitutes:
+-- the package set's own CI builds a copy of each, and its main publishes
+-- what it builds to the public cache, so a check whose output the cache
+-- held would be downloaded where it is meant to run, and would test nothing
+-- while its build stayed green.  The one attribute that may be substituted
+-- is @run-command.nix@'s hello, a file @writeText@ writes, which takes no
+-- attributes.
 testChecksForbidSubstitutes :: IO [Bool]
 testChecksForbidSubstitutes = do
   putStrLn "pkgs/checks"
@@ -4104,10 +4102,11 @@ testImportCargoLock = do
 -- | @pkgs\/windows\/sources.nix@ against the package set whose sources it
 -- lists: the fetches in the closure of every derivation in the set are the
 -- list's, each fixed-output and listed once.  A package that fetches a
--- source and leaves it out of its @srcs@ fails here.  CI publishes the list
--- to the public cache, so a source missing from it is one every run fetches
--- from its upstream host.  A package's derivations are its value and the
--- attributes at most two sets below it, as @tinycc.boot0.libs@ is.
+-- source and leaves it out of its @srcs@ fails here.  The package set's CI
+-- publishes the list to the public cache, so a source missing from it is one
+-- every run fetches from its upstream host.  A package's derivations are its
+-- value and the attributes at most two sets below it, as @tinycc.boot0.libs@
+-- is.
 -- @ladder-sources.nix@ is that list less what only Rust builds fetch, the
 -- archives of rustc, rust-std and cargo.
 testWindowsSources :: IO [Bool]
@@ -4338,206 +4337,6 @@ testUnusedPrebuilt = do
         ("stage0-pe32-a81c837.tar.gz", 1)
       ]
 
--- | The workflow whose jobs build one leg of the seed ladder, a job for each
--- stage, from the repository root.
-ladderWorkflowPath :: FilePath
-ladderWorkflowPath = ".github" </> "workflows" </> "ladder.yml"
-
--- | The package set's file as a workflow step names it.
-packageSetFile :: Text
-packageSetFile = "pkgs/windows/default.nix"
-
--- | What precedes the attribute path where a step builds from the set.
-packageSetBuild :: Text
-packageSetBuild = "build " <> packageSetFile <> " -A "
-
--- | The lines of a job of the workflow, after its key and up to the next
--- job's, or 'Nothing' where the workflow has no such job.
-jobLines :: Text -> [Text] -> Maybe [Text]
-jobLines jobId workflow = case dropWhile (/= jobKey) workflow of
-  [] -> Nothing
-  _ : rest -> Just (takeWhile (not . isJobKey) rest)
-  where
-    jobKey = "  " <> jobId <> ":"
-    -- Under @jobs:@ a line indented by exactly two spaces is a job's key or
-    -- a comment.
-    isJobKey line = case T.unpack (T.take 3 line) of
-      [' ', ' ', next] -> next /= ' ' && next /= '#'
-      _ -> False
-
--- | The attribute paths a job's steps build from the package set, in the
--- order the steps first name them, read from the workflow's lines.  A step
--- names one outright, or through its loop's variable, alone or inside a
--- path, the loop being one @for NAME in WORD ...; do@ line.  A line that
--- runs @nova-nix eval@ reads the set and builds nothing.  A build spelled
--- any other way is an error and not a build passed over, so the test fails
--- on a step it cannot read where it would otherwise miss a rung.
-jobPackageSetBuilds :: Text -> [Text] -> Either Text [Text]
-jobPackageSetBuilds jobId workflow = case jobLines jobId workflow of
-  Nothing -> Left ("the workflow has no job " <> jobId)
-  Just job -> nub . concat <$> sequence (snd (mapAccumL buildsOn Nothing job))
-  where
-    -- Each line's builds, with the loop the line is in: the last for line
-    -- at or above it.
-    buildsOn loop line =
-      let current = forLoop line <|> loop
-       in (current, lineBuilds current line)
-    forLoop line = case T.words line of
-      "for" : name : "in" : items
-        | (leading, [final, "do"]) <- break (";" `T.isSuffixOf`) items -> Just (name, leading ++ [T.dropEnd 1 final])
-      _ -> Nothing
-    lineBuilds loop line
-      | "#" `T.isPrefixOf` T.stripStart line = Right []
-      | (_, found) <- T.breakOn packageSetBuild line,
-        not (T.null found) =
-          maybe (unread line) Right (expand loop (T.filter (/= '"') (T.takeWhile isArgumentChar (T.drop (T.length packageSetBuild) found))))
-      | evaluation `T.isInfixOf` line = Right []
-      | packageSetFile `T.isInfixOf` line = unread line
-      | otherwise = Right []
-    isArgumentChar c = isAsciiLower c || isAsciiUpper c || isDigit c || c `elem` ("._-$\"" :: String)
-    -- The executable's path, which a step quotes, then the command.
-    evaluation = "nova-nix.exe\" eval "
-    -- The paths an argument names, or nothing where it is not a path and
-    -- not the loop's variable in one.
-    expand loop argument
-      | T.null argument = Nothing
-      | not ("$" `T.isInfixOf` argument) = Just [argument]
-      | Just (name, items) <- loop,
-        let variable = "$" <> name,
-        variable `T.isInfixOf` argument,
-        not ("$" `T.isInfixOf` T.replace variable "" argument) =
-          Just [T.replace variable item argument | item <- items]
-      | otherwise = Nothing
-    unread line = Left ("a step of " <> jobId <> " builds from " <> packageSetFile <> " in a way this test does not read: " <> T.strip line)
-
--- | @pkgs\/windows\/rungs.nix@ against the CI jobs whose rungs it lists: each
--- stage's list is the attributes its job's steps build from the package
--- set, in the order the steps first name them, and each names a
--- derivation.  CI realises a stage's list before those steps from the
--- public cache in substitute mode, and in the next stage's job from the
--- stage's handoff, and fails on a listed rung that was built though the
--- cache holds it, so a rung a step builds and the list lacks is one those
--- checks never see.
-testWindowsRungs :: IO [Bool]
-testWindowsRungs = do
-  putStrLn "pkgs/rungs"
-  cwd <- Dir.getCurrentDirectory
-  storeDir <- evalNixIOStoreDir
-  workflow <- try (BS.readFile ladderWorkflowPath)
-  searchPaths <- parseNixPath (TE.encodeUtf8 (T.pack (cwd </> "data")))
-  st <- newEvalStateWith testLogger unrestrictedPolicy searchPaths (testSessionStore storeDir) storeDir cwd
-  let windows = cwd </> "pkgs" </> "windows"
-      source =
-        T.concat
-          [ "let pkgs = import ",
-            nixQuotedPath windows,
-            "; rungs = import ",
-            nixQuotedPath (windows </> "rungs.nix"),
-            "; stages = builtins.attrNames rungs;",
-            " select = path: builtins.foldl' (set: name: set.${name}) pkgs (builtins.filter builtins.isString (builtins.split \"[.]\" path));",
-            " isDerivation = path: let value = select path; in builtins.isAttrs value && (value.type or null) == \"derivation\";",
-            " in builtins.concatStringsSep \" \" (builtins.concatMap (stage: [ stage ] ++ rungs.${stage} ++ [ \"",
-            stageEnd,
-            "\" ]) stages ++ builtins.filter (path: !(isDerivation path)) (builtins.concatMap (stage: rungs.${stage}) stages))"
-          ]
-      built jobId = case workflow of
-        Left (err :: IOException) -> Left (T.pack (ladderWorkflowPath <> ": " <> displayException err))
-        Right bytes -> jobPackageSetBuilds jobId (T.lines (bytesText bytes))
-  outcome <- case parseNix cwd testOrigin (TE.encodeUtf8 source) of
-    Left err -> pure (Left (T.pack (show err)))
-    Right parsed -> runEvalIO st $ do
-      value <- evalParsed (pure (evalBaseEnv st)) parsed
-      case value of
-        VStr bytes _ -> pure (stageLists (T.words (bytesText bytes)))
-        other -> throwEvalError ("expected the stages as one string, got " <> typeName other)
-  case outcome of
-    Left err -> sequence [runTest lists (Fail err)]
-    Right (stages, notDerivations) -> do
-      let rungsOf stage = fromMaybe [] (lookup stage stages)
-      sequence $
-        [ runTest lists $
-            assertEqual "stages" (sort (map fst stageJobs)) (map fst stages),
-          runTest "every rung is a derivation of the package set" $
-            assertEqual "not derivations" [] (nub notDerivations),
-          runTest "each stage's list reaches its last rung" $
-            assertEqual "rungs missing" [] [rung | (stage, rung) <- knownRungs, rung `notElem` rungsOf stage]
-        ]
-          ++ [ runTest ("the " <> stage <> " stage's rungs are what " <> jobId <> " builds from the package set, in order") $
-                 either Fail (\named -> assertEqual "rungs" named (rungsOf stage)) (built jobId)
-             | (stage, jobId) <- stageJobs
-             ]
-  where
-    lists :: Text
-    lists = "rungs.nix lists the ladder's stages"
-    -- Each stage of rungs.nix with the job that builds its rungs.
-    stageJobs :: [(Text, Text)]
-    stageJobs =
-      [ ("mes", "mes-windows"),
-        ("tinycc", "tinycc-windows"),
-        ("gcc46", "gcc46-windows"),
-        ("gcc46-cxx", "gcc46-cxx-windows"),
-        ("gcc10", "gcc10-windows"),
-        ("gcc-latest", "gcc-latest-windows"),
-        ("x86_64", "x86_64-windows"),
-        ("gcc-x86_64", "gcc-x86_64-windows"),
-        ("native-x86_64", "native-x86_64-windows"),
-        ("stdenv", "stdenv-windows"),
-        ("bash", "bash-windows")
-      ]
-    -- The rung each stage ends on, so that a workflow read as building
-    -- nothing does not pass against an empty list.
-    knownRungs :: [(Text, Text)]
-    knownRungs = [("mes", "mes.libc"), ("tinycc", "seedStdenv.applets"), ("gcc46", "gcc46"), ("gcc46-cxx", "gcc46-cxx"), ("gcc10", "mingw-w64-crt-latest"), ("gcc-latest", "gcc-latest"), ("x86_64", "mingw-w64-crt-x86_64"), ("gcc-x86_64", "gcc-x86_64"), ("native-x86_64", "gcc-native-x86_64"), ("stdenv", "stdenv.cc"), ("bash", "bash")]
-    -- What ends a stage's rungs in the string the expression returns: no
-    -- attribute path is spelled so.
-    stageEnd :: Text
-    stageEnd = "|"
-    -- The stages with their rungs, then the words after the last stage.
-    stageLists :: [Text] -> ([(Text, [Text])], [Text])
-    stageLists listed = case break (== stageEnd) listed of
-      (stage : rungs, _ : rest) -> let (stages, others) = stageLists rest in ((stage, rungs) : stages, others)
-      (others, _) -> ([], others)
-
--- | @ladder.yml@'s Stdenv job against the Rust program it builds, so that a
--- change to a rung under the native toolchain is shown to still link Rust,
--- where the toolchain is built.  The job builds @test\/data\/rust.nix@'s
--- checks after it hands its store to the Bash stage, so that stage's
--- handoff does not carry the Rust toolchain, and before the check of its
--- audit of the processes it started, which then covers the build; it
--- compares what the program prints with @rust-checks-answer.txt@; and it
--- holds the program to naming neither the store directory nor its build
--- directory, as it holds GNU Hello.
-testRustLadderStep :: IO [Bool]
-testRustLadderStep = do
-  putStrLn "pkgs/rust-ladder"
-  workflow <- try (BS.readFile ladderWorkflowPath)
-  let outcome = case workflow of
-        Left (err :: IOException) -> Left (T.pack (ladderWorkflowPath <> ": " <> displayException err))
-        Right bytes -> maybe (Left ("the workflow has no job " <> stdenvJob)) Right (jobLines stdenvJob (T.lines (bytesText bytes)))
-      -- Each line the job runs, without its comments.
-      commands = filter (not . T.isPrefixOf "#" . T.stripStart)
-      position needle job = findIndex (needle `T.isInfixOf`) (commands job)
-      check job = case [needle | needle <- steps, isNothing (position needle job)] of
-        [] -> assertEqual "the order of the handoff's push, the Rust build, the check of its names and the audit's check" True (inOrder (mapMaybe (`position` job) steps))
-        missing -> Fail ("the job has no line with " <> T.intercalate ", " missing)
-  sequence
-    [ runTest "the Stdenv job builds the Rust checks, and checks that the program names no store or build directory, between its push to the Bash stage's handoff and its audit's check" $
-        either Fail check outcome,
-      runTest "it compares what the program prints with rust-checks-answer.txt" $
-        either Fail (assertEqual "lines naming the answer" True . any (answerFile `T.isInfixOf`) . commands) outcome
-    ]
-  where
-    stdenvJob :: Text
-    stdenvJob = "stdenv-windows"
-    answerFile :: Text
-    answerFile = "test/data/rust-checks-answer.txt"
-    -- The lines that bound the build, and the build and the check of the
-    -- names in its program, in the order they run.
-    steps :: [Text]
-    steps = ["--compression zstd --all", "build test/data/rust.nix -A checks", "no-build-path.sh checks", "process-audit.sh check"]
-    inOrder :: [Int] -> Bool
-    inOrder positions = and (zipWith (<) positions (drop 1 positions))
-
 -- | The workflows' directory, from the repository root.
 workflowsDir :: FilePath
 workflowsDir = ".github" </> "workflows"
@@ -4570,13 +4369,13 @@ ormoluVersions line =
 -- ormolu's in CI's Ormolu job and in caches.yml: caches.yml saves the
 -- caches the other workflows restore under keys that name these versions,
 -- so a bump that missed it would leave every one of them unsaved.  The
--- public cache's address and signing key are the CACHE_URL and
--- CACHE_PUBLIC_KEY of CI, Seed ladder and Public cache, whose jobs take
--- from the cache or publish to it, and a cache move or a key rotation
--- that missed one would leave that workflow's jobs asking the old address
--- or trusting the old key.  Each value has one spelling, and the
--- workflows known to name it are among those found naming it, so a
--- reading that finds nothing fails.
+-- public cache's address and signing key are read from the CACHE_URL and
+-- CACHE_PUBLIC_KEY keys of the workflows: ci.yml gives each a literal, which
+-- its jobs that run the package set's scripts pass to them, and a workflow
+-- that gave either key another literal would fail.  The copies inside a
+-- command line, which publish.yml's build-action spells, are not read.
+-- Each value has one spelling, and the workflows known to name it are among
+-- those found naming it, so a reading that finds nothing fails.
 testWorkflowSpellings :: IO [Bool]
 testWorkflowSpellings = do
   putStrLn "ci/spellings"
@@ -4599,14 +4398,14 @@ testWorkflowSpellings = do
                 oneSpelling "GHC's version" ["caches.yml", "ci.yml"] ghc,
               runTest "every workflow names one ormolu version, ci.yml and caches.yml among them" $
                 oneSpelling "ormolu's version" ["caches.yml", "ci.yml"] ormolu,
-              runTest "every workflow names one public cache address, ci.yml, public-cache.yml and seed-ladder.yml among them" $
+              runTest "every workflow names one public cache address, ci.yml among them" $
                 oneSpelling "the public cache's address" cacheWorkflows cacheUrl,
-              runTest "every workflow names one public cache key, ci.yml, public-cache.yml and seed-ladder.yml among them" $
+              runTest "every workflow names one public cache key, ci.yml among them" $
                 oneSpelling "the public cache's key" cacheWorkflows cacheKey
             ]
   where
     cacheWorkflows :: [FilePath]
-    cacheWorkflows = ["ci.yml", "public-cache.yml", "seed-ladder.yml"]
+    cacheWorkflows = ["ci.yml"]
     oneSpelling :: Text -> [FilePath] -> [(FilePath, Text)] -> TestResult
     oneSpelling value known found = case ([name | name <- known, name `notElem` map fst found], nub (map snd found)) of
       ([], [_]) -> Pass
@@ -4633,10 +4432,10 @@ tierJob :: Text
 tierJob = "tier"
 
 -- | The jobs of @ci.yml@ that the gate does not need, because no check
--- requires them: the sandboxed builds, the Rust jobs, the merge queue's
--- verdict, and the gate itself.
+-- requires them: the sandboxed builds, the merge queue's verdict, and the
+-- gate itself.
 notRequiredJobs :: [Text]
-notRequiredJobs = ["sandboxed-build", "rust-windows", "merge-queue-verdict", gateJob]
+notRequiredJobs = ["sandboxed-build", "merge-queue-verdict", gateJob]
 
 -- | The status functions that let a job's own condition replace GitHub's
 -- default one, which skips a job when any job before it in its chain was

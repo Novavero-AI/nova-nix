@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print the files a pull request changes, each ended by a NUL, for
-# classify.sh and ladder-mode.sh to read.
+# classify.sh to read.
 #
 # A pull_request run checks out the merge commit GitHub makes of the pull
 # request and its base, and that commit's first parent is the base, so the

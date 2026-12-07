@@ -26,12 +26,6 @@ jobs:
       actions: read
     uses: ./.github/workflows/ci.yml
 
-  # Every rung from the seed on both legs, as in the daily run: a release's
-  # tag is a ref .github/cache/ladder-mode.sh builds from the seed.
-  ladder:
-    name: Seed ladder
-    uses: ./.github/workflows/seed-ladder.yml
-
   parity:
     name: Parity
     uses: ./.github/workflows/parity.yml
@@ -68,7 +62,7 @@ jobs:
   # build rather than only evaluate.
   package:
     name: Package (${{ matrix.name }})
-    needs: [check-tag, ci, ladder, parity]
+    needs: [check-tag, ci, parity]
     strategy:
       fail-fast: true
       matrix:
@@ -176,9 +170,8 @@ jobs:
       # The asset has to work before it is published, not after someone
       # reports that it does not.  nova_nix_datadir is pointed at nothing so
       # a pass can only come from the archive's own share/ directory.  The
-      # recipes are asserted present rather than built: what they do when
-      # built is the Windows E2E job's verdict on every commit, while a
-      # copy that silently landed them nowhere is only visible here.
+      # recipes are asserted present rather than built: a copy that silently
+      # landed them nowhere is only visible here.
       - name: Smoke-test the assembled archive
         shell: bash
         env:
@@ -281,10 +274,12 @@ jobs:
           Each archive unpacks to one directory holding \`bin/\`, \`share/\`,
           \`pkgs/\` and the license files. Run \`bin/nova-nix\` from anywhere: no
           toolchain, and nothing to configure.
-          The bundled recipes build as they stand, so on Windows:
+          The package set for Windows is
+          [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs). This release
+          builds GNU Hello from it, on Windows, with:
 
           \`\`\`console
-          > bin\\nova-nix.exe build pkgs\\windows\\hello.nix
+          > nova-nix build . -A hello
           \`\`\`
 
           The Linux archive's \`libexec/nova-nix/sh\` is BusyBox, GPL-2.0;
@@ -374,27 +369,37 @@ jobs:
           $got = nova-nix eval --expr '1 + 2'
           if ($got -ne '3') { Write-Error "expected 3, got $got"; exit 1 }
 
-  # The installer's build check, with its 0.7.0.0 layout branch dropped: a
-  # release cut from this tree builds GNU Hello through stdenv.  It
-  # substitutes from the public cache as the installer's does, and builds
-  # whatever the cache lacks.
+  # The installer's build check.  The release's own nova-nix fetches and
+  # evaluates the package set at the revision .github/nova-pkgs.json locks,
+  # takes GNU Hello from the public cache as the installer's check does,
+  # building only what the cache lacks, and the hello.exe it produces runs.
+  # Of this tree the job reads the lock and the script that fetches it alone.
   build-action:
     name: Build a package with install-nova-nix@v1
     needs: [check-tag, release]
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github
+
       - uses: Novavero-AI/install-nova-nix@v1
-        id: nova
         with:
           version: ${{ needs.check-tag.outputs.version }}
 
-      - name: Build hello from the bundled recipes
+      # The action leaves nova-nix on PATH.  The package set is copied to
+      # $RUNNER_TEMP/nova-pkgs, where the build below runs
+      # (.github/nova-pkgs/fetch.sh says why a copy).
+      - name: Fetch the locked package set
         shell: bash
-        env:
-          BIN: ${{ steps.nova.outputs.bin-dir }}
+        run: bash .github/nova-pkgs/fetch.sh nova-nix 'C:\nix\store' "$RUNNER_TEMP/nova-pkgs"
+
+      - name: Build hello from the package set
+        shell: bash
+        working-directory: ${{ runner.temp }}/nova-pkgs
         run: |
           set -euo pipefail
-          out=$(nova-nix build "$BIN/../pkgs/windows/hello.nix" \
+          out=$(nova-nix build . -A hello \
             --substituter https://cache.novavero.ai \
             --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= \
             | tail -n1)
