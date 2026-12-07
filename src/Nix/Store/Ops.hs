@@ -37,6 +37,7 @@ module Nix.Store.Ops
     evalWriteContents,
     madeAnotherPath,
     BuildStop (..),
+    OutputRefusal (..),
     stopReported,
 
     -- * The local store
@@ -60,7 +61,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Traversable (for)
-import Nix.Builder (BuildConfig (..), BuildStop (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting, stopReported)
+import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
 import Nix.Realise (ordinaryFailureStatus)
 import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
