@@ -162,6 +162,7 @@ library
     Nix.Fetch.Attrs
     Nix.Fetch.Cover
     Nix.Fetch.Download
+    Nix.Fetch.FileUrl
     Nix.Fetch.Input
     Nix.Fetch.Tar
     Nix.Fetch.Tree

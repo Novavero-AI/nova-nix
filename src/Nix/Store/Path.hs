@@ -49,6 +49,7 @@ module Nix.Store.Path
     storeTextToFilePath,
     qualifyPathText,
     storeDirDrive,
+    isAsciiLetter,
     parseStorePath,
     parseStorePathPrefix,
     parseStorePathBaseName,
@@ -197,8 +198,12 @@ qualifyPathText storeDir txt
 -- at @\/@, never does.
 storeDirDrive :: StoreDir -> Maybe Text
 storeDirDrive (StoreDir dir) = case dir of
-  letter : ':' : _ | isAsciiUpper letter || isAsciiLower letter -> Just (T.pack [letter, ':'])
+  letter : ':' : _ | isAsciiLetter letter -> Just (T.pack [letter, ':'])
   _ -> Nothing
+
+-- | An ASCII letter, as a drive designator's is.
+isAsciiLetter :: Char -> Bool
+isAsciiLetter c = isAsciiLower c || isAsciiUpper c
 
 -- | Length of the Nix base-32 hash component in store paths (32 chars).
 storePathHashLen :: Int

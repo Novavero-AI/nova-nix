@@ -231,7 +231,11 @@ import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
 import Nix.Expr.Types
-import Nix.Fetch.Url (resolvePseudoUrl)
+import Nix.Fetch.FileUrl (FileRead (..), FileUrlRefusal (..), fileOpenDetail, fileUrlRead, fileUrlRefusalDetail)
+import Nix.Fetch.Url
+  ( percentEncode,
+    resolvePseudoUrl,
+  )
 import qualified Nix.Fetch.Url as Url
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
@@ -12954,6 +12958,18 @@ testEvalPolicyRules = do
               `andThen` refusedUri "file:///a/b/f g"
               `andThen` refusedUri "file:///a/b/f?q=%"
               `andThen` assertEqual "posix-drive" (Left "access to URI 'file://C:/a/b/f' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy driveRoot "file://C:/a/b/f"),
+      -- Upstream checks the path its own parser reads and lets curl read
+      -- another; here the path curl reads is held to the allowed paths
+      -- as well, so neither can be outside them.
+      runTest "a file URL is checked as the path it names and the path curl reads" $
+        assertEqual "read-outside" (Left "access to absolute path '/x/a/b/f' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///x//../a/b/f")
+          `andThen` assertEqual "named-outside" (Left "access to absolute path '/etc/passwd' is forbidden in restricted mode") (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///a/b/c//../../../etc/passwd")
+          `andThen` assertEqual "both-inside" (Right ()) (uriAccess defaultStoreDir restrictedPolicy oneRoot "file:///a/b/c//../f")
+          `andThen` assertEqual "no-file-to-read" (Right ()) (uriAccess defaultStoreDir restrictedPolicy (allowPathIn "/D:" noAllowedPaths) "file:///D:/x")
+          -- The path named is on the root's drive, and the path read a
+          -- network share, which no allowed path names.
+          `andThen` assertEqual "network-read" (Left "access to absolute path '//Users/me/proj/f' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy (allowPathIn "C:/Users/me/proj" noAllowedPaths) "file:////Users/me/proj/f")
+          `andThen` assertEqual "drive-read" (Right ()) (uriAccess windowsStoreDir restrictedPolicy (allowPathIn "C:/Users/me/proj" noAllowedPaths) "file:///Users/me/proj/f"),
       runTest "a file URL with a drive is checked as that drive's path on a Windows store" $
         assertEqual "allowed" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file://C:/a/b/f")
           `andThen` assertEqual "refused" (Left "access to absolute path 'C:/a/c' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file://C:/a/c")
@@ -12967,41 +12983,113 @@ testEvalPolicyRules = do
           `andThen` assertEqual "url" (Right ()) (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///a/b/f")
           `andThen` assertEqual "named" (Left "access to absolute path 'C:/etc/passwd' is forbidden in restricted mode") (uriAccess windowsStoreDir restrictedPolicy driveRoot "file:///etc/passwd")
           `andThen` assertEqual "other-drive" (Left "access to absolute path 'D:/a/b/f' is forbidden in restricted mode") (uriAccess (StoreDir "D:\\s") restrictedPolicy driveRoot "/a/b/f"),
-      -- What curl, the reader under upstream's fetchers, makes of a file
-      -- URL (curl 8.7.1): the query and fragment dropped, a local
-      -- authority, the path percent-decoded with a NUL refused and a bare
-      -- % kept; here the path is also canonicalized and put on the store's
-      -- drive.
-      runTest "a file URL names the file curl reads for it" $
+      -- What upstream's own URL parser reads in a file URL (urlPathToPath
+      -- in url.cc), the path restricted evaluation makes canonical and
+      -- checks: the query and fragment dropped, no authority, the path
+      -- percent-decoded with its dot segments kept, a drive in the first
+      -- segment read as one on a Windows store, and a path with none put
+      -- on the store's drive.
+      runTest "a file URL names the path upstream's URL parser reads in it" $
         let at = fileUrlPath defaultStoreDir
             onWindows = fileUrlPath windowsStoreDir
-         in assertEqual "plain" (Just (Right "/a/b")) (at "file:///a/b")
-              `andThen` assertEqual "space" (Just (Right "/a b/f")) (at "file:///a%20b/f")
-              `andThen` assertEqual "letter" (Just (Right "/A")) (at "file:///%41")
-              `andThen` assertEqual "separator" (Just (Right "/sub/x")) (at "file:///sub%2fx")
-              `andThen` assertEqual "percent" (Just (Right "/%41")) (at "file:///%2541")
-              `andThen` assertEqual "bare-percent" (Just (Right "/%zz")) (at "file:///%zz")
-              `andThen` assertEqual "utf8" (Just (Right "/\233")) (at "file:///%C3%A9")
-              `andThen` assertEqual "localhost" (Just (Right "/p")) (at "file://localhost/p")
-              `andThen` assertEqual "localhost-case" (Just (Right "/p")) (at "file://LOCALHOST/p")
-              `andThen` assertEqual "loopback" (Just (Right "/p")) (at "file://127.0.0.1/p")
-              `andThen` assertEqual "query" (Just (Right "/p")) (at "file:///p?x=1")
-              `andThen` assertEqual "fragment" (Just (Right "/p")) (at "file:///p#frag")
-              `andThen` assertEqual "dots" (Just (Right "/p")) (at "file:///none/../p")
-              `andThen` assertEqual "encoded-dots" (Just (Right "/p")) (at "file:///none/%2E%2E/p")
-              `andThen` assertEqual "host" (Just (Left "the URL names the host 'other', not this machine")) (at "file://other/p")
-              `andThen` assertEqual "nul" (Just (Left "the URL's path decodes to a NUL byte")) (at "file:///p%00")
-              `andThen` assertEqual "latin1" (Just (Left "the URL's path does not decode to UTF-8")) (at "file:///%E9")
-              `andThen` assertEqual "empty" (Just (Left "the URL names no file")) (at "file://localhost")
-              `andThen` assertEqual "posix-drive" (Just (Left "the URL names the host 'C:', not this machine")) (at "file://C:/x")
-              `andThen` assertEqual "windows-drive" (Just (Right "D:/x")) (onWindows "file://D:/x")
-              `andThen` assertEqual "windows-driveless" (Just (Right "C:/x")) (onWindows "file:///x")
-              `andThen` assertEqual "windows-rooted-drive" (Just (Right "D:/x")) (onWindows "file:///D:/x")
-              `andThen` assertEqual "windows-local-drive" (Just (Right "D:/x")) (onWindows "file://localhost/D:/x")
-              `andThen` assertEqual "windows-encoded-drive" (Just (Right "D:/x")) (onWindows "file:///%44%3A/x")
-              `andThen` assertEqual "windows-drive-dots" (Just (Right "D:/x")) (onWindows "file:///D:/none/../x")
-              `andThen` assertEqual "posix-rooted-drive" (Just (Right "/D:/x")) (at "file:///D:/x")
+         in assertEqual "plain" (Just "/a/b") (at "file:///a/b")
+              `andThen` assertEqual "space" (Just "/a b/f") (at "file:///a%20b/f")
+              `andThen` assertEqual "letter" (Just "/A") (at "file:///%41")
+              `andThen` assertEqual "separator" (Just "/sub/x") (at "file:///sub%2fx")
+              `andThen` assertEqual "percent" (Just "/%41") (at "file:///%2541")
+              `andThen` assertEqual "bare-percent" (Just "/%zz") (at "file:///%zz")
+              `andThen` assertEqual "utf8" (Just "/\233") (at "file:///%C3%A9")
+              `andThen` assertEqual "query" (Just "/p") (at "file:///p?x=1")
+              `andThen` assertEqual "fragment" (Just "/p") (at "file:///p#frag")
+              `andThen` assertEqual "dots" (Just "/none/../p") (at "file:///none/../p")
+              `andThen` assertEqual "empty-segment" (Just "/a//../c") (at "file:///a//../c")
+              `andThen` assertEqual "encoded-dots" (Just "/none/../p") (at "file:///none/%2E%2E/p")
+              `andThen` assertEqual "localhost" Nothing (at "file://localhost/p")
+              `andThen` assertEqual "host" Nothing (at "file://other/p")
+              `andThen` assertEqual "nul" Nothing (at "file:///p%00")
+              `andThen` assertEqual "latin1" Nothing (at "file:///%E9")
+              `andThen` assertEqual "empty" Nothing (at "file://")
+              `andThen` assertEqual "posix-drive" Nothing (at "file://C:/x")
+              `andThen` assertEqual "windows-drive" (Just "D:/x") (onWindows "file://D:/x")
+              `andThen` assertEqual "windows-driveless" (Just "C:/x") (onWindows "file:///x")
+              `andThen` assertEqual "windows-rooted-drive" (Just "D:/x") (onWindows "file:///D:/x")
+              `andThen` assertEqual "windows-encoded-drive" (Just "D:/x") (onWindows "file:///%44%3A/x")
+              `andThen` assertEqual "windows-drive-dots" (Just "D:/none/../x") (onWindows "file:///D:/none/../x")
+              `andThen` assertEqual "posix-rooted-drive" (Just "/D:/x") (at "file:///D:/x")
               `andThen` assertEqual "other-scheme" Nothing (at "https://h/x"),
+      -- What curl, the transfer under upstream's fetchers, makes of a file
+      -- URL (curl 8.23.0, the curl Nix 2.36.0 links): the path cut out of
+      -- the URL, its dot segments removed as it is spelled, then decoded
+      -- and opened as it is, and its spelling held with escapes in upper
+      -- case and a byte past ASCII escaped.
+      runTest "a file URL names the file curl reads for it" $
+        let at = fileUrlRead defaultStoreDir
+            onWindows = fileUrlRead windowsStoreDir
+            opens path = Just (Right (FileRead path path))
+            readsAs path spelling = Just (Right (FileRead path spelling))
+            refused = Just . Left
+         in assertEqual "plain" (opens "/a/b") (at "file:///a/b")
+              `andThen` assertEqual "dots-before-decode" (readsAs "/d/c" "/d/c") (at "file:///d/a%2fb/../c")
+              `andThen` assertEqual "empty-segment" (opens "/d/a/c") (at "file:///d/a//../c")
+              `andThen` assertEqual "decoded-dots-kept" (readsAs "/d/link/../f" "/d/link%2F..%2Ff") (at "file:///d/link%2f..%2ff")
+              `andThen` assertEqual "trailing-slash" (opens "/d/f/") (at "file:///d/f/")
+              `andThen` assertEqual "dot-at-end" (opens "/d/f/") (at "file:///d/f/.")
+              `andThen` assertEqual "above-root" (opens "/p") (at "file:///../../p")
+              -- An escaped dot is a dot to curl 8.23.0; 8.12.1, which
+              -- 2.24.14 links here, keeps it.
+              `andThen` assertEqual "encoded-dots" (readsAs "/p" "/p") (at "file:///none/%2E%2e/p")
+              `andThen` assertEqual "escape-case" (readsAs "/a,~" "/a%2C%7E") (at "file:///a%2c%7e")
+              `andThen` assertEqual "past-ascii" (readsAs "/\195\169" "/%C3%A9") (at "file:///\233")
+              `andThen` assertEqual "bare-percent" (opens "/%zz") (at "file:///%zz")
+              `andThen` assertEqual "query-fragment" (opens "/p") (at "file:///p?q#f")
+              `andThen` assertEqual "localhost" (opens "/p") (at "file://LocalHost/p")
+              `andThen` assertEqual "loopback" (opens "/p") (at "file://127.0.0.1/p")
+              `andThen` assertEqual "one-slash" (opens "/p") (at "file:/p")
+              `andThen` assertEqual "scheme-case" (opens "/p") (at "FILE:///p")
+              `andThen` assertEqual "no-slash" Nothing (at "file:p")
+              `andThen` assertEqual "other-scheme" Nothing (at "https://h/x")
+              `andThen` assertEqual "host" (refused BadFileUrl) (at "file://other/p")
+              `andThen` assertEqual "localhost-alone" (refused BadFileUrl) (at "file://localhost")
+              `andThen` assertEqual "scheme-alone" (refused BadFileUrl) (at "file:/")
+              `andThen` assertEqual "posix-rooted-drive" (refused BadFileUrl) (at "file:///D:/x")
+              `andThen` assertEqual "posix-drive" (refused BadFileUrl) (at "file://D:/x")
+              `andThen` assertEqual "posix-bar-drive" (refused BadFileUrl) (at "file:///d|/x")
+              `andThen` assertEqual "posix-drive-alone" (refused BadFileUrl) (at "file:///D:")
+              `andThen` assertEqual "posix-drive-not-alone" (opens "/D:x") (at "file:///D:x")
+              `andThen` assertEqual "space-in-path" (refused BadPath) (at "file:///a b")
+              `andThen` assertEqual "space-in-query" (refused BadQuery) (at "file:///a?b c")
+              `andThen` assertEqual "space-in-fragment" (refused BadFragment) (at "file:///a?b c#d e")
+              `andThen` assertEqual "nul" (refused NulInPath) (at "file:///p%00")
+              -- On a store with a drive, which is Windows: the spelled
+              -- path loses the slash before a drive curl's URL parser
+              -- reads (a letter, a colon or a bar, then a slash, a
+              -- backslash or the end), and the decoded path the slash
+              -- before any byte that a colon or a bar follows, which is a
+              -- colon to the file reader.  A path with no drive is on the
+              -- store's.
+              `andThen` assertEqual "windows-rooted-drive" (readsAs "D:/x" "D:/x") (onWindows "file:///D:/x")
+              `andThen` assertEqual "windows-drive" (readsAs "D:/x" "D:/x") (onWindows "file://D:/x")
+              `andThen` assertEqual "windows-drive-dots" (readsAs "D:/x" "D:/x") (onWindows "file:///D:/../x")
+              `andThen` assertEqual "windows-bar-drive" (readsAs "D|/x" "D|/x") (onWindows "file:///D|/x")
+              `andThen` assertEqual "windows-backslash-drive" (readsAs "D:\\x" "D:\\x") (onWindows "file:///D:\\x")
+              `andThen` assertEqual "windows-drive-alone" (readsAs "D:" "D:") (onWindows "file:///D:")
+              `andThen` assertEqual "windows-encoded-drive" (readsAs "D:/x" "/%44%3A/x") (onWindows "file:///%44%3a/x")
+              `andThen` assertEqual "windows-decoded-bar" (readsAs "D:/x" "/D%7C/x") (onWindows "file:///D%7c/x")
+              `andThen` assertEqual "windows-decoded-digit" (readsAs "1:/x" "/1:/x") (onWindows "file:///1:/x")
+              `andThen` assertEqual "windows-drive-after-dots" (readsAs "D:/y" "/D:/y") (onWindows "file:///x/../D:/y")
+              `andThen` assertEqual "windows-driveless" (readsAs "C:/x" "/x") (onWindows "file:///x")
+              `andThen` assertEqual "windows-local-drive" (readsAs "D:/x" "D:/x") (onWindows "file://localhost/D:/x")
+              -- A path that leads with two separators is a network share
+              -- to Windows, and is put on no drive.
+              `andThen` assertEqual "windows-network-path" (opens "//Users/me/proj/f") (onWindows "file:////Users/me/proj/f")
+              `andThen` assertEqual "windows-network-backslash" (readsAs "/\\Users/me/proj/f" "/%5CUsers/me/proj/f") (onWindows "file:///%5CUsers/me/proj/f"),
+      runTest "curl's words for a file URL it reads no file from" $
+        assertEqual "host" "URL using bad/illegal format or missing URL (3) URL rejected: Bad file:// URL" (fileUrlRefusalDetail BadFileUrl)
+          `andThen` assertEqual "path" "URL using bad/illegal format or missing URL (3) URL rejected: Bad path" (fileUrlRefusalDetail BadPath)
+          `andThen` assertEqual "query" "URL using bad/illegal format or missing URL (3) URL rejected: Bad query" (fileUrlRefusalDetail BadQuery)
+          `andThen` assertEqual "fragment" "URL using bad/illegal format or missing URL (3) URL rejected: Bad fragment" (fileUrlRefusalDetail BadFragment)
+          `andThen` assertEqual "nul" "URL using bad/illegal format or missing URL (3) " (fileUrlRefusalDetail NulInPath)
+          `andThen` assertEqual "open" "Could not read a file:// file (37) Could not open file /d/%C3%A9/" (fileOpenDetail (FileRead "/d/\195\169/" "/d/%C3%A9/")),
       runTest "the path refusal names pure mode when it is on" $
         assertEqual "pure" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy "/etc")
           `andThen` assertEqual "both" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy {epRestrictEval = True} "/etc"),
@@ -13151,6 +13239,21 @@ testEvalPolicyIO = do
       -- A path's file URL, as fixGitURL makes one: rooted, then a drive
       -- when the path has one.
       fileUrl p = "file:///" <> T.dropWhile (== '/') (pathText p)
+      -- A path's file URL with its path percent-encoded as a URL is
+      -- written, so a space or a byte past ASCII in the temporary
+      -- directory's name leaves it a URL; and that path as curl holds it,
+      -- with the slash before a drive gone.
+      encodedFileUrl p = "file://" <> encodedUrlPath p
+      encodedUrlPath p =
+        let named = T.dropWhile (== '/') (pathText p)
+            encoded = TE.decodeUtf8 (percentEncode "/:" (TE.encodeUtf8 named))
+         in if T.take 1 (T.drop 1 named) == ":" then encoded else "/" <> encoded
+      expectLeftEnding label expected action =
+        runTestM label $ do
+          result <- action
+          pure $ case result of
+            Left err | expected `T.isSuffixOf` err -> Pass
+            other -> Fail (label <> ": expected a refusal ending in " <> expected <> ", got " <> T.pack (show other))
       repoUrl = "git+" <> fileUrl repo <> "?exportIgnore=1"
       unrestricted = run unrestrictedPolicy []
       symlinkMessage p = "path '" <> pathText p <> "' is a symlink"
@@ -13330,6 +13433,16 @@ testEvalPolicyIO = do
             -- restricted: URIs
             expectLeft "a fetch of an unlisted URI is refused before any download" "access to URI 'https://example.invalid/x' is forbidden in restricted mode" (restricted "builtins.fetchurl \"https://example.invalid/x\""),
             expectLeft "a file URL beside the root is refused as its path" (forbidden restrictedPolicy (outside </> "secret.txt")) (restricted ("builtins.fetchurl \"file://" <> pathText (outside </> "secret.txt") <> "\"")),
+            expectLeft "a file URL whose path curl reads is beside the root is refused as that path" (forbidden restrictedPolicy (outside </> "allowed" </> "data.txt")) (restricted ("builtins.fetchurl \"" <> encodedFileUrl outside <> "//../allowed/data.txt\"")),
+            expectLeftEnding "a file URL whose file cannot be opened is refused in curl's words" ("Could not read a file:// file (37) Could not open file " <> encodedUrlPath (allowed </> "data.txt") <> "/") (unrestricted ("builtins.fetchurl { url = \"" <> encodedFileUrl (allowed </> "data.txt") <> "/\"; name = \"n\"; }")),
+            -- Before it downloads anything the tarball fetcher asks the
+            -- file system about the path its own parser reads, so a .. is
+            -- the file system's to resolve: POSIX walks it, so a missing
+            -- directory before it fails the lookup, and Windows takes it
+            -- off the path before it looks, so the file is found there.
+            if SI.os == "mingw32"
+              then runTest "a tarball's file is asked for as its URL's path, dot segments and all (skipped: Windows takes a .. off a path before it looks)" Pass
+              else expectLeftEnding "a tarball's file is asked for as its URL's path, dot segments and all" ("tarball \"" <> pathText allowed <> "/none/../data.txt\" does not exist.") (unrestricted ("builtins.fetchTarball \"" <> encodedFileUrl allowed <> "/none/../data.txt\"")),
             expectRightWith "a file URL under the root fetches" (\val -> maybe (Fail (T.pack (show val))) (const Pass) (fetchedStorePath val)) (restricted ("builtins.fetchurl { url = \"file://" <> pathText (allowed </> "data.txt") <> "\"; sha256 = \"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\"; }")),
             expectLeft "fetchTarball of an unlisted URI is refused" "access to URI 'https://example.invalid/x.tar.gz' is forbidden in restricted mode" (restricted "builtins.fetchTarball \"https://example.invalid/x.tar.gz\""),
             expectLeft "fetchTarball checks the URL a channel resolves to" "access to URI 'https://channels.nixos.org/parity/nixexprs.tar.xz' is forbidden in restricted mode" (restricted "builtins.fetchTarball \"channel:parity\""),

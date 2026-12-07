@@ -89,6 +89,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word16, Word8)
 import Nix.Eval.Policy (PathRules (..))
+import Nix.Fetch.FileUrl (encodedByte)
 import Numeric (showHex)
 
 -- ---------------------------------------------------------------------------
@@ -341,14 +342,6 @@ percentEncode keep = BC.concatMap encodeOne
     encodeOne c
       | isUnreserved c || BC.elem c keep = BC.singleton c
       | otherwise = encodedByte (charByte c)
-
--- | A byte as @%XX@.
-encodedByte :: Word8 -> ByteString
-encodedByte byte = BS.pack [charByte '%', hexDigit (byte `shiftR` 4), hexDigit (byte .&. 0xf)]
-  where
-    hexDigit nibble
-      | nibble < 10 = charByte '0' + nibble
-      | otherwise = charByte 'A' + nibble - 10
 
 -- | A character's byte.
 charByte :: Char -> Word8

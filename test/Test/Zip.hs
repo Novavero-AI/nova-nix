@@ -49,10 +49,10 @@ import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Ptr (minusPtr, nullPtr, plusPtr)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats, getRTSStatsEnabled)
-import Nix.Eval.Policy (fileUrlPath)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainZip, readZipArchive, sinkedTree, unpackArchive, unpackArchiveFile, unpackDirectory)
 import Nix.Fetch.Cover (coverAdd, emptyCover, spanOf)
 import Nix.Fetch.Download (DownloadSource (..), isZipDownload)
+import Nix.Fetch.FileUrl (FileRead (..), fileUrlRead)
 import Nix.Fetch.Tar (TarEntry)
 import Nix.Fetch.Tree (Blob (..), Tree (..), blobFile)
 import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipStep (..), crc32, crc32In, rawInflate, retainEntry, seekableZip, startsZip, zipReader)
@@ -933,8 +933,8 @@ testZipReader = do
       -- the URL parser refuses, so the file it names is judged by name.
       runTest "a download is a zip by its URL's last path segment, or by the name of the file a file URL names" $
         let remote = isZipDownload . RemoteUrl
-            local = isZipDownload . LocalFile
-            onWindows url = either (const False) (local . T.unpack) <$> fileUrlPath windowsStoreDir url
+            local path = isZipDownload (LocalFile (FileRead path path))
+            onWindows url = either (const False) (isZipDownload . LocalFile) <$> fileUrlRead windowsStoreDir url
          in assertEqual "remote" [True, True, False, False] (map remote ["https://h/a/B.ZIP", "https://h/a.zip?x=1", "https://h/a.zip/", "https://h/a.tar.gz"])
               `andThen` assertEqual "local" [True, False] (map local ["/d/Shout.ZIP", "/d/git"])
               `andThen` assertEqual "drive" (Just True) (onWindows "file://C:/d/git.zip"),
