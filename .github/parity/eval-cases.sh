@@ -1718,6 +1718,20 @@ if upstreamAtLeast 2.36.0; then
   withConfig "$flakes" refused "a path count that is not a number" 'builtins.parseFlakeRef "path:/a?revCount=x"'
   withConfig "$flakes" refused "a flake ID with too many segments" 'builtins.parseFlakeRef "flake:nixpkgs/a/b/c"'
   withConfig "$flakes" refused "an ID that is not a flake ID" 'builtins.parseFlakeRef "flake:1abc"'
+  # An SCP-style Git URL's IPv6 host is printed as Boost.URL prints an
+  # address: the longest run of zero groups elided, one group long too,
+  # and an address that maps an IPv4 one with its last two groups dotted.
+  # 2.34.9 refuses a bracketed host with no user before it.
+  for host in '1:0:2:3:4:5:6:7' '1:2:3:4:5:6:7:0' '1:0:2:0:3:0:4:0' 'A:B:C:D:E:F:0:1' '::ffff:102:304' '0:0:0:0:0:ffff:0:0'; do
+    withConfig "$flakes" check "the SCP-style host [$host] is printed as Boost.URL prints it" "builtins.flakeRefToString { type = \"git\"; url = \"[$host]:/p\"; }"
+  done
+  # The other side: a run of two zero groups is elided over one of one, and
+  # an address that only ends as a mapped one does, or has no ffff group,
+  # keeps its last two groups in hex, as eliding runs of two or more and
+  # never dotting gives too.
+  for host in '1:0:2:0:0:3:4:5' '1::ffff:1.2.3.4' '::1.2.3.4'; do
+    withConfig "$flakes" check "the SCP-style host [$host], on the other side of a rule, is printed as Boost.URL prints it" "builtins.flakeRefToString { type = \"git\"; url = \"[$host]:/p\"; }"
+  done
   withConfig "$flakes" refused "an attribute the scheme does not allow" 'builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; foo = "c"; }'
   withConfig "$flakes" refused "attributes with no type" 'builtins.flakeRefToString { owner = "a"; }'
   withConfig "$flakes" refused "a type no scheme has" 'builtins.flakeRefToString { type = "unknown"; x = 1; }'
