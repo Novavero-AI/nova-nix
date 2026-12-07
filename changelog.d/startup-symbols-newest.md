@@ -1,1 +1,0 @@
-- **`__json` and `requiredSystemFeatures` are among the names interned as evaluation starts, as Nix 2.36.0 interns them, so where a set's attributes are walked in symbol order they come before a program's own names: `({ }: null) { A = 1; __json = 2; }` names `__json` as the unexpected argument.** They were interned with the program, as Nix 2.24.9 interns them.

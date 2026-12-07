@@ -1,1 +1,0 @@
-- **A path whose name ends in `.drv` is refused where it would be copied to the store, by interpolation, a derivation's argument or `builtins.toJSON`, with upstream's message, `file names are not allowed to end in '.drv'`.** It was copied, so an evaluation upstream refuses went through and the store held a file that is not a derivation under a derivation's name.

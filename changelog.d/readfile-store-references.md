@@ -1,2 +1,0 @@
-- **A string `builtins.readFile` reads from a file in the store carries, as context, each path the file's store path refers to whose hash its text holds, as upstream's does, so a derivation given the string depends on those paths.** It carried none, so such a derivation's `drvPath` differed from upstream's.
-- **Library API:** `MonadEval` has a new method, `storeReferences`, the references recorded for a store path, and `Nix.Store.Path` exports `isNixBase32Char`.

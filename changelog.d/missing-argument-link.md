@@ -1,1 +1,0 @@
-- **A top-level function called without a value for an argument links the manual where Nix 2.31.0 and later do, `https://nix.dev/manual/nix/stable/language/syntax.html#functions`.** It linked the page Nix 2.24.9 links, on nixos.org.

@@ -1,1 +1,0 @@
-- **`&&`, `||`, `->` and `!` refuse an operand that is not a Boolean, and `++` one that is not a list, with upstream's message, such as `expected a Boolean but found an integer: 1`, under the line naming the operand, such as `in the left operand of '&&'`.** They refused it in nova-nix's own words, such as `first operand of && must be a Boolean, got an integer`, without the value.

@@ -1,1 +1,0 @@
-- **`builtins.elem` finds a value that is an element's own cell, whatever it holds.** `let f = x: x; in builtins.elem f [ f ]` is `true`, as upstream's `eqValues` takes one value as equal to itself; it was `false`.

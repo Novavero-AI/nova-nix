@@ -1,1 +1,0 @@
-- **`builtins.convertHash` with `toHashFormat = "base32"` warns `"base32" is a deprecated alias for hash format "nix32".`, as upstream does, before it decodes the hash.** It gave the nix32 hash without a word, so nothing said the name is on its way out.

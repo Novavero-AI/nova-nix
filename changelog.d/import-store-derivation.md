@@ -1,2 +1,0 @@
-- **`import` and `builtins.scopedImport` of a derivation the store holds give upstream's set for it: its first output's derivation set, with `drvPath`, `name`, `all` and each output's.** They read the `.drv` as Nix source and failed on it.
-- **Library API:** `MonadEval.scopedImportFile` takes an action that reads the scope, run only for a path that is no store derivation, in place of the scope. `Nix.Builtins` exports `importedDrvToDerivation`, `Nix.Eval` exports `importedDerivationValue`, and `Nix.Eval.AllocSite.SetSite` has `SetImportedDerivation`.

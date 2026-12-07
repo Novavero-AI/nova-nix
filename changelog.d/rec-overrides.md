@@ -1,2 +1,0 @@
-- **A recursive set's `__overrides` applies as upstream's does: it is forced as the set is evaluated, and each of its attributes replaces the one the set binds, for the set and for the siblings that read it, or is added.** It was an ordinary attribute, so `rec { __overrides = { a = 2; c = 5; }; a = 1; b = a; }` gave `a = 1`, `b = 1` and no `c`, where upstream gives `a = 2`, `b = 2` and `c = 5`.
-- **Library API:** `Nix.Expr.Types` exports `bindsOverrides` and `overridesName`.

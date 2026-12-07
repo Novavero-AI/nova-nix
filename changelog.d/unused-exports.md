@@ -1,1 +1,0 @@
-- **Library API:** `Nix.Daemon.Client` no longer exports `querySubstitutablePaths`, and `Nix.Store.Path` no longer exports `platformStoreDirText`; nothing in nova-nix called either.
