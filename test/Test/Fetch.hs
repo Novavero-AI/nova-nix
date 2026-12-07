@@ -205,6 +205,42 @@ testFetchUrls = do
               `andThen` assertEqual "warned" 1 (length warnings),
       runTest "an SCP-style URL's bracketed IPv6 host is written canonically" $
         assertEqual "url" (Right "ssh://u@[::1]/~/r") (renderUrl <$> fst (runChecked (fixGitUrl PosixPaths "u@[0:0::1]:~/r"))),
+      runTest "an SCP-style URL's IPv6 host is printed as Boost.URL prints one: a lone zero group elided, the first of equal runs, and a mapped IPv4 address dotted" $
+        assertEqual
+          "urls"
+          [ Right "ssh://[1::2:3:4:5:6:7]/p",
+            Right "ssh://[1:2:3:4:5:6:7::]/p",
+            Right "ssh://[::1:2:3:4:5:6:7]/p",
+            Right "ssh://[1::2:0:3:0:4:0]/p",
+            Right "ssh://[1:0:2::3:4:5]/p",
+            Right "ssh://[1:0:2::3:4]/p",
+            Right "ssh://[a:b:c:d:e:f::1]/p",
+            Right "ssh://[::ffff:1.2.3.4]/p",
+            Right "ssh://[::ffff:1.2.3.4]/p",
+            Right "ssh://[::ffff:0.0.0.0]/p",
+            Right "ssh://[1::ffff:102:304]/p",
+            Right "ssh://[::102:304]/p",
+            Right "ssh://[::]/p",
+            Right "ssh://[1:2:3:4:5:6:7:8]/p"
+          ]
+          ( map
+              (\host -> renderUrl <$> fst (runChecked (fixGitUrl PosixPaths ("[" <> host <> "]:/p"))))
+              [ "1:0:2:3:4:5:6:7",
+                "1:2:3:4:5:6:7:0",
+                "0:1:2:3:4:5:6:7",
+                "1:0:2:0:3:0:4:0",
+                "1:0:2:0:0:3:4:5",
+                "1:0:2:0:0:0:3:4",
+                "A:B:C:D:E:F:0:1",
+                "::ffff:102:304",
+                "::ffff:1.2.3.4",
+                "0:0:0:0:0:ffff:0:0",
+                "1::ffff:1.2.3.4",
+                "::1.2.3.4",
+                "0:0:0:0:0:0:0:0",
+                "1:2:3:4:5:6:7:8"
+              ]
+          ),
       runTest "an absolute path is a file URL, and a git+ scheme loses its git" $
         assertEqual
           "urls"

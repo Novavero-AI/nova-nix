@@ -772,25 +772,31 @@ ipv6AddressRule = StateT (\input -> go (IPv6Progress 8 Nothing [] False input) i
     -- (Boost's @maybe_octet@).
     couldBeOctet value = value <= 0x255 && (value `shiftR` 4) .&. 0xf <= 9 && value .&. 0xf <= 9
 
--- | An IPv6 address as Boost.URL renders one (RFC 5952): each group in
--- lower-case hex without leading zeros, the longest run of two or more
--- zero groups, the first of equals, written as @::@.
+-- | An IPv6 address as Boost.URL prints one (@ipv6_address::print_impl@
+-- at 1.89.0): each group in lower-case hex without leading zeros, and the
+-- longest run of zero groups, the first of equals and a run of one group
+-- too, written as @::@.  An address that maps an IPv4 one, five zero
+-- groups and then @ffff@, has its last two groups in dotted decimal, and
+-- its run of zeros is sought among the six before them.
 renderIPv6 :: [Int] -> ByteString
-renderIPv6 groups = BC.pack $ case longestZeroRun of
-  Just (start, len) ->
-    intercalate ":" (map hexGroup (take start groups)) ++ "::" ++ intercalate ":" (map hexGroup (drop (start + len) groups))
-  Nothing -> intercalate ":" (map hexGroup groups)
+renderIPv6 groups = BC.pack $ case groups of
+  [0, 0, 0, 0, 0, 0xffff, high, low] -> eliding (take mappedPrefixGroups groups) ++ ":" ++ intercalate "." (map show (octets high ++ octets low))
+  _ -> eliding groups
   where
+    mappedPrefixGroups = 6
+    octets g = [g `shiftR` 8, g .&. 0xff]
     hexGroup g = showHex g ""
-    indexed = zip [0 :: Int ..] groups
+    eliding shown = case longestZeroRun shown of
+      Just (start, len) ->
+        intercalate ":" (map hexGroup (take start shown)) ++ "::" ++ intercalate ":" (map hexGroup (drop (start + len) shown))
+      Nothing -> intercalate ":" (map hexGroup shown)
     -- Each run of zero groups, as its first index and its length.
-    runs = zeroRuns indexed
     zeroRuns entries = case dropWhile ((/= 0) . snd) entries of
       [] -> []
       zeros@((start, _) : _) ->
         let (run, rest) = span ((== 0) . snd) zeros
          in (start, length run) : zeroRuns rest
-    longestZeroRun = foldl' pickLonger Nothing (filter ((>= 2) . snd) runs)
+    longestZeroRun shown = foldl' pickLonger Nothing (zeroRuns (zip [0 :: Int ..] shown))
     pickLonger best run = case best of
       Just (_, bestLen) | bestLen >= snd run -> best
       _ -> Just run
