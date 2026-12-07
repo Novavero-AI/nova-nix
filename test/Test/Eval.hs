@@ -13487,8 +13487,8 @@ testDrivelessPathsIO = do
 -- 'fetchArchiveToStore'), each session's retry policy given a 1 ms base
 -- delay: a transient failure is tried again until an attempt succeeds, the
 -- attempts can be spent, and neither a 404 nor a hash mismatch is tried
--- twice.  Each failure keeps the fetcher's own prefix, and the mismatch its
--- upstream wording.
+-- twice.  A failed download is worded by the transfer alone, as upstream's
+-- is, and a URL with no scheme and the mismatch in upstream's words.
 testFetchRetryIO :: IO [Bool]
 testFetchRetryIO = do
   putStrLn "eval/fetch-retry"
@@ -13549,11 +13549,14 @@ testFetchRetryIO = do
           runTestM "a transient failure on every attempt spends the attempts and fails as the last one did" $
             withHttpServer (route tarBytes) $ \base requests _ -> do
               (answer, seen) <- answeredWith (quickRetry 3) (\b -> fetchurlOf (b <> "/down")) base requests
-              pure (assertEqual "spent" (Left ("builtins.fetchurl: fetch failed: HTTP 503 fetching " <> base <> "/down"), replicate 3 "/down") (answer, seen)),
+              pure (assertEqual "spent" (Left ("HTTP 503 fetching " <> base <> "/down"), replicate 3 "/down") (answer, seen)),
           runTestM "a 404 is not tried again" $
             withHttpServer (route tarBytes) $ \base requests _ -> do
               (answer, seen) <- answeredWith (quickRetry 5) (\b -> fetchurlOf (b <> "/missing")) base requests
-              pure (assertEqual "once" (Left ("builtins.fetchurl: fetch failed: HTTP 404 fetching " <> base <> "/missing"), ["/missing"]) (answer, seen)),
+              pure (assertEqual "once" (Left ("HTTP 404 fetching " <> base <> "/missing"), ["/missing"]) (answer, seen)),
+          runTestM "a URL with no scheme is refused in upstream's words, whatever the attempts" $
+            assertEqual "refused" (Left "URL 'nonexistent-parity' doesn't have a scheme")
+              <$> fetchWith (quickRetry 5) (fetchurlOf "nonexistent-parity"),
           runTestM "a hash mismatch is not tried again, and is refused in upstream's words" $
             withHttpServer (route tarBytes) $ \base requests _ -> do
               (answer, seen) <- answeredWith (quickRetry 5) (\b -> "builtins.fetchurl " <> pinnedTo otherPin (b <> "/good")) base requests
