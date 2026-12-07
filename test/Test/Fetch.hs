@@ -26,12 +26,67 @@ import Nix.Eval.Types (NixValue (..), mkStr)
 import Nix.ExperimentalFeature (addFeatures, featureEnabled, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
 import Nix.Fetch.Attrs (AttrValue (..), Attrs)
 import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputToUrlString, isLegalRefName)
-import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), ParsedUrl (..), fetchGitUrl, fixGitUrl, gitUrlPath, parseUrl, pathToUrlPath, percentDecode, percentEncode, renderUrl, runChecked, urlPathToPath)
+import Nix.Fetch.Url (Authority (..), Checked, HostType (..), Leniency (..), ParsedUrl (..), decodeQuery, fetchGitUrl, fixGitUrl, gitUrlPath, parseUrl, pathToUrlPath, percentDecode, percentEncode, renderUrl, runChecked, urlPathToPath)
 import Nix.Flake.Ref (FlakeRef (..), flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef, parseFlakeRefWithFragment)
 import Nix.Flake.Registry (RegistryEntry (..), RegistrySource (..), globalRegistrySource, lookupInRegistries, readRegistry, showInput)
 import Nix.HostPath (hostPathFromBytes)
 import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, evalNixIOIn, evalNixIOStoreDir, runTest, runTestM, testBaseDir, testLogger, testSessionStore)
 import qualified Test.QuickCheck as QC
+
+-- | A URL parsed strictly.
+strictly :: ByteString -> Either Text ParsedUrl
+strictly = fst . runChecked . parseUrl Strict
+
+-- | The refusal of a URL the grammar does not take, with Boost.URL's
+-- reason.
+refusedAs :: Text -> ByteString -> Either Text ParsedUrl
+refusedAs reason url = Left ("'" <> T.pack (BC.unpack url) <> "' is not a valid URL: " <> reason)
+
+-- | URLs neither rule of the grammar reads: an unclosed or malformed
+-- literal, a percent sign without two hex digits in a host, a user, a
+-- path or a fragment, a scheme that starts with a digit, an IPvFuture
+-- literal with an upper-case V, a zone with no name, and an IPv6
+-- address with too few or too many groups.
+mismatched :: [ByteString]
+mismatched =
+  [ "http://[x",
+    "http://[::1",
+    "http://h/%zz",
+    "http://h/a#b%zz",
+    "http://h/a#%",
+    "http://h%zz/",
+    "http://u%zz@h",
+    "1http://h/a",
+    "1:2",
+    "%",
+    "http://[V1.x]/p",
+    "http://[::1%25]/p",
+    "http://[1:2:3:4:5:6:7]/p",
+    "http://[::1:2:3:4:5:6:7:8]/p",
+    "http://[::1.2.3.256]/p",
+    "http://[1::2::3]/p"
+  ]
+
+-- | URLs a rule reads the front of: a character with no place in the
+-- grammar, a port that is no number, text after a literal, a percent
+-- sign without two hex digits in a query or after an IPv4 address, and
+-- a colon with no scheme before it.
+leftOver :: [ByteString]
+leftOver =
+  [ "http://a b/",
+    "http://h:x/",
+    "http://[::1]x/",
+    "ht tp://h/",
+    "http://h/a?b%zz",
+    "http://1.2.3.4%zz",
+    "http://u@@h/",
+    "http://h/a b",
+    "http://h/a#b c",
+    "//h x",
+    "a b:c",
+    ":",
+    "::"
+  ]
 
 -- | A QuickCheck property as a test result.
 property :: (QC.Testable prop) => prop -> IO TestResult
@@ -71,6 +126,61 @@ testFetchUrls = do
           (renderUrl <$> fst (runChecked (parseUrl Lenient "github:a/b?ref=x y#\"n^\""))),
       runTest "a strict parse refuses a space" $
         assertEqual "refused" (Left "'github:a/b?ref=x y' is not a valid URL: leftover") (fst (runChecked (parseUrl Strict "github:a/b?ref=x y"))),
+      -- The reason a refused URL carries is Boost.URL's, as 2.34.9 and
+      -- 2.36.0 give it: mismatch where neither a URI nor a relative
+      -- reference reads the string at all, and leftover where one
+      -- reads the front of it and stops.  The leftover rows are the other
+      -- side of the mismatch ones: a check of the whole string against
+      -- RFC 3986 refuses them in the same words.
+      runTest "a URL no rule of the grammar reads is a mismatch" $
+        assertEqual "refused" (map (refusedAs "mismatch") mismatched) (map strictly mismatched),
+      runTest "a URL a rule reads the front of is a leftover" $
+        assertEqual "refused" (map (refusedAs "leftover") leftOver) (map strictly leftOver),
+      runTest "a fragment takes a hash and a query brackets, as Boost.URL's grammar does" $
+        assertEqual "fragment" (Right "b#c") (urlFragment <$> strictly "http://h/a#b#c")
+          `andThen` assertEqual "query" (Right (Map.fromList [("b[c]", "[d]")])) (urlQuery <$> strictly "http://h/a?b[c]=[d]")
+          `andThen` assertEqual "rendered" (Right "http://h/a?b%5Bc%5D=%5Bd%5D#e%23f") (renderUrl <$> strictly "http://h/a?b[c]=[d]#e#f"),
+      runTest "an IPv6 host may name a zone, which is decoded and written back encoded" $
+        assertEqual "host" (Right (Just (Authority HostIPv6 "fe80::1%en0" Nothing Nothing Nothing))) (urlAuthority <$> strictly "http://[fe80::1%25en0]/p")
+          `andThen` assertEqual "rendered" (Right "http://[fe80::1%25en0]/p") (renderUrl <$> strictly "http://[fe80::1%25en0]/p"),
+      -- The next four tests pin the other side of the rules above, where a
+      -- check of the whole string against RFC 3986 answers as the rules
+      -- read one at a time do.
+      runTest "an IPv6 host is read a group at a time, an IPv4 address in place of its last two" $
+        assertEqual
+          "hosts"
+          [Right (Just "::1.2.3.4"), Right (Just "1:2:3:4:5:6:7::"), Right (Just "1:2:3:4:5:6:1.2.3.4"), Right (Just "::ffff:1.2.3.4")]
+          (map (fmap (fmap authHost . urlAuthority) . strictly) ["http://[::1.2.3.4]/", "http://[1:2:3:4:5:6:7::]/", "http://[1:2:3:4:5:6:1.2.3.4]/", "http://[::ffff:1.2.3.4]/"]),
+      runTest "an IPv4 address with more of a name after it is a name" $
+        assertEqual
+          "hosts"
+          [Right (Just (HostIPv4, "1.2.3.4")), Right (Just (HostName, "1.2.3.4.5")), Right (Just (HostName, "01.2.3.4")), Right (Just (HostName, "1.2.3.256"))]
+          (map (fmap (fmap (\authority -> (authHostType authority, authHost authority)) . urlAuthority) . strictly) ["http://1.2.3.4", "http://1.2.3.4.5", "http://01.2.3.4", "http://1.2.3.256"]),
+      runTest "a port is every digit after the colon, and a number from 1 to 65535" $
+        assertEqual
+          "ports"
+          [Right (Just (Just 65535)), Right (Just Nothing), Left "port '65536' is invalid", Left "port '00' is invalid"]
+          (map (fmap (fmap authPort . urlAuthority) . strictly) ["http://h:065535", "http://h:", "http://h:65536", "http://h:00"]),
+      runTest "a relative reference is read as one before it is refused for its scheme" $
+        assertEqual
+          "refused"
+          [Left "'a/b' doesn't have a scheme", Left "'//h/a?b#c' doesn't have a scheme", Left "'' doesn't have a scheme"]
+          (map strictly ["a/b", "//h/a?b#c", ""]),
+      runTest "decoding gives Boost.URL's reason for a percent sign without two hex digits" $
+        assertEqual
+          "refused"
+          [ Left "invalid URI parameter 'a%zzb': bad hexdig in pct-encoding",
+            Left "invalid URI parameter 'a%4': incomplete pct-encoding",
+            Left "invalid URI parameter '%': incomplete pct-encoding",
+            Left "invalid URI parameter 'ab%': incomplete pct-encoding",
+            Left "invalid URI parameter '%4z': bad hexdig in pct-encoding"
+          ]
+          (map (fst . runChecked . percentDecode) ["a%zzb", "a%4", "%", "ab%", "%4z"]),
+      runTest "a query is refused for what its grammar leaves unread" $
+        assertEqual
+          "queries"
+          [Right (Map.fromList [("a", "[b]")]), Left "invalid URI query 'a=b c': leftover", Left "invalid URI query 'a=%zz': leftover", Left "invalid URI query 'a=b#c': leftover"]
+          (map (fst . runChecked . decodeQuery Strict) ["a=[b]", "a=b c", "a=%zz", "a=b#c"]),
       runTest "a URL needs a scheme" $
         assertEqual "refused" (Left "'/tmp/x' doesn't have a scheme") (fst (runChecked (parseUrl Lenient "/tmp/x"))),
       runTest "a file URL names no host" $

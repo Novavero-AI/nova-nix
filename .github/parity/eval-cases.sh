@@ -1475,8 +1475,53 @@ if upstreamAtLeast 2.27.0; then
   refused "a negative integer" 'builtins.fetchGit { url = "https://example.org/r.git"; revCount = -1; }'
   refused "a type" 'builtins.fetchGit { type = "git"; url = "https://example.org/r.git"; }'
 fi
+# URLs Boost.URL's grammar takes, so they end at the throw and nothing is
+# fetched: a fragment takes a #, a query takes brackets and an IPv6 host
+# may name a zone.  2.24.14 does not parse a URL as it reads the
+# arguments, so they end there at every release.  The last three, a
+# lower-case v, a dotted tail after an IPv6 prefix and a name of five
+# numbers, are the other side of those rules.
+for url in \
+  'http://h/a#b#c' \
+  'http://h/a?b[c]=[d]' \
+  'http://[fe80::1%25en0]/' \
+  'http://[v1.x]/' \
+  'http://[::ffff:1.2.3.4]:80/' \
+  'http://1.2.3.4.5/'; do
+  NIX_CONFIG="restrict-eval = true" refused "the URL $url is taken by the grammar" "builtins.fetchGit { url = \"$url\"; parityLater = throw \"later\"; }"
+done
 if upstreamAtLeast 2.34.0; then
   NIX_CONFIG="restrict-eval = true" refused "a url is parsed at its turn" 'builtins.fetchGit { url = "https://example.invalid/a b"; parityLater = throw "later"; }'
+  # A URL the grammar refuses carries Boost.URL's reason: mismatch where
+  # neither a URI nor a relative reference reads the string at all, and
+  # leftover where one reads the front of it and stops (parseURL in
+  # url.cc).  An IPvFuture host starts with a lower-case v, so one with
+  # an upper-case V is refused.
+  for url in \
+    'http://[::1' \
+    'http://[::g]/' \
+    'http://[V1.x]/' \
+    'http://[::1%25]/' \
+    'http://[1:2:3:4:5:6:7]/' \
+    'http://h%zz/' \
+    'http://u%zz@h/' \
+    'http://h/%zz' \
+    'http://h/a#b%zz' \
+    '1http://h/a'; do
+    NIX_CONFIG="restrict-eval = true" refused "the URL $url is read as the grammar reads it" "builtins.fetchGit { url = \"$url\"; parityLater = throw \"later\"; }"
+  done
+  # The other side of those rules: URLs that a check of the whole string
+  # against RFC 3986 answers as the rules read one at a time do, a
+  # leftover among them.  They mark where the rows above stop.
+  for url in \
+    'http://[::1]x/' \
+    'http://h:x/' \
+    'http://1.2.3.4%zz' \
+    'http://u@@h/' \
+    'http://h/a?b%zz' \
+    'http://h/a#b c'; do
+    NIX_CONFIG="restrict-eval = true" refused "the URL $url, on the other side of a rule, is read as the grammar reads it" "builtins.fetchGit { url = \"$url\"; parityLater = throw \"later\"; }"
+  done
   refused "a URL argument, under its line" 'builtins.fetchGit 1' "the first argument passed to 'fetchGit'"
   NIX_CONFIG="restrict-eval = true" refused "a URL argument is parsed as a set's url is" 'builtins.fetchGit "https://example.invalid/a b"'
   NIX_CONFIG="restrict-eval = true" refused "a ref of one level that starts with a dash" 'builtins.fetchGit { url = "https://example.invalid/r.git"; ref = "-x"; }'
@@ -1679,6 +1724,29 @@ if upstreamAtLeast 2.36.0; then
   withConfig "$flakes" refused "a revision that is not a string" 'builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; rev = 1; }'
   withConfig "$flakes" refused "a negative attribute" 'builtins.flakeRefToString { type = "path"; path = "/a"; revCount = -1; }'
   withConfig "$flakes" refused "an attribute that is a list" 'builtins.flakeRefToString { type = "path"; path = [ ]; }'
+  echo
+fi
+
+# A flake reference's URL is read by Boost.URL's grammar at 2.34.9 as at
+# 2.36.0, with the flakes feature on: it is written back from its parts, a
+# query's brackets and a fragment's # encoded and an IPv6 zone under its
+# %25, and a reference's own fragment is split off first and decoded,
+# refused with Boost.URL's reason for a percent sign without two hex
+# digits.
+if upstreamAtLeast 2.34.0; then
+  echo "== what a flake reference's URL is read as =="
+  flakes="experimental-features = flakes"
+  withConfig "$flakes" check "a URL's query brackets and IPv6 zone are written back encoded" 'builtins.flakeRefToString (builtins.parseFlakeRef "tarball+http://[fe80::1%25en0]/a?b[c]=[d]")'
+  withConfig "$flakes" check "a URL attribute's fragment keeps its second #, encoded" 'builtins.flakeRefToString { type = "tarball"; url = "http://h/a#b#c"; }'
+  withConfig "$flakes" refused "a reference's fragment holds every later #" 'builtins.parseFlakeRef "tarball+http://h/a#b#c"'
+  withConfig "$flakes" refused "a fragment's percent sign with one hex digit" 'builtins.parseFlakeRef "tarball+http://h/a#f%4"'
+  withConfig "$flakes" refused "a fragment's percent sign with no hex digits" 'builtins.parseFlakeRef "tarball+http://h/a#f%zz"'
+  withConfig "$flakes" refused "a URL attribute no rule reads" 'builtins.flakeRefToString { type = "tarball"; url = "http://[::1"; }'
+  # The other side: a query and an authority the grammar reads the front
+  # of, which a check of the whole string against RFC 3986 refuses in the
+  # same words.
+  withConfig "$flakes" refused "a query the grammar reads the front of, on the other side of a rule" 'builtins.parseFlakeRef "tarball+http://h/a?b%zz"'
+  withConfig "$flakes" refused "a URL attribute a rule reads the front of, on the other side of a rule" 'builtins.flakeRefToString { type = "tarball"; url = "http://[::1]x/"; }'
   echo
 fi
 
