@@ -116,6 +116,8 @@ expect full test/Test/Eval.hs test/Main.hs
 expect full README.md pkgs/windows/rungs.nix
 expect full changelog.d/seed-stdenv.md nova-nix.cabal
 expect full src/Nix/Eval.hs .github/workflows/ci.yml
+expect full src/Nix/Eval.hs .github/nova-pkgs.json
+expect full README.md .github/nova-pkgs.json
 
 # A path that no glob matches is full, a new one included.
 expect full src/Nix/Builder.hs
@@ -127,6 +129,12 @@ expect full pkgs/windows/by-name/he/hello/package.nix
 expect full .github/workflows/ci.yml
 expect full .github/tier/light-paths.txt
 expect full .github/tier/classify.sh
+
+# A bump of the lock names the package set the integration jobs build, so it
+# runs them on its own pull request, and so does what fetches the lock's
+# revision.
+expect full .github/nova-pkgs.json
+expect full .github/nova-pkgs/fetch.sh
 
 # A name that only resembles a light path.
 expect full LICENSE.txt

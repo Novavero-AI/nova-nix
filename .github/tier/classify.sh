@@ -20,7 +20,7 @@
 # makes a path light, a ! with no glob after it, and a glob with a
 # character it does not translate, are errors: the script prints nothing
 # and exits non-zero.  The Tier job then fails with no tier, which runs
-# every job, and Ladder (mode) fails.
+# every job.
 #
 # Usage: classify.sh [GLOBS] < PATHS
 #   GLOBS   the file of globs, light-paths.txt beside this script by default

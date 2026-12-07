@@ -5,9 +5,9 @@
 # A called workflow's jobs can lower the token's permissions but not raise
 # them, and GitHub checks this only when the caller's run starts, refusing
 # the whole run ("The nested job 'x' is requesting 'actions: read', but is
-# only allowed 'actions: none'").  The callers here start on a schedule and
-# on a release's tag, so a pull request that adds a permission to a called
-# job passes its own checks and breaks them after it merges.
+# only allowed 'actions: none'").  The caller here starts on a release's tag,
+# so a pull request that adds a permission to a called job passes its own
+# checks and breaks the release after it merges.
 #
 # Usage: called-permissions.sh [ROOT]
 #   ROOT is the repository's root, the current directory by default.  Prints

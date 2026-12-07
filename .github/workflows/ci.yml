@@ -1,12 +1,9 @@
 name: CI
 
 # The checks a change needs before it merges, run on each pull request
-# that is ready for review, in the merge queue and on main.  The seed
-# ladder and the publishing to the public cache are workflows of their own
-# (seed-ladder.yml, public-cache.yml), each with the triggers it needs.  A
-# pull request that changes light paths alone skips the end-to-end jobs,
-# the Stage0 jobs and the Rust jobs, which the merge queue runs (the Tier
-# job).
+# that is ready for review, in the merge queue and on main.  A pull request
+# that changes light paths alone skips the end-to-end jobs and the Stage0
+# jobs, which the merge queue runs (the Tier job).
 on:
   push:
     branches: [main]
@@ -39,20 +36,17 @@ permissions:
 # and a merge group's run is the queue's evidence for its merge, so neither
 # is cancelled once it starts; one still waiting when a newer run joins the
 # group is, as GitHub cancels a group's pending run.  The event is in the
-# group so that a run seed.yml calls on main neither waits behind nor
-# cancels a push's.  pr-closed.yml spells a pull request's group out to
-# cancel its run once it closes, so a change to the group changes it too.
+# group so that a run dispatched on main neither waits behind nor cancels a
+# push's.  pr-closed.yml spells a pull request's group out to cancel its run
+# once it closes, so a change to the group changes it too.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The public cache's address and signing key: E2E (Windows) and the Stage0
-# legs take every source pkgs/windows fetches but Rust's from it, and Rust
-# (Windows) takes them all.  seed-ladder.yml and
-# public-cache.yml spell the same two, and test/Test/Pkgs.hs holds the three to
-# one of each.  publish.yml's installer check spells them inline, as
-# install-nova-nix's own check does, so a cache move or a key rotation
-# edits all four.
+# The public cache's address and signing key, which E2E (Windows) and the
+# Stage0 legs pass to the package set's scripts.  publish.yml's build-action
+# job spells them inline, as install-nova-nix's own check does, so a cache
+# move or a key rotation edits both.
 env:
   CACHE_URL: https://cache.novavero.ai
   CACHE_PUBLIC_KEY: cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
@@ -95,10 +89,7 @@ jobs:
   # run tested, since the queue moves main to that commit, and that run ran
   # every job here there, so each skips on such a push.  A push by anyone
   # else reaches main untested and runs every job.  github.actor stays the
-  # queue when such a run is re-run.  What a merge group's run does not
-  # run, the ladder and the publishing to the public cache, are workflows
-  # of their own (seed-ladder.yml, public-cache.yml) and run on every push
-  # to main.
+  # queue when such a run is re-run.
   #
   # A draft pull request runs no job but CI passed, which fails, until it is
   # marked ready for review, which runs every job.  A draft is pushed to again
@@ -109,8 +100,7 @@ jobs:
   # a draft where it would otherwise skip: a draft marked ready for review
   # cannot be queued before its new run reports.  Every other event has no
   # github.event.pull_request, which the condition reads as no draft; a run
-  # that seed.yml or publish.yml calls has its caller's event, a schedule or a
-  # tag's push.
+  # that publish.yml calls has its caller's event, a tag's push.
   #
   # Each job states both conditions, rather than leaving them to a skipped
   # need, so that they hold whatever the job comes to need.
@@ -153,8 +143,8 @@ jobs:
           ./actionlint -color
 
       # GitHub checks a called workflow's permissions against its caller's
-      # only when the caller's run starts, which for seed.yml and publish.yml
-      # is after the change merges, and actionlint does not check them.
+      # only when the caller's run starts, which for publish.yml is after the
+      # change merges, and actionlint does not check them.
       - name: Called workflows ask for no more than their callers grant
         run: |
           set -euo pipefail
@@ -162,9 +152,9 @@ jobs:
           bash .github/lint/called-permissions.sh
 
       # A wrong light skips jobs that should have tested the change and
-      # stays green, so the classifier that decides the Tier job's tier and
-      # the seed ladder's mode is checked against its cases here, and so is
-      # CI passed's verdict on the jobs.
+      # stays green, so the classifier that decides the Tier job's tier is
+      # checked against its cases here, and so is CI passed's verdict on the
+      # jobs.
       - name: The tier classifier decides its cases
         run: bash .github/tier/classify-cases.sh
 
@@ -205,17 +195,17 @@ jobs:
   # The tier of a pull request's change: light when it changes at least one
   # file and every file it changes is a light path
   # (.github/tier/light-paths.txt), full otherwise.  A light pull request
-  # skips E2E (Windows), E2E (substitute loop), the Stage0 jobs and the Rust
-  # jobs, which build the Windows package set end to end and push to a cache
-  # server and substitute from it, and leaves them to the merge queue.  CI
-  # passed accepts exactly those skips on a light pull request.
+  # skips E2E (Windows), E2E (substitute loop) and the Stage0 jobs, which
+  # build the Windows package set end to end and push to a cache server and
+  # substitute from it, and leaves them to the merge queue.  CI passed
+  # accepts exactly those skips on a light pull request.
   #
   # Only a pull request runs this job, so on every other event the tier is
   # empty, as it is when the job fails, and the jobs it gates run unless the
   # tier is exactly light.  A job is skipped by default when any job before
   # it in its chain was skipped or failed, so each job downstream of this
-  # one, the Stage0 and Rust legs too, states a status function in place of
-  # the default, which keeps a Tier job that was skipped or failed from
+  # one, the Stage0 legs and E2E (Windows) too, states a status function in
+  # place of the default, which keeps a Tier job that was skipped or failed from
   # taking them down with it.  A classifier that fails fails this job, which
   # CI passed does not judge, and leaves the jobs it gates running.  The
   # Actionlint job checks the classifier and the gate against their cases.
@@ -467,16 +457,37 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1
         run: cabal test
 
+      # The package set at the revision .github/nova-pkgs.json locks, fetched
+      # and evaluated by the instrumented executable, so the fetch and the
+      # evaluation of the set run under the sanitizers too.  An executable
+      # run from dist-newstyle has no share/ beside it, so NIX_DATA_DIR names
+      # the bundled <nix/*> files.
+      - name: The locked package set passes its tests under sanitizers
+        timeout-minutes: 30
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+          NIX_DATA_DIR: ${{ github.workspace }}/data
+        run: |
+          set -euo pipefail
+          exe=$(cabal list-bin exe:nova-nix)
+          bash .github/nova-pkgs/fetch.sh "$exe" "$RUNNER_TEMP/pkgs-store" "$RUNNER_TEMP/nova-pkgs"
+          bash "$RUNNER_TEMP/nova-pkgs/tests/run.sh" "$exe"
+
   # ---------------------------------------------------------------------------
   # Build + Test (cross-platform matrix)
   #
   # The graph is two tiers by design: cheap textual gates run serially
-  # (ascii -> lints -> cabal-check), then every expensive job - the build
-  # matrix, sdist, sanitizers, e2e - runs in parallel off cabal-check.
+  # (ascii -> lints -> cabal-check), then every expensive job that builds
+  # its own nova-nix - the build matrix, sdist, sanitizers, Stage0
+  # (nova-nix), E2E (substitute loop) - runs in parallel off cabal-check.
   # They are independent verdicts on the same commit, and serializing them
-  # would add their durations instead of taking their maximum: e2e alone
-  # is ~20 minutes, so putting the matrix before it would slow every green
-  # run by its full build time for no extra signal.
+  # would add their durations instead of taking their maximum: the
+  # end-to-end jobs are the longest, so putting the matrix before them would
+  # slow every green run by its full build time for no extra signal.  The
+  # jobs that run the package set on Windows (Stage0 (Windows), E2E
+  # (Windows)) take the executable Stage0 (nova-nix) builds, so they follow
+  # it instead of compiling their own.
   # ---------------------------------------------------------------------------
 
   build:
@@ -1116,6 +1127,25 @@ jobs:
             }
           }
 
+      # The package set at the revision .github/nova-pkgs.json locks, tested
+      # by the executable staged above, which has share/ beside bin/ as a
+      # release archive does.  Linux and macOS fetch into a scratch store;
+      # Windows into its default, C:\nix\store.  The path to the executable is
+      # a POSIX one on every OS, which tests/run.sh takes as absolute.
+      - name: The locked package set passes its tests
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$PWD/staged/bin/nova-nix"
+          store="$RUNNER_TEMP/pkgs-store"
+          if [ "$RUNNER_OS" = Windows ]; then
+            exe="$exe.exe"
+            store='C:\nix\store'
+          fi
+          bash .github/nova-pkgs/fetch.sh "$exe" "$store" "$RUNNER_TEMP/nova-pkgs"
+          bash "$RUNNER_TEMP/nova-pkgs/tests/run.sh" "$exe"
+
       - name: Upload the executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1124,130 +1154,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
-
-  # ---------------------------------------------------------------------------
-  # End-to-end (Windows-only): the executable this repo ships, driving a real
-  # build through the package set's stdenv - its tools taken from the public
-  # cache, GNU hello built with them here, and the produced hello.exe run,
-  # or, for a change to the toolchain, left to the seed ladder.
-  # Deliberately no store cache: a warm store would let the builder skip the
-  # exact work this job exists to exercise.
-  # ---------------------------------------------------------------------------
-
-  e2e-windows:
-    name: E2E (Windows)
-    needs: [cabal-check, tier]
-    # Skipped on a push by the merge queue, on a draft (the comment above
-    # ASCII source) and on a light pull request (the Tier job, whose comment
-    # says why the condition is not left to the default).
-    if: ${{ !cancelled() && needs.cabal-check.result == 'success' && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft && needs.tier.outputs.tier != 'light' }}
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
-        id: setup
-        with:
-          ghc-version: "9.14.1"
-          cabal-version: "latest"
-
-      # The store's key names this plan (.github/actions/cabal-store).
-      - name: Plan the build
-        run: cabal build --enable-tests --dry-run
-
-      - name: Restore the Cabal store
-        uses: ./.github/actions/cabal-store
-        with:
-          path: ${{ steps.setup.outputs.cabal-store }}
-          prefix: cabal-${{ runner.os }}
-          plan-hash: ${{ hashFiles('dist-newstyle/cache/plan.json', 'cabal.project') }}
-          ghc-version: ${{ steps.setup.outputs.ghc-version }}
-          cabal-version: ${{ steps.setup.outputs.cabal-version }}
-
-      # Installed rather than run from dist-newstyle: the bundled <nix/*>
-      # files a lookup falls back to are in the cabal data dir, which only
-      # exists for an installed binary, and installing is how the README
-      # says to use it.
-      - name: Install nova-nix
-        run: cabal install exe:nova-nix --install-method=copy --installdir="$env:RUNNER_TEMP\bin" --overwrite-policy=always
-
-      # Every source the ladder and the package set's other packages fetch,
-      # from the public cache where it holds it, so the builds below fetch
-      # none.  Rust's, which no build here uses, are left out.
-      - name: Take the sources from the public cache
-        shell: bash
-        run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" pkgs/windows/ladder-sources.nix
-
-      # The stdenv's toolchain from the public cache, which the seed ladder's
-      # runs on main publish; built from the seed it takes hours.  The
-      # ladder builds the native x86_64 toolchain from every stage before
-      # it, so a change to any rung under it alters the toolchain's rungs,
-      # and the cache lacks them until main publishes them.  The ladder's
-      # Stdenv job then builds that toolchain and Hello on it, and this job
-      # builds neither.  The stdenv's wrappers (stdenv.cc) take moments, so
-      # ones the change alters build here.
-      - name: Name the public cache as a substituter
-        shell: bash
-        run: bash .github/cache/name-substituters.sh "$CACHE_URL" "$CACHE_PUBLIC_KEY"
-      - name: Take the native toolchain from the public cache
-        id: toolchain
-        shell: bash
-        run: bash .github/cache/substitute-rungs.sh "$RUNNER_TEMP/bin/nova-nix.exe" native-x86_64 defer
-      - name: Take the stdenv's wrappers from the public cache, or build them
-        if: steps.toolchain.outputs.held == 'true'
-        shell: bash
-        run: bash .github/cache/substitute-rungs.sh "$RUNNER_TEMP/bin/nova-nix.exe" stdenv build
-
-      # pkgs/windows/hello.nix points at the by-name hello package, which
-      # builds through the real stdenv (genericBuild, setup.sh) rather than
-      # driving cmd.exe directly - the smallest thing that exercises a real
-      # mkDerivation package.  The workspace lives on D: while the store is
-      # anchored on C: - building from here is deliberate: it exercises
-      # canonical /nix/store text rendered through the store dir.
-      # With no substituter, so that Hello itself is built here, and its
-      # [build] line is required: from the public cache, which serves it
-      # once main publishes it, Hello would arrive with no build at all.
-      - name: Build hello.nix through the real stdenv
-        if: steps.toolchain.outputs.held == 'true'
-        shell: bash
-        env:
-          NIX_CONFIG: ""
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/hello-build.log"
-          if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build pkgs/windows/hello.nix 2> "$log" | tail -n 1); then
-            cat "$log"
-            echo "::error::nova-nix build failed"
-            exit 1
-          fi
-          cat "$log"
-          # A line may end in the carriage return of Windows' text mode.
-          grep -q -E '^[[:space:]]*\[build\][[:space:]]+hello[[:space:]]*$' "$log" || {
-            echo "::error::hello was not built here"
-            exit 1
-          }
-          echo "out path: $out"
-          # setup.sh installs with `make install prefix=`, so autotools lands
-          # the binary under bin/, not at the output root.
-          hello="$(cygpath -u "$out")/bin/hello.exe"
-          [ -f "$hello" ] || { echo "::error::no bin/hello.exe in $out"; exit 1; }
-          # hello.exe ends its line with a carriage return, as a native
-          # Windows program does.
-          got=$("$hello" | tr -d '\r')
-          echo "output: $got"
-          [ "$got" = "Hello, world!" ] || { echo "::error::unexpected hello output: $got"; exit 1; }
-
-      - name: Diagnose store layout on failure
-        if: failure()
-        shell: pwsh
-        run: |
-          foreach ($d in "C:\nix\store", "D:\nix\store") {
-            Write-Host "== $d =="
-            if (Test-Path $d) {
-              Get-ChildItem $d -ErrorAction SilentlyContinue | Select-Object -First 10 | ForEach-Object { Write-Host $_.Name }
-            } else { Write-Host "(absent)" }
-          }
 
   # ---------------------------------------------------------------------------
   # Sandboxed build (Linux and macOS): GNU Hello from a pinned nixpkgs, its
@@ -1534,23 +1440,19 @@ jobs:
           head -n 300 "$denials"
 
   # ---------------------------------------------------------------------------
-  # Stage0 (Windows): stage0-pe32's chain, from its 1,623-byte seed to kaem,
-  # built by the executable this repo ships as one derivation per command of
-  # x86/mescc-tools-mini.cmd.  Each link has to be the file stage0-pe32's own
-  # CI builds with cmd.exe, byte for byte, and hex0 has to be the seed.  Then
-  # mescc-tools-extra's thirteen programs, built by those links, each run
-  # once, and kaem, mescc-tools and mescc-tools-extra as bin directories
-  # whose programs are executable in their NARs, with kaem.runCommand running
-  # scripts from them.  No store cache, for the reason E2E (Windows) has none.
+  # Stage0 (Windows) and E2E (Windows): the package set's own checks of its
+  # Windows toolchain, run by the executable this repo ships.  Each job
+  # fetches the package set at the revision .github/nova-pkgs.json locks and
+  # runs one of its scripts, which says what it checks: tests/stage0-windows.sh
+  # on x64 and ARM64 Windows, tests/hello-windows.sh on x64.  The scripts'
+  # arguments and environment are theirs, so a change to either is made in
+  # the package set first and then in the lock.
   #
-  # x64 and ARM64 Windows each run all of it, as stage0-pe32's CI runs its
-  # chain on both: the links are i686, which x64 Windows runs through WoW64
-  # and ARM64 Windows through its x86 emulator, and either can fail where the
-  # other does not.  Both run the one x64 nova-nix that Stage0 (nova-nix)
-  # builds, the build a release ships for Windows, since the ARM64 image has
-  # no GHC.  ARM64 Windows runs it through its x64 emulator, and its system is
-  # still the x86_64-windows compiled into it, so it builds the i686
-  # derivations there as it does on x64.
+  # Both take the one x64 nova-nix that Stage0 (nova-nix) builds, the build a
+  # release ships for Windows, since the ARM64 image has no GHC.  ARM64
+  # Windows runs it through its x64 emulator, and its system is still the
+  # x86_64-windows compiled into it.  No store cache: a warm store would let
+  # the builder skip the work these jobs exist to exercise.
   # ---------------------------------------------------------------------------
 
   stage0-nova-nix:
@@ -1586,7 +1488,7 @@ jobs:
 
       # bin/ beside share/, the layout a release archive ships: the data dir
       # Cabal compiles in is in this runner's Cabal store, which the runners
-      # below do not have, and the chain's sources are fetched through
+      # below do not have, and the package set's sources are fetched through
       # <nix/fetchurl.nix>.  nova-nix.exe needs no DLL beyond Windows' own, so
       # these two files are all of it.
       - name: Stage nova-nix
@@ -1598,7 +1500,7 @@ jobs:
           cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
 
       # Kept for the 30 days a run can be re-run in: a re-run of the failed
-      # Stage0 legs alone does not run this job again.
+      # Stage0 legs or of E2E (Windows) alone does not run this job again.
       - name: Upload nova-nix
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1629,7 +1531,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
+      # The lock and the script that fetches what it names are all of this
+      # tree the job reads.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github
 
       # Into the temp root, so the executable is $RUNNER_TEMP/bin/nova-nix.exe
       # with share/ beside bin/.
@@ -1639,431 +1545,44 @@ jobs:
           name: stage0-nova-nix
           path: ${{ runner.temp }}
 
-      # Every source pkgs/windows fetches but Rust's, from the public cache
-      # where it holds it, so the builds below fetch none.  They name no
-      # substituter and substitute nothing.
-      - name: Take the sources from the public cache
+      # The package set at the revision the lock names, fetched by that
+      # nova-nix and copied to $RUNNER_TEMP/nova-pkgs
+      # (.github/nova-pkgs/fetch.sh says why a copy).
+      - name: Fetch the locked package set
         shell: bash
-        run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" pkgs/windows/ladder-sources.nix
+        run: bash .github/nova-pkgs/fetch.sh "$RUNNER_TEMP/bin/nova-nix.exe" 'C:\nix\store' "$RUNNER_TEMP/nova-pkgs"
 
-      # build prints the out path as its last stdout line.  Building a link
-      # builds the links below it, so each later build finds them valid.
-      - name: Build the chain
+      - name: Run the package set's Stage0 check
         shell: bash
-        run: |
-          set -euo pipefail
-          for attr in hex0 hex1 hex2 catm M0 cc_x86 M2 M1 hex2-new kaem-unwrapped; do
-            out=$("$RUNNER_TEMP/bin/nova-nix.exe" build pkgs/windows/default.nix -A "stage0-pe32.$attr" | tail -n 1)
-            path=$(cygpath -u "$out")
-            echo "$attr $path" >> "$RUNNER_TEMP/links.txt"
-          done
-          cat "$RUNNER_TEMP/links.txt"
+        run: bash "$RUNNER_TEMP/nova-pkgs/tests/stage0-windows.sh" "$RUNNER_TEMP/bin/nova-nix.exe"
 
-      # Each link's SHA-256 as stage0-pe32's CI prints it for a81c837, the
-      # commit pkgs/windows/by-name/st/stage0-pe32/sources.nix pins.  hex0's
-      # is the seed's own: the build already refuses any other hex0, since
-      # hex0 is fixed-output to it, and this checks the bytes from outside.
-      - name: Each link is the one stage0-pe32 builds
-        shell: bash
-        run: |
-          set -euo pipefail
-          status=0
-          while read -r attr want; do
-            path=$(awk -v attr="$attr" '$1 == attr { print $2 }' "$RUNNER_TEMP/links.txt")
-            got=$(sha256sum "$path" | cut -d ' ' -f 1)
-            if [ "$got" = "$want" ]; then
-              echo "$got  $attr"
-            else
-              echo "::error::$attr is $got, stage0-pe32 builds $want"
-              status=1
-            fi
-          done <<'EOF'
-          hex0 b9db7be0fed7770be9fca46b7aa551b611fc60eaf1112a053531aae14aa46742
-          hex1 889d18f1de1ffba70b2a8fa3915ed67b8ccff874fb20e63841cc5c301f890929
-          hex2 5b74721141d8788e8334d68016d9360928e5e17e8364485a7b69279b0c2f657d
-          catm b45fa38c731889344b37f91b124fddc643eb975b0d3b68bf6efbba07ed2e8c24
-          M0 62519c24170f747b9cf2b4514c5967a2cc068f1d485743fedba736c73eb0dcf1
-          cc_x86 a47b7cef346a2279c3aae684ad21d9316f04187730161997ab1a2a3a27b990e0
-          M2 9109ba7e5fb65553aff021eef4152c19c2b774e7972c9e23b0266b21f56d0db2
-          M1 ffa56be32281b490070b75ed1817d3d824bea884ae104c00b2052f7a94ec534f
-          hex2-new e6edb0b87c8ca89e3302e141beaf4ef9140f1a90d2362a75d45eb628eebb0c4f
-          kaem-unwrapped 6abd6689a9c5a79f7c4871267cecd3284b897e72701ed71064a5bc9f2cf2fd17
-          EOF
-          exit "$status"
-
-      - name: Build mescc-tools-extra
-        shell: bash
-        run: |
-          set -euo pipefail
-          for name in sha256sum match mkdir untar ungz unbz2 unxz catm cp chmod rm replace wrap; do
-            out=$("$RUNNER_TEMP/bin/nova-nix.exe" build pkgs/windows/default.nix -A "stage0-pe32.mescc-tools-extra.$name" | tail -n 1)
-            echo "$name $(cygpath -u "$out")" >> "$RUNNER_TEMP/extra.txt"
-          done
-          cat "$RUNNER_TEMP/extra.txt"
-
-      # Each program once, from its store path, on the fixtures in
-      # test/data/mescc-tools-extra: hello.txt, one line, and that line packed
-      # four ways.  They were written on macOS, and the same commands write the
-      # same bytes again (Python 3's tarfile, Apple gzip 487, bzip2 1.0.8, xz
-      # 5.8.4):
-      #   printf 'stage0-pe32 builds mescc-tools-extra\n' > hello.txt
-      #   python3 -c 'import io, tarfile; d = open("hello.txt", "rb").read(); t = tarfile.open("hello.tar", "w", format=tarfile.USTAR_FORMAT); i = tarfile.TarInfo("files"); i.type = tarfile.DIRTYPE; i.mode = 0o755; t.addfile(i); i = tarfile.TarInfo("files/hello.txt"); i.size = len(d); i.mode = 0o644; t.addfile(i, io.BytesIO(d)); t.close()'
-      #   gzip -9n < hello.txt > hello.txt.gz
-      #   bzip2 -9 < hello.txt > hello.txt.bz2
-      #   xz -9 --check=crc64 < hello.txt > hello.txt.xz
-      # Each result is checked against a fixture, hello.txt's known SHA-256 or
-      # bytes the runner's own printf and cat write, never against another
-      # program under test.  rm, mkdir -p and untar exit 0 even when they
-      # fail, so their results are checked on disk.  chmod's exit status says
-      # only whether the file is there, since it ignores what chmod returns;
-      # what it does to a file is checked by the marks build below.  wrap
-      # bind-mounts /dev and /proc into the working directory to chroot
-      # there, so it stops at its first mount, which M2libc's Windows mount
-      # refuses.
-      - name: mescc-tools-extra runs
-        shell: bash
-        run: |
-          set -euo pipefail
-          declare -A tool
-          while read -r name path; do tool[$name]=$path; done < "$RUNNER_TEMP/extra.txt"
-          run() { local name=$1; shift; "${tool[$name]}" "$@"; }
-          status=0
-          pass() { echo "ok    $1"; }
-          fail() { echo "::error::$1"; status=1; }
-          expect_exit() {
-            local want=$1 code=0
-            shift
-            run "$@" || code=$?
-            if [ "$code" = "$want" ]; then pass "$* exits $code"; else fail "$* exits $code, not $want"; fi
-          }
-          # cmp names the first byte that differs; the dumps show both files'
-          # sizes and leading bytes, so a failure shows its cause.
-          same() {
-            if cmp "$1" "$2"; then
-              pass "$3"
-            else
-              fail "$3: $2 is not $1"
-              for file in "$1" "$2"; do
-                echo "$file, $(wc -c < "$file") bytes:"
-                od -A d -t x1 "$file" | head -n 8
-              done
-            fi
-          }
-
-          work="$(cygpath -u "$RUNNER_TEMP")/mescc-tools-extra"
-          mkdir "$work"
-          cp test/data/mescc-tools-extra/* "$work"
-          cd "$work" || exit 1
-          hello=1aa502522f8046e4c671fcff6da0e9bb3bbac2526fd653d93a71f98dd389b6ab
-
-          code=0
-          got=$(run sha256sum hello.txt) || code=$?
-          if [ "$code" = 0 ] && [ "$got" = "$hello  hello.txt" ]; then pass "sha256sum: $got"; else fail "sha256sum exited $code and printed: $got"; fi
-          printf '%s  hello.txt\n' "$hello" > hello.sha256
-          expect_exit 0 sha256sum -c hello.sha256
-          printf '%064d  hello.txt\n' 0 > wrong.sha256
-          expect_exit 1 sha256sum -c wrong.sha256
-
-          expect_exit 0 match same same
-          expect_exit 1 match same other
-
-          expect_exit 0 mkdir -p made/a/b
-          if [ -d made/a/b ]; then pass "mkdir -p made/a/b made it"; else fail "mkdir -p made/a/b made nothing"; fi
-
-          expect_exit 0 cp hello.txt copy.txt
-          same hello.txt copy.txt "cp copies the bytes"
-          expect_exit 0 catm twice.txt hello.txt hello.txt
-          cat hello.txt hello.txt > twice-want.txt
-          same twice-want.txt twice.txt "catm joins the bytes"
-          expect_exit 0 replace --file hello.txt --match-on builds --replace-with built --output replaced.txt
-          printf 'stage0-pe32 built mescc-tools-extra\n' > replaced-want.txt
-          same replaced-want.txt replaced.txt "replace replaces"
-
-          expect_exit 0 chmod 755 copy.txt
-          expect_exit 1 chmod 755 missing.txt
-          expect_exit 0 rm copy.txt
-          if [ ! -e copy.txt ]; then pass "rm removed copy.txt"; else fail "rm left copy.txt"; fi
-
-          expect_exit 0 untar --file hello.tar
-          same hello.txt files/hello.txt "untar extracts files/hello.txt"
-          expect_exit 0 ungz --file hello.txt.gz --output from-gz.txt
-          same hello.txt from-gz.txt "ungz decompresses"
-          expect_exit 0 unbz2 --file hello.txt.bz2 --output from-bz2.txt
-          same hello.txt from-bz2.txt "unbz2 decompresses"
-          expect_exit 0 unxz --file hello.txt.xz --output from-xz.txt
-          same hello.txt from-xz.txt "unxz decompresses"
-
-          mkdir wrapped
-          cd wrapped || exit 1
-          code=0
-          said=$(run wrap "${tool[match]}" same same 2>&1) || code=$?
-          if [ "$code" = 1 ] && [ "$said" = "Failed to mount directory dev/null" ]; then
-            pass "wrap stops at its first mount"
-          else
-            fail "wrap exited $code and said: $said"
-          fi
-          exit "$status"
-
-      # kaem-unwrapped laying out kaem, mescc-tools and mescc-tools-extra as
-      # bin directories with mescc-tools-extra's mkdir, cp and chmod.  Each
-      # path is kept as Windows spells it too, for PowerShell.
-      - name: Build the bin directories
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attr in kaem mescc-tools mescc-tools-extra; do
-            out=$("$RUNNER_TEMP/bin/nova-nix.exe" build pkgs/windows/default.nix -A "stage0-pe32.$attr" | tail -n 1)
-            echo "$attr $(cygpath -u "$out")" >> "$RUNNER_TEMP/bins.txt"
-            echo "$attr $out" >> "$RUNNER_TEMP/bins-windows.txt"
-          done
-          cat "$RUNNER_TEMP/bins.txt"
-
-      # Each file of each bin directory is the program it was copied from,
-      # byte for byte.
-      - name: Each bin directory holds its programs
-        shell: bash
-        run: |
-          set -euo pipefail
-          declare -A store
-          while read -r attr path; do store[$attr]=$path; done < "$RUNNER_TEMP/links.txt"
-          while read -r name path; do store[mescc-tools-extra.$name]=$path; done < "$RUNNER_TEMP/extra.txt"
-          while read -r attr path; do store[$attr]=$path; done < "$RUNNER_TEMP/bins.txt"
-          status=0
-          holds() {
-            if cmp "${store[$1]}/bin/$2" "${store[$3]}"; then
-              echo "ok    $1/bin/$2 is $3"
-            else
-              echo "::error::$1/bin/$2 is not $3"
-              status=1
-            fi
-          }
-          holds kaem kaem.exe kaem-unwrapped
-          holds mescc-tools M2-Planet.exe M2
-          holds mescc-tools M1.exe M1
-          holds mescc-tools hex2.exe hex2-new
-          for name in sha256sum match mkdir untar ungz unbz2 unxz catm cp chmod rm replace wrap; do
-            holds mescc-tools-extra "$name.exe" "mescc-tools-extra.$name"
-          done
-          exit "$status"
-
-      # chmod 555 marks each program executable as the nova.exec stream
-      # beside it, which nova-nix reads as the bit.  PowerShell reads streams
-      # through Win32, and the step above has already found every program.
-      - name: Each bin directory marks its programs executable
-        shell: pwsh
-        run: |
-          $failed = 0
-          foreach ($line in Get-Content -LiteralPath "$env:RUNNER_TEMP/bins-windows.txt") {
-            $attr, $path = $line -split ' ', 2
-            foreach ($file in Get-ChildItem -LiteralPath (Join-Path $path 'bin') -File) {
-              if (Get-Item -LiteralPath $file.FullName -Stream nova.exec -ErrorAction SilentlyContinue) {
-                "ok    $attr/bin/$($file.Name) is marked executable"
-              } else {
-                "::error::$attr/bin/$($file.Name) is not marked executable"
-                $failed++
-              }
-            }
-          }
-          if ($failed) { exit 1 }
-
-      # test/data/run-command.nix's marks is fixed-output to the NAR hash its
-      # tree has on POSIX, with bin/hello executable and hello.txt not, so it
-      # builds only if what chmod 555 marked registers as executable and what
-      # chmod 755 and then 644 left registers as not.
-      - name: A file the build marks is executable in its NAR
-        shell: bash
-        run: |
-          set -euo pipefail
-          "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/run-command.nix -A marks
-
-      # test/data/run-command.nix: hello, written by writeText, and copies, a
-      # runCommand script that calls mkdir, cp and catm by bare name on
-      # hello's store path.  Each output is checked against bytes the
-      # runner's own printf and cat write.
-      - name: runCommand runs a kaem script
-        shell: bash
-        run: |
-          set -euo pipefail
-          build() { "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/run-command.nix -A "$1" | tail -n 1; }
-          hello=$(cygpath -u "$(build hello)")
-          copies=$(cygpath -u "$(build copies)")
-          work="$(cygpath -u "$RUNNER_TEMP")/run-command"
-          mkdir "$work"
-          printf 'stage0-pe32 runs a kaem script\n' > "$work/hello.txt"
-          cat "$work/hello.txt" "$work/hello.txt" > "$work/twice.txt"
-          status=0
-          same() {
-            if cmp "$1" "$2"; then
-              echo "ok    $3"
-            else
-              echo "::error::$3: $2 is not $1"
-              status=1
-            fi
-          }
-          same "$work/hello.txt" "$hello" "writeText writes the text"
-          same "$work/hello.txt" "$copies/a/b/hello.txt" "mkdir -p and cp copy it into a/b"
-          same "$work/twice.txt" "$copies/twice.txt" "catm joins it twice"
-          exit "$status"
-
-      # kaem runs the script strict, so cp's failure stops it before the mkdir
-      # that would make the output, and the build fails with kaem's reason.
-      # --verbose echoes each command kaem runs, so the mkdir is never echoed.
-      - name: A failing command fails runCommand
-        shell: bash
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/fails.log"
-          code=0
-          "$RUNNER_TEMP/bin/nova-nix.exe" build test/data/run-command.nix -A fails > /dev/null 2> "$log" || code=$?
-          cat "$log"
-          status=0
-          fail() { echo "::error::$1"; status=1; }
-          [ "$code" != 0 ] || fail "fails built"
-          grep -Fqx 'Error opening source file missing.txt' "$log" || fail "cp did not report missing.txt"
-          grep -Fqx 'Subprocess error 1' "$log" || fail "kaem did not report cp's exit status"
-          grep -Fqx 'ABORTING HARD' "$log" || fail "kaem did not abort"
-          if grep -Fq ' +> mkdir' "$log"; then fail "kaem ran the mkdir after cp failed"; fi
-          exit "$status"
-
-  # ---------------------------------------------------------------------------
-  # Rust (Windows): pkgs/windows' rustPlatform, upstream's Rust 1.100.1 for
-  # x86_64-pc-windows-gnu linked by the ladder's native GCC, builds a
-  # workspace of two crates, test/data/rust-checks, with the crates.io crate
-  # its program depends on, on x64 and ARM64 Windows.  The program prints a
-  # line for each thing the build and the link have to get right: a build
-  # script and a procedural macro, which run during the build, a crate
-  # fetched at the checksum its Cargo.lock records, an import library rustc
-  # makes with dlltool, a panic caught by the unwinder libgcc_eh.a supplies,
-  # a hash map seeded through bcryptprimitives.dll, and a thread.  The lines
-  # are compared with test/data/rust-checks-answer.txt, and the program is
-  # held to naming neither the store directory nor its build directory.
-  #
-  # The native toolchain comes from the public cache, as E2E (Windows)'s does,
-  # and the Rust toolchain, the checks and everything built with them are
-  # built here.  Both legs run the one x64 nova-nix that Stage0
-  # (nova-nix) builds, which ARM64 Windows runs through its x64 emulator, as
-  # it does x64 rustc.
-  # ---------------------------------------------------------------------------
-
-  rust-windows:
-    name: Rust (${{ matrix.name }})
+  e2e-windows:
+    name: E2E (Windows)
     needs: [stage0-nova-nix]
-    # Skipped on a push by the merge queue, on a draft (the comment above
-    # ASCII source) and unless Stage0 (nova-nix) succeeded, as on a light
-    # pull request.  Stage0 (Windows) states the same, for the same reason:
-    # the Tier job heads the chain and is skipped on every event but a pull
-    # request, which skips every job after it unless the job states a status
-    # function and the result it needs.
+    # Skipped as Stage0 (Windows) is.
     if: ${{ !cancelled() && needs.stage0-nova-nix.result == 'success' && !(github.event_name == 'push' && github.actor == 'github-merge-queue[bot]') && !github.event.pull_request.draft }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            name: Windows
-          - os: windows-11-arm
-            name: Windows ARM64
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      # As Stage0 (Windows) takes its tree, its executable and the package
+      # set.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github
 
-      # What buildRustPackage's refusal of a cargo configuration file above
-      # the build directory is shown to do, on Windows paths among them.
-      - name: A cargo configuration file above a build's directory is refused
-        shell: bash
-        run: bash pkgs/windows/rust/ancestor-cargo-config-cases.sh
-
-      # Into the temp root, so the executable is $RUNNER_TEMP/bin/nova-nix.exe
-      # with share/ beside bin/.
       - name: Download nova-nix
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stage0-nova-nix
           path: ${{ runner.temp }}
 
-      # Every source pkgs/windows fetches, Rust's among them, from the public
-      # cache where it holds it.  The checks' crate belongs to no package, so
-      # sources.nix does not list it: the build below takes it from the public
-      # cache, named in the next step, or fetches it from static.crates.io.
-      - name: Take the sources from the public cache
+      - name: Fetch the locked package set
         shell: bash
-        run: bash .github/cache/realise-sources.sh "$RUNNER_TEMP/bin/nova-nix.exe" pkgs/windows/sources.nix
+        run: bash .github/nova-pkgs/fetch.sh "$RUNNER_TEMP/bin/nova-nix.exe" 'C:\nix\store' "$RUNNER_TEMP/nova-pkgs"
 
-      # The native toolchain and the stdenv's wrappers, as E2E (Windows)
-      # takes them: the seed ladder's runs on main publish the toolchain,
-      # and a change to a rung under it leaves the ladder to build it, which
-      # leaves nothing here to build on.
-      - name: Name the public cache as a substituter
+      - name: Run the package set's Hello check
         shell: bash
-        run: bash .github/cache/name-substituters.sh "$CACHE_URL" "$CACHE_PUBLIC_KEY"
-      - name: Take the native toolchain from the public cache
-        id: toolchain
-        shell: bash
-        run: bash .github/cache/substitute-rungs.sh "$RUNNER_TEMP/bin/nova-nix.exe" native-x86_64 defer
-      - name: Take the stdenv's wrappers from the public cache, or build them
-        if: steps.toolchain.outputs.held == 'true'
-        shell: bash
-        run: bash .github/cache/substitute-rungs.sh "$RUNNER_TEMP/bin/nova-nix.exe" stdenv build
-
-      # A change under the native toolchain leaves this job nothing to
-      # build with, since the cache lacks the toolchain it alters.  The
-      # ladder's Stdenv stage builds the checks with the toolchain it builds
-      # (ladder.yml), so that case is covered there; the job says so, and
-      # passes.
-      - name: Say that no Rust program was built
-        if: steps.toolchain.outputs.held != 'true'
-        shell: bash
-        run: echo "::warning::the native toolchain is not in the public cache, so this job built no Rust program; the ladder's Stdenv stage builds the checks with the toolchain it builds"
-
-      # build prints the out path as its last stdout line.  The toolchain,
-      # winpthreads and the checks forbid substitutes (test/data/rust.nix),
-      # so each is built here whatever the cache holds.
-      - name: Build the test workspace with rustc and cargo
-        if: steps.toolchain.outputs.held == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/checks-build.log"
-          start=$SECONDS
-          if ! out=$("$RUNNER_TEMP/bin/nova-nix.exe" build test/data/rust.nix -A checks 2> "$log" | tail -n 1); then
-            cat "$log"
-            echo "::error::checks did not build"
-            exit 1
-          fi
-          cat "$log"
-          echo "== checks built in $((SECONDS - start)) s"
-          echo "out path: $out"
-          echo "CHECKS_OUT=$(cygpath -u "$out")" >> "$GITHUB_ENV"
-
-      # The program's lines end as Rust's println! writes them, with a line
-      # feed alone.
-      - name: The test workspace's program prints what the answer says
-        if: steps.toolchain.outputs.held == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          expected=test/data/rust-checks-answer.txt
-          got="$RUNNER_TEMP/checks-output.txt"
-          if ! "$CHECKS_OUT/bin/checks.exe" > "$got"; then
-            echo "::error::checks.exe failed"
-            exit 1
-          fi
-          if cmp "$expected" "$got"; then
-            echo "ok    checks.exe printed the lines of $expected"
-          else
-            echo "::error::checks.exe's lines differ from $expected:"
-            diff "$expected" "$got"
-            exit 1
-          fi
-
-      # The program, with the standard library and the C libraries it links
-      # from the stdenv's builds, names neither the store directory nor its
-      # build directory (.github/bootstrap/no-build-path.sh says why).
-      - name: The test workspace's program names no store or build directory
-        if: steps.toolchain.outputs.held == 'true'
-        shell: bash
-        run: bash .github/bootstrap/no-build-path.sh checks "$CHECKS_OUT" bin/checks.exe
+        run: bash "$RUNNER_TEMP/nova-pkgs/tests/hello-windows.sh" "$RUNNER_TEMP/bin/nova-nix.exe"
 
   # ---------------------------------------------------------------------------
   # End-to-end (Linux): the full binary-cache loop against a real
@@ -2159,9 +1678,8 @@ jobs:
   # light pull request may have skipped the jobs the Tier job gates.  It
   # runs whatever the jobs did, a cancelled run's included, so that a
   # cancelled job fails it where this job, skipped, would count as passed.
-  # The sandboxed builds, the Rust jobs and the merge queue's verdict are no
-  # need of it: none is required.  test/Test/Pkgs.hs checks that every other
-  # job is.
+  # The sandboxed builds and the merge queue's verdict are no need of it:
+  # none is required.  test/Test/Pkgs.hs checks that every other job is.
   ci-passed:
     name: CI passed
     needs: [ascii, actionlint, changelog, tier, hlint, ormolu, c99-lint, cabal-check, sdist, sanitizers, build, e2e-windows, stage0-nova-nix, stage0-windows, e2e-loop]

@@ -1,14 +1,14 @@
 name: Caches
 
-# The Actions caches CI, Parity, Seed ladder and Public cache restore,
-# saved from main alone: each OS's Cabal store, the sdist build's store,
-# the macOS GHC installation, the formatter binary and the nixpkgs trees
-# Parity reads.  A cache saved by a pull request's run or a merge group's
-# run is scoped to that ref, so no other run restores it, and it counts
-# against the repository's 10 GB, where GitHub evicts the entries accessed
-# longest ago to make room, main's among them.  This workflow is what
-# saves these caches, each where main lacks it, and those workflows' jobs
-# restore them, so that a run on any ref finds main's.
+# The Actions caches CI and Parity restore, saved from main alone: each
+# OS's Cabal store, the sdist build's store, the macOS GHC installation, the
+# formatter binary and the nixpkgs trees Parity reads.  A cache saved by a
+# pull request's run or a merge group's run is scoped to that ref, so no
+# other run restores it, and it counts against the repository's 10 GB, where
+# GitHub evicts the entries accessed longest ago to make room, main's among
+# them.  This workflow is what saves these caches, each where main lacks
+# it, and those workflows' jobs restore them, so that a run on any ref finds
+# main's.
 #
 # Two workflows keep caches apart from these.  Scoreboard restores the
 # nixpkgs trees under the keys this workflow saves them with, and saves
@@ -59,10 +59,9 @@ concurrency:
 # save caches scoped to that branch, which no other run restores.
 jobs:
   # The store every job on an OS restores, holding the packages nova-nix,
-  # its tests and its benchmark build with, and on Linux and Windows those
+  # its tests and its benchmark build with, and on Linux those
   # nova-cache-server builds with too: E2E (substitute loop) installs the
-  # server on Linux and Ladder (nova-nix and handoff server) on Windows,
-  # each in this project, so cabal resolves it under cabal.project's
+  # server in this project, so cabal resolves it under cabal.project's
   # index-state.  On macOS, the GHC installation Build (macos-latest) and
   # Sandboxed build (macos-latest) restore as well.
   cabal-store:
@@ -71,13 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            server: true
-          - os: macos-latest
-            server: false
-          - os: windows-latest
-            server: true
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -151,7 +144,7 @@ jobs:
         run: cabal build --enable-tests --only-dependencies
 
       - name: Build nova-cache-server
-        if: steps.lookup.outputs.cache-hit != 'true' && matrix.server
+        if: steps.lookup.outputs.cache-hit != 'true' && runner.os == 'Linux'
         shell: bash
         run: cabal install nova-cache -f server --install-method=copy --installdir="$RUNNER_TEMP/server" --overwrite-policy=always
 
