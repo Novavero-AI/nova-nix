@@ -65,7 +65,16 @@ genTree depth =
     leaf = TreeFile <$> QC.arbitrary <*> (BC.pack <$> QC.listOf (QC.elements ['a' .. 'z']))
 
 genEntries :: Int -> QC.Gen (Map.Map ByteString (Tree ByteString))
-genEntries depth = Map.fromList <$> QC.listOf ((,) <$> genName <*> genTree depth)
+genEntries depth = do
+  count <- QC.choose (0, directoryWidth)
+  Map.fromList <$> QC.vectorOf count ((,) <$> genName <*> genTree depth)
+
+-- | The most entries a generated directory holds.  Each level of nesting
+-- multiplies a tree's size by its directories' width, so a width that grew
+-- with QuickCheck's size would make a tree of a few levels hundreds of
+-- thousands of nodes.
+directoryWidth :: Int
+directoryWidth = 8
 
 genName :: QC.Gen ByteString
 genName = BC.pack <$> QC.listOf1 (QC.elements ['a' .. 'z'])
