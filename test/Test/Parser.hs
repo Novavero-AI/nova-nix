@@ -4,6 +4,7 @@
 module Test.Parser
   ( testExprTypes,
     testLexer,
+    testPathTokens,
     testLineEndings,
     testParserExprs,
     testParserErrors,
@@ -22,6 +23,7 @@ import Control.Exception (bracket_, evaluate)
 import Control.Monad (when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.List (find, unfoldr)
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -504,6 +506,111 @@ genLineEndingSource = concat <$> QC.listOf (QC.oneof (map sequence fragments))
         [bytes "''s", ending, bytes "s'' "],
         [bytes "''s''\\", ending, bytes "'' "]
       ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: Path tokens
+-- ---------------------------------------------------------------------------
+
+-- | The text of a path with an interpolation is the tokens upstream's
+-- lexer cuts it into (the PATH, PATH_SEG and PATH_CHAR patterns of
+-- lexer.l, of which its INPATH rule takes the longest match): the head
+-- piece is the first, and each one after it is a part of its own, which
+-- is what upstream's grammar reads.  A path that ends in a slash is
+-- refused where upstream's INPATH_SLASH state refuses it.  Every
+-- expectation is what nix-instantiate 2.36.0 gives.  The rows marked
+-- coverage hold however the text is cut.
+testPathTokens :: IO [Bool]
+testPathTokens = do
+  putStrLn "parser/path-tokens"
+  let quickCheckPasses property = do
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+  sequence
+    [ cut "a slash after the head's own is a token" "./a//${b}" [start "./a/", text "/", interpolated "b"],
+      cut "text is cut at a slash that no name follows" "./a/${b}//c" [start "./a/", interpolated "b", text "/", text "/c"],
+      cut "two slashes between interpolations are two tokens" "./${a}//${b}" [start "./", interpolated "a", text "/", text "/", interpolated "b"],
+      cut "a name and its slash are a token where a slash follows" "./${a}b//c" [start "./", interpolated "a", text "b/", text "/c"],
+      cut "a home path's head is cut as any other" "~/a//${b}" [start "~/a/", text "/", interpolated "b"],
+      -- Coverage.
+      cut "a head takes the slash after its last name" "./a/${b}" [start "./a/", interpolated "b"],
+      cut "a head of one name and its slash" "./${b}" [start "./", interpolated "b"],
+      cut "a head that ends in a name" "./a${b}" [start "./a", interpolated "b"],
+      cut "names joined by slashes are one token" "./${a}/b/c/d${b}" [start "./", interpolated "a", text "/b/c/d", interpolated "b"],
+      cut "a token takes the slash after its last name" "./${a}b/c/${b}" [start "./", interpolated "a", text "b/c/", interpolated "b"],
+      cut "a name alone is a token" "./${a}bc" [start "./", interpolated "a", text "bc"],
+      cut "a home path's head is its tilde and slash" "~/${a}" [start "~/", interpolated "a"],
+      cut "an absolute path's head is its slash" "/${a}" [start "/", interpolated "a"],
+      cut "an absolute path's head is cut as any other" "/a/b${c}/d" [start "/a/b", interpolated "c", text "/d"],
+      runTestM "the text between two interpolations is cut where upstream's patterns cut it" $
+        quickCheckPasses $
+          QC.forAll genPathText $ \run ->
+            pathTokens ("/a${x}" <> run <> "${x}")
+              QC.=== Right (concat [start "/a", interpolated "x", concatMap text (upstreamPathTokens run), interpolated "x", [TokPathEnd]]),
+      -- The text opens with a path of upstream's (@.\/a@), so the head
+      -- is the longest match there too.
+      runTestM "the text before the first interpolation is cut where upstream's patterns cut it" $
+        quickCheckPasses $
+          QC.forAll genPathText $ \run ->
+            let (headPiece, rest) = splitAt 1 (upstreamPathTokens ("./a" <> run))
+             in pathTokens ("./a" <> run <> "${x}")
+                  QC.=== Right (concat [concatMap start headPiece, concatMap text rest, interpolated "x", [TokPathEnd]]),
+      -- The tree holds a part for each token.
+      runTest "a home path's tree holds each token after an interpolation" $
+        assertParseIn ["b"] "tree" "~/a/${b}//c" (EPathStr "~/a/" [StrInterp (EVar "b"), StrLit "/", StrLit "/c"]),
+      runTest "a relative path's tree holds the token before its interpolation" $
+        assertParseIn ["b"] "tree" "./a//${b}" (EPathStr (T.pack (testBaseDir </> "./a/")) [StrLit "/", StrInterp (EVar "b")]),
+      runTest "the tree holds each of several tokens after an interpolation" $
+        assertParseIn ["b"] "tree" "/a/${b}///c" (EPathStr "/a/" [StrInterp (EVar "b"), StrLit "/", StrLit "/", StrLit "/c"]),
+      -- Coverage.
+      runTest "an absolute path's tree holds names joined by slashes as one part" $
+        assertParseIn ["b"] "tree" "/a/${b}/c/d" (EPathStr "/a/" [StrInterp (EVar "b"), StrLit "/c/d"]),
+      -- The error is at the character that ends the path, and at the
+      -- path's last token where the input ends with the path.
+      trailingSlash "a plain path a space ends" "./a/b/ " 7,
+      trailingSlash "a plain path of two tokens the input ends with" "./a//" 5,
+      trailingSlash "a plain path of two tokens a space ends" "./a// " 6,
+      trailingSlash "a home path a space ends" "~/a/ x" 5,
+      trailingSlash "text after an interpolation a space ends" "./a/${\"b\"}/c/ " 14,
+      trailingSlash "text after an interpolation a bracket ends" "[ ./a/${\"b\"}/c/]" 16,
+      trailingSlash "two tokens after an interpolation the input ends with" "./a/${\"b\"}///" 13,
+      trailingSlash "two tokens after an interpolation a space ends" "./a/${\"b\"}/c// " 15,
+      trailingSlash "a slash alone after an interpolation" "./${\"b\"}/ " 10,
+      -- Coverage: the last token is the whole text after the path's
+      -- start or its last interpolation.
+      trailingSlash "a plain path the input ends with" "./a/b/" 1,
+      trailingSlash "text after an interpolation the input ends with" "./a/${\"b\"}/c/" 11
+    ]
+  where
+    pathTokens source = either (Left . peMessage) (Right . tokenTypes) (tokenize "<test>" (TE.encodeUtf8 source))
+    cut label source expected =
+      runTest label (assertEqual "tokens" (Right (concat expected <> [TokPathEnd])) (pathTokens source))
+    start piece = [TokPathInterpStart piece]
+    text piece = [TokPathLit piece]
+    interpolated name = [TokInterpOpen, TokIdent name, TokInterpClose]
+    errorAt err = (peLine err, peCol err, peMessage err)
+    trailingSlash label source column =
+      runTest (label <> " is refused for its slash") $
+        assertEqual "error" (Right (1, column, "path has a trailing slash")) (errorAt <$> syntaxErrorOf source)
+
+-- | Text of the characters a path is written in, slashes among them
+-- often enough to stand side by side.
+genPathText :: QC.Gen Text
+genPathText = T.pack <$> QC.listOf (QC.frequency [(3, pure '/'), (4, QC.elements "ab.-+_1")])
+
+-- | The tokens upstream's lexer cuts a path's text into, read off its
+-- patterns as they are written (lexer.l): at each place the longest
+-- start of the text that is a PATH (@{PATH_CHAR}*(\\\/{PATH_CHAR}+)+\\\/?@),
+-- a PATH_SEG (@{PATH_CHAR}*\\\/@) or a run of PATH_CHAR.
+upstreamPathTokens :: Text -> [Text]
+upstreamPathTokens = unfoldr $ \rest ->
+  (\token -> (token, T.drop (T.length token) rest)) <$> find matches (reverse (drop 1 (T.inits rest)))
+  where
+    matches candidate = isPath candidate || isSegment candidate || isName candidate
+    isName candidate = not (T.null candidate) && T.all (/= '/') candidate
+    isSegment candidate = maybe False (T.all (/= '/')) (T.stripSuffix "/" candidate)
+    isPath candidate = case T.splitOn "/" (fromMaybe candidate (T.stripSuffix "/" candidate)) of
+      _ : names@(_ : _) -> all isName names
+      _ -> False
 
 -- ---------------------------------------------------------------------------
 -- Tests: Parser expressions
