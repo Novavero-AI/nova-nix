@@ -1,1 +1,0 @@
-- **Library API:** `Nix.Eval.CThunk.cthunkNewBlackhole` allocates a cell that is BLACKHOLE with nothing to run, for a value that holds its own cell, as the builtins set holds itself: a setter fills it once the value exists, a force before then reports infinite recursion, and `cthunkMarkPending` refuses it.

@@ -1,1 +1,0 @@
-- **`outputHashMode = "text"` is refused with the reason Nix 2.33.0 and later add: `experimental Nix feature 'dynamic-derivations' is disabled (text-hashed derivation '<name>', outputHashMode = "text"); ...`.** It gave the feature alone, as Nix 2.24.9 does.

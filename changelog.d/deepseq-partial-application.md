@@ -1,1 +1,0 @@
-- **`builtins.deepSeq` applied to one argument forces nothing until it has its second.** `builtins.seq (builtins.deepSeq (throw "x")) 1` is `1`, as upstream's; it failed with `x`.

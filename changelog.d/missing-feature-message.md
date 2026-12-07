@@ -1,1 +1,0 @@
-- **Library API:** `Nix.ExperimentalFeature.missingFeatureMessage` takes the feature's name and the reason upstream gives for needing it, if any, where it took an `ExperimentalFeature` alone, so the evaluator and the daemon protocol word every refusal of an experimental feature that is off through it. The words are unchanged.

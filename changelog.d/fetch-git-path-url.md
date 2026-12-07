@@ -1,1 +1,0 @@
-- **`builtins.fetchGit` takes a path as its URL, so `builtins.fetchGit ./repo` fetches the repository at that path, as upstream does.** It took only a string or a set and refused a path, which upstream coerces to its string without copying it.

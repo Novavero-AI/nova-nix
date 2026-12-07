@@ -1,1 +1,0 @@
-- **`builtins.convertHash` refuses a missing `hash` or `toHashFormat` with upstream's message, `attribute 'hash' missing`, under its line `while locating the attribute 'hash'`.** It said `builtins.convertHash: missing required attribute 'hash'`.

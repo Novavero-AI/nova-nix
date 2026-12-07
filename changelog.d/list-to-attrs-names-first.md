@@ -1,1 +1,0 @@
-- **`builtins.listToAttrs` reads every element's name before any element's `value`, as Nix 2.30.0 and later do, so `builtins.listToAttrs [ { name = "a"; } { name = throw "x"; value = 1; } ]` fails with `x`.** It read each element's name and value in turn, as Nix 2.24.9 does, and failed with `attribute 'value' missing`.

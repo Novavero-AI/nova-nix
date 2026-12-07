@@ -1,1 +1,0 @@
-- **`builtins.path` names itself `'builtins.path'` when it refuses an argument it does not take or a missing `path`, as Nix 2.36.0 does.** It named `'addPath'` in the first, as Nix 2.24.9 does, and left `builtins.path` unquoted in the second.

@@ -1,1 +1,0 @@
-- **A dynamic key at the top of a `let` is refused at the `let`, once the body has parsed, as upstream refuses it, so a syntax error in the body is the error reported.** It was refused at the token after the binding, before the body was read, so the error named another column, and a body that does not parse went unreported.
