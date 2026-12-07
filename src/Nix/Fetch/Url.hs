@@ -1,4 +1,5 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | URLs as upstream's fetchers read and write them: parsed into a
 -- scheme, an authority, a path of decoded segments, a query and a
@@ -6,8 +7,11 @@
 -- (url.cc at 2.36.0).
 --
 -- Upstream parses with Boost.URL's grammar for a URI reference (RFC
--- 3986), so a string with a character the grammar has no place for is not
--- a URL, and a flake reference falls back to being a path.  Its lenient
+-- 3986, which Boost widens: a fragment takes a @#@ and a query brackets),
+-- so a string the grammar does not read to its end is not a URL, and a
+-- flake reference falls back to being a path.  The grammar here is
+-- Boost's rule for rule (@uriReference@), since which rule fails and
+-- which stops short is the reason a refusal gives.  Upstream's lenient
 -- mode, the one flake references use, first percent-encodes the spaces
 -- and double quotes in a query and the spaces, double quotes and carets
 -- in a fragment, which older releases let through unencoded.
@@ -65,14 +69,16 @@ module Nix.Fetch.Url
   )
 where
 
-import Control.Monad (forM, guard, unless, when)
+import Control.Applicative (Alternative (..), optional)
+import Control.Monad (forM, guard, mfilter, unless, void, when)
 import Control.Monad.Except (ExceptT, catchError, runExceptT, throwError)
+import Control.Monad.State.Strict (StateT (..), get, gets, modify, state)
 import Control.Monad.Writer.Strict (Writer, runWriter, tell)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
+import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, toLower)
 import Data.List (intercalate)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -176,12 +182,12 @@ isZipName name = ".zip" `BS.isSuffixOf` BC.map toLower name
 -- A file URL whose authority names a host is refused, and one with no
 -- path has the path @\/@.
 parseUrl :: Leniency -> ByteString -> Checked ParsedUrl
-parseUrl leniency url = case splitReference buffer of
-  Nothing -> refuse (quoted url <> " is not a valid URL: " <> grammarRefusal)
-  Just reference -> case refScheme reference of
+parseUrl leniency url = case uriReference buffer of
+  Left reason -> refuse (quoted url <> " is not a valid URL: " <> reason)
+  Right reference -> case refScheme reference of
     Nothing -> refuse (quoted buffer <> " doesn't have a scheme")
     Just scheme -> do
-      authority <- traverse parseAuthority (refAuthority reference)
+      authority <- traverse readAuthority (refAuthority reference)
       let transportIsFile = utTransport (parseUrlScheme scheme) == fileScheme
       case authority of
         Just parsed
@@ -202,10 +208,27 @@ parseUrl leniency url = case splitReference buffer of
       Lenient -> lenientFixup url
       Strict -> url
 
--- | How upstream words a URL its grammar refuses: Boost.URL's own reason,
--- which for a character the grammar has no place for is input left over.
-grammarRefusal :: Text
-grammarRefusal = "leftover"
+-- | An authority as upstream's @Authority::parse@ reads the one a URL
+-- holds: its parts decoded, a user and a password when the user
+-- information holds them, and a port only when it is a number from 1 to
+-- 65535.
+readAuthority :: AuthorityParts -> Checked Authority
+readAuthority parts = do
+  host <- percentDecode (apHost parts)
+  (user, password) <- case apUserInfo parts of
+    Nothing -> pure (Nothing, Nothing)
+    Just (name, secret) -> (,) . Just <$> percentDecode name <*> traverse percentDecode secret
+  port <- case apPort parts of
+    Nothing -> pure Nothing
+    Just digits
+      | BS.null digits -> pure Nothing
+      | Just number <- portNumber digits -> pure (Just number)
+      | otherwise -> refuse ("port " <> quoted digits <> " is invalid")
+  pure (Authority (apHostType parts) host user password port)
+  where
+    portNumber digits = case BC.readInteger digits of
+      Just (n, _) | n >= 1, n <= toInteger (maxBound :: Word16) -> Just (fromInteger n)
+      _ -> Nothing
 
 -- | Upstream's lenient fixup: the query's spaces and double quotes, and
 -- the fragment's spaces, double quotes and carets, percent-encoded.  The
@@ -334,25 +357,24 @@ charByte = fromIntegral . fromEnum
 -- | Decode every @%XX@, refusing a @%@ not followed by two hex digits as
 -- upstream's @percentDecode@ does.
 percentDecode :: ByteString -> Checked ByteString
-percentDecode encoded = maybe (refuse ("invalid URI parameter " <> quoted encoded <> ": " <> pctRefusal)) pure (decodeEncoded encoded)
+percentDecode encoded = either (\reason -> refuse ("invalid URI parameter " <> quoted encoded <> ": " <> reason)) pure (decodeEncoded encoded)
 
--- | How Boost.URL words a @%@ without two hex digits.
-pctRefusal :: Text
-pctRefusal = "bad hexdig"
-
--- | Decode every @%XX@, or 'Nothing' for a @%@ without two hex digits.
-decodeEncoded :: ByteString -> Maybe ByteString
+-- | Decode every @%XX@, or give Boost.URL's reason for a @%@ without two
+-- hex digits (@make_pct_string_view@): a bad hex digit where two
+-- characters follow the @%@, and an incomplete encoding where the
+-- string ends first.
+decodeEncoded :: ByteString -> Either Text ByteString
 decodeEncoded = fmap BS.pack . go . BS.unpack
   where
     go bytes = case bytes of
-      [] -> Just []
       percent : hi : lo : rest
-        | percent == percentByte,
-          Just high <- hexValue hi,
-          Just low <- hexValue lo ->
-            ((high * 16 + low) :) <$> go rest
-      percent : _ | percent == percentByte -> Nothing
-      byte : rest -> (byte :) <$> go rest
+        | percent == percentByte -> case (hexValue hi, hexValue lo) of
+            (Just high, Just low) -> ((high * 16 + low) :) <$> go rest
+            _ -> Left "bad hexdig in pct-encoding"
+      byte : rest@(_ : _ : _) -> (byte :) <$> go rest
+      short
+        | percentByte `elem` short -> Left "incomplete pct-encoding"
+        | otherwise -> Right short
     percentByte = charByte '%'
 
 -- | A hex digit's value.
@@ -372,7 +394,7 @@ hexValue byte
 -- grammar refuses is refused.
 decodeQuery :: Leniency -> ByteString -> Checked (Map ByteString ByteString)
 decodeQuery leniency query
-  | not (validEncoded isQueryChar fixed) = refuse ("invalid URI query " <> quoted query <> ": " <> grammarRefusal)
+  | isNothing (readsAll queryRule fixed) = refuse ("invalid URI query " <> quoted query <> ": " <> leftoverRefusal)
   | BS.null fixed = pure Map.empty
   | otherwise = do
       params <- forM (BC.split '&' fixed) $ \param -> case BC.break (== '=') param of
@@ -389,121 +411,248 @@ decodeQuery leniency query
 -- The grammar
 -- ---------------------------------------------------------------------------
 
+-- | A rule of Boost.URL's grammar (1.89.0, which upstream 2.36.0 is
+-- built with): it reads what it matches off the front of the input and
+-- leaves the rest, or fails.  A rule that stops short of the end has
+-- not failed, and what it left decides how the whole string fares
+-- ('uriReference').  An alternative that fails gives its input back
+-- ('<|>'), as Boost's @optional_rule@ and @variant_rule@ rewind.
+type Rule = StateT ByteString Maybe
+
 -- | A URI reference split into its parts, each still encoded.
 data Reference = Reference
   { refScheme :: !(Maybe ByteString),
-    refAuthority :: !(Maybe ByteString),
+    refAuthority :: !(Maybe AuthorityParts),
     refPath :: !ByteString,
     refQuery :: !(Maybe ByteString),
     refFragment :: !(Maybe ByteString)
   }
 
--- | Split a string as RFC 3986's URI reference, or 'Nothing' when the
--- grammar refuses it: a URI when it starts with a scheme and a colon, a
--- relative reference otherwise, whose first segment then holds no colon.
-splitReference :: ByteString -> Maybe Reference
-splitReference input = do
-  let (scheme, afterScheme) = case BC.uncons input of
-        Just (first, _)
-          | isAlpha first,
-            (name, rest) <- BC.span isSchemeChar input,
-            Just hier <- BC.stripPrefix ":" rest ->
-              (Just name, hier)
-        _ -> (Nothing, input)
-      (beforeFragment, fragment) = splitAtMark '#' afterScheme
-      (hierPart, query) = splitAtMark '?' beforeFragment
-      (authority, path) = case BC.stripPrefix "//" hierPart of
-        Just afterSlashes -> let (auth, rest) = BC.break (== '/') afterSlashes in (Just auth, rest)
-        Nothing -> (Nothing, hierPart)
-  unless (all (validEncoded isFragmentChar) fragment && all (validEncoded isQueryChar) query) Nothing
-  unless (validEncoded (\c -> isPathChar c || c == '/') path) Nothing
-  when (isJust authority && not (BS.null path || BC.isPrefixOf "/" path)) Nothing
-  -- A relative reference's first segment cannot hold a colon, which would
-  -- read as a scheme.
-  when (isNothing scheme && isNothing authority && BC.elem ':' (BC.takeWhile (/= '/') path)) Nothing
-  mapM_ splitAuthority authority
-  pure (Reference scheme authority path query fragment)
-  where
-    splitAtMark mark s = case BC.break (== mark) s of
-      (before, rest) | Just after <- BC.stripPrefix (BC.singleton mark) rest -> (before, Just after)
-      _ -> (s, Nothing)
-
--- | An authority split into its encoded user information, its host and
--- the host's kind, and its port's digits, or 'Nothing' when the grammar
--- refuses it.
+-- | An authority as the grammar reads one, its parts still encoded: the
+-- user and a password when user information is given, the host, a
+-- literal's without its brackets, and the port's digits.
 data AuthorityParts = AuthorityParts
-  { apUserInfo :: !(Maybe ByteString),
+  { apUserInfo :: !(Maybe (ByteString, Maybe ByteString)),
     apHostType :: !HostType,
     apHost :: !ByteString,
     apPort :: !(Maybe ByteString)
   }
 
-splitAuthority :: ByteString -> Maybe AuthorityParts
-splitAuthority authority = do
-  let (userInfo, hostPort) = case BC.break (== '@') authority of
-        (user, rest) | Just after <- BC.stripPrefix "@" rest -> (Just user, after)
-        _ -> (Nothing, authority)
-  unless (all (validEncoded (\c -> isUnreserved c || isSubDelim c || c == ':')) userInfo) Nothing
-  (hostType, host, portPart) <- case BC.stripPrefix "[" hostPort of
-    Just inner -> do
-      let (literal, rest) = BC.break (== ']') inner
-      afterBracket <- BC.stripPrefix "]" rest
-      kind <- literalKind literal
-      pure (kind, literal, afterBracket)
-    Nothing -> do
-      let (name, rest) = BC.break (== ':') hostPort
-      unless (validEncoded (\c -> isUnreserved c || isSubDelim c) name) Nothing
-      pure (if isJust (parseIPv4 name) then HostIPv4 else HostName, name, rest)
-  port <- case BC.uncons portPart of
-    Nothing -> Just Nothing
-    Just (':', digits) | BC.all isDigit digits -> Just (Just digits)
-    _ -> Nothing
-  pure (AuthorityParts userInfo hostType host port)
-  where
-    literalKind literal
-      | isJust (parseIPv6 literal) = Just HostIPv6
-      | isIPvFuture literal = Just HostIPvFuture
-      | otherwise = Nothing
+-- | A string as Boost.URL's @parse_uri_reference@ reads one, which is
+-- how upstream's @parseURL@ reads a URL: a URI, or where that rule
+-- fails a relative reference, and the whole of the string.  A refusal
+-- carries Boost's reason: @mismatch@ where both rules fail, and
+-- @leftover@ where one matches the front of the string and stops.
+uriReference :: ByteString -> Either Text Reference
+uriReference input = case runStateT (uriRule <|> relativeRefRule) input of
+  Nothing -> Left "mismatch"
+  Just (reference, rest)
+    | BS.null rest -> Right reference
+    | otherwise -> Left leftoverRefusal
 
--- | An authority as upstream's @Authority::parse@ reads one: its parts
--- decoded, a user and a password when the user information holds them,
--- and a port only when it is a number from 1 to 65535.
-parseAuthority :: ByteString -> Checked Authority
-parseAuthority encoded = case splitAuthority encoded of
-  Nothing -> refuse ("invalid URL authority: " <> quoted encoded <> ": " <> grammarRefusal)
-  Just parts -> do
-    host <- case apHostType parts of
-      HostName -> percentDecode (apHost parts)
-      _ -> pure (apHost parts)
-    (user, password) <- case apUserInfo parts of
-      Nothing -> pure (Nothing, Nothing)
-      Just info -> case BC.break (== ':') info of
-        (name, rest)
-          | Just secret <- BC.stripPrefix ":" rest -> (\decoded decodedSecret -> (Just decoded, Just decodedSecret)) <$> percentDecode name <*> percentDecode secret
-          | otherwise -> (\decoded -> (Just decoded, Nothing)) <$> percentDecode name
-    port <- case apPort parts of
-      Nothing -> pure Nothing
-      Just digits
-        | BS.null digits -> pure Nothing
-        | Just number <- portNumber digits -> pure (Just number)
-        | otherwise -> refuse ("port " <> quoted digits <> " is invalid")
-    pure (Authority (apHostType parts) host user password port)
-  where
-    portNumber digits = case BC.readInteger digits of
-      Just (n, rest) | BS.null rest, n >= 1, n <= toInteger (maxBound :: Word16) -> Just (fromInteger n)
-      _ -> Nothing
+-- | Boost.URL's reason for input a rule matched the front of and left
+-- the rest of.
+leftoverRefusal :: Text
+leftoverRefusal = "leftover"
 
--- | Whether every character is one the class allows, or part of a
--- @%XX@.
-validEncoded :: (Char -> Bool) -> ByteString -> Bool
-validEncoded allowed = go
+-- | What a rule makes of a string it reads the whole of, as Boost.URL's
+-- @parse@ of a string does, or 'Nothing'.
+readsAll :: Rule a -> ByteString -> Maybe a
+readsAll rule input = case runStateT rule input of
+  Just (value, rest) | BS.null rest -> Just value
+  _ -> Nothing
+
+-- | The next character, left unread.
+peek :: Rule (Maybe Char)
+peek = gets (fmap fst . BC.uncons)
+
+-- | Boost's @delim_rule@: the next character, which must be the one
+-- given.
+delim :: Char -> Rule ()
+delim expected = StateT $ \input -> case BC.uncons input of
+  Just (next, rest) | next == expected -> Just ((), rest)
+  _ -> Nothing
+
+-- | The characters of a class at the front, which may be none.
+charsOf :: (Char -> Bool) -> Rule ByteString
+charsOf = state . BC.span
+
+-- | Boost's @token_rule@: one or more characters of a class.
+token :: (Char -> Bool) -> Rule ByteString
+token allowed = mfilter (not . BS.null) (charsOf allowed)
+
+-- | The text a rule reads.
+matched :: Rule a -> Rule ByteString
+matched rule = do
+  before <- get
+  _ <- rule
+  after <- get
+  pure (BS.take (BS.length before - BS.length after) before)
+
+-- | How far a run of a class's characters and @%XX@ escapes goes, and
+-- whether what ends it is a @%@ without two hex digits.
+escapedSpan :: (Char -> Bool) -> ByteString -> (Int, Bool)
+escapedSpan allowed = go 0
   where
-    go s = case BC.uncons s of
-      Nothing -> True
-      Just ('%', rest) -> case BC.unpack (BC.take 2 rest) of
-        [hi, lo] | isHexDigit hi && isHexDigit lo -> go (BS.drop 2 rest)
-        _ -> False
-      Just (c, rest) -> allowed c && go rest
+    go len rest = case BC.uncons rest of
+      Just ('%', after) -> case BC.unpack (BS.take 2 after) of
+        [hi, lo] | isHexDigit hi && isHexDigit lo -> go (len + 3) (BS.drop 2 after)
+        _ -> (len, True)
+      Just (c, after) | allowed c -> go (len + 1) after
+      _ -> (len, False)
+
+-- | Boost's @pct_encoded_rule@: a class's characters and @%XX@ escapes.
+-- Any other character ends it, and a @%@ without two hex digits fails
+-- it.
+pctEncoded :: (Char -> Bool) -> Rule ByteString
+pctEncoded allowed = StateT $ \input -> case escapedSpan allowed input of
+  (len, False) -> Just (BS.splitAt len input)
+  (_, True) -> Nothing
+
+-- | Boost's @uri_rule@: a scheme and a colon, the hier part, and a
+-- query and a fragment where they are given.
+uriRule :: Rule Reference
+uriRule = do
+  scheme <- schemeRule <* delim ':'
+  (authority, path) <- hierPartRule
+  Reference (Just scheme) authority path <$> queryPartRule <*> fragmentPartRule
+
+-- | Boost's @relative_ref_rule@: the relative part, and a query and a
+-- fragment where they are given.
+relativeRefRule :: Rule Reference
+relativeRefRule = do
+  (authority, path) <- relativePartRule
+  Reference Nothing authority path <$> queryPartRule <*> fragmentPartRule
+
+-- | Boost's @scheme_rule@: a letter, then letters, digits and @+-.@.
+schemeRule :: Rule ByteString
+schemeRule = (<>) <$> token isAlpha <*> charsOf isSchemeChar
+
+-- | The authority two leading slashes introduce, in a hier part and a
+-- relative part alike.  One the grammar refuses fails the part.
+slashedAuthority :: Rule (Maybe AuthorityParts)
+slashedAuthority = do
+  slashed <- gets (BC.isPrefixOf "//")
+  if slashed then Just <$> (modify (BS.drop 2) *> authorityRule) else pure Nothing
+
+-- | Boost's @hier_part_rule@: an authority after two slashes, then the
+-- path.  After an authority only a slash starts a path, so anything
+-- else but a query or a fragment is left unread.
+hierPartRule :: Rule (Maybe AuthorityParts, ByteString)
+hierPartRule = do
+  authority <- slashedAuthority
+  next <- peek
+  path <- case next of
+    Just c | isJust authority, c `notElem` ("/?#" :: String) -> pure BS.empty
+    _ -> pctEncoded isPathOrSlash
+  pure (authority, path)
+
+-- | Boost's @relative_part_rule@: an authority after two slashes, then
+-- the path.  A first segment that does not start at a slash holds no
+-- colon: one that a colon follows fails the rule, as it would read as a
+-- scheme, and a leading colon is left unread.
+relativePartRule :: Rule (Maybe AuthorityParts, ByteString)
+relativePartRule = do
+  authority <- slashedAuthority
+  next <- peek
+  path <- case next of
+    Nothing -> pure BS.empty
+    Just '/' -> pctEncoded isPathOrSlash
+    Just _ -> do
+      first <- pctEncoded (\c -> isPathChar c && c /= ':')
+      if BS.null first
+        then pure BS.empty
+        else do
+          after <- peek
+          when (after == Just ':') empty
+          (first <>) <$> pctEncoded isPathOrSlash
+  pure (authority, path)
+
+-- | Boost's @query_part_rule@: a @?@ and the query.  The query is the
+-- characters and escapes that follow (@query_rule@), which a @%@
+-- without two hex digits ends like any other character, so the rule
+-- never fails.
+queryPartRule :: Rule (Maybe ByteString)
+queryPartRule =
+  peek >>= \case
+    Just '?' -> Just <$> (delim '?' *> queryRule)
+    _ -> pure Nothing
+
+-- | Boost's @query_rule@.
+queryRule :: Rule ByteString
+queryRule = state (\input -> BS.splitAt (fst (escapedSpan isQueryChar input)) input)
+
+-- | Boost's @fragment_part_rule@: a @#@ and the fragment.
+fragmentPartRule :: Rule (Maybe ByteString)
+fragmentPartRule =
+  peek >>= \case
+    Just '#' -> Just <$> (delim '#' *> pctEncoded isFragmentChar)
+    _ -> pure Nothing
+
+-- | Boost's @authority_rule@: user information when an @\@@ closes it,
+-- a host, and a port after a colon.
+authorityRule :: Rule AuthorityParts
+authorityRule = do
+  userInfo <- optional (userinfoRule <* delim '@')
+  (hostType, host) <- hostRule
+  AuthorityParts userInfo hostType host <$> portPartRule
+
+-- | Boost's @userinfo_rule@: a user, and after a colon a password, which
+-- may hold colons.
+userinfoRule :: Rule (ByteString, Maybe ByteString)
+userinfoRule = do
+  user <- pctEncoded isUserChar
+  password <-
+    peek >>= \case
+      Just ':' -> Just <$> (delim ':' *> pctEncoded (\c -> isUserChar c || c == ':'))
+      _ -> pure Nothing
+  pure (user, password)
+  where
+    isUserChar c = isUnreserved c || isSubDelim c
+
+-- | Boost's @host_rule@: a bracketed literal, an IPv4 address, or a
+-- registered name, which may be empty.  An IPv4 address with more of a
+-- name after it is a name.
+hostRule :: Rule (HostType, ByteString)
+hostRule =
+  peek >>= \case
+    Just '[' -> ipLiteralRule
+    _ -> ipv4Host <|> ((HostName,) <$> regNameRule)
+  where
+    ipv4Host = do
+      address <- matched ipv4AddressRule
+      more <- regNameRule <|> pure BS.empty
+      pure (if BS.null more then (HostIPv4, address) else (HostName, address <> more))
+    regNameRule = pctEncoded (\c -> isUnreserved c || isSubDelim c)
+
+-- | Boost's @ip_literal_rule@: in brackets an IPv6 address, one with a
+-- zone, or, where a lower-case @v@ leads, an IPvFuture address.  The
+-- literal is given without its brackets.
+ipLiteralRule :: Rule (HostType, ByteString)
+ipLiteralRule = do
+  delim '['
+  peek >>= \case
+    Nothing -> empty
+    Just 'v' -> (HostIPvFuture,) <$> matched ipvFutureRule <* delim ']'
+    Just _ -> (HostIPv6,) <$> ((matched ipv6AddressRule <* delim ']') <|> (matched ipv6AddrzRule <* delim ']'))
+
+-- | Boost's @ipvfuture_rule@: @v@, hex digits, a dot, then unreserved
+-- characters, sub-delimiters and colons.
+ipvFutureRule :: Rule ()
+ipvFutureRule = void (delim 'v' *> token isHexDigit *> delim '.' *> token (\c -> isUnreserved c || isSubDelim c || c == ':'))
+
+-- | Boost's @ipv6_addrz_rule@: an IPv6 address, @%25@, and a zone of
+-- one or more unreserved characters and escapes (RFC 6874).
+ipv6AddrzRule :: Rule ()
+ipv6AddrzRule = void (ipv6AddressRule *> delim '%' *> delim '2' *> delim '5' *> mfilter (not . BS.null) (pctEncoded isUnreserved))
+
+-- | Boost's @port_part_rule@: a colon and the port, which is every
+-- digit that follows, whatever number they make.
+portPartRule :: Rule (Maybe ByteString)
+portPartRule =
+  peek >>= \case
+    Just ':' -> Just <$> (delim ':' *> charsOf isDigit)
+    _ -> pure Nothing
 
 isAlpha :: Char -> Bool
 isAlpha c = isAsciiLower c || isAsciiUpper c
@@ -520,80 +669,108 @@ isSubDelim c = c `elem` ("!$&'()*+,;=" :: String)
 isPathChar :: Char -> Bool
 isPathChar c = isUnreserved c || isSubDelim c || c == ':' || c == '@'
 
+isPathOrSlash :: Char -> Bool
+isPathOrSlash c = isPathChar c || c == '/'
+
+-- | Boost.URL's @query_chars@, which take brackets beyond RFC 3986's.
 isQueryChar :: Char -> Bool
-isQueryChar c = isPathChar c || c == '/' || c == '?'
+isQueryChar c = isPathChar c || c `elem` ("/?[]" :: String)
 
+-- | Boost.URL's @fragment_chars@, which take a @#@ beyond RFC 3986's.
 isFragmentChar :: Char -> Bool
-isFragmentChar = isQueryChar
+isFragmentChar c = isPathChar c || c `elem` ("/?#" :: String)
 
--- | An IPv4 address's four octets, each 0 to 255 with no leading zero.
-parseIPv4 :: ByteString -> Maybe [Int]
-parseIPv4 s = case BC.split '.' s of
-  octets@[_, _, _, _] -> traverse decOctet octets
-  _ -> Nothing
-  where
-    decOctet o
-      | BS.null o || BS.length o > 3 || not (BC.all isDigit o) = Nothing
-      | BS.length o > 1 && BC.isPrefixOf "0" o = Nothing
-      | otherwise = case BC.readInt o of
-          Just (n, _) | n <= 255 -> Just n
-          _ -> Nothing
+-- | Boost's @ipv4_address_rule@: four octets with dots between.
+ipv4AddressRule :: Rule (Int, Int, Int, Int)
+ipv4AddressRule = (,,,) <$> decOctetRule <* delim '.' <*> decOctetRule <* delim '.' <*> decOctetRule <* delim '.' <*> decOctetRule
 
--- | An IPv6 address's eight 16-bit groups, read as RFC 3986's
--- @IPv6address@: groups of one to four hex digits, at most one @::@
--- standing for one or more zero groups, and an IPv4 address in place of
--- the last two.
+-- | Boost's @dec_octet_rule@: the digits at the front, which fail the
+-- rule when there are more than three, when a zero leads another, or
+-- when they are more than 255.
+decOctetRule :: Rule Int
+decOctetRule = do
+  digits <- token isDigit
+  case BC.readInt digits of
+    Just (value, _)
+      | BS.length digits <= 3,
+        BS.length digits == 1 || not (BC.isPrefixOf "0" digits),
+        value <= 255 ->
+          pure value
+    _ -> empty
+
+-- | An IPv4 address's four octets, as Boost.URL's @parse_ipv4_address@
+-- reads one.
+parseIPv4 :: ByteString -> Maybe (Int, Int, Int, Int)
+parseIPv4 = readsAll ipv4AddressRule
+
+-- | An IPv6 address's eight 16-bit groups, as Boost.URL's
+-- @parse_ipv6_address@ reads one.
 parseIPv6 :: ByteString -> Maybe [Int]
-parseIPv6 s = case breakDouble s of
-  Just (before, after) -> do
-    left <- groupsOf False before
-    right <- groupsOf True after
-    let missing = 8 - length left - length right
-    if missing >= 1 then Just (left ++ replicate missing 0 ++ right) else Nothing
-  Nothing -> do
-    groups <- groupsOf True s
-    if length groups == 8 then Just groups else Nothing
-  where
-    breakDouble text = case BS.breakSubstring "::" text of
-      (before, rest)
-        | not (BS.null rest),
-          after <- BS.drop 2 rest,
-          not ("::" `BS.isInfixOf` after) ->
-            Just (before, after)
-      _ -> Nothing
-    groupsOf ipv4Last text
-      | BS.null text = Just []
-      | otherwise = do
-          let parts = BC.split ':' text
-          lastGroups <- case reverse parts of
-            final : _
-              | ipv4Last,
-                BC.elem '.' final -> do
-                  octets <- parseIPv4 final
-                  case octets of
-                    [a, b, c, d] -> Just [a * 256 + b, c * 256 + d]
-                    _ -> Nothing
-            final : _ -> pure <$> h16 final
-            [] -> Nothing
-          initial <- traverse h16 (dropEnd1 parts)
-          Just (initial ++ lastGroups)
-    h16 g
-      | BS.null g || BS.length g > 4 = Nothing
-      | otherwise = foldl' (\acc digit -> acc * 16 + fromIntegral digit) 0 <$> traverse hexValue (BS.unpack g)
-    dropEnd1 xs = take (length xs - 1) xs
+parseIPv6 = readsAll ipv6AddressRule
 
--- | Whether a literal is RFC 3986's @IPvFuture@: @v@, hex digits, a dot,
--- then unreserved characters, sub-delimiters and colons.
-isIPvFuture :: ByteString -> Bool
-isIPvFuture literal = case BC.uncons literal of
-  Just (v, rest) | toLower v == 'v' -> case BC.break (== '.') rest of
-    (version, dotted)
-      | not (BS.null version),
-        BC.all isHexDigit version,
-        Just afterDot <- BC.stripPrefix "." dotted ->
-          not (BS.null afterDot) && BC.all (\c -> isUnreserved c || isSubDelim c || c == ':') afterDot
-    _ -> False
-  _ -> False
+-- | Where Boost's @ipv6_address_rule@ stands in an address: the groups
+-- it still has room for, the groups read before a @::@ once one is
+-- seen and the groups read since, newest first, whether a colon must
+-- come before the next group, and the input at the last group read.
+data IPv6Progress = IPv6Progress
+  { v6Room :: !Int,
+    v6BeforeElision :: !(Maybe [Int]),
+    v6Groups :: ![Int],
+    v6NeedsColon :: !Bool,
+    v6LastGroup :: !ByteString
+  }
+
+-- | Boost's @ipv6_address_rule@, which reads an address a group at a
+-- time: groups of one to four hex digits with colons between, at most
+-- one @::@ standing for one or more zero groups, and an IPv4 address in
+-- place of the last two groups.  It ends where eight groups are read,
+-- and after a @::@ at the first character that is no hex digit, colon
+-- or dot.
+ipv6AddressRule :: Rule [Int]
+ipv6AddressRule = StateT (\input -> go (IPv6Progress 8 Nothing [] False input) input)
+  where
+    go progress input = case BC.uncons input of
+      Nothing
+        | isJust (v6BeforeElision progress) -> done progress input
+        | otherwise -> Nothing
+      Just (':', afterColon) -> case BC.uncons afterColon of
+        Just (':', afterElision)
+          | isNothing (v6BeforeElision progress) ->
+              proceed progress {v6Room = v6Room progress - 1, v6BeforeElision = Just (v6Groups progress), v6Groups = [], v6NeedsColon = False} afterElision
+        Just _ | v6NeedsColon progress -> group progress afterColon
+        _ -> Nothing
+      Just ('.', _)
+        | isNothing (v6BeforeElision progress) && v6Room progress > 1 -> Nothing
+        -- The group read before the dot is the address's first octet,
+        -- when its digits could be one, and the address is read again
+        -- from where that group starts.
+        | octet : earlier <- v6Groups progress,
+          couldBeOctet octet -> do
+            ((a, b, c, d), rest) <- runStateT ipv4AddressRule (v6LastGroup progress)
+            done progress {v6Room = v6Room progress - 1, v6Groups = c * 256 + d : a * 256 + b : earlier} rest
+        | otherwise -> Nothing
+      Just (c, _)
+        | isJust (v6BeforeElision progress) && not (isHexDigit c) -> done progress input
+        | not (v6NeedsColon progress) -> group progress input
+        | otherwise -> Nothing
+    -- A group of one to four hex digits.
+    group progress input = do
+      let digits = BC.takeWhile isHexDigit (BS.take 4 input)
+      value <- if BS.null digits then Nothing else Just (BC.foldl' (\acc digit -> acc * 16 + digitToInt digit) 0 digits)
+      proceed progress {v6Room = v6Room progress - 1, v6Groups = value : v6Groups progress, v6NeedsColon = True, v6LastGroup = input} (BS.drop (BS.length digits) input)
+    proceed progress rest
+      | v6Room progress == 0 = done progress rest
+      | otherwise = go progress rest
+    -- A @::@ stands for the groups there is still room for and one
+    -- more, the one it took as it was read.
+    done progress rest = Just (groups, rest)
+      where
+        groups = case v6BeforeElision progress of
+          Nothing -> reverse (v6Groups progress)
+          Just before -> reverse before ++ replicate (v6Room progress + 1) 0 ++ reverse (v6Groups progress)
+    -- Whether a group's hex digits read as a decimal number up to 255
+    -- (Boost's @maybe_octet@).
+    couldBeOctet value = value <= 0x255 && (value `shiftR` 4) .&. 0xf <= 9 && value .&. 0xf <= 9
 
 -- | An IPv6 address as Boost.URL renders one (RFC 5952): each group in
 -- lower-case hex without leading zeros, the longest run of two or more
@@ -752,7 +929,7 @@ scpStyle url
             _ -> (Nothing, hostWithUser)
       authority <- case () of
         _
-          | Just octets <- parseIPv4 host -> pure (Authority HostIPv4 (BC.pack (intercalate "." (map show octets))) user Nothing Nothing)
+          | Just (a, b, c, d) <- parseIPv4 host -> pure (Authority HostIPv4 (BC.pack (intercalate "." (map show [a, b, c, d]))) user Nothing Nothing)
           | Just inner <- BC.stripPrefix "[" host >>= BC.stripSuffix "]" -> case parseIPv6 inner of
               Just groups -> pure (Authority HostIPv6 (renderIPv6 groups) user Nothing Nothing)
               Nothing -> refuse ("Git SCP bracketed URL is not valid: " <> quoted inner <> " is not a valid IPv6 address")

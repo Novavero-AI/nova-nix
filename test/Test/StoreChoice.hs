@@ -111,6 +111,16 @@ testStoreChoice = do
           ],
       runTest "a relative socket path is refused in upstream's words" $
         assertEqual "relative" (Left "not an absolute path: \"run/socket\"") (posix "unix://run/socket"),
+      -- A unix:// reference is read by the URL grammar, Boost.URL's as
+      -- upstream reads it: a fragment takes a second #, an IP literal's
+      -- version letter is a lower-case v, and an IPv6 host may name a zone,
+      -- which is decoded into the address that is then no absolute path.
+      runTest "a socket reference is read by Boost.URL's grammar: a second # in its fragment, an IP literal's version letter and an IPv6 zone" $
+        allFailures
+          [ assertEqual "a second # in the fragment" (Right (DaemonSocket (Just "/run/socket"))) (posix "unix:///run/socket#a#b"),
+            assertEqual "an upper-case version letter" (Left "Cannot parse Nix store 'unix://[V1.x]/run/socket'") (posix "unix://[V1.x]/run/socket"),
+            assertEqual "an IPv6 zone" (Left "not an absolute path: \"[fe80::1%en0]/run/socket\"") (posix "unix://[fe80::1%25en0]/run/socket")
+          ],
       runTest "a store URL's settings and any other scheme are refused" $
         allFailures
           [ assertEqual "a query on daemon" (Left "store settings in a store's URL are not supported by nova-nix: 'daemon?trusted=1'") (posix "daemon?trusted=1"),
