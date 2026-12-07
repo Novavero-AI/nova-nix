@@ -1607,14 +1607,25 @@ genMountinfo = do
           "-",
           "rw"
         ]
-      genField = BS.concat <$> QC.listOf (QC.oneof [QC.elements pieces, BS.pack <$> QC.listOf QC.arbitrary])
+      genField = BS.concat <$> (QC.choose (0, mountinfoFieldPieces) >>= (`QC.vectorOf` QC.oneof [QC.elements pieces, BS.pack <$> QC.listOf QC.arbitrary]))
       genLine = do
-        fields <- QC.listOf genField
+        fields <- QC.choose (0, mountinfoLineFields) >>= (`QC.vectorOf` genField)
         separator <- QC.elements [" ", "  "]
         pure (BS.intercalate separator fields)
   mountinfo <- BS.intercalate "\n" <$> QC.listOf genLine
   dir <- QC.oneof [QC.elements ["", "/", "/a", "/a/b", "/a b", "/a\xc3\xa0"], genField]
   pure (mountinfo, dir)
+
+-- | The most fields a generated mountinfo line holds: past a real line's
+-- ten, so lines short of the mount point's field and lines with optional
+-- fields both come up.  Were the fields and their pieces each as many as
+-- QuickCheck's size, like the lines, a text would run to megabytes.
+mountinfoLineFields :: Int
+mountinfoLineFields = 12
+
+-- | The most pieces a generated mountinfo field joins.
+mountinfoFieldPieces :: Int
+mountinfoFieldPieces = 4
 
 -- | The sandbox's IO that runs anywhere POSIX ("Nix.Builder.Sandbox.Spawn"):
 -- the chroot and its removal, and the helper's protocol, run against

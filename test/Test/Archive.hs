@@ -545,7 +545,7 @@ narEntryOf tree = case tree of
 -- characters a ustar name holds, some long enough to need a prefix or a
 -- GNU long name.
 genTree :: Int -> QC.Gen (Tree ByteString)
-genTree depth = dir <$> QC.listOf1 ((,) <$> genName <*> genNode)
+genTree depth = dir <$> (QC.choose (1, directoryWidth) >>= (`QC.vectorOf` ((,) <$> genName <*> genNode)))
   where
     genNode =
       QC.frequency
@@ -557,6 +557,13 @@ genTree depth = dir <$> QC.listOf1 ((,) <$> genName <*> genNode)
     short = BC.pack <$> QC.resize 12 (QC.listOf1 (QC.elements nameChars)) `QC.suchThat` (\name -> name `notElem` [".", ".."] && not (".git" `isPrefixOf` map toLower name))
     long = BC.pack <$> (QC.choose (90, 130) >>= (`QC.vectorOf` QC.elements nameChars))
     nameChars = ['a' .. 'z'] ++ ['A' .. 'Z'] ++ ['0' .. '9'] ++ "._-"
+
+-- | The most entries a generated directory holds.  Each level of nesting
+-- multiplies a tree's size by its directories' width, so a width that grew
+-- with QuickCheck's size would make a tree of a few levels millions of
+-- bytes.
+directoryWidth :: Int
+directoryWidth = 8
 
 -- | A tree's entries in the order a writer lists them, a directory before
 -- what it holds.  Paths join with a slash on every platform: the tar
