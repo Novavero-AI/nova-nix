@@ -132,10 +132,14 @@ catchSync action handler = action `catch` classify
 -- the transfer or of the consumer's writes, becomes a 'Left' carrying its
 -- retry class ('transferFailureHandlers'); an asynchronous exception
 -- propagates.  One call is one attempt: 'retryTransient' makes the
--- retries.
+-- retries.  A URL with no colon has no scheme, and is refused before any
+-- request, in the words upstream's file transfer refuses it in as the
+-- transfer is queued (@VerbatimURL::scheme@ in url.hh at 2.36.0, which
+-- @enqueueFileTransfer@ in filetransfer.cc asks): no retry changes it.
 downloadUrlWith :: Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure a)
-downloadUrlWith url consume =
-  fetch `catches` transferFailureHandlers url
+downloadUrlWith url consume
+  | T.any (== ':') url = fetch `catches` transferFailureHandlers url
+  | otherwise = pure (Left (FatalFailure ("URL '" <> url <> "' doesn't have a scheme")))
   where
     fetch = do
       manager <- HTTPS.getGlobalManager

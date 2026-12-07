@@ -1299,6 +1299,12 @@ NIX_CONFIG="pure-eval = true" refused "fetchurl resolves no channel URL" 'builti
 if upstreamAtLeast 2.34.0; then
   NIX_CONFIG="pure-eval = true" refused "fetchTarball resolves a channel URL" 'builtins.fetchTarball { url = "channel:parity"; name = "a b"; }'
 fi
+# A URL with no scheme is refused as the file transfer refuses one, before
+# any download (VerbatimURL::scheme in url.hh); 2.24.14 hands it to curl.
+if upstreamAtLeast 2.34.0; then
+  refused "fetchurl of a URL with no scheme" 'builtins.fetchurl "nonexistent-parity"'
+  refused "fetchurl of a set whose URL has no scheme" 'builtins.fetchurl { url = "nonexistent-parity/x"; name = "x"; }'
+fi
 echo
 
 echo "== what a fetcher returns =="
@@ -1847,6 +1853,12 @@ lookupRow github-both "$(mapsFoo '{"type": "github", "owner": "o", "repo": "r"}'
 lookupRow tarball-ref "$(mapsFoo "$toTarball")" foo/main "a tarball flake given a ref is refused"
 githubBack='{"from": {"type": "github", "owner": "o", "repo": "r"}, "to": {"type": "github", "owner": "o", "repo": "r"}}'
 lookupRow github-drops-ref "$(mapsFoo '{"type": "github", "owner": "o", "repo": "r", "ref": "x"}'), $githubBack" "foo/$rev" "a GitHub flake given a rev drops its ref"
+# A registry URL with no scheme is refused as the file transfer refuses
+# one, before any download (VerbatimURL::scheme in url.hh); 2.24.14 hands
+# it to curl.
+if upstreamAtLeast 2.34.0; then
+  withConfig "experimental-features = nix-command flakes${newline}flake-registry = nonexistent-parity/r.json" refused "a registry URL with no scheme is refused before any download" 'builtins.findFile [ { prefix = "p"; path = "flake:parity"; } ] "p"'
+fi
 # flake-registry is a setting the flakes feature gates: set while the
 # feature is off it is ignored, with a warning.
 withConfig "experimental-features = nix-command${newline}flake-registry = /nova-parity-registry.json" check "flake-registry set while flakes is off is ignored with a warning" '1'
