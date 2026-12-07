@@ -7645,14 +7645,38 @@ testUpstreamConformance = do
           "unknown hash format 'bogus', expect 'base16', 'base32', 'base64', or 'sri'",
       runTest "hashString refuses an unknown algorithm with upstream's message" $
         assertEvalError "hashString-bad-algo" "builtins.hashString \"sha3\" \"\"" unknownSha3,
-      -- A base16 or nix32 digest that does not decode is refused as the
-      -- Hash constructor refuses it (hash.cc at 2.24.9).
+      -- A digest that does not decode to the algorithm's length is
+      -- refused with the spelling, the length decoded and the length
+      -- expected (parseLowLevel in hash.cc at 2.36.0, and 2.34.9 alike).
+      -- A character outside the alphabet decodes to nothing, and a nix32
+      -- digest with a bit past its end to a byte too many.
       runTest "a base16 digest with a character outside its alphabet is refused" $
-        assertEvalError "base16-invalid" (toBase16 ("sha256:" <> badBase16)) ("invalid base-16 hash '" <> badBase16 <> "'"),
+        assertEvalError "base16-invalid" (toBase16 ("sha256:" <> badBase16)) ("invalid base16 hash '" <> badBase16 <> "', length 0 != expected length 32"),
       runTest "a nix32 digest with a character outside its alphabet is refused" $
-        assertEvalError "base32-invalid" (toBase16 ("sha256:" <> badNix32)) ("invalid base-32 hash '" <> badNix32 <> "'"),
+        assertEvalError "base32-invalid" (toBase16 ("sha256:" <> badNix32)) ("invalid nix32 hash '" <> badNix32 <> "', length 0 != expected length 32"),
       runTest "a nix32 digest with bits past the end of the digest is refused" $
-        assertEvalError "base32-overflow" (toBase16 ("sha256:" <> overflowingNix32)) ("invalid base-32 hash '" <> overflowingNix32 <> "'"),
+        assertEvalError "base32-overflow" (toBase16 ("sha256:" <> overflowingNix32)) ("invalid nix32 hash '" <> overflowingNix32 <> "', length 33 != expected length 32"),
+      runTest "a base64 digest that decodes to a byte too many is refused" $
+        assertEvalError "base64-long" (toBase16 "sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFUA") "invalid Base64 hash '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFUA', length 33 != expected length 32",
+      runTest "an SRI digest is refused with the length it decodes to and its algorithm's" $
+        assertEvalError "sri-short" (toBase16 "sha256-AAAA") "invalid SRI hash 'AAAA', length 3 != expected length 32"
+          `andThen` assertEvalError "sri-empty" (toBase16 "sha256-") "invalid SRI hash '', length 0 != expected length 32"
+          `andThen` assertEvalError "sri-long" (toBase16 ("sha256-" <> T.replicate 44 "A")) ("invalid SRI hash '" <> T.replicate 44 "A" <> "', length 33 != expected length 32")
+          `andThen` assertEvalError "sri-sha512" "builtins.convertHash { hash = \"sha512-AAAA\"; toHashFormat = \"base16\"; }" "invalid SRI hash 'AAAA', length 3 != expected length 64"
+          `andThen` assertEvalError "sri-sha1" "builtins.convertHash { hash = \"sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAAA\"; toHashFormat = \"base16\"; }" "invalid SRI hash 'AAAAAAAAAAAAAAAAAAAAAAAAAAAA', length 21 != expected length 20",
+      -- 26 nix32 digits hold 130 bits, two more than an MD5 digest, and
+      -- 103 hold 515, three more than a SHA-512 one: a first digit that
+      -- sets one of them decodes to a byte too many, and the largest that
+      -- sets none decodes.  32 digits hold a SHA-1 digest's 160 bits
+      -- exactly, so every first digit decodes.
+      runTest "a nix32 digest of md5 or sha512 whose first digit runs past the digest is refused with a byte too many" $
+        assertEvalError "md5-overflow" (toBase16 ("md5:8" <> T.replicate 25 "z")) ("invalid nix32 hash '8" <> T.replicate 25 "z" <> "', length 17 != expected length 16")
+          `andThen` assertEval "md5-fits" (toBase16 ("md5:7" <> T.replicate 25 "z")) (mkStr (T.replicate 32 "f"))
+          `andThen` assertEvalError "sha512-overflow" (toBase16 ("sha512:4" <> T.replicate 102 "z")) ("invalid nix32 hash '4" <> T.replicate 102 "z" <> "', length 65 != expected length 64")
+          `andThen` assertEval "sha512-fits" (toBase16 ("sha512:3" <> T.replicate 102 "z")) (mkStr (T.replicate 128 "f"))
+          `andThen` assertEval "sha1-fits" (toBase16 ("sha1:" <> T.replicate 32 "z")) (mkStr (T.replicate 40 "f")),
+      runTest "a fetchGit rev of the wrong length is refused with the length it decodes to and SHA-1's" $
+        assertEvalError "fetchGit-rev-length" "builtins.fetchGit { url = \"https://example.invalid/r.git\"; rev = \"sha1-AAAA\"; }" "invalid SRI hash 'AAAA', length 3 != expected length 20",
       -- convertHash hands a given hashAlgo to Hash::parseAny
       -- (prim_convertHash in primops.cc), which refuses a tag that names
       -- another algorithm and needs one or the other (hash.cc).
@@ -7804,11 +7828,11 @@ testUpstreamConformance = do
       -- upstream (the Hash constructor in hash.cc at 2.24.9, parseLowLevel
       -- there at 2.36.0), which drops the decoder's own exception.
       runTest "a carriage return in an SRI hash is refused" $
-        assertEvalError "sri-carriage-return" (toBase16 "sha256-47DEQpj8HBSa+/TImW+5JCeu\\rQeRkm5NMpJWZG3hSuFU=") "invalid SRI hash '47DEQpj8HBSa+/TImW+5JCeu\rQeRkm5NMpJWZG3hSuFU='",
+        assertEvalError "sri-carriage-return" (toBase16 "sha256-47DEQpj8HBSa+/TImW+5JCeu\\rQeRkm5NMpJWZG3hSuFU=") "invalid SRI hash '47DEQpj8HBSa+/TImW+5JCeu\rQeRkm5NMpJWZG3hSuFU=', length 0 != expected length 32",
       runTest "a character outside the base64 alphabet in an SRI hash is refused" $
-        assertEvalError "sri-url-safe" (toBase16 "sha256-47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") "invalid SRI hash '47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU='",
+        assertEvalError "sri-url-safe" (toBase16 "sha256-47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") "invalid SRI hash '47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU=', length 0 != expected length 32",
       runTest "a character outside the base64 alphabet in a prefixed hash is refused" $
-        assertEvalError "base64-url-safe" (toBase16 "sha256:47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") "invalid base-64 hash '47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU='",
+        assertEvalError "base64-url-safe" (toBase16 "sha256:47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") "invalid Base64 hash '47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU=', length 0 != expected length 32",
       -- The algorithm tag ends at the first ':', else at the first '-'
       -- (getParsedTypeAndSRI in hash.cc at 2.24.9, parseAnyHelper at
       -- 2.36.0), so a separator after the padding, which the decoder

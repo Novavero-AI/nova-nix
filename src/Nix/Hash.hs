@@ -97,7 +97,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word8)
-import Nix.Store.Path (BadStorePath (BadStorePath), StoreDir (..), StorePath, checkStorePathName, defaultStoreDir, storePathToText)
+import Nix.Store.Path (BadStorePath (BadStorePath), StoreDir (..), StorePath, checkStorePathName, defaultStoreDir, nix32DigitValue, storePathToText)
 import Nix.Store.Path.Internal (StorePath (StorePath))
 import qualified NovaCache.Base32 as Nix32
 import NovaCache.Hash (formatNixHash, hashBytes, parseNixHash)
@@ -412,31 +412,62 @@ digestByLength algo s = parseHashAlgo algo >>= byLength
   where
     len = BS.length (encodeUtf8 s)
     byLength size
-      | len == hexHashLen size = sizedDigest "base-16" size s (hexToBytes s)
-      | len == nix32HashLen size = sizedDigest "base-32" size s (either (const Nothing) Just (Nix32.decode s))
-      | len == base64HashLen size = sizedDigest "base-64" size s (base64ToBytes s)
+      | len == hexHashLen size = sizedDigest "base16" size s (hexToBytes s)
+      | len == nix32HashLen size = sizedDigest "nix32" size s (nix32ToBytes s)
+      | len == base64HashLen size = sizedDigest "Base64" size s (base64ToBytes s)
       | otherwise = Left ("hash '" <> s <> "' has wrong length for hash algorithm '" <> algo <> "'")
 
--- | Decode an SRI digest, base64 of whatever length, as the @isSRI@ branch
--- of upstream's @Hash@ constructor does (hash.cc at 2.24.9).
+-- | Decode an SRI digest, base64 of whatever length, as upstream's
+-- @Hash::parseSRI@ does (hash.cc).
 sriDigest :: Text -> Text -> Either Text BS.ByteString
 sriDigest algo b64 = do
   size <- parseHashAlgo algo
   sizedDigest "SRI" size b64 (base64ToBytes b64)
 
 -- | A decoded digest of the algorithm's size, or upstream's refusal of
--- the spelling it was decoded from: @invalid base-16 hash@ and
--- @invalid base-32 hash@ for a character outside the alphabet or nix32
--- bits past the digest's end (the @Hash@ constructor in hash.cc at 2.24.9),
--- and @invalid SRI hash@ or @invalid base-64 hash@ for base64 that is refused
--- or decodes to the wrong length (its @isSRI@ branch).  A refused base64
--- character is the same error as a wrong length there: the constructor
--- catches @base64Decode@'s exception without rethrowing it, so the length
--- check fails on the empty result.
+-- the spelling it was decoded from, which names the spelling, @base16@,
+-- @nix32@, @Base64@ or @SRI@, the length decoded and the length the
+-- algorithm has (@parseLowLevel@ in hash.cc at 2.36.0; 2.24.14 names the
+-- spelling otherwise and gives no lengths).  A spelling its decoder
+-- refuses, for a character outside the alphabet, has length 0: upstream
+-- catches the decoder's exception without rethrowing it and checks the
+-- length of the empty result.
 sizedDigest :: Text -> Int -> Text -> Maybe BS.ByteString -> Either Text BS.ByteString
 sizedDigest spelling size encoded decoded = case decoded of
   Just bytes | BS.length bytes == size -> Right bytes
-  _ -> Left ("invalid " <> spelling <> " hash '" <> encoded <> "'")
+  _ ->
+    Left
+      ( "invalid "
+          <> spelling
+          <> " hash '"
+          <> encoded
+          <> "', length "
+          <> T.pack (show (maybe 0 BS.length decoded))
+          <> " != expected length "
+          <> T.pack (show size)
+      )
+
+-- | Decode nix32 as upstream's @BaseNix32::decode@ does (base-nix-32.cc at
+-- 2.36.0): the last character holds the lowest five bits, and a character
+-- outside the alphabet refuses the input.  The result has a byte for
+-- every eight bits the characters reach, and one more where the first
+-- character holds a set bit past them.  "NovaCache.Base32"'s decoder
+-- refuses such a digit, where upstream's takes it and the length
+-- 'sizedDigest' then reports is one more than the algorithm's, so a
+-- digest is decoded here.
+nix32ToBytes :: Text -> Maybe BS.ByteString
+nix32ToBytes encoded = bytesOf <$> traverse digit (reverse (T.unpack encoded))
+  where
+    digit = fmap toInteger . nix32DigitValue
+    bytesOf digits =
+      let value = sum (zipWith (\position d -> d `shiftL` (nix32BitsPerChar * position)) [0 ..] digits)
+          reached = if null digits then 0 else ((length digits - 1) * nix32BitsPerChar) `div` bitsPerByte + 1
+          byteAt i = fromInteger ((value `shiftR` (bitsPerByte * i)) `mod` byteRange)
+       in BS.pack (map byteAt [0 .. max reached (bytesIn value) - 1])
+    bytesIn value = length (takeWhile (> 0) (iterate (`shiftR` bitsPerByte) value))
+    nix32BitsPerChar = 5
+    bitsPerByte = 8
+    byteRange = 256
 
 -- | A hash string, its algorithm tag split off.
 data HashSpelling

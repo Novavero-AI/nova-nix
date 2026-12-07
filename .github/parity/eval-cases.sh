@@ -986,6 +986,29 @@ refused "a missing hash, under its line" 'builtins.convertHash { toHashFormat = 
 refused "a missing toHashFormat, under its line" 'builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }' "attribute 'toHashFormat'"
 echo
 
+echo "== what a hash that decodes to the wrong length is refused as =="
+# parseLowLevel names the spelling it decoded, the length it decoded to and
+# the length the algorithm has (hash.cc); 2.24.14 names the spelling
+# otherwise and gives no lengths.  A character outside the alphabet decodes
+# to nothing, and a nix32 digest with a bit past its end to a byte too
+# many, whatever the algorithm.  A derivation's outputHash, a fetch's
+# sha256 and fetchGit's rev are parsed alike.
+if upstreamAtLeast 2.34.0; then
+  wholeBase64=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU
+  md5Past="md5:8$(printf 'z%.0s' $(seq 25))"
+  sha512Past="sha512:4$(printf 'z%.0s' $(seq 102))"
+  for hash in 'sha256-AAAA' 'sha256-' 'sha512-AAAA' 'sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAAA' 'md5-AAAA' 'sha256-47DEQpj8HBSa+_TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' "sha256-${wholeBase64}AA" \
+    'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b85z' 'sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c7e' 'sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' \
+    "sha256:${wholeBase64}A" 'sha256:============================================' "$md5Past" "$sha512Past"; do
+    refused "convertHash of $hash" "builtins.convertHash { hash = \"$hash\"; toHashFormat = \"base16\"; }"
+  done
+  refused "an outputHash of the wrong length" '(derivation { name = "t"; system = "x86_64-linux"; builder = "/bin/sh"; outputHash = "sha256-AAAA"; outputHashAlgo = "sha256"; }).drvPath'
+  refused "a fetchurl sha256 of the wrong length, ahead of the download" 'builtins.fetchurl { url = "file:///nonexistent-parity/x"; sha256 = "sha256-AAAA"; }'
+  refused "a fetchTarball sha256 of the wrong length, ahead of the download" 'builtins.fetchTarball { url = "file:///nonexistent-parity/x.tar"; sha256 = "sha256-AAAA"; }'
+  refused "a fetchGit rev of the wrong length, ahead of the fetch" 'builtins.fetchGit { url = "file:///nonexistent-parity"; rev = "sha1-AAAA"; }'
+fi
+echo
+
 echo "== what a deprecated hash format name warns of =="
 # parseHashFormat warns of base32 as it parses it (hash.cc), and the hash
 # is nix32's.

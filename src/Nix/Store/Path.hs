@@ -68,15 +68,18 @@ module Nix.Store.Path
     -- * Constants
     storePathHashLen,
     isNixBase32Char,
+    nix32DigitValue,
   )
 where
 
 import qualified Data.ByteString as BS
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
+import Data.Char (chr, isAscii, isAsciiLower, isAsciiUpper, isDigit, ord)
+import Data.List (elemIndex)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Data.Word (Word8)
 import Nix.Store.Path.Internal (StorePath (..))
 import System.FilePath (isPathSeparator, (</>))
 import qualified System.Info
@@ -259,12 +262,34 @@ storePathFromBaseName base
     afterHash = T.drop storePathHashLen base
     name = T.drop 1 afterHash
 
--- | The nix-base32 alphabet: @0-9a-z@ without @e o u t@ (chosen upstream
--- to avoid accidental words).  Hash components may contain nothing else.
+-- | The nix-base32 alphabet, a digit's value its place: @0-9a-z@ without
+-- @e o u t@ (chosen upstream to avoid accidental words).
+nix32Alphabet :: String
+nix32Alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
+
+-- | Each ASCII character's place in 'nix32Alphabet', or 'outsideNix32'
+-- for one that is not in it.
+nix32Places :: BS.ByteString
+nix32Places = BS.pack [maybe outsideNix32 fromIntegral (elemIndex (chr code) nix32Alphabet) | code <- [0 .. asciiCodes - 1]]
+  where
+    asciiCodes = 128
+
+-- | What 'nix32Places' holds for a character outside the alphabet: a
+-- value no digit has.
+outsideNix32 :: Word8
+outsideNix32 = 0xff
+
+-- | Whether a character is in the nix-base32 alphabet.  Hash components
+-- may contain nothing else.
 isNixBase32Char :: Char -> Bool
-isNixBase32Char c =
-  isDigit c
-    || (isAsciiLower c && c /= 'e' && c /= 'o' && c /= 'u' && c /= 't')
+isNixBase32Char c = isAscii c && BS.index nix32Places (ord c) /= outsideNix32
+
+-- | The value of a nix-base32 digit, which is its place in the alphabet,
+-- or nothing for a character outside it.
+nix32DigitValue :: Char -> Maybe Int
+nix32DigitValue c
+  | isNixBase32Char c = Just (fromIntegral (BS.index nix32Places (ord c)))
+  | otherwise = Nothing
 
 -- | A rejected store-path name: the name itself plus the first rule it
 -- broke, so every boundary reports the same diagnosis.
