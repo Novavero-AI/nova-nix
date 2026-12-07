@@ -655,8 +655,11 @@ jobs:
       # The suite runs directly rather than through cabal test, which
       # reports a suite killed by a signal as a bare FAIL: its exit status
       # survives, so a crash names its signal (128 + the number on POSIX).
+      # The timeout stops a suite that hangs, and is about twice the
+      # slowest OS's run, Windows', so a slow runner does not fail a suite
+      # that passes.
       - name: Test
-        timeout-minutes: 15
+        timeout-minutes: 30
         shell: bash
         run: |
           set -euo pipefail
