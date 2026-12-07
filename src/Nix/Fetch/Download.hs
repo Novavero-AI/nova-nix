@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | The evaluator's downloads: a URL's body read as a pull source, from
@@ -12,25 +13,32 @@ module Nix.Fetch.Download
   )
 where
 
-import Control.Exception (IOException, catch)
+import Control.Exception (IOException, bracket, catch)
 import Control.Monad (unless)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
+import Data.Foldable (traverse_)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Network.HTTP.Client as HTTP
+import Nix.Fetch.FileUrl (FileRead (..), fileOpenDetail)
 import Nix.Fetch.Url (Leniency (..), isZipName, isZipUrl, parseUrl, runChecked)
-import Nix.Http (FetchRetryPolicy, attemptFailureMessage, downloadUrlWith, fetchWriteFailure, ioRetryEffects, retryTransient)
+import Nix.HostPath (hostPathFromBytes)
+import Nix.Http (AttemptFailure, FetchRetryPolicy, attemptFailureMessage, downloadUrlWith, fetchWriteFailure, fileUrlFailure, ioRetryEffects, retryTransient)
 import Nix.Logger (Logger)
-import System.FilePath (takeFileName)
-import System.IO (IOMode (ReadMode, WriteMode), withBinaryFile)
+import System.FilePath (isPathSeparator)
+import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, openBinaryFile, withBinaryFile)
+import System.OsPath (OsPath)
+import qualified System.OsPath as OP
 
 -- | Where a download reads a URL's body from.
 data DownloadSource
-  = -- | The file a @file:\/\/@ URL names, by its path.
-    LocalFile !FilePath
+  = -- | The file a @file:@ URL names, as the transfer reads the URL
+    -- ('Nix.Fetch.FileUrl.fileUrlRead').
+    LocalFile !FileRead
   | -- | A URL the HTTP client requests.
     RemoteUrl !Text
   deriving (Eq, Show)
@@ -43,18 +51,41 @@ localChunkBytes = 65536
 -- the source to the consumer, and give what the consumer gives.  An
 -- attempt whose transfer fails in a way a retry could outlive is made
 -- again from the start, so a consumer starts from nothing each time; a
--- failure no retry changes, a local file that cannot be read among them,
--- is the message "Nix.Http" words it in.  The URL names the source in
--- messages.
+-- failure no retry changes, a local file that cannot be opened among
+-- them, is the message "Nix.Http" words it in.  The URL names the source
+-- in messages.
 withUrlBody :: Logger -> FetchRetryPolicy -> Text -> DownloadSource -> (IO ByteString -> IO a) -> IO (Either Text a)
 withUrlBody logger policy url source consume =
   first attemptFailureMessage <$> retryTransient policy (ioRetryEffects logger) attempt
   where
     attempt = case source of
-      LocalFile path ->
-        (Right <$> withBinaryFile path ReadMode (\handle -> consume (BS.hGetSome handle localChunkBytes)))
-          `catch` \(err :: IOException) -> pure (Left (fetchWriteFailure url err))
+      LocalFile file -> localBody url file consume
       RemoteUrl remote -> downloadUrlWith remote (fmap Right . consume . HTTP.brRead)
+
+-- | A local file's body handed to the consumer.  The open is the file
+-- reader's, as curl's opens the path it has decoded: a file it cannot
+-- open, for any reason, is the one failure curl has for it
+-- ('fileOpenDetail').  A failure after the open is the consumer's.
+localBody :: Text -> FileRead -> (IO ByteString -> IO a) -> IO (Either AttemptFailure a)
+localBody url file consume =
+  bracket (openLocalFile file) (traverse_ hClose) $ \case
+    Nothing -> pure (Left (fileUrlFailure url (T.unpack (fileOpenDetail file))))
+    Just handle ->
+      (Right <$> consume (BS.hGetSome handle localChunkBytes))
+        `catch` \(err :: IOException) -> pure (Left (fetchWriteFailure url err))
+
+-- | A local file opened for reading, or nothing when the host opens no
+-- file by that path.
+openLocalFile :: FileRead -> IO (Maybe Handle)
+openLocalFile file = case localHostPath file of
+  Nothing -> pure Nothing
+  Just path -> (Just <$> (OP.decodeFS path >>= (`openBinaryFile` ReadMode))) `catch` \(_ :: IOException) -> pure Nothing
+
+-- | The path the host's file API takes for a local file: the bytes the
+-- transfer opens, or nothing where they name no path on this host
+-- ('hostPathFromBytes').
+localHostPath :: FileRead -> Maybe OsPath
+localHostPath = hostPathFromBytes . frPath
 
 -- | A URL's body, whole, as upstream reads a downloaded file.
 downloadBytes :: Logger -> FetchRetryPolicy -> Text -> DownloadSource -> IO (Either Text ByteString)
@@ -84,7 +115,7 @@ downloadFile logger policy url source path = withUrlBody logger policy url sourc
 -- already.
 isZipDownload :: DownloadSource -> Bool
 isZipDownload source = case source of
-  LocalFile path -> isZipName (TE.encodeUtf8 (T.pack (takeFileName path)))
+  LocalFile file -> isZipName (BS8.takeWhileEnd (not . isPathSeparator) (frPath file))
   RemoteUrl url -> case runChecked (parseUrl Strict (TE.encodeUtf8 url)) of
     (Right parsed, _) -> isZipUrl parsed
     (Left _, _) -> False

@@ -1661,8 +1661,8 @@ class (MonadCData m) => MonadEval m where
   -- wrote them.
   addFixedOutputFile :: PendingOrigin -> Text -> ByteString -> m Text
 
-  -- | A URL's body, whole: a @file:\/\/@ URL's file as it is on disk
-  -- ('Nix.Eval.Policy.fileUrlPath'), any other URL through the transfer
+  -- | A URL's body, whole: a @file:@ URL's file as curl reads it under
+  -- upstream's fetchers ('Nix.Fetch.FileUrl.fileUrlRead'), any other URL through the transfer
   -- layer every download goes through ("Nix.Http"), a transient failure
   -- retried as the session's policy says, or why it could not be read.
   fetchUrlBytes :: Text -> m (Either Text ByteString)

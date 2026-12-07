@@ -1418,6 +1418,14 @@ echo "== what a fetcher returns =="
 # cache..." on stderr at 2.24.9, 2.34.9 and 2.35.4.
 printf 'fetched\n' >"$fixture/parity-fetched"
 printf 'spaced\n' >"$fixture/parity spaced"
+# Files a file URL's dot segments decide between: dots/a%2fb/../c is
+# dots/c to a reader that removes them before it decodes the path and
+# dots/a/c to one that decodes first.
+mkdir -p "$fixture/dots/a" "$fixture/dots/real/sub"
+printf 'viaDecode\n' >"$fixture/dots/a/c"
+printf 'viaDedot\n' >"$fixture/dots/c"
+printf 'real-f\n' >"$fixture/dots/real/f"
+ln -s real/sub "$fixture/dots/link"
 mkdir -p "$fixture/tarball/tree"
 printf 'in a tarball\n' >"$fixture/tarball/tree/f"
 tar -C "$fixture/tarball" -czf "$fixture/parity.tar.gz" tree
@@ -1440,6 +1448,16 @@ withNovaStore checkValue "fetchurl names the file by its name attribute" "builti
 # machine, as curl reads one for upstream's transfer layer.
 withNovaStore checkValue "fetchurl of a file URL whose path is percent-encoded" "builtins.fetchurl { url = \"file://$fixture/parity%20spaced\"; name = \"spaced\"; }"
 withNovaStore checkValue "fetchurl of a file URL naming localhost" "builtins.fetchurl \"file://localhost$fixture/parity-fetched\""
+# A file URL is read as curl reads it: its dot segments go as the path is
+# spelled, so a .. takes a segment an escape would make two, and one after
+# an empty segment takes only that; what is left is decoded and opened as
+# it is, so the file system resolves a .. an escape decodes to.
+fetchedText() {
+  printf 'builtins.readFile (builtins.fetchurl { url = "file://%s"; name = "%s"; })' "$fixture/$1" "$2"
+}
+withNovaStore checkValue "a file URL loses its dot segments before its path is decoded" "$(fetchedText 'dots/a%2fb/../c' dots)"
+withNovaStore checkValue "a .. after an empty segment takes that segment alone" "$(fetchedText 'dots/a//../c' dots)"
+withNovaStore checkValue "a .. an escape decodes to is resolved by the file system" "$(fetchedText 'dots/link%2f..%2ff' dots)"
 withNovaStore checkValue "what fetchTarball returns" "$fetchedTarball"
 withNovaStore checkValue "the type of what fetchTarball returns" "builtins.typeOf ($fetchedTarball)"
 withNovaStore checkValue "fetchGit's outPath" "$fetchedRepo"

@@ -115,6 +115,7 @@ import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
 import Nix.Fetch.Attrs (AttrValue (..), maybeStrAttr)
 import Nix.Fetch.Download (DownloadSource (..), downloadBytes, downloadFile, isZipDownload, withUrlBody)
+import Nix.Fetch.FileUrl (fileUrlRead, fileUrlRefusalDetail)
 import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..))
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (resolvePseudoUrl, runChecked)
@@ -2367,28 +2368,34 @@ runEvalIOTraced st (EvalIO action) = do
 -- Downloads
 -- ---------------------------------------------------------------------------
 
--- | Where a fetch reads a URL from: the file a @file:\/\/@ URL names, as
--- 'fileUrlPath' reads it (the same path restricted evaluation checks), or
--- the HTTP client for any other URL.  A @file:\/\/@ URL that names no file
--- here is refused in the words a failed download of it takes.
+-- | Where a fetch reads a URL from: the file a @file:@ URL names, as the
+-- transfer under upstream's fetchers reads the URL ('fileUrlRead'), or
+-- the HTTP client for any other URL.  A @file:@ URL that transfer takes
+-- no file from is refused in the words a failed download of it takes.
 downloadSourceOf :: SP.StoreDir -> Text -> Either Text DownloadSource
-downloadSourceOf storeDir url = case fileUrlPath storeDir url of
-  Just (Right path) -> Right (LocalFile (T.unpack path))
-  Just (Left reason) -> Left (attemptFailureMessage (fileUrlFailure url (T.unpack reason)))
+downloadSourceOf storeDir url = case fileUrlRead storeDir url of
+  Just (Right file) -> Right (LocalFile file)
+  Just (Left refusal) -> Left (attemptFailureMessage (fileUrlFailure url (T.unpack (fileUrlRefusalDetail refusal))))
   Nothing -> Right (RemoteUrl url)
 
--- | What a tarball fetch refuses of a local file before reading it: a
--- path with nothing there, and a directory, named as a repository when it
--- holds Git's or Mercurial's metadata.
-localArchiveRefusal :: DownloadSource -> IO (Maybe FetchFailure)
-localArchiveRefusal source = case source of
-  RemoteUrl _ -> pure Nothing
-  LocalFile path -> do
+-- | What a tarball fetch refuses of a @file:@ URL before it downloads
+-- anything (@downloadTarball_@ in tarball.cc): a path with nothing
+-- there, and a directory, named as a repository when it holds Git's or
+-- Mercurial's metadata.  The path is the one upstream's own reading of
+-- the URL names ('fileUrlPath', @urlPathToPath@ there), which the file
+-- system resolves, and not the one the transfer then reads, so a URL the
+-- two read differently passes here and fails in the transfer, as
+-- upstream's does.
+localArchiveRefusal :: SP.StoreDir -> Text -> IO (Maybe FetchFailure)
+localArchiveRefusal storeDir url = case fileUrlPath storeDir url of
+  Nothing -> pure Nothing
+  Just named -> do
+    let path = T.unpack named
     there <- Dir.doesPathExist path
     directory <- Dir.doesDirectoryExist path
     git <- Dir.doesPathExist (path </> ".git")
     hg <- Dir.doesPathExist (path </> ".hg")
-    let quoted = "\"" <> T.pack path <> "\""
+    let quoted = "\"" <> named <> "\""
         repository scheme = refused ("tarball " <> quoted <> " is a repository, not a tarball. Please use `" <> scheme <> "` as the scheme.")
     pure $ case (there, directory) of
       (False, _) -> refused ("tarball " <> quoted <> " does not exist.")
@@ -2488,26 +2495,25 @@ storeNarEntry origin name pin entry = do
 fetchArchive :: Text -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either FetchFailure Text)
 fetchArchive url name pin = do
   st <- EvalIO ask
-  case downloadSourceOf (esStoreDir st) url of
-    Left refusal -> pure (Left (FetchFailure [] refusal))
-    Right source -> do
-      refusal <- wrapIO (localArchiveRefusal source)
-      case refusal of
-        Just failure -> pure (Left failure)
-        Nothing -> withScratchDirectory tarballScratchPrefix $ \scratch -> do
-          let archive = scratch </> zipDownloadName
-              -- A URL for a zip is downloaded to a file first, so the
-              -- archive is read through its central directory, as
-              -- upstream reads it.
-              download
-                | isZipDownload source = downloadFile (esLogger st) (esFetchRetry st) url source archive >>= traverse (const (unpackArchiveFile scratch archive))
-                | otherwise = withUrlBody (esLogger st) (esFetchRetry st) url source (unpackArchive scratch)
-          downloaded <- wrapIO download
-          case downloaded of
-            Left message -> pure (Left (FetchFailure [] message))
-            Right (warnings, unpacked) -> do
-              mapM_ warnMessage warnings
-              either (pure . Left) (storeArchive scratch name pin) unpacked
+  refusal <- wrapIO (localArchiveRefusal (esStoreDir st) url)
+  case refusal of
+    Just failure -> pure (Left failure)
+    Nothing -> case downloadSourceOf (esStoreDir st) url of
+      Left message -> pure (Left (FetchFailure [] message))
+      Right source -> withScratchDirectory tarballScratchPrefix $ \scratch -> do
+        let archive = scratch </> zipDownloadName
+            -- A URL for a zip is downloaded to a file first, so the
+            -- archive is read through its central directory, as
+            -- upstream reads it.
+            download
+              | isZipDownload source = downloadFile (esLogger st) (esFetchRetry st) url source archive >>= traverse (const (unpackArchiveFile scratch archive))
+              | otherwise = withUrlBody (esLogger st) (esFetchRetry st) url source (unpackArchive scratch)
+        downloaded <- wrapIO download
+        case downloaded of
+          Left message -> pure (Left (FetchFailure [] message))
+          Right (warnings, unpacked) -> do
+            mapM_ warnMessage warnings
+            either (pure . Left) (storeArchive scratch name pin) unpacked
 
 -- | Hash a fetched tree's NAR, hold it to the pin, and restore it at the
 -- store path its name and hash give, as a fetch result.  The tree's files
