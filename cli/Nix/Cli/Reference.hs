@@ -273,16 +273,16 @@ command name = case name of
           "Evaluates " <> targetSource <> ", selects the attribute `-A` names when it is given, finds the derivations it holds, realises for each the output its `outputName` names, the first of its outputs unless the expression selects another, building that derivation and every derivation it depends on as the output needs, and prints the paths, one line for each derivation found, in the order found, as `nix-build` does; a derivation's other outputs are not asked for. " <> foundCalls <> " " <> foundRefusal <> " A derivation whose outputs a substituter holds is downloaded instead of built, from the substituters `nix.conf` configures and the one `--substituter` adds, and a path is accepted only when a trusted key signed it or its content address makes it, unless `require-sigs` is off. The outputs of a derivation whose `allowSubstitutes` attribute is false are built instead, unless `always-allow-substitutes` is on. A substituter that fails stops the build unless `fallback` is on. With `--check` each derivation is checked as `nix-build --check` checks one: an output of its that is not valid is first downloaded from a substituter that holds it, the derivations it depends on are built or downloaded as ever, and then it is built again beside its outputs, never downloaded, and each output is compared with the one in the store. The rebuild changes nothing in the store and what it wrote is discarded; the downloads and builds before it add to the store as in any build. An output that comes out different fails the command with status 104, so a path a substituter supplied can be held to a build. With `keep-failed` on, a build that fails keeps its directory, under the store's `.nova-nix/builds`, until the derivation is next built, and names the directory its builder worked in on stderr, unless its builder is a builtin; and a check that finds an output different keeps that output's rebuild beside it as `PATH.check`, which nothing registers and the garbage collector removes, and names it in its error. Each output is linked from `./result`, or from the path `--out-link` gives, with `-2`, `-3` and so on appended for the second and later derivations found, and `-NAME` for an output `NAME` other than `out`, as `nix-build` links them, and each link is a root the garbage collector keeps; it replaces a link already there that points into the store, and anything else there fails the command. With `--no-out-link` nothing is linked. Where `sandbox` is on, as it is by default on Linux, a builder runs in a sandbox: it sees its inputs, the paths `sandbox-paths` names and its build directory, which on Linux it sees at `sandbox-build-dir`, and unless its derivation is fixed-output it reaches no network, which on Linux leaves it a loopback of its own; a system that cannot make the sandbox builds without it after a warning, or with `sandbox-fallback` off fails the build. A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is evaluated, when the store is opened directly. Through a daemon (see `--store`) the daemon builds the derivation and substitutes its outputs, and a build it fails, an output `--check` finds different included, fails the command with status 1 in place of 100, 102 or 104, as upstream's client reports its daemon's failure, unless the daemon speaks a protocol older than 1.26, which sends the status it exits with; `--exec-wrapper` is refused there.",
         commandExamples =
           Example
-            "Build GNU Hello for Windows from the directory a release unpacks to, with the public cache as a substituter."
-            ("build" :| ["pkgs/windows/hello.nix", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
+            "Build GNU Hello for Windows from a clone of nova-pkgs, the Windows package set, with the public cache as a substituter."
+            ("build" :| [".", "-A", "hello", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
             []
             :| [ Example
                    "Build an attribute of a file, linking the output from `./result`, a root the garbage collector keeps."
-                   ("build" :| ["pkgs/windows/default.nix", "-A", "hello"])
+                   ("build" :| ["default.nix", "-A", "hello"])
                    [],
                  Example
-                   "Build GNU Hello for Windows and print its path with no link, as a script that reads the path does."
-                   ("build" :| ["pkgs/windows/hello.nix", "--no-out-link"])
+                   "Build GNU Hello for Windows from a clone of nova-pkgs and print its path with no link, as a script that reads the path does."
+                   ("build" :| [".", "-A", "hello", "--no-out-link"])
                    [],
                  Example
                    "Build GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it."
@@ -294,7 +294,7 @@ command name = case name of
                    [],
                  Example
                    "Check GNU Hello with the public cache as a substituter: Hello and what it is built from are downloaded where the cache holds them and built where it does not, then Hello is built again, and the command fails if its output comes out different."
-                   ("build" :| ["pkgs/windows/hello.nix", "--check", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
+                   ("build" :| [".", "-A", "hello", "--check", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
                    []
                ]
       }
@@ -353,12 +353,12 @@ command name = case name of
           "Evaluates " <> targetSource <> ", selects the attribute `-A` names when it is given, and reports what the closure of the derivations it holds relies on, together when it holds several. " <> foundCalls <> " " <> foundRefusal <> " A closure bottoms out in fixed-output derivations, whose outputs are held to the hash their recipe states when a builtin fetches them or the closure builds them; one downloaded from a substituter is held to the content address its narinfo states, and to the narinfo's NarHash alone when it states none, as upstream holds one. First come those a build runs as builders, where a derivation's builder is inside one's output, or inside the tree a builtin such as `builtin:unpack` makes from it and any others; then those whose files hold prebuilt code, each with the files found; then those not fully read, each with what was not. Each says whether a builtin fetched it or the closure built it, and names any other with the same hash; a file of prebuilt code whose bytes are those of an input a build runs as a builder, such as a copy of a seed in a source archive, is named as that input. Then come how many hold no prebuilt code, the builders the closure does not contain, such as a program on the host, the builders in its input sources, the builtins nova-nix runs itself, and how many input sources its derivations take, store paths none of them builds. A fixed-output derivation whose builder is a builtin and which has no inputs is fetched first, or downloaded from a substituter, so that its bytes can be read; any other is only downloaded, with the paths it references, from a substituter that holds it, since making it would run its builder, and is read only when one does or the store already holds it. A fetch that fails stops the command, and so does a failed download of one that no builtin fetches. The scan finds prebuilt code by its header: a PE image, an ELF or Mach-O file, a COFF object, or an ar archive, whose members it does not read. It looks in a fetched file, in each file of a fetched tree, and in each file of a tar archive, plain or compressed with gzip, bzip2, xz or zstd, that one of those is; it does not open an archive inside another, and it reports a file in another archive format it knows, such as zip, as not read. It reports what the closure relies on, not whether any of it is safe. With `--json` it prints the same report as one JSON document, laid out over several lines when stdout is a terminal and on one otherwise, unless `--pretty` or `--no-pretty` says which: its `version`; `fixedOutputInputs`, keyed by output path, each with its `drvPath`, its `class`, `fetchedBy` or `builtBy`, `sameHash`, the builders inside it or its tree with their counts, `inStore`, and the `prebuiltCode` its scan found, each with its `kind`, `file`, `member`, `sha256` and the run-as-builder inputs it is the bytes of, and the files it did not read; `buildersOutsideClosure`, `buildersInInputSources` and `builtinBuilders`, each builder with how many derivations it builds; and `inputSources`, the paths themselves. When the store is opened directly, in a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, a closure with a fixed-output input is refused before any is fetched or read, and an evaluation that writes to the store stops at its first write, as `eval`'s does; a closure with no fixed-output input is reported there as anywhere. Through a daemon (see `--store`) the daemon fetches and substitutes the inputs, and what it holds is read from the store's directory; the daemon does not say whether a download failed or no substituter offered the path, so there a failed download of one that no builtin fetches leaves it unread instead of stopping the command.",
         commandExamples =
           Example
-            "Report what GNU Hello for Windows relies on, from the directory a release unpacks to, with the public cache as a substituter."
-            ("trust" :| ["pkgs/windows/hello.nix", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
+            "Report what GNU Hello for Windows relies on, from a clone of nova-pkgs, with the public cache as a substituter."
+            ("trust" :| [".", "-A", "hello", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
             []
             :| [ Example
                    "Report the same as one JSON document, on one line."
-                   ("trust" :| ["pkgs/windows/hello.nix", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=", "--json", "--no-pretty"])
+                   ("trust" :| [".", "-A", "hello", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=", "--json", "--no-pretty"])
                    [],
                  Example
                    "Report what a derivation written inline relies on: its builder, `/bin/sh`, is a program on the host."
@@ -391,8 +391,8 @@ command name = case name of
             ("derivation" :| ["show", "--no-pretty", "--expr", "derivation { name = \"greeting\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo hello > $out\" ]; }"])
             []
             :| [ Example
-                   "Print GNU Hello for Windows and every derivation it is built from, from the directory a release unpacks to."
-                   ("derivation" :| ["show", "--recursive", "pkgs/windows/hello.nix"])
+                   "Print GNU Hello for Windows and every derivation it is built from, from a clone of nova-pkgs."
+                   ("derivation" :| ["show", "--recursive", ".", "-A", "hello"])
                    [],
                  Example
                    "Print GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it."
@@ -456,8 +456,8 @@ command name = case name of
             <> " A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is evaluated, when the store is opened directly.",
         commandExamples =
           Example
-            "Build GNU Hello for Windows from the directory a release unpacks to and add it to the default profile, which puts `hello` under `~/.nix-profile/bin`."
-            ("profile" :| ["add", "pkgs/windows/hello.nix"])
+            "Build GNU Hello for Windows from a clone of nova-pkgs and add it to the default profile, which puts `hello` under `~/.nix-profile/bin`."
+            ("profile" :| ["add", ".", "-A", "hello"])
             []
             :| [ Example
                    "Add what a build linked from `./result` to the default profile."
