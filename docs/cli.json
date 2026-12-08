@@ -118,35 +118,39 @@
         {
           "arguments": [
             "build",
-            "pkgs/windows/hello.nix",
+            ".",
+            "-A",
+            "hello",
             "--substituter",
             "https://cache.novavero.ai",
             "--trusted-key",
             "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="
           ],
-          "command": "nova-nix build pkgs/windows/hello.nix --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
-          "description": "Build GNU Hello for Windows from the directory a release unpacks to, with the public cache as a substituter.",
+          "command": "nova-nix build . -A hello --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
+          "description": "Build GNU Hello for Windows from a clone of nova-pkgs, the Windows package set, with the public cache as a substituter.",
           "output": []
         },
         {
           "arguments": [
             "build",
-            "pkgs/windows/default.nix",
+            "default.nix",
             "-A",
             "hello"
           ],
-          "command": "nova-nix build pkgs/windows/default.nix -A hello",
+          "command": "nova-nix build default.nix -A hello",
           "description": "Build an attribute of a file, linking the output from `./result`, a root the garbage collector keeps.",
           "output": []
         },
         {
           "arguments": [
             "build",
-            "pkgs/windows/hello.nix",
+            ".",
+            "-A",
+            "hello",
             "--no-out-link"
           ],
-          "command": "nova-nix build pkgs/windows/hello.nix --no-out-link",
-          "description": "Build GNU Hello for Windows and print its path with no link, as a script that reads the path does.",
+          "command": "nova-nix build . -A hello --no-out-link",
+          "description": "Build GNU Hello for Windows from a clone of nova-pkgs and print its path with no link, as a script that reads the path does.",
           "output": []
         },
         {
@@ -175,14 +179,16 @@
         {
           "arguments": [
             "build",
-            "pkgs/windows/hello.nix",
+            ".",
+            "-A",
+            "hello",
             "--check",
             "--substituter",
             "https://cache.novavero.ai",
             "--trusted-key",
             "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="
           ],
-          "command": "nova-nix build pkgs/windows/hello.nix --check --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
+          "command": "nova-nix build . -A hello --check --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
           "description": "Check GNU Hello with the public cache as a substituter: Hello and what it is built from are downloaded where the cache holds them and built where it does not, then Hello is built again, and the command fails if its output comes out different.",
           "output": []
         }
@@ -320,20 +326,24 @@
         {
           "arguments": [
             "trust",
-            "pkgs/windows/hello.nix",
+            ".",
+            "-A",
+            "hello",
             "--substituter",
             "https://cache.novavero.ai",
             "--trusted-key",
             "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="
           ],
-          "command": "nova-nix trust pkgs/windows/hello.nix --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
-          "description": "Report what GNU Hello for Windows relies on, from the directory a release unpacks to, with the public cache as a substituter.",
+          "command": "nova-nix trust . -A hello --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
+          "description": "Report what GNU Hello for Windows relies on, from a clone of nova-pkgs, with the public cache as a substituter.",
           "output": []
         },
         {
           "arguments": [
             "trust",
-            "pkgs/windows/hello.nix",
+            ".",
+            "-A",
+            "hello",
             "--substituter",
             "https://cache.novavero.ai",
             "--trusted-key",
@@ -341,7 +351,7 @@
             "--json",
             "--no-pretty"
           ],
-          "command": "nova-nix trust pkgs/windows/hello.nix --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= --json --no-pretty",
+          "command": "nova-nix trust . -A hello --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= --json --no-pretty",
           "description": "Report the same as one JSON document, on one line.",
           "output": []
         },
@@ -403,10 +413,12 @@
             "derivation",
             "show",
             "--recursive",
-            "pkgs/windows/hello.nix"
+            ".",
+            "-A",
+            "hello"
           ],
-          "command": "nova-nix derivation show --recursive pkgs/windows/hello.nix",
-          "description": "Print GNU Hello for Windows and every derivation it is built from, from the directory a release unpacks to.",
+          "command": "nova-nix derivation show --recursive . -A hello",
+          "description": "Print GNU Hello for Windows and every derivation it is built from, from a clone of nova-pkgs.",
           "output": []
         },
         {
@@ -544,10 +556,12 @@
           "arguments": [
             "profile",
             "add",
-            "pkgs/windows/hello.nix"
+            ".",
+            "-A",
+            "hello"
           ],
-          "command": "nova-nix profile add pkgs/windows/hello.nix",
-          "description": "Build GNU Hello for Windows from the directory a release unpacks to and add it to the default profile, which puts `hello` under `~/.nix-profile/bin`.",
+          "command": "nova-nix profile add . -A hello",
+          "description": "Build GNU Hello for Windows from a clone of nova-pkgs and add it to the default profile, which puts `hello` under `~/.nix-profile/bin`.",
           "output": []
         },
         {
