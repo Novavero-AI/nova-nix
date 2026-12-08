@@ -35,13 +35,12 @@ import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, test
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Key (testKeys)
 import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testShownExpr, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
-import Test.Pkgs (testBashWindows, testBinutilsNativeX8664Windows, testBinutilsWindows, testBinutilsX8664Windows, testBusyboxWindows, testChecksForbidSubstitutes, testGcc10Windows, testGcc46CxxWindows, testGcc46Windows, testGccCoreWindows, testGccCoreX8664Windows, testGccLatestWindows, testGccNativeX8664Windows, testGccX8664Windows, testGnumakeWindows, testImportCargoLock, testMesWindows, testMingwW64CrtX8664Windows, testMingwW64LatestWindows, testPkgsFetchurl, testPkgsFetchzip, testRustWindows, testSeedStdenvWindows, testStage0Pe32Chain, testStdenvWindows, testTinyccWindows, testUnusedPrebuilt, testWindowsSources)
 import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure, testPushSource)
 import Test.Realise (testDepGraph, testRealise)
 import Test.Store (testCaseSensitiveVolumeIO, testExecBit, testFoldingVolumeIO, testGcPure, testHashHelpers, testLinkOrdering, testNarKnownAnswer, testNarNameSafety, testParseStorePath, testPathInfo, testPathLocks, testSerialiseIfReadableIO, testStoreAccessIO, testStoreDB, testStoreDelete, testStoreGC, testStoreGCUpstreamManaged, testStoreImports, testStoreMetadata, testStoreMoved, testStoreNameSinks, testStoreNameSinksIO, testStoreOps, testStoreOpsIO, testStorePaths, testStoreWritesUpstreamManaged, testSymlinkWalksIO)
 import Test.StoreChoice (testStoreChoice, testStoreChoiceIO)
 import Test.Substituter (testNarInfoValidation, testStatedContentAddress, testSubstituter, testSubstituterRetry, testVerifySigs)
-import Test.Trust (testTrust, testTrustFetch, testTrustScanIO, testTrustWindowsGraphs)
+import Test.Trust (testTrust, testTrustFetch, testTrustScanIO)
 import Test.WindowsSandbox (testWindowsSandboxIO, windowsSandboxAccounts, windowsSandboxAccountsFlag, windowsSandboxBuilder, windowsSandboxBuilderFlag, windowsSandboxInstall, windowsSandboxInstallFlag, windowsSandboxService, windowsSandboxServiceFlag)
 import Test.Zip (testZipReader)
 
@@ -145,35 +144,6 @@ runSuite = do
           testSubstituterRetry,
           testSubstituteFromCaches,
           testWantedOutputsIO,
-          testPkgsFetchurl,
-          testPkgsFetchzip,
-          testStage0Pe32Chain,
-          testTrustWindowsGraphs,
-          testMesWindows,
-          testTinyccWindows,
-          testGnumakeWindows,
-          testBusyboxWindows,
-          testSeedStdenvWindows,
-          testBinutilsWindows,
-          testGccCoreWindows,
-          testGcc46Windows,
-          testGcc46CxxWindows,
-          testGcc10Windows,
-          testMingwW64LatestWindows,
-          testGccLatestWindows,
-          testBinutilsX8664Windows,
-          testGccCoreX8664Windows,
-          testMingwW64CrtX8664Windows,
-          testGccX8664Windows,
-          testBinutilsNativeX8664Windows,
-          testGccNativeX8664Windows,
-          testStdenvWindows,
-          testBashWindows,
-          testRustWindows,
-          testImportCargoLock,
-          testChecksForbidSubstitutes,
-          testWindowsSources,
-          testUnusedPrebuilt,
           testWorkflowSpellings,
           testCiGate,
           testNarKnownAnswer,

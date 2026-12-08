@@ -79,7 +79,6 @@ module Test.Harness
     servedNar,
     narInfoRequest,
     narRequest,
-    sessionClosure,
     spelledDrvPath,
     fixtureGit,
     makeGitFixture,
@@ -967,22 +966,6 @@ servedNar path = NAR.serialise (NAR.NarRegular False (TE.encodeUtf8 (spName path
 -- | The store path a @drvPath@ string spells.
 spelledDrvPath :: (MonadEval m) => Text -> m StorePath
 spelledDrvPath spelled = maybe (throwEvalError ("not a store path: " <> spelled)) pure (parseStorePath defaultStoreDir spelled)
-
--- | Every derivation reachable from @roots@ through input derivations, keyed
--- by @.drv@ path, as the evaluation session recorded them.
-sessionClosure :: (MonadEval m) => [Text] -> m (Map.Map Text Derivation)
-sessionClosure = go Map.empty
-  where
-    go seen [] = pure seen
-    go seen (path : rest)
-      | Map.member path seen = go seen rest
-      | otherwise = do
-          recorded <- spelledDrvPath path >>= lookupSessionDrv
-          case recorded of
-            Nothing -> throwEvalError ("no .drv was recorded for " <> path)
-            Just (Left err) -> throwEvalError err
-            Just (Right drv) ->
-              go (Map.insert path drv seen) (map (storePathToText defaultStoreDir) (Map.keys (drvInputDrvs drv)) ++ rest)
 
 -- ---------------------------------------------------------------------------
 -- builtins.fetchGit against a real repository

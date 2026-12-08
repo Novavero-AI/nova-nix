@@ -56,10 +56,9 @@ printf "''   \n  a\n''\n" >"$fixture/ind-opener-spaces.nix"
 # A string holding a byte that is not UTF-8, and a name past ASCII.
 printf 'a\374b' >"$fixture/latin1.txt"
 printf '\303\251' >"$fixture/e-acute.txt"
-# The package set's fetcher, with the files it imports.
-cp "$repoRoot/pkgs/windows/fetchurl.nix" "$repoRoot/pkgs/windows/mirror-urls.nix" \
-  "$repoRoot/pkgs/windows/mirrors.nix" "$fixture/"
-cp "$repoRoot/.github/parity/fetchurl-cases.nix" "$fixture/fetchurl-cases.nix"
+# A file named like a bundled expression, which findFile answers from a search
+# path entry before the bundled one.
+printf '{ }\n' >"$fixture/fetchurl.nix"
 
 # Outputs are compared byte for byte, markers included: this evaluator
 # prints an unforced element and a function with the markers upstream's
@@ -2209,12 +2208,6 @@ if upstreamAtLeast 2.34.0; then
   # shellcheck disable=SC2016
   NIX_PATH="leaf=$deepLeaf" withConfig "restrict-eval = true" refused "a restricted copy 64 levels below its root" '"${./deep}"'
 fi
-echo
-
-echo "== Nova's mirror interface preserves fixed-output identity =="
-for caseName in legacy sha256 sri order invalidUrls invalidHashes escapedUrl unicodeUrl; do
-  check "fetchurl $caseName" "(import ./fetchurl-cases.nix).$caseName"
-done
 echo
 
 printf '%d checked, %d differing\n' "$checked" "$failures"

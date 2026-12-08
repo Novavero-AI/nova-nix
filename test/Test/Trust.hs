@@ -4,7 +4,6 @@ module Test.Trust
   ( testTrust,
     testTrustFetch,
     testTrustScanIO,
-    testTrustWindowsGraphs,
   )
 where
 
@@ -32,15 +31,11 @@ import Nix.Builder (BuildStop (..))
 import qualified Nix.Cli.Args as Cli
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..))
-import Nix.Eval (MonadEval (..), NixValue (..), evalParsed, typeName, unrestrictedPolicy)
-import Nix.Eval.CRegion (Regions (..))
-import Nix.Eval.IO (SessionSettings (..), evalBaseEnv, runEvalIO, withEvalSession)
 import Nix.Hash (sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Json (Json (..))
-import Nix.Parser (parseNix)
 import Nix.Realise (ClosureOutcome (..))
-import Nix.Store.Path (StorePath, defaultStoreDir, parseStorePath, storePathHashLen, storePathToText)
+import Nix.Store.Path (StorePath, defaultStoreDir, storePathHashLen, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Trust as Trust
 import qualified Nix.Trust.Fetch as Fetch
@@ -48,7 +43,7 @@ import Nix.Trust.Scan (scanFetched)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import qualified System.Directory as Dir
 import System.FilePath (takeDirectory, (</>))
-import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, evalNixIOStoreDir, forceRemoveIfExists, nixQuotedPath, runTest, runTestM, sessionClosure, symlinksAvailable, tarDir, tarFile, testLogger, testOrigin, testSessionStore, trustPe)
+import Test.Harness (TestResult (..), andThen, assertEqual, bytesText, forceRemoveIfExists, runTest, runTestM, symlinksAvailable, tarDir, tarFile, trustPe)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -383,12 +378,11 @@ testTrustFetch = do
     ]
 
 -- | The header scanner over byte strings, the parser's trust command, and
--- the classification over hand built graphs.  As in @pkgs/windows@,
--- hex0's builder is the flat seed it fetches, hex0 is pinned to the
--- seed's hash, and stage0-pe32's source archive holds a copy of that
--- seed.  As in a stdenv made of binary packages, hello's builder is bash
--- in prebuilt packages builtin:unpack makes one tree of, and prebuilt
--- packages hold its toolchain.
+-- the classification over hand built graphs.  In them hex0's builder is
+-- the flat seed it fetches, hex0 is pinned to the seed's hash, and a
+-- source archive holds a copy of that seed.  As in a stdenv made of binary
+-- packages, hello's builder is bash in prebuilt packages builtin:unpack
+-- makes one tree of, and prebuilt packages hold its toolchain.
 testTrust :: IO [Bool]
 testTrust = do
   putStrLn "trust"
@@ -879,61 +873,3 @@ testTrustScanIO = do
                 if canLink then assertEqual "linked" noCode linkedFacts else Pass
             ]
         _ -> sequence [runTest "trust scan results" (Fail "one result per fixture expected")]
-
--- | The closures of @pkgs/windows@'s stage0-pe32 kaem and GNU Hello as
--- evaluation records them, classified with no content facts: what runs as
--- a builder, and how each fixed output comes to be, is in the graph
--- alone.
-testTrustWindowsGraphs :: IO [Bool]
-testTrustWindowsGraphs = do
-  putStrLn "trust/pkgs-windows"
-  cwd <- Dir.getCurrentDirectory
-  storeDir <- evalNixIOStoreDir
-  -- The package set's fetchurl hands its URL to <nix/fetchurl.nix>, which
-  -- the session answers from the checkout's bundled expressions, as the
-  -- installed binary answers it from its own.
-  let corepkgs = TE.encodeUtf8 (T.pack (cwd </> "data" </> "nix"))
-      settings = SessionSettings unrestrictedPolicy (pure []) (Just corepkgs) [] storeDir cwd RegionsCollect (testSessionStore storeDir) testLogger
-      windows = "(import " <> nixQuotedPath (cwd </> "pkgs" </> "windows") <> ")"
-      source = "builtins.concatStringsSep \" \" [ " <> windows <> ".stage0-pe32.kaem-unwrapped.drvPath " <> windows <> ".hello.drvPath ]"
-  outcome <- case parseNix cwd testOrigin (TE.encodeUtf8 source) of
-    Left err -> pure (Left (T.pack (show err)))
-    Right parsed -> withEvalSession settings $ \st -> runEvalIO st $ do
-      value <- evalParsed (pure (evalBaseEnv st)) parsed
-      case value of
-        VStr bytes _ -> do
-          let roots = T.words (bytesText bytes)
-          closure <- sessionClosure roots
-          pure (roots, closure)
-        other -> throwEvalError ("expected the drvPaths as one string, got " <> typeName other)
-  case outcome of
-    Right ([kaemText, helloText], closure)
-      | Just kaem <- parseStorePath defaultStoreDir kaemText,
-        Just helloDrv <- parseStorePath defaultStoreDir helloText -> do
-          let graph = DepGraph.DepGraph (Map.fromList [(sp, DepGraph.DepNode sp drv (Map.map Set.fromList (drvInputDrvs drv))) | (text, drv) <- Map.toList closure, Just sp <- [parseStorePath defaultStoreDir text]])
-              kaemReport = Trust.trustReport Map.empty graph [kaem]
-              helloReport = Trust.trustReport Map.empty graph [helloDrv]
-              ranNames report = sort [spName (Trust.inputOutput input) | input <- Trust.trInputs report, Trust.inputClass input == Trust.RunAsBuilder]
-              ranDirectly report = sort [spName (Trust.inputOutput input) | input <- Trust.trInputs report, not (Map.null (Trust.inputBuilders input))]
-              treeBuilders report = Set.fromList (concatMap (Map.keys . Trust.inputTreeBuilders) (Trust.trInputs report))
-              named name report = [input | input <- Trust.trInputs report, spName (Trust.inputOutput input) == name]
-          sequence
-            [ runTest "kaem's closure runs the seed as a builder, and hex0, which its hash fixes to the seed" $
-                assertEqual "run as builders" ["hex0-seed.exe", "hex0.exe"] (ranNames kaemReport)
-                  `andThen` assertEqual "directly" ["hex0-seed.exe", "hex0.exe"] (ranDirectly kaemReport)
-                  `andThen` assertEqual "outside" Map.empty (Trust.trOutsideBuilders kaemReport)
-                  `andThen` assertEqual "builtins" ["builtin:fetchurl", "builtin:unpack"] (Map.keys (Trust.trBuiltinBuilders kaemReport)),
-              runTest "kaem's hex0 is built in the closure by the fetched seed, and has the seed's hash" $
-                case (named "hex0-seed.exe" kaemReport, named "hex0.exe" kaemReport) of
-                  ([seedInput], [hex0Input]) ->
-                    assertEqual "seed" (Trust.FetchedBy "builtin:fetchurl", [Trust.inputOutput hex0Input]) (Trust.inputProvenance seedInput, Trust.inputSameHash seedInput)
-                      `andThen` assertEqual "hex0" (Trust.BuiltBy (trustText (Trust.inputOutput seedInput)), [Trust.inputOutput seedInput]) (Trust.inputProvenance hex0Input, Trust.inputSameHash hex0Input)
-                  other -> Fail ("inputs: " <> T.pack (show other)),
-              runTest "hello's closure, through the stdenv, runs only the seed and hex0 as builders, as kaem's does" $
-                assertEqual "run as builders" ["hex0-seed.exe", "hex0.exe"] (ranNames helloReport)
-                  `andThen` assertEqual "directly" ["hex0-seed.exe", "hex0.exe"] (ranDirectly helloReport)
-                  `andThen` assertEqual "tree builders" Set.empty (treeBuilders helloReport)
-                  `andThen` assertEqual "outside" Map.empty (Trust.trOutsideBuilders helloReport)
-            ]
-    Right other -> sequence [runTest "trust over pkgs/windows evaluates" (Fail ("unexpected roots: " <> T.pack (show (fst other))))]
-    Left err -> sequence [runTest "trust over pkgs/windows evaluates" (Fail err)]
