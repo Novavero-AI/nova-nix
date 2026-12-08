@@ -209,7 +209,7 @@ jobs:
   # taking them down with it.  A classifier that fails fails this job, which
   # CI passed does not judge, and leaves the jobs it gates running.  The
   # Actionlint job checks the classifier and the gate against their cases.
-  # test/Test/Pkgs.hs checks that every job after this one states a status
+  # test/Test/Ci.hs checks that every job after this one states a status
   # function, that each job it gates reads the tier it skips on,
   # and that gate.sh lists the jobs a light pull request skips.
   tier:
@@ -1679,7 +1679,7 @@ jobs:
   # runs whatever the jobs did, a cancelled run's included, so that a
   # cancelled job fails it where this job, skipped, would count as passed.
   # The sandboxed builds and the merge queue's verdict are no need of it:
-  # none is required.  test/Test/Pkgs.hs checks that every other job is.
+  # none is required.  test/Test/Ci.hs checks that every other job is.
   ci-passed:
     name: CI passed
     needs: [ascii, actionlint, changelog, tier, hlint, ormolu, c99-lint, cabal-check, sdist, sanitizers, build, e2e-windows, stage0-nova-nix, stage0-windows, e2e-loop]
