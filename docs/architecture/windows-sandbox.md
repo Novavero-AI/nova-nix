@@ -84,7 +84,7 @@ user's own fails one of those, as runs on Windows Server 2025 and Windows
   cannot write the store either.
 - **An AppContainer**, or a less privileged one (LPAC), runs no image
   without a base relocation table. No program TinyCC links has one, nor
-  have the stage0-pe32 seeds, so the bootstrap cannot run in one.
+  have the stage0-pe32 seeds, so nova-pkgs' bootstrap cannot run in one.
 - **The limited token** (RESTRICTED, the build's SID, Users and Everyone
   as restricting SIDs, Chromium's `USER_LIMITED` less the logon SID)
   starts processes and compiles when gcc has a console, but reads the
@@ -403,7 +403,7 @@ Rejected:
 
 Not built: the service and its install; the probe that the service and
 its slots are there; the pool a build's kind names; a Windows test that
-pins the fallback; a `pkgs/windows` build in the sandbox; and the network
+pins the fallback; a build of nova-pkgs in the sandbox; and the network
 rule.
 
 Not designed:

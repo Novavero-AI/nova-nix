@@ -5,7 +5,7 @@ and macOS. It evaluates the same expressions as the C++ Nix most people
 run, computes the same derivations and store paths, and downloads from
 binary caches in the same format. The difference is inside: a Haskell
 program whose evaluator keeps its values in C, and on Windows a native
-program with a toolchain bootstrapped from source.
+program that needs neither WSL nor another Nix installation.
 
 Upstream Nix is the specification for everything a user can observe. CI
 evaluates [packages from pinned nixpkgs trees and a NixOS
@@ -143,20 +143,15 @@ A builder runs as the user in a Win32 job object, unsandboxed;
 [the Windows sandbox](windows-sandbox.md) is designed, and its part of
 the helper is built and tested in CI.
 
-nova-nix also [builds its own toolchain](windows-bootstrap.md) on
-Windows, in the manner of nixpkgs' minimal bootstrap: from stage0-pe32's
-1,623-byte seed, through GNU Mes, TinyCC and GCC 4.6.4, 10 and 16, to a
-native x86_64 GCC, each rung
-an ordinary derivation. CI checks with `nova-nix trust` that the seed is
-the only downloaded program a build in the stdenv's closure runs as its
-builder.
+The Windows package set is [nova-pkgs], built with nova-nix.
+Its [bootstrap guide][bootstrap] says how it builds a toolchain from a
+seed.
 
 ## Where to read more
 
 The other pages take each part further: [the evaluator](evaluator.md),
 [the store and builds](store-and-builds.md), and for Windows
-[how nova-nix runs there](windows.md),
-[its bootstrap](windows-bootstrap.md) and
+[how nova-nix runs there](windows.md) and
 [its sandbox](windows-sandbox.md). The
 [command-line reference](https://novavero.ai/docs/nova-nix/cli) has
 every command and flag, the
@@ -164,3 +159,6 @@ every command and flag, the
 library's modules and types, and the
 [roadmap](https://github.com/orgs/Novavero-AI/projects/1) what is not
 built yet.
+
+[nova-pkgs]: https://github.com/Novavero-AI/nova-pkgs
+[bootstrap]: https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md

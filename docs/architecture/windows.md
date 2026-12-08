@@ -3,11 +3,11 @@
 On Windows nova-nix is a native x64 program with no POSIX layer under it,
 and on Windows on Arm the same executable runs under x64 emulation. The
 evaluator, the store and the builder are the code they are on Linux and
-macOS. This page says where Windows changes how they work, and
-[The Windows bootstrap](windows-bootstrap.md) how
-[`pkgs/windows`](../../pkgs/windows) builds a toolchain on Windows itself
-from a seed. The README's [Set up](../../README.md#set-up) section says
-what a user needs to do.
+macOS. This page says where Windows changes how they work. The README's
+[Set up](../../README.md#set-up) section says what a user needs to do.
+[nova-pkgs] is the Windows package set, built from source with nova-nix,
+and [its bootstrap guide][bootstrap] says how it builds its toolchain from
+a seed.
 
 ## The store's location and access
 
@@ -80,13 +80,11 @@ opens.
 
 A builder gets its derivation's strings with `/nix/store/` rewritten to
 the store directory followed by `/` ([`storeRewrite`][builder]), so it
-sees `C:\nix\store/<hash>-<name>`. The seed stdenv's `setup.sh` respells
-the paths it hands to configure and make with forward slashes,
-`C:/nix/store/...`, since a backslash starts an escape in a sed script, a
+sees `C:\nix\store/<hash>-<name>`. A builder has to respell such a path
+with forward slashes, `C:/nix/store/...`, before it hands it to configure,
+make or a compiler, since a backslash starts an escape in a sed script, a
 C string and a word `sh` reads twice, and busybox and every Windows API
-take `/` as well. For the same reason the bootstrap recipes hand store
-paths to Mes and TinyCC in environment variables instead of compiling
-them into strings. An output's references are found by the 32-character
+take `/` as well. An output's references are found by the 32-character
 hash alone ([`scanReferences`][store]), whichever spelling the build
 wrote.
 
@@ -134,9 +132,13 @@ builder is spawned through the process library, which calls
   it when closed, so an interrupt ends the builder's descendants too, and
   the build waits until every process in the tree has exited, not only
   the builder. The job also ends a process that meets an unhandled
-  exception without starting Windows Error Reporting
-  ([The Windows bootstrap](windows-bootstrap.md#the-process-audit) says
-  why).
+  exception, as a configure test does that divides by zero to see whether
+  that raises `SIGFPE`, with the exception's code as its exit status.
+  Otherwise Windows Error Reporting starts `WerFault.exe` from inside the
+  process: a program from outside the store, which can wait on a dialog no
+  one answers. A job limit holds where an error mode would not, since each
+  process may replace the error mode it inherits
+  ([`src/Nix/Builder/Job.hs`]).
 - Its environment holds, besides the build's variables, `SystemRoot`,
   `SystemDrive` and `windir` from nova-nix's own environment, `COMSPEC`
   made from `SystemRoot`, and `PATHEXT` fixed at `.COM;.EXE;.BAT;.CMD`
@@ -155,47 +157,6 @@ Nothing else contains a build: a builder can read and write whatever the
 user can and reach the network. No rule decides yet which builds may
 reach the network, and the sandbox a build is to run in is
 [below](#the-service-and-the-sandbox).
-
-## The Windows package set
-
-[`pkgs/windows/default.nix`](../../pkgs/windows/default.nix) is a package
-set laid out as nixpkgs' is: a `by-name/<shard>/<name>/package.nix` per
-package, each called with its dependencies from the set itself. It has
-two stdenvs with one `mkDerivation` interface, both made only of tools
-built from the seed:
-
-- `stdenv` ([`pkgs/windows/stdenv`]): the seed stdenv's shell and tools
-  with the ladder's native x86_64 GCC and binutils behind compiler and
-  linker wrappers, building for `x86_64-windows`. Its fixup phase copies
-  each DLL an output's programs and libraries import, and Windows does
-  not provide, beside them. [`hello.nix`](../../pkgs/windows/hello.nix)
-  and the set's other packages build with it.
-- `seedStdenv`, the seed stdenv ([`pkgs/windows/seed-stdenv`]):
-  busybox-w32's `sh` and applets, GNU make and TinyCC. binutils,
-  MinGW-w64's headers and runtimes, and the ladder's GCC rungs but
-  `gcc46` build with it, as `i686-windows` derivations
-  ([how a rung is written](windows-bootstrap.md#how-a-rung-is-written)).
-
-`rustPlatform` ([`pkgs/windows/rust`](../../pkgs/windows/rust)) builds Rust
-programs with the `stdenv`, from a `Cargo.lock`: each crates.io crate it
-names is a fixed-output fetch, and cargo runs `--frozen`. A dependency from
-anywhere but crates.io, or one whose build script compiles C, is not
-supported yet. Its `rustc` and `cargo` are
-upstream's prebuilt binaries, which the ladder does not build ([how they
-link](windows-bootstrap.md#rust)).
-
-Sources are fixed-output fetches, and the first archives are unpacked
-inside nova-nix; [The Windows bootstrap](windows-bootstrap.md#sources)
-says how.
-
-## The bootstrap from the seed
-
-The seed ladder builds the set's toolchains on Windows itself from
-[stage0-pe32]'s 1,623-byte seed, each rung an ordinary derivation built
-by the rungs below it, through GNU Mes, TinyCC and GCC 4.6.4, 10 and 16
-to the native x86_64 GCC the `stdenv` wraps.
-[The Windows bootstrap](windows-bootstrap.md) says how it is written,
-run and checked, and what remains.
 
 ## The service and the sandbox
 
@@ -239,13 +200,13 @@ run and checked, and what remains.
   which of it is built.
 
 [install-nova-nix]: https://github.com/Novavero-AI/install-nova-nix
-[stage0-pe32]: https://github.com/Novavero-AI/stage0-pe32
+[nova-pkgs]: https://github.com/Novavero-AI/nova-pkgs
+[bootstrap]: https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md
 [builder]: ../../src/Nix/Builder.hs
 [path]: ../../src/Nix/Store/Path.hs
 [store]: ../../src/Nix/Store.hs
 [`cbits/nn_winfs.c`]: ../../cbits/nn_winfs.c
-[`pkgs/windows/seed-stdenv`]: ../../pkgs/windows/seed-stdenv
-[`pkgs/windows/stdenv`]: ../../pkgs/windows/stdenv
+[`src/Nix/Builder/Job.hs`]: ../../src/Nix/Builder/Job.hs
 [`src/Nix/Builder/Unpack.hs`]: ../../src/Nix/Builder/Unpack.hs
 [`src/Nix/Daemon/Auth.hs`]: ../../src/Nix/Daemon/Auth.hs
 [`src/Nix/Daemon/Pipe.hs`]: ../../src/Nix/Daemon/Pipe.hs
