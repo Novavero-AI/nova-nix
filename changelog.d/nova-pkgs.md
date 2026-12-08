@@ -1,0 +1,1 @@
+- **The Windows package set is the repository Novavero-AI/nova-pkgs, and a release archive no longer holds `pkgs/`.** A Nix release carries no nixpkgs, and the set has its own CI, cache publishing and history in its repository, where it is built with nova-nix. A script that built `pkgs/windows/hello.nix` beside `bin/` takes the recipes from a clone of nova-pkgs instead.

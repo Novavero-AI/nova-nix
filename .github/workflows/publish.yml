@@ -102,11 +102,7 @@ jobs:
           cabal install "${targets[@]}" --install-method=copy --installdir=staged --overwrite-policy=always
 
       # bin/ beside share/ is the layout resolveDataDir looks for, so the
-      # archive works unpacked anywhere with nothing set.  pkgs/ rides along
-      # because it is what there is to build: every path in it is either
-      # relative to itself or one of the <nix/*> files share/ provides, so
-      # the README's own first command runs against the unpacked copy
-      # instead of needing the repository cloned beside it.
+      # archive works unpacked anywhere with nothing set.
       - name: Assemble the archive
         shell: bash
         run: |
@@ -117,7 +113,6 @@ jobs:
           cp staged/nova-nix* "$stem/bin/"
           cp data/nix/fetchurl.nix "$stem/share/nova-nix/nix/"
           cp data/develop/get-env.sh data/develop/COPYING "$stem/share/nova-nix/develop/"
-          cp -R pkgs "$stem/"
           cp LICENSE NOTICE README.md "$stem/"
           echo "stem=$stem" >> "$GITHUB_ENV"
 
@@ -169,9 +164,7 @@ jobs:
 
       # The asset has to work before it is published, not after someone
       # reports that it does not.  nova_nix_datadir is pointed at nothing so
-      # a pass can only come from the archive's own share/ directory.  The
-      # recipes are asserted present rather than built: a copy that silently
-      # landed them nowhere is only visible here.
+      # a pass can only come from the archive's own share/ directory.
       - name: Smoke-test the assembled archive
         shell: bash
         env:
@@ -188,9 +181,6 @@ jobs:
           got=$("$exe" --version)
           [ "$got" = "nova-nix ${VERSION}" ] \
             || { echo "archive reports ${got}, tag says nova-nix ${VERSION}" >&2; exit 1; }
-          for recipe in pkgs/windows/hello.nix pkgs/windows/stdenv/default.nix pkgs/windows/stdenv/setup.sh; do
-            [ -f "$stem/$recipe" ] || { echo "archive is missing $recipe" >&2; exit 1; }
-          done
 
       # The step above runs on the machine that built the binary, where a
       # full GHC toolchain sits on PATH, so it cannot tell a self-contained
@@ -271,16 +261,15 @@ jobs:
           See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/CHANGELOG.md)
           for what changed in this release.
 
-          Each archive unpacks to one directory holding \`bin/\`, \`share/\`,
-          \`pkgs/\` and the license files. Run \`bin/nova-nix\` from anywhere: no
-          toolchain, and nothing to configure.
-          The package set for Windows is
-          [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs). This release
-          builds GNU Hello from it, on Windows, with:
-
-          \`\`\`console
-          > nova-nix build . -A hello
-          \`\`\`
+          Each archive unpacks to one directory, which the
+          [README](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/README.md#by-hand)
+          describes. Run \`bin/nova-nix\` from anywhere: no toolchain, and nothing
+          to configure.
+          The Windows package set is
+          [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs), which the
+          README's
+          [Build GNU Hello on Windows](https://github.com/${GITHUB_REPOSITORY}/blob/v${VERSION}/README.md#build-gnu-hello-on-windows)
+          section builds with the public cache.
 
           The Linux archive's \`libexec/nova-nix/sh\` is BusyBox, GPL-2.0;
           its source is the \`busybox\` source asset beside the archives.
@@ -311,11 +300,10 @@ jobs:
 
   # The release as a user's workflow gets it: installed by the published
   # Novavero-AI/install-nova-nix@v1 at the version just released, with
-  # nothing checked out.  An asset name, the archive layout, SHA256SUMS or a
-  # recipe path changed here breaks that action with no push there to test
-  # it.  After the release job, since the action downloads the published
-  # release: a failure turns this run red and undoes nothing.  The checks and
-  # their shell mirror install-nova-nix's own test.yml.
+  # nothing checked out.  An asset name, the archive layout or SHA256SUMS
+  # changed here breaks that action with no push there to test it.  After
+  # the release job, since the action downloads the published release: a
+  # failure turns this run red and undoes nothing.
   install-action:
     name: Install with install-nova-nix@v1 (${{ matrix.os }})
     needs: [check-tag, release]
@@ -326,7 +314,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: Novavero-AI/install-nova-nix@v1
-        id: nova
         with:
           version: ${{ needs.check-tag.outputs.version }}
 
@@ -348,15 +335,6 @@ jobs:
           set -euo pipefail
           got=$(nova-nix eval --expr 'builtins.typeOf (import <nix/fetchurl.nix>)')
           [ "$got" = '"lambda"' ] || { echo "expected a lambda, got $got" >&2; exit 1; }
-
-      - name: The bundled recipes came with it
-        shell: bash
-        env:
-          BIN_DIR: ${{ steps.nova.outputs.bin-dir }}
-        run: |
-          set -euo pipefail
-          [ -f "${BIN_DIR}/../pkgs/windows/hello.nix" ] \
-            || { echo "no pkgs/ beside ${BIN_DIR}" >&2; exit 1; }
 
       # GITHUB_PATH is written from bash, where RUNNER_TEMP is a Windows path
       # and the entry ends up mixed-separator.  Windows accepts that and MSYS
