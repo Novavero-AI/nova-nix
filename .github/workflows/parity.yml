@@ -5,14 +5,15 @@ name: Parity
 # byte-match what upstream Nix (nix-instantiate) computes from the SAME
 # nixpkgs tree.  A derivation store-path hash transitively encodes the hash
 # of every input derivation, so one matching path validates the whole
-# build-time closure at once.  Beside the evaluator, it checks that upstream
-# substitutes from a binary cache that `nova-nix push` writes to a directory,
-# that a profile nova-nix keeps goes through the generations upstream's does,
-# that `derivation show` prints the JSON upstream's does, and, on the row
-# of the Nix the package set holds itself to, that both evaluators print the
-# same derivation graph for the package set that .github/nova-pkgs.json
-# locks and find its fetchurl to have the identity of upstream's
-# <nix/fetchurl.nix>.
+# build-time closure at once.  Beside the evaluator, it checks that
+# `nova-nix instantiate` prints the lines `nix-instantiate` prints, that
+# upstream substitutes from a binary cache that `nova-nix push` writes to a
+# directory, that a profile nova-nix keeps goes through the generations
+# upstream's does, that `derivation show` prints the JSON upstream's does,
+# and, on the row of the Nix the package set holds itself to, that both
+# evaluators print the same derivation graph for the package set that
+# .github/nova-pkgs.json locks and find its fetchurl to have the identity of
+# upstream's <nix/fetchurl.nix>.
 #
 # Linux-only on purpose: it is the one place a real Nix exists to diff
 # against.  The "runs natively on Windows" claim is proven separately by the
@@ -195,6 +196,15 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/derivation-cases.sh
+
+      # The lines `instantiate` and `nix-instantiate` print for each case:
+      # the .drv paths of the derivations an expression holds, in the order
+      # found, and which output each stands for.  The cases read nothing of
+      # the nixpkgs tree, so it runs whatever the evaluator cases found.
+      - name: instantiate vs upstream Nix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/instantiate-cases.sh
 
       # The JSON of each case's derivation alone and with its closure, from
       # `nix derivation show` and `nova-nix derivation show`, compared byte

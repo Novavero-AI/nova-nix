@@ -6,9 +6,10 @@
 
 nova-nix is an implementation of [Nix](https://nixos.org) for Windows, macOS
 and Linux. It evaluates Nix expressions, builds derivations into a Nix store
-and downloads from binary caches. Its commands are its own: `nova-nix eval`
-and `nova-nix build` take the place of `nix-instantiate --eval` and
-`nix-build`, and `nova-nix profile` that of `nix profile`.
+and downloads from binary caches. Its commands are its own: `nova-nix eval`,
+`nova-nix instantiate` and `nova-nix build` take the place of
+`nix-instantiate --eval`, `nix-instantiate` and `nix-build`, and
+`nova-nix profile` that of `nix profile`.
 
 - **Upstream's derivations.** On each nixpkgs tree [the scoreboard][scoreboard]
   walks, every package `nix-env -qa` lists for x86_64-linux that upstream Nix

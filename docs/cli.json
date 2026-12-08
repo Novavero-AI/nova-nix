@@ -113,6 +113,73 @@
       ]
     },
     {
+      "description": "Evaluates the file `PATH` names, or its `default.nix` when `PATH` is a directory, the file the search path finds for `<NAME>`, or the expression `--expr` gives, selects the attribute `-A` names when it is given, finds the derivations it holds, writes each one's `.drv` to the store with every derivation and source its evaluation recorded, and prints the paths, one line for each derivation found, in the order found, as `nix-instantiate` does. Nothing is built, but for what evaluation itself needs built, as `import` of a derivation's output does; the flags that set how a build runs apply to that. Before each component of the `-A` path is selected from it, the value is called as `nix-build` calls it, with the arguments from `--arg` and `--argstr` or with none: a set with `__functor` stands for what its functor returns given the set, which is called in turn; a function with a set pattern is called with every argument when it takes `...` and otherwise with those its formals name, its defaults filling the rest, and a formal with neither an argument nor a default fails the command; any other value is left as it is. The derivations the value holds are those it is, or those found in it as `nix-build` finds them: a set is searched in name order for each attribute whose name is an identifier that is a derivation or, when it is a set, has `recurseForDerivations` true, and a list for each element, each searched in turn when it is no derivation; a set reached by more than one name is found once. The search calls a function at the value itself, at an element of a list, at a set it searches because its `recurseForDerivations` is true, and at each attribute of a set that has `_combineChannels`, and nowhere else: an attribute that is a function is not called. A value that is not a derivation, a set or a list, such as a string, is refused with `expression does not evaluate to a derivation (or a set or list of those)`; an empty set or list holds none and is not refused. A line is the `.drv` path, followed by `!NAME` when the output the derivation's `outputName` names is not `out`, as in `/nix/store/HASH-hello.drv!dev`; a derivation with no `outputName` fails the command with `derivation 'PATH' lacks an 'outputName' attribute`. With `--add-root` each derivation is linked from `PATH`, or `PATH-2`, `PATH-3` and so on for the second and later ones printed, a derivation printed twice counting twice, and the link's path, made absolute against the working directory, is printed in place of the `.drv`'s, with the same `!NAME` after it; each link is a root the garbage collector keeps, it replaces a link already there that points into the store, and anything else there, or a `PATH` inside the store, fails the command. Without `--add-root` nothing keeps the `.drv` files from the garbage collector, and the command says so once on stderr, when it prints a line, with `warning: you did not specify '--add-root'; the result might be removed by the garbage collector`. A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is evaluated, when the store is opened directly. Through a daemon (see `--store`) the derivations are added through the daemon, which also records each link, made by this command, as a root; `--exec-wrapper` is refused there.",
+      "examples": [
+        {
+          "arguments": [
+            "instantiate",
+            "default.nix",
+            "-A",
+            "hello"
+          ],
+          "command": "nova-nix instantiate default.nix -A hello",
+          "description": "Write the derivation of an attribute of a file to the store and print its `.drv` path, a path nothing keeps from the garbage collector.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "instantiate",
+            "default.nix",
+            "-A",
+            "hello",
+            "--add-root",
+            "hello.drv"
+          ],
+          "command": "nova-nix instantiate default.nix -A hello --add-root hello.drv",
+          "description": "Link that `.drv` from `./hello.drv`, a root the garbage collector keeps, and print the link's path.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "instantiate",
+            "--nix-path",
+            "nixpkgs=./nixpkgs",
+            "<nixpkgs>",
+            "-A",
+            "hello"
+          ],
+          "command": "nova-nix instantiate --nix-path nixpkgs=./nixpkgs '<nixpkgs>' -A hello",
+          "description": "Write the derivation of GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it.",
+          "output": []
+        },
+        {
+          "arguments": [
+            "instantiate",
+            "--expr",
+            "derivation { name = \"greeting\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"echo hello > $out\" ]; }"
+          ],
+          "command": "nova-nix instantiate --expr 'derivation { name = \"greeting\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"echo hello > $out\" ]; }'",
+          "description": "Write a derivation written inline, on Linux or macOS.",
+          "output": []
+        }
+      ],
+      "name": "nova-nix instantiate",
+      "synopsis": [
+        {
+          "summary": "Write the derivations in a .nix file, or a directory's default.nix, to the store and print their paths",
+          "usage": "nova-nix instantiate PATH"
+        },
+        {
+          "summary": "Write the derivations in the file the search path finds for NAME to the store and print their paths",
+          "usage": "nova-nix instantiate '<NAME>'"
+        },
+        {
+          "summary": "Write the derivations an inline expression holds to the store and print their paths",
+          "usage": "nova-nix instantiate --expr 'EXPR'"
+        }
+      ]
+    },
+    {
       "description": "Evaluates the file `PATH` names, or its `default.nix` when `PATH` is a directory, the file the search path finds for `<NAME>`, or the expression `--expr` gives, selects the attribute `-A` names when it is given, finds the derivations it holds, realises for each the output its `outputName` names, the first of its outputs unless the expression selects another, building that derivation and every derivation it depends on as the output needs, and prints the paths, one line for each derivation found, in the order found, as `nix-build` does; a derivation's other outputs are not asked for. Before each component of the `-A` path is selected from it, the value is called as `nix-build` calls it, with the arguments from `--arg` and `--argstr` or with none: a set with `__functor` stands for what its functor returns given the set, which is called in turn; a function with a set pattern is called with every argument when it takes `...` and otherwise with those its formals name, its defaults filling the rest, and a formal with neither an argument nor a default fails the command; any other value is left as it is. The derivations the value holds are those it is, or those found in it as `nix-build` finds them: a set is searched in name order for each attribute whose name is an identifier that is a derivation or, when it is a set, has `recurseForDerivations` true, and a list for each element, each searched in turn when it is no derivation; a set reached by more than one name is found once. The search calls a function at the value itself, at an element of a list, at a set it searches because its `recurseForDerivations` is true, and at each attribute of a set that has `_combineChannels`, and nowhere else: an attribute that is a function is not called. A value that is not a derivation, a set or a list, such as a string, is refused with `expression does not evaluate to a derivation (or a set or list of those)`; an empty set or list holds none and is not refused. A derivation whose outputs a substituter holds is downloaded instead of built, from the substituters `nix.conf` configures and the one `--substituter` adds, and a path is accepted only when a trusted key signed it or its content address makes it, unless `require-sigs` is off. The outputs of a derivation whose `allowSubstitutes` attribute is false are built instead, unless `always-allow-substitutes` is on. A substituter that fails stops the build unless `fallback` is on. With `--check` each derivation is checked as `nix-build --check` checks one: an output of its that is not valid is first downloaded from a substituter that holds it, the derivations it depends on are built or downloaded as ever, and then it is built again beside its outputs, never downloaded, and each output is compared with the one in the store. The rebuild changes nothing in the store and what it wrote is discarded; the downloads and builds before it add to the store as in any build. An output that comes out different fails the command with status 104, so a path a substituter supplied can be held to a build. With `keep-failed` on, a build that fails keeps its directory, under the store's `.nova-nix/builds`, until the derivation is next built, and names the directory its builder worked in on stderr, unless its builder is a builtin; and a check that finds an output different keeps that output's rebuild beside it as `PATH.check`, which nothing registers and the garbage collector removes, and names it in its error. Each output is linked from `./result`, or from the path `--out-link` gives, with `-2`, `-3` and so on appended for the second and later derivations found, and `-NAME` for an output `NAME` other than `out`, as `nix-build` links them, and each link is a root the garbage collector keeps; it replaces a link already there that points into the store, and anything else there fails the command. With `--no-out-link` nothing is linked. Where `sandbox` is on, as it is by default on Linux, a builder runs in a sandbox: it sees its inputs, the paths `sandbox-paths` names and its build directory, which on Linux it sees at `sandbox-build-dir`, and unless its derivation is fixed-output it reaches no network, which on Linux leaves it a loopback of its own; a system that cannot make the sandbox builds without it after a warning, or with `sandbox-fallback` off fails the build. A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is evaluated, when the store is opened directly. Through a daemon (see `--store`) the daemon builds the derivation and substitutes its outputs, and a build it fails, an output `--check` finds different included, fails the command with status 1 in place of 100, 102 or 104, as upstream's client reports its daemon's failure, unless the daemon speaks a protocol older than 1.26, which sends the status it exits with; `--exec-wrapper` is refused there.",
       "examples": [
         {
@@ -1068,6 +1135,7 @@
       "argument": "EXPR",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1084,6 +1152,7 @@
     {
       "argument": "ATTRPATH",
       "commands": [
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1123,6 +1192,17 @@
       ]
     },
     {
+      "argument": "PATH",
+      "commands": [
+        "nova-nix instantiate"
+      ],
+      "description": "Link each `.drv` printed from `PATH`, with `-2`, `-3` and so on after it for the later ones, and print the link in place of the `.drv`; each link is a GC root",
+      "name": "--add-root",
+      "spellings": [
+        "--add-root"
+      ]
+    },
+    {
       "argument": null,
       "commands": [
         "nova-nix eval"
@@ -1159,6 +1239,7 @@
       "argument": "NAME=PATH",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1176,6 +1257,7 @@
       "argument": "NAME EXPR",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1193,6 +1275,7 @@
       "argument": "NAME STRING",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1210,6 +1293,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1227,6 +1311,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1255,6 +1340,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1272,6 +1358,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1289,6 +1376,7 @@
       "argument": "FEATURES",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1306,6 +1394,7 @@
       "argument": "URL",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1323,6 +1412,7 @@
       "argument": "KEY",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1340,6 +1430,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1357,6 +1448,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1525,6 +1617,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1542,6 +1635,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1559,6 +1653,7 @@
       "argument": null,
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1576,6 +1671,7 @@
       "argument": "S=PATH",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix profile add"
       ],
@@ -1836,6 +1932,7 @@
       "argument": "STORE",
       "commands": [
         "nova-nix eval",
+        "nova-nix instantiate",
         "nova-nix build",
         "nova-nix develop",
         "nova-nix print-dev-env",
@@ -1884,7 +1981,7 @@
     }
   ],
   "global": {
-    "description": "nova-nix evaluates Nix expressions, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
+    "description": "nova-nix evaluates Nix expressions, writes the derivations they hold to the store, builds derivations, starts shells with a derivation's build environment, reports what a derivation's closure relies on, prints derivations as JSON, pushes store paths to a binary cache, keeps profiles of packages, maintains its store and serves it to other users' Nix clients, one command per invocation, and reads its settings from `nix.conf` as upstream Nix does. Each command takes the flags listed with it, after the command's name. A command exits with status 0 when it succeeds, and with status 1 when it fails, after saying why on stderr, but a build that fails in the store the command opens makes it exit as upstream's does: 100 when the builder of a derivation that is not fixed-output fails, 102 when a fixed output is not the one its derivation fixes or references a store path, and 104 when `build --check` finds an output that differs; through a daemon each of those is 1, but for the status a daemon older than protocol 1.26 sends (see `build`). `develop`, once its shell has started, exits with the shell's.",
     "examples": [
       {
         "arguments": [
