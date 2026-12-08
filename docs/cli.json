@@ -1166,7 +1166,7 @@
         "nova-nix derivation show",
         "nova-nix profile add"
       ],
-      "description": "Add search path (repeatable, merged with `NIX_PATH`)",
+      "description": "Add search path (repeatable, merged with `NIX_PATH`); `PATH` may be the URL of an archive, which is downloaded into the store and unpacked",
       "name": "--nix-path",
       "spellings": [
         "--nix-path"

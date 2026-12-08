@@ -751,7 +751,7 @@ flag name = case name of
   ReadWriteModeFlag ->
     long "read-write-mode" Nothing "Write what evaluation makes (`builtins.toFile`, `builtins.path` and the like) to the store and register it, and build or substitute what a path's context names, as `build` does; without it `eval` computes those paths, writes only what a fetcher fetches, and of the outputs a path's context names builds only those of a derivation whose `allowSubstitutes` is false while `always-allow-substitutes` is off, refusing to substitute any other" evalOnly
   NixPathFlag ->
-    long "nix-path" (Just "NAME=PATH") "Add search path (repeatable, merged with `NIX_PATH`)" evaluating
+    long "nix-path" (Just "NAME=PATH") "Add search path (repeatable, merged with `NIX_PATH`); `PATH` may be the URL of an archive, which is downloaded into the store and unpacked" evaluating
   ArgFlag ->
     long "arg" (Just "NAME EXPR") "Pass the value of `EXPR` as the argument `NAME` to a function the target evaluates to" evaluating
   ArgStrFlag ->
