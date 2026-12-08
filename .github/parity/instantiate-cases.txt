@@ -1,0 +1,31 @@
+# Cases for instantiate-cases.sh: a label, optionally -A and an attribute
+# path, then an expression.  Nothing is built, so a system need not be the
+# host's, and the expressions read no search path.
+#
+# Each case is run by both commands and compared on the lines they print,
+# which are the .drv paths of the derivations found, in the order found, and
+# !NAME after one for an output other than out.  A case earns its place by
+# reaching a line, an order or a count that no other does.
+
+# One derivation, and one that takes another as an input, whose line is the
+# same whatever is written beside it.
+plain          derivation { name = "plain"; system = "x86_64-linux"; builder = "/bin/sh"; }
+dependent      let dep = derivation { name = "dep"; system = "x86_64-linux"; builder = "/bin/sh"; }; in derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ${dep}" ]; }
+
+# A set is searched in name order, not the order its members are written in,
+# and -A selects one member.
+set            let mk = n: derivation { name = n; system = "x86_64-linux"; builder = "/bin/sh"; }; in { b = mk "b"; a = mk "a"; }
+set-attr       -A b let mk = n: derivation { name = n; system = "x86_64-linux"; builder = "/bin/sh"; }; in { b = mk "b"; a = mk "a"; }
+
+# A derivation found twice is printed twice when it is two values with one
+# path, and a list is read in order.
+list           let mk = n: derivation { name = n; system = "x86_64-linux"; builder = "/bin/sh"; }; in [ (mk "one") (mk "one") (mk "two") ]
+
+# The output a derivation stands for: out has no suffix, and any other is
+# printed after !.
+multi-out      derivation { name = "multi"; system = "x86_64-linux"; builder = "/bin/sh"; outputs = [ "out" "dev" ]; }
+multi-dev      (derivation { name = "multi"; system = "x86_64-linux"; builder = "/bin/sh"; outputs = [ "out" "dev" ]; }).dev
+
+# A function is called with the arguments the command line gives, none here:
+# its defaults fill its formals.
+function       { name ? "called" }: derivation { inherit name; system = "x86_64-linux"; builder = "/bin/sh"; }

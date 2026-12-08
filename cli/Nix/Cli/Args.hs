@@ -18,6 +18,8 @@ module Nix.Cli.Args
     AutoArg (..),
     OutLink (..),
     outLinkFor,
+    numberedLink,
+    outputSelector,
     DevelopArgs (..),
     DevEnvFormat (..),
     TrustFormat (..),
@@ -114,6 +116,11 @@ data Command
     -- when one is given, as the command line spells it, and link its
     -- output as the link says.
     CmdBuild !Target !(Maybe String) !OutLink
+  | -- | @instantiate@: write the target's derivations, at the attribute
+    -- path when one is given, to the store and print their @.drv@ paths,
+    -- each linked from a root the path after @--add-root@ names, as the
+    -- command line spells it, when one is given.
+    CmdInstantiate !Target !(Maybe String) !(Maybe FilePath)
   | -- | @develop@: start a shell with the build environment of the
     -- target's derivation, at the attribute path when one is given.
     CmdDevelop !Target !(Maybe String) !DevelopArgs
@@ -177,9 +184,9 @@ data Command
 -- @derivation show@ and the profile commands that change a profile model
 -- upstream's @nix@ command, whose flag is the one every setting has
 -- ('SettingFlag').  The rest take it as a value alone ('ValueFlag'):
--- @eval@ and @build@ model @nix-instantiate@ and @nix-build@, whose flag
--- does not mark the setting, and the others reach no daemon or have no
--- upstream command.
+-- @eval@, @instantiate@ and @build@ model @nix-instantiate@ and
+-- @nix-build@, whose flag does not mark the setting, and the others reach
+-- no daemon or have no upstream command.
 storeFlagOf :: Command -> StoreFlag
 storeFlagOf (CmdDevelop {}) = SettingFlag
 storeFlagOf (CmdPrintDevEnv {}) = SettingFlag
@@ -187,6 +194,7 @@ storeFlagOf (CmdDerivationShow {}) = SettingFlag
 storeFlagOf (CmdProfileAdd {}) = SettingFlag
 storeFlagOf (CmdProfileRemove {}) = SettingFlag
 storeFlagOf (CmdEval {}) = ValueFlag
+storeFlagOf (CmdInstantiate {}) = ValueFlag
 storeFlagOf (CmdBuild {}) = ValueFlag
 storeFlagOf (CmdTrust {}) = ValueFlag
 storeFlagOf (CmdPush {}) = ValueFlag
@@ -280,7 +288,9 @@ data OutLink
 defaultOutLink :: OutLink
 defaultOutLink = OutLinkAt "result"
 
--- | The output whose link is the out-link's path itself.
+-- | The output a path stands for when none is named: a build's link to it
+-- is the out-link's path itself, and a line @instantiate@ prints for it has
+-- no @!NAME@ after the path.
 unsuffixedOutput :: T.Text
 unsuffixedOutput = "out"
 
@@ -293,14 +303,29 @@ unsuffixedOutput = "out"
 outLinkFor :: OutLink -> Int -> T.Text -> Maybe FilePath
 outLinkFor outLink earlier outputName = case outLink of
   NoOutLink -> Nothing
-  OutLinkAt path -> Just (path <> numbered <> named)
+  OutLinkAt path -> Just (numberedLink path earlier <> named)
   where
-    numbered
-      | earlier > 0 = "-" <> show (earlier + 1)
-      | otherwise = ""
     named
       | outputName == unsuffixedOutput = ""
       | otherwise = "-" <> T.unpack outputName
+
+-- | The link for the derivation that follows the given number of earlier
+-- ones, made from a path: the path itself for the first, and with @-2@,
+-- @-3@ and so on after it for the later ones.  A build links from its
+-- @--out-link@ and counts a derivation found twice once, and @instantiate@
+-- links from its @--add-root@ and counts it each time it prints it, as
+-- upstream's commands do.
+numberedLink :: FilePath -> Int -> FilePath
+numberedLink path earlier
+  | earlier > 0 = path <> "-" <> show (earlier + 1)
+  | otherwise = path
+
+-- | What follows a derivation's path on a line @instantiate@ prints:
+-- nothing for the output @out@, and @!NAME@ for an output of another name.
+outputSelector :: T.Text -> T.Text
+outputSelector outputName
+  | outputName == unsuffixedOutput = ""
+  | otherwise = "!" <> outputName
 
 -- | The profile a profile command works on.
 data ProfileSelection
@@ -433,6 +458,9 @@ data ShownDerivations
 data TargetCommand
   = -- | @build@, which builds it.
     BuildsTarget
+  | -- | @instantiate@, which writes its derivations to the store and prints
+    -- their paths.
+    InstantiatesTarget
   | -- | @develop@, which starts a shell with its build environment.
     DevelopsTarget
   | -- | @print-dev-env@, which prints that environment.
@@ -448,19 +476,22 @@ data TargetCommand
 targetWord :: TargetCommand -> String
 targetWord kind = case kind of
   BuildsTarget -> "build"
+  InstantiatesTarget -> "instantiate"
   DevelopsTarget -> "develop"
   PrintsDevEnv -> "print-dev-env"
   TrustsTarget -> "trust"
   ShowsDerivation -> "derivation show"
   AddsToProfile -> "profile add"
 
--- | Whether a target command builds what it evaluates, and so takes the
--- launchers @--exec-wrapper@ names.  @develop@ and @print-dev-env@ build
--- a capture whose environment a shell on this host reads, which a
--- launcher for another system cannot serve, so they take none.
+-- | Whether a target command builds what it evaluates, or what its
+-- evaluation needs built, and so takes the launchers @--exec-wrapper@
+-- names.  @develop@ and @print-dev-env@ build a capture whose environment a
+-- shell on this host reads, which a launcher for another system cannot
+-- serve, so they take none.
 buildsTarget :: TargetCommand -> Bool
 buildsTarget kind = case kind of
   BuildsTarget -> True
+  InstantiatesTarget -> True
   AddsToProfile -> True
   DevelopsTarget -> False
   PrintsDevEnv -> False
@@ -474,6 +505,7 @@ buildsTarget kind = case kind of
 runsBuilders :: TargetCommand -> Bool
 runsBuilders kind = case kind of
   BuildsTarget -> True
+  InstantiatesTarget -> True
   AddsToProfile -> True
   DevelopsTarget -> True
   PrintsDevEnv -> True
@@ -488,6 +520,7 @@ printsJson kind = case kind of
   TrustsTarget -> True
   ShowsDerivation -> True
   BuildsTarget -> False
+  InstantiatesTarget -> False
   DevelopsTarget -> False
   AddsToProfile -> False
 
@@ -498,6 +531,9 @@ data BuildArgs = BuildArgs
     -- | Where @build@ links its output.  Only @build@ takes a flag that
     -- sets it.
     baOutLink :: !OutLink,
+    -- | The path @instantiate@ roots what it prints from.  Only
+    -- @instantiate@ takes a flag that sets it.
+    baAddRoot :: !(Maybe FilePath),
     -- | The profile @profile add@ adds to.  Only @profile add@ takes a
     -- flag that sets it.
     baProfile :: !ProfileSelection,
@@ -522,7 +558,7 @@ data BuildArgs = BuildArgs
 
 -- | Target command arguments before any flag is parsed.
 emptyBuildArgs :: BuildArgs
-emptyBuildArgs = BuildArgs Nothing Nothing defaultOutLink DefaultProfile Nothing emptyDevelopArgs DevEnvScript TrustLines TargetDerivation IndentedOnTerminal
+emptyBuildArgs = BuildArgs Nothing Nothing defaultOutLink Nothing DefaultProfile Nothing emptyDevelopArgs DevEnvScript TrustLines TargetDerivation IndentedOnTerminal
 
 -- | Arguments to the push command.
 data PushArgs = PushArgs
@@ -584,6 +620,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     go opts (flag : rest)
       | Just mode <- sandboxFlag flag = go (opts {optSandbox = Just mode}) rest
     go opts ("eval" : rest) = goEval opts rest
+    go opts ("instantiate" : rest) = goTarget InstantiatesTarget opts emptyBuildArgs rest
     go opts ("build" : rest) = goTarget BuildsTarget opts emptyBuildArgs rest
     go opts ("develop" : rest) = goTarget DevelopsTarget opts emptyBuildArgs rest
     go opts ("print-dev-env" : rest) = goTarget PrintsDevEnv opts emptyBuildArgs rest
@@ -702,6 +739,11 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
       | flag `elem` outLinkFlags = goTarget BuildsTarget opts (targetArgs {baOutLink = OutLinkAt path}) rest
     goTarget BuildsTarget opts targetArgs (flag : rest)
       | flag `elem` noOutLinkFlags = goTarget BuildsTarget opts (targetArgs {baOutLink = NoOutLink}) rest
+    -- Each --add-root replaces what the ones before it said, so the later
+    -- one wins, as nix-instantiate assigns its root as it reads each, and an
+    -- empty path names no root, as it takes none from one.
+    goTarget InstantiatesTarget opts targetArgs ("--add-root" : path : rest) =
+      goTarget InstantiatesTarget opts (targetArgs {baAddRoot = if null path then Nothing else Just path}) rest
     goTarget AddsToProfile opts targetArgs ("--profile" : path : rest) =
       goTarget AddsToProfile opts (targetArgs {baProfile = ProfileAt path}) rest
     goTarget AddsToProfile opts targetArgs ("--priority" : priority : rest) =
@@ -770,6 +812,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     finishTarget kind opts targetArgs = case (baTarget targetArgs, kind) of
       (Nothing, _) -> Left (targetWord kind ++ " requires a PATH, <NAME> or --expr EXPR")
       (Just target, BuildsTarget) -> Right opts {optCommand = CmdBuild target (baAttrPath targetArgs) (baOutLink targetArgs)}
+      (Just target, InstantiatesTarget) -> Right opts {optCommand = CmdInstantiate target (baAttrPath targetArgs) (baAddRoot targetArgs)}
       (Just target, DevelopsTarget) -> Right opts {optCommand = CmdDevelop target (baAttrPath targetArgs) (baDevelop targetArgs)}
       (Just target, PrintsDevEnv) -> Right opts {optCommand = CmdPrintDevEnv target (baAttrPath targetArgs) (baFormat targetArgs) (baJsonLayout targetArgs)}
       (Just target, TrustsTarget) -> Right opts {optCommand = CmdTrust target (baAttrPath targetArgs) (baTrustFormat targetArgs) (baJsonLayout targetArgs)}
@@ -970,7 +1013,7 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     sandboxFlag _ = Nothing
     -- Flags that consume the following argument as their value.
     valueFlags =
-      [extraFeaturesFlag, "--nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path"]
+      [extraFeaturesFlag, "--nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path"]
         ++ attrFlags
         ++ outLinkFlags
     -- Attribute selection, under both of upstream's spellings.

@@ -190,6 +190,7 @@ testStoreChoice = do
                 (["profile", "add", "--expr", "1"], SettingFlag),
                 (["profile", "remove", "hello"], SettingFlag),
                 (["eval", "--expr", "1"], ValueFlag),
+                (["instantiate", "--expr", "1"], ValueFlag),
                 (["build", "--expr", "1"], ValueFlag),
                 (["profile", "list"], ValueFlag),
                 (["store", "gc"], ValueFlag)

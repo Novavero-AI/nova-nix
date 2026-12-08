@@ -26,7 +26,7 @@ import Data.IORef (readIORef)
 import Data.Int (Int32)
 import Data.List (find, intercalate, mapAccumL, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -43,7 +43,7 @@ import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
 import Nix.Builtins (parseNixPath, parseSearchPathEntry, rootScopeNames)
-import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), evaluatesPurelyByDefault, outLinkFor, parseArgs, storeFlagOf)
+import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), evaluatesPurelyByDefault, numberedLink, outLinkFor, outputSelector, parseArgs, storeFlagOf)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -264,6 +264,7 @@ main = do
     CmdEval target
       | optAterm opts -> chosenStore >>= \store -> evalAterm config opts store dataDir target
       | otherwise -> chosenStore >>= \store -> evalCommand config opts store dataDir target
+    CmdInstantiate target attrPath addRoot -> attributePath attrPath >>= \path -> chosenStore >>= \store -> instantiateCommand config opts store dataDir target path addRoot
     CmdBuild target attrPath outLink -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store dataDir target path outLink
     CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand config opts store dataDir target path developArgs
     CmdPrintDevEnv target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> printDevEnvCommand config opts store dataDir target path format layout
@@ -817,6 +818,90 @@ derivationOfPath deriverUse what path
         derivers path >>= either (failWith . ("error: " <>)) pure >>= \case
           Derivers found -> maybe (failWith ("error: '" <> what <> "' does not have a known deriver")) pure (Set.lookupMin found)
           DeriversUnknown -> failWith ("error: '" <> what <> "' is a store path that is not a derivation's, and nova-nix does not read the records of a store that upstream Nix's database also manages, which say which derivation made it; give --store daemon to ask upstream's daemon")
+
+-- | Parse, evaluate, find the derivations the target holds, write each
+-- one's @.drv@ to the store with the closure and the sources evaluation
+-- recorded, and print the paths as @nix-instantiate@ does: a line for each
+-- derivation found, in the order found, one found twice printed twice
+-- ('getDerivations'), and after the path @!NAME@ for an output other than
+-- @out@ ('outputSelector').  Given a root path, the derivation printed
+-- first is linked from it and the later ones with @-2@, @-3@ and so on
+-- after it ('numberedLink'), and the link's path is printed in place of the
+-- @.drv@'s; without one nothing keeps the files from the garbage
+-- collector, which the command says once, when it prints a line.  A
+-- derivation that fails to evaluate, or a root the store refuses, stops the
+-- command after the lines for the derivations before it, which are written
+-- and rooted, as upstream's command has printed those by then.  A store
+-- directory upstream Nix's database also manages is refused before
+-- evaluation, which writes to the store, when the store is opened
+-- directly.
+instantiateCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> Maybe FilePath -> IO ()
+instantiateCommand config opts store dataDir target attrPath addRoot = do
+  refuseUpstreamManaged "instantiate" store
+  -- One handle serves the evaluation, which adds and builds what an
+  -- import from derivation names, and the roots after it.  A root is
+  -- registered before the store closes, as a build's link is, and the lines
+  -- print after it has closed, so a line prints only once its derivation is
+  -- written and, given a root path, rooted.
+  (printed, stop) <- withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
+    (found, evalStop, evalObjects) <-
+      evalTargetDerivations config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st packages -> do
+        (found, failure) <- evaluatedUntilFailure st packages
+        objects <- sessionObjects st
+        pure (found, failure, objects)
+    soAddEvalObjects ops evalObjects >>= \case
+      Left refusal -> pure ([], Just (InstantiateRefused ("error: " <> refusal)))
+      Right _ -> do
+        (printed, rootStop) <- rootedLines ops found
+        -- A refused root comes before every derivation not yet rooted,
+        -- the one that failed to evaluate among them.
+        pure (printed, rootStop <|> (InstantiateFailed <$> evalStop))
+  when (isNothing addRoot && not (null printed)) (cliLogger >>= (`logWarning` unrootedWarning))
+  toStdout (traverse_ TIO.putStrLn printed)
+  traverse_ reportInstantiateStop stop
+  where
+    storeDir = commandStoreDir store
+    -- The line for each derivation in order, rooting it first when a root
+    -- is given, up to the first root the store refuses.
+    rootedLines ops = go [] . zip [0 ..]
+      where
+        go done [] = pure (reverse done, Nothing)
+        go done ((earlier, (drvSP, outputName)) : rest) = case addRoot of
+          Nothing -> go (lineFor (storePathToFilePath storeDir drvSP) outputName : done) rest
+          Just root ->
+            soAddOutLinkRoot ops (numberedLink root earlier) drvSP >>= \case
+              Left refusal -> pure (reverse done, Just (InstantiateRefused ("instantiate: " <> refusal)))
+              Right link -> go (lineFor link outputName : done) rest
+    lineFor path outputName = T.pack path <> outputSelector outputName
+
+-- | Each package's derivation and the output it stands for ('builtOutput'),
+-- in order, up to the first that fails to evaluate, with that failure.
+evaluatedUntilFailure :: EvalState -> [PackageInfo] -> IO ([(StorePath, T.Text)], Maybe EvalFailure)
+evaluatedUntilFailure st = go []
+  where
+    go done [] = pure (reverse done, Nothing)
+    go done (package : rest) =
+      runEvalIOTraced st (builtOutput package) >>= \case
+        Left failure -> pure (reverse done, Just failure)
+        Right found -> go (found : done) rest
+
+-- | Why @instantiate@ stopped before printing a line for every derivation
+-- it found.
+data InstantiateStop
+  = -- | A derivation failed to evaluate.
+    InstantiateFailed !EvalFailure
+  | -- | The store refused what evaluation made, or a root.
+    InstantiateRefused !T.Text
+
+-- | Report why @instantiate@ stopped, and exit: with the status of a build
+-- the evaluation started and that failed, or 1.
+reportInstantiateStop :: InstantiateStop -> IO a
+reportInstantiateStop (InstantiateFailed failure) = failWithStatus (failureStatus failure) (renderEvalFailure failure)
+reportInstantiateStop (InstantiateRefused message) = failWith message
+
+-- | What @instantiate@ says, once, when it prints a path nothing roots.
+unrootedWarning :: T.Text
+unrootedWarning = "you did not specify '--add-root'; the result might be removed by the garbage collector"
 
 -- | Parse, evaluate, find the derivations the target holds, build the
 -- output each stands for, and print the paths, as @nix-build@ does: one

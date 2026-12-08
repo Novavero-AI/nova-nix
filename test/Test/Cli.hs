@@ -18,6 +18,7 @@ module Test.Cli
     testBuildCoresCLI,
     testTargetArgsCLI,
     testOutLinkCLI,
+    testInstantiateCLI,
     testTrustCLI,
     testDerivationShowCLI,
     testSubstituterListingsCLI,
@@ -2480,6 +2481,238 @@ testOutLinkCLI = do
   pure (parses ++ runs)
 
 -- ---------------------------------------------------------------------------
+-- Tests: instantiate
+-- ---------------------------------------------------------------------------
+
+-- | @instantiate@ through the real CLI, in a directory and a store of the
+-- test's own: it writes each derivation found, and the closure evaluation
+-- recorded, to the store and prints their @.drv@ paths in the order found,
+-- @!NAME@ after an output other than @out@, with a warning on stderr, once,
+-- that nothing roots them; with @--add-root@ it links the first from the
+-- path and the later ones with @-2@, @-3@ and so on after it, prints the
+-- links in place of the paths and warns of nothing, and the links keep what
+-- @store gc@ deletes without them.  The parse and the names are checked on
+-- their own first.
+testInstantiateCLI :: IO [Bool]
+testInstantiateCLI = do
+  putStrLn "cli/instantiate"
+  canLink <- symlinksAvailable
+  tmpBase <- getTemporaryDirectory
+  -- Short, as a daemon's socket path may not be long.
+  let root = tmpBase </> "nn-inst"
+  ambient <- isolatedStoreEnvironment root
+  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
+  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+  let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+      isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]
+      environment =
+        [ ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nsandbox = false\n"),
+          ("NIX_CONF_DIR", root </> "system"),
+          ("NIX_USER_CONF_FILES", ""),
+          ("XDG_CONFIG_HOME", root </> "config"),
+          ("XDG_CONFIG_DIRS", root </> "config-dirs")
+        ]
+          ++ filter ((`notElem` isolatedNames) . fst) ambient
+      run dir args = do
+        (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe args) {Proc.env = Just environment, Proc.cwd = Just dir}) ""
+        pure (code, filter (/= '\r') out, filter (/= '\r') err)
+      -- A directory of the test's own, under its canonical spelling, which
+      -- is the one a link made in it is printed under.
+      workIn name = do
+        let dir = root </> name
+        createDirectoryIfMissing True dir
+        Dir.canonicalizePath dir
+      storeIn work = work </> "store"
+      -- A command in a directory, its store the directory's own.
+      instantiate work flags = run work (["instantiate", "--store", storeIn work] ++ flags)
+      printedLines out = filter (not . null) (lines out)
+      baseNames = map takeFileName . printedLines
+      -- What the evaluator says a derivation's drvPath is, as a base name.
+      evaluatedName work expression = do
+        (_, out, _) <- run work ["eval", "--expr", "(" <> expression <> ").drvPath"]
+        pure (takeFileName (concatMap (filter (/= '"')) (printedLines out)))
+      linkTarget path = either (\(_ :: IOException) -> Nothing) Just <$> try (Dir.getSymbolicLinkTarget path)
+      linkedName path = fmap takeFileName <$> linkTarget path
+      -- Whether the store holds each named path as valid.
+      validIn dir paths = do
+        store <- openStore testLogger (StoreDir dir)
+        valid <- traverse (traverse (isValid store) . parseStorePathBaseName . T.pack) paths
+        closeStore store
+        pure valid
+      warning = "warning: you did not specify '--add-root'; the result might be removed by the garbage collector\n"
+      derivationOf name extra = "derivation { name = \"" <> name <> "\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; " <> extra <> "}"
+      single = derivationOf "single" ""
+      -- A derivation for each name given, as a function of it.
+      maker = "let mk = n: derivation { name = n; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }; in "
+      pair = maker <> "{ b = mk \"b\"; a = mk \"a\"; }"
+      -- The first two are one derivation, found twice.
+      repeated = maker <> "[ (mk \"one\") (mk \"one\") (mk \"two\") ]"
+      multiple = "(" <> derivationOf "multiple" "outputs = [ \"out\" \"dev\" ]; " <> ")"
+      dependency = derivationOf "dependency" ""
+      dependent = "let dep = " <> dependency <> "; in " <> derivationOf "dependent" "args = [ \"-c\" \"echo ${dep}\" ]; "
+      parsed = fmap Cli.optCommand . Cli.parseArgs
+      instantiating = Cli.CmdInstantiate (Cli.TargetExpr "1") Nothing
+  parses <-
+    sequence
+      [ runTest "instantiate roots nothing unless --add-root names a path, the last giving it, and an empty path none" $
+          assertEqual "no flag" (Right (instantiating Nothing)) (parsed ["instantiate", "--expr", "1"])
+            `andThen` assertEqual "--add-root" (Right (instantiating (Just "root"))) (parsed ["instantiate", "--add-root", "root", "--expr", "1"])
+            `andThen` assertEqual "after the target" (Right (instantiating (Just "root"))) (parsed ["instantiate", "--expr", "1", "--add-root", "root"])
+            `andThen` assertEqual "the last wins" (Right (instantiating (Just "second"))) (parsed ["instantiate", "--add-root", "first", "--expr", "1", "--add-root", "second"])
+            `andThen` assertEqual "an empty path" (Right (instantiating Nothing)) (parsed ["instantiate", "--add-root", "first", "--expr", "1", "--add-root", ""]),
+        runTest "instantiate takes the targets and the attribute path build does" $
+          assertEqual "a file" (Right (Cli.CmdInstantiate (Cli.TargetFile "f.nix") (Just "a.b") Nothing)) (parsed ["instantiate", "f.nix", "-A", "a.b"])
+            `andThen` assertEqual "a search path name" (Right (Cli.CmdInstantiate (Cli.TargetSearchPath "nixpkgs") (Just "hello") Nothing)) (parsed ["instantiate", "<nixpkgs>", "--attr", "hello"])
+            `andThen` assertEqual "no target" (Left "instantiate requires a PATH, <NAME> or --expr EXPR") (parsed ["instantiate"])
+            `andThen` assertEqual "two targets" (Left "instantiate takes one PATH, <NAME> or --expr, not two") (parsed ["instantiate", "a.nix", "b.nix"]),
+        runTest "instantiate takes none of the flags build and eval take for what they print" $
+          assertEqual "--check" (Left "unknown instantiate flag: --check") (parsed ["instantiate", "--check", "--expr", "1"])
+            `andThen` assertEqual "--no-out-link" (Left "unknown instantiate flag: --no-out-link") (parsed ["instantiate", "--no-out-link", "--expr", "1"])
+            `andThen` assertEqual "--strict" (Left "unknown instantiate flag: --strict") (parsed ["instantiate", "--strict", "--expr", "1"])
+            `andThen` assertEqual "a missing path" (Left "--add-root requires a value") (parsed ["instantiate", "--expr", "1", "--add-root"]),
+        runTest "a root is named for how many derivations were printed before it, and a line for the output it names" $
+          assertEqual "first" "root" (Cli.numberedLink "root" 0)
+            `andThen` assertEqual "second" "root-2" (Cli.numberedLink "root" 1)
+            `andThen` assertEqual "third" ("dir" </> "root-3") (Cli.numberedLink ("dir" </> "root") 2)
+            `andThen` assertEqual "out" "" (Cli.outputSelector "out")
+            `andThen` assertEqual "dev" "!dev" (Cli.outputSelector "dev")
+      ]
+  runs <-
+    bracket_
+      (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+      (forceRemoveIfExists root)
+      ( sequence $
+          [ runTestM "a derivation's .drv path is printed as evaluation names it, the .drv is valid in the store, and a warning says nothing roots it" $ do
+              work <- workIn "single"
+              (code, out, err) <- instantiate work ["--expr", single]
+              expected <- evaluatedName work single
+              valid <- validIn (storeIn work) (baseNames out)
+              pure $
+                assertEqual "status and stderr" (ExitSuccess, warning) (code, err)
+                  `andThen` assertEqual "printed" [expected] (baseNames out)
+                  `andThen` assertEqual "valid" [Just True] valid,
+            runTestM "the closure evaluation recorded is written too" $ do
+              work <- workIn "closure"
+              (code, out, _) <- instantiate work ["--expr", dependent]
+              dependencyName <- evaluatedName work dependency
+              valid <- validIn (storeIn work) (dependencyName : baseNames out)
+              pure $
+                assertEqual "status" ExitSuccess code
+                  `andThen` assertEqual "printed" 1 (length (baseNames out))
+                  `andThen` assertEqual "the dependency and the derivation that names it" [Just True, Just True] valid,
+            runTestM "a set prints its derivations in name order, the warning once, and -A selects one" $ do
+              work <- workIn "pair"
+              (code, out, err) <- instantiate work ["--expr", pair]
+              (_, selectedOut, _) <- instantiate work ["--expr", pair, "-A", "b"]
+              valid <- validIn (storeIn work) (baseNames out)
+              pure $
+                assertEqual "status and stderr" (ExitSuccess, warning) (code, err)
+                  `andThen` assertEqual "printed" [True, True] (zipWith isSuffixOf ["-a.drv", "-b.drv"] (baseNames out))
+                  `andThen` assertEqual "valid" [Just True, Just True] valid
+                  `andThen` assertEqual "-A selects one" [True] (map ("-b.drv" `isSuffixOf`) (baseNames selectedOut)),
+            runTestM "an output other than out is printed after !, and out is not" $ do
+              work <- workIn "multiple"
+              (devCode, devOut, devErr) <- instantiate work ["--expr", multiple <> ".dev"]
+              (outCode, outOut, _) <- instantiate work ["--expr", multiple]
+              pure $
+                assertEqual "dev" (ExitSuccess, warning, [True]) (devCode, devErr, map ("-multiple.drv!dev" `isSuffixOf`) (baseNames devOut))
+                  `andThen` assertEqual "out" (ExitSuccess, [True]) (outCode, map ("-multiple.drv" `isSuffixOf`) (baseNames outOut)),
+            runTestM "a function is called with --arg and --argstr" $ do
+              work <- workIn "function"
+              (code, out, _) <- instantiate work ["--argstr", "n", "called", "--expr", "{ n }: " <> derivationOf "${n}" ""]
+              pure (assertEqual "status and printed" (ExitSuccess, [True]) (code, map ("-called.drv" `isSuffixOf`) (baseNames out))),
+            runTestM "a value holding no derivation prints nothing, says nothing, and links nothing" $ do
+              work <- workIn "none"
+              results <- traverse (\flags -> traverse (\expression -> instantiate work (flags ++ ["--expr", expression])) ["{ a = 1; }", "[ ]"]) [[], ["--add-root", "none-root"]]
+              linked <- Dir.doesPathExist (work </> "none-root")
+              pure (assertEqual "status, stdout and stderr" (replicate 2 (replicate 2 (ExitSuccess, "", ""))) results `andThen` assertEqual "no link" False linked),
+            runTestM "a derivation with no outputName fails, naming it, and nothing is printed" $ do
+              work <- workIn "no-output-name"
+              (code, out, err) <- instantiate work ["--expr", "let d = " <> single <> "; in { type = \"derivation\"; name = \"single\"; inherit (d) drvPath; }"]
+              pure $
+                assertEqual "status and stdout" (ExitFailure 1, "") (code, out)
+                  `andThen` assertEqual "stderr" True ("error: derivation '/nix/store/" `isPrefixOf` err && "-single.drv' lacks an 'outputName' attribute\n" `isSuffixOf` err),
+            -- Upstream prints each derivation's line as it reaches it, so a
+            -- later one failing leaves the earlier lines printed and their
+            -- .drv files written.
+            runTestM "a derivation that fails to evaluate stops the command after the lines for those before it" $ do
+              work <- workIn "stops"
+              (code, out, err) <- instantiate work ["--expr", maker <> "[ (mk \"first\") (mk \"second\" // { drvPath = throw \"second fails\"; }) (mk \"third\") ]"]
+              valid <- validIn (storeIn work) (baseNames out)
+              pure $
+                assertEqual "status and printed" (ExitFailure 1, [True]) (code, map ("-first.drv" `isSuffixOf`) (baseNames out))
+                  `andThen` assertEqual "written" [Just True] valid
+                  `andThen` assertEqual "stderr" (True, True) (warning `isPrefixOf` err, "second fails" `isInfixOf` err)
+          ]
+            ++ ( if not canLink
+                   then []
+                   else
+                     [ runTestM "--add-root links the first derivation from the path and the later ones with -2, -3, prints the links, and warns of nothing" $ do
+                         work <- workIn "rooted"
+                         (code, out, err) <- instantiate work ["--add-root", "result", "--expr", pair]
+                         firstLink <- linkedName (work </> "result")
+                         secondLink <- linkedName (work </> "result-2")
+                         thirdLink <- linkTarget (work </> "result-3")
+                         pure $
+                           assertEqual "status, stdout and stderr" (ExitSuccess, [work </> "result", work </> "result-2"], "") (code, printedLines out, err)
+                             `andThen` assertEqual "the links name the derivations in order" (True, True, Nothing) (maybe False ("-a.drv" `isSuffixOf`) firstLink, maybe False ("-b.drv" `isSuffixOf`) secondLink, thirdLink),
+                       runTestM "a derivation found twice is printed and linked twice, and an output other than out is printed after its link with !NAME" $ do
+                         work <- workIn "repeated"
+                         (code, out, _) <- instantiate work ["--add-root", "result", "--expr", repeated]
+                         links <- traverse (linkedName . (work </>)) ["result", "result-2", "result-3"]
+                         (devCode, devOut, _) <- instantiate work ["--add-root", "dev", "--expr", multiple <> ".dev"]
+                         devLink <- linkedName (work </> "dev")
+                         pure $
+                           assertEqual "printed" (ExitSuccess, map (work </>) ["result", "result-2", "result-3"]) (code, printedLines out)
+                             `andThen` assertEqual "linked" True (case links of [Just one, Just again, Just two] -> one == again && one /= two; _ -> False)
+                             `andThen` assertEqual "dev" (ExitSuccess, [(work </> "dev") <> "!dev"], Just True) (devCode, printedLines devOut, ("-multiple.drv" `isSuffixOf`) <$> devLink),
+                       runTestM "the links are roots store gc keeps, and without them it deletes the .drv" $ do
+                         rootedWork <- workIn "rooted-collected"
+                         unrootedWork <- workIn "unrooted-collected"
+                         _ <- instantiate rootedWork ["--add-root", "result", "--expr", single]
+                         (_, unrootedOut, _) <- instantiate unrootedWork ["--expr", single]
+                         rootedName <- linkedName (rootedWork </> "result")
+                         (rootedCode, _, _) <- run rootedWork ["store", "gc", "--store", storeIn rootedWork]
+                         (unrootedCode, _, _) <- run unrootedWork ["store", "gc", "--store", storeIn unrootedWork]
+                         kept <- traverse (\name -> Dir.doesPathExist (storeIn rootedWork </> name)) rootedName
+                         deleted <- traverse (fmap not . Dir.doesPathExist . (storeIn unrootedWork </>)) (baseNames unrootedOut)
+                         pure $
+                           assertEqual "collections" (ExitSuccess, ExitSuccess) (rootedCode, unrootedCode)
+                             `andThen` assertEqual "kept" (Just True) kept
+                             `andThen` assertEqual "deleted" [True] deleted,
+                       runTestM "--add-root refuses a path inside the store and one that is not a link, printing nothing" $ do
+                         work <- workIn "refused"
+                         writeFile (work </> "plain") "not a link"
+                         (insideCode, insideOut, insideErr) <- instantiate work ["--add-root", storeIn work </> "inside", "--expr", single]
+                         (plainCode, plainOut, plainErr) <- instantiate work ["--add-root", "plain", "--expr", single]
+                         pure $
+                           assertEqual "inside the store" (ExitFailure 1, "", True) (insideCode, insideOut, "instantiate: creating a garbage collector root (" `isPrefixOf` insideErr)
+                             `andThen` assertEqual "a file" (ExitFailure 1, "", "instantiate: cannot create symlink \"" <> work </> "plain" <> "\"; already exists\n") (plainCode, plainOut, plainErr)
+                     ]
+               )
+            ++ [ runTestM "through a daemon the derivations are added to its store, and the link roots one" $ do
+                   work <- workIn "daemon"
+                   outcome <- withDaemonProcess exe environment (root </> "d") "--force-trusted" $ \address -> do
+                     let viaDaemon flags = run work (["instantiate", "--store", "unix://" <> address] ++ flags ++ ["--expr", single])
+                     unrooted <- viaDaemon []
+                     rooted <- if canLink then Just <$> viaDaemon ["--add-root", "result"] else pure Nothing
+                     pure (unrooted, rooted)
+                   case outcome of
+                     Left problem -> pure (Fail problem)
+                     Right ((code, out, err), rooted) -> do
+                       valid <- validIn (root </> "d" </> "store") (baseNames out)
+                       linked <- linkedName (work </> "result")
+                       let rootedResult = (\(rootedCode, rootedOut, rootedErr) -> (rootedCode, printedLines rootedOut, rootedErr)) <$> rooted
+                       pure $
+                         assertEqual "status and stderr" (ExitSuccess, warning) (code, err)
+                           `andThen` assertEqual "valid in the daemon's store" [Just True] valid
+                           `andThen` assertEqual "rooted" (if canLink then Just (ExitSuccess, [work </> "result"], "") else Nothing) rootedResult
+                           `andThen` assertEqual "the link names the derivation" (if canLink then baseNames out else []) (maybeToList linked)
+               ]
+      )
+  pure (parses ++ runs)
+
+-- ---------------------------------------------------------------------------
 -- Tests: derivation show
 -- ---------------------------------------------------------------------------
 
@@ -3332,6 +3565,7 @@ cliShortfall flagName spelling values = case (flagName, values) of
 cliOperands :: Ref.CommandName -> Ref.FlagName -> [String]
 cliOperands name flagName = case name of
   Ref.EvalCommand -> expression
+  Ref.InstantiateCommand -> expression
   Ref.BuildCommand -> expression
   Ref.DevelopCommand -> expression
   Ref.PrintDevEnvCommand -> expression
@@ -3356,6 +3590,7 @@ cliOperands name flagName = case name of
 cliSelects :: Ref.CommandName -> Cli.Command -> Bool
 cliSelects name parsed = case (name, parsed) of
   (Ref.EvalCommand, Cli.CmdEval _) -> True
+  (Ref.InstantiateCommand, Cli.CmdInstantiate {}) -> True
   (Ref.BuildCommand, Cli.CmdBuild {}) -> True
   (Ref.DevelopCommand, Cli.CmdDevelop {}) -> True
   (Ref.PrintDevEnvCommand, Cli.CmdPrintDevEnv {}) -> True
