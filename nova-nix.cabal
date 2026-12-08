@@ -452,7 +452,6 @@ test-suite nova-nix-test
     Test.Harness
     Test.Key
     Test.Parser
-    Test.Pkgs
     Test.Push
     Test.Realise
     Test.Store

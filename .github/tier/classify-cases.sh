@@ -113,7 +113,7 @@ expect light src/Nix/Eval/Print.hs test/Test/Eval.hs changelog.d/print.md README
 expect full src/Nix/Eval.hs src/Nix/Builder.hs
 expect full src/Nix/Builder.hs src/Nix/Eval.hs
 expect full test/Test/Eval.hs test/Main.hs
-expect full README.md pkgs/windows/rungs.nix
+expect full README.md cbits/nn_winfs.c
 expect full changelog.d/seed-stdenv.md nova-nix.cabal
 expect full src/Nix/Eval.hs .github/workflows/ci.yml
 expect full src/Nix/Eval.hs .github/nova-pkgs.json
@@ -125,7 +125,7 @@ expect full src/Nix/NewModule.hs
 expect full scripts/new-check.sh
 expect full brand-new-file
 expect full cbits/nn_arena.c
-expect full pkgs/windows/by-name/he/hello/package.nix
+expect full data/nix/fetchurl.nix
 expect full .github/workflows/ci.yml
 expect full .github/tier/light-paths.txt
 expect full .github/tier/classify.sh
@@ -145,7 +145,7 @@ expect full src/Nix/Parser.hsx
 expect full .github/parityX/eval-cases.sh
 
 # Markdown is light at the root and in docs/ alone.
-expect full pkgs/windows/README.md
+expect full data/nix/README.md
 expect full src/README.md
 expect full .github/pull_request_template.md
 
@@ -155,7 +155,7 @@ expect full .github/pull_request_template.md
 expect full src/Nix/Eval/Print.hs src/Nix/Print.hs
 expect full src/Nix/Builder/Plan.hs src/Nix/Eval/Plan.hs
 expect full NOTES.md src/Notes.md
-expect full README.md pkgs/windows/README.md
+expect full README.md data/nix/README.md
 expect light README.md OVERVIEW.md
 expect light src/Nix/Eval/Print.hs src/Nix/Eval/Show.hs
 expect full src/Nix/Eval/IO.hs src/Nix/Eval/Store.hs

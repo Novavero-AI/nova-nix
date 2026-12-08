@@ -29,8 +29,10 @@
 # the changelog fragments, the license and its notice, the Markdown at the
 # repository's root, and the architecture pages and the CLI reference.  The
 # Build jobs' test suite checks docs/cli.json.  Markdown elsewhere is not
-# listed, since a derivation reads whatever is in a directory it takes as a
-# source.  A path one of the skipped jobs comes to read comes off the list.
+# listed: the list holds what the skipped jobs are known not to read, and
+# Markdown in another directory has not been checked against them, so it
+# runs them.  A path one of the skipped jobs comes to read comes off the
+# list.
 changelog.d/**
 LICENSE
 NOTICE
