@@ -114,17 +114,16 @@ trySimpleLambdaHeader = do
   pure ((\body -> ELambda (FormalName name) body NoCaptureInfo) <$> parseExpr <* recordName name)
 
 -- | The header of @name\@{ formals }: body@; on success, returns the
--- committed body parse.  The name is noted after the formals' and the
--- body's names, as upstream's rule interns it (@expr_function@ in
--- parser.y).
+-- committed body parse ('namedSetLambda').
 tryNamedSetLambdaHeader :: Parser (Parser Expr)
 tryNamedSetLambdaHeader = do
+  lambdaPos <- currentPos
   name <- expectIdent
   expect TokAt
   expect TokLBrace
   (formals, hasEllipsis) <- parseFormalsBody
   expect TokColon
-  pure ((\body -> ELambda (FormalNamedSet name formals hasEllipsis) body NoCaptureInfo) <$> parseExpr <* recordName name)
+  pure (namedSetLambda lambdaPos name formals hasEllipsis)
 
 -- | Brace at start: could be @{ formals }: body@, @{ formals }\@name: body@, or attr set.
 -- Same commitment rule as 'parseLambdaOrIdent': @... } :@ and
@@ -146,11 +145,11 @@ parseLambdaOrAttrSet = do
         Left attrErr -> failWithError (deeperError lambdaErr attrErr)
 
 -- | The header of @{ a, b ? default, ... }: body@ or
--- @{ a, b }\@name: body@; on success, returns the committed body parse.
--- An \@-name is noted after the formals' and the body's names, as
--- upstream's rule interns it (@expr_function@ in parser.y).
+-- @{ a, b }\@name: body@; on success, returns the committed body parse
+-- ('setLambda', 'namedSetLambda').
 trySetLambdaHeader :: Parser (Parser Expr)
 trySetLambdaHeader = do
+  lambdaPos <- currentPos
   expect TokLBrace
   (formals, hasEllipsis) <- parseFormalsBody
   -- Check for @name after the closing brace
@@ -158,17 +157,44 @@ trySetLambdaHeader = do
   case tok of
     TokColon -> do
       _ <- advance
-      pure ((\body -> ELambda (FormalSet formals hasEllipsis) body NoCaptureInfo) <$> parseExpr)
+      pure (setLambda formals hasEllipsis)
     TokAt -> do
       _ <- advance
       name <- expectIdent
       expect TokColon
-      pure ((\body -> ELambda (FormalNamedSet name formals hasEllipsis) body NoCaptureInfo) <$> parseExpr <* recordName name)
+      pure (namedSetLambda lambdaPos name formals hasEllipsis)
     _ -> parseError ("expected ':' or '@' after formals, got " <> showToken tok)
 
+-- | The body of @{ formals }: body@, and the lambda once its formals are
+-- checked ('validateFormals').
+setLambda :: [WrittenFormal] -> Bool -> Parser Expr
+setLambda formals hasEllipsis = do
+  body <- parseExpr
+  validateFormals formals Nothing
+  pure (ELambda (FormalSet (map formalOf formals) hasEllipsis) body NoCaptureInfo)
+
+-- | The body of @{ formals }\@name: body@ or @name\@{ formals }: body@,
+-- whose position is the lambda's, and the lambda once its formals and its
+-- name are checked ('validateFormals').  The name is noted after the
+-- formals' and the body's names, which is when upstream Nix interns it.
+namedSetLambda :: SrcPos -> Text -> [WrittenFormal] -> Bool -> Parser Expr
+namedSetLambda lambdaPos name formals hasEllipsis = do
+  body <- parseExpr
+  recordName name
+  validateFormals formals (Just (lambdaPos, name))
+  pure (ELambda (FormalNamedSet name (map formalOf formals) hasEllipsis) body NoCaptureInfo)
+
+-- | A formal and the position of its name, where it is refused when an
+-- earlier formal has the same name.
+data WrittenFormal = WrittenFormal !SrcPos !Formal
+
+formalOf :: WrittenFormal -> Formal
+formalOf (WrittenFormal _ formal) = formal
+
 -- | Parse the inside of @{ ... }@ formals (comma-separated, optional defaults,
--- optional ellipsis). Expects the closing @}@.
-parseFormalsBody :: Parser ([Formal], Bool)
+-- optional ellipsis). Expects the closing @}@.  A name written twice is
+-- refused by the lambda once its body has parsed ('validateFormals').
+parseFormalsBody :: Parser ([WrittenFormal], Bool)
 parseFormalsBody = do
   tok <- peek
   case tok of
@@ -181,22 +207,20 @@ parseFormalsBody = do
       pure ([], True)
     _ -> parseFormalsList []
 
-parseFormalsList :: [Formal] -> Parser ([Formal], Bool)
+parseFormalsList :: [WrittenFormal] -> Parser ([WrittenFormal], Bool)
 parseFormalsList acc = do
+  pos <- currentPos
   name <- expectIdent
-  -- Upstream rejects a repeated formal name at parse time.
-  when (any ((== name) . fName) acc) $
-    parseError ("duplicate formal function argument '" <> name <> "'")
   -- Check for default value
   hasDefault <- match TokQuestion
   defVal <-
     if hasDefault
       then Just <$> parseExpr
       else pure Nothing
-  -- Upstream interns a formal's name once the formal, its default
-  -- included, is parsed (the formal rule of parser.y).
+  -- Upstream Nix interns a formal's name once the formal, its default
+  -- included, is parsed.
   recordName name
-  let formal = Formal {fName = name, fDefault = defVal}
+  let formal = WrittenFormal pos Formal {fName = name, fDefault = defVal}
       newAcc = formal : acc
   tok <- peek
   case tok of
@@ -217,6 +241,36 @@ parseFormalsList acc = do
       _ <- advance
       pure (reverse newAcc, False)
     _ -> parseError ("expected ',' or '}' in formals, got " <> showToken tok)
+
+-- | How often a formal's name is written: once, or again, at the position
+-- of its second formal.
+data Written = WrittenOnce | WrittenAgain !SrcPos
+
+-- | Refuse a lambda's formals once its body has parsed, as upstream Nix
+-- does, so a syntax error in the body is the one reported.  Of the names
+-- written twice, the one refused is the name whose symbol stands first
+-- ('SymbolPlace'), at its second formal, since upstream orders the
+-- formals by symbol before it looks; then an \@-name that one of the
+-- formals has, at the lambda.
+validateFormals :: [WrittenFormal] -> Maybe (SrcPos, Text) -> Parser ()
+validateFormals formals named = do
+  place <- symbolPlace
+  let written = foldl' write Map.empty formals
+      write seen (WrittenFormal pos formal) = Map.alter (Just . again pos) (fName formal) seen
+      again _ Nothing = WrittenOnce
+      again pos (Just WrittenOnce) = WrittenAgain pos
+      again _ (Just earlier) = earlier
+      firstByPlace found name (WrittenAgain pos) = case found of
+        Just (earlier, _) | place earlier < place name -> found
+        _ -> Just (name, pos)
+      firstByPlace found _ WrittenOnce = found
+  case Map.foldlWithKey' firstByPlace Nothing written of
+    Just (name, pos) -> failAt pos (duplicateFormal name)
+    Nothing -> case named of
+      Just (lambdaPos, name) | Map.member name written -> failAt lambdaPos (duplicateFormal name)
+      _ -> pure ()
+  where
+    duplicateFormal name = "duplicate formal function argument '" <> name <> "'"
 
 -- ---------------------------------------------------------------------------
 -- Operators

@@ -982,6 +982,23 @@ testParserErrors = do
           `andThen` assertEqual "error" (Right (1, 61, "attribute 'a.p' " <> definedAt "1:9")) (errorAt <$> syntaxErrorOf "{ a = { p = 1; q = 1; }; a = { inherit ({}) q; inherit ({}) p; }; }"),
       runTest "a let binding defined twice is refused before a later dynamic name" $
         assertEqual "error" (Right (1, 12, "attribute 'a' " <> definedAt "1:5")) (errorAt <$> syntaxErrorOf "let a = 1; a = 2; ${\"x\" + \"\"} = 3; in a"),
+      -- A lambda's formals are checked once its body has parsed, so an
+      -- error in the body, an inner lambda's among them, is the one
+      -- reported.
+      runTest "a lambda's formals are checked after its body" $
+        assertEqual "set" (Right (1, 20, "attribute 'b' " <> definedAt "1:13")) (errorAt <$> syntaxErrorOf "{ a, a }: { b = 1; b = 2; }")
+          `andThen` assertEqual "inner lambda" (Right (1, 16, duplicateFormal "b")) (errorAt <$> syntaxErrorOf "{ a, a }: { b, b }: 1"),
+      -- Of the names written twice, the refused one is the name whose
+      -- symbol stands first, at its second formal, whatever order the
+      -- second formals come in.
+      runTest "of two names written twice, the formal whose name was interned first is refused" $
+        assertEqual "error" (Right (1, 15, duplicateFormal "zz")) (errorAt <$> syntaxErrorOf "{ zz, qq, qq, zz }: 1")
+          `andThen` assertEqual "interned before the lambda" (Right (1, 30, duplicateFormal "qq")) (errorAt <$> syntaxErrorOf "let qq = 1; in { zz, qq, zz, qq }: 1")
+          `andThen` assertEqual "named at startup" (Right (1, 12, duplicateFormal "map")) (errorAt <$> syntaxErrorOf "{ zz, map, map, zz }: 1"),
+      runTest "an @-name that is also a formal is refused at the lambda" $
+        assertEqual "after the set" (Right (1, 4, duplicateFormal "a")) (errorAt <$> syntaxErrorOf "x: { a }@a: a")
+          `andThen` assertEqual "before the set" (Right (1, 4, duplicateFormal "a")) (errorAt <$> syntaxErrorOf "x: a@{ a }: a")
+          `andThen` assertEqual "after a duplicate formal" (Right (1, 9, duplicateFormal "b")) (errorAt <$> syntaxErrorOf "{ a, b, b }@a: 1"),
       runTest "unclosed paren" $
         assertLeft "unclosed paren" (parseNix testBaseDir testOrigin "(1"),
       runTest "unclosed string" $
@@ -1059,6 +1076,7 @@ testParserErrors = do
   where
     errorAt err = (peLine err, peCol err, peMessage err)
     definedAt lineColumn = "already defined at \x00ABstring\x00BB:" <> lineColumn
+    duplicateFormal name = "duplicate formal function argument '" <> name <> "'"
 
 -- | The keywords upstream's lexer makes tokens of their own (its rules
 -- from @if@ to @inherit@ in lexer.l), none of which its grammar takes as

@@ -841,6 +841,21 @@ if upstreamAtLeast 2.25.4; then
 fi
 echo
 
+echo "== where a duplicate formal is refused =="
+# A lambda's formals are checked once its body has parsed, so an error in
+# the body is the one reported.  Of the names written twice, the refused one
+# is the name whose symbol was interned first, at its second formal.
+unparsed "a duplicate formal, after a duplicate attribute in the body" '{ a, a }: { b = 1; b = 2; }'
+unparsed "a duplicate formal, after an inner lambda's" '{ a, a }: { b, b }: 1'
+refusedAtPosition "of two names written twice in formals, the one interned first" '{ zz, qq, qq, zz }: 1'
+unparsed "of two names written twice in formals, at the second formal of the one interned first" '{ zz, qq, qq, zz }: 1'
+refusedAtPosition "of two names written twice in formals, one interned before the lambda" 'let qq = 1; in { zz, qq, zz, qq }: 1'
+refusedAtPosition "of two names written twice in formals, one named at startup" '{ zz, map, map, zz }: 1'
+refusedAtPosition "an @-name that is also a formal" 'x: { a }@a: a'
+unparsed "an @-name after the set that is also a formal, at the lambda" 'x: { a }@a: a'
+unparsed "an @-name before the set that is also a formal, at the lambda" 'x: a@{ a }: a'
+echo
+
 echo "== how tightly operators bind =="
 # Inside a let, since an expression that starts with a dash reads as a flag
 # on the command line.
