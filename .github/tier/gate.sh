@@ -26,7 +26,7 @@ fi
 
 # The jobs a light pull request skips: Stage0 (nova-nix) and E2E (substitute
 # loop), which the Tier job gates, and E2E (Windows), Stage0 (Windows) and
-# Stage0 (Windows ARM64), which need Stage0 (nova-nix).  test/Test/Pkgs.hs
+# Stage0 (Windows ARM64), which need Stage0 (nova-nix).  test/Test/Ci.hs
 # holds the list to the jobs that follow the Tier job and that the gate
 # needs.
 readonly LIGHT_SKIPS="e2e-windows stage0-nova-nix stage0-windows e2e-loop"
