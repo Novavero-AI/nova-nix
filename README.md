@@ -16,9 +16,8 @@ and `nova-nix build` take the place of `nix-instantiate --eval` and
   upstream's, so on Linux and macOS it downloads what cache.nixos.org has
   built, checked against the cache's signature.
 - **Native on Windows.** It runs with no WSL or existing Nix installation, and
-  [`pkgs/windows`] builds a toolchain from source: from [stage0-pe32]'s seed,
-  through GNU Mes, TinyCC and GCC 4.6.4, 10 and 16, to the native x86_64 GCC
-  its stdenv wraps, on x64 Windows and, under emulation, on ARM64 Windows.
+  builds [nova-pkgs], a Windows package set that builds its own toolchain from
+  source, starting from [stage0-pe32]'s seed.
 - **Rebuild checks.** `build --check` builds a derivation again and compares
   the result with the store's, as `nix-build --check` does.
 - **Closure reports.** `trust` lists the fixed-output derivations a closure
@@ -223,7 +222,8 @@ cache.nixos.org), so unless `substituters` or `--substituter` names one, every
 derivation is built locally.
 
 On Windows, for [cache.novavero.ai](https://cache.novavero.ai), which holds the
-Windows packages CI builds (this replaces an existing user file):
+Windows packages [nova-pkgs] publishes from its CI (this replaces an existing
+user file):
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:APPDATA\nix" | Out-Null
@@ -279,28 +279,16 @@ $ nova-nix eval greet.nix
 
 ### Build GNU Hello on Windows
 
-From the directory the release unpacked to, with cache.novavero.ai as the
-substituter:
-
-```powershell
-Set-Location "$env:LOCALAPPDATA\Programs\nova-nix-windows-x64"
-```
+The Windows package set is [nova-pkgs], and [its README][nova-pkgs-readme] says
+what it needs and how to use it. A search path entry can name it by the URL of
+its tarball, which nova-nix downloads into the store and unpacks, so Git is not
+needed. In PowerShell, with cache.novavero.ai as the substituter:
 
 ```console
-> nova-nix build pkgs\windows\hello.nix --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
-  [subst]  hello
-C:\nix\store\3w227dnigkhxgi8rsp30mszp927s35fr-hello
+> nova-nix build --nix-path nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz '<nova-pkgs>' -A hello --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
 > .\result\bin\hello.exe
 Hello, world!
 ```
-
-The build downloads what the cache holds and builds only what it lacks.
-Without a substituter it first builds Hello's toolchain from the seed
-ladder's 1,623-byte seed, which takes hours, and then Hello with it.
-
-Build scripts run in busybox-w32's sh, which the ladder builds too, so
-nothing else needs installing. `pkgs\windows\default.nix` is the whole
-Windows package set, and `-A` selects one of its packages.
 
 ### Build a derivation on macOS or Linux
 
@@ -385,8 +373,6 @@ list or set.
   against upstream Nix, and on which pairings of Nix and nixpkgs.
 - [The scoreboard's runs][scoreboard]: how nova-nix's evaluation of nixpkgs
   compares with upstream Nix's, in each run's summary.
-- [`pkgs/windows`]: the Windows package set, and the toolchain built from
-  [stage0-pe32]'s seed.
 
 ## Building from source
 
@@ -418,7 +404,8 @@ Apache-2.0. See [LICENSE] and [NOTICE].
 [`eval-cases.sh`]: https://github.com/Novavero-AI/nova-nix/blob/main/.github/parity/eval-cases.sh
 [`parity.yml`]: https://github.com/Novavero-AI/nova-nix/blob/main/.github/workflows/parity.yml
 [scoreboard]: https://github.com/Novavero-AI/nova-nix/actions/workflows/scoreboard.yml
-[`pkgs/windows`]: https://github.com/Novavero-AI/nova-nix/tree/main/pkgs/windows
+[nova-pkgs]: https://github.com/Novavero-AI/nova-pkgs
+[nova-pkgs-readme]: https://github.com/Novavero-AI/nova-pkgs#readme
 [stage0-pe32]: https://github.com/Novavero-AI/stage0-pe32
 [nova-cache]: https://github.com/Novavero-AI/nova-cache
 [CHANGELOG.md]: https://github.com/Novavero-AI/nova-nix/blob/main/CHANGELOG.md

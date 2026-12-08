@@ -11,10 +11,10 @@ description:
 
   On the derivations its CI checks, over pinned pairs of Nix and nixpkgs,
   the derivation paths it computes match upstream's.  On Windows it builds
-  a toolchain from a 1,623-byte seed, through GNU Mes, TinyCC and GCC
-  4.6.4, 10 and 16, to the native x86_64 GCC its stdenv wraps, and builds
-  packages from source with it.  The project is experimental; see the
-  README for what is not implemented.
+  <https://github.com/Novavero-AI/nova-pkgs nova-pkgs>, a Windows package
+  set that builds its own toolchain from source, starting from
+  <https://github.com/Novavero-AI/stage0-pe32 stage0-pe32>'s seed.  The
+  project is experimental; see the README for what is not implemented.
 
   Evaluation runs in a session (@Nix.Eval.IO.withEvalSession@), which sets
   up the C data layer it needs and tears it down as the session ends.
