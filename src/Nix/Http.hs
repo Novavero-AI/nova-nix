@@ -19,6 +19,7 @@ module Nix.Http
     AttemptFailure (..),
     attemptFailureMessage,
     catchSync,
+    exceptionMessage,
 
     -- * Download
     downloadUrlWith,
@@ -121,6 +122,13 @@ catchSync action handler = action `catch` classify
     classify someErr
       | Just (SomeAsyncException _) <- fromException someErr = throwIO someErr
       | otherwise = handler someErr
+
+-- | What a catch-all reports of the exception it caught: its
+-- 'displayException', which an exception with a message of its own
+-- gives in place of the record 'show' prints.  nova-cache's walk error
+-- is one, naming the file and the access that failed.
+exceptionMessage :: SomeException -> Text
+exceptionMessage = T.pack . displayException
 
 -- ---------------------------------------------------------------------------
 -- Download

@@ -167,7 +167,7 @@ import Nix.ExperimentalFeature (FeatureSet, featureEnabled, nixCommandFeature, n
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, ioRetryEffects, retryTransient)
+import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), Registration (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
@@ -582,7 +582,7 @@ stoppedResult stop = case stop of
 -- asynchronous one propagates ('catchSync').
 stoppingOnException :: IO (Either BuildStop a) -> IO (Either BuildStop a)
 stoppingOnException build =
-  build `catchSync` \err -> pure (Left (BuildStop ("build exception: " <> T.pack (show err)) ordinaryFailureStatus))
+  build `catchSync` \err -> pure (Left (BuildStop ("build exception: " <> exceptionMessage err) ordinaryFailureStatus))
 
 -- | Build under the outputs' path locks, and answer the first output's
 -- path.  A derivation another process finished while we waited for them is

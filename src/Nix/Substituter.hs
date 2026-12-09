@@ -172,7 +172,7 @@ import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), cacheFilePath,
 import Nix.Compression (NarCompression (..), parseNarCompression)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature, caAlgo, caDigest, caMethod, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, TransferError (..), attemptFailureMessage, catchSync, fetchStatusFailure, retryTransient, statusError, transferFailureHandlers, withTransfer, withUserAgent)
+import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, TransferError (..), attemptFailureMessage, catchSync, exceptionMessage, fetchStatusFailure, retryTransient, statusError, transferFailureHandlers, withTransfer, withUserAgent)
 import Nix.Key (keyRefusalReason, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
@@ -389,7 +389,7 @@ fetchSubstituteWith policy effects store (Substitute sp cache narInfo _) =
   underPathLock store sp $ \lock -> do
     result <-
       streamFromCache (Retrying policy effects) store cache sp narInfo lock
-        `catchSync` \err -> pure (SubstError ("substitution exception: " <> T.pack (show err)))
+        `catchSync` \err -> pure (SubstError ("substitution exception: " <> exceptionMessage err))
     pure $ case result of
       SubstError err -> SubstError (ccUrl (openedConfig cache) <> ": " <> err)
       other -> other
@@ -623,7 +623,7 @@ askCache retry opened sp = do
 fetchNarInfo :: Retrying -> OpenedCache -> Text -> IO (Either Text (Maybe NarInfo.NarInfo))
 fetchNarInfo retry cache file =
   (first attemptFailureMessage <$> attemptOn retry cache (fetchNarInfoOnce cache file))
-    `catchSync` \err -> pure (Left ("query exception: " <> T.pack (show err)))
+    `catchSync` \err -> pure (Left ("query exception: " <> exceptionMessage err))
 
 -- | Whether a served narinfo may be used, decided from the narinfo and
 -- what the cache's settings ask of it ('cacheRequirement'), in upstream's
@@ -819,7 +819,7 @@ unpackVerifiedNar store sp verified refs deriver sigs =
               )
               `catchSync` (pure . Left)
           case (unpackResult :: Either SomeException (Either Text ())) of
-            Left err -> pure (SubstError ("unpack failed: " <> T.pack (show err)))
+            Left err -> pure (SubstError ("unpack failed: " <> exceptionMessage err))
             Right (Left err) -> pure (SubstError ("unpack failed: " <> err))
             Right (Right ()) -> do
               canonicalizeMetadata destPath
