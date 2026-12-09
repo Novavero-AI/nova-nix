@@ -44,6 +44,7 @@ import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
 import Nix.Builtins (parseNixPath, parseSearchPathEntry, rootScopeNames)
 import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), evaluatesPurelyByDefault, numberedLink, outLinkFor, outputSelector, parseArgs, storeFlagOf)
+import Nix.Cli.Console (withUtf8Console)
 import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -230,15 +231,16 @@ corepkgsDirBytes dataDir =
 -- ---------------------------------------------------------------------------
 
 main :: IO ()
-main = do
+main = withUtf8Console $ do
   useStoreFileMask
   interruptOnTermination
   hSetBuffering stdout LineBuffering
   -- UTF-8 on both output handles regardless of the console code page:
   -- locale encodings THROW on any character they cannot represent, so a
   -- store path or message containing one would otherwise abort the whole
-  -- invocation mid-print on legacy Windows consoles.  An eval result does
-  -- not pass through this: 'printResult' writes it as bytes.
+  -- invocation mid-print on legacy Windows consoles, and a Windows console
+  -- shows UTF-8 while 'withUtf8Console' runs.  An eval result does not
+  -- pass through this: 'printResult' writes it as bytes.
   hSetEncoding stdout utf8
   hSetEncoding stderr utf8
   -- Counting by site begins before anything is allocated, so the census

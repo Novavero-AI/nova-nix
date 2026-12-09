@@ -25,6 +25,7 @@ module Test.Cli
     cliJsonPath,
     writeCliJsonFlag,
     testCliReference,
+    testConsoleCodePage,
     testNixConfig,
     testEvalPolicyCLI,
     testCorepkgsCLI,
@@ -66,6 +67,7 @@ import Nix.Builder (BuildResult (..))
 import qualified Nix.Builder.Cores as Cores
 import Nix.CacheDirectory (directoryUrl)
 import qualified Nix.Cli.Args as Cli
+import Nix.Cli.Console (CodePage (..), OutputTarget (..), codePageToRestore, utf8CodePage)
 import qualified Nix.Cli.Reference as Ref
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -3301,6 +3303,19 @@ cliJsonPath = "docs" </> "cli.json"
 -- of running the suite.
 writeCliJsonFlag :: String
 writeCliJsonFlag = "--write-cli-json"
+
+-- | When a run sets its console's output code page to UTF-8, and which
+-- one it sets back.
+testConsoleCodePage :: IO [Bool]
+testConsoleCodePage = do
+  putStrLn "cli/console-code-page"
+  mapM
+    (uncurry runTest)
+    [ ("a console in code page 437 is set back to 437", assertEqual "restore" (Just (CodePage 437)) (codePageToRestore ConsoleOutput (CodePage 437))),
+      ("a console already in UTF-8 is left as it is", assertEqual "restore" Nothing (codePageToRestore ConsoleOutput utf8CodePage)),
+      ("a process with no console has no code page to set", assertEqual "restore" Nothing (codePageToRestore ConsoleOutput (CodePage 0))),
+      ("output that goes to no console leaves the code page as it is", assertEqual "restore" Nothing (codePageToRestore OtherOutput (CodePage 437)))
+    ]
 
 -- | The reference against the parser it documents, the committed JSON
 -- against the reference, and each example that shows output against what
