@@ -1,0 +1,1 @@
+- **An exception caught while substituting or building prints as its message, not as a Haskell record.** A file antivirus blocked as nova-nix unpacked a substitute was reported as nova-cache's `NarWalkError` record; the report now names the file, the access that failed and its cause, as the daemon client's already did.

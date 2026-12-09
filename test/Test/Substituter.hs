@@ -10,7 +10,7 @@ module Test.Substituter
   )
 where
 
-import Control.Exception (ErrorCall (..), SomeAsyncException (..), SomeException, asyncExceptionToException, bracket, bracket_, fromException, throwIO, try)
+import Control.Exception (ErrorCall (..), SomeAsyncException (..), SomeException, asyncExceptionToException, bracket, bracket_, fromException, throwIO, toException, try)
 import Control.Monad (void)
 import Control.Monad.State.Strict (evalStateT)
 import qualified Data.ByteString as BS
@@ -24,6 +24,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import GHC.IO.Encoding (getFileSystemEncoding, mkTextEncoding, setFileSystemEncoding)
+import GHC.IO.Exception (IOErrorType (InvalidArgument), IOException (IOError))
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig, substitutePaths)
@@ -31,7 +32,7 @@ import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAd
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
-import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, ioRetryEffects)
+import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
 import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
@@ -71,6 +72,11 @@ drainChunkSource pull = go 0
         then pure (Right n)
         else let total = n + BS.length chunk in total `seq` go total
 
+-- | The error GHC's open raised on Windows for a file Defender had
+-- blocked, as nova-cache's walk carries it.
+invalidArgument :: IOException
+invalidArgument = IOError Nothing InvalidArgument "openBinaryFile" "Invalid argument" Nothing Nothing
+
 testSubstituter :: IO [Bool]
 testSubstituter = do
   putStrLn "substituter"
@@ -78,7 +84,15 @@ testSubstituter = do
   -- sibling names the way a store on that volume would.
   tmpSensitivity <- tempCaseSensitivity
   sequence
-    [ -- readBodyCapped: the client-side body cap (mirror of the server's
+    [ -- What a substitution's catch-all reports of a walk failure, as
+      -- when antivirus blocks a file nova-nix just unpacked: the file,
+      -- the access and the cause, not nova-cache's record.
+      runTest "a walk failure caught during substitution reads as its message" $
+        assertEqual
+          "message"
+          "C:\\nix\\store\\x-applets\\bin\\bzcat.exe: reading file: invalid argument (Invalid argument)"
+          (exceptionMessage (toException (NAR.NarWalkError NAR.WalkReadFile "C:\\nix\\store\\x-applets\\bin\\bzcat.exe" invalidArgument))),
+      -- readBodyCapped: the client-side body cap (mirror of the server's
       -- readBodyLimited).  A body reader is just IO ByteString yielding
       -- chunks then empty.
       runTestM "readBodyCapped concatenates under the cap" $ do
