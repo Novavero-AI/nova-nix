@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.12.1.0 - 2026-12-09
+
+The Windows package set is its own repository, nova-pkgs, and a release archive no longer carries it. `instantiate` writes the derivations a value holds to the store and prints their paths, as `nix-instantiate` does. On Windows, a file antivirus software blocks while nova-nix unpacks a substitute is reported with its path and the reason Windows gives, an exception a substitution or a build catches prints as its message, not as a Haskell record, and a console shows characters past ASCII as they are. A lambda's formals are checked once its body has parsed, as upstream checks them. The Library API section lists the one addition.
+
+### Library API
+
+Additions for code that uses nova-nix as a library:
+
+- **`Nix.Http` exports `exceptionMessage`, what a catch-all reports of the exception it caught: its `displayException`, which an exception with a message of its own gives in place of the record `show` prints.** (#931)
+
+### CLI
+
+- **`nova-nix instantiate` writes the derivations a value holds to the store and prints their `.drv` paths, as `nix-instantiate` does without `--eval`, and with `--add-root PATH` links each from a root the garbage collector keeps and prints the link.** A tool that evaluates with `nix-instantiate` and builds through a daemon no longer needs upstream Nix for the evaluation, on Windows included. A line is the path, or under `--add-root` the link's, followed by `!NAME` for an output other than `out`; the first derivation printed is linked from `PATH`, the second from `PATH-2`, and a derivation found twice is printed and linked twice. Without `--add-root` nothing keeps the files from the garbage collector, and a warning on stderr says so once. A derivation that fails to evaluate stops the command after the lines for those before it, which are written and printed, as upstream's are. The store takes the closure `build` writes before it builds, directly or through a daemon. (#929)
+- **On Windows, a console shows nova-nix's characters past ASCII as they are, such as the empty-set sign and epsilon that `profile history` prints.** nova-nix writes its text as UTF-8, and a console shows a program's output in its code page, by default a legacy one in which each byte of such a character prints as a character of its own. While nova-nix runs with stdout or stderr on a console, it sets the console's output code page to UTF-8, and sets the old one back when it exits, however it exits. (#933)
+
+### Evaluation
+
+- **A lambda's formals are checked once its body has parsed, a name written twice is refused at its second formal, and an `@`-name that is also a formal is refused, as upstream Nix does.** A syntax error in the body is now the one reported. Of several names written twice, the one named is the one whose symbol was interned first, where nova-nix named the first repeated in the source, and at a position past it. `{ a }@a: a` and `a@{ a }: a`, which nova-nix accepted, are refused at the lambda. The check no longer grows with the square of the number of formals: a lambda with 70,000 of them took 15 seconds to evaluate and now takes 0.3. (#928)
+
+### Substitution
+
+- **An exception caught while substituting or building prints as its message, not as a Haskell record.** A file antivirus blocked as nova-nix unpacked a substitute was reported as nova-cache's `NarWalkError` record; the report now names the file, the access that failed and its cause, as the daemon client's already did. (#931)
+
+### Windows packages
+
+- **The Windows package set is the repository Novavero-AI/nova-pkgs, and a release archive no longer holds `pkgs/`.** A Nix release carries no nixpkgs, and the set has its own CI, cache publishing and history in its repository, where it is built with nova-nix. A script that built `pkgs/windows/hello.nix` beside `bin/` takes the recipes from a clone of nova-pkgs instead. (#927)
+
+### Dependencies
+
+- **On Windows, a file nova-nix cannot open while it archives a store path is reported with the reason Windows gives, such as a file antivirus software has blocked, and on every platform a file that ends before the size the archive recorded for it is refused.** nova-nix builds with nova-cache 0.14.0.2. GHC's own open turned every Windows error but a few into "invalid argument", so a substitute whose unpacked file antivirus software had blocked failed as an invalid argument; nova-cache's walk now opens a file through CreateFileW and keeps Windows' message. The walk also reads a file's size from the handle it opened and reads exactly that many bytes, and on Linux and macOS opens a file without following a symlink put in its place, so a file that shrinks or is swapped for a symlink while it is archived is refused, as upstream's dump refuses it, rather than archived as whatever its read returned. (#932)
+
 ## 0.12.0.0 - 2026-12-07
 
 `derivation show` prints a derivation, or with `--recursive` the derivations in its closure, as the JSON upstream's `nix derivation show` prints, and `build`, `trust`, `develop`, `print-dev-env` and `derivation show` take every derivation a target holds, found as `nix-build` finds them. A build whose builder fails is reported in upstream 2.36.0's words, with the last lines of its log where the logger does not print them, and a command whose build fails exits 100 when the builder of a derivation that is not fixed-output fails and 102 when a fixed output is not the one its derivation fixes, as upstream's does. A search path entry is resolved as upstream resolves one: an entry that names nothing is passed over with upstream's warning, a `channel:` or URL entry is downloaded, and with the `flakes` feature a `flake:` entry is looked up in the flake registries. `builtins.fetchTarball` reads zip archives, and on Windows the package set gains a `fetchzip` run by the new builder `builtin:fetchzip` and builds Rust programs whose dependencies come from crates.io and compile no C, with upstream's prebuilt Rust. Builtin builders create their outputs exclusively and read only their derivation's inputs. `builtins.readFile`, `readDir`, `pathExists` and `hashFile` follow symbolic links themselves, as upstream does, whichever store the evaluation was given, and `import` follows the links of its path as upstream's does. Many of evaluation's refusals are worded as upstream's are, among them the type errors of the builtins and the operators, a syntax error is laid out as upstream lays one out, and a failed `assert` names its condition. The Library API section lists the breaking changes.
