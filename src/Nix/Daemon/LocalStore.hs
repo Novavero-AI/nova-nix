@@ -337,7 +337,7 @@ data Working = Working !BuildConfig !Store
 operationStore :: ServedStore -> NixConfig -> Store -> CacheOpenings -> Work IO -> Working
 operationStore served daemonConfig store openings w = Working config store {stLogger = tunnelLogger served (workReport w)}
   where
-    config = (settingsBuildConfig (ssDefaults served) (storeSettings daemonConfig (workSettings w)) (stDir store)) {bcCacheOpenings = OpeningsShared openings}
+    config = settingsBuildConfig (ssDefaults served) (OpeningsShared openings) (storeSettings daemonConfig (workSettings w)) (stDir store)
 
 -- | The settings a connection's store works under, given the daemon's:
 -- the connection's, with the daemon's own @require-sigs@.  Upstream's

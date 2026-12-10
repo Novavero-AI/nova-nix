@@ -451,7 +451,10 @@ data SubstitutionAccess
 -- whether this process is root takes IO to find.  A build that fails
 -- keeps nothing, as upstream's @keep-failed@ defaults off.  Each run opens
 -- the caches it asks ('OpeningsPerRun'), since a cell to share takes IO to
--- make.
+-- make: this is the configuration of a test or a library caller that makes
+-- a single run.  A command or a daemon connection, whose runs share what
+-- opening a cache found, takes its configuration from @settingsBuildConfig@
+-- ("Nix.Builder.Settings"), which asks for the scope.
 defaultBuildConfig :: StoreDir -> BuildConfig
 defaultBuildConfig dir =
   BuildConfig

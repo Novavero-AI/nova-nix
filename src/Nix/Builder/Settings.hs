@@ -44,7 +44,7 @@ import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Realise (Fallback (..), SubstitutesSetting (..))
 import Nix.Store.Path (StoreDir)
-import Nix.Substituter (CacheConfig (..), RequireSigs (..))
+import Nix.Substituter (CacheConfig (..), OpeningScope, RequireSigs (..))
 import Paths_nova_nix (getBinDir)
 import System.Directory (doesFileExist)
 import System.Environment (getExecutablePath)
@@ -104,9 +104,14 @@ machineDefaults readKernelFile = do
       | System.Info.os == "linux" = Cores.cgroupCoreLimit readKernelFile
       | otherwise = pure Nothing
 
--- | The build configuration settings give a store's builds on a machine.
-settingsBuildConfig :: MachineDefaults -> NixConfig -> StoreDir -> BuildConfig
-settingsBuildConfig defaults config storeDir =
+-- | The build configuration settings give a store's builds on a machine,
+-- their runs opening the caches they ask in the given scope
+-- ('OpeningScope').  Nothing here chooses the scope, so each caller must:
+-- a command or a daemon connection that makes many runs gives every run
+-- the one @OpeningsShared@ cell they share, and a caller that makes a
+-- single run, a test among them, gives @OpeningsPerRun@.
+settingsBuildConfig :: MachineDefaults -> OpeningScope -> NixConfig -> StoreDir -> BuildConfig
+settingsBuildConfig defaults scope config storeDir =
   (defaultBuildConfig storeDir)
     { bcCaches = configToCaches config,
       bcFallback = settingsFallback config,
@@ -117,7 +122,8 @@ settingsBuildConfig defaults config storeDir =
       bcBuildUsers = buildUsersFor privilege (mdUserPool defaults) (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config)),
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
       bcLogLines = ncLogLines config,
-      bcExperimentalFeatures = ncExperimentalFeatures config
+      bcExperimentalFeatures = ncExperimentalFeatures config,
+      bcCacheOpenings = scope
     }
   where
     privilege = mdPrivilege defaults

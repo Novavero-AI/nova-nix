@@ -283,9 +283,11 @@ transferFailureHandlers url =
 -- | The verdict on a response that is not a success.  An interrupted
 -- transfer is an asynchronous exception here, never a value.  Only
 -- 'Transient' is retried.  A binary cache store reads 'NotFound' and
--- 'Forbidden' alike as the file not being in that cache, since an S3
--- bucket that cannot be listed answers a missing key with 403; it reads
--- 'Unauthorized' as a failure.
+-- 'Forbidden' alike as a narinfo, a NAR or any other file but
+-- @nix-cache-info@ not being in that cache, since an S3 bucket that cannot
+-- be listed answers a missing key with 403.  Its request for
+-- @nix-cache-info@ reads only 'NotFound' so, and fails on 'Forbidden'.
+-- Every request reads 'Unauthorized' as a failure.
 data TransferError
   = -- | 404 or 410: the file is not there.
     NotFound

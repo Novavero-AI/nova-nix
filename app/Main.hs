@@ -254,6 +254,7 @@ main = withUtf8Console $ do
   opts <- either (failWith . T.pack) pure (parseArgs args)
   (configured, assignedBySources) <- loadNixConfig
   config <- withCommandLineFeatures opts configured
+  openings <- commandOpenings
   let assigned = assignedBySources <> Config.assignedSettings (cliAssignments opts)
       chosenStore = resolveCommandStore config assigned opts
   -- SIGINT reaches the main thread as UserInterrupt, as SIGTERM and SIGHUP
@@ -266,18 +267,18 @@ main = withUtf8Console $ do
   -- checkInterrupt throws Interrupted, a BaseError like any other failure.
   handleJust userInterrupt (const reportInterrupt) . handle reportIOFailure . handle reportWalkFailure $ case optCommand opts of
     CmdEval target -> case optOutput opts of
-      OutputAterm -> chosenStore >>= \store -> evalAterm config opts store dataDir target
-      OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store dataDir target
-    CmdInstantiate target attrPath addRoot -> attributePath attrPath >>= \path -> chosenStore >>= \store -> instantiateCommand config opts store dataDir target path addRoot
-    CmdBuild target attrPath outLink -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store dataDir target path outLink
-    CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand config opts store dataDir target path developArgs
-    CmdPrintDevEnv target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> printDevEnvCommand config opts store dataDir target path format layout
-    CmdTrust target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> trustCommand config opts store dataDir target path format layout
-    CmdDerivationShow target attrPath shown layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> derivationShowCommand config opts store dataDir target path shown layout
+      OutputAterm -> chosenStore >>= \store -> evalAterm config opts store openings dataDir target
+      OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store openings dataDir target
+    CmdInstantiate target attrPath addRoot -> attributePath attrPath >>= \path -> chosenStore >>= \store -> instantiateCommand config opts store openings dataDir target path addRoot
+    CmdBuild target attrPath outLink -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store openings dataDir target path outLink
+    CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand config opts store openings dataDir target path developArgs
+    CmdPrintDevEnv target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> printDevEnvCommand config opts store openings dataDir target path format layout
+    CmdTrust target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> trustCommand config opts store openings dataDir target path format layout
+    CmdDerivationShow target attrPath shown layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> derivationShowCommand config opts store openings dataDir target path shown layout
     CmdPush pushArgs -> chosenStore >>= \store -> pushCommand config opts store pushArgs
     CmdStoreDelete paths -> chosenStore >>= openedDirectly "store delete" "delete paths" >>= \storeDir -> storeDeleteCommand storeDir paths
     CmdStoreGc printRoots -> chosenStore >>= openedDirectly "store gc" "collect garbage" >>= \storeDir -> storeGcCommand storeDir printRoots
-    CmdProfileAdd target attrPath selection priority -> attributePath attrPath >>= \path -> chosenStore >>= \store -> profileAddCommand config opts store dataDir target path selection priority
+    CmdProfileAdd target attrPath selection priority -> attributePath attrPath >>= \path -> chosenStore >>= \store -> profileAddCommand config opts store openings dataDir target path selection priority
     CmdProfileRemove selection removals -> chosenStore >>= \store -> profileRemoveCommand config opts store selection removals
     CmdProfileList selection format -> chosenStore >>= \store -> profileListCommand config (commandStoreDir store) selection format
     CmdProfileHistory selection -> chosenStore >>= \store -> profileHistoryCommand config (commandStoreDir store) selection
@@ -577,10 +578,10 @@ evalOrExit st action =
 -- evaluation succeeds, where upstream adds each object as it makes it.  An
 -- evaluation that made nothing adds nothing, so it asks nothing of a store
 -- upstream Nix manages.
-evalCommand :: NixConfig -> CliOpts -> ValueOutput -> CommandStore -> FilePath -> Target -> IO ()
-evalCommand config opts valueOutput store dataDir target = do
+evalCommand :: NixConfig -> CliOpts -> ValueOutput -> CommandStore -> OpeningScope -> FilePath -> Target -> IO ()
+evalCommand config opts valueOutput store openings dataDir target = do
   regions <- regionsWanted
-  withEvalSessionStore config opts store $ \session -> withTarget config opts (commandStoreDir store) session dataDir regions target $ \st autoArgs parsed -> do
+  withEvalSessionStore config opts store openings $ \session -> withTarget config opts (commandStoreDir store) session dataDir regions target $ \st autoArgs parsed -> do
     let call
           | Map.null autoArgs = pure
           | otherwise = autoCallFunction autoArgs
@@ -600,10 +601,10 @@ evalCommand config opts valueOutput store dataDir target = do
 -- default ('withReadOnlySession'), and under @--read-write-mode@ the
 -- store a build uses, under the build's configuration, so the cache,
 -- key, fallback and launcher flags reach what it builds.
-withEvalSessionStore :: NixConfig -> CliOpts -> CommandStore -> (SessionStore -> IO a) -> IO a
-withEvalSessionStore config opts store action
-  | optReadWriteMode opts = withCommandStore store config opts (buildConfigFor config opts) (action . ReadWriteSession)
-  | otherwise = withReadOnlySession config opts store action
+withEvalSessionStore :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> (SessionStore -> IO a) -> IO a
+withEvalSessionStore config opts store openings action
+  | optReadWriteMode opts = withCommandStore store config opts (buildConfigFor config opts openings) (action . ReadWriteSession)
+  | otherwise = withReadOnlySession config opts store openings action
 
 -- | What a session's evaluation made: the copies of the paths it coerced,
 -- the trees it wrote and the derivations it recorded, as the store adds
@@ -704,9 +705,9 @@ writeRegionCensus = do
 -- @nix-instantiate@'s is, which runs read-only only under @--eval@
 -- (@main_nix_instantiate@ in nix-instantiate.cc): what an import from
 -- derivation names is added and built.
-evalAterm :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> IO ()
-evalAterm config opts store dataDir target =
-  withCommandStore store config opts (buildConfigFor config opts) $ \ops -> withTarget config opts (commandStoreDir store) (ReadWriteSession ops) dataDir RegionsCollect target $ \st autoArgs parsed -> do
+evalAterm :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> IO ()
+evalAterm config opts store openings dataDir target =
+  withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> withTarget config opts (commandStoreDir store) (ReadWriteSession ops) dataDir RegionsCollect target $ \st autoArgs parsed -> do
     val <- evalOrExit st $ do
       val <- evalParsed (pure (evalBaseEnv st)) parsed >>= autoCallFunction autoArgs
       val <$ forceDerivationAttrs val
@@ -847,15 +848,15 @@ derivationOfPath deriverUse what path
 -- directory upstream Nix's database also manages is refused before
 -- evaluation, which writes to the store, when the store is opened
 -- directly.
-instantiateCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> Maybe FilePath -> IO ()
-instantiateCommand config opts store dataDir target attrPath addRoot = do
+instantiateCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> Maybe FilePath -> IO ()
+instantiateCommand config opts store openings dataDir target attrPath addRoot = do
   refuseUpstreamManaged "instantiate" store
   -- One handle serves the evaluation, which adds and builds what an
   -- import from derivation names, and the roots after it.  A root is
   -- registered before the store closes, as a build's link is, and the lines
   -- print after it has closed, so a line prints only once its derivation is
   -- written and, given a root path, rooted.
-  (printed, stop) <- withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
+  (printed, stop) <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
     (found, evalStop, evalObjects) <-
       evalTargetDerivations config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st packages -> do
         (found, failure) <- evaluatedUntilFailure st packages
@@ -924,8 +925,8 @@ unrootedWarning = "you did not specify '--add-root'; the result might be removed
 -- database also manages is refused before evaluation, which can write to
 -- the store too ("Nix.Store.Upstream"), when the store is opened
 -- directly.
-buildCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> OutLink -> IO ()
-buildCommand config opts store dataDir target attrPath outLink = do
+buildCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> OutLink -> IO ()
+buildCommand config opts store openings dataDir target attrPath outLink = do
   refuseUpstreamManaged "build" store
   -- One handle serves the evaluation, which adds and builds what an
   -- import from derivation names, and the build after it, and opens with
@@ -935,7 +936,7 @@ buildCommand config opts store dataDir target attrPath outLink = do
   -- path prints after the store has closed and the link exists, as
   -- nix-build prints it, so a failed link prints nothing a script would
   -- take for success.
-  (outcome, outputPaths) <- withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
+  (outcome, outputPaths) <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
     -- The session ends before the build starts, freeing the evaluation's
     -- memory: the build needs only what is read out of it here.  The
     -- full .drv closure (root + every transitive input) recorded during
@@ -1015,19 +1016,21 @@ reportStop stop = case stop of
 -- | The configuration a command's builds run under: what its settings
 -- give ('cliSettings'), on this machine, with the launchers its options
 -- name.  The command is one scope for opening the caches its runs ask, so
--- it opens each once, as upstream's process does ('commandOpenings').
-buildConfigFor :: NixConfig -> CliOpts -> StoreDir -> IO BuildConfig
-buildConfigFor config opts storeDir = do
+-- it opens each once, as upstream's process does: the scope is the one
+-- 'commandOpenings' made for the command, which every configuration the
+-- command builds is given.
+buildConfigFor :: NixConfig -> CliOpts -> OpeningScope -> StoreDir -> IO BuildConfig
+buildConfigFor config opts openings storeDir = do
   wrappers <- either failWith pure (execWrapperConfig (optExecWrappers opts)) >>= checkExecWrappers
   defaults <- machineDefaults readKernelFile
-  openings <- commandOpenings
-  pure (settingsBuildConfig defaults (cliSettings opts config) storeDir) {bcExecWrappers = wrappers, bcCacheOpenings = openings}
+  pure (settingsBuildConfig defaults openings (cliSettings opts config) storeDir) {bcExecWrappers = wrappers}
 
 -- | The scope a command opens the caches its runs ask in: one cell, made
 -- as the command begins and filled by the first run to ask each cache.
 -- A command makes many runs where it substitutes one input after another
 -- ('localFixedOutputs'), and a cache that cannot be reached must cost
--- its attempts, and a warning, once.
+-- its attempts, and a warning, once.  'main' makes one for the command it
+-- dispatches and passes it to each place that builds a configuration.
 commandOpenings :: IO OpeningScope
 commandOpenings = OpeningsShared <$> newCacheOpenings
 
@@ -1042,11 +1045,11 @@ commandOpenings = OpeningsShared <$> newCacheOpenings
 -- upstream Nix manages opens nothing.  Through a daemon the queries and
 -- the operations are the daemon's, which connect when first asked, and
 -- the daemon realises an output a context names as it chooses.
-withReadOnlySession :: NixConfig -> CliOpts -> CommandStore -> (SessionStore -> IO a) -> IO a
-withReadOnlySession config opts store action =
+withReadOnlySession :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> (SessionStore -> IO a) -> IO a
+withReadOnlySession config opts store openings action =
   withCommandStore store config opts readOnlyConfig $ \ops -> action (ReadOnlySession (queriesOf store ops) ops)
   where
-    readOnlyConfig dir = (\buildConfig -> buildConfig {bcSubstitution = RefuseSubstitution}) <$> buildConfigFor config opts dir
+    readOnlyConfig dir = (\buildConfig -> buildConfig {bcSubstitution = RefuseSubstitution}) <$> buildConfigFor config opts openings dir
     queriesOf (LocalCommandStore dir) _ = localQueries dir
     queriesOf (DaemonCommandStore {}) ops = soQueries ops
 
@@ -1077,9 +1080,9 @@ data BuildCommandStop
 -- read from the store's directory ('withDaemonFixedOutputs').  A fetch
 -- that fails stops the command with the status a build's failure exits
 -- with ('reportStop'), and any other stop with 1.
-trustCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> TrustFormat -> JsonLayout -> IO ()
-trustCommand config opts store dataDir target attrPath format layout = do
-  (drvSPs, graphed, drvClosure) <- withReadOnlySession config opts store $ \session -> evalTargetDerivations config opts (commandStoreDir store) session dataDir target attrPath $ \st packages -> do
+trustCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> TrustFormat -> JsonLayout -> IO ()
+trustCommand config opts store openings dataDir target attrPath format layout = do
+  (drvSPs, graphed, drvClosure) <- withReadOnlySession config opts store openings $ \session -> evalTargetDerivations config opts (commandStoreDir store) session dataDir target attrPath $ \st packages -> do
     drvSPs <- evalOrExit st (traverse requireDrvPath packages)
     graphed <- evalOrExit st (buildDepGraphFrom derivationRead drvSPs)
     (,,) drvSPs graphed <$> readIORef (esDrvClosure st)
@@ -1090,7 +1093,7 @@ trustCommand config opts store dataDir target attrPath format layout = do
       refuseUpstreamManaged "trust" store
       logger <- cliLogger
       scanned <- case store of
-        LocalCommandStore dir -> bracket (openStore logger dir) closeStore (localFixedOutputs config opts >=> (`fetchAndScan` inputs))
+        LocalCommandStore dir -> bracket (openStore logger dir) closeStore ((`fetchAndScan` inputs) . localFixedOutputs config opts openings)
         DaemonCommandStore address dir assigned storeSetting ->
           withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (recordedAterm drvClosure) (`fetchAndScan` inputs)
       either (failStopped . stopReported) pure scanned
@@ -1111,11 +1114,11 @@ trustCommand config opts store dataDir target attrPath format layout = do
 -- path is not evaluated: a derivation is read from the store once the
 -- store says it is valid, and any other path stands for its deriver.  The
 -- session is read-only ('withReadOnlySession'), as @trust@'s is.
-derivationShowCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> ShownDerivations -> JsonLayout -> IO ()
-derivationShowCommand config opts store dataDir target attrPath shown layout = do
+derivationShowCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> ShownDerivations -> JsonLayout -> IO ()
+derivationShowCommand config opts store openings dataDir target attrPath shown layout = do
   let storeDir = commandStoreDir store
   named <- storedTargetNamed storeDir target attrPath
-  derivations <- withReadOnlySession config opts store $ \session -> do
+  derivations <- withReadOnlySession config opts store openings $ \session -> do
     let queries = snd (sessionQueries session)
         deriverUse = FindDeriver (sqValidDerivers queries)
     case named of
@@ -1184,28 +1187,28 @@ shownDerivations storeDir st shown drvSPs = evalOrExit st $ case shown of
 
 -- | What trust asks of a store opened directly: an input a builtin fetches
 -- is built, which fetches or substitutes it, under the configuration's
--- caches, and any other is substituted from them.
-localFixedOutputs :: NixConfig -> CliOpts -> Store -> IO (FixedOutputStore IO)
-localFixedOutputs config opts store = do
-  openings <- commandOpenings
-  let settings = cliSettings opts config
-      buildConfig =
-        (defaultBuildConfig (stDir store))
-          { bcCaches = configToCaches settings,
-            bcFallback = settingsFallback settings,
-            bcSubstitutes = settingsSubstitutes settings,
-            bcFetchRetry = settingsFetchRetry settings,
-            bcExperimentalFeatures = ncExperimentalFeatures config,
-            bcCacheOpenings = openings
-          }
-  pure
-    FixedOutputStore
-      { fosFetch = \node -> built <$> buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node),
-        fosSubstitute = \output -> Right <$> substituteFromCaches buildConfig store [output],
-        fosHeld = fmap Right . isValid store,
-        fosScan = scanFetched . storePathToFilePath (stDir store)
-      }
+-- caches, and any other is substituted from them.  Each of those runs
+-- opens the caches in the command's scope, so a cache is opened once for
+-- all of them.
+localFixedOutputs :: NixConfig -> CliOpts -> OpeningScope -> Store -> FixedOutputStore IO
+localFixedOutputs config opts openings store =
+  FixedOutputStore
+    { fosFetch = \node -> built <$> buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node),
+      fosSubstitute = \output -> Right <$> substituteFromCaches buildConfig store [output],
+      fosHeld = fmap Right . isValid store,
+      fosScan = scanFetched . storePathToFilePath (stDir store)
+    }
   where
+    settings = cliSettings opts config
+    buildConfig =
+      (defaultBuildConfig (stDir store))
+        { bcCaches = configToCaches settings,
+          bcFallback = settingsFallback settings,
+          bcSubstitutes = settingsSubstitutes settings,
+          bcFetchRetry = settingsFetchRetry settings,
+          bcExperimentalFeatures = ncExperimentalFeatures config,
+          bcCacheOpenings = openings
+        }
     built = \case
       BuildSuccess _ -> Right ()
       BuildFailure message status -> Left (RealisationStopped message status)
@@ -1583,13 +1586,13 @@ checkExecWrappers = Map.traverseWithKey check
 -- upstream leaves it empty.  The files it holds under structured attributes
 -- outlive the shell, as upstream's do, since nothing is left after the exec
 -- to remove them.
-developCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> DevelopArgs -> IO ()
-developCommand config opts store dataDir target attrPath args = do
+developCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> DevelopArgs -> IO ()
+developCommand config opts store openings dataDir target attrPath args = do
   host <- hostOrRefuse
   command <- traverse (traverse (commandLineBytes "--command")) (daCommand args)
   phase <- traverse (commandLineBytes "--phase") (daPhase args)
   changes <- environmentChanges args
-  (gcroot, environment) <- captureEnvironment "develop" config opts store dataDir target attrPath
+  (gcroot, environment) <- captureEnvironment "develop" config opts store openings dataDir target attrPath
   cwd <- getCurrentDirectory >>= filePathBytes
   bracketOnError (makeTemporaryDirectory host developDirectoryPrefix) removeHostPath $ \attrsDir -> do
     script <- either failError pure (environmentScript (ScriptDirectories cwd attrsDir) environment)
@@ -1612,10 +1615,10 @@ developCommand config opts store dataDir target attrPath args = do
 -- printed, as upstream removes it.  The script is followed by a newline, as
 -- upstream's @writeToStdout@ writes it, and the JSON is printed as
 -- 'printJson' prints it.
-printDevEnvCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> DevEnvFormat -> JsonLayout -> IO ()
-printDevEnvCommand config opts store dataDir target attrPath format layout = do
+printDevEnvCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> DevEnvFormat -> JsonLayout -> IO ()
+printDevEnvCommand config opts store openings dataDir target attrPath format layout = do
   host <- hostOrRefuse
-  (_, environment) <- captureEnvironment "print-dev-env" config opts store dataDir target attrPath
+  (_, environment) <- captureEnvironment "print-dev-env" config opts store openings dataDir target attrPath
   case format of
     DevEnvJson -> printJson layout (buildEnvironmentJson environment)
     DevEnvScript -> do
@@ -1671,12 +1674,12 @@ bytesHostPath path = maybe (failWith ("error: '" <> TE.decodeUtf8Lenient path <>
 -- adds and realises, so its inputs are built or substituted, and a capture
 -- already valid is not built again.  A failure stops the command as it stops
 -- @build@.  The store has closed by the time this returns.
-captureEnvironment :: T.Text -> NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> IO (StorePath, BuildEnvironment)
-captureEnvironment commandName config opts store dataDir target attrPath = do
+captureEnvironment :: T.Text -> NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> IO (StorePath, BuildEnvironment)
+captureEnvironment commandName config opts store openings dataDir target attrPath = do
   refuseUpstreamManaged commandName store
   script <- readGetEnvScript dataDir
   scriptPath <- either (failWith . ("error: " <>) . badStorePathText) pure (getEnvScriptPath script)
-  withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
+  withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
     (capture, evalObjects) <-
       evalTargetInstallable config opts storeDir (ReadWriteSession ops) dataDir target attrPath $ \st installed -> do
         drvSP <- installableDrvPaths st NoDeriver attrPath installed >>= singleDerivation attrPath
@@ -1935,8 +1938,8 @@ chosenProfile config selection = do
 -- directory upstream Nix's database also manages is refused before
 -- anything is evaluated, as a build refuses one, when the store is opened
 -- directly.
-profileAddCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> Maybe T.Text -> ProfileSelection -> Maybe String -> IO ()
-profileAddCommand config opts store dataDir target attrPath selection priorityArg = do
+profileAddCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> ProfileSelection -> Maybe String -> IO ()
+profileAddCommand config opts store openings dataDir target attrPath selection priorityArg = do
   refuseUpstreamManaged "profile add" store
   priority <- maybe (pure defaultPriority) priorityValue priorityArg
   profile <- chosenProfile config selection
@@ -1948,7 +1951,7 @@ profileAddCommand config opts store dataDir target attrPath selection priorityAr
   checkProfileStore storeDir profile >>= either (failError . profileFailureText storeDir) pure
   readManifest profile >>= either (failError . profileFailureText storeDir) (const (pure ()))
   logger <- cliLogger
-  outcome <- withCommandStore store config opts (buildConfigFor config opts) $ \ops -> do
+  outcome <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
     paths <- addedPaths config opts storeDir dataDir ops target attrPath
     let element = Element paths Active priority Nothing
         -- A target that names nothing to install adds no element, as
@@ -2150,6 +2153,8 @@ profileRemoveCommand config opts store selection removals = do
     RemoveSome matchers -> SelectSome <$> traverse (removalMatcher storeDir) matchers
   profile <- chosenProfile config selection
   logger <- cliLogger
+  -- A removal asks no cache, so its configuration names none and the
+  -- scope its runs would open them in is moot.
   outcome <- withCommandStore store config opts (pure . defaultBuildConfig) $ \ops -> updateProfile logger ops storeDir profile (removing selector)
   either (failError . profileFailureText storeDir) (const (pure ())) outcome
   where

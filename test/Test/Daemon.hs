@@ -79,7 +79,7 @@ import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
-import Nix.Substituter (CacheConfig (..))
+import Nix.Substituter (CacheConfig (..), OpeningScope (..), newCacheOpenings)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as CHash
@@ -2315,24 +2315,31 @@ testDaemonBuilds = do
             (Proto.Activity (Proto.ActivityId 9) (Proto.Verbosity 0) Proto.actSubstitute "" [Proto.FieldString (spelled builtPath), Proto.FieldString "https://cache.example"] (Proto.ActivityId 0))
             (Ops.storeActivity defaultStoreDir (Proto.ActivityId 9) (Substituting builtPath "https://cache.example")),
         runTest "a connection's download-attempts sets how many times each of its downloads is tried, upstream's number when it sets none" $
-          let attempts config = frpAttempts (bcFetchRetry (settingsBuildConfig testDefaults config defaultStoreDir))
+          let attempts config = frpAttempts (bcFetchRetry (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))
            in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
                 `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2}),
+        runTestM "settings give a build the opening scope its caller names: one run's, or the cell the runs of a command or a connection share" $ do
+          shared <- newCacheOpenings
+          let scopeOf scope = bcCacheOpenings (settingsBuildConfig testDefaults scope defaultNixConfig defaultStoreDir)
+          pure
+            ( assertEqual "per run" OpeningsPerRun (scopeOf OpeningsPerRun)
+                `andThen` assertEqual "shared" (OpeningsShared shared) (scopeOf (OpeningsShared shared))
+            ),
         runTest "settings give a build the cores they name, and the machine's count where cores is 0 or nothing sets it" $
-          let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = 5} defaultNixConfig {ncCores = cores} defaultStoreDir)
+          let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = 5} OpeningsPerRun defaultNixConfig {ncCores = cores} defaultStoreDir)
            in assertEqual "unset" 5 (buildCores Nothing)
                 `andThen` assertEqual "zero" 5 (buildCores (Just 0))
                 `andThen` assertEqual "set" 3 (buildCores (Just 3)),
         runTestM "for any machine count, 0 and nothing give it and a positive count is the build's" $
           codecProperty $ \machine (QC.Positive count) ->
-            let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = machine} defaultNixConfig {ncCores = cores} defaultStoreDir)
+            let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = machine} OpeningsPerRun defaultNixConfig {ncCores = cores} defaultStoreDir)
              in QC.conjoin [buildCores Nothing QC.=== machine, buildCores (Just 0) QC.=== machine, buildCores (Just count) QC.=== count],
         runTest "a client's cores of 0 replaces the daemon's own count, so a build takes the machine's default as upstream's does, and a count it sends is the build's" $
           let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncCores = Just 6} Nothing
               client cores = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True cores True Map.empty
               buildCores cores =
                 let (applied, _) = Ops.applyClientSettings Proto.Trusted (client cores) current
-                 in bcCores (settingsBuildConfig testDefaults {mdCores = 5} (Ops.connConfig applied) defaultStoreDir)
+                 in bcCores (settingsBuildConfig testDefaults {mdCores = 5} OpeningsPerRun (Ops.connConfig applied) defaultStoreDir)
            in assertEqual "zero" 5 (buildCores Ops.unsetCores)
                 `andThen` assertEqual "set" 3 (buildCores 3),
         -- Upstream's daemon takes the client's substitute flag over its
@@ -2343,7 +2350,7 @@ testDaemonBuilds = do
               client = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True 0
               caches substitutes sent overrides =
                 let (applied, _) = Ops.applyClientSettings Proto.Trusted (client sent overrides) (current substitutes)
-                 in map ccUrl (bcCaches (settingsBuildConfig testDefaults (Ops.connConfig applied) defaultStoreDir))
+                 in map ccUrl (bcCaches (settingsBuildConfig testDefaults OpeningsPerRun (Ops.connConfig applied) defaultStoreDir))
            in assertEqual "the client's off over the daemon's on" [] (caches True False Map.empty)
                 `andThen` assertEqual "the client's on over the daemon's off" ["https://cache.example"] (caches False True Map.empty)
                 `andThen` assertEqual "an override after the flag" [] (caches True True (Map.singleton "substitute" "false"))
@@ -2461,7 +2468,7 @@ testDaemonBuilds = do
               Right (texts, Right _) -> assertEqual "the lines sent" ["error: " <> BS.intercalate "\n       " (BS.split 10 report)] texts
               other -> Fail ("expected the input's failure sent as an error, got " <> T.pack (show other)),
         runTest "a connection's log-lines and experimental features give the build configuration what a failed build's report adds of the log" $
-          let built config = (\c -> (bcLogLines c, bcExperimentalFeatures c)) (settingsBuildConfig testDefaults config defaultStoreDir)
+          let built config = (\c -> (bcLogLines c, bcExperimentalFeatures c)) (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir)
            in assertEqual "default" (25, noFeatures) (built defaultNixConfig)
                 `andThen` assertEqual "set" (7, parseFeatures "nix-command") (built defaultNixConfig {ncLogLines = 7, ncExperimentalFeatures = parseFeatures "nix-command"}),
         -- What a builder made and the store refuses is a rejected output,

@@ -64,7 +64,7 @@ import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Word (Word32)
 import GHC.IO.Exception (IOException (ioe_description))
-import HttpFixture (Reply (..), httpResponse, withBinaryCache, withHttpServer, withKeepAliveDirectoryServer)
+import HttpFixture (Reply (..), cacheInfoRequest, httpResponse, withBinaryCache, withHttpServer, withKeepAliveDirectoryServer, withOpenedBinaryCache)
 import Nix.Builder (BuildResult (..))
 import qualified Nix.Builder.Cores as Cores
 import Nix.CacheDirectory (directoryUrl)
@@ -3274,7 +3274,7 @@ testTrustCLI = do
         | otherwise = Send (httpResponse "404 Not Found" "missing")
   (code, out, err, seen, (jsonCode, jsonOut, jsonErr), (mismatchCode, _, mismatchErr), (listCode, listOut, listErr)) <-
     bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $
-      withBinaryCache route $ \base requests -> do
+      withOpenedBinaryCache route $ \base requests -> do
         let trustRun source store flags =
               Proc.readCreateProcessWithExitCode
                 ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--", "trust", "--store", root </> store, "--substituter", T.unpack base, "--trusted-key", T.unpack trustedKey, "--expr", T.unpack source] ++ flags)) {Proc.env = Just isolatedEnv})
@@ -3328,6 +3328,9 @@ testTrustCLI = do
           (mismatchCode, "trust: " `isPrefixOf` mismatchErr && "hash mismatch in fixed-output derivation '" `isInfixOf` mismatchErr),
       runTest "trust asks the caches for each input no builtin fetches before it reports one as not read" $
         assertEqual "requests" (sort asked) (sort (nub (filter (`elem` asked) seen))),
+      -- Each input is a run of its own, and the command is one scope.
+      runTest "trust fetches a cache's nix-cache-info once, however many of its inputs ask the cache" $
+        assertEqual "requests for nix-cache-info" 1 (length (filter (== cacheInfoRequest) seen)),
       runTest "trust --json prints the same report as one JSON document on one line" $
         case (jsonCode, parseJson (T.strip (T.pack jsonOut))) of
           (ExitSuccess, Right report) ->
