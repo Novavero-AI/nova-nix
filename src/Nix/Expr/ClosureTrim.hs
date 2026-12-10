@@ -71,22 +71,22 @@ trimExpr expr = case expr of
   EHasAttr target path ->
     EHasAttr (trimExpr target) (map trimKey path)
   EApp f x -> EApp (trimExpr f) (trimExpr x)
-  ELambda formals body captures ->
+  ELambda pos formals body captures ->
     -- First, recursively trim nested lambdas in the body.
     let trimmedFormals = trimFormals formals
         trimmedBody = trimExpr body
      in case captures of
-          Captures {} -> ELambda trimmedFormals trimmedBody captures
-          CapturesWithScopes {} -> ELambda trimmedFormals trimmedBody captures
+          Captures {} -> ELambda pos trimmedFormals trimmedBody captures
+          CapturesWithScopes {} -> ELambda pos trimmedFormals trimmedBody captures
           NoCaptureInfo ->
-            case trimOneLambda trimmedFormals trimmedBody of
+            case trimOneLambda pos trimmedFormals trimmedBody of
               Left unchanged -> unchanged
               Right (captureList, rewrittenFormals, rewrittenBody, needsWithScopes) ->
                 let captureInfo =
                       if needsWithScopes
                         then CapturesWithScopes captureList
                         else Captures captureList
-                 in ELambda rewrittenFormals rewrittenBody captureInfo
+                 in ELambda pos rewrittenFormals rewrittenBody captureInfo
   ELet bindings body captureInfo ->
     let trimmedBindings = map trimBinding bindings
         trimmedBody = trimExpr body
@@ -150,15 +150,15 @@ trimFormal (Formal name defExpr) =
 -- lambda's env: a default like @{ x ? outerVar }: x@ references the
 -- closure env, which for a trimmed lambda is the flat capture env.
 -- Missing captures for defaults would cause out-of-bounds slot lookups.
-trimOneLambda :: Formals -> Expr -> Either Expr ([(Int, Int)], Formals, Expr, Bool)
-trimOneLambda formals body =
+trimOneLambda :: SrcPos -> Formals -> Expr -> Either Expr ([(Int, Int)], Formals, Expr, Bool)
+trimOneLambda pos formals body =
   let (bodyVars, bodyHasEVar, bodyHasWithVar) = collectFreeVars 0 body
       (formalVars, formalHasEVar, formalHasWithVar) = foldFormalsDefaults 0 formals
       freeVars = Set.union bodyVars formalVars
       hasOuterEVar = bodyHasEVar || formalHasEVar
       needsWithScopes = bodyHasWithVar || formalHasWithVar
    in if hasOuterEVar || (Set.null freeVars && not needsWithScopes)
-        then Left (ELambda formals body NoCaptureInfo)
+        then Left (ELambda pos formals body NoCaptureInfo)
         else
           let captureList = sortBy (comparing fst <> comparing snd) (Set.toList freeVars)
               captureMap = Map.fromList (zip captureList [0 ..])
@@ -221,7 +221,7 @@ collectFreeVars depth expr = case expr of
         (vs2, h2, w2) = foldKeys depth path
      in (Set.union vs1 vs2, h1 || h2, w1 || w2)
   EApp f x -> foldExprs depth [f, x]
-  ELambda formals body_ captures ->
+  ELambda _ formals body_ captures ->
     -- Nested lambda creates a LexicalScope (depth + 1).
     -- If the inner lambda was already trimmed (has Captures), its capture
     -- coordinates are outer references that we must propagate upward -
@@ -364,8 +364,9 @@ rewriteBody depth captureMap expr = case expr of
       (map (rewriteKey depth captureMap) path)
   EApp f x ->
     EApp (rewriteBody depth captureMap f) (rewriteBody depth captureMap x)
-  ELambda formals body_ captures ->
+  ELambda pos formals body_ captures ->
     ELambda
+      pos
       (rewriteFormals (depth + 1) captureMap formals)
       (rewriteBody (depth + 1) captureMap body_)
       (rewriteCaptures depth captureMap captures)

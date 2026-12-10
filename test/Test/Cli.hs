@@ -9,6 +9,7 @@ module Test.Cli
     testUncaughtIOFailureCLI,
     testClosedStdoutCLI,
     testKeyCLI,
+    testEvalOutputCLI,
     testImportFromDerivationCLI,
     testCheckCLI,
     testDevelopCLI,
@@ -75,6 +76,7 @@ import Nix.Daemon.Dial (AddressPresence (..), addressPresence)
 import Nix.Derivation (Platform (..), currentPlatform, platformToText)
 import Nix.Develop.Environment (BuildEnvironment (..), Variable (..), parseBuildEnvironment)
 import Nix.Eval.CanonPath (canonPathValue)
+import Nix.Eval.Print (XmlLocations (..))
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (asciiPath, hostPathFromBytes)
@@ -88,7 +90,7 @@ import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.Signing as Signing
-import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory)
 import qualified System.Directory as Dir
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -1101,6 +1103,158 @@ runWithBytes exe environment args input =
       err <- maybe (pure BS.empty) BS.hGetContents errPipe
       code <- Proc.waitForProcess process
       pure (code, out, err)
+
+-- ---------------------------------------------------------------------------
+-- Tests: the output flags of eval
+-- ---------------------------------------------------------------------------
+
+-- | @eval --json@, @--xml@, @--raw@ and @--no-location@ through the real
+-- CLI: how the flags parse (the last of the three output flags gives the
+-- output, a command that is not @eval@ takes none), and what reaches
+-- stdout and stderr, which is bytes: a string that is no UTF-8 reads back
+-- as it was written, @--raw@ ends in no newline, and a refusal prints a
+-- message and leaves stdout empty.
+testEvalOutputCLI :: IO [Bool]
+testEvalOutputCLI = do
+  putStrLn "cli/eval-output"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-cli-eval-output"
+      at = (root </>)
+  ambient <- isolatedStoreEnvironment root
+  let isolatedEnv =
+        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+          : ("XDG_CONFIG_HOME", root </> "config")
+          : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
+      outputOf args = (\opts -> (Cli.optOutput opts, Cli.optLocations opts)) <$> Cli.parseArgs args
+      positioned kind = Right (kind, XmlWithLocations)
+      outputFlags = ["--raw", "--xml", "--json", "--no-location"]
+  parses <-
+    sequence
+      [ runTest "eval writes the value as nix-instantiate prints it, with positions in XML, unless an output flag says otherwise" $
+          assertEqual "no flag" (positioned (Cli.OutputValue Cli.AsPrinted)) (outputOf ["eval", "--expr", "1"])
+            `andThen` assertEqual "--json" (positioned (Cli.OutputValue Cli.AsJson)) (outputOf ["eval", "--json", "--expr", "1"])
+            `andThen` assertEqual "--xml" (positioned (Cli.OutputValue Cli.AsXml)) (outputOf ["eval", "--xml", "--expr", "1"])
+            `andThen` assertEqual "--raw" (positioned (Cli.OutputValue Cli.AsRaw)) (outputOf ["eval", "--raw", "--expr", "1"])
+            `andThen` assertEqual "--no-location" (Right (Cli.OutputValue Cli.AsPrinted, XmlWithoutLocations)) (outputOf ["eval", "--no-location", "--expr", "1"])
+            `andThen` assertEqual "after the target" (positioned (Cli.OutputValue Cli.AsJson)) (outputOf ["eval", "--expr", "1", "--json"]),
+        runTest "the last of --aterm, --raw, --xml and --json gives the output" $
+          assertEqual "json then xml" (positioned (Cli.OutputValue Cli.AsXml)) (outputOf ["eval", "--json", "--xml", "--expr", "1"])
+            `andThen` assertEqual "xml then json" (positioned (Cli.OutputValue Cli.AsJson)) (outputOf ["eval", "--xml", "--json", "--expr", "1"])
+            `andThen` assertEqual "raw last" (positioned (Cli.OutputValue Cli.AsRaw)) (outputOf ["eval", "--json", "--xml", "--raw", "--expr", "1"])
+            `andThen` assertEqual "one given after the target" (positioned (Cli.OutputValue Cli.AsRaw)) (outputOf ["eval", "--json", "--expr", "1", "--raw"]),
+        runTest "--no-location and --strict leave the output the last flag gave, in either order" $
+          assertEqual "no-location first" (Right (Cli.OutputValue Cli.AsJson, XmlWithoutLocations)) (outputOf ["eval", "--no-location", "--json", "--expr", "1"])
+            `andThen` assertEqual "strict between" (Right (Cli.OutputValue Cli.AsXml, XmlWithoutLocations)) (outputOf ["eval", "--xml", "--strict", "--no-location", "--expr", "1"]),
+        runTest "--aterm is one of the output flags, the last of which stands" $
+          assertEqual "--aterm" (positioned Cli.OutputAterm) (outputOf ["eval", "--aterm", "--expr", "1"])
+            `andThen` assertEqual "--aterm then --json" (positioned (Cli.OutputValue Cli.AsJson)) (outputOf ["eval", "--aterm", "--json", "--expr", "1"])
+            `andThen` assertEqual "--json then --aterm" (positioned Cli.OutputAterm) (outputOf ["eval", "--json", "--aterm", "--expr", "1"])
+            `andThen` assertEqual "--aterm given after the target" (positioned Cli.OutputAterm) (outputOf ["eval", "--raw", "--expr", "1", "--aterm"]),
+        runTest "instantiate takes none of the output flags" $
+          assertEqual
+            "refusals"
+            [Left ("unknown instantiate flag: " <> flag) | flag <- outputFlags]
+            [void (Cli.parseArgs ["instantiate", flag, "--expr", "1"]) | flag <- outputFlags]
+      ]
+  runs <-
+    bracket_
+      ( do
+          forceRemoveIfExists root
+          createDirectoryIfMissing True root
+          BS.writeFile (at "latin1.bin") (BS.pack [0x61, 0xFC, 0x62])
+          BS.writeFile (at "located.nix") "{ a = 1;\n  f = x: x;\n}\n"
+      )
+      (forceRemoveIfExists root)
+      $ do
+        -- Built, if it is not, with the ambient environment cabal needs,
+        -- then run by its path, so stdout reaches the test as bytes.
+        _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
+        (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+        let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+            evalWith flags target = runWithBytes exe isolatedEnv (["eval", "--store", at "store"] ++ flags ++ target) ""
+            evalExpr flags expr = evalWith flags ["--expr", T.unpack expr]
+            -- A call, which is a thunk until something forces it.
+            call = "builtins.add 1 1"
+            wrote expected (code, out, _) = assertEqual "status and stdout" (ExitSuccess, expected) (code, out)
+            refusedWith message (code, out, err) =
+              assertEqual "status and stdout" (ExitFailure 1, "") (code, out)
+                `andThen` (if message `BS.isInfixOf` err then Pass else Fail ("stderr " <> bytesText err <> " lacks " <> bytesText message))
+            attrDocument inner = "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"a\">\n      " <> inner <> "\n    </attr>\n  </attrs>\n</expr>\n"
+        -- A file is read by the path it canonicalizes to, which a
+        -- temporary directory behind a symbolic link spells differently.
+        fileText <- TE.encodeUtf8 . T.pack <$> canonicalizePath (at "located.nix")
+        jsonLiteral <- evalExpr ["--json"] "{ a = 1; b = \"x\"; }"
+        jsonThunk <- evalExpr ["--json"] ("{ a = " <> call <> "; }")
+        jsonStrict <- evalExpr ["--json", "--strict"] ("{ a = " <> call <> "; b = [ true null ]; }")
+        jsonFunction <- evalExpr ["--json"] "x: x"
+        jsonThenXml <- evalExpr ["--json", "--xml", "--no-location"] "{ a = 1; }"
+        xmlThenJson <- evalExpr ["--xml", "--json"] "{ a = 1; }"
+        xmlBare <- evalExpr ["--xml", "--no-location"] "{ a = 1; }"
+        xmlLazy <- evalExpr ["--xml", "--no-location"] ("{ a = " <> call <> "; }")
+        xmlStrict <- evalExpr ["--xml", "--no-location", "--strict"] ("{ a = " <> call <> "; }")
+        xmlPlaced <- evalExpr ["--xml"] "{ a = 1; }"
+        xmlFailing <- evalExpr ["--xml", "--no-location", "--strict"] "{ a = 1; b = throw \"x\"; }"
+        xmlFile <- evalWith ["--xml", "--strict"] [at "located.nix"]
+        rawString <- evalExpr ["--raw"] "\"hi\""
+        rawBytes <- evalExpr ["--raw"] ("builtins.readFile " <> nixQuotedPath (at "latin1.bin"))
+        rawOutPath <- evalExpr ["--raw", "--strict"] "{ outPath = \"/o\"; }"
+        rawInteger <- evalExpr ["--raw"] "1"
+        sequence
+          [ runTest "--json writes the value's JSON and a newline" $ wrote "{\"a\":1,\"b\":\"x\"}\n" jsonLiteral,
+            runTest "--json refuses a value nothing forced, with status 1 and nothing on stdout, and --strict writes it" $
+              refusedWith "cannot convert a thunk to JSON" jsonThunk
+                `andThen` wrote "{\"a\":2,\"b\":[true,null]}\n" jsonStrict,
+            runTest "--json refuses a function" $ refusedWith "cannot convert a function to JSON" jsonFunction,
+            runTest "the last output flag gives the output, and --no-location changes nothing else" $
+              wrote (attrDocument "<int value=\"1\" />") jsonThenXml
+                `andThen` wrote "{\"a\":1}\n" xmlThenJson,
+            runTest "--xml --no-location writes the document with no position" $ wrote (attrDocument "<int value=\"1\" />") xmlBare,
+            runTest "--xml writes what nothing forced as unevaluated, and --strict forces it" $
+              wrote (attrDocument "<unevaluated />") xmlLazy
+                `andThen` wrote (attrDocument "<int value=\"2\" />") xmlStrict,
+            runTest "--xml --strict writes the document up to a part that fails, its open elements closed, and exits with status 1" $
+              let (code, out, err) = xmlFailing
+               in assertEqual
+                    "status and stdout"
+                    (ExitFailure 1, "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"a\">\n      <int value=\"1\" />\n    </attr>\n    <attr name=\"b\">\n    </attr>\n  </attrs>\n</expr>\n")
+                    (code, out)
+                    `andThen` (if "error: x" `BS.isInfixOf` err then Pass else Fail ("stderr " <> bytesText err <> " lacks the failure")),
+            runTest "--xml gives an attribute written in an expression its line and column, and no path" $
+              wrote "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr column=\"3\" line=\"1\" name=\"a\">\n      <int value=\"1\" />\n    </attr>\n  </attrs>\n</expr>\n" xmlPlaced,
+            runTest "--xml gives an attribute and a function written in a file the file's path, line and column" $
+              let (code, out, _) = xmlFile
+                  placed element = BS.isInfixOf (element <> " path=\"" <> fileText <> "\">") out
+               in assertEqual "status" ExitSuccess code
+                    `andThen` assertEqual "attribute" True (placed "<attr column=\"3\" line=\"1\" name=\"a\"")
+                    `andThen` assertEqual "function" True (placed "<function column=\"7\" line=\"2\""),
+            runTest "--raw writes a string with no newline, and the bytes of one that is not UTF-8" $
+              wrote "hi" rawString
+                `andThen` wrote (BS.pack [0x61, 0xFC, 0x62]) rawBytes
+                `andThen` wrote "/o" rawOutPath,
+            runTest "--raw refuses a value no string interpolation takes, naming what it was generating" $
+              refusedWith "while generating the nix-instantiate output" rawInteger
+                `andThen` refusedWith "cannot coerce an integer to a string: 1" rawInteger
+          ]
+  -- A path literal is a POSIX spelling, which a Windows file's is not.
+  pathRuns <-
+    if SI.os == "mingw32"
+      then [True] <$ putStrLn "  SKIP  --raw writes a path as interpolation writes it: a Windows path is no path literal"
+      else bracket_
+        (forceRemoveIfExists root >> createDirectoryIfMissing True root >> BS.writeFile (at "located.nix") "{ a = 1; }\n")
+        (forceRemoveIfExists root)
+        $ do
+          (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+          let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+              rawOf expr = runWithBytes exe isolatedEnv ["eval", "--store", at "store", "--raw", "--expr", T.unpack expr] ""
+              file = "/. + " <> nixQuotedPath (at "located.nix")
+          (_, written, _) <- rawOf file
+          (_, interpolated, _) <- rawOf ("\"${" <> file <> "}\"")
+          sequence
+            [ runTest "--raw writes a path as interpolation writes it, with no newline" $
+                assertEqual "as interpolation" interpolated written
+                  `andThen` assertEqual "a store path of the file" True ("-located.nix" `BS.isSuffixOf` written)
+            ]
+  pure (parses <> runs <> pathRuns)
 
 -- | The line of a failed build's report that says its builder exited with
 -- status 1, in the words of the platform the tests run on, before the

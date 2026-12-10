@@ -1,6 +1,7 @@
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE RankNTypes #-}
 
 -- | Shared types for the Nix evaluator, in a module of their own so that
 -- "Nix.Eval.Operator", "Nix.Eval.StringInterp", and "Nix.Builtins" can
@@ -12,6 +13,7 @@ module Nix.Eval.Types
     BuiltinArg (..),
     Thunk (..),
     readThunkValue,
+    readThunkValueOrKind,
     readComputed,
     thunkUnderEvaluation,
 
@@ -41,6 +43,7 @@ module Nix.Eval.Types
     attrSetSize,
     attrSetElems,
     attrSetToAscList,
+    attrSetToAscEntries,
     attrSetMapWithKey,
     attrSetRemoveKeys,
     FlatCAttrSet,
@@ -163,11 +166,11 @@ import Nix.Derivation (Derivation)
 import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinAtIndex, builtinIndex, builtinName)
 import Nix.Eval.CAttrSet (CAttrSet, CAttrSetStep (..), FlatCAttrSet, cattrsetEmpty, cattrsetFind, cattrsetFreeze, cattrsetFromNames, cattrsetIndex, cattrsetInsert, cattrsetLookup, cattrsetMember, cattrsetNew, cattrsetRemoveKeys, cattrsetSetValue, cattrsetSize, cattrsetWalk, cattrsetWalkNext, flatCAttrSet)
-import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcCountedPayload, cbcOpcode, cbcShortArg, cbcString, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpResolvedVar, pattern OpVar)
+import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcCountedPayload, cbcFlags, cbcOpcode, cbcShortArg, cbcString, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpResolvedVar, pattern OpVar)
 import Nix.Eval.CCtxStr (CCtxStrPtr, cctxstrCtxCount, cctxstrElemHash, cctxstrElemName, cctxstrElemOutput, cctxstrElemTag, cctxstrNew, cctxstrSetAllOutputs, cctxstrSetDrvOutput, cctxstrSetPlain, cctxstrText, pattern SceAllOutputs, pattern SceDrvOutput, pattern ScePlain)
 import Nix.Eval.CData (CData, MonadCData (..), cdataIO, runCDataPure)
 import Nix.Eval.CEnv (NnEnv, cenvEmpty, cenvLookupResolved, cenvNameTable, cenvNew, cenvNewScoped, cenvParent, cenvPushWith, cenvResolveWith, cenvSlotCount, cenvSlots, cenvWithCount, cenvWithOwner, cenvWithScopes)
-import Nix.Eval.CLambda (clambdaAllowExtra, clambdaBody, clambdaEntryDefault, clambdaEntryHasDefault, clambdaEntryName, clambdaEnv, clambdaFormalCount, clambdaFormalsType, clambdaLambdaNameSym, clambdaNameSym, clambdaNew, clambdaSetEntry, pattern FormalsName, pattern FormalsNamedSet, pattern FormalsSet)
+import Nix.Eval.CLambda (LambdaCode (..), clambdaAllowExtra, clambdaCode, clambdaEntryDefault, clambdaEntryHasDefault, clambdaEntryName, clambdaEnv, clambdaFormalCount, clambdaFormalsType, clambdaLambdaNameSym, clambdaNameSym, clambdaNew, clambdaSetEntry, pattern FormalsName, pattern FormalsNamedSet, pattern FormalsSet)
 import Nix.Eval.CList (CList (..), clistFromThunks, clistLen, clistThunks, emptyCList)
 import Nix.Eval.CPrimop (CPrimopAppPtr, cprimopAppArg, cprimopAppForced, cprimopAppNew, cprimopAppPrimop, cprimopAppTaken)
 import Nix.Eval.CStatus (cInvariantViolated)
@@ -175,7 +178,7 @@ import Nix.Eval.CStr (CStrPtr, cstrBytes, cstrFromText, cstrNew, cstrText)
 import Nix.Eval.CThunk (CThunkPtr, cthunkApplyCell, cthunkBool, cthunkEmptyList, cthunkGetBcIdx, cthunkGetBool, cthunkGetFloat, cthunkGetInt, cthunkGetPrimop, cthunkNewApply1, cthunkNewApply2, cthunkNewBc, cthunkNewComputedAttrs, cthunkNewComputedCtxStr, cthunkNewComputedFloat, cthunkNewComputedInt, cthunkNewComputedLambda, cthunkNewComputedList, cthunkNewComputedPath, cthunkNewComputedPrimop, cthunkNewComputedPrimopApp, cthunkNewComputedStr, cthunkNull, cthunkPayload, cthunkPendingForm, cthunkState, cthunkValueTag, noCode)
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
-import Nix.Eval.Compile (BcCaptureInfo (..), BcCapturedSlots (..), compileExpr, compileFormalsToEval, compileParsed, foldBcCapturedSlots, formalDefaultFromWords, formalDefaultWords)
+import Nix.Eval.Compile (BcCaptureInfo (..), BcCapturedSlots (..), compileExpr, compileParsed, decodeBcFormals, foldBcCapturedSlots, formalDefaultFromWords, formalDefaultWords)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), lambdaNameFromSymbol, lambdaNameSymbol)
 import Nix.Eval.Policy (EvalPolicy (..), unrestrictedPolicy)
 import Nix.Eval.RealiseContext (ContextRefusal, PendingOrigin)
@@ -308,6 +311,26 @@ readThunkValue (Thunk ptr) = do
     then Just <$> readComputed ptr
     else pure Nothing
 
+-- | 'readThunkValue' for a caller that must say what a cell without a value
+-- is: the value a COMPUTED cell holds, and otherwise the words upstream's
+-- @showType@ gives a value in the same state: "a black hole" for a cell
+-- whose force is running, "a function application" for a pending
+-- application, and "a thunk" for any other pending code.  A cell whose
+-- force failed holds its pending work again, as nova-nix restores it, so
+-- it is named by that work; upstream from 2.34.0 marks such a value failed
+-- and names it "an error", a state nova-nix's cells do not record.
+readThunkValueOrKind :: (MonadCData m) => Thunk -> m (Either Text NixValue)
+readThunkValueOrKind (Thunk ptr) =
+  cthunkState ptr >>= \case
+    ThunkComputed -> Right <$> readComputed ptr
+    ThunkBlackhole -> pure (Left "a black hole")
+    _ {- PENDING -} -> Left . pendingKind <$> readPending ptr
+  where
+    pendingKind = \case
+      PendingCode {} -> "a thunk"
+      PendingApply {} -> "a function application"
+      PendingApply2 {} -> "a function application"
+
 -- | The value a COMPUTED cell holds, by its value tag: a scalar or a
 -- builtin's index read in place, any other value from the C object the
 -- cell points to.  Every value lives in C, so a tag outside the
@@ -381,8 +404,10 @@ data NixValue
     VList !CList
   | -- | Attribute set: unified lazy/eager representation.
     VAttrs !AttrSet
-  | -- | Lambda closure: captures environment, formals, body bytecode index.
-    VLambda !Env !EvalFormals !Word32
+  | -- | Lambda closure: captures environment, formals, and the code of
+    -- the function, the 'Nix.Eval.CBytecode.OpLambda' that made it, which
+    -- holds the body and the position the function is written at.
+    VLambda !Env !EvalFormals !LambdaCode
   | -- | Built-in function, with the arguments a partial application has
     -- taken so far, first to last.
     VBuiltin !Builtin ![BuiltinArg]
@@ -584,6 +609,11 @@ attrSetElems attrs = Map.elems <$> attrSetToMap attrs
 -- | Sorted key-value pairs (materialized).
 attrSetToAscList :: (MonadCData m) => AttrSet -> m [(Text, Thunk)]
 attrSetToAscList attrs = Map.toAscList <$> attrSetToMap attrs
+
+-- | Sorted names with the entries they are bound to, positions included
+-- (materialized).
+attrSetToAscEntries :: (MonadCData m) => AttrSet -> m [(Text, AttrEntry)]
+attrSetToAscEntries = fmap Map.toAscList . attrSetFoldM (\acc name entry -> pure (Map.insert (symbolText name) entry acc)) Map.empty
 
 -- | A set at a site binding each name of a set to what an action makes
 -- of the name and its value, as upstream's @mapAttrs@ builds its result
@@ -856,7 +886,8 @@ mkThunk env thunkExpr = compile thunkExpr >>= mkThunkBc env
 -- | Like 'mkThunk' but makes no pending thunk for trivial expressions.
 -- Resolved variables reuse the existing thunk from the env (no wrapper).
 -- Literals use inline C scalars.
--- Lambdas compile formals+body to bytecode and produce VLambda directly.
+-- Lambdas compile whole to bytecode and produce VLambda directly, with the
+-- formals the code holds.
 -- Everything else falls back to 'mkThunk'.
 cheapThunk :: (MonadCData m) => Env -> Expr -> m Thunk
 cheapThunk env (EResolvedVar level idx) = envLookupResolved (fromIntegral level) (fromIntegral idx) env
@@ -864,11 +895,16 @@ cheapThunk _ (ELit (NixInt n)) = Thunk <$> cthunkNewComputedInt n
 cheapThunk _ (ELit (NixFloat n)) = Thunk <$> cthunkNewComputedFloat n
 cheapThunk _ (ELit (NixBool b)) = pure (Thunk (cthunkBool b))
 cheapThunk _ (ELit NixNull) = pure (Thunk cthunkNull)
-cheapThunk env (ELambda formals body captureInfo) = do
+cheapThunk env lambda@(ELambda _ _ _ captureInfo) = do
   closureEnv <- buildCaptureEnv EnvClosure env captureInfo
-  bodyBcIdx <- compile body
-  evalFormals <- cdataIO (compileFormalsToEval formals)
-  evaluated (VLambda closureEnv evalFormals bodyBcIdx)
+  code <- compile lambda
+  flags <- cbcFlags code
+  formalsOff <- cbcArg1 code
+  decodeBcFormals (cdataIO . unknownDefaultKind) flags formalsOff >>= \case
+    Just formals -> evaluated (VLambda closureEnv formals (LambdaCode code))
+    Nothing -> cdataIO (cInvariantViolated "cheapThunk" ("compiling a lambda wrote formals type " ++ show flags))
+  where
+    unknownDefaultKind kind = cInvariantViolated "cheapThunk" ("compiling a lambda wrote default kind " ++ show kind)
 cheapThunk env expr = mkThunk env expr
 
 -- | The env, at a site, that a closure made in an env runs in, by its
@@ -1113,7 +1149,7 @@ evaluated val =
         StrCell str -> cthunkNewComputedStr str
         CtxStrCell csptr -> cthunkNewComputedCtxStr (castPtr csptr)
     VList (CList clistPtr) -> cthunkNewComputedList (castPtr clistPtr)
-    VLambda (Env envPtr) formals bodyBcIdx -> marshalLambda envPtr formals bodyBcIdx >>= cthunkNewComputedLambda
+    VLambda (Env envPtr) formals code -> marshalLambda envPtr formals code >>= cthunkNewComputedLambda
     VBuiltin builtin args ->
       primopCell builtin args >>= \case
         PrimopCell primop -> cthunkNewComputedPrimop primop
@@ -1166,40 +1202,40 @@ pathCell :: (MonadCData m) => Text -> HeldBytes -> m CStrPtr
 pathCell _ (HeldStr str) = pure str
 pathCell path _ = cstrFromText path
 
--- | Marshal Env + EvalFormals + body bc_idx to a C nn_lambda_t, which
--- holds each name as the symbol the formals hold.
-marshalLambda :: (MonadCData m) => Ptr NnEnv -> EvalFormals -> Word32 -> m (Ptr ())
-marshalLambda envPtr formals bodyBcIdx = case formals of
+-- | Marshal Env + EvalFormals + the function's code to a C nn_lambda_t,
+-- which holds each name as the symbol the formals hold.
+marshalLambda :: (MonadCData m) => Ptr NnEnv -> EvalFormals -> LambdaCode -> m (Ptr ())
+marshalLambda envPtr formals code = case formals of
   EFName (Symbol nameSym) -> do
-    lam <- clambdaNew envPtr bodyBcIdx FormalsName nameSym invalidSymbolId 0 0
+    lam <- clambdaNew envPtr code FormalsName nameSym invalidSymbolId 0 0
     pure (castPtr lam)
   EFSet lambdaName entries allowExtra -> do
     let count = fromIntegral (length entries) :: Word32
         extraFlag = if allowExtra then 1 else 0 :: Word8
-    lam <- clambdaNew envPtr bodyBcIdx FormalsSet invalidSymbolId (lambdaNameSymbol lambdaName) extraFlag count
+    lam <- clambdaNew envPtr code FormalsSet invalidSymbolId (lambdaNameSymbol lambdaName) extraFlag count
     fillEntries lam 0 entries
     pure (castPtr lam)
   EFNamedSet lambdaName (Symbol nameSym) entries allowExtra -> do
     let count = fromIntegral (length entries) :: Word32
         extraFlag = if allowExtra then 1 else 0 :: Word8
-    lam <- clambdaNew envPtr bodyBcIdx FormalsNamedSet nameSym (lambdaNameSymbol lambdaName) extraFlag count
+    lam <- clambdaNew envPtr code FormalsNamedSet nameSym (lambdaNameSymbol lambdaName) extraFlag count
     fillEntries lam 0 entries
     pure (castPtr lam)
   where
     fillEntries _ _ [] = pure ()
     fillEntries lam !idx (EvalFormal (Symbol nameSym) def : rest) = do
-      let (kind, code) = formalDefaultWords def
-      clambdaSetEntry lam idx nameSym kind code
+      let (kind, defaultCode) = formalDefaultWords def
+      clambdaSetEntry lam idx nameSym kind defaultCode
       fillEntries lam (idx + 1) rest
 
 -- | Read a C nn_lambda_t back into VLambda.
 -- Reconstructs Env (newtype wrap), EvalFormals (each name the symbol the
--- closure holds), body bc_idx.
+-- closure holds), the function's code.
 unmarshalLambdaValue :: (MonadCData m) => Ptr () -> m NixValue
 unmarshalLambdaValue rawPtr = do
   let lamPtr = castPtr rawPtr
   envPtr <- clambdaEnv lamPtr
-  bodyIdx <- clambdaBody lamPtr
+  code <- clambdaCode lamPtr
   formalsType <- clambdaFormalsType lamPtr
   formals <- case formalsType of
     FormalsName -> EFName . Symbol <$> clambdaNameSym lamPtr
@@ -1217,7 +1253,7 @@ unmarshalLambdaValue rawPtr = do
       entries <- readLambdaEntries lamPtr count
       pure (EFNamedSet (lambdaNameFromSymbol lambdaSym) (Symbol nameSym) entries (extra /= 0))
     other -> cdataIO (cInvariantViolated "nn_lambda_formals_type" ("no lambda has formals type " ++ show other))
-  pure (VLambda (Env envPtr) formals bodyIdx)
+  pure (VLambda (Env envPtr) formals code)
   where
     -- Zero-formal set patterns ({}:, { ... }:) store count 0 and a NULL
     -- entries array; count - 1 would underflow Word32.
@@ -1342,7 +1378,8 @@ fillSlots (Env envPtr) thunks = do
 -- there uses.  It names a primop and the string context the type alone
 -- does not show.  Upstream's other cases (a thunk, a black hole, a
 -- function application, an external value) have no 'NixValue': a value
--- here is always forced, and there are no plugins.
+-- here is always forced, and there are no plugins.  A cell that holds no
+-- value is named by 'readThunkValueOrKind'.
 typeName :: NixValue -> Text
 typeName val = case val of
   VInt _ -> "an integer"
@@ -1454,9 +1491,11 @@ class (MonadCData m) => MonadEval m where
   -- escaping it (a throw, an eval error or an abort) runs the handler in
   -- the action's place, given the action that raises that failure again
   -- as it was, as a C++ @catch (Error &)@ holds the error it may rethrow.
+  -- That action never returns, so its result has any type the handler
+  -- needs, @m 'Data.Void.Void'@ for one that keeps it to raise later.
   -- For a builtin whose upstream primop catches an error to look at what
   -- failed before it rethrows, or to go on without it.
-  handleEvalFailure :: (m a -> m a) -> m a -> m a
+  handleEvalFailure :: ((forall b. m b) -> m a) -> m a -> m a
 
   -- | @addThrownTrace line action@ runs the action; a failure of the kind
   -- 'catchEvalError' recovers from gains the line outside the lines it
@@ -1800,7 +1839,7 @@ addErrorTrace line = addEvaluatedTrace (const line) (pure line)
 -- | Whether the action fails, its failure dropped, as a C++
 -- @catch (Error &)@ that does not rethrow drops one.
 evalFails :: (MonadEval m) => m a -> m Bool
-evalFails action = handleEvalFailure (const (pure True)) (False <$ action)
+evalFails action = handleEvalFailure (\_ -> pure True) (False <$ action)
 
 -- | Error raised during pure evaluation.  'PThrow' (@builtins.throw@, a
 -- failed @assert@) is the only kind @tryEval@ catches; 'PError' (type

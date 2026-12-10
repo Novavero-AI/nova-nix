@@ -10,6 +10,8 @@
 module Nix.Cli.Args
   ( CliOpts (..),
     Command (..),
+    OutputKind (..),
+    ValueOutput (..),
     storeFlagOf,
     Target (..),
     fileTarget,
@@ -45,6 +47,7 @@ import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.StoreChoice (StoreFlag (..))
 import Nix.Develop.Shell (EnvironmentBase (..))
+import Nix.Eval.Print (XmlLocations (..))
 import Nix.Profile.Generation (Changes (..))
 
 -- | Parsed CLI options.
@@ -60,7 +63,12 @@ data CliOpts = CliOpts
     -- @MixEvalArgs@ constructor, common-eval-args.cc).
     optAutoArgs :: !(Map String AutoArg),
     optStrict :: !Bool,
-    optAterm :: !Bool,
+    -- | What @eval@ prints the value as: the last of @--aterm@, @--raw@,
+    -- @--xml@ and @--json@ given.
+    optOutput :: !OutputKind,
+    -- | Whether @--xml@ writes the source position of an attribute and
+    -- of a function: on, unless @--no-location@ is given.
+    optLocations :: !XmlLocations,
     -- | The store the command uses, as @--store@ spells it: @auto@,
     -- @daemon@, @unix:\/\/PATH@, @local@ or a store directory.  It
     -- overrides the @store@ setting and @NIX_REMOTE@, and is read as the
@@ -105,6 +113,28 @@ data CliOpts = CliOpts
     optExtraExperimentalFeatures :: ![String],
     optCommand :: !Command
   }
+  deriving (Eq, Show)
+
+-- | What @eval@ prints: the last of @--aterm@, @--raw@, @--xml@ and
+-- @--json@ given, or the value.
+data OutputKind
+  = -- | The value, as the 'ValueOutput' says.
+    OutputValue !ValueOutput
+  | -- | @--aterm@: the @.drv@ ATerm of the derivation the value is, in
+    -- place of the value.
+    OutputAterm
+  deriving (Eq, Show)
+
+-- | What @eval@ prints a value as.
+data ValueOutput
+  = -- | The value as @nix-instantiate --eval@ prints it.
+    AsPrinted
+  | -- | @--raw@: the value as a string, with no newline after it.
+    AsRaw
+  | -- | @--xml@: the value as an XML document.
+    AsXml
+  | -- | @--json@: the value as JSON.
+    AsJson
   deriving (Eq, Show)
 
 -- | The command an invocation runs.
@@ -581,7 +611,7 @@ emptyPushArgs = PushArgs Nothing Nothing Nothing Nothing False []
 -- silent drop: an unknown or misspelled flag fails the parse, so nothing
 -- after it (a requested @--substituter@, say) is quietly discarded.
 parseArgs :: [String] -> Either String CliOpts
-parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing [] CmdUsage)
+parseArgs = go (CliOpts [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -594,7 +624,13 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     go opts ("--strict" : rest) =
       go (opts {optStrict = True}) rest
     go opts ("--aterm" : rest) =
-      go (opts {optAterm = True}) rest
+      go (opts {optOutput = OutputAterm}) rest
+    -- The output flags are eval's: read here only once the line has named
+    -- it, so that one can follow the target, as --strict can.
+    go opts (flag : rest)
+      | CmdEval _ <- optCommand opts,
+        Just setOutput <- outputFlag flag =
+          go (setOutput opts) rest
     go opts ("--store" : dir : rest) =
       go (opts {optStore = Just dir}) rest
     go opts ("--substituter" : url : rest) =
@@ -640,7 +676,9 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     goEval opts [] = Right opts
     goEval opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goEval opts ("--strict" : rest) = goEval (opts {optStrict = True}) rest
-    goEval opts ("--aterm" : rest) = goEval (opts {optAterm = True}) rest
+    goEval opts ("--aterm" : rest) = goEval (opts {optOutput = OutputAterm}) rest
+    goEval opts (flag : rest)
+      | Just setOutput <- outputFlag flag = goEval (setOutput opts) rest
     goEval opts ("--nix-path" : val : rest) =
       goEval (opts {optNixPaths = optNixPaths opts ++ [val]}) rest
     goEval opts (flag : features : rest)
@@ -998,6 +1036,14 @@ parseArgs = go (CliOpts [] Map.empty False False Nothing Nothing Nothing [] Fals
     answered "--help" = Just CmdHelp
     answered "--version" = Just CmdVersion
     answered _ = Nothing
+    -- What each of eval's other output flags sets.  --raw, --xml and --json
+    -- assign the one output kind --aterm does, so the last given stands,
+    -- and --no-location is read whatever the kind is, as upstream reads it.
+    outputFlag "--raw" = Just (\opts -> opts {optOutput = OutputValue AsRaw})
+    outputFlag "--xml" = Just (\opts -> opts {optOutput = OutputValue AsXml})
+    outputFlag "--json" = Just (\opts -> opts {optOutput = OutputValue AsJson})
+    outputFlag "--no-location" = Just (\opts -> opts {optLocations = XmlWithoutLocations})
+    outputFlag _ = Nothing
     -- Upstream's three flags for the @sandbox@ setting
     -- (@BaseSetting<SandboxMode>::convertToArg@ in globals.cc).  Each is
     -- registered under the setting's older names too, and a later

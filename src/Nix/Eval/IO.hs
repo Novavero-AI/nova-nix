@@ -1546,8 +1546,8 @@ storeComputed ptr val = do
         StrCell str -> cthunkSetComputedStr ptr str
         CtxStrCell csptr -> cthunkSetComputedCtxStr ptr (castPtr csptr)
     VList (CList clistPtr) -> cthunkSetComputedList ptr (castPtr clistPtr)
-    VLambda (Env envPtr) formals bodyBcIdx -> do
-      lamPtr <- marshalLambda envPtr formals bodyBcIdx
+    VLambda (Env envPtr) formals code -> do
+      lamPtr <- marshalLambda envPtr formals code
       cthunkSetComputedLambda ptr lamPtr
     VBuiltin builtin args ->
       primopCell builtin args >>= \case

@@ -233,7 +233,7 @@ import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
-import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), addErrorTrace, attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
+import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), addErrorTrace, attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
 import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
@@ -819,6 +819,12 @@ testAssertionText = do
           []
           "list of size '1' is not equal to list of size '0', left hand side is '[ \171thunk\187 ]', right hand side is '[ ]'",
         -- Upstream shows this one as @\171lambda f \@ FILE:LINE:COLUMN\187@.
+        -- The function printer omits the @\@ position@ upstream writes, and
+        -- so does every message that shows a function, @eval --raw@ of one
+        -- ("cannot coerce a function to a string") among them, which upstream
+        -- shows as @\171lambda \@ \171string\187:1:1\187@.  A closure's code carries
+        -- its position ('lambdaCodePos'), so the divergence can go once
+        -- the printer reads it from there.
         failsInChild "differing: a function, shown without its name and where it is written" "let f = x: x; in assert f == 1; 1" $
           EvalFailure
             ["while evaluating the condition of the assertion '(f == 1)'"]
@@ -2130,6 +2136,23 @@ testCensus = do
         pure $
           assertEqual "cells" (map unThunk [fn, first], map unThunk [fn, first, second]) (cellsOf readOne, cellsOf readTwo)
             `andThen` assertEqual "applied" (Right (VInt 5)) (runPureEval (force two)),
+      runTestM "a cell with no value is named as upstream's showType names a value in its state, and one with a value is read" $ do
+        fn <- evaluated (VBuiltin Builtin.Add [])
+        first <- Thunk <$> cthunkNewComputedInt 2
+        second <- Thunk <$> cthunkNewComputedInt 3
+        env <- newEnv EnvClosure Nothing []
+        pendingCode <- compileExpr (ELit (NixInt 0)) >>= mkThunkBc env
+        one <- mkApplyThunk fn first
+        two <- mkApply2Thunk fn first second
+        underForce <- mkApplyThunk fn first
+        _ <- cthunkMarkBlackhole (unThunk underForce)
+        madeBlackhole <- Thunk <$> cthunkNewBlackhole
+        named <- mapM readThunkValueOrKind [pendingCode, one, two, underForce, madeBlackhole, first]
+        pure $
+          assertEqual
+            "what each is"
+            [Left "a thunk", Left "a function application", Left "a function application", Left "a black hole", Left "a black hole", Right (VInt 2)]
+            named,
       runTestM "a list and its suffix count one items array, whichever is reached first" $ do
         cells <- mapM cthunkNewComputedInt [1, 2, 3, 4]
         whole <- CList <$> thunkListToCList cells
@@ -3707,12 +3730,12 @@ testEvalWith = do
       -- AST test: formal wins over with
       runTest "parse lambda formal wins over with" $
         assertRight "formal-wins" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "x: with a; x") $ \case
-          ELambda _ (EWith _ (EResolvedVar 0 0)) _ -> Pass
+          ELambda _ _ (EWith _ (EResolvedVar 0 0)) _ -> Pass
           other -> Fail ("expected formal to win, got: " <> T.pack (show other)),
       -- Trimming test: lambda inside with gets CapturesWithScopes
       runTest "with lambda trimmed with CapturesWithScopes" $
         assertRight "with-trim" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "with a; x: b + x") $ \case
-          EWith _ (ELambda _ _ (CapturesWithScopes _)) -> Pass
+          EWith _ (ELambda _ _ _ (CapturesWithScopes _)) -> Pass
           other -> Fail ("expected CapturesWithScopes, got: " <> T.pack (show other))
     ]
 
@@ -11739,7 +11762,7 @@ testSharedVariableCellsIO = do
                   Formal "zshareS" (Just (EResolvedVar 0 0))
                 ]
                 False
-        idx <- compileExpr (ELambda formals (ELit NixNull) NoCaptureInfo)
+        idx <- compileExpr (ELambda (testPos 1 1) formals (ELit NixNull) NoCaptureInfo)
         flags <- cbcFlags idx
         decoded <- cbcArg1 idx >>= decodeFormals flags
         defaults <- case decoded of

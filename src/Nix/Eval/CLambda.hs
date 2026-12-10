@@ -3,9 +3,9 @@
 -- | C-backed lambda closure structs via FFI.
 --
 -- Wraps @cbits/nn_lambda.c@ - a malloc'd struct holding the closure
--- environment (nn_env_t*), body bytecode index, and formal parameter
--- specification.  A thunk holds one under tag 9, so a closure takes
--- nothing on GHC's heap.
+-- environment (nn_env_t*), the code that made it, a t'LambdaCode', and
+-- formal parameter specification.  A thunk holds one under tag 9, so a
+-- closure takes nothing on GHC's heap.
 --
 -- Lambda structs are tracked and freed in bulk at arena teardown, or one
 -- by one by the region collector ("Nix.Eval.CRegion") once nothing
@@ -14,6 +14,7 @@ module Nix.Eval.CLambda
   ( -- * Opaque handle
     NnLambda,
     CLambdaPtr,
+    LambdaCode (..),
 
     -- * Lifecycle
     clambdaNew,
@@ -21,7 +22,7 @@ module Nix.Eval.CLambda
 
     -- * Accessors
     clambdaEnv,
-    clambdaBody,
+    clambdaCode,
     clambdaFormalsType,
     clambdaNameSym,
     clambdaLambdaNameSym,
@@ -56,6 +57,13 @@ data NnLambda
 -- | Pointer to a C-allocated lambda closure.
 type CLambdaPtr = Ptr NnLambda
 
+-- | The bytecode index of the 'Nix.Eval.CBytecode.OpLambda' instruction
+-- that made a closure.  The closure holds the index without reading the
+-- instruction, whose body and position "Nix.Eval.Compile" reads
+-- ('Nix.Eval.Compile.lambdaCodeBody', 'Nix.Eval.Compile.lambdaCodePos').
+newtype LambdaCode = LambdaCode Word32
+  deriving (Eq, Show)
+
 -- ---------------------------------------------------------------------------
 -- FFI imports (all unsafe - no callbacks, fast data access)
 -- ---------------------------------------------------------------------------
@@ -69,8 +77,8 @@ foreign import ccall unsafe "nn_lambda_set_entry"
 foreign import ccall unsafe "nn_lambda_env"
   c_nn_lambda_env :: CLambdaPtr -> IO (Ptr NnEnv)
 
-foreign import ccall unsafe "nn_lambda_body"
-  c_nn_lambda_body :: CLambdaPtr -> IO Word32
+foreign import ccall unsafe "nn_lambda_code"
+  c_nn_lambda_code :: CLambdaPtr -> IO Word32
 
 foreign import ccall unsafe "nn_lambda_formals_type"
   c_nn_lambda_formals_type :: CLambdaPtr -> IO Word8
@@ -114,15 +122,15 @@ foreign import ccall unsafe "nn_lambda_shape_formal_count"
 -- ---------------------------------------------------------------------------
 
 -- | Allocate a new lambda closure with space for @formalCount@ entries:
--- its env, body, formals type, binding name symbol, the function's own
--- name symbol ('Nix.Eval.EvalFormals.lambdaNameSymbol'), ellipsis flag
--- and formal count.  Fill entries via 'clambdaSetEntry' after
--- construction.  The NULL @nn_lambda_new@ answers when it refuses
--- (@cbits/nn_lambda.h@ says when) is raised as
--- 'Nix.Eval.CStatus.CStatusError'.
-clambdaNew :: (MonadCData m) => Ptr NnEnv -> Word32 -> Word8 -> Word32 -> Word32 -> Word8 -> Word32 -> m CLambdaPtr
-clambdaNew env body formalsType nameSym lambdaNameSym allowExtra formalCount =
-  cdataIO (checkedCPtr "nn_lambda_new" =<< c_nn_lambda_new env body formalsType nameSym lambdaNameSym allowExtra formalCount)
+-- its env, the code that made it, formals type, binding name symbol, the
+-- function's own name symbol ('Nix.Eval.EvalFormals.lambdaNameSymbol'),
+-- ellipsis flag and formal count.  Fill entries via 'clambdaSetEntry'
+-- after construction.
+-- The NULL @nn_lambda_new@ answers when it refuses (@cbits/nn_lambda.h@
+-- says when) is raised as 'Nix.Eval.CStatus.CStatusError'.
+clambdaNew :: (MonadCData m) => Ptr NnEnv -> LambdaCode -> Word8 -> Word32 -> Word32 -> Word8 -> Word32 -> m CLambdaPtr
+clambdaNew env (LambdaCode code) formalsType nameSym lambdaNameSym allowExtra formalCount =
+  cdataIO (checkedCPtr "nn_lambda_new" =<< c_nn_lambda_new env code formalsType nameSym lambdaNameSym allowExtra formalCount)
 
 -- | Set a formal entry at the given index: its name's symbol, then its
 -- default's kind ('Nix.Eval.CBytecode.formalNoDefault' and its siblings)
@@ -138,9 +146,9 @@ clambdaSetEntry lam idx nameSym defaultKind defaultIdx = cdataIO (c_nn_lambda_se
 clambdaEnv :: (MonadCData m) => CLambdaPtr -> m (Ptr NnEnv)
 clambdaEnv = cdataIO . c_nn_lambda_env
 
--- | Read the body bytecode index.
-clambdaBody :: (MonadCData m) => CLambdaPtr -> m Word32
-clambdaBody = cdataIO . c_nn_lambda_body
+-- | Read the code that made the closure, the one 'clambdaNew' was given.
+clambdaCode :: (MonadCData m) => CLambdaPtr -> m LambdaCode
+clambdaCode = fmap LambdaCode . cdataIO . c_nn_lambda_code
 
 -- | Read the formals type: 'FormalsName', 'FormalsSet' or
 -- 'FormalsNamedSet'.

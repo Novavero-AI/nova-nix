@@ -1,9 +1,9 @@
 /*
  * nn_lambda.c - Lambda closure structs for nova-nix.
  *
- * Each nn_lambda_t is a malloc'd struct holding the closure env,
- * body bytecode index, and formals specification, tracked
- * (nn_tracker.h) for bulk cleanup at evaluation end.
+ * Each nn_lambda_t is a malloc'd struct holding the closure env, the
+ * bytecode index of the code that made it, and formals specification,
+ * tracked (nn_tracker.h) for bulk cleanup at evaluation end.
  */
 
 #include "nn_lambda.h"
@@ -77,7 +77,7 @@ nn_lambda_shape_formal_count(uint32_t shape)
 /* --- Lifecycle --- */
 
 nn_lambda_t *
-nn_lambda_new(struct nn_env *env, uint32_t body_bc_idx,
+nn_lambda_new(struct nn_env *env, uint32_t code_idx,
               uint8_t formals_type, uint32_t name_sym,
               uint32_t lambda_name_sym,
               uint8_t allow_extra, uint32_t formal_count)
@@ -95,7 +95,7 @@ nn_lambda_new(struct nn_env *env, uint32_t body_bc_idx,
     if (!lam) return NULL;
 
     lam->env             = env;
-    lam->body_bc_idx     = body_bc_idx;
+    lam->code_idx        = code_idx;
     lam->name_sym        = name_sym;
     lam->lambda_name_sym = lambda_name_sym;
     lam->shape           = nn_lambda_shape(formals_type, allow_extra, formal_count);
@@ -161,9 +161,9 @@ nn_lambda_env(const nn_lambda_t *lam)
 }
 
 uint32_t
-nn_lambda_body(const nn_lambda_t *lam)
+nn_lambda_code(const nn_lambda_t *lam)
 {
-    return lam->body_bc_idx;
+    return lam->code_idx;
 }
 
 uint8_t

@@ -109,9 +109,10 @@ parseLambdaOrIdent = do
 -- rule interns it (@expr_function@ in parser.y).
 trySimpleLambdaHeader :: Parser (Parser Expr)
 trySimpleLambdaHeader = do
+  lambdaPos <- currentPos
   name <- expectIdent
   expect TokColon
-  pure ((\body -> ELambda (FormalName name) body NoCaptureInfo) <$> parseExpr <* recordName name)
+  pure ((\body -> ELambda lambdaPos (FormalName name) body NoCaptureInfo) <$> parseExpr <* recordName name)
 
 -- | The header of @name\@{ formals }: body@; on success, returns the
 -- committed body parse ('namedSetLambda').
@@ -157,7 +158,7 @@ trySetLambdaHeader = do
   case tok of
     TokColon -> do
       _ <- advance
-      pure (setLambda formals hasEllipsis)
+      pure (setLambda lambdaPos formals hasEllipsis)
     TokAt -> do
       _ <- advance
       name <- expectIdent
@@ -165,24 +166,26 @@ trySetLambdaHeader = do
       pure (namedSetLambda lambdaPos name formals hasEllipsis)
     _ -> parseError ("expected ':' or '@' after formals, got " <> showToken tok)
 
--- | The body of @{ formals }: body@, and the lambda once its formals are
+-- | The function @{ formals }: body@ written at the position given, which
+-- is that of its first token: its body is parsed, then its formals are
 -- checked ('validateFormals').
-setLambda :: [WrittenFormal] -> Bool -> Parser Expr
-setLambda formals hasEllipsis = do
+setLambda :: SrcPos -> [WrittenFormal] -> Bool -> Parser Expr
+setLambda lambdaPos formals hasEllipsis = do
   body <- parseExpr
   validateFormals formals Nothing
-  pure (ELambda (FormalSet (map formalOf formals) hasEllipsis) body NoCaptureInfo)
+  pure (ELambda lambdaPos (FormalSet (map formalOf formals) hasEllipsis) body NoCaptureInfo)
 
--- | The body of @{ formals }\@name: body@ or @name\@{ formals }: body@,
--- whose position is the lambda's, and the lambda once its formals and its
--- name are checked ('validateFormals').  The name is noted after the
--- formals' and the body's names, which is when upstream Nix interns it.
+-- | The function @{ formals }\@name: body@ or @name\@{ formals }: body@
+-- written at the position given, which is that of its first token: its
+-- body is parsed, then its formals and its name are checked
+-- ('validateFormals').  The name is noted after the formals' and the
+-- body's names, which is when upstream Nix interns it.
 namedSetLambda :: SrcPos -> Text -> [WrittenFormal] -> Bool -> Parser Expr
 namedSetLambda lambdaPos name formals hasEllipsis = do
   body <- parseExpr
   recordName name
   validateFormals formals (Just (lambdaPos, name))
-  pure (ELambda (FormalNamedSet name (map formalOf formals) hasEllipsis) body NoCaptureInfo)
+  pure (ELambda lambdaPos (FormalNamedSet name (map formalOf formals) hasEllipsis) body NoCaptureInfo)
 
 -- | A formal and the position of its name, where it is refused when an
 -- earlier formal has the same name.

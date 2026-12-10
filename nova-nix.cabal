@@ -453,6 +453,7 @@ test-suite nova-nix-test
     Test.Derivation
     Test.DerivationShow
     Test.Eval
+    Test.EvalOutput
     Test.Exceptions
     Test.Fetch
     Test.Fetchzip
