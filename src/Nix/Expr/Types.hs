@@ -257,13 +257,14 @@ data Expr
     EHasAttr !Expr !AttrPath
   | -- | Function application: @f x@.
     EApp !Expr !Expr
-  | -- | Lambda: @formals: body@.
+  | -- | Lambda: @formals: body@, written at the position of its first
+    -- token.
     --
     -- The 'CaptureInfo' field is populated by 'Nix.Expr.ClosureTrim.trimClosures'
     -- after variable resolution.  'NoCaptureInfo' means untrimmed (eval
     -- captures the full parent env); 'Captures' lists exactly which outer
     -- slots to extract into a flat env.
-    ELambda !Formals !Expr !CaptureInfo
+    ELambda !SrcPos !Formals !Expr !CaptureInfo
   | -- | Let binding: @let bindings in body@.
     --
     -- The 'CaptureInfo' field is populated by 'Nix.Expr.ClosureTrim.trimClosures'

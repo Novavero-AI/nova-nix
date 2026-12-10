@@ -59,6 +59,8 @@ printf '\303\251' >"$fixture/e-acute.txt"
 # A file named like a bundled expression, which findFile answers from a search
 # path entry before the bundled one.
 printf '{ }\n' >"$fixture/fetchurl.nix"
+# What --xml gives a position to: attributes and functions written in a file.
+printf '{ a = 1;\n  f = x: x;\n  g = { b, c ? 2 }: b;\n  h = args@{ d }: d;\n  n = { e = 3; };\n}\n' >"$fixture/located.nix"
 
 # Outputs are compared byte for byte, markers included: this evaluator
 # prints an unforced element and a function with the markers upstream's
@@ -81,6 +83,16 @@ verdict() {
     printf '          nova-nix    (exit %s) %s\n' "$novaStatus" "$nova"
     return 1
   fi
+}
+
+# The output flags both evaluators are given (--json, --xml, --raw,
+# --no-location, --strict), for the row a withFlags call runs.  They are
+# split into words where they are used.
+evalFlags=""
+withFlags() {
+  local evalFlags=$1
+  shift
+  "$@"
 }
 
 # An expression both evaluators must print the same for, stderr included.
@@ -110,6 +122,78 @@ checkValue() {
     printf '          upstream stderr  %s\n' "$(cat "$streams/upstream")"
     printf '          nova-nix stderr  %s\n' "$(cat "$streams/nova")"
   }
+}
+
+# The bytes both evaluators write on stdout for an expression, compared
+# exactly: both must succeed.  A command substitution drops the newlines
+# that end its output, and whether a trailing newline is written is what
+# --raw is about, so the output is kept in files and compared as they are.
+checkBytes() {
+  label=$1
+  expr=$2
+  # shellcheck disable=SC2086
+  (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" >"$streams/upstream.out" 2>"$streams/upstream.err")
+  upstreamStatus=$?
+  # shellcheck disable=SC2086
+  (cd "$fixture" && "$novaBin" eval $evalFlags --nix-path "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  novaStatus=$?
+  bytesVerdict
+}
+
+# checkBytes for a file in the fixture, which gives its attributes and
+# functions a position that names it.
+checkFileBytes() {
+  label=$1
+  expr=$2
+  # shellcheck disable=SC2086
+  (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" "$expr" >"$streams/upstream.out" 2>"$streams/upstream.err")
+  upstreamStatus=$?
+  # shellcheck disable=SC2086
+  (cd "$fixture" && "$novaBin" eval $evalFlags --nix-path "nix=$repoRoot/data/nix" "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  novaStatus=$?
+  bytesVerdict
+}
+
+# checkBytes for an expression both evaluators fail on: they must exit with
+# the same status, a failure, and leave the same bytes on stdout, which is
+# the part of the output written before the failure.
+checkPartialBytes() {
+  label=$1
+  expr=$2
+  # shellcheck disable=SC2086
+  (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" >"$streams/upstream.out" 2>"$streams/upstream.err")
+  upstreamStatus=$?
+  # shellcheck disable=SC2086
+  (cd "$fixture" && "$novaBin" eval $evalFlags --nix-path "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  novaStatus=$?
+  checked=$((checked + 1))
+  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -eq "$upstreamStatus" ] && cmp -s "$streams/upstream.out" "$streams/nova.out"; then
+    printf '  ok    %s\n' "$label"
+  else
+    bytesDiff
+  fi
+}
+
+# Count a row of checkBytes and print its verdict.
+bytesVerdict() {
+  checked=$((checked + 1))
+  if [ "$upstreamStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] && cmp -s "$streams/upstream.out" "$streams/nova.out"; then
+    printf '  ok    %s\n' "$label"
+  else
+    bytesDiff
+  fi
+}
+
+# Count a differing row of bytes, showing each side's output with its
+# control characters spelled out and its end marked.
+bytesDiff() {
+  failures=$((failures + 1))
+  printf '  DIFF  %s\n' "$label"
+  printf '          expression  %s\n' "$expr"
+  printf '          upstream    (exit %s) %s<end>\n' "$upstreamStatus" "$(cat -v "$streams/upstream.out")"
+  printf '          upstream stderr  %s\n' "$(cat "$streams/upstream.err")"
+  printf '          nova-nix    (exit %s) %s<end>\n' "$novaStatus" "$(cat -v "$streams/nova.out")"
+  printf '          nova-nix stderr  %s\n' "$(cat "$streams/nova.err")"
 }
 
 # The lines of the input that end in the text given.
@@ -155,9 +239,11 @@ refusedOn() {
   expr=$3
   marker=${4-}
   checked=$((checked + 1))
-  upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
+  # shellcheck disable=SC2086
+  upstream=$(cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
   upstreamStatus=$?
-  nova=$(cd "$fixture" && "$novaBin" eval --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
+  # shellcheck disable=SC2086
+  nova=$(cd "$fixture" && "$novaBin" eval $evalFlags --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
   upstreamError=$("$pick" "$upstream")
   novaError=$("$pick" "$nova")
@@ -2222,6 +2308,78 @@ mkdir -p "$deepLeaf"
 if upstreamAtLeast 2.34.0; then
   # shellcheck disable=SC2016
   NIX_PATH="leaf=$deepLeaf" withConfig "restrict-eval = true" refused "a restricted copy 64 levels below its root" '"${./deep}"'
+fi
+echo
+
+echo "== what eval writes under --json, --xml and --raw =="
+# nix-instantiate --eval gives these outputs the same flags: the last of
+# --raw, --xml and --json given picks the output, --no-location leaves the
+# positions out of the XML, and --strict forces what the output reaches.  A
+# result is forced as far as its first constructor and no further, so a
+# value an attribute or an element holds is written only where something
+# forced it already: a literal is a value, a call is not.  What a writer
+# looks at to write a set it forces whatever the flags: the __toString of a
+# set to JSON, and the type of each to XML.  JSON forces the outPath of a
+# set too from 2.36.0, whose writer peels a set to the string it stands for;
+# before it, an outPath nothing forced is refused as a thunk, and nova-nix
+# follows the newest release.  A part nothing has evaluated is refused as
+# upstream names it: a thunk, or a function application, which is what
+# builtins.map makes of each element.  A function is a call until forced, so
+# a row that wants one written as a function is --strict.  --raw is from
+# 2.26.0.
+withFlags "--json" checkBytes "--json of the literals a set holds" '{ a = 1; b = "x\ty"; c = 1.5; d = true; e = null; f = [ ]; }'
+withFlags "--json --strict" checkBytes "--json --strict forces what it reaches" '{ a = builtins.add 1 1; b = [ (builtins.add 1 2) "\"q\"" ]; c = { d = null; }; }'
+withFlags "--json --strict" checkBytes "--json --strict copies a path to the store" '[ ./data.txt ./sub ]'
+withFlags "--json --strict" checkBytes "--json --strict writes what an outPath or a __toString gives" '[ { outPath = "/nix/store/x"; } { __toString = self: "s"; } ]'
+withFlags "--json" checkBytes "--json of a string" '"a\nb"'
+withFlags "--json" refusedAtPosition "--json refuses a call it has not forced" '{ a = builtins.add 1 1; }'
+withFlags "--json" refusedAtPosition "--json refuses a list element it has not forced" '[ (builtins.add 1 1) ]'
+withFlags "--json" refusedAtPosition "--json names an element that is a function application as one" 'builtins.map (x: x) [ 1 ]'
+withFlags "--json --strict" checkBytes "--json --strict writes the elements of a map" 'builtins.map (x: x) [ 1 ]'
+withFlags "--json" refusedAtPosition "--json refuses a function" 'x: x'
+withFlags "--json --strict" refusedAtPosition "--json --strict refuses a function in a set" '{ a = x: x; }'
+withFlags "--xml --no-location" checkBytes "--xml --no-location of the literals a set holds" '{ a = 1; b = "x<&"; c = 1.5; d = true; e = null; f = [ ]; }'
+withFlags "--xml --no-location" checkBytes "--xml --no-location writes a call it has not forced as unevaluated" '{ a = 1; b = builtins.add 1 1; c = [ (builtins.add 1 1) ]; }'
+withFlags "--xml --no-location --strict" checkBytes "--xml --strict forces what it reaches" '{ a = builtins.add 1 1; b = [ (builtins.add 1 2) { c = x: x; } ]; }'
+withFlags "--xml --no-location --strict" checkBytes "--xml of a function and a primop" '[ (x: x) ({ a, b ? 1, ... }: a) builtins.map ]'
+withFlags "--xml --no-location" checkBytes "--xml writes a path as it is" '[ ./data.txt ]'
+withFlags "--xml --no-location" checkBytes "--xml forces the type of a set, and writes its other attributes as they are" '{ a = builtins.add 1 1; type = builtins.substring 0 1 "tx"; }'
+if upstreamAtLeast 2.36.0; then
+  withFlags "--json" checkBytes "--json forces the outPath of a set to write it" '{ outPath = builtins.substring 0 1 "tx"; }'
+fi
+withFlags "--json" checkBytes "--json forces the __toString of a set to write it" '{ __toString = self: builtins.substring 0 1 "tx"; }'
+withFlags "--xml --no-location --strict" checkBytes "--xml --strict writes a derivation in full once, then repeated" 'let d = derivation { name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; }; in { inherit d; again = d; }'
+withFlags "--xml --no-location --strict" checkPartialBytes "--xml --strict leaves the document written up to a failure, in a set" '{ a = 1; b = throw "x"; }'
+withFlags "--xml --no-location --strict" checkPartialBytes "--xml --strict leaves the document written up to a failure, in a list" '[ 1 (throw "x") ]'
+withFlags "--xml --no-location" checkPartialBytes "--xml leaves the document written up to a failure of the type it forces" 'let s = { type = throw "x"; }; in builtins.seq s { inherit s; }'
+withFlags "--json --strict" checkPartialBytes "--json --strict writes nothing when a part fails" '{ a = 1; b = throw "x"; }'
+withFlags "--xml" checkBytes "--xml gives a position to a set's attributes" '{ a = 1;
+  b = 2; }'
+withFlags "--xml" checkFileBytes "--xml names the file of an attribute, and writes its functions as unevaluated" located.nix
+withFlags "--xml --strict" checkFileBytes "--xml --strict names the file of every attribute and function" located.nix
+withFlags "--xml --no-location" checkFileBytes "--xml --no-location leaves the positions out" located.nix
+withFlags "--xml --strict --no-location" checkFileBytes "--no-location and --strict together" located.nix
+withFlags "--json --xml" checkBytes "the last of --json and --xml gives the output: --xml" '{ a = 1; }'
+withFlags "--xml --json" checkBytes "the last of --xml and --json gives the output: --json" '{ a = 1; }'
+withFlags "--no-location --json" checkBytes "--no-location does not change JSON" '{ a = 1; }'
+withFlags "--json --strict" checkBytes "--json --strict forces only what it writes, so an outPath stands for its set" '{ outPath = "/o"; x = throw "no"; }'
+if upstreamAtLeast 2.26.0; then
+  withFlags "--raw" checkBytes "--raw of a string has no newline" '"a\nb"'
+  # The ${ is Nix's interpolation, not the shell's.
+  # shellcheck disable=SC2016
+  withFlags "--raw" checkBytes "--raw of a string with a context" '"${derivation { name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; }}"'
+  withFlags "--raw" checkBytes "--raw of a path copies it to the store" './data.txt'
+  withFlags "--raw" checkBytes "--raw of a directory copies it to the store" './sub'
+  withFlags "--raw" checkBytes "--raw of a set with an outPath" '{ outPath = "/nix/store/x"; }'
+  withFlags "--raw" checkBytes "--raw of a set with a __toString" '{ __toString = self: "s"; }'
+  withFlags "--raw" checkBytes "--raw of a string that is not UTF-8" 'builtins.readFile ./latin1.txt'
+  withFlags "--raw" checkBytes "--raw of a string past ASCII" 'builtins.readFile ./e-acute.txt'
+  withFlags "--raw --strict" checkBytes "--raw --strict forces only what its coercion needs" '{ outPath = "/o"; x = throw "no"; }'
+  withFlags "--json --raw" checkBytes "the last of --json and --raw gives the output: --raw" '"s"'
+  withFlags "--raw --xml" checkBytes "the last of --raw and --xml gives the output: --xml" '"s"'
+  withFlags "--raw" refusedAtPosition "--raw refuses an integer" '1' "generating the nix-instantiate output"
+  withFlags "--raw" refusedAtPosition "--raw refuses a list" '[ "a" ]' "generating the nix-instantiate output"
+  withFlags "--raw" refusedAtPosition "--raw refuses a set that is no string" '{ a = 1; }' "generating the nix-instantiate output"
 fi
 echo
 

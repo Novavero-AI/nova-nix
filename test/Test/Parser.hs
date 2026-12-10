@@ -91,7 +91,7 @@ testExprTypes = do
         let expr = EBinary OpAdd (ELit (NixInt 1)) (ELit (NixInt 2))
          in assertEqual "EBinary" expr expr,
       runTest "lambda" $
-        let expr = ELambda (FormalName "x") (EVar "x") NoCaptureInfo
+        let expr = ELambda (testPos 1 1) (FormalName "x") (EVar "x") NoCaptureInfo
          in assertEqual "ELambda" expr expr,
       runTest "let binding" $
         let expr = ELet [NamedBinding (testPos 1 5) (StaticKey "x") (ELit (NixInt 1))] (EVar "x") NoCaptureInfo
@@ -782,12 +782,13 @@ testParserExprs = do
       -- FormalName "x" maps to slot 0; FormalSet [a,b] maps to a=0, b=1;
       -- FormalNamedSet "args" [a] maps to args=0, a=1.
       runTest "parse simple lambda" $
-        assertParse "lambda" "x: x" (ELambda (FormalName "x") (EResolvedVar 0 0) NoCaptureInfo),
+        assertParse "lambda" "x: x" (ELambda (testPos 1 1) (FormalName "x") (EResolvedVar 0 0) NoCaptureInfo),
       runTest "parse set pattern lambda" $
         assertParse
           "set pattern"
           "{ a, b }: a"
           ( ELambda
+              (testPos 1 1)
               (FormalSet [Formal "a" Nothing, Formal "b" Nothing] False)
               (EResolvedVar 0 0)
               NoCaptureInfo
@@ -797,6 +798,7 @@ testParserExprs = do
           "defaults"
           "{ a ? 1 }: a"
           ( ELambda
+              (testPos 1 1)
               (FormalSet [Formal "a" (Just (ELit (NixInt 1)))] False)
               (EResolvedVar 0 0)
               NoCaptureInfo
@@ -806,6 +808,7 @@ testParserExprs = do
           "ellipsis"
           "{ a, ... }: a"
           ( ELambda
+              (testPos 1 1)
               (FormalSet [Formal "a" Nothing] True)
               (EResolvedVar 0 0)
               NoCaptureInfo
@@ -815,6 +818,7 @@ testParserExprs = do
           "named set"
           "args@{ a }: a"
           ( ELambda
+              (testPos 1 1)
               (FormalNamedSet "args" [Formal "a" Nothing] False)
               (EResolvedVar 0 1)
               NoCaptureInfo
@@ -824,6 +828,7 @@ testParserExprs = do
           "set@name"
           "{ a }@args: a"
           ( ELambda
+              (testPos 1 1)
               (FormalNamedSet "args" [Formal "a" Nothing] False)
               (EResolvedVar 0 1)
               NoCaptureInfo
@@ -1348,7 +1353,7 @@ testParserIntegration = do
           -- The inherited variable resolves against the outer (lambda)
           -- scope, one level up from the let it is evaluated in.
           -- The body x resolves to level 0, index 0 (the let scope).
-          ELambda _ (ELet [Inherit _ "x" _rhsExpr] (EResolvedVar 0 0) _) _ -> Pass
+          ELambda _ _ (ELet [Inherit _ "x" _rhsExpr] (EResolvedVar 0 0) _) _ -> Pass
           other -> Fail ("expected ELambda with let-inherit, got: " <> T.pack (show other)),
       runTest "nested lambda in let" $
         assertEval

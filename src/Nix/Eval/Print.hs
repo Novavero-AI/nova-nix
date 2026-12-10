@@ -31,8 +31,14 @@
 -- derivation does through its @all@ and output attributes, prints to an
 -- end.  The same means the same set or list, not an equal one: two sets
 -- made apart with the same attributes both print in full.
+--
+-- 'Forcing' and 'XmlLocations' are what the JSON and XML a result is written
+-- as depend on besides the value: whether the writer forces what it reaches,
+-- and whether an XML document carries source positions.
 module Nix.Eval.Print
   ( PrintOptions (..),
+    Forcing (..),
+    XmlLocations (..),
     printValue,
     printValueFrom,
     printCell,
@@ -67,6 +73,27 @@ data PrintOptions
   | -- | @errorPrintOptions@: nesting, attributes, list items and string
     -- bytes past its limits are cut, and what was cut is counted instead.
     PrintForError
+
+-- | What a JSON or XML writer does with the value in a cell it reaches.
+data Forcing
+  = -- | Force it, as @builtins.toJSON@, @builtins.toXML@ and a result
+    -- written under @--strict@ do.
+    ForceValues
+  | -- | Write only what evaluation has already forced, as a result is
+    -- written without @--strict@: a cell never forced is refused by the
+    -- JSON writer and written as @\<unevaluated \/\>@ by the XML writer.
+    ReadForced
+  deriving (Eq, Show)
+
+-- | Whether an XML document gives the position of each attribute and
+-- function in it.
+data XmlLocations
+  = -- | As a result is written by default: each has its @path@, @line@
+    -- and @column@, where it has them.
+    XmlWithLocations
+  | -- | As @builtins.toXML@ and @--no-location@ write it: no position.
+    XmlWithoutLocations
+  deriving (Eq, Show)
 
 -- | A bound one of the option sets puts on a print.
 data Limit = Unlimited | AtMost !Int

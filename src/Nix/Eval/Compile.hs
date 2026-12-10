@@ -28,12 +28,13 @@
 module Nix.Eval.Compile
   ( compileExpr,
     compileParsed,
-    compileFormalsToEval,
     encodeUnaryOp,
     decodeUnaryOp,
     encodeBinaryOp,
     decodeBinaryOp,
     decodeBcFormals,
+    lambdaCodeBody,
+    lambdaCodePos,
     BcCaptureInfo (..),
     BcCapturedSlots (..),
     decodeBcCaptureInfo,
@@ -94,6 +95,8 @@ import Nix.Eval.CBytecode
     captureNone,
     captureSlots,
     captureWithScopes,
+    cbcArg1,
+    cbcArg2,
     cbcData,
     cbcEmit,
     cbcEmitData,
@@ -138,6 +141,7 @@ import Nix.Eval.CBytecode
     pattern OpWithVar,
   )
 import Nix.Eval.CData (MonadCData)
+import Nix.Eval.CLambda (LambdaCode (..))
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..), LambdaName (..), lambdaNameFromSymbol, lambdaNameSymbol)
 import Nix.Eval.SourcePos (PosIdx (..), PosRecorder, newPosRecorder, recordPos)
 import Nix.Eval.Symbol (Symbol (..), symbolIntern)
@@ -198,8 +202,8 @@ compileWith recorder = go
       compileSelect target path defExpr
     go (EHasAttr target path) = compileHasAttr target path
     go (EApp func arg) = compileApp func arg
-    go (ELambda formals body captureInfo) =
-      compileLambda AnonymousLambda formals body captureInfo
+    go (ELambda pos formals body captureInfo) =
+      compileLambda pos AnonymousLambda formals body captureInfo
     go (ELet bindings body captureInfo) =
       compileLet bindings body captureInfo
     go (EIf cond thenExpr elseExpr) = do
@@ -375,36 +379,37 @@ compileWith recorder = go
 
     -- \| A function and, when its body is a function too, the body under
     -- the same name, as upstream's @ExprLambda::setName@ names the body
-    -- (nixexpr.cc).
-    compileLambda :: LambdaName -> Formals -> Expr -> CaptureInfo -> IO Word32
-    compileLambda name formals body captureInfo = do
+    -- (nixexpr.cc).  The function's position leads its formals' words.
+    compileLambda :: SrcPos -> LambdaName -> Formals -> Expr -> CaptureInfo -> IO Word32
+    compileLambda pos name formals body captureInfo = do
       bodyIdx <- compileNamed name body
-      formalsOff <- compileFormals name formals
+      posWord <- positionWord pos
+      formalsOff <- compileFormals posWord name formals
       capOff <- compileCaptureInfo captureInfo
       cbcEmit OpLambda (encodeFormalType formals) 0 formalsOff bodyIdx capOff
 
     -- \| An expression whose value a binding names: a function there
     -- takes the name, anything else compiles as it would anywhere.
     compileNamed :: LambdaName -> Expr -> IO Word32
-    compileNamed name (ELambda formals body captureInfo) = compileLambda name formals body captureInfo
+    compileNamed name (ELambda pos formals body captureInfo) = compileLambda pos name formals body captureInfo
     compileNamed _ expr = go expr
 
-    -- \| A set pattern's words start with the function's name
-    -- ('lambdaNameSymbol').
-    compileFormals :: LambdaName -> Formals -> IO Word32
-    compileFormals _ (FormalName name) = do
+    -- \| A function's words: its position, then its formals', which for a
+    -- set pattern start with the function's name ('lambdaNameSymbol').
+    compileFormals :: Word32 -> LambdaName -> Formals -> IO Word32
+    compileFormals posWord _ (FormalName name) = do
       Symbol sym <- symbolIntern name
-      emitWordList [sym]
-    compileFormals name (FormalSet formals ellipsis) = do
+      emitWordList [posWord, sym]
+    compileFormals posWord name (FormalSet formals ellipsis) = do
       formalWords <- compileFormalEntries setFirstFormalSlot formals
       emitWordList $
-        [lambdaNameSymbol name, fi (length formals), if ellipsis then 1 else 0]
+        [posWord, lambdaNameSymbol name, fi (length formals), if ellipsis then 1 else 0]
           ++ formalWords
-    compileFormals name (FormalNamedSet argName formals ellipsis) = do
+    compileFormals posWord name (FormalNamedSet argName formals ellipsis) = do
       Symbol argSym <- symbolIntern argName
       formalWords <- compileFormalEntries namedSetFirstFormalSlot formals
       emitWordList $
-        [lambdaNameSymbol name, argSym, fi (length formals), if ellipsis then 1 else 0]
+        [posWord, lambdaNameSymbol name, argSym, fi (length formals), if ellipsis then 1 else 0]
           ++ formalWords
 
     -- \| A set pattern's formal entries, the first formal in the slot
@@ -594,19 +599,8 @@ compileWith recorder = go
     fi = fromIntegral
 
 -- ---------------------------------------------------------------------------
--- Compile parser Formals to eval EvalFormals
+-- A set pattern's formals
 -- ---------------------------------------------------------------------------
-
--- | Compile parser 'Formals' (with 'Maybe Expr' defaults) to eval-time
--- 'EvalFormals', each default compiled and decided as a set pattern's
--- entries hold it ('shareFormalDefaults'), for a function no binding
--- names, interning each name.
-compileFormalsToEval :: Formals -> IO EvalFormals
-compileFormalsToEval (FormalName name) = EFName <$> symbolIntern name
-compileFormalsToEval (FormalSet formals ellipsis) =
-  EFSet AnonymousLambda <$> (mapM compileOneFormal formals >>= shareFormalDefaults setFirstFormalSlot) <*> pure ellipsis
-compileFormalsToEval (FormalNamedSet name formals ellipsis) =
-  EFNamedSet AnonymousLambda <$> symbolIntern name <*> (mapM compileOneFormal formals >>= shareFormalDefaults namedSetFirstFormalSlot) <*> pure ellipsis
 
 -- | The slot of a set pattern's frame its first formal fills, the rest
 -- following it: the first, or for a pattern with an \@-pattern the one
@@ -616,14 +610,6 @@ compileFormalsToEval (FormalNamedSet name formals ellipsis) =
 setFirstFormalSlot, namedSetFirstFormalSlot :: Int
 setFirstFormalSlot = 0
 namedSetFirstFormalSlot = 1
-
--- | A formal with its default compiled, its name interned after the
--- default's names, as upstream's parser interns them (the @formal@ rule
--- of parser.y).
-compileOneFormal :: Formal -> IO PendingFormal
-compileOneFormal (Formal name defExpr) = do
-  pending <- pendingDefault compileExpr defExpr
-  (`PendingFormal` pending) <$> symbolIntern name
 
 -- | A formal whose default is compiled but for a variable of the call's
 -- own frame, which waits for the formals' shares to be decided.
@@ -749,27 +735,42 @@ decodeBinaryOp tag
 
 -- | Decode formals from the bytecode data buffer: @flags@ is the lambda's
 -- formal type ('formalName', 'formalSet' or 'formalNamedSet'), @dataOff@
--- the offset of its words.  'Nothing' for any other type, and a formal's
+-- the offset of the function's words, which lead with its position and
+-- then hold the formals'.  'Nothing' for any other type, and a formal's
 -- default kind the compiler never writes ('formalDefaultFromWords') is
 -- handed to @unknownKind@.  The offset is strict, though an unknown type
 -- never reads it, so a caller passes it evaluated rather than as a thunk.
 decodeBcFormals :: (MonadCData m) => (Word32 -> m FormalDefault) -> Word8 -> Word32 -> m (Maybe EvalFormals)
 decodeBcFormals unknownKind flags !dataOff
-  | flags == formalName = Just . EFName . Symbol <$> cbcData dataOff
+  | flags == formalName = Just . EFName . Symbol <$> cbcData formalsOff
   | flags == formalSet = do
-      lambdaSym <- cbcData dataOff
-      count <- cbcData (dataOff + 1)
-      ellipsis <- cbcData (dataOff + 2)
-      formals <- decodeFormalEntries unknownKind (fromIntegral count) (dataOff + 3)
+      lambdaSym <- cbcData formalsOff
+      count <- cbcData (formalsOff + 1)
+      ellipsis <- cbcData (formalsOff + 2)
+      formals <- decodeFormalEntries unknownKind (fromIntegral count) (formalsOff + 3)
       pure (Just (EFSet (lambdaNameFromSymbol lambdaSym) formals (ellipsis /= 0)))
   | flags == formalNamedSet = do
-      lambdaSym <- cbcData dataOff
-      nameSym <- cbcData (dataOff + 1)
-      count <- cbcData (dataOff + 2)
-      ellipsis <- cbcData (dataOff + 3)
-      formals <- decodeFormalEntries unknownKind (fromIntegral count) (dataOff + 4)
+      lambdaSym <- cbcData formalsOff
+      nameSym <- cbcData (formalsOff + 1)
+      count <- cbcData (formalsOff + 2)
+      ellipsis <- cbcData (formalsOff + 3)
+      formals <- decodeFormalEntries unknownKind (fromIntegral count) (formalsOff + 4)
       pure (Just (EFNamedSet (lambdaNameFromSymbol lambdaSym) (Symbol nameSym) formals (ellipsis /= 0)))
   | otherwise = pure Nothing
+  where
+    -- The position is the first word, which only the XML writer reads.
+    formalsOff = dataOff + 1
+
+-- | The bytecode index of the body of the function that made a closure,
+-- the second argument of its 'OpLambda' instruction.
+lambdaCodeBody :: (MonadCData m) => LambdaCode -> m Word32
+lambdaCodeBody (LambdaCode code) = cbcArg2 code
+
+-- | The position the function that made a closure is written at, the
+-- first word of the function's words in the data buffer, which the first
+-- argument of its 'OpLambda' instruction offsets.
+lambdaCodePos :: (MonadCData m) => LambdaCode -> m PosIdx
+lambdaCodePos (LambdaCode code) = PosIdx <$> (cbcArg1 code >>= cbcData)
 
 -- | Decode a list of formal entries from the data buffer.
 -- Each entry is 3 words: the name's symbol, then the default's kind and

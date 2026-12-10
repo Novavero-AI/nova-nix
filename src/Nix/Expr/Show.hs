@@ -114,7 +114,7 @@ printed expr = case expr of
     "(" <> printed subject <> ")." <> attrPathOf path <> foldMap (\value -> " or (" <> printed value <> ")") fallback
   EHasAttr subject path -> "((" <> printed subject <> ") ? " <> attrPathOf path <> ")"
   EApp {} -> call
-  ELambda formals body _ -> "(" <> formalsOf formals <> ": " <> printed body <> ")"
+  ELambda _ formals body _ -> "(" <> formalsOf formals <> ": " <> printed body <> ")"
   ELet bindings body _ -> "(let " <> bindingsOf bindings <> "in " <> printed body <> ")"
   EIf condition whenTrue whenFalse ->
     "(if " <> printed condition <> " then " <> printed whenTrue <> " else " <> printed whenFalse <> ")"

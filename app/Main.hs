@@ -32,7 +32,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Version (showVersion)
-import Data.Void (absurd)
+import Data.Void (Void, absurd)
 import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
@@ -43,7 +43,7 @@ import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
 import Nix.Builtins (parseNixPath, parseSearchPathEntry, rootScopeNames)
-import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), evaluatesPurelyByDefault, numberedLink, outLinkFor, outputSelector, parseArgs, storeFlagOf)
+import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, OutputKind (..), ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), ValueOutput (..), evaluatesPurelyByDefault, numberedLink, outLinkFor, outputSelector, parseArgs, storeFlagOf)
 import Nix.Cli.Console (withUtf8Console)
 import Nix.Cli.Reference (SystemConfDirSource (..), helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
@@ -64,7 +64,7 @@ import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt
 import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), bashProgram, developHost, shellArguments, shellEnvironment, shellModeFor)
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes)
 import Nix.ErrorText (errorPrefix)
-import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, derivationRead, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, sessionNames, typeName)
+import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), XmlOutput (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, derivationRead, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, resultAsJson, resultAsString, resultAsXml, sessionNames, typeName)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
 import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
@@ -75,7 +75,7 @@ import Nix.Eval.DerivedPath (DerivedTarget (..), singleDerivedTarget)
 import Nix.Eval.GetDrvs (PackageInfo, getDerivations, packageAttrs, queryDrvPath, queryOutputName, requireDrvPath)
 import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), ImportTarget (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sessionQueries, sourceCopies, untracedFailure, withEvalSession)
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
-import Nix.Eval.Print (printAmbiguous)
+import Nix.Eval.Print (Forcing (..), printAmbiguous)
 import Nix.Eval.SourcePos (stringOrigin)
 import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
@@ -265,9 +265,9 @@ main = withUtf8Console $ do
   -- each as one error line and exits 1 (libmain/shared.cc at 2.24.9):
   -- checkInterrupt throws Interrupted, a BaseError like any other failure.
   handleJust userInterrupt (const reportInterrupt) . handle reportIOFailure . handle reportWalkFailure $ case optCommand opts of
-    CmdEval target
-      | optAterm opts -> chosenStore >>= \store -> evalAterm config opts store dataDir target
-      | otherwise -> chosenStore >>= \store -> evalCommand config opts store dataDir target
+    CmdEval target -> case optOutput opts of
+      OutputAterm -> chosenStore >>= \store -> evalAterm config opts store dataDir target
+      OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store dataDir target
     CmdInstantiate target attrPath addRoot -> attributePath attrPath >>= \path -> chosenStore >>= \store -> instantiateCommand config opts store dataDir target path addRoot
     CmdBuild target attrPath outLink -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store dataDir target path outLink
     CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand config opts store dataDir target path developArgs
@@ -577,18 +577,24 @@ evalOrExit st action =
 -- evaluation succeeds, where upstream adds each object as it makes it.  An
 -- evaluation that made nothing adds nothing, so it asks nothing of a store
 -- upstream Nix manages.
-evalCommand :: NixConfig -> CliOpts -> CommandStore -> FilePath -> Target -> IO ()
-evalCommand config opts store dataDir target = do
+evalCommand :: NixConfig -> CliOpts -> ValueOutput -> CommandStore -> FilePath -> Target -> IO ()
+evalCommand config opts valueOutput store dataDir target = do
   regions <- regionsWanted
   withEvalSessionStore config opts store $ \session -> withTarget config opts (commandStoreDir store) session dataDir regions target $ \st autoArgs parsed -> do
     let call
           | Map.null autoArgs = pure
           | otherwise = autoCallFunction autoArgs
-    (env, forced) <- evalOrExit st (evalRooted (optStrict opts) (evalBaseEnv st) call parsed)
-    case session of
-      ReadOnlySession _ _ -> pure ()
-      ReadWriteSession ops -> sessionObjects st >>= soAddEvalObjects ops >>= either (failWith . ("error: " <>)) pure
-    printResult forced >> writeCensus env forced >> writeRegionCensus
+    (env, result, output) <- evalOrExit st (evalRooted opts valueOutput (evalBaseEnv st) call parsed)
+    let finished write = do
+          case session of
+            ReadOnlySession _ _ -> pure ()
+            ReadWriteSession ops -> sessionObjects st >>= soAddEvalObjects ops >>= either (failWith . ("error: " <>)) pure
+          write >> writeCensus env result >> writeRegionCensus
+    case output of
+      PrintedValue val -> finished (printResult val)
+      WrittenBytes bytes -> finished (printWritten bytes)
+      -- An evaluation that failed adds nothing to the store, as any other.
+      StoppedBytes bytes raise -> printWritten bytes >> evalOrExit st raise >>= absurd
 
 -- | The store an @eval@ session realises contexts against: read-only by
 -- default ('withReadOnlySession'), and under @--read-write-mode@ the
@@ -611,13 +617,15 @@ sessionObjects st =
     <*> readIORef (esDrvClosure st)
 
 -- | Evaluate the source in the root environment, pass the value through
--- @call@, and give the result 'finalize' gives, with that environment,
--- which 'writeCensus' counts as held.
-evalRooted :: Bool -> Env -> (NixValue -> EvalIO NixValue) -> ParsedSource -> EvalIO (Env, NixValue)
-evalRooted strict env call parsed = do
+-- @call@, and give the result, with that environment, which
+-- 'writeCensus' counts as held, and what the output flags make of it
+-- ('evalOutput').
+evalRooted :: CliOpts -> ValueOutput -> Env -> (NixValue -> EvalIO NixValue) -> ParsedSource -> EvalIO (Env, NixValue, EvalOutput)
+evalRooted opts valueOutput env call parsed = do
   code <- compileSource parsed
-  forced <- evalBytecode env code >>= call >>= finalize strict
-  pure (env, forced)
+  result <- evalBytecode env code >>= call
+  output <- evalOutput opts valueOutput result
+  pure (env, result, output)
 
 -- | The variable naming the file 'writeCensus' writes.
 censusVar :: BS.ByteString
@@ -2505,6 +2513,47 @@ failSource (UndefinedVariable name) = failWith ("error: " <> undefinedVariableMe
 finalize :: Bool -> NixValue -> EvalIO NixValue
 finalize True val = val <$ deepForce val
 finalize False val = pure val
+
+-- | What @eval@ prints, made inside the evaluation: the writers of @--raw@,
+-- @--xml@ and @--json@ evaluate what they reach, and a path they write is
+-- copied to the store as the evaluation's own paths are.
+data EvalOutput
+  = -- | A value, to print as @nix-instantiate --eval@ prints one
+    -- ('printResult').
+    PrintedValue !NixValue
+  | -- | The bytes a writer made, newline and all, to write as they are.
+    WrittenBytes !BS.ByteString
+  | -- | The bytes of an XML document that evaluating what it writes failed
+    -- to finish, its open elements closed, and the action that raises the
+    -- failure, which never returns, as its 'Void' result says.  The bytes
+    -- are written, and then the failure ends the command as any
+    -- evaluation's does.
+    StoppedBytes !BS.ByteString !(EvalIO Void)
+
+-- | The result as the output flags ask it written.  @--strict@ makes the
+-- JSON and XML writers force what they reach, in the order they write it,
+-- where a plain print forces the whole value first ('finalize'); @--raw@
+-- forces only what its coercion needs.
+evalOutput :: CliOpts -> ValueOutput -> NixValue -> EvalIO EvalOutput
+evalOutput opts valueOutput result = case valueOutput of
+  AsRaw -> WrittenBytes <$> resultAsString result
+  AsJson -> WrittenBytes <$> resultAsJson forcing result
+  AsXml ->
+    resultAsXml forcing (optLocations opts) result >>= \case
+      XmlComplete bytes -> pure (WrittenBytes bytes)
+      XmlStopped bytes raise -> pure (StoppedBytes bytes raise)
+  AsPrinted -> PrintedValue <$> finalize (optStrict opts) result
+  where
+    forcing
+      | optStrict opts = ForceValues
+      | otherwise = ReadForced
+
+-- | Write what a writer made to stdout as it is, with no encoding or
+-- newline translation, as 'printResult' writes a value.
+printWritten :: BS.ByteString -> IO ()
+printWritten bytes = toStdout $ do
+  hSetBinaryMode stdout True
+  BS.hPut stdout bytes
 
 -- | Write an eval result and its newline to stdout as bytes.  A string's
 -- payload need not be UTF-8, so nothing on this path decodes or re-encodes

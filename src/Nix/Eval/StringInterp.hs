@@ -8,7 +8,9 @@
 -- the import cycle with @Nix.Eval@.
 module Nix.Eval.StringInterp
   ( CoercePath,
+    Coercion (..),
     coerceToString,
+    coerceToStringIn,
     ToStringResult (..),
     PeelRoute (..),
     peelToStringOutPath,
@@ -25,7 +27,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Eval.CList (clistLen, clistThunks)
 import Nix.Eval.Print (PrintOptions (..), printValue)
-import Nix.Eval.Types (MonadEval (..), NixValue (..), StringContext, Thunk (..), attrSetLookup, emptyContext, typeName)
+import Nix.Eval.Types (MonadEval (..), NixValue (..), StringContext, Thunk (..), addErrorTrace, attrSetLookup, emptyContext, typeName)
 import Numeric (showFFloat)
 
 -- | Force a thunk to a value.
@@ -46,15 +48,19 @@ type Apply m = Thunk -> NixValue -> m NixValue
 -- path written directly would.
 type CoercePath m = Text -> m (ByteString, StringContext)
 
--- | Coerce a Nix value to a (byte) string.
---
--- The @coerceMore@ flag mirrors C++ Nix's @coerceToString@ argument: when
--- 'True' (e.g. @builtins.toString@, derivation-env values) ints, floats, bools
--- and null coerce permissively; when 'False' (string interpolation,
--- @builtins.concatStringsSep@) those are type errors, matching C++ Nix.
--- Strings, paths, and attribute sets with @__toString@/@outPath@ coerce in
--- both modes, a list in the permissive one ('joinCoercedList'), and a
--- function never.
+-- | What a coercion to a string takes: upstream's @coerceMore@ argument.
+data Coercion
+  = -- | What string interpolation and @builtins.concatStringsSep@ take:
+    -- a string, a path, and a set with @__toString@ or @outPath@.  Ints,
+    -- floats, bools, null and lists are type errors, matching C++ Nix.
+    CoerceBasic
+  | -- | What @builtins.toString@ and derivation-env values take: also ints,
+    -- floats, bools and null, and a list ('joinCoercedList').
+    CoerceMore
+  deriving (Eq, Show)
+
+-- | Coerce a Nix value to a (byte) string, taking what the 'Coercion'
+-- says.  A function is never coerced.
 --
 -- The value comes as the action that gives it forced, which runs inside
 -- the call frame the coercion takes: upstream's @coerceToString@ adds a
@@ -64,27 +70,38 @@ type CoercePath m = Text -> m (ByteString, StringContext)
 -- value that holds itself runs out of frames.  A caller that has the
 -- value already, as an interpolation has evaluated its part, gives it
 -- with 'pure'.
-coerceToString :: (MonadEval m) => Bool -> Force m -> Apply m -> CoercePath m -> m NixValue -> m (ByteString, StringContext)
-coerceToString coerceMore forceFn applyFn coercePathFn forced =
-  withCallFrame (forced >>= coerceForced coerceMore forceFn applyFn coercePathFn)
+coerceToString :: (MonadEval m) => Coercion -> Force m -> Apply m -> CoercePath m -> m NixValue -> m (ByteString, StringContext)
+coerceToString = coerceToStringIn Nothing
 
--- | 'coerceToString' inside the frame it has taken, of the value it has
+-- | 'coerceToString' where a refusal of the coercion carries a line of
+-- context, as a caller gives it to say what the string was for.  Only the
+-- coercion's own refusal carries it: a failure to evaluate what it
+-- coerces does not, except in a list: Nix coerces each element with the
+-- context "while evaluating one element of the list", and adds the list's
+-- own context to any failure of an element, forcing it included.
+coerceToStringIn :: (MonadEval m) => Maybe Text -> Coercion -> Force m -> Apply m -> CoercePath m -> m NixValue -> m (ByteString, StringContext)
+coerceToStringIn context coercion forceFn applyFn coercePathFn forced =
+  withCallFrame (forced >>= coerceForced context coercion forceFn applyFn coercePathFn)
+
+-- | 'coerceToStringIn' inside the frame it has taken, of the value it has
 -- forced.
-coerceForced :: (MonadEval m) => Bool -> Force m -> Apply m -> CoercePath m -> NixValue -> m (ByteString, StringContext)
-coerceForced _ _ _ _ (VStr s ctx) = pure (s, ctx)
-coerceForced _ _ _ coercePathFn (VPath p) = coercePathFn p
-coerceForced True _ _ _ (VInt n) = pure (BC.pack (show n), emptyContext)
-coerceForced True _ _ _ (VFloat n) = pure (TE.encodeUtf8 (formatNixFloatFixed n), emptyContext)
-coerceForced True _ _ _ VNull = pure ("", emptyContext)
-coerceForced True _ _ _ (VBool True) = pure ("1", emptyContext)
-coerceForced True _ _ _ (VBool False) = pure ("", emptyContext)
-coerceForced True forceFn applyFn coercePathFn (VList cl) = do
+coerceForced :: (MonadEval m) => Maybe Text -> Coercion -> Force m -> Apply m -> CoercePath m -> NixValue -> m (ByteString, StringContext)
+coerceForced _ _ _ _ _ (VStr s ctx) = pure (s, ctx)
+coerceForced _ _ _ _ coercePathFn (VPath p) = coercePathFn p
+coerceForced _ CoerceMore _ _ _ (VInt n) = pure (BC.pack (show n), emptyContext)
+coerceForced _ CoerceMore _ _ _ (VFloat n) = pure (TE.encodeUtf8 (formatNixFloatFixed n), emptyContext)
+coerceForced _ CoerceMore _ _ _ VNull = pure ("", emptyContext)
+coerceForced _ CoerceMore _ _ _ (VBool True) = pure ("1", emptyContext)
+coerceForced _ CoerceMore _ _ _ (VBool False) = pure ("", emptyContext)
+coerceForced context CoerceMore forceFn applyFn coercePathFn (VList cl) = do
   parts <- clistThunks cl >>= mapM element
   pure (joinCoercedList [(bytes, isEmptyList) | (bytes, _, isEmptyList) <- parts], mconcat [ctx | (_, ctx, _) <- parts])
   where
-    element thunk = withCallFrame $ do
+    -- A frame, a force and a coercion of its own, which refuses with the
+    -- element's context, and whatever fails in them gains the list's.
+    element thunk = maybe id addErrorTrace context $ withCallFrame $ do
       val <- forceFn (Thunk thunk)
-      (bytes, ctx) <- coerceForced True forceFn applyFn coercePathFn val
+      (bytes, ctx) <- coerceForced (Just "while evaluating one element of the list") CoerceMore forceFn applyFn coercePathFn val
       isEmptyList <- emptyList val
       pure (bytes, ctx, isEmptyList)
     emptyList (VList inner) = (== 0) <$> clistLen inner
@@ -93,11 +110,11 @@ coerceForced True forceFn applyFn coercePathFn (VList cl) = do
 -- a value of its own, a frame below the last one peeled.  The coercion
 -- carries the caller's path case, so a path-valued @outPath@ lands on
 -- it, not on a fixed one.  A set left over has neither attribute.
-coerceForced coerceMore forceFn applyFn coercePathFn value@(VAttrs _) =
+coerceForced context coercion forceFn applyFn coercePathFn value@(VAttrs _) =
   peelToStringOutPath AnyResult forceFn applyFn value $ \_ -> \case
-    peeled@(VAttrs _) -> uncoercible peeled
-    peeled -> coerceToString coerceMore forceFn applyFn coercePathFn (pure peeled)
-coerceForced _ _ _ _ other = uncoercible other
+    peeled@(VAttrs _) -> uncoercible context peeled
+    peeled -> coerceToStringIn context coercion forceFn applyFn coercePathFn (pure peeled)
+coerceForced context _ _ _ _ other = uncoercible context other
 
 -- | What the @__toString@ of a set being peeled may give
 -- ('peelToStringOutPath'): upstream's @checkToStringReturn@.
@@ -172,11 +189,12 @@ joinCoercedList = BS.concat . pieces
 -- eval.cc at 2.24.9): its type, then the value as an error prints it.
 -- The value is printed before the error is thrown, so a thunk it shows
 -- reads as it is at the failure, not as it is once the force around the
--- failure has been unwound.
-uncoercible :: (MonadEval m) => NixValue -> m a
-uncoercible val = do
+-- failure has been unwound.  The caller's line of context, when it gave
+-- one, is the refusal's first line of trace.
+uncoercible :: (MonadEval m) => Maybe Text -> NixValue -> m a
+uncoercible context val = do
   shown <- printValue PrintForError val
-  throwEvalError ("cannot coerce " <> typeName val <> " to a string: " <> shown)
+  maybe id addErrorTrace context (throwEvalError ("cannot coerce " <> typeName val <> " to a string: " <> shown))
 
 -- | Format a float the way C++ Nix's coerceToString does -
 -- @std::to_string@, i.e. FIXED 6 decimal places with no trimming:

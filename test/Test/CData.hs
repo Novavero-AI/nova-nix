@@ -49,14 +49,14 @@ import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CAttrSet (CAttrSetStep (..), cattrsetFind, cattrsetFreeze, cattrsetFromNames, cattrsetIndex, cattrsetInsert, cattrsetLookup, cattrsetMember, cattrsetNew, cattrsetRemoveKeys, cattrsetSetValue, cattrsetSize, cattrsetUnion, cattrsetUpdate, cattrsetWalk, cattrsetWalkNext, flatCAttrSet)
 import Nix.Eval.CBytecode (attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringBytes, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, shownpartPath, shownpartText, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CCtxStr (cctxstrNew)
-import Nix.Eval.CLambda (clambdaAllowExtra, clambdaFormalCount, clambdaFormalsType, clambdaNew, clambdaShape, clambdaShapeAllowExtra, clambdaShapeFormalCount, clambdaShapeFormalsType)
+import Nix.Eval.CLambda (LambdaCode (..), clambdaAllowExtra, clambdaFormalCount, clambdaFormalsType, clambdaNew, clambdaShape, clambdaShapeAllowExtra, clambdaShapeFormalCount, clambdaShapeFormalsType)
 import Nix.Eval.CList (CList (..), clistFromThunks)
 import Nix.Eval.CPrimop (cprimopAppNew)
 import Nix.Eval.CStats (SiteCounts (..))
 import Nix.Eval.CStatus (CStatusError (..), arenaLive)
 import Nix.Eval.CStr (cstrNew)
 import Nix.Eval.CThunk (cthunkBool, cthunkGetBool, cthunkGetInt, cthunkMarkBlackhole, cthunkMarkPending, cthunkNewBc, cthunkNewBlackhole, cthunkNewComputedInt, cthunkNull, cthunkPayload, cthunkPendingForm, cthunkPrimop, cthunkSetComputedInt, cthunkSetComputedNull, cthunkState, cthunkValueTag)
-import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, compileFormalsToEval, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, reassembleInt64)
+import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, lambdaCodeBody, lambdaCodePos, reassembleInt64)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..), LambdaName (..))
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, newPosRecorder, noPos, printPos, recordPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern, symbolLen, symbolText, symbolsInterned)
@@ -142,7 +142,7 @@ arenaGuardPaths =
     -- allocator stores what it is given without reading it, so the
     -- tracker's refusal is what stops it.
     noArena "set" "nn_attrset_new" (void (cattrsetNew SetLiteral 1)),
-    noArena "lambda" "nn_lambda_new" (void (clambdaNew nullPtr 0 0 0 0 0 0)),
+    noArena "lambda" "nn_lambda_new" (void (clambdaNew nullPtr (LambdaCode 0) 0 0 0 0 0)),
     noArena "partial-application" "nn_primop_app_new" (void (cprimopAppNew 0 0 [cthunkNull])),
     noArena "context-string" "nn_ctxstr_new" (void (cctxstrNew nullPtr 0)),
     noArena "after-session" "nn_bc_emit" (inTestSession (pure ()) >> evalNamelessProgram),
@@ -1109,7 +1109,7 @@ testLambdaShape = do
       runTest "a nonzero flag packs as 1" $
         assertEqual "flag" 1 (clambdaShapeAllowExtra (clambdaShape 2 255 0)),
       runTestM "a closure reads back the shape it was made with" $ do
-        lam <- clambdaNew nullPtr 0 2 0 0 1 3
+        lam <- clambdaNew nullPtr (LambdaCode 0) 2 0 0 1 3
         formalsType <- clambdaFormalsType lam
         flag <- clambdaAllowExtra lam
         count <- clambdaFormalCount lam
@@ -1118,8 +1118,8 @@ testLambdaShape = do
         outcomes <-
           mapM
             try
-            [ clambdaNew nullPtr 0 1 0 0 0 (maxFormals + 1),
-              clambdaNew nullPtr 0 1 0 0 0 maxBound
+            [ clambdaNew nullPtr (LambdaCode 0) 1 0 0 0 (maxFormals + 1),
+              clambdaNew nullPtr (LambdaCode 0) 1 0 0 0 maxBound
             ]
         let site = \case
               Left (CAllocationFailed at _) -> Just at
@@ -1140,13 +1140,13 @@ testUnknownTags = do
   sequence
     [ runTestM "a closure whose shape holds no formals type raises CInvariantViolated" $ do
         name <- symbolIntern "x"
-        cell <- evaluated (VLambda emptyEnv (EFName name) 0)
+        cell <- evaluated (VLambda emptyEnv (EFName name) (LambdaCode 0))
         lam <- cthunkPayload (unThunk cell)
         outcome <- withFieldAt lam lambdaShapeOffset (clambdaShape unnamedTag 0 0) (readComputed (unThunk cell))
         pure (assertEqual "site" (Just "nn_lambda_formals_type") (violatedAt outcome)),
       runTestM "a closure whose formal holds no default kind raises CInvariantViolated" $ do
         name <- symbolIntern "x"
-        cell <- evaluated (VLambda emptyEnv (EFSet AnonymousLambda [EvalFormal name NoDefault] False) 0)
+        cell <- evaluated (VLambda emptyEnv (EFSet AnonymousLambda [EvalFormal name NoDefault] False) (LambdaCode 0))
         lam <- cthunkPayload (unThunk cell)
         entries <- peekByteOff lam pointerBytes
         outcome <- withFieldAt entries entryKindOffset (unknownTag :: Word32) (readComputed (unThunk cell))
@@ -1188,27 +1188,40 @@ testBytecodeTags = do
         assertEqual "mismatches" [] (operatorTagMismatches encodeUnaryOp decodeUnaryOp),
       runTest "every binary operator's tag reads back as it, and no other byte reads as an operator" $
         assertEqual "mismatches" [] (operatorTagMismatches encodeBinaryOp decodeBinaryOp),
-      runTestM "a compiled lambda's formals and capture info read back as compiled" . quickCheckPasses $
-        QC.forAll ((,) <$> genFormals <*> genCaptureInfo) $ \(formals, captures) -> QC.ioProperty $ do
-          idx <- compileExpr (ELambda formals (ELit NixNull) captures)
+      runTestM "a compiled lambda's position, formals and capture info read back as compiled" . quickCheckPasses $
+        QC.forAll ((,,) <$> genPos <*> genFormals <*> genCaptureInfo) $ \(pos, formals, captures) -> QC.ioProperty $ do
+          idx <- compileExpr (ELambda pos formals (ELit NixNull) captures)
           flags <- cbcFlags idx
           formalsOff <- cbcArg1 idx
           captureOff <- cbcArg3 idx
           decodedFormals <- decodeFormals flags formalsOff >>= traverse formalsBack
+          decodedPos <- lambdaCodePos (LambdaCode idx) >>= srcPosBack
           decodedCaptures <- decodeBcCaptureInfo captureOff >>= traverse capturesBack
-          pure ((decodedFormals, decodedCaptures) QC.=== (Just formals, Right captures)),
-      runTestM "a lambda stored in a cell reads back with the symbols it was stored with" . quickCheckPasses $
-        QC.forAll ((,) <$> genFormals <*> QC.oneof [pure Nothing, Just <$> genName]) $ \(formals, binding) -> QC.ioProperty $ do
+          pure ((decodedPos, decodedFormals, decodedCaptures) QC.=== (pos, Just formals, Right captures)),
+      runTestM "a lambda's code gives the body it was compiled with" $ do
+        idx <- compileExpr (ELambda (testPos 1 1) (FormalName "x") (ELit (NixInt 7)) NoCaptureInfo)
+        body <- lambdaCodeBody (LambdaCode idx)
+        compiled <- cbcArg2 idx
+        opcode <- cbcOpcode body
+        literal <- cbcArg1 body
+        pure (assertEqual "body" compiled body `andThen` assertEqual "opcode" OpLitInt opcode `andThen` assertEqual "literal" 7 literal),
+      runTestM "a lambda stored in a cell reads back with the symbols and the code it was stored with" . quickCheckPasses $
+        QC.forAll ((,,) <$> genFormals <*> QC.oneof [pure Nothing, Just <$> genName] <*> (LambdaCode <$> QC.arbitrary)) $ \(formals, binding, code) -> QC.ioProperty $ do
           name <- maybe (pure AnonymousLambda) (fmap NamedLambda . symbolIntern) binding
-          lambda <- (\stored -> VLambda emptyEnv stored 0) . namedBy name <$> compileFormalsToEval formals
-          cell <- evaluated lambda
-          (QC.=== lambda) <$> readComputed (unThunk cell),
+          idx <- compileExpr (ELambda (testPos 1 1) formals (ELit NixNull) NoCaptureInfo)
+          decoded <- cbcFlags idx >>= \flags -> cbcArg1 idx >>= decodeFormals flags
+          case decoded of
+            Nothing -> pure (QC.counterexample "the formals did not decode" False)
+            Just stored -> do
+              let lambda = VLambda emptyEnv (namedBy name stored) code
+              cell <- evaluated lambda
+              (QC.=== lambda) <$> readComputed (unThunk cell),
       -- Upstream's addAttr in parser-state.hh names the function an
       -- attribute path's last name binds, and ExprLambda::setName in
       -- nixexpr.cc the function that is its body.
       runTestM "a set pattern bound to a static name reads back named, as does the one its body is" $ do
-        let inner = ELambda (FormalSet [Formal "a" Nothing] False) (ELit NixNull) NoCaptureInfo
-            outer = ELambda (FormalNamedSet "args" [] True) inner NoCaptureInfo
+        let inner = ELambda (testPos 1 1) (FormalSet [Formal "a" Nothing] False) (ELit NixNull) NoCaptureInfo
+            outer = ELambda (testPos 1 1) (FormalNamedSet "args" [] True) inner NoCaptureInfo
             boundBy key = ELet [NamedBinding (testPos 1 1) key outer] (ELit NixNull) NoCaptureInfo
             -- The two names a binding's lambda and its body decode with.
             lambdaNames expr = do
@@ -1390,7 +1403,7 @@ testBytecodeCorrupt = do
       runTestM "an unknown formal default kind is a corrupt-bytecode error" $ do
         Symbol name <- symbolIntern "zcorruptFormal"
         body <- literalOne
-        formalsOff <- dataWords invalidSymbolId [1, 0, name, unknownTag, body]
+        formalsOff <- dataWords noPosWord [invalidSymbolId, 1, 0, name, unknownTag, body]
         captureOff <- cbcEmitData captureNone
         cbcEmit OpLambda formalSet 0 formalsOff body captureOff >>= assertCorruptBytecode "formal default kind",
       -- Two formals whose defaults each share the other's slot, called
@@ -1402,7 +1415,7 @@ testBytecodeCorrupt = do
         toSecond <- cbcEmit OpResolvedVar 0 0 0 1 0
         toFirst <- cbcEmit OpResolvedVar 0 0 0 0 0
         body <- literalOne
-        formalsOff <- dataWords invalidSymbolId [2, 0, first, formalSharedDefault, toSecond, second, formalSharedDefault, toFirst]
+        formalsOff <- dataWords noPosWord [invalidSymbolId, 2, 0, first, formalSharedDefault, toSecond, second, formalSharedDefault, toFirst]
         captureOff <- cbcEmitData captureNone
         lambda <- cbcEmit OpLambda formalSet 0 formalsOff body captureOff
         argument <- bindingWords [] >>= \bindingsOff -> cbcEmit OpAttrs 0 0 bindingsOff 0 0
@@ -1410,13 +1423,15 @@ testBytecodeCorrupt = do
     ]
   where
     literalOne = cbcEmit OpLitInt 0 0 1 0 0
+    -- The word a lambda's formals lead with when it has no position.
+    noPosWord = 0
     -- Data words built by hand, first to last; answers the offset of the
     -- first.
     dataWords firstWord rest = cbcEmitData firstWord <* mapM_ cbcEmitData rest
     -- @x: 1@, built by hand with the given formals type and capture tag.
     lambdaWith formalsType captureTag = do
       Symbol name <- symbolIntern "x"
-      formalsOff <- cbcEmitData name
+      formalsOff <- dataWords noPosWord [name]
       captureOff <- cbcEmitData captureTag
       body <- literalOne
       cbcEmit OpLambda formalsType 0 formalsOff body captureOff
@@ -1670,7 +1685,7 @@ testBytecodeCompile = do
       runTestM "compile ELambda (FormalName)" $ do
         idx <-
           compileExpr
-            (ELambda (FormalName "x") (EResolvedVar 0 0) NoCaptureInfo)
+            (ELambda (testPos 1 1) (FormalName "x") (EResolvedVar 0 0) NoCaptureInfo)
         op <- cbcOpcode idx
         fl <- cbcFlags idx
         bodyIdx <- cbcArg2 idx
@@ -1923,6 +1938,7 @@ testBytecodeCompile = do
         idx <-
           compileExpr
             ( ELambda
+                (testPos 1 1)
                 (FormalSet [Formal "a" Nothing, Formal "b" (Just (ELit (NixInt 0)))] False)
                 (EResolvedVar 0 0)
                 NoCaptureInfo
@@ -1938,6 +1954,7 @@ testBytecodeCompile = do
         idx <-
           compileExpr
             ( ELambda
+                (testPos 1 1)
                 (FormalNamedSet "args" [Formal "x" Nothing] True)
                 (EResolvedVar 0 0)
                 NoCaptureInfo
@@ -1953,6 +1970,7 @@ testBytecodeCompile = do
         idx <-
           compileExpr
             ( ELambda
+                (testPos 1 1)
                 (FormalName "x")
                 (EResolvedVar 0 0)
                 (Captures [(1, 2), (3, 4)])
@@ -1986,6 +2004,7 @@ testBytecodeCompile = do
         idx <-
           compileExpr
             ( ELambda
+                (testPos 1 1)
                 (FormalName "x")
                 (EResolvedVar 0 0)
                 (CapturesWithScopes [(0, 0)])

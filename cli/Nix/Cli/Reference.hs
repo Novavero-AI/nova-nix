@@ -233,7 +233,7 @@ command name = case name of
                  Form "--expr 'EXPR'" "Evaluate an inline expression"
                ],
         commandDescription =
-          "Evaluates the expression in " <> targetSource <> ", and prints its value as `nix-instantiate --eval` prints it. With an argument from `--arg` or `--argstr`, the value is called first, as `nix-instantiate --eval` calls it: " <> callRule <> " Without one it is not called, and a function prints as `<LAMBDA>`; with `--aterm` it is called either way, as `nix-instantiate` calls it before it writes a derivation. A part of the value the evaluation never needed prints as `<CODE>`; with `--strict` the whole value is evaluated first. A relative path resolves against the file's directory, or for `--expr` and an `--arg` expression against the working directory. A `<name>` path, and a `<NAME>` argument, is looked up in the entries `--nix-path` adds, then `NIX_PATH`'s, then the `<nix/*>` expressions nova-nix ships with. An evaluation that writes to the store, as the fetchers do and, with `--read-write-mode`, `builtins.toFile` and `builtins.path` do, stops with an error at its first write to a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, when the store is opened directly; one that writes nothing is not refused, and a store reached through a daemon is not. With `NOVA_NIX_C_STATS` set to a file, an evaluation that succeeds writes to it a census of the memory its C data layer holds: the objects and bytes of each kind allocated, those its result, the root environment, the import cache and the search path still reach, and what finding them cost. With `NOVA_NIX_REGION_STATS` set to a file, it writes a census of regions: at the end of each force of a thunk, the bytes the force allocated and the bytes of them still reachable, and the most bytes collectors freeing at those points would have held.",
+          "Evaluates the expression in " <> targetSource <> ", and prints its value as `nix-instantiate --eval` prints it. With an argument from `--arg` or `--argstr`, the value is called first, as `nix-instantiate --eval` calls it: " <> callRule <> " Without one it is not called, and a function prints as `<LAMBDA>`; with `--aterm` it is called either way, as `nix-instantiate` calls it before it writes a derivation. A part of the value the evaluation never needed prints as `<CODE>`; with `--strict` the whole value is evaluated first. With `--raw` it prints the value coerced to a string, as string interpolation coerces one, with no quotes and no newline after it, and evaluates only what the coercion needs. With `--json` it prints the value as JSON, as `builtins.toJSON` writes it, then a newline, and with `--xml` the XML document `builtins.toXML` writes, in which each attribute and function has its `line` and `column`, and its file as `path` where it is in one, unless `--no-location` is given. Without `--strict` these two write the value as evaluation left it, evaluating only what they must look at to write a set: `--json` the `__toString` and `outPath` of a set that has one, and `--xml` the `type` of each set. A part nothing has evaluated, `--json` refuses with `cannot convert a thunk to JSON`, naming a function application or a black hole as such, and `--xml` writes it as `<unevaluated />`; with `--strict` each part is evaluated as it is written. If evaluating a part fails, `--xml` has written the document up to it, with its open elements closed, before the error. The last of `--aterm`, `--raw`, `--xml` and `--json` given decides the output. A relative path resolves against the file's directory, or for `--expr` and an `--arg` expression against the working directory. A `<name>` path, and a `<NAME>` argument, is looked up in the entries `--nix-path` adds, then `NIX_PATH`'s, then the `<nix/*>` expressions nova-nix ships with. An evaluation that writes to the store, as the fetchers do and, with `--read-write-mode`, `builtins.toFile` and `builtins.path` do, stops with an error at its first write to a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, when the store is opened directly; one that writes nothing is not refused, and a store reached through a daemon is not. With `NOVA_NIX_C_STATS` set to a file, an evaluation that succeeds writes to it a census of the memory its C data layer holds: the objects and bytes of each kind allocated, those its result, the root environment, the import cache and the search path still reach, and what finding them cost. With `NOVA_NIX_REGION_STATS` set to a file, it writes a census of regions: at the end of each force of a thunk, the bytes the force allocated and the bytes of them still reachable, and the most bytes collectors freeing at those points would have held.",
         commandExamples =
           Example "Evaluate an expression." ("eval" :| ["--expr", "1 + 2"]) ["3"]
             :| [ Example
@@ -244,6 +244,26 @@ command name = case name of
                    "Evaluate the whole value before printing it."
                    ("eval" :| ["--strict", "--expr", "{ a = 1 + 1; }"])
                    ["{ a = 2; }"],
+                 Example
+                   "Print an attribute set as JSON, evaluating every part of it."
+                   ("eval" :| ["--json", "--strict", "--expr", "{ a = 1; b = [ true null \"x\" ]; }"])
+                   ["{\"a\":1,\"b\":[true,null,\"x\"]}"],
+                 Example
+                   "Print a string with no quotes, as a script that reads it wants."
+                   ("eval" :| ["--raw", "--expr", "\"hello\" + \" world\""])
+                   ["hello world"],
+                 Example
+                   "Print an attribute set as XML, without the positions of its attributes."
+                   ("eval" :| ["--xml", "--no-location", "--expr", "{ a = 1; }"])
+                   [ "<?xml version='1.0' encoding='utf-8'?>",
+                     "<expr>",
+                     "  <attrs>",
+                     "    <attr name=\"a\">",
+                     "      <int value=\"1\" />",
+                     "    </attr>",
+                     "  </attrs>",
+                     "</expr>"
+                   ],
                  Example
                    "Print the `.drv` a derivation is written to the store as, to compare it with another evaluator's."
                    ("eval" :| ["--aterm", "--expr", "derivation { name = \"hello\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }"])
@@ -657,6 +677,10 @@ data FlagName
   | AddRootFlag
   | StrictFlag
   | AtermFlag
+  | RawFlag
+  | XmlFlag
+  | EvalJsonFlag
+  | NoLocationFlag
   | ReadWriteModeFlag
   | NixPathFlag
   | ArgFlag
@@ -776,9 +800,17 @@ flag name = case name of
   AddRootFlag ->
     long "add-root" (Just "PATH") "Link each `.drv` printed from `PATH`, with `-2`, `-3` and so on after it for the later ones, and print the link in place of the `.drv`; each link is a GC root" instantiateOnly
   StrictFlag ->
-    long "strict" Nothing "Deep-force all thunks before printing (warning: OOM on large results)" evalOnly
+    long "strict" Nothing "Evaluate every part of the value, before it is printed or, with `--json` and `--xml`, as each part is written; `--raw` evaluates only what its coercion needs (warning: OOM on large results)" evalOnly
   AtermFlag ->
     long "aterm" Nothing "Print the `.drv` ATerm of the derivation the target evaluates to, in place of its value" evalOnly
+  RawFlag ->
+    long "raw" Nothing "Print the value coerced to a string, as string interpolation coerces it, with no quotes and no newline after it" evalOnly
+  XmlFlag ->
+    long "xml" Nothing "Print the value as the XML document `builtins.toXML` writes, with the position of each attribute and function in it; a part nothing has evaluated is `<unevaluated />` unless `--strict` is given" evalOnly
+  EvalJsonFlag ->
+    long "json" Nothing "Print the value as JSON, as `builtins.toJSON` writes it, then a newline; a part nothing has evaluated is refused, as a thunk, a function application or a black hole, unless `--strict` is given" evalOnly
+  NoLocationFlag ->
+    long "no-location" Nothing "Leave the positions of attributes and functions out of the `--xml` document" evalOnly
   ReadWriteModeFlag ->
     long "read-write-mode" Nothing "Write what evaluation makes (`builtins.toFile`, `builtins.path` and the like) to the store and register it, and build or substitute what a path's context names, as `build` does; without it `eval` computes those paths, writes only what a fetcher fetches, and of the outputs a path's context names builds only those of a derivation whose `allowSubstitutes` is false while `always-allow-substitutes` is off, refusing to substitute any other" evalOnly
   NixPathFlag ->
