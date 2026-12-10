@@ -53,12 +53,60 @@
 -- the cache lacking it, as a 404 is; any other failure to read one fails
 -- as a failed transfer does, though once, since upstream retries only
 -- downloads.  A file a narinfo names must lie below the directory
--- ('cacheFilePath').  The first query of a run opens each such cache as
--- upstream opens it ('openCacheDirectory'): one that cannot be opened, or
--- whose @nix-cache-info@ names another store directory, is passed over for
--- the run after a warning, as upstream drops a substituter it cannot
--- open, and one whose @Priority@ does not read fails the query whatever
--- the fallback, as it fails upstream's command.
+-- ('cacheFilePath').
+--
+-- == Opening a cache
+--
+-- The first query that asks a cache opens it, as upstream opens each
+-- substituter it asks, and the caches are then asked in priority order.  A
+-- cache that cannot be opened is passed over after a warning, as upstream
+-- drops a substituter it cannot open, so a machine that cannot reach a
+-- cache builds what it cannot substitute.  One whose @Priority@ does not
+-- read fails the query whatever the fallback, as it fails upstream's
+-- command.
+--
+-- What opening a cache found lasts for a command, or for one daemon
+-- connection (an 'OpeningScope' over a t'CacheOpenings'), as upstream opens
+-- its substituters once in a process, and its forking daemon serves each
+-- connection in a process of its own.  A command that makes many runs, one
+-- for each fixed-output input it fetches, or a connection that is asked
+-- many things, opens each cache, and warns of one it passes over, once.
+-- What a cache said of each path lasts one run, in a t'CacheMemo'.
+--
+-- A @file:\/\/@ cache is opened by 'openCacheDirectory'.  An HTTP cache is
+-- opened by fetching its @nix-cache-info@, through the client, and under
+-- the retry policy, that its narinfos are fetched with
+-- ('readHttpCacheInfo'): the attempts are the @download-attempts@ setting,
+-- five by default.  It is passed over when the file cannot be fetched,
+-- when the cache says it has none (a 404 or 410: upstream then tries to
+-- upload one, which a substituter here never does, so a cache that would
+-- accept the upload is passed over where upstream opens it), or when the
+-- file names another store directory.  A refusal of the request (401, 403
+-- or 407) fails the fetch, as it does upstream.  The URL of an HTTP cache
+-- names the cache alone: a query, which upstream reads as the store's
+-- settings, such as its @priority@, and a fragment are refused, and the
+-- cache states its priority in its @nix-cache-info@ ('cacheSite').
+--
+-- The differences from upstream that remain:
+--
+-- * Upstream keeps what an HTTP cache's @nix-cache-info@ said in its
+--   narinfo cache on disk, and opens the cache from an entry younger than
+--   @narinfo-cache-meta-ttl@ (a week) without asking it.  nova-nix has no
+--   narinfo cache on disk, so every command fetches the file, and a
+--   command that cannot reach the cache drops it, where upstream with a
+--   recent entry opens it and then fails its first query.
+-- * Upstream opens its substituters in parallel and waits for the longest.
+--   Here they are opened one after another, so a command that cannot reach
+--   several waits for the attempts of each in turn.
+-- * When a request to an HTTP cache fails, a @nix-cache-info@'s included,
+--   upstream says @disabling binary cache \'URL\' for 60 seconds@ and fails
+--   every request to the cache in that minute with the same error.  Here
+--   nothing is said or disabled: a cache that cannot be opened is passed
+--   over for the scope, and one that opened and then fails a request is
+--   asked again by the next query.
+-- * A failed fetch is told in nova-nix's words, which name the URL and
+--   the failure, where upstream says it was unable to download the URL
+--   with the transfer layer's own text.
 --
 -- == Cache priority
 --
@@ -69,16 +117,10 @@
 -- trusted-public-keys = cache.novavero.ai-1:... cache.example.org-1:...
 -- @
 --
--- A @file:\/\/@ cache is asked at the priority its @nix-cache-info@
--- states, or at upstream's default of 0 when it states none, as upstream
--- reads that file for a cache's priority; caches of equal priority are
--- asked in the order configured.  An HTTP cache's @nix-cache-info@ is not
--- read: it is asked at the priority its t'CacheConfig' gives, where
--- upstream asks at the one the file states (cache.nixos.org states 40).
--- So among HTTP caches the configured priorities decide alone, and a
--- @file:\/\/@ cache stating a priority between an HTTP cache's stated one
--- and its configured one is asked on the other side of it from where
--- upstream asks it.
+-- A cache is asked at the priority its @nix-cache-info@ states
+-- (cache.nixos.org states 40), or at upstream's default of 0 when it states
+-- none, as upstream reads that file for a cache's priority; caches of equal
+-- priority are asked in the order configured.
 --
 -- Our nova-cache server implements this protocol.  The narinfo format,
 -- NAR serialization, signature verification - all handled by the
@@ -90,10 +132,15 @@ module Nix.Substituter
     Substitute,
     substitutePath,
     substituteCache,
+    substitutePriority,
     substituteSizes,
     CacheMemo,
-    emptyCacheMemo,
+    runQueries,
+    OpeningScope (..),
+    CacheOpenings,
+    newCacheOpenings,
     queryReferencesWith,
+    queryMassQueryWith,
     queryNextOfferWith,
     fetchSubstituteWith,
 
@@ -119,6 +166,7 @@ module Nix.Substituter
     verifiedNarDigest,
 
     -- * Pure helpers (exported for testing)
+    readHttpCacheInfo,
     maxNarInfoBody,
     readBodyCapped,
     validateNarInfoFields,
@@ -145,10 +193,11 @@ module Nix.Substituter
   )
 where
 
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import Control.Exception (Exception, IOException, SomeException, bracket, catch, catches, displayException, onException, throwIO, tryJust)
 import Control.Monad (guard, void, when)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.State.Strict (StateT, gets, modify')
+import Control.Monad.State.Strict (StateT, evalStateT, gets, modify')
 import Data.Bifunctor (bimap, first)
 import qualified Data.ByteString as BS
 import Data.Either (isRight)
@@ -168,7 +217,7 @@ import Data.Word (Word64)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Client.TLS as HTTPS
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), cacheFilePath, fileUrlDirectory, openCacheDirectory)
+import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..), cacheFilePath, cacheInfoFileName, fileUrlDirectory, openCacheDirectory, readCacheInfo)
 import Nix.Compression (NarCompression (..), parseNarCompression)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature, caAlgo, caDigest, caMethod, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
@@ -216,11 +265,7 @@ data CacheConfig = CacheConfig
     ccSecretKeyFiles :: ![BS.ByteString],
     -- | Whether a narinfo must be signed by a trusted key, upstream's
     -- @require-sigs@.
-    ccRequireSigs :: !RequireSigs,
-    -- | Priority (lower = checked first) of an HTTP cache;
-    -- 'defaultCacheConfig' gives cache.nixos.org 40.  A @file:\/\/@ cache
-    -- is asked at the priority its @nix-cache-info@ states instead.
-    ccPriority :: !Int
+    ccRequireSigs :: !RequireSigs
   }
   deriving (Eq, Show)
 
@@ -232,15 +277,17 @@ data CacheTransport
     DirectoryTransport !FilePath
   deriving (Eq, Show)
 
--- | A cache as a run asks it: its configuration, with the priority it is
--- asked at, and where its files are read.  Only opening a cache makes one
--- ('openCache').
-data OpenedCache = OpenedCache !CacheConfig !CacheTransport
+-- | A cache as a run asks it: its configuration, the priority it is asked
+-- at (lower first) and whether a mass query asks it, which its
+-- @nix-cache-info@ states, and where its files are read.  Only opening a
+-- cache makes one ('openCache').
+data OpenedCache = OpenedCache
+  { openedConfig :: !CacheConfig,
+    openedPriority :: !Int,
+    openedMassQuery :: !MassQuery,
+    openedTransport :: !CacheTransport
+  }
   deriving (Eq, Show)
-
--- | The configuration of an opened cache.
-openedConfig :: OpenedCache -> CacheConfig
-openedConfig (OpenedCache cache _) = cache
 
 -- | Whether a substituted path that is not content-addressed must be
 -- signed by a trusted key, as upstream's @require-sigs@ says.
@@ -258,8 +305,7 @@ defaultCacheConfig =
     { ccUrl = "https://cache.nixos.org",
       ccPublicKeys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="],
       ccSecretKeyFiles = [],
-      ccRequireSigs = RequireSigs,
-      ccPriority = 40
+      ccRequireSigs = RequireSigs
     }
 
 -- | Result of fetching a path from the cache that offered it
@@ -318,42 +364,84 @@ substitutePath (Substitute sp _ _ _) = sp
 substituteSizes :: Substitute -> (Word64, Word64)
 substituteSizes (Substitute _ _ narInfo _) = (maybe 0 fromInteger (NarInfo.niFileSize narInfo), fromInteger (NarInfo.niNarSize narInfo))
 
--- | The cache a t'Substitute' comes from, with the priority it was asked
--- at.
+-- | The cache a t'Substitute' comes from.
 substituteCache :: Substitute -> CacheConfig
 substituteCache (Substitute _ cache _ _) = openedConfig cache
 
--- | What the caches have said in one run.  Each @file:\/\/@ cache is opened
--- once a run, where upstream opens each substituter once a process, so a
--- command that makes several runs opens it, and warns of one it passes
--- over, in each.  Each cache that answers about a path is asked once: the
--- narinfo it served, which validated, or 'Nothing' when it does not hold
--- the path.  A query that
--- failed is not remembered, so the next one asks again, and neither is a
--- cache whose @Priority@ did not read.  Upstream's per-store path-info cache
--- keeps the same: the info a substituter returned, a path it lacks
--- included, and never a failure, which is thrown before the cache is
--- written.  Its entries expire after @narinfo-cache-positive-ttl@ and
+-- | The priority the cache a t'Substitute' comes from was asked at, as its
+-- @nix-cache-info@ states it.
+substitutePriority :: Substitute -> Int
+substitutePriority (Substitute _ cache _ _) = openedPriority cache
+
+-- | What the caches have said in one run, and the t'CacheOpenings' where it
+-- finds what opening them found.  Each cache that answers about a path is
+-- asked once: the narinfo it served, which validated, or 'Nothing' when it
+-- does not hold the path.  A query that failed is not remembered, so the
+-- next one asks again.  Upstream's per-store path-info cache keeps the
+-- same: the info a substituter returned, a path it lacks included, and
+-- never a failure, which is thrown before the cache is written.  Its
+-- entries expire after @narinfo-cache-positive-ttl@ and
 -- @narinfo-cache-negative-ttl@ (a month and an hour) and are also kept on
--- disk across runs; these last one run.
+-- disk across runs; these last one run, as nothing here expires an entry
+-- and a daemon connection that kept them would answer from a cache's old
+-- contents.
 data CacheMemo = CacheMemo
-  { -- | What opening each @file:\/\/@ cache found, by its URL.
-    memoDirectories :: !(Map Text DirectoryOpening),
+  { -- | What opening each cache found, which the run shares with every
+    -- other run given the same cell.
+    memoOpenings :: !CacheOpenings,
     -- | What each cache said about each path, by narinfo URL.
     memoNarInfos :: !(Map Text (Maybe NarInfo.NarInfo))
   }
 
--- | What opening a @file:\/\/@ cache found.
-data DirectoryOpening
-  = -- | The cache's directory, and the priority it is asked at.
-    DirectoryOpened !FilePath !Int
-  | -- | The cache is passed over for the run, as a warning said when it
-    -- was opened.
-    DirectoryDropped
+-- | How long what opening a cache found lasts.
+data OpeningScope
+  = -- | One run: each run opens the caches it asks, as a caller that makes
+    -- a single run needs no cell for.
+    OpeningsPerRun
+  | -- | Every run given the same cell: the first to ask a cache opens it,
+    -- and warns of it if it is passed over, and the others find that
+    -- opening.  Upstream opens its substituters once a process, so a
+    -- command is one scope, and a daemon connection, which upstream's
+    -- daemon serves in a process of its own, is another.
+    OpeningsShared !CacheOpenings
+  deriving (Eq, Show)
 
--- | A run that has asked no cache anything.
-emptyCacheMemo :: CacheMemo
-emptyCacheMemo = CacheMemo {memoDirectories = Map.empty, memoNarInfos = Map.empty}
+-- | What opening each cache found, by its URL (an HTTP cache's without
+-- trailing slashes), for the runs of one scope ('OpeningScope').  Filled
+-- by whichever run first asks a cache, and never emptied.  The cell is
+-- mutable state at the one boundary where a process's runs meet: a
+-- command, or a daemon connection, makes it once and hands it to every
+-- run it makes, and everything decided from what it holds ('openingFrom',
+-- 'cacheSite') is pure.  An opening is made with the cell held, so two
+-- runs on two threads asking one cache open it once; the one that waits
+-- finds what the other found.
+newtype CacheOpenings = CacheOpenings (MVar (Map Text CacheOpening))
+  deriving (Eq)
+
+instance Show CacheOpenings where
+  showsPrec _ _ = showString "CacheOpenings"
+
+-- | An empty cell, for a scope that has opened no cache.
+newCacheOpenings :: IO CacheOpenings
+newCacheOpenings = CacheOpenings <$> newMVar Map.empty
+
+-- | What opening a cache found.
+data CacheOpening
+  = -- | Where the cache's files are read, the priority it is asked at, and
+    -- whether a mass query asks it.
+    CacheOpened !CacheTransport !Int !MassQuery
+  | -- | The cache is passed over, for the reason a warning gave when it
+    -- was opened.
+    CacheDropped !Text
+
+-- | One run of queries, which has asked no cache anything and finds what
+-- opening them found where the scope says.
+runQueries :: OpeningScope -> StateT CacheMemo IO a -> IO a
+runQueries scope queries = do
+  openings <- case scope of
+    OpeningsPerRun -> newCacheOpenings
+    OpeningsShared shared -> pure shared
+  evalStateT queries CacheMemo {memoOpenings = openings, memoNarInfos = Map.empty}
 
 -- | Fetch a path from the cache that offered it, as that cache's narinfo
 -- describes it, asking no cache anything more: the build's half of a
@@ -429,9 +517,10 @@ underPathLock store sp substituteLocked = do
 -- The caches are opened first ('openCaches'), and a cache whose
 -- @Priority@ does not read fails the query with 'QueryFailed' whatever the
 -- fallback.  They are asked in priority order, as upstream's substitution
--- goal asks them.  One without the path is passed over.  So is one whose
--- narinfo names another path, and the scan says why, and one no trusted
--- key signed, with upstream's warning ('unsignedWarning').  A query that
+-- goal asks them, each of those that opened.  One without the path is
+-- passed over.  So is one whose narinfo names another path, and the scan
+-- says why, and one no trusted key signed, with upstream's warning
+-- ('unsignedWarning').  A query that
 -- fails, once its retries are spent or on a narinfo that does not
 -- validate, ends the scan with 'QueryFailed' under 'NoFallback', as
 -- upstream rethrows it.  Under 'BuildFromSource' it is
@@ -444,11 +533,40 @@ underPathLock store sp substituteLocked = do
 -- once and a path no cache holds is looked for once; a query that failed
 -- is made again.
 queryReferencesWith :: Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
-queryReferencesWith logger policy effects fallback caches sp = do
-  opened <- openCaches logger caches
+queryReferencesWith = queryWith EveryCache
+
+-- | 'queryReferencesWith' as a mass query asks, which of many paths the
+-- caches hold: only the caches that state @WantMassQuery: 1@ in their
+-- @nix-cache-info@ are asked, as upstream's @querySubstitutablePaths@,
+-- which the daemon's operation of that name makes, skips the others.  Every
+-- cache is opened all the same, and warned of if it is passed over, as
+-- upstream opens its substituters before it asks any.  A build's own
+-- queries ask every cache whatever it states.
+queryMassQueryWith :: Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
+queryMassQueryWith = queryWith MassQueryCaches
+
+-- | Which of the opened caches a query asks.
+data CacheSelection
+  = -- | All of them, as a build asks.
+    EveryCache
+  | -- | Those that want a mass query ('openedMassQuery').
+    MassQueryCaches
+
+-- | Whether a query asks an opened cache.
+asks :: CacheSelection -> OpenedCache -> Bool
+asks selection cache = case selection of
+  EveryCache -> True
+  MassQueryCaches -> openedMassQuery cache == WantsMassQuery
+
+-- | A query over the caches the selection asks, in priority order.
+queryWith :: CacheSelection -> Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> StateT CacheMemo IO (Offer Substitute)
+queryWith selection logger policy effects fallback caches sp = do
+  opened <- openCaches logger retry caches
   case opened of
     Left failure -> pure (QueryFailed failure)
-    Right usable -> offerFrom logger (Retrying policy effects) fallback (sortCaches usable) sp
+    Right usable -> offerFrom logger retry fallback (sortCaches (filter (asks selection) usable)) sp
+  where
+    retry = Retrying policy effects
 
 -- | 'queryReferencesWith' over the caches after the one a t'Substitute'
 -- came from, for a path that substitute did not deliver: upstream's goal
@@ -491,57 +609,133 @@ reportCache logger cache sp message =
 -- Opening caches
 -- ---------------------------------------------------------------------------
 
--- | The caches a run asks, each opened once in the run ('openCache'): an
--- HTTP cache as configured, its URL without trailing slashes, and a
--- @file:\/\/@ cache as upstream opens a local binary cache store
--- ('openCacheDirectory'), asked at the priority its @nix-cache-info@
--- states, or at upstream's default when it states none.  One that cannot
--- be opened is left out after a warning to the logger, as upstream drops
--- a substituter it cannot open.  One whose @Priority@ does not read
--- is the 'Left', as it fails upstream's command, and is opened again by
--- the next query.
-openCaches :: Logger -> [CacheConfig] -> StateT CacheMemo IO (Either Text [OpenedCache])
-openCaches logger caches = fmap catMaybes . sequenceA <$> traverse (openCache logger) caches
+-- | The caches a run asks, each opened once in the scope the run belongs to
+-- ('openCache', 'OpeningScope'): an HTTP cache as upstream opens one, by
+-- fetching its @nix-cache-info@ ('readHttpCacheInfo'), with its URL
+-- without trailing slashes, and a @file:\/\/@ cache as upstream opens a
+-- local binary cache store ('openCacheDirectory').  Each is asked at the
+-- priority its @nix-cache-info@ states, or at upstream's default when it
+-- states none.  One that cannot be opened is left out after a warning to
+-- the logger, as upstream drops a substituter it cannot open.  One whose
+-- @Priority@ does not read is the 'Left', as it fails upstream's command,
+-- and is opened again by the next query.
+openCaches :: Logger -> Retrying -> [CacheConfig] -> StateT CacheMemo IO (Either Text [OpenedCache])
+openCaches logger retry caches = do
+  openings <- gets memoOpenings
+  liftIO (fmap catMaybes . sequenceA <$> traverse (openCache logger retry openings) caches)
 
--- | One cache, opened for the run ('openCaches'): 'Nothing' when it is
--- passed over.
-openCache :: Logger -> CacheConfig -> StateT CacheMemo IO (Either Text (Maybe OpenedCache))
-openCache logger cache = case fileUrlDirectory "state its priority in its nix-cache-info" (T.unpack url) of
-  Nothing -> pure (Right (Just (OpenedCache cache {ccUrl = T.dropWhileEnd (== '/') url} HttpTransport)))
-  Just named -> do
-    remembered <- gets (Map.lookup url . memoDirectories)
-    fmap usable <$> maybe (openDirectory named) (pure . Right) remembered
+-- | One cache, opened in the scope the cell belongs to ('openCaches'):
+-- 'Nothing' when it is passed over.  A cache the cell holds is not opened
+-- again, so a warning of one passed over is given once, by the run that
+-- opened it.  The cell is held across the opening, so a retry's wait is a
+-- wait for every other run asking for a cache.
+openCache :: Logger -> Retrying -> CacheOpenings -> CacheConfig -> IO (Either Text (Maybe OpenedCache))
+openCache logger retry (CacheOpenings cell) cache = modifyMVar cell $ \found ->
+  case Map.lookup key found of
+    Just opening -> pure (found, Right (usable opening))
+    Nothing -> do
+      outcome <- open
+      case outcome of
+        Left unreadable -> pure (found, Left unreadable)
+        Right opening -> do
+          traverse_ (logWarning logger) (droppedFor opening)
+          pure (Map.insert key opening found, Right (usable opening))
   where
-    url = ccUrl cache
+    site = cacheSite (ccUrl cache)
+    key = siteKey (ccUrl cache) site
     usable opening = case opening of
-      DirectoryOpened dir priority -> Just (OpenedCache cache {ccPriority = priority} (DirectoryTransport dir))
-      DirectoryDropped -> Nothing
-    openDirectory named = case named of
-      Left refusal -> dropped refusal
-      Right dir -> do
-        outcome <- liftIO (openCacheDirectory url dir)
-        case outcome of
-          Left (CachePriorityInvalid message) -> pure (Left message)
-          Left (CacheUnopenable message) -> dropped message
-          Right info -> remember (DirectoryOpened dir (fromMaybe defaultCachePriority (ciPriority info)))
-    dropped message = do
-      liftIO (logWarning logger message)
-      remember DirectoryDropped
-    remember :: DirectoryOpening -> StateT CacheMemo IO (Either Text DirectoryOpening)
-    remember opening = do
-      modify' (\memo -> memo {memoDirectories = Map.insert url opening (memoDirectories memo)})
-      pure (Right opening)
+      CacheOpened transport priority massQuery -> Just (OpenedCache cache {ccUrl = key} priority massQuery transport)
+      CacheDropped _ -> Nothing
+    droppedFor opening = case opening of
+      CacheOpened {} -> Nothing
+      CacheDropped reason -> Just reason
+    open = case site of
+      CacheUnreadable reason -> pure (Right (CacheDropped reason))
+      CacheOverHttp base -> openingFrom HttpTransport . readHttpCacheInfo base <$> fetchCacheInfo retry base
+      CacheInDirectory dir -> openingFrom (DirectoryTransport dir) <$> openCacheDirectory (ccUrl cache) dir
 
--- | The priority a @file:\/\/@ cache is asked at when its @nix-cache-info@
--- states none: upstream's default for every store's @priority@ setting,
--- which that file's field replaces.
+-- | What a cache is configured as, read from its URL.
+data CacheSite
+  = -- | An HTTP cache, by its URL without trailing slashes.
+    CacheOverHttp !Text
+  | -- | A cache in this directory.
+    CacheInDirectory !FilePath
+  | -- | A URL that names no cache, and why.
+    CacheUnreadable !Text
+  deriving (Eq, Show)
+
+-- | The cache a URL names.  A URL of a directory is read, or refused, as
+-- 'fileUrlDirectory' reads one.  An HTTP cache's URL is refused when it
+-- has a query, which upstream reads as the store's settings (a @priority@
+-- among them) where appending @\/nix-cache-info@ would make it part of the
+-- query, or a fragment, which upstream drops where appending would make it
+-- part of the fragment, so the request would be for the cache's root.
+-- Trailing slashes are dropped from the URL of one that is kept, as
+-- upstream drops them.
+cacheSite :: Text -> CacheSite
+cacheSite url = case fileUrlDirectory "state its priority in its nix-cache-info" (T.unpack url) of
+  Just (Left reason) -> CacheUnreadable reason
+  Just (Right dir) -> CacheInDirectory dir
+  Nothing
+    | T.any (`elem` httpUrlSuffixCharacters) url ->
+        CacheUnreadable ("an HTTP cache URL with a query or a fragment is not read here; name the cache without it, and state its priority in its nix-cache-info: " <> url)
+    | otherwise -> CacheOverHttp (T.dropWhileEnd (== '/') url)
+
+-- | The characters that begin the query and the fragment of an HTTP URL.
+httpUrlSuffixCharacters :: String
+httpUrlSuffixCharacters = "?#"
+
+-- | The name a cache's opening is kept under: its URL, without the
+-- trailing slashes an HTTP cache's has dropped.
+siteKey :: Text -> CacheSite -> Text
+siteKey url site = case site of
+  CacheOverHttp base -> base
+  CacheInDirectory _ -> url
+  CacheUnreadable _ -> url
+
+-- | What opening a cache found, from what reading its @nix-cache-info@
+-- said ('readCacheInfo', 'readHttpCacheInfo'): a cache that cannot be
+-- opened is dropped, with the reason a warning gives, and one whose
+-- @Priority@ does not read is the 'Left', which fails the query.
+openingFrom :: CacheTransport -> Either CacheOpenFailure CacheInfo -> Either Text CacheOpening
+openingFrom transport info = case info of
+  Left (CachePriorityInvalid message) -> Left message
+  Left (CacheUnopenable message) -> Right (CacheDropped message)
+  Right found -> Right (CacheOpened transport (fromMaybe defaultCachePriority (ciPriority found)) (ciMassQuery found))
+
+-- | A @nix-cache-info@ request to an HTTP cache, under the substitution's
+-- retry policy: the file's bytes, none when the cache does not hold it, or
+-- why the request failed.
+fetchCacheInfo :: Retrying -> Text -> IO (Either AttemptFailure (Maybe BS.ByteString))
+fetchCacheInfo (Retrying policy effects) base =
+  retryTransient policy effects (readHttpFile OnlyNotFoundIsAbsence base (T.pack cacheInfoFileName) cappedBody)
+  where
+    cappedBody body = do
+      capped <- readBodyCapped maxNarInfoBody body
+      pure (maybe (Left (FatalFailure ("nix-cache-info body of '" <> base <> "' exceeds " <> T.pack (show maxNarInfoBody) <> " bytes"))) Right capped)
+
+-- | What an HTTP cache's @nix-cache-info@ request ('fetchCacheInfo') says
+-- of opening the cache, named by its URL: what the file states, read as
+-- 'readCacheInfo' reads a directory's; for a cache that has none, that it
+-- does not appear to be a binary cache, as upstream says of one it cannot
+-- upload the file to; and for a request that failed, the failure's own
+-- message.
+readHttpCacheInfo :: Text -> Either AttemptFailure (Maybe BS.ByteString) -> Either CacheOpenFailure CacheInfo
+readHttpCacheInfo url fetched = case fetched of
+  Left failure -> Left (CacheUnopenable (attemptFailureMessage failure))
+  Right Nothing -> Left (CacheUnopenable ("'" <> url <> "' does not appear to be a binary cache"))
+  Right (Just contents) -> readCacheInfo url contents
+
+-- | The priority a cache is asked at when its @nix-cache-info@ states none:
+-- upstream's default for every store's @priority@ setting, which that
+-- file's field replaces.
 defaultCachePriority :: Int
 defaultCachePriority = 0
 
 -- | Sort caches by priority, lower first, and those of one priority in the
 -- order given, as upstream sorts its substituters.
 sortCaches :: [OpenedCache] -> [OpenedCache]
-sortCaches = sortBy (comparing (ccPriority . openedConfig))
+sortCaches = sortBy (comparing openedPriority)
 
 -- | The retry policy and its effects, carried to every request one
 -- substitution makes.
@@ -551,7 +745,7 @@ data Retrying = Retrying !FetchRetryPolicy !(RetryEffects IO)
 -- served over HTTP.  A directory's file is read once, as upstream retries
 -- downloads alone.
 attemptOn :: Retrying -> OpenedCache -> IO (Either AttemptFailure a) -> IO (Either AttemptFailure a)
-attemptOn (Retrying policy effects) (OpenedCache _ transport) attempt = case transport of
+attemptOn (Retrying policy effects) cache attempt = case openedTransport cache of
   HttpTransport -> retryTransient policy effects attempt
   DirectoryTransport _ -> attempt
 
@@ -989,10 +1183,11 @@ storePathBaseOf path =
 -- Reading a cache's files
 -- ---------------------------------------------------------------------------
 
--- | Cap on a narinfo response body, mirroring nova-cache's server-side
--- @maxNarInfoBodySize@ - the server bounds what it reads, and the
--- client bounds what any cache in its list can make it buffer.
--- Narinfo is small key-value text; 4 MB is far beyond any real one.
+-- | Cap on a narinfo response body, and on a @nix-cache-info@ one,
+-- mirroring nova-cache's server-side @maxNarInfoBodySize@ - the server
+-- bounds what it reads, and the client bounds what any cache in its list
+-- can make it buffer.  Both are small key-value text; 4 MB is far beyond
+-- any real one.
 maxNarInfoBody :: Int
 maxNarInfoBody = 4 * 1024 * 1024
 
@@ -1013,42 +1208,33 @@ readBodyCapped cap reader = go [] 0
                 then pure Nothing
                 else go (chunk : chunks) newTotal
 
+-- | Which answers to a request for a file of an HTTP cache say the cache
+-- does not hold it.
+data AbsenceRule
+  = -- | A 404 or 410, and a 403 as well, as a narinfo or a NAR is read: an S3
+    -- bucket that cannot be listed answers a missing key with 403, which
+    -- upstream's HTTP store reads as the file not being there.  A 401 or
+    -- 407, which need credentials the request lacked, fail it.
+    ForbiddenIsAbsence
+  | -- | A 404 or 410 alone, and a 403, 401 or 407 fails the request, as
+    -- upstream's HTTP store reads a cache's @nix-cache-info@.
+    OnlyNotFoundIsAbsence
+  deriving (Eq, Show)
+
 -- | Read one file of a cache, named relative to it, the consumer given
 -- the file's bytes as a chunk source: @Right Nothing@ when the cache does
 -- not hold the file.
 --
--- Over HTTP, that is a 'NotFound' or 'Forbidden' answer (404, 410, 401,
--- 403, 407), the cache saying so, not a failure to retry: upstream's
--- transfer layer retries neither, and its binary cache store reads both
--- as the file not being there.  Any other status is a failure, retried
--- when upstream retries it, and the transfer layer classifies what the
--- request throws ('transferFailureHandlers').  The process-global TLS
--- manager serves every request, for its connection pooling and
--- keep-alive.
---
--- From a directory, it is the file not existing, as upstream's local
--- binary cache store reads one.  A name the cache cannot hold
--- ('cacheFilePath'), and any other failure to read the file or to write
--- what it carries, fails, and is never retried ('attemptOn').
+-- Over HTTP, that is an answer that says so ('readHttpFile' under
+-- 'ForbiddenIsAbsence').  From a directory, it is the file not existing, as
+-- upstream's local binary cache store reads one.  A name the cache cannot
+-- hold ('cacheFilePath'), and any other failure to read the file or to
+-- write what it carries, fails, and is never retried ('attemptOn').
 readCacheFile :: OpenedCache -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
-readCacheFile (OpenedCache cache transport) file consume = case transport of
-  HttpTransport -> overHttp `catches` transferFailureHandlers url
+readCacheFile cache file consume = case openedTransport cache of
+  HttpTransport -> readHttpFile ForbiddenIsAbsence (ccUrl (openedConfig cache)) file consume
   DirectoryTransport dir -> either (pure . Left . FatalFailure) fromFile (cacheFilePath dir file)
   where
-    url = ccUrl cache <> "/" <> file
-    overHttp = do
-      manager <- HTTPS.getGlobalManager
-      request <- withUserAgent <$> HTTP.parseRequest (T.unpack url)
-      withTransfer request manager $ \response ->
-        let status = HTTP.responseStatus response
-         in if status == HTTP.status200
-              then fmap Just <$> consume (HTTP.responseBody response)
-              else pure (unserved status)
-    unserved status = case statusError status of
-      NotFound -> Right Nothing
-      Forbidden -> Right Nothing
-      Misc -> Left (fetchStatusFailure url status)
-      Transient -> Left (fetchStatusFailure url status)
     -- Only the open's does-not-exist is the cache lacking the file: one
     -- raised while the consumer writes is a failure like any other.
     fromFile path =
@@ -1059,6 +1245,35 @@ readCacheFile (OpenedCache cache transport) file consume = case transport of
       Just fileHandle -> fmap Just <$> consume (BS.hGetSome fileHandle fileReadChunkBytes)
     readFailure :: IOException -> IO (Either AttemptFailure b)
     readFailure err = pure (Left (FatalFailure (T.pack (displayException err))))
+
+-- | Read one file of an HTTP cache, below its URL, the consumer given the
+-- body as a chunk source.  A file the cache does not hold is
+-- @Right Nothing@, which a 404 or 410 says (a 'NotFound'), the cache
+-- saying so and not a failure to retry: upstream's transfer layer does not
+-- retry it.  The rule given says whether a 403 ('Forbidden') says it too.
+-- Any other status is a failure, retried when upstream retries it, and the
+-- transfer layer classifies what the request throws
+-- ('transferFailureHandlers').  The process-global TLS manager serves
+-- every request, for its connection pooling and keep-alive.
+readHttpFile :: AbsenceRule -> Text -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
+readHttpFile rule base file consume = overHttp `catches` transferFailureHandlers url
+  where
+    url = base <> "/" <> file
+    overHttp = do
+      manager <- HTTPS.getGlobalManager
+      request <- withUserAgent <$> HTTP.parseRequest (T.unpack url)
+      withTransfer request manager $ \response ->
+        let status = HTTP.responseStatus response
+         in if status == HTTP.status200
+              then fmap Just <$> consume (HTTP.responseBody response)
+              else pure (unserved status)
+    unserved status = case (statusError status, rule) of
+      (NotFound, _) -> Right Nothing
+      (Forbidden, ForbiddenIsAbsence) -> Right Nothing
+      (Forbidden, OnlyNotFoundIsAbsence) -> Left (fetchStatusFailure url status)
+      (Unauthorized, _) -> Left (fetchStatusFailure url status)
+      (Misc, _) -> Left (fetchStatusFailure url status)
+      (Transient, _) -> Left (fetchStatusFailure url status)
 
 -- | One narinfo request: @Right Nothing@ when the cache does not hold it
 -- ('readCacheFile').  A narinfo that arrived whole and does not parse, or

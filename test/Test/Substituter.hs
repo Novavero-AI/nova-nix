@@ -12,7 +12,6 @@ where
 
 import Control.Exception (ErrorCall (..), SomeAsyncException (..), SomeException, asyncExceptionToException, bracket, bracket_, fromException, throwIO, toException, try)
 import Control.Monad (void)
-import Control.Monad.State.Strict (evalStateT)
 import qualified Data.ByteString as BS
 import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
@@ -25,14 +24,15 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import GHC.IO.Encoding (getFileSystemEncoding, mkTextEncoding, setFileSystemEncoding)
 import GHC.IO.Exception (IOErrorType (InvalidArgument), IOException (IOError))
-import HttpFixture (Reply (..), httpResponse, withHttpServer)
+import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withHttpServer, withRefusingPort)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig, substitutePaths)
+import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..))
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
-import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects)
+import Nix.Http (AttemptFailure (..), FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
 import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
@@ -407,10 +407,10 @@ testSubstituter = do
           Right (publicKey, narInfo) -> do
             let served = Map.fromList [(narInfoRequest sp, TE.encodeUtf8 narInfo), ("/nar/trailing.nar", nar <> "bytes after the archive")]
                 route target _ = Send (maybe (httpResponse "404 Not Found" "") (httpResponse "200 OK") (Map.lookup target served))
-            withHttpServer route $ \base _ _ ->
+            withBinaryCache route $ \base _ ->
               bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                 bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
-                  result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [publicKey] [] Subst.RequireSigs 40] sp
+                  result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [publicKey] [] Subst.RequireSigs] sp
                   case result of
                     Subst.SubstSuccess reg lock -> do
                       releasePathLock lock
@@ -838,9 +838,6 @@ testSubstituter = do
       -- defaultCacheConfig has correct URL
       runTest "defaultCacheConfig url" $
         assertEqual "default-url" "https://cache.nixos.org" (Subst.ccUrl Subst.defaultCacheConfig),
-      -- defaultCacheConfig has priority 40
-      runTest "defaultCacheConfig priority" $
-        assertEqual "default-prio" 40 (Subst.ccPriority Subst.defaultCacheConfig),
       -- verifyNarHash: matching NAR hash accepted (HIGH#2 integrity gate);
       -- the returned digest is the declared hash, decoded.
       runTest "verifyNarHash accepts matching hash" $
@@ -1726,7 +1723,34 @@ testSubstituterRetry = do
           unsignedNarInfo = Send (httpResponse "200 OK" (TE.encodeUtf8 (NarInfo.renderNarInfo unsigned)))
           trustingCache base = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs
           -- A cache whose settings take a narinfo unsigned.
-          lenientCache base = (trustingCache base 40) {Subst.ccRequireSigs = Subst.AcceptUnsigned}
+          lenientCache base = (trustingCache base) {Subst.ccRequireSigs = Subst.AcceptUnsigned}
+          -- A cache serving the fixture's path, whose nix-cache-info is
+          -- the reply given, whatever it is asked.
+          statingCacheInfo infoReply path earlier
+            | path == cacheInfoRequest = infoReply
+            | otherwise = route (const narInfoOk) (const narOk) path earlier
+          -- The reply of a cache whose nix-cache-info is these bytes.
+          cacheInfoIs = Send . httpResponse "200 OK"
+          -- What the queries 'asked' makes, given a logger and the retry
+          -- effects, give: the offers, the warnings they gave the logger,
+          -- and how long their retries slept.  Retries are not logged, so
+          -- the warnings are the queries' own.
+          recordingQueries asked = do
+            logged <- newIORef []
+            slept <- newIORef []
+            let recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+                effects = RetryEffects {reSleepMs = \ms -> atomicModifyIORef' slept (\seen -> (seen ++ [ms], ())), reJitter = pure 0, reWarn = const (pure ())}
+            offers <- asked recording effects
+            (,,) (map offerCache offers) <$> readIORef logged <*> readIORef slept
+          -- A run's queries for the fixture's paths, in one run of their own.
+          queriedLogging fallback caches paths = recordingQueries $ \recording effects ->
+            Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryReferencesWith recording defaultFetchRetryPolicy effects fallback caches) paths)
+          -- One run for each path, all in the opening scope given.
+          queriedInRuns scope fallback caches paths = recordingQueries $ \recording effects ->
+            traverse (Subst.runQueries scope . Subst.queryReferencesWith recording defaultFetchRetryPolicy effects fallback caches) paths
+          -- 'queriedLogging' as a mass query asks.
+          massQueried fallback caches paths = recordingQueries $ \recording effects ->
+            Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryMassQueryWith recording defaultFetchRetryPolicy effects fallback caches) paths)
           forbidding = Map.singleton "allowSubstitutes" ""
           -- Realise a derivation whose one output is the fixture's path,
           -- from the caches given, under the adjusted config, in a store
@@ -1768,12 +1792,12 @@ testSubstituterRetry = do
                 built <- Dir.doesFileExist outPath
                 pure (result, substituted, built)
           substitute label narInfoReply narReply =
-            withHttpServer (route narInfoReply narReply) $ \base requests _ -> do
+            withBinaryCache (route narInfoReply narReply) $ \base requests -> do
               tmpBase <- getTemporaryDirectory
               sleeps <- newIORef []
               warnings <- newIORef []
               let root = tmpBase </> ("nova-nix-test-subst-retry-" ++ label)
-                  cache = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs 40
+                  cache = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs
                   effects =
                     RetryEffects
                       { reSleepMs = \ms -> atomicModifyIORef' sleeps (\seen -> (seen ++ [ms], ())),
@@ -1799,33 +1823,33 @@ testSubstituterRetry = do
                 case servedPaths [(high, []), (low, [])] of
                   Left err -> pure (Fail (T.pack err))
                   Right (key, serve) ->
-                    withHttpServer (\target _ -> serve target) $ \base requests _ -> do
+                    withBinaryCache (\target _ -> serve target) $ \base requests -> do
                       tmpBase <- getTemporaryDirectory
                       let root = tmpBase </> "nova-nix-test-substitute-lock-order"
-                          caches = [Subst.CacheConfig base [key] [] Subst.RequireSigs 40]
+                          caches = [Subst.CacheConfig base [key] [] Subst.RequireSigs]
                           config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches}
                       bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                         bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
-                          offers <- evalStateT (traverse (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry Realise.NoFallback caches) (high :| [low])) Subst.emptyCacheMemo
+                          offers <- Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry Realise.NoFallback caches) (high :| [low]))
                           case traverse offeredSubstitute offers of
                             Nothing -> pure (Fail ("not offered: " <> T.pack (show (fmap offerCache offers))))
                             Just batch -> do
                               _ <- substitutePaths config store Realise.RegisterAll batch
                               assertEqual "NAR requests" (map narRequest [low, high]) . filter (`elem` map narRequest [low, high]) <$> requests,
               runTestM "a reference query believes a signed narinfo for the path" $
-                withHttpServer (route (const narInfoOk) (const narOk)) $ \base _ _ ->
+                withBinaryCache (route (const narInfoOk) (const narOk)) $ \base _ ->
                   assertEqual "references" (Realise.Offered base [])
-                    <$> queryOffer Realise.NoFallback [trustingCache base 40] sp,
+                    <$> queryOffer Realise.NoFallback [trustingCache base] sp,
               runTestM "an HTTP cache configured with trailing slashes is asked, and named, without them" $
-                withHttpServer (route (const narInfoOk) (const narOk)) $ \base requests _ -> do
-                  offer <- queryOffer Realise.NoFallback [trustingCache (base <> "//") 40] sp
+                withBinaryCache (route (const narInfoOk) (const narOk)) $ \base requests -> do
+                  offer <- queryOffer Realise.NoFallback [trustingCache (base <> "//")] sp
                   seen <- requests
                   pure (assertEqual "offer and requests" (Realise.Offered base [], [narInfoPath]) (offer, seen)),
               runTestM "a reference query passes over a narinfo no trusted key signed, with upstream's warning" $
-                withHttpServer (route (const unsignedNarInfo) (const narOk)) $ \base _ _ -> do
+                withBinaryCache (route (const unsignedNarInfo) (const narOk)) $ \base _ -> do
                   logged <- newIORef []
                   let recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
-                  offer <- evalStateT (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback [trustingCache base 40] sp) Subst.emptyCacheMemo
+                  offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback [trustingCache base] sp)
                   said <- readIORef logged
                   pure $
                     assertEqual "references" Realise.NotOffered (offerCache offer)
@@ -1834,13 +1858,13 @@ testSubstituterRetry = do
                         [(LevelWarn, "warning: ignoring substitute for '" <> storePathToText defaultStoreDir sp <> "' from '" <> base <> "', as it's not signed by any of the keys in 'trusted-public-keys'")]
                         said,
               runTestM "under require-sigs off a reference query believes an unsigned narinfo" $
-                withHttpServer (route (const unsignedNarInfo) (const narOk)) $ \base _ _ ->
+                withBinaryCache (route (const unsignedNarInfo) (const narOk)) $ \base _ ->
                   assertEqual "references" (Realise.Offered base [])
-                    <$> queryOffer Realise.NoFallback [(trustingCache base 40) {Subst.ccRequireSigs = Subst.AcceptUnsigned}] sp,
+                    <$> queryOffer Realise.NoFallback [(trustingCache base) {Subst.ccRequireSigs = Subst.AcceptUnsigned}] sp,
               runTestM "a reference query passes over a narinfo for another path" $
-                withHttpServer (\_ _ -> narInfoOk) $ \base _ _ ->
+                withBinaryCache (\_ _ -> narInfoOk) $ \base _ ->
                   assertEqual "references" Realise.NotOffered
-                    <$> queryOffer Realise.NoFallback [trustingCache base 40] (StorePath (T.replicate 32 "c") "retry"),
+                    <$> queryOffer Realise.NoFallback [trustingCache base] (StorePath (T.replicate 32 "c") "retry"),
               -- Upstream refuses to register a path whose stated content
               -- address does not make it, whether or not anything vouched
               -- for its narinfo.
@@ -1860,7 +1884,7 @@ testSubstituterRetry = do
                 case signedNarInfoFor (statingAddress (narAddressIn "sha256")) of
                   Left err -> pure (Fail (T.pack err))
                   Right (_, signedText) ->
-                    substitutedAs "misaddressed-signed" (`trustingCache` 40) sp (TE.encodeUtf8 signedText) $ \base result ->
+                    substitutedAs "misaddressed-signed" trustingCache sp (TE.encodeUtf8 signedText) $ \base result ->
                       assertEqual
                         "refused, nothing registered"
                         (Substituted [(LevelError, claimWarning sp), (LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] (undelivered sp) False False Nothing)
@@ -1870,7 +1894,7 @@ testSubstituterRetry = do
                   Left err -> pure (Fail (T.pack (show err)))
                   Right target ->
                     let addressed = (statingAddress (narAddressIn "sha256")) {NarInfo.niStorePath = storePathToText defaultStoreDir target}
-                     in substitutedAs "addressed-unsigned" (`trustingCache` 40) target (renderedNarInfo addressed) $ \_ result ->
+                     in substitutedAs "addressed-unsigned" trustingCache target (renderedNarInfo addressed) $ \_ result ->
                           assertEqual
                             "registered"
                             (Substituted [] Realise.Fetched True True (Just (either (const Nothing) Just (parseContentAddress (narAddressIn "sha256")))))
@@ -1879,9 +1903,9 @@ testSubstituterRetry = do
               -- narinfo query its cache's, so these end the query under
               -- every fallback, and the caches after are not asked.
               runTestM "a narinfo whose content address makes no path ends a reference query whatever the fallback" $
-                withHttpServer (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \failing _ _ ->
-                  withHttpServer (route (const narInfoOk) (const narOk)) $ \working workingRequests _ -> do
-                    offers <- traverse (\fallback -> queryOffer fallback [trustingCache failing 10, trustingCache working 40] sp) [Realise.NoFallback, Realise.BuildFromSource]
+                withBinaryCache (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \failing _ ->
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \working workingRequests -> do
+                    offers <- traverse (\fallback -> queryOffer fallback [trustingCache failing, trustingCache working] sp) [Realise.NoFallback, Realise.BuildFromSource]
                     seen <- workingRequests
                     pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (failing <> ": retry: " <> fixedRefusal)), []) (offers, seen)),
               runTestM "a secret key file that holds no key ends a reference query whatever the fallback" $ do
@@ -1892,49 +1916,49 @@ testSubstituterRetry = do
                   argumentBytes keyFile >>= \case
                     Nothing -> pure (Fail "the key file's path has no spelling as bytes")
                     Just file ->
-                      withHttpServer (route (const narInfoOk) (const narOk)) $ \failing _ _ ->
-                        withHttpServer (route (const narInfoOk) (const narOk)) $ \working workingRequests _ -> do
-                          offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing 10) {Subst.ccSecretKeyFiles = [file]}, trustingCache working 40] sp) [Realise.NoFallback, Realise.BuildFromSource]
+                      withBinaryCache (route (const narInfoOk) (const narOk)) $ \failing _ ->
+                        withBinaryCache (route (const narInfoOk) (const narOk)) $ \working workingRequests -> do
+                          offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing) {Subst.ccSecretKeyFiles = [file]}, trustingCache working] sp) [Realise.NoFallback, Realise.BuildFromSource]
                           seen <- workingRequests
                           pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (failing <> ": retry: key is corrupt")), []) (offers, seen)),
               runTestM "a trusted public key that does not read ends a reference query whatever the fallback" $
-                withHttpServer (route (const narInfoOk) (const narOk)) $ \failing _ _ ->
-                  withHttpServer (route (const narInfoOk) (const narOk)) $ \working workingRequests _ -> do
-                    offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing 10) {Subst.ccPublicKeys = ["not-a-key"]}, trustingCache working 40] sp) [Realise.NoFallback, Realise.BuildFromSource]
+                withBinaryCache (route (const narInfoOk) (const narOk)) $ \failing _ ->
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \working workingRequests -> do
+                    offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing) {Subst.ccPublicKeys = ["not-a-key"]}, trustingCache working] sp) [Realise.NoFallback, Realise.BuildFromSource]
                     seen <- workingRequests
                     pure $ case offers of
                       [Realise.QueryFailed noFallback, Realise.QueryFailed fallback]
                         | all (T.isPrefixOf (failing <> ": retry: invalid public key")) [noFallback, fallback] && null seen -> Pass
                       _ -> Fail ("expected both queries to fail on the key, with no later cache asked, got: " <> T.pack (show (offers, seen))),
               runTestM "under fallback a narinfo whose content address makes no path stops the build instead of building" $
-                withHttpServer (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \base _ _ -> do
-                  (result, substituted, built) <- realiseFrom "no-path-fallback" [trustingCache base 40] (\config -> config {bcFallback = Realise.BuildFromSource})
+                withBinaryCache (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \base _ -> do
+                  (result, substituted, built) <- realiseFrom "no-path-fallback" [trustingCache base] (\config -> config {bcFallback = Realise.BuildFromSource})
                   pure (assertEqual "stopped" (failedText (base <> ": retry: " <> fixedRefusal) 1, False, False) (result, substituted, built)),
               -- Upstream rethrows a failed narinfo query unless fallback is
               -- set, so a later cache holding the path is never asked.
               runTestM "a reference query stops at a failing cache" $
-                withHttpServer (route (const unavailable) (const narOk)) $ \failing _ _ ->
-                  withHttpServer (route (const narInfoOk) (const narOk)) $ \working workingRequests _ -> do
-                    offer <- queryOffer Realise.NoFallback [trustingCache failing 10, trustingCache working 40] sp
+                withBinaryCache (route (const unavailable) (const narOk)) $ \failing _ ->
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \working workingRequests -> do
+                    offer <- queryOffer Realise.NoFallback [trustingCache failing, trustingCache working] sp
                     seen <- workingRequests
                     pure (assertEqual "stopped" (Realise.QueryFailed (failing <> ": retry: HTTP 503 fetching " <> failing <> "/" <> hash <> ".narinfo"), []) (offer, seen)),
               runTestM "a reference query stops at the first cache that offers the path" $
-                withHttpServer (route (const narInfoOk) (const narOk)) $ \first _ _ ->
-                  withHttpServer (route (const narInfoOk) (const narOk)) $ \later laterRequests _ -> do
-                    offer <- queryOffer Realise.NoFallback [trustingCache first 10, trustingCache later 40] sp
+                withBinaryCache (route (const narInfoOk) (const narOk)) $ \first _ ->
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \later laterRequests -> do
+                    offer <- queryOffer Realise.NoFallback [trustingCache first, trustingCache later] sp
                     seen <- laterRequests
                     pure (assertEqual "offered by the first" (Realise.Offered first [], []) (offer, seen)),
               runTestM "a reference query that no cache answers offers nothing, asking each cache once" $
-                withHttpServer (\_ _ -> Send (httpResponse "404 Not Found" "")) $ \first firstRequests _ ->
-                  withHttpServer (\_ _ -> Send (httpResponse "404 Not Found" "")) $ \later laterRequests _ -> do
-                    offer <- queryOffer Realise.NoFallback [trustingCache first 10, trustingCache later 40] sp
+                withBinaryCache (\_ _ -> Send (httpResponse "404 Not Found" "")) $ \first firstRequests ->
+                  withBinaryCache (\_ _ -> Send (httpResponse "404 Not Found" "")) $ \later laterRequests -> do
+                    offer <- queryOffer Realise.NoFallback [trustingCache first, trustingCache later] sp
                     seen <- (,) <$> firstRequests <*> laterRequests
                     pure (assertEqual "not offered" (Realise.NotOffered, ([narInfoPath], [narInfoPath])) (offer, seen)),
               runTestM "under fallback a reference query falls through a failing cache to the next" $
-                withHttpServer (route (const unavailable) (const narOk)) $ \failing _ _ ->
-                  withHttpServer (route (const narInfoOk) (const narOk)) $ \working _ _ ->
+                withBinaryCache (route (const unavailable) (const narOk)) $ \failing _ ->
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \working _ ->
                     assertEqual "references" (Realise.Offered working [])
-                      <$> queryOffer Realise.BuildFromSource [trustingCache failing 10, trustingCache working 40] sp,
+                      <$> queryOffer Realise.BuildFromSource [trustingCache failing, trustingCache working] sp,
               -- The whole realisation, against upstream's outcomes: a cache
               -- that fails stops the build unless fallback is on, and one
               -- that lacks the path or offers an untrusted narinfo does not.
@@ -1942,8 +1966,8 @@ testSubstituterRetry = do
               -- upstream's printStorePath names it, though the store's files
               -- are kept elsewhere.
               runTestM "a NAR that fails after its retries stops the build and names --fallback" $
-                withHttpServer (route (const narInfoOk) (const unavailable)) $ \base _ _ -> do
-                  (result, substituted, built) <- realiseFrom "nar-down" [trustingCache base 40] id
+                withBinaryCache (route (const narInfoOk) (const unavailable)) $ \base _ -> do
+                  (result, substituted, built) <- realiseFrom "nar-down" [trustingCache base] id
                   pure
                     ( assertEqual
                         "stopped"
@@ -1959,29 +1983,29 @@ testSubstituterRetry = do
                         (result, substituted, built)
                     ),
               runTestM "under fallback a NAR that fails builds from source instead" $
-                withHttpServer (route (const narInfoOk) (const unavailable)) $ \base _ _ -> do
-                  (result, substituted, built) <- realiseFrom "nar-down-fallback" [trustingCache base 40] (\config -> config {bcFallback = Realise.BuildFromSource})
+                withBinaryCache (route (const narInfoOk) (const unavailable)) $ \base _ -> do
+                  (result, substituted, built) <- realiseFrom "nar-down-fallback" [trustingCache base] (\config -> config {bcFallback = Realise.BuildFromSource})
                   pure (assertEqual "built" (BuildSuccess sp, False, True) (result, substituted, built)),
               -- 'bcSubstitutes' reaches the decision: the cache serves the
               -- output whole, and is asked for nothing.
               runTestM "a derivation that forbids substitutes builds beside a cache that serves its output" $
-                withHttpServer (route (const narInfoOk) (const narOk)) $ \base requests _ -> do
-                  (result, substituted, built) <- realiseWithEnv "forbidden" forbidding [trustingCache base 40] id
+                withBinaryCache (route (const narInfoOk) (const narOk)) $ \base requests -> do
+                  (result, substituted, built) <- realiseWithEnv "forbidden" forbidding [trustingCache base] id
                   seen <- requests
                   pure (assertEqual "built" (BuildSuccess sp, False, True, []) (result, substituted, built, seen)),
               runTestM "under always-allow-substitutes the same derivation is substituted" $
-                withHttpServer (route (const narInfoOk) (const narOk)) $ \base _ _ -> do
+                withBinaryCache (route (const narInfoOk) (const narOk)) $ \base _ -> do
                   (result, substituted, built) <-
-                    realiseWithEnv "forbidden-always" forbidding [trustingCache base 40] (\config -> config {bcSubstitutes = Realise.AlwaysAllowSubstitutes})
+                    realiseWithEnv "forbidden-always" forbidding [trustingCache base] (\config -> config {bcSubstitutes = Realise.AlwaysAllowSubstitutes})
                   pure (assertEqual "substituted" (BuildSuccess sp, True, False) (result, substituted, built)),
               runTestM "a narinfo the cache lacks builds, with no flag" $
-                withHttpServer (\_ _ -> Send (httpResponse "404 Not Found" "")) $ \base requests _ -> do
-                  (result, substituted, built) <- realiseFrom "narinfo-404" [trustingCache base 40] id
+                withBinaryCache (\_ _ -> Send (httpResponse "404 Not Found" "")) $ \base requests -> do
+                  (result, substituted, built) <- realiseFrom "narinfo-404" [trustingCache base] id
                   seen <- requests
                   pure (assertEqual "built" (BuildSuccess sp, False, True, [narInfoPath]) (result, substituted, built, seen)),
               runTestM "a narinfo that fails after its retries stops the build with the failure" $
-                withHttpServer (route (const unavailable) (const narOk)) $ \base requests _ -> do
-                  (result, substituted, built) <- realiseFrom "narinfo-down" [trustingCache base 40] id
+                withBinaryCache (route (const unavailable) (const narOk)) $ \base requests -> do
+                  (result, substituted, built) <- realiseFrom "narinfo-down" [trustingCache base] id
                   seen <- requests
                   pure
                     ( assertEqual
@@ -1990,18 +2014,18 @@ testSubstituterRetry = do
                         (result, substituted, built, seen)
                     ),
               runTestM "under fallback a narinfo that fails builds from source instead" $
-                withHttpServer (route (const unavailable) (const narOk)) $ \base _ _ -> do
-                  (result, substituted, built) <- realiseFrom "narinfo-down-fallback" [trustingCache base 40] (\config -> config {bcFallback = Realise.BuildFromSource})
+                withBinaryCache (route (const unavailable) (const narOk)) $ \base _ -> do
+                  (result, substituted, built) <- realiseFrom "narinfo-down-fallback" [trustingCache base] (\config -> config {bcFallback = Realise.BuildFromSource})
                   pure (assertEqual "built" (BuildSuccess sp, False, True) (result, substituted, built)),
               runTestM "an unsigned narinfo is passed over for the next cache" $
-                withHttpServer (route (const unsignedNarInfo) (const narOk)) $ \untrusted untrustedRequests _ ->
-                  withHttpServer (route (const narInfoOk) (const narOk)) $ \trusted _ _ -> do
-                    (result, substituted, built) <- realiseFrom "unsigned-then-signed" [trustingCache untrusted 10, trustingCache trusted 40] id
+                withBinaryCache (route (const unsignedNarInfo) (const narOk)) $ \untrusted untrustedRequests ->
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \trusted _ -> do
+                    (result, substituted, built) <- realiseFrom "unsigned-then-signed" [trustingCache untrusted, trustingCache trusted] id
                     seen <- untrustedRequests
                     pure (assertEqual "substituted" (BuildSuccess sp, True, False, False) (result, substituted, built, narPath `elem` seen)),
               runTestM "an unsigned narinfo alone builds, with no flag" $
-                withHttpServer (route (const unsignedNarInfo) (const narOk)) $ \base requests _ -> do
-                  (result, substituted, built) <- realiseFrom "unsigned" [trustingCache base 40] id
+                withBinaryCache (route (const unsignedNarInfo) (const narOk)) $ \base requests -> do
+                  (result, substituted, built) <- realiseFrom "unsigned" [trustingCache base] id
                   seen <- requests
                   pure (assertEqual "built" (BuildSuccess sp, False, True, False) (result, substituted, built, narPath `elem` seen)),
               runTestM "a narinfo that fails once with a 503 is fetched on the retry" $ do
@@ -2075,7 +2099,8 @@ testSubstituterRetry = do
                       (outcome, seen, sleeps)
             ]
               -- Upstream's NotFound and Forbidden: a binary cache store
-              -- reads both as the file not being in that cache.
+              -- reads both as the file not being in that cache.  It reads
+              -- Unauthorized as a failure, which is never retried.
               ++ [ runTestM ("a narinfo answered " <> status <> " is a miss, not retried") $ do
                      (_, outcome, seen, sleeps, _) <-
                        substitute ("narinfo-" ++ statusCode status) (const (Send (httpResponse (TE.encodeUtf8 status) ""))) (const narOk)
@@ -2091,15 +2116,252 @@ testSubstituterRetry = do
                      pure (assertEqual "gone" (Left Subst.SubstNotFound, [narInfoPath, narPath], []) (outcome, seen, sleeps))
                  | status <- notInCache
                  ]
+              ++ [ runTestM ("a narinfo answered " <> status <> " fails the query after one request, not retried") $ do
+                     (base, outcome, seen, sleeps, _) <-
+                       substitute ("narinfo-" ++ statusCode status) (const (Send (httpResponse (TE.encodeUtf8 status) ""))) (const narOk)
+                     pure
+                       ( assertEqual
+                           "failure"
+                           (Left (Subst.SubstError (base <> ": retry: HTTP " <> T.take 3 status <> " fetching " <> base <> "/" <> hash <> ".narinfo")), [narInfoPath], [])
+                           (outcome, seen, sleeps)
+                       )
+                 | status <- unauthorized
+                 ]
+              ++ [ runTestM ("a NAR answered " <> status <> " fails the substitute after one request, not retried") $ do
+                     (base, outcome, seen, sleeps, _) <-
+                       substitute ("nar-" ++ statusCode status) (const narInfoOk) (const (Send (httpResponse (TE.encodeUtf8 status) "")))
+                     pure
+                       ( assertEqual
+                           "failure"
+                           (Left (Subst.SubstError (base <> ": HTTP " <> T.take 3 status <> " fetching " <> base <> "/nar/retry.nar")), [narInfoPath, narPath], [])
+                           (outcome, seen, sleeps)
+                       )
+                 | status <- unauthorized
+                 ]
+              -- Upstream opens an HTTP cache by fetching its nix-cache-info,
+              -- and drops, with a warning, one it cannot open.
+              ++ [ runTestM "HTTP caches are asked in the order of the Priority each states" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs (cacheInfoStating 50))) $ \later laterRequests _ ->
+                       withHttpServer (statingCacheInfo (cacheInfoIs (cacheInfoStating 40))) $ \sooner soonerRequests _ -> do
+                         (offers, warnings, sleeps) <- queriedLogging Realise.NoFallback [trustingCache later, trustingCache sooner] [sp]
+                         laterSeen <- laterRequests
+                         soonerSeen <- soonerRequests
+                         pure
+                           ( assertEqual
+                               "offers, warnings, delays, and the requests each cache saw"
+                               ([Realise.Offered sooner []], [], [], [cacheInfoRequest], [cacheInfoRequest, narInfoPath])
+                               (offers, warnings, sleeps, laterSeen, soonerSeen)
+                           ),
+                   runTestM "a cache that states no Priority is asked at 0, before one that states 40" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs "StoreDir: /nix/store\n")) $ \unstated _ _ ->
+                       withHttpServer (statingCacheInfo (cacheInfoIs (cacheInfoStating 40))) $ \stated _ _ -> do
+                         (offers, _, _) <- queriedLogging Realise.NoFallback [trustingCache stated, trustingCache unstated] [sp]
+                         pure (assertEqual "offers" [Realise.Offered unstated []] offers),
+                   runTestM "a cache is opened once in a run, however many paths are asked of it, and its trailing slashes are dropped" $
+                     withHttpServer (\path _ -> if path == cacheInfoRequest then cacheInfoIs (cacheInfoStating 40) else Send (httpResponse "404 Not Found" "")) $ \base requests _ -> do
+                       (offers, warnings, _) <- queriedLogging Realise.NoFallback [trustingCache (base <> "//")] [sp, anotherPath]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings and requests"
+                             ([Realise.NotOffered, Realise.NotOffered], [], [cacheInfoRequest, narInfoPath, narInfoRequest anotherPath])
+                             (offers, warnings, seen)
+                         ),
+                   runTestM "a nix-cache-info that fails once with a 503 is fetched on the retry, and the cache is opened" $
+                     withHttpServer (\path earlier -> if path == cacheInfoRequest && earlier == 0 then unavailable else statingCacheInfo (cacheInfoIs (cacheInfoStating 40)) path earlier) $ \base requests _ -> do
+                       (offers, warnings, sleeps) <- queriedLogging Realise.NoFallback [trustingCache base] [sp]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings, delays and requests"
+                             ([Realise.Offered base []], [], [250], [cacheInfoRequest, cacheInfoRequest, narInfoPath])
+                             (offers, warnings, sleeps, seen)
+                         ),
+                   runTestM "a nix-cache-info that keeps failing spends upstream's five attempts, and the cache is passed over with the failure" $
+                     withHttpServer (statingCacheInfo unavailable) $ \base requests _ -> do
+                       (offers, warnings, sleeps) <- queriedLogging Realise.NoFallback [trustingCache base] [sp, anotherPath]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings, delays and requests"
+                             ([Realise.NotOffered, Realise.NotOffered], [(LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info")], [250, 500, 1000, 2000], replicate 5 cacheInfoRequest)
+                             (offers, warnings, sleeps, seen)
+                         ),
+                   -- Nothing answers at the port, so each attempt is refused.
+                   runTestM "a cache that cannot be reached is passed over for the run after one warning, whatever the fallback" $
+                     withRefusingPort $ \base -> do
+                       results <- traverse (\fallback -> queriedLogging fallback [trustingCache base] [sp, anotherPath]) [Realise.NoFallback, Realise.BuildFromSource]
+                       let warnedOnce warnings = case warnings of
+                             [(LevelWarn, message)] -> ("warning: download error fetching " <> base <> "/nix-cache-info: ") `T.isPrefixOf` message
+                             _ -> False
+                       pure
+                         ( assertEqual
+                             "offers and delays"
+                             (replicate 2 ([Realise.NotOffered, Realise.NotOffered], [250, 500, 1000, 2000]))
+                             [(offers, sleeps) | (offers, _, sleeps) <- results]
+                             `andThen` assertEqual "one warning each" [True, True] [warnedOnce warnings | (_, warnings, _) <- results]
+                         ),
+                   runTestM "a build beside a cache that cannot be reached builds locally, with no flag" $
+                     withRefusingPort $ \base -> do
+                       (result, substituted, built) <- realiseFrom "unreachable" [trustingCache base] id
+                       pure (assertEqual "built" (BuildSuccess sp, False, True) (result, substituted, built)),
+                   -- Upstream opens its substituters once in a process, so the
+                   -- runs of one scope spend a cache's attempts, and warn of
+                   -- it, once, where each run alone spends and warns again.
+                   runTestM "the runs of one opening scope open a cache that cannot be opened once, its attempts and its warning spent once" $
+                     withHttpServer (statingCacheInfo unavailable) $ \base requests _ -> do
+                       openings <- Subst.newCacheOpenings
+                       (offers, warnings, sleeps) <- queriedInRuns (Subst.OpeningsShared openings) Realise.NoFallback [trustingCache base] [sp, anotherPath, sp]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings, delays and requests"
+                             (replicate 3 Realise.NotOffered, [(LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info")], [250, 500, 1000, 2000], replicate 5 cacheInfoRequest)
+                             (offers, warnings, sleeps, seen)
+                         ),
+                   runTestM "runs that each open the caches themselves spend a cache's attempts and warn of it in each" $
+                     withHttpServer (statingCacheInfo unavailable) $ \base requests _ -> do
+                       (offers, warnings, sleeps) <- queriedInRuns Subst.OpeningsPerRun Realise.NoFallback [trustingCache base] [sp, anotherPath, sp]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings, delays and requests"
+                             (replicate 3 Realise.NotOffered, replicate 3 (LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info"), concat (replicate 3 [250, 500, 1000, 2000]), replicate 15 cacheInfoRequest)
+                             (offers, warnings, sleeps, seen)
+                         ),
+                   runTestM "a cache opened in a scope is found by the later runs, which ask it without fetching its nix-cache-info again" $
+                     withHttpServer (\path earlier -> if path == narInfoRequest anotherPath then Send (httpResponse "404 Not Found" "") else statingCacheInfo (cacheInfoIs (cacheInfoStating 40)) path earlier) $ \base requests _ -> do
+                       openings <- Subst.newCacheOpenings
+                       (offers, warnings, _) <- queriedInRuns (Subst.OpeningsShared openings) Realise.NoFallback [trustingCache base] [sp, anotherPath]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings and requests"
+                             ([Realise.Offered base [], Realise.NotOffered], [], [cacheInfoRequest, narInfoPath, narInfoRequest anotherPath])
+                             (offers, warnings, seen)
+                         ),
+                   runTestM "a Priority that does not read is not remembered by a scope, and the next run reads the cache again" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs "StoreDir: /nix/store\nPriority: high\n")) $ \base requests _ -> do
+                       openings <- Subst.newCacheOpenings
+                       (offers, _, _) <- queriedInRuns (Subst.OpeningsShared openings) Realise.NoFallback [trustingCache base] [sp, sp]
+                       seen <- requests
+                       let refusal = "binary cache '" <> base <> "' gives the Priority 'high' in its nix-cache-info, which is not a 32-bit integer"
+                       pure (assertEqual "offers and requests" (replicate 2 (Realise.QueryFailed refusal), replicate 2 cacheInfoRequest) (offers, seen)),
+                   -- Upstream's querySubstitutablePaths skips a substituter
+                   -- that does not state WantMassQuery: 1.
+                   runTestM "a mass query asks only the caches that state WantMassQuery 1, where a build's query asks each" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs "StoreDir: /nix/store\nPriority: 30\n")) $ \unwanted unwantedRequests _ ->
+                       withHttpServer (statingCacheInfo (cacheInfoIs (cacheInfoStating 40))) $ \wanted wantedRequests _ -> do
+                         let caches = [trustingCache unwanted, trustingCache wanted]
+                         (massOffers, massWarnings, _) <- massQueried Realise.NoFallback caches [sp]
+                         unwantedAfterMass <- unwantedRequests
+                         wantedAfterMass <- wantedRequests
+                         (buildOffers, _, _) <- queriedLogging Realise.NoFallback caches [sp]
+                         unwantedAfterBuild <- unwantedRequests
+                         pure
+                           ( assertEqual
+                               "a mass query: offers, warnings, and the requests each cache saw"
+                               ([Realise.Offered wanted []], [], [cacheInfoRequest], [cacheInfoRequest, narInfoPath])
+                               (massOffers, massWarnings, unwantedAfterMass, wantedAfterMass)
+                               `andThen` assertEqual
+                                 "a build's query"
+                                 ([Realise.Offered unwanted []], [cacheInfoRequest, cacheInfoRequest, narInfoPath])
+                                 (buildOffers, unwantedAfterBuild)
+                           ),
+                   runTestM "a mass query opens every cache, and warns of one it passes over, though it asks only those that want it" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs "StoreDir: /gnu/store\nWantMassQuery: 1\n")) $ \elsewhere elsewhereRequests _ ->
+                       withHttpServer (statingCacheInfo (cacheInfoIs "StoreDir: /nix/store\n")) $ \unwanted unwantedRequests _ -> do
+                         (offers, warnings, _) <- massQueried Realise.NoFallback [trustingCache elsewhere, trustingCache unwanted] [sp]
+                         elsewhereSeen <- elsewhereRequests
+                         unwantedSeen <- unwantedRequests
+                         pure
+                           ( assertEqual
+                               "offers, warnings, and the requests each cache saw"
+                               ([Realise.NotOffered], [(LevelWarn, "warning: binary cache '" <> elsewhere <> "' is for Nix stores with prefix '/gnu/store', not '/nix/store'")], [cacheInfoRequest], [cacheInfoRequest])
+                               (offers, warnings, elsewhereSeen, unwantedSeen)
+                           ),
+                   -- Upstream reads a query in a store URL as the store's
+                   -- settings, and nova-nix does not read them.
+                   runTestM "an HTTP cache URL with a query or a fragment is passed over with a warning, and nothing is requested" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs (cacheInfoStating 40))) $ \base requests _ -> do
+                       let refused suffix = "warning: an HTTP cache URL with a query or a fragment is not read here; name the cache without it, and state its priority in its nix-cache-info: " <> base <> suffix
+                       results <- traverse (\suffix -> queriedLogging Realise.NoFallback [trustingCache (base <> suffix)] [sp]) ["?priority=10", "/?priority=10", "#cache", "/sub?priority=10#cache"]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings and requests"
+                             ([([Realise.NotOffered], [(LevelWarn, refused suffix)], []) | suffix <- ["?priority=10", "/?priority=10", "#cache", "/sub?priority=10#cache"]], [])
+                             (results, seen)
+                         ),
+                   runTestM "a cache whose nix-cache-info names another store directory is passed over for the run after upstream's warning, given once" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs "StoreDir: /gnu/store\nPriority: 10\n")) $ \base requests _ -> do
+                       (offers, warnings, sleeps) <- queriedLogging Realise.NoFallback [trustingCache base] [sp, anotherPath]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings, delays and requests"
+                             ([Realise.NotOffered, Realise.NotOffered], [(LevelWarn, "warning: binary cache '" <> base <> "' is for Nix stores with prefix '/gnu/store', not '/nix/store'")], [], [cacheInfoRequest])
+                             (offers, warnings, sleeps, seen)
+                         ),
+                   runTestM "a Priority that is not a 32-bit integer fails the query whatever the fallback" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs "StoreDir: /nix/store\nPriority: high\n")) $ \base _ _ -> do
+                       results <- traverse (\fallback -> queriedLogging fallback [trustingCache base] [sp]) [Realise.NoFallback, Realise.BuildFromSource]
+                       let refusal = "binary cache '" <> base <> "' gives the Priority 'high' in its nix-cache-info, which is not a 32-bit integer"
+                       pure (assertEqual "offers and warnings" (replicate 2 ([Realise.QueryFailed refusal], [])) [(offers, warnings) | (offers, warnings, _) <- results]),
+                   runTestM "a nix-cache-info past the size a narinfo may have is passed over, not retried" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs (BS.replicate (Subst.maxNarInfoBody + 1) 0x78))) $ \base requests _ -> do
+                       (offers, warnings, sleeps) <- queriedLogging Realise.NoFallback [trustingCache base] [sp]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings, delays and requests"
+                             ([Realise.NotOffered], [(LevelWarn, "warning: nix-cache-info body of '" <> base <> "' exceeds " <> T.pack (show Subst.maxNarInfoBody) <> " bytes")], [], [cacheInfoRequest])
+                             (offers, warnings, sleeps, seen)
+                         ),
+                   runTest "a cache's nix-cache-info is read as a directory's is, and the reason a cache is passed over is told" $
+                     let url = "https://cache.example.org"
+                      in assertEqual "read" (Right (CacheInfo (Just 40) WantsMassQuery)) (Subst.readHttpCacheInfo url (Right (Just (cacheInfoStating 40))))
+                           `andThen` assertEqual "absent" (Left (CacheUnopenable "'https://cache.example.org' does not appear to be a binary cache")) (Subst.readHttpCacheInfo url (Right Nothing))
+                           `andThen` assertEqual "failed" (Left (CacheUnopenable "HTTP 503 fetching https://cache.example.org/nix-cache-info")) (Subst.readHttpCacheInfo url (Left (TransientFailure "HTTP 503 fetching https://cache.example.org/nix-cache-info")))
+                 ]
+              -- Upstream's HTTP store reads a nix-cache-info that is not there
+              -- as 404 or 410 alone, and fails on a refusal, which it does
+              -- not retry.
+              ++ [ runTestM ("a cache whose nix-cache-info is answered " <> status <> " is passed over after upstream's warning, not retried") $
+                     withHttpServer (statingCacheInfo (Send (httpResponse (TE.encodeUtf8 status) ""))) $ \base requests _ -> do
+                       (offers, warnings, sleeps) <- queriedLogging Realise.NoFallback [trustingCache base] [sp]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings, delays and requests"
+                             ([Realise.NotOffered], [(LevelWarn, "warning: '" <> base <> "' does not appear to be a binary cache")], [], [cacheInfoRequest])
+                             (offers, warnings, sleeps, seen)
+                         )
+                 | status <- ["404 Not Found", "410 Gone"]
+                 ]
+              ++ [ runTestM ("a cache whose nix-cache-info is answered " <> status <> " is passed over with the refusal, not retried") $
+                     withHttpServer (statingCacheInfo (Send (httpResponse (TE.encodeUtf8 status) ""))) $ \base requests _ -> do
+                       (offers, warnings, sleeps) <- queriedLogging Realise.NoFallback [trustingCache base] [sp]
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings, delays and requests"
+                             ([Realise.NotOffered], [(LevelWarn, "warning: HTTP " <> T.take 3 status <> " fetching " <> base <> "/nix-cache-info")], [], [cacheInfoRequest])
+                             (offers, warnings, sleeps, seen)
+                         )
+                 | status <- ["401 Unauthorized", "403 Forbidden", "407 Proxy Authentication Required"]
+                 ]
   where
-    notInCache :: [Text]
-    notInCache = ["404 Not Found", "410 Gone", "401 Unauthorized", "403 Forbidden", "407 Proxy Authentication Required"]
+    notInCache, unauthorized :: [Text]
+    notInCache = ["404 Not Found", "410 Gone", "403 Forbidden"]
+    unauthorized = ["401 Unauthorized", "407 Proxy Authentication Required"]
     statusCode = T.unpack . T.take 3
     quietRetry = RetryEffects {reSleepMs = const (pure ()), reJitter = pure 0, reWarn = const (pure ())}
     queryOffer fallback caches path =
-      offerCache <$> evalStateT (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry fallback caches path) Subst.emptyCacheMemo
+      offerCache <$> Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry fallback caches path)
     hash = T.replicate 32 "b"
     sp = StorePath hash "retry"
+    anotherPath = StorePath (T.replicate 32 "c") "retry"
     narInfoPath = "/" <> TE.encodeUtf8 hash <> ".narinfo"
     narPath = "/nar/retry.nar"
     payload = "retried payload\n"
@@ -2149,7 +2411,7 @@ testSubstituterRetry = do
     -- cache serving the narinfo given for it and the fixture's NAR, and
     -- judge what came of it.
     substitutedAs label cache target narInfoBytes judge =
-      withHttpServer (routeAt target (const (Send (httpResponse "200 OK" narInfoBytes))) (const (Send (httpResponse "200 OK" nar)))) $ \base _ _ -> do
+      withBinaryCache (routeAt target (const (Send (httpResponse "200 OK" narInfoBytes))) (const (Send (httpResponse "200 OK" nar)))) $ \base _ -> do
         tmpBase <- getTemporaryDirectory
         logged <- newIORef []
         let root = tmpBase </> ("nova-nix-test-subst-registered-" ++ label)
@@ -2159,7 +2421,7 @@ testSubstituterRetry = do
             config = (defaultBuildConfig storeDir) {bcCaches = caches}
         bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
           bracket (openStore recording storeDir) closeStore $ \store -> do
-            offer <- evalStateT (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback caches target) Subst.emptyCacheMemo
+            offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback caches target)
             case offeredSubstitute offer of
               Nothing -> pure (Fail ("not offered: " <> T.pack (show (offerCache offer))))
               Just substitute -> do
@@ -2220,8 +2482,7 @@ sigTestCache publicKeyText =
     { Subst.ccUrl = "http://localhost/test-cache",
       Subst.ccPublicKeys = [publicKeyText],
       Subst.ccSecretKeyFiles = [],
-      Subst.ccRequireSigs = Subst.RequireSigs,
-      Subst.ccPriority = 40
+      Subst.ccRequireSigs = Subst.RequireSigs
     }
 
 -- | The keys 'Subst.defaultCacheConfig' trusts.

@@ -284,11 +284,14 @@ transferFailureHandlers url =
 -- transfer is an asynchronous exception here, never a value.  Only
 -- 'Transient' is retried.  A binary cache store reads 'NotFound' and
 -- 'Forbidden' alike as the file not being in that cache, since an S3
--- bucket that cannot be listed answers a missing key with 403.
+-- bucket that cannot be listed answers a missing key with 403; it reads
+-- 'Unauthorized' as a failure.
 data TransferError
   = -- | 404 or 410: the file is not there.
     NotFound
-  | -- | 401, 403 or 407: the request was refused.
+  | -- | 401 or 407: the request needs credentials it was not given.
+    Unauthorized
+  | -- | 403: the request was refused.
     Forbidden
   | -- | A failure no retry can change.
     Misc
@@ -297,15 +300,16 @@ data TransferError
   deriving (Eq, Show)
 
 -- | Classify a response status, in this order: 404 and 410 are
--- 'NotFound'; 401, 403 and 407 are 'Forbidden'; every other 4xx except 408
--- and 429 (the server timed out waiting for the request, or asked for a
--- slower pace) is 'Misc', as are 501, 505 and 511 (the server cannot speak
--- this protocol, or a captive portal is in the way).  Everything else is
--- 'Transient', the remaining 5xx included.
+-- 'NotFound'; 401 and 407 are 'Unauthorized'; 403 is 'Forbidden'; every
+-- other 4xx except 408 and 429 (the server timed out waiting for the
+-- request, or asked for a slower pace) is 'Misc', as are 501, 505 and 511
+-- (the server cannot speak this protocol, or a captive portal is in the
+-- way).  Everything else is 'Transient', the remaining 5xx included.
 statusError :: HTTP.Status -> TransferError
 statusError status
   | status `elem` [HTTP.status404, HTTP.status410] = NotFound
-  | status `elem` [HTTP.status401, HTTP.status403, HTTP.status407] = Forbidden
+  | status `elem` [HTTP.status401, HTTP.status407] = Unauthorized
+  | status == HTTP.status403 = Forbidden
   | HTTP.statusIsClientError status && status `notElem` [HTTP.status408, HTTP.status429] = Misc
   | status `elem` [HTTP.status501, HTTP.status505, HTTP.status511] = Misc
   | otherwise = Transient
@@ -316,6 +320,7 @@ fetchStatusFailure :: Text -> HTTP.Status -> AttemptFailure
 fetchStatusFailure url status = case statusError status of
   Transient -> TransientFailure message
   NotFound -> FatalFailure message
+  Unauthorized -> FatalFailure message
   Forbidden -> FatalFailure message
   Misc -> FatalFailure message
   where

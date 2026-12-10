@@ -9,7 +9,11 @@ module HttpFixture
   ( Reply (..),
     FixtureRequest (..),
     httpResponse,
+    cacheInfoRequest,
+    cacheInfoStating,
     withHttpServer,
+    withBinaryCache,
+    withRefusingPort,
     withFetchurlServer,
     withRequestServer,
     withDirectoryServer,
@@ -69,6 +73,29 @@ withHttpServer route action = do
         earlier <- atomicModifyIORef' requests (\seen -> (path : seen, length (filter (== path) seen)))
         answer (void (tryPutMVar requested ())) client (route path earlier)
   withLoopbackServer OneAtATime serve (\base -> action base (reverse <$> readIORef requests) (readMVar requested))
+
+-- | The request target of a binary cache's @nix-cache-info@.
+cacheInfoRequest :: BS.ByteString
+cacheInfoRequest = "/nix-cache-info"
+
+-- | The @nix-cache-info@ a binary cache serves that states a priority, as
+-- cache.nixos.org's does at 40.
+cacheInfoStating :: Int -> BS.ByteString
+cacheInfoStating priority = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: " <> BSC.pack (show priority) <> "\n"
+
+-- | A loopback binary cache that states priority 40: the route answers
+-- every request but the one for its @nix-cache-info@, which this answers,
+-- and the request history leaves that request out, so a test names the
+-- requests for the files it serves.  A test of how a cache is opened uses
+-- 'withHttpServer' to serve the file as it means to.  The callback gets
+-- the base URL and the request history.
+withBinaryCache :: (BS.ByteString -> Int -> Reply) -> (Text -> IO [BS.ByteString] -> IO a) -> IO a
+withBinaryCache route action = withHttpServer answering $ \base requests _ -> action base (filter (/= cacheInfoRequest) <$> requests)
+  where
+    answering target earlier
+      | target == cacheInfoRequest = Send (httpResponse "200 OK" (cacheInfoStating statedPriority))
+      | otherwise = route target earlier
+    statedPriority = 40
 
 -- | A loopback server for requests that carry a body: each request's
 -- method, target, headers and body (read to its @Content-Length@, none
@@ -175,10 +202,7 @@ data Clients
 withLoopbackServer :: Clients -> (Socket.Socket -> IO ()) -> (Text -> IO a) -> IO a
 withLoopbackServer clients serve action = Socket.withSocketsDo $
   bracket listen Socket.close $ \listener -> do
-    address <- Socket.getSocketName listener
-    base <- case address of
-      Socket.SockAddrInet port _ -> pure ("http://127.0.0.1:" <> T.pack (show port))
-      _ -> fail "fixture did not bind IPv4"
+    base <- loopbackBase listener
     threads <- newIORef []
     let acceptOne = case clients of
           OneAtATime -> bracket (fst <$> Socket.accept listener) Socket.close serve
@@ -193,10 +217,31 @@ withLoopbackServer clients serve action = Socket.withSocketsDo $
         Left () -> fail "fixture server stopped unexpectedly"
         Right result -> pure result
   where
-    listen = bracketOnError (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol) Socket.close $ \sock -> do
-      Socket.bind sock (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+    listen = bracketOnError bindLoopback Socket.close $ \sock -> do
       Socket.listen sock fixtureBacklog
       pure sock
+
+-- | A loopback port nothing listens on, as the base URL a client is
+-- refused at: a port the system handed out and the fixture gave back, so a
+-- connection to it is refused until another process takes the port.  A port
+-- that is bound and not listened on is no substitute, since a connection
+-- to one waits for a timeout where this is refused at once.
+withRefusingPort :: (Text -> IO a) -> IO a
+withRefusingPort action = Socket.withSocketsDo $ bracket bindLoopback Socket.close loopbackBase >>= action
+
+-- | A stream socket bound to a free port on the loopback interface.
+bindLoopback :: IO Socket.Socket
+bindLoopback = bracketOnError (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol) Socket.close $ \sock -> do
+  Socket.bind sock (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+  pure sock
+
+-- | The base URL of the loopback port a socket is bound to.
+loopbackBase :: Socket.Socket -> IO Text
+loopbackBase sock = do
+  address <- Socket.getSocketName sock
+  case address of
+    Socket.SockAddrInet port _ -> pure ("http://127.0.0.1:" <> T.pack (show port))
+    _ -> fail "fixture did not bind IPv4"
 
 -- | The bytes of a request up to and including the blank line that ends
 -- its headers, and any of its body that arrived with them.

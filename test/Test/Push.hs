@@ -15,7 +15,6 @@ import CacheFixture (CacheSetup (..), Fault (..), Logged (..), Multipart (..), R
 import Control.Exception (IOException, bracket, bracket_, try)
 import Control.Monad (filterM, forM_, guard, (>=>))
 import Control.Monad.Except (runExceptT)
-import Control.Monad.State.Strict (evalStateT)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isDigit)
@@ -32,7 +31,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Database.SQLite.Simple as SQL
 import HttpFixture (withDirectoryServer)
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig)
-import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), cacheFilePath, cacheInfoFileName, cacheInfoText, directoryUrl, fileUrlDirectory, parsePriority, readCacheInfo)
+import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..), cacheFilePath, cacheInfoFileName, cacheInfoText, directoryUrl, fileUrlDirectory, parsePriority, readCacheInfo)
 import qualified Nix.Cli.Args as Cli
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import qualified Nix.Hash as Hash
@@ -614,7 +613,7 @@ testPushDirectory = do
                 drvArgs = ["-c", "exit 1"],
                 drvEnv = Map.singleton "name" "top"
               }
-          config = (defaultBuildConfig dest) {bcCaches = [Subst.CacheConfig base [Signing.renderPublicKey publicKey] [] Subst.RequireSigs 40]}
+          config = (defaultBuildConfig dest) {bcCaches = [Subst.CacheConfig base [Signing.renderPublicKey publicKey] [] Subst.RequireSigs]}
       bracket (openStore testLogger dest) closeStore $ \store -> do
         writeDrv store drv drvSP
         result <- buildWithDeps config store drv drvSP
@@ -807,21 +806,21 @@ testPushDirectory = do
     -- What one run's queries for the paths find among the caches under the
     -- fallback: each offer's cache and the priority it was asked at, or
     -- the query's failure, with the warnings the run gave its logger.
-    queried fallback caches paths = do
+    queried = queriedBy Subst.queryReferencesWith
+    -- 'queried' as a mass query asks.
+    massQueried = queriedBy Subst.queryMassQueryWith
+    queriedBy query fallback caches paths = do
       messages <- newIORef []
       let logger = textLogger (\_ message -> modifyIORef' messages (++ [message])) (const (pure ()))
-      offers <- evalStateT (traverse (Subst.queryReferencesWith logger defaultFetchRetryPolicy quietEffects fallback caches) paths) Subst.emptyCacheMemo
+      offers <- Subst.runQueries Subst.OpeningsPerRun (traverse (query logger defaultFetchRetryPolicy quietEffects fallback caches) paths)
       (,) (map offeredBy offers) . mapMaybe (T.stripPrefix "warning: ") <$> readIORef messages
     offeredBy offer = case offer of
-      Realise.Offered substitute _ ->
-        let cache = Subst.substituteCache substitute
-         in Right (Just (Subst.ccUrl cache, Subst.ccPriority cache))
+      Realise.Offered substitute _ -> Right (Just (Subst.ccUrl (Subst.substituteCache substitute), Subst.substitutePriority substitute))
       Realise.NotOffered -> Right Nothing
       Realise.QueryFailed failure -> Left failure
     quietEffects = RetryEffects {reSleepMs = const (pure ()), reJitter = pure 0, reWarn = const (pure ())}
-    -- A cache by its file:// URL, trusting the key, at the configured
-    -- priority its nix-cache-info replaces.
-    fileCache key cache = Subst.CacheConfig (directoryUrl cache) [Signing.renderPublicKey key] [] Subst.RequireSigs 50
+    -- A cache by its file:// URL, trusting the key.
+    fileCache key cache = Subst.CacheConfig (directoryUrl cache) [Signing.renderPublicKey key] [] Subst.RequireSigs
     -- Fetch top as a build does, from the first of the caches to offer it,
     -- into a fresh store.
     fetchedInto root label caches =
@@ -867,19 +866,20 @@ testPushDirectory = do
               BS.writeFile (cache </> cacheInfoFileName) "StoreDir: /gnu/store\n"
               found <- queried Realise.NoFallback [fileCache publicKey cache] [top, leaf]
               pure (assertEqual "offers" ([Right Nothing, Right Nothing], ["binary cache '" <> directoryUrl cache <> "' is for Nix stores with prefix '/gnu/store', not '/nix/store'"]) found),
-          runTestM "a file:// cache is asked at the Priority its nix-cache-info states, among HTTP caches at theirs, and caches of one priority in the order given" $
+          runTestM "a cache over a file:// URL or HTTP is asked at the Priority its nix-cache-info states, and caches of one priority in the order given" $
             withSourceStore root "subst-priority" $ \store firstCache -> do
               let secondCache = root </> "subst-priority" </> "second"
               _ <- pushTo firstCache store [top]
               _ <- pushTo secondCache store [top]
               withDirectoryServer firstCache $ \base -> do
-                let served = Subst.CacheConfig base [Signing.renderPublicKey publicKey] [] Subst.RequireSigs 40
+                let served = Subst.CacheConfig base [Signing.renderPublicKey publicKey] [] Subst.RequireSigs
                     both = [fileCache publicKey firstCache, fileCache publicKey secondCache]
                 statePriority firstCache "30"
                 statePriority secondCache "10"
                 lower <- queried Realise.NoFallback both [top]
                 statePriority firstCache "10"
                 tied <- queried Realise.NoFallback both [top]
+                statePriority firstCache "40"
                 BS.writeFile (secondCache </> cacheInfoFileName) cacheInfoText
                 unstated <- queried Realise.NoFallback [served, fileCache publicKey secondCache] [top]
                 statePriority secondCache "60"
@@ -887,8 +887,20 @@ testPushDirectory = do
                 pure $
                   assertEqual "the lower priority first" ([offeredAt secondCache 10], []) lower
                     `andThen` assertEqual "one priority in the order given" ([offeredAt firstCache 10], []) tied
-                    `andThen` assertEqual "none stated, before HTTP's 40" ([offeredAt secondCache 0], []) unstated
-                    `andThen` assertEqual "60, after HTTP's 40" ([Right (Just (base, 40))], []) later,
+                    `andThen` assertEqual "none stated, before the 40 an HTTP cache states" ([offeredAt secondCache 0], []) unstated
+                    `andThen` assertEqual "60, after the 40 an HTTP cache states" ([Right (Just (base, 40))], []) later,
+          runTestM "a mass query asks a file:// cache only once its nix-cache-info states WantMassQuery 1, where a build's query asks it either way" $
+            withSourceStore root "subst-mass-query" $ \store cache -> do
+              _ <- pushTo cache store [top]
+              let asked = [fileCache publicKey cache]
+              unwantedMass <- massQueried Realise.NoFallback asked [top]
+              unwantedBuild <- queried Realise.NoFallback asked [top]
+              BS.writeFile (cache </> cacheInfoFileName) (cacheInfoText <> "WantMassQuery: 1\n")
+              wantedMass <- massQueried Realise.NoFallback asked [top]
+              pure $
+                assertEqual "stating nothing, a mass query" ([Right Nothing], []) unwantedMass
+                  `andThen` assertEqual "stating nothing, a build's query" ([offeredAt cache 0], []) unwantedBuild
+                  `andThen` assertEqual "stating WantMassQuery 1, a mass query" ([offeredAt cache 0], []) wantedMass,
           runTestM "a Priority that is not a 32-bit integer fails the query whatever the fallback" $
             withSourceStore root "subst-bad-priority" $ \store cache -> do
               _ <- pushTo cache store [top]
@@ -902,7 +914,7 @@ testPushDirectory = do
                 underFile = plain </> "cache"
             createDirectoryIfMissing True base
             BS.writeFile plain "plain"
-            (offers, warnings) <- queried Realise.NoFallback [Subst.CacheConfig (directoryUrl base <> "?priority=1") [Signing.renderPublicKey publicKey] [] Subst.RequireSigs 50, fileCache publicKey underFile] [top]
+            (offers, warnings) <- queried Realise.NoFallback [Subst.CacheConfig (directoryUrl base <> "?priority=1") [Signing.renderPublicKey publicKey] [] Subst.RequireSigs, fileCache publicKey underFile] [top]
             pure $ case warnings of
               [urlWarning, openWarning]
                 | "a file:// URL with a query" `T.isPrefixOf` urlWarning,
@@ -959,14 +971,14 @@ testPushDirectory = do
           beforeNumber = QC.listOf (QC.elements " \t\n\v\f\r")
           afterNumber = QC.listOf (QC.elements ['\32' .. '\126']) `QC.suchThat` (maybe True (not . isDigit) . listToMaybe)
       sequence
-        [ runTest "nix-cache-info is read as upstream reads it: each StoreDir trimmed and held to /nix/store, the last Priority the cache's, the first field refused the refusal, and WantMassQuery and fields named with spaces let be" $
+        [ runTest "nix-cache-info is read as upstream reads it: each StoreDir trimmed and held to /nix/store, the last Priority the cache's, the first field refused the refusal, and fields named with spaces let be" $
             assertEqual
               "read"
-              [ Right (CacheInfo Nothing),
-                Right (CacheInfo (Just 40)),
-                Right (CacheInfo (Just 40)),
-                Right (CacheInfo (Just (-3))),
-                Right (CacheInfo Nothing),
+              [ Right (CacheInfo Nothing NoMassQuery),
+                Right (CacheInfo (Just 40) WantsMassQuery),
+                Right (CacheInfo (Just 40) NoMassQuery),
+                Right (CacheInfo (Just (-3)) NoMassQuery),
+                Right (CacheInfo Nothing NoMassQuery),
                 foreignStore "/gnu/store",
                 foreignStore "/nix/store/",
                 badPriority "high",
@@ -985,6 +997,23 @@ testPushDirectory = do
                     "Priority: high\nStoreDir: /gnu/store\n",
                     "StoreDir: /gnu/store\nPriority: high\n",
                     "Priority: 2147483648\n"
+                  ]
+              ),
+          runTest "the last WantMassQuery decides whether a mass query asks a cache, and only a value of 1 says it does" $
+            assertEqual
+              "read"
+              (map Right [WantsMassQuery, NoMassQuery, WantsMassQuery, NoMassQuery, WantsMassQuery, NoMassQuery, NoMassQuery, NoMassQuery, NoMassQuery])
+              ( map
+                  (fmap ciMassQuery . readCacheInfo "file:///c")
+                  [ "WantMassQuery: 1\n",
+                    "WantMassQuery: 0\n",
+                    "WantMassQuery: 0\nWantMassQuery: 1\n",
+                    "WantMassQuery: 1\nWantMassQuery: 0\n",
+                    "WantMassQuery:\t1 \r\n",
+                    "WantMassQuery: true\n",
+                    "WantMassQuery: 01\n",
+                    "WantMassQuery : 1\n",
+                    "StoreDir: /nix/store\nPriority: 40\n"
                   ]
               ),
           holds "a Priority reads as C reads an int: white space, a sign and digits, what follows them ignored" $

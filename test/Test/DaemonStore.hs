@@ -1482,8 +1482,24 @@ servedTests =
                   `andThen` assertEqual "the cache names its store directory and no mass query" cacheInfoText cacheInfo
                   `andThen` assertEqual "outcomes" (map Right [ClosureComplete, ClosureUnavailable]) outcomes
                   `andThen` assertEqual "held in the daemon's store" [True, False] held
-                  `andThen` assertEqual "contents" (Right (treeContents cached)) (first (\(err :: IOException) -> displayException err) contents)
+                  `andThen` assertEqual "contents" (Right (treeContents cached)) (first (\(err :: IOException) -> displayException err) contents),
+      -- Upstream's forking daemon opens its substituters once in the
+      -- process that serves a connection.
+      runTestM "a daemon connection opens a cache that cannot be reached once, however many substitutions it asks, and the next connection opens it again" $
+        withHttpServer (\_ _ -> Send (httpResponse "503 Service Unavailable" "")) $ \url requests _ ->
+          withServedDaemonConfigured unsandboxed {ncSubstituters = [url], ncDownloadAttempts = attempts} $ \served -> do
+            let substituteAll paths = withDaemonFixedOutputs (servedConfig served) (servedConnector served) (const Nothing) (\fixed -> traverse (fosSubstitute fixed) paths)
+            firstOutcomes <- substituteAll [lettered 'a' "one", lettered 'b' "two", lettered 'c' "three"]
+            afterFirst <- length <$> requests
+            secondOutcomes <- substituteAll [lettered 'd' "four", lettered 'f' "five"]
+            afterSecond <- length <$> requests
+            pure $
+              assertEqual "the first connection's outcomes" (replicate 3 (Right ClosureUnavailable)) firstOutcomes
+                `andThen` assertEqual "the second connection's outcomes" (replicate 2 (Right ClosureUnavailable)) secondOutcomes
+                `andThen` assertEqual "nix-cache-info requests after each connection" (fromIntegral attempts, 2 * fromIntegral attempts) (afterFirst, afterSecond)
     ]
+  where
+    attempts = 2
 
 -- | A fixed-output derivation named @name@ that fetches a URL with a
 -- builder and for a platform, as evaluation records it, and the path of its

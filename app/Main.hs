@@ -101,6 +101,7 @@ import Nix.Store.Access (probeStoreWriting)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathToFilePath, storePathToText)
+import Nix.Substituter (OpeningScope (..), newCacheOpenings)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
 import Nix.Trust.Scan (scanFetched)
@@ -1004,12 +1005,22 @@ reportStop stop = case stop of
 
 -- | The configuration a command's builds run under: what its settings
 -- give ('cliSettings'), on this machine, with the launchers its options
--- name.
+-- name.  The command is one scope for opening the caches its runs ask, so
+-- it opens each once, as upstream's process does ('commandOpenings').
 buildConfigFor :: NixConfig -> CliOpts -> StoreDir -> IO BuildConfig
 buildConfigFor config opts storeDir = do
   wrappers <- either failWith pure (execWrapperConfig (optExecWrappers opts)) >>= checkExecWrappers
   defaults <- machineDefaults readKernelFile
-  pure (settingsBuildConfig defaults (cliSettings opts config) storeDir) {bcExecWrappers = wrappers}
+  openings <- commandOpenings
+  pure (settingsBuildConfig defaults (cliSettings opts config) storeDir) {bcExecWrappers = wrappers, bcCacheOpenings = openings}
+
+-- | The scope a command opens the caches its runs ask in: one cell, made
+-- as the command begins and filled by the first run to ask each cache.
+-- A command makes many runs where it substitutes one input after another
+-- ('localFixedOutputs'), and a cache that cannot be reached must cost
+-- its attempts, and a warning, once.
+commandOpenings :: IO OpeningScope
+commandOpenings = OpeningsShared <$> newCacheOpenings
 
 -- | Run an action with a read-only session's store for a command's store,
 -- as @nix-instantiate --eval@ runs read-only (@main_nix_instantiate@ in
@@ -1070,7 +1081,7 @@ trustCommand config opts store dataDir target attrPath format layout = do
       refuseUpstreamManaged "trust" store
       logger <- cliLogger
       scanned <- case store of
-        LocalCommandStore dir -> bracket (openStore logger dir) closeStore (\opened -> fetchAndScan (localFixedOutputs config opts opened) inputs)
+        LocalCommandStore dir -> bracket (openStore logger dir) closeStore (localFixedOutputs config opts >=> (`fetchAndScan` inputs))
         DaemonCommandStore address dir assigned storeSetting ->
           withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (recordedAterm drvClosure) (`fetchAndScan` inputs)
       either (failStopped . stopReported) pure scanned
@@ -1165,24 +1176,27 @@ shownDerivations storeDir st shown drvSPs = evalOrExit st $ case shown of
 -- | What trust asks of a store opened directly: an input a builtin fetches
 -- is built, which fetches or substitutes it, under the configuration's
 -- caches, and any other is substituted from them.
-localFixedOutputs :: NixConfig -> CliOpts -> Store -> FixedOutputStore IO
-localFixedOutputs config opts store =
-  FixedOutputStore
-    { fosFetch = \node -> built <$> buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node),
-      fosSubstitute = \output -> Right <$> substituteFromCaches buildConfig store [output],
-      fosHeld = fmap Right . isValid store,
-      fosScan = scanFetched . storePathToFilePath (stDir store)
-    }
+localFixedOutputs :: NixConfig -> CliOpts -> Store -> IO (FixedOutputStore IO)
+localFixedOutputs config opts store = do
+  openings <- commandOpenings
+  let settings = cliSettings opts config
+      buildConfig =
+        (defaultBuildConfig (stDir store))
+          { bcCaches = configToCaches settings,
+            bcFallback = settingsFallback settings,
+            bcSubstitutes = settingsSubstitutes settings,
+            bcFetchRetry = settingsFetchRetry settings,
+            bcExperimentalFeatures = ncExperimentalFeatures config,
+            bcCacheOpenings = openings
+          }
+  pure
+    FixedOutputStore
+      { fosFetch = \node -> built <$> buildWithDeps buildConfig store (dnDerivation node) (dnDrvPath node),
+        fosSubstitute = \output -> Right <$> substituteFromCaches buildConfig store [output],
+        fosHeld = fmap Right . isValid store,
+        fosScan = scanFetched . storePathToFilePath (stDir store)
+      }
   where
-    settings = cliSettings opts config
-    buildConfig =
-      (defaultBuildConfig (stDir store))
-        { bcCaches = configToCaches settings,
-          bcFallback = settingsFallback settings,
-          bcSubstitutes = settingsSubstitutes settings,
-          bcFetchRetry = settingsFetchRetry settings,
-          bcExperimentalFeatures = ncExperimentalFeatures config
-        }
     built = \case
       BuildSuccess _ -> Right ()
       BuildFailure message status -> Left (RealisationStopped message status)
