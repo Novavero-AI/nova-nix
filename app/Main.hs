@@ -45,7 +45,7 @@ import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfi
 import Nix.Builtins (parseNixPath, parseSearchPathEntry, rootScopeNames)
 import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), evaluatesPurelyByDefault, numberedLink, outLinkFor, outputSelector, parseArgs, storeFlagOf)
 import Nix.Cli.Console (withUtf8Console)
-import Nix.Cli.Reference (Host (..), SystemConfDirSource (..), currentHost, helpLines, renderIndentedJson, systemConfDirSource)
+import Nix.Cli.Reference (SystemConfDirSource (..), helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.ClientStore (DaemonAddress, DaemonStoreConfig (..), clientSettings, dialDaemon, withDaemonFixedOutputs, withDaemonPushSource, withDaemonStore)
@@ -82,6 +82,7 @@ import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
+import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
@@ -1366,15 +1367,16 @@ cliSettings opts config =
       ncSandbox = optSandbox opts <|> ncSandbox config
     }
 
--- | The assignments the flags that set a setting stand for, spelled as
--- nix.conf spells them, so that 'Config.assignedSettings' records how
--- each flag set its setting as it records how a file does: the flags that
--- append are @extra-@ assignments, and a sandbox flag replaces.  This
--- mirrors 'cliSettings', which applies the same flags to the
--- configuration, and is what tells a daemon which settings the command
--- line set.  @--fallback@ and @--keep-failed@ are sent as the options
--- they are, and @--store@ is not recorded here: the @store@ setting is
--- sent by 'storeOverride', which knows how the command's flag sets it.
+-- | The assignments the flags that set a setting stand for, named as
+-- nix.conf names them, so that 'Config.assignedSettings' records which
+-- settings a flag set as it records which a file did: the flags that
+-- append stand for @extra-@ assignments, and a sandbox flag for a plain
+-- one, and only the setting each names is recorded.  This mirrors
+-- 'cliSettings', which applies the same flags to the configuration, and
+-- is what tells a daemon which settings the command line set.
+-- @--fallback@ and @--keep-failed@ are sent as the options they are, and
+-- @--store@ is not recorded here: the @store@ setting is sent by
+-- 'storeOverride', which knows how the command's flag sets it.
 cliAssignments :: CliOpts -> [Config.ConfigAssignment]
 cliAssignments opts =
   [Config.ConfigAssignment extraSubstitutersSetting (spelled url) | Just url <- [optSubstituter opts]]

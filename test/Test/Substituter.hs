@@ -28,10 +28,12 @@ import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig, substitutePaths)
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..))
+import Nix.Config (NixConfig (..), defaultNixConfigFor)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
+import Nix.Host (Host (..))
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
@@ -835,9 +837,6 @@ testSubstituter = do
         closeStore store
         removeDirectoryRecursive tmpStore
         pure (assertEqual "no-caches" Subst.SubstNotFound result),
-      -- defaultCacheConfig has correct URL
-      runTest "defaultCacheConfig url" $
-        assertEqual "default-url" "https://cache.nixos.org" (Subst.ccUrl Subst.defaultCacheConfig),
       -- verifyNarHash: matching NAR hash accepted (HIGH#2 integrity gate);
       -- the returned digest is the declared hash, decoded.
       runTest "verifyNarHash accepts matching hash" $
@@ -2485,9 +2484,13 @@ sigTestCache publicKeyText =
       Subst.ccRequireSigs = Subst.RequireSigs
     }
 
--- | The keys 'Subst.defaultCacheConfig' trusts.
+-- | The keys a Linux or macOS host trusts by default, as 'defaultNixConfigFor' gives them.
 defaultCacheKeys :: Either String [Signing.PublicKey]
-defaultCacheKeys = traverse Signing.parsePublicKey (Subst.ccPublicKeys Subst.defaultCacheConfig)
+defaultCacheKeys = traverse Signing.parsePublicKey defaultKeyTexts
+
+-- | The keys a Linux or macOS host trusts by default, as the settings spell them.
+defaultKeyTexts :: [Text]
+defaultKeyTexts = ncTrustedPublicKeys (defaultNixConfigFor PosixHost)
 
 -- | Whether one of the keys given signed a narinfo, or why not.
 signedUnder :: Either String [Signing.PublicKey] -> NarInfo.NarInfo -> Either Text ()
@@ -2560,7 +2563,7 @@ testVerifySigs = do
             -- several trusted keys is accepted, even when the matching key
             -- is not first.
             runTestM "a signature valid under any of several trusted keys is accepted" $
-              verifying True [validSig] <$> keysOf cache {Subst.ccPublicKeys = Subst.ccPublicKeys Subst.defaultCacheConfig ++ Subst.ccPublicKeys cache},
+              verifying True [validSig] <$> keysOf cache {Subst.ccPublicKeys = defaultKeyTexts ++ Subst.ccPublicKeys cache},
             runTestM "a signature matching none of several trusted keys is rejected" $
               verifying False [validSig] <$> keysOf cache {Subst.ccPublicKeys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=", "other.cache-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]},
             -- A malformed key anywhere in the set is an error, not a

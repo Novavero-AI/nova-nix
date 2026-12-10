@@ -461,13 +461,15 @@ jobs:
       # and evaluated by the instrumented executable, so the fetch and the
       # evaluation of the set run under the sanitizers too.  An executable
       # run from dist-newstyle has no share/ beside it, so NIX_DATA_DIR names
-      # the bundled <nix/*> files.
+      # the bundled <nix/*> files.  No substituter is named, so nothing the
+      # tests realise is taken from the cache nova-nix names by default.
       - name: The locked package set passes its tests under sanitizers
         timeout-minutes: 30
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
           NIX_DATA_DIR: ${{ github.workspace }}/data
+          NIX_CONFIG: substituters =
         run: |
           set -euo pipefail
           exe=$(cabal list-bin exe:nova-nix)
@@ -821,7 +823,9 @@ jobs:
       # reads against the kernel's own.  The scope runs nova-nix as root,
       # whose builds run as the members of build-users-group, nixbld by
       # default, which this runner does not have; with the setting empty
-      # the build runs as root, which is all the check needs.
+      # the build runs as root, which is all the check needs.  No
+      # substituter is named, so the builder runs rather than being looked
+      # for in cache.nixos.org, which nova-nix substitutes from by default.
       - name: A build in a cgroup with a CPU quota is told of its cores
         if: runner.os == 'Linux'
         shell: bash
@@ -830,7 +834,7 @@ jobs:
           exe=$(cabal list-bin exe:nova-nix)
           store=$(mktemp -d)
           out=$(sudo systemd-run --quiet --scope -p CPUQuota=150% \
-            --setenv=NIX_CONFIG='build-users-group =' \
+            --setenv=NIX_CONFIG=$'build-users-group =\nsubstituters =' \
             "$exe" --store "$store" build --no-sandbox \
             --expr 'derivation { name = "cores"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo $NIX_BUILD_CORES > $out" ]; }' |
             tail -n 1)
@@ -855,10 +859,14 @@ jobs:
       # directory's through a builder that runs icacls in it.  The entries
       # must be exactly these, so an inherited one, which icacls marks
       # (I), fails the check, as does one for Authenticated Users or
-      # Everyone.
+      # Everyone.  The build names no substituter, so it runs here and is
+      # not looked for in cache.novavero.ai, which nova-nix takes from by
+      # default on Windows.
       - name: A new store, the parent made for it and a build directory are closed to other users (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          NIX_CONFIG: substituters =
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = cabal list-bin exe:nova-nix
@@ -956,6 +964,9 @@ jobs:
       # words, or with sandbox-fallback off fails in upstream's words.  As
       # root, which the restriction does not reach, a sandboxed build with
       # build-users-group empty is refused, since it would build as root.
+      # Each run names no substituter, so the build is the one under test and
+      # is not looked for in cache.nixos.org, which nova-nix takes from by
+      # default.
       - name: Without a profile, a sandboxed build falls back, or fails with sandbox-fallback off, and as root is refused (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -968,17 +979,17 @@ jobs:
           # $out is the builder's, so the expression is quoted whole.
           # shellcheck disable=SC2016
           expr='derivation { name = "fallback"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo ok > $out" ]; }'
-          out=$(NIX_CONFIG='sandbox = true' "$bin/nova-nix" --store "$(mktemp -d)" build --no-out-link --expr "$expr" 2>fallback.txt | tail -n 1)
+          out=$(NIX_CONFIG=$'sandbox = true\nsubstituters =' "$bin/nova-nix" --store "$(mktemp -d)" build --no-out-link --expr "$expr" 2>fallback.txt | tail -n 1)
           cat fallback.txt
           grep -qF "warning: auto-disabling sandboxing because the prerequisite namespaces are not available and 'sandbox-fallback' is enabled; use '--no-sandbox' or specify 'sandbox = false' setting to silence this warning" fallback.txt
           [ "$(cat "$out")" = ok ]
-          if NIX_CONFIG=$'sandbox = true\nsandbox-fallback = false' "$bin/nova-nix" --store "$(mktemp -d)" build --no-out-link --expr "$expr" 2>refused.txt; then
+          if NIX_CONFIG=$'sandbox = true\nsandbox-fallback = false\nsubstituters =' "$bin/nova-nix" --store "$(mktemp -d)" build --no-out-link --expr "$expr" 2>refused.txt; then
             echo "::error::a sandboxed build without the namespaces ran with sandbox-fallback off"
             exit 1
           fi
           cat refused.txt
           grep -qF "this system does not support the kernel namespaces that are required for sandboxing; use '--no-sandbox' to disable sandboxing" refused.txt
-          if sudo env NIX_CONFIG='build-users-group =' "$bin/nova-nix" --store "$(mktemp -d)" build --sandbox --no-out-link --expr "$expr" 2>root.txt; then
+          if sudo env NIX_CONFIG=$'build-users-group =\nsubstituters =' "$bin/nova-nix" --store "$(mktemp -d)" build --sandbox --no-out-link --expr "$expr" 2>root.txt; then
             echo "::error::a sandboxed build ran as root"
             exit 1
           fi
@@ -1131,10 +1142,14 @@ jobs:
       # by the executable staged above, which has share/ beside bin/ as a
       # release archive does.  Linux and macOS fetch into a scratch store;
       # Windows into its default, C:\nix\store.  The path to the executable is
-      # a POSIX one on every OS, which tests/run.sh takes as absolute.
+      # a POSIX one on every OS, which tests/run.sh takes as absolute.  No
+      # substituter is named, so nothing the tests realise is taken from the
+      # cache nova-nix names by default.
       - name: The locked package set passes its tests
         timeout-minutes: 30
         shell: bash
+        env:
+          NIX_CONFIG: substituters =
         run: |
           set -euo pipefail
           exe="$PWD/staged/bin/nova-nix"
@@ -1283,18 +1298,19 @@ jobs:
           echo "NIXPKGS=$dir" >> "$GITHUB_ENV"
 
       # As nix-build --check checks it: Hello's inputs are taken from
-      # cache.nixos.org, and Hello is built again in the sandbox beside its
-      # valid output, each output compared with the store's.  On Linux that
-      # output is the cache's too.  On macOS it is that of Hello under
-      # another name (the comment above the job says why), which nova-nix
-      # builds in the sandbox first, so that build is the one [build] line.
-      # With sandbox-fallback off, a Linux system that cannot make the
-      # sandbox fails the build rather than building without it, as macOS
-      # always does.  Each derivation's line says how it was realised.  The
-      # check finds every input in the store or the cache, so a [build] line
-      # there is a derivation the cache did not supply, and the rebuild is
-      # the one [check] line.  On macOS what the profile refuses goes to the
-      # system log, for the last step.
+      # cache.nixos.org, the cache nova-nix names by default on Linux and
+      # macOS, so no setting here names it, and Hello is built again in the
+      # sandbox beside its valid output, each output compared with the
+      # store's.  On Linux that output is the cache's too.  On macOS it is
+      # that of Hello under another name (the comment above the job says
+      # why), which nova-nix builds in the sandbox first, so that build is the
+      # one [build] line.  With sandbox-fallback off, a Linux system that
+      # cannot make the sandbox fails the build rather than building without
+      # it, as macOS always does.  Each derivation's line says how it was
+      # realised.  The check finds every input in the store or the cache, so a
+      # [build] line there is a derivation the cache did not supply, and the
+      # rebuild is the one [check] line.  On macOS what the profile refuses
+      # goes to the system log, for the last step.
       - name: Build Hello again in the sandbox, beside cache.nixos.org's (Linux) or its own (macOS)
         timeout-minutes: 30
         shell: bash
@@ -1307,8 +1323,6 @@ jobs:
           settings=(
             'sandbox = true'
             'sandbox-fallback = false'
-            'substituters = https://cache.nixos.org'
-            'trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='
           )
           case $RUNNER_OS in
             Linux) settings+=("extra-sandbox-paths = /bin/sh=$(command -v busybox)") ;;

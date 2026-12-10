@@ -187,14 +187,10 @@
             "build",
             ".",
             "-A",
-            "hello",
-            "--substituter",
-            "https://cache.novavero.ai",
-            "--trusted-key",
-            "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="
+            "hello"
           ],
-          "command": "nova-nix build . -A hello --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
-          "description": "Build GNU Hello for Windows from a clone of nova-pkgs, the Windows package set, with the public cache as a substituter.",
+          "command": "nova-nix build . -A hello",
+          "description": "Build GNU Hello for Windows from a clone of nova-pkgs, the Windows package set, whose public cache is the default substituter on Windows.",
           "output": []
         },
         {
@@ -249,14 +245,10 @@
             ".",
             "-A",
             "hello",
-            "--check",
-            "--substituter",
-            "https://cache.novavero.ai",
-            "--trusted-key",
-            "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="
+            "--check"
           ],
-          "command": "nova-nix build . -A hello --check --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
-          "description": "Check GNU Hello with the public cache as a substituter: Hello and what it is built from are downloaded where the cache holds them and built where it does not, then Hello is built again, and the command fails if its output comes out different.",
+          "command": "nova-nix build . -A hello --check",
+          "description": "Check GNU Hello on Windows: Hello and what it is built from are downloaded where the public cache holds them and built where it does not, then Hello is built again, and the command fails if its output comes out different.",
           "output": []
         }
       ],
@@ -395,14 +387,10 @@
             "trust",
             ".",
             "-A",
-            "hello",
-            "--substituter",
-            "https://cache.novavero.ai",
-            "--trusted-key",
-            "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="
+            "hello"
           ],
-          "command": "nova-nix trust . -A hello --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
-          "description": "Report what GNU Hello for Windows relies on, from a clone of nova-pkgs, with the public cache as a substituter.",
+          "command": "nova-nix trust . -A hello",
+          "description": "Report what GNU Hello for Windows relies on, from a clone of nova-pkgs.",
           "output": []
         },
         {
@@ -411,14 +399,10 @@
             ".",
             "-A",
             "hello",
-            "--substituter",
-            "https://cache.novavero.ai",
-            "--trusted-key",
-            "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=",
             "--json",
             "--no-pretty"
           ],
-          "command": "nova-nix trust . -A hello --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= --json --no-pretty",
+          "command": "nova-nix trust . -A hello --json --no-pretty",
           "description": "Report the same as one JSON document, on one line.",
           "output": []
         },
@@ -944,12 +928,12 @@
     "description": "`nix.conf` is read in upstream's order: `$NIX_CONF_DIR/nix.conf`, where `NIX_CONF_DIR` defaults to `/etc/nix`, or `%ProgramData%\\nix` on Windows; the XDG `nix/nix.conf` files, the config home's in `$NIX_CONFIG_HOME` when that is set, or `$NIX_USER_CONF_FILES`; then `$NIX_CONFIG`. A later source replaces an earlier one's value, an `extra-` prefix on a list setting adds to it instead, and a flag adds to whatever they configure: an entry to a list, or a Boolean moved from its default, which a flag cannot move back.",
     "settings": [
       {
-        "description": "Binary caches a build substitutes from, each the `http://` or `https://` URL of one a server serves or the `file://` URL of a directory, such as one `push` writes (`file:///D:/cache` on Windows), asked at the `Priority` its `nix-cache-info` states, `0` when it states none; one that cannot be opened is passed over with a warning",
+        "description": "Binary caches a build substitutes from, each the `http://` or `https://` URL of one a server serves or the `file://` URL of a directory, such as one `push` writes (`file:///D:/cache` on Windows), asked at the `Priority` its `nix-cache-info` states, `0` when it states none, and passed over with a warning when it cannot be opened (default `https://cache.nixos.org/` on Linux and macOS, `https://cache.novavero.ai` on Windows); an assignment replaces the default, so `substituters =` with no value uses none",
         "flag": "--substituter",
         "name": "substituters"
       },
       {
-        "description": "Public keys, one of which must have signed a substituted path, unless its content address makes the path or `require-sigs` is off",
+        "description": "Public keys, one of which must have signed a substituted path, unless its content address makes the path or `require-sigs` is off (default `cache.nixos.org-1` on Linux and macOS, `cache.novavero.ai-1` on Windows, each a key's name, as in `NAME:KEY`)",
         "flag": "--trusted-key",
         "name": "trusted-public-keys"
       },

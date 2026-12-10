@@ -54,6 +54,14 @@ CHECK_MISMATCH_STATUS=104
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
+# nova-nix names a cache by default (cache.nixos.org on Linux and macOS), so
+# this replaces it with none: the loop's own cache, which each substitution
+# names with --substituter, is the only one a build asks, and a fixture that
+# is built here is built, not looked for in a public cache.
+readonly NO_DEFAULT_CACHES='substituters =
+trusted-public-keys ='
+export NIX_CONFIG="$NO_DEFAULT_CACHES"
+
 fail() {
   echo "FAIL: $*" >&2
   exit 1
@@ -273,7 +281,7 @@ fi
 
 # The setting overrides the attribute, so a third store takes the output
 # from the cache, which shows the cache did hold it for store B to refuse.
-OUT_LOCAL_C=$(NIX_CONFIG='always-allow-substitutes = true' substitute_into "$STORE_C" local.nix)
+OUT_LOCAL_C=$(NIX_CONFIG="$NO_DEFAULT_CACHES"$'\n''always-allow-substitutes = true' substitute_into "$STORE_C" local.nix)
 echo "store C path: $OUT_LOCAL_C"
 cmp "$OUT_LOCAL_A/nonce" "$OUT_LOCAL_C/nonce" \
   || fail "local nonce differs under always-allow-substitutes: store C rebuilt"
