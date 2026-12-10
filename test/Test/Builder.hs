@@ -85,7 +85,6 @@ import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException (..), Exception, IOException, SomeException, bracket, bracket_, catches, finally, fromException, throwIO, toException, try)
 import Control.Monad (guard, replicateM, replicateM_, unless, void, when, (>=>))
 import Control.Monad.Except (runExceptT)
-import Control.Monad.State.Strict (evalStateT)
 import Data.Bits (shiftR, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -118,10 +117,10 @@ import Foreign.Marshal.Alloc (alloca, free)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
 import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
-import HttpFixture (Reply (..), httpResponse, withFetchurlServer, withHttpServer)
+import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
@@ -313,7 +312,7 @@ testBuildOrchestrator = do
               (rewriteEnv rewrite env),
       -- BuildConfig with caches
       runTest "BuildConfig accepts caches" $
-        let cache = Subst.CacheConfig "https://cache.example.com" ["key"] [] Subst.RequireSigs 10
+        let cache = Subst.CacheConfig "https://cache.example.com" ["key"] [] Subst.RequireSigs
             config = (defaultBuildConfig defaultStoreDir) {bcCaches = [cache]}
          in assertEqual "one-cache" 1 (length (bcCaches config)),
       -- buildWithDeps on a simple derivation (no deps, builder fails but graph resolves)
@@ -7686,7 +7685,7 @@ testFetchMirrors = do
       runTest "status verdicts follow upstream's FileTransfer::Error, in its order" $
         assertEqual
           "verdicts"
-          (replicate 2 NotFound ++ replicate 3 Forbidden ++ replicate 5 Misc ++ replicate 6 Transient)
+          ([NotFound, NotFound, Unauthorized, Forbidden, Unauthorized] ++ replicate 5 Misc ++ replicate 6 Transient)
           ( map
               statusError
               [ HTTP.status404,
@@ -8172,7 +8171,7 @@ testSubstituteFromCaches = do
       substitutedFrom label key routes substitute =
         withCaches routes $ \served -> do
           let root = tmpBase </> ("nova-nix-test-substitute-from-caches-" ++ label)
-              caches = zipWith (\priority (base, _) -> Subst.CacheConfig base [key] [] Subst.RequireSigs priority) [10, 20 ..] served
+              caches = map (\(base, _) -> Subst.CacheConfig base [key] [] Subst.RequireSigs) served
               config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches, bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}}
           outcome <-
             bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
@@ -8192,14 +8191,14 @@ testSubstituteFromCaches = do
       -- The top path's own offer fetched without what it references, then
       -- whether each path is valid.
       fetchedAlone config store = do
-        offer <- evalStateT (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) top) Subst.emptyCacheMemo
+        offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) top)
         outcome <- traverse (substitutePaths config store Realise.RegisterAll . (:| [])) (offeredSubstitute offer)
         (,) outcome <$> mapM (isValid store) [dep, top]
       -- The dep path's own substitute: the path it names, then what fetching
       -- it registering nothing and then registering it gives, each with
       -- whether the path is valid after.
       probedThenFetched config store = do
-        offer <- evalStateT (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) dep) Subst.emptyCacheMemo
+        offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) dep)
         let substitute = offeredSubstitute offer
             fetchAs registration = do
               outcome <- traverse (substitutePaths config store registration . (:| [])) substitute
@@ -8298,6 +8297,45 @@ testSubstituteFromCaches = do
                   writeDrv store topDrv topDrvSP
                   buildWithDeps config store topDrv topDrvSP
                 pure (assertEqual "result and narinfo requests" (BuildSuccess topOut, [map narInfoRequest [topOut, hole, midOut]]) result),
+          -- The runs a command makes share one opening scope when its
+          -- configuration holds a cell: the first run to ask a cache
+          -- opens it, and a cache that cannot be opened costs its attempts
+          -- once.  A configuration with none opens the cache in each run.
+          runTestM "the runs of one build configuration's opening scope open a cache that cannot be reached once" $
+            withHttpServer (\_ _ -> unavailable) $ \base requests _ -> do
+              openings <- Subst.newCacheOpenings
+              let root = tmpBase </> "nova-nix-test-substitute-from-caches-scope"
+                  substitutedThrice scope = do
+                    let config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}, bcCacheOpenings = scope}
+                    bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+                      bracket (openStore testLogger (StoreDir root)) closeStore $ \store ->
+                        replicateM 3 (substituteFromCaches config store [top])
+              shared <- substitutedThrice (Subst.OpeningsShared openings)
+              afterShared <- length <$> requests
+              separate <- substitutedThrice Subst.OpeningsPerRun
+              afterSeparate <- length <$> requests
+              pure $
+                assertEqual
+                  "outcomes, and the nix-cache-info requests of a shared scope and of runs that each open"
+                  (replicate 3 Realise.ClosureUnavailable, replicate 3 Realise.ClosureUnavailable, fromIntegral (frpAttempts defaultFetchRetryPolicy), 3 * fromIntegral (frpAttempts defaultFetchRetryPolicy))
+                  (shared, separate, afterShared, afterSeparate - afterShared),
+          -- The daemon's QuerySubstitutablePaths asks only the caches that
+          -- state WantMassQuery: 1, as upstream's querySubstitutablePaths
+          -- does.  The one cache holds the path in both runs.
+          runTestM "the paths a mass query finds are those of the caches that state WantMassQuery 1" $ do
+            let holding info target _
+                  | target == cacheInfoRequest = Send (httpResponse "200 OK" info)
+                  | otherwise = bare target
+                massQueried info =
+                  withHttpServer (holding info) $ \base _ _ -> do
+                    let root = tmpBase </> "nova-nix-test-substitute-from-caches-mass-query"
+                        config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}}
+                    bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+                      bracket (openStore testLogger (StoreDir root)) closeStore $ \store ->
+                        substitutablePaths config store [top]
+            unwanted <- massQueried "StoreDir: /nix/store\nPriority: 40\n"
+            wanted <- massQueried (cacheInfoStating 40)
+            pure (assertEqual "the paths found, of a cache that states no WantMassQuery and of one that states 1" (Right Set.empty, Right (Set.singleton top)) (unwanted, wanted)),
           -- The first cache no longer holds dev's NAR and fails to deliver
           -- out's, and the next holds out alone.  Upstream's goal for out
           -- arrives from the next cache and dev's ends for want of a
@@ -8384,9 +8422,9 @@ testWantedOutputsIO = do
       -- the cache saw, what lib's three outputs hold, and whether mid's
       -- output is valid.
       realised key label served libScript inputs =
-        withHttpServer (\target _ -> maybe (Send (httpResponse "404 Not Found" "")) (Send . httpResponse "200 OK") (lookup target served)) $ \base requests _ -> do
+        withBinaryCache (\target _ -> maybe (Send (httpResponse "404 Not Found" "")) (Send . httpResponse "200 OK") (lookup target served)) $ \base requests -> do
           let root = tmpBase </> ("nova-nix-test-wanted-outputs-" ++ label)
-              config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs 40]}
+              config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs]}
           bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
             bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
               writeDrv store (libDrv libScript) libDrvSP
@@ -8443,7 +8481,7 @@ testWantedOutputsIO = do
 withCaches :: [BS.ByteString -> Int -> Reply] -> ([(Text, IO [BS.ByteString])] -> IO a) -> IO a
 withCaches [] action = action []
 withCaches (route : rest) action =
-  withHttpServer route $ \base requests _ ->
+  withBinaryCache route $ \base requests ->
     withCaches rest (\others -> action ((base, requests) : others))
 
 -- ---------------------------------------------------------------------------

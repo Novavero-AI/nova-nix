@@ -127,7 +127,7 @@ import Control.Exception (IOException, bracket, bracket_, displayException, fina
 import Control.Monad (filterM, foldM, guard, unless, void, when, (<=<))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.State.Strict (StateT, evalStateT)
+import Control.Monad.State.Strict (StateT)
 import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -167,7 +167,7 @@ import Nix.ExperimentalFeature (FeatureSet, featureEnabled, nixCommandFeature, n
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
+import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), Registration (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
@@ -177,7 +177,7 @@ import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
-import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, SubstResult (..), Substitute, emptyCacheMemo, fetchSubstituteWith, narStreamFailure, queryNextOfferWith, queryReferencesWith, substituteCache, substitutePath, substituteSizes, withXzAttempt)
+import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, OpeningScope (..), SubstResult (..), Substitute, fetchSubstituteWith, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
@@ -418,7 +418,12 @@ data BuildConfig = BuildConfig
     -- and the setting decides what the refusal says.  They also decide the
     -- command a failed build's report names to show the whole log
     -- ('logCommandFor').
-    bcExperimentalFeatures :: !FeatureSet
+    bcExperimentalFeatures :: !FeatureSet,
+    -- | How long what opening a cache found lasts: one run, or every run
+    -- given the same cell, which a command, and a daemon connection, makes
+    -- once and hands to each run it makes, as upstream opens its
+    -- substituters once in a process ('OpeningScope').
+    bcCacheOpenings :: !OpeningScope
   }
   deriving (Eq, Show)
 
@@ -444,7 +449,9 @@ data SubstitutionAccess
 -- finding the sandbox's helper takes IO too.  It builds as the user
 -- nova-nix runs as, where upstream builds as a build user for root, since
 -- whether this process is root takes IO to find.  A build that fails
--- keeps nothing, as upstream's @keep-failed@ defaults off.
+-- keeps nothing, as upstream's @keep-failed@ defaults off.  Each run opens
+-- the caches it asks ('OpeningsPerRun'), since a cell to share takes IO to
+-- make.
 defaultBuildConfig :: StoreDir -> BuildConfig
 defaultBuildConfig dir =
   BuildConfig
@@ -462,7 +469,8 @@ defaultBuildConfig dir =
       bcBuildUsers = NoBuildUsers,
       bcFailedBuilds = RemoveFailed,
       bcLogLines = defaultLogLines,
-      bcExperimentalFeatures = noFeatures
+      bcExperimentalFeatures = noFeatures,
+      bcCacheOpenings = OpeningsPerRun
     }
 
 -- | The cores 'defaultBuildConfig' tells a builder of: one, which is what
@@ -3210,7 +3218,7 @@ buildWithDeps config store rootDrv rootDrvPath = do
       graph <- acyclicGraph <$> buildDepGraph (readDrvFromStore config) rootDrv rootDrvPath
       either (pure . stoppedResult) realiseGraph graph
     realiseGraph depGraph = do
-      result <- evalStateT (realise (realiseSettings config) (bcMode config) (realiseEffects config store) depGraph rootDrvPath) emptyCacheMemo
+      result <- runRealising config (realise (realiseSettings config) (bcMode config) (realiseEffects config store) depGraph rootDrvPath)
       case result of
         Left failure -> pure (stoppedResult (failureStop config failure))
         Right () ->
@@ -3252,7 +3260,7 @@ buildRequestsEach config mode store requests = do
       graph <- acyclicGraph <$> buildDepGraphFrom (readDrvFromStore config) (map fst requests)
       either (pure . Left) realised graph
     realised depGraph = do
-      outcomes <- first (failureStop config) <$> evalStateT (realiseEach (realiseSettings config) mode (realiseEffects config store) depGraph requests) emptyCacheMemo
+      outcomes <- first (failureStop config) <$> runRealising config (realiseEach (realiseSettings config) mode (realiseEffects config store) depGraph requests)
       either (const (pure ())) (traverse_ (traverse_ (logError (stLogger store)) . requestOutcomeLog (bcStoreDir config))) outcomes
       pure outcomes
 
@@ -3298,7 +3306,7 @@ realiseRequestsWith logger config effects requests = do
   either (pure . Left) realiseIn graph
   where
     realiseIn depGraph = do
-      result <- evalStateT (realiseRequests (realiseSettings config) effects depGraph requests) emptyCacheMemo
+      result <- runRealising config (realiseRequests (realiseSettings config) effects depGraph requests)
       either (traverse_ (logError logger) . requestsFailureLog (bcStoreDir config)) pure result
       pure (first (\failure -> RealisationStopped (requestsFailureMessage (bcStoreDir config) failure) (requestsFailureStatus failure)) result)
 
@@ -3320,7 +3328,7 @@ checkStored config store drvPath = do
       either (pure . Left) (checked drv) graph
     checked drv depGraph = do
       let request = (drvPath, Set.fromList (map doName (drvOutputs drv)))
-      realised <- evalStateT (realiseEach (realiseSettings config) BuildCheck (realiseEffects config store) depGraph [request]) emptyCacheMemo
+      realised <- runRealising config (realiseEach (realiseSettings config) BuildCheck (realiseEffects config store) depGraph [request])
       case realised of
         Left failure -> pure (Left (failureStop config failure))
         Right outcomes -> do
@@ -3373,8 +3381,14 @@ readDrvFromStore config sp = do
 -- ---------------------------------------------------------------------------
 
 -- | A realisation's effects, which carry a t'CacheMemo' through the run,
--- so each cache is opened once and asked about each path once.
+-- so each cache is asked about each path once, and opened once in the
+-- scope the configuration says ('bcCacheOpenings').
 type Realising = StateT CacheMemo IO
+
+-- | One run of a realisation, which finds the openings of the caches the
+-- configuration's scope holds, or opens the caches itself.
+runRealising :: BuildConfig -> Realising a -> IO a
+runRealising config = runQueries (bcCacheOpenings config)
 
 -- | The store, caches and builder that "Nix.Realise" drives, each build
 -- and check an activity of the store's logger.
@@ -3400,18 +3414,23 @@ substEffects :: BuildConfig -> Store -> SubstEffects Substitute Realising
 substEffects config store =
   SubstEffects
     { seValid = liftIO . isValid store,
-      seReferences = case bcSubstitution config of
-        SubstituteFromCaches -> queryReferencesWith (stLogger store) (bcFetchRetry config) (ioRetryEffects (stLogger store)) (bcFallback config) (bcCaches config)
-        RefuseSubstitution -> pure . QueryFailed . noWriteAccessMessage,
+      seReferences = queryCaches queryReferencesWith config store,
       seNextOffer = const (queryNextOfferWith (stLogger store) (bcFetchRetry config) (ioRetryEffects (stLogger store)) (bcFallback config)),
       seFetch = \registration -> liftIO . substitutePaths config store registration . fmap snd
     }
+
+-- | A query of the caches in 'bcCaches', made by the function given under
+-- 'bcFallback' and 'bcFetchRetry', which is refused where substitution is.
+queryCaches :: (Logger -> FetchRetryPolicy -> RetryEffects IO -> Fallback -> [CacheConfig] -> StorePath -> Realising (Offer Substitute)) -> BuildConfig -> Store -> StorePath -> Realising (Offer Substitute)
+queryCaches query config store = case bcSubstitution config of
+  SubstituteFromCaches -> query (stLogger store) (bcFetchRetry config) (ioRetryEffects (stLogger store)) (bcFallback config) (bcCaches config)
+  RefuseSubstitution -> pure . QueryFailed . noWriteAccessMessage
 
 -- | Work out what realising some paths would take ("Nix.Realise"'s
 -- 'planMissing'), asking 'bcCaches' as a build asks them and reading each
 -- derivation from the store.
 planMissingPaths :: BuildConfig -> Store -> [Wanted] -> IO (Either Text MissingPaths)
-planMissingPaths config store wanted = evalStateT (planMissing (bcSubstitutes config) effects wanted) emptyCacheMemo
+planMissingPaths config store wanted = runRealising config (planMissing (bcSubstitutes config) effects wanted)
   where
     substituting = substEffects config store
     effects =
@@ -3423,12 +3442,14 @@ planMissingPaths config store wanted = evalStateT (planMissing (bcSubstitutes co
         }
 
 -- | Which of the paths a cache in 'bcCaches' offers, or why one could not
--- be asked.
+-- be asked, as a mass query asks: only the caches that state
+-- @WantMassQuery: 1@ are asked ('queryMassQueryWith'), as upstream's
+-- @querySubstitutablePaths@ asks.
 substitutablePaths :: BuildConfig -> Store -> [StorePath] -> IO (Either Text (Set StorePath))
-substitutablePaths config store paths = evalStateT (fmap (Set.fromList . catMaybes) . sequence <$> traverse offered paths) emptyCacheMemo
+substitutablePaths config store paths = runRealising config (fmap (Set.fromList . catMaybes) . sequence <$> traverse offered paths)
   where
     offered path =
-      seReferences (substEffects config store) path <&> \case
+      queryCaches queryMassQueryWith config store path <&> \case
         Offered _ _ -> Right (Just path)
         NotOffered -> Right Nothing
         QueryFailed why -> Left why
@@ -3443,7 +3464,7 @@ substitutablePaths config store paths = evalStateT (fmap (Set.fromList . catMayb
 -- narinfo is read ('fetchSubstituteWith'), and the outcome is a failed one.
 substituteFromCaches :: BuildConfig -> Store -> [StorePath] -> IO ClosureOutcome
 substituteFromCaches config store paths =
-  evalStateT (substituteClosure (substEffects config store) paths) emptyCacheMemo
+  runRealising config (substituteClosure (substEffects config store) paths)
 
 -- | Build one derivation, a failure as the realisation takes it
 -- ('failedBuild').

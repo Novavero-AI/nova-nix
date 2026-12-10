@@ -26,6 +26,7 @@ module Nix.CacheDirectory
 
     -- * Opening a cache
     CacheInfo (..),
+    MassQuery (..),
     CacheOpenFailure (..),
     cacheOpenFailureMessage,
     openCacheDirectory,
@@ -130,11 +131,26 @@ directoryUrl dir = T.pack (fileScheme <> driveSlash <> map slashed dir)
 -- ---------------------------------------------------------------------------
 
 -- | What a cache's @nix-cache-info@ says that nova-nix reads.
-newtype CacheInfo = CacheInfo
+data CacheInfo = CacheInfo
   { -- | Where a substitution asks the cache among the others, lower
     -- first, when the cache states it.
-    ciPriority :: Maybe Int
+    ciPriority :: !(Maybe Int),
+    -- | Whether the cache is asked which of many paths it holds, as it
+    -- says, 'NoMassQuery' when it says nothing.
+    ciMassQuery :: !MassQuery
   }
+  deriving (Eq, Show)
+
+-- | Whether a cache can be asked about many paths at once, upstream's
+-- @WantMassQuery@: a query for which of some paths are substitutable, as
+-- the daemon's @QuerySubstitutablePaths@ makes, asks only the caches that
+-- say so, since a cache that does not would have to answer once for each
+-- path.
+data MassQuery
+  = -- | The cache states @WantMassQuery: 1@.
+    WantsMassQuery
+  | -- | It states another value, or none.
+    NoMassQuery
   deriving (Eq, Show)
 
 -- | Why a cache could not be opened, told apart as upstream tells them
@@ -142,8 +158,9 @@ newtype CacheInfo = CacheInfo
 -- warning, while a @Priority@ upstream cannot read as a number fails the
 -- command that opens the cache.
 data CacheOpenFailure
-  = -- | Its directories or its @nix-cache-info@ could not be made or
-    -- read, or it is for another store directory.
+  = -- | Its directories could not be made, or its @nix-cache-info@ could
+    -- not be read or, for an HTTP cache, fetched or is not there, or the
+    -- cache is for another store directory.
     CacheUnopenable !Text
   | -- | Its @nix-cache-info@ states a @Priority@ that is not a number,
     -- said in nova-nix's words: upstream's command fails with only the
@@ -166,7 +183,7 @@ openCacheDirectory url dir = handle unopenable $ do
   mapM_ (createDirectoryIfMissing True . (dir </>)) cacheDirectories
   existing <- tryJust (guard . isDoesNotExistError) (BS.readFile file)
   case existing of
-    Left () -> Right (CacheInfo Nothing) <$ writeCacheFile file cacheInfoText
+    Left () -> Right (CacheInfo Nothing NoMassQuery) <$ writeCacheFile file cacheInfoText
     Right contents -> pure (readCacheInfo url contents)
   where
     file = dir </> cacheInfoFileName
@@ -214,6 +231,15 @@ storeDirField = "StoreDir"
 priorityField :: BS.ByteString
 priorityField = "Priority"
 
+-- | The field of @nix-cache-info@ saying whether the cache is asked about
+-- many paths at once.
+massQueryField :: BS.ByteString
+massQueryField = "WantMassQuery"
+
+-- | The value of 'massQueryField' that says the cache is.
+massQueryWanted :: BS.ByteString
+massQueryWanted = "1"
+
 -- | What opening a directory writes as @nix-cache-info@ where it has none:
 -- the store directory alone, as upstream writes it.  The narinfos name
 -- paths in the canonical store directory whatever directory the local
@@ -228,12 +254,12 @@ cacheInfoText = storeDirField <> ": " <> TE.encodeUtf8 defaultStoreDirText <> "\
 -- order, so the first one refused is the refusal.  A @StoreDir@ other than
 -- @\/nix\/store@ refuses the cache in upstream's words.  The last
 -- @Priority@ is the cache's priority, read as 'parsePriority' reads it,
--- and one that does not read is a 'CachePriorityInvalid'.  Upstream's
--- @WantMassQuery@ is not read: it says whether to ask the cache about many
--- paths at once, which nova-nix never does, and other fields upstream does
--- not read either.
+-- and one that does not read is a 'CachePriorityInvalid'.  The last
+-- @WantMassQuery@ makes the cache one a mass query asks ('MassQuery') when
+-- its value is @1@ and no other.  Other fields upstream does not read
+-- either.
 readCacheInfo :: Text -> BS.ByteString -> Either CacheOpenFailure CacheInfo
-readCacheInfo url contents = foldM field (CacheInfo Nothing) fields
+readCacheInfo url contents = foldM field (CacheInfo Nothing NoMassQuery) fields
   where
     fields =
       [ (name, trim (BS.drop 1 rest))
@@ -254,6 +280,7 @@ readCacheInfo url contents = foldM field (CacheInfo Nothing) fields
                     <> "'"
                 )
             )
+      | name == massQueryField = Right info {ciMassQuery = if value == massQueryWanted then WantsMassQuery else NoMassQuery}
       | name == priorityField = case parsePriority value of
           Just priority -> Right info {ciPriority = Just priority}
           Nothing -> Left (CachePriorityInvalid ("binary cache '" <> url <> "' gives the Priority '" <> lenient value <> "' in its nix-cache-info, which is not a 32-bit integer"))

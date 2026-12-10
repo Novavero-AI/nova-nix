@@ -55,7 +55,7 @@ import Data.Word (Word16, Word32, Word8)
 import qualified Database.SQLite.Simple as SQL
 import DirDacl (Dacl (..), DaclEntry (..), directoryDacl, entryOwner, processUserSid)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
-import HttpFixture (Reply (..), httpResponse, withHttpServer)
+import HttpFixture (Reply (..), httpResponse, withBinaryCache)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, checkDerivation, defaultBuildConfig)
 import Nix.Builder.BuildDir (createBuildDir)
 import qualified Nix.Daemon.Protocol as Proto
@@ -571,7 +571,7 @@ testPathLocks = do
         case servedPaths [(sp, [])] of
           Left err -> pure (Fail (T.pack err))
           Right (key, serve) ->
-            withHttpServer (\target _ -> serve target) $ \base requests _ -> do
+            withBinaryCache (\target _ -> serve target) $ \base requests -> do
               tmpBase <- getTemporaryDirectory
               let tmpStore = tmpBase </> "nova-nix-test-lock-valid"
                   destPath = storePathToFilePath (StoreDir tmpStore) sp
@@ -581,7 +581,7 @@ testPathLocks = do
               BS.writeFile (destPath </> "payload") "registered bytes"
               reg <- registrationFor store sp Nothing []
               registerPath (stDB store) reg
-              result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [key] [] Subst.RequireSigs 40] sp
+              result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [key] [] Subst.RequireSigs] sp
               survivor <- BS.readFile (destPath </> "payload")
               -- The short-circuit released the lock, so the path must be
               -- lockable again at once.
@@ -4170,7 +4170,7 @@ testStoreWritesUpstreamManaged = do
       tmpBase <- getTemporaryDirectory
       let root = tmpBase </> "nova-nix-test-upstream-writes"
           upstreamDb = root </> "nix" </> "var" </> "nix" </> "db" </> "db.sqlite"
-          cache base = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs 40
+          cache base = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs
           route path _
             | path == narInfoTarget = Send (httpResponse "200 OK" (TE.encodeUtf8 (NarInfo.renderNarInfo narInfo)))
             | path == narTarget = Send (httpResponse "200 OK" nar)
@@ -4215,7 +4215,7 @@ testStoreWritesUpstreamManaged = do
           [ -- The realisation is given the cache: refused only where it
             -- builds, it would ask the cache about the output first.
             runTestM "a build, a check and a realisation refuse a store upstream's database manages before they ask a cache, and leave its tree" $
-              withHttpServer route $ \base requests _ ->
+              withBinaryCache route $ \base requests ->
                 withPlantedStore "store" $ \store config -> do
                   built <- buildDerivation config store buildDrv testDrvPath
                   checked <- checkDerivation config store buildDrv testDrvPath
@@ -4248,7 +4248,7 @@ testStoreWritesUpstreamManaged = do
             -- A reference query touches no store, so the narinfo is read;
             -- the fetch is refused before its request.
             runTestM "fetching a substitute refuses a store upstream's database manages before it asks for the NAR, and leaves its tree" $
-              withHttpServer route $ \base requests _ ->
+              withBinaryCache route $ \base requests ->
                 withPlantedStore "store" $ \store _ -> do
                   -- A substitution that went ahead holds the path's lock,
                   -- which the next one would wait on forever.
@@ -4280,7 +4280,7 @@ testStoreWritesUpstreamManaged = do
             -- Upstream keeps a store only in a directory named nix/store,
             -- so a store beside it is nova-nix's alone.
             runTestM "a sibling store under the same directory substitutes and builds over its leftovers" $
-              withHttpServer route $ \base requests _ ->
+              withBinaryCache route $ \base requests ->
                 withPlantedStore "nova-store" $ \store config -> do
                   restored <- try (materializeEvalSources store Map.empty) :: IO (Either IOException ())
                   substituted <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [cache base] substPath

@@ -129,7 +129,6 @@ where
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import Control.Exception (SomeAsyncException (..), SomeException, bracket, bracket_, fromException, throwIO, try)
 import Control.Monad (filterM, unless, when)
-import Control.Monad.State.Strict (evalStateT)
 import Data.Bits (shiftR, (.&.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
@@ -923,7 +922,7 @@ narSpecFileVector =
 -- 'Subst.SubstError' with its message.
 offeredThenFetched :: FetchRetryPolicy -> RetryEffects IO -> Store -> [Subst.CacheConfig] -> StorePath -> IO Subst.SubstResult
 offeredThenFetched policy effects store caches sp = do
-  offer <- evalStateT (Subst.queryReferencesWith testLogger policy effects Realise.NoFallback caches sp) Subst.emptyCacheMemo
+  offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger policy effects Realise.NoFallback caches sp)
   case offer of
     Realise.Offered substitute _ -> Subst.fetchSubstituteWith policy effects store substitute
     Realise.NotOffered -> pure Subst.SubstNotFound

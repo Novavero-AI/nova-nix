@@ -20,6 +20,12 @@
 -- substitution goals start theirs ('storeActivity'), each line its
 -- builder writes a result of it.
 --
+-- A connection opens each cache its operations substitute from once,
+-- however many operations ask, as upstream's forking daemon opens its
+-- substituters once in the process that serves each connection
+-- ('Nix.Substituter.OpeningScope'), so a cache that cannot be reached is
+-- warned of, and spends its attempts, once.
+--
 -- A client adds paths as upstream's daemon adds them for its clients: a
 -- dump made into the path its content address makes, and a NAR with what
 -- its path claims of itself, held to the signatures of the keys the
@@ -95,6 +101,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (GcRoot (..), addIndirectRoot, findRoots)
 import Nix.Store.Import (NarImportStart (..), NarImportStep (..), abandonDumpAdd, abandonNarImport, admitNar, beginDumpAdd, beginNarImport, endDumpAdd, endNarImport, endedDumpPath, feedDumpAdd, feedNarImport, placeDump)
 import Nix.Store.Path (StorePath (spName), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
+import Nix.Substituter (CacheOpenings, OpeningScope (..), newCacheOpenings)
 import NovaCache.Hash (NixHash (..), formatNixHash, parseNixHash)
 import qualified System.OsPath as OP
 
@@ -128,8 +135,9 @@ firstActivity = 1
 serveLocal :: ServedStore -> ServerConfig -> Trust -> Transport IO -> IO ConnectionEnd
 serveLocal served config trust transport =
   bracket (openStoreDB (stDir (ssStore served))) closeStoreDB $ \db ->
-    bracket register release $ \(number, hold) ->
-      serveConnection config trust (connectionStore served (scConfig config) (ssStore served) {stDB = db} number hold) transport
+    bracket register release $ \(number, hold) -> do
+      openings <- newCacheOpenings
+      serveConnection config trust (connectionStore served (scConfig config) (ssStore served) {stDB = db} number hold openings) transport
   where
     register = do
       number <- modifyMVar (ssNextConnection served) (\next -> pure (next + 1, next))
@@ -171,9 +179,10 @@ releaseUpload (UploadHold cell) = uninterruptibleMask_ (join (atomicModifyIORef'
 -- ---------------------------------------------------------------------------
 
 -- | The store as one connection sees it, under the daemon's settings
--- given, reading through its own handle on the database.
-connectionStore :: ServedStore -> NixConfig -> Store -> Int -> UploadHold -> DaemonStore IO
-connectionStore served daemonConfig store number hold =
+-- given, reading through its own handle on the database, and sharing the
+-- openings of the caches its operations ask among them.
+connectionStore :: ServedStore -> NixConfig -> Store -> Int -> UploadHold -> CacheOpenings -> DaemonStore IO
+connectionStore served daemonConfig store number hold openings =
   DaemonStore
     { dsIsValidPath = \_ path -> reading (isValid store path),
       dsQueryValidPaths = queryValid . working,
@@ -200,7 +209,7 @@ connectionStore served daemonConfig store number hold =
     }
   where
     addTempRoot path = reading (modifyMVar_ (ssTempRoots served) (pure . Map.adjust (Set.insert path) number))
-    working = operationStore served daemonConfig store
+    working = operationStore served daemonConfig store openings
     pathInfo path =
       reading ((,) <$> queryPathInfo (stDB store) path <*> queryReferences (stDB store) path) >>= \case
         Left err -> pure (Left err)
@@ -323,11 +332,12 @@ data Working = Working !BuildConfig !Store
 -- | The store as an operation uses it: reporting to the client, and
 -- building under the configuration the connection's settings give
 -- ('storeSettings'), which has no cache when the client said not to
--- substitute, as upstream's worker has none then.
-operationStore :: ServedStore -> NixConfig -> Store -> Work IO -> Working
-operationStore served daemonConfig store w = Working config store {stLogger = tunnelLogger served (workReport w)}
+-- substitute, as upstream's worker has none then, and finds the openings
+-- the connection's other operations made.
+operationStore :: ServedStore -> NixConfig -> Store -> CacheOpenings -> Work IO -> Working
+operationStore served daemonConfig store openings w = Working config store {stLogger = tunnelLogger served (workReport w)}
   where
-    config = settingsBuildConfig (ssDefaults served) (storeSettings daemonConfig (workSettings w)) (stDir store)
+    config = (settingsBuildConfig (ssDefaults served) (storeSettings daemonConfig (workSettings w)) (stDir store)) {bcCacheOpenings = OpeningsShared openings}
 
 -- | The settings a connection's store works under, given the daemon's:
 -- the connection's, with the daemon's own @require-sigs@.  Upstream's

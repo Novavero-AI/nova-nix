@@ -62,7 +62,7 @@ import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Word (Word32)
 import GHC.IO.Exception (IOException (ioe_description))
-import HttpFixture (Reply (..), httpResponse, withHttpServer, withKeepAliveDirectoryServer)
+import HttpFixture (Reply (..), httpResponse, withBinaryCache, withHttpServer, withKeepAliveDirectoryServer)
 import Nix.Builder (BuildResult (..))
 import qualified Nix.Builder.Cores as Cores
 import Nix.CacheDirectory (directoryUrl)
@@ -1274,7 +1274,7 @@ testImportFromDerivationCLI = do
         evalBuiltRun@(_, evalBuiltOut, _) <-
           runCLI ["eval", "--read-write-mode", "--expr", T.unpack ("let made = " <> ifd <> "; in (import made).v + builtins.readFile \"${made}/data\""), "--store", root </> "eval-built"]
         evalSubstitutedRun@(_, evalSubstitutedOut, _) <-
-          withHttpServer route $ \base _ _ ->
+          withBinaryCache route $ \base _ ->
             runCLI ["eval", "--read-write-mode", "--substituter", T.unpack base, "--trusted-key", T.unpack trustedKey, "--expr", T.unpack ("(import (" <> derivationOf "ifd-fetched.nix" "exit 1" fixedAttrs <> ")).v"), "--store", root </> "eval-substituted"]
         createDirectoryIfMissing True (stage </> "top")
         BS.writeFile (stage </> "top" </> "default.nix") "{ v = \"from a tarball\"; }\n"
@@ -1289,7 +1289,7 @@ testImportFromDerivationCLI = do
         _ <- makeGitFixture repo [("VERSION", "1.2.3\n")]
         gitRun@(_, gitOut, _) <- evalAt "fetching" (T.unpack ("builtins.readFile \"${builtins.fetchGit { url = " <> nixString (T.pack repo) <> "; }}/VERSION\""))
         substitutedRun@(_, substitutedOut, _) <-
-          withHttpServer route $ \base _ _ ->
+          withBinaryCache route $ \base _ ->
             build "substituted" substituted ["--substituter", T.unpack base, "--trusted-key", T.unpack trustedKey]
         fetched <- contentsOf substitutedOut
         refusedRun@(refusedCode, _, refusedErr) <- runCLI ["eval", "--expr", readOnly, "--store", root </> "read-only"]
@@ -3118,7 +3118,7 @@ testTrustCLI = do
         | otherwise = Send (httpResponse "404 Not Found" "missing")
   (code, out, err, seen, (jsonCode, jsonOut, jsonErr), (mismatchCode, _, mismatchErr), (listCode, listOut, listErr)) <-
     bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $
-      withHttpServer route $ \base requests _ -> do
+      withBinaryCache route $ \base requests -> do
         let trustRun source store flags =
               Proc.readCreateProcessWithExitCode
                 ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--", "trust", "--store", root </> store, "--substituter", T.unpack base, "--trusted-key", T.unpack trustedKey, "--expr", T.unpack source] ++ flags)) {Proc.env = Just isolatedEnv})
@@ -3267,7 +3267,7 @@ testSubstituterListingsCLI = do
       -- A build in a store of its own, with nix.conf's substituters as
       -- given and the flags after them: its status and how often the NAR
       -- was asked for.
-      buildWith label listed flags = withHttpServer route $ \base requests _ -> do
+      buildWith label listed flags = withBinaryCache route $ \base requests -> do
         let config = "substituters = " <> T.unwords (map ($ base) listed) <> "\ntrusted-public-keys = " <> trustedKey <> "\n"
         (code, _, err) <-
           Proc.readCreateProcessWithExitCode

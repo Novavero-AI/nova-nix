@@ -154,12 +154,6 @@ settingsFetchRetry config = defaultFetchRetryPolicy {frpAttempts = ncDownloadAtt
 -- Caches
 -- ---------------------------------------------------------------------------
 
--- | The priority a configured HTTP substituter is asked at
--- (cache.nixos.org is 40).  A @file:\/\/@ one is asked at the priority its
--- @nix-cache-info@ states ("Nix.Substituter").
-substituterPriority :: Int
-substituterPriority = 50
-
 -- | The caches the settings name.  One t'CacheConfig' per substituter,
 -- by its URL as configured, each carrying the whole trusted-key set, the
 -- secret key files whose public keys are trusted too, and
@@ -189,8 +183,7 @@ configToCaches config
           { ccUrl = url,
             ccPublicKeys = ncTrustedPublicKeys config,
             ccSecretKeyFiles = ncSecretKeyFiles config,
-            ccRequireSigs = if ncRequireSigs config then RequireSigs else AcceptUnsigned,
-            ccPriority = substituterPriority
+            ccRequireSigs = if ncRequireSigs config then RequireSigs else AcceptUnsigned
           }
       | url <- nubOrd (ncSubstituters config)
       ]

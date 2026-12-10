@@ -850,6 +850,7 @@ statusFailure label response
   | otherwise = case statusError status of
       Transient -> TransientFailure message
       NotFound -> FatalFailure message
+      Unauthorized -> FatalFailure message
       Forbidden -> FatalFailure message
       Misc -> FatalFailure message
   where
