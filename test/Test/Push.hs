@@ -849,6 +849,12 @@ testPushDirectory = do
               _ <- pushTo cache store [top]
               found <- queried Realise.NoFallback [fileCache publicKey cache] [top, missing]
               pure (assertEqual "offers" ([offeredAt cache 0, Right Nothing], []) found),
+          runTestM "a file:// cache URL with a fragment is the cache in the directory it names without it" $
+            withSourceStore root "subst-fragment" $ \store cache -> do
+              _ <- pushTo cache store [top]
+              let fragmented = directoryUrl cache <> "#top?priority=1"
+              found <- queried Realise.NoFallback [Subst.CacheConfig fragmented [Signing.renderPublicKey publicKey] [] Subst.RequireSigs] [top]
+              pure (assertEqual "offers" ([Right (Just (fragmented, 0))], []) found),
           runTestM "a narinfo no trusted key signed is passed over, and so is one with no signature, as signatures are required, with upstream's warning" $
             withSourceStore root "subst-signatures" $ \store cache -> do
               _ <- pushTo cache store [top]
@@ -1029,6 +1035,10 @@ testPushDirectory = do
               case fileUrlDirectory "" (T.unpack (directoryUrl dir)) of
                 Just (Right named) -> QC.counterexample named (equalFilePath named dir)
                 other -> QC.counterexample (show other) False,
+          holds "a fragment after a file:// URL changes nothing of what it names, whatever the fragment holds" $
+            QC.forAll ((,) <$> directory <*> QC.arbitrary) $ \(dir, fragment) ->
+              let url = T.unpack (directoryUrl dir)
+               in fileUrlDirectory "" (url <> ('#' : fragment)) QC.=== fileUrlDirectory "" url,
           runTest "directoryUrl puts a slash before a Windows drive and spells each separator a slash, and a URL of another scheme is no file:// one" $
             assertEqual "URL" (if windows then "file:///C:/srv/cache" else "file:///srv/cache") (directoryUrl (if windows then "C:\\srv\\cache" else "/srv/cache"))
               `andThen` assertEqual "https" Nothing (fileUrlDirectory "" "https://cache.example.org"),
@@ -1074,13 +1084,18 @@ testPushDirectory = do
           runTest "a --cache that is no http://, https:// or file:// URL is refused" $
             refusedWith "--cache takes" (pushTarget (root </> "cache") Nothing (Just "secret"))
               `andThen` refusedWith "--cache takes" (pushTarget "s3://bucket" Nothing Nothing),
-          runTest "a file:// URL naming a host, a relative path or the root, or with a query, a fragment or an escape, is refused" $
+          runTest "a file:// URL naming a host, a relative path or the root, or with a query or an escape, is refused" $
             foldr
               (andThen . refusedWith "file://")
               Pass
               [ pushTarget url Nothing (Just "secret")
-              | url <- ["file://", "file:///", "file:////", "file://host/srv/cache", "file://srv/cache", "file://C:/cache", absoluteUrl <> "?secret-key=k", absoluteUrl <> "#top", absoluteUrl <> "%20x"]
+              | url <- ["file://", "file:///", "file:////", "file://host/srv/cache", "file://srv/cache", "file://C:/cache", absoluteUrl <> "?secret-key=k", absoluteUrl <> "%20x"]
               ],
+          runTest "a file:// URL with a fragment names the directory without it, whatever the fragment holds" $
+            foldr
+              (\url -> andThen (assertEqual (T.pack url) (Right (DirectoryTarget absoluteDir "secret")) (pushTarget url Nothing (Just "secret"))))
+              Pass
+              [absoluteUrl <> "#top", absoluteUrl <> "#top?k=1", absoluteUrl <> "#a%20b"],
           runTest "push takes --secret-key-file's value" $
             case Cli.optCommand <$> Cli.parseArgs ["push", "--cache", absoluteUrl, "--secret-key-file", "secret", "hash-name"] of
               Right (Cli.CmdPush args) -> assertEqual "secret key file" (Just "secret") (Cli.paSecretKeyFile args)

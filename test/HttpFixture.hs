@@ -13,6 +13,7 @@ module HttpFixture
     cacheInfoStating,
     withHttpServer,
     withBinaryCache,
+    withOpenedBinaryCache,
     withRefusingPort,
     withFetchurlServer,
     withRequestServer,
@@ -90,7 +91,13 @@ cacheInfoStating priority = "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: "
 -- 'withHttpServer' to serve the file as it means to.  The callback gets
 -- the base URL and the request history.
 withBinaryCache :: (BS.ByteString -> Int -> Reply) -> (Text -> IO [BS.ByteString] -> IO a) -> IO a
-withBinaryCache route action = withHttpServer answering $ \base requests _ -> action base (filter (/= cacheInfoRequest) <$> requests)
+withBinaryCache route action = withOpenedBinaryCache route $ \base requests -> action base (filter (/= cacheInfoRequest) <$> requests)
+
+-- | 'withBinaryCache' with the whole request history, the requests for the
+-- cache's @nix-cache-info@ in it, for a test of how often a command opens
+-- the cache.
+withOpenedBinaryCache :: (BS.ByteString -> Int -> Reply) -> (Text -> IO [BS.ByteString] -> IO a) -> IO a
+withOpenedBinaryCache route action = withHttpServer answering $ \base requests _ -> action base requests
   where
     answering target earlier
       | target == cacheInfoRequest = Send (httpResponse "200 OK" (cacheInfoStating statedPriority))

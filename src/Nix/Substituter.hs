@@ -57,13 +57,13 @@
 --
 -- == Opening a cache
 --
--- The first query that asks a cache opens it, as upstream opens each
--- substituter it asks, and the caches are then asked in priority order.  A
--- cache that cannot be opened is passed over after a warning, as upstream
--- drops a substituter it cannot open, so a machine that cannot reach a
--- cache builds what it cannot substitute.  One whose @Priority@ does not
--- read fails the query whatever the fallback, as it fails upstream's
--- command.
+-- The first query opens every cache it is given, as upstream opens all its
+-- substituters together the first time it needs one ('openCaches'), and
+-- the caches are then asked in priority order.  A cache that cannot be
+-- opened is passed over after a warning, as upstream drops a substituter it
+-- cannot open, so a machine that cannot reach a cache builds what it
+-- cannot substitute.  One whose @Priority@ does not read fails the query
+-- whatever the fallback, as it fails upstream's command.
 --
 -- What opening a cache found lasts for a command, or for one daemon
 -- connection (an 'OpeningScope' over a t'CacheOpenings'), as upstream opens
@@ -83,9 +83,10 @@
 -- accept the upload is passed over where upstream opens it), or when the
 -- file names another store directory.  A refusal of the request (401, 403
 -- or 407) fails the fetch, as it does upstream.  The URL of an HTTP cache
--- names the cache alone: a query, which upstream reads as the store's
--- settings, such as its @priority@, and a fragment are refused, and the
--- cache states its priority in its @nix-cache-info@ ('cacheSite').
+-- names the cache alone: a fragment is dropped, as upstream drops it, and a
+-- query, which upstream reads as the store's settings, such as its
+-- @priority@, is refused, so the cache states its priority in its
+-- @nix-cache-info@ ('cacheSite').
 --
 -- The differences from upstream that remain:
 --
@@ -107,6 +108,19 @@
 -- * A failed fetch is told in nova-nix's words, which name the URL and
 --   the failure, where upstream says it was unable to download the URL
 --   with the transfer layer's own text.
+-- * Upstream uploads a @nix-cache-info@ a cache lacks, which a substituter
+--   here never does, so a cache that would accept the upload is passed
+--   over where upstream opens it.
+-- * A query in an HTTP cache's URL is refused, where upstream reads it as
+--   the store's settings.
+-- * The daemon's @QuerySubstitutablePaths@ asks the caches through the
+--   offer a build's query makes ('queryMassQueryWith'), so a path is
+--   substitutable only when a cache's narinfo for it validates and is
+--   signed by a trusted key or content-addressed, a narinfo no trusted key
+--   signed is warned of as in a build, and under @fallback@ a cache whose
+--   query fails is passed over.  Upstream's @querySubstitutablePaths@ asks
+--   each substituter that wants a mass query @queryValidPaths@, which only
+--   checks that a narinfo exists.
 --
 -- == Cache priority
 --
@@ -219,6 +233,7 @@ import qualified Network.HTTP.Types.Status as HTTP
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..), cacheFilePath, cacheInfoFileName, fileUrlDirectory, openCacheDirectory, readCacheInfo)
 import Nix.Compression (NarCompression (..), parseNarCompression)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature, caAlgo, caDigest, caMethod, parseContentAddress, parseSignature, renderContentAddress)
+import Nix.Fetch.FileUrl (fragmentStart, queryStart)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, TransferError (..), attemptFailureMessage, catchSync, exceptionMessage, fetchStatusFailure, retryTransient, statusError, transferFailureHandlers, withTransfer, withUserAgent)
 import Nix.Key (keyRefusalReason, trustedKeys)
@@ -401,9 +416,11 @@ data OpeningScope
 -- mutable state at the one boundary where a process's runs meet: a
 -- command, or a daemon connection, makes it once and hands it to every
 -- run it makes, and everything decided from what it holds ('openingFrom',
--- 'cacheSite') is pure.  An opening is made with the cell held, so two
--- runs on two threads asking one cache open it once; the one that waits
--- finds what the other found.
+-- 'cacheSite') is pure.  The runs that share a cell never overlap: the
+-- CLI runs one command's runs in turn, and each daemon connection has a
+-- cell of its own and serves one operation at a time.  An opening is made
+-- with the cell held, which therefore blocks no other run, and keeps the
+-- lookup and the insertion one step.
 newtype CacheOpenings = CacheOpenings (MVar (Map Text CacheOpening))
   deriving (Eq)
 
@@ -616,8 +633,10 @@ openCaches logger retry caches = do
 -- | One cache, opened in the scope the cell belongs to ('openCaches'):
 -- 'Nothing' when it is passed over.  A cache the cell holds is not opened
 -- again, so a warning of one passed over is given once, by the run that
--- opened it.  The cell is held across the opening, so a retry's wait is a
--- wait for every other run asking for a cache.
+-- opened it.  The cell is held across the opening, and the runs that share
+-- a cell follow one another, so none waits for another's retries.  The map
+-- put back is forced, as 'modifyMVar' stores it unevaluated, so the cell
+-- holds the map and not a chain of insertions.
 openCache :: Logger -> Retrying -> CacheOpenings -> CacheConfig -> IO (Either Text (Maybe OpenedCache))
 openCache logger retry (CacheOpenings cell) cache = modifyMVar cell $ \found ->
   case Map.lookup key found of
@@ -628,7 +647,8 @@ openCache logger retry (CacheOpenings cell) cache = modifyMVar cell $ \found ->
         Left unreadable -> pure (found, Left unreadable)
         Right opening -> do
           traverse_ (logWarning logger) (droppedFor opening)
-          pure (Map.insert key opening found, Right (usable opening))
+          let !updated = Map.insert key opening found
+          pure (updated, Right (usable opening))
   where
     site = cacheSite (ccUrl cache)
     key = siteKey (ccUrl cache) site
@@ -654,25 +674,23 @@ data CacheSite
   deriving (Eq, Show)
 
 -- | The cache a URL names.  A URL of a directory is read, or refused, as
--- 'fileUrlDirectory' reads one.  An HTTP cache's URL is refused when it
--- has a query, which upstream reads as the store's settings (a @priority@
--- among them) where appending @\/nix-cache-info@ would make it part of the
--- query, or a fragment, which upstream drops where appending would make it
--- part of the fragment, so the request would be for the cache's root.
--- Trailing slashes are dropped from the URL of one that is kept, as
--- upstream drops them.
+-- 'fileUrlDirectory' reads one.  An HTTP cache's URL has its fragment
+-- dropped, as upstream's store reference drops it, so a request is for the
+-- cache it names without one.  It is refused when it has a query, which
+-- upstream reads as the store's settings (a @priority@ among them), where
+-- appending @\/nix-cache-info@ would make it part of the query.  Trailing
+-- slashes are dropped from the URL of one that is kept, as upstream drops
+-- them.
 cacheSite :: Text -> CacheSite
 cacheSite url = case fileUrlDirectory "state its priority in its nix-cache-info" (T.unpack url) of
   Just (Left reason) -> CacheUnreadable reason
   Just (Right dir) -> CacheInDirectory dir
   Nothing
-    | T.any (`elem` httpUrlSuffixCharacters) url ->
-        CacheUnreadable ("an HTTP cache URL with a query or a fragment is not read here; name the cache without it, and state its priority in its nix-cache-info: " <> url)
-    | otherwise -> CacheOverHttp (T.dropWhileEnd (== '/') url)
-
--- | The characters that begin the query and the fragment of an HTTP URL.
-httpUrlSuffixCharacters :: String
-httpUrlSuffixCharacters = "?#"
+    | T.any (== queryStart) unfragmented ->
+        CacheUnreadable ("an HTTP cache URL with a query is not read here; name the cache without it, and state its priority in its nix-cache-info: " <> url)
+    | otherwise -> CacheOverHttp (T.dropWhileEnd (== '/') unfragmented)
+  where
+    unfragmented = T.takeWhile (/= fragmentStart) url
 
 -- | The name a cache's opening is kept under: its URL, without the
 -- trailing slashes an HTTP cache's has dropped.

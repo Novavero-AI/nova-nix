@@ -55,6 +55,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TE
+import Nix.Fetch.FileUrl (fragmentStart, queryStart)
 import Nix.Push (narDirSegment)
 import Nix.Store.Path (defaultStoreDirText)
 import System.Directory (createDirectoryIfMissing, removeFile, renameFile)
@@ -77,22 +78,23 @@ fileScheme = "file://"
 -- which refuses any host; upstream reads @file:\/\/@ alone as the root
 -- directory.  A URL naming a filesystem root, that one or @file:\/\/\/@ or a
 -- drive's root, is refused here, as a cache in a root is a variable that
--- expanded to nothing.  A query, a fragment or a percent-escape is refused
--- rather than read: upstream takes the query as the store's settings and
--- decodes escapes, so each would name another cache there.  The refusal
--- ends with the given words, which say how the caller takes what a query
--- would set.  A URL without them that upstream parses names the same
--- directory in both.  A Windows drive path is written with a slash before
--- the drive, @file:\/\/\/C:\/cache@ (RFC 8089, appendix E.2), so where that
--- names no absolute path and the drive path does, on Windows, the slash is
--- dropped.
+-- expanded to nothing.  A fragment is dropped, as upstream's store
+-- reference drops it, so the URL names the directory it names without
+-- one.  A query or a percent-escape is refused rather than read: upstream
+-- takes the query as the store's settings and decodes escapes, so each
+-- would name another cache there.  The refusal ends with the given words,
+-- which say how the caller takes what a query would set.  A URL without
+-- them that upstream parses names the same directory in both.  A Windows
+-- drive path is written with a slash before the drive,
+-- @file:\/\/\/C:\/cache@ (RFC 8089, appendix E.2), so where that names no
+-- absolute path and the drive path does, on Windows, the slash is dropped.
 fileUrlDirectory :: Text -> String -> Maybe (Either Text FilePath)
-fileUrlDirectory settingsHint url = named <$> stripPrefix fileScheme url
+fileUrlDirectory settingsHint url = named . takeWhile (/= fragmentStart) <$> stripPrefix fileScheme url
   where
     shown = T.pack url
     named path
       | any (`elem` unreadUrlCharacters) path =
-          Left ("a file:// URL with a query, a fragment or a percent-escape is not read here; name the directory as it is spelled, and " <> settingsHint <> ": " <> shown)
+          Left ("a file:// URL with a query or a percent-escape is not read here; name the directory as it is spelled, and " <> settingsHint <> ": " <> shown)
       | otherwise = case absoluteAfterHost path of
           Nothing -> Left ("a file:// URL names an absolute path after an empty host, as file:///srv/cache does, or file:///C:/cache on Windows: " <> shown)
           Just found
@@ -109,9 +111,10 @@ fileUrlDirectory settingsHint url = named <$> stripPrefix fileScheme url
       '/' : _ | isAbsolute path -> Just path
       _ -> Nothing
 
--- | The characters that begin a URL's query, fragment and percent-escapes.
+-- | The characters that begin what a @file:\/\/@ URL is not read with: a
+-- query and a percent-escape.
 unreadUrlCharacters :: String
-unreadUrlCharacters = "?#%"
+unreadUrlCharacters = [queryStart, '%']
 
 -- | The @file:\/\/@ URL of a directory 'fileUrlDirectory' accepts, spelled
 -- as upstream spells one: with a slash before a Windows drive, and each

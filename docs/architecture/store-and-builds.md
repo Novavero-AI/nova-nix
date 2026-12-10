@@ -124,8 +124,22 @@ with them, and the rebuild registers nothing.
 
 ## Substitution and trust
 
-The configured caches are asked in turn for each path
-([`src/Nix/Substituter.hs`]):
+A build substitutes from the caches `substituters` names: cache.nixos.org
+on Linux and macOS and cache.novavero.ai on Windows until a setting or a
+flag replaces them or adds to them ([command-line reference][cli]). A
+command opens each cache before it asks one for a path
+([`src/Nix/Substituter.hs`]): an HTTP cache by fetching its
+`nix-cache-info`, a `file://` cache by reading the one in its directory.
+The `Priority` the file states orders the caches, the lowest first and
+those of one priority in the order the setting lists them, and a cache
+that states none is asked at 0. Its `WantMassQuery` decides whether a
+query for many paths asks the cache. A cache that cannot be reached, has
+no `nix-cache-info`, or is for another store directory is dropped with a
+warning, and what no other cache holds is built. What opening found lasts
+for the command, or for a daemon connection, so a cache is opened once
+however many paths are asked of it.
+
+The caches that opened are asked in turn for each path:
 
 1. `<hash>.narinfo` is fetched and its fields checked. It is accepted when
    a trusted key verifies one of its signatures, a key in

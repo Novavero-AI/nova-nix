@@ -2281,15 +2281,30 @@ testSubstituterRetry = do
                            ),
                    -- Upstream reads a query in a store URL as the store's
                    -- settings, and nova-nix does not read them.
-                   runTestM "an HTTP cache URL with a query or a fragment is passed over with a warning, and nothing is requested" $
+                   runTestM "an HTTP cache URL with a query is passed over with a warning, and nothing is requested" $
                      withHttpServer (statingCacheInfo (cacheInfoIs (cacheInfoStating 40))) $ \base requests _ -> do
-                       let refused suffix = "warning: an HTTP cache URL with a query or a fragment is not read here; name the cache without it, and state its priority in its nix-cache-info: " <> base <> suffix
-                       results <- traverse (\suffix -> queriedLogging Realise.NoFallback [trustingCache (base <> suffix)] [sp]) ["?priority=10", "/?priority=10", "#cache", "/sub?priority=10#cache"]
+                       let suffixes = ["?priority=10", "/?priority=10", "/sub?priority=10#cache"]
+                           refused suffix = "warning: an HTTP cache URL with a query is not read here; name the cache without it, and state its priority in its nix-cache-info: " <> base <> suffix
+                       results <- traverse (\suffix -> queriedLogging Realise.NoFallback [trustingCache (base <> suffix)] [sp]) suffixes
                        seen <- requests
                        pure
                          ( assertEqual
                              "offers, warnings and requests"
-                             ([([Realise.NotOffered], [(LevelWarn, refused suffix)], []) | suffix <- ["?priority=10", "/?priority=10", "#cache", "/sub?priority=10#cache"]], [])
+                             ([([Realise.NotOffered], [(LevelWarn, refused suffix)], []) | suffix <- suffixes], [])
+                             (results, seen)
+                         ),
+                   -- Upstream's store reference drops a fragment, so the
+                   -- cache is the one the URL names without it, and a ? in
+                   -- the fragment starts no query.
+                   runTestM "an HTTP cache URL with a fragment is the cache without it, whatever the fragment holds" $
+                     withHttpServer (statingCacheInfo (cacheInfoIs (cacheInfoStating 40))) $ \base requests _ -> do
+                       let suffixes = ["#cache", "/#cache", "#a?b=c"]
+                       results <- traverse (\suffix -> queriedLogging Realise.NoFallback [trustingCache (base <> suffix)] [sp]) suffixes
+                       seen <- requests
+                       pure
+                         ( assertEqual
+                             "offers, warnings and requests"
+                             (replicate (length suffixes) ([Realise.Offered base []], [], []), concat (replicate (length suffixes) [cacheInfoRequest, narInfoPath]))
                              (results, seen)
                          ),
                    runTestM "a cache whose nix-cache-info names another store directory is passed over for the run after upstream's warning, given once" $
