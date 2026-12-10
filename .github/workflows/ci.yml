@@ -112,7 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Source must be ASCII-only
         run: |
-          if git grep -nP '[^\x00-\x7F]' -- '*.hs' '*.c' '*.h' '*.nix' '*.sh' '*.cabal' '*.md'; then
+          if git grep -nP '[^\x00-\x7F]' -- '*.hs' '*.c' '*.h' '*.nix' '*.sh' '*.cabal' '*.md' '*.ps1' '*.rc'; then
             echo "Non-ASCII characters found above; keep the source ASCII-only (no smart quotes, em-dashes, or Unicode arrows)."
             exit 1
           fi
@@ -552,6 +552,16 @@ jobs:
           plan-hash: ${{ hashFiles('dist-newstyle/cache/plan.json', 'cabal.project') }}
           ghc-version: ${{ steps.setup.outputs.ghc-version }}
           cabal-version: ${{ steps.setup.outputs.cabal-version }}
+
+      # The executable staged after the tests is linked with the icon the
+      # release build links (.github/actions/windows-icon), so every pull
+      # request checks the step publish.yml runs.  The step comes before the
+      # build, the first link of the executable: on Windows an executable
+      # already linked is not linked again for a changed -optl, since the
+      # flags cannot be read back out of it.
+      - name: Prepare the executable's icon (Windows)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-icon
 
       # --enable-tests compiles the test suite under -Werror too (a bare
       # `cabal build` skips test components entirely, so test-code warnings
@@ -1098,6 +1108,11 @@ jobs:
           cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
           cp data/develop/get-env.sh data/develop/COPYING staged/share/nova-nix/develop/
 
+      - name: The executable carries its icon and manifest (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/windows-exe/check-resources.ps1 -Path staged/bin/nova-nix.exe
+
       # A rooted path with no drive names the store's drive, C: for the
       # default C:\nix\store, so it reads the same file from every current
       # drive.  The file exists on C: only, so a pass from D:\ cannot come
@@ -1500,6 +1515,11 @@ jobs:
           ghc-version: ${{ steps.setup.outputs.ghc-version }}
           cabal-version: ${{ steps.setup.outputs.cabal-version }}
 
+      # The executable is linked with the icon the release build links
+      # (.github/actions/windows-icon), as the Windows build job's is.
+      - name: Prepare the executable's icon
+        uses: ./.github/actions/windows-icon
+
       # bin/ beside share/, the layout a release archive ships: the data dir
       # Cabal compiles in is in this runner's Cabal store, which the runners
       # below do not have, and the package set's sources are fetched through
@@ -1512,6 +1532,10 @@ jobs:
           cabal install exe:nova-nix --install-method=copy --installdir=staged/bin --overwrite-policy=always
           mkdir -p staged/share/nova-nix/nix
           cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
+
+      - name: The executable carries its icon and manifest
+        shell: pwsh
+        run: .github/windows-exe/check-resources.ps1 -Path staged/bin/nova-nix.exe
 
       # Kept for the 30 days a run can be re-run in: a re-run of the failed
       # Stage0 legs or of E2E (Windows) alone does not run this job again.

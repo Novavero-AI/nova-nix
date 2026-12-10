@@ -1,0 +1,4 @@
+// The icon of nova-nix.exe.  cabal's Simple build type compiles no resource
+// script, so CI compiles this one with GHC's windres and links the object in
+// (.github/actions/windows-icon).  GHC embeds the manifest on its own.
+1 ICON "nova-nix.ico"

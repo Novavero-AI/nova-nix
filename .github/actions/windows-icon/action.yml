@@ -1,0 +1,34 @@
+name: Windows icon
+description: >-
+  Link the icon into the nova-nix.exe the job builds next.  cabal's Simple
+  build type compiles no resource script, so this compiles
+  windows/nova-nix.rc with the windres GHC's toolchain ships and names the
+  object a link input of the package in cabal.project.local, which each
+  cabal command of the job after this step reads.  The linker merges its
+  resource section with the manifest GHC embeds, so the executable carries
+  both (.github/windows-exe/check-resources.ps1 checks that it does).  Run
+  after GHC's setup and before the first build of the executable in the
+  job: on Windows an executable already linked is not linked again for a
+  changed -optl.  A build outside CI has no cabal.project.local and links no
+  icon.
+runs:
+  using: composite
+  steps:
+    # ghc --info prints a tool's path as a Haskell string, so its backslashes
+    # are doubled; slashes name the same file.  The object is named with
+    # slashes as well (cygpath -m), which leaves no escape in the
+    # ghc-options line.
+    - name: Compile the icon resource
+      shell: bash
+      run: |
+        set -euo pipefail
+        windres=$(ghc --info | sed -n '/"windres command"/{s/.*("windres command","\([^"]*\)").*/\1/;s|\\\\|/|g;p;}')
+        if [ -z "$windres" ]; then
+          echo "::error::ghc --info names no windres command"
+          exit 1
+        fi
+        object="$(cygpath -m "$RUNNER_TEMP")/nova-nix-icon.o"
+        (cd "$GITHUB_WORKSPACE/windows" && "$windres" --input=nova-nix.rc --output="$object" --output-format=coff)
+        printf 'package nova-nix\n  ghc-options: -optl%s\n' "$object" >> "$GITHUB_WORKSPACE/cabal.project.local"
+        echo "compiled windows/nova-nix.rc with $windres to $object"
+        cat "$GITHUB_WORKSPACE/cabal.project.local"
