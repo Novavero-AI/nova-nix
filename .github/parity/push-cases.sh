@@ -81,7 +81,9 @@ expr='let
   dep = derivation { name = "push-dep"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo dep > $out" ]; };
 in derivation { name = "push-top"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo ${dep} > $out" ]; }'
 novaStore=$scratch/nova
-built=$("$novaBin" build --store "$novaStore" --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>"$scratch/build.log") ||
+# No substituter is named, so nova-nix builds the derivations rather than
+# looking for their outputs in the cache it names by default.
+built=$(NIX_CONFIG='substituters =' "$novaBin" build --store "$novaStore" --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>"$scratch/build.log") ||
   fail "nova-nix build" "$scratch/build.log"
 top=$(printf '%s\n' "$built" | tail -n1)
 top=${top##*/}

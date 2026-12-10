@@ -147,7 +147,6 @@ module Nix.Substituter
     -- * Cache configuration
     CacheConfig (..),
     RequireSigs (..),
-    defaultCacheConfig,
     cacheRequirement,
 
     -- * Failure classification
@@ -297,16 +296,6 @@ data RequireSigs
   | -- | It is taken unsigned.
     AcceptUnsigned
   deriving (Eq, Show)
-
--- | Default cache configuration for cache.nixos.org.
-defaultCacheConfig :: CacheConfig
-defaultCacheConfig =
-  CacheConfig
-    { ccUrl = "https://cache.nixos.org",
-      ccPublicKeys = ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="],
-      ccSecretKeyFiles = [],
-      ccRequireSigs = RequireSigs
-    }
 
 -- | Result of fetching a path from the cache that offered it
 -- ('fetchSubstituteWith').

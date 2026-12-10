@@ -48,7 +48,7 @@ import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..))
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
-import Nix.Config (AssignedSettings (..), DefaultUse (..), HowAssigned (..), NixConfig (..), PathSetValue (..), defaultNixConfig)
+import Nix.Config (AssignedSettings (..), DefaultUse (..), NixConfig (..), PathSetValue (..), defaultNixConfig)
 import qualified Nix.Daemon.Client as Client
 import Nix.Daemon.ClientStore
   ( Connector,
@@ -148,7 +148,7 @@ testDaemonStore = do
         let configured = defaultNixConfig {ncKeepFailed = True, ncFallback = True, ncCores = Just 2}
             sent keepFailed tryFallback cores = Ops.ClientSettings keepFailed False tryFallback (Proto.Verbosity 3) 1 0 True cores True Map.empty
             overridden = configured {ncSandbox = Just SandboxDisabled, ncSubstituters = ["https://cache.example"], ncRestrictEval = True}
-            assigned = replacedSettings ["sandbox", "substituters", "restrict-eval", "keep-failed", "cores"]
+            assigned = assignedNames ["sandbox", "substituters", "restrict-eval", "keep-failed", "cores"]
          in assertEqual "configured" (sent True True 2) (clientSettings noneAssigned configured)
               `andThen` assertEqual "defaults" (sent False False 0) (clientSettings noneAssigned defaultNixConfig)
               `andThen` assertEqual "zero set" (sent False False 0) (clientSettings noneAssigned defaultNixConfig {ncCores = Just 0})
@@ -443,11 +443,11 @@ storeConfig dir =
 
 -- | No setting a source set.
 noneAssigned :: AssignedSettings
-noneAssigned = AssignedSettings Map.empty
+noneAssigned = AssignedSettings Set.empty
 
--- | Settings each of which a plain assignment set.
-replacedSettings :: [ByteString] -> AssignedSettings
-replacedSettings names = AssignedSettings (Map.fromList [(name, Replaced) | name <- names])
+-- | Settings a source set.
+assignedNames :: [ByteString] -> AssignedSettings
+assignedNames = AssignedSettings . Set.fromList
 
 -- | The directory a test gives a store whose files it never reads.
 unusedDir :: StoreDir
@@ -1005,7 +1005,7 @@ memoryTests narHash =
                 `andThen` assertEqual "fetch" (Left (RealisationStopped report 1)) fetched,
       runTestM "a session's settings carry the overrides a source set, and no override a source did not set" $ do
         let configured = defaultNixConfig {ncSandbox = Just SandboxRelaxed, ncSubstituters = ["https://cache.example"], ncRestrictEval = True, ncKeepFailed = True, ncSandboxPaths = PathSetValue KeepsDefault (Set.singleton "/bin/sh"), ncRequireSigs = False}
-            assigned = replacedSettings ["sandbox", "substituters", "restrict-eval", "keep-failed", "sandbox-paths"]
+            assigned = assignedNames ["sandbox", "substituters", "restrict-eval", "keep-failed", "sandbox-paths"]
             config = (storeConfig unusedDir) {dscSettings = clientSettings assigned configured}
         daemon <- newFakeDaemon narHash contentPath []
         void (withDaemonStore config (fakeConnector daemon) (\ops -> sqValidPaths (soQueries ops) (Set.singleton fooPath)))

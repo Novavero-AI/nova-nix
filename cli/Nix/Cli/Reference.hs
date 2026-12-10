@@ -46,8 +46,6 @@ module Nix.Cli.Reference
     configuration,
 
     -- * Hosts
-    Host (..),
-    currentHost,
     SystemConfDirSource (..),
     systemConfDirSource,
     systemConfDirName,
@@ -77,13 +75,13 @@ import qualified Data.Text as T
 import Nix.Builder.Log (defaultLogLines)
 import qualified Nix.Config as Config
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
+import Nix.Host (Host (..))
 import Nix.HostPath (hostPathText)
 import Nix.Http (defaultDownloadAttempts)
 import Nix.Json (Json (..), renderJson)
 import Nix.Push (pushCompressionValues)
 import qualified System.FilePath.Posix as Posix
 import qualified System.FilePath.Windows as Windows
-import qualified System.Info as SI
 
 -- ---------------------------------------------------------------------------
 -- Commands
@@ -303,8 +301,8 @@ command name = case name of
           "Evaluates " <> targetSource <> ", selects the attribute `-A` names when it is given, finds the derivations it holds, realises for each the output its `outputName` names, the first of its outputs unless the expression selects another, building that derivation and every derivation it depends on as the output needs, and prints the paths, one line for each derivation found, in the order found, as `nix-build` does; a derivation's other outputs are not asked for. " <> foundCalls <> " " <> foundRefusal <> " A derivation whose outputs a substituter holds is downloaded instead of built, from the substituters `nix.conf` configures and the one `--substituter` adds, and a path is accepted only when a trusted key signed it or its content address makes it, unless `require-sigs` is off. The outputs of a derivation whose `allowSubstitutes` attribute is false are built instead, unless `always-allow-substitutes` is on. A substituter that cannot be opened is passed over with a warning; one that fails a query or a download after it is opened stops the build unless `fallback` is on. With `--check` each derivation is checked as `nix-build --check` checks one: an output of its that is not valid is first downloaded from a substituter that holds it, the derivations it depends on are built or downloaded as ever, and then it is built again beside its outputs, never downloaded, and each output is compared with the one in the store. The rebuild changes nothing in the store and what it wrote is discarded; the downloads and builds before it add to the store as in any build. An output that comes out different fails the command with status 104, so a path a substituter supplied can be held to a build. With `keep-failed` on, a build that fails keeps its directory, under the store's `.nova-nix/builds`, until the derivation is next built, and names the directory its builder worked in on stderr, unless its builder is a builtin; and a check that finds an output different keeps that output's rebuild beside it as `PATH.check`, which nothing registers and the garbage collector removes, and names it in its error. Each output is linked from `./result`, or from the path `--out-link` gives, with `-2`, `-3` and so on appended for the second and later derivations found, and `-NAME` for an output `NAME` other than `out`, as `nix-build` links them, and each link is a root the garbage collector keeps; it replaces a link already there that points into the store, and anything else there fails the command. With `--no-out-link` nothing is linked. Where `sandbox` is on, as it is by default on Linux, a builder runs in a sandbox: it sees its inputs, the paths `sandbox-paths` names and its build directory, which on Linux it sees at `sandbox-build-dir`, and unless its derivation is fixed-output it reaches no network, which on Linux leaves it a loopback of its own; a system that cannot make the sandbox builds without it after a warning, or with `sandbox-fallback` off fails the build. A store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, is refused before anything is evaluated, when the store is opened directly. Through a daemon (see `--store`) the daemon builds the derivation and substitutes its outputs, and a build it fails, an output `--check` finds different included, fails the command with status 1 in place of 100, 102 or 104, as upstream's client reports its daemon's failure, unless the daemon speaks a protocol older than 1.26, which sends the status it exits with; `--exec-wrapper` is refused there.",
         commandExamples =
           Example
-            "Build GNU Hello for Windows from a clone of nova-pkgs, the Windows package set, with the public cache as a substituter."
-            ("build" :| [".", "-A", "hello", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
+            "Build GNU Hello for Windows from a clone of nova-pkgs, the Windows package set, whose public cache is the default substituter on Windows."
+            ("build" :| [".", "-A", "hello"])
             []
             :| [ Example
                    "Build an attribute of a file, linking the output from `./result`, a root the garbage collector keeps."
@@ -323,8 +321,8 @@ command name = case name of
                    ("build" :| ["--expr", "derivation { name = \"greeting\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"echo hello > $out\" ]; }"])
                    [],
                  Example
-                   "Check GNU Hello with the public cache as a substituter: Hello and what it is built from are downloaded where the cache holds them and built where it does not, then Hello is built again, and the command fails if its output comes out different."
-                   ("build" :| [".", "-A", "hello", "--check", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
+                   "Check GNU Hello on Windows: Hello and what it is built from are downloaded where the public cache holds them and built where it does not, then Hello is built again, and the command fails if its output comes out different."
+                   ("build" :| [".", "-A", "hello", "--check"])
                    []
                ]
       }
@@ -383,12 +381,12 @@ command name = case name of
           "Evaluates " <> targetSource <> ", selects the attribute `-A` names when it is given, and reports what the closure of the derivations it holds relies on, together when it holds several. " <> foundCalls <> " " <> foundRefusal <> " A closure bottoms out in fixed-output derivations, whose outputs are held to the hash their recipe states when a builtin fetches them or the closure builds them; one downloaded from a substituter is held to the content address its narinfo states, and to the narinfo's NarHash alone when it states none, as upstream holds one. First come those a build runs as builders, where a derivation's builder is inside one's output, or inside the tree a builtin such as `builtin:unpack` makes from it and any others; then those whose files hold prebuilt code, each with the files found; then those not fully read, each with what was not. Each says whether a builtin fetched it or the closure built it, and names any other with the same hash; a file of prebuilt code whose bytes are those of an input a build runs as a builder, such as a copy of a seed in a source archive, is named as that input. Then come how many hold no prebuilt code, the builders the closure does not contain, such as a program on the host, the builders in its input sources, the builtins nova-nix runs itself, and how many input sources its derivations take, store paths none of them builds. A fixed-output derivation whose builder is a builtin and which has no inputs is fetched first, or downloaded from a substituter, so that its bytes can be read; any other is only downloaded, with the paths it references, from a substituter that holds it, since making it would run its builder, and is read only when one does or the store already holds it. A fetch that fails stops the command, and so does a failed download of one that no builtin fetches. The scan finds prebuilt code by its header: a PE image, an ELF or Mach-O file, a COFF object, or an ar archive, whose members it does not read. It looks in a fetched file, in each file of a fetched tree, and in each file of a tar archive, plain or compressed with gzip, bzip2, xz or zstd, that one of those is; it does not open an archive inside another, and it reports a file in another archive format it knows, such as zip, as not read. It reports what the closure relies on, not whether any of it is safe. With `--json` it prints the same report as one JSON document, laid out over several lines when stdout is a terminal and on one otherwise, unless `--pretty` or `--no-pretty` says which: its `version`; `fixedOutputInputs`, keyed by output path, each with its `drvPath`, its `class`, `fetchedBy` or `builtBy`, `sameHash`, the builders inside it or its tree with their counts, `inStore`, and the `prebuiltCode` its scan found, each with its `kind`, `file`, `member`, `sha256` and the run-as-builder inputs it is the bytes of, and the files it did not read; `buildersOutsideClosure`, `buildersInInputSources` and `builtinBuilders`, each builder with how many derivations it builds; and `inputSources`, the paths themselves. When the store is opened directly, in a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, a closure with a fixed-output input is refused before any is fetched or read, and an evaluation that writes to the store stops at its first write, as `eval`'s does; a closure with no fixed-output input is reported there as anywhere. Through a daemon (see `--store`) the daemon fetches and substitutes the inputs, and what it holds is read from the store's directory; the daemon does not say whether a download failed or no substituter offered the path, so there a failed download of one that no builtin fetches leaves it unread instead of stopping the command.",
         commandExamples =
           Example
-            "Report what GNU Hello for Windows relies on, from a clone of nova-pkgs, with the public cache as a substituter."
-            ("trust" :| [".", "-A", "hello", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="])
+            "Report what GNU Hello for Windows relies on, from a clone of nova-pkgs."
+            ("trust" :| [".", "-A", "hello"])
             []
             :| [ Example
                    "Report the same as one JSON document, on one line."
-                   ("trust" :| [".", "-A", "hello", "--substituter", "https://cache.novavero.ai", "--trusted-key", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=", "--json", "--no-pretty"])
+                   ("trust" :| [".", "-A", "hello", "--json", "--no-pretty"])
                    [],
                  Example
                    "Report what a derivation written inline relies on: its builder, `/bin/sh`, is a program on the host."
@@ -941,13 +939,29 @@ data Setting = Setting
   }
   deriving (Eq, Show)
 
+-- | A list setting's default as the reference spells it: what it is on a
+-- Posix host, and what it is on Windows, each from
+-- 'Config.defaultNixConfigFor' so that the text and the behaviour are one
+-- value.
+defaultOnEachHost :: (Config.NixConfig -> [Text]) -> Text
+defaultOnEachHost entries = "default " <> spelled PosixHost <> " on Linux and macOS, " <> spelled WindowsHost <> " on Windows"
+  where
+    spelled host = T.unwords (map codeSpan (entries (Config.defaultNixConfigFor host)))
+
+-- | The name of a public key, the part of @NAME:KEY@ before the colon.  A
+-- key is 44 characters past its name, which is more than a help line has
+-- room for beside the descriptions' column, so the reference names the
+-- keys it defaults to and does not spell them.
+keyName :: Text -> Text
+keyName = T.takeWhile (/= ':')
+
 -- | The settings, and where they are read.
 configuration :: Configuration
 configuration =
   Configuration
     { configSettings =
-        Setting "substituters" "Binary caches a build substitutes from, each the `http://` or `https://` URL of one a server serves or the `file://` URL of a directory, such as one `push` writes (`file:///D:/cache` on Windows), asked at the `Priority` its `nix-cache-info` states, `0` when it states none; one that cannot be opened is passed over with a warning" (Just SubstituterFlag)
-          :| [ Setting "trusted-public-keys" "Public keys, one of which must have signed a substituted path, unless its content address makes the path or `require-sigs` is off" (Just TrustedKeyFlag),
+        Setting "substituters" ("Binary caches a build substitutes from, each the `http://` or `https://` URL of one a server serves or the `file://` URL of a directory, such as one `push` writes (`file:///D:/cache` on Windows), asked at the `Priority` its `nix-cache-info` states, `0` when it states none, and passed over with a warning when it cannot be opened (" <> defaultOnEachHost Config.ncSubstituters <> "); an assignment replaces the default, so `substituters =` with no value uses none") (Just SubstituterFlag)
+          :| [ Setting "trusted-public-keys" ("Public keys, one of which must have signed a substituted path, unless its content address makes the path or `require-sigs` is off (" <> defaultOnEachHost (map keyName . Config.ncTrustedPublicKeys) <> ", each a key's name, as in `NAME:KEY`)") (Just TrustedKeyFlag),
                Setting "secret-key-files" "Files of secret keys, as `key generate-secret` writes them, whose public keys are trusted beside `trusted-public-keys`; a file that cannot be read is passed over" Nothing,
                Setting "require-sigs" "Whether a path that is not content-addressed must be signed by a trusted key to be substituted, or added through the daemon with its signatures checked (default `true`)" Nothing,
                Setting "store" "The store commands use, spelled as `--store` spells it (default: `$NIX_REMOTE`, else `auto`)" (Just StoreFlag),
@@ -995,17 +1009,6 @@ configuration =
 -- ---------------------------------------------------------------------------
 -- Hosts
 -- ---------------------------------------------------------------------------
-
--- | The two families of host whose conventions differ in what the CLI
--- reads.
-data Host = PosixHost | WindowsHost
-  deriving (Eq, Show)
-
--- | The host this binary was built for.
-currentHost :: Host
-currentHost = case SI.os of
-  "mingw32" -> WindowsHost
-  _ -> PosixHost
 
 -- | Where a host's machine-wide config directory comes from, with @nix@
 -- beneath it either way: a fixed path (upstream's @sysconfdir@ on Unix) or

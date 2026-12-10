@@ -164,8 +164,6 @@ store to other users' clients in upstream Nix's protocol, over a Unix socket as
 `nix daemon` does, or on Windows over the named pipe `\\.\pipe\nova-nix-daemon`.
 The [command-line reference](https://novavero.ai/docs/nova-nix/cli) says which
 clients it admits and trusts, and what it adds, builds and substitutes for them.
-`trusted-public-keys` is empty unless nix.conf sets it, where upstream's default
-holds the key of cache.nixos.org.
 
 **Windows.** The store is `C:\nix\store`. The installer creates `C:\nix` so
 that only you, SYSTEM and Administrators can change it, and nova-nix creates a
@@ -217,43 +215,26 @@ Linux they are `/etc/nix/nix.conf` and `~/.config/nix/nix.conf`. `nova-nix --hel
 lists the order they apply in, the settings it reads and the variables that
 move these files.
 
-nova-nix has no default binary cache (upstream Nix defaults to
-cache.nixos.org), so unless `substituters` or `--substituter` names one, every
-derivation is built locally.
+On Linux and macOS nova-nix substitutes from cache.nixos.org, as upstream Nix
+does, and on Windows from [cache.novavero.ai](https://cache.novavero.ai), which
+holds the Windows packages [nova-pkgs] publishes from its CI. A `substituters`
+setting replaces that default cache, so this line builds everything locally:
 
-On Windows, for [cache.novavero.ai](https://cache.novavero.ai), which holds the
-Windows packages [nova-pkgs] publishes from its CI (this replaces an existing
-user file):
-
-```powershell
-New-Item -ItemType Directory -Force "$env:APPDATA\nix" | Out-Null
-Set-Content "$env:APPDATA\nix\nix.conf" 'substituters = https://cache.novavero.ai', 'trusted-public-keys = cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ='
+```text
+substituters =
 ```
 
-Write the file as UTF-8 without a byte-order mark, as `Set-Content` does for
-these lines. After a byte-order mark nova-nix ignores the first setting, or
-refuses the file when its first line is a comment. Windows PowerShell 5.1's
-`>` writes UTF-16, which nova-nix refuses as a syntax error.
-
-To use cache.nixos.org on macOS or Linux (this also replaces an existing
-file):
-
-```sh
-mkdir -p ~/.config/nix
-printf '%s\n' 'substituters = https://cache.nixos.org' 'trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=' > ~/.config/nix/nix.conf
-```
-
-`NIX_CONFIG` holds the same lines and applies over the files, here for one
-shell:
-
-```sh
-export NIX_CONFIG='substituters = https://cache.nixos.org
-trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='
-```
-
+A `trusted-public-keys` setting replaces the default key in the same way, and
+`extra-substituters` and `extra-trusted-public-keys` add to the defaults
+instead. `NIX_CONFIG` takes the same settings and applies over the files, and
 `--substituter URL` and `--trusted-key KEY` add a cache and a key for one
-command, on top of what is configured. The examples below pass them, so they
-work with or without a `nix.conf`.
+command, on top of what is configured. A cache that cannot be reached is
+passed over with a warning and the build goes on locally.
+
+On Windows, write nix.conf as UTF-8 without a byte-order mark: after one,
+nova-nix ignores the first setting, or refuses the file when its first line is
+a comment. Windows PowerShell 5.1's `>` writes UTF-16, which nova-nix refuses
+as a syntax error.
 
 ## First steps
 
@@ -282,10 +263,10 @@ $ nova-nix eval greet.nix
 The Windows package set is [nova-pkgs], and [its README][nova-pkgs-readme] says
 what it needs and how to use it. A search path entry can name it by the URL of
 its tarball, which nova-nix downloads into the store and unpacks, so Git is not
-needed. In PowerShell, with cache.novavero.ai as the substituter:
+needed. In PowerShell:
 
 ```console
-> nova-nix build --nix-path nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz '<nova-pkgs>' -A hello --substituter https://cache.novavero.ai --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=
+> nova-nix build --nix-path nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz '<nova-pkgs>' -A hello
 > .\result\bin\hello.exe
 Hello, world!
 ```
@@ -319,7 +300,7 @@ mv nixpkgs-6f06d204d8f2d8761d9da78778745974a3216381 nixpkgs
 ```console
 $ nova-nix eval --expr '(import ./nixpkgs { }).hello.version'
 "2.12.3"
-$ nova-nix build --store ~/nix/store ./nixpkgs -A hello --substituter https://cache.nixos.org --trusted-key cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+$ nova-nix build --store ~/nix/store ./nixpkgs -A hello
   [subst]  hello-2.12.3
 /Users/me/nix/store/0blwcqcg0swwz9x748rhyzbfyaybmql8-hello-2.12.3
 ```
@@ -329,7 +310,7 @@ runs only from a store at `/nix/store`. From `~/nix/store`, macOS stops it with
 `Library not loaded: /nix/store/...`. On Linux with `/nix` set up:
 
 ```console
-$ nova-nix build ./nixpkgs -A hello --substituter https://cache.nixos.org --trusted-key cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+$ nova-nix build ./nixpkgs -A hello
   [subst]  hello-2.12.3
 /nix/store/fkv51s1m2gsy6pz71nnyqyprbvfg7sd7-hello-2.12.3
 $ ./result/bin/hello

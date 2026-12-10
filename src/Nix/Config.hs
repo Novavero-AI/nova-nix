@@ -72,9 +72,9 @@
 -- @XDG_CONFIG_DIRS@ entry, applied back to front so the first listed wins;
 -- then @NIX_CONFIG@.  'configFilePaths' computes that order from the
 -- environment and the platform's directories, which the caller looks up
--- (the one platform choice this module makes is the default of
--- @trusted-users@), and 'loadConfig' reads and
--- folds it.
+-- (the defaults that differ by platform, the cache and its key and the
+-- trusted users, are the ones 'defaultNixConfigFor' takes a 'Host' for),
+-- and 'loadConfig' reads and folds it.
 --
 -- == Precedence
 --
@@ -84,10 +84,10 @@
 -- scalar names no setting (upstream appends only to an appendable
 -- setting, so @extra-max-call-depth@ is an unknown name) and is ignored
 -- like any unknown name.  'loadConfig' folds over the built-in default
--- the files, in the order the caller lists them, then @NIX_CONFIG@, so
--- @NIX_CONFIG@ overrides every file, as upstream Nix orders them.  The
--- command line is not a source here: the CLI applies its flags over the
--- resolved settings.
+-- ('defaultNixConfig') the files, in the order the caller lists them, then
+-- @NIX_CONFIG@, which overrides every file, as upstream Nix orders them.
+-- The command line is not a source here: the CLI applies its flags over
+-- the resolved settings.
 --
 -- == Settings a source set
 --
@@ -97,18 +97,12 @@
 -- @connect-timeout@, for example) is not sent whatever a source says.
 -- The fold records which settings an assignment named
 -- ('assignedSettings', through 'loadConfigAssigned'), each by its own
--- name whatever alias or @extra-@ spelling set it, and whether a plain
--- assignment replaced the value it started from or only @extra-@
--- assignments added to it ('HowAssigned'); 'storeSettingOverrides'
--- writes those that belong to the store as @nix.conf@ spells them.  A
--- list that only @extra-@ assignments built is sent with the default
--- upstream's client would hold before the entries, since the default
--- here is empty and a daemon is sent what upstream's client sends.  A
--- command-line flag that sets a store setting is recorded as the
--- assignment it stands for, each setting's record joined to the sources'
--- ('Semigroup'): the flag that adds to a list is an @extra-@ assignment
--- and one that sets a mode a plain assignment, so a setting a source
--- replaced stays replaced when a flag only adds to it.
+-- name whatever alias or @extra-@ spelling set it; 'storeSettingOverrides'
+-- writes those that belong to the store as @nix.conf@ spells them, each
+-- with the value the fold gave it, a default that an @extra-@ assignment
+-- added to included.  A command-line flag that sets a store setting is
+-- recorded as the assignment it stands for, each record joined to the
+-- sources' ('Semigroup').
 --
 -- == Security
 --
@@ -133,6 +127,7 @@ module Nix.Config
   ( -- * Resolved settings
     NixConfig (..),
     defaultNixConfig,
+    defaultNixConfigFor,
     PathSetValue (..),
     DefaultUse (..),
 
@@ -154,7 +149,6 @@ module Nix.Config
 
     -- * Settings a source set
     AssignedSettings (..),
-    HowAssigned (..),
     assignedSettings,
     storeSettingOverrides,
 
@@ -195,6 +189,7 @@ import Nix.Builder.Log (defaultLogLines)
 import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, featureEnabled, featureName, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
+import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes, hostPathText)
 import Nix.Http (defaultDownloadAttempts)
 import qualified System.Info
@@ -337,8 +332,13 @@ data PathSetValue = PathSetValue
 data DefaultUse = KeepsDefault | ReplacesDefault
   deriving (Eq, Show)
 
--- | The baseline the fold starts from: no substituters, no trusted keys,
--- no secret key files, signatures required, no fallback,
+-- | The baseline the fold starts from on the host this binary runs on
+-- ('defaultNixConfigFor' 'currentHost').
+defaultNixConfig :: NixConfig
+defaultNixConfig = defaultNixConfigFor currentHost
+
+-- | The baseline the fold starts from on a host: the host's binary cache
+-- and its key, no secret key files, signatures required, no fallback,
 -- @allowSubstitutes@ heeded, @cores@ unset so that the
 -- machine's default applies, upstream's call-depth ceiling, no allowed
 -- URIs, both evaluation modes off, @trace-verbose@ off, an import from
@@ -346,17 +346,21 @@ data DefaultUse = KeepsDefault | ReplacesDefault
 -- those whose defaults take the platform or IO unset or kept for the
 -- caller, the default profile's link in the home, the three prompt
 -- settings empty, as upstream's are, nothing kept of a build that
--- fails, and upstream's number of download attempts.  The empty
--- substituter list and the empty trusted-key list diverge from upstream,
--- whose defaults name cache.nixos.org and its key: turning a cache on for
--- every machine, and trusting what its key signed, is the operator's
--- decision to make in a config file, not a built-in.  The other defaults
--- are upstream's own.
-defaultNixConfig :: NixConfig
-defaultNixConfig =
+-- fails, and upstream's number of download attempts.
+--
+-- The host is an argument so that each host's defaults can be computed on
+-- any other.  A plain assignment of @substituters@ or
+-- @trusted-public-keys@ replaces the host's default and an @extra-@
+-- assignment adds to it, as upstream's do, so @substituters =@ with no
+-- value substitutes from nothing.  Upstream's defaults are cache.nixos.org
+-- and its key, and a Posix host has them as they are.  On Windows the
+-- default is cache.novavero.ai, which holds the Windows packages nova-pkgs
+-- publishes, and its key, with nothing else listed.
+defaultNixConfigFor :: Host -> NixConfig
+defaultNixConfigFor host =
   NixConfig
-    { ncSubstituters = [],
-      ncTrustedPublicKeys = [],
+    { ncSubstituters = [defaultSubstituter host],
+      ncTrustedPublicKeys = [defaultTrustedKey host],
       ncSecretKeyFiles = [],
       ncRequireSigs = True,
       ncFallback = False,
@@ -388,22 +392,50 @@ defaultNixConfig =
       ncDarwinLogSandboxViolations = False,
       ncKeepFailed = False,
       ncExperimentalFeatures = noFeatures,
-      ncTrustedUsers = defaultTrustedUsers,
+      ncTrustedUsers = defaultTrustedUsers host,
       ncAllowedUsers = ["*"],
       ncTrustedSubstituters = [],
       ncDownloadAttempts = defaultDownloadAttempts,
       ncLogLines = defaultLogLines
     }
 
+-- | The default of @substituters@: upstream's, spelled as it spells it
+-- (with the trailing slash), on a Posix host, and the Windows cache on
+-- Windows.
+defaultSubstituter :: Host -> Text
+defaultSubstituter PosixHost = upstreamSubstituter
+defaultSubstituter WindowsHost = windowsSubstituter
+
+-- | The default of @trusted-public-keys@: the key the host's default
+-- substituter signs with.
+defaultTrustedKey :: Host -> Text
+defaultTrustedKey PosixHost = upstreamTrustedKey
+defaultTrustedKey WindowsHost = windowsTrustedKey
+
+-- | Upstream's default @substituters@ entry.
+upstreamSubstituter :: Text
+upstreamSubstituter = "https://cache.nixos.org/"
+
+-- | Upstream's default @trusted-public-keys@ entry.
+upstreamTrustedKey :: Text
+upstreamTrustedKey = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+
+-- | The Windows counterpart of upstream's default @substituters@ entry.
+windowsSubstituter :: Text
+windowsSubstituter = "https://cache.novavero.ai"
+
+-- | The key the Windows cache signs with.
+windowsTrustedKey :: Text
+windowsTrustedKey = "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ="
+
 -- | The default of @trusted-users@: upstream's @root@, and on Windows,
 -- which has no root, the machine's administrators, the group of SID
 -- @S-1-5-32-544@ that only an elevated administrator's token enables.
 -- The group is named by its SID, which no name a domain or a user could
 -- take stands in for.
-defaultTrustedUsers :: [ByteString]
-defaultTrustedUsers = case System.Info.os of
-  "mingw32" -> ["@S-1-5-32-544"]
-  _ -> ["root"]
+defaultTrustedUsers :: Host -> [ByteString]
+defaultTrustedUsers PosixHost = ["root"]
+defaultTrustedUsers WindowsHost = ["@S-1-5-32-544"]
 
 -- ---------------------------------------------------------------------------
 -- Where the files are
@@ -1223,45 +1255,23 @@ applyWithWarnings config (assignment@(ConfigAssignment name value) : rest) = cas
 -- Settings a source set
 -- ---------------------------------------------------------------------------
 
--- | How the sources set a setting: by a plain assignment, which replaces
--- the value the setting started from (its built-in default, or what an
--- earlier source set), or by @extra-@ assignments alone, which add to it.
-data HowAssigned
-  = -- | Only @extra-@ assignments named the setting.
-    ExtendedOnly
-  | -- | A plain assignment named it, whatever @extra-@ assignments came
-    -- before or after.
-    Replaced
-  deriving (Eq, Show)
-
--- | Two records of how a setting was set, as one: a plain assignment
--- anywhere makes the setting replaced, whatever @extra-@ assignments
--- came before it or after.
-instance Semigroup HowAssigned where
-  Replaced <> _ = Replaced
-  ExtendedOnly <> how = how
-
 -- | The settings any source set, each by its own name (the name an alias
--- or an @extra-@ spelling resolves to) with how the sources set it.
--- Upstream's client sends a daemon the settings that were set and none
--- left at their defaults, so this is what tells them apart.
-newtype AssignedSettings = AssignedSettings (Map ByteString HowAssigned)
+-- or an @extra-@ spelling resolves to).  Upstream's client sends a daemon
+-- the settings that were set and none left at their defaults, so this is
+-- what tells them apart.
+newtype AssignedSettings = AssignedSettings (Set ByteString)
   deriving (Eq, Show)
 
--- | The records of two sets of assignments as the record of both, a
--- setting both name being replaced when either replaced it.
+-- | The records of two sets of assignments as the record of both.
 instance Semigroup AssignedSettings where
-  AssignedSettings earlier <> AssignedSettings later = AssignedSettings (Map.unionWith (<>) earlier later)
+  AssignedSettings earlier <> AssignedSettings later = AssignedSettings (Set.union earlier later)
 
 -- | The settings a list of assignments sets.  An alias or an @extra-@
 -- spelling counts as the setting itself, and a name this layer does not
 -- know sets nothing.
 assignedSettings :: [ConfigAssignment] -> AssignedSettings
 assignedSettings assignments =
-  AssignedSettings (Map.fromListWith (<>) [(settingKey setting, howAssigned mode) | ConfigAssignment name _ <- assignments, Just (setting, mode) <- [resolveName name]])
-  where
-    howAssigned ReplaceMode = Replaced
-    howAssigned AppendMode = ExtendedOnly
+  AssignedSettings (Set.fromList [settingKey setting | ConfigAssignment name _ <- assignments, Just (setting, _) <- [resolveName name]])
 
 -- | The overrides a client sends a daemon: each setting a source set that
 -- upstream's client sends from its store library or its file transfer,
@@ -1277,16 +1287,16 @@ assignedSettings assignments =
 -- example), and a setting whose value only IO can find that no source
 -- gave one.
 --
--- A list is sent in full under its own name.  The default of
--- @substituters@ and of @trusted-public-keys@ is empty here and names
--- cache.nixos.org and its key in upstream's client, which sends a daemon
--- the default and then the entries added to it, so a list that only
--- @extra-@ assignments built is sent with those two defaults before its
--- entries, none merged and none dropped, and so is one whose @extra-@
--- assignments added nothing.  A list a plain assignment replaced is sent
--- as it resolved.  A trusted client of nova-nix's own daemon that only
--- extends either list therefore turns on cache.nixos.org and its key
--- there, as upstream's client would.
+-- A list is sent in full under its own name, as it resolved: upstream's
+-- client sends a daemon the default and then the entries an @extra-@
+-- assignment added to it, none merged and none dropped, and the
+-- configuration holds the default ('defaultNixConfigFor'), so a list that
+-- only @extra-@ assignments built, or whose @extra-@ assignments added
+-- nothing, is sent with the host's defaults before its entries.  A
+-- daemon at its defaults then keeps its default cache, cache.nixos.org on
+-- Linux and macOS, and an untrusted client's added cache that the daemon
+-- trusts passes the daemon's filter, which takes the plain @substituters@
+-- name from such a client and refuses its @extra-@ spelling.
 --
 -- A set of paths that keeps its default beside its own paths is sent as an
 -- @extra-@ assignment of those paths alone, and not at all when it holds
@@ -1295,21 +1305,21 @@ assignedSettings assignments =
 -- to apply.
 storeSettingOverrides :: AssignedSettings -> NixConfig -> Map ByteString ByteString
 storeSettingOverrides (AssignedSettings assigned) config =
-  Map.fromList (mapMaybe override (Map.toAscList assigned))
+  Map.fromList (mapMaybe override (Set.toAscList assigned))
   where
-    override (key, how) = do
+    override key = do
       (setting, _) <- resolveName key
       case carriage setting of
         Sent declared
-          | declaredOn System.Info.os declared -> overrideOf config how setting
+          | declaredOn System.Info.os declared -> overrideOf config setting
           | otherwise -> Nothing
         InOptions -> Nothing
         ClientsOwn -> Nothing
 
 -- | The name and value of a setting's override, if it has one.
-overrideOf :: NixConfig -> HowAssigned -> Setting -> Maybe (ByteString, ByteString)
-overrideOf config how setting = case setting of
-  ListSetting field -> Just (key, listOverride (upstreamListDefault field) how (map TE.encodeUtf8 (getList field config)))
+overrideOf :: NixConfig -> Setting -> Maybe (ByteString, ByteString)
+overrideOf config setting = case setting of
+  ListSetting field -> Just (key, joinTokens (map TE.encodeUtf8 (getList field config)))
   WordsSetting field -> Just (key, joinTokens (getWords field config))
   BoolSetting field -> named (spellBool <$> getBool field config)
   ScalarSetting field -> named (spellNumber <$> getScalar field config)
@@ -1321,40 +1331,6 @@ overrideOf config how setting = case setting of
   where
     key = settingKey setting
     named = fmap (key,)
-
--- | The entries of a list setting's default in upstream's client that the
--- default here lacks, spelled as that client sends them.  The defaults
--- here are empty, so a list that only @extra-@ assignments built holds
--- just the entries they added; a daemon is sent what upstream's client
--- sends, which is the default and then those entries.  A daemon at
--- upstream's defaults then keeps cache.nixos.org, and an untrusted
--- client's added cache that the daemon trusts passes the daemon's
--- filter, which takes the plain @substituters@ name from such a client
--- and refuses its @extra-@ spelling.
-upstreamListDefault :: ListField -> [ByteString]
-upstreamListDefault SubstitutersField = [upstreamSubstituter]
-upstreamListDefault TrustedKeysField = [upstreamTrustedKey]
-upstreamListDefault AllowedUrisField = []
-upstreamListDefault TrustedSubstitutersField = []
-
--- | The one entry of upstream's default @substituters@, with the trailing
--- slash its client renders it with.
-upstreamSubstituter :: ByteString
-upstreamSubstituter = "https://cache.nixos.org/"
-
--- | The one entry of upstream's default @trusted-public-keys@.
-upstreamTrustedKey :: ByteString
-upstreamTrustedKey = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
-
--- | A list's value as an override: its tokens, with upstream's default
--- before them where only @extra-@ assignments built it, none merged and
--- none dropped.
-listOverride :: [ByteString] -> HowAssigned -> [ByteString] -> ByteString
-listOverride upstreamDefault how items = joinTokens (start ++ items)
-  where
-    start = case how of
-      ExtendedOnly -> upstreamDefault
-      Replaced -> []
 
 -- | A set of paths as an override: replacing the default, under the
 -- setting's own name, and adding to it, under its @extra-@ name.

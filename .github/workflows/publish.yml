@@ -349,8 +349,9 @@ jobs:
 
   # The installer's build check.  The release's own nova-nix fetches and
   # evaluates the package set at the revision .github/nova-pkgs.json locks,
-  # takes GNU Hello from the public cache as the installer's check does,
-  # building only what the cache lacks, and the hello.exe it produces runs.
+  # takes GNU Hello from the public cache, which nova-nix names by default on
+  # Windows, as the installer's check does, building only what the cache
+  # lacks, and the hello.exe it produces runs.
   # Of this tree the job reads the lock and the script that fetches it alone.
   build-action:
     name: Build a package with install-nova-nix@v1
@@ -377,10 +378,7 @@ jobs:
         working-directory: ${{ runner.temp }}/nova-pkgs
         run: |
           set -euo pipefail
-          out=$(nova-nix build . -A hello \
-            --substituter https://cache.novavero.ai \
-            --trusted-key cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= \
-            | tail -n1)
+          out=$(nova-nix build . -A hello | tail -n1)
           echo "built: $out"
           [ -n "$out" ] || { echo "no store path on stdout" >&2; exit 1; }
           echo "out=$out" >> "$GITHUB_ENV"

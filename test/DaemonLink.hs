@@ -9,6 +9,7 @@ module DaemonLink
   ( DaemonLink (..),
     daemonAddress,
     isolatedStoreEnvironment,
+    noCachesConfig,
     connectDaemon,
     listenerOpenToUsers,
   )
@@ -141,7 +142,9 @@ listenerOpenToUsers address = assertEqual "mode" (Just 0o666) . fmap nsPermissio
 -- under that root, or on Windows a pipe name of the run's own, at which
 -- nothing listens, so a store command given no @--store@ never reaches a
 -- daemon of the machine's.  The directory and the socket are named and
--- not made.  A test that sets any of these itself filters it out of what
+-- not made.  @NIX_CONFIG@ names no substituter and no trusted key, which
+-- nova-nix's defaults would otherwise name, so no command reaches a
+-- cache.  A test that sets any of these itself filters it out of what
 -- this returns.
 isolatedStoreEnvironment :: FilePath -> IO [(String, String)]
 isolatedStoreEnvironment root = do
@@ -150,5 +153,11 @@ isolatedStoreEnvironment root = do
   pure
     ( [("NIX_DAEMON_SOCKET_PATH", BS8.unpack bytes) | Just bytes <- [address]]
         ++ [("NIX_CONF_DIR", root </> "empty-system-config")]
-        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR"]) . fst) ambient
+        ++ [("NIX_CONFIG", noCachesConfig)]
+        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR", "NIX_CONFIG"]) . fst) ambient
     )
+
+-- | A nix.conf that replaces the default substituters and trusted keys
+-- with none.
+noCachesConfig :: String
+noCachesConfig = "substituters =\ntrusted-public-keys =\n"

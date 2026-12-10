@@ -41,8 +41,8 @@ where
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Compression.GZip as GZip
 import Control.Exception (IOException, bracket, bracket_, displayException, try)
-import Control.Monad (filterM, forM_, unless, void, when)
-import DaemonLink (daemonAddress, isolatedStoreEnvironment)
+import Control.Monad (filterM, foldM, forM_, unless, void, when)
+import DaemonLink (daemonAddress, isolatedStoreEnvironment, noCachesConfig)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
@@ -54,6 +54,7 @@ import Data.List (findIndex, inits, intercalate, isInfixOf, isPrefixOf, isSuffix
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, maybeToList)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -77,6 +78,7 @@ import Nix.Develop.Environment (BuildEnvironment (..), Variable (..), parseBuild
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
+import Nix.Host (Host (..))
 import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
@@ -148,7 +150,7 @@ testProfileCLI = do
           -- run inherits.
           colourVariables = ["NO_COLOR", "NOCOLOR", "CLICOLOR_FORCE", "FORCE_COLOR"]
           isolated given config =
-            ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> config)
+            ("NIX_CONFIG", noCachesConfig <> config)
               : given
               ++ filter (\(key, _) -> key `notElem` ("NIX_CONFIG" : "NIX_USER_CONF_FILES" : "NIX_CONFIG_HOME" : "NIX_PATH" : "NIX_STATE_HOME" : "XDG_STATE_HOME" : colourVariables ++ map fst given)) ambient
           -- A run's process, given variables that name no location beside
@@ -904,7 +906,7 @@ testExecWrapperCLI = do
           <> "\"; builder = \"-c\"; args = [\"printf wrapped > \\\"$out\\\"\"]; }"
       target = ["--expr", source]
       isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
       runCLI args =
@@ -967,7 +969,7 @@ testUncaughtIOFailureCLI = do
           <> missing
           <> "\" = { path = true; }; }; }"
       isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
   bracket_
@@ -1003,7 +1005,7 @@ testClosedStdoutCLI = do
   let store = root </> "store"
       doomed = [T.unpack (T.replicate 32 letter) <> "-doomed" | letter <- ["a", "b"]]
       isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
       runClosed args =
@@ -1046,7 +1048,7 @@ testKeyCLI = do
   let root = tmpBase </> "nova-nix-test-cli-key"
   ambient <- isolatedStoreEnvironment root
   let isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("NIX_CONF_DIR", root </> "system")
           : ("XDG_CONFIG_HOME", root </> "config")
           : ("XDG_CONFIG_DIRS", root </> "config-dirs")
@@ -1127,7 +1129,7 @@ testImportFromDerivationCLI = do
   let root = tmpBase </> "nova-nix-test-cli-ifd"
   ambient <- isolatedStoreEnvironment root
   let isolatedEnvWith extraConfig =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> extraConfig)
+        ("NIX_CONFIG", noCachesConfig <> extraConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : ("XDG_CACHE_HOME", root </> "cache")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) ambient
@@ -1449,7 +1451,7 @@ testCheckCLI = do
   let root = tmpBase </> "nova-nix-test-cli-check"
   ambient <- isolatedStoreEnvironment root
   let isolatedEnv configText =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> configText)
+        ("NIX_CONFIG", noCachesConfig <> configText)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
       runCLIWith configText args =
@@ -1625,7 +1627,7 @@ testDevelopCLI = do
       shellTemp = root </> "tmp"
       isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_STATE_HOME", "XDG_DATA_HOME", "NIX_STATE_HOME", "HOME", "ZDOTDIR", "BASH_ENV", "ENV", "TMPDIR", "NIX_DATA_DIR", "nova_nix_datadir", "DEVELOP_KEEP", "DEVELOP_DROP", "DEVELOP_NEW"]
       isolatedEnv dataDir =
-        [ ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n"),
+        [ ("NIX_CONFIG", noCachesConfig),
           ("NIX_CONF_DIR", root </> "system"),
           ("NIX_USER_CONF_FILES", ""),
           ("XDG_CONFIG_HOME", root </> "home" </> "config"),
@@ -1919,7 +1921,7 @@ testBuildUmaskCLI = do
           expression = "derivation { name = \"umask-cli\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"umask > $out\" ]; }"
           started =
             (Proc.proc "/bin/sh" ["-c", "umask 077; exec cabal run -v0 exe:nova-nix -- build --expr \"$1\" --store \"$2\" --no-out-link", "sh", expression, root </> "store"])
-              { Proc.env = Just (("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nsandbox = false\n") : ("NIX_CONF_DIR", root </> "system") : ("NIX_USER_CONF_FILES", "") : filter ((`notElem` configVars) . fst) ambient)
+              { Proc.env = Just (("NIX_CONFIG", noCachesConfig <> "sandbox = false\n") : ("NIX_CONF_DIR", root </> "system") : ("NIX_USER_CONF_FILES", "") : filter ((`notElem` configVars) . fst) ambient)
               }
       bracket_
         (forceRemoveIfExists root >> createDirectoryIfMissing True root)
@@ -1954,7 +1956,7 @@ testTerminationCLI = do
           -- rename, then waits for it.
           script = "/bin/sleep 100 & echo $! > " <> pidFile <> ".new && /bin/mv " <> pidFile <> ".new " <> pidFile <> "; wait"
           expression = "derivation { name = \"termination-cli\"; system = builtins.currentSystem; builder = \"/bin/sh\"; args = [ \"-c\" \"" <> script <> "\" ]; }"
-          isolated = ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nsandbox = false\n") : ("NIX_CONF_DIR", root </> "system") : ("NIX_USER_CONF_FILES", "") : filter ((`notElem` configVars) . fst) ambient
+          isolated = ("NIX_CONFIG", noCachesConfig <> "sandbox = false\n") : ("NIX_CONF_DIR", root </> "system") : ("NIX_USER_CONF_FILES", "") : filter ((`notElem` configVars) . fst) ambient
           alive pid = (\(code, _, _) -> code == ExitSuccess) <$> Proc.readProcessWithExitCode "/bin/kill" ["-0", pid] ""
           descendantOf = do
             recorded <- waitUntil (Dir.doesFileExist pidFile)
@@ -2007,7 +2009,7 @@ testSandboxSessionsCLI = do
   ambient <- isolatedStoreEnvironment root
   let configVars = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]
       isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nsandbox = true\n")
+        ("NIX_CONFIG", noCachesConfig <> "sandbox = true\n")
           : ("NIX_CONF_DIR", root </> "system")
           : ("NIX_USER_CONF_FILES", "")
           : ("XDG_CONFIG_HOME", root </> "config")
@@ -2074,7 +2076,7 @@ testBuildCoresCLI = do
           ( (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "build", "--expr", expression, "--store", root </> store, "--no-out-link"])
               { Proc.env =
                   Just
-                    ( ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> nixConfig)
+                    ( ("NIX_CONFIG", noCachesConfig <> nixConfig)
                         : ("NIX_CONF_DIR", root </> "system")
                         : ("NIX_USER_CONF_FILES", "")
                         : filter ((`notElem` configVars) . fst) ambient
@@ -2133,7 +2135,7 @@ testTargetArgsCLI = do
   let root = tmpBase </> "nova-nix-test-cli-target-args"
   ambient <- isolatedStoreEnvironment root
   let isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
       cliArgs args = ["run", "-v0", "exe:nova-nix", "--"] ++ args
@@ -2350,7 +2352,7 @@ testOutLinkCLI = do
       multipleDir = root </> "multiple"
       unlinkedDir = root </> "unlinked"
       isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
       -- cabal finds the project from the directory it runs in, which is
@@ -2508,7 +2510,7 @@ testInstantiateCLI = do
   let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
       isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]
       environment =
-        [ ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nsandbox = false\n"),
+        [ ("NIX_CONFIG", noCachesConfig <> "sandbox = false\n"),
           ("NIX_CONF_DIR", root </> "system"),
           ("NIX_USER_CONF_FILES", ""),
           ("XDG_CONFIG_HOME", root </> "config"),
@@ -2734,7 +2736,7 @@ testDerivationShowCLI = do
   let root = tmpBase </> "nova-nix-test-cli-derivation-show"
   ambient <- isolatedStoreEnvironment root
   let isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
       -- cabal finds the project from the directory it runs in, so a run in
@@ -3080,7 +3082,7 @@ testTrustCLI = do
       sentBytes = "what the server sends\n" :: BS.ByteString
       madeNar = NAR.serialise (NAR.NarRegular False madeBytes)
       isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("NIX_CONF_DIR", root </> "system")
           : ("NIX_USER_CONF_FILES", "")
           : filter ((`notElem` ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES"]) . fst) ambient
@@ -3330,7 +3332,7 @@ testCliReference = do
   let -- No nix.conf of the machine's is read: each directory the config
       -- files are looked for in is under the run's own root.
       isolatedEnv =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("NIX_CONF_DIR", root </> "system")
           : ("XDG_CONFIG_HOME", root </> "config")
           : ("XDG_CONFIG_DIRS", root </> "config-dirs")
@@ -3453,6 +3455,16 @@ testCliReference = do
                 [ if any (moves setting) ["1", "0", "relaxed"] then Pass else Fail (Ref.settingName setting <> ": none of 1, 0 and relaxed moves the configuration")
                 | setting <- toList (Ref.configSettings Ref.configuration)
                 ],
+        runTest "the settings reference states each host's default substituters, and the names of its default trusted keys, as code" $
+          let described name = T.concat [Ref.settingDescription setting | setting <- toList (Ref.configSettings Ref.configuration), Ref.settingName setting == name]
+              unstated name field =
+                [ (host, entry)
+                | host <- [minBound .. maxBound],
+                  entry <- field (Config.defaultNixConfigFor host),
+                  not ((T.singleton Ref.codeMark <> entry <> T.singleton Ref.codeMark) `T.isInfixOf` described name)
+                ]
+           in assertEqual "substituters" [] (unstated "substituters" ncSubstituters)
+                `andThen` assertEqual "trusted-public-keys" [] (unstated "trusted-public-keys" (map (T.takeWhile (/= ':')) . ncTrustedPublicKeys)),
         runTest "help lists --no-allow-import-from-derivation" $
           if any ("--no-allow-import-from-derivation" `T.isInfixOf`) Ref.helpLines then Pass else Fail (T.unlines Ref.helpLines),
         runTest "marked text closes every code span, and help prints no marks" $
@@ -3716,6 +3728,17 @@ testNixConfig = do
       keepFailed = fmap ncKeepFailed . resolveTexts
       alwaysAllowSubstitutes = fmap ncAlwaysAllowSubstitutes . resolveTexts
       uris = fmap ncAllowedUris . resolveTexts
+      -- What each host substitutes from and trusts when nothing says
+      -- otherwise: upstream's cache and key, and on Windows the Windows
+      -- cache and key alone.
+      upstreamCache = "https://cache.nixos.org/" :: Text
+      upstreamKey = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=" :: Text
+      windowsCache = "https://cache.novavero.ai" :: Text
+      windowsKey = "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ=" :: Text
+      hostDefaults = [(PosixHost, upstreamCache, upstreamKey), (WindowsHost, windowsCache, windowsKey)]
+      -- The configuration assignments make from a host's defaults, whatever
+      -- host the suite runs on.
+      resolvedOn host assignments = foldM Config.applyAssignment (Config.defaultNixConfigFor host) (map (uncurry Config.ConfigAssignment) assignments)
       cascade =
         Config.ConfigLocations
           { Config.clConfDir = Nothing,
@@ -3812,8 +3835,45 @@ testNixConfig = do
       runTest "a line missing = is a syntax error quoting the line as truncated, untrimmed" $
         let expected = "nix.conf: syntax error in configuration line '   substituters https://a ' in '" <> T.pack (root </> "src" </> "1.conf") <> "'"
          in assertEqual "syntax" (Left expected) (resolveTexts ["   substituters https://a # comment"]),
-      runTest "the default config is empty" $
-        assertEqual "default" (Right []) (subs []),
+      runTest "with no source, the default substituter and trusted key are the host's: upstream's on Linux and macOS, the Windows cache alone on Windows" $
+        allFailures
+          [ assertEqual "posix" (upstreamCache, upstreamKey) (let config = Config.defaultNixConfigFor PosixHost in (T.unwords (ncSubstituters config), T.unwords (ncTrustedPublicKeys config))),
+            assertEqual "windows" (windowsCache, windowsKey) (let config = Config.defaultNixConfigFor WindowsHost in (T.unwords (ncSubstituters config), T.unwords (ncTrustedPublicKeys config))),
+            assertEqual "no source" (Right Config.defaultNixConfig) (resolveTexts []),
+            assertEqual "no source, as the settings" (Right (ncSubstituters Config.defaultNixConfig, ncTrustedPublicKeys Config.defaultNixConfig)) ((,) <$> subs [] <*> keys [])
+          ],
+      runTest "an assignment with no value clears the default substituters and trusted keys, under any of their names" $
+        allFailures
+          [ assertEqual (T.pack (show host) <> " " <> TE.decodeUtf8 name) (Right []) (field <$> resolvedOn host [(name, "")])
+          | (host, _, _) <- hostDefaults,
+            (name, field) <- [("substituters", ncSubstituters), ("binary-caches", ncSubstituters), ("trusted-public-keys", ncTrustedPublicKeys), ("binary-cache-public-keys", ncTrustedPublicKeys)]
+          ]
+          `andThen` assertEqual "from a file" (Right ([], [])) ((,) <$> subs ["substituters ="] <*> keys ["trusted-public-keys ="])
+          `andThen` assertEqual "an earlier source's extra- is cleared" (Right []) (subs ["extra-substituters = https://a", "substituters ="])
+          `andThen` assertEqual "a later source's extra- adds to nothing" (Right ["https://a"]) (subs ["substituters =", "extra-substituters = https://a"]),
+      runTest "extra- adds to the default substituters and trusted keys, after them, under any of their names" $
+        allFailures
+          ( concat
+              [ [ assertEqual (T.pack (show host) <> " substituters") (Right [cache, "https://a", "https://b"]) (ncSubstituters <$> resolvedOn host [("extra-substituters", "https://a"), ("extra-binary-caches", "https://b")]),
+                  assertEqual (T.pack (show host) <> " keys") (Right [key, "k1", "k2"]) (ncTrustedPublicKeys <$> resolvedOn host [("extra-trusted-public-keys", "k1"), ("extra-binary-cache-public-keys", "k2")]),
+                  assertEqual (T.pack (show host) <> " nothing added") (Right ([cache], [key])) ((\config -> (ncSubstituters config, ncTrustedPublicKeys config)) <$> resolvedOn host [("extra-substituters", ""), ("extra-trusted-public-keys", "")])
+                ]
+              | (host, cache, key) <- hostDefaults
+              ]
+          )
+          `andThen` assertEqual "from a file" (Right (ncSubstituters Config.defaultNixConfig ++ ["https://a"], ncTrustedPublicKeys Config.defaultNixConfig ++ ["k1"])) ((,) <$> subs ["extra-substituters = https://a"] <*> keys ["extra-trusted-public-keys = k1"])
+          `andThen` assertEqual "across sources" (Right (ncSubstituters Config.defaultNixConfig ++ ["https://a", "https://b"])) (subs ["extra-substituters = https://a", "extra-substituters = https://b"]),
+      runTest "a plain assignment replaces the default, and extra- adds to what it set, or is replaced by a plain one after it" $
+        allFailures
+          ( concat
+              [ [ assertEqual (T.pack (show host) <> " replaced") (Right ["https://a"]) (ncSubstituters <$> resolvedOn host [("substituters", "https://a")]),
+                  assertEqual (T.pack (show host) <> " replaced, then extended") (Right ["https://a", "https://b"]) (ncSubstituters <$> resolvedOn host [("substituters", "https://a"), ("extra-substituters", "https://b")]),
+                  assertEqual (T.pack (show host) <> " extended, then replaced") (Right ["https://b"]) (ncSubstituters <$> resolvedOn host [("extra-substituters", "https://a"), ("substituters", "https://b")]),
+                  assertEqual (T.pack (show host) <> " keys replaced") (Right ["k1"]) (ncTrustedPublicKeys <$> resolvedOn host [("trusted-public-keys", "k1")])
+                ]
+              | (host, _, _) <- hostDefaults
+              ]
+          ),
       -- Tokens, as upstream's tokenizeString splits them: on space, tab,
       -- CR and LF only, which nix config show 2.33.2 agrees with.
       runTest "a value splits on space, tab and CR, and not on other spaces" $
@@ -4096,26 +4156,20 @@ testNixConfig = do
         let assigned = Config.assignedSettings . map (uncurry Config.ConfigAssignment)
          in assertEqual
               "substituters"
-              (assignedHow [("substituters", Config.Replaced)])
+              (assignedNames ["substituters"])
               (assigned [("binary-caches", "https://a"), ("extra-substituters", "https://b"), ("no-such-setting", "x"), ("extra-no-such-setting", "x")])
               `andThen` assertEqual
                 "aliases"
-                (assignedHow [("cores", Config.Replaced), ("filetransfer-retry-attempts", Config.Replaced), ("sandbox", Config.Replaced), ("sandbox-paths", Config.ExtendedOnly), ("trusted-public-keys", Config.ExtendedOnly)])
+                (assignedNames ["cores", "filetransfer-retry-attempts", "sandbox", "sandbox-paths", "trusted-public-keys"])
                 (assigned [("build-cores", "2"), ("download-attempts", "3"), ("build-use-chroot", "false"), ("extra-build-chroot-dirs", "/bin"), ("extra-binary-cache-public-keys", "k")])
-              `andThen` assertEqual "extra- on a setting that has no list is no setting" (assignedHow []) (assigned [("extra-max-call-depth", "5"), ("extra-sandbox", "true")]),
-      runTest "a setting is replaced when any assignment of it is plain, before the extra- ones or after, and extended only when every one is extra-" $
-        let assigned = Config.assignedSettings . map (uncurry Config.ConfigAssignment)
-         in assertEqual "extra- alone" (assignedHow [("substituters", Config.ExtendedOnly)]) (assigned [("extra-substituters", "https://a"), ("extra-binary-caches", "https://b")])
-              `andThen` assertEqual "plain, then extra-" (assignedHow [("substituters", Config.Replaced)]) (assigned [("substituters", "https://a"), ("extra-substituters", "https://b")])
-              `andThen` assertEqual "extra-, then plain" (assignedHow [("substituters", Config.Replaced)]) (assigned [("extra-substituters", "https://a"), ("binary-caches", "https://b")])
-              `andThen` assertEqual "each setting by itself" (assignedHow [("substituters", Config.Replaced), ("trusted-public-keys", Config.ExtendedOnly)]) (assigned [("substituters", "https://a"), ("extra-trusted-public-keys", "k")]),
+              `andThen` assertEqual "extra- on a setting that has no list is no setting" (assignedNames []) (assigned [("extra-max-call-depth", "5"), ("extra-sandbox", "true")]),
       runTest "the settings the sources set are told with the configuration they make, whichever source sets them, and a value no setting takes fails as it does without them" $
         let files = Map.fromList [(asciiPath (root </> "a.conf"), "binary-caches = https://a\nbuild-cores = 2"), (asciiPath (root </> "b.conf"), "restrict-eval = yes")]
             paths = map asciiPath [root </> "a.conf", root </> "b.conf"]
             loaded = runIdentity (Config.loadConfigAssigned (readFrom files) paths (Just "extra-substituters = https://b"))
             plain = runIdentity (Config.loadConfig (readFrom files) paths (Just "extra-substituters = https://b"))
             broken = Map.insert (asciiPath (root </> "b.conf")) "restrict-eval = maybe" files
-         in assertEqual "assigned" (Right (assignedHow [("substituters", Config.Replaced), ("cores", Config.Replaced), ("restrict-eval", Config.Replaced)])) (snd <$> snd loaded)
+         in assertEqual "assigned" (Right (assignedNames ["substituters", "cores", "restrict-eval"])) (snd <$> snd loaded)
               `andThen` assertEqual "configuration" plain (fst <$> snd loaded)
               `andThen` assertEqual "refused" (runIdentity (Config.loadConfig (readFrom broken) paths Nothing)) (fst <$> snd (runIdentity (Config.loadConfigAssigned (readFrom broken) paths Nothing))),
       runTest "only the store settings a source set are sent, each spelled as nix.conf spells it" $
@@ -4192,15 +4246,16 @@ testNixConfig = do
               sent,
       runTest "a setting no source set is not sent, nor one a source set whose value only the machine can tell and the configuration holds none of, nor a set of paths that keeps its default and adds none" $
         let config = Config.defaultNixConfig {ncSubstituters = ["https://a"], ncKeepFailed = True}
-            assigned names = assignedHow [(name, Config.Replaced) | name <- names]
+            assigned = assignedNames
          in assertEqual "none assigned" Map.empty (Config.storeSettingOverrides (assigned []) config)
               `andThen` assertEqual "no value" Map.empty (Config.storeSettingOverrides (assigned ["sandbox", "require-drop-supplementary-groups", "ssl-cert-file", "build-users-group", "sandbox-paths", "allowed-impure-host-deps"]) config)
               `andThen` assertEqual "unknown" Map.empty (Config.storeSettingOverrides (assigned ["no-such-setting"]) config),
-      -- The defaults are what upstream's client holds: its substituters
-      -- default rendered with the trailing slash, and its trusted key.
-      runTest "a list that only extra- assignments built is sent under its name with upstream's default before its entries, none merged, and one a plain assignment replaced is sent as it resolved" $
-        let cache = "https://cache.nixos.org/"
-            key = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+      -- The defaults are the host's, which on Linux and macOS are what
+      -- upstream's client holds: its substituters default rendered with
+      -- the trailing slash, and its trusted key.
+      runTest "a list that only extra- assignments built is sent under its name with the host's default before its entries, none merged, and one a plain assignment replaced is sent as it resolved" $
+        let cache = BS8.unwords (map TE.encodeUtf8 (ncSubstituters Config.defaultNixConfig))
+            key = BS8.unwords (map TE.encodeUtf8 (ncTrustedPublicKeys Config.defaultNixConfig))
          in assertEqual
               "extra- alone"
               (Right (Map.fromList [("substituters", cache <> " https://a https://b"), ("trusted-public-keys", key <> " k1 k2")]))
@@ -4212,6 +4267,17 @@ testNixConfig = do
               `andThen` assertEqual "extra-, then plain" (Right (Map.fromList [("substituters", "https://b")])) (overridesOf [("extra-substituters", "https://a"), ("substituters", "https://b")])
               `andThen` assertEqual "plain and empty" (Right (Map.fromList [("substituters", "")])) (overridesOf [("substituters", "")])
               `andThen` assertEqual "neither" (Right Map.empty) (overridesOf []),
+      runTest "each host sends the entries its own default holds before an extra- assignment's, and upstream's client's are the Linux and macOS ones" $
+        let sentOn host = fmap (Config.storeSettingOverrides (Config.assignedSettings extras)) (foldM Config.applyAssignment (Config.defaultNixConfigFor host) extras)
+            extras = [Config.ConfigAssignment "extra-substituters" "https://a", Config.ConfigAssignment "extra-trusted-public-keys" "k1"]
+         in assertEqual
+              "posix"
+              (Right (Map.fromList [("substituters", "https://cache.nixos.org/ https://a"), ("trusted-public-keys", "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= k1")]))
+              (sentOn PosixHost)
+              `andThen` assertEqual
+                "windows"
+                (Right (Map.fromList [("substituters", "https://cache.novavero.ai https://a"), ("trusted-public-keys", "cache.novavero.ai-1:9gQ7tLWMM+2tdC9H5sKMJltDIPfD7X2GWlZe8Aa8hHQ= k1")]))
+                (sentOn WindowsHost),
       runTest "a list whose default is empty in upstream's client too, and a list of words, are sent as they resolved whether an extra- assignment built them or not" $
         assertEqual
           "sent"
@@ -4239,19 +4305,27 @@ testNixConfig = do
                 assertEqual "set to nothing" (Right (Just "")) (stored [("store", "")]),
                 assertEqual "not among the overrides" (Right False) (Map.member "store" <$> overridesOf [("store", "daemon")]),
                 assertEqual "nor when set to nothing" (Right False) (Map.member "store" <$> overridesOf [("store", "")]),
-                assertEqual "extra- has no list to extend" (assignedHow []) (Config.assignedSettings [Config.ConfigAssignment "extra-store" "daemon"])
+                assertEqual "extra- has no list to extend" (assignedNames []) (Config.assignedSettings [Config.ConfigAssignment "extra-store" "daemon"])
               ],
-      runTest "the records of two sets of assignments make the record of both, a setting that either replaced being replaced" $
+      runTest "the records of two sets of assignments make the record of both" $
         let assigned = Config.assignedSettings . map (uncurry Config.ConfigAssignment)
             appended = assigned [("extra-substituters", "https://a")]
             overridden = assigned [("substituters", "https://b")]
          in allFailures
-              [ assertEqual "a plain assignment after an extra- one" overridden (appended <> overridden),
-                assertEqual "an extra- assignment after a plain one" overridden (overridden <> appended),
-                assertEqual "extra- twice" appended (appended <> appended),
-                assertEqual "different settings" (assignedHow [("substituters", Config.ExtendedOnly), ("sandbox", Config.Replaced)]) (appended <> assigned [("sandbox", "true")]),
+              [ assertEqual "a setting both name, however each set it" appended (appended <> overridden),
+                assertEqual "twice" appended (appended <> appended),
+                assertEqual "different settings" (assignedNames ["substituters", "sandbox"]) (appended <> assigned [("sandbox", "true")]),
                 assertEqual "nothing" appended (appended <> assigned [])
               ],
+      runTestM "the substituters resolve to the host's default, each plain assignment replacing what came before it and each extra- one adding after it" $ do
+        let genStep = (,) <$> QC.elements ["substituters", "extra-substituters", "binary-caches", "extra-binary-caches"] <*> QC.listOf (BS8.pack <$> QC.listOf1 (QC.elements ['a' .. 'z']))
+            resolved host steps = fmap (map TE.encodeUtf8 . ncSubstituters) (foldM Config.applyAssignment (Config.defaultNixConfigFor host) [Config.ConfigAssignment name (BS8.unwords entries) | (name, entries) <- steps])
+            expected host = foldl' (\acc (name, entries) -> if "extra-" `BS.isPrefixOf` name then acc ++ entries else entries) (map TE.encodeUtf8 (ncSubstituters (Config.defaultNixConfigFor host)))
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll ((,) <$> QC.elements [minBound .. maxBound] <*> QC.listOf genStep) $ \(host, steps) ->
+              resolved host steps QC.=== Right (expected host steps)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTestM "recording assignments one set after another is recording each and combining the records" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -4271,7 +4345,7 @@ testNixConfig = do
     ]
   where
     rejects = ["-1", "1.5", "0x10", "5X", "", "5 6"]
-    assignedHow = Config.AssignedSettings . Map.fromList
+    assignedNames = Config.AssignedSettings . Set.fromList
     -- The overrides a client sends for assignments, or why they make no
     -- configuration.
     overridesFrom assignments = Config.storeSettingOverrides (Config.assignedSettings assignments) <$> Config.resolveConfig assignments
@@ -4292,7 +4366,7 @@ testFetchRetryCLI = do
   let root = tmpBase </> "nova-nix-test-cli-fetch-retry"
   ambient <- isolatedStoreEnvironment root
   let isolate extraConfig =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> extraConfig)
+        ("NIX_CONFIG", noCachesConfig <> extraConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : ("XDG_CACHE_HOME", root </> "cache")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) ambient
@@ -4344,7 +4418,7 @@ testEvalPolicyCLI = do
       outsideFile = T.unpack (canonPathValue (T.pack (root </> "outside.txt")))
       helpFirstLine = maybe "" T.unpack (listToMaybe Ref.helpLines)
       isolate extraConfig =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n" <> extraConfig)
+        ("NIX_CONFIG", noCachesConfig <> extraConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
       runCLIIn environment args =
@@ -4498,7 +4572,7 @@ testCorepkgsCLI = do
       pathValue = T.unpack . canonPathValue . T.pack
       bundledFile = pathValue (dataDir </> "nix" </> "fetchurl.nix")
       environment extra =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\n")
+        ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : extra
           ++ filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH", "NIX_DATA_DIR"]) ambient
@@ -4601,7 +4675,7 @@ testSearchPathFetchCLI = do
       pathTo dir = "{\"type\": \"path\", \"path\": " <> nixQuotedPath (pathValue dir) <> "}"
       tarballTo url = "{\"type\": \"tarball\", \"url\": " <> nixQuotedPath url <> "}"
       environment config extra =
-        ("NIX_CONFIG", "substituters =\ntrusted-public-keys =\nexperimental-features = flakes\n" <> config)
+        ("NIX_CONFIG", noCachesConfig <> "experimental-features = flakes\n" <> config)
           : ("XDG_CONFIG_HOME", root </> "config")
           : ("NIX_CONF_DIR", root </> "conf")
           : extra
@@ -5247,7 +5321,7 @@ testStoreChoiceCLI = do
                ("XDG_CONFIG_DIRS", root </> "config-dirs")
              ]
           ++ filter ((`notElem` (isolatedNames ++ map fst additions)) . fst) ambient
-      quiet = "substituters =\ntrusted-public-keys =\nsandbox = false\n"
+      quiet = noCachesConfig <> "sandbox = false\n"
       run config additions args = do
         (code, out, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe args) {Proc.env = Just (environment config additions)}) ""
         pure (code, filter (/= '\r') out, filter (/= '\r') err)
@@ -5279,6 +5353,10 @@ testStoreChoiceCLI = do
       posixOnly tests = if SI.os == "mingw32" then [] else tests
       daemonEnvironment config = environment config [("NIX_REMOTE", "daemon")]
       expectWarning err phrase = T.pack phrase `T.isInfixOf` T.pack err
+      -- What an untrusted daemon says of a cache it will not use, and the
+      -- caches a daemon at its host's defaults trusts.
+      untrusted cache = "ignoring untrusted substituter '" <> cache <> "'"
+      defaultCaches = ncSubstituters Config.defaultNixConfig
       -- The settings an untrusted daemon says it ignored, of the three
       -- flags that set one and of the store setting.
       ignoredSetting name = "ignoring the client-specified setting '" <> name <> "', because it is a restricted setting and you are not a trusted user"
@@ -5330,7 +5408,7 @@ testStoreChoiceCLI = do
                   assertEqual "the setting names a directory, which is written to" (ExitSuccess, Just "b", "") (settingCode, written, settingErr)
                     `andThen` assertEqual "the flag names a daemon that is not there" (ExitFailure 1, "", connectFailure) flagged,
               runTestM "--store sets the store setting for a command that models upstream's nix command, and for one that models nix-build it only gives the setting a value" $ do
-                outcome <- withDaemonProcess exe (environment "substituters = https://cache.nixos.org/\n" []) (root </> "v") "--force-untrusted" $ \address -> do
+                outcome <- withDaemonProcess exe (environment noCachesConfig []) (root </> "v") "--force-untrusted" $ \address -> do
                   let store = ["--store", "unix://" <> address]
                   built <- run "" [] (["build", "--no-out-link"] ++ store ++ ["--expr", buildExpression])
                   added <- run "" [] (["profile", "add", "--profile", root </> "v" </> "profile"] ++ store ++ [absentStorePath])
@@ -5362,8 +5440,13 @@ testStoreChoiceCLI = do
                          `andThen` assertEqual "build" ExitSuccess builtCode
                          `andThen` assertEqual "both paths are valid in the daemon's store" (Just [True, True]) valid
                          `andThen` assertEqual "the build's output" (Just "built\n") (BS8.filter (/= '\r') <$> built),
+               -- This daemon keeps the host's default caches, which the
+               -- assertion about the client's default cache needs.  It
+               -- reaches none of them: every command here only evaluates
+               -- builtins.toFile, which adds a text to the store and
+               -- substitutes nothing.
                runTestM "the flags that set a setting reach an untrusted daemon as the settings they stand for, and --store is not one" $ do
-                 outcome <- withDaemonProcess exe (environment "substituters = https://cache.nixos.org/\n" []) (root </> "u") "--force-untrusted" $ \address -> do
+                 outcome <- withDaemonProcess exe (environment "" []) (root </> "u") "--force-untrusted" $ \address -> do
                    let eval config flags = run config [] (["eval", "--read-write-mode", "--store", "unix://" <> address] ++ flags ++ ["--expr", toFileExpression])
                        reported (code, _, err) = (code, err)
                    plain <- reported <$> eval "" []
@@ -5378,11 +5461,27 @@ testStoreChoiceCLI = do
                    Right ((plainCode, plainErr), (substituterCode, substituterErr), (keyCode, keyErr), (sandboxCode, sandboxErr), (configuredCode, configuredErr), (overSettingCode, overSettingErr)) ->
                      allFailures
                        [ assertEqual "nothing is sent for what no flag set" (ExitSuccess, "") (plainCode, plainErr),
-                         assertEqual "--substituter" (ExitSuccess, True) (substituterCode, expectWarning substituterErr "ignoring untrusted substituter 'http://example.invalid'"),
+                         assertEqual "--substituter" (ExitSuccess, True) (substituterCode, expectWarning substituterErr (untrusted "http://example.invalid")),
+                         assertEqual "--substituter is sent beside the default cache, which the daemon at its defaults trusts, so only the added one is warned of" [] [entry | entry <- defaultCaches, expectWarning substituterErr (untrusted (T.unpack entry))],
                          assertEqual "--trusted-key" (ExitSuccess, True) (keyCode, expectWarning keyErr (ignoredSetting "trusted-public-keys")),
                          assertEqual "--no-sandbox" (ExitSuccess, True) (sandboxCode, expectWarning sandboxErr (ignoredSetting "sandbox")),
                          assertEqual "the store setting is sent" (ExitSuccess, True) (configuredCode, expectWarning configuredErr (ignoredSetting "store")),
                          assertEqual "--store over a store setting, which is the setting that is sent" (ExitSuccess, True) (overSettingCode, expectWarning overSettingErr (ignoredSetting "store"))
+                       ],
+               -- The test above cannot tell a default cache that is sent and
+               -- trusted from one that is not sent.  A daemon that lists no
+               -- substituter trusts none, so each of the client's default
+               -- caches, sent beside the flag's, is warned of.
+               runTestM "--substituter is sent beside the client's default caches, which a daemon that lists no substituter does not trust" $ do
+                 outcome <- withDaemonProcess exe (environment "substituters =\n" []) (root </> "n") "--force-untrusted" $ \address ->
+                   run "" [] ["eval", "--read-write-mode", "--store", "unix://" <> address, "--substituter", "http://example.invalid", "--expr", toFileExpression]
+                 let caches = map T.unpack defaultCaches ++ ["http://example.invalid"]
+                 pure $ case outcome of
+                   Left problem -> Fail problem
+                   Right (code, _, err) ->
+                     allFailures
+                       [ assertEqual "status" ExitSuccess code,
+                         assertEqual "each cache is warned of" [(cache, True) | cache <- caches] [(cache, expectWarning err (untrusted cache)) | cache <- caches]
                        ]
              ]
     )
