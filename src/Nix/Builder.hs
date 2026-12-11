@@ -160,7 +160,7 @@ import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, 
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
 import Nix.DependencyGraph (DepGraph, TopoResult (..), buildDepGraph, buildDepGraphFrom, topoSort)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform, currentPlatform, extraPlatforms, fixedOutput, platformToText, readStoredDerivation)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform, currentPlatform, extraPlatforms, fixedOutput, plainMachine, platformToText, readStoredDerivation)
 import Nix.Derivation.StructuredAttrs (decodeStructuredAttrs, renderAttrsJson, renderAttrsShell, stringsAttr, structuredAttrsKey, withOutputPlaceholders)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ExperimentalFeature (FeatureSet, featureEnabled, nixCommandFeature, noFeatures)
@@ -385,6 +385,9 @@ data BuildConfig = BuildConfig
     -- requests, as upstream's one @download-attempts@ setting governs
     -- every transfer.
     bcFetchRetry :: !FetchRetryPolicy,
+    -- | Upstream's @extra-platforms@: the systems besides its own whose
+    -- builders this machine executes directly.
+    bcExtraPlatforms :: !(Set Platform),
     -- | Launchers for derivations whose @system@ this machine cannot execute
     -- directly, keyed by that system string exactly as
     -- 'Nix.Derivation.platformToText' spells it (@x86_64-windows@ -> a wine
@@ -446,9 +449,12 @@ data SubstitutionAccess
 -- process's cgroup on Linux, otherwise the machine's count, which takes
 -- IO to find ("Nix.Builder.Cores"), and runs unsandboxed
 -- ('defaultSandboxConfig'), where upstream sandboxes on Linux, since
--- finding the sandbox's helper takes IO too.  It builds as the user
--- nova-nix runs as, where upstream builds as a build user for root, since
--- whether this process is root takes IO to find.  A build that fails
+-- finding the sandbox's helper takes IO too.  Its extra platforms are
+-- those of a machine that runs this program natively and has nothing else
+-- upstream's default asks of it ('Nix.Derivation.plainMachine'), since
+-- what the machine has takes IO to find.  It builds as the user nova-nix
+-- runs as, where upstream builds as a build user for root, since whether
+-- this process is root takes IO to find.  A build that fails
 -- keeps nothing, as upstream's @keep-failed@ defaults off.  Each run opens
 -- the caches it asks ('OpeningsPerRun'), since a cell to share takes IO to
 -- make: this is the configuration of a test or a library caller that makes
@@ -465,6 +471,7 @@ defaultBuildConfig dir =
       bcSubstitution = SubstituteFromCaches,
       bcMode = BuildNormal,
       bcCores = baselineCores,
+      bcExtraPlatforms = Set.fromList (extraPlatforms currentPlatform (plainMachine currentPlatform)),
       bcExecWrappers = Map.empty,
       bcUnpackLimits = defaultUnpackLimits,
       bcFetchRetry = defaultFetchRetryPolicy,
@@ -1077,7 +1084,7 @@ execWrapperConfig = foldl' step (Right Map.empty)
 -- | How this machine can spawn a derivation's builder.
 data BuilderSpawn
   = -- | The derivation targets this machine's platform, or one it executes
-    -- as well ('extraPlatforms'); spawn it directly.
+    -- as well ('bcExtraPlatforms'); spawn it directly.
     SpawnNative
   | -- | Spawn through this launcher, named for the derivation's system.
     SpawnThrough !FilePath
@@ -1098,12 +1105,12 @@ execWrapperFor = spawnFor currentPlatform
 
 -- | 'execWrapperFor' with the host named, so the rule can be checked for
 -- every host on whichever one runs the suite.  A derivation for the host's
--- own system, or for one the host executes through its compatibility layer
--- ('extraPlatforms'), spawns directly whatever launchers are configured:
+-- own system, or for one of the configuration's extra platforms
+-- ('bcExtraPlatforms'), spawns directly whatever launchers are configured:
 -- upstream runs its extra platforms natively and has no launcher notion.
 spawnFor :: Platform -> BuildConfig -> Derivation -> BuilderSpawn
 spawnFor host config drv
-  | platform == host || platform `elem` extraPlatforms host = SpawnNative
+  | platform == host || platform `Set.member` bcExtraPlatforms config = SpawnNative
   | otherwise = case Map.lookup system (bcExecWrappers config) of
       Just launcher -> SpawnThrough launcher
       Nothing -> SpawnUnsupported system

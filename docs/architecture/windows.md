@@ -150,8 +150,9 @@ builder is spawned through the process library, which calls
   `USERPROFILE` is the build directory.
 - A `cmd.exe /c` builder gets its command as one string, unquoted, since
   `cmd.exe` does not split arguments as other programs do.
-- An `i686-windows` derivation runs directly on x64 Windows, through
-  WoW64.
+- An `i686-windows` derivation runs directly, through WoW64, and on ARM64
+  Windows, which runs the x64 nova-nix under emulation, an
+  `aarch64-windows` one does too: both are in `extra-platforms`' default.
 
 Nothing else contains a build: a builder can read and write whatever the
 user can and reach the network. No rule decides yet which builds may

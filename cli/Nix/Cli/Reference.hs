@@ -890,7 +890,7 @@ flag name = case name of
   RelaxedSandboxFlag ->
     long "relaxed-sandbox" Nothing "Enable sandboxing, but allow builds to disable it" evaluating
   ExecWrapperFlag ->
-    long "exec-wrapper" (Just "S=PATH") "Run system `S`'s derivations through `PATH` (repeatable), e.g. `x86_64-windows=/usr/bin/wine`; refused where the store is reached through a daemon" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, ProfileAddCommand]))
+    long "exec-wrapper" (Just "S=PATH") "Run system `S`'s derivations through `PATH` (repeatable), unless `S` is nova-nix's own system or one `extra-platforms` names, e.g. `x86_64-windows=/usr/bin/wine`; refused where the store is reached through a daemon" (CommandFlag (EvalCommand :| [InstantiateCommand, BuildCommand, ProfileAddCommand]))
   CacheFlag ->
     long "cache" (Just "URL") "The cache to push to: a nova-cache server's `http://` or `https://` URL, or a directory's `file://` URL (required)" pushOnly
   AllFlag ->
@@ -1021,6 +1021,7 @@ configuration =
                Setting "keep-failed" "Keep the directory of a build that fails, and the rebuild of an output `--check` finds different as `PATH.check` (default `false`)" (Just KeepFailedFlag),
                Setting "always-allow-substitutes" "Substitute a derivation whose `allowSubstitutes` attribute is false" Nothing,
                Setting "cores" "The `NIX_BUILD_CORES` a builder is given, `0` giving the default count: the CPU limit of the process's cgroup on Linux, otherwise the hardware threads (default `0`)" Nothing,
+               Setting "extra-platforms" "Systems besides its own whose builders this machine runs, each as a derivation's `system` names it; a value replaces the default, which `extra-extra-platforms` adds to (default: on x86_64 Linux `i686-linux`, except under WSL1, and `x86_64-v1-linux` up to the x86-64 level libcpuid gives the processor; on Apple silicon with Rosetta installed `x86_64-darwin`; on Windows `i686-windows`, and `aarch64-windows` too on ARM64 Windows)" Nothing,
                Setting "max-call-depth" ("How many function calls may be active around a new one before evaluation refuses it (default " <> T.pack (show defaultMaxCallDepth) <> ")") Nothing,
                Setting "filetransfer-retry-attempts" ("How many times a download or upload is tried, a failure a retry could outlive being tried again; also named `download-attempts` (default " <> T.pack (show defaultDownloadAttempts) <> ")") Nothing,
                Setting "tarball-ttl" ("How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL or a flake's tarball input is reused before the server is asked whether it is current, `0` asking every time; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default " <> T.pack (show defaultTarballTtl) <> ")") Nothing,

@@ -28,7 +28,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Nix.Cli.Args as Cli
-import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Platform (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, extraPlatforms, fromATerm, inputAddressed, platformToText, textToPlatform, toATerm, toATermForHash)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Machine (..), Platform (..), X86_64Level (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, extraPlatforms, fromATerm, inputAddressed, plainMachine, platformToText, textToPlatform, toATerm, toATermForHash)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), decodeStructuredAttrs, encodeStructuredAttrs, renderAttrsShell, stringsAttr, withOutputPlaceholders)
 import Nix.Develop.Capture (CaptureFailure (..), OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptPath, noEnvironmentMessage)
 import Nix.Develop.Environment (AttrsFiles (..), BuildEnvironment (..), EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), ShellMode (..), Variable (..), buildEnvironmentJson, environmentScript, escapeShellArgAlways, ignoreVars, parseBuildEnvironment, renderRcfile)
@@ -157,15 +157,29 @@ testBatchG = do
           namedPlatforms
           (map (textToPlatform . platformToText) namedPlatforms),
       -- Upstream's default extra-platforms, and nothing more: the x86_64
-      -- hosts run their i686 counterpart, every other host runs only itself.
-      runTest "extraPlatforms is the i686 counterpart on x86_64 hosts only" $
+      -- hosts run their i686 counterpart, every other host runs only itself,
+      -- and a machine that runs the program under emulation runs its own
+      -- system too.
+      runTest "extraPlatforms is the i686 counterpart on x86_64 hosts, and the machine's own system where it emulates the program" $
         assertEqual
           "extra"
-          [[I686_Linux], [I686_Windows], [], [], [], [], []]
-          (map extraPlatforms [X86_64_Linux, X86_64_Windows, X86_64_Darwin, Aarch64_Darwin, Aarch64_Linux, I686_Linux, I686_Windows])
+          [[I686_Linux], [I686_Windows], [], [], [], [], [], []]
+          (map (\platform -> extraPlatforms platform (plainMachine platform)) [X86_64_Linux, X86_64_Windows, X86_64_Darwin, Aarch64_Darwin, Aarch64_Linux, I686_Linux, I686_Windows, Aarch64_Windows])
+          `andThen` assertEqual "emulated" [I686_Windows, Aarch64_Windows] (extraPlatforms X86_64_Windows (plainMachine Aarch64_Windows)),
+      -- What upstream reads of the machine: WSL1 runs no i686 program, an
+      -- x86_64 Linux processor adds each level it reaches, and Rosetta adds
+      -- x86_64-darwin on Apple silicon.  Each is read only for the system
+      -- upstream reads it on.
+      runTest "extraPlatforms leaves i686-linux out under WSL1, adds each x86-64 level on Linux, and x86_64-darwin under Rosetta" $
+        let machine = plainMachine X86_64_Linux
+            levels = map (\level -> OtherPlatform ("x86_64-v" <> T.pack (show level) <> "-linux")) [1 :: Int .. 3]
+         in assertEqual "WSL1" [] (extraPlatforms X86_64_Linux machine {machineWsl1 = True})
+              `andThen` assertEqual "levels" (I686_Linux : levels) (extraPlatforms X86_64_Linux machine {machineX86_64Level = X86_64V3})
+              `andThen` assertEqual "Rosetta" [X86_64_Darwin] (extraPlatforms Aarch64_Darwin (plainMachine Aarch64_Darwin) {machineRosetta = True})
+              `andThen` assertEqual "elsewhere" [] (extraPlatforms Aarch64_Linux (plainMachine Aarch64_Linux) {machineRosetta = True, machineX86_64Level = X86_64V3})
     ]
   where
-    namedPlatforms = [X86_64_Linux, X86_64_Darwin, Aarch64_Darwin, X86_64_Windows, Aarch64_Linux, I686_Linux, I686_Windows]
+    namedPlatforms = [X86_64_Linux, X86_64_Darwin, Aarch64_Darwin, X86_64_Windows, Aarch64_Linux, I686_Linux, I686_Windows, Aarch64_Windows]
 
 -- ---------------------------------------------------------------------------
 -- Tests: what a program can observe of the derivation wrapper

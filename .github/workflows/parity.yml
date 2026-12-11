@@ -8,7 +8,8 @@ name: Parity
 # build-time closure at once.  Beside the evaluator, it checks that
 # `nova-nix instantiate` prints the lines `nix-instantiate` prints, that
 # upstream substitutes from a binary cache that `nova-nix push` writes to a
-# directory, that a profile nova-nix keeps goes through the generations
+# directory, that it builds what upstream builds and refuses what upstream
+# refuses, that a profile nova-nix keeps goes through the generations
 # upstream's does, that `derivation show` prints the JSON upstream's does,
 # and, on the row of the Nix the package set holds itself to, that both
 # evaluators print the same derivation graph for the package set that
@@ -238,6 +239,14 @@ jobs:
         run: |
           set -euo pipefail
           bash "$RUNNER_TEMP/nova-pkgs/tests/parity.sh" "$(cabal list-bin exe:nova-nix)"
+
+      # Derivations built by both, or refused by both: the systems a machine
+      # builds for besides its own.  It reads nothing of the nixpkgs tree, so
+      # it runs whatever the evaluator cases found.
+      - name: Builds vs upstream Nix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/build-cases.sh
 
       # A file:// cache that nova-nix pushes, signed with a key made for the
       # run and then made read-only, which this row's upstream must

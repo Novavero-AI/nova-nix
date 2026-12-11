@@ -80,6 +80,9 @@ module Nix.Derivation
     -- * Platform
     Platform (..),
     currentPlatform,
+    Machine (..),
+    X86_64Level (..),
+    plainMachine,
     extraPlatforms,
     platformToText,
     textToPlatform,
@@ -121,6 +124,7 @@ data Platform
   | Aarch64_Linux
   | I686_Linux
   | I686_Windows
+  | Aarch64_Windows
   | OtherPlatform !Text
   deriving (Eq, Ord, Show)
 
@@ -136,22 +140,63 @@ currentPlatform = case (SI.arch, SI.os) of
   ("x86_64", "linux") -> X86_64_Linux
   ("i386", "linux") -> I686_Linux
   ("i386", "mingw32") -> I686_Windows
+  ("aarch64", "mingw32") -> Aarch64_Windows
   (arch, os) -> OtherPlatform (packPlatform arch os)
 
--- | The systems a host executes besides its own, as upstream's default
--- @extra-platforms@ lists them: an x86_64 Linux kernel runs i686 binaries,
--- so upstream adds @i686-linux@ on @x86_64-linux@ (outside WSL1, which
--- cannot), and 64-bit Windows runs i686 binaries through WoW64, the same
--- rule for the platform upstream has no entry for.  Upstream also adds
--- @x86_64-darwin@ on @aarch64-darwin@ when Rosetta is installed.  The WSL1
--- exception and the Rosetta check probe the running machine, not the
--- platform, and neither is modelled here: @x86_64-linux@ under WSL1 still
--- lists @i686-linux@, and a Rosetta build needs a launcher named on the
--- command line.
-extraPlatforms :: Platform -> [Platform]
-extraPlatforms X86_64_Linux = [I686_Linux]
-extraPlatforms X86_64_Windows = [I686_Windows]
-extraPlatforms _ = []
+-- | What upstream's default @extra-platforms@ reads of the machine a
+-- program runs on (@Settings::getDefaultExtraPlatforms@, globals.cc at
+-- 2.36.0).
+data Machine = Machine
+  { -- | The machine's own system: the program's, but on ARM64 Windows,
+    -- which runs the x86_64 program under emulation.
+    machineSystem :: !Platform,
+    -- | Whether it is Linux under WSL1, which runs no i686 program.
+    machineWsl1 :: !Bool,
+    -- | Its x86-64 microarchitecture level, as libcpuid finds it, which
+    -- upstream asks on x86_64 Linux.
+    machineX86_64Level :: !X86_64Level,
+    -- | Whether Rosetta 2 is installed, which runs x86_64 macOS programs on
+    -- Apple silicon.
+    machineRosetta :: !Bool
+  }
+  deriving (Eq, Show)
+
+-- | An x86-64 microarchitecture level a processor reaches, or none: the
+-- levels libcpuid's @feature_level@ gives, each running the programs of
+-- the ones before it.
+data X86_64Level
+  = NoX86_64Level
+  | X86_64V1
+  | X86_64V2
+  | X86_64V3
+  | X86_64V4
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | A machine that runs the program given natively and has nothing else
+-- upstream asks of it.
+plainMachine :: Platform -> Machine
+plainMachine system = Machine {machineSystem = system, machineWsl1 = False, machineX86_64Level = NoX86_64Level, machineRosetta = False}
+
+-- | The systems a machine executes besides the one this program is built
+-- for, as upstream's default @extra-platforms@ lists them
+-- (@Settings::getDefaultExtraPlatforms@, globals.cc at 2.34.9 and
+-- 2.36.0): on @x86_64-linux@, @i686-linux@ outside WSL1, and each x86-64
+-- level up to the one libcpuid's @feature_level@ gives the processor, as
+-- @x86_64-v2-linux@; on @aarch64-darwin@, @x86_64-darwin@ where Rosetta's
+-- runtime file is installed.  2.24.9 has the @i686-linux@ rule, but
+-- checks every feature of each level, and asks @arch@ whether it runs an
+-- x86_64 program.  64-bit Windows runs i686 programs through WoW64, so
+-- @x86_64-windows@ lists @i686-windows@, the same rule for the system
+-- upstream has no entry for, and a machine that runs this program under
+-- emulation runs its own programs too, as ARM64 Windows does.
+extraPlatforms :: Platform -> Machine -> [Platform]
+extraPlatforms built machine =
+  [I686_Linux | built == X86_64_Linux, not (machineWsl1 machine)]
+    -- A level's number is its place among the levels, none being 0.
+    ++ [OtherPlatform ("x86_64-v" <> T.pack (show (fromEnum level)) <> "-linux") | built == X86_64_Linux, level <- [X86_64V1 .. machineX86_64Level machine]]
+    ++ [X86_64_Darwin | built == Aarch64_Darwin, machineRosetta machine]
+    ++ [I686_Windows | built == X86_64_Windows]
+    ++ [machineSystem machine | machineSystem machine /= built]
 
 -- | Format an arch-os pair as a Nix platform string.
 packPlatform :: String -> String -> Text
@@ -176,6 +221,7 @@ platformToText X86_64_Windows = "x86_64-windows"
 platformToText Aarch64_Linux = "aarch64-linux"
 platformToText I686_Linux = "i686-linux"
 platformToText I686_Windows = "i686-windows"
+platformToText Aarch64_Windows = "aarch64-windows"
 platformToText (OtherPlatform t) = t
 
 -- | Parse a Nix platform string into a 'Platform'.
@@ -188,6 +234,7 @@ textToPlatform t = case t of
   "aarch64-linux" -> Aarch64_Linux
   "i686-linux" -> I686_Linux
   "i686-windows" -> I686_Windows
+  "aarch64-windows" -> Aarch64_Windows
   other -> OtherPlatform other
 
 -- | A single output of a derivation.

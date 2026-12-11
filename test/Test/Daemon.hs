@@ -56,7 +56,7 @@ import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..), settingsBuildConfig)
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
-import Nix.Config (NixConfig (..), defaultNixConfig)
+import Nix.Config (DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig)
 import qualified Nix.Daemon.Auth as Auth
 import qualified Nix.Daemon.Connection as Conn
 import qualified Nix.Daemon.Listen as Listen
@@ -2330,6 +2330,24 @@ testDaemonBuilds = do
            in assertEqual "unset" 5 (buildCores Nothing)
                 `andThen` assertEqual "zero" 5 (buildCores (Just 0))
                 `andThen` assertEqual "set" 3 (buildCores (Just 3)),
+        runTest "settings give a build the extra platforms they name, beside the machine's unless extra-platforms replaces them" $
+          let platforms value = bcExtraPlatforms (settingsBuildConfig testDefaults {mdExtraPlatforms = Set.singleton I686_Linux} OpeningsPerRun defaultNixConfig {ncExtraPlatforms = value} defaultStoreDir)
+           in assertEqual "unset" (Set.singleton I686_Linux) (platforms (StringSetValue KeepsDefault Set.empty))
+                `andThen` assertEqual "added" (Set.fromList [I686_Linux, Aarch64_Linux]) (platforms (StringSetValue KeepsDefault (Set.singleton "aarch64-linux")))
+                `andThen` assertEqual "replaced" (Set.singleton (OtherPlatform "riscv64-linux")) (platforms (StringSetValue ReplacesDefault (Set.singleton "riscv64-linux")))
+                `andThen` assertEqual "not UTF-8" Set.empty (platforms (StringSetValue ReplacesDefault (Set.singleton "\xff"))),
+        runTest "a trusted client's extra-platforms replaces the machine's, its extra-extra-platforms adds to them, and an untrusted client's is refused with upstream's warning" $
+          let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig Nothing
+              client overrides = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.fromList overrides)
+              platformsFor trust overrides =
+                let (applied, warned) = Ops.applyClientSettings trust (client overrides) current
+                 in (bcExtraPlatforms (settingsBuildConfig testDefaults {mdExtraPlatforms = Set.singleton I686_Linux} OpeningsPerRun (Ops.connConfig applied) defaultStoreDir), warned)
+           in assertEqual "replaced" (Set.singleton Aarch64_Linux, []) (platformsFor Proto.Trusted [("extra-platforms", "aarch64-linux")])
+                `andThen` assertEqual "added" (Set.fromList [I686_Linux, Aarch64_Linux], []) (platformsFor Proto.Trusted [("extra-extra-platforms", "aarch64-linux")])
+                `andThen` assertEqual
+                  "untrusted"
+                  (Set.singleton I686_Linux, ["warning: ignoring the client-specified setting 'extra-platforms', because it is a restricted setting and you are not a trusted user\n"])
+                  (platformsFor Proto.NotTrusted [("extra-platforms", "aarch64-linux")]),
         runTestM "for any machine count, 0 and nothing give it and a positive count is the build's" $
           codecProperty $ \machine (QC.Positive count) ->
             let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = machine} OpeningsPerRun defaultNixConfig {ncCores = cores} defaultStoreDir)
@@ -2734,12 +2752,13 @@ holdInFileCache cache path = case signedTestNarInfo path [] (T.pack narFile) (se
     narFile = "nar/" <> T.unpack (spName path) <> ".nar"
 
 -- | Machine defaults a served store's builds fall back on, the same on
--- every machine: one core, no sandbox helper or bundled shell, not root,
--- so no build users, and no certificate bundle.
+-- every machine: one core, no extra platforms, no sandbox helper or
+-- bundled shell, not root, so no build users, and no certificate bundle.
 testDefaults :: MachineDefaults
 testDefaults =
   MachineDefaults
     { mdCores = 1,
+      mdExtraPlatforms = Set.empty,
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
       mdPrivilege = RunsUnprivileged,

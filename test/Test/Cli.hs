@@ -910,14 +910,24 @@ testExecWrapperCLI = do
           <> T.unpack system
           <> "\"; builder = \"-c\"; args = [\"printf wrapped > \\\"$out\\\"\"]; }"
       target = ["--expr", source]
-      isolatedEnv =
-        ("NIX_CONFIG", noCachesConfig)
+      isolatedEnv settings =
+        ("NIX_CONFIG", noCachesConfig <> settings)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
-      runCLI args =
+      runCLI = runCLIWith ""
+      runCLIWith settings args =
         Proc.readCreateProcessWithExitCode
-          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just isolatedEnv})
+          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just (isolatedEnv settings)})
           ""
+      -- The derivation again, with the shell as its builder.
+      nativeTarget =
+        [ "--expr",
+          "derivation { name = \"cli-extra-platform\"; system = \""
+            <> T.unpack system
+            <> "\"; builder = \""
+            <> T.unpack (T.replace "\\" "/" shell)
+            <> "\"; args = [\"-c\" \"printf native > \\\"$out\\\"\"]; }"
+        ]
       buildCases =
         [ ("before build", wrapper ++ ["build"] ++ target),
           ("before target", ["build"] ++ wrapper ++ target),
@@ -953,7 +963,15 @@ testExecWrapperCLI = do
                     else Fail ("expected failure containing " <> expected <> ", got " <> T.pack (show (code, err)))
             )
             errorCases
-        pure (builds ++ errors)
+        native <- runTestM "CLI extra-platforms makes a system this machine's, and without it the system is refused" $ do
+          (refusedCode, _, refusedErr) <- runCLI (["build"] ++ nativeTarget ++ ["--store", root </> "native", "--no-out-link"])
+          (code, out, err) <- runCLIWith ("extra-platforms = " <> T.unpack system <> "\n") (["build"] ++ nativeTarget ++ ["--store", root </> "native", "--no-out-link"])
+          case (code, reverse (filter (not . null) (lines out))) of
+            (ExitSuccess, path : _)
+              | refusedCode /= ExitSuccess && ("no way to run a " <> system <> " builder") `T.isInfixOf` T.pack refusedErr -> assertEqual "native output" "native" <$> BS.readFile path
+              | otherwise -> pure (Fail ("expected a refusal with no setting, got " <> T.pack (show (refusedCode, refusedErr))))
+            _ -> pure (Fail ("CLI failed: " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err))
+        pure (builds ++ errors ++ [native])
     )
 
 -- | A failure no command handles prints as upstream's handleExceptions
@@ -4389,6 +4407,7 @@ testNixConfig = do
                   ("sandbox", "true"),
                   ("sandbox-paths", "/b /a"),
                   ("allowed-impure-host-deps", "/lib"),
+                  ("extra-platforms", "c-d a-b"),
                   ("ssl-cert-file", "/ca.pem"),
                   ("build-users-group", "nixbld"),
                   ("download-attempts", "4"),
@@ -4420,6 +4439,7 @@ testNixConfig = do
                         ("sandbox", "true"),
                         ("sandbox-paths", "/a /b"),
                         ("allowed-impure-host-deps", "/lib"),
+                        ("extra-platforms", "a-b c-d"),
                         ("ssl-cert-file", "/ca.pem"),
                         ("build-users-group", "nixbld"),
                         ("filetransfer-retry-attempts", "4")
@@ -4431,7 +4451,7 @@ testNixConfig = do
         let config = Config.defaultNixConfig {ncSubstituters = ["https://a"], ncKeepFailed = True}
             assigned = assignedNames
          in assertEqual "none assigned" Map.empty (Config.storeSettingOverrides (assigned []) config)
-              `andThen` assertEqual "no value" Map.empty (Config.storeSettingOverrides (assigned ["sandbox", "require-drop-supplementary-groups", "ssl-cert-file", "build-users-group", "sandbox-paths", "allowed-impure-host-deps"]) config)
+              `andThen` assertEqual "no value" Map.empty (Config.storeSettingOverrides (assigned ["sandbox", "require-drop-supplementary-groups", "ssl-cert-file", "build-users-group", "sandbox-paths", "allowed-impure-host-deps", "extra-platforms"]) config)
               `andThen` assertEqual "unknown" Map.empty (Config.storeSettingOverrides (assigned ["no-such-setting"]) config),
       -- The defaults are the host's, which on Linux and macOS are what
       -- upstream's client holds: its substituters default rendered with

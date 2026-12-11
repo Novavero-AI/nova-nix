@@ -2,9 +2,9 @@
 -- substituters and trusted keys name, what a failed substitute leads to,
 -- whether a derivation's @allowSubstitutes@ is heeded, how many times a
 -- download is tried, the cores a builder is told of, how builds are
--- sandboxed, whom they run as, what a failed build keeps and how many
--- lines of its log its report shows, each with upstream's default where no
--- setting gives it.
+-- sandboxed, whom they run as, the systems they run for, what a failed
+-- build keeps and how many lines of its log its report shows, each with
+-- upstream's default where no setting gives it.
 --
 -- The defaults that take the machine to find ('machineDefaults') are
 -- found once, and what settings give is then pure
@@ -29,10 +29,11 @@ import Control.Monad.Except (ExceptT (..), runExceptT)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrd)
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text.Encoding as TE
 import Data.Word (Word32)
 import Nix.Builder (BuildConfig (..), defaultBuildConfig)
 import Nix.Builder.BuildDir (FailedBuilds (..))
@@ -40,7 +41,8 @@ import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), 
 import qualified Nix.Builder.Cores as Cores
 import Nix.Builder.Sandbox (DropGroups (..), SandboxConfig (..), SandboxFallback (..), SandboxMode (..), ViolationLog (..), darwinImpureHostPrefixes, darwinSandboxPaths, parseSandboxPaths)
 import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes)
-import Nix.Config (DefaultUse (..), NixConfig (..), PathSetValue (..))
+import Nix.Config (DefaultUse (..), NixConfig (..), StringSetValue (..))
+import Nix.Derivation (Platform, currentPlatform, extraPlatforms, platformToText, textToPlatform)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Realise (Fallback (..), SubstitutesSetting (..))
@@ -64,6 +66,8 @@ data MachineDefaults = MachineDefaults
     -- well: the limit of the process's cgroup, which upstream reads on
     -- Linux alone, else the hardware thread count.
     mdCores :: !Word32,
+    -- | Upstream's default for @extra-platforms@ ('extraPlatforms').
+    mdExtraPlatforms :: !(Set Platform),
     -- | The sandbox helper: beside the executable, as a release archive
     -- and a @cabal install@ put it, or in Cabal's install directory.
     mdSandboxHelper :: !(Maybe FilePath),
@@ -97,6 +101,7 @@ machineDefaults readKernelFile = runExceptT $ do
     binDir <- getBinDir
     MachineDefaults
       <$> (Cores.defaultCores <$> cgroupLimit <*> Cores.hardwareConcurrency)
+      <*> (Set.fromList . extraPlatforms currentPlatform <$> Cores.readMachine)
       <*> (listToMaybe <$> filterM doesFileExist [exeDir </> sandboxHelperName, binDir </> sandboxHelperName])
       <*> bundledSandboxShell exeDir
       <*> processPrivilege
@@ -126,6 +131,7 @@ settingsBuildConfig defaults scope config storeDir =
       bcSubstitutes = settingsSubstitutes config,
       bcFetchRetry = settingsFetchRetry config,
       bcCores = settingsCores defaults config,
+      bcExtraPlatforms = settingsExtraPlatforms defaults config,
       bcSandbox = sandboxConfig defaults config,
       bcBuildUsers = maybe NoBuildUsers (\pool -> buildUsersFor privilege pool (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config))) (mdUserPool defaults),
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
@@ -135,6 +141,23 @@ settingsBuildConfig defaults scope config storeDir =
     }
   where
     privilege = mdPrivilege defaults
+
+-- | The systems besides its own whose builders the machine runs: the
+-- machine's, which @extra-extra-platforms@ adds to and @extra-platforms@
+-- replaces.  A system that is not UTF-8 is no derivation's.
+settingsExtraPlatforms :: MachineDefaults -> NixConfig -> Set Platform
+settingsExtraPlatforms defaults config =
+  Set.fromList (mapMaybe platform (Set.toAscList (withDefault machines (ncExtraPlatforms config))))
+  where
+    machines = Set.map (TE.encodeUtf8 . platformToText) (mdExtraPlatforms defaults)
+    platform = either (const Nothing) (Just . textToPlatform) . TE.decodeUtf8'
+
+-- | The strings of a set setting, its default among them unless a plain
+-- assignment replaced it.
+withDefault :: Set BS.ByteString -> StringSetValue -> Set BS.ByteString
+withDefault fallback setting = case ssvDefault setting of
+  KeepsDefault -> Set.union fallback (ssvStrings setting)
+  ReplacesDefault -> ssvStrings setting
 
 -- | The cores a builder is told of: the configured @cores@, or the
 -- machine's default where it is 0 or nothing sets it, as upstream's
@@ -227,10 +250,6 @@ sandboxConfig defaults config =
       scCaFile = ncSslCertFile config <|> mdCaFile defaults,
       scHelper = mdSandboxHelper defaults
     }
-  where
-    withDefault fallback setting = case psvDefault setting of
-      KeepsDefault -> Set.union fallback (psvPaths setting)
-      ReplacesDefault -> psvPaths setting
 
 -- | Upstream's default for @sandbox@ on this platform.
 platformSandboxMode :: SandboxMode

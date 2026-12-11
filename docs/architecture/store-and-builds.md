@@ -237,9 +237,11 @@ spawned with:
 
 The builder's standard output and standard error are one pipe, copied to
 nova-nix's standard error a line at a time ([`src/Nix/Builder/Log.hs`]). A
-derivation for a system this machine cannot run is refused unless
-`--exec-wrapper` names a launcher for it; an `i686` derivation runs
-directly on `x86_64` Linux and Windows. A build in a store away from its
+derivation runs directly when its system is nova-nix's own or one
+`extra-platforms` names, whose default is upstream's, with `i686-windows`
+on Windows and `aarch64-windows` too on ARM64 Windows; for any other
+system it is refused unless `--exec-wrapper` names a launcher for it. A
+build in a store away from its
 platform's directory writes that directory into its output, so its bytes
 depend on where the store is. Upstream builds in such a store only inside
 its Linux sandbox, which shows the store at its logical directory, and

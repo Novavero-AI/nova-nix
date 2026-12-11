@@ -1473,12 +1473,14 @@ jobs:
   # runs one of its scripts, which says what it checks: tests/stage0-windows.sh
   # on x64 and ARM64 Windows, tests/hello-windows.sh on x64.  The scripts'
   # arguments and environment are theirs, so a change to either is made in
-  # the package set first and then in the lock.
+  # the package set first and then in the lock.  The ARM64 leg also builds a
+  # derivation of its own system, which this repo checks.
   #
   # Both take the one x64 nova-nix that Stage0 (nova-nix) builds, the build a
   # release ships for Windows, since the ARM64 image has no GHC.  ARM64
   # Windows runs it through its x64 emulator, and its system is still the
-  # x86_64-windows compiled into it.  No store cache: a warm store would let
+  # x86_64-windows compiled into it, beside which it builds for
+  # aarch64-windows.  No store cache: a warm store would let
   # the builder skip the work these jobs exist to exercise.
   # ---------------------------------------------------------------------------
 
@@ -1591,6 +1593,29 @@ jobs:
       - name: Run the package set's Stage0 check
         shell: bash
         run: bash "$RUNNER_TEMP/nova-pkgs/tests/stage0-windows.sh" "$RUNNER_TEMP/bin/nova-nix.exe"
+
+      # The x64 nova-nix builds for the system of the machine that emulates it
+      # too, with no --exec-wrapper: cmd.exe is this machine's own ARM64 one.
+      # No substituter is named, so the output is built and not looked for.
+      - name: An aarch64-windows derivation builds
+        if: ${{ matrix.os == 'windows-11-arm' }}
+        shell: bash
+        env:
+          NIX_CONFIG: substituters =
+        run: |
+          set -euo pipefail
+          cat > native.nix <<'EOF'
+          derivation {
+            name = "native";
+            system = "aarch64-windows";
+            builder = "cmd.exe";
+            args = [ "/c" "echo built>%out%" ];
+          }
+          EOF
+          out=$("$RUNNER_TEMP/bin/nova-nix.exe" build native.nix --no-out-link | tail -n1 | tr -d '\r')
+          echo "built: $out"
+          got=$(tr -d '\r' < "$out")
+          [ "$got" = built ] || { echo "$out holds $got" >&2; exit 1; }
 
   e2e-windows:
     name: E2E (Windows)
