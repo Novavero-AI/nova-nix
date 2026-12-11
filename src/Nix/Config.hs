@@ -14,7 +14,8 @@
 -- (@allow-import-from-derivation@, @trace-import-from-derivation@), how
 -- builds are sandboxed (@sandbox@ and the settings beside it, macOS's
 -- @allowed-impure-host-deps@ and @darwin-log-sandbox-violations@ among
--- them), whom builds run as when nova-nix runs as root
+-- them), which systems' builders the machine runs (@extra-platforms@),
+-- whom builds run as when nova-nix runs as root
 -- (@build-users-group@), what a build that fails leaves (@keep-failed@),
 -- where the link to the default profile is
 -- (@use-xdg-base-directories@), the prompt of a @develop@ shell
@@ -132,7 +133,7 @@ module Nix.Config
     NixConfig (..),
     defaultNixConfig,
     defaultNixConfigFor,
-    PathSetValue (..),
+    StringSetValue (..),
     DefaultUse (..),
 
     -- * Where the files are
@@ -263,7 +264,7 @@ data NixConfig = NixConfig
     -- | Upstream @sandbox-fallback@.
     ncSandboxFallback :: !Bool,
     -- | Upstream @sandbox-paths@, as bytes.
-    ncSandboxPaths :: !PathSetValue,
+    ncSandboxPaths :: !StringSetValue,
     -- | Upstream @sandbox-build-dir@.
     ncSandboxBuildDir :: !ByteString,
     -- | Upstream @sandbox-dev-shm-size@.
@@ -301,9 +302,13 @@ data NixConfig = NixConfig
     ncFlakeRegistry :: !ByteString,
     -- | Upstream's @allowed-impure-host-deps@, as bytes.  Its default is
     -- macOS's alone, the caller's to apply.
-    ncAllowedImpureHostDeps :: !PathSetValue,
+    ncAllowedImpureHostDeps :: !StringSetValue,
     -- | Upstream's @darwin-log-sandbox-violations@.
     ncDarwinLogSandboxViolations :: !Bool,
+    -- | Upstream's @extra-platforms@: the systems besides its own whose
+    -- builders the machine runs, as bytes.  Its default is the machine's
+    -- ('Nix.Derivation.extraPlatforms'), the caller's to apply.
+    ncExtraPlatforms :: !StringSetValue,
     -- | Upstream's @keep-failed@: a build that fails keeps its directory,
     -- and a check its rebuild of an output that differs.
     ncKeepFailed :: !Bool,
@@ -335,18 +340,19 @@ data NixConfig = NixConfig
   }
   deriving (Eq, Show)
 
--- | A set of paths whose default is the caller's: upstream's
+-- | A set of strings whose default is the caller's: upstream's
 -- @sandbox-paths@ defaults to the sandbox shell a binary was built with,
 -- which is where it was installed, and on macOS to system paths, as its
--- @allowed-impure-host-deps@ does.  An @extra-@ assignment adds to the
--- default, and a plain one replaces it.
-data PathSetValue = PathSetValue
-  { psvDefault :: !DefaultUse,
-    psvPaths :: !(Set ByteString)
+-- @allowed-impure-host-deps@ does, and its @extra-platforms@ to the
+-- systems the machine runs.  An @extra-@ assignment adds to the default,
+-- and a plain one replaces it.
+data StringSetValue = StringSetValue
+  { ssvDefault :: !DefaultUse,
+    ssvStrings :: !(Set ByteString)
   }
   deriving (Eq, Show)
 
--- | Whether a t'PathSetValue' keeps its default beside its own paths.
+-- | Whether a t'StringSetValue' keeps its default beside its own strings.
 data DefaultUse = KeepsDefault | ReplacesDefault
   deriving (Eq, Show)
 
@@ -396,7 +402,7 @@ defaultNixConfigFor host =
       ncTraceImportFromDerivation = False,
       ncSandbox = Nothing,
       ncSandboxFallback = True,
-      ncSandboxPaths = PathSetValue KeepsDefault Set.empty,
+      ncSandboxPaths = StringSetValue KeepsDefault Set.empty,
       ncSandboxBuildDir = "/build",
       ncSandboxDevShmSize = "50%",
       ncRequireDropSupplementaryGroups = Nothing,
@@ -408,8 +414,9 @@ defaultNixConfigFor host =
       ncBashPromptPrefix = "",
       ncBashPromptSuffix = "",
       ncFlakeRegistry = defaultFlakeRegistry,
-      ncAllowedImpureHostDeps = PathSetValue KeepsDefault Set.empty,
+      ncAllowedImpureHostDeps = StringSetValue KeepsDefault Set.empty,
       ncDarwinLogSandboxViolations = False,
+      ncExtraPlatforms = StringSetValue KeepsDefault Set.empty,
       ncKeepFailed = False,
       ncExperimentalFeatures = noFeatures,
       ncTrustedUsers = defaultTrustedUsers host,
@@ -884,7 +891,7 @@ unitBase = 1024
 -- @build-use-chroot@ and @build-use-sandbox@ -> @sandbox@,
 -- @build-chroot-dirs@ and @build-sandbox-paths@ -> @sandbox-paths@,
 -- @download-attempts@ -> @filetransfer-retry-attempts@) and the
--- @extra-@ prefix (append rather than replace, list and path-set settings
+-- @extra-@ prefix (append rather than replace, list and set settings
 -- only).  A name
 -- outside the known set is ignored, not an error: upstream warns and
 -- continues, and refusing every unknown key would reject a config that
@@ -912,8 +919,8 @@ applyAssignment config (ConfigAssignment name value) =
     Just (ModeSetting, _) ->
       (\mode -> config {ncSandbox = Just mode}) <$> parseSandboxMode value
     Just (BytesSetting field, _) -> Right (setBytes field value config)
-    Just (PathSetSetting field, mode) ->
-      Right (setPathSet field (combinePaths mode (getPathSet field config) (Set.fromList (configTokens value))) config)
+    Just (StringSetSetting field, mode) ->
+      Right (setStringSet field (combineStrings mode (getStringSet field config) (Set.fromList (configTokens value))) config)
     Just (FeaturesSetting, mode) ->
       Right (config {ncExperimentalFeatures = combineFeatures mode (ncExperimentalFeatures config) (parseFeatures value)})
   where
@@ -923,8 +930,8 @@ applyAssignment config (ConfigAssignment name value) =
     -- set, the default included, and @extra-@ adds to it
     -- (its @parse@ and @appendOrSet@ in config.cc at 2.24.9,
     -- configuration.cc at 2.36.0).
-    combinePaths ReplaceMode _ new = PathSetValue ReplacesDefault new
-    combinePaths AppendMode old new = old {psvPaths = Set.union (psvPaths old) new}
+    combineStrings ReplaceMode _ new = StringSetValue ReplacesDefault new
+    combineStrings AppendMode old new = old {ssvStrings = Set.union (ssvStrings old) new}
     -- Upstream's set of features: a plain assignment replaces it and
     -- @extra-@ adds to it (@appendOrSet@ in configuration.cc at 2.36.0).
     combineFeatures ReplaceMode = replaceFeatures
@@ -942,21 +949,21 @@ listItems field value = maybe (Left refusal) Right (traverse decoded (configToke
     refusal = "setting '" <> shownBytes (listFieldKey field) <> "' has invalid value '" <> shownBytes value <> "': not valid UTF-8"
 
 -- | Which setting a name targets, once the @extra-@ prefix and the aliases
--- are resolved, and whether it replaces or appends.  @extra-@ composes
--- with a list or a path set only: upstream looks the base name up and appends
--- when the setting is appendable, and a Boolean or a scalar is not.
+-- are resolved, and whether it replaces or appends.  A name that is a
+-- setting's own is that setting, @extra-platforms@ among them, as upstream
+-- takes the prefix off only a name it does not know (@Config::set@).
+-- @extra-@ composes with a list or a set only: upstream looks the base
+-- name up and appends when the setting is appendable, and a Boolean or a
+-- scalar is not.
 resolveName :: ByteString -> Maybe (Setting, ApplyMode)
-resolveName name =
-  case BS.stripPrefix extraPrefix name of
-    Just base -> case baseSetting base of
-      Just setting@(ListSetting _) -> Just (setting, AppendMode)
-      Just setting@(WordsSetting _) -> Just (setting, AppendMode)
-      Just setting@(PathSetSetting _) -> Just (setting, AppendMode)
-      Just FeaturesSetting -> Just (FeaturesSetting, AppendMode)
-      _ -> Nothing
-    Nothing -> case baseSetting name of
-      Just setting -> Just (setting, ReplaceMode)
-      Nothing -> Nothing
+resolveName name = case baseSetting name of
+  Just setting -> Just (setting, ReplaceMode)
+  Nothing -> case baseSetting =<< BS.stripPrefix extraPrefix name of
+    Just setting@(ListSetting _) -> Just (setting, AppendMode)
+    Just setting@(WordsSetting _) -> Just (setting, AppendMode)
+    Just setting@(StringSetSetting _) -> Just (setting, AppendMode)
+    Just FeaturesSetting -> Just (FeaturesSetting, AppendMode)
+    _ -> Nothing
   where
     baseSetting n
       | n == substitutersKey || n == substitutersAlias = Just (ListSetting SubstitutersField)
@@ -983,8 +990,9 @@ resolveName name =
       | n == logLinesKey = Just (SizeSetting LogLinesField)
       | n == sandboxKey || n `elem` sandboxAliases = Just ModeSetting
       | n == sandboxFallbackKey = Just (BoolSetting SandboxFallbackField)
-      | n == sandboxPathsKey || n `elem` sandboxPathsAliases = Just (PathSetSetting SandboxPathsField)
-      | n == allowedImpureHostDepsKey = Just (PathSetSetting AllowedImpureHostDepsField)
+      | n == sandboxPathsKey || n `elem` sandboxPathsAliases = Just (StringSetSetting SandboxPathsField)
+      | n == allowedImpureHostDepsKey = Just (StringSetSetting AllowedImpureHostDepsField)
+      | n == extraPlatformsKey = Just (StringSetSetting ExtraPlatformsField)
       | n == darwinLogSandboxViolationsKey = Just (BoolSetting DarwinLogSandboxViolationsField)
       | n == keepFailedKey = Just (BoolSetting KeepFailedField)
       | n == sandboxBuildDirKey = Just (BytesSetting SandboxBuildDirField)
@@ -1004,7 +1012,7 @@ resolveName name =
 -- | A setting this layer resolves, by the shape of its value: a list of
 -- text, a list of tokens kept as bytes, a Boolean, an unsigned integer
 -- of 32 bits or a size of 64,
--- @sandbox@'s mode, a string kept as bytes, a set of paths, or
+-- @sandbox@'s mode, a string kept as bytes, a set of strings, or
 -- @experimental-features@' set of features.
 data Setting
   = ListSetting !ListField
@@ -1014,12 +1022,12 @@ data Setting
   | SizeSetting !SizeField
   | ModeSetting
   | BytesSetting !BytesField
-  | PathSetSetting !PathSetField
+  | StringSetSetting !StringSetField
   | FeaturesSetting
   deriving (Eq, Show)
 
--- | The settings whose value is a set of paths, kept as bytes.
-data PathSetField = SandboxPathsField | AllowedImpureHostDepsField
+-- | The settings whose value is a set of strings, kept as bytes.
+data StringSetField = SandboxPathsField | AllowedImpureHostDepsField | ExtraPlatformsField
   deriving (Eq, Show)
 
 -- | The list settings.
@@ -1120,9 +1128,10 @@ bytesFieldKey BashPromptPrefixField = bashPromptPrefixKey
 bytesFieldKey BashPromptSuffixField = bashPromptSuffixKey
 bytesFieldKey FlakeRegistryField = flakeRegistryKey
 
-pathSetFieldKey :: PathSetField -> ByteString
-pathSetFieldKey SandboxPathsField = sandboxPathsKey
-pathSetFieldKey AllowedImpureHostDepsField = allowedImpureHostDepsKey
+stringSetFieldKey :: StringSetField -> ByteString
+stringSetFieldKey SandboxPathsField = sandboxPathsKey
+stringSetFieldKey AllowedImpureHostDepsField = allowedImpureHostDepsKey
+stringSetFieldKey ExtraPlatformsField = extraPlatformsKey
 
 listFieldKey :: ListField -> ByteString
 listFieldKey SubstitutersField = substitutersKey
@@ -1210,13 +1219,15 @@ setBool DarwinLogSandboxViolationsField v config = config {ncDarwinLogSandboxVio
 setBool KeepFailedField v config = config {ncKeepFailed = v}
 setBool RequireSigsField v config = config {ncRequireSigs = v}
 
-getPathSet :: PathSetField -> NixConfig -> PathSetValue
-getPathSet SandboxPathsField = ncSandboxPaths
-getPathSet AllowedImpureHostDepsField = ncAllowedImpureHostDeps
+getStringSet :: StringSetField -> NixConfig -> StringSetValue
+getStringSet SandboxPathsField = ncSandboxPaths
+getStringSet AllowedImpureHostDepsField = ncAllowedImpureHostDeps
+getStringSet ExtraPlatformsField = ncExtraPlatforms
 
-setPathSet :: PathSetField -> PathSetValue -> NixConfig -> NixConfig
-setPathSet SandboxPathsField v config = config {ncSandboxPaths = v}
-setPathSet AllowedImpureHostDepsField v config = config {ncAllowedImpureHostDeps = v}
+setStringSet :: StringSetField -> StringSetValue -> NixConfig -> NixConfig
+setStringSet SandboxPathsField v config = config {ncSandboxPaths = v}
+setStringSet AllowedImpureHostDepsField v config = config {ncAllowedImpureHostDeps = v}
+setStringSet ExtraPlatformsField v config = config {ncExtraPlatforms = v}
 
 -- | What a string setting holds, none for one no source has set whose
 -- default only IO can find.
@@ -1339,11 +1350,11 @@ assignedSettings assignments =
 -- trusts passes the daemon's filter, which takes the plain @substituters@
 -- name from such a client and refuses its @extra-@ spelling.
 --
--- A set of paths that keeps its default beside its own paths is sent as an
--- @extra-@ assignment of those paths alone, and not at all when it holds
+-- A set that keeps its default beside its own strings is sent as an
+-- @extra-@ assignment of those strings alone, and not at all when it holds
 -- none: its default (the sandbox shell the binary was built with, the
--- system paths of macOS) is not held here, so the default is the daemon's
--- to apply.
+-- system paths of macOS, the systems the machine runs) is not held here,
+-- so the default is the daemon's to apply.
 storeSettingOverrides :: AssignedSettings -> NixConfig -> Map ByteString ByteString
 storeSettingOverrides (AssignedSettings assigned) config =
   Map.fromList (mapMaybe override (Set.toAscList assigned))
@@ -1367,20 +1378,20 @@ overrideOf config setting = case setting of
   SizeSetting field -> named (Just (spellNumber (getSize field config)))
   ModeSetting -> named (renderSandboxMode <$> ncSandbox config)
   BytesSetting field -> named (getBytes field config)
-  PathSetSetting field -> pathSetOverride key (getPathSet field config)
+  StringSetSetting field -> stringSetOverride key (getStringSet field config)
   FeaturesSetting -> Nothing
   where
     key = settingKey setting
     named = fmap (key,)
 
--- | A set of paths as an override: replacing the default, under the
+-- | A set as an override: replacing the default, under the
 -- setting's own name, and adding to it, under its @extra-@ name.
-pathSetOverride :: ByteString -> PathSetValue -> Maybe (ByteString, ByteString)
-pathSetOverride key (PathSetValue use paths) = case use of
-  ReplacesDefault -> Just (key, joinTokens (Set.toAscList paths))
+stringSetOverride :: ByteString -> StringSetValue -> Maybe (ByteString, ByteString)
+stringSetOverride key (StringSetValue use strings) = case use of
+  ReplacesDefault -> Just (key, joinTokens (Set.toAscList strings))
   KeepsDefault
-    | Set.null paths -> Nothing
-    | otherwise -> Just (extraPrefix <> key, joinTokens (Set.toAscList paths))
+    | Set.null strings -> Nothing
+    | otherwise -> Just (extraPrefix <> key, joinTokens (Set.toAscList strings))
 
 -- | The tokens of a value as upstream's @Strings@ and @StringSet@ settings
 -- write them.
@@ -1456,7 +1467,7 @@ carriage setting = case setting of
   SizeSetting field -> sizeCarriage field
   ModeSetting -> everySystem
   BytesSetting field -> bytesCarriage field
-  PathSetSetting field -> pathSetCarriage field
+  StringSetSetting field -> stringSetCarriage field
   FeaturesSetting -> ClientsOwn
 
 -- | A setting of the store library or the file transfer, declared on every
@@ -1517,9 +1528,10 @@ bytesCarriage BashPromptPrefixField = ClientsOwn
 bytesCarriage BashPromptSuffixField = ClientsOwn
 bytesCarriage FlakeRegistryField = ClientsOwn
 
-pathSetCarriage :: PathSetField -> Carriage
-pathSetCarriage SandboxPathsField = everySystem
-pathSetCarriage AllowedImpureHostDepsField = everySystem
+stringSetCarriage :: StringSetField -> Carriage
+stringSetCarriage SandboxPathsField = everySystem
+stringSetCarriage AllowedImpureHostDepsField = everySystem
+stringSetCarriage ExtraPlatformsField = everySystem
 
 -- | The name a setting is known by, which an alias and an @extra-@
 -- spelling both resolve to.
@@ -1532,7 +1544,7 @@ settingKey setting = case setting of
   SizeSetting field -> sizeFieldKey field
   ModeSetting -> sandboxKey
   BytesSetting field -> bytesFieldKey field
-  PathSetSetting field -> pathSetFieldKey field
+  StringSetSetting field -> stringSetFieldKey field
   FeaturesSetting -> experimentalFeaturesKey
 
 -- ---------------------------------------------------------------------------
@@ -1651,6 +1663,9 @@ defaultFlakeRegistry = "https://channels.nixos.org/flake-registry.json"
 allowedImpureHostDepsKey, darwinLogSandboxViolationsKey :: ByteString
 allowedImpureHostDepsKey = "allowed-impure-host-deps"
 darwinLogSandboxViolationsKey = "darwin-log-sandbox-violations"
+
+extraPlatformsKey :: ByteString
+extraPlatformsKey = "extra-platforms"
 
 experimentalFeaturesKey :: ByteString
 experimentalFeaturesKey = "experimental-features"

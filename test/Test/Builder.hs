@@ -85,7 +85,7 @@ import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException (..), Exception, IOException, SomeException, bracket, bracket_, catches, finally, fromException, throwIO, toException, try)
 import Control.Monad (guard, replicateM, replicateM_, unless, void, when, (>=>))
 import Control.Monad.Except (runExceptT)
-import Data.Bits (shiftR, (.&.))
+import Data.Bits (bit, complement, shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
@@ -134,7 +134,7 @@ import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
-import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, platformToText)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), X86_64Level (..), currentPlatform, platformToText)
 import Nix.Eval (NixValue (..))
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath, sha256Digest)
@@ -652,9 +652,9 @@ testSandboxPure = do
         assertEqual "refusal" (Left "option 'sandbox' has invalid value 'yes'") (ncSandbox <$> Config.resolveConfig [Config.ConfigAssignment "build-use-chroot" "yes"]),
       runTest "sandbox-paths replaces its default where an extra- assignment adds to it, keeping each path's bytes" $
         let resolved assignments = ncSandboxPaths <$> Config.resolveConfig assignments
-         in assertEqual "plain, through an alias" (Right (Config.PathSetValue Config.ReplacesDefault (Set.fromList ["/a", "/b=\xff"]))) (resolved [Config.ConfigAssignment "build-chroot-dirs" "/b=\xff /a"])
-              `andThen` assertEqual "extra" (Right (Config.PathSetValue Config.KeepsDefault (Set.fromList ["/c"]))) (resolved [Config.ConfigAssignment "extra-sandbox-paths" "/c"])
-              `andThen` assertEqual "extra after plain, through an alias" (Right (Config.PathSetValue Config.ReplacesDefault (Set.fromList ["/a", "/c"]))) (resolved [Config.ConfigAssignment "sandbox-paths" "/a", Config.ConfigAssignment "extra-build-sandbox-paths" "/c"]),
+         in assertEqual "plain, through an alias" (Right (Config.StringSetValue Config.ReplacesDefault (Set.fromList ["/a", "/b=\xff"]))) (resolved [Config.ConfigAssignment "build-chroot-dirs" "/b=\xff /a"])
+              `andThen` assertEqual "extra" (Right (Config.StringSetValue Config.KeepsDefault (Set.fromList ["/c"]))) (resolved [Config.ConfigAssignment "extra-sandbox-paths" "/c"])
+              `andThen` assertEqual "extra after plain, through an alias" (Right (Config.StringSetValue Config.ReplacesDefault (Set.fromList ["/a", "/c"]))) (resolved [Config.ConfigAssignment "sandbox-paths" "/a", Config.ConfigAssignment "extra-build-sandbox-paths" "/c"]),
       runTest "the other sandbox settings read upstream's values, and those whose defaults take IO stay unset" $
         let set =
               Config.resolveConfig
@@ -919,9 +919,9 @@ testSandboxPure = do
         assertEqual "home" "/homeless-shelter" Sandbox.sandboxHome
           `andThen` assertEqual "root" "a sandboxed build as root needs build users: set 'build-users-group' to a group of build users, run nova-nix as a user other than root, or pass '--no-sandbox' to build without the sandbox" Sandbox.rootRefusal,
       runTest "allowed-impure-host-deps keeps its default under extra- and replaces it otherwise, and darwin-log-sandbox-violations is a Boolean that defaults off" $
-        assertEqual "plain" (Right (Config.PathSetValue Config.ReplacesDefault (Set.fromList ["/a", "/b"]))) (ncAllowedImpureHostDeps <$> Config.resolveConfig [Config.ConfigAssignment "allowed-impure-host-deps" "/b /a"])
-          `andThen` assertEqual "extra" (Right (Config.PathSetValue Config.KeepsDefault (Set.fromList ["/c"]))) (ncAllowedImpureHostDeps <$> Config.resolveConfig [Config.ConfigAssignment "extra-allowed-impure-host-deps" "/c"])
-          `andThen` assertEqual "default" (Config.PathSetValue Config.KeepsDefault Set.empty) (ncAllowedImpureHostDeps Config.defaultNixConfig)
+        assertEqual "plain" (Right (Config.StringSetValue Config.ReplacesDefault (Set.fromList ["/a", "/b"]))) (ncAllowedImpureHostDeps <$> Config.resolveConfig [Config.ConfigAssignment "allowed-impure-host-deps" "/b /a"])
+          `andThen` assertEqual "extra" (Right (Config.StringSetValue Config.KeepsDefault (Set.fromList ["/c"]))) (ncAllowedImpureHostDeps <$> Config.resolveConfig [Config.ConfigAssignment "extra-allowed-impure-host-deps" "/c"])
+          `andThen` assertEqual "default" (Config.StringSetValue Config.KeepsDefault Set.empty) (ncAllowedImpureHostDeps Config.defaultNixConfig)
           `andThen` assertEqual "log" (Right True) (ncDarwinLogSandboxViolations <$> Config.resolveConfig [Config.ConfigAssignment "darwin-log-sandbox-violations" "yes"])
           `andThen` assertEqual "log default" False (ncDarwinLogSandboxViolations Config.defaultNixConfig)
           `andThen` assertEqual "log refusal" (Left "Boolean setting 'darwin-log-sandbox-violations' has invalid value 'sometimes'") (ncDarwinLogSandboxViolations <$> Config.resolveConfig [Config.ConfigAssignment "darwin-log-sandbox-violations" "sometimes"]),
@@ -4144,6 +4144,43 @@ testBuildCores = do
           "malformed"
           (replicate 7 Nothing)
           (map Cores.cpuMaxCores ["", "100000\n", "1 2 3\n", "abc 100000\n", "+5 100000\n", "2147483648 100000\n", "100000 0\n"]),
+      -- The x86-64 level libcpuid 0.8.1 gives the registers, which upstream
+      -- reads as feature_level at 2.34.9 and 2.36.0: a level is reached
+      -- when the last feature its list names is there (SSE2, SSSE3,
+      -- OSXSAVE and AVX512VL), whatever the others, up to the first that is
+      -- not, for four vendors in long mode alone.
+      runTest "the x86-64 level is libcpuid's: the last feature of each level's list, up to the first missing, for four vendors in long mode" $
+        let -- A vendor's name as leaf 0 spells it in EBX, EDX and ECX, four
+            -- bytes in each, the first lowest.
+            vendor name =
+              let word offset = foldr (\i acc -> (acc `shiftL` 8) .|. fromIntegral (BS.index name (offset + i))) 0 [0 .. 3]
+               in (word 0, word 4, word 8)
+            intel = vendor "GenuineIntel"
+            longMode = bit 29
+            sse2 = bit 26
+            ssse3 = bit 9
+            osxsave = bit 27
+            avx512vl = bit 31
+            registers named leaf1Ecx leaf1Edx leaf7Ebx extended = Cores.x86_64LevelOf (Cores.CpuidRegisters named leaf1Ecx leaf1Edx leaf7Ebx extended)
+         in assertEqual
+              "levels"
+              [X86_64V1, X86_64V2, X86_64V3, X86_64V4, NoX86_64Level, NoX86_64Level, X86_64V1, X86_64V1, NoX86_64Level]
+              [ registers intel 0 sse2 0 longMode,
+                registers intel ssse3 sse2 0 longMode,
+                registers intel (ssse3 .|. osxsave) sse2 0 longMode,
+                registers intel (ssse3 .|. osxsave) sse2 avx512vl longMode,
+                registers intel (ssse3 .|. osxsave) sse2 avx512vl 0,
+                registers intel (ssse3 .|. osxsave) 0 avx512vl longMode,
+                registers intel osxsave sse2 avx512vl longMode,
+                -- Every leaf 1 ECX feature but SSSE3: SSE3, POPCNT, SSE4.1
+                -- and SSE4.2 among them.
+                registers intel (complement ssse3) sse2 0 longMode,
+                registers (0, 0, 0) 0 0 0 0
+              ]
+              `andThen` assertEqual
+                "vendors"
+                [X86_64V4, X86_64V4, X86_64V4, NoX86_64Level, NoX86_64Level]
+                [registers (vendor name) (ssse3 .|. osxsave) sse2 avx512vl longMode | name <- ["AuthenticAMD", "HygonGenuine", "CentaurHauls", "VIA VIA VIA ", "GenuineIotel"]],
       -- The reads, in upstream's order.
       runTest "the limit is the cpu.max of the unnamed group under the first cgroup2 mount, joined as upstream joins them" $
         assertEqual "limit" (Just 3) (limitOver machine),
@@ -7512,26 +7549,30 @@ testExecWrapper = do
           "unsupported"
           (SpawnUnsupported (platformToText foreignPlatform))
           (execWrapperFor (wrapperConfig []) (drvFor foreignPlatform)),
-      -- A 32-bit derivation on a 64-bit host of the same OS is native, as
-      -- upstream's extra-platforms makes it, launcher or no launcher; on
-      -- any other host it is as foreign as anything else.
-      runTest "an i686 derivation spawns natively on its x86_64 host, whatever is configured" $
+      runTest "a derivation for an extra platform spawns natively, whatever launchers are configured" $
         assertEqual
-          "wow64"
-          [SpawnNative, SpawnNative, SpawnNative, SpawnNative]
-          [ spawnFor X86_64_Windows (wrapperConfig []) (drvFor I686_Windows),
-            spawnFor X86_64_Windows (wrapperConfig [("i686-windows", "/usr/bin/wine")]) (drvFor I686_Windows),
-            spawnFor X86_64_Linux (wrapperConfig []) (drvFor I686_Linux),
-            spawnFor X86_64_Linux (wrapperConfig [("i686-linux", "/opt/qemu")]) (drvFor I686_Linux)
+          "extra"
+          [SpawnNative, SpawnNative, SpawnNative]
+          [ spawnFor X86_64_Windows (runningToo [I686_Windows] []) (drvFor I686_Windows),
+            spawnFor X86_64_Windows (runningToo [I686_Windows] [("i686-windows", "/usr/bin/wine")]) (drvFor I686_Windows),
+            spawnFor X86_64_Linux (runningToo [OtherPlatform "riscv64-linux"] []) (drvFor (OtherPlatform "riscv64-linux"))
           ],
-      runTest "an i686 derivation elsewhere is refused or launched like any foreign system" $
+      runTest "a derivation for a system that is no extra platform is refused or launched like any foreign system" $
         assertEqual
-          "elsewhere"
+          "foreign"
           [SpawnUnsupported "i686-windows", SpawnThrough "/usr/bin/wine", SpawnUnsupported "i686-linux"]
-          [ spawnFor X86_64_Linux (wrapperConfig []) (drvFor I686_Windows),
-            spawnFor X86_64_Linux (wrapperConfig [("i686-windows", "/usr/bin/wine")]) (drvFor I686_Windows),
-            spawnFor Aarch64_Darwin (wrapperConfig []) (drvFor I686_Linux)
+          [ spawnFor X86_64_Linux (runningToo [I686_Linux] []) (drvFor I686_Windows),
+            spawnFor X86_64_Linux (runningToo [I686_Linux] [("i686-windows", "/usr/bin/wine")]) (drvFor I686_Windows),
+            spawnFor Aarch64_Darwin (runningToo [] []) (drvFor I686_Linux)
           ],
+      -- The name is upstream's own, so it is the setting and not an
+      -- append to one named platforms.
+      runTest "extra-platforms replaces its default, and extra-extra-platforms adds to it" $
+        let resolved assignments = ncExtraPlatforms <$> Config.resolveConfig [Config.ConfigAssignment name value | (name, value) <- assignments]
+         in assertEqual "unset" (Right (Config.StringSetValue Config.KeepsDefault Set.empty)) (resolved [])
+              `andThen` assertEqual "plain" (Right (Config.StringSetValue Config.ReplacesDefault (Set.fromList ["a-b", "c-d"]))) (resolved [("extra-platforms", "c-d a-b")])
+              `andThen` assertEqual "extra-" (Right (Config.StringSetValue Config.KeepsDefault (Set.fromList ["a-b"]))) (resolved [("extra-extra-platforms", "a-b")])
+              `andThen` assertEqual "no such setting" (Right (Config.StringSetValue Config.KeepsDefault Set.empty)) (resolved [("platforms", "a-b")]),
       -- The system string is the derivation's own spelling, matched
       -- exactly.  The documentation once named a different one, which
       -- parsed, stored, and then never matched anything.
@@ -7568,8 +7609,9 @@ testExecWrapper = do
     -- whichever host runs the suite.
     foreignPlatform =
       if currentPlatform == X86_64_Windows then X86_64_Linux else X86_64_Windows
-    wrapperConfig entries =
-      (defaultBuildConfig (StoreDir "/nix/store")) {bcExecWrappers = Map.fromList entries}
+    wrapperConfig = runningToo []
+    runningToo platforms entries =
+      (defaultBuildConfig (StoreDir "/nix/store")) {bcExtraPlatforms = Set.fromList platforms, bcExecWrappers = Map.fromList entries}
     drvFor platform =
       Derivation
         { drvOutputs = [DerivationOutput "out" (StorePath (T.replicate 32 "a") "spawn") "" ""],

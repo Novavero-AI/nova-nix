@@ -15,6 +15,11 @@
 -- the reads are an effect the caller passes in ('ReadKernelFile'), so the
 -- whole rule runs in tests over an in-memory map.  The choice to read the
 -- files only on Linux, where upstream reads them, is the caller's.
+--
+-- The module also reads what upstream's default @extra-platforms@ asks of
+-- the machine ('readMachine'), with the x86-64 level decided from the
+-- processor's CPUID registers by a rule that runs on every system
+-- ('x86_64LevelOf').
 module Nix.Builder.Cores
   ( -- * The default
     defaultCores,
@@ -26,6 +31,11 @@ module Nix.Builder.Cores
     cgroup2MountPoint,
     parseCgroups,
     cpuMaxCores,
+
+    -- * The machine
+    readMachine,
+    CpuidRegisters (..),
+    x86_64LevelOf,
   )
 where
 
@@ -41,12 +51,14 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Word (Word32)
+import Nix.Derivation (Machine (..), Platform (..), X86_64Level (..), currentPlatform)
 import Nix.HostPath (hostPathFromBytes)
 import System.OsPath (OsPath)
 #if defined(mingw32_HOST_OS)
+import Foreign.C.Types (CInt (..), CUInt (..))
 import GHC.Conc (getNumProcessors)
 #else
-import Foreign.C.Types (CLong (..))
+import Foreign.C.Types (CInt (..), CLong (..), CUInt (..))
 #endif
 
 -- ---------------------------------------------------------------------------
@@ -85,6 +97,78 @@ hardwareConcurrency = fromMaybe 0 . toIntegralSized <$> c_nn_online_processors
 foreign import ccall unsafe "nn_cpus.h nn_online_processors"
   c_nn_online_processors :: IO CLong
 #endif
+
+-- ---------------------------------------------------------------------------
+-- The machine
+-- ---------------------------------------------------------------------------
+
+-- | What upstream's default @extra-platforms@ reads of the machine this
+-- program runs on (cbits\/nn_cpus.c).  Its x86-64 level is read on x86_64
+-- Linux alone: upstream asks for the levels on Linux alone, and links
+-- libcpuid, which computes them, on x86_64 alone (nixpkgs' nix package).
+readMachine :: IO Machine
+readMachine =
+  Machine . system
+    <$> c_nn_windows_on_arm64
+    <*> ((/= 0) <$> c_nn_wsl1)
+    <*> (if currentPlatform == X86_64_Linux then levelOfCode <$> c_nn_x86_64_level else pure NoX86_64Level)
+    <*> ((/= 0) <$> c_nn_rosetta_installed)
+  where
+    system 0 = currentPlatform
+    system _ = Aarch64_Windows
+
+-- | The CPUID registers libcpuid's x86-64 level reads, each zero where the
+-- processor has no such leaf.
+data CpuidRegisters = CpuidRegisters
+  { -- | Leaf 0's EBX, EDX and ECX, which spell the vendor's name.
+    crVendor :: !(Word32, Word32, Word32),
+    -- | Leaf 1's ECX: SSSE3 is bit 9 and OSXSAVE bit 27.
+    crLeaf1Ecx :: !Word32,
+    -- | Leaf 1's EDX: SSE2 is bit 26.
+    crLeaf1Edx :: !Word32,
+    -- | Leaf 7's EBX: AVX512VL is bit 31.
+    crLeaf7Ebx :: !Word32,
+    -- | Leaf 0x80000001's EDX: long mode is bit 29.
+    crExtendedLeaf1Edx :: !Word32
+  }
+  deriving (Eq, Show)
+
+-- | The x86-64 level libcpuid 0.8.1 gives a processor whose registers are
+-- given, as its @feature_level@, which upstream's @computeLevels@ reads at
+-- 2.34.9 and 2.36.0 (cbits\/nn_cpus.c): none for a vendor but Intel, AMD,
+-- Hygon and Centaur or a processor without long mode, and otherwise each
+-- level whose last feature in libcpuid's list is there, SSE2, SSSE3,
+-- OSXSAVE and AVX512VL, up to the first that is not.
+x86_64LevelOf :: CpuidRegisters -> X86_64Level
+x86_64LevelOf (CpuidRegisters (vendorEbx, vendorEdx, vendorEcx) leaf1Ecx leaf1Edx leaf7Ebx extendedLeaf1Edx) =
+  levelOfCode (c_nn_x86_64_level_of (word vendorEbx) (word vendorEdx) (word vendorEcx) (word leaf1Ecx) (word leaf1Edx) (word leaf7Ebx) (word extendedLeaf1Edx))
+  where
+    word = fromIntegral
+
+-- | The level of a code @nn_x86_64_level_of@ gives: 1 to 4 for the
+-- levels, and 0, for none, the only other code it gives.
+levelOfCode :: CInt -> X86_64Level
+levelOfCode code = case code of
+  1 -> X86_64V1
+  2 -> X86_64V2
+  3 -> X86_64V3
+  4 -> X86_64V4
+  _ -> NoX86_64Level
+
+foreign import ccall unsafe "nn_cpus.h nn_windows_on_arm64"
+  c_nn_windows_on_arm64 :: IO CInt
+
+foreign import ccall unsafe "nn_cpus.h nn_wsl1"
+  c_nn_wsl1 :: IO CInt
+
+foreign import ccall unsafe "nn_cpus.h nn_x86_64_level"
+  c_nn_x86_64_level :: IO CInt
+
+foreign import ccall unsafe "nn_cpus.h nn_x86_64_level_of"
+  c_nn_x86_64_level_of :: CUInt -> CUInt -> CUInt -> CUInt -> CUInt -> CUInt -> CUInt -> CInt
+
+foreign import ccall unsafe "nn_cpus.h nn_rosetta_installed"
+  c_nn_rosetta_installed :: IO CInt
 
 -- | How 'cgroupCoreLimit' reads a kernel file: its bytes, or 'Nothing'
 -- when it cannot be read.

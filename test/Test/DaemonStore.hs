@@ -48,7 +48,7 @@ import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..))
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
-import Nix.Config (AssignedSettings (..), DefaultUse (..), NixConfig (..), PathSetValue (..), defaultNixConfig)
+import Nix.Config (AssignedSettings (..), DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig)
 import qualified Nix.Daemon.Client as Client
 import Nix.Daemon.ClientStore
   ( Connector,
@@ -1004,7 +1004,7 @@ memoryTests narHash =
                 `andThen` assertEqual "check" (Left (RealisationStopped report 1)) checked
                 `andThen` assertEqual "fetch" (Left (RealisationStopped report 1)) fetched,
       runTestM "a session's settings carry the overrides a source set, and no override a source did not set" $ do
-        let configured = defaultNixConfig {ncSandbox = Just SandboxRelaxed, ncSubstituters = ["https://cache.example"], ncRestrictEval = True, ncKeepFailed = True, ncSandboxPaths = PathSetValue KeepsDefault (Set.singleton "/bin/sh"), ncRequireSigs = False}
+        let configured = defaultNixConfig {ncSandbox = Just SandboxRelaxed, ncSubstituters = ["https://cache.example"], ncRestrictEval = True, ncKeepFailed = True, ncSandboxPaths = StringSetValue KeepsDefault (Set.singleton "/bin/sh"), ncRequireSigs = False}
             assigned = assignedNames ["sandbox", "substituters", "restrict-eval", "keep-failed", "sandbox-paths"]
             config = (storeConfig unusedDir) {dscSettings = clientSettings assigned configured}
         daemon <- newFakeDaemon narHash contentPath []
@@ -1673,12 +1673,13 @@ withServedDaemonConfigured daemonConfig body = withScratch "nn-daemon-store" $ \
     body (Served root store (memoryConnector dials (serveLocal served (serverConfigAt daemonVersion) {Conn.scConfig = daemonConfig} Proto.Trusted)))
 
 -- | Machine defaults a served store's builds fall back on, the same on
--- every machine: one core, no sandbox helper or bundled shell, not root,
--- so no build users, and no certificate bundle.
+-- every machine: one core, no extra platforms, no sandbox helper or
+-- bundled shell, not root, so no build users, and no certificate bundle.
 servedDefaults :: MachineDefaults
 servedDefaults =
   MachineDefaults
     { mdCores = 1,
+      mdExtraPlatforms = Set.empty,
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
       mdPrivilege = RunsUnprivileged,

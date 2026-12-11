@@ -1026,6 +1026,11 @@
         "name": "cores"
       },
       {
+        "description": "Systems besides its own whose builders this machine runs, each as a derivation's `system` names it; a value replaces the default, which `extra-extra-platforms` adds to (default: on x86_64 Linux `i686-linux`, except under WSL1, and `x86_64-v1-linux` up to the x86-64 level libcpuid gives the processor; on Apple silicon with Rosetta installed `x86_64-darwin`; on Windows `i686-windows`, and `aarch64-windows` too on ARM64 Windows)",
+        "flag": null,
+        "name": "extra-platforms"
+      },
+      {
         "description": "How many function calls may be active around a new one before evaluation refuses it (default 10000)",
         "flag": null,
         "name": "max-call-depth"
@@ -1798,7 +1803,7 @@
         "nova-nix build",
         "nova-nix profile add"
       ],
-      "description": "Run system `S`'s derivations through `PATH` (repeatable), e.g. `x86_64-windows=/usr/bin/wine`; refused where the store is reached through a daemon",
+      "description": "Run system `S`'s derivations through `PATH` (repeatable), unless `S` is nova-nix's own system or one `extra-platforms` names, e.g. `x86_64-windows=/usr/bin/wine`; refused where the store is reached through a daemon",
       "name": "--exec-wrapper",
       "spellings": [
         "--exec-wrapper"
