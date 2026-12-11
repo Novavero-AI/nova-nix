@@ -4161,7 +4161,7 @@ testBuildCores = do
             ssse3 = bit 9
             osxsave = bit 27
             avx512vl = bit 31
-            registers named leaf1Ecx leaf1Edx leaf7Ebx extended = Cores.x86_64LevelOf (Cores.CpuidRegisters named leaf1Ecx leaf1Edx leaf7Ebx extended)
+            registers (ebx, edx, ecx) leaf1Ecx leaf1Edx leaf7Ebx extended = Cores.x86_64LevelOf (Cores.CpuidRegisters ebx edx ecx leaf1Ecx leaf1Edx leaf7Ebx extended)
          in assertEqual
               "levels"
               [X86_64V1, X86_64V2, X86_64V3, X86_64V4, NoX86_64Level, NoX86_64Level, X86_64V1, X86_64V1, NoX86_64Level]

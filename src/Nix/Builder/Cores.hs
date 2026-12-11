@@ -120,8 +120,12 @@ readMachine =
 -- | The CPUID registers libcpuid's x86-64 level reads, each zero where the
 -- processor has no such leaf.
 data CpuidRegisters = CpuidRegisters
-  { -- | Leaf 0's EBX, EDX and ECX, which spell the vendor's name.
-    crVendor :: !(Word32, Word32, Word32),
+  { -- | Leaf 0's EBX, the first four bytes of the vendor's name.
+    crVendorEbx :: !Word32,
+    -- | Leaf 0's EDX, the next four.
+    crVendorEdx :: !Word32,
+    -- | Leaf 0's ECX, the last four.
+    crVendorEcx :: !Word32,
     -- | Leaf 1's ECX: SSSE3 is bit 9 and OSXSAVE bit 27.
     crLeaf1Ecx :: !Word32,
     -- | Leaf 1's EDX: SSE2 is bit 26.
@@ -140,7 +144,7 @@ data CpuidRegisters = CpuidRegisters
 -- level whose last feature in libcpuid's list is there, SSE2, SSSE3,
 -- OSXSAVE and AVX512VL, up to the first that is not.
 x86_64LevelOf :: CpuidRegisters -> X86_64Level
-x86_64LevelOf (CpuidRegisters (vendorEbx, vendorEdx, vendorEcx) leaf1Ecx leaf1Edx leaf7Ebx extendedLeaf1Edx) =
+x86_64LevelOf (CpuidRegisters vendorEbx vendorEdx vendorEcx leaf1Ecx leaf1Edx leaf7Ebx extendedLeaf1Edx) =
   levelOfCode (c_nn_x86_64_level_of (word vendorEbx) (word vendorEdx) (word vendorEcx) (word leaf1Ecx) (word leaf1Edx) (word leaf7Ebx) (word extendedLeaf1Edx))
   where
     word = fromIntegral
