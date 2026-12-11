@@ -978,15 +978,36 @@ check "a set comparison decides at the pair whose name was interned first" '{ zb
 refused "a set comparison compares a pair's values before a later pair's names" '{ zq1 = throw "x"; zq2 = 1; } == { zq1 = 1; zq3 = 1; }'
 echo
 
-echo "== what a comparison and ceil refuse =="
+echo "== what a comparison, ceil and floor refuse =="
 # forceFloat's message at every release; 2.33.0 appends the two values a
 # comparison refuses (CompareValues in primops.cc).  Some releases report
 # these at a position, so the message line is the one compared.
 refusedAtPosition "ceil of a string" 'builtins.ceil "a"'
+# From 2.29.0 a result outside [-2^63, 2^63) is refused, a float printed as
+# a default ostream prints it, and so is an integer a float cannot hold,
+# whose message runs on to a second line (prim_ceil and prim_floor).  The
+# message for an integer that lost precision spells "occurred" from 2.30.0.
+if upstreamAtLeast 2.29.0; then
+  refused "ceil of a float past the integer range" 'builtins.ceil 1.0e300'
+  refused "ceil of infinity" 'builtins.ceil (1.0e308 * 10)'
+  refused "floor of minus infinity" 'builtins.floor (-1.0e308 * 10)'
+  refused "ceil of a float that is 2^63" 'builtins.ceil 9223372036854775807.0'
+  refusedAtPosition "ceil of the largest integer" 'builtins.ceil 9223372036854775807'
+  refused "the second line of a refused integer" 'builtins.floor 9007199254740993'
+fi
+if upstreamAtLeast 2.30.0; then
+  refusedAtPosition "floor of an integer a float cannot hold" 'builtins.floor 9007199254740993'
+  refusedAtPosition "ceil of an integer that rounds to -2^63" 'builtins.ceil (-9223372036854775807)'
+fi
 if upstreamAtLeast 2.33.0; then
   refusedAtPosition "a comparison of two types" 'builtins.lessThan 1 "a"'
   refusedAtPosition "a comparison of an incomparable type" 'true < false'
 fi
+echo
+
+echo "== what ceil and floor give at the ends of the integer range =="
+check "floor of -2^63" 'builtins.floor (-9223372036854775808.0)'
+check "ceil of the largest float below 2^63" 'builtins.ceil 9223372036854774784.0'
 echo
 
 echo "== which argument a builtin checks first =="

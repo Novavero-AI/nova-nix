@@ -496,6 +496,23 @@ testEvalComparison = do
       runTest "ceil and floor refuse a value that is not a number in upstream's words" $
         assertEvalError "ceil-string" "builtins.ceil \"a\"" "expected a float but found a string: \"a\""
           `andThen` assertEvalError "floor-string" "builtins.floor \"a\"" "expected a float but found a string: \"a\"",
+      -- Upstream refuses a result outside [-2^63, 2^63) and an integer a
+      -- float cannot hold, from 2.29.0.
+      runTest "ceil and floor refuse a result outside the integer range and an integer a float cannot hold, in upstream's words" $
+        let outOfRange shown = "NixFloat argument " <> shown <> " is not in the range of NixInt"
+            bug said = "Due to a bug (see https://github.com/NixOS/nix/issues/12899) " <> said <> "\n\tFuture Nix versions might implement the correct behavior."
+         in assertEvalError "ceil-large" "builtins.ceil 1.0e300" (outOfRange "1e+300")
+              `andThen` assertEvalError "ceil-inf" "builtins.ceil (1.0e308 * 10)" (outOfRange "inf")
+              `andThen` assertEvalError "floor-neg-inf" "builtins.floor (-1.0e308 * 10)" (outOfRange "-inf")
+              `andThen` assertEvalError "ceil-2^63" "builtins.ceil 9223372036854775807.0" (outOfRange "9.22337e+18")
+              `andThen` assertEvalError "ceil-max-int" "builtins.ceil 9223372036854775807" (bug "the NixInt argument 9223372036854775807 caused undefined behavior in previous Nix versions.")
+              `andThen` assertEvalError "floor-inexact" "builtins.floor 9007199254740993" (bug "a loss of precision occurred in previous Nix versions because the NixInt argument 9007199254740993 was rounded to 9007199254740992.")
+              `andThen` assertEvalError "ceil-near-min" "builtins.ceil (-9223372036854775807)" (bug "a loss of precision occurred in previous Nix versions because the NixInt argument -9223372036854775807 was rounded to -9223372036854775808."),
+      runTest "ceil and floor give the integer at each end of the range, and an integer a float holds as it is" $
+        assertEval "floor-min" "builtins.floor (-9223372036854775808.0)" (VInt minBound)
+          `andThen` assertEval "ceil-below-2^63" "builtins.ceil 9223372036854774784.0" (VInt 9223372036854774784)
+          `andThen` assertEval "ceil-2^53" "builtins.ceil 9007199254740992" (VInt 9007199254740992)
+          `andThen` assertEval "floor-min-int" "builtins.floor (-9223372036854775807 - 1)" (VInt minBound),
       runTest "equal incomparable elements do not stop a list comparison" $
         assertEval "lt-list-sets" "[ {} ] < [ {} ]" (VBool False),
       -- Upstream's eqValues forces both sides before it takes a value as
@@ -4279,14 +4296,10 @@ testBatch1 = do
         assertEval "floor-int" "builtins.floor 5" (VInt 5),
       runTest "floor negative" $
         assertEval "floor-neg" "builtins.floor (- 1.2)" (VInt (-2)),
-      -- NaN, infinity, and out-of-range floats are eval errors (Nix 2.24),
-      -- not whatever Int64 Haskell's unchecked conversion produces.
+      -- NaN is out of the integer range too.  Its message is not checked:
+      -- the sign a NaN prints with depends on the host.
       runTest "ceil NaN fails" $
         assertEvalFail "ceil-nan" "builtins.ceil ((1.0e308 * 10) * 0.0)",
-      runTest "floor infinity fails" $
-        assertEvalFail "floor-inf" "builtins.floor (1.0e308 * 10)",
-      runTest "ceil out of integer range fails" $
-        assertEvalFail "ceil-range" "builtins.ceil 1.0e300",
       -- seq
       runTest "seq returns second" $
         assertEval "seq" "builtins.seq 1 42" (VInt 42),
