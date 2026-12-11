@@ -12,7 +12,9 @@ where
 import Control.Exception (bracket_)
 import Control.Monad ((>=>))
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
+import qualified Data.ByteString.Lazy as BL
 import Data.List (nub)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -20,23 +22,32 @@ import qualified Data.Text.Encoding as TE
 import Data.Void (absurd)
 import Nix.Eval (MonadEval (..), NixValue (..), XmlOutput (..), evalParsed, force, resultAsJson, resultAsString, resultAsXml)
 import Nix.Eval.IO (EvalFailure (..), EvalIO, evalBaseEnv, runEvalIOTraced)
-import Nix.Eval.Print (Forcing (..), XmlLocations (..))
+import Nix.Eval.Print (Forcing (..), XmlLocations (..), printAmbiguous)
 import Nix.Eval.StringInterp (Coercion (..), coerceToStringIn)
-import Nix.Parser (parseNix)
+import Nix.Parser (SourceOrigin (..), parseNix)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
-import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, runTestM, testEvalState, testOrigin)
+import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, positionsFile, runTestM, testEvalState, testOrigin)
 import qualified Test.QuickCheck as QC
 
 -- | What a writer makes of the value a source evaluates to, as the @eval@
 -- command gives it the value: evaluated to its first constructor.
 writtenBy :: FilePath -> (NixValue -> EvalIO a) -> Text -> IO (Either EvalFailure a)
-writtenBy baseDir write source = case parseNix baseDir testOrigin (TE.encodeUtf8 source) of
+writtenBy = writtenFrom testOrigin
+
+-- | 'writtenBy' for source parsed as the given origin: a file, which is
+-- what gives a position something to name.
+writtenFrom :: SourceOrigin -> FilePath -> (NixValue -> EvalIO a) -> Text -> IO (Either EvalFailure a)
+writtenFrom origin baseDir write source = case parseNix baseDir origin (TE.encodeUtf8 source) of
   Left err -> pure (Left (EvalFailure [] (T.pack (show err)) 1))
   Right parsed -> do
     storeDir <- evalNixIOStoreDir
     st <- testEvalState storeDir baseDir
     runEvalIOTraced st (evalParsed (pure (evalBaseEnv st)) parsed >>= write)
+
+-- | The most newlines or spaces the generated sources start with.
+maxPadding :: Int
+maxPadding = 20
 
 -- | The characters of the hash a store path's name starts with.
 storeHashLength :: Int
@@ -63,11 +74,17 @@ testEvalOutput = do
   let root = tmpBase </> "nova-nix-test-eval-output"
       json forcing = writtenBy root (resultAsJson forcing)
       -- The document of a value whose writing nothing stops.
-      xml forcing locations =
-        writtenBy root $
+      xmlBy written forcing locations =
+        written $
           resultAsXml forcing locations >=> \case
             XmlComplete bytes -> pure bytes
             XmlStopped bytes raise -> bytes <$ raise
+      xml = xmlBy (writtenBy root)
+      -- The same, for source that is a file, so that a position names it.
+      inFile = writtenFrom (SourceFile positionsFile) root
+      jsonInFile forcing = inFile (resultAsJson forcing)
+      printedInFile = inFile (fmap (BL.toStrict . BB.toLazyByteString) . printAmbiguous)
+      xmlInFile = xmlBy inFile
       raw = writtenBy root resultAsString
       -- What the XML writer left of a document it failed to finish, and
       -- what raising its failure then does.
@@ -92,6 +109,17 @@ testEvalOutput = do
       refusing message = assertEqual "refusal" (Just message) . failureOf
       -- A call, which is a thunk until something forces it.
       call = "builtins.add 1 1"
+      -- The position of the attribute @a@, which this source puts on its
+      -- second line, in its third column.
+      attributePosition = "builtins.unsafeGetAttrPos \"a\" {\n  a = 1;\n}"
+      -- The same call on one line: the attribute's column is the length
+      -- of what precedes it, and its line is the one the source starts on.
+      attributePrefix = "builtins.unsafeGetAttrPos \"a\" { "
+      attributePositionText = attributePrefix <> "a = 1; }"
+      -- What @--json --strict@ writes for a position, given its column and
+      -- its line.
+      positionWritten column line =
+        "{\"column\":" <> BS8.pack (show (column :: Int)) <> ",\"file\":\"" <> TE.encodeUtf8 positionsFile <> "\",\"line\":" <> BS8.pack (show (line :: Int)) <> "}\n"
   bracket_
     (forceRemoveIfExists root >> createDirectoryIfMissing True root >> BS.writeFile (root </> "data.txt") "file contents\n" >> BS.writeFile (root </> "latin1.bin") (BS.pack [0x61, 0xFC, 0x62]))
     (forceRemoveIfExists root)
@@ -112,6 +140,50 @@ testEvalOutput = do
           pure $
             refusing "cannot convert a function application to JSON" applied
               `andThen` expecting "[1]\n" forced,
+        -- Upstream defers a position's line and column as applications of
+        -- primops that no name reaches, so a writer that forces nothing
+        -- meets an application, and one that forces writes the integers.
+        runTestM "--json names the line and column of a position as function applications, and --strict writes them" $ do
+          lazy <- jsonInFile ReadForced attributePosition
+          forced <- jsonInFile ForceValues attributePosition
+          pure $
+            refusing "cannot convert a function application to JSON" lazy
+              `andThen` expecting (positionWritten 3 2) forced,
+        runTestM "--xml writes the line and column of a position as unevaluated, and --strict writes them" $ do
+          lazy <- xmlInFile ReadForced XmlWithoutLocations attributePosition
+          forced <- xmlInFile ForceValues XmlWithoutLocations attributePosition
+          let positionAround column line =
+                document
+                  ( "  <attrs>\n    <attr name=\"column\">\n      "
+                      <> column
+                      <> "\n    </attr>\n    <attr name=\"file\">\n      <string value=\""
+                      <> TE.encodeUtf8 positionsFile
+                      <> "\" />\n    </attr>\n    <attr name=\"line\">\n      "
+                      <> line
+                      <> "\n    </attr>\n  </attrs>\n"
+                  )
+          pure $
+            expecting (positionAround "<unevaluated />" "<unevaluated />") lazy
+              `andThen` expecting (positionAround "<int value=\"3\" />" "<int value=\"2\" />") forced,
+        -- Forcing one of the two is kept in its cell and leaves the other as
+        -- it was, which the print of the set shows.
+        runTestM "forcing the line of a position leaves its column unevaluated, and the line is its integer afterwards" $
+          expecting ("{ column = <CODE>; file = \"" <> TE.encodeUtf8 positionsFile <> "\"; line = 1; }")
+            <$> printedInFile "let p = builtins.unsafeGetAttrPos \"a\" { a = 1; }; in builtins.seq p.line p",
+        runTestM "the position __curPos gives has its line and column deferred, as the position of an attribute does" $ do
+          lazy <- jsonInFile ReadForced "\n  __curPos"
+          forced <- jsonInFile ForceValues "\n  __curPos"
+          pure $
+            refusing "cannot convert a function application to JSON" lazy
+              `andThen` expecting (positionWritten 3 2) forced,
+        runTestM "the line and column of a position are those its source puts it at, wherever that is" . quickCheckPasses $
+          QC.forAll ((,) <$> QC.chooseInt (0, maxPadding) <*> QC.chooseInt (0, maxPadding)) $ \(newlines, indent) -> QC.ioProperty $ do
+            let source = T.replicate newlines "\n" <> T.replicate indent " " <> attributePositionText
+                column = indent + T.length attributePrefix + 1
+            written <- jsonInFile ForceValues source
+            pure $ case written of
+              Right bytes -> QC.counterexample (T.unpack source) (bytes QC.=== positionWritten column (newlines + 1))
+              Left failure -> QC.counterexample (show failure) False,
         runTestM "--json writes what evaluation has forced already, without --strict" $
           expecting "{\"a\":2}\n" <$> json ReadForced ("let a = " <> call <> "; in builtins.seq a { inherit a; }"),
         runTestM "--json refuses a function, at the top and, with --strict, in a set" $ do

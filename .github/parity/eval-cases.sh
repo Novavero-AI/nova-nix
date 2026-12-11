@@ -61,6 +61,9 @@ printf '\303\251' >"$fixture/e-acute.txt"
 printf '{ }\n' >"$fixture/fetchurl.nix"
 # What --xml gives a position to: attributes and functions written in a file.
 printf '{ a = 1;\n  f = x: x;\n  g = { b, c ? 2 }: b;\n  h = args@{ d }: d;\n  n = { e = 3; };\n}\n' >"$fixture/located.nix"
+# The positions a file gives: __curPos, and the position of an attribute.
+printf '\n  __curPos\n' >"$fixture/curpos.nix"
+printf 'builtins.unsafeGetAttrPos "a" {\n  a = 1;\n}\n' >"$fixture/attrpos.nix"
 
 # Outputs are compared byte for byte, markers included: this evaluator
 # prints an unforced element and a function with the markers upstream's
@@ -2359,6 +2362,22 @@ withFlags "--xml" checkFileBytes "--xml names the file of an attribute, and writ
 withFlags "--xml --strict" checkFileBytes "--xml --strict names the file of every attribute and function" located.nix
 withFlags "--xml --no-location" checkFileBytes "--xml --no-location leaves the positions out" located.nix
 withFlags "--xml --strict --no-location" checkFileBytes "--no-location and --strict together" located.nix
+# The line and column of a position __curPos or builtins.unsafeGetAttrPos
+# gives are applications nothing has forced, as upstream defers them: JSON
+# refuses one as a function application, XML writes it as unevaluated, and
+# a plain eval prints it as a thunk until --strict forces it.  Only a file
+# has a position, so each row imports one.
+withFlags "--json" refusedAtPosition "--json refuses the line and column of an attribute's position" 'import ./attrpos.nix'
+withFlags "--json" refusedAtPosition "--json refuses the line and column of __curPos" 'import ./curpos.nix'
+withFlags "--json --strict" checkBytes "--json --strict writes the position of an attribute" 'import ./attrpos.nix'
+withFlags "--json --strict" checkBytes "--json --strict writes __curPos" 'import ./curpos.nix'
+withFlags "--xml --no-location" checkBytes "--xml writes the line and column of a position as unevaluated" 'import ./attrpos.nix'
+withFlags "--xml --no-location --strict" checkBytes "--xml --strict writes the line and column of a position" 'import ./attrpos.nix'
+check "an attribute's position prints its line and column as thunks" 'import ./attrpos.nix'
+check "__curPos prints its line and column as thunks" 'import ./curpos.nix'
+check "builtins.trace prints the line and column of a position as thunks" 'builtins.trace (import ./attrpos.nix) null'
+withFlags "--strict" checkBytes "--strict prints the position of an attribute" 'import ./attrpos.nix'
+withFlags "--strict" checkBytes "--strict prints __curPos" 'import ./curpos.nix'
 withFlags "--json --xml" checkBytes "the last of --json and --xml gives the output: --xml" '{ a = 1; }'
 withFlags "--xml --json" checkBytes "the last of --xml and --json gives the output: --json" '{ a = 1; }'
 withFlags "--no-location --json" checkBytes "--no-location does not change JSON" '{ a = 1; }'
