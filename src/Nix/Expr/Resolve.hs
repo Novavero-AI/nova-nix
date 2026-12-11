@@ -465,8 +465,8 @@ resolveFormalsDefaults stack (FormalNamedSet name formals ellipsis) =
 
 -- | Resolve variables inside a single formal's default expression.
 resolveFormal :: [ScopeEntry] -> Formal -> Either Text Formal
-resolveFormal stack (Formal name defExpr) =
-  Formal name <$> traverse (resolve stack) defExpr
+resolveFormal stack (Formal pos name defExpr) =
+  Formal pos name <$> traverse (resolve stack) defExpr
 
 -- ---------------------------------------------------------------------------
 -- Path resolution
@@ -541,7 +541,7 @@ resolveRelativePaths dir = goExpr
       FormalSet fs ellipsis -> FormalSet (map goFormal fs) ellipsis
       FormalNamedSet n fs ellipsis -> FormalNamedSet n (map goFormal fs) ellipsis
 
-    goFormal (Formal n mDef) = Formal n (fmap goExpr mDef)
+    goFormal (Formal pos n mDef) = Formal pos n (fmap goExpr mDef)
 
     goShown part = case part of
       ShownText _ -> part

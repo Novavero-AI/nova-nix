@@ -137,10 +137,10 @@ trimFormals (FormalNamedSet name formals ellipsis) =
   FormalNamedSet name (map trimFormal formals) ellipsis
 
 trimFormal :: Formal -> Formal
-trimFormal (Formal name defExpr) =
+trimFormal (Formal pos name defExpr) =
   -- Default expressions are part of the lambda's own body; nested
   -- lambdas inside them were already trimmed by the walk.
-  Formal name (fmap trimExpr defExpr)
+  Formal pos name (fmap trimExpr defExpr)
 
 -- | Analyze a single lambda body and formals defaults, produce a capture
 -- list + rewritten body + rewritten formals, or return the original
@@ -320,8 +320,8 @@ foldFormalsDefaults depth (FormalNamedSet _ formals _) = foldFormals depth forma
 foldFormals :: Int -> [Formal] -> (Set (Int, Int), Bool, Bool)
 foldFormals depth = foldl' combine (Set.empty, False, False)
   where
-    combine (!acc, !h, !w) (Formal _ Nothing) = (acc, h, w)
-    combine (!acc, !h, !w) (Formal _ (Just defExpr)) =
+    combine (!acc, !h, !w) (Formal _ _ Nothing) = (acc, h, w)
+    combine (!acc, !h, !w) (Formal _ _ (Just defExpr)) =
       let (vs, hv, wv) = collectFreeVars depth defExpr
        in (Set.union acc vs, h || hv, w || wv)
 
@@ -421,8 +421,8 @@ rewriteFormals depth captureMap (FormalNamedSet name formals ellipsis) =
   FormalNamedSet name (map (rewriteFormal depth captureMap) formals) ellipsis
 
 rewriteFormal :: Int -> Map (Int, Int) Int -> Formal -> Formal
-rewriteFormal depth captureMap (Formal name defExpr) =
-  Formal name (fmap (rewriteBody depth captureMap) defExpr)
+rewriteFormal depth captureMap (Formal pos name defExpr) =
+  Formal pos name (fmap (rewriteBody depth captureMap) defExpr)
 
 -- | Rewrite capture coordinates on an already-trimmed inner lambda.
 --

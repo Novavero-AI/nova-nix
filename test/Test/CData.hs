@@ -23,7 +23,7 @@ module Test.CData
 where
 
 import Control.Exception (ErrorCall (..), displayException, evaluate, finally, throwIO, try)
-import Control.Monad (foldM, forM, unless, void, when, (>=>))
+import Control.Monad (foldM, forM, unless, void, when, zipWithM, (>=>))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Unsafe as BSU
 import Data.Functor ((<&>))
@@ -56,7 +56,7 @@ import Nix.Eval.CStats (SiteCounts (..))
 import Nix.Eval.CStatus (CStatusError (..), arenaLive)
 import Nix.Eval.CStr (cstrNew)
 import Nix.Eval.CThunk (cthunkBool, cthunkGetBool, cthunkGetInt, cthunkMarkBlackhole, cthunkMarkPending, cthunkNewBc, cthunkNewBlackhole, cthunkNewComputedInt, cthunkNull, cthunkPayload, cthunkPendingForm, cthunkPrimop, cthunkSetComputedInt, cthunkSetComputedNull, cthunkState, cthunkValueTag)
-import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, lambdaCodeBody, lambdaCodePos, reassembleInt64)
+import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodePos, reassembleInt64)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..), LambdaName (..))
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, newPosRecorder, noPos, printPos, recordPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern, symbolLen, symbolText, symbolsInterned)
@@ -1041,18 +1041,19 @@ srcPosBack idx =
     Just (PosInText line column) -> testPos line column
     _ -> testPos 0 0
 
--- | Decoded formals read back as the parser's formals they compile from.
-formalsBack :: EvalFormals -> IO Formals
-formalsBack formals = case formals of
+-- | Decoded formals read back as the parser's formals they compile from,
+-- each at the position given for it, in order.
+formalsBack :: [PosIdx] -> EvalFormals -> IO Formals
+formalsBack positions formals = case formals of
   EFName name -> pure (FormalName (symbolText name))
   EFSet _ entries ellipsis -> do
-    back <- traverse formalBack entries
+    back <- zipWithM formalBack positions entries
     pure (FormalSet back ellipsis)
   EFNamedSet _ name entries ellipsis -> do
-    back <- traverse formalBack entries
+    back <- zipWithM formalBack positions entries
     pure (FormalNamedSet (symbolText name) back ellipsis)
   where
-    formalBack (EvalFormal name def) = Formal (symbolText name) <$> traverse childExpr (defaultCode def)
+    formalBack pos (EvalFormal name def) = Formal <$> srcPosBack pos <*> pure (symbolText name) <*> traverse childExpr (defaultCode def)
     defaultCode = \case
       NoDefault -> Nothing
       Default code -> Just code
@@ -1194,7 +1195,8 @@ testBytecodeTags = do
           flags <- cbcFlags idx
           formalsOff <- cbcArg1 idx
           captureOff <- cbcArg3 idx
-          decodedFormals <- decodeFormals flags formalsOff >>= traverse formalsBack
+          positions <- map snd <$> lambdaCodeFormalPositions (LambdaCode idx)
+          decodedFormals <- decodeFormals flags formalsOff >>= traverse (formalsBack positions)
           decodedPos <- lambdaCodePos (LambdaCode idx) >>= srcPosBack
           decodedCaptures <- decodeBcCaptureInfo captureOff >>= traverse capturesBack
           pure ((decodedPos, decodedFormals, decodedCaptures) QC.=== (pos, Just formals, Right captures)),
@@ -1220,7 +1222,7 @@ testBytecodeTags = do
       -- attribute path's last name binds, and ExprLambda::setName in
       -- nixexpr.cc the function that is its body.
       runTestM "a set pattern bound to a static name reads back named, as does the one its body is" $ do
-        let inner = ELambda (testPos 1 1) (FormalSet [Formal "a" Nothing] False) (ELit NixNull) NoCaptureInfo
+        let inner = ELambda (testPos 1 1) (FormalSet [Formal (testPos 1 3) "a" Nothing] False) (ELit NixNull) NoCaptureInfo
             outer = ELambda (testPos 1 1) (FormalNamedSet "args" [] True) inner NoCaptureInfo
             boundBy key = ELet [NamedBinding (testPos 1 1) key outer] (ELit NixNull) NoCaptureInfo
             -- The two names a binding's lambda and its body decode with.
@@ -1289,7 +1291,7 @@ testBytecodeTags = do
       let pairs = QC.listOf ((,) <$> QC.chooseInt (0, 64) <*> QC.chooseInt (0, 4096))
        in QC.oneof [pure NoCaptureInfo, Captures <$> pairs, CapturesWithScopes <$> pairs]
     genFormals =
-      let entries = QC.listOf (Formal <$> genName <*> QC.oneof [pure Nothing, Just <$> genChild])
+      let entries = QC.listOf (Formal <$> genPos <*> genName <*> QC.oneof [pure Nothing, Just <$> genChild])
        in QC.oneof
             [ FormalName <$> genName,
               FormalSet <$> entries <*> QC.arbitrary,
@@ -1403,7 +1405,7 @@ testBytecodeCorrupt = do
       runTestM "an unknown formal default kind is a corrupt-bytecode error" $ do
         Symbol name <- symbolIntern "zcorruptFormal"
         body <- literalOne
-        formalsOff <- dataWords noPosWord [invalidSymbolId, 1, 0, name, unknownTag, body]
+        formalsOff <- dataWords noPosWord [invalidSymbolId, 1, 0, name, noPosWord, unknownTag, body]
         captureOff <- cbcEmitData captureNone
         cbcEmit OpLambda formalSet 0 formalsOff body captureOff >>= assertCorruptBytecode "formal default kind",
       -- Two formals whose defaults each share the other's slot, called
@@ -1415,7 +1417,7 @@ testBytecodeCorrupt = do
         toSecond <- cbcEmit OpResolvedVar 0 0 0 1 0
         toFirst <- cbcEmit OpResolvedVar 0 0 0 0 0
         body <- literalOne
-        formalsOff <- dataWords noPosWord [invalidSymbolId, 2, 0, first, formalSharedDefault, toSecond, second, formalSharedDefault, toFirst]
+        formalsOff <- dataWords noPosWord [invalidSymbolId, 2, 0, first, noPosWord, formalSharedDefault, toSecond, second, noPosWord, formalSharedDefault, toFirst]
         captureOff <- cbcEmitData captureNone
         lambda <- cbcEmit OpLambda formalSet 0 formalsOff body captureOff
         argument <- bindingWords [] >>= \bindingsOff -> cbcEmit OpAttrs 0 0 bindingsOff 0 0
@@ -1423,7 +1425,8 @@ testBytecodeCorrupt = do
     ]
   where
     literalOne = cbcEmit OpLitInt 0 0 1 0 0
-    -- The word a lambda's formals lead with when it has no position.
+    -- The word a lambda's formals lead with, and the one a formal holds,
+    -- when it has no position.
     noPosWord = 0
     -- Data words built by hand, first to last; answers the offset of the
     -- first.
@@ -1939,7 +1942,7 @@ testBytecodeCompile = do
           compileExpr
             ( ELambda
                 (testPos 1 1)
-                (FormalSet [Formal "a" Nothing, Formal "b" (Just (ELit (NixInt 0)))] False)
+                (FormalSet [Formal (testPos 1 3) "a" Nothing, Formal (testPos 1 6) "b" (Just (ELit (NixInt 0)))] False)
                 (EResolvedVar 0 0)
                 NoCaptureInfo
             )
@@ -1955,7 +1958,7 @@ testBytecodeCompile = do
           compileExpr
             ( ELambda
                 (testPos 1 1)
-                (FormalNamedSet "args" [Formal "x" Nothing] True)
+                (FormalNamedSet "args" [Formal (testPos 1 8) "x" Nothing] True)
                 (EResolvedVar 0 0)
                 NoCaptureInfo
             )

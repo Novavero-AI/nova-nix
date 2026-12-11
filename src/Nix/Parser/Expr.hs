@@ -169,35 +169,28 @@ trySetLambdaHeader = do
 -- | The function @{ formals }: body@ written at the position given, which
 -- is that of its first token: its body is parsed, then its formals are
 -- checked ('validateFormals').
-setLambda :: SrcPos -> [WrittenFormal] -> Bool -> Parser Expr
+setLambda :: SrcPos -> [Formal] -> Bool -> Parser Expr
 setLambda lambdaPos formals hasEllipsis = do
   body <- parseExpr
   validateFormals formals Nothing
-  pure (ELambda lambdaPos (FormalSet (map formalOf formals) hasEllipsis) body NoCaptureInfo)
+  pure (ELambda lambdaPos (FormalSet formals hasEllipsis) body NoCaptureInfo)
 
 -- | The function @{ formals }\@name: body@ or @name\@{ formals }: body@
 -- written at the position given, which is that of its first token: its
 -- body is parsed, then its formals and its name are checked
 -- ('validateFormals').  The name is noted after the formals' and the
 -- body's names, which is when upstream Nix interns it.
-namedSetLambda :: SrcPos -> Text -> [WrittenFormal] -> Bool -> Parser Expr
+namedSetLambda :: SrcPos -> Text -> [Formal] -> Bool -> Parser Expr
 namedSetLambda lambdaPos name formals hasEllipsis = do
   body <- parseExpr
   recordName name
   validateFormals formals (Just (lambdaPos, name))
-  pure (ELambda lambdaPos (FormalNamedSet name (map formalOf formals) hasEllipsis) body NoCaptureInfo)
-
--- | A formal and the position of its name, where it is refused when an
--- earlier formal has the same name.
-data WrittenFormal = WrittenFormal !SrcPos !Formal
-
-formalOf :: WrittenFormal -> Formal
-formalOf (WrittenFormal _ formal) = formal
+  pure (ELambda lambdaPos (FormalNamedSet name formals hasEllipsis) body NoCaptureInfo)
 
 -- | Parse the inside of @{ ... }@ formals (comma-separated, optional defaults,
 -- optional ellipsis). Expects the closing @}@.  A name written twice is
 -- refused by the lambda once its body has parsed ('validateFormals').
-parseFormalsBody :: Parser ([WrittenFormal], Bool)
+parseFormalsBody :: Parser ([Formal], Bool)
 parseFormalsBody = do
   tok <- peek
   case tok of
@@ -210,7 +203,7 @@ parseFormalsBody = do
       pure ([], True)
     _ -> parseFormalsList []
 
-parseFormalsList :: [WrittenFormal] -> Parser ([WrittenFormal], Bool)
+parseFormalsList :: [Formal] -> Parser ([Formal], Bool)
 parseFormalsList acc = do
   pos <- currentPos
   name <- expectIdent
@@ -223,7 +216,7 @@ parseFormalsList acc = do
   -- Upstream Nix interns a formal's name once the formal, its default
   -- included, is parsed.
   recordName name
-  let formal = WrittenFormal pos Formal {fName = name, fDefault = defVal}
+  let formal = Formal {fPos = pos, fName = name, fDefault = defVal}
       newAcc = formal : acc
   tok <- peek
   case tok of
@@ -255,11 +248,11 @@ data Written = WrittenOnce | WrittenAgain !SrcPos
 -- ('SymbolPlace'), at its second formal, since upstream orders the
 -- formals by symbol before it looks; then an \@-name that one of the
 -- formals has, at the lambda.
-validateFormals :: [WrittenFormal] -> Maybe (SrcPos, Text) -> Parser ()
+validateFormals :: [Formal] -> Maybe (SrcPos, Text) -> Parser ()
 validateFormals formals named = do
   place <- symbolPlace
   let written = foldl' write Map.empty formals
-      write seen (WrittenFormal pos formal) = Map.alter (Just . again pos) (fName formal) seen
+      write seen formal = Map.alter (Just . again (fPos formal)) (fName formal) seen
       again _ Nothing = WrittenOnce
       again pos (Just WrittenOnce) = WrittenAgain pos
       again _ (Just earlier) = earlier

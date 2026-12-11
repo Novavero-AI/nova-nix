@@ -159,9 +159,11 @@ data Binding
 data InheritedName = InheritedName !SrcPos !Text
   deriving (Eq, Show)
 
--- | A single formal parameter with optional default.
+-- | A single formal parameter with optional default, at the position its
+-- name is written, as upstream's @Formal@ holds one (nixexpr.hh).
 data Formal = Formal
-  { fName :: !Text,
+  { fPos :: !SrcPos,
+    fName :: !Text,
     fDefault :: !(Maybe Expr)
   }
   deriving (Eq, Show)

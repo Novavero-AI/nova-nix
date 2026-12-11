@@ -64,6 +64,7 @@ printf '{ a = 1;\n  f = x: x;\n  g = { b, c ? 2 }: b;\n  h = args@{ d }: d;\n  n
 # The positions a file gives: __curPos, and the position of an attribute.
 printf '\n  __curPos\n' >"$fixture/curpos.nix"
 printf 'builtins.unsafeGetAttrPos "a" {\n  a = 1;\n}\n' >"$fixture/attrpos.nix"
+printf '{ a\n, b ? 1\n}@args: a\n' >"$fixture/formals.nix"
 
 # Outputs are compared byte for byte, markers included: this evaluator
 # prints an unforced element and a function with the markers upstream's
@@ -392,6 +393,7 @@ check "a chain of eight updates prints as one set" "$chain builtins.deepSeq l l"
 check "a chain of eight updates names its attributes" "$chain builtins.attrNames l"
 check "a chain of eight updates lists its values" "$chain builtins.attrValues l"
 check "an attribute keeps its position, from the set under a layer and from the layer" 'let l = import ./layered.nix; p = n: let q = builtins.unsafeGetAttrPos n l; in [ q.line q.column ]; v = [ (p "a") (p "b") ]; in builtins.deepSeq v v'
+check "functionArgs gives each formal its position" 'let f = builtins.functionArgs (import ./formals.nix); p = n: let q = builtins.unsafeGetAttrPos n f; in [ q.line q.column ]; v = [ (p "a") (p "b") ]; in builtins.deepSeq v v'
 check "a layered set equals the set it reads as" 'let s = { a = 1; b = 2; }; v = [ (s // { c = 3; } == { a = 1; b = 2; c = 3; }) (s // { b = 3; } == { a = 1; b = 3; }) (s // { b = 3; } == s) ]; in builtins.deepSeq v v'
 check "builtins that read a layered set" 'let l = { a = 1; b = 2; } // { b = 3; c = 4; }; v = [ (builtins.removeAttrs l [ "b" ]) (builtins.intersectAttrs l { a = 0; c = 0; z = 0; }) (builtins.intersectAttrs { b = 0; } l) (builtins.mapAttrs (n: x: x * 10) l) (builtins.listToAttrs (builtins.attrValues (builtins.mapAttrs (name: value: { inherit name value; }) l))) ]; in builtins.deepSeq v v'
 check "with a layered set" 'let a = { x = 1; y = 2; }; v = with (a // { y = 3; }); [ x y ]; in builtins.deepSeq v v'
