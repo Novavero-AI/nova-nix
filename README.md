@@ -261,12 +261,12 @@ $ nova-nix eval greet.nix
 ### Build GNU Hello on Windows
 
 The Windows package set is [nova-pkgs], and [its README][nova-pkgs-readme] says
-what it needs and how to use it. A search path entry can name it by the URL of
-its tarball, which nova-nix downloads into the store and unpacks, so Git is not
-needed. In PowerShell:
+what it needs and how to use it. `<nova-pkgs>` names it with no flag: on Windows
+the search path ends with an entry for its tarball, which nova-nix downloads
+into the store and unpacks, so Git is not needed. In PowerShell:
 
 ```console
-> nova-nix build -I nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz '<nova-pkgs>' -A hello
+> nova-nix build '<nova-pkgs>' -A hello
 > .\result\bin\hello.exe
 Hello, world!
 ```

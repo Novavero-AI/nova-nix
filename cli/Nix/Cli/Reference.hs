@@ -159,12 +159,13 @@ codeSpan text = T.singleton codeMark <> text <> T.singleton codeMark
 
 -- | What the reference says the @nix-path@ setting is: the entries after
 -- the @-I@ ones, what replaces and changes them, and the default entries
--- that follow them, with the system state directory they are found in.
+-- that follow them, with the system state directory they are found in and
+-- the entries Windows adds.
 nixPathDescription :: Text
 nixPathDescription =
   "The search path `<name>` is looked up in, entries separated by spaces, each a path or `NAME=PATH`, after the `-I` entries; a set `NIX_PATH` replaces it, whatever the sources before it gave, and `--nix-path` and `--extra-nix-path` change it. Unless `restrict-eval` is on, the default entries that exist follow: `~/.nix-defexpr/channels` (`defexpr/channels` in the state directory with `use-xdg-base-directories`), then root's `nixpkgs` channel as `nixpkgs=PATH` and root's channels directory, which is `profiles/per-user/root/channels` in the system state directory. That is `$NIX_STATE_DIR` when it is set and not empty, otherwise "
     <> codeSpan (T.pack posixStateDirectory)
-    <> ", or on Windows `nix\\state` in the all-users application data folder"
+    <> ", or on Windows `nix\\state` in the all-users application data folder. On Windows the entry `nova-pkgs=URL` follows them, the archive of the `nova-pkgs-unstable` branch of nova-pkgs, which a `<nova-pkgs>` lookup downloads when it reaches the entry, so `<nova-pkgs>` names the package set with no flag; `restrict-eval` leaves it out as it does the others, and an entry of the same name from `-I`, `nix-path` or `NIX_PATH` is looked in before it"
 
 -- | The program's name, as every invocation starts.
 programName :: Text

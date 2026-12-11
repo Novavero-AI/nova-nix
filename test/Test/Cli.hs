@@ -107,6 +107,7 @@ import qualified System.Process as Proc
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
 import qualified Test.QuickCheck as QC
+import Test.SearchPath (hostEntries)
 import Text.Read (readMaybe)
 
 -- ---------------------------------------------------------------------------
@@ -4834,7 +4835,8 @@ testEvalPolicyCLI = do
 -- | The bundled expressions in the data directory @NIX_DATA_DIR@ names,
 -- through the binary, each compared with nix-instantiate 2.36.0, whose
 -- built-in corepkgs they stand in for: they are no search path entry, so
--- @builtins.nixPath@ holds only what @NIX_PATH@ and @-I@ give;
+-- @builtins.nixPath@ holds only what @NIX_PATH@ and @-I@ give, and the
+-- host's own default entries ('hostEntries');
 -- after every entry a name below @nix/@ is the file below the data
 -- directory's @nix@ directory, without looking for it, which every mode
 -- may read; and nothing else of the data directory is found.  A path in
@@ -4899,7 +4901,7 @@ testCorepkgsCLI = do
           )
           ""
       sequence
-        [ expectRun "builtins.nixPath lists only the entries NIX_PATH and -I give" [("NIX_PATH", "a=" <> own)] ["eval", "--strict", "-I", "b=" <> empty, "--expr", "map (entry: entry.prefix) builtins.nixPath"] (ExitSuccess, ["[ \"b\" \"a\" ]"], []),
+        [ expectRun "builtins.nixPath lists only the entries NIX_PATH and -I give, and the host's own default ones" [("NIX_PATH", "a=" <> own)] ["eval", "--strict", "-I", "b=" <> empty, "--expr", "map (entry: entry.prefix) builtins.nixPath"] (ExitSuccess, ["[ " <> unwords (map show (["b", "a"] ++ map (takeWhile (/= '=')) hostEntries)) <> " ]"], []),
           expectRun "under --pure-eval builtins.nixPath is empty" [("NIX_PATH", "a=" <> own)] ["eval", "--pure-eval", "--expr", "builtins.nixPath"] (ExitSuccess, ["[ ]"], []),
           prints "a name below nix/ that no entry holds is the bundled file" ["eval", "--expr", "builtins.findFile [ ] \"nix/fetchurl.nix\""] bundledFile,
           prints "a <nix/...> lookup reads the bundled file" ["eval", "--expr", "import <nix/fetchurl.nix>"] "\"bundled\"",
@@ -5087,7 +5089,7 @@ testSearchPathFetchCLI = do
               (ExitFailure 1, [], [refusal])
                 | "error: access to absolute path '/nix/store/" `isPrefixOf` refusal && "-source/f' is forbidden in restricted mode" `isSuffixOf` refusal -> Pass
               other -> Fail ("expected the downloaded root refused, got " <> T.pack (show other)),
-          prints "each -I value is one entry" ["--strict", "-I", "n=flake:github:NixOS/nixpkgs", "-I", "a:b", "--expr", "map (entry: entry.prefix + \"=\" + entry.path) builtins.nixPath"] "[ \"n=flake:github:NixOS/nixpkgs\" \"=a:b\" ]",
+          prints "each -I value is one entry" ["--strict", "-I", "n=flake:github:NixOS/nixpkgs", "-I", "a:b", "--expr", "map (entry: entry.prefix + \"=\" + entry.path) builtins.nixPath"] ("[ " <> unwords (map show (["n=flake:github:NixOS/nixpkgs", "=a:b"] ++ hostEntries)) <> " ]"),
           prints "under --restrict-eval a store root allows the closure the store reports" ["--restrict-eval", "-I", "r=" <> referrer, "--expr", "builtins.readFile \"" <> referred <> "\""] "\"referred\\n\"",
           expectRun
             "under --restrict-eval a root in the store directory that names no store path fails the start in upstream's words"

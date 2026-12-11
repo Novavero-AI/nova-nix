@@ -1,8 +1,9 @@
 -- | The lookup path: the entries @\<name\>@ is resolved in, and
 -- @builtins.nixPath@ lists.
 --
--- It is built as upstream Nix builds it.  Under @pure-eval@ it is empty.
--- Otherwise it holds, in this order:
+-- It is built as upstream Nix builds it, with one default entry more on
+-- Windows.  Under @pure-eval@ it is empty.  Otherwise it holds, in this
+-- order:
 --
 -- 1. the @-I@ entries ('lpIncludes'), each as it is given;
 --
@@ -14,9 +15,12 @@
 --    @--extra-nix-path@, which adds to it, each as it is given
 --    ('lpFlags');
 --
--- 3. unless @restrict-eval@ is on, the default entries ('lpDefaults'):
---    the user's channels, @nixpkgs=@ root's @nixpkgs@ channel and root's
---    channels directory, each only where it exists ('defaultEntries').
+-- 3. unless @restrict-eval@ is on, the default entries: the user's
+--    channels, @nixpkgs=@ root's @nixpkgs@ channel and root's channels
+--    directory, each only where it exists ('lpDefaults',
+--    'defaultEntries'); then the entries the host adds
+--    ('hostDefaultEntries'), which on Windows name the nova-pkgs package
+--    set.
 --
 -- The entries are bytes, as upstream's are: a setting's value is cut
 -- into entries at whitespace ('Nix.Config.configTokens'), and @NIX_PATH@
@@ -39,6 +43,7 @@ module Nix.SearchPath
     existingDefaultEntries,
     rootChannelsDirectory,
     readDefaultNixPath,
+    hostDefaultEntries,
   )
 where
 
@@ -52,6 +57,7 @@ import Data.Text (Text)
 import Nix.Builtins (splitNixPath)
 import Nix.Config (configTokens)
 import Nix.Eval.Policy (EvalPolicy (..))
+import Nix.Host (Host (..))
 import Nix.HostPath (asciiPath, hostPathBytes)
 import Nix.Profile.Generation (ProfileLinkPlace, readDefaultExpressionDirectory)
 import Nix.StateDir (readSystemStateDirectory)
@@ -78,14 +84,16 @@ data LookupPathSources = LookupPathSources
   }
   deriving (Eq, Show)
 
--- | The lookup path an evaluation under the policy has: none when it is
--- pure, otherwise the @-I@ entries, then those of the setting
+-- | The lookup path an evaluation on the host under the policy has: none
+-- when it is pure, otherwise the @-I@ entries, then those of the setting
 -- ('nixPathSetting'), then the defaults where the policy has them
--- ('usesDefaultEntries').
-lookupPathEntries :: EvalPolicy -> LookupPathSources -> [ByteString]
-lookupPathEntries policy sources
+-- ('usesDefaultEntries'): those that exist ('lpDefaults'), then the
+-- host's ('hostDefaultEntries').  The host's come last of all, and
+-- neither @NIX_PATH@ nor @--nix-path@ removes them.
+lookupPathEntries :: Host -> EvalPolicy -> LookupPathSources -> [ByteString]
+lookupPathEntries host policy sources
   | epPureEval policy = []
-  | usesDefaultEntries policy = given ++ lpDefaults sources
+  | usesDefaultEntries policy = given ++ lpDefaults sources ++ hostDefaultEntries host
   | otherwise = given
   where
     given = lpIncludes sources ++ nixPathSetting (lpConfigured sources) (lpVariable sources) (lpFlags sources)
@@ -170,6 +178,29 @@ readDefaultNixPath policy place home
 -- | Root's channels directory below a system state directory.
 rootChannelsDirectory :: OsPath -> OsPath
 rootChannelsDirectory stateDir = stateDir </> asciiPath "profiles" </> asciiPath "per-user" </> asciiPath "root" </> asciiPath channelsName
+
+-- | The default entries a host has beyond the channels that exist: none on
+-- a Posix host, which has upstream's defaults only, and on Windows the
+-- nova-pkgs package set, so that @\<nova-pkgs\>@ names it with no flag, as
+-- @\<nixpkgs\>@ names nixpkgs through a fresh upstream installation's root
+-- channel.  The entry is a URL, downloaded when a lookup reaches it, so
+-- unlike the channels it is not looked for on the file system
+-- ('existingDefaultEntries').
+hostDefaultEntries :: Host -> [ByteString]
+hostDefaultEntries PosixHost = []
+hostDefaultEntries WindowsHost = [novaPkgsName <> "=" <> novaPkgsArchiveUrl]
+
+-- | The prefix of the Windows default entry: the name the nova-pkgs
+-- package set is looked up by.
+novaPkgsName :: ByteString
+novaPkgsName = "nova-pkgs"
+
+-- | The archive the Windows default entry names: the @nova-pkgs-unstable@
+-- branch of the nova-pkgs repository, which that project's CI moves to
+-- each commit whose toolchain the public cache serves, so a build from it
+-- substitutes its compilers instead of building them.
+novaPkgsArchiveUrl :: ByteString
+novaPkgsArchiveUrl = "https://github.com/Novavero-AI/nova-pkgs/archive/nova-pkgs-unstable.tar.gz"
 
 -- | The name of a directory that holds channels.
 channelsName :: String

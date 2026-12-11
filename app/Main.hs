@@ -467,7 +467,7 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
   sources <- lookupPathSources opts config policy home
   corepkgs <- corepkgsDirBytes dataDir
   registries <- flakeRegistrySources config
-  let searchPath = mapM parseSearchPathEntry (lookupPathEntries policy sources)
+  let searchPath = mapM parseSearchPathEntry (lookupPathEntries currentHost policy sources)
   downloadCache <- lazyDownloadCache logger (ncTarballTtl config) home
   withEvalSession (SessionSettings policy searchPath (Just corepkgs) registries storeDir baseDir regions store logger) $ \st0 -> do
     let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config, esDownloadCache = downloadCache}
