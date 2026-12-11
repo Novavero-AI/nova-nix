@@ -7,9 +7,11 @@ when a command fails or prints other than the page says.
 A session is a fenced block tagged `console`. A line starting with "> " is
 a command; the lines after it, up to the next command or the end of the
 block, are what the command prints to standard output. A command with no
-lines after it is checked only for success. Every command of the page runs
-in this one PowerShell session, so a change of folder carries on to the
-next, as it does for a reader who types them.
+lines after it is checked only for success. A fenced block whose info
+string has file="PATH" is a file the reader saves: its lines are written
+to PATH, under the current folder, before the commands after it run.
+Every step of the page runs in this one PowerShell session, so a change of
+folder carries on to the next, as it does for a reader who types them.
 
 Before each command, Path is read again from the registry, machine entries
 then the user's, as a terminal opened at that point reads it: a page that
@@ -18,8 +20,8 @@ the same here. Standard error is shown and not compared, since progress
 and warnings there vary between runs. A command fails when it throws, and
 a command that starts a program also fails on a nonzero exit status.
 
-With -List the sessions are printed as the parser reads them, and nothing
-runs.
+With -List the steps are printed as the parser reads them, a file as
+"= PATH" and its lines, and nothing runs.
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -31,40 +33,66 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $CommandPrompt = '> '
-$OpenFence = '^```console\s*$'
+$FileMarker = '= '
+$OpenFence = '^```(?<info>.*)$'
 $CloseFence = '^```\s*$'
+$FileAttribute = '\bfile="(?<path>[^"]+)"'
 
-function Get-ConsoleStep {
+function Get-PageStep {
     param([string[]] $Lines, [string] $Source)
     $steps = New-Object System.Collections.Generic.List[object]
-    $inSession = $false
+    # prose, console (a session), file (a file to save) or other (a block
+    # that is neither, skipped).
+    $mode = 'prose'
     $current = $null
     $number = 0
     foreach ($line in $Lines) {
         $number++
-        if (-not $inSession) {
-            if ($line -match $OpenFence) { $inSession = $true }
+        if ($mode -eq 'prose') {
+            if ($line -match $OpenFence) {
+                $info = $Matches['info'].Trim()
+                if ($info -match $FileAttribute) {
+                    $current = [pscustomobject]@{
+                        Kind    = 'file'
+                        Line    = $number
+                        Path    = $Matches['path']
+                        Content = New-Object System.Collections.Generic.List[string]
+                    }
+                    $steps.Add($current)
+                    $mode = 'file'
+                } elseif (($info -split '\s+', 2)[0] -eq 'console') {
+                    $current = $null
+                    $mode = 'console'
+                } else {
+                    $mode = 'other'
+                }
+            }
             continue
         }
         if ($line -match $CloseFence) {
-            $inSession = $false
+            $mode = 'prose'
             $current = $null
             continue
         }
-        if ($line.StartsWith($CommandPrompt)) {
-            $current = [pscustomobject]@{
-                Line     = $number
-                Command  = $line.Substring($CommandPrompt.Length)
-                Expected = New-Object System.Collections.Generic.List[string]
+        if ($mode -eq 'file') {
+            $current.Content.Add($line)
+        } elseif ($mode -eq 'console') {
+            if ($line.StartsWith($CommandPrompt)) {
+                $current = [pscustomobject]@{
+                    Kind     = 'command'
+                    Line     = $number
+                    Command  = $line.Substring($CommandPrompt.Length)
+                    Expected = New-Object System.Collections.Generic.List[string]
+                }
+                $steps.Add($current)
+            } elseif ($null -ne $current) {
+                $current.Expected.Add($line)
+            } else {
+                throw "${Source}:${number}: a console session line before its first command: $line"
             }
-            $steps.Add($current)
-        } elseif ($null -ne $current) {
-            $current.Expected.Add($line)
-        } else {
-            throw "${Source}:${number}: a console session line before its first command: $line"
         }
     }
-    if ($inSession) { throw "${Source}: a console session is not closed" }
+    if ($mode -ne 'prose') { throw "${Source}: a fenced block is not closed" }
     return , $steps
 }
 
@@ -91,19 +119,35 @@ function Update-SessionPath {
 }
 
 $lines = Get-Content -LiteralPath $Page -Encoding UTF8
-$steps = Get-ConsoleStep -Lines $lines -Source $Page
+$steps = Get-PageStep -Lines $lines -Source $Page
 
 if ($List) {
     foreach ($step in $steps) {
-        "$CommandPrompt$($step.Command)"
-        $step.Expected
+        if ($step.Kind -eq 'file') {
+            "$FileMarker$($step.Path)"
+            $step.Content
+        } else {
+            "$CommandPrompt$($step.Command)"
+            $step.Expected
+        }
     }
     return
 }
 
-if ($steps.Count -eq 0) { throw "${Page}: no console session to run" }
+if (@($steps | Where-Object { $_.Kind -eq 'command' }).Count -eq 0) {
+    throw "${Page}: no console session to run"
+}
 
 foreach ($step in $steps) {
+    if ($step.Kind -eq 'file') {
+        # Written as a reader's editor writes it on Windows: UTF-8 without a
+        # byte order mark, each line ended by CRLF.
+        $target = Join-Path (Get-Location).Path $step.Path
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        [IO.File]::WriteAllLines($target, [string[]] $step.Content)
+        Write-Host "${Page}:$($step.Line): saved $($step.Path)"
+        continue
+    }
     Update-SessionPath
     Write-Host "${Page}:$($step.Line): $CommandPrompt$($step.Command)"
     $startsProgram = Test-StartsProgram -CommandLine $step.Command
@@ -127,4 +171,4 @@ foreach ($step in $steps) {
         }
     }
 }
-Write-Host "${Page}: $($steps.Count) commands ran as the page shows"
+Write-Host "${Page}: $($steps.Count) steps ran as the page shows"
