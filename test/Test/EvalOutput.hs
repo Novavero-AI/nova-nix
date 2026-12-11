@@ -256,6 +256,11 @@ testEvalOutput = do
         runTestM "--xml gives a pattern's function the position of its first token" $
           expecting (document "  <function column=\"1\" line=\"1\">\n    <attrspat ellipsis=\"1\" name=\"args\">\n      <attr name=\"a\" />\n    </attrspat>\n  </function>\n")
             <$> xml ReadForced XmlWithLocations "args@{ a, ... }: a",
+        -- The derivation function is the wrapper's lambda, which sits at
+        -- the line and column its text puts it, in the file it is named for.
+        runTestM "--xml gives the derivation function the position of the wrapper's lambda" $
+          expecting (document "  <function column=\"1\" line=\"29\" path=\"/derivation-internal.nix\">\n    <attrspat ellipsis=\"1\" name=\"drvAttrs\">\n      <attr name=\"outputs\" />\n    </attrspat>\n  </function>\n")
+            <$> xml ForceValues XmlWithLocations "derivation",
         runTestM "--xml writes a primop as unevaluated, and an attribute no source gave no position" $ do
           primop <- xml ForceValues XmlWithLocations "builtins.map"
           listed <- xml ForceValues XmlWithLocations "builtins.fromJSON \"{\\\"a\\\":1}\""

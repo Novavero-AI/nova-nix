@@ -2398,6 +2398,16 @@ check "__curPos prints its line and column as thunks" 'import ./curpos.nix'
 check "builtins.trace prints the line and column of a position as thunks" 'builtins.trace (import ./attrpos.nix) null'
 withFlags "--strict" checkBytes "--strict prints the position of an attribute" 'import ./attrpos.nix'
 withFlags "--strict" checkBytes "--strict prints __curPos" 'import ./curpos.nix'
+
+# The derivation wrapper is upstream's own text, so the function and each
+# attribute a derivation defines are at the positions upstream gives them.
+# From 2.36.0 upstream reads the text as it is; earlier releases read it with
+# a line before it, so each position is a line later there, and nova-nix
+# follows the newest.
+if upstreamAtLeast 2.36.0; then
+  withFlags "--xml --strict" checkBytes "--xml --strict gives the derivation function its position" 'derivation'
+  withFlags "--xml --strict" checkBytes "--xml --strict gives a derivation's attributes the positions of the wrapper" 'derivation { name = "x"; system = "x86_64-linux"; builder = "/bin/sh"; }'
+fi
 withFlags "--json --xml" checkBytes "the last of --json and --xml gives the output: --xml" '{ a = 1; }'
 withFlags "--xml --json" checkBytes "the last of --xml and --json gives the output: --json" '{ a = 1; }'
 withFlags "--no-location --json" checkBytes "--no-location does not change JSON" '{ a = 1; }'

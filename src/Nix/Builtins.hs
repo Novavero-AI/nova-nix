@@ -185,43 +185,80 @@ targetNixVersion = "2.24.9"
 -- forcing a derivation to WHNF forces the argument set and @outputs@ with
 -- each name in it, and none of the other attributes.
 --
--- The rest is fixed by what a program can observe of upstream's wrapper,
--- which the parity job compares this one with: the formals, which
--- @functionArgs@ shows, and the name the @\@@ binds, which @toXML@ shows
--- too; @outputs@ forced by @map@, then @head@, then @listToAttrs@ over every
--- name, which decides the error a malformed list raises; and the arguments'
--- own values in the result, which @==@ shows for a function: it forces
--- both sides, then takes one value as equal to itself (@eqValues@,
--- eval.cc at 2.36.0).  So the wrapper shares what upstream's does: an
--- output's set is one value in @all@, under its name and as the result,
--- and each output has a @drvPath@ of its own.  The attributes it defines
--- are at this text's lines, which differ from upstream's.  Its
--- identifiers are upstream's (@strict@, @commonAttrs@, @outputsList@ and
--- @x@), which the evaluator interns as it starts
--- ("Nix.Eval.StartupSymbols"), so compiling it interns no name, wherever
--- in an evaluation it compiles.
+-- The text is upstream's wrapper byte for byte, comments and blank
+-- lines included, because what a program can observe of the wrapper is
+-- what that text does: the formals, which @functionArgs@ shows, and the
+-- name the @\@@ binds, which @toXML@ shows too; @outputs@ forced by @map@,
+-- then @head@, then @listToAttrs@ over every name, which decides the error
+-- a malformed list raises; the arguments' own values in the result, which
+-- @==@ shows for a function: it forces both sides, then takes one value as
+-- equal to itself; and the position of the function and of each attribute
+-- it defines, which @unsafeGetAttrPos@ and @--xml@ show.  An output's set is one value in
+-- @all@, under its name and as the result, and each output has a
+-- @drvPath@ of its own.  Its identifiers are upstream's (@strict@,
+-- @commonAttrs@, @outputsList@, @outputToAttrListElement@ and @x@), which the evaluator interns as it
+-- starts ("Nix.Eval.StartupSymbols"), so compiling it interns no name,
+-- wherever in an evaluation it compiles.
 derivationWrapperSource :: ByteString
 derivationWrapperSource =
   BC.unlines
-    [ "{ outputs ? [ \"out\" ], ... }@drvAttrs:",
+    [ "# This is the implementation of the `derivation` builtin function.",
+      "# It's actually a wrapper around the `derivationStrict` primop.",
+      "# Note that the following comment will be shown in :doc in the repl, but not in the manual.",
+      "",
+      "/**",
+      "  Create a derivation.",
+      "",
+      "  # Inputs",
+      "",
+      "  The single argument is an attribute set that describes what to build and how to build it.",
+      "  See https://nix.dev/manual/nix/2.23/language/derivations",
+      "",
+      "  # Output",
+      "",
+      "  The result is an attribute set that describes the derivation.",
+      "  Notably it contains the outputs, which in the context of the Nix language are special strings that refer to the output paths, which may not yet exist.",
+      "  The realisation of these outputs only occurs when needed; for example",
+      "",
+      "    * When `nix-build` or a similar command is run, it realises the outputs that were requested on its command line.",
+      "      See https://nix.dev/manual/nix/2.23/command-ref/nix-build",
+      "",
+      "    * When `import`, `readFile`, `readDir` or some other functions are called, they have to realise the outputs they depend on.",
+      "      This is referred to as \"import from derivation\".",
+      "      See https://nix.dev/manual/nix/2.23/language/import-from-derivation",
+      "",
+      "  Note that `derivation` is very bare-bones, and provides almost no commands during the build.",
+      "  Most likely, you'll want to use functions like `stdenv.mkDerivation` in Nixpkgs to set up a basic environment.",
+      "*/",
+      "drvAttrs@{",
+      "  outputs ? [ \"out\" ],",
+      "  ...",
+      "}:",
+      "",
       "let",
+      "",
       "  strict = derivationStrict drvAttrs;",
-      "  outputsList = map (outputName: {",
-      "    name = outputName;",
-      "    value = commonAttrs // {",
-      "      type = \"derivation\";",
-      "      inherit outputName;",
-      "      drvPath = strict.drvPath;",
-      "      outPath = builtins.getAttr outputName strict;",
-      "    };",
-      "  }) outputs;",
+      "",
       "  commonAttrs =",
       "    drvAttrs",
-      "    // builtins.listToAttrs outputsList",
+      "    // (builtins.listToAttrs outputsList)",
       "    // {",
-      "      inherit drvAttrs;",
       "      all = map (x: x.value) outputsList;",
+      "      inherit drvAttrs;",
       "    };",
+      "",
+      "  outputToAttrListElement = outputName: {",
+      "    name = outputName;",
+      "    value = commonAttrs // {",
+      "      outPath = strict.${outputName};",
+      "      drvPath = strict.drvPath;",
+      "      type = \"derivation\";",
+      "      inherit outputName;",
+      "    };",
+      "  };",
+      "",
+      "  outputsList = map outputToAttrListElement outputs;",
+      "",
       "in",
       "(builtins.head outputsList).value"
     ]

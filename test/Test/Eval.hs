@@ -7123,9 +7123,13 @@ testUnsafeGetAttrPos = do
       noPosition "a builtin has none" "builtins.unsafeGetAttrPos \"map\" builtins",
       -- A derivation's own attributes are on the wrapper's lines
       -- ('derivationWrapperSource'), under upstream's file name.
-      inWrapper "a derivation's type is in the wrapper" "type" (7, 7),
-      inWrapper "a derivation's output is at the wrapper's listToAttrs value" "out" (6, 5),
-      inWrapper "a derivation's inherited drvAttrs is at the name" "drvAttrs" (17, 15),
+      inWrapper "a derivation's type is in the wrapper" "type" (51, 7),
+      inWrapper "a derivation's output is at the wrapper's listToAttrs value" "out" (48, 5),
+      inWrapper "a derivation's inherited drvAttrs is at the name" "drvAttrs" (43, 15),
+      inWrapper "a derivation's all is in the wrapper" "all" (42, 7),
+      inWrapper "a derivation's outPath is in the wrapper" "outPath" (49, 7),
+      inWrapper "a derivation's drvPath is in the wrapper" "drvPath" (50, 7),
+      inWrapper "a derivation's inherited outputName is at the name" "outputName" (52, 15),
       inFile "a derivation keeps its argument's positions" (derivationAttrPos "name") (2, 3),
       -- Text with no file behind it records positions that name none,
       -- as upstream's Pos::String origin makes mkPos answer null.
