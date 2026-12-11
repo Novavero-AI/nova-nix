@@ -1,9 +1,9 @@
 # Windows
 
 On Windows nova-nix is a native x64 program with no POSIX layer under
-it, and Windows on Arm runs the same executable under x64 emulation. The
-evaluator, the store and the builder are the code they are on Linux and
-macOS. What Windows decides is where they meet the machine: where the
+it, and Windows 11 on Arm runs the same executable under x64 emulation.
+The evaluator, the store and the builder are the code they are on Linux
+and macOS. What Windows decides is where they meet the machine: where the
 store lives and who may change it, how a path is spelled, what NTFS
 cannot hold that a NAR records, how a builder starts, and how a client
 reaches the daemon.
@@ -11,7 +11,10 @@ reaches the daemon.
 Two properties hold through every choice below. A derivation evaluated
 on Windows has the store paths it has everywhere else, and a path
 unpacked on Windows serializes back to the exact NAR it came from, so
-its hash still checks.
+its hash still checks. The first has one exception: a source tree
+copied from outside the store that holds executable files has a
+different path than on Linux, since each of its files reads as not
+executable ([The executable bit](#the-executable-bit)).
 
 The Windows packages come from
 [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs#readme), a package
@@ -33,7 +36,10 @@ Builds are the reason the directory is fixed. A builder sees
 its store paths under the store's real directory and writes them into
 what it makes, so the compilers cache.novavero.ai serves name
 `C:/nix/store`. A store at another directory computes the same paths,
-but has to build the toolchain itself rather than download it, as
+so it downloads those compilers from the default cache all the same, and
+they name `C:/nix/store` rather than its own directory. To build the
+toolchain in such a store, set `substituters =` in `nix.conf`
+([Configuration](../reference/configuration.md)), as
 [nova-pkgs' bootstrap guide](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md)
 explains.
 
@@ -90,7 +96,10 @@ of its UTF-16, and one holding an unpaired surrogate, which has no UTF-8
 form, is refused rather than approximated. A `.nix` file that begins
 with a UTF-16 or UTF-8 byte-order mark is read in that encoding. The
 store's own Win32 calls take paths in the `\\?\` form, so a path longer
-than `MAX_PATH` opens there as it does through GHC's file functions.
+than `MAX_PATH` opens there as it does through GHC's file functions. The
+call that sets a directory's case sensitivity takes the path as given,
+and past `MAX_PATH` it fails, which falls back to the case-hack
+([below](#names-that-differ-only-by-case)).
 
 ## What NTFS does not hold
 
@@ -99,14 +108,22 @@ Linux one does: symbolic links, an executable bit, and sibling names that
 differ only by case. For each, nova-nix keeps the NAR's meaning on disk
 rather than an approximation of it.
 
+A NAR can also name an entry Windows cannot hold at all, which nova-nix
+refuses before it writes anything. A directory entry name is refused when
+it holds a character Win32 reserves (`<`, `>`, `:`, `"`, `\`, `|`, `?`,
+`*` or a control), is a Windows device name, ends in a dot or a space, or
+has no UTF-16 form, and a link target with no UTF-16 form is refused too.
+A path that holds one does not unpack, whichever way it arrives.
+
 ### Symbolic links
 
 nova-nix makes native symbolic links: those a NAR holds, the `result`
 link a build makes, and a profile's links. Windows lets a process make
-one only in Developer Mode or elevated. Without either, building or
-downloading a path that holds a link fails with an error naming the
-link. Storing a copy of the target in its place would store content that
-does not match the path's own address.
+one only in Developer Mode or elevated. Without either, downloading a
+path that holds a link fails with an error naming the link, and a build
+whose own tool makes a link fails with that tool's error. Storing a copy
+of the target in its place would store content that does not match the
+path's own address.
 
 A Windows link is either a file link or a directory link, and a NAR's
 link is made as whichever its target is. So a NAR's links are made after
@@ -132,7 +149,8 @@ hash. nova-nix keeps the bit as an NTFS alternate data stream named
 `nova.exec`, whose presence is the bit. It is set before a path is made
 read-only and carried across copies. A file that nova-nix did not write
 has no stream, so when evaluation copies a source tree from outside the
-store, every file in it reads as not executable.
+store, every file in it reads as not executable, so the tree's store
+path differs from its Linux path when a file in it is executable there.
 
 ### Names that differ only by case
 
@@ -153,9 +171,9 @@ in a build directory only the user can open. The builder is started
 through GHC's process library, which calls `CreateProcess`, and its
 whole process tree runs in a Win32 job object:
 
-- Closing the job kills every process in it, so an interrupt ends the
-  builder's descendants too, and the build waits until every process in
-  the tree has exited, not only the builder.
+- An interrupt ends the builder's descendants too: terminating the
+  builder terminates the job, and so every process in it, and the build
+  waits until every process in the tree has exited, not only the builder.
 - A process in the job that meets an unhandled exception, as a configure
   test does when it divides by zero to see whether that raises
   `SIGFPE`, ends at once with the exception's code. Otherwise Windows
@@ -167,7 +185,9 @@ whole process tree runs in a Win32 job object:
 The builder's environment holds the build's variables and, from
 nova-nix's own environment, only `SystemRoot`, `SystemDrive` and
 `windir`, with `COMSPEC` made from `SystemRoot` and `PATHEXT` fixed at
-`.COM;.EXE;.BAT;.CMD`. Names compare without regard to case, so two
+`.COM;.EXE;.BAT;.CMD`. A fixed-output derivation's `impureEnvVars` also
+reach the builder, with the values nova-nix's environment holds, and win
+over the derivation's own. Names compare without regard to case, so two
 spellings of one name never both reach the builder. Unless the
 derivation sets them, `USERPROFILE` is the build directory and `PATH`
 is the builder's directory, its sibling `usr\bin`, then
@@ -246,8 +266,12 @@ itself: CI builds nova-nix there and runs its test suite, checks
 that a new store and its build directories are closed to other users and
 that a store under a directory another account could change is refused,
 runs the sandbox helper as build accounts under a test service, and with
-each change builds the start of nova-pkgs' bootstrap chain, from its
-seed to `kaem`, on x64 and Arm, and GNU Hello on x64.
+each change that lands builds the start of nova-pkgs' bootstrap chain,
+from its seed to `kaem`, on x64 and Arm, and GNU Hello on x64. A pull
+request that changes only light paths, such as documentation and the
+evaluator, skips those builds, and the merge queue runs them. The Hello
+check passes without building Hello when the cache lacks a rung of the
+toolchain that a change altered.
 
 ## Where to read more
 

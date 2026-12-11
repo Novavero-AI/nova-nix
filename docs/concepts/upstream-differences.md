@@ -16,7 +16,9 @@ held to it in five places:
   output paths upstream Nix computes. A path's hash covers the hashes of the
   derivation's inputs, so one matching derivation path vouches for a whole
   closure. Paths are hashed as `/nix/store/...` wherever the store is, so a
-  derivation has the same paths on every platform.
+  derivation has the same paths on every platform, except that on Windows a
+  source tree copied from outside the store has a different path when it
+  holds executable files.
 - **The binary cache format.** nova-nix reads the narinfo and NAR files a
   cache serves, and their signatures, so on Linux and macOS it downloads what
   cache.nixos.org has built. `push` writes a directory cache that upstream Nix
@@ -50,9 +52,11 @@ stable channel, and the newest of both.
 Its main check is [`drvpath-cases.txt`](../../.github/parity/drvpath-cases.txt),
 a list of packages from the pinned trees, a NixOS system, cross-compiled
 packages and macOS packages. Each case fails unless nova-nix's derivation path
-equals upstream's byte for byte. When one fails,
-[`eval-cases.sh`](../../.github/parity/eval-cases.sh) runs smaller expressions
-through both programs and names the one that differs. Other steps compare the
+equals upstream's byte for byte.
+[`eval-cases.sh`](../../.github/parity/eval-cases.sh) runs in every pairing
+whose nova-nix build succeeded, whether or not those cases passed. It runs
+smaller expressions through both programs, and a difference fails the
+pairing on its own and names the expression. Other steps compare the
 lines `instantiate` prints, the JSON `derivation show` prints, the derivation
 graph of the nova-pkgs package set, a profile's generations, and a cache that
 `push` writes, which upstream Nix must download from under the key that signed
@@ -107,16 +111,17 @@ path refuses before it writes anything.
 
 Give nova-nix a store of its own with `--store`, or go through upstream's
 daemon, which owns that store. A store in another directory has the same store
-paths, but a build there writes that directory into its output, so the output's
-bytes differ from upstream's at the same path. A program from cache.nixos.org
-loads its libraries from `/nix/store`, so it runs only from a store there. The
-[store reference](../reference/store.md) has the details.
+paths, but a build there can write that directory into its output, and then
+the output's bytes differ from upstream's at the same path. A program from
+cache.nixos.org loads its libraries from `/nix/store`, so it runs only from a
+store there. The [store reference](../reference/store.md) has the details.
 
 ### Windows
 
 The parity jobs run on Linux, so on Windows nova-nix's own choices are the
 behaviour. They leave evaluation alone, so a derivation has the paths it has
-everywhere else. [Windows](../architecture/windows.md) describes each one.
+everywhere else, with one exception noted below.
+[Windows](../architecture/windows.md) describes each one.
 
 - The store is `C:\nix\store`. Paths are hashed as `/nix/store/...`, and the
   `C:\nix\store` spelling appears only where a path meets the machine.
@@ -131,9 +136,13 @@ everywhere else. [Windows](../architecture/windows.md) describes each one.
 - A builder runs as you, in a Win32 job object, with no sandbox.
 
 The evaluator and the hashing of store paths are the same code on every
-platform, so the Linux checks cover what they compute. CI also builds and tests
-nova-nix on Windows, and runs nova-pkgs' own checks with it: the chain from its
-seed to `kaem` on x64 and ARM64 Windows, and GNU Hello on x64.
+platform, so the Linux checks cover what they compute. The exception is a
+source tree copied from outside the store that holds executable files: Windows
+reads each file nova-nix did not write as not executable, so the tree has a
+different path than on Linux. CI also builds and tests nova-nix on Windows, and
+runs nova-pkgs' own checks with it before a change lands: the chain from its
+seed to `kaem` on x64 and ARM64 Windows, and GNU Hello on x64, which passes
+without building Hello when the cache lacks a rung a change altered.
 
 ### What nova-nix does not implement
 
@@ -148,8 +157,8 @@ seed to `kaem` on x64 and ARM64 Windows, and GNU Hello on x64.
 - Automatic garbage collection, and roots for the files a running program has
   open.
 
-The [README](../../README.md#status) lists what is not implemented, and the
-[roadmap](https://github.com/orgs/Novavero-AI/projects/1) tracks it.
+The [roadmap](https://github.com/orgs/Novavero-AI/projects/1) tracks the
+planned work.
 
 ## Where to go next
 

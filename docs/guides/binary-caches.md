@@ -120,8 +120,9 @@ A key from upstream Nix's `nix key generate-secret` works as well.
 
 ## Push to a nova-cache server
 
-A [nova-cache](https://github.com/Novavero-AI/nova-cache) server signs what it
-receives, with its own key, and takes pushes that carry its API key. [Run a
+A [nova-cache](https://github.com/Novavero-AI/nova-cache/blob/main/README.md)
+server signs what it receives, with its own key, and takes pushes that carry
+its API key. [Run a
 binary cache](https://github.com/Novavero-AI/nova-cache/blob/main/docs/guides/run-a-cache.md)
 starts one and makes the API key. `build` prints the output's path, and `push`
 uploads its closure:

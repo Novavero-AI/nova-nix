@@ -25,8 +25,10 @@ upstream's checks a whole closure.
 The store directory is part of the string that is hashed, and nova-nix
 always hashes `/nix/store` there, whatever directory the store is in and
 on every platform. Expressions see `/nix/store/...` too. So a derivation
-has the same paths on Windows as on Linux, wherever each store is. The
-store's real
+has the same paths on Windows as on Linux, wherever each store is, except
+for a source tree copied from outside the store that holds executable
+files, which Windows reads as not executable
+([Windows](windows.md#the-executable-bit)). The store's real
 directory is spelled only where a path meets the machine: a file opened,
 a builder started, a database row, a path printed.
 
@@ -35,7 +37,7 @@ own paths, and a Windows store none of anyone else's. The cost of
 hashing `/nix/store` is in the bytes of an output: a builder is told its
 paths under the store's real directory and may write that directory into
 what it makes, so a build in a store away from its platform's directory
-makes an output that differs from upstream's at the same path.
+can make an output that differs from upstream's at the same path.
 
 ## The database
 
@@ -75,8 +77,8 @@ every step. A derivation is built only once its inputs are realised.
 
 A cache that lacks a path is told apart from one that fails, as
 upstream tells them apart. What no cache holds is built, but a cache
-that cannot be asked stops the build, and so does a path the caches
-offer and none of them delivers, unless `fallback` is on. A
+that opened and then fails a query stops the build, and so does a path
+the caches offer and none of them delivers, unless `fallback` is on. A
 derivation that sets `allowSubstitutes = false` is built even when a
 cache holds it, unless `always-allow-substitutes` is on.
 
@@ -92,8 +94,9 @@ key on Linux and macOS, as upstream's default is, and cache.novavero.ai
 and its key on Windows. A command opens every cache the first time it
 needs one, reading each cache's `nix-cache-info` for its store directory
 and priority, and keeps what it found for the rest of the command, or of
-a daemon connection. A cache that cannot be reached is dropped with a
-warning, and what no other cache holds is built.
+a daemon connection. A cache that cannot be opened is dropped with a
+warning, and what no other cache holds is built; one that opened and
+then fails stops the build, as [Realisation](#realisation) says.
 
 Two things vouch for what arrives. The narinfo, the file that describes
 a path, must carry a signature a trusted key verifies, unless its
@@ -111,7 +114,7 @@ again once the lock is held, so a path another process finished in the
 meantime is adopted rather than fetched twice.
 
 The narinfo and NAR formats and the signatures come from
-[nova-cache](https://github.com/Novavero-AI/nova-cache#readme), the
+[nova-cache](https://github.com/Novavero-AI/nova-cache/blob/main/README.md), the
 library nova-nix shares with the cache server. nova-nix keeps no
 narinfo cache on disk, so every command reads each cache's
 `nix-cache-info` again.
@@ -189,7 +192,11 @@ by dying, the builder is killed.
 
 A Linux system that cannot make the namespaces builds unsandboxed after
 a warning, or refuses with `sandbox-fallback` off; on macOS a sandbox
-that cannot be made fails the build, as upstream's does. A sandboxed
+that cannot be made fails the build, as upstream's does. Ubuntu is such
+a Linux system for an unprivileged user: it lets the sandbox in only
+under an AppArmor profile with a `userns` rule that covers
+`nova-nix-sandbox`, and without one a build runs unsandboxed after the
+warning. A sandboxed
 build as root with no build users is refused outright, since the
 builder would run as root. The Linux sandbox has no seccomp filter and
 sets no personality for the derivation's system.

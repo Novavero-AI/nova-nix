@@ -28,7 +28,7 @@ byte-order mark, as Windows PowerShell's `>` writes one, is read in that
 encoding first.
 
 The parser is hand-written recursive descent over slices of the source,
-which keeps what parsing allocates small. Beyond the tree, it does three
+which keeps what parsing allocates small. Beyond the tree, it does four
 things later steps depend on.
 
 It records each name where upstream's parser interns one, in the same
@@ -49,16 +49,20 @@ A variable bound by a lambda, or by a `let` or recursive set whose
 bindings all have static names, becomes a pair of numbers: how many
 scopes up, and which slot. Looking it up is one indexed read rather than
 a search by name. A name only a `with` could supply is looked up in the
-`with` scopes, and the rest by name. A variable that nothing binds fails
-the whole expression at once, even on a branch evaluation would never
-take, and `builtins.tryEval` cannot catch it.
+`with` scopes, and the rest by name. A variable that nothing binds and
+that no enclosing `with` could supply fails the whole expression at
+once, even on a branch evaluation would never take, and
+`builtins.tryEval` cannot catch it. Under a `with`, a name that no scope
+holds fails only when it is evaluated.
 
-It trims closures. A lambda, `let` or recursive set whose references to
-outer scopes need no lookup by name records the slots it uses, and the
-evaluator gives it a flat environment of those slots alone. Without
-this, a function that uses three names from the nixpkgs scope would keep
-the whole scope, and every environment above it, alive for as long as
-the function lives.
+It trims closures. A lambda, `let` or recursive set that refers to an
+outer scope and holds no variable looked up by name, even one bound
+inside it, records the slots it uses, and the evaluator gives it a flat
+environment of those slots alone, with the `with` scopes it sees where it
+holds a name a `with` supplies. A scope that holds a variable looked up
+by name keeps its parent chain. Without this, a function that uses three
+names from the nixpkgs scope would keep the whole scope, and every
+environment above it, alive for as long as the function lives.
 
 Last, a relative path literal becomes absolute against the directory of
 the file it is written in, so what it names does not depend on which
@@ -119,9 +123,10 @@ element, and an attribute set is sorted arrays of names, positions and
 values, searched by bisection, where a `Data.Map` spends about 48 bytes
 on each node.
 
-Where upstream avoids a copy, so does the layer: `a // b` with a small
-`b` is a layer of `b`'s entries over `a`, as upstream's attribute sets
-layer, rather than a new set holding both.
+Two things avoid a copy, as upstream's evaluator does. `a // b` with a
+small `b` is a layer of `b`'s entries over `a`, as upstream's attribute
+sets layer, rather than a new set holding both. And a string passed from
+cell to cell points at one copy of its bytes.
 
 Every read of, write to and allocation in the layer is an action in the
 evaluator's monad, run where evaluation reaches it and in order with the
@@ -130,9 +135,11 @@ moment evaluation cannot see, and that is what lets a collector free
 memory while evaluation runs. Evaluation is single-threaded, and so is
 the layer.
 
-The layer is strict C99. CI compiles it with strict warnings as errors,
-and runs the whole test suite with it built under AddressSanitizer and
-UndefinedBehaviorSanitizer on Linux.
+The layer is strict C99. A CI job syntax-checks the C sources with
+`-std=c99 -Wall -Wextra -pedantic -Werror`, and the cabal build uses the
+same flags without `-Werror`. CI also runs the whole test suite with the
+layer built under AddressSanitizer and UndefinedBehaviorSanitizer on
+Linux.
 
 ### Sessions
 
@@ -186,9 +193,11 @@ full bumps next from a run of freed lines.
 
 The collector checks its premise as it runs. A mark that reaches
 something already freed aborts the process rather than read freed
-memory, and under AddressSanitizer a freed line is poisoned until it is
-handed out again. When one of its tables cannot grow, it stops freeing
-and leaves the rest to the session's end. Regions can also run as a
+memory, until the line or address is handed out again, when the mark
+takes it for the new object. Under AddressSanitizer a freed line is
+poisoned and a freed address is held back from reuse, which is what
+catches a read of either. When one of its tables cannot grow, it stops
+freeing and leaves the rest to the session's end. Regions can also run as a
 census, which frees nothing and reports what collectors at a range of
 thresholds would mark and hold.
 
@@ -214,9 +223,10 @@ interpolation merge contexts.
 
 A builtin that reads a path, such as `import` or `builtins.readFile`,
 first realises the path's context: each output it names is substituted
-or built then, unless `allow-import-from-derivation` is off. That is
-import from derivation, and it goes through the same store operations as
-a build.
+or built then. That is import from derivation, and it goes through the
+same store operations as a build. With `allow-import-from-derivation`
+off, a context that names an output is refused before anything is built,
+even when the output is valid already.
 
 ## Derivations
 
@@ -242,10 +252,12 @@ computes paths has nothing to write.
 A session's store is one of two kinds. `eval` uses a read-only one
 unless asked otherwise, as `nix-instantiate --eval` does: it asks the
 database what is valid, names the paths evaluation makes without writing
-them, and writes only what a fetcher downloads. `build`, and the other
-commands that add what they evaluate to the store, use a read-write one,
-and once evaluation ends they add everything it made, references first,
-before anything is realised.
+them, and writes only what a fetcher downloads (`builtins.fetchGit` runs
+`git` from `PATH`) and what it builds for an import from derivation: an
+output whose derivation sets `allowSubstitutes = false`. It substitutes
+nothing. `build`, and the other commands that add what they evaluate to
+the store, use a read-write one, and once evaluation ends they add
+everything it made, references first, before anything is realised.
 
 Coercing a path to a string, as `"${./src}"` does, hashes the tree and
 names its store path without copying it. The session records the copy,
@@ -270,7 +282,8 @@ hands them the filesystem. A command-line flag can turn `restrict-eval`
 on and import from derivation off, but not the reverse, so a machine
 configured for confinement stays confined whatever a command line says.
 Only pure evaluation has a flag that turns it off, `--impure`, as
-upstream's does.
+upstream's does, and only `derivation show` takes it: no other command
+evaluates purely unless asked to.
 
 ## Checked against upstream
 

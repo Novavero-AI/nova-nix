@@ -5,15 +5,18 @@ database inside it under `.nova-nix/`. Every command takes `--store DIR` to use
 another directory, and nix.conf's `store` setting and `NIX_REMOTE` choose one
 too.
 
-Give nova-nix a store of its own. It does not read upstream Nix's database or
-roots, so in a store upstream Nix also manages, `nova-nix store gc` would
-delete upstream's paths, and a build would replace the upstream paths it builds
-or downloads. A command that opens such a store itself refuses it before
+Give nova-nix a store of its own. It does not read upstream Nix's database,
+so in a store upstream Nix also manages, `nova-nix store gc` would delete
+upstream's paths, and a build would replace the upstream paths it builds or
+downloads. For a store at `/nix/store` it does read the roots upstream's
+clients keep under `/nix/var/nix`, but a root keeps only a path nova-nix's own
+database holds. A command that opens such a store itself refuses it before
 writing to it, and the [command-line reference](https://novavero.ai/docs/nova-nix/cli)
 says when each command does. Where upstream Nix is installed, give nova-nix
 another directory with `--store`. A build in a store other than
-`/nix/store` or `C:\nix\store` writes that store's directory into its output,
-so the output differs from upstream's at the same store path.
+`/nix/store` or `C:\nix\store` may write that store's directory into its
+output, as an output that records its own path does, and then the output
+differs from upstream's at the same store path.
 
 A `nova-nix` command opens the store itself where its process can write it, and
 otherwise goes through a daemon, nova-nix's or upstream's, when one is there;
@@ -39,10 +42,12 @@ either, building or downloading a path that holds a symlink fails, and so does
 a build's `result` link, unless `--no-out-link` is given.
 
 Expressions see store paths as `/nix/store/...` on Windows too, so a
-derivation has the same store path whichever platform evaluates it; a build
-prints the path under `C:\nix\store`. A path with a root but no drive, such as
-`/src/default.nix`, names that path on the store's drive: `C:` for the default
-store, or the drive of the directory `--store` names.
+derivation has the same store path whichever platform evaluates it, except
+where it copies a source tree from outside the store that holds executable
+files: Windows reads each file nova-nix did not write as not executable. A
+build prints the path under `C:\nix\store`. A path with a root but no drive,
+such as `/src/default.nix`, names that path on the store's drive: `C:` for the
+default store, or the drive of the directory `--store` names.
 
 ## Linux
 

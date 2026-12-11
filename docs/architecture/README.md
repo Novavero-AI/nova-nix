@@ -139,7 +139,9 @@ builder starts, where GHC's process library runs no code of ours.
 
 On Windows nova-nix is a [native program](windows.md) with no POSIX
 layer under it. Its store is `C:\nix\store`, but paths are hashed as
-`/nix/store/...`, so a derivation has the same paths there as anywhere.
+`/nix/store/...`, so a derivation has the same paths there as anywhere,
+except a source tree copied from outside the store that holds executable
+files ([Windows](windows.md#the-executable-bit)).
 A builder runs as the user in a Win32 job object, unsandboxed;
 [the Windows sandbox](windows-sandbox.md) is designed, and its part of
 the helper is built and tested in CI.
