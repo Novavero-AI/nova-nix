@@ -4901,11 +4901,7 @@ fetchUrlSimple url pin name = do
       -- against the whole download, which is never retried for a
       -- mismatch, before the bytes are stored at the canonical
       -- fixed-output path.
-      bytes <- fetchUrlBytes url >>= either throwEvalError pure
-      forM_ pin $ \expected ->
-        let got = sha256Digest bytes
-         in when (expected /= got) $ throwEvalError (fetchHashMismatch url expected got)
-      storePath <- addFixedOutputFile Fetched name bytes
+      storePath <- fetchFileToStore url name ((\expected -> (expected, fetchHashMismatch url expected)) <$> pin) >>= either throwEvalError pure
       pure (storePathString storePath)
 
 -- | Upstream's early exit for a fetch or a @builtins.path@ a sha256 pins:

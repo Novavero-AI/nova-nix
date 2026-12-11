@@ -62,7 +62,7 @@ import Nix.Derivation.Json (derivationsJson)
 import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptContents, getEnvScriptName, getEnvScriptPath, noEnvironmentMessage)
 import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
 import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), bashProgram, developHost, shellArguments, shellEnvironment, shellModeFor)
-import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes)
+import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes, readOnce)
 import Nix.ErrorText (errorPrefix)
 import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), XmlOutput (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, derivationRead, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, resultAsJson, resultAsString, resultAsXml, sessionNames, typeName)
 import Nix.Eval.AttrPath (selectAttrPath)
@@ -81,6 +81,7 @@ import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
 import Nix.Expr.Resolve (undefinedVariableMessage)
+import Nix.Fetch.CacheHome (lazyDownloadCache)
 import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
@@ -89,7 +90,7 @@ import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPubl
 import Nix.Logger (Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logWarning)
 import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
 import Nix.Parser.ParseError (renderParseError)
-import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
+import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readHome, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
 import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
 import Nix.Profile.Tree (buildEnvFailureText)
 import Nix.Push (PushCompression (..), PushConfig (..), PushSummary (..), defaultPartSize, isDerivationPath, loadKeyFile, outputPathsOnly, parsePushCompression, pushPaths, storePathBasename)
@@ -204,12 +205,12 @@ resolveDataDir = do
 -- read whatever the policy, so an entry with no UTF-8 reading is refused
 -- under pure-eval too; the default entries are looked for where the
 -- policy has them.
-lookupPathSources :: CliOpts -> NixConfig -> EvalPolicy -> IO LookupPathSources
-lookupPathSources opts config policy = do
+lookupPathSources :: CliOpts -> NixConfig -> EvalPolicy -> IO (Either T.Text OsPath) -> IO LookupPathSources
+lookupPathSources opts config policy home = do
   variable <- nixPathValue
   includes <- mapM (commandLineBytes "-I") (optIncludes opts)
   flags <- mapM nixPathFlagBytes (optNixPathFlags opts)
-  defaults <- cliLogger >>= readDefaultNixPath policy (profileLinkPlace config) >>= either failError pure
+  defaults <- readDefaultNixPath policy (profileLinkPlace config) home >>= either failError pure
   pure (LookupPathSources includes (ncNixPath config) variable flags defaults)
   where
     nixPathFlagBytes (SetNixPath value) = SetNixPath <$> commandLineBytes "--nix-path" value
@@ -458,13 +459,18 @@ importFromDerivationFor opts config
 withCliSession :: CliOpts -> NixConfig -> StoreDir -> SessionStore -> FilePath -> FilePath -> Regions -> (EvalState -> IO a) -> IO a
 withCliSession opts config storeDir store dataDir baseDir regions action = do
   let policy = evalPolicyFor opts config
-  sources <- lookupPathSources opts config policy
+  logger <- cliLogger
+  -- The lookup path and the download cache both start from the user's home
+  -- when nothing else names where they look, and upstream finds it once, so
+  -- the read is made once however many of them ask.
+  home <- readOnce (readHome logger)
+  sources <- lookupPathSources opts config policy home
   corepkgs <- corepkgsDirBytes dataDir
   registries <- flakeRegistrySources config
   let searchPath = mapM parseSearchPathEntry (lookupPathEntries policy sources)
-  logger <- cliLogger
+  downloadCache <- lazyDownloadCache logger (ncTarballTtl config) home
   withEvalSession (SessionSettings policy searchPath (Just corepkgs) registries storeDir baseDir regions store logger) $ \st0 -> do
-    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config}
+    let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config, esDownloadCache = downloadCache}
     evalOrExit st resolveSearchPathRoots
     action st
 

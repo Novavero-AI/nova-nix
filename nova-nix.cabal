@@ -163,6 +163,8 @@ library
     Nix.ExperimentalFeature
     Nix.Fetch.Archive
     Nix.Fetch.Attrs
+    Nix.Fetch.Cache
+    Nix.Fetch.CacheHome
     Nix.Fetch.Cover
     Nix.Fetch.Download
     Nix.Fetch.FileUrl
@@ -459,6 +461,7 @@ test-suite nova-nix-test
     Test.EvalOutput
     Test.Exceptions
     Test.Fetch
+    Test.FetchCache
     Test.Fetchzip
     Test.GetDrvs
     Test.Harness

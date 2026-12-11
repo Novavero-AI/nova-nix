@@ -53,7 +53,6 @@ import Nix.Builtins (splitNixPath)
 import Nix.Config (configTokens)
 import Nix.Eval.Policy (EvalPolicy (..))
 import Nix.HostPath (asciiPath, hostPathBytes)
-import Nix.Logger (Logger)
 import Nix.Profile.Generation (ProfileLinkPlace, readDefaultExpressionDirectory)
 import Nix.StateDir (readSystemStateDirectory)
 import qualified System.Directory.OsPath as OsDir
@@ -158,11 +157,12 @@ existingDefaultEntries exists = fmap (mapMaybe spelled) . filterM (exists . dePa
 -- leads nowhere is no entry, and a path that cannot be examined is none;
 -- older releases of upstream ask as @lstat@ does and count such a link.
 -- Root's channels are looked for in the system state directory
--- ("Nix.StateDir").
-readDefaultNixPath :: EvalPolicy -> ProfileLinkPlace -> Logger -> IO (Either Text [ByteString])
-readDefaultNixPath policy place logger
+-- ("Nix.StateDir").  The user's home is the action that finds it, asked
+-- for only when a default entry needs it.
+readDefaultNixPath :: EvalPolicy -> ProfileLinkPlace -> IO (Either Text OsPath) -> IO (Either Text [ByteString])
+readDefaultNixPath policy place home
   | usesDefaultEntries policy = runExceptT $ do
-      defexpr <- ExceptT (readDefaultExpressionDirectory place logger)
+      defexpr <- ExceptT (readDefaultExpressionDirectory place home)
       stateDir <- ExceptT readSystemStateDirectory
       liftIO (existingDefaultEntries OsDir.doesPathExist (defaultEntries defexpr (rootChannelsDirectory stateDir)))
   | otherwise = pure (Right [])

@@ -28,9 +28,11 @@ module Nix.Environment
   ( EnvLookup (..),
     lookupEnvBytes,
     argumentBytes,
+    readOnce,
   )
 where
 
+import Control.Concurrent.MVar (modifyMVar, newMVar)
 import Data.ByteString (ByteString)
 #if defined(mingw32_HOST_OS)
 import Data.Char (GeneralCategory (Surrogate), generalCategory)
@@ -45,6 +47,20 @@ import qualified Data.ByteString.Char8 as BS8
 import qualified System.OsPath as OP
 import qualified System.Posix.Env.ByteString as PosixEnv
 #endif
+
+-- | An action made to run at most once: the one returned runs the action
+-- the first time it is run and gives that answer every time after.  A
+-- read of the environment or the host that has an effect of its own, such
+-- as a warning, is made one read this way, however many parts of a
+-- command ask for it, and not at all when none does.
+readOnce :: IO a -> IO (IO a)
+readOnce action = do
+  kept <- newMVar Nothing
+  pure $ modifyMVar kept $ \found -> case found of
+    Just answer -> pure (found, answer)
+    Nothing -> do
+      answer <- action
+      pure (Just answer, answer)
 
 -- | What the environment holds under one name.
 data EnvLookup

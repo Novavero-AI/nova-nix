@@ -153,6 +153,7 @@ module Test.Eval
     testEvalPolicyIO,
     testDrivelessPathsIO,
     testFetchRetryIO,
+    testDownloadCacheIO,
   )
 where
 
@@ -193,7 +194,7 @@ import Foreign.C.Error (Errno (..), eACCES, eISDIR, eLOOP, eNAMETOOLONG, eNOENT,
 import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
-import HttpFixture (Reply (..), httpResponse, withHttpServer)
+import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, httpResponseWith, withHttpServer, withRefusingPort, withRequestServer)
 import Nix.Builder (BuildResult (..), BuildStop (..), BuilderEnding (..))
 import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, splitNixPath)
 import qualified Nix.Cli.Args as Cli
@@ -239,6 +240,7 @@ import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
 import Nix.Expr.Types
+import Nix.Fetch.Cache (DownloadCache (..), Entry (..), Key (..), recordEntry)
 import Nix.Fetch.FileUrl (FileRead (..), FileUrlRefusal (..), fileOpenDetail, fileUrlRead, fileUrlRefusalDetail)
 import Nix.Fetch.Url
   ( percentEncode,
@@ -275,7 +277,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOStore, evalNixIOStoreDir, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testSessionStore, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOStore, evalNixIOStoreDir, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testSessionStore, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -12774,6 +12776,7 @@ instance MonadEval StubStoreEval where
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in the stub evaluator"
+  fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   pinnedFetchHeld _ = pure False
   traceMessage _ = pure ()
   lookupDrvHash _ = pure Nothing
@@ -14533,3 +14536,274 @@ testFetchRetryIO = do
                 Left message | ("NAR hash mismatch in input '" <> base <> "/tree.tar.gz") `T.isPrefixOf` message, seen == ["/tree.tar.gz"] -> Pass
                 unexpected -> Fail ("expected one download refused for its hash, got: " <> T.pack (show (unexpected, seen)))
         ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: the download cache
+-- ---------------------------------------------------------------------------
+
+-- | The download cache over loopback HTTP: what a fetch does with what an
+-- earlier fetch of the URL left in the cache directory.  Each fetch runs
+-- in a session of its own, over a store that holds the paths the test says
+-- it holds, so a path the store has lost ('collected') is lost to the
+-- second session and a kept one is not.  The server records each request's
+-- target and @If-None-Match@ header.
+testDownloadCacheIO :: IO [Bool]
+testDownloadCacheIO = do
+  putStrLn "eval/download-cache"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-download-cache"
+      storeDir = StoreDir (root </> "store")
+      oldTag = "\"v1\"" :: BS.ByteString
+      newTag = "\"v2\"" :: BS.ByteString
+      oldBody = "first\n" :: BS.ByteString
+      newBody = "second\n" :: BS.ByteString
+      otherPin = sha256Digest "other\n"
+      cacheIn name ttl = Just (DownloadCache (root </> name) ttl)
+      nixString text = "\"" <> text <> "\""
+      fetchurlOf url = "builtins.fetchurl " <> nixString url
+      tarballOf url = "builtins.fetchTarball " <> nixString url
+      namedFetchurl name url = "builtins.fetchurl { url = " <> nixString url <> "; name = " <> nixString name <> "; }"
+      pinnedTo pin url = "builtins.fetchurl { url = " <> nixString url <> "; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }"
+      held path = (== path)
+      collected = const False
+      flatPath name body = either (fail . show) pure (makeFixedOutputPath name "sha256" FlatIngestion (sha256Digest body))
+      -- A fetch in a session of its own, with the cache it is given: what
+      -- it answered, and the warnings it told.
+      fetchWith = fetchAttempting 1
+      fetchAttempting attempts cache holds source = do
+        (ops, _) <- fakeRealiseStore holds Nothing
+        told <- newIORef []
+        let logger = textLogger (\_ message -> modifyIORef' told (message :)) (const (pure ()))
+        st <- newEvalStateWith logger unrestrictedPolicy [] (readOnlyOver ops) storeDir root
+        answer <- either (Left . failureMessage) Right <$> evalTracedIn st {esFetchRetry = defaultFetchRetryPolicy {frpAttempts = attempts, frpBaseDelayMs = 1}, esDownloadCache = pure cache} root source
+        warnings <- reverse . filter ("warning: " `T.isPrefixOf`) <$> readIORef told
+        pure (answer, warnings)
+      pathOf = either (const Nothing) fetchedStorePath
+      -- A server answering by the route, which is given each request's
+      -- target, its validator and how many times the target was asked
+      -- before; and what it was asked, in order.
+      serving answering action = do
+        asked <- newIORef []
+        withRequestServer
+          ( \request -> do
+              let validator = lookup "if-none-match" (frHeaders request)
+              earlier <- length . filter ((== frTarget request) . fst) <$> readIORef asked
+              modifyIORef' asked ((frTarget request, validator) :)
+              pure (answering (frTarget request) validator earlier)
+          )
+          (\base -> action base (reverse <$> readIORef asked))
+      withTag tag = httpResponseWith "200 OK" [("ETag", tag)]
+      notModified tag = httpResponseWith "304 Not Modified" [("ETag", tag)] ""
+      redirected target = httpResponseWith "302 Found" [("Location", target)] ""
+      route (tarBytes, newTarBytes) target validator earlier = case target of
+        "/file" | validator == Just oldTag -> Send (notModified oldTag)
+        "/file" -> Send (withTag oldTag oldBody)
+        "/replaced" | validator == Just oldTag -> Send (withTag newTag newBody)
+        "/replaced" -> Send (withTag oldTag oldBody)
+        "/old" -> Send (redirected "/new")
+        "/new" -> Send (withTag oldTag oldBody)
+        "/flaky" | earlier == 0 -> Send (withTag oldTag oldBody)
+        "/flaky" -> Send (httpResponse "404 Not Found" "gone")
+        "/tree.tar.gz" | earlier == 0 -> Send (withTag oldTag tarBytes)
+        "/tree.tar.gz" -> Send (httpResponse "404 Not Found" "gone")
+        "/kept.tar.gz" -> Send (withTag oldTag tarBytes)
+        "/repeat" | validator == Just oldTag -> Send (withTag oldTag newBody)
+        "/repeat" -> Send (withTag oldTag oldBody)
+        "/repeat.tar.gz" | validator == Just oldTag -> Send (withTag oldTag newTarBytes)
+        "/repeat.tar.gz" -> Send (withTag oldTag tarBytes)
+        "/untagged" | validator == Just oldTag -> Send (httpResponseWith "304 Not Modified" [] "")
+        "/untagged" -> Send (withTag oldTag oldBody)
+        "/untagged.tar.gz" | validator == Just oldTag -> Send (httpResponseWith "304 Not Modified" [] "")
+        "/untagged.tar.gz" -> Send (withTag oldTag tarBytes)
+        "/revalidated.tar.gz" | validator == Just oldTag -> Send (notModified oldTag)
+        "/revalidated.tar.gz" -> Send (withTag oldTag tarBytes)
+        "/reset" | earlier == 0 -> Reset
+        "/reset" -> Send (withTag oldTag oldBody)
+        _ -> Send (httpResponse "500 Internal Server Error" "unexpected")
+      tarballHolding content =
+        either (ioError . userError) (pure . BL.toStrict . GZip.compress . Tar.write) $
+          sequence
+            [ TarEntry.directoryEntry <$> TarEntry.toTarPath True "top",
+              (`TarEntry.fileEntry` content) <$> TarEntry.toTarPath False "top/f"
+            ]
+      -- The validators the requests for a target carried, in order.
+      validatorsFor target = map snd . filter ((== target) . fst)
+  tarBytes <- tarballHolding "in a tarball\n"
+  newTarBytes <- tarballHolding "another tree\n"
+  let tars = (tarBytes, newTarBytes)
+  repeatOld <- flatPath "repeat" oldBody
+  repeatNew <- flatPath "repeat" newBody
+  untaggedPath <- flatPath "untagged" oldBody
+  resetPath <- flatPath "reset" oldBody
+  refusedPath <- flatPath "refused" oldBody
+  oldPath <- flatPath "file" oldBody
+  replacedOld <- flatPath "replaced" oldBody
+  replacedNew <- flatPath "replaced" newBody
+  flakyPath <- flatPath "flaky" oldBody
+  sameName <- flatPath "same" oldBody
+  bracket_
+    (forceRemoveIfExists root)
+    (forceRemoveIfExists root)
+    $ sequence
+      [ runTestM "a second fetch within the ttl sends no request" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/file"
+            (first, _) <- fetchWith (cacheIn "within" 3600) collected (fetchurlOf url)
+            (second, warnings) <- fetchWith (cacheIn "within" 3600) (held oldPath) (fetchurlOf url)
+            requests <- asked
+            pure (assertEqual "reused" (Just oldPath, Just oldPath, [("/file", Nothing)], []) (pathOf first, pathOf second, requests, warnings)),
+        runTestM "with a ttl of 0 a second fetch sends the stored validator, and a 304 reuses the result" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/file"
+            (first, _) <- fetchWith (cacheIn "zero" 0) collected (fetchurlOf url)
+            (second, warnings) <- fetchWith (cacheIn "zero" 0) (held oldPath) (fetchurlOf url)
+            requests <- asked
+            pure (assertEqual "revalidated" (Just oldPath, Just oldPath, [("/file", Nothing), ("/file", Just oldTag)], []) (pathOf first, pathOf second, requests, warnings)),
+        runTestM "a copy the server no longer vouches for is downloaded again, and its entry replaced" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/replaced"
+            (first, _) <- fetchWith (cacheIn "replaced" 0) collected (fetchurlOf url)
+            (second, _) <- fetchWith (cacheIn "replaced" 0) (held replacedOld) (fetchurlOf url)
+            -- The entry now holds the new body and its validator, fresh.
+            (third, _) <- fetchWith (cacheIn "replaced" 3600) (held replacedNew) (fetchurlOf url)
+            requests <- asked
+            pure (assertEqual "replaced" (Just replacedOld, Just replacedNew, Just replacedNew, [("/replaced", Nothing), ("/replaced", Just oldTag)]) (pathOf first, pathOf second, pathOf third, requests)),
+        runTestM "a result whose store path is not valid is no result, and is downloaded without its validator" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/file"
+            (first, _) <- fetchWith (cacheIn "collected" 0) collected (fetchurlOf url)
+            (second, _) <- fetchWith (cacheIn "collected" 0) collected (fetchurlOf url)
+            requests <- asked
+            pure (assertEqual "downloaded twice" (Just oldPath, Just oldPath, [("/file", Nothing), ("/file", Nothing)]) (pathOf first, pathOf second, requests)),
+        runTestM "every URL a redirect went through names the result" $
+          serving (route tars) $ \base asked -> do
+            (first, _) <- fetchWith (cacheIn "redirect" 3600) collected (namedFetchurl "same" (base <> "/old"))
+            (viaTarget, _) <- fetchWith (cacheIn "redirect" 3600) (held sameName) (namedFetchurl "same" (base <> "/new"))
+            (viaSource, _) <- fetchWith (cacheIn "redirect" 3600) (held sameName) (namedFetchurl "same" (base <> "/old"))
+            requests <- asked
+            pure (assertEqual "recorded" (Just sameName, Just sameName, Just sameName, [("/old", Nothing), ("/new", Nothing)]) (pathOf first, pathOf viaTarget, pathOf viaSource, requests)),
+        runTestM "a download that fails while an expired copy is held is that copy, with a warning" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/flaky"
+            (_, _) <- fetchWith (cacheIn "flaky" 0) collected (fetchurlOf url)
+            (second, warnings) <- fetchWith (cacheIn "flaky" 0) (held flakyPath) (fetchurlOf url)
+            requests <- asked
+            pure (assertEqual "fallback" (Just flakyPath, ["warning: HTTP 404 fetching " <> url <> "; using cached version"], 2) (pathOf second, warnings, length requests)),
+        runTestM "a download that fails with no copy held is the failure" $
+          serving (route tars) $ \base _ -> do
+            let url = base <> "/flaky"
+            (_, _) <- fetchWith (cacheIn "flaky-none" 0) collected (fetchurlOf url)
+            (second, warnings) <- fetchWith (cacheIn "flaky-none" 0) collected (fetchurlOf url)
+            pure (assertEqual "failure" (Left ("HTTP 404 fetching " <> url), []) (second, warnings)),
+        runTestM "a tarball is reused within the ttl" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/kept.tar.gz"
+            (first, _) <- fetchWith (cacheIn "tarball" 3600) collected (tarballOf url)
+            (second, warnings) <- fetchWith (cacheIn "tarball" 3600) (maybe collected held (pathOf first)) (tarballOf url)
+            requests <- asked
+            pure (assertEqual "reused" (True, pathOf first, [("/kept.tar.gz", Nothing)], []) (isJust (pathOf first), pathOf second, requests, warnings)),
+        runTestM "a tarball whose download fails is the failure, even where an expired copy is held" $
+          serving (route tars) $ \base _ -> do
+            let url = base <> "/tree.tar.gz"
+            (first, _) <- fetchWith (cacheIn "tarball-flaky" 0) collected (tarballOf url)
+            (second, warnings) <- fetchWith (cacheIn "tarball-flaky" 0) (maybe collected held (pathOf first)) (tarballOf url)
+            pure $ case (pathOf first, second) of
+              (Just _, Left message) | ("HTTP 404 fetching " <> url) `T.isInfixOf` message, null warnings -> Pass
+              unexpected -> Fail ("expected the failure of the second download, got: " <> T.pack (show (unexpected, warnings))),
+        runTestM "a lookup path URL entry is kept as a fetch of it is" $
+          serving (route tars) $ \base asked -> do
+            let entry = "builtins.findFile [ { prefix = \"dl\"; path = " <> nixString (base <> "/kept.tar.gz") <> "; } ] \"dl\""
+                resultOf answer = case answer of
+                  Right (VPath text) -> parseStorePath defaultStoreDir text
+                  _ -> Nothing
+            (first, _) <- fetchWith (cacheIn "lookup" 3600) collected entry
+            (second, _) <- fetchWith (cacheIn "lookup" 3600) (maybe collected held (resultOf first)) entry
+            requests <- asked
+            pure (assertEqual "kept" (True, resultOf first, [("/kept.tar.gz", Nothing)]) (isJust (resultOf first), resultOf second, requests)),
+        runTestM "a pin the kept result does not meet is refused as a download's would be" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/file"
+            (_, _) <- fetchWith (cacheIn "pinned" 3600) collected (fetchurlOf url)
+            (second, _) <- fetchWith (cacheIn "pinned" 3600) (held oldPath) (pinnedTo otherPin url)
+            requests <- asked
+            pure $ case second of
+              Left message | "hash mismatch in file downloaded from '" `T.isPrefixOf` message, length requests == 1 -> Pass
+              unexpected -> Fail ("expected the mismatch with no second request, got: " <> T.pack (show (unexpected, requests))),
+        runTestM "a session given no cache downloads each time" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/file"
+            (_, _) <- fetchWith Nothing collected (fetchurlOf url)
+            (second, _) <- fetchWith Nothing (held oldPath) (fetchurlOf url)
+            requests <- asked
+            pure (assertEqual "twice" (Just oldPath, [("/file", Nothing), ("/file", Nothing)]) (pathOf second, requests)),
+        runTestM "a cache that cannot be written is warned of, and the download stands" $
+          serving (route tars) $ \base _ -> do
+            createDirectoryIfMissing True root
+            BS.writeFile (root </> "occupied") "a file where the cache's directory would be"
+            (answer, warnings) <- fetchWith (cacheIn "occupied" 3600) collected (fetchurlOf (base <> "/file"))
+            pure $ case (pathOf answer, warnings) of
+              (Just _, [warning]) | "warning: cannot update the download cache: " `T.isPrefixOf` warning -> Pass
+              unexpected -> Fail ("expected the file and one warning, got: " <> T.pack (show unexpected)),
+        runTestM "a 200 that repeats the stored validator is a new download, a file's and a tarball's" $
+          serving (route tars) $ \base asked -> do
+            let fileUrl = base <> "/repeat"
+                tarUrl = base <> "/repeat.tar.gz"
+            (fileFirst, _) <- fetchWith (cacheIn "repeat-file" 0) collected (fetchurlOf fileUrl)
+            (fileSecond, _) <- fetchWith (cacheIn "repeat-file" 0) (held repeatOld) (fetchurlOf fileUrl)
+            (tarFirst, _) <- fetchWith (cacheIn "repeat-tar" 0) collected (tarballOf tarUrl)
+            (tarSecond, _) <- fetchWith (cacheIn "repeat-tar" 0) (maybe collected held (pathOf tarFirst)) (tarballOf tarUrl)
+            requests <- asked
+            pure
+              ( assertEqual
+                  "downloaded again"
+                  (Just repeatOld, Just repeatNew, True, [Nothing, Just oldTag], [Nothing, Just oldTag])
+                  (pathOf fileFirst, pathOf fileSecond, isJust (pathOf tarFirst) && isJust (pathOf tarSecond) && pathOf tarFirst /= pathOf tarSecond, validatorsFor "/repeat" requests, validatorsFor "/repeat.tar.gz" requests)
+              ),
+        runTestM "a 304 with no validator leaves a file's entry with none, and a tarball's with the one it had" $
+          serving (route tars) $ \base asked -> do
+            let fileUrl = base <> "/untagged"
+                tarUrl = base <> "/untagged.tar.gz"
+                refetchFile = fetchWith (cacheIn "untagged-file" 0) (held untaggedPath) (fetchurlOf fileUrl)
+            (_, _) <- fetchWith (cacheIn "untagged-file" 0) collected (fetchurlOf fileUrl)
+            (_, _) <- refetchFile
+            (_, _) <- refetchFile
+            (tarFirst, _) <- fetchWith (cacheIn "untagged-tar" 0) collected (tarballOf tarUrl)
+            let refetchTarball = fetchWith (cacheIn "untagged-tar" 0) (maybe collected held (pathOf tarFirst)) (tarballOf tarUrl)
+            (_, _) <- refetchTarball
+            (_, _) <- refetchTarball
+            requests <- asked
+            pure
+              ( assertEqual
+                  "validators sent"
+                  ([Nothing, Just oldTag, Nothing], [Nothing, Just oldTag, Just oldTag])
+                  (validatorsFor "/untagged" requests, validatorsFor "/untagged.tar.gz" requests)
+              ),
+        runTestM "a tarball revalidated with a 304 is the result held, with no second download" $
+          serving (route tars) $ \base asked -> do
+            let url = base <> "/revalidated.tar.gz"
+            (first, _) <- fetchWith (cacheIn "revalidated" 0) collected (tarballOf url)
+            (second, warnings) <- fetchWith (cacheIn "revalidated" 0) (maybe collected held (pathOf first)) (tarballOf url)
+            requests <- asked
+            pure (assertEqual "revalidated" (True, pathOf first, [], [("/revalidated.tar.gz", Nothing), ("/revalidated.tar.gz", Just oldTag)]) (isJust (pathOf first), pathOf second, warnings, requests)),
+        runTestM "an https URL to a port that refuses connections is tried again, and fails as a download" $
+          withRefusingPort $ \http -> do
+            let url = "https" <> T.drop (T.length "http") http <> "/refused"
+            (answer, warnings) <- fetchAttempting 3 Nothing collected (fetchurlOf url)
+            pure $ case answer of
+              Left message | ("download error fetching " <> url <> ": ") `T.isPrefixOf` message, length (filter ("; retrying in " `T.isInfixOf`) warnings) == 2 -> Pass
+              unexpected -> Fail ("expected the download error after two retries, got: " <> T.pack (show (unexpected, warnings))),
+        runTestM "an https URL to a port that refuses connections is an expired copy held, with a warning" $
+          withRefusingPort $ \http -> do
+            let url = "https" <> T.drop (T.length "http") http <> "/refused"
+                cache = DownloadCache (root </> "refused") 0
+            recorded <- recordEntry cache (FileKey url "refused") (Entry 0 Nothing (sha256Digest oldBody))
+            (answer, warnings) <- fetchAttempting 2 (Just cache) (held refusedPath) (fetchurlOf url)
+            pure $ case (recorded, pathOf answer, reverse warnings) of
+              (Right (), Just _, final : _) | ("warning: download error fetching " <> url <> ": ") `T.isPrefixOf` final, "; using cached version" `T.isSuffixOf` final -> assertEqual "copy" (Just refusedPath) (pathOf answer)
+              unexpected -> Fail ("expected the expired copy and its warning, got: " <> T.pack (show (unexpected, warnings))),
+        runTestM "a connection reset while the response's headers are read is tried again" $
+          serving (route tars) $ \base asked -> do
+            (answer, warnings) <- fetchAttempting 3 Nothing collected (fetchurlOf (base <> "/reset"))
+            requests <- asked
+            pure (assertEqual "second attempt" (Just resetPath, 1, 2) (pathOf answer, length (filter ("; retrying in " `T.isInfixOf`) warnings), length requests))
+      ]

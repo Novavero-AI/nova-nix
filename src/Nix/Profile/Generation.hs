@@ -56,6 +56,8 @@ module Nix.Profile.Generation
     readProfileEnvironment,
     readDefaultExpressionDirectory,
     variablePath,
+    readHome,
+    localAppDataFolder,
     resolveDefaultProfile,
 
     -- * Generations
@@ -236,13 +238,14 @@ readStateHome = runExceptT $ do
 -- state directory.  Only what the place needs is read: under
 -- 'HomeProfileLink' the home, and under 'StateProfileLink' the state home
 -- (on Windows by asking for the Local AppData folder), and the home only
--- when neither @NIX_STATE_HOME@ nor @XDG_STATE_HOME@ is set.
-readDefaultExpressionDirectory :: ProfileLinkPlace -> Logger -> IO (Either Text OsPath)
-readDefaultExpressionDirectory place logger = case place of
-  HomeProfileLink -> fmap (</> asciiPath ".nix-defexpr") <$> readHome logger
+-- when neither @NIX_STATE_HOME@ nor @XDG_STATE_HOME@ is set.  The home is
+-- the action that finds it, asked for only then.
+readDefaultExpressionDirectory :: ProfileLinkPlace -> IO (Either Text OsPath) -> IO (Either Text OsPath)
+readDefaultExpressionDirectory place home = case place of
+  HomeProfileLink -> fmap (</> asciiPath ".nix-defexpr") <$> home
   StateProfileLink -> runExceptT $ do
     stateHome <- ExceptT readStateHome
-    stateDir <- stateDirectoryFrom (ExceptT (readHome logger)) stateHome
+    stateDir <- stateDirectoryFrom (ExceptT home) stateHome
     pure (stateDir </> asciiPath "defexpr")
 
 -- | A variable's value as a host path, 'Nothing' when it is unset.
@@ -260,21 +263,32 @@ variablePath name = do
 -- does not.
 hostStateHome :: IO (Either Text StateHome)
 #if defined(mingw32_HOST_OS)
-hostStateHome = do
-  -- SHGetFolderPath's CSIDL_LOCAL_APPDATA is the folder
-  -- SHGetKnownFolderPath's FOLDERID_LocalAppData names, which upstream
-  -- asks (getLocalAppData in windows/known-folders.cc); neither reads
-  -- LOCALAPPDATA.
-  found <- tryIOError (sHGetFolderPath nullPtr cSIDL_LOCAL_APPDATA nullPtr sHGFP_TYPE_CURRENT)
-  case found of
-    Left failure -> pure (Left ("failed to get known folder path: " <> T.pack (show failure)))
-    Right dir -> Right . LocalAppDataHome <$> OP.encodeFS dir
+hostStateHome = fmap LocalAppDataHome <$> localAppDataFolder
 #else
 hostStateHome = fmap XdgStateHome <$> variablePath "XDG_STATE_HOME"
 #endif
 
+-- | The Local AppData known folder, which a Windows host's shell is asked
+-- for and no variable names.  Any other host has no such folder.
+localAppDataFolder :: IO (Either Text OsPath)
+#if defined(mingw32_HOST_OS)
+-- SHGetFolderPath's CSIDL_LOCAL_APPDATA is the folder
+-- SHGetKnownFolderPath's FOLDERID_LocalAppData names, which upstream asks
+-- (getLocalAppData in windows/known-folders.cc); neither reads
+-- LOCALAPPDATA.
+localAppDataFolder = do
+  found <- tryIOError (sHGetFolderPath nullPtr cSIDL_LOCAL_APPDATA nullPtr sHGFP_TYPE_CURRENT)
+  case found of
+    Left failure -> pure (Left ("failed to get known folder path: " <> T.pack (show failure)))
+    Right dir -> Right <$> OP.encodeFS dir
+#else
+localAppDataFolder = pure (Left "this host has no Local AppData folder")
+#endif
+
 -- | The user's home, as upstream's @getHome@ finds it, any warning told
--- to the logger.
+-- to the logger.  Upstream finds it once for the process: a command that
+-- asks for it in several places makes the read once, with @readOnce@ of
+-- "Nix.Environment", and gives each reader the action that makes.
 readHome :: Logger -> IO (Either Text OsPath)
 #if defined(mingw32_HOST_OS)
 -- @USERPROFILE@, else the default user's profile, collapsed

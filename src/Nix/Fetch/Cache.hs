@@ -1,0 +1,281 @@
+{-# LANGUAGE ScopedTypeVariables #-}
+
+-- | What a download left in the cache, and whether it can still stand for
+-- the download.
+--
+-- A fetch that downloads what a URL serves (@builtins.fetchurl@,
+-- @builtins.fetchTarball@, a lookup path URL, a flake's tarball input)
+-- keeps what it downloaded, as upstream Nix does, by URL, and for
+-- @tarball-ttl@ seconds (3600 unless set) answers from that with no
+-- request.  Once the time is up it asks the server again, sending the
+-- @ETag@ it stored as a validator, and a server that answers 304 Not
+-- Modified keeps the stored result current for another @tarball-ttl@
+-- seconds.  A result whose store path is no longer valid is no result,
+-- and every URL a download was redirected through is recorded, so a later
+-- fetch of any of them finds it.
+--
+-- An entry is what a download made of the body: the time it was stored,
+-- the validator, and the SHA-256 of the file or of the tree's NAR, which
+-- with the name gives the store path the body was added at.  The body
+-- itself is the store object, so the cache holds only what is needed to
+-- find it and to ask whether it is still current.
+--
+-- This cache differs from upstream's in these ways:
+--
+-- * Its structure.  Upstream keeps a SQLite database; this is one file
+--   per key in a directory of its own, written whole to a new file and
+--   renamed into place, read by one read that takes anything unreadable
+--   for a miss.  A reader never meets a torn entry, concurrent runs need
+--   no lock (the last writer's entry stands, and all of them name valid
+--   results; where the host refuses to rename over a file another process
+--   has open, as Windows does for a file opened without delete sharing,
+--   that writer's entry is warned of and lost instead), and the directory
+--   can be deleted at any time.  It lives in the directory upstream keeps
+--   its caches in, under a name no upstream release uses, so the two never
+--   read each other's data.
+-- * What a tarball's entry stands for.  Upstream's holds the hash of a
+--   tree in a Git object cache kept beside the database, and a tarball
+--   is reused while that cache has the tree.  Here the tree is the store
+--   object, so an entry is no result once its store path is collected,
+--   and the tarball is downloaded again, within @tarball-ttl@ too.
+-- * What names a tarball's store path.  The entry is found by URL alone,
+--   as upstream's is, and holds no name, so the store path it stands for
+--   is the one the name of the fetch asking gives: a fetch under another
+--   name than the one the tree was stored under finds nothing there and
+--   downloads.
+-- * A cache that cannot be used.  When the cache directory cannot be found
+--   or an entry cannot be written, the download is warned of and made
+--   anyway, where upstream's fetch fails.
+-- * A download that fails its hash.  Upstream records it before the hash
+--   is compared; here the hash is compared first and nothing is stored or
+--   recorded, so the fetch is made again each time the hash is wrong.
+--
+-- Whether an entry is fresh is a pure function of the entry, the
+-- @tarball-ttl@ and the time given ('entryExpired', 'decide'); the clock
+-- is read by the caller.
+module Nix.Fetch.Cache
+  ( -- * The cache
+    DownloadCache (..),
+    defaultTarballTtl,
+    downloadCacheName,
+
+    -- * Keys
+    Key (..),
+    withKeyUrl,
+    keyFileName,
+
+    -- * Entries
+    Entry (..),
+    entryExpired,
+    notModifiedETag,
+    Decision (..),
+    decide,
+    encodeEntry,
+    decodeEntry,
+
+    -- * Storage
+    lookupEntry,
+    recordEntry,
+  )
+where
+
+import Control.Exception (IOException, try)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
+import Data.Int (Int64)
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Word (Word32)
+import Nix.CacheDirectory (writeCacheFile)
+import Nix.Hash (bytesToHexText, hexToBytes, sha256Digest)
+import Nix.Http (ETag, etagBytes, etagFromBytes)
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>))
+
+-- ---------------------------------------------------------------------------
+-- The cache
+-- ---------------------------------------------------------------------------
+
+-- | Where a session keeps its downloads and how long they stand for a
+-- download.
+data DownloadCache = DownloadCache
+  { -- | The directory upstream keeps its caches in, which the entries'
+    -- own directory ('downloadCacheName') is in.
+    dcDirectory :: !FilePath,
+    -- | Upstream's @tarball-ttl@: the seconds an entry is fresh for.
+    dcTtl :: !Word32
+  }
+  deriving (Eq, Show)
+
+-- | Upstream's default @tarball-ttl@: an hour.
+defaultTarballTtl :: Word32
+defaultTarballTtl = 3600
+
+-- | The directory of the entries, in the directory the cache is in.  No
+-- upstream release names anything so.
+downloadCacheName :: FilePath
+downloadCacheName = "nova-nix-fetcher-v1"
+
+-- ---------------------------------------------------------------------------
+-- Keys
+-- ---------------------------------------------------------------------------
+
+-- | What names an entry: a downloaded file, or the tree an archive
+-- unpacks to.  The two never share an entry, since one URL can be fetched
+-- either way.  An entry says the store holds what its digest and the name
+-- of the fetch give, and the store is asked, so an entry made for one
+-- store is no result in another that does not hold it.
+data Key
+  = -- | A downloaded file: its URL and the name it is added to the store
+    -- under, which one URL's body has several of.
+    FileKey !Text !Text
+  | -- | An unpacked archive: its URL alone.
+    TarballKey !Text
+  deriving (Eq, Show)
+
+-- | The key of the same download as another URL names it: a URL the
+-- download was redirected through.
+withKeyUrl :: Text -> Key -> Key
+withKeyUrl url key = case key of
+  FileKey _ name -> FileKey url name
+  TarballKey _ -> TarballKey url
+
+-- | The name of a key's file: the SHA-256 of its parts, each led by its
+-- length so no two keys spell alike, in lowercase base-16.
+keyFileName :: Key -> FilePath
+keyFileName key = T.unpack (bytesToHexText (sha256Digest (BS.concat (map part parts))))
+  where
+    parts = case key of
+      FileKey url name -> ["file", url, name]
+      TarballKey url -> ["tarball", url]
+    part text = let bytes = TE.encodeUtf8 text in BS8.pack (show (BS.length bytes)) <> ":" <> bytes
+
+-- ---------------------------------------------------------------------------
+-- Entries
+-- ---------------------------------------------------------------------------
+
+-- | What a download left.
+data Entry = Entry
+  { -- | When it was stored, in seconds since the epoch.
+    entryTime :: !Int64,
+    -- | What the server called the body, to ask it whether that is still
+    -- the body.
+    entryETag :: !(Maybe ETag),
+    -- | The SHA-256 of the file, or of the NAR of the tree: with the name
+    -- and the store directory, the store path the body was added at.
+    entryDigest :: !BS.ByteString
+  }
+  deriving (Eq, Show)
+
+-- | Whether an entry has stopped standing for its download at a time:
+-- upstream's rule, that it has when the @tarball-ttl@ is 0 or its age
+-- passes the @tarball-ttl@.  An entry is fresh for exactly @tarball-ttl@
+-- seconds, the second it turns that old included.
+entryExpired :: Word32 -> Int64 -> Entry -> Bool
+entryExpired ttl now entry = ttl == 0 || toInteger (entryTime entry) + toInteger ttl < toInteger now
+
+-- | What a download does with what the cache held for it.
+data Decision
+  = -- | Nothing was held: download.
+    Download
+  | -- | A fresh entry was held: use it, with no request.
+    UseHeld !Entry
+  | -- | An expired entry was held: ask the server whether it is still
+    -- current, with its validator when it has one, and use it when so.
+    Revalidate !Entry
+  deriving (Eq, Show)
+
+-- | What to do for the entry held, if any, under a @tarball-ttl@, at a
+-- time.
+decide :: Word32 -> Int64 -> Maybe Entry -> Decision
+decide ttl now held = case held of
+  Nothing -> Download
+  Just entry
+    | entryExpired ttl now entry -> Revalidate entry
+    | otherwise -> UseHeld entry
+
+-- | The validator an entry holds once a server has answered 304 to its
+-- request, given the @ETag@ that response carried, if any.  A file's entry
+-- takes the response's, so a server that omits it leaves none; a tarball's
+-- keeps the one it had.
+notModifiedETag :: Key -> Entry -> Maybe ETag -> Maybe ETag
+notModifiedETag key entry answered = case key of
+  FileKey _ _ -> answered
+  TarballKey _ -> entryETag entry
+
+-- | The first line of an entry's file, which names the format.
+entryMagic :: BS.ByteString
+entryMagic = "nova-nix-download-cache 1"
+
+-- | An entry as its file holds it: the format, the time in decimal, the
+-- digest and the validator in base-16 (a validator is the server's bytes),
+-- a line each.  A line for a validator that is missing is empty.
+encodeEntry :: Entry -> BS.ByteString
+encodeEntry entry =
+  BS8.unlines
+    [ entryMagic,
+      BS8.pack (show (entryTime entry)),
+      hex (entryDigest entry),
+      maybe BS.empty (hex . etagBytes) (entryETag entry)
+    ]
+  where
+    hex = TE.encodeUtf8 . bytesToHexText
+
+-- | The entry a file holds, or nothing for anything that 'encodeEntry'
+-- did not write: the wrong format, a missing line, a time or a digest that
+-- does not read, a validator that no server could have sent (one with a
+-- line break, which a request could not carry), or text after the last
+-- line.
+decodeEntry :: BS.ByteString -> Maybe Entry
+decodeEntry bytes = case BS8.split '\n' bytes of
+  [magic, time, digest, validator, trailing]
+    | magic == entryMagic,
+      BS.null trailing,
+      Just (seconds, unread) <- BS8.readInteger time,
+      BS.null unread,
+      Just stored <- toInt64 seconds,
+      Just sum256 <- unhex digest,
+      BS.length sum256 == digestBytes,
+      Just held <- unhex validator,
+      Just etag <- if BS.null held then Just Nothing else Just <$> etagFromBytes held ->
+        Just (Entry stored etag sum256)
+  _ -> Nothing
+  where
+    unhex = hexToBytes . TE.decodeUtf8Lenient
+    toInt64 n
+      | n < toInteger (minBound :: Int64) || n > toInteger (maxBound :: Int64) = Nothing
+      | otherwise = Just (fromInteger n)
+
+-- | The length of a SHA-256 digest.
+digestBytes :: Int
+digestBytes = 32
+
+-- ---------------------------------------------------------------------------
+-- Storage
+-- ---------------------------------------------------------------------------
+
+-- | The entry a key names, if the cache has one that reads.  An entry
+-- that is absent, that cannot be read, or that is not what 'encodeEntry'
+-- writes is none: the cache is only a way to skip a download.
+lookupEntry :: DownloadCache -> Key -> IO (Maybe Entry)
+lookupEntry cache key = do
+  contents <- try (BS.readFile (entryPath cache key))
+  pure $ case contents of
+    Left (_ :: IOException) -> Nothing
+    Right bytes -> decodeEntry bytes
+
+-- | Store the entry a key names, replacing any, whole or not at all.  A
+-- failure is the caller's to tell of, since a download that could not be
+-- kept is still a download.
+recordEntry :: DownloadCache -> Key -> Entry -> IO (Either IOException ())
+recordEntry cache key entry =
+  try (createDirectoryIfMissing True (entriesDirectory cache) >> writeCacheFile (entryPath cache key) (encodeEntry entry))
+
+-- | The directory the entries are in.
+entriesDirectory :: DownloadCache -> FilePath
+entriesDirectory cache = dcDirectory cache </> downloadCacheName
+
+-- | The file a key's entry is in.
+entryPath :: DownloadCache -> Key -> FilePath
+entryPath cache key = entriesDirectory cache </> keyFileName key

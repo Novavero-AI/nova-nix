@@ -32,6 +32,7 @@ module Test.Cli
     testCorepkgsCLI,
     testSearchPathFetchCLI,
     testFetchRetryCLI,
+    testDownloadCacheCLI,
     testResultPrinterCLI,
     testConfigBytesCLI,
     testNixConfigHomeCLI,
@@ -51,10 +52,11 @@ import Data.Char (isAsciiLower, isAsciiUpper)
 import Data.Either (isLeft)
 import Data.Foldable (for_, toList, traverse_)
 import Data.Functor.Identity (Identity (..))
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (findIndex, inits, intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub, sort, sortOn, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -64,7 +66,7 @@ import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
 import Data.Word (Word32)
 import GHC.IO.Exception (IOException (ioe_description))
-import HttpFixture (Reply (..), cacheInfoRequest, httpResponse, withBinaryCache, withHttpServer, withKeepAliveDirectoryServer, withOpenedBinaryCache)
+import HttpFixture (FixtureRequest (..), Reply (..), cacheInfoRequest, httpResponse, httpResponseWith, withBinaryCache, withHttpServer, withKeepAliveDirectoryServer, withOpenedBinaryCache, withRequestServer)
 import Nix.Builder (BuildResult (..))
 import qualified Nix.Builder.Cores as Cores
 import Nix.CacheDirectory (directoryUrl)
@@ -3926,6 +3928,7 @@ testNixConfig = do
       refused = either (const True) (const False) . depthOf
       cores = fmap ncCores . resolveTexts
       attempts = fmap ncDownloadAttempts . resolveTexts
+      tarballTtl = fmap ncTarballTtl . resolveTexts
       logLines = fmap ncLogLines . resolveTexts
       -- The global flake registry and the warnings successive texts as
       -- successive files give.
@@ -4132,6 +4135,20 @@ testNixConfig = do
         assertEqual "lines-invalid" (Left "setting 'log-lines' has invalid value 'many'") (logLines ["log-lines = many"]),
       runTest "an invalid download-attempts is refused in upstream's words, which name the setting and not the alias" $
         assertEqual "attempts-invalid" (Left "setting 'filetransfer-retry-attempts' has invalid value 'many'") (attempts ["download-attempts = many"]),
+      -- tarball-ttl: an unsigned scalar of the same grammar, upstream's
+      -- hour until a source sets it.
+      runTest "the tarball ttl is upstream's 3600 until a source sets it, 0 and the largest count included" $
+        assertEqual
+          "ttl-set"
+          (Right [3600, 60, 0, 2, 4294967295])
+          (traverse tarballTtl [[], ["tarball-ttl = 60"], ["tarball-ttl = 0"], ["tarball-ttl = 9", "tarball-ttl = 2"], ["tarball-ttl = 4294967295"]]),
+      runTest "an invalid tarball-ttl is refused in upstream's words" $
+        assertEqual
+          "ttl-invalid"
+          (Left "setting 'tarball-ttl' has invalid value 'soon'", Left "setting 'tarball-ttl' has invalid value '4294967296'", Left "setting 'tarball-ttl' has invalid value '-1'")
+          (tarballTtl ["tarball-ttl = soon"], tarballTtl ["tarball-ttl = 4294967296"], tarballTtl ["tarball-ttl = -1"]),
+      runTest "tarball-ttl is a setting the client keeps, so no daemon is sent it" $
+        assertEqual "ttl-kept" Map.empty (Config.storeSettingOverrides (Config.AssignedSettings (Set.fromList ["tarball-ttl"])) Config.defaultNixConfig {ncTarballTtl = 7}),
       -- Includes.
       runTest "an include is spliced in at its line, resolved against the including file's directory" $
         let files =
@@ -4559,6 +4576,106 @@ testFetchRetryCLI = do
               ExitSuccess | T.strip (T.pack twiceOut) == "\"" <> storePathToText defaultStoreDir expected <> "\"", length (filter (== "/twice") seen) == 2 -> Pass
               _ -> Fail ("expected the second attempt's file, got: " <> T.pack (show (twiceCode, twiceOut, twiceErr, seen)))
         ]
+
+-- ---------------------------------------------------------------------------
+-- Tests: the download cache
+-- ---------------------------------------------------------------------------
+
+-- | The download cache through the binary: a fetch run twice sends one
+-- request within @tarball-ttl@, and with @tarball-ttl = 0@ the second run
+-- sends the first one's validator, which a 304 answers; and the entries
+-- are kept in the directory upstream names, @NIX_CACHE_HOME@ before
+-- @XDG_CACHE_HOME@ before the home, on a host where those name it.
+testDownloadCacheCLI :: IO [Bool]
+testDownloadCacheCLI = do
+  putStrLn "cli/download-cache"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-cli-download-cache"
+      -- The home 'withEmptyHome' gives every run.
+      home = root </> "empty-home"
+      served = "served\n" :: BS.ByteString
+      validator = "\"tag\"" :: BS.ByteString
+      locationNames = ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "NIX_CACHE_HOME", "NIX_CONFIG", "NIX_CONFIG_HOME", "NIX_USER_CONF_FILES", "NIX_PATH"]
+      -- The entries a cache directory holds.
+      entries directory = do
+        listed <- try (Dir.listDirectory (directory </> "nova-nix-fetcher-v1"))
+        pure (either (\(_ :: IOException) -> 0) length listed)
+  ambient <- withEmptyHome root <$> isolatedStoreEnvironment root
+  exe <- builtExecutable
+  -- What a run prints: the store path of the file, named by the last
+  -- component of the URL.
+  let printedFor name = do
+        path <- either (fail . show) pure (makeFixedOutputPath name "sha256" FlatIngestion (sha256Digest served))
+        pure ("\"" <> storePathToText defaultStoreDir path <> "\"")
+  withinPrinted <- printedFor "within"
+  zeroPrinted <- printedFor "zero"
+  xdgPrinted <- printedFor "xdg"
+  homePrinted <- printedFor "home"
+  bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $ do
+    let environment extraConfig locations =
+          ("NIX_CONFIG", noCachesConfig <> extraConfig)
+            : ("XDG_CONFIG_HOME", root </> "config")
+            : locations
+            ++ filter (\(key, _) -> key `notElem` (map fst locations ++ locationNames)) ambient
+        fetchUnder extraConfig locations url =
+          Proc.readCreateProcessWithExitCode
+            ((Proc.proc exe ["eval", "--store", root </> "store", "--expr", "builtins.fetchurl \"" <> T.unpack url <> "\""]) {Proc.env = Just (environment extraConfig locations)})
+            ""
+        -- Why a run did not print the fetched file's store path, when it did not.
+        printedPath printed (code, out, err) = case code of
+          ExitSuccess | T.strip (T.pack out) == printed -> Nothing
+          _ -> Just ("expected " <> printed <> ", got " <> T.pack (show (code, out, err)))
+        -- A test of what runs printed and what the server was asked.
+        ranAs label printed runs asked wanted = runTest label $ case (mapMaybe (printedPath printed) runs, asked == wanted) of
+          (reason : _, _) -> Fail reason
+          ([], True) -> Pass
+          ([], False) -> Fail ("expected the requests " <> T.pack (show wanted) <> ", got " <> T.pack (show asked))
+    requests <- newIORef []
+    -- A request that carries the validator is answered that the copy is
+    -- current.
+    let answer request = do
+          modifyIORef' requests ((frTarget request, lookup "if-none-match" (frHeaders request)) :)
+          pure . Send $
+            if lookup "if-none-match" (frHeaders request) == Just validator
+              then httpResponseWith "304 Not Modified" [("ETag", validator)] ""
+              else httpResponseWith "200 OK" [("ETag", validator)] served
+    withRequestServer answer $ \base -> do
+      let requestsFor target = reverse . filter ((== target) . fst) <$> readIORef requests
+      firstWithin <- fetchUnder "" [("NIX_CACHE_HOME", root </> "named"), ("XDG_CACHE_HOME", root </> "xdg")] (base <> "/within")
+      secondWithin <- fetchUnder "" [("NIX_CACHE_HOME", root </> "named"), ("XDG_CACHE_HOME", root </> "xdg")] (base <> "/within")
+      within <- requestsFor "/within"
+      namedEntries <- entries (root </> "named")
+      xdgEntries <- entries (root </> "xdg" </> "nix")
+      firstZero <- fetchUnder "tarball-ttl = 0\n" [("NIX_CACHE_HOME", root </> "zero")] (base <> "/zero")
+      secondZero <- fetchUnder "tarball-ttl = 0\n" [("NIX_CACHE_HOME", root </> "zero")] (base <> "/zero")
+      zero <- requestsFor "/zero"
+      -- Elsewhere than on Windows the environment names the directory
+      -- without NIX_CACHE_HOME: XDG_CACHE_HOME's nix directory, and
+      -- without that the home's .cache/nix.  On Windows it is the known
+      -- folder, which no variable here moves, so these runs are not made
+      -- there and cannot write the developer's own cache.
+      elsewhereTests <-
+        if SI.os == "mingw32"
+          then pure []
+          else do
+            byXdg <- fetchUnder "" [("XDG_CACHE_HOME", root </> "xdg-only")] (base <> "/xdg")
+            xdgOnlyEntries <- entries (root </> "xdg-only" </> "nix")
+            byHome <- fetchUnder "" [] (base <> "/home")
+            homeEntries <- entries (home </> ".cache" </> "nix")
+            pure
+              [ runTest "without NIX_CACHE_HOME the entries are kept in XDG_CACHE_HOME's nix directory" $
+                  assertEqual "kept" (Nothing, 1 :: Int) (printedPath xdgPrinted byXdg, xdgOnlyEntries),
+                runTest "without either variable the entries are kept in the home's .cache/nix directory" $
+                  assertEqual "kept" (Nothing, 1 :: Int) (printedPath homePrinted byHome, homeEntries)
+              ]
+      sequence
+        ( [ ranAs "a second run within the ttl sends no request" withinPrinted [firstWithin, secondWithin] within [("/within", Nothing)],
+            runTest "NIX_CACHE_HOME names the directory the entries are kept in, and XDG_CACHE_HOME is not used beside it" $
+              assertEqual "entries" (1 :: Int, 0 :: Int) (namedEntries, xdgEntries),
+            ranAs "with a ttl of 0 a second run sends the stored validator, and a 304 is the first run's result" zeroPrinted [firstZero, secondZero] zero [("/zero", Nothing), ("/zero", Just validator)]
+          ]
+            <> elsewhereTests
+        )
 
 -- ---------------------------------------------------------------------------
 -- Tests: evaluation policy - restricted and pure modes

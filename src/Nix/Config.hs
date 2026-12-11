@@ -23,8 +23,10 @@
 -- what it lets them do (@trusted-users@, @allowed-users@,
 -- @build-users-group@, @trusted-substituters@), and how many times a
 -- download or upload is tried (@filetransfer-retry-attempts@, also
--- named @download-attempts@), how many lines of a failed build's log its
--- report shows (@log-lines@), and which store a command uses (@store@).
+-- named @download-attempts@), how long a fetch's download is kept for the
+-- fetch before the server is asked about it (@tarball-ttl@), how many lines
+-- of a failed build's log its report shows (@log-lines@), and which store a
+-- command uses (@store@).
 --
 -- == The format
 --
@@ -194,6 +196,7 @@ import Nix.Builder.Log (defaultLogLines)
 import Nix.Builder.Sandbox (SandboxMode, parseSandboxMode, renderSandboxMode)
 import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.ExperimentalFeature (FeatureSet, addFeatures, featureEnabled, featureName, featureSetWarnings, flakesFeature, noFeatures, parseFeatures, replaceFeatures)
+import Nix.Fetch.Cache (defaultTarballTtl)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes, hostPathText)
 import Nix.Http (defaultDownloadAttempts)
@@ -321,6 +324,11 @@ data NixConfig = NixConfig
     -- | Upstream's @filetransfer-retry-attempts@: how many times one
     -- download or upload is tried before it fails.
     ncDownloadAttempts :: !Word32,
+    -- | Upstream's @tarball-ttl@: how many seconds a fetch's download is
+    -- kept for the fetch, with no request.  A fetch with no hash asks the
+    -- cache every time, and @builtins.fetchurl@ or @builtins.fetchTarball@
+    -- with a hash only when its store path is absent.
+    ncTarballTtl :: !Word32,
     -- | Upstream's @log-lines@: how many of the last lines of a failed
     -- build's log its report shows, which upstream holds in a @size_t@.
     ncLogLines :: !Word64
@@ -408,6 +416,7 @@ defaultNixConfigFor host =
       ncAllowedUsers = ["*"],
       ncTrustedSubstituters = [],
       ncDownloadAttempts = defaultDownloadAttempts,
+      ncTarballTtl = defaultTarballTtl,
       ncLogLines = defaultLogLines
     }
 
@@ -970,6 +979,7 @@ resolveName name =
       | n == maxCallDepthKey = Just (ScalarSetting MaxCallDepthField)
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
       | n == downloadAttemptsKey || n == downloadAttemptsAlias = Just (ScalarSetting DownloadAttemptsField)
+      | n == tarballTtlKey = Just (ScalarSetting TarballTtlField)
       | n == logLinesKey = Just (SizeSetting LogLinesField)
       | n == sandboxKey || n `elem` sandboxAliases = Just ModeSetting
       | n == sandboxFallbackKey = Just (BoolSetting SandboxFallbackField)
@@ -1058,7 +1068,7 @@ data BytesField
   deriving (Eq, Show)
 
 -- | The scalar settings, which only ever replace.
-data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField
+data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField | TarballTtlField
   deriving (Eq, Show)
 
 -- | The size settings, upstream's @size_t@ ones, which only ever replace.
@@ -1126,11 +1136,13 @@ getScalar :: ScalarField -> NixConfig -> Maybe Word32
 getScalar MaxCallDepthField = Just . ncMaxCallDepth
 getScalar CoresField = ncCores
 getScalar DownloadAttemptsField = Just . ncDownloadAttempts
+getScalar TarballTtlField = Just . ncTarballTtl
 
 setScalar :: ScalarField -> Word32 -> NixConfig -> NixConfig
 setScalar MaxCallDepthField v config = config {ncMaxCallDepth = v}
 setScalar CoresField v config = config {ncCores = Just v}
 setScalar DownloadAttemptsField v config = config {ncDownloadAttempts = v}
+setScalar TarballTtlField v config = config {ncTarballTtl = v}
 
 -- | What a size setting holds.
 getSize :: SizeField -> NixConfig -> Word64
@@ -1143,6 +1155,7 @@ scalarFieldKey :: ScalarField -> ByteString
 scalarFieldKey MaxCallDepthField = maxCallDepthKey
 scalarFieldKey CoresField = coresKey
 scalarFieldKey DownloadAttemptsField = downloadAttemptsKey
+scalarFieldKey TarballTtlField = tarballTtlKey
 
 sizeFieldKey :: SizeField -> ByteString
 sizeFieldKey LogLinesField = logLinesKey
@@ -1485,6 +1498,7 @@ scalarCarriage :: ScalarField -> Carriage
 scalarCarriage MaxCallDepthField = ClientsOwn
 scalarCarriage CoresField = InOptions
 scalarCarriage DownloadAttemptsField = everySystem
+scalarCarriage TarballTtlField = ClientsOwn
 
 -- | How a size setting is carried.
 sizeCarriage :: SizeField -> Carriage
@@ -1569,6 +1583,9 @@ coresAlias = "build-cores"
 
 logLinesKey :: ByteString
 logLinesKey = "log-lines"
+
+tarballTtlKey :: ByteString
+tarballTtlKey = "tarball-ttl"
 
 downloadAttemptsKey, downloadAttemptsAlias :: ByteString
 downloadAttemptsKey = "filetransfer-retry-attempts"

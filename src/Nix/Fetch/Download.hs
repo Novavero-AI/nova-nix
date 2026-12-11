@@ -3,12 +3,17 @@
 
 -- | The evaluator's downloads: a URL's body read as a pull source, from
 -- a local file or through nova-nix's HTTP client ("Nix.Http"), each
--- attempt under upstream's retry policy.
+-- attempt under upstream's retry policy.  A download can also ask whether
+-- a copy it holds is still current, and say where its body came from
+-- ('Delivery'), which is what the download cache ("Nix.Fetch.Cache")
+-- needs of one.
 module Nix.Fetch.Download
   ( DownloadSource (..),
     withUrlBody,
     downloadBytes,
-    downloadFile,
+    withUrlBodyConditional,
+    downloadBytesConditional,
+    downloadFileConditional,
     isZipDownload,
   )
 where
@@ -20,6 +25,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (traverse_)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -27,7 +33,7 @@ import qualified Network.HTTP.Client as HTTP
 import Nix.Fetch.FileUrl (FileRead (..), fileOpenDetail)
 import Nix.Fetch.Url (Leniency (..), isZipName, isZipUrl, parseUrl, runChecked)
 import Nix.HostPath (hostPathFromBytes)
-import Nix.Http (AttemptFailure, FetchRetryPolicy, attemptFailureMessage, downloadUrlWith, fetchWriteFailure, fileUrlFailure, ioRetryEffects, retryTransient)
+import Nix.Http (AttemptFailure, Delivery (..), ETag, FetchRetryPolicy, Provenance (..), attemptFailureMessage, downloadUrlConditional, downloadUrlWith, fetchWriteFailure, fileUrlFailure, ioRetryEffects, retryTransient)
 import Nix.Logger (Logger)
 import System.FilePath (isPathSeparator)
 import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, openBinaryFile, withBinaryFile)
@@ -87,9 +93,32 @@ openLocalFile file = case localHostPath file of
 localHostPath :: FileRead -> Maybe OsPath
 localHostPath = hostPathFromBytes . frPath
 
+-- | 'withUrlBody' for a download that may carry the validator of a copy
+-- already held: a server that keeps the copy current answers that it is
+-- ('NotModified'), and nothing is read.  What a body is a 'Delivery' of
+-- says where it came from.  A local file has no validator, so it is read
+-- whatever the request carries, and its only URL is the one it was asked
+-- by.
+withUrlBodyConditional :: Logger -> FetchRetryPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> (IO ByteString -> IO a) -> IO (Either Text (Delivery held a))
+withUrlBodyConditional logger policy held url source consume =
+  first attemptFailureMessage <$> retryTransient policy (ioRetryEffects logger) attempt
+  where
+    attempt = case source of
+      LocalFile file -> fmap (Delivered (Provenance (url :| []) Nothing)) <$> localBody url file consume
+      RemoteUrl remote -> downloadUrlConditional held remote (fmap Right . consume . HTTP.brRead)
+
 -- | A URL's body, whole, as upstream reads a downloaded file.
 downloadBytes :: Logger -> FetchRetryPolicy -> Text -> DownloadSource -> IO (Either Text ByteString)
-downloadBytes logger policy url source = withUrlBody logger policy url source (drain [])
+downloadBytes logger policy url source = withUrlBody logger policy url source drainBody
+
+-- | 'downloadBytes' for a download that may carry the validator of a copy
+-- held ('withUrlBodyConditional').
+downloadBytesConditional :: Logger -> FetchRetryPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> IO (Either Text (Delivery held ByteString))
+downloadBytesConditional logger policy held url source = withUrlBodyConditional logger policy held url source drainBody
+
+-- | The rest of a pull source, whole.
+drainBody :: IO ByteString -> IO ByteString
+drainBody = drain []
   where
     drain held pull = do
       chunk <- pull
@@ -97,13 +126,17 @@ downloadBytes logger policy url source = withUrlBody logger policy url source (d
 
 -- | A URL's body, written to a file: a file a reader can seek in, as
 -- upstream's tarball fetcher reads a zip.  An attempt that is made again
--- writes the file from the start.
-downloadFile :: Logger -> FetchRetryPolicy -> Text -> DownloadSource -> FilePath -> IO (Either Text ())
-downloadFile logger policy url source path = withUrlBody logger policy url source (withBinaryFile path WriteMode . copy)
-  where
-    copy pull handle = do
-      chunk <- pull
-      unless (BS.null chunk) (BS.hPut handle chunk >> copy pull handle)
+-- writes the file from the start.  The download may carry the validator of
+-- a copy held ('withUrlBodyConditional'), and leaves the file unwritten
+-- when the copy is current.
+downloadFileConditional :: Logger -> FetchRetryPolicy -> Maybe (ETag, held) -> Text -> DownloadSource -> FilePath -> IO (Either Text (Delivery held ()))
+downloadFileConditional logger policy held url source path = withUrlBodyConditional logger policy held url source (withBinaryFile path WriteMode . copyBody)
+
+-- | The rest of a pull source, written to a handle.
+copyBody :: IO ByteString -> Handle -> IO ()
+copyBody pull handle = do
+  chunk <- pull
+  unless (BS.null chunk) (BS.hPut handle chunk >> copyBody pull handle)
 
 -- | Whether a tarball's download is a zip, which the fetch writes to a
 -- file and reads through its central directory: one whose URL's last path

@@ -9,6 +9,7 @@ module HttpFixture
   ( Reply (..),
     FixtureRequest (..),
     httpResponse,
+    httpResponseWith,
     cacheInfoRequest,
     cacheInfoStating,
     withHttpServer,
@@ -46,6 +47,10 @@ data Reply
   | -- | No response: the connection closes once the request is read, as
     -- when a response is lost on its way back.
     Drop
+  | -- | The start of a response's headers, then the connection is reset
+    -- (the close sends a reset, not a finish), as when a peer fails while
+    -- the client is reading them.
+    Reset
 
 -- | A request as 'withRequestServer' read it.
 data FixtureRequest = FixtureRequest
@@ -260,7 +265,8 @@ readHeaders client bytes
       chunk <- Socket.recv client headerChunkBytes
       if BS.null chunk then fail "incomplete fixture request" else readHeaders client (bytes <> chunk)
 
--- | Answer a client: send a whole response, trickle one, or send nothing.
+-- | Answer a client: send a whole response, trickle one, send nothing, or
+-- reset the connection part way through the headers.
 -- The signal runs once the client can see the answer begin: before a
 -- whole response, after a trickled one's headers.
 answer :: IO () -> Socket.Socket -> Reply -> IO ()
@@ -271,6 +277,10 @@ answer signal client reply = case reply of
     signal
     sendSlowBody slowBodyChunks
   Drop -> signal
+  Reset -> do
+    signal
+    Socket.sendAll client "HTTP/1.1 200 OK\r\nContent-Le"
+    Socket.setSockOpt client Socket.Linger (Socket.StructLinger {Socket.sl_onoff = 1, Socket.sl_linger = 0})
   where
     -- Keep WinSock's safe recv calls returning while the response remains in
     -- flight: cancellation is delivered between chunks. A peer disconnect is
@@ -303,12 +313,19 @@ withFetchurlServer = withHttpServer (\path _ -> fetchurlReply path)
 
 -- | A whole response: the status line's code and reason, then the body.
 httpResponse :: BS.ByteString -> BS.ByteString -> BS.ByteString
-httpResponse status body =
+httpResponse status = httpResponseWith status []
+
+-- | 'httpResponse' with headers, each a name and its value, which follow
+-- the length of the body.
+httpResponseWith :: BS.ByteString -> [(BS.ByteString, BS.ByteString)] -> BS.ByteString -> BS.ByteString
+httpResponseWith status headers body =
   "HTTP/1.1 "
     <> status
     <> "\r\nContent-Length: "
     <> BSC.pack (show (BS.length body))
-    <> "\r\nConnection: close\r\n\r\n"
+    <> "\r\n"
+    <> foldMap (\(name, value) -> name <> ": " <> value <> "\r\n") headers
+    <> "Connection: close\r\n\r\n"
     <> body
 
 -- The slow body outlives the cancellation watchdog; fixture cleanup stops it.

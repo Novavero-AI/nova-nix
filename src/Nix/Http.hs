@@ -1,3 +1,5 @@
+{-# LANGUAGE DeriveTraversable #-}
+
 -- | The HTTP transfer layer nova-nix's own HTTP client goes through, for
 -- every download it makes (@builtin:fetchurl@, the substituter, push, and
 -- the evaluator's @builtins.fetchurl@ and @builtins.fetchTarball@): the
@@ -24,6 +26,14 @@ module Nix.Http
     -- * Download
     downloadUrlWith,
 
+    -- * Conditional download
+    ETag,
+    etagFromBytes,
+    etagBytes,
+    Provenance (..),
+    Delivery (..),
+    downloadUrlConditional,
+
     -- * Retry policy
     FetchRetryPolicy (..),
     defaultDownloadAttempts,
@@ -48,15 +58,20 @@ module Nix.Http
 where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception (Handler (..), IOException, SomeAsyncException (..), SomeException, catch, catches, displayException, fromException, throwIO)
+import Control.Exception (Handler (..), IOException, SomeAsyncException (..), SomeException, bracket, catch, catches, displayException, fromException, throwIO)
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Data.Version (showVersion)
+import Data.Void (Void)
 import Data.Word (Word32)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Client.TLS as HTTPS
-import Network.HTTP.Types.Header (hUserAgent)
+import Network.HTTP.Types.Header (hETag, hIfNoneMatch, hUserAgent)
 import qualified Network.HTTP.Types.Status as HTTP
 import Nix.Logger (Logger, logWarning)
 import Paths_nova_nix (version)
@@ -145,18 +160,120 @@ exceptionMessage = T.pack . displayException
 -- transfer is queued (@VerbatimURL::scheme@ in url.hh at 2.36.0, which
 -- @enqueueFileTransfer@ in filetransfer.cc asks): no retry changes it.
 downloadUrlWith :: Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure a)
-downloadUrlWith url consume
+downloadUrlWith url consume = fmap deliveredBody <$> downloadUrlConditional (Nothing :: Maybe (ETag, Void)) url consume
+
+-- | What a request that held no copy was delivered.  No 304 could answer
+-- it, so the copy a 304 would hand back is a 'Void', and a delivery is a
+-- body.
+deliveredBody :: Delivery Void a -> a
+deliveredBody (Delivered _ body) = body
+
+-- ---------------------------------------------------------------------------
+-- Conditional download
+-- ---------------------------------------------------------------------------
+
+-- | The validator a server gave a response in its @ETag@ header, kept as
+-- sent, a weak mark and the quotes included, since a request returns it in
+-- @If-None-Match@ unchanged.  A validator is a header value, so it is
+-- never empty and holds no line break: the request that returns it could
+-- not otherwise be sent as one header.
+newtype ETag = ETag ByteString
+  deriving (Eq, Show)
+
+-- | The validator these bytes are, when they can be one.
+etagFromBytes :: ByteString -> Maybe ETag
+etagFromBytes bytes
+  | BS.null bytes || BS8.any (\char -> char == '\r' || char == '\n') bytes = Nothing
+  | otherwise = Just (ETag bytes)
+
+-- | A validator's bytes, as sent.
+etagBytes :: ETag -> ByteString
+etagBytes (ETag bytes) = bytes
+
+-- | Where a download's body came from.
+data Provenance = Provenance
+  { -- | The URL as it was requested, then each URL the transfer was
+    -- redirected to, in the order it followed them, a URL that repeats
+    -- the one before it left out.  Every one of them names the same body.
+    pvUrls :: !(NonEmpty Text),
+    -- | The @ETag@ of the last response, when it gave one.
+    pvETag :: !(Maybe ETag)
+  }
+  deriving (Eq, Show)
+
+-- | How a download that may carry the validator of a copy held ended.
+-- The copy is what the caller holds, of a type of its own, which a 304
+-- hands back.  A download with no copy to ask about holds nothing
+-- ('Void'), so it is never answered with a 304.
+data Delivery held a
+  = -- | The server sent a body, which the consumer made this of.
+    Delivered !Provenance !a
+  | -- | The request carried the validator of the copy held, and the server
+    -- answered that the copy is still current (304 Not Modified): no body
+    -- was read.
+    NotModified !held !Provenance
+  deriving (Eq, Show, Functor, Foldable, Traversable)
+
+-- | 'downloadUrlWith' for a request that may carry the validator of a copy
+-- already held, as an @If-None-Match@ header, which a server that keeps
+-- the copy current answers with a 304 and no body.  A response that is
+-- neither a 200 nor, to a request that carried a validator, a 304 is a
+-- failure of the class its status has.  The redirects the client follows
+-- are part of the transfer, and the URLs they went through are the
+-- t'Provenance' of the delivery, with the @ETag@ of the response that
+-- ended them.
+downloadUrlConditional :: Maybe (ETag, held) -> Text -> (HTTP.BodyReader -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Delivery held a))
+downloadUrlConditional held url consume
   | T.any (== ':') url = fetch `catches` transferFailureHandlers url
   | otherwise = pure (Left (FatalFailure ("URL '" <> url <> "' doesn't have a scheme")))
   where
     fetch = do
       manager <- HTTPS.getGlobalManager
-      request <- withUserAgent <$> HTTP.parseRequest (T.unpack url)
-      withTransfer request manager $ \response -> do
-        let status = HTTP.responseStatus response
-        if status == HTTP.status200
-          then consume (HTTP.responseBody response)
-          else pure (Left (fetchStatusFailure url status))
+      request <- withUserAgent . withValidator (fst <$> held) <$> HTTP.parseRequest (T.unpack url)
+      withTransferHistory request manager $ \history -> do
+        let response = HTTP.hrFinalResponse history
+        answered (HTTP.responseStatus response) (Provenance (redirectChain url history) (responseETag response)) (HTTP.responseBody response)
+    answered status provenance body
+      | status == HTTP.status200 = fmap (Delivered provenance) <$> consume body
+      | status == HTTP.status304, Just (_, stored) <- held = pure (Right (NotModified stored provenance))
+      | otherwise = pure (Left (fetchStatusFailure url status))
+
+-- | The request with the @If-None-Match@ header a held copy's validator
+-- makes, and without one when there is none.
+withValidator :: Maybe ETag -> HTTP.Request -> HTTP.Request
+withValidator held request = case held of
+  Nothing -> request
+  Just validator -> request {HTTP.requestHeaders = (hIfNoneMatch, etagBytes validator) : HTTP.requestHeaders request}
+
+-- | The @ETag@ a response carries: the first such header, trimmed, and
+-- none when it is absent or empty.
+responseETag :: HTTP.Response body -> Maybe ETag
+responseETag response = lookup hETag (HTTP.responseHeaders response) >>= etagFromBytes . BS8.strip
+
+-- | Every URL a transfer went through, the first as it was requested.
+-- The client follows a redirect itself, so each one's request is in the
+-- history, the last being the request that was answered.
+redirectChain :: Text -> HTTP.HistoriedResponse body -> NonEmpty Text
+redirectChain requested history = case map (requestUrl . fst) (HTTP.hrRedirects history) of
+  [] -> requested :| []
+  _ : followed -> requested :| dropRepeats requested (followed ++ [requestUrl (HTTP.hrFinalRequest history)])
+  where
+    dropRepeats previous urls = case urls of
+      [] -> []
+      next : rest
+        | next == previous -> dropRepeats previous rest
+        | otherwise -> next : dropRepeats next rest
+
+-- | A request's URL as the client holds it: the scheme, the host, the
+-- port unless it is the scheme's default, the path and the query.
+requestUrl :: HTTP.Request -> Text
+requestUrl request = scheme <> "://" <> TE.decodeUtf8Lenient (HTTP.host request) <> port <> TE.decodeUtf8Lenient (HTTP.path request <> HTTP.queryString request)
+  where
+    scheme = if HTTP.secure request then "https" else "http"
+    port
+      | HTTP.port request == defaultPort = ""
+      | otherwise = ":" <> T.pack (show (HTTP.port request))
+    defaultPort = if HTTP.secure request then 443 else 80
 
 -- ---------------------------------------------------------------------------
 -- Retry policy
@@ -249,6 +366,20 @@ withTransfer :: HTTP.Request -> HTTP.Manager -> (HTTP.Response HTTP.BodyReader -
 withTransfer request manager consume =
   HTTP.withResponse request manager (consume . fmap (transferBodyReader request))
 
+-- | 'withTransfer', handing the consumer the redirects the client
+-- followed as well as the response that ended them.  The client opens
+-- a response with a history without the manager's wrapping of what the
+-- open throws (a refused connection, a failed TLS handshake, a reset
+-- while the headers are read), so the open is wrapped here as the body's
+-- reads are ('transportFailures'), and every failure of the connection is
+-- an 'HTTP.HttpException', as 'withTransfer' raises it.
+withTransferHistory :: HTTP.Request -> HTTP.Manager -> (HTTP.HistoriedResponse HTTP.BodyReader -> IO a) -> IO a
+withTransferHistory request manager consume =
+  bracket
+    (transportFailures request (HTTP.responseOpenHistory request manager))
+    (HTTP.responseClose . HTTP.hrFinalResponse)
+    (consume . fmap (transferBodyReader request))
+
 -- | A response body reader whose failures are all
 -- 'HTTP.HttpException's.  The client's manager wraps what opening a
 -- response throws (a reset, a TLS failure) into
@@ -262,7 +393,14 @@ withTransfer request manager consume =
 -- connection, so every synchronous exception it raises is the
 -- transport's; an asynchronous one passes through untouched.
 transferBodyReader :: HTTP.Request -> HTTP.BodyReader -> HTTP.BodyReader
-transferBodyReader request reader = reader `catchSync` asTransportFailure
+transferBodyReader = transportFailures
+
+-- | An action that only reads or opens the connection, every synchronous
+-- exception of which is a failure of the transport: an
+-- 'HTTP.HttpException' as it is, anything else as the 'HTTP.InternalException'
+-- of the request.  An asynchronous exception passes through untouched.
+transportFailures :: HTTP.Request -> IO a -> IO a
+transportFailures request action = action `catchSync` asTransportFailure
   where
     asTransportFailure err = case fromException err :: Maybe HTTP.HttpException of
       Just _ -> throwIO err
