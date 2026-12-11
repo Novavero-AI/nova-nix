@@ -6435,6 +6435,13 @@ testProfileGenerations = do
           `andThen` assertEqual "XDG_STATE_HOME" (at "x" OP.</> asciiPath "nix") (Gen.stateDirectory (environment (Gen.XdgStateHome (Just (at "x")))))
           `andThen` assertEqual "the home" (home OP.</> asciiPath ".local" OP.</> asciiPath "state" OP.</> asciiPath "nix") (Gen.stateDirectory (environment (Gen.XdgStateHome Nothing)))
           `andThen` assertEqual "Local AppData" (at "l" OP.</> asciiPath "nix" OP.</> asciiPath "state") (Gen.stateDirectory (environment (Gen.LocalAppDataHome (at "l")))),
+      runTest "the user's home is found only for a state directory under it" $
+        let noHome = Nothing
+         in assertEqual "NIX_STATE_HOME" (Just (at "s")) (Gen.stateDirectoryFrom noHome (Gen.NixStateHome (at "s")))
+              `andThen` assertEqual "XDG_STATE_HOME" (Just (at "x" OP.</> asciiPath "nix")) (Gen.stateDirectoryFrom noHome (Gen.XdgStateHome (Just (at "x"))))
+              `andThen` assertEqual "Local AppData" (Just (at "l" OP.</> asciiPath "nix" OP.</> asciiPath "state")) (Gen.stateDirectoryFrom noHome (Gen.LocalAppDataHome (at "l")))
+              `andThen` assertEqual "the home, not found" Nothing (Gen.stateDirectoryFrom noHome (Gen.XdgStateHome Nothing))
+              `andThen` assertEqual "the home, found" (Just (home OP.</> asciiPath ".local" OP.</> asciiPath "state" OP.</> asciiPath "nix")) (Gen.stateDirectoryFrom (Just home) (Gen.XdgStateHome Nothing)),
       runTest "profiles are in the state directory's profiles, the default one profile, linked from ~/.nix-profile or with XDG directories <state>/profile" $
         let env = environment (Gen.NixStateHome (at "s"))
          in assertEqual "profiles" (at "s" OP.</> asciiPath "profiles") (Gen.profilesDirectory env)

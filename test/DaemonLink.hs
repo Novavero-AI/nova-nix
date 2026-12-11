@@ -9,6 +9,8 @@ module DaemonLink
   ( DaemonLink (..),
     daemonAddress,
     isolatedStoreEnvironment,
+    withEmptyHome,
+    builtExecutable,
     noCachesConfig,
     connectDaemon,
     listenerOpenToUsers,
@@ -17,8 +19,10 @@ where
 
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.Maybe (fromMaybe, listToMaybe)
 import System.Environment (getEnvironment)
 import System.FilePath ((</>))
+import qualified System.Process as Proc
 import Test.Harness (TestResult, assertEqual)
 
 #if defined(mingw32_HOST_OS)
@@ -30,7 +34,6 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Nix.Daemon.Connection (Transport (..))
 import qualified Nix.Daemon.Pipe as Pipe
 import Nix.Store.Access (sidText)
-import qualified System.Process as Proc
 #else
 import Control.Exception (onException)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Stream), close, connect, defaultProtocol, socket)
@@ -138,10 +141,13 @@ listenerOpenToUsers address = assertEqual "mode" (Just 0o666) . fmap nsPermissio
 -- uses: there is no @NIX_REMOTE@; the system configuration directory
 -- (@NIX_CONF_DIR@) is one of the test's own, under its root, which holds
 -- nothing, so the machine's nix.conf and the @store@ setting it may hold
--- are not read; and the daemon's address (@NIX_DAEMON_SOCKET_PATH@) is one
+-- are not read; the system state directory (@NIX_STATE_DIR@), whose root
+-- channels directory would be a default search path entry, is one under
+-- that root as well, so the machine's root channels are not found; and the
+-- daemon's address (@NIX_DAEMON_SOCKET_PATH@) is one
 -- under that root, or on Windows a pipe name of the run's own, at which
 -- nothing listens, so a store command given no @--store@ never reaches a
--- daemon of the machine's.  The directory and the socket are named and
+-- daemon of the machine's.  The directories and the socket are named and
 -- not made.  @NIX_CONFIG@ names no substituter and no trusted key, which
 -- nova-nix's defaults would otherwise name, so no command reaches a
 -- cache.  A test that sets any of these itself filters it out of what
@@ -153,9 +159,38 @@ isolatedStoreEnvironment root = do
   pure
     ( [("NIX_DAEMON_SOCKET_PATH", BS8.unpack bytes) | Just bytes <- [address]]
         ++ [("NIX_CONF_DIR", root </> "empty-system-config")]
+        ++ [("NIX_STATE_DIR", root </> "empty-system-state")]
         ++ [("NIX_CONFIG", noCachesConfig)]
-        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR", "NIX_CONFIG"]) . fst) ambient
+        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR", "NIX_STATE_DIR", "NIX_CONFIG"]) . fst) ambient
     )
+
+-- | An environment whose home is a directory under the root that holds
+-- nothing, so no run finds the user's channels, state or shell
+-- configuration of the machine's: @HOME@ and @USERPROFILE@ name it,
+-- @ZDOTDIR@ too, and @XDG_STATE_HOME@ and @NIX_STATE_HOME@ name places in
+-- it.  The directories are named and not made.  A test that prints the
+-- lookup path or relies on a name being absent from it takes its
+-- environment through this, and runs the binary by its path
+-- ('builtExecutable'), since @cabal run@ needs the machine's own home.
+withEmptyHome :: FilePath -> [(String, String)] -> [(String, String)]
+withEmptyHome root environment = emptied ++ filter ((`notElem` map fst emptied) . fst) environment
+  where
+    home = root </> "empty-home"
+    emptied =
+      [ ("HOME", home),
+        ("USERPROFILE", home),
+        ("ZDOTDIR", home),
+        ("XDG_STATE_HOME", home </> "state"),
+        ("NIX_STATE_HOME", home </> "nix-state")
+      ]
+
+-- | The path of the built executable, built first if it is not.  A
+-- command run by this path takes whatever environment a test gives it.
+builtExecutable :: IO FilePath
+builtExecutable = do
+  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
+  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+  pure (fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed))))))
 
 -- | A nix.conf that replaces the default substituters and trusted keys
 -- with none.

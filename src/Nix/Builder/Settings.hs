@@ -1,5 +1,3 @@
-{-# LANGUAGE LambdaCase #-}
-
 -- | The build configuration a store's settings give: the caches its
 -- substituters and trusted keys name, what a failed substitute leads to,
 -- whether a derivation's @allowSubstitutes@ is heeded, how many times a
@@ -27,15 +25,18 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Monad (filterM)
+import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as BS
 import Data.Containers.ListUtils (nubOrd)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
+import Data.Text (Text)
 import Data.Word (Word32)
 import Nix.Builder (BuildConfig (..), defaultBuildConfig)
 import Nix.Builder.BuildDir (FailedBuilds (..))
-import Nix.Builder.BuildUser (ProcessPrivilege (..), buildUsersFor, defaultBuildUsersGroup, processPrivilege, userPoolDir)
+import Nix.Builder.BuildUser (BuildUsers (NoBuildUsers), ProcessPrivilege (..), buildUsersFor, buildUsersSupported, defaultBuildUsersGroup, processPrivilege, userPoolDir)
 import qualified Nix.Builder.Cores as Cores
 import Nix.Builder.Sandbox (DropGroups (..), SandboxConfig (..), SandboxFallback (..), SandboxMode (..), ViolationLog (..), darwinImpureHostPrefixes, darwinSandboxPaths, parseSandboxPaths)
 import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes)
@@ -43,6 +44,7 @@ import Nix.Config (DefaultUse (..), NixConfig (..), PathSetValue (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
 import Nix.Realise (Fallback (..), SubstitutesSetting (..))
+import Nix.StateDir (readSystemStateDirectoryBytes)
 import Nix.Store.Path (StoreDir)
 import Nix.Substituter (CacheConfig (..), OpeningScope, RequireSigs (..))
 import Paths_nova_nix (getBinDir)
@@ -72,9 +74,10 @@ data MachineDefaults = MachineDefaults
     -- @build-users-group@'s members and turns
     -- @require-drop-supplementary-groups@ on by default.
     mdPrivilege :: !ProcessPrivilege,
-    -- | The user pool's directory ('userPoolDir'), in @NIX_STATE_DIR@
-    -- where that is set and not empty.
-    mdUserPool :: !FilePath,
+    -- | The user pool's directory ('userPoolDir'), in the system state
+    -- directory, where this system has build users and so a pool;
+    -- otherwise none.
+    mdUserPool :: !(Maybe FilePath),
     -- | Upstream's @ssl-cert-file@ default: @NIX_SSL_CERT_FILE@, else
     -- @SSL_CERT_FILE@, when not empty, else the first of upstream's
     -- bundle paths that exists.
@@ -83,23 +86,28 @@ data MachineDefaults = MachineDefaults
   deriving (Eq, Show)
 
 -- | Find the machine's defaults, its cgroup read through the reader
--- given.
-machineDefaults :: Cores.ReadKernelFile IO -> IO MachineDefaults
-machineDefaults readKernelFile = do
-  exeDir <- takeDirectory <$> getExecutablePath
-  binDir <- getBinDir
-  MachineDefaults
-    <$> (Cores.defaultCores <$> cgroupLimit <*> Cores.hardwareConcurrency)
-    <*> (listToMaybe <$> filterM doesFileExist [exeDir </> sandboxHelperName, binDir </> sandboxHelperName])
-    <*> bundledSandboxShell exeDir
-    <*> processPrivilege
-    <*> userPool
-    <*> defaultSslCertFile
+-- given, or why the system state directory the user pool is in cannot be
+-- read.  Only a system with build users has a pool, so only there is the
+-- state directory read.
+machineDefaults :: Cores.ReadKernelFile IO -> IO (Either Text MachineDefaults)
+machineDefaults readKernelFile = runExceptT $ do
+  userPool <- userPoolDirectory
+  liftIO $ do
+    exeDir <- takeDirectory <$> getExecutablePath
+    binDir <- getBinDir
+    MachineDefaults
+      <$> (Cores.defaultCores <$> cgroupLimit <*> Cores.hardwareConcurrency)
+      <*> (listToMaybe <$> filterM doesFileExist [exeDir </> sandboxHelperName, binDir </> sandboxHelperName])
+      <*> bundledSandboxShell exeDir
+      <*> processPrivilege
+      <*> pure userPool
+      <*> defaultSslCertFile
   where
-    userPool =
-      lookupEnvBytes "NIX_STATE_DIR" >>= \case
-        EnvValue bytes | not (BS.null bytes) -> userPoolDir . Just <$> bytesFilePath bytes
-        _ -> pure (userPoolDir Nothing)
+    userPoolDirectory
+      | buildUsersSupported = do
+          stateDir <- ExceptT readSystemStateDirectoryBytes
+          Just . userPoolDir <$> liftIO (bytesFilePath stateDir)
+      | otherwise = pure Nothing
     cgroupLimit
       | System.Info.os == "linux" = Cores.cgroupCoreLimit readKernelFile
       | otherwise = pure Nothing
@@ -119,7 +127,7 @@ settingsBuildConfig defaults scope config storeDir =
       bcFetchRetry = settingsFetchRetry config,
       bcCores = settingsCores defaults config,
       bcSandbox = sandboxConfig defaults config,
-      bcBuildUsers = buildUsersFor privilege (mdUserPool defaults) (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config)),
+      bcBuildUsers = maybe NoBuildUsers (\pool -> buildUsersFor privilege pool (fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config))) (mdUserPool defaults),
       bcFailedBuilds = if ncKeepFailed config then KeepFailed else RemoveFailed,
       bcLogLines = ncLogLines config,
       bcExperimentalFeatures = ncExperimentalFeatures config,

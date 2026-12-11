@@ -49,6 +49,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Foreign.Ptr (castPtr)
+import Nix.Config (trimConfigSpace)
 import Nix.Eval (Env (..), NixValue (..), Thunk (..), attrSetFromMap, attrSetLookup, currentSystemStr, evaluated, listedBuiltins, readThunkValue, sessionNames)
 import Nix.Eval.AllocSite (EnvSite (EnvRoot), SetSite (SetRoot))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName, builtinNamed)
@@ -80,8 +81,9 @@ import Nix.Store.Path (defaultStoreDirText)
 -- @currentTime@ is an integer constant (seconds since epoch),
 -- passed in at startup.  In tests, pass @0@.
 --
--- @searchPaths@ populates @builtins.nixPath@.  Parsed from @NIX_PATH@
--- by 'parseNixPath'.  In tests, pass @[]@.
+-- @searchPaths@ populates @builtins.nixPath@: the entries of the lookup
+-- path, each made as 'parseSearchPathEntry' makes one, or as
+-- 'parseNixPath' makes them from a @NIX_PATH@.  In tests, pass @[]@.
 --
 -- The policy decides which constants exist: see 'standardEntries'.
 builtinEnv :: (MonadCData m) => EvalPolicy -> Int64 -> [Thunk] -> m Env
@@ -410,12 +412,10 @@ isNixPathDownload path =
   where
     (scheme, afterScheme) = BS.breakSubstring "://" path
 
--- | Split a @NIX_PATH@ string into entries the way upstream's
--- @EvalSettings::parseNixPath@ does (src/libexpr/eval-settings.cc at
--- Nix 2.24.9).  An entry runs to the first colon.  That colon stays in
--- the entry, which then extends through exactly one more colon-free
--- run, when the text between the last @=@ before the colon (or the
--- entry's start) and the colon is:
+-- | Split a @NIX_PATH@ string into entries as upstream does.  An entry
+-- runs to the first colon.  That colon stays in the entry, which then
+-- extends through exactly one more colon-free run, when the text between
+-- the last @=@ before the colon (or the entry's start) and the colon is:
 --
 -- * one of 'nixPathBareSchemes', whatever follows the colon, so
 --   @channel:nixos-24.11@ and @nixpkgs=channel:nixos-24.11@ stay whole;
@@ -424,28 +424,30 @@ isNixPathDownload path =
 --   unlisted @foo://x@ splits into @foo@ and @//x@, as it does upstream;
 -- * a single ASCII letter with @/@ or @\\@ after the colon: a Windows
 --   drive colon, so @C:\\x@, @C:/x@ and @nixpkgs=C:\\x@ stay whole.
---   Upstream has no such rule and splits every drive path at its letter
---   (nix-instantiate 2.33.2 reports @C:\\a@ as the entries @C@ and @\\a@).
---   The rule also keeps a one-letter scheme such as @C://x@ whole, which
---   upstream splits into @C@ and @//x@.
+--   Upstream has no such rule and splits every drive path at its letter,
+--   so @C:\\a@ is the entries @C@ and @\\a@ there.  The rule also keeps a
+--   one-letter scheme such as @C://x@ whole, which upstream splits into
+--   @C@ and @//x@.
 --
 -- Only one further run is absorbed, so @https://example.com:8080/x@
 -- splits after the host exactly as it does upstream.  Every other colon
--- separates: @/foo:/bar@ is two entries.  An empty entry is dropped:
--- @a::b@ is @a@ and @b@, @::x@ is @x@, @a:@ is @a@.  Upstream's parser
--- emits a leading or interior empty entry (never a trailing one), but
--- the entries are then round-tripped through a whitespace-separated
--- setting (initGC in src/libexpr/eval-gc.cc) that drops it, so
--- @builtins.nixPath@ never shows one.  That round trip also splits an
--- entry at a space, which is not reproduced here: a Windows path may
--- contain one, the same reason the drive rule above diverges.
+-- separates: @/foo:/bar@ is two entries.
+--
+-- Each entry is then trimmed of the whitespace around it, and an entry
+-- with nothing left is dropped.  Upstream joins the entries with spaces
+-- and cuts that at whitespace to fill the @nix-path@ setting, so
+-- @builtins.nixPath@ never shows an empty entry or whitespace around one:
+-- @a::b@ is @a@ and @b@, @::x@ is @x@, @a:@ is @a@, @a=\/x @ is @a=\/x@,
+-- and a @NIX_PATH@ of one space gives no entry.  That cut also splits an
+-- entry at a space inside it, which is not reproduced here: a Windows
+-- path may contain one, the same reason the drive rule above diverges.
 --
 -- The split works on bytes, as upstream's does.  Every delimiter is
 -- ASCII, and no byte of a multibyte UTF-8 sequence is, so a UTF-8 entry
 -- splits exactly where its text would and any other byte passes through
 -- unchanged.
 splitNixPath :: ByteString -> [ByteString]
-splitNixPath = filter (not . BS.null) . go
+splitNixPath = filter (not . BS.null) . map trimConfigSpace . go
   where
     go remaining
       | BS.null remaining = []

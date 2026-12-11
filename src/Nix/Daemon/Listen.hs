@@ -48,6 +48,7 @@ import Nix.Daemon.Protocol (Trust (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Logger (Logger, logMessage)
 #if !defined(mingw32_HOST_OS)
+import Nix.StateDir (readSystemStateDirectoryBytes)
 import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId, throwTo)
 import Control.Exception (Exception (..), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, displayException, finally, mask, mask_, onException, try)
 import Control.Monad (forever, unless, when)
@@ -107,21 +108,18 @@ data DaemonOptions = DaemonOptions
 -- | The socket a daemon listens on unless it is told another, as
 -- upstream's names it for the local store: @NIX_DAEMON_SOCKET_PATH@ when
 -- it is set and not empty, and otherwise @daemon-socket\/socket@ in the
--- state directory, @NIX_STATE_DIR@ when that is set and not empty and
--- @\/nix\/var\/nix@ otherwise.  On Windows it is a named pipe:
+-- system state directory ("Nix.StateDir"), where a relative
+-- @NIX_STATE_DIR@ is refused.  On Windows it is a named pipe:
 -- @NIX_DAEMON_SOCKET_PATH@ when it is set and not empty, and otherwise
 -- @\\\\.\\pipe\\nova-nix-daemon@.
-daemonSocketPath :: IO ByteString
+daemonSocketPath :: IO (Either Text ByteString)
 daemonSocketPath =
   lookupEnvBytes "NIX_DAEMON_SOCKET_PATH" >>= \case
-    EnvValue path | path /= "" -> pure path
+    EnvValue path | path /= "" -> pure (Right path)
 #if defined(mingw32_HOST_OS)
-    _ -> pure Pipe.defaultPipePath
+    _ -> pure (Right Pipe.defaultPipePath)
 #else
-    _ ->
-      lookupEnvBytes "NIX_STATE_DIR" >>= \case
-        EnvValue dir | dir /= "" -> pure (dir <> "/" <> socketBelowStateDir)
-        _ -> pure (defaultStateDir <> "/" <> socketBelowStateDir)
+    _ -> fmap (<> "/" <> socketBelowStateDir) <$> readSystemStateDirectoryBytes
 #endif
 
 -- | The admission settings a daemon's configuration gives, the build
@@ -133,9 +131,8 @@ authSettingsFor config = AuthSettings (ncTrustedUsers config) (ncAllowedUsers co
     buildUsersGroup privilege = fromMaybe (defaultBuildUsersGroup privilege) (ncBuildUsersGroup config)
 
 #if !defined(mingw32_HOST_OS)
--- | Upstream's state directory, and where the socket is beneath it.
-defaultStateDir, socketBelowStateDir :: ByteString
-defaultStateDir = "/nix/var/nix"
+-- | Where the socket is beneath the system state directory.
+socketBelowStateDir :: ByteString
 socketBelowStateDir = "daemon-socket/socket"
 #endif
 

@@ -106,7 +106,7 @@ while read -r label rest <&3 || [ -n "$label" ]; do
 
   nix-instantiate "${args[@]}" </dev/null >"$scratch/up.out" 2>"$scratch/up.err"
   upStatus=$?
-  "$novaBin" instantiate --store "$scratch/store" --nix-path "nix=$repoRoot/data/nix" "${args[@]}" \
+  "$novaBin" instantiate --store "$scratch/store" -I "nix=$repoRoot/data/nix" "${args[@]}" \
     </dev/null >"$scratch/nova.raw" 2>"$scratch/nova.err"
   novaStatus=$?
   logical <"$scratch/nova.raw" >"$scratch/nova.out"

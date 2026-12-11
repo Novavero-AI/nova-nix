@@ -45,6 +45,7 @@ module Nix.Builder.BuildUser
     defaultBuildUsersGroup,
     BuildUsers (NoBuildUsers),
     buildUsersFor,
+    buildUsersSupported,
     userPoolDir,
 
     -- * Who may not connect
@@ -77,7 +78,6 @@ where
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -183,16 +183,14 @@ buildUsersSupported = True
 buildUsersSupported = False
 #endif
 
--- | The user pool's directory, given @NIX_STATE_DIR@ where it is set and
--- not empty: @userpool@ in upstream's state directory, which upstream's
--- daemon shares, so that its builds and nova-nix's never take one user at
--- once.  It is a POSIX path on every system, since build users exist only
--- on Linux and macOS ('buildUsersFor'), and a Windows build of nova-nix
--- names it the same.
-userPoolDir :: Maybe FilePath -> FilePath
-userPoolDir stateDir = fromMaybe defaultStateDir stateDir PosixPath.</> "userpool"
-  where
-    defaultStateDir = "/nix/var/nix"
+-- | The user pool's directory in a system state directory
+-- ("Nix.StateDir"): @userpool@ in it, which upstream's daemon shares, so
+-- that its builds and nova-nix's never take one user at once.  It is
+-- joined with a slash, whatever the host, since it is asked for only where
+-- this system has build users ('buildUsersSupported'), whose paths are
+-- POSIX ones.
+userPoolDir :: FilePath -> FilePath
+userPoolDir stateDir = stateDir PosixPath.</> "userpool"
 
 -- ---------------------------------------------------------------------------
 -- Who may not connect

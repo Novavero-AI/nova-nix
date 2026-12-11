@@ -8,7 +8,8 @@
 -- real file-system access.  The @import@ builtin reads, parses, and
 -- evaluates @.nix@ files with a per-session import cache.  Source parsed
 -- by 'Nix.Parser.parseNix' evaluates in a session ('withEvalSession'),
--- here a read-only one, as @nova-nix eval@ runs:
+-- here a read-only one whose lookup path is the one @NIX_PATH@ alone gives
+-- ('nixPathSearchPath'):
 --
 -- @
 -- withLocalStore logger (defaultBuildConfig storeDir) {bcSubstitution = RefuseSubstitution} $ \\ops ->
@@ -412,9 +413,12 @@ withEvalSession settings action = withArena (bracket crootsMark crootsRelease (c
       live <- arenaLive
       if live then body else withRegions (sessionRegions settings) (bracket_ (arenaInit (sessionPolicy settings)) arenaDestroy body)
 
--- | The search path @NIX_PATH@ gives ('nixPathValue').
+-- | The search path @NIX_PATH@ gives ('nixPathValue'), none when it is
+-- unset.  It holds no @-I@ entry, no entry of the @nix-path@ setting and
+-- no default entry; the command line's lookup path is made by
+-- "Nix.SearchPath".
 nixPathSearchPath :: IO [Thunk]
-nixPathSearchPath = nixPathValue >>= parseNixPath
+nixPathSearchPath = nixPathValue >>= maybe (pure []) parseNixPath
 
 -- | The base environment a session evaluates a file in: every name
 -- upstream's base environment binds ('Nix.Builtins.builtinEnv').
@@ -426,15 +430,16 @@ evalBaseEnv = esBaseEnv
 evalSearchPath :: EvalState -> [Thunk]
 evalSearchPath = esSearchPaths
 
--- | The bytes of @NIX_PATH@, unchanged, as upstream's @initGC@ reads them
--- (src/libexpr/eval-gc.cc at Nix 2.24.9), and empty when it is unset.  The
--- one refusal is a Windows @NIX_PATH@ holding an unpaired UTF-16
--- surrogate, which has no UTF-8 form and raises an 'IOException'.
-nixPathValue :: IO BS.ByteString
+-- | The bytes of @NIX_PATH@, unchanged, as upstream reads them, and
+-- 'Nothing' when it is unset.  A variable set to nothing is a value: an
+-- empty lookup path, which replaces what @nix.conf@ gave.  The one
+-- refusal is a Windows @NIX_PATH@ holding an unpaired UTF-16 surrogate,
+-- which has no UTF-8 form and raises an 'IOException'.
+nixPathValue :: IO (Maybe BS.ByteString)
 nixPathValue =
   lookupEnvBytes nixPathVar >>= \case
-    EnvUnset -> pure BS.empty
-    EnvValue value -> pure value
+    EnvUnset -> pure Nothing
+    EnvValue value -> pure (Just value)
     EnvUnpairedSurrogate ->
       ioError (userError "NIX_PATH holds an unpaired UTF-16 surrogate, which has no UTF-8 form")
 

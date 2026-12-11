@@ -118,7 +118,7 @@ compare() {
   upStatus=$?
   novaSecs=$(timed "$scratch/nova.out" "$scratch/nova.err" \
     "$novaBin" derivation show --store "$scratch/store" \
-    --nix-path "nixpkgs=$nixpkgs" --nix-path "nix=$repoRoot/data/nix" "$@" --expr "$wrapped")
+    -I "nixpkgs=$nixpkgs" -I "nix=$repoRoot/data/nix" "$@" --expr "$wrapped")
   novaStatus=$?
 
   # An empty stdout is a failure of either side, not agreement.
@@ -157,7 +157,7 @@ compareRefusal() {
   upStatus=$?
   novaSecs=$(timed "$scratch/nova.out" "$scratch/nova.err" \
     "$novaBin" derivation show --store "$scratch/store" \
-    --nix-path "nixpkgs=$nixpkgs" --nix-path "nix=$repoRoot/data/nix" --expr "$wrapped")
+    -I "nixpkgs=$nixpkgs" -I "nix=$repoRoot/data/nix" --expr "$wrapped")
   novaStatus=$?
   upMessage=$(lastLine "$scratch/up.err")
   novaMessage=$(lastLine "$scratch/nova.err")

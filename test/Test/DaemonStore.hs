@@ -1682,6 +1682,6 @@ servedDefaults =
       mdSandboxHelper = Nothing,
       mdSandboxShell = Set.empty,
       mdPrivilege = RunsUnprivileged,
-      mdUserPool = "/nix/var/nix/userpool",
+      mdUserPool = Just "/nix/var/nix/userpool",
       mdCaFile = Nothing
     }

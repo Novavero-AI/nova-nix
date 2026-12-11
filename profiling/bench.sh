@@ -1122,7 +1122,7 @@ scoreboard_prepare() {
   # a fetch and never a hit an earlier run left.
   export XDG_CACHE_HOME="$SCOREBOARD_SCRATCH/cache"
   SCOREBOARD_NOVA=(${SCOREBOARD_BOUNDED[@]+"${SCOREBOARD_BOUNDED[@]}"} "$nova_bin" eval
-    --nix-path "nixpkgs=$NIXPKGS_PATH" --nix-path "nix=$REPO_ROOT/data/nix")
+    -I "nixpkgs=$NIXPKGS_PATH" -I "nix=$REPO_ROOT/data/nix")
   if command -v nix-instantiate > /dev/null 2>&1; then
     SCOREBOARD_UPSTREAM_VERSION=$(nix-instantiate --version)
     SCOREBOARD_UPSTREAM=(${SCOREBOARD_BOUNDED[@]+"${SCOREBOARD_BOUNDED[@]}"} nix-instantiate --eval --read-write-mode

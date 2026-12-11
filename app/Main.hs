@@ -42,7 +42,7 @@ import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
-import Nix.Builtins (parseNixPath, parseSearchPathEntry, rootScopeNames)
+import Nix.Builtins (parseSearchPathEntry, rootScopeNames)
 import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, OutputKind (..), ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), ValueOutput (..), evaluatesPurelyByDefault, numberedLink, outLinkFor, outputSelector, parseArgs, storeFlagOf)
 import Nix.Cli.Console (withUtf8Console)
 import Nix.Cli.Reference (SystemConfDirSource (..), helpLines, renderIndentedJson, systemConfDirSource)
@@ -96,6 +96,7 @@ import Nix.Push (PushCompression (..), PushConfig (..), PushSummary (..), defaul
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), loadSecretKeyFile, pushTarget, pushToDirectory)
 import Nix.Push.Source (PushSource (..), localPushSource)
 import Nix.Realise (BuildMode (..), ordinaryFailureStatus, statusExitCode)
+import Nix.SearchPath (LookupPathSources (..), NixPathFlag (..), lookupPathEntries, readDefaultNixPath)
 import Nix.Signals (interruptOnTermination)
 import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
 import Nix.Store.Access (probeStoreWriting)
@@ -197,16 +198,22 @@ resolveDataDir = do
       bundledUsable <- doesFileExist (bundled </> dataDirMarker)
       if bundledUsable then pure bundled else getDataDir
 
--- | Merge the @--nix-path@ entries and @NIX_PATH@'s, each by its bytes, in
--- that order: a @--nix-path@ value is one entry, as upstream's @-I@ takes
--- one ('parseSearchPathEntry'), where @NIX_PATH@ is split into entries
--- ('parseNixPath').  The bundled data dir is no entry: the evaluator falls
--- back to its @nix@ directory after every one ('corepkgsDirBytes').
-mergeSearchPaths :: [BS.ByteString] -> BS.ByteString -> IO [Thunk]
-mergeSearchPaths extraPaths nixPath = do
-  extra <- mapM parseSearchPathEntry extraPaths
-  envPaths <- parseNixPath nixPath
-  pure (extra ++ envPaths)
+-- | Where the lookup path's entries come from in this run, each as its
+-- bytes ('Nix.SearchPath.lookupPathEntries' orders them under the
+-- policy).  The command line's, @NIX_PATH@'s and the configuration's are
+-- read whatever the policy, so an entry with no UTF-8 reading is refused
+-- under pure-eval too; the default entries are looked for where the
+-- policy has them.
+lookupPathSources :: CliOpts -> NixConfig -> EvalPolicy -> IO LookupPathSources
+lookupPathSources opts config policy = do
+  variable <- nixPathValue
+  includes <- mapM (commandLineBytes "-I") (optIncludes opts)
+  flags <- mapM nixPathFlagBytes (optNixPathFlags opts)
+  defaults <- cliLogger >>= readDefaultNixPath policy (profileLinkPlace config) >>= either failError pure
+  pure (LookupPathSources includes (ncNixPath config) variable flags defaults)
+  where
+    nixPathFlagBytes (SetNixPath value) = SetNixPath <$> commandLineBytes "--nix-path" value
+    nixPathFlagBytes (ExtendNixPath value) = ExtendNixPath <$> commandLineBytes "--extra-nix-path" value
 
 -- | The flake registries a @flake:@ search path entry is looked up in, in
 -- upstream's order: the user's, the system's, and the global one the
@@ -437,10 +444,10 @@ importFromDerivationFor opts config
 -- ('withEvalSession'), its state's roots allowed.  Every value the
 -- action evaluates is used inside it: the session's end frees them.
 -- Upstream Nix decides the same things in the same order: under pure-eval
--- the lookup path is empty, so neither @--nix-path@ nor @NIX_PATH@
+-- the lookup path is empty, so no @-I@, @nix-path@ or @NIX_PATH@
 -- contributes; under either mode the roots are allowed and resolved as
 -- upstream's constructor allows and resolves its lookup path
--- ('resolveSearchPathRoots'), so @--nix-path nixpkgs=...@ is what makes a
+-- ('resolveSearchPathRoots'), so @-I nixpkgs=...@ is what makes a
 -- nixpkgs tree readable.  The bundled @\<nix/*\>@ expressions, which
 -- upstream serves from an in-memory corepkgs filesystem and this binary
 -- from its data directory, are no entry in either mode: the evaluator
@@ -451,16 +458,10 @@ importFromDerivationFor opts config
 withCliSession :: CliOpts -> NixConfig -> StoreDir -> SessionStore -> FilePath -> FilePath -> Regions -> (EvalState -> IO a) -> IO a
 withCliSession opts config storeDir store dataDir baseDir regions action = do
   let policy = evalPolicyFor opts config
-  -- Read whatever the policy, so a NIX_PATH or --nix-path entry with no
-  -- UTF-8 form is refused under pure-eval too, but parsed only where it is
-  -- used.
-  nixPath <- nixPathValue
-  extraPaths <- mapM (commandLineBytes "--nix-path") (optNixPaths opts)
+  sources <- lookupPathSources opts config policy
   corepkgs <- corepkgsDirBytes dataDir
   registries <- flakeRegistrySources config
-  let searchPath
-        | epPureEval policy = pure []
-        | otherwise = mergeSearchPaths extraPaths nixPath
+  let searchPath = mapM parseSearchPathEntry (lookupPathEntries policy sources)
   logger <- cliLogger
   withEvalSession (SessionSettings policy searchPath (Just corepkgs) registries storeDir baseDir regions store logger) $ \st0 -> do
     let st = st0 {esCallDepth = topLevelCallDepth (ncMaxCallDepth config), esFetchRetry = settingsFetchRetry config}
@@ -1022,7 +1023,7 @@ reportStop stop = case stop of
 buildConfigFor :: NixConfig -> CliOpts -> OpeningScope -> StoreDir -> IO BuildConfig
 buildConfigFor config opts openings storeDir = do
   wrappers <- either failWith pure (execWrapperConfig (optExecWrappers opts)) >>= checkExecWrappers
-  defaults <- machineDefaults readKernelFile
+  defaults <- machineDefaults readKernelFile >>= either (failWith . ("error: " <>)) pure
   pure (settingsBuildConfig defaults openings (cliSettings opts config) storeDir) {bcExecWrappers = wrappers}
 
 -- | The scope a command opens the caches its runs ask in: one cell, made
@@ -1291,7 +1292,7 @@ resolveCommandStore config assigned opts = do
   let setting = ncStore config
   target <- either (failWith . ("error: " <>)) pure (parseStoreTarget (storeReference flag setting environment))
   platform <- canonicalStoreDir platformStoreDir
-  socket <- daemonSocketPath
+  socket <- daemonSocketPath >>= either (failWith . ("error: " <>)) pure
   let probe = StoreProbe (probeStoreWriting (unStoreDir platform </> metaDirName)) addressPresence
   choice <- chooseStore probe socket target
   case choice of
@@ -1879,11 +1880,11 @@ storeGcCommand storeDir printRoots = do
 daemonCommand :: NixConfig -> StoreDir -> TrustOverride -> Maybe String -> IO ()
 daemonCommand config storeDir trust socketPathArg = do
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon: " <>))
-  socketPath <- maybe daemonSocketPath socketPathBytes socketPathArg
+  socketPath <- maybe (daemonSocketPath >>= either (failWith . ("daemon: " <>)) pure) socketPathBytes socketPathArg
   auth <- authSettingsFor config
   logger <- cliLogger
   bracket (openStore logger storeDir) closeStore $ \store -> do
-    defaults <- machineDefaults readKernelFile
+    defaults <- machineDefaults readKernelFile >>= either (failWith . ("daemon: " <>)) pure
     served <- newServedStore defaults store
     let server =
           ServerConfig

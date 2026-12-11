@@ -80,6 +80,7 @@ import Nix.HostPath (hostPathText)
 import Nix.Http (defaultDownloadAttempts)
 import Nix.Json (Json (..), renderJson)
 import Nix.Push (pushCompressionValues)
+import Nix.StateDir (posixStateDirectory)
 import qualified System.FilePath.Posix as Posix
 import qualified System.FilePath.Windows as Windows
 
@@ -154,6 +155,15 @@ codeMark = '`'
 -- | Text set as code.
 codeSpan :: Text -> Text
 codeSpan text = T.singleton codeMark <> text <> T.singleton codeMark
+
+-- | What the reference says the @nix-path@ setting is: the entries after
+-- the @-I@ ones, what replaces and changes them, and the default entries
+-- that follow them, with the system state directory they are found in.
+nixPathDescription :: Text
+nixPathDescription =
+  "The search path `<name>` is looked up in, entries separated by spaces, each a path or `NAME=PATH`, after the `-I` entries; a set `NIX_PATH` replaces it, whatever the sources before it gave, and `--nix-path` and `--extra-nix-path` change it. Unless `restrict-eval` is on, the default entries that exist follow: `~/.nix-defexpr/channels` (`defexpr/channels` in the state directory with `use-xdg-base-directories`), then root's `nixpkgs` channel as `nixpkgs=PATH` and root's channels directory, which is `profiles/per-user/root/channels` in the system state directory. That is `$NIX_STATE_DIR` when it is set and not empty, otherwise "
+    <> codeSpan (T.pack posixStateDirectory)
+    <> ", or on Windows `nix\\state` in the all-users application data folder"
 
 -- | The program's name, as every invocation starts.
 programName :: Text
@@ -233,7 +243,7 @@ command name = case name of
                  Form "--expr 'EXPR'" "Evaluate an inline expression"
                ],
         commandDescription =
-          "Evaluates the expression in " <> targetSource <> ", and prints its value as `nix-instantiate --eval` prints it. With an argument from `--arg` or `--argstr`, the value is called first, as `nix-instantiate --eval` calls it: " <> callRule <> " Without one it is not called, and a function prints as `<LAMBDA>`; with `--aterm` it is called either way, as `nix-instantiate` calls it before it writes a derivation. A part of the value the evaluation never needed prints as `<CODE>`; with `--strict` the whole value is evaluated first. With `--raw` it prints the value coerced to a string, as string interpolation coerces one, with no quotes and no newline after it, and evaluates only what the coercion needs. With `--json` it prints the value as JSON, as `builtins.toJSON` writes it, then a newline, and with `--xml` the XML document `builtins.toXML` writes, in which each attribute and function has its `line` and `column`, and its file as `path` where it is in one, unless `--no-location` is given. Without `--strict` these two write the value as evaluation left it, evaluating only what they must look at to write a set: `--json` the `__toString` and `outPath` of a set that has one, and `--xml` the `type` of each set. A part nothing has evaluated, `--json` refuses with `cannot convert a thunk to JSON`, naming a function application or a black hole as such, and `--xml` writes it as `<unevaluated />`; with `--strict` each part is evaluated as it is written. If evaluating a part fails, `--xml` has written the document up to it, with its open elements closed, before the error. The last of `--aterm`, `--raw`, `--xml` and `--json` given decides the output. A relative path resolves against the file's directory, or for `--expr` and an `--arg` expression against the working directory. A `<name>` path, and a `<NAME>` argument, is looked up in the entries `--nix-path` adds, then `NIX_PATH`'s, then the `<nix/*>` expressions nova-nix ships with. An evaluation that writes to the store, as the fetchers do and, with `--read-write-mode`, `builtins.toFile` and `builtins.path` do, stops with an error at its first write to a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, when the store is opened directly; one that writes nothing is not refused, and a store reached through a daemon is not. With `NOVA_NIX_C_STATS` set to a file, an evaluation that succeeds writes to it a census of the memory its C data layer holds: the objects and bytes of each kind allocated, those its result, the root environment, the import cache and the search path still reach, and what finding them cost. With `NOVA_NIX_REGION_STATS` set to a file, it writes a census of regions: at the end of each force of a thunk, the bytes the force allocated and the bytes of them still reachable, and the most bytes collectors freeing at those points would have held.",
+          "Evaluates the expression in " <> targetSource <> ", and prints its value as `nix-instantiate --eval` prints it. With an argument from `--arg` or `--argstr`, the value is called first, as `nix-instantiate --eval` calls it: " <> callRule <> " Without one it is not called, and a function prints as `<LAMBDA>`; with `--aterm` it is called either way, as `nix-instantiate` calls it before it writes a derivation. A part of the value the evaluation never needed prints as `<CODE>`; with `--strict` the whole value is evaluated first. With `--raw` it prints the value coerced to a string, as string interpolation coerces one, with no quotes and no newline after it, and evaluates only what the coercion needs. With `--json` it prints the value as JSON, as `builtins.toJSON` writes it, then a newline, and with `--xml` the XML document `builtins.toXML` writes, in which each attribute and function has its `line` and `column`, and its file as `path` where it is in one, unless `--no-location` is given. Without `--strict` these two write the value as evaluation left it, evaluating only what they must look at to write a set: `--json` the `__toString` and `outPath` of a set that has one, and `--xml` the `type` of each set. A part nothing has evaluated, `--json` refuses with `cannot convert a thunk to JSON`, naming a function application or a black hole as such, and `--xml` writes it as `<unevaluated />`; with `--strict` each part is evaluated as it is written. If evaluating a part fails, `--xml` has written the document up to it, with its open elements closed, before the error. The last of `--aterm`, `--raw`, `--xml` and `--json` given decides the output. A relative path resolves against the file's directory, or for `--expr` and an `--arg` expression against the working directory. A `<name>` path, and a `<NAME>` argument, is looked up in the entries `-I` adds, then those of `nix-path`, then, unless `restrict-eval` is on, the default entries, then the `<nix/*>` expressions nova-nix ships with. The default entries are those the `nix-path` setting describes. An evaluation that writes to the store, as the fetchers do and, with `--read-write-mode`, `builtins.toFile` and `builtins.path` do, stops with an error at its first write to a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, when the store is opened directly; one that writes nothing is not refused, and a store reached through a daemon is not. With `NOVA_NIX_C_STATS` set to a file, an evaluation that succeeds writes to it a census of the memory its C data layer holds: the objects and bytes of each kind allocated, those its result, the root environment, the import cache and the search path still reach, and what finding them cost. With `NOVA_NIX_REGION_STATS` set to a file, it writes a census of regions: at the end of each force of a thunk, the bytes the force allocated and the bytes of them still reachable, and the most bytes collectors freeing at those points would have held.",
         commandExamples =
           Example "Evaluate an expression." ("eval" :| ["--expr", "1 + 2"]) ["3"]
             :| [ Example
@@ -278,7 +288,7 @@ command name = case name of
                    ["\"hello world\""],
                  Example
                    "Evaluate an expression from a nixpkgs checkout in the working directory."
-                   ("eval" :| ["--nix-path", "nixpkgs=./nixpkgs", "--expr", "(import <nixpkgs/lib>).version"])
+                   ("eval" :| ["-I", "nixpkgs=./nixpkgs", "--expr", "(import <nixpkgs/lib>).version"])
                    []
                ]
       }
@@ -302,7 +312,7 @@ command name = case name of
                    [],
                  Example
                    "Write the derivation of GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it."
-                   ("instantiate" :| ["--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
+                   ("instantiate" :| ["-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
                    [],
                  Example
                    "Write a derivation written inline, on Linux or macOS."
@@ -334,7 +344,7 @@ command name = case name of
                    [],
                  Example
                    "Build GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it."
-                   ("build" :| ["--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
+                   ("build" :| ["-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
                    [],
                  Example
                    "Build a derivation written inline, on Linux or macOS."
@@ -358,15 +368,15 @@ command name = case name of
         commandExamples =
           Example
             "Start a shell with GNU Hello's build environment, from a nixpkgs checkout in the working directory."
-            ("develop" :| ["--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
+            ("develop" :| ["-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
             []
             :| [ Example
                    "Run Hello's configure phase in its unpacked source, as its builder would."
-                   ("develop" :| ["--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello", "--configure"])
+                   ("develop" :| ["-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello", "--configure"])
                    [],
                  Example
                    "Run a command in Hello's build environment: here, print `$out`, which names `outputs/out` under the working directory."
-                   ("develop" :| ["--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello", "--command", "sh", "-c", "echo $out"])
+                   ("develop" :| ["-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello", "--command", "sh", "-c", "echo $out"])
                    []
                ]
       }
@@ -382,11 +392,11 @@ command name = case name of
         commandExamples =
           Example
             "Print the script that sets GNU Hello's build environment, from a nixpkgs checkout in the working directory."
-            ("print-dev-env" :| ["--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
+            ("print-dev-env" :| ["-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
             []
             :| [ Example
                    "Print that environment as JSON."
-                   ("print-dev-env" :| ["--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello", "--json"])
+                   ("print-dev-env" :| ["-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello", "--json"])
                    []
                ]
       }
@@ -444,7 +454,7 @@ command name = case name of
                    [],
                  Example
                    "Print GNU Hello from a nixpkgs checkout in the working directory: nixpkgs is a function, called with its defaults before `hello` is selected from it."
-                   ("derivation" :| ["show", "--nix-path", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
+                   ("derivation" :| ["show", "-I", "nixpkgs=./nixpkgs", "<nixpkgs>", "-A", "hello"])
                    []
                ]
       }
@@ -682,7 +692,9 @@ data FlagName
   | EvalJsonFlag
   | NoLocationFlag
   | ReadWriteModeFlag
+  | IncludeFlag
   | NixPathFlag
+  | ExtraNixPathFlag
   | ArgFlag
   | ArgStrFlag
   | RestrictEvalFlag
@@ -813,14 +825,18 @@ flag name = case name of
     long "no-location" Nothing "Leave the positions of attributes and functions out of the `--xml` document" evalOnly
   ReadWriteModeFlag ->
     long "read-write-mode" Nothing "Write what evaluation makes (`builtins.toFile`, `builtins.path` and the like) to the store and register it, and build or substitute what a path's context names, as `build` does; without it `eval` computes those paths, writes only what a fetcher fetches, and of the outputs a path's context names builds only those of a derivation whose `allowSubstitutes` is false while `always-allow-substitutes` is off, refusing to substitute any other" evalOnly
+  IncludeFlag ->
+    short 'I' "include" (Just "NAME=PATH") "Add a search path entry (repeatable), ahead of the entries of `nix-path`; `PATH` may be the URL of an archive, which is downloaded into the store and unpacked" evaluating
   NixPathFlag ->
-    long "nix-path" (Just "NAME=PATH") "Add search path (repeatable, merged with `NIX_PATH`); `PATH` may be the URL of an archive, which is downloaded into the store and unpacked" evaluating
+    long "nix-path" (Just "ENTRIES") "Set `nix-path` to `ENTRIES`, separated by spaces, in place of what `nix.conf` and `NIX_PATH` gave it (repeatable, in order with `--extra-nix-path`)" evaluating
+  ExtraNixPathFlag ->
+    long "extra-nix-path" (Just "ENTRIES") "Add `ENTRIES`, separated by spaces, after the entries `nix-path` has (repeatable, in order with `--nix-path`)" evaluating
   ArgFlag ->
     long "arg" (Just "NAME EXPR") "Pass the value of `EXPR` as the argument `NAME` to a function the target evaluates to" evaluating
   ArgStrFlag ->
     long "argstr" (Just "NAME STRING") "Pass `STRING`, as a string, as the argument `NAME` to a function the target evaluates to" evaluating
   RestrictEvalFlag ->
-    long "restrict-eval" Nothing "Confine reads to the search path roots and what the evaluation itself writes; fetch only `allowed-uris`" evaluating
+    long "restrict-eval" Nothing "Confine reads to the search path roots and what the evaluation itself writes, leaving the default search path entries out; fetch only `allowed-uris`" evaluating
   PureEvalFlag ->
     long "pure-eval" Nothing "Confine reads as `--restrict-eval` does, with no search path but the bundled `<nix/*>`, no `currentTime`, `currentSystem` or `storePath`, and pinned fetches only (`allowed-uris` applies only under `--restrict-eval`)" evaluating
   ImpureFlag ->
@@ -963,10 +979,11 @@ data Setting = Setting
     settingName :: !Text,
     -- | What it does, in a line.
     settingDescription :: !Text,
-    -- | The flag that adds to it on one invocation, where there is one: an
-    -- entry to a list, or a Boolean moved from its default; for @sandbox@
-    -- and @store@, the value the flag names, in place of the configured
-    -- one.
+    -- | The flag that changes it on one invocation, where there is one: an
+    -- entry added to a list, or a Boolean moved from its default; for
+    -- @sandbox@ and @store@, the value the flag names, in place of the
+    -- configured one; for @nix-path@, the flag that replaces it, which
+    -- has the flag that adds to it beside it.
     settingFlag :: !(Maybe FlagName)
   }
   deriving (Eq, Show)
@@ -1008,6 +1025,7 @@ configuration =
                Setting "restrict-eval" "Turn on restricted evaluation" (Just RestrictEvalFlag),
                Setting "pure-eval" "Turn on pure evaluation" (Just PureEvalFlag),
                Setting "allowed-uris" "URI prefixes a fetch may reach under `restrict-eval`" Nothing,
+               Setting "nix-path" nixPathDescription (Just NixPathFlag),
                Setting "trace-verbose" "Make `builtins.traceVerbose` trace" (Just TraceVerboseFlag),
                Setting "allow-import-from-derivation" "Let a builtin that reads a path build or substitute what the path's context names (default: true)" (Just NoAllowImportFromDerivationFlag),
                Setting "trace-import-from-derivation" "Warn, naming the first output, when a builtin that reads a path realises what its context names" Nothing,

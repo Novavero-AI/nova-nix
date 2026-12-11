@@ -183,6 +183,8 @@ library
     Nix.Push.Source
     Nix.Realise
     Nix.Refusal
+    Nix.SearchPath
+    Nix.StateDir
     Nix.Substituter
     Nix.Trust
     Nix.Trust.Fetch
@@ -464,6 +466,7 @@ test-suite nova-nix-test
     Test.Parser
     Test.Push
     Test.Realise
+    Test.SearchPath
     Test.Store
     Test.StoreChoice
     Test.Substituter

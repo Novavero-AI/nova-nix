@@ -38,6 +38,7 @@ import Test.Key (testKeys)
 import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testShownExpr, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
 import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure, testPushSource)
 import Test.Realise (testDepGraph, testRealise)
+import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
 import Test.Store (testCaseSensitiveVolumeIO, testExecBit, testFoldingVolumeIO, testGcPure, testHashHelpers, testLinkOrdering, testNarKnownAnswer, testNarNameSafety, testParseStorePath, testPathInfo, testPathLocks, testSerialiseIfReadableIO, testStoreAccessIO, testStoreDB, testStoreDelete, testStoreGC, testStoreGCUpstreamManaged, testStoreImports, testStoreMetadata, testStoreMoved, testStoreNameSinks, testStoreNameSinksIO, testStoreOps, testStoreOpsIO, testStorePaths, testStoreWritesUpstreamManaged, testSymlinkWalksIO)
 import Test.StoreChoice (testStoreChoice, testStoreChoiceIO)
 import Test.Substituter (testNarInfoValidation, testStatedContentAddress, testSubstituter, testSubstituterRetry, testVerifySigs)
@@ -309,6 +310,8 @@ runSuite = do
           testVerifySigs,
           testNarInfoValidation,
           testNixConfig,
+          testSearchPath,
+          testSearchPathIO,
           testNixConfigHomeCLI,
           testStoreChoiceCLI,
           testBuildCores,
@@ -432,6 +435,7 @@ runSuite = do
           testEvalPolicyCLI,
           testCorepkgsCLI,
           testSearchPathFetchCLI,
+          testSearchPathCLI,
           testFetchRetryCLI,
           testResultPrinterCLI,
           testConfigBytesCLI,
