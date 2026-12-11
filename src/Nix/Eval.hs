@@ -173,7 +173,7 @@ import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (Forcing (..), PrintOptions (..), XmlLocations (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
 import Nix.Eval.RealiseContext (ContextRefusal (..), PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, noPos, printPos)
-import Nix.Eval.StringInterp (CoercePath, Coercion (..), PeelRoute (..), ToStringResult (..), coerceToString, coerceToStringIn, formatNixFloat, peelToStringOutPath)
+import Nix.Eval.StringInterp (CoercePath, Coercion (..), PeelRoute (..), ToStringResult (..), coerceToString, coerceToStringIn, peelToStringOutPath)
 import Nix.Eval.Symbol (Symbol (..), symbolIntern, symbolText, symbolsInterned)
 import Nix.Eval.Types
   ( AttrEntry (..),
@@ -2619,27 +2619,35 @@ isPathVal (VPath _) = True
 isPathVal _ = False
 
 builtinCeil :: (MonadEval m) => NixValue -> m NixValue
-builtinCeil (VFloat f) = intFromDouble "builtins.ceil" ceiling f
-builtinCeil (VInt n) = pure (VInt n)
-builtinCeil other = expectedFailure "a float" other
+builtinCeil = roundToInt ceiling
 
 builtinFloor :: (MonadEval m) => NixValue -> m NixValue
-builtinFloor (VFloat f) = intFromDouble "builtins.floor" floor f
-builtinFloor (VInt n) = pure (VInt n)
-builtinFloor other = expectedFailure "a float" other
+builtinFloor = roundToInt floor
 
--- | Round a float to Int64 with the checks Nix 2.24 performs: NaN,
--- infinity, and out-of-range values are eval errors, never a garbage
--- Int64 out of Haskell's unchecked conversion.
-intFromDouble :: (MonadEval m) => Text -> (Double -> Integer) -> Double -> m NixValue
-intFromDouble ctx rounder f
-  | isNaN f = throwEvalError (ctx <> ": NaN cannot be converted to an integer")
-  | isInfinite f = throwEvalError (ctx <> ": infinity cannot be converted to an integer")
-  | rounded < toInteger (minBound :: Int64) || rounded > toInteger (maxBound :: Int64) =
-      throwEvalError (ctx <> ": " <> formatNixFloat f <> " is out of integer range")
-  | otherwise = pure (VInt (fromInteger rounded))
+-- | Upstream's @prim_ceil@ and @prim_floor@ (primops.cc, from 2.29.0),
+-- given the rounding: the argument is read as a float, an integer
+-- converted to the nearest one, and rounded, and the result is the
+-- integer it names when that is in @[-2^63, 2^63)@.  Out of that range an
+-- integer argument is refused as one whose result was undefined before
+-- 2.29.0, and a float, NaN included, as out of range, printed as a default
+-- ostream prints a double.  An integer argument whose result is
+-- not itself is refused for the precision the conversion lost.
+roundToInt :: (MonadEval m) => (Double -> Integer) -> NixValue -> m NixValue
+roundToInt rounding arg = case arg of
+  VFloat f -> maybe (throwEvalError ("NixFloat argument " <> formatXmlFloat f <> " is not in the range of NixInt")) (pure . VInt) (rounded f)
+  VInt n -> case rounded (fromIntegral n) of
+    Nothing -> throwEvalError (bug ("the NixInt argument " <> T.pack (show n) <> " caused undefined behavior in previous Nix versions."))
+    Just r
+      | r /= n -> throwEvalError (bug ("a loss of precision occurred in previous Nix versions because the NixInt argument " <> T.pack (show n) <> " was rounded to " <> T.pack (show r) <> "."))
+      | otherwise -> pure (VInt n)
+  other -> expectedFailure "a float" other
   where
-    rounded = rounder f
+    rounded f
+      | isNaN f || isInfinite f = Nothing
+      | otherwise =
+          let r = rounding f
+           in if r >= toInteger (minBound :: Int64) && r <= toInteger (maxBound :: Int64) then Just (fromInteger r) else Nothing
+    bug said = "Due to a bug (see https://github.com/NixOS/nix/issues/12899) " <> said <> "\n\tFuture Nix versions might implement the correct behavior."
 
 builtinDiscardContext :: (MonadEval m) => BuiltinArg -> m NixValue
 builtinDiscardContext arg = mkStrBytes . fst <$> coerceToStringInterp (argValue arg)

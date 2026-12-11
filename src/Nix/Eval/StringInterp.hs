@@ -15,7 +15,6 @@ module Nix.Eval.StringInterp
     PeelRoute (..),
     peelToStringOutPath,
     joinCoercedList,
-    formatNixFloat,
   )
 where
 
@@ -205,21 +204,3 @@ formatNixFloatFixed n
   | isNaN n = "nan"
   | isInfinite n = if n > 0 then "inf" else "-inf"
   | otherwise = T.pack (showFFloat (Just 6) n "")
-
--- | Format a float for a message, as @builtins.ceil@ and @builtins.floor@
--- report one out of integer range: 6 fixed decimal places, then strip
--- trailing zeros and an unnecessary decimal point.  E.g. @1.0@ becomes
--- @"1"@, @3.14@ becomes @"3.14"@.
-formatNixFloat :: Double -> Text
-formatNixFloat n
-  | isNaN n = "nan"
-  | isInfinite n = if n > 0 then "inf" else "-inf"
-  | otherwise =
-      let fixed = showFFloat (Just 6) n ""
-       in T.pack (stripZeros fixed)
-  where
-    stripZeros s
-      | '.' `elem` s = reverse (dropDot (dropWhile (== '0') (reverse s)))
-      | otherwise = s
-    dropDot ('.' : rest) = rest
-    dropDot xs = xs
