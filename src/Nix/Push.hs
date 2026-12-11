@@ -62,7 +62,7 @@
 -- request that begins an upload, is sent again under 'pcRetry' when it
 -- fails as upstream's transfer layer retries a transfer, its response
 -- lost or an error status such as 503 ('Nix.Http.exceptionFailure',
--- 'Nix.Http.statusError'): the server replaces a part it holds, and a
+-- 'Nix.Http.responseError'): the server replaces a part it holds, and a
 -- repeated beginning only leaves an empty upload it reclaims.  A part
 -- answered 404 or 409 means the server no longer holds the parts before
 -- it, so a new upload begins.  A completion answered with anything but
@@ -138,7 +138,7 @@ import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Client.TLS as HTTPS
 import qualified Network.HTTP.Types as HTTP
 import Nix.Compression (compressionNameNone, compressionNameZstd)
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, exceptionFailure, ioRetryEffects, retryTransient, statusError, withTransfer, withUserAgent)
+import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
 import Nix.Logger (Logger, logMessage)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import qualified Nix.Store.ExecBit as ExecBit
@@ -834,7 +834,7 @@ httpRequest manager method url headers body =
 -- | Run a request that is safe to send again under the push's retry
 -- policy: a 'TransientFailure' is sent again after upstream's backoff,
 -- which upstream's transfer layer applies to an upload as to a download
--- (@TransferItem::finish@ in @filetransfer.cc@ at 2.24.9), and a
+-- (@TransferItem::maybeRetry@ in @filetransfer.cc@ at 2.36.0), and a
 -- 'FatalFailure', or the last attempt's failure, fails the push.  A
 -- retry is announced to the logger.
 retrying :: Logger -> PushConfig -> IO (Either AttemptFailure a) -> ExceptT Text IO a
@@ -843,18 +843,20 @@ retrying logger cfg attempt =
 
 -- | A response the protocol gives no meaning, as an attempt's failure:
 -- transient when it is an error upstream's transfer layer retries
--- ('statusError'), fatal when it is any other error or no error at all.
+-- ('responseError'), with what it tells the retry after it, and fatal when
+-- it is any other error or no error at all.
 statusFailure :: Text -> HTTP.Response BS.ByteString -> AttemptFailure
 statusFailure label response
   | not (HTTP.statusIsClientError status || HTTP.statusIsServerError status) = FatalFailure message
-  | otherwise = case statusError status of
-      Transient -> TransientFailure message
+  | otherwise = case responseError status (HTTP.responseBody response) of
+      Transient -> TransientFailure (responseRetryHint failed) message
       NotFound -> FatalFailure message
       Unauthorized -> FatalFailure message
       Forbidden -> FatalFailure message
       Misc -> FatalFailure message
   where
     status = HTTP.responseStatus response
+    failed = errorResponse status (HTTP.responseHeaders response) (HTTP.responseBody response)
     message = describeResponse label response
 
 -- | A request that got no response, as an attempt's failure, classified

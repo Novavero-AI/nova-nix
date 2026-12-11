@@ -56,7 +56,7 @@ import Nix.Builder.BuildUser (ProcessPrivilege (..))
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Builder.Settings (MachineDefaults (..), settingsBuildConfig)
 import Nix.CacheDirectory (cacheInfoFileName, cacheInfoText, directoryUrl)
-import Nix.Config (DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig)
+import Nix.Config (ConfigAssignment (..), DefaultUse (..), NixConfig (..), StringSetValue (..), defaultNixConfig, resolveConfig)
 import qualified Nix.Daemon.Auth as Auth
 import qualified Nix.Daemon.Connection as Conn
 import qualified Nix.Daemon.Listen as Listen
@@ -69,7 +69,7 @@ import Nix.Environment (argumentBytes)
 import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, sha256Digest)
 import qualified Nix.Hash as Hash
-import Nix.Http (FetchRetryPolicy (..), defaultDownloadAttempts)
+import Nix.Http (FetchRetryPolicy (..), Jitter (..), defaultDownloadAttempts, defaultFetchRetryPolicy)
 import Nix.Logger (ActivityStart (..), Logger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
@@ -2318,6 +2318,21 @@ testDaemonBuilds = do
           let attempts config = frpAttempts (bcFetchRetry (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))
            in assertEqual "default" defaultDownloadAttempts (attempts defaultNixConfig)
                 `andThen` assertEqual "set" 2 (attempts defaultNixConfig {ncDownloadAttempts = 2}),
+        runTest "the file transfer settings give each transfer's waits before a retry, upstream's when they set none" $
+          let policy = either (const Nothing) (\config -> Just (bcFetchRetry (settingsBuildConfig testDefaults OpeningsPerRun config defaultStoreDir))) . resolveConfig . map (uncurry ConfigAssignment)
+           in assertEqual "default" (Just defaultFetchRetryPolicy) (policy [])
+                `andThen` assertEqual "upstream's" (Just (FetchRetryPolicy 5 100 5000 60000 Jittered)) (policy [])
+                `andThen` assertEqual
+                  "set"
+                  (Just (FetchRetryPolicy 3 50 2000 8000 Unjittered))
+                  ( policy
+                      [ ("filetransfer-retry-attempts", "3"),
+                        ("filetransfer-retry-delay", "50"),
+                        ("filetransfer-retry-delay-rate-limited", "2000"),
+                        ("filetransfer-retry-max-delay", "8000"),
+                        ("filetransfer-retry-jitter", "false")
+                      ]
+                  ),
         runTestM "settings give a build the opening scope its caller names: one run's, or the cell the runs of a command or a connection share" $ do
           shared <- newCacheOpenings
           let scopeOf scope = bcCacheOpenings (settingsBuildConfig testDefaults scope defaultNixConfig defaultStoreDir)

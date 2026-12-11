@@ -4411,6 +4411,8 @@ testNixConfig = do
                   ("ssl-cert-file", "/ca.pem"),
                   ("build-users-group", "nixbld"),
                   ("download-attempts", "4"),
+                  ("filetransfer-retry-delay", "50"),
+                  ("filetransfer-retry-jitter", "no"),
                   ("cores", "3"),
                   ("fallback", "true"),
                   ("substitute", "false"),
@@ -4442,7 +4444,9 @@ testNixConfig = do
                         ("extra-platforms", "a-b c-d"),
                         ("ssl-cert-file", "/ca.pem"),
                         ("build-users-group", "nixbld"),
-                        ("filetransfer-retry-attempts", "4")
+                        ("filetransfer-retry-attempts", "4"),
+                        ("filetransfer-retry-delay", "50"),
+                        ("filetransfer-retry-jitter", "false")
                       ]
                   )
               )

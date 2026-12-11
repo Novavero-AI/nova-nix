@@ -44,7 +44,7 @@ import Nix.Builder.Sandbox.Spawn (bytesFilePath, filePathBytes)
 import Nix.Config (DefaultUse (..), NixConfig (..), StringSetValue (..))
 import Nix.Derivation (Platform, currentPlatform, extraPlatforms, platformToText, textToPlatform)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
+import Nix.Http (FetchRetryPolicy (..), Jitter (..))
 import Nix.Realise (Fallback (..), SubstitutesSetting (..))
 import Nix.StateDir (readSystemStateDirectoryBytes)
 import Nix.Store.Path (StoreDir)
@@ -181,11 +181,18 @@ settingsSubstitutes config
   | ncAlwaysAllowSubstitutes config = AlwaysAllowSubstitutes
   | otherwise = HeedAllowSubstitutes
 
--- | How each download and upload is tried: the default policy with the
--- attempts @download-attempts@ gives, as upstream's one setting governs
--- every transfer.
+-- | How each download and upload is tried: the attempts and the waits
+-- before each retry the file transfer settings give, as upstream's one set
+-- of them governs every transfer.
 settingsFetchRetry :: NixConfig -> FetchRetryPolicy
-settingsFetchRetry config = defaultFetchRetryPolicy {frpAttempts = ncDownloadAttempts config}
+settingsFetchRetry config =
+  FetchRetryPolicy
+    { frpAttempts = ncDownloadAttempts config,
+      frpDelayMs = ncRetryDelayMs config,
+      frpRateLimitedDelayMs = ncRateLimitedDelayMs config,
+      frpMaxDelayMs = ncMaxRetryDelayMs config,
+      frpJitter = if ncRetryJitter config then Jittered else Unjittered
+    }
 
 -- ---------------------------------------------------------------------------
 -- Caches

@@ -28,6 +28,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Time.Clock (getCurrentTime)
 import qualified Database.SQLite.Simple as SQL
 import HttpFixture (withDirectoryServer)
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig)
@@ -537,7 +538,7 @@ testPushMultipart = do
           Left err | all (`T.isInfixOf` err) fragments -> Pass
           other -> Fail ("expected a failure naming " <> T.pack (show fragments) <> ", got " <> T.pack (show other))
     apiKey = "test-write-key"
-    retry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}
+    retry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}
     -- Cloudflare's 100 MB, read as the smaller 10^8 bytes.
     cloudflareBodyLimit = 100 * 1000 * 1000
 
@@ -818,7 +819,7 @@ testPushDirectory = do
       Realise.Offered substitute _ -> Right (Just (Subst.ccUrl (Subst.substituteCache substitute), Subst.substitutePriority substitute))
       Realise.NotOffered -> Right Nothing
       Realise.QueryFailed failure -> Left failure
-    quietEffects = RetryEffects {reSleepMs = const (pure ()), reJitter = pure 0, reWarn = const (pure ())}
+    quietEffects = RetryEffects {reSleepMs = const (pure ()), reDraw = pure . fst, reNow = getCurrentTime, reWarn = const (pure ())}
     -- A cache by its file:// URL, trusting the key.
     fileCache key cache = Subst.CacheConfig (directoryUrl cache) [Signing.renderPublicKey key] [] Subst.RequireSigs
     -- Fetch top as a build does, from the first of the caches to offer it,

@@ -22,12 +22,13 @@
 -- (@bash-prompt@ and its prefix and suffix), which experimental features
 -- are on (@experimental-features@), who may connect to the daemon and
 -- what it lets them do (@trusted-users@, @allowed-users@,
--- @build-users-group@, @trusted-substituters@), and how many times a
+-- @build-users-group@, @trusted-substituters@), how many times a
 -- download or upload is tried (@filetransfer-retry-attempts@, also
--- named @download-attempts@), how long a fetch's download is kept for the
--- fetch before the server is asked about it (@tarball-ttl@), how many lines
--- of a failed build's log its report shows (@log-lines@), and which store a
--- command uses (@store@).
+-- named @download-attempts@) and how long it waits before each retry
+-- (@filetransfer-retry-delay@ and the settings beside it), how long a
+-- fetch's download is kept for the fetch before the server is asked about
+-- it (@tarball-ttl@), how many lines of a failed build's log its report
+-- shows (@log-lines@), and which store a command uses (@store@).
 --
 -- == The format
 --
@@ -200,7 +201,7 @@ import Nix.ExperimentalFeature (FeatureSet, addFeatures, featureEnabled, feature
 import Nix.Fetch.Cache (defaultTarballTtl)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathFromBytes, hostPathText)
-import Nix.Http (defaultDownloadAttempts)
+import Nix.Http (defaultDownloadAttempts, defaultMaxRetryDelayMs, defaultRateLimitedDelayMs, defaultRetryDelayMs)
 import qualified System.Info
 import System.OsPath (OsChar, OsPath, OsString, (</>))
 import qualified System.OsPath as OP
@@ -329,6 +330,18 @@ data NixConfig = NixConfig
     -- | Upstream's @filetransfer-retry-attempts@: how many times one
     -- download or upload is tried before it fails.
     ncDownloadAttempts :: !Word32,
+    -- | Upstream's @filetransfer-retry-delay@: the milliseconds before the
+    -- first retry of a transfer, doubled for each later one.
+    ncRetryDelayMs :: !Word32,
+    -- | Upstream's @filetransfer-retry-delay-rate-limited@: the same after
+    -- a 429 or a 503.
+    ncRateLimitedDelayMs :: !Word32,
+    -- | Upstream's @filetransfer-retry-max-delay@: the most milliseconds
+    -- the doubling reaches.
+    ncMaxRetryDelayMs :: !Word32,
+    -- | Upstream's @filetransfer-retry-jitter@: whether a retry waits a
+    -- random time up to the delay.
+    ncRetryJitter :: !Bool,
     -- | Upstream's @tarball-ttl@: how many seconds a fetch's download is
     -- kept for the fetch, with no request.  A fetch with no hash asks the
     -- cache every time, and @builtins.fetchurl@ or @builtins.fetchTarball@
@@ -423,6 +436,10 @@ defaultNixConfigFor host =
       ncAllowedUsers = ["*"],
       ncTrustedSubstituters = [],
       ncDownloadAttempts = defaultDownloadAttempts,
+      ncRetryDelayMs = defaultRetryDelayMs,
+      ncRateLimitedDelayMs = defaultRateLimitedDelayMs,
+      ncMaxRetryDelayMs = defaultMaxRetryDelayMs,
+      ncRetryJitter = True,
       ncTarballTtl = defaultTarballTtl,
       ncLogLines = defaultLogLines
     }
@@ -987,6 +1004,10 @@ resolveName name = case baseSetting name of
       | n == coresKey || n == coresAlias = Just (ScalarSetting CoresField)
       | n == downloadAttemptsKey || n == downloadAttemptsAlias = Just (ScalarSetting DownloadAttemptsField)
       | n == tarballTtlKey = Just (ScalarSetting TarballTtlField)
+      | n == retryDelayKey = Just (ScalarSetting RetryDelayField)
+      | n == rateLimitedDelayKey = Just (ScalarSetting RateLimitedDelayField)
+      | n == maxRetryDelayKey = Just (ScalarSetting MaxRetryDelayField)
+      | n == retryJitterKey = Just (BoolSetting RetryJitterField)
       | n == logLinesKey = Just (SizeSetting LogLinesField)
       | n == sandboxKey || n `elem` sandboxAliases = Just ModeSetting
       | n == sandboxFallbackKey = Just (BoolSetting SandboxFallbackField)
@@ -1060,6 +1081,7 @@ data BoolField
   | DarwinLogSandboxViolationsField
   | KeepFailedField
   | RequireSigsField
+  | RetryJitterField
   deriving (Eq, Show)
 
 -- | The settings whose value is a string, kept as bytes.
@@ -1076,7 +1098,7 @@ data BytesField
   deriving (Eq, Show)
 
 -- | The scalar settings, which only ever replace.
-data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField | TarballTtlField
+data ScalarField = MaxCallDepthField | CoresField | DownloadAttemptsField | TarballTtlField | RetryDelayField | RateLimitedDelayField | MaxRetryDelayField
   deriving (Eq, Show)
 
 -- | The size settings, upstream's @size_t@ ones, which only ever replace.
@@ -1146,12 +1168,18 @@ getScalar MaxCallDepthField = Just . ncMaxCallDepth
 getScalar CoresField = ncCores
 getScalar DownloadAttemptsField = Just . ncDownloadAttempts
 getScalar TarballTtlField = Just . ncTarballTtl
+getScalar RetryDelayField = Just . ncRetryDelayMs
+getScalar RateLimitedDelayField = Just . ncRateLimitedDelayMs
+getScalar MaxRetryDelayField = Just . ncMaxRetryDelayMs
 
 setScalar :: ScalarField -> Word32 -> NixConfig -> NixConfig
 setScalar MaxCallDepthField v config = config {ncMaxCallDepth = v}
 setScalar CoresField v config = config {ncCores = Just v}
 setScalar DownloadAttemptsField v config = config {ncDownloadAttempts = v}
 setScalar TarballTtlField v config = config {ncTarballTtl = v}
+setScalar RetryDelayField v config = config {ncRetryDelayMs = v}
+setScalar RateLimitedDelayField v config = config {ncRateLimitedDelayMs = v}
+setScalar MaxRetryDelayField v config = config {ncMaxRetryDelayMs = v}
 
 -- | What a size setting holds.
 getSize :: SizeField -> NixConfig -> Word64
@@ -1165,6 +1193,9 @@ scalarFieldKey MaxCallDepthField = maxCallDepthKey
 scalarFieldKey CoresField = coresKey
 scalarFieldKey DownloadAttemptsField = downloadAttemptsKey
 scalarFieldKey TarballTtlField = tarballTtlKey
+scalarFieldKey RetryDelayField = retryDelayKey
+scalarFieldKey RateLimitedDelayField = rateLimitedDelayKey
+scalarFieldKey MaxRetryDelayField = maxRetryDelayKey
 
 sizeFieldKey :: SizeField -> ByteString
 sizeFieldKey LogLinesField = logLinesKey
@@ -1183,6 +1214,7 @@ boolFieldKey RequireDropGroupsField = requireDropGroupsKey
 boolFieldKey UseXdgBaseDirectoriesField = useXdgBaseDirectoriesKey
 boolFieldKey DarwinLogSandboxViolationsField = darwinLogSandboxViolationsKey
 boolFieldKey KeepFailedField = keepFailedKey
+boolFieldKey RetryJitterField = retryJitterKey
 boolFieldKey RequireSigsField = requireSigsKey
 
 -- | What a Boolean setting holds, none for one whose default only IO can
@@ -1201,6 +1233,7 @@ getBool RequireDropGroupsField = ncRequireDropSupplementaryGroups
 getBool UseXdgBaseDirectoriesField = Just . ncUseXdgBaseDirectories
 getBool DarwinLogSandboxViolationsField = Just . ncDarwinLogSandboxViolations
 getBool KeepFailedField = Just . ncKeepFailed
+getBool RetryJitterField = Just . ncRetryJitter
 getBool RequireSigsField = Just . ncRequireSigs
 
 setBool :: BoolField -> Bool -> NixConfig -> NixConfig
@@ -1217,6 +1250,7 @@ setBool RequireDropGroupsField v config = config {ncRequireDropSupplementaryGrou
 setBool UseXdgBaseDirectoriesField v config = config {ncUseXdgBaseDirectories = v}
 setBool DarwinLogSandboxViolationsField v config = config {ncDarwinLogSandboxViolations = v}
 setBool KeepFailedField v config = config {ncKeepFailed = v}
+setBool RetryJitterField v config = config {ncRetryJitter = v}
 setBool RequireSigsField v config = config {ncRequireSigs = v}
 
 getStringSet :: StringSetField -> NixConfig -> StringSetValue
@@ -1503,6 +1537,7 @@ boolCarriage RequireDropGroupsField = Sent (EverySystemBut [windowsOs])
 boolCarriage UseXdgBaseDirectoriesField = ClientsOwn
 boolCarriage DarwinLogSandboxViolationsField = Sent (OnlySystems [darwinOs])
 boolCarriage KeepFailedField = InOptions
+boolCarriage RetryJitterField = everySystem
 boolCarriage RequireSigsField = everySystem
 
 scalarCarriage :: ScalarField -> Carriage
@@ -1510,6 +1545,9 @@ scalarCarriage MaxCallDepthField = ClientsOwn
 scalarCarriage CoresField = InOptions
 scalarCarriage DownloadAttemptsField = everySystem
 scalarCarriage TarballTtlField = ClientsOwn
+scalarCarriage RetryDelayField = everySystem
+scalarCarriage RateLimitedDelayField = everySystem
+scalarCarriage MaxRetryDelayField = everySystem
 
 -- | How a size setting is carried.
 sizeCarriage :: SizeField -> Carriage
@@ -1602,6 +1640,14 @@ tarballTtlKey = "tarball-ttl"
 downloadAttemptsKey, downloadAttemptsAlias :: ByteString
 downloadAttemptsKey = "filetransfer-retry-attempts"
 downloadAttemptsAlias = "download-attempts"
+
+-- | The settings of a transfer's wait before a retry, which upstream adds
+-- at 2.36.0 (filetransfer.hh).
+retryDelayKey, rateLimitedDelayKey, maxRetryDelayKey, retryJitterKey :: ByteString
+retryDelayKey = "filetransfer-retry-delay"
+rateLimitedDelayKey = "filetransfer-retry-delay-rate-limited"
+maxRetryDelayKey = "filetransfer-retry-max-delay"
+retryJitterKey = "filetransfer-retry-jitter"
 
 allowImportFromDerivationKey, allowedUrisKey, alwaysAllowSubstitutesKey, maxCallDepthKey, nixPathKey, pureEvalKey, restrictEvalKey, traceImportFromDerivationKey, traceVerboseKey :: ByteString
 allowImportFromDerivationKey = "allow-import-from-derivation"

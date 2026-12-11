@@ -19,6 +19,12 @@ module Nix.Http
 
     -- * Attempt failures
     AttemptFailure (..),
+    RetryHint (..),
+    RateLimit (..),
+    noRetryHint,
+    RetryAfter (..),
+    retryAfterHeader,
+    retryAfterMs,
     attemptFailureMessage,
     catchSync,
     exceptionMessage,
@@ -36,20 +42,31 @@ module Nix.Http
 
     -- * Retry policy
     FetchRetryPolicy (..),
+    Jitter (..),
     defaultDownloadAttempts,
+    defaultRetryDelayMs,
+    defaultRateLimitedDelayMs,
+    defaultMaxRetryDelayMs,
     defaultFetchRetryPolicy,
     RetryEffects (..),
     ioRetryEffects,
     retryTransient,
-    retryDelayMs,
+    retryDelayBounds,
 
     -- * Classification
     TransferError (..),
-    statusError,
+    responseError,
+    s3ErrorCode,
     withTransfer,
     transferBodyReader,
     transferFailureHandlers,
-    fetchStatusFailure,
+    ErrorResponse (..),
+    errorResponse,
+    readErrorResponse,
+    maxErrorBody,
+    readBodyCapped,
+    responseRetryHint,
+    responseFailure,
     fetchExceptionFailure,
     exceptionFailure,
     fetchWriteFailure,
@@ -59,19 +76,25 @@ where
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (Handler (..), IOException, SomeAsyncException (..), SomeException, bracket, catch, catches, displayException, fromException, throwIO)
+import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.Foldable (asum)
 import Data.List.NonEmpty (NonEmpty (..))
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Time.Clock (UTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
+import Data.Time.Format (defaultTimeLocale, parseTimeM)
 import Data.Version (showVersion)
 import Data.Void (Void)
 import Data.Word (Word32)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Client.TLS as HTTPS
-import Network.HTTP.Types.Header (hETag, hIfNoneMatch, hUserAgent)
+import Network.HTTP.Types.Header (Header, hETag, hIfNoneMatch, hRetryAfter, hUserAgent)
 import qualified Network.HTTP.Types.Status as HTTP
 import Nix.Logger (Logger, logWarning)
 import Paths_nova_nix (version)
@@ -111,17 +134,75 @@ withUserAgent request =
 
 -- | How one download attempt failed, deciding whether the retry budget
 -- applies.  'TransientFailure' is a failure a fresh attempt could
--- plausibly complete; 'FatalFailure' is deterministic - the same served
--- object fails the same way every time.
+-- plausibly complete, with what the response that failed told the retry
+-- after it; 'FatalFailure' is deterministic - the same served object
+-- fails the same way every time.
 data AttemptFailure
-  = TransientFailure !Text
+  = TransientFailure !RetryHint !Text
   | FatalFailure !Text
   deriving (Eq, Show)
+
+-- | What a failed response tells the retry after it, as upstream's
+-- transfer reads it (@maybeRetry@ in filetransfer.cc at 2.36.0): whether
+-- its status was 429 or 503, a server asking for a slower pace, which
+-- waits from the rate-limited delay, and when its @Retry-After@ header
+-- said to come back, the least the wait may be.
+data RetryHint = RetryHint
+  { rhRateLimit :: !RateLimit,
+    rhRetryAfter :: !(Maybe RetryAfter)
+  }
+  deriving (Eq, Show)
+
+-- | Whether a failed response asked for a slower pace: a 429 or a 503,
+-- whose retry waits from the rate-limited delay.
+data RateLimit = RateLimited | NotRateLimited
+  deriving (Eq, Show)
+
+-- | The hint of a failure no response gave: a transport failure, or a
+-- body that went wrong.
+noRetryHint :: RetryHint
+noRetryHint = RetryHint {rhRateLimit = NotRateLimited, rhRetryAfter = Nothing}
+
+-- | A @Retry-After@ header's value (RFC 7231 7.1.3): the seconds to wait,
+-- or the time to come back at.
+data RetryAfter = RetryAfterSeconds !Word32 | RetryAfterDate !UTCTime
+  deriving (Eq, Show)
+
+-- | A @Retry-After@ header's value: its trimmed text as a count of
+-- seconds, as upstream's @string2Int@ reads one (digits after an optional
+-- @+@, that fit in 32 bits), or else as an HTTP date in one of the three
+-- forms RFC 7231 has a recipient accept, where upstream's @curl_getdate@
+-- reads other forms too.  Anything else is no value.
+retryAfterHeader :: ByteString -> Maybe RetryAfter
+retryAfterHeader raw
+  | not (BS.null digits), BS.all isDigitByte digits = RetryAfterSeconds <$> fitted (BS.foldl' (\acc digit -> acc * 10 + toInteger (digit - zeroByte)) 0 digits)
+  | otherwise = RetryAfterDate <$> asum [parseTimeM False defaultTimeLocale form (BS8.unpack value) | form <- httpDateForms]
+  where
+    value = BS8.strip raw
+    digits = fromMaybe value (BS.stripPrefix "+" value)
+    isDigitByte byte = byte >= zeroByte && byte <= zeroByte + 9
+    zeroByte = 0x30
+    fitted n = if n <= toInteger (maxBound :: Word32) then Just (fromInteger n) else Nothing
+    httpDateForms = ["%a, %d %b %Y %H:%M:%S GMT", "%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+
+-- | The milliseconds a @Retry-After@ value asks for at the time given:
+-- its seconds, or the seconds from the whole second it is now to its
+-- date, none once that has passed, as upstream counts them in @time_t@,
+-- as many as fit in 32 bits (@saturateMs@).
+retryAfterMs :: UTCTime -> RetryAfter -> Word32
+retryAfterMs now after = saturated (1000 * seconds)
+  where
+    seconds = case after of
+      RetryAfterSeconds n -> toInteger n
+      RetryAfterDate date -> max 0 (wholeSeconds date - wholeSeconds now)
+    wholeSeconds :: UTCTime -> Integer
+    wholeSeconds = floor . utcTimeToPOSIXSeconds
+    saturated n = fromInteger (min n (toInteger (maxBound :: Word32)))
 
 -- | The failure's message, independent of its retry class.
 attemptFailureMessage :: AttemptFailure -> Text
 attemptFailureMessage failure = case failure of
-  TransientFailure msg -> msg
+  TransientFailure _ msg -> msg
   FatalFailure msg -> msg
 
 -- | Run an action, passing only synchronous exceptions to the handler.
@@ -232,11 +313,13 @@ downloadUrlConditional held url consume
       request <- withUserAgent . withValidator (fst <$> held) <$> HTTP.parseRequest (T.unpack url)
       withTransferHistory request manager $ \history -> do
         let response = HTTP.hrFinalResponse history
-        answered (HTTP.responseStatus response) (Provenance (redirectChain url history) (responseETag response)) (HTTP.responseBody response)
-    answered status provenance body
-      | status == HTTP.status200 = fmap (Delivered provenance) <$> consume body
+        answered response (Provenance (redirectChain url history) (responseETag response))
+    answered response provenance
+      | status == HTTP.status200 = fmap (Delivered provenance) <$> consume (HTTP.responseBody response)
       | status == HTTP.status304, Just (_, stored) <- held = pure (Right (NotModified stored provenance))
-      | otherwise = pure (Left (fetchStatusFailure url status))
+      | otherwise = Left . responseFailure url <$> readErrorResponse response
+      where
+        status = HTTP.responseStatus response
 
 -- | The request with the @If-None-Match@ header a held copy's validator
 -- makes, and without one when there is none.
@@ -280,78 +363,114 @@ requestUrl request = scheme <> "://" <> TE.decodeUtf8Lenient (HTTP.host request)
 -- ---------------------------------------------------------------------------
 
 -- | How many times one download is tried before it fails, unless
--- @download-attempts@ says otherwise: upstream's default.
+-- @filetransfer-retry-attempts@ says otherwise: upstream's default.
 defaultDownloadAttempts :: Word32
 defaultDownloadAttempts = 5
 
--- | The delay before the first retry, in milliseconds; every later retry
--- doubles it.
-retryBaseDelayMs :: Int
-retryBaseDelayMs = 250
-
--- | The spread added to the backoff exponent so that clients which failed
--- together do not retry together: a uniform draw from @[0, 0.5)@.
-retryJitterCeiling :: Double
-retryJitterCeiling = 0.5
+-- | Upstream's defaults for @filetransfer-retry-delay@,
+-- @filetransfer-retry-delay-rate-limited@ and
+-- @filetransfer-retry-max-delay@, in milliseconds (filetransfer.hh at
+-- 2.36.0).
+defaultRetryDelayMs, defaultRateLimitedDelayMs, defaultMaxRetryDelayMs :: Word32
+defaultRetryDelayMs = 100
+defaultRateLimitedDelayMs = 5000
+defaultMaxRetryDelayMs = 60000
 
 microsPerMilli :: Int
 microsPerMilli = 1000
 
--- | How often one download is tried and how long to wait between tries:
--- 'defaultFetchRetryPolicy', with the attempts @download-attempts@ sets,
--- and in tests a shorter delay.
+-- | How often one download is tried and how long to wait between tries,
+-- upstream's file transfer settings: @filetransfer-retry-attempts@, the
+-- delay before the first retry, @filetransfer-retry-delay@, and before
+-- the first after a 429 or 503, @filetransfer-retry-delay-rate-limited@,
+-- each doubled for every later retry up to @filetransfer-retry-max-delay@,
+-- and @filetransfer-retry-jitter@, whether the wait is drawn at random up
+-- to the delay.
 data FetchRetryPolicy = FetchRetryPolicy
   { frpAttempts :: !Word32,
-    frpBaseDelayMs :: !Int
+    frpDelayMs :: !Word32,
+    frpRateLimitedDelayMs :: !Word32,
+    frpMaxDelayMs :: !Word32,
+    frpJitter :: !Jitter
   }
   deriving (Eq, Show)
 
--- | The default policy: 'defaultDownloadAttempts' attempts, 250 ms before
--- the first retry.
-defaultFetchRetryPolicy :: FetchRetryPolicy
-defaultFetchRetryPolicy = FetchRetryPolicy {frpAttempts = defaultDownloadAttempts, frpBaseDelayMs = retryBaseDelayMs}
+-- | Whether the wait before a retry is drawn at random up to the delay,
+-- @filetransfer-retry-jitter@ set, or is the delay itself.
+data Jitter = Jittered | Unjittered
+  deriving (Eq, Show)
 
--- | The delay before retry number @retry@ (counting from one), given the
--- jitter drawn for it: the base delay times @2 ^ (retry - 1 + jitter)@,
--- truncated to whole milliseconds.
-retryDelayMs :: FetchRetryPolicy -> Word32 -> Double -> Int
-retryDelayMs policy retry jitter =
-  truncate (fromIntegral (frpBaseDelayMs policy) * 2 ** (fromIntegral retry - 1 + jitter) :: Double)
+-- | The default policy: upstream's defaults for each setting.
+defaultFetchRetryPolicy :: FetchRetryPolicy
+defaultFetchRetryPolicy =
+  FetchRetryPolicy
+    { frpAttempts = defaultDownloadAttempts,
+      frpDelayMs = defaultRetryDelayMs,
+      frpRateLimitedDelayMs = defaultRateLimitedDelayMs,
+      frpMaxDelayMs = defaultMaxRetryDelayMs,
+      frpJitter = Jittered
+    }
+
+-- | The least and the most the wait before retry number @retry@ (counting
+-- from one) may be, in milliseconds, given whether the failure was
+-- rate-limited and the milliseconds its @Retry-After@ asked for
+-- (@computeRetryDelayMs@ in filetransfer.cc at 2.36.0).  The backoff is
+-- the base delay doubled for each retry after the first, up to the
+-- ceiling, and the @Retry-After@ is the floor, which the ceiling does not
+-- cap.  With jitter the wait is drawn from the floor to the floor and the
+-- backoff together, as many as fit in 32 bits, and without it is the
+-- larger of the two.
+retryDelayBounds :: FetchRetryPolicy -> Word32 -> RateLimit -> Maybe Word32 -> (Word32, Word32)
+retryDelayBounds policy retry rateLimit retryAfter = case frpJitter policy of
+  Unjittered -> (max least backoff, max least backoff)
+  Jittered -> (least, fromInteger (min (toInteger least + toInteger backoff) (toInteger (maxBound :: Word32))))
+  where
+    least = fromMaybe 0 retryAfter
+    base = case rateLimit of
+      RateLimited -> frpRateLimitedDelayMs policy
+      NotRateLimited -> frpDelayMs policy
+    -- clampedExponential in filetransfer-impl.hh.
+    backoff = fromInteger (min (toInteger base * 2 ^ min (max 1 retry - 1) 31) (toInteger (frpMaxDelayMs policy)))
 
 -- | What the retry loop needs from the outside world, injected so the
--- policy is testable with no clock, no entropy and no network.
+-- policy is testable with no clock, no entropy and no network: a sleep, a
+-- draw from an inclusive range, the time, and a warning.
 data RetryEffects m = RetryEffects
   { reSleepMs :: !(Int -> m ()),
-    reJitter :: !(m Double),
+    reDraw :: !((Word32, Word32) -> m Word32),
+    reNow :: !(m UTCTime),
     reWarn :: !(Text -> m ())
   }
 
--- | The real effects: a sleep, a uniform jitter, and a warning to the
--- logger in the shape of upstream's @warn("%s; retrying in %d ms", ...)@.
+-- | The real effects: a sleep, a uniform draw, the system clock, and a
+-- warning to the logger.
 ioRetryEffects :: Logger -> RetryEffects IO
 ioRetryEffects logger =
   RetryEffects
     { reSleepMs = threadDelay . (* microsPerMilli),
-      reJitter = randomRIO (0, retryJitterCeiling),
+      reDraw = randomRIO,
+      reNow = getCurrentTime,
       reWarn = logWarning logger
     }
 
 -- | Run one download's attempt under the retry policy: a
--- 'TransientFailure' is tried again after the backoff until the attempts
--- are spent, while a 'FatalFailure' or a success ends the loop at once.
--- Exceptions propagate, so a cancellation is never spent as retry budget.
+-- 'TransientFailure' is tried again after the wait 'retryDelayBounds'
+-- gives until the attempts are spent, with upstream's warning
+-- (@maybeRetry@ in filetransfer.cc at 2.36.0), while a 'FatalFailure' or
+-- a success ends the loop at once.  Exceptions propagate, so a
+-- cancellation is never spent as retry budget.
 retryTransient :: (Monad m) => FetchRetryPolicy -> RetryEffects m -> m (Either AttemptFailure a) -> m (Either AttemptFailure a)
 retryTransient policy effects action = go 1
   where
     go !attempt = do
       result <- action
       case result of
-        Left (TransientFailure err)
+        Left (TransientFailure hint err)
           | attempt < frpAttempts policy -> do
-              jitter <- reJitter effects
-              let delay = retryDelayMs policy attempt jitter
-              reWarn effects (err <> "; retrying in " <> T.pack (show delay) <> " ms")
-              reSleepMs effects delay
+              now <- reNow effects
+              delay <- reDraw effects (retryDelayBounds policy attempt (rhRateLimit hint) (retryAfterMs now <$> rhRetryAfter hint))
+              reWarn effects (err <> "; retrying in " <> T.pack (show delay) <> " ms (attempt " <> T.pack (show attempt) <> "/" <> T.pack (show (frpAttempts policy)) <> ")")
+              reSleepMs effects (fromIntegral delay)
               go (attempt + 1)
         _ -> pure result
 
@@ -439,14 +558,19 @@ data TransferError
     Transient
   deriving (Eq, Show)
 
--- | Classify a response status, in this order: 404 and 410 are
--- 'NotFound'; 401 and 407 are 'Unauthorized'; 403 is 'Forbidden'; every
--- other 4xx except 408 and 429 (the server timed out waiting for the
--- request, or asked for a slower pace) is 'Misc', as are 501, 505 and 511
--- (the server cannot speak this protocol, or a captive portal is in the
--- way).  Everything else is 'Transient', the remaining 5xx included.
-statusError :: HTTP.Status -> TransferError
-statusError status
+-- | Classify a failed response by its status and its body, as upstream's
+-- @classifyError@ does (filetransfer.cc at 2.36.0): an S3 error code a
+-- retry can outlive ('s3ErrorCode'), which is read on a 400, 403, 500 or
+-- 503 alone, makes it 'Transient', whatever that status would otherwise
+-- mean.  Otherwise, in this order: 404 and 410 are 'NotFound'; 401
+-- and 407 are 'Unauthorized'; 403 is 'Forbidden'; every other 4xx except
+-- 408 and 429 (the server timed out waiting for the request, or asked for
+-- a slower pace) is 'Misc', as are 501, 505 and 511 (the server cannot
+-- speak this protocol, or a captive portal is in the way).  Everything
+-- else is 'Transient', the remaining 5xx included.
+responseError :: HTTP.Status -> ByteString -> TransferError
+responseError status body
+  | Just code <- s3ErrorCode status body, code `elem` s3RetryableCodes = Transient
   | status `elem` [HTTP.status404, HTTP.status410] = NotFound
   | status `elem` [HTTP.status401, HTTP.status407] = Unauthorized
   | status == HTTP.status403 = Forbidden
@@ -454,16 +578,134 @@ statusError status
   | status `elem` [HTTP.status501, HTTP.status505, HTTP.status511] = Misc
   | otherwise = Transient
 
--- | A response status as an attempt's failure, by 'statusError': only a
--- 'Transient' one is retried.
-fetchStatusFailure :: Text -> HTTP.Status -> AttemptFailure
-fetchStatusFailure url status = case statusError status of
-  Transient -> TransientFailure message
+-- | The error code of an S3 error document, which S3 answers with on a
+-- 400, 403, 500 or 503: the text of the last @\<Code\>@ element with
+-- some text after the first @\<Error\>@, as upstream's
+-- @\<Error\>[^]*\<Code\>([^\<]+)\</Code\>@ matches it, and none on another
+-- status or a body with no such element.
+s3ErrorCode :: HTTP.Status -> ByteString -> Maybe ByteString
+s3ErrorCode status body
+  | status `notElem` [HTTP.status400, HTTP.status403, HTTP.status500, HTTP.status503] = Nothing
+  | otherwise = do
+      let (_, fromError) = BS.breakSubstring errorTag body
+      guard (not (BS.null fromError))
+      listToMaybe (reverse (mapMaybe codeAt (codeStarts (BS.drop (BS.length errorTag) fromError))))
+  where
+    errorTag = "<Error>"
+    codeTag = "<Code>"
+    -- A tag's opening angle bracket, which ends a code's text.
+    tagStart = 0x3C
+    codeStarts text = case BS.breakSubstring codeTag text of
+      (_, rest) | BS.null rest -> []
+      (_, rest) -> let after = BS.drop (BS.length codeTag) rest in after : codeStarts after
+    codeAt after =
+      let (code, rest) = BS.break (== tagStart) after
+       in if not (BS.null code) && "</Code>" `BS.isPrefixOf` rest then Just code else Nothing
+
+-- | The S3 error codes upstream retries (@s3RetryableErrors@ in
+-- filetransfer.cc at 2.36.0).
+s3RetryableCodes :: [ByteString]
+s3RetryableCodes =
+  [ "IncompleteBody",
+    "InternalError",
+    "InternalFailure",
+    "InternalServerError",
+    "RequestExpired",
+    "RequestTimeout",
+    "RequestTimeTooSkewed",
+    "RequestThrottled",
+    "SlowDown",
+    "ServiceUnavailable",
+    "Throttling",
+    "ThrottledException"
+  ]
+
+-- | What upstream's transfer reads of a response that is not a success:
+-- its status, its body, and its @Retry-After@.
+data ErrorResponse = ErrorResponse
+  { erStatus :: !HTTP.Status,
+    erBody :: !ByteString,
+    erRetryAfter :: !(Maybe RetryAfter)
+  }
+  deriving (Eq, Show)
+
+-- | Read a response that is not a success: its status, its headers
+-- ('errorResponse'), and what of its body arrives, which upstream keeps
+-- for its classification (@errorSink@ in filetransfer.cc at 2.36.0), as
+-- far as 'maxErrorBody' ('readBodyCapped').  A longer body is not read on
+-- and classifies as none, its status alone deciding.  A read that fails
+-- to receive, as for a body cut short of its @Content-Length@ or a
+-- connection reset, ends the body where it failed: upstream's sink holds
+-- what arrived, and its classification reads that and the status, a
+-- partial file or a receive error being no curl code it decides by.  A
+-- failure 'exceptionFailure' makes fatal, as a body that cannot be decoded
+-- is (upstream's @CURLE_BAD_CONTENT_ENCODING@, which it decides by before
+-- the status), fails the transfer.  Every failure of a transfer's
+-- body reader is an 'HTTP.HttpException' ('transferBodyReader').
+readErrorResponse :: HTTP.Response HTTP.BodyReader -> IO ErrorResponse
+readErrorResponse response =
+  errorResponse (HTTP.responseStatus response) (HTTP.responseHeaders response) . fromMaybe BS.empty
+    <$> readBodyCapped maxErrorBody arrived
+  where
+    arrived = HTTP.brRead (HTTP.responseBody response) `catch` endOfBody
+    endOfBody :: HTTP.HttpException -> IO ByteString
+    endOfBody err = case exceptionFailure (const T.empty) err of
+      FatalFailure _ -> throwIO err
+      TransientFailure _ _ -> pure BS.empty
+
+-- | The most of a failed response's body 'readErrorResponse' reads, so a
+-- cache or a proxy that answers with a vast body cannot make a transfer
+-- hold it.  An S3 error document, the one body classification reads, is
+-- under a kilobyte.
+maxErrorBody :: Int
+maxErrorBody = 64 * 1024
+
+-- | Read a chunk source, an HTTP response body or a file, in bounded
+-- chunks up to a byte cap - 'Nothing' once the cap is exceeded, so an
+-- over-large body aborts mid-stream instead of buffering without limit.
+-- The client-side mirror of nova-cache's @readBodyLimited@.
+readBodyCapped :: Int -> IO ByteString -> IO (Maybe ByteString)
+readBodyCapped cap reader = go [] 0
+  where
+    go chunks !total = do
+      chunk <- reader
+      if BS.null chunk
+        then pure (Just (BS.concat (reverse chunks)))
+        else
+          let newTotal = total + BS.length chunk
+           in if newTotal > cap
+                then pure Nothing
+                else go (chunk : chunks) newTotal
+
+-- | A response that is not a success, from its status, its headers and
+-- its body: its @Retry-After@ is the last header that reads as one
+-- ('retryAfterHeader'), as upstream's header callback keeps each that
+-- reads over the one before.
+errorResponse :: HTTP.Status -> [Header] -> ByteString -> ErrorResponse
+errorResponse status headers body =
+  ErrorResponse status body (listToMaybe (reverse [after | (name, value) <- headers, name == hRetryAfter, Just after <- [retryAfterHeader value]]))
+
+-- | What a failed response tells the retry after it: whether it was a 429
+-- or a 503, and its @Retry-After@.
+responseRetryHint :: ErrorResponse -> RetryHint
+responseRetryHint response = RetryHint rateLimit (erRetryAfter response)
+  where
+    rateLimit
+      | erStatus response `elem` [HTTP.status429, HTTP.status503] = RateLimited
+      | otherwise = NotRateLimited
+
+-- | A failed response as an attempt's failure, by 'responseError': only a
+-- 'Transient' one is retried, a 429 or a 503 at the rate-limited delay
+-- and no sooner than its @Retry-After@.
+responseFailure :: Text -> ErrorResponse -> AttemptFailure
+responseFailure url response = case responseError status (erBody response) of
+  Transient -> TransientFailure (responseRetryHint response) message
   NotFound -> FatalFailure message
   Unauthorized -> FatalFailure message
   Forbidden -> FatalFailure message
   Misc -> FatalFailure message
   where
+    status = erStatus response
     message = "HTTP " <> T.pack (show (HTTP.statusCode status)) <> " fetching " <> url
 
 -- | Classify a failure of the HTTP client: one no retry can change is
@@ -474,8 +716,14 @@ fetchStatusFailure url status = case statusError status of
 -- attempt.  A scheme the client does not speak
 -- (@CURLE_UNSUPPORTED_PROTOCOL@) is an 'HTTP.InvalidUrlException' too, or
 -- 'HTTP.TlsNotSupported' when the manager has no TLS.  A redirect loop
--- (@CURLE_TOO_MANY_REDIRECTS@) completes the set.  Every other transport
--- failure is transient, name resolution, TLS and a timeout included.  The
+-- (@CURLE_TOO_MANY_REDIRECTS@) and a body whose content encoding cannot
+-- be decoded (@CURLE_BAD_CONTENT_ENCODING@) complete the set.  Every
+-- other transport failure is transient, name resolution and TLS included.
+-- A timeout is too, where 2.36.0 retries none (@CURLE_OPERATION_TIMEDOUT@),
+-- until nova-nix models upstream's @connect-timeout@ and
+-- @stalled-download-timeout@: until then the client's one timeout is its
+-- own 30 seconds for a response to begin, and one that fails is not yet
+-- the transfer upstream gives up on.  The
 -- message names the URL and the failure only: the client's own rendering
 -- prints the whole request record over a dozen lines, and a retry would
 -- repeat it.
@@ -492,7 +740,8 @@ exceptionFailure describe err = case err of
     HTTP.InvalidDestinationHost _ -> FatalFailure (describe "empty host")
     HTTP.TlsNotSupported -> FatalFailure (describe "TLS is not supported")
     HTTP.TooManyRedirects _ -> FatalFailure (describe "too many redirects")
-    _ -> TransientFailure (describe (show content))
+    HTTP.HttpZlibException _ -> FatalFailure (describe (show content))
+    _ -> TransientFailure noRetryHint (describe (show content))
 
 -- | A failure writing what the transfer delivered: upstream's
 -- @CURLE_WRITE_ERROR@, never retried, since the disk that refused one

@@ -107,6 +107,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Traversable (for)
 import Data.Tuple (swap)
 import Data.Word (Word32, Word64, Word8)
@@ -140,7 +141,7 @@ import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
-import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), TransferError (..), defaultFetchRetryPolicy, fetchExceptionFailure, fetchStatusFailure, ioRetryEffects, retryDelayMs, retryTransient, statusError, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
+import Nix.Http (FetchRetryPolicy (..), Jitter (..), RateLimit (..), RetryAfter (..), RetryEffects (..), RetryHint (..), TransferError (..), defaultFetchRetryPolicy, errorResponse, fetchExceptionFailure, ioRetryEffects, noRetryHint, responseError, responseFailure, retryAfterHeader, retryAfterMs, retryDelayBounds, retryTransient, s3ErrorCode, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logError, logMessage, logWarning, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
@@ -7671,59 +7672,123 @@ testFetchMirrors = do
         result <- tryFetchUrlsWith attempt ("good" :| ["unused"])
         pure (assertEqual "first success" (Right "good" :: Either (NonEmpty Text) Text) result),
       -- The per-URL retry policy, with its effects injected: upstream's five
-      -- attempts and doubling delay from 250 ms, spent on transient failures
-      -- only.
-      runTest "retry delay is upstream's 250 ms doubling, with jitter on the exponent" $
-        assertEqual
-          "delays"
-          ([250, 500, 1000, 2000], 353, 2828)
-          ( map (\retry -> retryDelayMs defaultFetchRetryPolicy retry 0) [1 .. 4],
-            retryDelayMs defaultFetchRetryPolicy 1 0.5,
-            retryDelayMs defaultFetchRetryPolicy 4 0.5
+      -- attempts and its waits (computeRetryDelayMs in filetransfer.cc at
+      -- 2.36.0), spent on transient failures only.
+      runTest "the wait before a retry is the delay doubled up to the ceiling, with a Retry-After as its floor, drawn from the floor to both together" $
+        let fixed = defaultFetchRetryPolicy {frpJitter = Unjittered}
+         in assertEqual
+              "fixed"
+              ([(100, 100), (200, 200), (400, 400), (800, 800)], (5000, 5000), (10000, 10000), (60000, 60000), (30000, 30000))
+              ( map (\retry -> retryDelayBounds fixed retry NotRateLimited Nothing) [1 .. 4],
+                retryDelayBounds fixed 1 RateLimited Nothing,
+                retryDelayBounds fixed 2 RateLimited Nothing,
+                retryDelayBounds fixed 40 NotRateLimited Nothing,
+                retryDelayBounds fixed 1 NotRateLimited (Just 30000)
+              )
+              `andThen` assertEqual
+                "jittered"
+                ((0, 100), (0, 400), (30000, 30100), (maxBound, maxBound))
+                ( retryDelayBounds defaultFetchRetryPolicy 1 NotRateLimited Nothing,
+                  retryDelayBounds defaultFetchRetryPolicy 3 NotRateLimited Nothing,
+                  retryDelayBounds defaultFetchRetryPolicy 1 NotRateLimited (Just 30000),
+                  retryDelayBounds defaultFetchRetryPolicy 1 NotRateLimited (Just maxBound)
+                ),
+      -- The bounds over every policy, retry and floor: the floor is the
+      -- least a wait is, which the ceiling never lowers; with jitter the
+      -- draw runs from it up to the doubled delay more, which is at most
+      -- the ceiling; and without jitter both bounds are the longer of
+      -- the two.  The doubling stops at 2^31, so a delay of 1 with no
+      -- ceiling reaches that on any later retry.
+      runTestM "the bounds of a wait hold for every policy" $ do
+        let genPolicy = FetchRetryPolicy <$> QC.arbitrary <*> QC.arbitrary <*> QC.arbitrary <*> QC.arbitrary <*> QC.elements [Jittered, Unjittered]
+            holds (policy, retry, rateLimit, floorMs) =
+              let (lo, hi) = retryDelayBounds policy retry rateLimit floorMs
+                  least = fromMaybe 0 floorMs
+                  base = case rateLimit of
+                    RateLimited -> frpRateLimitedDelayMs policy
+                    NotRateLimited -> frpDelayMs policy
+                  backoff = min (frpMaxDelayMs policy) (fromInteger (min (toInteger (maxBound :: Word32)) (toInteger base * 2 ^ (min (max 1 retry - 1) 31 :: Word32))))
+               in case frpJitter policy of
+                    Jittered -> lo == least && toInteger hi == min (toInteger (maxBound :: Word32)) (toInteger least + toInteger backoff)
+                    Unjittered -> lo == hi && lo == max least backoff
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll ((,,,) <$> genPolicy <*> QC.arbitrary <*> QC.elements [RateLimited, NotRateLimited] <*> QC.arbitrary) holds)
+        pure
+          ( (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+              `andThen` assertEqual
+                "the doubling's end"
+                [(2 ^ (31 :: Int), 2 ^ (31 :: Int)), (2 ^ (31 :: Int), 2 ^ (31 :: Int)), (1, 1)]
+                [ retryDelayBounds (FetchRetryPolicy 5 1 1 maxBound Unjittered) 40 NotRateLimited Nothing,
+                  retryDelayBounds (FetchRetryPolicy 5 1 1 maxBound Unjittered) 32 NotRateLimited Nothing,
+                  retryDelayBounds (FetchRetryPolicy 5 1 1 maxBound Unjittered) 0 NotRateLimited Nothing
+                ]
           ),
-      runTestM "retry policy retries a transient failure with backoff until it succeeds" $ do
+      runTest "a Retry-After reads as seconds or an HTTP date, and asks for the seconds until the date, none once it has passed" $
+        let at = posixSecondsToUTCTime
+         in assertEqual
+              "read"
+              [Just (RetryAfterSeconds 120), Just (RetryAfterSeconds 7), Nothing, Nothing, Nothing, Just (RetryAfterDate (at 1445412480)), Just (RetryAfterDate (at 1445412480)), Just (RetryAfterDate (at 1445412480))]
+              (map retryAfterHeader ["120", " 7 ", "-1", "4294967296", "soon", "Wed, 21 Oct 2015 07:28:00 GMT", "Wednesday, 21-Oct-15 07:28:00 GMT", "Wed Oct 21 07:28:00 2015"])
+              `andThen` assertEqual
+                "signed"
+                [Just (RetryAfterSeconds 2), Nothing, Nothing, Nothing]
+                (map retryAfterHeader ["+2", "+", "-0", "++2"])
+              `andThen` assertEqual
+                "milliseconds"
+                [5000, maxBound, 90000, 0]
+                [ retryAfterMs (at 1000.7) (RetryAfterSeconds 5),
+                  retryAfterMs (at 1000.7) (RetryAfterSeconds maxBound),
+                  retryAfterMs (at 1000.7) (RetryAfterDate (at 1090)),
+                  retryAfterMs (at 1000.7) (RetryAfterDate (at 900))
+                ],
+      runTestM "retry policy retries a transient failure, at its hint's wait, until it succeeds" $ do
         calls <- newIORef (0 :: Int)
         sleeps <- newIORef []
         warnings <- newIORef []
         let effects =
               RetryEffects
                 { reSleepMs = \ms -> atomicModifyIORef' sleeps (\seen -> (seen ++ [ms], ())),
-                  reJitter = pure 0,
+                  reDraw = pure . snd,
+                  reNow = pure (posixSecondsToUTCTime 0),
                   reWarn = \msg -> atomicModifyIORef' warnings (\seen -> (seen ++ [msg], ()))
                 }
+            throttled = RetryHint RateLimited (Just (RetryAfterSeconds 2))
             attempt = do
               n <- atomicModifyIORef' calls (\c -> (c + 1, c + 1))
-              pure (if n < 3 then Left (Subst.TransientFailure "HTTP 503 fetching u") else Right ("verified" :: Text))
+              pure $ case n of
+                1 -> Left (Subst.TransientFailure throttled "HTTP 503 fetching u")
+                2 -> Left (Subst.TransientFailure noRetryHint "HTTP 500 fetching u")
+                _ -> Right ("verified" :: Text)
         result <- retryTransient defaultFetchRetryPolicy effects attempt
         seenSleeps <- readIORef sleeps
         seenWarnings <- readIORef warnings
         pure
           ( assertEqual
               "two retries"
-              (Right "verified", [250, 500], ["HTTP 503 fetching u; retrying in 250 ms", "HTTP 503 fetching u; retrying in 500 ms"])
+              (Right "verified", [7000, 200], ["HTTP 503 fetching u; retrying in 7000 ms (attempt 1/5)", "HTTP 500 fetching u; retrying in 200 ms (attempt 2/5)"])
               (result, seenSleeps, seenWarnings)
           ),
       runTestM "retry policy gives up after five attempts" $ do
         calls <- newIORef (0 :: Int)
         sleeps <- newIORef []
-        let effects = RetryEffects {reSleepMs = \ms -> atomicModifyIORef' sleeps (\seen -> (seen ++ [ms], ())), reJitter = pure 0, reWarn = \_ -> pure ()}
-            attempt = atomicModifyIORef' calls (\c -> (c + 1, ())) >> pure (Left (Subst.TransientFailure "timeout") :: Either Subst.AttemptFailure ())
+        let effects = RetryEffects {reSleepMs = \ms -> atomicModifyIORef' sleeps (\seen -> (seen ++ [ms], ())), reDraw = pure . snd, reNow = pure (posixSecondsToUTCTime 0), reWarn = \_ -> pure ()}
+            attempt = atomicModifyIORef' calls (\c -> (c + 1, ())) >> pure (Left (Subst.TransientFailure noRetryHint "timeout") :: Either Subst.AttemptFailure ())
         result <- retryTransient defaultFetchRetryPolicy effects attempt
         seenCalls <- readIORef calls
         seenSleeps <- readIORef sleeps
-        pure (assertEqual "spent" (Left (Subst.TransientFailure "timeout"), 5, [250, 500, 1000, 2000]) (result, seenCalls, seenSleeps)),
+        pure (assertEqual "spent" (Left (Subst.TransientFailure noRetryHint "timeout"), 5, [100, 200, 400, 800]) (result, seenCalls, seenSleeps)),
       runTestM "retry policy does not retry a fatal failure" $ do
         calls <- newIORef (0 :: Int)
-        let effects = RetryEffects {reSleepMs = \_ -> fail "slept on a fatal failure", reJitter = pure 0, reWarn = \_ -> fail "warned on a fatal failure"}
+        let effects = RetryEffects {reSleepMs = \_ -> fail "slept on a fatal failure", reDraw = \_ -> fail "drew on a fatal failure", reNow = fail "read the clock on a fatal failure", reWarn = \_ -> fail "warned on a fatal failure"}
             attempt = atomicModifyIORef' calls (\c -> (c + 1, ())) >> pure (Left (Subst.FatalFailure "HTTP 404") :: Either Subst.AttemptFailure ())
         result <- retryTransient defaultFetchRetryPolicy effects attempt
         seenCalls <- readIORef calls
         pure (assertEqual "once" (Left (Subst.FatalFailure "HTTP 404"), 1) (result, seenCalls)),
       -- The classification tables, against upstream's (filetransfer.cc at
-      -- 2.24.9): which statuses and which client failures a retry can outlive.
+      -- 2.36.0): which statuses and which client failures a retry can
+      -- outlive, and what a response tells the retry after it.
       runTest "status classification matches upstream's transfer layer" $
-        let transient status = case fetchStatusFailure "u" status of
-              Subst.TransientFailure _ -> True
+        let transient status = case responseFailure "u" (errorResponse status [] "") of
+              Subst.TransientFailure _ _ -> True
               Subst.FatalFailure _ -> False
          in assertEqual
               "classes"
@@ -7736,7 +7801,7 @@ testFetchMirrors = do
           "verdicts"
           ([NotFound, NotFound, Unauthorized, Forbidden, Unauthorized] ++ replicate 5 Misc ++ replicate 6 Transient)
           ( map
-              statusError
+              (`responseError` "")
               [ HTTP.status404,
                 HTTP.status410,
                 HTTP.status401,
@@ -7755,9 +7820,49 @@ testFetchMirrors = do
                 HTTP.status504
               ]
           ),
+      runTest "an S3 error code a retry can outlive is transient on the statuses S3 sends one with, read as upstream's pattern reads it" $
+        let document code = "<?xml version=\"1.0\"?><Error><Code>" <> code <> "</Code><Message>m</Message></Error>"
+         in assertEqual
+              "verdicts"
+              [Transient, Transient, Transient, Misc, NotFound, Forbidden]
+              [ responseError HTTP.status400 (document "SlowDown"),
+                responseError HTTP.status403 (document "RequestTimeTooSkewed"),
+                responseError HTTP.status500 (document "InternalError"),
+                responseError HTTP.status400 (document "AccessDenied"),
+                responseError HTTP.status404 (document "SlowDown"),
+                responseError HTTP.status403 "<Code>SlowDown</Code>"
+              ]
+              `andThen` assertEqual
+                "codes"
+                [Just "SlowDown", Nothing, Nothing, Just "B"]
+                [ s3ErrorCode HTTP.status503 "<Error><Code>A</Code><Code>SlowDown</Code></Error>",
+                  s3ErrorCode HTTP.status503 "<Error><Code></Code></Error>",
+                  s3ErrorCode HTTP.status502 (document "SlowDown"),
+                  s3ErrorCode HTTP.status400 "<Error><Code>B</Code><Code></Code>"
+                ],
+      runTest "a 429 or a 503 waits at the rate-limited delay, and any failed response's Retry-After is its floor" $
+        let hint status headers = case responseFailure "u" (errorResponse status headers "") of
+              Subst.TransientFailure given _ -> Just given
+              Subst.FatalFailure _ -> Nothing
+         in assertEqual
+              "hints"
+              [ Just (RetryHint RateLimited Nothing),
+                Just (RetryHint RateLimited (Just (RetryAfterSeconds 30))),
+                Just (RetryHint RateLimited (Just (RetryAfterSeconds 30))),
+                Just (RetryHint RateLimited (Just (RetryAfterSeconds 1))),
+                Just (RetryHint NotRateLimited (Just (RetryAfterSeconds 5))),
+                Nothing
+              ]
+              [ hint HTTP.status429 [],
+                hint HTTP.status503 [("Retry-After", "nonsense"), ("Retry-After", "30")],
+                hint HTTP.status503 [("Retry-After", "30"), ("Retry-After", "nonsense")],
+                hint HTTP.status503 [("Retry-After", "2"), ("Retry-After", "1")],
+                hint HTTP.status500 [("Retry-After", "5")],
+                hint HTTP.status404 [("Retry-After", "5")]
+              ],
       runTest "exception classification retries transport failures only" $
         let transient err = case fetchExceptionFailure "u" err of
-              Subst.TransientFailure _ -> True
+              Subst.TransientFailure _ _ -> True
               Subst.FatalFailure _ -> False
             request = HTTP.defaultRequest
          in assertEqual
@@ -7798,7 +7903,7 @@ testFetchMirrors = do
         let reader = transferBodyReader HTTP.defaultRequest (throwIO connectionReset)
         outcome <- (Right <$> reader) `catches` transferFailureHandlers "u"
         pure $ case outcome of
-          Left (Subst.TransientFailure _) -> Pass
+          Left (Subst.TransientFailure _ _) -> Pass
           other -> Fail ("expected a transient failure, got: " <> T.pack (show other)),
       runTestM "the body reader passes the client's own failures and an interrupt through unchanged" $ do
         let tooShort = HTTP.HttpExceptionRequest HTTP.defaultRequest (HTTP.ResponseBodyTooShort 100 5)
@@ -7897,7 +8002,7 @@ testFetchMirrors = do
       tmpBase <- getTemporaryDirectory
       let root = tmpBase </> ("nova-nix-test-mirrors-" ++ label)
           dir = StoreDir (root </> "store")
-          config = (defaultBuildConfig dir) {bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}}
+          config = (defaultBuildConfig dir) {bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}}
       sp <- either (fail . show) pure (makeFixedOutputPath "mirrors" "sha256" FlatIngestion (sha256Digest "hello"))
       bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
         bracket (openStore testLogger dir) closeStore $
@@ -8028,7 +8133,7 @@ testFetchurlUnpack = do
               tmpBase <- getTemporaryDirectory
               let root = tmpBase </> ("nova-nix-test-fetchurl-" ++ label)
                   dir = StoreDir (root </> "store")
-                  config = (defaultBuildConfig dir) {bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}}
+                  config = (defaultBuildConfig dir) {bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}}
                   digest = sha256Digest declared
                   env =
                     Map.fromList
@@ -8221,7 +8326,7 @@ testSubstituteFromCaches = do
         withCaches routes $ \served -> do
           let root = tmpBase </> ("nova-nix-test-substitute-from-caches-" ++ label)
               caches = map (\(base, _) -> Subst.CacheConfig base [key] [] Subst.RequireSigs) served
-              config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches, bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}}
+              config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches, bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}}
           outcome <-
             bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
               bracket (openStore testLogger (StoreDir root)) closeStore (substitute config)
@@ -8355,7 +8460,7 @@ testSubstituteFromCaches = do
               openings <- Subst.newCacheOpenings
               let root = tmpBase </> "nova-nix-test-substitute-from-caches-scope"
                   substitutedThrice scope = do
-                    let config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}, bcCacheOpenings = scope}
+                    let config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}, bcCacheOpenings = scope}
                     bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                       bracket (openStore testLogger (StoreDir root)) closeStore $ \store ->
                         replicateM 3 (substituteFromCaches config store [top])
@@ -8378,7 +8483,7 @@ testSubstituteFromCaches = do
                 massQueried info =
                   withHttpServer (holding info) $ \base _ _ -> do
                     let root = tmpBase </> "nova-nix-test-substitute-from-caches-mass-query"
-                        config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}}
+                        config = (defaultBuildConfig (StoreDir root)) {bcCaches = [Subst.CacheConfig base [key] [] Subst.RequireSigs], bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}}
                     bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
                       bracket (openStore testLogger (StoreDir root)) closeStore $ \store ->
                         substitutablePaths config store [top]

@@ -203,7 +203,7 @@ buildFetchzipFrom urlsOf limits label flaky attrs (ingestion, algo) declared =
     tmpBase <- Dir.getTemporaryDirectory
     let root = tmpBase </> ("nova-nix-test-fetchzip-" ++ label)
         storeDir = StoreDir (root </> "store")
-        config = (defaultBuildConfig storeDir) {bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}, bcUnpackLimits = limits}
+        config = (defaultBuildConfig storeDir) {bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}, bcUnpackLimits = limits}
         digest = sha256Digest (NAR.serialise (narEntryOf declared))
         env = Map.fromList (("urls", BS.intercalate " " (urlsOf base)) : attrs)
     case makeFixedOutputPath "source" "sha256" ingestion digest of
