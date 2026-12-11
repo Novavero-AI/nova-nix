@@ -382,8 +382,8 @@ data BuildConfig = BuildConfig
     bcUnpackLimits :: !UnpackLimits,
     -- | How a download is retried: each URL of a @builtin:fetchurl@
     -- before the next is tried, and each narinfo and NAR the substituter
-    -- requests, as upstream's one @download-attempts@ setting governs
-    -- every transfer.
+    -- requests, as upstream's @filetransfer-retry-@ settings govern every
+    -- transfer.
     bcFetchRetry :: !FetchRetryPolicy,
     -- | Upstream's @extra-platforms@: the systems besides its own whose
     -- builders this machine executes directly.
@@ -2390,7 +2390,7 @@ fixedOutputOf drv = case drvOutputs drv of
 -- the front of its message.
 prefixAttemptFailure :: Text -> AttemptFailure -> AttemptFailure
 prefixAttemptFailure label failure = case failure of
-  TransientFailure msg -> TransientFailure (label <> ": " <> msg)
+  TransientFailure hint msg -> TransientFailure hint (label <> ": " <> msg)
   FatalFailure msg -> FatalFailure (label <> ": " <> msg)
 
 -- | Hold an output as it is on disk to the derivation's fixed-output hash

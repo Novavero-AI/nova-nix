@@ -235,7 +235,7 @@ import Nix.Compression (NarCompression (..), parseNarCompression)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature, caAlgo, caDigest, caMethod, parseContentAddress, parseSignature, renderContentAddress)
 import Nix.Fetch.FileUrl (fragmentStart, queryStart)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, TransferError (..), attemptFailureMessage, catchSync, exceptionMessage, fetchStatusFailure, retryTransient, statusError, transferFailureHandlers, withTransfer, withUserAgent)
+import Nix.Http (AttemptFailure (..), ErrorResponse (..), FetchRetryPolicy, RetryEffects, TransferError (..), attemptFailureMessage, catchSync, exceptionMessage, noRetryHint, readBodyCapped, readErrorResponse, responseError, responseFailure, retryTransient, transferFailureHandlers, withTransfer, withUserAgent)
 import Nix.Key (keyRefusalReason, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
@@ -1198,23 +1198,6 @@ storePathBaseOf path =
 maxNarInfoBody :: Int
 maxNarInfoBody = 4 * 1024 * 1024
 
--- | Read a chunk source, an HTTP response body or a file, in bounded
--- chunks up to a byte cap - 'Nothing' once the cap is exceeded, so an
--- over-large body aborts mid-stream instead of buffering without limit.
--- The client-side mirror of nova-cache's @readBodyLimited@.
-readBodyCapped :: Int -> IO BS.ByteString -> IO (Maybe BS.ByteString)
-readBodyCapped cap reader = go [] 0
-  where
-    go chunks !total = do
-      chunk <- reader
-      if BS.null chunk
-        then pure (Just (BS.concat (reverse chunks)))
-        else
-          let newTotal = total + BS.length chunk
-           in if newTotal > cap
-                then pure Nothing
-                else go (chunk : chunks) newTotal
-
 -- | Which answers to a request for a file of an HTTP cache say the cache
 -- does not hold it.
 data AbsenceRule
@@ -1270,17 +1253,16 @@ readHttpFile rule base file consume = overHttp `catches` transferFailureHandlers
       manager <- HTTPS.getGlobalManager
       request <- withUserAgent <$> HTTP.parseRequest (T.unpack url)
       withTransfer request manager $ \response ->
-        let status = HTTP.responseStatus response
-         in if status == HTTP.status200
-              then fmap Just <$> consume (HTTP.responseBody response)
-              else pure (unserved status)
-    unserved status = case (statusError status, rule) of
+        if HTTP.responseStatus response == HTTP.status200
+          then fmap Just <$> consume (HTTP.responseBody response)
+          else unserved <$> readErrorResponse response
+    unserved response = case (responseError (erStatus response) (erBody response), rule) of
       (NotFound, _) -> Right Nothing
       (Forbidden, ForbiddenIsAbsence) -> Right Nothing
-      (Forbidden, OnlyNotFoundIsAbsence) -> Left (fetchStatusFailure url status)
-      (Unauthorized, _) -> Left (fetchStatusFailure url status)
-      (Misc, _) -> Left (fetchStatusFailure url status)
-      (Transient, _) -> Left (fetchStatusFailure url status)
+      (Forbidden, OnlyNotFoundIsAbsence) -> Left (responseFailure url response)
+      (Unauthorized, _) -> Left (responseFailure url response)
+      (Misc, _) -> Left (responseFailure url response)
+      (Transient, _) -> Left (responseFailure url response)
 
 -- | One narinfo request: @Right Nothing@ when the cache does not hold it
 -- ('readCacheFile').  A narinfo that arrived whole and does not parse, or
@@ -1522,7 +1504,7 @@ consumeNarStream sensitivity destPath narInfo declaredDigest narSource = do
 narStreamFailure :: NarStreamFailure -> AttemptFailure
 narStreamFailure failure = case failure of
   NarStreamRefused err -> FatalFailure err
-  NarStreamMalformed msg -> TransientFailure ("NAR stream parse failed: " <> msg)
+  NarStreamMalformed msg -> TransientFailure noRetryHint ("NAR stream parse failed: " <> msg)
 
 -- | Stream a chunk source, an HTTP response body or a file, bounded by
 -- the download cap, which 'downloadCapFor' derives from the NarSize
@@ -1588,7 +1570,7 @@ withXzAttempt limits source consume =
 -- declared bounds is the served object misdeclaring - deterministic.
 xzFailure :: Xz.XzError -> AttemptFailure
 xzFailure xzErr = case xzErr of
-  Xz.XzStreamError _ -> TransientFailure rendered
+  Xz.XzStreamError _ -> TransientFailure noRetryHint rendered
   Xz.XzOutputOverBound _ -> FatalFailure rendered
   Xz.XzMemoryOverBound _ -> FatalFailure rendered
   where
@@ -1597,7 +1579,7 @@ xzFailure xzErr = case xzErr of
 -- | 'xzFailure'\'s zstd counterpart, under the same taxonomy.
 zstdFailure :: Zstd.ZstdError -> AttemptFailure
 zstdFailure zstdErr = case zstdErr of
-  Zstd.ZstdStreamError _ -> TransientFailure rendered
+  Zstd.ZstdStreamError _ -> TransientFailure noRetryHint rendered
   Zstd.ZstdOutputOverBound _ -> FatalFailure rendered
   where
     rendered = renderZstdError zstdErr
@@ -1605,7 +1587,7 @@ zstdFailure zstdErr = case zstdErr of
 -- | 'xzFailure'\'s bzip2 counterpart, under the same taxonomy.
 bzip2Failure :: Bzip2.Bzip2Error -> AttemptFailure
 bzip2Failure bzip2Err = case bzip2Err of
-  Bzip2.Bzip2StreamError _ -> TransientFailure rendered
+  Bzip2.Bzip2StreamError _ -> TransientFailure noRetryHint rendered
   Bzip2.Bzip2OutputOverBound _ -> FatalFailure rendered
   where
     rendered = renderBzip2Error bzip2Err

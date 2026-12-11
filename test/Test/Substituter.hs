@@ -22,9 +22,10 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Time.Clock (getCurrentTime)
 import GHC.IO.Encoding (getFileSystemEncoding, mkTextEncoding, setFileSystemEncoding)
 import GHC.IO.Exception (IOErrorType (InvalidArgument), IOException (IOError))
-import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withHttpServer, withRefusingPort)
+import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, httpResponseWith, withBinaryCache, withHttpServer, withRefusingPort)
 import qualified Network.HTTP.Client as HTTP
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig, substitutePaths)
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..))
@@ -34,7 +35,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (FileIngestionMethod (..), makeSourcePath, moduloHashFinalize, moduloHashInit, moduloHashUpdate, rawHashWithAlgo)
 import Nix.Host (Host (..))
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects)
+import Nix.Http (AttemptFailure (..), FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy, exceptionMessage, ioRetryEffects, maxErrorBody, noRetryHint)
 import Nix.Logger (Level (..))
 import qualified Nix.Realise as Realise
 import Nix.Store (ArchiveEnd (..), SignatureRequirement (..), Store (..), caseHackDiskNames, closeStore, isValid, newNarUnpackSink, onDiskNameKey, openStore, releasePathLock, sinkNarStream, tryAcquirePathLock, unpackNarEntry, writeDrv)
@@ -328,7 +329,7 @@ testSubstituter = do
         result <- Subst.consumeNarStream tmpSensitivity (tmpDir </> "out") (streamTestNarInfo streamTestNar) streamTestDigest source
         forceRemoveIfExists tmpDir
         pure $ case result of
-          Left (Subst.TransientFailure _) -> Pass
+          Left (Subst.TransientFailure _ _) -> Pass
           Left (Subst.FatalFailure err) -> Fail ("truncation classified fatal: " <> err)
           Right _ -> Fail "truncated NAR stream was accepted",
       -- A digest mismatch reports before the tree is trusted, and it
@@ -561,7 +562,7 @@ testSubstituter = do
         source <- chunkReader ["not an xz stream"]
         result <- Subst.withDecompressedSource 64 "xz" source drainChunkSource
         pure $ case result of
-          Left (Subst.TransientFailure _) -> Pass
+          Left (Subst.TransientFailure _ _) -> Pass
           other -> Fail ("expected transient stream error, got: " <> T.pack (show (void other))),
       runTestM "withDecompressedSource xz truncated is transient" $
         case B64.decode xzFixtureB64 of
@@ -570,7 +571,7 @@ testSubstituter = do
             source <- chunkReader (streamChunks 7 (BS.take 40 compressed))
             result <- Subst.withDecompressedSource xzFixtureSize "xz" source drainChunkSource
             pure $ case result of
-              Left (Subst.TransientFailure _) -> Pass
+              Left (Subst.TransientFailure _ _) -> Pass
               other -> Fail ("expected transient truncation, got: " <> T.pack (show (void other))),
       -- The failure contract of the post-download pipeline: every
       -- failing materialization removes the tree it wrote, and a
@@ -635,7 +636,7 @@ testSubstituter = do
         forceRemoveIfExists tmpStore
         pure $ case result of
           Right _ -> Fail "digest mismatch was accepted"
-          Left (Subst.TransientFailure err) -> Fail ("mismatch classified transient: " <> err)
+          Left (Subst.TransientFailure _ err) -> Fail ("mismatch classified transient: " <> err)
           Left (Subst.FatalFailure err)
             | not ("hash mismatch" `T.isInfixOf` err) -> Fail ("unexpected failure: " <> err)
             | survived -> Fail "tree survived a digest mismatch"
@@ -656,7 +657,7 @@ testSubstituter = do
         pure $ case result of
           Right _ -> Fail "truncated stream was accepted"
           Left (Subst.FatalFailure err) -> Fail ("truncation classified fatal: " <> err)
-          Left (Subst.TransientFailure _)
+          Left (Subst.TransientFailure _ _)
             | survived -> Fail "tree survived a truncated stream"
             | otherwise -> Pass,
       -- The download cap is the ceiling of the narinfo's NarSize, which
@@ -695,13 +696,13 @@ testSubstituter = do
         source <- chunkReader ["not a zstd frame"]
         result <- Subst.withDecompressedSource 64 "zstd" source drainChunkSource
         pure $ case result of
-          Left (Subst.TransientFailure _) -> Pass
+          Left (Subst.TransientFailure _ _) -> Pass
           other -> Fail ("expected transient stream error, got: " <> T.pack (show (void other))),
       runTestM "withDecompressedSource zstd truncated is transient" $ do
         source <- chunkReader (streamChunks 7 (BS.take (BS.length zstdFixtureCompressed - 8) zstdFixtureCompressed))
         result <- Subst.withDecompressedSource xzFixtureSize "zstd" source drainChunkSource
         pure $ case result of
-          Left (Subst.TransientFailure _) -> Pass
+          Left (Subst.TransientFailure _ _) -> Pass
           other -> Fail ("expected transient truncation, got: " <> T.pack (show (void other))),
       -- The codec refuses a truncated frame, and the whole pipeline
       -- must carry that refusal into the Left channel as retryable
@@ -718,7 +719,7 @@ testSubstituter = do
             Subst.consumeNarStream tmpSensitivity (tmpDir </> "out") ((streamTestNarInfo streamTestNar) {NarInfo.niCompression = "zstd"}) streamTestDigest
         forceRemoveIfExists tmpDir
         pure $ case result of
-          Left (Subst.TransientFailure _) -> Pass
+          Left (Subst.TransientFailure _ _) -> Pass
           Left (Subst.FatalFailure err) -> Fail ("zstd truncation classified fatal: " <> err)
           Right _ -> Fail "truncated zstd body was accepted",
       -- The bzip2 mirror of the xz hostile trio, over a fixture the
@@ -752,7 +753,7 @@ testSubstituter = do
         source <- chunkReader ["not a bzip2 stream"]
         result <- Subst.withDecompressedSource 64 "bzip2" source drainChunkSource
         pure $ case result of
-          Left (Subst.TransientFailure _) -> Pass
+          Left (Subst.TransientFailure _ _) -> Pass
           other -> Fail ("expected transient stream error, got: " <> T.pack (show (void other))),
       runTestM "withDecompressedSource bzip2 truncated is transient" $
         case B64.decode bzip2FixtureB64 of
@@ -761,7 +762,7 @@ testSubstituter = do
             source <- chunkReader (streamChunks 7 (BS.take (BS.length compressed - 8) compressed))
             result <- Subst.withDecompressedSource xzFixtureSize "bzip2" source drainChunkSource
             pure $ case result of
-              Left (Subst.TransientFailure _) -> Pass
+              Left (Subst.TransientFailure _ _) -> Pass
               other -> Fail ("expected transient truncation, got: " <> T.pack (show (void other))),
       -- A bzip2-compressed NAR through the whole post-download
       -- pipeline: the format the historical caches serve decompresses,
@@ -1738,7 +1739,7 @@ testSubstituterRetry = do
             logged <- newIORef []
             slept <- newIORef []
             let recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
-                effects = RetryEffects {reSleepMs = \ms -> atomicModifyIORef' slept (\seen -> (seen ++ [ms], ())), reJitter = pure 0, reWarn = const (pure ())}
+                effects = RetryEffects {reSleepMs = \ms -> atomicModifyIORef' slept (\seen -> (seen ++ [ms], ())), reDraw = pure . snd, reNow = getCurrentTime, reWarn = const (pure ())}
             offers <- asked recording effects
             (,,) (map offerCache offers) <$> readIORef logged <*> readIORef slept
           -- A run's queries for the fixture's paths, in one run of their own.
@@ -1780,7 +1781,7 @@ testSubstituterRetry = do
                   adjust
                     (defaultBuildConfig storeDir)
                       { bcCaches = caches,
-                        bcFetchRetry = defaultFetchRetryPolicy {frpBaseDelayMs = 1}
+                        bcFetchRetry = defaultFetchRetryPolicy {frpDelayMs = 1, frpRateLimitedDelayMs = 1}
                       }
                 outPath = storePathToFilePath storeDir sp
             bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
@@ -1800,7 +1801,8 @@ testSubstituterRetry = do
                   effects =
                     RetryEffects
                       { reSleepMs = \ms -> atomicModifyIORef' sleeps (\seen -> (seen ++ [ms], ())),
-                        reJitter = pure 0,
+                        reDraw = pure . snd,
+                        reNow = getCurrentTime,
                         reWarn = \msg -> atomicModifyIORef' warnings (\seen -> (seen ++ [msg], ()))
                       }
               bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
@@ -2033,13 +2035,15 @@ testSubstituterRetry = do
                 pure
                   ( assertEqual
                       "substituted after one retry"
-                      (Right payload, [narInfoPath, narInfoPath, narPath], [250], ["HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo; retrying in 250 ms"])
+                      (Right payload, [narInfoPath, narInfoPath, narPath], [5000], ["HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo; retrying in 5000 ms (attempt 1/5)"])
                       (outcome, seen, sleeps, warnings)
                   ),
+              -- A 503 asks for a slower pace, so each wait is drawn up to the
+              -- rate-limited delay, doubled for each retry.
               runTestM "a narinfo that keeps failing spends upstream's five attempts and doubling delay" $ do
                 (_, outcome, seen, sleeps, _) <- substitute "narinfo-down" (const unavailable) (const narOk)
                 pure $ case outcome of
-                  Left (Subst.SubstError _) -> assertEqual "attempts" (replicate 5 narInfoPath, [250, 500, 1000, 2000]) (seen, sleeps)
+                  Left (Subst.SubstError _) -> assertEqual "attempts" (replicate 5 narInfoPath, [5000, 10000, 20000, 40000]) (seen, sleeps)
                   other -> Fail ("expected a substitution error, got: " <> T.pack (show other)),
               runTestM "a NAR download answering 501 stops after one request and names the cache" $ do
                 (base, outcome, seen, sleeps, _) <-
@@ -2048,6 +2052,71 @@ testSubstituterRetry = do
                   Left (Subst.SubstError err)
                     | (base <> ": ") `T.isPrefixOf` err && "HTTP 501" `T.isInfixOf` err -> assertEqual "one request" ([narInfoPath, narPath], []) (seen, sleeps)
                   other -> Fail ("expected an HTTP 501 substitution error, got: " <> T.pack (show other)),
+              -- A failed answer's headers and body reach the retry: a 503's
+              -- Retry-After is the floor of a wait drawn up to it and the
+              -- rate-limited delay together, and a 400 carrying an S3 error
+              -- code a retry can outlive is retried at the plain delay.
+              runTestM "a narinfo that answers 503 with a Retry-After waits for it and the rate-limited delay" $ do
+                (base, outcome, seen, sleeps, warnings) <-
+                  substitute "narinfo-retry-after" (\earlier -> if earlier == 0 then Send (httpResponseWith "503 Service Unavailable" [("Retry-After", "7")] "") else narInfoOk) (const narOk)
+                pure
+                  ( assertEqual
+                      "substituted after one retry"
+                      (Right payload, [narInfoPath, narInfoPath, narPath], [12000], ["HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo; retrying in 12000 ms (attempt 1/5)"])
+                      (outcome, seen, sleeps, warnings)
+                  ),
+              runTestM "a narinfo that answers 400 with an S3 SlowDown document is retried" $ do
+                let slowDown = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>"
+                (_, outcome, seen, sleeps, _) <-
+                  substitute "narinfo-slowdown" (\earlier -> if earlier == 0 then Send (httpResponse "400 Bad Request" slowDown) else narInfoOk) (const narOk)
+                pure (assertEqual "substituted after one retry" (Right payload, [narInfoPath, narInfoPath, narPath], [100]) (outcome, seen, sleeps)),
+              -- An error body is read only as far as maxErrorBody, so an S3
+              -- code past it is not seen, and the 400 is the client error
+              -- its status says.
+              runTestM "an S3 error document past the error body's cap is not read, and the status alone decides" $ do
+                let slowDown = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code></Error>"
+                    padded = BS.replicate (maxErrorBody + 1) 0x20 <> slowDown
+                (_, _, seen, sleeps, _) <-
+                  substitute "narinfo-error-cap" (const (Send (httpResponse "400 Bad Request" padded))) (const narOk)
+                pure (assertEqual "one request, no retry" ([narInfoPath], []) (seen, sleeps)),
+              -- A failed answer whose body is cut short is classified by
+              -- its status and what of its body arrived, as upstream's
+              -- error sink holds that and its classification passes over
+              -- a partial file: a 404 is the narinfo's absence, and an S3
+              -- code that arrived is read.
+              runTestM "a narinfo that answers 404 with a body cut short is absent, with no retry" $ do
+                let cut = "HTTP/1.1 404 Not Found\r\nContent-Length: 64\r\nConnection: close\r\n\r\nnot fou"
+                (_, outcome, seen, sleeps, warnings) <- substitute "narinfo-404-cut" (const (Send cut)) (const narOk)
+                pure (assertEqual "absent after one request" (Left Subst.SubstNotFound, [narInfoPath], [], []) (outcome, seen, sleeps, warnings)),
+              -- A body that cannot be decoded fails the transfer whatever
+              -- the status, as upstream decides CURLE_BAD_CONTENT_ENCODING
+              -- by its curl code before the status: a 404 so answered is
+              -- not the narinfo's absence.
+              runTestM "a narinfo that answers 404 with a gzip body that cannot be decoded fails, with no retry" $ do
+                let undecodable = "HTTP/1.1 404 Not Found\r\nContent-Encoding: gzip\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot gzip"
+                (_, outcome, seen, sleeps, warnings) <- substitute "narinfo-404-undecodable" (const (Send undecodable)) (const narOk)
+                pure $ case outcome of
+                  Left (Subst.SubstError _) -> assertEqual "one request, no retry" ([narInfoPath], [], []) (seen, sleeps, warnings)
+                  other -> Fail ("expected a substitution error, got: " <> T.pack (show other)),
+              runTestM "an S3 error code in a body cut short is read" $ do
+                let slowDown = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SlowDown</Code>"
+                    cut = "HTTP/1.1 400 Bad Request\r\nContent-Length: " <> TE.encodeUtf8 (T.pack (show (BS.length slowDown + 64))) <> "\r\nConnection: close\r\n\r\n" <> slowDown
+                (base, outcome, seen, sleeps, warnings) <-
+                  substitute "narinfo-slowdown-cut" (\earlier -> if earlier == 0 then Send cut else narInfoOk) (const narOk)
+                pure
+                  ( assertEqual
+                      "substituted after one retry"
+                      (Right payload, [narInfoPath, narInfoPath, narPath], [100], ["HTTP 400 fetching " <> base <> "/" <> hash <> ".narinfo; retrying in 100 ms (attempt 1/5)"])
+                      (outcome, seen, sleeps, warnings)
+                  ),
+              -- Upstream refuses a body whose content encoding cannot be
+              -- decoded (CURLE_BAD_CONTENT_ENCODING) without a retry.
+              runTestM "a NAR whose content encoding cannot be decoded stops after one request" $ do
+                (_, outcome, seen, sleeps, _) <-
+                  substitute "nar-bad-encoding" (const narInfoOk) (const (Send (httpResponseWith "200 OK" [("Content-Encoding", "gzip")] "not gzip at all")))
+                pure $ case outcome of
+                  Left (Subst.SubstError _) -> assertEqual "one request" ([narInfoPath, narPath], []) (seen, sleeps)
+                  other -> Fail ("expected a substitution error, got: " <> T.pack (show other)),
               -- One attempt follows the client's redirect limit, then stops.
               runTestM "a NAR redirect loop stops after one attempt" $ do
                 (_, outcome, seen, sleeps, _) <-
@@ -2066,7 +2135,7 @@ testSubstituterRetry = do
                       _ -> False
                 pure $
                   if warnedTorn
-                    then assertEqual "substituted after one retry" (Right payload, [narInfoPath, narPath, narPath], [250]) (outcome, seen, sleeps)
+                    then assertEqual "substituted after one retry" (Right payload, [narInfoPath, narPath, narPath], [100]) (outcome, seen, sleeps)
                     else Fail ("unexpected warnings: " <> T.pack (show warnings)),
               -- A cache that names a NAR by its NarHash, as cache.nixos.org
               -- names its zstd NARs, serves one file for every path with
@@ -2173,7 +2242,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers, warnings, delays and requests"
-                             ([Realise.Offered base []], [], [250], [cacheInfoRequest, cacheInfoRequest, narInfoPath])
+                             ([Realise.Offered base []], [], [5000], [cacheInfoRequest, cacheInfoRequest, narInfoPath])
                              (offers, warnings, sleeps, seen)
                          ),
                    runTestM "a nix-cache-info that keeps failing spends upstream's five attempts, and the cache is passed over with the failure" $
@@ -2183,7 +2252,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers, warnings, delays and requests"
-                             ([Realise.NotOffered, Realise.NotOffered], [(LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info")], [250, 500, 1000, 2000], replicate 5 cacheInfoRequest)
+                             ([Realise.NotOffered, Realise.NotOffered], [(LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info")], [5000, 10000, 20000, 40000], replicate 5 cacheInfoRequest)
                              (offers, warnings, sleeps, seen)
                          ),
                    -- Nothing answers at the port, so each attempt is refused.
@@ -2196,7 +2265,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers and delays"
-                             (replicate 2 ([Realise.NotOffered, Realise.NotOffered], [250, 500, 1000, 2000]))
+                             (replicate 2 ([Realise.NotOffered, Realise.NotOffered], [100, 200, 400, 800]))
                              [(offers, sleeps) | (offers, _, sleeps) <- results]
                              `andThen` assertEqual "one warning each" [True, True] [warnedOnce warnings | (_, warnings, _) <- results]
                          ),
@@ -2215,7 +2284,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers, warnings, delays and requests"
-                             (replicate 3 Realise.NotOffered, [(LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info")], [250, 500, 1000, 2000], replicate 5 cacheInfoRequest)
+                             (replicate 3 Realise.NotOffered, [(LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info")], [5000, 10000, 20000, 40000], replicate 5 cacheInfoRequest)
                              (offers, warnings, sleeps, seen)
                          ),
                    runTestM "runs that each open the caches themselves spend a cache's attempts and warn of it in each" $
@@ -2225,7 +2294,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers, warnings, delays and requests"
-                             (replicate 3 Realise.NotOffered, replicate 3 (LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info"), concat (replicate 3 [250, 500, 1000, 2000]), replicate 15 cacheInfoRequest)
+                             (replicate 3 Realise.NotOffered, replicate 3 (LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info"), concat (replicate 3 [5000, 10000, 20000, 40000]), replicate 15 cacheInfoRequest)
                              (offers, warnings, sleeps, seen)
                          ),
                    runTestM "a cache opened in a scope is found by the later runs, which ask it without fetching its nix-cache-info again" $
@@ -2336,7 +2405,7 @@ testSubstituterRetry = do
                      let url = "https://cache.example.org"
                       in assertEqual "read" (Right (CacheInfo (Just 40) WantsMassQuery)) (Subst.readHttpCacheInfo url (Right (Just (cacheInfoStating 40))))
                            `andThen` assertEqual "absent" (Left (CacheUnopenable "'https://cache.example.org' does not appear to be a binary cache")) (Subst.readHttpCacheInfo url (Right Nothing))
-                           `andThen` assertEqual "failed" (Left (CacheUnopenable "HTTP 503 fetching https://cache.example.org/nix-cache-info")) (Subst.readHttpCacheInfo url (Left (TransientFailure "HTTP 503 fetching https://cache.example.org/nix-cache-info")))
+                           `andThen` assertEqual "failed" (Left (CacheUnopenable "HTTP 503 fetching https://cache.example.org/nix-cache-info")) (Subst.readHttpCacheInfo url (Left (TransientFailure noRetryHint "HTTP 503 fetching https://cache.example.org/nix-cache-info")))
                  ]
               -- Upstream's HTTP store reads a nix-cache-info that is not there
               -- as 404 or 410 alone, and fails on a refusal, which it does
@@ -2370,7 +2439,7 @@ testSubstituterRetry = do
     notInCache = ["404 Not Found", "410 Gone", "403 Forbidden"]
     unauthorized = ["401 Unauthorized", "407 Proxy Authentication Required"]
     statusCode = T.unpack . T.take 3
-    quietRetry = RetryEffects {reSleepMs = const (pure ()), reJitter = pure 0, reWarn = const (pure ())}
+    quietRetry = RetryEffects {reSleepMs = const (pure ()), reDraw = pure . fst, reNow = getCurrentTime, reWarn = const (pure ())}
     queryOffer fallback caches path =
       offerCache <$> Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry fallback caches path)
     hash = T.replicate 32 "b"

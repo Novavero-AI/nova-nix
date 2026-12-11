@@ -78,7 +78,7 @@ import Nix.Eval.CallDepth (defaultMaxCallDepth)
 import Nix.Fetch.Cache (defaultTarballTtl)
 import Nix.Host (Host (..))
 import Nix.HostPath (hostPathText)
-import Nix.Http (defaultDownloadAttempts)
+import Nix.Http (defaultDownloadAttempts, defaultMaxRetryDelayMs, defaultRateLimitedDelayMs, defaultRetryDelayMs)
 import Nix.Json (Json (..), renderJson)
 import Nix.Push (pushCompressionValues)
 import Nix.StateDir (posixStateDirectory)
@@ -1024,6 +1024,10 @@ configuration =
                Setting "extra-platforms" "Systems besides its own whose builders this machine runs, each as a derivation's `system` names it; a value replaces the default, which `extra-extra-platforms` adds to (default: on x86_64 Linux `i686-linux`, except under WSL1, and `x86_64-v1-linux` up to the x86-64 level libcpuid gives the processor; on Apple silicon with Rosetta installed `x86_64-darwin`; on Windows `i686-windows`, and `aarch64-windows` too on ARM64 Windows)" Nothing,
                Setting "max-call-depth" ("How many function calls may be active around a new one before evaluation refuses it (default " <> T.pack (show defaultMaxCallDepth) <> ")") Nothing,
                Setting "filetransfer-retry-attempts" ("How many times a download or upload is tried, a failure a retry could outlive being tried again; also named `download-attempts` (default " <> T.pack (show defaultDownloadAttempts) <> ")") Nothing,
+               Setting "filetransfer-retry-delay" ("The milliseconds of a download's or upload's first retry delay, doubled for each later one up to `filetransfer-retry-max-delay`. It bounds the backoff: with `filetransfer-retry-jitter`, the default, a retry waits up to that much beyond the `Retry-After` a failed answer carries (in seconds or as a date; zero without one), and without jitter the longer of the two (default " <> T.pack (show defaultRetryDelayMs) <> ")") Nothing,
+               Setting "filetransfer-retry-delay-rate-limited" ("The same after a server answers 429 or 503, asking for a slower pace (default " <> T.pack (show defaultRateLimitedDelayMs) <> ")") Nothing,
+               Setting "filetransfer-retry-max-delay" ("The most milliseconds the doubling of a retry's wait reaches, which a `Retry-After` may exceed (default " <> T.pack (show defaultMaxRetryDelayMs) <> ")") Nothing,
+               Setting "filetransfer-retry-jitter" "Whether a retry waits a random time from the server's `Retry-After` (or zero) up to that plus the doubled delay, so that clients that failed together do not retry together; with `false` it waits the longer of the two (default `true`)" Nothing,
                Setting "tarball-ttl" ("How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL or a flake's tarball input is reused before the server is asked whether it is current, `0` asking every time; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default " <> T.pack (show defaultTarballTtl) <> ")") Nothing,
                Setting "log-lines" ("How many of the last lines of a failed build's log its failure report adds, where the log is not printed as the builder writes it, as a daemon's is not (default " <> T.pack (show defaultLogLines) <> ")") Nothing,
                Setting "restrict-eval" "Turn on restricted evaluation" (Just RestrictEvalFlag),

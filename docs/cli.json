@@ -1041,6 +1041,26 @@
         "name": "filetransfer-retry-attempts"
       },
       {
+        "description": "The milliseconds of a download's or upload's first retry delay, doubled for each later one up to `filetransfer-retry-max-delay`. It bounds the backoff: with `filetransfer-retry-jitter`, the default, a retry waits up to that much beyond the `Retry-After` a failed answer carries (in seconds or as a date; zero without one), and without jitter the longer of the two (default 100)",
+        "flag": null,
+        "name": "filetransfer-retry-delay"
+      },
+      {
+        "description": "The same after a server answers 429 or 503, asking for a slower pace (default 5000)",
+        "flag": null,
+        "name": "filetransfer-retry-delay-rate-limited"
+      },
+      {
+        "description": "The most milliseconds the doubling of a retry's wait reaches, which a `Retry-After` may exceed (default 60000)",
+        "flag": null,
+        "name": "filetransfer-retry-max-delay"
+      },
+      {
+        "description": "Whether a retry waits a random time from the server's `Retry-After` (or zero) up to that plus the doubled delay, so that clients that failed together do not retry together; with `false` it waits the longer of the two (default `true`)",
+        "flag": null,
+        "name": "filetransfer-retry-jitter"
+      },
+      {
         "description": "How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL or a flake's tarball input is reused before the server is asked whether it is current, `0` asking every time; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default 3600)",
         "flag": null,
         "name": "tarball-ttl"

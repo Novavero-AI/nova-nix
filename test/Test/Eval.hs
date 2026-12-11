@@ -14475,7 +14475,7 @@ testFetchRetryIO = do
       storeDir = StoreDir (root </> "store")
       served = "served\n" :: BS.ByteString
       otherPin = sha256Digest "other\n"
-      quickRetry attempts = defaultFetchRetryPolicy {frpAttempts = attempts, frpBaseDelayMs = 1}
+      quickRetry attempts = defaultFetchRetryPolicy {frpAttempts = attempts, frpDelayMs = 1, frpRateLimitedDelayMs = 1}
       fetchWith policy source = do
         (ops, _) <- fakeRealiseStore (const False) Nothing
         st <- newEvalStateWith testLogger unrestrictedPolicy [] (readOnlyOver ops) storeDir root
@@ -14595,7 +14595,7 @@ testDownloadCacheIO = do
         told <- newIORef []
         let logger = textLogger (\_ message -> modifyIORef' told (message :)) (const (pure ()))
         st <- newEvalStateWith logger unrestrictedPolicy [] (readOnlyOver ops) storeDir root
-        answer <- either (Left . failureMessage) Right <$> evalTracedIn st {esFetchRetry = defaultFetchRetryPolicy {frpAttempts = attempts, frpBaseDelayMs = 1}, esDownloadCache = pure cache} root source
+        answer <- either (Left . failureMessage) Right <$> evalTracedIn st {esFetchRetry = defaultFetchRetryPolicy {frpAttempts = attempts, frpDelayMs = 1, frpRateLimitedDelayMs = 1}, esDownloadCache = pure cache} root source
         warnings <- reverse . filter ("warning: " `T.isPrefixOf`) <$> readIORef told
         pure (answer, warnings)
       pathOf = either (const Nothing) fetchedStorePath
