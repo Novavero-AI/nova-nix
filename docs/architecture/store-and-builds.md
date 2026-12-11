@@ -1,465 +1,299 @@
 # The store and builds
 
-The store is a directory of immutable paths and a database of which of
-them are valid. A build realises a derivation into it: it downloads each
-output a binary cache holds, and builds the rest.
-
-## Layout
-
-A store is one directory: `/nix/store` on Linux and macOS, `C:\nix\store`
-on Windows, or the directory `--store` names. Each path in it is
-`<hash>-<name>`, a file, a directory or a symlink that does not change once
-it is registered. The store keeps its own state inside the directory:
-
-```text
-<store>/
-  <hash>-<name>              a store path
-  <hash>-<name>.lock         its lock, once a build or download has taken it
-  .nova-nix/
-    db.sqlite                the database
-    gc.lock                  the store-wide lock
-    gcroots/                 the garbage collector's roots
-      auto/                  a record per out-link
-    builds/
-      <hash>                 a build's directory
-      <hash>.chroot          a sandboxed build's root
-```
-
-[`openStore`][handle] opens a store under one canonical spelling of its
-directory, and each database row names its path under that spelling. A
-store is therefore used at the directory it was made in: opened anywhere
-else it holds no valid path, and the collector refuses to run over rows
-that lie outside the directory it opened ([`src/Nix/Store/GC.hs`]).
-
-A store whose directory upstream Nix's database also manages is refused
-by each operation that could replace or delete a path in it
-([`src/Nix/Store/Upstream.hs`]): nova-nix has no rows for upstream's paths
-and would take them for debris.
-
-## The database
-
-[`src/Nix/Store/DB.hs`] keeps three tables, named and shaped after
-upstream's: `ValidPaths`, a row per registered path with its NAR hash and
-size, its deriver, its registration time, whether this store built it,
-its signatures and the content address its name was made from; `Refs`, a
-row per reference from one valid path to another; and
-`DerivationOutputs`, the outputs of each valid derivation. A path is valid
-when it has a row. The database runs in WAL mode with foreign keys on, and a connection
-waits up to an hour for another's lock, as upstream's does. A read-only
-evaluation opens it read-only and writes no row.
-
-A tree is complete on disk, with canonical metadata, before its row is
-written, and a delete removes the row before the tree. A tree with no row
-is debris the collector removes; a row with no tree would be believed.
-
-Canonical metadata is upstream's ([`src/Nix/Store/Metadata.hs`]): on
-POSIX each file and directory is mode `0444`, or `0555` when its owner may
-execute it, and every node's modification time is one second past the
-epoch. On Windows each file and directory gets the read-only attribute
-and the same time.
+The store holds every package as an immutable path named by a hash, and
+a database of which paths are valid and what each refers to. To realise
+a derivation is to make its outputs valid there: each output a binary
+cache holds is downloaded, and the rest are built. Both follow upstream
+Nix closely enough to share its store paths, its binary caches and its
+daemon protocol, so what nova-nix computes can be checked against
+upstream byte for byte, and on Linux and macOS it downloads what
+cache.nixos.org has built.
 
 ## Store paths
 
 A store path's hash is fixed before anything is built, by what the path
-will hold or how it will be made ([`src/Nix/Hash.hs`], upstream's
-`makeStorePath`):
+will hold or by how it will be made. A `.drv` file, or a file
+`builtins.toFile` writes, is named by its contents and references; a
+source tree by the hash of its NAR, the archive format Nix serializes a
+tree to; and a derivation's output by the derivation itself. A
+fixed-output derivation, such as a download, names its output by the
+hash it declares. Any other derivation hashes its own rendering with
+each input derivation replaced by that input's hash, as upstream does,
+so its paths depend on everything under it: one path that matches
+upstream's checks a whole closure.
 
-```text
-sha256("<type>:sha256:<hex of digest>:/nix/store:<name>")
-```
+The store directory is part of the string that is hashed, and nova-nix
+always hashes `/nix/store` there, whatever directory the store is in and
+on every platform. Expressions see `/nix/store/...` too. So a derivation
+has the same paths on Windows as on Linux, wherever each store is. The
+store's real
+directory is spelled only where a path meets the machine: a file opened,
+a builder started, a database row, a path printed.
 
-compressed to 20 bytes and written in Nix's base-32 as the 32 characters
-before the name. The store directory in that string is `/nix/store`
-whatever directory the store is in and on every platform, so a derivation
-has the same paths everywhere and cache.nixos.org's paths are nova-nix's.
-Expressions see `/nix/store/...` too (`builtins.storeDir` is `/nix/store`).
-The store's real directory is spelled only where a path meets the
-machine: a file opened, a builder spawned, a database row, a path
-printed.
+Hashing the real directory instead would give every store location its
+own paths, and a Windows store none of anyone else's. The cost of
+hashing `/nix/store` is in the bytes of an output: a builder is told its
+paths under the store's real directory and may write that directory into
+what it makes, so a build in a store away from its platform's directory
+makes an output that differs from upstream's at the same path.
 
-The type says what the digest is of:
+## The database
 
-- `text`, followed by each reference, for a `.drv` file and a
-  `builtins.toFile` result: the digest is of the contents.
-- `source`, followed by each reference, for a tree added by its NAR's
-  SHA-256, as a copied source is.
-- `output:<name>` for a derivation's output: the digest is of the
-  derivation, as below.
+The database is SQLite, with upstream's tables: a row for each valid
+path with its NAR hash and size, its deriver, its signatures and its
+content address; a row for each reference; and the outputs of each
+valid derivation. It lives inside the store directory, in `.nova-nix/`,
+so a store is one self-contained directory, and `--store` can put one
+anywhere. A row names its path under the directory the store was opened
+at, so a store moved away from where it was made is refused when it is
+opened rather than read as empty.
 
-A fixed-output derivation's output is a `source` path of its hash when
-the hash is a recursive SHA-256, and otherwise the `output:out` path of
-the digest of `fixed:out:<method><algorithm>:<hex>:`. An input-addressed
-derivation's outputs use upstream's `hashDerivationModulo`: the
-derivation's rendering with every output's path and hash blanked and each
-input derivation replaced by that input's own hash
-([`inputAddressed`][derivation]). Its `.drv` file is the `text` path of its
-rendering, referring to its input sources and input derivations.
+A path is valid when it has a row, and the order of writes keeps that
+honest. A tree is complete on disk, with its metadata made canonical,
+before its row is written, and a delete removes the row before the tree.
+A tree with no row is debris, which the collector removes; a row with no
+tree would be believed.
 
-## From derivation to build
+nova-nix has no rows for the paths upstream Nix registers in its own
+database, and would take each of them for debris. So every operation that
+could replace or delete a path refuses, before it touches anything, a
+store directory that upstream's database also manages.
 
-Evaluation renders each `.drv` and records its bytes. Before it builds,
-`build` writes the whole recorded closure to the store and registers it
-([`writeDrvClosure`][store]), so what is built is what the paths were
-computed from. The build reads the graph back from the `.drv` files in the
-store ([`src/Nix/DependencyGraph.hs`]), refuses a cycle, and
-[`src/Nix/Realise.hs`] decides what to do with each derivation, in the
-order upstream's goals take them:
+## Realisation
 
-- A derivation's outputs are tried before its inputs, so a package a
-  cache holds never pulls in what it was built from.
-- A substituted path's references, as the cache that serves it declares
-  them, arrive first, so the store holds the closure of every path at
-  every step.
-- What no cache holds is built, its inputs first. A cache that lacks a
-  path is told apart from one that fails, and a failure stops the build
-  unless `fallback` is on. A derivation whose `allowSubstitutes` is false
-  is built even when a cache holds it, unless `always-allow-substitutes`
-  is on.
+Outputs are asked for before inputs. A package a cache holds brings in
+only what it refers to, never what it was built from.
 
-Every effect is a field of a record ([`RealiseEffects`][realise]), so the
-decisions run in tests over a fake cache and store, and
-[`src/Nix/Builder.hs`] supplies the real ones. Under `--check`, the
-requested derivation is built again beside its valid outputs and compared
-with them, and the rebuild registers nothing.
+A build first writes the whole closure of `.drv` files evaluation
+recorded, then reads the graph back from the store and orders it,
+refusing a cycle. Each derivation is then taken as upstream's goals take
+it. Its outputs are tried before its inputs, so a package a cache holds
+never pulls in the compiler it was built with. A substituted path's
+references, as the cache that serves it declares them, are realised
+before the path itself, so the store holds the closure of every path at
+every step. A derivation is built only once its inputs are realised.
+
+A cache that lacks a path is told apart from one that fails, as
+upstream tells them apart. What no cache holds is built, but a cache
+that cannot be asked stops the build, and so does a path the caches
+offer and none of them delivers, unless `fallback` is on. A
+derivation that sets `allowSubstitutes = false` is built even when a
+cache holds it, unless `always-allow-substitutes` is on.
+
+These decisions are pure. Every effect they need, from asking a cache to
+running a build, is a field of a record, so the decision logic runs in
+tests over a fake cache and store, and the builder supplies the real
+effects.
 
 ## Substitution and trust
 
-A build substitutes from the caches `substituters` names: cache.nixos.org
-on Linux and macOS and cache.novavero.ai on Windows until a setting or a
-flag replaces them or adds to them ([command-line reference][cli]). A
-command opens each cache before it asks one for a path
-([`src/Nix/Substituter.hs`]): an HTTP cache by fetching its
-`nix-cache-info`, a `file://` cache by reading the one in its directory.
-The `Priority` the file states orders the caches, the lowest first and
-those of one priority in the order the setting lists them, and a cache
-that states none is asked at 0. Its `WantMassQuery` decides whether a
-query for many paths asks the cache. A cache that cannot be reached, has
-no `nix-cache-info`, or is for another store directory is dropped with a
-warning, and what no other cache holds is built. What opening found lasts
-for the command, or for a daemon connection, so a cache is opened once
-however many paths are asked of it.
+The caches come from the `substituters` setting: cache.nixos.org and its
+key on Linux and macOS, as upstream's default is, and cache.novavero.ai
+and its key on Windows. A command opens every cache the first time it
+needs one, reading each cache's `nix-cache-info` for its store directory
+and priority, and keeps what it found for the rest of the command, or of
+a daemon connection. A cache that cannot be reached is dropped with a
+warning, and what no other cache holds is built.
 
-The caches that opened are asked in turn for each path:
+Two things vouch for what arrives. The narinfo, the file that describes
+a path, must carry a signature a trusted key verifies, unless its
+content address makes the path or `require-sigs` is off. As upstream
+does, a key is trusted for any cache, not bound to one. The NAR hash
+then binds the bytes to that narinfo. The NAR streams from the cache
+through decompression, hashing and unpacking in one bounded pass, its
+hash and size are checked against the narinfo's, and the tree on disk is
+serialized and checked again before the path is registered with the
+references the narinfo declares.
 
-1. `<hash>.narinfo` is fetched and its fields checked. It is accepted when
-   a trusted key verifies one of its signatures, a key in
-   `trusted-public-keys` or the public key of one in `secret-key-files`;
-   as in upstream, a key is not bound to a cache. A narinfo whose content
-   address makes its path needs no signature, and with `require-sigs` off
-   none does. The references it declares are realised first.
-2. The path's lock is taken ([`src/Nix/Store/Lock.hs`]) and its validity
-   checked again: a path another process finished meanwhile is adopted.
-3. The NAR the narinfo names is downloaded from the same cache and, in
-   one bounded streaming pass, decompressed (xz, zstd, bzip2 or none),
-   hashed and unpacked into the path. The NAR's hash and size must match
-   the narinfo's.
-4. Its metadata is made canonical, the tree on disk is serialised and
-   checked again, and the path is registered with the narinfo's
-   references, its lock held until the row is committed.
+A path is fetched under its own lock, taken before anything is deleted
+or downloaded and held until its row is committed. Validity is checked
+again once the lock is held, so a path another process finished in the
+meantime is adopted rather than fetched twice.
 
-The signature, or the content address, vouches for the narinfo; the NAR
-hash binds the bytes to it. A content address the narinfo states is held
-to the tree, and one that does not make the path is refused before the
-path is registered. Each cache is asked about each path once a run. The
-NAR format, narinfos and signatures come from [nova-cache], the library
-nova-nix shares with its cache server.
-
-`nova-nix trust` answers a different question: what a closure relies on.
-It lists every fixed-output derivation in the closure, which of them run
-as builders, and which hold prebuilt code
-([`src/Nix/Trust.hs`]).
+The narinfo and NAR formats and the signatures come from
+[nova-cache](https://github.com/Novavero-AI/nova-cache#readme), the
+library nova-nix shares with the cache server. nova-nix keeps no
+narinfo cache on disk, so every command reads each cache's
+`nix-cache-info` again.
 
 ## Building a derivation
 
-[`buildOutputs`][builder] builds one derivation whose inputs are valid:
+A derivation whose inputs are valid is built under the locks of all its
+outputs, taken in one fixed order so that two processes building the
+same derivation cannot each hold a lock the other waits for. Validity is
+checked again under the locks, and outputs another process built are
+adopted.
 
-1. It takes the lock of every output, in one fixed order so that two
-   processes cannot deadlock, and checks again whether every output is
-   valid, adopting them if another process built them meanwhile.
-2. It checks the inputs and takes their closure: what an output may refer
-   to, besides its sibling outputs.
-3. It makes the build directory, `.nova-nix/builds/<hash>` after the first
-   output's hash, with a call that fails if anything already has the name,
-   open to the user nova-nix runs as alone ([`src/Nix/Builder/BuildDir.hs`]).
-   What an earlier build that was killed left at the name is removed
-   first, or moved aside where it cannot be removed.
-4. It runs the builder, which writes each output at its own store path, in
-   its root when sandboxed. An output that is already valid is written to
-   a scratch path instead, and discarded.
-5. It scans each output for the hash of every path in the input closure
-   and of every sibling output, orders the outputs so that each follows
-   those it refers to (a cycle fails the build), moves each into the
-   store if it was written elsewhere, makes its metadata canonical,
-   checks a fixed output against its declared hash, and registers all of
-   them in one transaction.
+The build gets a directory of its own in the store's state directory,
+named for its first output's hash and made by a call that fails if
+anything already has the name, open to the user nova-nix runs as alone.
+Its first output's lock keeps the name to one build at a time, so
+anything found there was left by a build that was killed, and is
+removed. In `/tmp` the name would be one any local user could create
+first. Under the state directory it is open to no one the store is not,
+since whoever can write there can already rewrite the database.
 
-A failure or an interrupt before registration removes what the builder
-wrote, and the build directory is removed however the build ends.
+The builder starts with the derivation's environment and the standard
+build variables, and nothing of nova-nix's own environment but the
+variables a fixed-output derivation lists in `impureEnvVars`, and on
+Windows the few the system needs, so a build does not depend on the
+shell that started it. Its store paths are rewritten to the store's real
+directory, and on Linux and macOS its `PATH` is upstream's
+`/path-not-set`. A derivation runs directly when its system is nova-nix's
+own or one `extra-platforms` names; for any other system it is refused
+unless `--exec-wrapper` names a launcher for it.
 
-`builtin:fetchurl`, `builtin:fetchzip`, `builtin:unpack` and
-`builtin:buildenv` run in nova-nix's own process, none of them in the
-sandbox, where upstream runs its builtins. Each creates its output
-exclusively: the output path is cleared first, and an entry that appears
-there before the create fails the build instead of being written through,
-leaving what a link there names as it was. `builtin:unpack` and
-`builtin:buildenv` read only the files of the derivation's inputs, in every
-sandbox mode: each path is resolved one link at a time
-([`src/Nix/Store/Inputs.hs`]) and read only where the closure of the inputs
-holds the path it resolves to. `builtin:unpack` fails the build on a path
-outside it, and `builtin:buildenv` reads it as absent. Upstream's builtin
-runs as the build user, so it reads what that user can when the sandbox is
-off, and in the Linux sandbox sees only the closure and the sandbox paths.
-The two fetchers read no local file, only the URLs they download through
-the HTTP client. Any other builder whose name starts with `builtin:` is
-refused, as upstream refuses a builtin it does not have. A builtin that
-fails ends as upstream's builder process does: its error is written to the
-build log, after a red `error:`, and the build fails as a builder that
-exited 1 does. A `builtin:fetchurl` or `builtin:fetchzip` output its
-derivation's hash refuses is refused as any fixed output is, once the
-builtin has ended. The sandbox is decided for a builtin as for any
-builder, before it runs, so a derivation the sandbox refuses is refused as
-a builtin too, and a system that cannot make the sandbox falls back or
-refuses as it does for a program. Every other builder is a program,
-spawned with:
+When the builder exits, each output is scanned for references by the
+32-character hash of each path it may refer to, which finds a reference
+however the build spelled the store directory. The outputs are ordered
+so that each follows those it refers to, and a cycle among them fails
+the build. Each is made canonical and, for a fixed-output derivation,
+checked against the declared hash, and all of them are registered
+together in one transaction. A failure or an interrupt before then
+removes what the builder wrote.
 
-- the derivation's environment, its store paths rewritten to the store's
-  real directory where that is not `/nix/store`, and its output
-  placeholders replaced by the output paths;
-- `NIX_BUILD_TOP`, `TMPDIR`, `TEMPDIR`, `TMP` and `TEMP` naming the build
-  directory, `HOME` (on Windows `USERPROFILE`) naming it too outside the
-  sandbox, `NIX_STORE`, `NIX_BUILD_CORES` from `cores`,
-  `SOURCE_DATE_EPOCH`, and `PATH`, which on Linux and macOS is upstream's
-  `/path-not-set` and on Windows is [its own](windows.md#how-a-build-runs),
-  each unless the derivation sets it;
-- nothing from nova-nix's own environment, but the variables a
-  fixed-output derivation's `impureEnvVars` names, and on Windows the few
-  the system needs ([Windows](windows.md#how-a-build-runs)).
-
-The builder's standard output and standard error are one pipe, copied to
-nova-nix's standard error a line at a time ([`src/Nix/Builder/Log.hs`]). A
-derivation runs directly when its system is nova-nix's own or one
-`extra-platforms` names, whose default is upstream's, with `i686-windows`
-on Windows and `aarch64-windows` too on ARM64 Windows; for any other
-system it is refused unless `--exec-wrapper` names a launcher for it. A
-build in a store away from its
-platform's directory writes that directory into its output, so its bytes
-depend on where the store is. Upstream builds in such a store only inside
-its Linux sandbox, which shows the store at its logical directory, and
-refuses elsewhere; nova-nix does not refuse such a build yet.
+A derivation whose builder is `builtin:fetchurl`, `builtin:fetchzip`,
+`builtin:unpack` or `builtin:buildenv` runs in nova-nix's own process,
+not in a sandbox. Such a builtin could read whatever that process can,
+so the two that read files read only the closure of the derivation's
+inputs, resolving each path one link at a time, whether the sandbox is
+on or off. Each builtin creates its output exclusively, so an entry that
+appears at the output's path first fails the build rather than being
+written through.
 
 ## The sandbox
 
-`sandbox` is on by default on Linux and off elsewhere, as in upstream.
+`sandbox` is on by default on Linux and off elsewhere, as upstream's is.
 
 On Linux a sandboxed build runs in new user, mount, PID, IPC and UTS
-namespaces, and in a network namespace holding only a loopback interface
-unless its derivation is fixed-output. Its root holds the closure of its
-inputs, the paths `sandbox-paths` binds and its build directory at
-`sandbox-build-dir`, and the builder writes its outputs at their store
-paths inside it. It runs as uid 1000 and gid 100 in its user namespace,
-which map to the invoking user or to a build user, with `HOME` at
-`/homeless-shelter`, which does not exist.
+namespaces, with a root holding only the closure of its inputs, the
+paths `sandbox-paths` binds and its build directory. It gets a network
+namespace with nothing but loopback unless the derivation is
+fixed-output, since a fixed-output build is checked by its hash and a
+download needs the network. On macOS a profile of macOS's sandbox holds
+the build to reading its inputs and `sandbox-paths`, writing its outputs
+and build directory, and reaching the network only when it is
+fixed-output or asks for local networking.
 
-On macOS a sandboxed build runs under a profile of macOS's sandbox. It
-sees its build directory and its outputs where they are on disk, with
-`HOME` at `/homeless-shelter`. It may read and run its inputs and the
-paths `sandbox-paths` names, write only its outputs and its build
-directory, and reach the network only when its derivation is
-fixed-output. There `sandbox-paths` defaults to upstream's system
-frameworks, libraries and shells. The builder runs as the invoking user,
-or as a build user, so the profile grants nothing that would reach that
-user's own files, sockets, terminals or shared memory, and when the build
-ends the helper stops and kills every process of the builder's user that
-carries the build's mark, a name only that build's profile allows,
-including one that left the builder's process group, and reports the
-build as it ended only once a listing of that user's processes finds
-none of them left. The builder writes its output to a pipe the helper
-copies into the build log. A build run as the invoking user can still
-read the command lines of the user's other processes, and any build can
-create System V IPC objects that outlive it, which upstream removes for a
-build user.
+Either sandbox has to be set up inside the process that becomes the
+builder, between its creation and the exec of the builder. nova-nix
+cannot run code there: GHC's process library offers no hook between fork
+and exec, and a child forked from GHC's threaded runtime may make only
+async-signal-safe calls before it execs. So a small C program,
+`nova-nix-sandbox`, does it. nova-nix starts it with an empty
+environment, so the dynamic loader reads nothing the derivation set, and
+sends it the build's plan on its standard input. The helper reports a
+step that fails as one record on its standard output, and keeps its
+standard input open as a lifeline: when nova-nix closes it, by ending or
+by dying, the builder is killed.
 
-The work is split three ways:
+A Linux system that cannot make the namespaces builds unsandboxed after
+a warning, or refuses with `sandbox-fallback` off; on macOS a sandbox
+that cannot be made fails the build, as upstream's does. A sandboxed
+build as root with no build users is refused outright, since the
+builder would run as root. The Linux sandbox has no seccomp filter and
+sets no personality for the derivation's system.
 
-- [`src/Nix/Builder/Sandbox.hs`] decides, in pure functions, whether a
-  build is sandboxed and what its plan is, and on macOS renders its
-  profile.
-- [`src/Nix/Builder/Sandbox/Spawn.hs`] probes whether the system can make
-  the sandbox, makes the Linux root's skeleton beside the build
-  directory, looks at the paths a macOS profile names, and runs the
-  helper.
-- The helper, `nova-nix-sandbox` ([`sandbox/`]), is a C program started
-  with an empty environment. It reads the plan on its standard input and
-  executes the builder: on Linux it first makes the namespaces, the
-  mounts and the root, and on macOS it applies the profile. That work
-  falls just before the builder's exec, where a child of GHC's threaded
-  runtime may make only async-signal-safe calls and the process library
-  offers no hook. A step that fails is reported as one record on the
-  helper's standard output. Its standard input stays open after the plan
-  as a lifeline: when nova-nix closes it, the builder is killed.
-
-nova-nix finds the helper beside its executable, or in Cabal's install
-directory. The Linux release archive also carries a shell,
-`libexec/nova-nix/sh`, which `sandbox-paths` binds as `/bin/sh` by
-default. A Linux system that cannot make the namespaces builds
-unsandboxed after a warning, or fails the build with `sandbox-fallback`
-off; on macOS a sandbox that cannot be made fails the build, as
-upstream's does. A sandboxed program as root with `build-users-group`
-empty is refused, whatever `sandbox-fallback` says; a builtin runs as the
-user nova-nix runs as and is not.
+On Windows a build runs in a job object with no sandbox, as
+[Windows](windows.md#how-a-build-runs) describes, and
+[the Windows sandbox](windows-sandbox.md) is the design for one.
 
 ## Build users
 
 nova-nix running as root on Linux or macOS builds as the members of
-`build-users-group`, `nixbld` by default, as upstream does
-([`src/Nix/Builder/BuildUser.hs`]); anyone else builds as themselves.
+`build-users-group`, `nixbld` by default, as upstream does, so that a
+builder can change neither the store nor another build. Each build takes
+a free member from the pool of locks in upstream's state directory, which
+upstream's daemon locks too, so the two never run two builds as one user.
+Every process of the member is killed before the build and again after
+it, so nothing a builder leaves behind outlives its build or reaches the
+next one. An output must belong to the member before it is made root's
+and read-only. Anyone else builds as themselves.
 
-- **The pool.** Each build takes the first member whose lock is free in
-  `/nix/var/nix/userpool` (or `$NIX_STATE_DIR/userpool`), the pool
-  upstream's daemon locks too, and waits while every member is taken. A
-  group that is missing or empty, a member that names no user, and a
-  member that is the user nova-nix runs as fail the build in upstream's
-  words.
-- **The build.** Every process of the member is killed before the build
-  and once its builder ends. The store directory is root's and the
-  group's with mode 1775, the directory the builder works in and the
-  files nova-nix writes there are the member's, and the directory holding
-  builds must not be below one every user may write. In the Linux sandbox
-  the namespace's uid 1000 and gid 100 map to the member and the group;
-  on macOS and outside the sandbox the builder takes the member's uid,
-  the group and, on Linux, the member's supplementary groups, set between
-  the fork and the exec.
-- **The outputs.** An output whose root is not the member's, or that
-  holds a node another user owns, fails the build. A passing output is
-  made root's and read-only.
+## Garbage collection
 
-Parts of upstream's Linux sandbox are not built yet, among them its
-seccomp filter and the personality it sets for the derivation's system.
-Windows builds run in a job object and nothing more
-([Windows](windows.md#how-a-build-runs)); the sandbox they are to run in
-is [The Windows sandbox](windows-sandbox.md).
+A root keeps a store path and everything it refers to. `build` links its
+output from `./result` and records the link under the store's
+`.nova-nix/gcroots/auto` as a regular file named by the SHA-256 of the
+link's path. A regular file can be written on every platform the store
+runs on, where a symbolic link on Windows needs Developer Mode or
+elevation. A record whose link is gone is removed by the next
+collection. For a store at `/nix/store`, the roots upstream's clients
+keep under `/nix/var/nix` count too.
 
-## Garbage collection and roots
+The collector walks the references in the database from the roots,
+removes the rows of every other path in one transaction, and then
+removes their trees and anything else in the store directory that no
+row names.
 
-A root keeps a store path and everything it refers to. Roots live in
-`.nova-nix/gcroots/` ([`src/Nix/Store/GC.hs`]):
-
-- **Out-links.** `build` links its output from `./result`, or the path
-  `--out-link` gives, and a profile links each of its generations the same
-  way. The bytes of the link's absolute path are recorded in a file in
-  `gcroots/auto/` named by their SHA-256. A record whose link is gone is
-  removed by the next walk, and one whose link no longer points into the
-  store roots nothing.
-- **Permanent roots** are the operator's: anywhere else under `gcroots/`,
-  a symlink into the store roots the path it points into, and a regular
-  file named `<hash>-<name>` roots that path. Nothing in nova-nix makes
-  one.
-- **Upstream's roots.** For a store at `/nix/store`, or `<root>/nix/store`,
-  the roots under upstream's `gcroots/` and `profiles/` in
-  `/nix/var/nix` (or `<root>/nix/var/nix`) count too, read the same way:
-  upstream's clients keep their roots and profiles there.
-
-The collector walks the references in the database from the roots. It
-removes the rows of every other valid path in one transaction, then every
-entry of the store directory that is neither live nor `.nova-nix`: dead
-paths, trees left with no row, and dead paths' lock files. `store delete`
-checks the paths it is given against the same walk and refuses a live
-one.
-
-Every open store handle holds `gc.lock` shared ([`src/Nix/Store/Handle.hs`]),
-and the collector takes it exclusively, so a collection runs only while
+Every open store handle holds a store-wide lock shared, and the
+collector takes it exclusively. A collection therefore runs only while
 no other process has the store open, and a process that opens the store
-during one waits for it. A path's own lock covers it while it is being
-produced, from before anything is deleted or written until its row is
-committed; the store-wide lock covers the rest, such as the time between
-an input's registration and the build that uses it.
+during one waits. That is coarser than upstream's collector, which
+keeps a socket through which running writers register roots with it,
+but no writer runs during a collection here, so none needs one. The
+collector keeps no roots for files a running program has open, does not
+keep a live output's `.drv`, and runs only when asked.
 
-Upstream's runtime roots, which keep what running programs have open, are
-not built yet. Nor is its `keep-derivations`, which keeps a live output's
-`.drv`, so a `.drv` stays only while something refers to it. Nothing
-collects on its own yet.
+## The daemon
 
-## Profiles, develop and the daemon
+A user who cannot write the store reaches it through `nova-nix daemon`,
+which owns the store and adds, builds and substitutes for its clients.
+It speaks upstream's worker protocol, over a Unix socket at upstream's
+path on Linux and macOS and over a named pipe on Windows, and a nova-nix
+command can go through upstream's daemon as well as its own. On the wire
+every path is named under `/nix/store`, wherever the store's files are.
 
-Profiles and `develop` are built on the store and builder above, and the
-daemon serves the store to users who cannot write it.
+A command does not hold an open store. It runs over a record of what it
+asks of a store, so the same command runs against a store in a
+directory, a store reached through a daemon, or a fake in tests. Which
+one a command gets follows upstream's `store` setting: `--store`, else
+the `store` setting, else `NIX_REMOTE`, else `auto`, which opens the
+store directly when the process can write its state directory, and
+otherwise goes through the daemon when something is at the daemon's
+address. Collection and deletion need the store opened directly.
 
-- **Profiles.** `profile add`, `profile remove` and `profile list` keep a
-  profile of generations, and `profile rollback` switches it back to an
-  earlier one, as upstream's `nix profile` does
-  ([`src/Nix/Profile/Generation.hs`], [`src/Nix/Profile/Manifest.hs`]). A
-  generation is no derivation. The active packages' files are linked into
-  one tree by priority ([`src/Nix/Profile/Tree.hs`]), a `manifest.json` is
-  written beside them, and the whole is added as a content-addressed path
-  named `profile` whose references are the packages' paths. Its link,
-  `PROFILE-N-link` beside the profile, is made and rooted as `build`'s
-  out-link is, and the profile is a link to its current generation. A
-  change makes the new generation's path, then takes the profile's lock,
-  and starts again if the profile's link moved meanwhile.
-  `builtin:buildenv` ([`src/Nix/Builder/Buildenv.hs`]) builds the same
-  tree as the output of the derivation `nix-env` evaluates; nova-nix has
-  no `nix-env` command.
-  Where a user's profiles live is in the [command-line reference][cli].
-- **`develop` and `print-dev-env`**, on Linux and macOS. Each builds a
-  copy of the target's derivation ([`src/Nix/Develop/Capture.hs`]) whose
-  builder runs upstream's `get-env.sh` ([`data/develop/`](../../data/develop)),
-  which sources the stdenv's setup and writes bash's variables and
-  functions as JSON. [`src/Nix/Develop/Environment.hs`] reads that
-  document and renders the script that sets them again; `develop` starts
-  `bash` with it, and `print-dev-env` prints it. Windows refuses both, and
-  `nix-shell` has no command yet.
-- **The daemon.** The daemon owns the store and builds for clients in
-  upstream's worker protocol, whose framing and values
-  [`src/Nix/Daemon/`] reads and writes; `nova-nix daemon` serves it over a
-  Unix socket on Linux and macOS and a named pipe on Windows, adding,
-  building and substituting paths for its clients, and names every path
-  under `/nix/store` wherever the store's files are. `eval`, `build` and
-  the profile commands run over [`StoreOps`][ops], a record of what they
-  ask of a store. [`src/Nix/Daemon/ClientStore.hs`] gives the same record
-  through a daemon, which builds, checks and roots out-links too, and
-  what `push` reads and `trust` asks of a store.
-  [`src/Nix/Daemon/StoreChoice.hs`] chooses which a command uses, as
-  upstream's `store` setting does: `--store`, else nix.conf's `store`,
-  else `NIX_REMOTE`, else `auto`, which opens the store directly where the
-  process can read and write its state directory and otherwise goes
-  through the daemon when something is at its address. The connection is
-  made when the store is first used. `store gc` and `store delete` open
-  the store directly, and a store reached through a daemon is refused for
-  them.
+The daemon's encoding is tested against upstream's own worker-protocol
+test data, the bytes upstream's serializer tests read and write.
 
-[cli]: https://novavero.ai/docs/nova-nix/cli
-[nova-cache]: https://github.com/Novavero-AI/nova-cache
-[builder]: ../../src/Nix/Builder.hs
-[derivation]: ../../src/Nix/Derivation.hs
-[handle]: ../../src/Nix/Store/Handle.hs
-[ops]: ../../src/Nix/Store/Ops.hs
-[realise]: ../../src/Nix/Realise.hs
-[store]: ../../src/Nix/Store.hs
-[`sandbox/`]: ../../sandbox
-[`src/Nix/Builder.hs`]: ../../src/Nix/Builder.hs
-[`src/Nix/Builder/BuildDir.hs`]: ../../src/Nix/Builder/BuildDir.hs
-[`src/Nix/Builder/Buildenv.hs`]: ../../src/Nix/Builder/Buildenv.hs
-[`src/Nix/Builder/BuildUser.hs`]: ../../src/Nix/Builder/BuildUser.hs
-[`src/Nix/Builder/Log.hs`]: ../../src/Nix/Builder/Log.hs
-[`src/Nix/Builder/Sandbox.hs`]: ../../src/Nix/Builder/Sandbox.hs
-[`src/Nix/Builder/Sandbox/Spawn.hs`]: ../../src/Nix/Builder/Sandbox/Spawn.hs
-[`src/Nix/Daemon/`]: ../../src/Nix/Daemon
-[`src/Nix/Daemon/ClientStore.hs`]: ../../src/Nix/Daemon/ClientStore.hs
-[`src/Nix/Daemon/StoreChoice.hs`]: ../../src/Nix/Daemon/StoreChoice.hs
-[`src/Nix/DependencyGraph.hs`]: ../../src/Nix/DependencyGraph.hs
-[`src/Nix/Develop/Capture.hs`]: ../../src/Nix/Develop/Capture.hs
-[`src/Nix/Develop/Environment.hs`]: ../../src/Nix/Develop/Environment.hs
-[`src/Nix/Hash.hs`]: ../../src/Nix/Hash.hs
-[`src/Nix/Profile/Generation.hs`]: ../../src/Nix/Profile/Generation.hs
-[`src/Nix/Profile/Manifest.hs`]: ../../src/Nix/Profile/Manifest.hs
-[`src/Nix/Profile/Tree.hs`]: ../../src/Nix/Profile/Tree.hs
-[`src/Nix/Realise.hs`]: ../../src/Nix/Realise.hs
-[`src/Nix/Store/DB.hs`]: ../../src/Nix/Store/DB.hs
-[`src/Nix/Store/GC.hs`]: ../../src/Nix/Store/GC.hs
-[`src/Nix/Store/Handle.hs`]: ../../src/Nix/Store/Handle.hs
-[`src/Nix/Store/Inputs.hs`]: ../../src/Nix/Store/Inputs.hs
-[`src/Nix/Store/Lock.hs`]: ../../src/Nix/Store/Lock.hs
-[`src/Nix/Store/Metadata.hs`]: ../../src/Nix/Store/Metadata.hs
-[`src/Nix/Store/Upstream.hs`]: ../../src/Nix/Store/Upstream.hs
-[`src/Nix/Substituter.hs`]: ../../src/Nix/Substituter.hs
-[`src/Nix/Trust.hs`]: ../../src/Nix/Trust.hs
+## Profiles and develop
+
+A profile is a link to its current generation, and each generation a
+link to a store path holding the packages' files linked into one tree
+and a `manifest.json`, in upstream's layout. A generation is not a
+derivation: its tree is added to the store as a content-addressed path
+whose references are its packages. A change makes the new generation's
+path first, then takes the profile's lock, and starts again if the
+profile moved meanwhile, so two changes at once cannot both build on
+one manifest and lose what the earlier one added.
+
+`develop` and `print-dev-env` capture a derivation's build environment
+as upstream does: they build a copy of the derivation whose builder runs
+upstream's `get-env.sh`, which sources the standard environment's setup
+and writes bash's variables and functions as JSON. `develop` then starts
+bash with that environment, and `print-dev-env` prints it.
+They need a derivation whose builder is bash, so they run on Linux and
+macOS ([Windows](windows.md#shells-and-bash) says why not there).
+
+## Checked against upstream
+
+Besides the derivation paths the [evaluator](evaluator.md) is checked
+on, CI's [Parity workflow](../../.github/workflows/parity.yml) holds
+these parts to upstream on Linux. `instantiate` must print the lines
+`nix-instantiate` prints, and `derivation show` the JSON upstream's
+prints. Upstream Nix must download from a cache that `push` writes under
+the key that signed it, and refuse it under another. A profile must go
+through the generations upstream's does, step for step, and
+`builtin:buildenv` must make the tree upstream's makes.
+[nova-nix and upstream Nix](../concepts/upstream-differences.md#how-it-is-checked)
+says how the parity jobs are pinned.
+
+## Where to read more
+
+- [Windows](windows.md): how the store and builds work there.
+- [The store](../reference/store.md): choosing a store directory and
+  setting one up on each platform.
+- [The command-line reference](https://novavero.ai/docs/nova-nix/cli):
+  every command, flag and setting, the store's among them.
+- [The API reference](https://novavero.ai/docs/nova-nix/reference/): the
+  store, builder, substituter and daemon modules.

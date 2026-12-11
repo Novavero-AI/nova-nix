@@ -1,30 +1,49 @@
 # Windows
 
-On Windows nova-nix is a native x64 program with no POSIX layer under it,
-and on Windows on Arm the same executable runs under x64 emulation. The
+On Windows nova-nix is a native x64 program with no POSIX layer under
+it, and Windows on Arm runs the same executable under x64 emulation. The
 evaluator, the store and the builder are the code they are on Linux and
-macOS. This page says where Windows changes how they work. The README's
-[Set up](../../README.md#set-up) section says what a user needs to do.
-[nova-pkgs] is the Windows package set, built from source with nova-nix,
-and [its bootstrap guide][bootstrap] says how it builds its toolchain from
-a seed.
+macOS. What Windows decides is where they meet the machine: where the
+store lives and who may change it, how a path is spelled, what NTFS
+cannot hold that a NAR records, how a builder starts, and how a client
+reaches the daemon.
+
+Two properties hold through every choice below. A derivation evaluated
+on Windows has the store paths it has everywhere else, and a path
+unpacked on Windows serializes back to the exact NAR it came from, so
+its hash still checks.
+
+The Windows packages come from
+[nova-pkgs](https://github.com/Novavero-AI/nova-pkgs#readme), a package
+set built with nova-nix whose toolchain is built from a seed.
+[Get started on Windows](../get-started/windows.md) installs nova-nix,
+and [the store reference](../reference/store.md#windows) says what a
+Windows store needs.
 
 ## The store's location and access
 
-The store is `C:\nix\store` ([`platformStoreDir`][path]), with its state in
-`C:\nix\store\.nova-nix` as on every platform
-([The store and builds](store-and-builds.md#layout)). Store paths are
-hashed with `/nix/store` and expressions see `/nix/store/...`, so a
-derivation evaluated on Windows has the paths it has elsewhere; the
-`C:\nix\store` spelling appears only where a path meets the machine: a
-file opened, a builder spawned, a database row, a path printed.
+The store is `C:\nix\store`, with its database in its `.nova-nix`
+folder as on every platform. Store paths are hashed as `/nix/store/...`
+and expressions see that spelling
+([Store paths](store-and-builds.md#store-paths)), so `C:\nix\store`
+appears only where a path meets the machine: a file opened, a builder
+started, a database row, a path printed.
 
-A directory created with no security descriptor takes the access list its
-parent passes down, and a drive root passes down modify for every
-signed-in user. So nova-nix creates each directory of a store with a
-protected access list, which inherits nothing, in the same
-`CreateDirectoryW` call that makes it ([`src/Nix/Store/Access.hs`],
-[`cbits/nn_winfs.c`]):
+Builds are the reason the directory is fixed. A builder sees
+its store paths under the store's real directory and writes them into
+what it makes, so the compilers cache.novavero.ai serves name
+`C:/nix/store`. A store at another directory computes the same paths,
+but has to build the toolchain itself rather than download it, as
+[nova-pkgs' bootstrap guide](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md)
+explains.
+
+A directory created with no security descriptor takes the access list
+its parent passes down, and a drive root passes down modify for every
+signed-in user. A store made that way would let any user replace store
+paths or the database. So nova-nix creates each directory of a store
+with a protected access list, one that inherits nothing, in the same
+`CreateDirectoryW` call that makes it, and the directory never exists
+with the list its parent would pass down:
 
 | Directory | Full control | Read and execute |
 | --- | --- | --- |
@@ -32,11 +51,14 @@ protected access list, which inherits nothing, in the same
 | A parent made on the way, such as `C:\nix` | the user, SYSTEM, Administrators | nobody else |
 | A build directory | the user | nobody else |
 
-The user is the one nova-nix runs as, and every grant is inherited by
-what is made below. [install-nova-nix] gives `C:\nix` the same list as
-the store's, and accepts a `C:\nix` nova-nix made. A directory that
-already exists keeps the list it has, and is refused when any account
-but the user, SYSTEM and Administrators can change it.
+The user is the one nova-nix runs as, and what is made below each
+directory inherits its grants.
+[install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme)
+gives `C:\nix` the store's list. A directory that already exists keeps
+the list it has, and is used only when no account but the user, SYSTEM
+and Administrators can change it: where the installer never ran, another
+user can make `C:\nix` first, and as its owner move the store aside and
+put a store and database of their own in its place.
 
 A lock file is created with a protected access list of its own, full
 control for the user, SYSTEM and Administrators and nothing for anyone
@@ -45,184 +67,199 @@ lock file already there that one of those accounts owns is given the
 same list when it is locked.
 
 When a path is added, each file and directory in it gets the read-only
-attribute and one modification time ([`src/Nix/Store/Metadata.hs`]). On a
-directory the attribute does not stop entries being added or removed;
-only an access list can. Registration gives each node one that no build
-account may change, and where the machine has a local `nixbld` group the
-store directory's list is laid out for build accounts in place of the
-table's
-([The Windows sandbox](windows-sandbox.md#the-stores-access-lists)).
-
-## Links and Developer Mode
-
-nova-nix makes native symbolic links: the symlinks a NAR holds, when it
-is unpacked into a store path, the out-link `build` makes, and a
-profile's links. Windows lets a process make one only in Developer Mode
-or elevated. Without either, a path that holds a symlink fails to build
-or download, with an error naming the link, rather than being stored in
-a form whose NAR hash would differ ([`src/Nix/Store/Symlink.hs`]).
-
-A Windows link is a file link or a directory link. A NAR's link is made
-as what its target is, so a NAR's links are made after the rest of its
-tree, each once its target exists. A profile's links all lead to
-directories, and a rename cannot replace a directory link, so switching a
-profile removes its link and makes it again
-([`src/Nix/Profile/Generation.hs`]).
-
-Where nova-nix needs no link it makes none. A record under
-`gcroots/auto` is a regular file holding the out-link's path, a permanent
-root can be a regular file named for its path, and `builtin:unpack` copies
-an archive's symlink and hard-link entries ([`src/Nix/Builder/Unpack.hs`]).
+attribute and one modification time. On a directory the attribute does
+not stop entries being added or removed; only an access list does. So
+registration also gives each node an owner and a protected list that no
+build account may change. An access list is no part of a NAR, so the
+path's hash is unchanged. On a machine with build accounts the store's
+lists are laid out for them, as
+[the Windows sandbox](windows-sandbox.md#the-stores-access-lists)
+describes.
 
 ## Path spellings
 
-A path value is `/`-separated text, led by a drive such as `C:` where it
-names one. A path rooted with no drive, such as
-`/src/default.nix`, names that path on the store's drive, `C:` for the
-default store, so it reads the same file from any current drive
-([`qualifyPathText`][path]), and text under `/nix/store` resolves into the
-store directory. The evaluation policy checks the same spelling the read
-opens.
+A path value is `/`-separated text, led by a drive such as `C:` when it
+names one. A rooted path with no drive, such as `/src/default.nix`,
+names that path on the store's drive, so it reads the same file whatever
+drive is current, and text under `/nix/store` resolves into the store
+directory. The evaluation policy checks the spelling the read then
+opens, so the path checked is the path read.
 
 A builder gets its derivation's strings with `/nix/store/` rewritten to
-the store directory followed by `/` ([`storeRewrite`][builder]), so it
-sees `C:\nix\store/<hash>-<name>`. A builder has to respell such a path
-with forward slashes, `C:/nix/store/...`, before it hands it to configure,
-make or a compiler, since a backslash starts an escape in a sed script, a
-C string and a word `sh` reads twice, and busybox and every Windows API
-take `/` as well. An output's references are found by the 32-character
-hash alone ([`scanReferences`][store]), whichever spelling the build
-wrote.
+the store's directory, so it sees `C:\nix\store/<hash>-<name>`. Whatever
+spelling a build then writes into its outputs, references are found by
+the 32-character hash alone.
 
-The store's own Win32 calls use the `\\?\` form, so a path longer than
-`MAX_PATH` opens there as it does through GHC's I/O
-([`src/Nix/Store/Win32Path.hs`]). An environment variable or argument,
-UTF-16 on Windows, is read as the UTF-8 bytes a Nix string holds, and one
-with an unpaired surrogate, which has no UTF-8 form, is refused
-([`src/Nix/Environment.hs`]). A `.nix` file that begins with a UTF-16 or
-UTF-8 byte-order mark, as Windows PowerShell's `>` writes one, is read in
-that encoding.
+Text crosses into Windows in UTF-16, and a Nix string is bytes. An
+environment variable or a command-line argument becomes the UTF-8 bytes
+of its UTF-16, and one holding an unpaired surrogate, which has no UTF-8
+form, is refused rather than approximated. A `.nix` file that begins
+with a UTF-16 or UTF-8 byte-order mark is read in that encoding. The
+store's own Win32 calls take paths in the `\\?\` form, so a path longer
+than `MAX_PATH` opens there as it does through GHC's file functions.
 
-## Case sensitivity
+## What NTFS does not hold
+
+A NAR records three things that a Windows file system does not hold as a
+Linux one does: symbolic links, an executable bit, and sibling names that
+differ only by case. For each, nova-nix keeps the NAR's meaning on disk
+rather than an approximation of it.
+
+### Symbolic links
+
+nova-nix makes native symbolic links: those a NAR holds, the `result`
+link a build makes, and a profile's links. Windows lets a process make
+one only in Developer Mode or elevated. Without either, building or
+downloading a path that holds a link fails with an error naming the
+link. Storing a copy of the target in its place would store content that
+does not match the path's own address.
+
+A Windows link is either a file link or a directory link, and a NAR's
+link is made as whichever its target is. So a NAR's links are made after
+the rest of its tree, each after the links its target resolves through,
+and each link's kind is read off the real target. A profile's links all
+lead to directories, and a rename cannot replace a directory link, so a
+profile switch removes the old link and makes the new one, putting the
+old one back if that fails. The switch is not atomic as a rename over a
+POSIX link is: the profile is absent while it runs.
+
+Where nova-nix needs no link it makes none, so less depends on Developer
+Mode. A garbage-collector root for an out-link is a regular file holding
+the link's path, and `builtin:unpack` copies the target of an archive's
+symbolic and hard links, on every platform, so its output does not
+depend on whether the machine can make links.
+
+### The executable bit
+
+A NAR records whether each file is executable. Windows has no such bit,
+and what GHC's directory library reports comes from the file's
+extension, so a NAR read back through it would lose the bit and fail its
+hash. nova-nix keeps the bit as an NTFS alternate data stream named
+`nova.exec`, whose presence is the bit. It is set before a path is made
+read-only and carried across copies. A file that nova-nix did not write
+has no stream, so when evaluation copies a source tree from outside the
+store, every file in it reads as not executable.
+
+### Names that differ only by case
 
 Windows compares names without regard to case, and a NAR can hold two
 siblings whose names differ only by case. When one does, the directory
-being unpacked is given NTFS's per-directory case-sensitivity flag while
-it is still empty, the mechanism WSL uses, and both names are kept as
-spelled ([`src/Nix/Store/CaseSensitive.hs`], [`src/Nix/Store.hs`]). Where
-the flag is refused (a volume that is not NTFS, or a policy), the later
-sibling takes upstream's case-hack suffix, `~nix~case~hack~<N>`, which
-serialising strips again. Either way the path serialises back to the NAR
-it was unpacked from. A source outside the store is read with the
-case-hack on, as on macOS.
-
-## The executable bit
-
-A NAR records whether each file is executable, and Windows has no such
-bit: what `System.Directory` reports comes from the file's extension.
-nova-nix keeps the bit as an NTFS alternate data stream, `nova.exec`,
-whose presence is the bit, set before a path is made read-only and
-carried across copies ([`src/Nix/Store/ExecBit.hs`]). A file `tar.exe`
-unpacks or `git` checks out has no stream, so an executable among them
-hashes as a plain file when evaluation copies it to the store.
+being unpacked gets NTFS's per-directory case-sensitivity flag while it
+is still empty, the mechanism WSL uses, and both names are kept as
+spelled. Where the flag is refused, as on a volume that is not NTFS, the
+later sibling takes upstream's case-hack suffix, `~nix~case~hack~<N>`,
+which serializing strips again. Either way the path serializes back to
+the NAR it came from.
 
 ## How a build runs
 
-A build takes the same steps as anywhere
-([Building a derivation](store-and-builds.md#building-a-derivation)), in
-`C:\nix\store\.nova-nix\builds\<hash>`, which only the user can open. The
-builder is spawned through the process library, which calls
-`CreateProcess`:
+A build takes the same steps as on any platform
+([Building a derivation](store-and-builds.md#building-a-derivation)),
+in a build directory only the user can open. The builder is started
+through GHC's process library, which calls `CreateProcess`, and its
+whole process tree runs in a Win32 job object:
 
-- The builder's whole process tree runs in a Win32 job object that kills
-  it when closed, so an interrupt ends the builder's descendants too, and
-  the build waits until every process in the tree has exited, not only
-  the builder. The job also ends a process that meets an unhandled
-  exception, as a configure test does that divides by zero to see whether
-  that raises `SIGFPE`, with the exception's code as its exit status.
-  Otherwise Windows Error Reporting starts `WerFault.exe` from inside the
-  process: a program from outside the store, which can wait on a dialog no
-  one answers. A job limit holds where an error mode would not, since each
-  process may replace the error mode it inherits
-  ([`src/Nix/Builder/Job.hs`]).
-- Its environment holds, besides the build's variables, `SystemRoot`,
-  `SystemDrive` and `windir` from nova-nix's own environment, `COMSPEC`
-  made from `SystemRoot`, and `PATHEXT` fixed at `.COM;.EXE;.BAT;.CMD`
-  ([`scrubAmbient`][builder]). Names compare without regard to case, so
-  two spellings of one name never both reach the builder.
-- Unless the derivation sets them, `PATH` is the builder's directory, its
-  sibling `usr\bin`, `C:\Windows\System32` and `C:\Windows`, the first
-  two left out for a builder named relative to the working directory, and
-  `USERPROFILE` is the build directory.
-- A `cmd.exe /c` builder gets its command as one string, unquoted, since
-  `cmd.exe` does not split arguments as other programs do.
-- An `i686-windows` derivation runs directly, through WoW64, and on ARM64
-  Windows, which runs the x64 nova-nix under emulation, an
-  `aarch64-windows` one does too: both are in `extra-platforms`' default.
+- Closing the job kills every process in it, so an interrupt ends the
+  builder's descendants too, and the build waits until every process in
+  the tree has exited, not only the builder.
+- A process in the job that meets an unhandled exception, as a configure
+  test does when it divides by zero to see whether that raises
+  `SIGFPE`, ends at once with the exception's code. Otherwise Windows
+  Error Reporting would start `WerFault.exe` inside it, a program from
+  outside the store that can wait on a dialog no one answers. A job
+  limit holds for every process; an error mode would not, since each
+  process may replace the one it inherits, as busybox-w32 does.
 
-Nothing else contains a build: a builder can read and write whatever the
-user can and reach the network. No rule decides yet which builds may
-reach the network, and the sandbox a build is to run in is
-[below](#the-service-and-the-sandbox).
+The builder's environment holds the build's variables and, from
+nova-nix's own environment, only `SystemRoot`, `SystemDrive` and
+`windir`, with `COMSPEC` made from `SystemRoot` and `PATHEXT` fixed at
+`.COM;.EXE;.BAT;.CMD`. Names compare without regard to case, so two
+spellings of one name never both reach the builder. Unless the
+derivation sets them, `USERPROFILE` is the build directory and `PATH`
+is the builder's directory, its sibling `usr\bin`, then
+`C:\Windows\System32` and `C:\Windows`. A builder named relative to the
+working directory adds none of its own directories, since the working
+directory is the build directory, and a file the build writes there
+would otherwise resolve ahead of every tool.
 
-## The service and the sandbox
+A `cmd.exe /c` builder gets its command as one string, since `cmd.exe`
+does not split its arguments as other programs do. An `i686-windows`
+derivation runs directly, through WoW64, and on ARM64 Windows, which runs
+the x64 nova-nix under emulation, so does an `aarch64-windows` one:
+`extra-platforms` names both by default.
 
-- **The daemon** listens on the named pipe `\\.\pipe\nova-nix-daemon`
-  ([`src/Nix/Daemon/Pipe.hs`]). It creates the pipe's first instance, so
-  it does not start where another process already has the pipe; the
-  pipe refuses clients on other machines, and its DACL gives SYSTEM and
-  Administrators full control and Users the right to read and write
-  data, not to create an instance. A daemon whose token holds
-  Administrators enabled owns the pipe as Administrators and names no
-  entry for its own account, so a process of that account that is not
-  elevated cannot create an instance or rewrite the DACL; any other
-  daemon owns the pipe as its account, which may create the next
-  instance and no more. The daemon names a client by impersonating it as
-  it connects, before reading from it, and matches the user and group
-  SIDs of the client's token against `trusted-users` and `allowed-users`
-  ([`src/Nix/Daemon/Auth.hs`]); a client is refused for
-  `build-users-group` by the groups Windows holds for its account, not
-  by the token it presents. A bare name in those settings is an account
-  of the machine, and `trusted-users` defaults to the machine's
-  administrators, by SID. Where no daemon has the pipe any user can make
-  it, so a client reads the pipe's owner and integrity label before it
-  sends anything and refuses a pipe that its own account, SYSTEM,
-  Administrators or `NT SERVICE\nova-nix` does not own, or that a
-  process below Medium integrity made. A process owns a pipe it makes as
-  its own account, or as Administrators when its token holds that group
-  enabled, as an elevated administrator's does, and as no other account
-  unless it holds the restore privilege, which an elevated
-  administrator's token also holds. So another user who is not
-  elevated cannot make a pipe a client trusts, and any user can check a
-  daemon that is elevated or a service.
-- **The service** is not built: the daemon runs as whoever starts it. It
-  is designed to run as a Windows service under the virtual account
-  `NT SERVICE\nova-nix`, which would keep the store in place of the
-  installing user, so that a user who cannot write the store builds into
-  it through the service.
-- **The sandbox.** Builds are to run as local build accounts, one per
-  build slot, which the service logs on and starts through
-  `nova-nix-sandbox`'s Windows backend.
-  [The Windows sandbox](windows-sandbox.md) says how it works, why, and
-  which of it is built.
+Nothing else contains a build. A builder can read and write whatever the
+user can, and reach the network whether or not the derivation is
+fixed-output. [The Windows sandbox](windows-sandbox.md) is the design
+that closes both, and says which of it is built.
 
-[install-nova-nix]: https://github.com/Novavero-AI/install-nova-nix
-[nova-pkgs]: https://github.com/Novavero-AI/nova-pkgs
-[bootstrap]: https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md
-[builder]: ../../src/Nix/Builder.hs
-[path]: ../../src/Nix/Store/Path.hs
-[store]: ../../src/Nix/Store.hs
-[`cbits/nn_winfs.c`]: ../../cbits/nn_winfs.c
-[`src/Nix/Builder/Job.hs`]: ../../src/Nix/Builder/Job.hs
-[`src/Nix/Builder/Unpack.hs`]: ../../src/Nix/Builder/Unpack.hs
-[`src/Nix/Daemon/Auth.hs`]: ../../src/Nix/Daemon/Auth.hs
-[`src/Nix/Daemon/Pipe.hs`]: ../../src/Nix/Daemon/Pipe.hs
-[`src/Nix/Environment.hs`]: ../../src/Nix/Environment.hs
-[`src/Nix/Profile/Generation.hs`]: ../../src/Nix/Profile/Generation.hs
-[`src/Nix/Store.hs`]: ../../src/Nix/Store.hs
-[`src/Nix/Store/Access.hs`]: ../../src/Nix/Store/Access.hs
-[`src/Nix/Store/CaseSensitive.hs`]: ../../src/Nix/Store/CaseSensitive.hs
-[`src/Nix/Store/ExecBit.hs`]: ../../src/Nix/Store/ExecBit.hs
-[`src/Nix/Store/Metadata.hs`]: ../../src/Nix/Store/Metadata.hs
-[`src/Nix/Store/Symlink.hs`]: ../../src/Nix/Store/Symlink.hs
-[`src/Nix/Store/Win32Path.hs`]: ../../src/Nix/Store/Win32Path.hs
+### Shells and bash
+
+nova-nix starts whatever program a derivation names and brings no shell
+of its own. nova-pkgs' standard environment runs busybox-w32's `sh` as
+its builder. Its setup script respells the store paths it hands on with
+forward slashes, since a backslash starts an escape in a `sed` script, a
+C string and a word `sh` reads twice, while busybox and the Windows API
+take `/` as well. nova-pkgs also builds GNU Bash for Windows, but with no
+`fork` its subshells and command substitutions fail, so the standard
+environment keeps busybox's `sh`, as
+[the bootstrap guide](https://github.com/Novavero-AI/nova-pkgs/blob/main/docs/bootstrap.md#bash)
+explains.
+
+`develop` and `print-dev-env` replay the environment a bash builder sets
+up, captured through upstream's `get-env.sh`, and then start bash with
+it. No Windows standard environment builds with bash, so on Windows
+both commands refuse.
+
+## The daemon and the service
+
+Windows has no Unix socket that names its peer, so the daemon listens on
+a named pipe, `\\.\pipe\nova-nix-daemon`. It names each client by the
+token the client connected with: it impersonates the client as it
+connects, before reading anything from it, and matches the token's user
+and groups against `trusted-users` and `allowed-users`. Windows has no
+root, so `trusted-users` defaults to the machine's Administrators group,
+named by its SID. Whether a client belongs to `build-users-group` is read
+from its account, not from the token it presents, which it can shape.
+
+The daemon creates the pipe's first instance, so it does not start where
+another process already has the pipe. The pipe refuses clients on other
+machines, and its access list lets Users read and write data but not
+create an instance, so while the daemon runs no other user can take a
+client in its place.
+
+Where no daemon has the pipe, any user can create it. So a client reads
+the pipe's owner and integrity label before it sends anything, and
+trusts a pipe owned by its own account, SYSTEM, Administrators or
+`NT SERVICE\nova-nix`, made at Medium integrity or above. A process can
+own what it creates only as its own account or as a group its token
+holds enabled for ownership, as an elevated administrator's holds
+Administrators, unless it holds the restore privilege. So another user
+who is not elevated cannot make a pipe a client trusts.
+
+The daemon runs as whoever starts it. It is designed to run as a Windows
+service under the virtual account `NT SERVICE\nova-nix`, which would keep
+the store in place of the installing user, so that a user who cannot
+write the store builds into it through the service. That service is not
+built.
+
+## How Windows is checked
+
+The parity checks run on Linux, where CI has upstream Nix to compare
+with. The evaluator and the hashing of store paths are the same code on
+Windows, apart from the spellings above. The rest is checked on Windows
+itself: CI builds nova-nix there and runs its test suite, checks
+that a new store and its build directories are closed to other users and
+that a store under a directory another account could change is refused,
+runs the sandbox helper as build accounts under a test service, and with
+each change builds the start of nova-pkgs' bootstrap chain, from its
+seed to `kaem`, on x64 and Arm, and GNU Hello on x64.
+
+## Where to read more
+
+- [The Windows sandbox](windows-sandbox.md): how builds are to run as
+  build accounts, and which of it is built.
+- [The command-line reference](https://novavero.ai/docs/nova-nix/cli):
+  the daemon's settings, and where Windows keeps `nix.conf` and profiles.
+- [The API reference](https://novavero.ai/docs/nova-nix/reference/): the
+  library's modules, the Windows-only ones among them.
