@@ -1,0 +1,161 @@
+# nova-nix and upstream Nix
+
+nova-nix is a separate implementation of Nix for Windows, macOS and Linux,
+written in Haskell. This page calls the C++ program most people run upstream
+Nix. It says what nova-nix is held to, how CI checks it, and where nova-nix
+differs.
+
+## What nova-nix matches
+
+Upstream Nix is the specification for everything you can observe. nova-nix is
+held to it in five places:
+
+- **Expressions.** An expression gives the same value, or fails with the same
+  message, as it does in upstream Nix.
+- **Derivations and store paths.** A derivation has the `.drv` path and the
+  output paths upstream Nix computes. A path's hash covers the hashes of the
+  derivation's inputs, so one matching derivation path vouches for a whole
+  closure. Paths are hashed as `/nix/store/...` wherever the store is, so a
+  derivation has the same paths on every platform.
+- **The binary cache format.** nova-nix reads the narinfo and NAR files a
+  cache serves, and their signatures, so on Linux and macOS it downloads what
+  cache.nixos.org has built. `push` writes a directory cache that upstream Nix
+  downloads from.
+- **The daemon protocol.** `nova-nix daemon` serves clients that speak
+  upstream Nix's worker protocol, and a nova-nix command can go through a
+  daemon of upstream's.
+- **What you see.** `eval` prints a value as `nix-instantiate --eval` does,
+  `derivation show` prints the JSON that `nix derivation show` prints, a
+  profile keeps its generations as `nix profile` does, a failed build exits
+  with status 100, 102 or 104 as upstream's worker gives, and settings come
+  from `nix.conf` and `NIX_CONFIG`. nova-nix uses upstream's wording for the
+  errors and warnings it shares.
+
+Upstream's releases do not always agree. Where they differ, nova-nix follows
+the newest of the releases the parity jobs pin, in behaviour and in messages.
+For example, `"${./link}"` copies a symlink into the store as the link from
+2.34.9, where 2.24.9 copied what the link points to, and nova-nix copies the
+link. The [changelog](../../CHANGELOG.md) says where behaviour differs from
+upstream's.
+
+## How it is checked
+
+CI runs upstream Nix beside nova-nix. The
+[Parity workflow](../../.github/workflows/parity.yml) installs a pinned release
+of upstream Nix on Linux, the one place a real Nix exists to compare with, and
+has both programs evaluate the same pinned nixpkgs tree. It runs three
+pairings of a Nix release and a nixpkgs tree: the oldest held, the current
+stable channel, and the newest of both.
+
+Its main check is [`drvpath-cases.txt`](../../.github/parity/drvpath-cases.txt),
+a list of packages from the pinned trees, a NixOS system, cross-compiled
+packages and macOS packages. Each case fails unless nova-nix's derivation path
+equals upstream's byte for byte. When one fails,
+[`eval-cases.sh`](../../.github/parity/eval-cases.sh) runs smaller expressions
+through both programs and names the one that differs. Other steps compare the
+lines `instantiate` prints, the JSON `derivation show` prints, the derivation
+graph of the nova-pkgs package set, a profile's generations, and a cache that
+`push` writes, which upstream Nix must download from under the key that signed
+it and refuse under another.
+
+The [scoreboard](../../.github/workflows/scoreboard.yml) measures the same
+agreement over all of nixpkgs. It walks each pinned tree with both programs and
+counts the packages nova-nix evaluates and, of those, the ones whose derivation
+path is upstream's. It is a measurement and not a gate: it runs when
+dispatched, or when a change to the scoreboard itself is proposed, and each
+run's summary holds its counts, on
+[the workflow's page](https://github.com/Novavero-AI/nova-nix/actions/workflows/scoreboard.yml).
+
+Not every check runs upstream's program. The test suite reads upstream's own
+worker-protocol test data, and on Linux a CI job downloads GNU Hello's inputs
+from cache.nixos.org, builds Hello again in nova-nix's sandbox and compares the
+result with the cache's own output byte for byte.
+
+## Where nova-nix differs
+
+### Command names
+
+nova-nix is one program that runs one command per invocation. Its commands
+take the place of upstream's:
+
+| nova-nix | Upstream Nix |
+| --- | --- |
+| `eval` | `nix-instantiate --eval` |
+| `instantiate` | `nix-instantiate` |
+| `build` | `nix-build` |
+| `develop`, `print-dev-env` | `nix develop`, `nix print-dev-env` |
+| `derivation show` | `nix derivation show` |
+| `profile` | `nix profile` |
+| `store gc` | `nix-store --gc` |
+| `key generate-secret`, `key convert-secret-to-public` | `nix key generate-secret`, `nix key convert-secret-to-public` |
+| `daemon` | `nix daemon` |
+
+`push` writes the directory layout that `nix copy --to file://` writes, and
+`trust` is described in [Trust and rebuild checks](trust-and-rebuilds.md). The
+[command-line reference](https://novavero.ai/docs/nova-nix/cli) has every
+command and flag.
+
+### The store
+
+Upstream Nix keeps its database in `/nix/var/nix/db`, outside the store.
+nova-nix keeps its own in `.nova-nix/` inside the store directory, with
+upstream's tables, so a store is one self-contained directory. It has no rows
+for the paths upstream Nix registers and would take them for debris. So in a
+store directory that upstream Nix's database also manages, such as `/nix/store`
+where upstream Nix is installed, a command that would add, replace or delete a
+path refuses before it writes anything.
+
+Give nova-nix a store of its own with `--store`, or go through upstream's
+daemon, which owns that store. A store in another directory has the same store
+paths, but a build there writes that directory into its output, so the output's
+bytes differ from upstream's at the same path. A program from cache.nixos.org
+loads its libraries from `/nix/store`, so it runs only from a store there. The
+[store reference](../reference/store.md) has the details.
+
+### Windows
+
+The parity jobs run on Linux, so on Windows nova-nix's own choices are the
+behaviour. They leave evaluation alone, so a derivation has the paths it has
+everywhere else. [Windows](../architecture/windows.md) describes each one.
+
+- The store is `C:\nix\store`. Paths are hashed as `/nix/store/...`, and the
+  `C:\nix\store` spelling appears only where a path meets the machine.
+- Symbolic links are native, and Windows allows them only in Developer Mode or
+  an elevated shell, so nova-nix needs one of the two.
+- The default cache is cache.novavero.ai, which holds the Windows packages
+  nova-pkgs publishes, with its key. cache.nixos.org is not listed.
+- `<nova-pkgs>` names the Windows package set with no flag, because the default
+  lookup path ends with an entry for it.
+- `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
+  the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
+- A builder runs as you, in a Win32 job object, with no sandbox.
+
+The evaluator and the hashing of store paths are the same code on every
+platform, so the Linux checks cover what they compute. CI also builds and tests
+nova-nix on Windows, and runs nova-pkgs' own checks with it: the chain from its
+seed to `kaem` on x64 and ARM64 Windows, and GNU Hello on x64.
+
+### What nova-nix does not implement
+
+- Flakes, `nix-shell` and `nix-env`.
+- `develop` and `print-dev-env` on Windows.
+- A sandbox on Windows, and on macOS unless `sandbox = true`. On Linux a build
+  is sandboxed as upstream's is, without upstream's seccomp filter.
+- The daemon as a Windows service, and a multi-user install that starts it at
+  boot.
+- A URL as a target. A target is a file, a directory or a `<NAME>` the search
+  path finds.
+- Automatic garbage collection, and roots for the files a running program has
+  open.
+
+The [README](../../README.md#status) lists what is not implemented, and the
+[roadmap](https://github.com/orgs/Novavero-AI/projects/1) tracks it.
+
+## Where to go next
+
+- [Trust and rebuild checks](trust-and-rebuilds.md): what a cache, `trust` and
+  `build --check` each tell you.
+- [Architecture](../architecture/README.md): how the parts of nova-nix work
+  together.
+- [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
+  command, flag and setting.
