@@ -1245,6 +1245,26 @@ if upstreamAtLeast 2.33.0; then
 fi
 echo
 
+echo "== the lines builtins.toString gives its failures =="
+# A value no coercion takes gains a line naming the argument, and so does a
+# failure to evaluate an element of a list; a refused element is under its
+# own line as well.  A failure to evaluate the argument itself gains none.
+# Without --show-trace upstream stops printing a failure's lines once their
+# count passes three, a line with a position counting twice, where nova-nix
+# prints them all.  From 2.36.0 upstream gives a set's outPath a line with a
+# position, which pushes the argument's line past that count, so there the
+# outPath row compares the message alone.
+refused "toString of a set no coercion takes, under the argument's line" 'toString { }' "while evaluating the first argument passed to builtins.toString"
+if upstreamAtLeast 2.36.0; then
+  refused "toString of a set whose outPath no coercion takes" 'toString { outPath = { }; }'
+else
+  refused "toString of a set whose outPath no coercion takes, under the argument's line" 'toString { outPath = { }; }' "while evaluating the first argument passed to builtins.toString"
+fi
+refused "toString of an element no coercion takes, under the argument's line" 'toString [ { } ]' "while evaluating the first argument passed to builtins.toString"
+refused "toString of an element no coercion takes, under the element's line" 'toString [ { } ]' "while evaluating one element of the list"
+refused "toString of an element that fails to evaluate, under the argument's line" 'toString [ (throw "e") ]' "while evaluating the first argument passed to builtins.toString"
+echo
+
 echo "== what fromJSON reads =="
 check "every escape JSON defines" 'builtins.toJSON (builtins.fromJSON "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\ud83d\\ude00\"")'
 check "numbers at the Nix integer bounds" 'builtins.fromJSON "[ -0, 1E2, -9223372036854775808, 9223372036854775807, 18446744073709551616, 1.5e-3 ]"'

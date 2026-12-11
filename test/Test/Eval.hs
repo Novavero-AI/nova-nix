@@ -56,6 +56,7 @@ module Test.Eval
     testErrorContext,
     testErrorContextIO,
     testListToAttrsTraceIO,
+    testToStringTraceIO,
     testMissingAttrTraceIO,
     testBlackholeRecoveryIO,
     testPathFilterIO,
@@ -5595,6 +5596,32 @@ testListToAttrsTraceIO = do
       listToAttrsFailure "a name that is not a string" "[ { name = 1; value = 1; } ]" (evalFailed [nameLine] "expected a string but found an integer: 1"),
       listToAttrsFailure "a name that fails to evaluate" "[ { name = throw \"n\"; value = 1; } ]" (evalFailed [nameLine] "n"),
       listToAttrsFailure "a first element of a name without a value" "[ { name = \"a\"; } ]" (evalFailed [pairLine] "attribute 'value' missing")
+    ]
+
+-- | The line of context a failure gathers in @builtins.toString@: its
+-- argument's, on the refusal of a value no coercion takes and on the failure
+-- of a list's element, and the list's own on an element's refusal.  The
+-- failure to evaluate the argument itself carries none.  Only the IO
+-- evaluator keeps them.
+testToStringTraceIO :: IO [Bool]
+testToStringTraceIO = do
+  putStrLn "eval/toString-trace"
+  let toStringFailure label argument expected = runTestM label $ do
+        tmpBase <- getTemporaryDirectory
+        result <- evalNixIOTraced tmpBase ("builtins.toString " <> argument)
+        pure $ case result of
+          Left failure -> assertEqual label expected failure
+          Right val -> Fail ("expected a failure, got " <> T.pack (show val))
+      argumentLine = "while evaluating the first argument passed to builtins.toString"
+      elementLine = "while evaluating one element of the list"
+  sequence
+    [ toStringFailure "a set no coercion takes" "{ }" (evalFailed [argumentLine] "cannot coerce a set to a string: { }"),
+      toStringFailure "a function" "(x: x)" (evalFailed [argumentLine] "cannot coerce a function to a string: \x00ABlambda\x00BB"),
+      toStringFailure "a set whose outPath no coercion takes" "{ outPath = { }; }" (evalFailed [argumentLine] "cannot coerce a set to a string: { }"),
+      toStringFailure "an element no coercion takes, under its own line and the argument's" "[ { } ]" (evalFailed [argumentLine, elementLine] "cannot coerce a set to a string: { }"),
+      toStringFailure "an element of an element, under the line of each list" "[ [ { } ] ]" (evalFailed [argumentLine, elementLine, elementLine] "cannot coerce a set to a string: { }"),
+      toStringFailure "an element that fails to evaluate, under the argument's line" "[ (throw \"e\") ]" (evalFailed [argumentLine] "e"),
+      toStringFailure "an argument that fails to evaluate, under no line" "(throw \"a\")" (evalFailed [] "a")
     ]
 
 -- | A builtin that reads a required attribute through upstream's
