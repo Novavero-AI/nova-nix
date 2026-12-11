@@ -29,7 +29,7 @@ import Test.Harness (TestResult, assertEqual)
 import qualified Data.ByteString.Builder as BB
 import Data.IORef (atomicModifyIORef', newIORef)
 import qualified Data.Text as T
-import DirDacl (Dacl (..), DaclEntry (..), directoryDacl)
+import DirDacl (Dacl (..), DaclEntry (..), entryDacl)
 import GHC.Clock (getMonotonicTimeNSec)
 import Nix.Daemon.Connection (Transport (..))
 import qualified Nix.Daemon.Pipe as Pipe
@@ -102,7 +102,7 @@ connectDaemon address = case Pipe.pipePath address of
 
 -- Reading a pipe's DACL opens it, as a client does.
 listenerOpenToUsers address = do
-  dacl <- directoryDacl (BS8.unpack address)
+  dacl <- entryDacl (BS8.unpack address)
   owner <- Pipe.processPipeOwner
   let allowed mask sid = DaclEntry 0 0 mask (Just sid)
       fullControl = 0x1F01FF

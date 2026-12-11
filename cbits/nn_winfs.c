@@ -119,6 +119,35 @@ unsigned long nn_dir_create_sddl(const wchar_t *path, const wchar_t *sddl) {
   return error;
 }
 
+unsigned long nn_file_create_sddl(const wchar_t *path, const wchar_t *sddl,
+                                  int *created) {
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  SECURITY_ATTRIBUTES attributes;
+  HANDLE file;
+  DWORD error = ERROR_SUCCESS;
+
+  *created = 0;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl, SDDL_REVISION_1, &descriptor, NULL)) {
+    return GetLastError();
+  }
+  attributes.nLength = sizeof attributes;
+  attributes.lpSecurityDescriptor = descriptor;
+  attributes.bInheritHandle = FALSE;
+  /* OPEN_ALWAYS applies the descriptor only to a file it creates, and
+   * sets ERROR_ALREADY_EXISTS when it opens one already there. */
+  file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                     &attributes, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (file == INVALID_HANDLE_VALUE) {
+    error = GetLastError();
+  } else {
+    *created = GetLastError() != ERROR_ALREADY_EXISTS;
+    CloseHandle(file);
+  }
+  LocalFree(descriptor);
+  return error;
+}
+
 unsigned long nn_entry_security(const wchar_t *path, void **descriptor,
                                 unsigned long *length, const char **failed) {
   HANDLE entry;
@@ -331,10 +360,12 @@ unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
     *failed = "GetSecurityDescriptorDacl";
     return GetLastError();
   }
-  /* WRITE_OWNER and WRITE_DAC are the rights the two writes take, and
+  /* WRITE_DAC is the right the DACL's write takes, and WRITE_OWNER the
+   * owner's, asked for only when there is an owner to write: an owner
+   * other than the caller is one only some accounts may write.
    * READ_CONTROL lets the write read what it keeps.  The flags open a
    * directory, and a link itself rather than what it leads to. */
-  entry = CreateFileW(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+  entry = CreateFileW(path, READ_CONTROL | WRITE_DAC | (owner ? WRITE_OWNER : 0),
                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                       NULL, OPEN_EXISTING,
                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -344,7 +375,7 @@ unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
     return GetLastError();
   }
   error = SetSecurityInfo(entry, SE_FILE_OBJECT,
-                          OWNER_SECURITY_INFORMATION |
+                          (owner ? OWNER_SECURITY_INFORMATION : 0) |
                               DACL_SECURITY_INFORMATION |
                               PROTECTED_DACL_SECURITY_INFORMATION,
                           owner, NULL, dacl, NULL);

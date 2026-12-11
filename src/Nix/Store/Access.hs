@@ -1,15 +1,17 @@
 {-# LANGUAGE CPP #-}
 
--- | Who a directory the store creates is open to, how it is created
--- that way, and when a directory already there may hold a store or lead
--- to one.
+-- | Who a directory or a lock file the store creates is open to, how it
+-- is created that way, and when a directory already there may hold a
+-- store or lead to one.
 --
 -- A store's directory and its state directory are readable by every
 -- user and changeable only by the user nova-nix runs as and the
 -- system's administrators ('StoreAccess', 'StateAccess').  A directory created on the
 -- way to a store, @C:\\nix@ when the installer has not made it, is
 -- theirs alone on Windows, and on POSIX as open as a store's directory
--- ('ParentAccess'); a build directory is that user's alone ('OwnerAccess').
+-- ('ParentAccess'); a build directory is that user's alone ('OwnerAccess');
+-- and a lock file is the user's, SYSTEM's and the administrators' alone
+-- ('createTrustedFile').
 --
 -- == POSIX
 --
@@ -30,7 +32,11 @@
 -- CreateDirectoryW call that makes it, so it never exists with the list
 -- its parent would pass down.  Every grant is inherited by the files and
 -- directories made under it (@OICI@), so a store path or a build's tree
--- is covered too.
+-- is covered too.  A lock file is not: it is created with a protected
+-- DACL of its own, in the one CreateFileW call that makes it, which grants
+-- the accounts a store directory grants full control and no one else
+-- anything, since a lock can be taken through a handle opened only to
+-- read.
 --
 -- A store's directories grant full control to the user nova-nix runs
 -- as, SYSTEM and Administrators, and read and execute to Users, naming
@@ -127,6 +133,9 @@ module Nix.Store.Access
     createStateDirectory,
     checkStateDirectory,
 
+    -- * Creating a file
+    createTrustedFile,
+
     -- * Whether this process can keep a store
     StoreWriting (..),
     probeStoreWriting,
@@ -152,6 +161,8 @@ module Nix.Store.Access
     sidText,
     accessSddl,
     validPathSddl,
+    trustedFileSddl,
+    trustedFileEntries,
 
     -- * Well-known accounts
     localSystemSid,
@@ -184,6 +195,7 @@ import System.Random (randomIO)
 
 #if defined(mingw32_HOST_OS)
 
+import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, finally)
 import Control.Monad (unless, void, when)
 import Data.Foldable (traverse_)
@@ -205,7 +217,8 @@ import System.Win32.Types (ErrCode, failUnlessSuccess, failWith, localFree)
 
 import System.Directory (createDirectoryIfMissing)
 import qualified System.Posix.Directory as Posix
-import System.Posix.Files (accessModes, fileAccess, ownerModes)
+import System.Posix.Files (accessModes, fileAccess, ownerModes, ownerReadMode, ownerWriteMode)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (WriteOnly), closeFd, defaultFileFlags, openFd)
 
 #endif
 
@@ -302,17 +315,11 @@ withValidPathAccess :: ((ValidNode -> FilePath -> IO ()) -> IO a) -> IO a
 #if defined(mingw32_HOST_OS)
 withValidPathAccess use = do
   accounts <- storeAccounts
-  withDescriptor (validPathSddl accounts ValidDirectory) $ \directory ->
-    withDescriptor (validPathSddl accounts ValidLeaf) $ \leaf ->
-      use $ \node -> giveValidPathAccess $ case node of
+  withSddlDescriptor (validPathSddl accounts ValidDirectory) $ \directory ->
+    withSddlDescriptor (validPathSddl accounts ValidLeaf) $ \leaf ->
+      use $ \node -> setEntrySecurity $ case node of
         ValidDirectory -> directory
         ValidLeaf -> leaf
-  where
-    withDescriptor sddl inner =
-      withCWString (T.unpack sddl) $ \cSddl ->
-        alloca $ \descriptorOut -> do
-          failUnlessSuccess "ConvertStringSecurityDescriptorToSecurityDescriptorW" (c_nn_descriptor_from_sddl cSddl descriptorOut)
-          bracket (peek descriptorOut) (void . localFree) inner
 #else
 withValidPathAccess use = use (\_ _ -> pure ())
 #endif
@@ -378,6 +385,43 @@ checkStateDirectory stateDir =
 checkStateDirectory _ = pure ()
 #endif
 
+-- ---------------------------------------------------------------------------
+-- Creating a file
+-- ---------------------------------------------------------------------------
+
+-- | Create a file that is not there yet open to the accounts trusted with
+-- a store alone: on POSIX at 0600, narrowed by the umask, as upstream's
+-- @openLockFile@ creates a lock file (pathlocks.cc), leaving a file
+-- already there as it is, and on Windows with the protected DACL
+-- 'trustedFileSddl' describes for the account nova-nix runs as, in the
+-- one call that makes it.  On Windows a file already there that one of
+-- those accounts owns is given that DACL too, and an open another
+-- process's refuses for sharing is tried again.  The file is opened for
+-- writing, sharing reading and writing on Windows, and closed again.
+createTrustedFile :: FilePath -> IO ()
+#if defined(mingw32_HOST_OS)
+createTrustedFile path =
+  modifyIOError (`ioeSetFileName` path) $ do
+    service <- tokenUserSid
+    target <- win32FilePath path
+    created <-
+      withCWString target $ \cTarget ->
+        withCWString (T.unpack (trustedFileSddl service)) $ \cSddl ->
+          alloca $ \createdOut -> do
+            let attempt left = do
+                  code <- c_nn_file_create_sddl cTarget cSddl createdOut
+                  retried code left
+                retried code left
+                  | code == 0 = (/= 0) <$> peek createdOut
+                  | code == errorSharingViolation && left > 1 = threadDelay createSharingDelayMicros >> attempt (left - 1)
+                  | otherwise = failWith "CreateFileW" code
+            attempt createSharingAttempts
+    unless created (narrowTrustedFile service path)
+#else
+createTrustedFile path =
+  openFd path WriteOnly defaultFileFlags {creat = Just (ownerReadMode .|. ownerWriteMode), cloexec = True} >>= closeFd
+#endif
+
 -- | Whether the process can keep the store whose state directory is given
 -- (the module header says what that asks).  A directory that does not
 -- exist, or one that cannot be examined, is not writable.
@@ -428,6 +472,9 @@ foreign import ccall unsafe "nn_winfs.h nn_token_user_sid"
 foreign import ccall unsafe "nn_winfs.h nn_dir_create_sddl"
   c_nn_dir_create_sddl :: CWString -> CWString -> IO ErrCode
 
+foreign import ccall unsafe "nn_winfs.h nn_file_create_sddl"
+  c_nn_file_create_sddl :: CWString -> CWString -> Ptr CInt -> IO ErrCode
+
 foreign import ccall unsafe "nn_winfs.h nn_entry_security"
   c_nn_entry_security :: CWString -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
 
@@ -469,11 +516,47 @@ localGroupSid name =
       text <- T.pack <$> peekCWString sid
       maybe (ioError (userError ("the group " <> name <> " has a SID that is not one: " <> show text))) pure (sidFromText text)
 
--- | Give the node at the path itself, a link not followed, the owner and
--- protected DACL of the security descriptor given.  A failure names the
--- call that failed and the path.
-giveValidPathAccess :: Ptr () -> FilePath -> IO ()
-giveValidPathAccess descriptor path =
+-- | How many times 'createTrustedFile' tries to create a file while
+-- another process holds it open without sharing it, as a scanner reading
+-- a new file briefly does, and the microseconds it waits between tries.
+createSharingAttempts, createSharingDelayMicros :: Int
+createSharingAttempts = 20
+createSharingDelayMicros = 100000
+
+-- | @ERROR_SHARING_VIOLATION@ (winerror.h): another process has the file
+-- open without sharing the access asked for.
+errorSharingViolation :: ErrCode
+errorSharingViolation = 32
+
+-- | Give a file 'createTrustedFile' found already there the DACL it
+-- would have been created with, when one of the accounts trusted with
+-- the store owns it and its DACL is another.  Only the DACL is written,
+-- so the owner stays the account that made the file.  A file another
+-- account owns is left as it is: in a store with build accounts, a
+-- path's lock file a build account created.
+narrowTrustedFile :: Sid -> FilePath -> IO ()
+narrowTrustedFile service path = do
+  security <- (>>= parseSecurityDescriptor) <$> entrySecurity path
+  case security of
+    Just (DirSecurity (Just owner) dacl)
+      | owner `elem` trustedSids service && dacl /= Just (trustedFileEntries service) ->
+          withSddlDescriptor (trustedFileSddl service) (`setEntrySecurity` path)
+    _ -> pure ()
+
+-- | Run an action given the security descriptor the SDDL describes,
+-- released after it.
+withSddlDescriptor :: Text -> (Ptr () -> IO a) -> IO a
+withSddlDescriptor sddl inner =
+  withCWString (T.unpack sddl) $ \cSddl ->
+    alloca $ \descriptorOut -> do
+      failUnlessSuccess "ConvertStringSecurityDescriptorToSecurityDescriptorW" (c_nn_descriptor_from_sddl cSddl descriptorOut)
+      bracket (peek descriptorOut) (void . localFree) inner
+
+-- | Give the node at the path itself, a link not followed, the protected
+-- DACL of the security descriptor given, and its owner when it names
+-- one.  A failure names the call that failed and the path.
+setEntrySecurity :: Ptr () -> FilePath -> IO ()
+setEntrySecurity descriptor path =
   modifyIOError (`ioeSetFileName` path) $ do
     target <- win32FilePath path
     withCWString target $ \cTarget -> alloca $ \failedOut -> do
@@ -1029,6 +1112,24 @@ validPathSddl accounts node =
         <> [Grant inheritance readAndExecute builders | builders <- toList (saBuilders accounts)]
         <> [Grant inheritance readControl ownerRightsSid]
 
+-- | The security descriptor, in SDDL, that a file 'createTrustedFile'
+-- makes is created with on Windows, for the account nova-nix runs as: a
+-- protected DACL that grants full control to that account, SYSTEM and
+-- Administrators, as a store directory does ('trustedSids'), and nothing
+-- to anyone else, with no inheritance flags, which Windows would not keep
+-- on a file.
+trustedFileSddl :: Sid -> Text
+trustedFileSddl service = protectedDacl <> foldMap grantSddl (trustedFileGrants service)
+
+-- | Each entry of the DACL 'trustedFileSddl' describes.
+trustedFileGrants :: Sid -> [Grant]
+trustedFileGrants = map (Grant ItselfAlone fileAllAccess) . trustedSids
+
+-- | The entries of the DACL 'trustedFileSddl' describes, as Windows reads
+-- them back ('parseSecurityDescriptor').
+trustedFileEntries :: Sid -> [AclEntry]
+trustedFileEntries = map grantEntry . trustedFileGrants
+
 -- | One allow entry of a DACL nova-nix writes: whether it is passed to
 -- what a directory holds, the rights, and the account it grants them to.
 data Grant = Grant !Inheritance !Word32 !Sid
@@ -1054,9 +1155,12 @@ accessGrants accounts access = case access of
 -- user's place: the service, named once when it is SYSTEM itself,
 -- SYSTEM and Administrators.
 trustedAccounts :: StoreAccounts -> [Sid]
-trustedAccounts accounts = [service | service /= localSystemSid] <> [localSystemSid, administratorsSid]
-  where
-    service = saService accounts
+trustedAccounts = trustedSids . saService
+
+-- | The accounts trusted with a store kept by the account given: it,
+-- named once when it is SYSTEM itself, SYSTEM and Administrators.
+trustedSids :: Sid -> [Sid]
+trustedSids service = [service | service /= localSystemSid] <> [localSystemSid, administratorsSid]
 
 -- | An allow entry (@A@) in SDDL, its flags @OICI@ when it is passed
 -- down, the installer's @ContainerInherit, ObjectInherit@ with no
@@ -1069,6 +1173,16 @@ grantSddl (Grant inheritance rights sid) = "(A;" <> flags <> ";0x" <> T.pack (sh
     flags = case inheritance of
       PassedDown -> "OICI"
       ItselfAlone -> ""
+
+-- | A grant as the DACL entry Windows reads back for it: an allow entry
+-- passed to files and directories (@OBJECT_INHERIT_ACE@ and
+-- @CONTAINER_INHERIT_ACE@) or to nothing.
+grantEntry :: Grant -> AclEntry
+grantEntry (Grant inheritance rights sid) = AllowEntry flags rights sid
+  where
+    flags = case inheritance of
+      PassedDown -> 0x3
+      ItselfAlone -> 0
 
 -- | SDDL's DACL (@D:@), protected (@P@): it takes no entry from the
 -- parent, as the installer's @SetAccessRuleProtection($true, $false)@

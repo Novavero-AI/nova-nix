@@ -53,7 +53,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Word (Word16, Word32, Word8)
 import qualified Database.SQLite.Simple as SQL
-import DirDacl (Dacl (..), DaclEntry (..), directoryDacl, entryOwner, processUserSid)
+import DirDacl (Dacl (..), DaclEntry (..), entryDacl, entryOwner, processUserSid)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withBinaryCache)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, checkDerivation, defaultBuildConfig)
@@ -72,7 +72,7 @@ import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LinkRooting (..), SignatureRequirement (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
-import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), StoreAccounts (..), ValidNode (..), accessSddl, descriptorDistrust, distrustMessage, parseSecurityDescriptor, securityDistrust, sidFromText, stateDirectories, storeDirectories, validPathSddl)
+import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), StoreAccounts (..), ValidNode (..), accessSddl, createDirectoryWith, descriptorDistrust, distrustMessage, parseSecurityDescriptor, securityDistrust, sidFromText, stateDirectories, storeDirectories, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
 import Nix.Store.EntryName (NameRules (..), checkEntryName, checkLinkTarget)
@@ -519,6 +519,17 @@ freshExecBitDir name = do
   createDirectoryIfMissing True dir
   pure dir
 
+-- | The DACL a lock file is given on Windows when nova-nix runs as the
+-- user given: full control for that user, SYSTEM and Administrators, each
+-- once, and nothing for anyone else, its entries sorted ('daclAsSet').
+trustedLockDacl :: Maybe Text -> Dacl
+trustedLockDacl user = Dacl True (sort [DaclEntry 0 0 0x1F01FF sid | sid <- nub [user, Just "S-1-5-18", Just "S-1-5-32-544"]])
+
+-- | A DACL with its entries sorted, to compare as a set: their order
+-- grants nothing.
+daclAsSet :: Dacl -> Dacl
+daclAsSet dacl = dacl {daclEntries = sort (daclEntries dacl)}
+
 testPathLocks :: IO [Bool]
 testPathLocks = do
   putStrLn "store/path-locks"
@@ -544,25 +555,59 @@ testPathLocks = do
           (Nothing, Just _) -> Pass
           (Just _, _) -> Fail "a second handle acquired a held lock"
           (Nothing, Nothing) -> Fail "release did not free the lock",
-      -- A lock file is created readable and writable by its owner alone,
-      -- as upstream's openLockFile creates one, so no other user can open
-      -- it to hold the lock.  Windows has no mode to read.
-      runTestM "a path lock's file and the store's gc.lock are their owner's alone" $ do
+      -- A lock file is created open to its owner alone, as upstream's
+      -- openLockFile creates one 0600, so no other user can open it to
+      -- hold the lock: on Windows, which has no mode to read, with a
+      -- protected DACL that grants the user, SYSTEM and Administrators
+      -- full control and no one else anything, where the store's directory
+      -- would pass down read access for Users.
+      runTestM "a path lock's file and the store's gc.lock are open to the accounts trusted with the store alone" $ do
         tmpBase <- getTemporaryDirectory
         let lockRoot = tmpBase </> "nova-nix-test-lock-mode"
             dir = StoreDir lockRoot
             sp = StorePath (T.replicate 32 "a") "lockee"
             storeRoot = StoreDir (lockRoot </> "store")
+            lockFiles = [storePathToFilePath dir sp <> ".lock", gcLockFilePath storeRoot]
         forceRemoveIfExists lockRoot
         createDirectoryIfMissing True lockRoot
         acquirePathLock testLogger dir sp >>= releasePathLock
         openStore testLogger storeRoot >>= closeStore
-        modes <- mapM (fmap (fmap nsPermissions) . nodeStatus) [storePathToFilePath dir sp <> ".lock", gcLockFilePath storeRoot]
+        modes <- mapM (fmap (fmap nsPermissions) . nodeStatus) lockFiles
+        dacls <- mapM entryDacl lockFiles
+        trusted <- trustedLockDacl <$> processUserSid
         forceRemoveIfExists lockRoot
-        pure $ case modes of
-          [Nothing, Nothing] -> Pass
-          [Just 0o600, Just 0o600] -> Pass
-          _ -> Fail ("lock file modes " <> T.pack (show modes) <> ", wanted 0600"),
+        pure $ case (modes, dacls) of
+          ([Just 0o600, Just 0o600], [Nothing, Nothing]) -> Pass
+          ([Nothing, Nothing], [Just pathDacl, Just gcDacl])
+            | daclAsSet pathDacl == trusted && daclAsSet gcDacl == trusted -> Pass
+          _ -> Fail ("lock file modes " <> T.pack (show modes) <> " and DACLs " <> T.pack (show dacls) <> ", wanted 0600 or the trusted accounts' alone"),
+      -- A lock file already there that a trusted account owns is given the
+      -- trusted accounts' DACL when it is locked, its owner kept; on POSIX
+      -- it keeps its mode, as upstream leaves it.  The file is made in a
+      -- store directory, whose DACL passes it read access for Users.
+      runTestM "a lock file already there is given the trusted accounts' DACL on Windows when it is locked, its owner kept, and keeps its mode on POSIX" $ do
+        tmpBase <- getTemporaryDirectory
+        let lockRoot = tmpBase </> "nova-nix-test-lock-narrow"
+            dir = StoreDir lockRoot
+            sp = StorePath (T.replicate 32 "b") "narrowed"
+            lockPath = storePathToFilePath dir sp <> ".lock"
+        forceRemoveIfExists lockRoot
+        createDirectoryWith StoreAccess lockRoot
+        BS.writeFile lockPath ""
+        modeBefore <- fmap nsPermissions <$> nodeStatus lockPath
+        daclBefore <- entryDacl lockPath
+        ownerBefore <- entryOwner lockPath
+        acquirePathLock testLogger dir sp >>= releasePathLock
+        modeAfter <- fmap nsPermissions <$> nodeStatus lockPath
+        daclAfter <- entryDacl lockPath
+        ownerAfter <- entryOwner lockPath
+        trusted <- trustedLockDacl <$> processUserSid
+        forceRemoveIfExists lockRoot
+        pure $ case (daclBefore, daclAfter) of
+          (Nothing, Nothing) -> assertEqual "mode kept" modeBefore modeAfter
+          (Just before, Just after)
+            | daclAsSet before /= trusted && daclAsSet after == trusted -> assertEqual "owner kept" ownerBefore ownerAfter
+          _ -> Fail ("lock file DACL " <> T.pack (show daclBefore) <> " became " <> T.pack (show daclAfter) <> ", wanted the trusted accounts' alone"),
       -- The already-valid short-circuit: a path registered by the time
       -- its substitute is fetched is adopted as SubstAlreadyValid with no
       -- NAR request and no disk writes, and the lock is released.
@@ -2202,7 +2247,7 @@ testStoreAccessIO = do
       storeEntries user = parentEntries user <> [allow "S-1-5-32-545" readAndExecute]
       -- Entries compare as a set: their order grants nothing.
       carries label expected path = do
-        dacl <- directoryDacl path
+        dacl <- entryDacl path
         pure $ case dacl of
           Nothing -> Fail (label <> ": no DACL was read")
           Just found -> assertEqual label (Dacl True (sort expected)) (Dacl (daclProtected found) (sort (daclEntries found)))
@@ -2389,6 +2434,16 @@ testStoreAccessIO = do
           (sddlFor localSystem StoreAccess),
       runTest "a build directory's DACL is protected, with full control for the user alone, passed down" $
         assertEqual "SDDL" "D:P(A;OICI;0x1f01ff;;;S-1-5-21-1-2-3-1001)" (sddlFor someUser OwnerAccess),
+      runTest "a lock file's DACL is protected, with full control for the user, SYSTEM and Administrators alone, passing nothing down, and names SYSTEM once when nova-nix runs as SYSTEM" $
+        assertEqual "SDDL" (Just "D:P(A;;0x1f01ff;;;S-1-5-21-1-2-3-1001)(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)") (trustedFileSddl <$> sidFromText someUser)
+          `andThen` assertEqual "as SYSTEM" (Just "D:P(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)") (trustedFileSddl <$> sidFromText localSystem),
+      -- What an existing lock file's DACL is compared with: the SDDL's
+      -- entries as Windows reads them back, each passing nothing down.
+      runTest "a lock file's DACL reads back as one allow entry for each trusted account, passing nothing down" $
+        assertEqual
+          "entries"
+          (Just [AllowEntry 0 0x1F01FF sid | Just sid <- map sidFromText [someUser, localSystem, "S-1-5-32-544"]])
+          (trustedFileEntries <$> sidFromText someUser),
       runTest "with a build accounts' group, a store directory's entries apply to it alone, and the group may only create entries in it" $
         withBuilders $ \accounts ->
           assertEqual
@@ -2514,9 +2569,9 @@ testStoreAccessIO = do
         fresh "existing" $ do
           let root = scratch "existing" </> "store"
           createDirectoryIfMissing True root
-          before <- directoryDacl root
+          before <- entryDacl root
           openStore testLogger (StoreDir root) >>= closeStore
-          after <- directoryDacl root
+          after <- entryDacl root
           pure $
             assertEqual "protected before the open" (Just False) (daclProtected <$> before)
               `andThen` assertEqual "the DACL after the open" before after,
