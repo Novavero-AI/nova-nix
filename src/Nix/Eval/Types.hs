@@ -1713,6 +1713,14 @@ class (MonadCData m) => MonadEval m where
   -- given function makes of the digest it has.
   fetchArchiveToStore :: Text -> Text -> Maybe (ByteString, ByteString -> Text) -> m (Either FetchFailure Text)
 
+  -- | The file a URL serves, added to the store under the name as its
+  -- store path, as upstream's @fetchurl@ adds one.  The file's hash is
+  -- held to the pin, when there is one, before anything is written; one
+  -- that differs fails with the message the given function makes of the
+  -- digest it has.  The session's download cache, when it has one,
+  -- answers for a download it holds a result of.
+  fetchFileToStore :: Text -> Text -> Maybe (ByteString, ByteString -> Text) -> m (Either Text Text)
+
   -- | Report a trace/warning message.
   -- IO evaluators tell their session's logger; pure evaluators silently
   -- discard.
@@ -1971,6 +1979,7 @@ instance MonadEval PureEval where
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in pure evaluation"
+  fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   traceMessage _ = pure ()
   lookupDrvHash _ = pure Nothing
   cacheDrvHash _ _ = pure ()

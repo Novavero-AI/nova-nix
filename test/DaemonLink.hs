@@ -143,8 +143,10 @@ listenerOpenToUsers address = assertEqual "mode" (Just 0o666) . fmap nsPermissio
 -- nothing, so the machine's nix.conf and the @store@ setting it may hold
 -- are not read; the system state directory (@NIX_STATE_DIR@), whose root
 -- channels directory would be a default search path entry, is one under
--- that root as well, so the machine's root channels are not found; and the
--- daemon's address (@NIX_DAEMON_SOCKET_PATH@) is one
+-- that root as well, so the machine's root channels are not found; the
+-- download cache (@NIX_CACHE_HOME@) is one under that root too, so a fetch
+-- neither reads the machine's nor leaves entries in it; and the daemon's
+-- address (@NIX_DAEMON_SOCKET_PATH@) is one
 -- under that root, or on Windows a pipe name of the run's own, at which
 -- nothing listens, so a store command given no @--store@ never reaches a
 -- daemon of the machine's.  The directories and the socket are named and
@@ -160,8 +162,9 @@ isolatedStoreEnvironment root = do
     ( [("NIX_DAEMON_SOCKET_PATH", BS8.unpack bytes) | Just bytes <- [address]]
         ++ [("NIX_CONF_DIR", root </> "empty-system-config")]
         ++ [("NIX_STATE_DIR", root </> "empty-system-state")]
+        ++ [("NIX_CACHE_HOME", root </> "empty-download-cache")]
         ++ [("NIX_CONFIG", noCachesConfig)]
-        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR", "NIX_STATE_DIR", "NIX_CONFIG"]) . fst) ambient
+        ++ filter ((`notElem` ["NIX_REMOTE", "NIX_DAEMON_SOCKET_PATH", "NIX_CONF_DIR", "NIX_STATE_DIR", "NIX_CACHE_HOME", "NIX_CONFIG"]) . fst) ambient
     )
 
 -- | An environment whose home is a directory under the root that holds

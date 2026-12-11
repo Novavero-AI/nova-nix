@@ -1,0 +1,312 @@
+-- | Tests of the download cache ("Nix.Fetch.Cache"): when an entry stands
+-- for its download, what a download does with what it holds, the entry's
+-- file, what a key names, and where the cache is kept
+-- ("Nix.Fetch.CacheHome").
+module Test.FetchCache
+  ( testFetchCacheExpiry,
+    testFetchCacheEntries,
+    testFetchCacheStorage,
+    testFetchCacheHome,
+  )
+where
+
+import Control.Exception (bracket, bracket_)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BS8
+import Data.Foldable (traverse_)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.Int (Int64)
+import Data.Maybe (isNothing)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Word (Word32)
+import Nix.Environment (readOnce)
+import Nix.Fetch.Cache (Decision (..), DownloadCache (..), Entry (..), Key (..), decide, decodeEntry, defaultTarballTtl, downloadCacheName, encodeEntry, entryExpired, keyFileName, lookupEntry, recordEntry, withKeyUrl)
+import Nix.Fetch.CacheHome (CacheHome (..), cacheDirectory, lazyDownloadCache)
+import Nix.Hash (bytesToHexText)
+import Nix.Http (etagBytes, etagFromBytes)
+import qualified System.Directory as Dir
+import qualified System.Environment.Blank as Blank
+import System.FilePath ((</>))
+import qualified System.Info as SI
+import qualified System.OsPath as OP
+import Test.Harness (TestResult (..), assertEqual, forceRemoveIfExists, runTest, runTestM, textLogger, withEnvVar)
+import qualified Test.QuickCheck as QC
+
+-- | A QuickCheck property as a test result.
+property :: (QC.Testable prop) => prop -> IO TestResult
+property prop = do
+  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
+  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+
+-- | An entry of any time, validator and digest the format holds.
+genEntry :: QC.Gen Entry
+genEntry = Entry <$> QC.arbitrary <*> (etagFromBytes . BS.pack <$> QC.listOf QC.arbitrary) <*> (BS.pack <$> QC.vectorOf 32 QC.arbitrary)
+
+-- | A time an entry could be stored at, from the epoch to a long way past
+-- now, so sums and differences with a TTL stay in range for the cases
+-- that are about the order and not about the limits.
+genTime :: QC.Gen Int64
+genTime = QC.choose (0, 4000000000)
+
+genTtl :: QC.Gen Word32
+genTtl = QC.frequency [(1, pure 0), (1, pure maxBound), (6, QC.choose (1, 100000))]
+
+genKey :: QC.Gen Key
+genKey = QC.oneof [FileKey <$> genText <*> genText, TarballKey <$> genText]
+
+-- | Text of the characters the parts of a key are told apart by: its
+-- length prefix's digits, the colon after it, and a line break.
+genText :: QC.Gen T.Text
+genText = T.pack <$> QC.listOf (QC.elements "ab:/1 \n")
+
+-- ---------------------------------------------------------------------------
+-- When an entry stands for its download
+-- ---------------------------------------------------------------------------
+
+-- | The laws of 'entryExpired': a @tarball-ttl@ of 0 expires every entry,
+-- and an entry is fresh for exactly the TTL and then no longer (and never
+-- fresh again); and what 'decide' does with an entry held, and with none.
+testFetchCacheExpiry :: IO [Bool]
+testFetchCacheExpiry = do
+  putStrLn "fetch/cache-expiry"
+  let storedAt time = Entry time Nothing (BS.replicate 32 0)
+  sequence
+    [ runTest "an entry is fresh for exactly the ttl, the second it turns that old included" $
+        assertEqual
+          "expired at the second of storing, at the ttl and a second past it"
+          [False, False, True]
+          [entryExpired 10 100 (storedAt 100), entryExpired 10 110 (storedAt 100), entryExpired 10 111 (storedAt 100)],
+      runTest "a ttl of 0 expires an entry in the second it is stored" $
+        assertEqual "expired" True (entryExpired 0 100 (storedAt 100)),
+      runTest "an entry stored after the time it is read at is fresh" $
+        assertEqual "fresh" False (entryExpired 10 100 (storedAt 105)),
+      runTest "a time and a ttl at the limits do not wrap" $
+        assertEqual
+          "unwrapped"
+          [False, True]
+          [entryExpired maxBound maxBound (storedAt maxBound), entryExpired maxBound maxBound (storedAt minBound)],
+      runTestM "a ttl of 0 expires every entry" . property $
+        QC.forAll ((,) <$> genEntry <*> QC.arbitrary) $
+          \(entry, now) -> entryExpired 0 now entry,
+      runTestM "an entry is fresh at the age of its ttl and expired a second later" . property $
+        QC.forAll ((,,) <$> genTime <*> QC.choose (1, 100000) <*> genEntry) $ \(time, ttl, entry) ->
+          let stored = entry {entryTime = time}
+           in not (entryExpired ttl (time + fromIntegral ttl) stored) && entryExpired ttl (time + fromIntegral ttl + 1) stored,
+      runTestM "an entry expired at a time is expired at every later one" . property $
+        QC.forAll ((,,,) <$> genEntry <*> genTtl <*> genTime <*> QC.choose (0, 4000000000)) $ \(entry, ttl, now, later) ->
+          not (entryExpired ttl now entry) || entryExpired ttl (now + later) entry,
+      runTestM "an entry expired under a longer ttl is expired under a shorter one" . property $
+        QC.forAll ((,,,) <$> genEntry <*> genTtl <*> genTtl <*> genTime) $ \(entry, first, second, now) ->
+          let (shorter, longer) = (min first second, max first second)
+           in not (entryExpired longer now entry) || entryExpired shorter now entry,
+      runTest "with nothing held a download is made" $
+        assertEqual "download" Download (decide 3600 100 Nothing),
+      runTest "a fresh entry is used with no request" $
+        assertEqual "held" (UseHeld (storedAt 100)) (decide 3600 200 (Just (storedAt 100))),
+      runTest "an expired entry is revalidated" $
+        assertEqual "revalidate" (Revalidate (storedAt 100)) (decide 3600 4000 (Just (storedAt 100))),
+      runTest "with a ttl of 0 an entry held is revalidated at once" $
+        assertEqual "revalidate" (Revalidate (storedAt 100)) (decide 0 100 (Just (storedAt 100)))
+    ]
+
+-- ---------------------------------------------------------------------------
+-- The entry's file and the key's name
+-- ---------------------------------------------------------------------------
+
+-- | An entry is read back as it was written, a file that is an entry with
+-- one thing wrong with it is none, a validator is a header value, and keys
+-- that differ in any part are named differently.
+testFetchCacheEntries :: IO [Bool]
+testFetchCacheEntries = do
+  putStrLn "fetch/cache-entries"
+  let entry = Entry 1700000000 (etagFromBytes "\"abc\"") (BS.replicate 32 7)
+      key = FileKey "https://example.org/a" "a"
+      hexOf = TE.encodeUtf8 . bytesToHexText
+      -- A file as 'encodeEntry' writes one, whose validator line is given.
+      withValidatorLine line = BS8.unlines ["nova-nix-download-cache 1", "1700000000", hexOf (BS.replicate 32 7), line]
+  sequence
+    [ runTestM "an entry is decoded as it was encoded" . property $
+        QC.forAll genEntry $
+          \held -> decodeEntry (encodeEntry held) == Just held,
+      runTestM "a file that is an entry with one thing wrong with it is none" . property $
+        QC.forAll (genEntry >>= genNearMiss) (isNothing . decodeEntry),
+      runTestM "a file that is cut short is none" . property $
+        QC.forAll genEntry $ \held ->
+          let whole = encodeEntry held
+           in all (\cut -> isNothing (decodeEntry (BS.take cut whole))) [0 .. BS.length whole - 1],
+      runTest "a file whose validator is a header value is an entry" $
+        assertEqual "validator" (Just entry) (decodeEntry (withValidatorLine (hexOf "\"abc\""))),
+      runTest "a file whose validator holds a line break is none" $
+        assertEqual "validator" [Nothing, Nothing] [decodeEntry (withValidatorLine (hexOf "a\nb")), decodeEntry (withValidatorLine (hexOf "a\rb"))],
+      runTestM "a validator is bytes with no line break, and is its bytes" . property $
+        QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) $ \bytes ->
+          let broken = BS.null bytes || BS.any (`elem` [10, 13]) bytes
+           in case etagFromBytes bytes of
+                Nothing -> broken
+                Just validator -> etagBytes validator == bytes && not broken,
+      runTest "a file holding text after the entry is none" $
+        assertEqual "trailing" Nothing (decodeEntry (encodeEntry entry <> "more\n")),
+      runTest "a file of another format is none" $
+        assertEqual "magic" Nothing (decodeEntry (BS.drop 1 (encodeEntry entry))),
+      runTest "a digest of another length is none" $
+        assertEqual "digest" Nothing (decodeEntry (encodeEntry entry {entryDigest = BS.replicate 31 7})),
+      runTestM "keys that differ in a part are named differently" . property $
+        QC.forAll ((,) <$> genKey <*> genKey) $
+          \(left, right) -> (left == right) == (keyFileName left == keyFileName right),
+      runTest "a key's file name is a fixed-length name of lowercase hex digits" $
+        assertEqual "name" (64, True) (length (keyFileName key), all (`elem` ("0123456789abcdef" :: String)) (keyFileName key)),
+      runTest "a key's parts do not run into each other" $
+        assertEqual "distinct" True (keyFileName (FileKey "ab" "c") /= keyFileName (FileKey "a" "bc")),
+      runTest "a file and a tarball of one URL have entries of their own" $
+        assertEqual "distinct" True (keyFileName (FileKey "https://example.org/a" "source") /= keyFileName (TarballKey "https://example.org/a")),
+      runTest "a key under another URL names the same download by that URL" $
+        assertEqual "urls" (FileKey "https://example.org/b" "a", TarballKey "https://example.org/b") (withKeyUrl "https://example.org/b" key, withKeyUrl "https://example.org/b" (TarballKey "https://example.org/a"))
+    ]
+
+-- | The file of an entry with one thing wrong with it: cut short, text
+-- added after it, a byte of one of its lines made one that line cannot
+-- hold, or a line break made another byte.
+genNearMiss :: Entry -> QC.Gen BS.ByteString
+genNearMiss held = QC.oneof [cutShort, extended, brokenLine, lineBreakLost]
+  where
+    whole = encodeEntry held
+    fileLines = BS8.lines whole
+    cutShort = (`BS.take` whole) <$> QC.choose (0, BS.length whole - 1)
+    extended = (whole <>) . BS.pack <$> QC.listOf1 QC.arbitrary
+    -- The time and the base-16 lines hold no letter past f; the first line
+    -- holds any byte but the one it has there.
+    brokenLine = do
+      (index, line) <- QC.elements (filter (not . BS.null . snd) (zip [0 :: Int ..] fileLines))
+      at <- QC.choose (0, BS.length line - 1)
+      replacement <- QC.elements [char | char <- if index == 0 then ['a' .. 'z'] else ['g' .. 'z'], char /= BS8.index line at]
+      pure (BS8.unlines [if number == index then BS8.take at line <> BS8.singleton replacement <> BS8.drop (at + 1) line else other | (number, other) <- zip [0 ..] fileLines])
+    lineBreakLost = do
+      at <- QC.elements (BS8.elemIndices '\n' whole)
+      pure (BS.take at whole <> " " <> BS.drop (at + 1) whole)
+
+-- ---------------------------------------------------------------------------
+-- The entry's storage
+-- ---------------------------------------------------------------------------
+
+-- | Entries are stored and found by key, a file that cannot be read is
+-- none, and a cache that cannot be written says so.
+testFetchCacheStorage :: IO [Bool]
+testFetchCacheStorage = do
+  putStrLn "fetch/cache-storage"
+  tmpBase <- Dir.getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-fetch-cache-storage"
+      cache = DownloadCache (root </> "cache") defaultTarballTtl
+      key = TarballKey "https://example.org/a.tar.gz"
+      directoryKey = FileKey "https://example.org/dir" "dir"
+      entry = Entry 1700000000 Nothing (BS.replicate 32 1)
+      other = Entry 1700000100 (etagFromBytes "W/\"x\"") (BS.replicate 32 2)
+  bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
+    sequence
+      [ runTestM "an entry that was never stored is none" $
+          assertEqual "absent" Nothing <$> lookupEntry cache key,
+        runTestM "a stored entry is found by its key, and another key's is not" $ do
+          stored <- recordEntry cache key entry
+          found <- lookupEntry cache key
+          elsewhere <- lookupEntry cache (withKeyUrl "https://example.org/b.tar.gz" key)
+          pure (assertEqual "stored" (Right (), Just entry, Nothing) (either (Left . show) Right stored, found, elsewhere)),
+        runTestM "an entry stored again replaces the one before" $ do
+          stored <- recordEntry cache key other
+          found <- lookupEntry cache key
+          pure (assertEqual "replaced" (Right (), Just other) (either (Left . show) Right stored, found)),
+        runTestM "an entry is stored where the cache is named, under a directory of its own" $ do
+          there <- Dir.doesFileExist (root </> "cache" </> downloadCacheName </> keyFileName key)
+          pure (assertEqual "file" True there),
+        runTestM "a file that is not an entry is none" $ do
+          BS.writeFile (root </> "cache" </> downloadCacheName </> keyFileName key) "garbage"
+          assertEqual "garbage" Nothing <$> lookupEntry cache key,
+        runTestM "a directory where the entry's file is is none" $ do
+          Dir.createDirectoryIfMissing True (root </> "cache" </> downloadCacheName </> keyFileName directoryKey)
+          assertEqual "directory" Nothing <$> lookupEntry cache directoryKey,
+        runTestM "an entry that cannot be written to its place says so, and leaves nothing beside it" $ do
+          stored <- recordEntry cache directoryKey entry
+          beside <- Dir.listDirectory (root </> "cache" </> downloadCacheName)
+          pure $ case stored of
+            Left _ -> assertEqual "left beside" [keyFileName directoryKey] (filter (/= keyFileName key) beside)
+            Right () -> Fail "expected a failure to write over a directory",
+        runTestM "a cache that cannot be made says so, and the file in its way is as it was" $ do
+          BS.writeFile (root </> "occupied") "a file where the cache's directory would be"
+          stored <- recordEntry (DownloadCache (root </> "occupied") defaultTarballTtl) key entry
+          still <- BS.readFile (root </> "occupied")
+          pure $ case stored of
+            Left _ -> assertEqual "file kept" "a file where the cache's directory would be" still
+            Right () -> Fail "expected a failure to write below a file"
+      ]
+
+-- ---------------------------------------------------------------------------
+-- Where the cache is kept
+-- ---------------------------------------------------------------------------
+
+-- | Run an action with variables unset, restoring what they held.
+withoutEnvVars :: [String] -> IO a -> IO a
+withoutEnvVars names action =
+  bracket (traverse Blank.getEnv names) restore (const (traverse_ Blank.unsetEnv names >> action))
+  where
+    restore saved = traverse_ (\(name, value) -> maybe (Blank.unsetEnv name) (\held -> Blank.setEnv name held True) value) (zip names saved)
+
+-- | The directory each source of it names, as upstream names its cache
+-- directory, and that the home they may start from is asked for once, and
+-- only when nothing else names the directory.
+testFetchCacheHome :: IO [Bool]
+testFetchCacheHome = do
+  putStrLn "fetch/cache-home"
+  let encode text = either (fail . show) pure (OP.encodeUtf text)
+      quiet = textLogger (\_ _ -> pure ()) (const (pure ()))
+  named <- encode "/c/nix-cache"
+  xdg <- encode "/x"
+  user <- encode "/h"
+  appData <- encode "/l"
+  nix <- encode "nix"
+  dotCache <- encode ".cache"
+  cache <- encode "cache"
+  let -- A home that counts how often it is asked for.
+      countedHome = do
+        asked <- newIORef (0 :: Int)
+        pure (asked, modifyIORef' asked (+ 1) >> pure (Right user))
+      -- The directory the cache lazily opened for a home is in, asked for
+      -- twice, and how often the home was asked for.
+      openedTwice = do
+        (asked, home) <- countedHome
+        open <- lazyDownloadCache quiet defaultTarballTtl home
+        first <- open
+        second <- open
+        count <- readIORef asked
+        pure (fmap dcDirectory first, fmap dcDirectory second, count)
+  sequence $
+    [ runTest "NIX_CACHE_HOME names the directory itself" $
+        assertEqual "named" named (cacheDirectory (NixCacheHome named)),
+      runTest "XDG_CACHE_HOME holds a directory named nix" $
+        assertEqual "xdg" (xdg OP.</> nix) (cacheDirectory (XdgCacheHome xdg)),
+      runTest "the home holds .cache, and that nix" $
+        assertEqual "home" (user OP.</> dotCache OP.</> nix) (cacheDirectory (HomeCacheHome user)),
+      runTest "Local AppData holds nix, and that cache" $
+        assertEqual "appdata" (appData OP.</> nix OP.</> cache) (cacheDirectory (LocalAppDataCacheHome appData)),
+      -- What a read made once is: run when first asked for and never
+      -- again, and not at all when nobody asks.
+      runTestM "a read made once runs once however often it is asked for, and not unless it is" $ do
+        ran <- newIORef (0 :: Int)
+        asked <- readOnce (modifyIORef' ran (+ 1) >> readIORef ran)
+        before <- readIORef ran
+        first <- asked
+        second <- asked
+        after <- readIORef ran
+        pure (assertEqual "once" (0, 1, 1, 1) (before, first, second, after)),
+      runTestM "a named cache directory asks for no home" $ do
+        (asked, home) <- countedHome
+        open <- lazyDownloadCache quiet defaultTarballTtl home
+        found <- withEnvVar "NIX_CACHE_HOME" "/c/nix-cache" open
+        count <- readIORef asked
+        pure (assertEqual "named" (Just "/c/nix-cache", 0) (dcDirectory <$> found, count))
+    ]
+      -- A Windows host keeps its cache in Local AppData and never asks for
+      -- the home.
+      <> [ runTestM "no variable naming the directory, the home is asked for once and the cache is under it" $ do
+             (first, second, count) <- withoutEnvVars ["NIX_CACHE_HOME", "XDG_CACHE_HOME"] openedTwice
+             pure (assertEqual "home" (Just "/h/.cache/nix", Just "/h/.cache/nix", 1) (first, second, count))
+         | SI.os /= "mingw32"
+         ]

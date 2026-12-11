@@ -1036,6 +1036,11 @@
         "name": "filetransfer-retry-attempts"
       },
       {
+        "description": "How many seconds the download of `builtins.fetchurl`, `builtins.fetchTarball`, a lookup path URL or a flake's tarball input is reused before the server is asked whether it is current, `0` asking every time; `builtins.fetchurl` and `builtins.fetchTarball` with a `sha256` are answered by the store when it holds the path, and by this cache when it does not (default 3600)",
+        "flag": null,
+        "name": "tarball-ttl"
+      },
+      {
         "description": "How many of the last lines of a failed build's log its failure report adds, where the log is not printed as the builder writes it, as a daemon's is not (default 25)",
         "flag": null,
         "name": "log-lines"
