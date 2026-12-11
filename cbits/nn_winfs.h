@@ -38,6 +38,18 @@ unsigned long nn_token_user_sid(wchar_t **sid, const char **failed);
  * name, a file as well as a directory. */
 unsigned long nn_dir_create_sddl(const wchar_t *path, const wchar_t *sddl);
 
+/* Create the file at path with the security descriptor the SDDL string
+ * describes, in the one call that makes it, so the file never exists with
+ * the access control list its directory would pass down, and set
+ * *created to 1.  A file already there is opened instead, keeps its own
+ * list, and *created is 0.  The file is opened for writing, with reading
+ * and writing shared, and closed again.  One attempt: an open another
+ * process's refuses for sharing is ERROR_SHARING_VIOLATION, for the
+ * caller to try again.  Returns 0, or the Win32 error code of the step
+ * that failed. */
+unsigned long nn_file_create_sddl(const wchar_t *path, const wchar_t *sddl,
+                                  int *created);
+
 /* The owner and DACL of the entry at path itself, a link read as itself
  * and not followed, as the self-relative security descriptor
  * GetSecurityInfo returns, written to *descriptor for the caller to
@@ -74,8 +86,9 @@ unsigned long nn_local_group_sid(const wchar_t *name, wchar_t **sid,
  * Returns 0, or the Win32 error code. */
 unsigned long nn_descriptor_from_sddl(const wchar_t *sddl, void **descriptor);
 
-/* Give the entry at path itself, a link not followed, the owner and the
- * DACL, protected, of the security descriptor given.  Returns 0, or the
+/* Give the entry at path itself, a link not followed, the DACL,
+ * protected, of the security descriptor given, and its owner when it
+ * names one; an entry given no owner keeps its own.  Returns 0, or the
  * Win32 error code of the call that failed, with *failed naming that
  * call (a static string). */
 unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,

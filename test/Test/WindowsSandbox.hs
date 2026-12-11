@@ -1066,7 +1066,7 @@ storeAccountChecks fixture builders one two = do
       -- INHERITED_ACE.
       inheritedFlag = 0x10
       carries label protected expected path = do
-        dacl <- try (DirDacl.directoryDacl path)
+        dacl <- try (DirDacl.entryDacl path)
         pure $ case dacl of
           Left (failure :: IOException) -> Fail (label <> ": " <> T.pack (show failure))
           Right found -> assertEqual label (Just (DirDacl.Dacl protected (sort expected))) (fmap (\reading -> reading {DirDacl.daclEntries = sort (DirDacl.daclEntries reading)}) found)
@@ -1111,7 +1111,7 @@ storeAccountChecks fixture builders one two = do
           filled <- runBuilder fixture one id ["create", file]
           aside <- refusedOpens one store storeChanges
           owner <- ownerOf output
-          dacl <- try (DirDacl.directoryDacl output)
+          dacl <- try (DirDacl.entryDacl output)
           let entries = either (\(_ :: IOException) -> []) (maybe [] DirDacl.daclEntries) dacl
           pure $
             ranAs ExitSuccess made

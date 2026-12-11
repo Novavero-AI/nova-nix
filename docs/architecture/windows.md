@@ -38,6 +38,12 @@ the store's, and accepts a `C:\nix` nova-nix made. A directory that
 already exists keeps the list it has, and is refused when any account
 but the user, SYSTEM and Administrators can change it.
 
+A lock file is created with a protected access list of its own, full
+control for the user, SYSTEM and Administrators and nothing for anyone
+else, since a lock can be taken through a handle opened only to read. A
+lock file already there that one of those accounts owns is given the
+same list when it is locked.
+
 When a path is added, each file and directory in it gets the read-only
 attribute and one modification time ([`src/Nix/Store/Metadata.hs`]). On a
 directory the attribute does not stop entries being added or removed;

@@ -1,14 +1,14 @@
 {-# LANGUAGE CPP #-}
 
--- | A directory's DACL as Windows reads it back, for the store access
--- tests: whether it is protected and each of its entries, through
+-- | A directory's or a file's DACL as Windows reads it back, for the store
+-- access tests: whether it is protected and each of its entries, through
 -- GetNamedSecurityInfoW (test/cbits/nn_test_dacl.c), an entry's owner,
--- and the user the process runs as.  A POSIX directory has no DACL, so
--- each answers 'Nothing' there.
+-- and the user the process runs as.  A POSIX entry has no DACL, so each
+-- answers 'Nothing' there.
 module DirDacl
   ( Dacl (..),
     DaclEntry (..),
-    directoryDacl,
+    entryDacl,
     entryOwner,
     processUserSid,
   )
@@ -42,17 +42,18 @@ data DaclEntry = DaclEntry
   }
   deriving (Eq, Ord, Show)
 
--- | A directory's DACL: whether it is protected, taking no entry from
--- its parent, and its entries in order.
+-- | A directory's or a file's DACL: whether it is protected, taking no
+-- entry from its parent, and its entries in order.
 data Dacl = Dacl
   { daclProtected :: !Bool,
     daclEntries :: ![DaclEntry]
   }
   deriving (Eq, Show)
 
--- | The DACL of the directory at the path, or 'Nothing' off Windows.  A
--- failure to read it, or a directory with no DACL to read, throws.
-directoryDacl :: FilePath -> IO (Maybe Dacl)
+-- | The DACL of the directory or file at the path, or 'Nothing' off
+-- Windows.  A failure to read it, or an entry with no DACL to read,
+-- throws.
+entryDacl :: FilePath -> IO (Maybe Dacl)
 
 -- | The SID of the user this process runs as, as nova-nix reads it for
 -- the grants it writes, or 'Nothing' off Windows.
@@ -85,7 +86,7 @@ foreign import ccall unsafe "LocalFree"
 foreign import ccall unsafe "nn_test_owner_read"
   c_nn_test_owner_read :: CWString -> Ptr CWString -> IO CULong
 
-directoryDacl path =
+entryDacl path =
   withCWString path $ \cPath -> alloca $ \out -> do
     succeeded "GetNamedSecurityInfoW" =<< c_nn_test_dacl_read cPath out
     descriptor <- peek out
@@ -109,7 +110,7 @@ readDacl descriptor = do
   protected <- c_nn_test_dacl_protected descriptor
   count <- c_nn_test_dacl_count descriptor
   when (protected < 0) (ioError (userError "GetSecurityDescriptorControl failed"))
-  when (count < 0) (ioError (userError "the directory has no DACL to read"))
+  when (count < 0) (ioError (userError "the entry has no DACL to read"))
   Dacl (protected == 1) <$> traverse (readEntry descriptor . fromIntegral) [0 .. count - 1]
 
 -- | One entry of a security descriptor's DACL.
@@ -139,7 +140,7 @@ succeeded call code =
 
 #else
 
-directoryDacl _ = pure Nothing
+entryDacl _ = pure Nothing
 
 entryOwner _ = pure Nothing
 

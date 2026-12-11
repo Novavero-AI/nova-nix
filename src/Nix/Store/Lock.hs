@@ -1,5 +1,3 @@
-{-# LANGUAGE CPP #-}
-
 -- | Per-store-path locking: mutual exclusion across delete, materialize,
 -- and register.
 --
@@ -37,10 +35,14 @@
 --
 -- A lock can be taken through any descriptor that opens the file, so a
 -- lock file another user could open would let that user hold the lock
--- and stall every process waiting on it.  On POSIX a lock file is
--- created readable and writable by its owner alone (0600), as
--- upstream's @openLockFile@ creates one (pathlocks.cc).  On Windows it
--- takes the rights its directory hands down, as upstream's does.
+-- and stall every process waiting on it.  A lock file is created open to
+-- the accounts trusted with the store alone ('createTrustedFile'): on
+-- POSIX 0600, as upstream's @openLockFile@ creates one (pathlocks.cc),
+-- and on Windows with a protected DACL that grants the user nova-nix runs
+-- as, SYSTEM and Administrators, where upstream's takes the rights its
+-- directory hands down, which let every user read one in @.nova-nix@ and
+-- in a single-user store.  On Windows a lock file already there that one
+-- of those accounts owns is given that DACL when it is locked.
 --
 -- == Lock files persist
 --
@@ -89,14 +91,9 @@ import Control.Exception (bracket)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Nix.Logger (Logger, logMessage)
+import Nix.Store.Access (createTrustedFile)
 import Nix.Store.Path (StoreDir, StorePath, parseStorePathBaseName, storePathToFilePath)
 import System.FileLock (FileLock, SharedExclusive (..), lockFile, tryLockFile, unlockFile)
-
-#if !defined(mingw32_HOST_OS)
-import Data.Bits ((.|.))
-import System.Posix.Files (ownerReadMode, ownerWriteMode)
-import System.Posix.IO (OpenFileFlags (..), OpenMode (WriteOnly), closeFd, defaultFileFlags, openFd)
-#endif
 
 -- | A lock held on one lock file, exclusive on a store path's, or in its
 -- 'LockMode' on one named directly: the lock file's path and the
@@ -173,17 +170,14 @@ acquireLockFileWith logger mode busyMessage lockPath = do
   heldRef <- newMVar (Just held)
   pure (PathLock lockPath heldRef)
 
--- | Create a lock file that is not there yet, its owner's alone on POSIX
--- (see the module header).  @filelock@ would create it at the default
--- mode, so it is created first, opened write-only as @filelock@ opens it;
--- a file already there keeps its mode, as upstream leaves it.
+-- | Create a lock file that is not there yet, open to the accounts
+-- trusted with the store alone (see the module header).  @filelock@ would
+-- create it with the default rights, so it is created first, opened for
+-- writing as @filelock@ opens it.  A file already there keeps its mode on
+-- POSIX, as upstream leaves it, and on Windows is given the same DACL
+-- when one of those accounts owns it.
 createLockFile :: FilePath -> IO ()
-#if defined(mingw32_HOST_OS)
-createLockFile _ = pure ()
-#else
-createLockFile lockPath =
-  openFd lockPath WriteOnly defaultFileFlags {creat = Just (ownerReadMode .|. ownerWriteMode), cloexec = True} >>= closeFd
-#endif
+createLockFile = createTrustedFile
 
 -- | The filelock spelling of a 'LockMode'.
 toSharedExclusive :: LockMode -> SharedExclusive
