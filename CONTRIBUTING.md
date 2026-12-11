@@ -59,6 +59,25 @@ bullet led by `**Library API:**`.
 Docs say what is true on main, link to the reference instead of repeating
 it, and carry no history, issue numbers or line numbers.
 
+A page under `docs/` is one kind, and its folder says which:
+`get-started/` takes a newcomer from nothing to a first success, `guides/`
+gives the steps for one task, `reference/` states facts, and `concepts/` and
+`architecture/` explain how the parts work and why.
+
+CI runs the `console` blocks of each page under `docs/get-started/` on its
+operating system, in order and in one shell, with the docs-page action in
+`.github/actions/docs-page`. A command starts with `> ` on a Windows page,
+which runs in Windows PowerShell, and with `$ ` on a macOS or Linux page,
+which runs in bash. The lines under a command are what it must print,
+exactly; a command whose output varies shows none. A code block whose fence
+names a file, as in `` ```c file="src/hello.c" ``, is saved to that path when
+the session reaches it.
+
+A link to a page or file in this repository is relative. A link to another
+repository, and every link in the README, is its GitHub URL on main. A page
+that exists only on novavero.ai, such as the command-line reference, is
+linked by its site URL.
+
 ## License
 
 Contributions are licensed under Apache-2.0, as the project is (Section 5 of
