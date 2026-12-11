@@ -115,7 +115,7 @@ narinfo when a trusted key verifies its signature or its content address
 makes its path, or any narinfo when `require-sigs` is off, then streams
 the NAR into the store, checking its hash and size as it unpacks. The
 formats and signatures come from the
-[nova-cache](https://novavero.ai/docs/nova-cache/) library. A fresh
+[nova-cache](https://github.com/Novavero-AI/nova-cache/blob/main/README.md) library. A fresh
 nova-nix substitutes from cache.nixos.org on Linux and macOS, as upstream
 does, and from cache.novavero.ai on Windows;
 [Configuration](../reference/configuration.md) says how to change it.
