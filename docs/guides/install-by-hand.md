@@ -11,6 +11,14 @@ Arm. The macOS executable needs macOS 26 or newer on Apple silicon. The Linux
 executable needs glibc 2.38 or newer, and the GMP and zlib libraries
 (`libgmp.so.10` and `libz.so.1`).
 
+The installers also set up the store, and an archive does not.
+[The store](../reference/store.md) says how on each system: on Linux `/nix`
+has to be yours, and on macOS the read-only root volume needs `/nix` created
+through `/etc/synthetic.conf`, or a store in your home directory. On Windows,
+turn on Developer Mode or work in an elevated shell, since nova-nix makes
+symbolic links; [its Windows section](../reference/store.md#windows) says
+more.
+
 ## The archives
 
 Each [release](https://github.com/Novavero-AI/nova-nix/releases/latest) has an

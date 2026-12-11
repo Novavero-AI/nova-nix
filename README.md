@@ -18,14 +18,16 @@ and downloads from binary caches. Its commands are its own: `nova-nix eval`,
 - **Upstream's derivations.** On the nixpkgs trees
   [the scoreboard](https://github.com/Novavero-AI/nova-nix/actions/workflows/scoreboard.yml)
   walks, every package `nix-env -qa` lists for x86_64-linux that upstream Nix
-  evaluates gets the same derivation path from nova-nix, so on Linux and macOS
-  it downloads what cache.nixos.org has built.
+  evaluates gets the same derivation path from nova-nix, and CI checks chosen
+  aarch64-darwin packages the same way. So on Linux and macOS it downloads
+  what cache.nixos.org has built.
 - **Checks you can run.** `build --check` rebuilds a package and compares it
-  with the store's copy, and `trust` lists the downloads a closure's build
-  rests on, and which of them run as builders or hold prebuilt code.
+  with the store's copy, and `trust` lists the fixed-output derivations a
+  closure's build rests on, and which of them run as builders or hold prebuilt
+  code.
 - **Caches of your own.** `push` uploads a closure to a
-  [nova-cache](https://github.com/Novavero-AI/nova-cache) server, or writes it
-  to a directory as a signed binary cache.
+  [nova-cache](https://github.com/Novavero-AI/nova-cache/blob/main/README.md)
+  server, or writes it to a directory as a signed binary cache.
 
 ## Install
 
@@ -72,9 +74,10 @@ says what each release changed.
 
 ## Status
 
-nova-nix is experimental. Not implemented yet: flakes, `nix-shell`, `develop`
-on Windows, a multi-user install, and the daemon as a Windows service. Builds
-on Windows, and on macOS by default, are not sandboxed.
+nova-nix is experimental. Flakes and `nix-shell` are not implemented, and
+builds on Windows, and on macOS by default, are not sandboxed.
+[nova-nix and upstream Nix](https://github.com/Novavero-AI/nova-nix/blob/main/docs/concepts/upstream-differences.md)
+lists what else is not implemented.
 
 ## Building from source
 

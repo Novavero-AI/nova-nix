@@ -107,21 +107,25 @@ cache that holds it, since making it would run its builder.
 `build --check` holds what you have to a build. For each derivation the target
 holds, nova-nix downloads an output that is not valid from a cache that holds
 it, builds or downloads the derivation's inputs as in any build, and then builds
-the derivation itself again, beside its valid outputs. It never downloads the
-derivation it is checking. It compares each output of the rebuild with the one
+the derivation itself again, beside its valid outputs. The rebuild is always
+built, never downloaded. It compares each output of the rebuild with the one
 in the store by NAR hash. The rebuild registers nothing, and what it wrote is
-removed.
+removed. When an output is not valid and no cache holds it, there is nothing to
+compare, and the check fails with `some outputs of 'DRV' are not valid, so
+checking is not possible`, where `DRV` is the derivation's path, before it
+looks at the inputs.
 
 ```sh
 nova-nix build '<nova-pkgs>' -A hello --check
 ```
 
-On Windows that downloads GNU Hello and what it is built from where
-cache.novavero.ai holds them, builds what it lacks, then builds Hello again and
+On Windows that downloads GNU Hello from cache.novavero.ai if your store lacks
+it, downloads or builds what Hello is built from, then builds Hello again and
 fails if its output comes out different. A difference fails the command with
 status 104, so a caller can tell it from a build that broke. Through a daemon
-the status is 1. With `--keep-failed`, the rebuild stays beside the output as
-`PATH.check`, so you can compare the two.
+the status is 1, except from a daemon that speaks a protocol older than 1.26,
+which sends its own status. With `--keep-failed`, the rebuild stays beside the
+output as `PATH.check`, so you can compare the two.
 
 When a check passes, the output in your store has the bytes that a build of that
 derivation produces on your machine from those inputs. For a path from a cache,

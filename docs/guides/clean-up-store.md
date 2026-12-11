@@ -15,6 +15,8 @@ references. The roots are:
   --add-root PATH` links a `.drv` the same way.
 - Each generation of a profile, while its `profile-N-link` stays.
 - The links and files in the store's `.nova-nix/gcroots` directory.
+- For a store at `/nix/store`, the roots upstream Nix's clients keep: the links
+  in the `gcroots` and `profiles` directories under `/nix/var/nix`.
 
 A path a running program has open is not a root, and a rooted output does not
 keep the `.drv` that built it.
@@ -39,10 +41,12 @@ rm result
 ```
 
 On Windows, `Remove-Item` in Windows PowerShell offers to delete what the link
-leads to, so remove the link with `cmd`:
+leads to, so remove the link with `cmd`. `rmdir` removes a link to a directory
+and `del` a link to a file:
 
 ```powershell
 cmd /c rmdir result
+cmd /c del result
 ```
 
 Delete old profile generations. `--dry-run` says which would go:

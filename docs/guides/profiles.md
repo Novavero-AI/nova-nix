@@ -75,7 +75,8 @@ nova-nix profile remove --regex 'gree.*'
 nova-nix profile remove --all
 ```
 
-A selector that matches nothing warns and leaves the profile as it is. A number
+A selector that matches nothing warns. When none of the selectors match, the
+profile is left as it is, and otherwise the others still change it. A number
 in place of a name is refused.
 
 Removing a package leaves its files in the store. [Clean up the
@@ -93,8 +94,9 @@ line reads `Version N (DATE) <- M:`, where `M` is the generation listed before
 it. Under each comes a line for every package that differs from generation
 `M`, as `NAME: OLD -> NEW`, or `No changes.`. `OLD` and `NEW` are the package's
 versions, with the empty-set sign for a generation that lacks the package and
-an epsilon for a version that is empty. On a terminal, the current
-generation's number is green.
+an epsilon for a version that is empty. The current generation's number is
+green when stdout takes colour, by the rules `profile history` has in
+[the command-line reference](https://novavero.ai/docs/nova-nix/cli).
 
 ## Roll back
 
