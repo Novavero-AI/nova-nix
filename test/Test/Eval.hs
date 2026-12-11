@@ -1626,6 +1626,8 @@ testResultPrinter = do
         assertRightM label result (fmap (assertEqual label expected) . renderResult)
       prints label source expected =
         runTestM label (assertRightM label (evalNix source) (fmap (assertEqual label expected) . renderResult))
+      printsInFile label source expected =
+        runTestM label (assertRightM label (evalNixInFile source) (fmap (assertEqual label expected) . renderResult))
       floatPrints (source, expected) =
         prints ("a float prints in ostream form: " <> source) source expected
   bracket_ setup cleanup . sequence $
@@ -1655,6 +1657,12 @@ testResultPrinter = do
       prints "a primop prints as upstream's marker" "builtins.map" "<PRIMOP>",
       prints "a partially applied primop prints as upstream's marker" "builtins.map (x: x)" "<PRIMOP-APP>",
       prints "a regex builtin given its pattern is a partial application" "builtins.match \"a\"" "<PRIMOP-APP>",
+      -- The line and column of a position are applications upstream defers,
+      -- which its printer marks as a thunk.
+      printsInFile
+        "the line and column of a position print as upstream's thunk marker"
+        "builtins.unsafeGetAttrPos \"a\" { a = 1; }"
+        ("{ column = <CODE>; file = \"" <> TE.encodeUtf8 positionsFile <> "\"; line = <CODE>; }"),
       runTestM "a printed string reads back as itself" $
         quickCheckPasses $
           QC.forAll genEscapable $ \text -> QC.ioProperty $ do

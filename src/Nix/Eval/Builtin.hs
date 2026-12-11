@@ -1,9 +1,11 @@
 -- | The builtins the evaluator knows: one constructor for each primop of
--- upstream's base environment that nova-nix binds.  A builtin value names
--- one ('Nix.Eval.Types.VBuiltin'), and "Nix.Eval" gives each its
--- arguments and implementation in one total definition, so a builtin
--- with no definition does not compile.  The C data layer holds a builtin
--- as its index ('builtinIndex'), its constructor's position.
+-- upstream's base environment that nova-nix binds, and one for each of the
+-- two primops upstream keeps out of it, which read the line and the column
+-- of a position ('LineOfPos', 'ColumnOfPos') and which no name reaches.  A
+-- builtin value names one ('Nix.Eval.Types.VBuiltin'), and "Nix.Eval" gives
+-- each its arguments and implementation in one total definition, so a
+-- builtin with no definition does not compile.  The C data layer holds a
+-- builtin as its index ('builtinIndex'), its constructor's position.
 --
 -- Meant to be imported qualified, its constructors named as
 -- @Builtin.Map@, beside the type imported unqualified.
@@ -39,6 +41,7 @@ data Builtin
   | Break
   | CatAttrs
   | Ceil
+  | ColumnOfPos
   | CompareVersions
   | ConcatLists
   | ConcatMap
@@ -88,6 +91,7 @@ data Builtin
   | IsString
   | Length
   | LessThan
+  | LineOfPos
   | ListToAttrs
   | Map
   | MapAttrs
@@ -131,7 +135,8 @@ data Builtin
   | ZipAttrsWith
   deriving (Eq, Ord, Show, Enum, Bounded)
 
--- | The name a builtin is bound under in @builtins@.
+-- | The name a builtin is bound under in @builtins@.  The two position
+-- accessors are bound under none: their names only tell them apart.
 builtinName :: Builtin -> Text
 builtinName builtin = case builtin of
   Abort -> "abort"
@@ -150,6 +155,7 @@ builtinName builtin = case builtin of
   Break -> "break"
   CatAttrs -> "catAttrs"
   Ceil -> "ceil"
+  ColumnOfPos -> "columnOfPos"
   CompareVersions -> "compareVersions"
   ConcatLists -> "concatLists"
   ConcatMap -> "concatMap"
@@ -199,6 +205,7 @@ builtinName builtin = case builtin of
   IsString -> "isString"
   Length -> "length"
   LessThan -> "lessThan"
+  LineOfPos -> "lineOfPos"
   ListToAttrs -> "listToAttrs"
   Map -> "map"
   MapAttrs -> "mapAttrs"
@@ -241,7 +248,7 @@ builtinName builtin = case builtin of
   Warn -> "warn"
   ZipAttrsWith -> "zipAttrsWith"
 
--- | The builtin bound under a name, if any.
+-- | The builtin 'builtinName' gives a name, if any.
 builtinNamed :: Text -> Maybe Builtin
 builtinNamed name = Map.lookup name byName
 

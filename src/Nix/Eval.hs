@@ -122,7 +122,7 @@ where
 import Control.Monad (foldM, foldM_, forM_, mfilter, unless, void, when, (>=>))
 import qualified Crypto.Hash as CH
 import qualified Data.Array as Array
-import Data.Bits (xor, (.&.), (.|.))
+import Data.Bits (toIntegralSized, xor, (.&.), (.|.))
 import qualified Data.ByteArray as BA
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -1705,6 +1705,8 @@ builtinDef builtin = shape builtin
       Builtin.AddErrorContext -> onUse2 builtinAddErrorContext
       -- Attr position
       Builtin.UnsafeGetAttrPos -> onUseSecond builtinUnsafeGetAttrPos
+      Builtin.LineOfPos -> forced1 (builtinPositionPart PositionLine)
+      Builtin.ColumnOfPos -> forced1 (builtinPositionPart PositionColumn)
       -- Debugging
       Builtin.TraceVerbose -> onUse2 builtinTraceVerbose
       Builtin.Break -> forced1 pure
@@ -1729,9 +1731,10 @@ builtinDef builtin = shape builtin
 -- | The builtins @builtins@ lists: every one but @fetchMercurial@ and
 -- @getFlake@, which nova-nix binds under upstream's names but does not
 -- implement, and leaves out so that a feature test still sees them
--- missing.
+-- missing, and the two accessors of a position's line and column, which
+-- no name reaches.
 listedBuiltins :: [Builtin]
-listedBuiltins = filter (`notElem` [Builtin.FetchMercurial, Builtin.GetFlake]) [minBound .. maxBound]
+listedBuiltins = filter (`notElem` [Builtin.FetchMercurial, Builtin.GetFlake, Builtin.LineOfPos, Builtin.ColumnOfPos]) [minBound .. maxBound]
 
 -- ---------------------------------------------------------------------------
 -- Builtin dispatch (partial application via accumulated args)
@@ -2068,19 +2071,42 @@ builtinUnsafeGetAttrPos nameVal setArg = do
 -- file a string, and null for one in text with no file behind it and for
 -- 'Nix.Eval.SourcePos.noPos', the position of what no source defines.  The
 -- set's own attributes are at 'Nix.Eval.SourcePos.noPos', as @mkPos@
--- allocates them with none.
+-- allocates them with none.  The line and the column are deferred, as
+-- upstream defers them: each is an application of an accessor
+-- ('Builtin.LineOfPos', 'Builtin.ColumnOfPos') to the position's index,
+-- which one cell holds for both, so they cost nothing until something
+-- forces them, and a writer that forces nothing meets an application.
 positionValue :: (MonadCData m) => PosIdx -> m NixValue
 positionValue idx =
   lookupPos idx >>= \case
-    Just (PosInFile file line column) ->
-      valuesSet SetPosition $
-        Map.fromList
-          [ ("column", VInt (fromIntegral column)),
-            ("file", mkStr file),
-            ("line", VInt (fromIntegral line))
-          ]
+    Just (PosInFile file _ _) -> do
+      indexCell <- evaluated (VInt (fromIntegral (unPosIdx idx)))
+      line <- deferApply (VBuiltin Builtin.LineOfPos []) indexCell
+      column <- deferApply (VBuiltin Builtin.ColumnOfPos []) indexCell
+      fileCell <- evaluated (mkStr file)
+      VAttrs <$> attrSetFromMap SetPosition (Map.fromList [("column", column), ("file", fileCell), ("line", line)])
     Just (PosInText _ _) -> pure VNull
     Nothing -> pure VNull
+
+-- | The part of a position an accessor reads.
+data PositionPart
+  = PositionLine
+  | PositionColumn
+
+-- | An accessor of a deferred position ('positionValue'): the line or the
+-- column of the position whose index it is applied to.  Nothing a program
+-- writes reaches one, so the index is always one 'positionValue' recorded.
+builtinPositionPart :: (MonadEval m) => PositionPart -> NixValue -> m NixValue
+builtinPositionPart part indexValue = case indexValue of
+  VInt n | Just word <- toIntegralSized n -> lookupPos (PosIdx word) >>= maybe notAnIndex (pure . VInt . fromIntegral . partOf)
+  _ -> notAnIndex
+  where
+    notAnIndex = expectedFailure "the index of a recorded position" indexValue
+    partOf recorded = case (part, recorded) of
+      (PositionLine, PosInFile _ line _) -> line
+      (PositionLine, PosInText line _) -> line
+      (PositionColumn, PosInFile _ _ column) -> column
+      (PositionColumn, PosInText _ column) -> column
 
 -- | The set, checked before the list is forced, then each name read as an
 -- attribute name, first to last, as upstream Nix reads them.
