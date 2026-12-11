@@ -95,10 +95,24 @@ int nn_rosetta_installed(void) {
 /* Bit b of a register. */
 static int bit_set(unsigned int reg, int b) { return (reg >> b) & 1u; }
 
+/* The CPUID bits libcpuid's levels read: long mode in leaf 0x80000001's
+ * EDX, SSE2 in leaf 1's EDX, SSSE3 and OSXSAVE in leaf 1's ECX, and
+ * AVX512VL in leaf 7's EBX. */
+enum {
+  LONG_MODE_BIT = 29,
+  SSE2_BIT = 26,
+  SSSE3_BIT = 9,
+  OSXSAVE_BIT = 27,
+  AVX512VL_BIT = 31
+};
+
+/* How many vendors libcpuid decides a level for. */
+enum { LEVEL_VENDOR_COUNT = 4 };
+
 /* The vendors libcpuid decides a level for, as CPUID leaf 0 spells each in
  * EBX, EDX and ECX, four bytes of the name in each, the first lowest:
  * GenuineIntel, AuthenticAMD, HygonGenuine and CentaurHauls. */
-static const unsigned int level_vendors[4][3] = {
+static const unsigned int level_vendors[LEVEL_VENDOR_COUNT][3] = {
     {0x756e6547u, 0x49656e69u, 0x6c65746eu},
     {0x68747541u, 0x69746e65u, 0x444d4163u},
     {0x6f677948u, 0x6e65476eu, 0x656e6975u},
@@ -112,7 +126,7 @@ int nn_x86_64_level_of(unsigned int vendor_ebx, unsigned int vendor_edx,
   int known = 0;
   int v;
 
-  for (v = 0; v < 4; v++) {
+  for (v = 0; v < LEVEL_VENDOR_COUNT; v++) {
     if (vendor_ebx == level_vendors[v][0] &&
         vendor_edx == level_vendors[v][1] &&
         vendor_ecx == level_vendors[v][2]) {
@@ -123,22 +137,22 @@ int nn_x86_64_level_of(unsigned int vendor_ebx, unsigned int vendor_edx,
     return 0;
   }
   /* A processor without long mode has an IA-32 level, not one of these. */
-  if (!bit_set(ext1_edx, 29)) {
+  if (!bit_set(ext1_edx, LONG_MODE_BIT)) {
     return 0;
   }
   /* libcpuid 0.8.1's decode_architecture_version_x86 gives a level when
    * the last feature its list names is there, and stops at the first
    * level whose last feature is not: SSE2, SSSE3, OSXSAVE and AVX512VL. */
-  if (!bit_set(leaf1_edx, 26)) {
+  if (!bit_set(leaf1_edx, SSE2_BIT)) {
     return 0;
   }
-  if (!bit_set(leaf1_ecx, 9)) {
+  if (!bit_set(leaf1_ecx, SSSE3_BIT)) {
     return 1;
   }
-  if (!bit_set(leaf1_ecx, 27)) {
+  if (!bit_set(leaf1_ecx, OSXSAVE_BIT)) {
     return 2;
   }
-  if (!bit_set(leaf7_ebx, 31)) {
+  if (!bit_set(leaf7_ebx, AVX512VL_BIT)) {
     return 3;
   }
   return 4;
