@@ -2,15 +2,17 @@
 -- @nix-path@ setting and its flags, and the default entries.
 --
 -- 'testSearchPath' holds the pure decisions to examples and to laws over
--- generated input: @--nix-path@ forgets what came before it, and a set
--- @NIX_PATH@ makes the configuration irrelevant.  'testSearchPathCLI' runs
--- the binary in an environment whose home, state and configuration
+-- generated input: @--nix-path@ forgets what came before it, a set
+-- @NIX_PATH@ makes the configuration irrelevant, and a host's own default
+-- entries come last on every host, whatever the sources.  'testSearchPathCLI'
+-- runs the binary in an environment whose home, state and configuration
 -- directories are all under the test's own root, and has it print
 -- @builtins.nixPath@ and look up a name, for each source in turn.
 module Test.SearchPath
   ( testSearchPath,
     testSearchPathIO,
     testSearchPathCLI,
+    hostEntries,
   )
 where
 
@@ -23,12 +25,13 @@ import Data.Foldable (traverse_)
 import Data.Functor.Identity (Identity (..))
 import Data.Maybe (mapMaybe)
 import qualified Data.Text as T
+import Nix.Builtins (isNixPathDownload)
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (ConfigAssignment (..), NixConfig (..), configTokens, defaultNixConfig, resolveConfig)
 import Nix.Eval.Policy (EvalPolicy (..), unrestrictedPolicy)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (asciiPath, hostPathBytes)
-import Nix.SearchPath (DefaultEntry (..), LookupPathSources (..), NixPathFlag (..), defaultEntries, existingDefaultEntries, lookupPathEntries, nixPathSetting, rootChannelsDirectory, usesDefaultEntries)
+import Nix.SearchPath (DefaultEntry (..), LookupPathSources (..), NixPathFlag (..), defaultEntries, existingDefaultEntries, hostDefaultEntries, lookupPathEntries, nixPathSetting, rootChannelsDirectory, usesDefaultEntries)
 import Nix.StateDir (absoluteStateDirectory)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
@@ -42,6 +45,13 @@ import qualified Test.QuickCheck as QC
 -- ---------------------------------------------------------------------------
 -- Pure
 -- ---------------------------------------------------------------------------
+
+-- | The entries this host adds to the default ones of a lookup path as
+-- @prefix=path@, none off Windows.  Where the lookup path has default
+-- entries the binary ends it with these, so a test that expects the whole of
+-- @builtins.nixPath@ expects them last.
+hostEntries :: [String]
+hostEntries = map BS8.unpack (hostDefaultEntries currentHost)
 
 -- | The sources of an evaluation that has none.
 noSources :: LookupPathSources
@@ -64,6 +74,14 @@ genVariable = QC.oneof [pure Nothing, Just . BS8.intercalate ":" <$> QC.listOf g
 genFlag :: QC.Gen (NixPathFlag BS.ByteString)
 genFlag = QC.oneof [SetNixPath <$> genValue, ExtendNixPath <$> genValue]
 
+-- | The sources of an evaluation: each of them as generated.
+genSources :: QC.Gen LookupPathSources
+genSources = LookupPathSources <$> QC.listOf genWord <*> QC.listOf genWord <*> genVariable <*> QC.listOf genFlag <*> QC.listOf genWord
+
+-- | A policy that is pure, restricted, both or neither.
+genPolicy :: QC.Gen EvalPolicy
+genPolicy = (\isPure isRestricted -> unrestrictedPolicy {epPureEval = isPure, epRestrictEval = isRestricted}) <$> QC.arbitrary <*> QC.arbitrary
+
 -- | The result of a property run, as a test's.
 checked :: (QC.Testable p) => p -> IO TestResult
 checked property = do
@@ -78,12 +96,38 @@ testSearchPath = do
   putStrLn "search-path/pure"
   sequence
     [ runTest "the entries are the -I entries, then the setting's, then the defaults" $
-        assertEqual "entries" ["i=1", "i2", "c", "d=4", "e"] (lookupPathEntries unrestrictedPolicy given),
+        assertEqual "entries" ["i=1", "i2", "c", "d=4", "e"] (lookupPathEntries PosixHost unrestrictedPolicy given),
       runTest "restricted evaluation has no defaults, and pure evaluation no entry at all" $
-        assertEqual "restricted" ["i=1", "i2", "c"] (lookupPathEntries unrestrictedPolicy {epRestrictEval = True} given)
-          `andThen` assertEqual "pure" [] (lookupPathEntries unrestrictedPolicy {epPureEval = True} given)
-          `andThen` assertEqual "both" [] (lookupPathEntries unrestrictedPolicy {epPureEval = True, epRestrictEval = True} given)
+        assertEqual "restricted" ["i=1", "i2", "c"] (lookupPathEntries PosixHost unrestrictedPolicy {epRestrictEval = True} given)
+          `andThen` assertEqual "pure" [] (lookupPathEntries PosixHost unrestrictedPolicy {epPureEval = True} given)
+          `andThen` assertEqual "both" [] (lookupPathEntries PosixHost unrestrictedPolicy {epPureEval = True, epRestrictEval = True} given)
           `andThen` assertEqual "uses defaults" [True, False, False, False] (map usesDefaultEntries [unrestrictedPolicy, unrestrictedPolicy {epRestrictEval = True}, unrestrictedPolicy {epPureEval = True}, unrestrictedPolicy {epPureEval = True, epRestrictEval = True}]),
+      runTest "a Posix host adds no default entry, and Windows adds the nova-pkgs package set, a URL that is downloaded" $
+        assertEqual "posix" [] (hostDefaultEntries PosixHost)
+          `andThen` assertEqual "windows" [novaPkgsEntry] (hostDefaultEntries WindowsHost)
+          `andThen` assertEqual "downloaded" [True] [isNixPathDownload (BS8.drop 1 (BS8.dropWhile (/= '=') entry)) | entry <- hostDefaultEntries WindowsHost],
+      runTest "on Windows the nova-pkgs entry ends the lookup path, after the defaults that exist, and a Posix host's path has none" $
+        assertEqual "windows" ["i=1", "i2", "c", "d=4", "e", novaPkgsEntry] (lookupPathEntries WindowsHost unrestrictedPolicy given)
+          `andThen` assertEqual "alone" [novaPkgsEntry] (lookupPathEntries WindowsHost unrestrictedPolicy noSources)
+          `andThen` assertEqual "posix" ["i=1", "i2", "c", "d=4", "e"] (lookupPathEntries PosixHost unrestrictedPolicy given),
+      runTest "restricted and pure evaluation leave the nova-pkgs entry out on every host" $
+        allFailures
+          [ assertEqual (T.pack (show host ++ " " ++ label)) expected (lookupPathEntries host policy given)
+          | host <- [minBound .. maxBound],
+            (label, policy, expected) <-
+              [ ("restricted", unrestrictedPolicy {epRestrictEval = True}, ["i=1", "i2", "c"]),
+                ("pure", unrestrictedPolicy {epPureEval = True}, []),
+                ("both", unrestrictedPolicy {epPureEval = True, epRestrictEval = True}, [])
+              ]
+          ],
+      runTest "the -I, nix-path and NIX_PATH entries come before the nova-pkgs entry, an -I nova-pkgs entry among them, and no NIX_PATH or --nix-path removes it" $
+        let local = "nova-pkgs=./local"
+            sources = noSources {lpIncludes = [local], lpConfigured = ["c"], lpVariable = Just "n=1", lpFlags = [ExtendNixPath "x=2"]}
+         in assertEqual "shadowed" [local, "n=1", "x=2", novaPkgsEntry] (lookupPathEntries WindowsHost unrestrictedPolicy sources)
+              `andThen` assertEqual "emptied" [novaPkgsEntry] (lookupPathEntries WindowsHost unrestrictedPolicy noSources {lpVariable = Just "", lpFlags = [SetNixPath ""]}),
+      runTestM "a Windows lookup path is a Posix one with the nova-pkgs entry last, where the policy has defaults" . checked $
+        QC.forAll ((,) <$> genSources <*> genPolicy) $ \(sources, policy) ->
+          lookupPathEntries WindowsHost policy sources QC.=== lookupPathEntries PosixHost policy sources ++ [novaPkgsEntry | usesDefaultEntries policy],
       runTest "the setting is what the configuration gave it where NIX_PATH is unset" $
         assertEqual "configured" ["a=1", "b"] (nixPathSetting ["a=1", "b"] Nothing []),
       runTest "a NIX_PATH that is set replaces what the configuration gave, an empty one included" $
@@ -159,6 +203,7 @@ testSearchPath = do
   where
     joined = OP.joinPath . map asciiPath
     given = noSources {lpIncludes = ["i=1", "i2"], lpConfigured = ["c"], lpDefaults = ["d=4", "e"]}
+    novaPkgsEntry = "nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/nova-pkgs-unstable.tar.gz"
     -- An absolute path on the host that runs the suite.
     absolute = OP.joinPath . (asciiPath absoluteRoot :) . map asciiPath
     absoluteRoot = case currentHost of
@@ -216,9 +261,12 @@ testSearchPathIO = do
 -- | The binary's lookup path from each source, in an environment whose
 -- home, state and configuration directories are under the test's own root:
 -- the entries @nix.conf@ and @NIX_PATH@ give, how @-I@, @--nix-path@ and
--- @--extra-nix-path@ change them, the default entries that exist, and what
--- restricted and pure evaluation leave of them.  A name is looked up in a
--- default entry, and an @-I@ entry is looked in before one.
+-- @--extra-nix-path@ change them, the default entries that exist and those
+-- the host adds, and what restricted and pure evaluation leave of them.  A
+-- name is looked up in a default entry, and an @-I@ entry is looked in
+-- before one.  No test looks up the name of the host's own default entry
+-- except through an @-I@ entry of that name, which is looked in first, so
+-- none reaches the network.
 testSearchPathCLI :: IO [Bool]
 testSearchPathCLI = do
   putStrLn "cli/search-path"
@@ -263,10 +311,12 @@ testSearchPathCLI = do
         -- prefix and path are written in a lookup path.
         entriesExpr = "builtins.concatStringsSep \"\\n\" (map (entry: if entry.prefix == \"\" then entry.path else entry.prefix + \"=\" + entry.path) builtins.nixPath)"
         outcome (code, out, err) = (code, lines (filter (/= '\r') out), lines (filter (/= '\r') err))
-        expectEntries label extra config flags expected =
+        expectExactEntries label extra config flags expected =
           runTestM ("CLI " <> label) $ do
             result <- run extra config (["eval", "--raw"] ++ flags ++ ["--expr", entriesExpr])
             pure (assertEqual label (ExitSuccess, expected, []) (outcome result))
+        -- A lookup path that has default entries ends with the host's own.
+        expectEntries label extra config flags expected = expectExactEntries label extra config flags (expected ++ hostEntries)
         expectValue label extra config args expected =
           runTestM ("CLI " <> label) $ do
             result <- run extra config args
@@ -285,7 +335,8 @@ testSearchPathCLI = do
           expectEntries "--nix-path and --extra-nix-path apply in the order given" viaVariable "" ["--extra-nix-path", "x", "--nix-path", "y", "--extra-nix-path", "z"] ["y", "z"],
           expectEntries "--extra-nix-path adds to nix.conf's entries where NIX_PATH is unset" [] "nix-path = a=1\n" ["--extra-nix-path", "b=2"] ["a=1", "b=2"],
           expectEntries "-I entries come before every other, in the order given" viaVariable "nix-path = a=1\n" ["-I", "i=0", "--include", "j=1", "-I./k"] ["i=0", "j=1", "./k", "c=3"],
-          expectEntries "under --pure-eval no source gives an entry" viaVariable "nix-path = a=1\n" ["--pure-eval", "-I", "i=0", "--nix-path", "n=1"] []
+          expectEntries "an -I entry named for the host's default entry comes before it" [] "" ["-I", "nova-pkgs=x"] ["nova-pkgs=x"],
+          expectExactEntries "under --pure-eval no source gives an entry" viaVariable "nix-path = a=1\n" ["--pure-eval", "-I", "i=0", "--nix-path", "n=1"] []
         ]
     traverse_ (Dir.createDirectoryIfMissing True) [userChannels, rootNixpkgs, xdgChannels, userChannels </> "foo", root </> "included"]
     BS.writeFile (rootNixpkgs </> "default.nix") "\"from root channels\""
@@ -297,9 +348,9 @@ testSearchPathCLI = do
           expectEntries "the default entries follow nix.conf's with no NIX_PATH" [] "nix-path = a=1\n" [] ["a=1", userChannels, "nixpkgs=" <> rootNixpkgs, rootChannels],
           expectEntries "--nix-path with nothing leaves the default entries" viaVariable "" ["--nix-path", ""] [userChannels, "nixpkgs=" <> rootNixpkgs, rootChannels],
           expectEntries "under use-xdg-base-directories the user's channels are in the state directory" [] "use-xdg-base-directories = true\n" [] [xdgChannels, "nixpkgs=" <> rootNixpkgs, rootChannels],
-          expectEntries "restricted evaluation has no default entries" viaVariable "" ["--restrict-eval", "--nix-path", ""] [],
-          expectEntries "restricted evaluation by nix.conf has none either" [] "restrict-eval = true\n" [] [],
-          expectEntries "pure evaluation has no entry at all" viaVariable "" ["--pure-eval", "-I", "i=0"] [],
+          expectExactEntries "restricted evaluation has no default entries, the host's own included" viaVariable "" ["--restrict-eval", "--nix-path", ""] [],
+          expectExactEntries "restricted evaluation by nix.conf has none either" [] "restrict-eval = true\n" [] [],
+          expectExactEntries "pure evaluation has no entry at all" viaVariable "" ["--pure-eval", "-I", "i=0"] [],
           expectEntries "root's channels are in NIX_STATE_DIR as collapsed" [("NIX_STATE_DIR", systemState </> "elsewhere" </> "..")] "" [] [userChannels, "nixpkgs=" <> rootNixpkgs, rootChannels],
           runTestM "CLI a relative NIX_STATE_DIR is refused" $ do
             (code, _, err) <- run [("NIX_STATE_DIR", "relative")] "" ["eval", "--expr", "1"]
@@ -310,6 +361,7 @@ testSearchPathCLI = do
           expectValue "a name is found in root's nixpkgs channel" [] "" ["eval", "<nixpkgs>"] "\"from root channels\"",
           expectValue "a name is found in the user's channels" [] "" ["eval", "<foo>"] "\"from user channels\"",
           expectValue "an -I entry is looked in before a default entry" [] "" ["eval", "-I", "nixpkgs=" <> (root </> "included"), "<nixpkgs>"] "\"from -I\"",
+          expectValue "an -I entry of the host's default entry's name is looked in before it" [] "" ["eval", "-I", "nova-pkgs=" <> (root </> "included"), "<nova-pkgs>"] "\"from -I\"",
           runTestM "CLI restricted evaluation does not look in a default entry" $ do
             (code, _, err) <- run [] "" ["eval", "--restrict-eval", "<nixpkgs>"]
             pure $

@@ -282,7 +282,8 @@ The search path is `builtins.nixPath`, a list of `{ prefix, path }` sets
 made as the session starts ([`src/Nix/SearchPath.hs`] orders its sources,
 [`src/Nix/Builtins.hs`] makes each entry). It holds the entries `-I` gives,
 then those of the `nix-path` setting, then, unless `restrict-eval` is on,
-the default entries that exist. It is empty under `pure-eval`.
+the default entries that exist and, on Windows, the entry for the nova-pkgs
+package set. It is empty under `pure-eval`.
 
 The data directory nova-nix ships ([`data/`](../../data)) is no entry of
 that list. Its `nix/fetchurl.nix` answers `<nix/fetchurl.nix>`, and any
