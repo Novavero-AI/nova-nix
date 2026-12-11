@@ -7,25 +7,33 @@
 # the block, are what the command prints to standard output.  A command
 # with no lines after it is checked only for its exit status.  A fenced
 # block whose info string has file="PATH" is a file the reader saves: its
-# lines are written to PATH, under the current folder, before the commands
-# after it run.  Every step of the page runs in this one shell, so a change
-# of folder or of a variable carries on to the next, as it does for a
-# reader who types them.
+# lines are written to PATH, a relative path under the current folder,
+# before the commands after it run.  Every step of the page runs in this
+# one shell, so a change of folder or of a variable carries on to the next,
+# as it does for a reader who types them.
 #
-# Before each command, PATH is what a new login shell sets it to, so a
-# page that installs nova-nix and then tells the reader to open a new
-# terminal works the same here: the installer puts nova-nix on PATH
-# through the shell's startup files.  Standard error is shown and not
+# Only fences of three backticks at the start of a line are read.  A fence
+# Markdown also renders (indented, of tildes, or of four backticks or more)
+# is refused, so no session on the page goes unrun.
+#
+# Before each command, PATH is what a new login shell sets it to, from a
+# clean environment and the user's startup files (zsh's on macOS, bash's
+# elsewhere), so a page that installs nova-nix and then tells the reader to
+# open a new terminal works the same here.  Standard error is shown and not
 # compared, since progress and warnings there vary between runs.
 #
-# Usage: run-console.sh PAGE        run the page's sessions
+# When RC_DONE_FILE is set, the file it names is created once every step
+# has run, so a caller can tell a finished run from one a page's `exit`
+# ended early.
+#
+# Usage: run-console.sh PAGE        run the page's steps
 #        run-console.sh --list PAGE print the steps as read, a file as
 #                                   "= PATH" and its lines, and run nothing
 set -euo pipefail
 
 readonly rc_prompt='$ '
 readonly rc_file_marker='= '
-readonly rc_file_attribute='file="([^"]+)"'
+readonly rc_file_attribute='(^|[[:space:]])file="([^"]+)"'
 
 usage() {
   echo "usage: $0 [--list] PAGE" >&2
@@ -69,22 +77,40 @@ add_line() {
   rc_counts[$1]=$((rc_counts[$1] + 1))
 }
 
+# refuse LINE MESSAGE: stop, naming the page and the line.
+refuse() {
+  echo "$rc_page:$1: $2" >&2
+  exit 1
+}
+
 read_page() {
   # prose, console (a session), file (a file to save) or other (a block
   # that is neither, skipped).
-  local mode='prose' number=0 line info current=-1
+  local mode='prose' number=0 line info language path current=-1
   while IFS= read -r line || [ -n "$line" ]; do
     number=$((number + 1))
+    line=${line%$'\r'}
     if [ "$mode" = prose ]; then
-      if [[ $line == '```'* ]]; then
+      if [[ $line =~ ^[[:space:]]*(\`\`\`|~~~) ]]; then
+        if ! [[ $line =~ ^\`\`\`([^\`].*)?$ ]]; then
+          refuse "$number" "a fence this runner does not read (indented, of tildes or of four backticks or more): $line"
+        fi
         info=${line#'```'}
+        info=${info#"${info%%[![:space:]]*}"}
+        language=${info%%[[:space:]]*}
         if [[ $info =~ $rc_file_attribute ]]; then
-          add_step file "$number" "${BASH_REMATCH[1]}"
+          path=${BASH_REMATCH[2]}
+          if [[ $path == /* || $path == '~'* || /$path/ == */../* ]]; then
+            refuse "$number" "a file to save is a relative path under the current folder: $path"
+          fi
+          add_step file "$number" "$path"
           current=$((${#rc_kinds[@]} - 1))
           mode='file'
-        elif [[ $info =~ ^console([[:space:]]|$) ]]; then
+        elif [ "$language" = console ]; then
           current=-1
           mode='console'
+        elif [ "$(printf '%s' "$language" | tr '[:upper:]' '[:lower:]')" = console ]; then
+          refuse "$number" "a console session is tagged console, in lower case: $line"
         else
           mode='other'
         fi
@@ -105,8 +131,7 @@ read_page() {
         elif [ "$current" -ge 0 ]; then
           add_line "$current" "$line"
         else
-          echo "$rc_page:$number: a console session line before its first command: $line" >&2
-          exit 1
+          refuse "$number" "a console session line before its first command: $line"
         fi
         ;;
     esac
@@ -120,6 +145,20 @@ read_page() {
 # Each line of standard input with trailing whitespace removed.
 trim_lines() {
   sed -e 's/[[:space:]]*$//'
+}
+
+# The PATH a new login shell sets, from a clean environment: zsh's startup
+# files on macOS, where zsh is the login shell, and bash's elsewhere.  The
+# value is read from a marked line, so a startup file that prints does not
+# change it.
+login_path() {
+  local shell=bash line
+  if [ "$(uname -s)" = Darwin ] && command -v zsh > /dev/null; then shell=zsh; fi
+  # shellcheck disable=SC2016 # $PATH expands in the login shell, not here.
+  line=$(env -i HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" \
+    "$shell" -lc 'printf "\nRC_PATH=%s\n" "$PATH"' | grep '^RC_PATH=' | tail -n 1)
+  [ -n "$line" ] || { echo "$rc_page: a login $shell gave no PATH" >&2; exit 1; }
+  printf '%s' "${line#RC_PATH=}"
 }
 
 read_page
@@ -159,15 +198,15 @@ for rc_i in "${!rc_kinds[@]}"; do
     echo "$rc_page:${rc_lines[rc_i]}: saved ${rc_commands[rc_i]}" >&2
     continue
   fi
-  PATH=$(bash -lc 'printf %s "$PATH"')
+  PATH=$(login_path)
   export PATH
   echo "$rc_page:${rc_lines[rc_i]}: $rc_prompt${rc_commands[rc_i]}" >&2
-  # The command runs in this shell, with errexit and pipefail off as in a
-  # reader's shell, so its status is the status of what it ran.
-  set +e +o pipefail
+  # The command runs in this shell with errexit, nounset and pipefail off,
+  # as in a reader's shell, so its status is the status of what it ran.
+  set +eu +o pipefail
   eval "${rc_commands[rc_i]}" > "$rc_work/out"
   rc_status=$?
-  set -e -o pipefail
+  set -eu -o pipefail
   cat "$rc_work/out" >&2
   if [ "$rc_status" -ne 0 ]; then
     echo "$rc_page:${rc_lines[rc_i]}: exit status $rc_status from: ${rc_commands[rc_i]}" >&2
@@ -184,3 +223,4 @@ for rc_i in "${!rc_kinds[@]}"; do
   fi
 done
 echo "$rc_page: ${#rc_kinds[@]} steps ran as the page shows" >&2
+if [ -n "${RC_DONE_FILE:-}" ]; then : > "$RC_DONE_FILE"; fi

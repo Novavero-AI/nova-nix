@@ -16,8 +16,10 @@ runs:
   using: composite
   steps:
     # The page goes through the environment rather than into the script's
-    # text, so a page path is never parsed as code.
-    - name: The session reader reads its cases
+    # text, so a page path is never parsed as code.  A run marks itself done
+    # in RC_DONE_FILE only after its last step, so a page whose `exit` ends
+    # the run early fails the check after it.
+    - name: The session reader reads and runs its cases
       if: runner.os == 'Windows'
       shell: powershell
       run: '& "$env:GITHUB_ACTION_PATH\run-console-cases.ps1"'
@@ -27,9 +29,19 @@ runs:
       shell: powershell
       env:
         PAGE: ${{ inputs.page }}
-      run: '& "$env:GITHUB_ACTION_PATH\run-console.ps1" -Page $env:PAGE'
+        RC_DONE_FILE: ${{ runner.temp }}/docs-page.done
+      run: |
+        Remove-Item -LiteralPath $env:RC_DONE_FILE -ErrorAction SilentlyContinue
+        & "$env:GITHUB_ACTION_PATH\run-console.ps1" -Page $env:PAGE
 
-    - name: The session reader reads its cases
+    - name: Every step of the page ran
+      if: runner.os == 'Windows'
+      shell: powershell
+      env:
+        RC_DONE_FILE: ${{ runner.temp }}/docs-page.done
+      run: if (-not (Test-Path -LiteralPath $env:RC_DONE_FILE)) { throw 'the page ended before its last step, as an exit in it does' }
+
+    - name: The session reader reads and runs its cases
       if: runner.os != 'Windows'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/run-console-cases.sh"
@@ -39,4 +51,14 @@ runs:
       shell: bash
       env:
         PAGE: ${{ inputs.page }}
-      run: bash "$GITHUB_ACTION_PATH/run-console.sh" "$PAGE"
+        RC_DONE_FILE: ${{ runner.temp }}/docs-page.done
+      run: |
+        rm -f "$RC_DONE_FILE"
+        bash "$GITHUB_ACTION_PATH/run-console.sh" "$PAGE"
+
+    - name: Every step of the page ran
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        RC_DONE_FILE: ${{ runner.temp }}/docs-page.done
+      run: '[ -f "$RC_DONE_FILE" ] || { echo "the page ended before its last step, as an exit in it does" >&2; exit 1; }'

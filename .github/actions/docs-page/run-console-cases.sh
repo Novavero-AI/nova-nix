@@ -130,6 +130,93 @@ ${fence}console
 \$ true
 EOF
 
+expect_status nounset-is-off-as-in-a-readers-shell 0 'steps ran as the page shows' <<EOF
+${fence}console
+\$ echo "[\${RC_CASE_UNSET_VARIABLE}]"
+[]
+${fence}
+EOF
+
+expect_status pipefail-is-off-as-in-a-readers-shell 0 'steps ran as the page shows' <<EOF
+${fence}console
+\$ false | true
+${fence}
+EOF
+
+expect_status an-indented-fence-is-refused 1 'a fence this runner does not read' <<EOF
+- a list item
+
+  ${fence}console
+  \$ false
+  ${fence}
+EOF
+
+expect_status a-tilde-fence-is-refused 1 'a fence this runner does not read' <<EOF
+~~~console
+\$ false
+~~~
+EOF
+
+expect_status a-four-backtick-fence-is-refused 1 'a fence this runner does not read' <<EOF
+${fence}\`text
+${fence}
+${fence}\`
+EOF
+
+expect_status a-capitalised-console-tag-is-refused 1 'tagged console, in lower case' <<EOF
+${fence}Console
+\$ false
+${fence}
+EOF
+
+expect_status an-absolute-file-is-refused 1 'a relative path under the current folder' <<EOF
+${fence}text file="/tmp/x"
+x
+${fence}
+EOF
+
+expect_status a-file-above-the-folder-is-refused 1 'a relative path under the current folder' <<EOF
+${fence}text file="a/../../x"
+x
+${fence}
+EOF
+
+expect_status another-attribute-ending-in-file-is-no-file 0 'steps ran as the page shows' <<EOF
+${fence}text profile="dev"
+x
+${fence}
+${fence}console
+\$ test ! -e dev
+${fence}
+EOF
+
+printf '%s\r\n' "${fence}console" "\$ mkdir -p \"$scratch/crlf\" && cd \"$scratch/crlf\"" "\$ basename \"\$PWD\"" 'crlf' "${fence}" \
+  | expect_status a-crlf-page-reads-as-lf 0 'steps ran as the page shows'
+
+# An exit in a page ends the run before the steps after it; the run does
+# not mark itself done, which is how the action tells it from a finished one.
+cat > "$scratch/exit.md" <<EOF
+${fence}console
+\$ exit 0
+\$ echo never
+${fence}
+EOF
+rm -f "$scratch/exit.done"
+RC_DONE_FILE="$scratch/exit.done" bash "$runner" "$scratch/exit.md" > /dev/null 2>&1 || true
+if [ -e "$scratch/exit.done" ]; then
+  echo "FAIL an-exit-leaves-the-run-unmarked: marked done"; failures=$((failures + 1))
+else
+  echo "ok   an-exit-leaves-the-run-unmarked"
+fi
+cat > "$scratch/done.md" <<EOF
+${fence}console
+\$ true
+${fence}
+EOF
+RC_DONE_FILE="$scratch/done.done" bash "$runner" "$scratch/done.md" > /dev/null 2>&1
+if [ -e "$scratch/done.done" ]; then echo "ok   a-finished-run-is-marked-done"; else
+  echo "FAIL a-finished-run-is-marked-done"; failures=$((failures + 1)); fi
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures case(s) failed" >&2
   exit 1

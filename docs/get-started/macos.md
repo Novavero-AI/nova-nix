@@ -76,8 +76,8 @@ as `history` numbers them.
 ## Uninstall
 
 Run the installer with `--uninstall` and `--remove-store`. That removes
-nova-nix, the lines the installer added to your startup files, the store, and
-your profiles and the fetch cache. It may ask for your password again, to
+nova-nix, the lines the installer added to your startup files, the store and
+your profiles. It may ask for your password again, to
 delete the `nova-nix Store` volume:
 
 ```console
