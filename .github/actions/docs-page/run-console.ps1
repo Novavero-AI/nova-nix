@@ -200,7 +200,15 @@ foreach ($step in $steps) {
     $command = [scriptblock]::Create("Set-StrictMode -Off; `$ErrorActionPreference = 'Continue'`n" + $step.Command)
     $objects = New-Object System.Collections.Generic.List[object]
     $errors = New-Object System.Collections.Generic.List[object]
-    foreach ($item in @(& $command 2>&1)) {
+    # An error that ends the command's statement, as a command PowerShell
+    # cannot find does, arrives here as an exception rather than a record,
+    # and is reported as the same failure.
+    try {
+        $items = @(& $command 2>&1)
+    } catch {
+        throw "${Page}:$($step.Line): $($step.Command) wrote an error: $($_.Exception.Message)"
+    }
+    foreach ($item in $items) {
         if ($item -is [System.Management.Automation.ErrorRecord]) {
             if ($item.Exception -is [System.Management.Automation.RemoteException]) {
                 Write-Host $item.Exception.Message
