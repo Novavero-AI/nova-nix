@@ -5,7 +5,11 @@
 -- Variable resolution is upstream's bindVars.  Every variable is bound
 -- before anything is evaluated, and one that no enclosing scope binds and
 -- no enclosing @with@ could supply fails the whole expression then, even on
--- a branch evaluation would never take.
+-- a branch evaluation would never take.  Of several, the one failed is the
+-- first upstream binds: a set's and a @let@'s bindings, and a set
+-- pattern's defaults, in the order of their names' symbols (a t'SymbolOrder'),
+-- the right operand of @>@ and @<=@ before the left, as upstream's parser
+-- swaps them, and a select's default before its dynamic names.
 --
 -- Lambda formals and eligible let\/rec bindings get positional
 -- (de Bruijn-style) indices via 'LexicalScope' and become 'EResolvedVar'.
@@ -21,7 +25,8 @@
 --
 -- Both are called once at parse time ('Nix.Parser.parseNix').
 module Nix.Expr.Resolve
-  ( resolveVars,
+  ( SymbolOrder (..),
+    resolveVars,
     resolveVarsIn,
     resolveRelativePaths,
     undefinedVariableMessage,
@@ -32,6 +37,8 @@ module Nix.Expr.Resolve
   )
 where
 
+import Data.Function (on)
+import Data.List (sortBy)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -61,24 +68,28 @@ data ScopeEntry
     -- globals always win over with-scopes.
     WithBarrier
 
--- | Bind every variable in an expression, given the names the base
--- environment binds around it ('staticGlobalNames', less
--- 'impureOnlyGlobalNames' under @pure-eval@).  Replaces 'EVar' with
--- 'EResolvedVar' where a lambda formal or an eligible let\/rec binding
--- binds the variable, with 'EWithVar' where only an enclosing @with@
--- could, and with a literal where it names one of the base environment's
--- constants ('globalConstant').  'Left' names the first unbound variable
--- the walk meets: the first in the source, unless attribute paths split
--- across bindings were merged.
-resolveVars :: Set Text -> Expr -> Either Text Expr
-resolveVars globals = resolve [GlobalNames globals]
+-- | The order of two names' symbols in the table the source is parsed
+-- into, which is the order upstream holds a set's and a @let@'s
+-- attributes and a set pattern's formals in, and so binds them in.
+newtype SymbolOrder = SymbolOrder (Text -> Text -> Ordering)
+
+-- | Bind every variable in an expression, given the order of its names'
+-- symbols and the names the base environment binds around it
+-- ('staticGlobalNames', less 'impureOnlyGlobalNames' under @pure-eval@).
+-- Replaces 'EVar' with 'EResolvedVar' where a lambda formal or an
+-- eligible let\/rec binding binds the variable, with 'EWithVar' where only
+-- an enclosing @with@ could, and with a literal where it names one of the
+-- base environment's constants ('globalConstant').  'Left' names the
+-- first unbound variable upstream's binding meets.
+resolveVars :: SymbolOrder -> Set Text -> Expr -> Either Text Expr
+resolveVars order globals = resolve order [GlobalNames globals]
 
 -- | 'resolveVars' for an expression a @scopedImport@ scope's names are
 -- bound around, over the base environment's, as upstream's
 -- @prim_scopedImport@ binds them in a static environment of their own
 -- (primops.cc): a constant's name the scope binds is the scope's.
-resolveVarsIn :: Set Text -> Set Text -> Expr -> Either Text Expr
-resolveVarsIn scope globals = resolve [NameBarrier scope, GlobalNames globals]
+resolveVarsIn :: SymbolOrder -> Set Text -> Set Text -> Expr -> Either Text Expr
+resolveVarsIn order scope globals = resolve order [NameBarrier scope, GlobalNames globals]
 
 -- | The constants upstream's base environment binds as names, which its
 -- lexer reads as identifiers (@createBaseEnv@ in primops.cc): a variable
@@ -97,12 +108,12 @@ undefinedVariableMessage :: Text -> Text
 undefinedVariableMessage name = "undefined variable '" <> name <> "'"
 
 -- | Walk the AST, maintaining a scope stack.
-resolve :: [ScopeEntry] -> Expr -> Either Text Expr
-resolve stack expr = case expr of
+resolve :: SymbolOrder -> [ScopeEntry] -> Expr -> Either Text Expr
+resolve order stack expr = case expr of
   ELit _ -> Right expr
-  EStr parts -> EStr <$> traverse (resolvePart stack) parts
-  EIndStr parts -> EIndStr <$> traverse (resolvePart stack) parts
-  EPathStr headPiece parts -> EPathStr headPiece <$> traverse (resolvePart stack) parts
+  EStr parts -> EStr <$> traverse (resolvePart order stack) parts
+  EIndStr parts -> EIndStr <$> traverse (resolvePart order stack) parts
+  EPathStr headPiece parts -> EPathStr headPiece <$> traverse (resolvePart order stack) parts
   EVar name -> resolveVar stack name
   EResolvedVar _ _ -> Right expr
   EPos _ -> Right expr
@@ -112,38 +123,40 @@ resolve stack expr = case expr of
         -- set binding @__overrides@ is looked up by name instead, as its
         -- frame is scoped so that an override reaches every reader.
         let innerStack = lexicalScopeFromBindings bindings : stack
-         in recAttrs <$> traverse (resolveLetBinding stack innerStack) bindings
+         in recAttrs <$> inBindingOrder order (resolveLetBinding order stack innerStack) bindings
     | otherwise ->
         -- Fallback: dynamic keys, or __overrides - use NameBarrier.  Bindings
         -- resolve against newStack (siblings visible), but a plain @inherit x@
         -- must reference the OUTER scope - resolveLetBinding handles that, so
         -- the barrier does not turn @inherit x@ into a self-reference.
         let newStack = NameBarrier (collectBindingNames bindings) : stack
-         in recAttrs <$> traverse (resolveLetBinding stack newStack) bindings
+         in recAttrs <$> inBindingOrder order (resolveLetBinding order stack newStack) bindings
   EAttrs False bindings _captureInfo ->
     -- Non-recursive: bindings use the outer scope.
-    (\resolved -> EAttrs False resolved NoCaptureInfo) <$> traverse (resolveBinding stack) bindings
-  EList elems -> EList <$> traverse (resolve stack) elems
+    (\resolved -> EAttrs False resolved NoCaptureInfo) <$> inBindingOrder order (resolveBinding order stack) bindings
+  EList elems -> EList <$> traverse (resolve order stack) elems
   ESelect target path defExpr ->
-    ESelect
-      <$> resolve stack target
-      <*> traverse (resolveKey stack) path
-      <*> traverse (resolve stack) defExpr
+    -- The default is bound before the path's dynamic names, as
+    -- upstream's @ExprSelect::bindVars@ binds them.
+    (\resolvedTarget resolvedDefault resolvedPath -> ESelect resolvedTarget resolvedPath resolvedDefault)
+      <$> resolve order stack target
+      <*> traverse (resolve order stack) defExpr
+      <*> traverse (resolveKey order stack) path
   EHasAttr target path ->
-    EHasAttr <$> resolve stack target <*> traverse (resolveKey stack) path
-  EApp f x -> EApp <$> resolve stack f <*> resolve stack x
+    EHasAttr <$> resolve order stack target <*> traverse (resolveKey order stack) path
+  EApp f x -> EApp <$> resolve order stack f <*> resolve order stack x
   ELambda pos formals body _captures ->
     let newStack = lexicalScopeFromFormals formals : stack
      in (\resolvedFormals resolvedBody -> ELambda pos resolvedFormals resolvedBody NoCaptureInfo)
-          <$> resolveFormalsDefaults newStack formals
-          <*> resolve newStack body
+          <$> resolveFormalsDefaults order newStack formals
+          <*> resolve order newStack body
   ELet bindings body _captureInfo
     | allStaticSingleKey bindings ->
         -- Positional: all bindings are single static keys or inherits.
         let innerStack = lexicalScopeFromBindings bindings : stack
          in letIn
-              <$> traverse (resolveLetBinding stack innerStack) bindings
-              <*> resolve innerStack body
+              <$> inBindingOrder order (resolveLetBinding order stack innerStack) bindings
+              <*> resolve order innerStack body
     | otherwise ->
         -- Fallback: dynamic keys - use NameBarrier.  As above,
         -- resolveLetBinding resolves a plain @inherit x@ against the outer scope
@@ -154,23 +167,50 @@ resolve stack expr = case expr of
         -- the dynamic one.
         let newStack = NameBarrier (collectBindingNames bindings) : stack
             staticOnly dynamic@(NamedBinding _ (DynamicKey _) _) = Right dynamic
-            staticOnly binding = resolveLetBinding stack newStack binding
+            staticOnly binding = resolveLetBinding order stack newStack binding
          in letIn
-              <$> traverse staticOnly bindings
-              <*> resolve newStack body
-  EIf c t f -> EIf <$> resolve stack c <*> resolve stack t <*> resolve stack f
+              <$> inBindingOrder order staticOnly bindings
+              <*> resolve order newStack body
+  EIf c t f -> EIf <$> resolve order stack c <*> resolve order stack t <*> resolve order stack f
   EWithVar _ -> Right expr
   EWith scope body ->
     -- Push WithBarrier for the body so that unresolved names
     -- inside a with-scope are upgraded to EWithVar.
-    EWith <$> resolve stack scope <*> resolve (WithBarrier : stack) body
+    EWith <$> resolve order stack scope <*> resolve order (WithBarrier : stack) body
   EAssert shown cond body ->
-    EAssert shown <$> resolve stack cond <*> resolve stack body
-  EUnary op operand -> EUnary op <$> resolve stack operand
-  EBinary op l r -> EBinary op <$> resolve stack l <*> resolve stack r
+    EAssert shown <$> resolve order stack cond <*> resolve order stack body
+  EUnary op operand -> EUnary op <$> resolve order stack operand
+  EBinary op l r -> case operandBoundFirst op of
+    LeftOperand -> EBinary op <$> resolve order stack l <*> resolve order stack r
+    RightOperand -> flip (EBinary op) <$> resolve order stack r <*> resolve order stack l
   where
     recAttrs resolved = EAttrs True resolved NoCaptureInfo
     letIn resolved body = ELet resolved body NoCaptureInfo
+
+-- | An operand of a binary operator.
+data Operand = LeftOperand | RightOperand
+
+-- | The operand of a binary operator upstream binds first.  @a > b@ is
+-- @b < a@ upstream, and @a <= b@ is @!(b < a)@, so their right operand is
+-- bound first (parser.y); every other operator binds its left operand
+-- first, as the expression it parses to holds it first.
+operandBoundFirst :: BinaryOp -> Operand
+operandBoundFirst op = case op of
+  OpGt -> RightOperand
+  OpLte -> RightOperand
+  OpAdd -> LeftOperand
+  OpSub -> LeftOperand
+  OpMul -> LeftOperand
+  OpDiv -> LeftOperand
+  OpAnd -> LeftOperand
+  OpOr -> LeftOperand
+  OpImpl -> LeftOperand
+  OpEq -> LeftOperand
+  OpNeq -> LeftOperand
+  OpLt -> LeftOperand
+  OpGte -> LeftOperand
+  OpConcat -> LeftOperand
+  OpUpdate -> LeftOperand
 
 -- | Resolve a variable by walking the scope stack.
 --
@@ -388,25 +428,25 @@ collectBindingNames = foldl' addNames Set.empty
     addNames acc (InheritFrom _ names) = foldl' (flip Set.insert) acc [name | InheritedName _ name <- names]
 
 -- | Resolve variables inside string parts.
-resolvePart :: [ScopeEntry] -> StringPart -> Either Text StringPart
-resolvePart _ p@(StrLit _) = Right p
-resolvePart _ p@(StrEsc _) = Right p
-resolvePart stack (StrInterp e) = StrInterp <$> resolve stack e
+resolvePart :: SymbolOrder -> [ScopeEntry] -> StringPart -> Either Text StringPart
+resolvePart _ _ p@(StrLit _) = Right p
+resolvePart _ _ p@(StrEsc _) = Right p
+resolvePart order stack (StrInterp e) = StrInterp <$> resolve order stack e
 
 -- | Resolve variables inside attribute keys.
-resolveKey :: [ScopeEntry] -> AttrKey -> Either Text AttrKey
-resolveKey _ k@(StaticKey _) = Right k
-resolveKey stack (DynamicKey e) = DynamicKey <$> resolve stack e
+resolveKey :: SymbolOrder -> [ScopeEntry] -> AttrKey -> Either Text AttrKey
+resolveKey _ _ k@(StaticKey _) = Right k
+resolveKey order stack (DynamicKey e) = DynamicKey <$> resolve order stack e
 
 -- | Resolve variables inside a non-recursive set's binding.  The set adds
 -- no env level, so an inherited variable resolves where the set stands,
 -- like every other value.
-resolveBinding :: [ScopeEntry] -> Binding -> Either Text Binding
-resolveBinding stack (NamedBinding pos key bodyExpr) =
-  NamedBinding pos <$> resolveKey stack key <*> resolve stack bodyExpr
-resolveBinding stack (Inherit pos name var) = Inherit pos name <$> resolve stack var
-resolveBinding stack (InheritFrom fromExpr names) =
-  (`InheritFrom` names) <$> resolve stack fromExpr
+resolveBinding :: SymbolOrder -> [ScopeEntry] -> Binding -> Either Text Binding
+resolveBinding order stack (NamedBinding pos key bodyExpr) =
+  NamedBinding pos <$> resolveKey order stack key <*> resolve order stack bodyExpr
+resolveBinding order stack (Inherit pos name var) = Inherit pos name <$> resolve order stack var
+resolveBinding order stack (InheritFrom fromExpr names) =
+  (`InheritFrom` names) <$> resolve order stack fromExpr
 
 -- | Check if all bindings are eligible for positional resolution:
 -- each binding must be either a static key or an inherit.  Blocks with
@@ -447,26 +487,70 @@ lexicalScopeFromBindings bindings =
 -- @ExprLet::eval@ evaluate an Inherited attribute (eval.cc at 2.24.9):
 -- the inherited name references the enclosing scope, never the block being
 -- defined, whose own @x@ would make it a self-reference.
-resolveLetBinding :: [ScopeEntry] -> [ScopeEntry] -> Binding -> Either Text Binding
-resolveLetBinding _ innerStack (NamedBinding pos key bodyExpr) =
-  NamedBinding pos <$> resolveKey innerStack key <*> resolve innerStack bodyExpr
-resolveLetBinding _ innerStack (InheritFrom fromExpr names) =
-  (`InheritFrom` names) <$> resolve innerStack fromExpr
-resolveLetBinding outerStack _ (Inherit pos name var) =
-  Inherit pos name <$> resolve outerStack var
+resolveLetBinding :: SymbolOrder -> [ScopeEntry] -> [ScopeEntry] -> Binding -> Either Text Binding
+resolveLetBinding order _ innerStack (NamedBinding pos key bodyExpr) =
+  NamedBinding pos <$> resolveKey order innerStack key <*> resolve order innerStack bodyExpr
+resolveLetBinding order _ innerStack (InheritFrom fromExpr names) =
+  (`InheritFrom` names) <$> resolve order innerStack fromExpr
+resolveLetBinding order outerStack _ (Inherit pos name var) =
+  Inherit pos name <$> resolve order outerStack var
 
 -- | Resolve variables inside formal default expressions.
-resolveFormalsDefaults :: [ScopeEntry] -> Formals -> Either Text Formals
-resolveFormalsDefaults _ f@(FormalName _) = Right f
-resolveFormalsDefaults stack (FormalSet formals ellipsis) =
-  (`FormalSet` ellipsis) <$> traverse (resolveFormal stack) formals
-resolveFormalsDefaults stack (FormalNamedSet name formals ellipsis) =
-  (\resolved -> FormalNamedSet name resolved ellipsis) <$> traverse (resolveFormal stack) formals
+resolveFormalsDefaults :: SymbolOrder -> [ScopeEntry] -> Formals -> Either Text Formals
+resolveFormalsDefaults _ _ f@(FormalName _) = Right f
+resolveFormalsDefaults order stack (FormalSet formals ellipsis) =
+  (`FormalSet` ellipsis) <$> inFormalOrder order (resolveFormal order stack) formals
+resolveFormalsDefaults order stack (FormalNamedSet name formals ellipsis) =
+  (\resolved -> FormalNamedSet name resolved ellipsis) <$> inFormalOrder order (resolveFormal order stack) formals
+
+-- | Bind a set's or a @let@'s bindings in the order upstream binds them
+-- (@ExprAttrs::bindVars@ and @ExprLet::bindVars@, nixexpr.cc at 2.24.9 and
+-- 2.36.0): the source of each @inherit (...)@ as written, then each named
+-- binding by its name's symbol, then each dynamic one as written.  The
+-- bindings keep the order they were written in.
+inBindingOrder :: SymbolOrder -> (Binding -> Either Text Binding) -> [Binding] -> Either Text [Binding]
+inBindingOrder (SymbolOrder compareNames) = inOrderOf bindingOrder
+  where
+    bindingOrder left right = case (passOf left, passOf right) of
+      ((NamesPass, Just leftName), (NamesPass, Just rightName)) -> compareNames leftName rightName
+      ((leftPass, _), (rightPass, _)) -> compare leftPass rightPass
+    -- The pass that binds a binding, and the name it binds in the pass
+    -- that binds names.
+    passOf binding = case binding of
+      InheritFrom {} -> (SourcesPass, Nothing)
+      Inherit _ name _ -> (NamesPass, Just name)
+      NamedBinding _ (StaticKey name) _ -> (NamesPass, Just name)
+      NamedBinding _ (DynamicKey _) _ -> (DynamicsPass, Nothing)
+
+-- | The passes of upstream's binding of a set or a @let@, in the order it
+-- makes them ('inBindingOrder').
+data BindingPass = SourcesPass | NamesPass | DynamicsPass
+  deriving (Eq, Ord)
+
+-- | Bind a set pattern's defaults in the order upstream binds them, by
+-- their formals' symbols, as its parser sorts the formals
+-- (@ExprLambda::bindVars@ in nixexpr.cc, and @validateFormals@).  The
+-- formals keep the order they were written in.
+inFormalOrder :: SymbolOrder -> (Formal -> Either Text Formal) -> [Formal] -> Either Text [Formal]
+inFormalOrder (SymbolOrder compareNames) = inOrderOf (\left right -> compareNames (fName left) (fName right))
+
+-- | Run an action on each element, giving the results in the list's
+-- order, or the failure of the first element to fail in the order given,
+-- ties in the list's own order.  The order only decides which failure is
+-- given, so it is not taken unless one fails: each action runs once, its
+-- result shared by both walks.
+inOrderOf :: (a -> a -> Ordering) -> (a -> Either e a) -> [a] -> Either e [a]
+inOrderOf ordering act items = case sequenceA results of
+  -- A result failed, so the walk in the order given stops at a failure.
+  Left _ -> traverse snd (sortBy (ordering `on` fst) (zip items results))
+  resolved -> resolved
+  where
+    results = map act items
 
 -- | Resolve variables inside a single formal's default expression.
-resolveFormal :: [ScopeEntry] -> Formal -> Either Text Formal
-resolveFormal stack (Formal pos name defExpr) =
-  Formal pos name <$> traverse (resolve stack) defExpr
+resolveFormal :: SymbolOrder -> [ScopeEntry] -> Formal -> Either Text Formal
+resolveFormal order stack (Formal pos name defExpr) =
+  Formal pos name <$> traverse (resolve order stack) defExpr
 
 -- ---------------------------------------------------------------------------
 -- Path resolution

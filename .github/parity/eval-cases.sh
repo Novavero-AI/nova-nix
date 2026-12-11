@@ -930,6 +930,35 @@ if upstreamAtLeast 2.25.4; then
   withConfig "pure-eval = true" unparsed "of two duplicates in a merge under pure-eval, the program's before currentTime" '{ a = { zz = 1; currentTime = 1; }; a = { zz = 2; currentTime = 2; }; }'
   unparsed "of two duplicates in a merge, currentTime named at startup" '{ a = { zz = 1; currentTime = 1; }; a = { zz = 2; currentTime = 2; }; }'
 fi
+# Binding reads a set's, a let's and a set pattern's names in the same
+# order, so of several undefined variables the one refused is in the binding
+# whose name was interned first, after the source of each inherit (...) and
+# before each dynamic name (ExprAttrs::bindVars in nixexpr.cc).
+refusedAtPosition "of two undefined variables in a set, the one in the binding named at startup" '{ zz = x1; name = x2; }'
+refusedAtPosition "of two undefined variables in a recursive set, the one named at startup" 'rec { zz = x1; name = x2; }'
+refusedAtPosition "of two undefined variables in a let, the one named at startup" 'let zz = x1; name = x2; in 1'
+refusedAtPosition "of two undefined defaults in a set pattern, the one named at startup" '({ zz ? x1, name ? x2 }: 1) { }'
+refusedAtPosition "an undefined inherit source before an undefined value" '{ name = x2; inherit (y1) zz; }'
+refusedAtPosition "an inherited name named at startup before a value" '{ zz = x1; inherit name; }'
+# The ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+refusedAtPosition "an undefined value before an undefined dynamic one" '{ ${toString "d"} = d1; zz = x2; }'
+refusedAtPosition "of two undefined variables in a merged set, the one named at startup" '{ a.zz = x1; b = x3; a.name = x2; }'
+refusedAtPosition "a formal whose name a default writes first is bound first" '({ a ? (b: x1), b ? x2 }: 1) { }'
+# a > b is b < a and a <= b is !(b < a) (parser.y), so their right
+# operands are bound first, and a select binds its default before its
+# dynamic names (ExprSelect::bindVars).
+refusedAtPosition "the right operand of > is bound first" 'x1 > x2'
+refusedAtPosition "the right operand of <= is bound first" 'x1 <= x2'
+refusedAtPosition "the left operand of < is bound first" 'x1 < x2'
+refusedAtPosition "the left operand of >= is bound first" 'x1 >= x2'
+# The ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+refusedAtPosition "a select's default is bound before its dynamic names" '{}.${x2}.${x3} or x4'
+printf '{ zq = parityUndefinedFirst; zr = parityUndefinedSecond; }\n' >"$fixture/undefined-twice.nix"
+refusedAtPosition "of two undefined variables in an imported set, the one named before the import" 'let zr = 1; in import ./undefined-twice.nix'
+refusedAtPosition "of two undefined variables in an imported set, the one evaluation named before the import" 'builtins.seq (builtins.listToAttrs [ { name = "z" + "r"; value = 1; } ]) (import ./undefined-twice.nix)'
+refusedAtPosition "of two undefined variables in an imported set, the file's first" 'import ./undefined-twice.nix'
 echo
 
 echo "== where a duplicate formal is refused =="
