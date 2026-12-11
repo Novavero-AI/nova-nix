@@ -97,15 +97,10 @@ jobs:
         if: runner.os == 'Windows'
         uses: ./.github/actions/windows-icon
 
-      # On Linux and macOS the sandbox's helper ships beside nova-nix, which
-      # finds it there.
-      - name: Build the executable
+      # The executables this OS ships (.github/executables/stage.sh).
+      - name: Build the executables
         shell: bash
-        run: |
-          set -euo pipefail
-          targets=(exe:nova-nix)
-          if [ "$RUNNER_OS" != Windows ]; then targets+=(exe:nova-nix-sandbox); fi
-          cabal install "${targets[@]}" --install-method=copy --installdir=staged --overwrite-policy=always
+        run: .github/executables/stage.sh staged
 
       # Before the archive is made, so that an executable that lost the icon
       # or the manifest is never archived.

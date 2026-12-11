@@ -1101,9 +1101,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          targets=(exe:nova-nix)
-          if [ "$RUNNER_OS" != Windows ]; then targets+=(exe:nova-nix-sandbox); fi
-          cabal install "${targets[@]}" --install-method=copy --installdir=staged/bin --overwrite-policy=always
+          .github/executables/stage.sh staged/bin
           mkdir -p staged/share/nova-nix/nix staged/share/nova-nix/develop
           cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
           cp data/develop/get-env.sh data/develop/COPYING staged/share/nova-nix/develop/
@@ -1529,7 +1527,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cabal install exe:nova-nix --install-method=copy --installdir=staged/bin --overwrite-policy=always
+          .github/executables/stage.sh staged/bin
           mkdir -p staged/share/nova-nix/nix
           cp data/nix/fetchurl.nix staged/share/nova-nix/nix/
 
