@@ -789,7 +789,7 @@ testParserExprs = do
           "{ a, b }: a"
           ( ELambda
               (testPos 1 1)
-              (FormalSet [Formal "a" Nothing, Formal "b" Nothing] False)
+              (FormalSet [Formal (testPos 1 3) "a" Nothing, Formal (testPos 1 6) "b" Nothing] False)
               (EResolvedVar 0 0)
               NoCaptureInfo
           ),
@@ -799,7 +799,7 @@ testParserExprs = do
           "{ a ? 1 }: a"
           ( ELambda
               (testPos 1 1)
-              (FormalSet [Formal "a" (Just (ELit (NixInt 1)))] False)
+              (FormalSet [Formal (testPos 1 3) "a" (Just (ELit (NixInt 1)))] False)
               (EResolvedVar 0 0)
               NoCaptureInfo
           ),
@@ -809,7 +809,7 @@ testParserExprs = do
           "{ a, ... }: a"
           ( ELambda
               (testPos 1 1)
-              (FormalSet [Formal "a" Nothing] True)
+              (FormalSet [Formal (testPos 1 3) "a" Nothing] True)
               (EResolvedVar 0 0)
               NoCaptureInfo
           ),
@@ -819,7 +819,7 @@ testParserExprs = do
           "args@{ a }: a"
           ( ELambda
               (testPos 1 1)
-              (FormalNamedSet "args" [Formal "a" Nothing] False)
+              (FormalNamedSet "args" [Formal (testPos 1 8) "a" Nothing] False)
               (EResolvedVar 0 1)
               NoCaptureInfo
           ),
@@ -829,7 +829,7 @@ testParserExprs = do
           "{ a }@args: a"
           ( ELambda
               (testPos 1 1)
-              (FormalNamedSet "args" [Formal "a" Nothing] False)
+              (FormalNamedSet "args" [Formal (testPos 1 3) "a" Nothing] False)
               (EResolvedVar 0 1)
               NoCaptureInfo
           ),

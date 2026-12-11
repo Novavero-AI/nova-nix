@@ -463,12 +463,13 @@ formalName = 0
 formalSet = 1
 formalNamedSet = 2
 
--- | Kinds of a set pattern formal's default, the second of the three
--- words of its entry, the formal's name before it and its code after it:
--- none, code made in the call's frame, or a variable naming a slot of the
--- call's frame whose cell the formal's slot shares
--- ('Nix.Eval.EvalFormals.SharedDefault').  A C lambda's formal entries
--- hold the same words (@nn_formal_entry_t@, cbits/nn_lambda.h).
+-- | Kinds of a set pattern formal's default, the third of the four words
+-- of its entry, after the formal's name and the position it is written
+-- at, and before its code: none, code made in the call's frame, or a
+-- variable naming a slot of the call's frame whose cell the formal's slot
+-- shares ('Nix.Eval.EvalFormals.SharedDefault').  A C lambda's formal
+-- entries hold the same words but the position (@nn_formal_entry_t@,
+-- cbits/nn_lambda.h).
 formalNoDefault, formalDefault, formalSharedDefault :: Word32
 formalNoDefault = 0
 formalDefault = 1

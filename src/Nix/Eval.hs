@@ -164,7 +164,7 @@ import Nix.Eval.CList (CList, clistDrop, clistIndex)
 import Nix.Eval.CStr (cstrText)
 import Nix.Eval.CThunk (CThunkPtr)
 import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValue)
-import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, lambdaCodeBody, lambdaCodePos, reassembleDouble, reassembleInt64)
+import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodePos, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
 import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
 import Nix.Eval.Operator (addToFloat, addToInteger, assertEqual, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual)
@@ -2917,23 +2917,34 @@ builtinMapAttrs funcArg (VAttrs attrs) =
 builtinMapAttrs _ other =
   expectedFailure "a set" other
 
--- | Formals for lambdas, an empty set for builtins, an error otherwise -
--- including functor sets: upstream's primop never consults
+-- | Formals for lambdas, an empty set for builtins, an error otherwise,
+-- functor sets included: upstream's primop never consults
 -- @__functionArgs@ (nixpkgs lib.functionArgs handles that in Nix).
+-- Each attribute is at its formal's position, as @prim_functionArgs@
+-- inserts it (primops.cc at 2.24.9 and 2.36.0).
 builtinFunctionArgs :: (MonadEval m) => NixValue -> m NixValue
-builtinFunctionArgs (VLambda _ formals _) = formalsToAttrs formals
+builtinFunctionArgs (VLambda _ formals code) = lambdaCodeFormalPositions code >>= formalsToAttrs formals . Map.fromList
 builtinFunctionArgs (VBuiltin _ _) = valuesSet SetFunctionArgs Map.empty
 builtinFunctionArgs _ = throwEvalError "'functionArgs' requires a function"
 
-formalsToAttrs :: (MonadCData m) => EvalFormals -> m NixValue
-formalsToAttrs (EFName _) = valuesSet SetFunctionArgs Map.empty
-formalsToAttrs (EFSet _ formals _) = formalsListToAttrs formals
-formalsToAttrs (EFNamedSet _ _ formals _) = formalsListToAttrs formals
+-- | A function's formals as @functionArgs@ gives them, each at the
+-- position given for it.
+formalsToAttrs :: (MonadEval m) => EvalFormals -> Map Symbol PosIdx -> m NixValue
+formalsToAttrs (EFName _) _ = valuesSet SetFunctionArgs Map.empty
+formalsToAttrs (EFSet _ formals _) positions = formalsListToAttrs positions formals
+formalsToAttrs (EFNamedSet _ _ formals _) positions = formalsListToAttrs positions formals
 
-formalsListToAttrs :: (MonadCData m) => [EvalFormal] -> m NixValue
-formalsListToAttrs formals =
-  traverse evaluated (Map.fromList [(efName f, VBool (hasDefault (efDefault f))) | f <- formals])
-    >>= fmap VAttrs . attrSetFromSymbols SetFunctionArgs
+-- | The set of formals, each at its position.  Every closure's formals are
+-- decoded from the code it holds, so a formal that code gives no position
+-- is one only a corrupt bytecode store holds.
+formalsListToAttrs :: (MonadEval m) => Map Symbol PosIdx -> [EvalFormal] -> m NixValue
+formalsListToAttrs positions formals =
+  traverse entry (Map.fromList [(efName f, f) | f <- formals])
+    >>= fmap VAttrs . attrSetFromSymbolEntries SetFunctionArgs
+  where
+    entry formal = case Map.lookup (efName formal) positions of
+      Just pos -> AttrEntry pos <$> evaluated (VBool (hasDefault (efDefault formal)))
+      Nothing -> corruptBytecode "formal" (symbolText (efName formal))
 
 -- | Upstream's @prim_zipAttrsWith@ (primops.cc): the function is forced and
 -- checked as @forceFunction@ checks it before the list is forced, so it

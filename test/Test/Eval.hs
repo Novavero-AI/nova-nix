@@ -7136,6 +7136,13 @@ testUnsafeGetAttrPos = do
       inFile "listToAttrs is at the element's value" "builtins.unsafeGetAttrPos \"k\" (builtins.listToAttrs [ {\n  name = \"k\";\n  value = 1;\n} ])" (3, 3),
       noPosition "mapAttrs makes attributes with none" "builtins.unsafeGetAttrPos \"a\" (builtins.mapAttrs (n: v: v) {\n  a = 1;\n})",
       noPosition "a builtin has none" "builtins.unsafeGetAttrPos \"map\" builtins",
+      -- functionArgs inserts each formal at the position of its name
+      -- (prim_functionArgs in primops.cc), the one the parser records for
+      -- it (parser.y).
+      inFile "functionArgs gives a formal its name's position" "builtins.unsafeGetAttrPos \"b\" (builtins.functionArgs ({\n  a,\n  b ? 1\n}: a))" (3, 3),
+      inFile "functionArgs gives a formal of a named set pattern its name's position" "builtins.unsafeGetAttrPos \"a\" (builtins.functionArgs (args@{\n  b, a ? 1 }: a))" (2, 6),
+      inFile "functionArgs gives each formal of a pattern its own position" "builtins.unsafeGetAttrPos \"zfirst\" (builtins.functionArgs ({ zsecond\n, zfirst\n}: 1))" (2, 3),
+      noPosition "functionArgs of a function of one argument has no formal to place" "builtins.unsafeGetAttrPos \"x\" (builtins.functionArgs (\nx: x))",
       -- A derivation's own attributes are on the wrapper's lines
       -- ('derivationWrapperSource'), under upstream's file name.
       inWrapper "a derivation's type is in the wrapper" "type" (51, 7),
@@ -11815,10 +11822,10 @@ testSharedVariableCellsIO = do
         let formals =
               FormalNamedSet
                 "zshareArgs"
-                [ Formal "zshareP" (Just (EResolvedVar 0 4)),
-                  Formal "zshareQ" (Just (EResolvedVar 0 1)),
-                  Formal "zshareR" (Just (EResolvedVar 0 2)),
-                  Formal "zshareS" (Just (EResolvedVar 0 0))
+                [ Formal (testPos 1 3) "zshareP" (Just (EResolvedVar 0 4)),
+                  Formal (testPos 1 6) "zshareQ" (Just (EResolvedVar 0 1)),
+                  Formal (testPos 1 9) "zshareR" (Just (EResolvedVar 0 2)),
+                  Formal (testPos 1 12) "zshareS" (Just (EResolvedVar 0 0))
                 ]
                 False
         idx <- compileExpr (ELambda (testPos 1 1) formals (ELit NixNull) NoCaptureInfo)

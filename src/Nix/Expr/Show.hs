@@ -260,4 +260,4 @@ formalsOf = \case
   where
     setPattern formals ellipsis =
       "{ " <> mconcat (intersperse ", " (map formal (byName fName formals) <> ["..." | ellipsis])) <> " }"
-    formal (Formal name fallback) = identifier name <> foldMap (\value -> " ? " <> printed value) fallback
+    formal (Formal _ name fallback) = identifier name <> foldMap (\value -> " ? " <> printed value) fallback

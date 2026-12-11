@@ -35,6 +35,7 @@ module Nix.Eval.Compile
     decodeBcFormals,
     lambdaCodeBody,
     lambdaCodePos,
+    lambdaCodeFormalPositions,
     BcCaptureInfo (..),
     BcCapturedSlots (..),
     decodeBcCaptureInfo,
@@ -102,6 +103,7 @@ import Nix.Eval.CBytecode
     cbcEmitData,
     cbcEmitString,
     cbcEmitText,
+    cbcFlags,
     formalDefault,
     formalName,
     formalNamedSet,
@@ -413,16 +415,18 @@ compileWith recorder = go
           ++ formalWords
 
     -- \| A set pattern's formal entries, the first formal in the slot
-    -- given, each three words: the name, the kind of its default and the
-    -- default's code ('formalDefaultWords').
+    -- given, each four words: the name, the position it is written at,
+    -- the kind of its default and the default's code
+    -- ('formalDefaultWords').
     compileFormalEntries :: Int -> [Formal] -> IO [Word32]
     compileFormalEntries firstFormal formals = do
       pending <- mapM compilePendingFormal formals
       entries <- shareFormalDefaults firstFormal pending
-      pure (concat [[unSymbol name, kind, code] | EvalFormal name def <- entries, let (kind, code) = formalDefaultWords def])
+      posWords <- mapM (positionWord . fPos) formals
+      pure (concat [[unSymbol name, posWord, kind, code] | (EvalFormal name def, posWord) <- zip entries posWords, let (kind, code) = formalDefaultWords def])
 
     compilePendingFormal :: Formal -> IO PendingFormal
-    compilePendingFormal (Formal name defExpr) = do
+    compilePendingFormal (Formal _ name defExpr) = do
       sym <- symbolIntern name
       PendingFormal sym <$> pendingDefault go defExpr
 
@@ -742,24 +746,28 @@ decodeBinaryOp tag
 -- never reads it, so a caller passes it evaluated rather than as a thunk.
 decodeBcFormals :: (MonadCData m) => (Word32 -> m FormalDefault) -> Word8 -> Word32 -> m (Maybe EvalFormals)
 decodeBcFormals unknownKind flags !dataOff
-  | flags == formalName = Just . EFName . Symbol <$> cbcData formalsOff
-  | flags == formalSet = do
-      lambdaSym <- cbcData formalsOff
-      count <- cbcData (formalsOff + 1)
-      ellipsis <- cbcData (formalsOff + 2)
-      formals <- decodeFormalEntries unknownKind (fromIntegral count) (formalsOff + 3)
-      pure (Just (EFSet (lambdaNameFromSymbol lambdaSym) formals (ellipsis /= 0)))
-  | flags == formalNamedSet = do
-      lambdaSym <- cbcData formalsOff
-      nameSym <- cbcData (formalsOff + 1)
-      count <- cbcData (formalsOff + 2)
-      ellipsis <- cbcData (formalsOff + 3)
-      formals <- decodeFormalEntries unknownKind (fromIntegral count) (formalsOff + 4)
-      pure (Just (EFNamedSet (lambdaNameFromSymbol lambdaSym) (Symbol nameSym) formals (ellipsis /= 0)))
+  | flags == formalName = Just . EFName . Symbol <$> cbcData (dataOff + 1)
+  | Just (countOff, entriesOff) <- formalEntriesAt flags dataOff = do
+      lambdaName <- lambdaNameFromSymbol <$> cbcData (dataOff + 1)
+      count <- cbcData countOff
+      allowExtra <- (/= 0) <$> cbcData (countOff + 1)
+      formals <- decodeFormalEntries unknownKind (fromIntegral count) entriesOff
+      if flags == formalSet
+        then pure (Just (EFSet lambdaName formals allowExtra))
+        else (\nameSym -> Just (EFNamedSet lambdaName (Symbol nameSym) formals allowExtra)) <$> cbcData (dataOff + 2)
   | otherwise = pure Nothing
-  where
-    -- The position is the first word, which only the XML writer reads.
-    formalsOff = dataOff + 1
+
+-- | Where a set pattern's formal entries are among a function's words,
+-- from its formal type and the offset of its words: the offset of their
+-- count, which the ellipsis flag follows, and that of the first entry.
+-- The words lead with the function's position, which only the XML writer
+-- reads, and its name's symbol; a named set pattern's name comes next.
+-- None for a function of one argument.
+formalEntriesAt :: Word8 -> Word32 -> Maybe (Word32, Word32)
+formalEntriesAt flags dataOff
+  | flags == formalSet = Just (dataOff + 2, dataOff + 4)
+  | flags == formalNamedSet = Just (dataOff + 3, dataOff + 5)
+  | otherwise = Nothing
 
 -- | The bytecode index of the body of the function that made a closure,
 -- the second argument of its 'OpLambda' instruction.
@@ -772,19 +780,43 @@ lambdaCodeBody (LambdaCode code) = cbcArg2 code
 lambdaCodePos :: (MonadCData m) => LambdaCode -> m PosIdx
 lambdaCodePos (LambdaCode code) = PosIdx <$> (cbcArg1 code >>= cbcData)
 
+-- | Each formal of the function that made a closure, its name and the
+-- position it is written at, in the order of the function's formal
+-- entries ('decodeBcFormals'): none for a function of one argument.
+-- Only @builtins.functionArgs@ reads the positions, so a closure holds
+-- none of them.
+lambdaCodeFormalPositions :: (MonadCData m) => LambdaCode -> m [(Symbol, PosIdx)]
+lambdaCodeFormalPositions (LambdaCode code) = do
+  flags <- cbcFlags code
+  dataOff <- cbcArg1 code
+  case formalEntriesAt flags dataOff of
+    Nothing -> pure []
+    Just (countOff, entriesOff) -> do
+      count <- cbcData countOff
+      -- An entry's name is its first word and its position the second.
+      mapM
+        (\entry -> (,) . Symbol <$> cbcData entry <*> (PosIdx <$> cbcData (entry + 1)))
+        (take (fromIntegral count) (iterate (+ formalEntryWords) entriesOff))
+
 -- | Decode a list of formal entries from the data buffer.
--- Each entry is 3 words: the name's symbol, then the default's kind and
--- code ('formalDefaultFromWords'), a kind the compiler never writes
+-- Each entry is 'formalEntryWords' words: the name's symbol, the position
+-- it is written at ('lambdaCodeFormalPositions'), then the default's kind
+-- and code ('formalDefaultFromWords'), a kind the compiler never writes
 -- handed to @unknownKind@.
 decodeFormalEntries :: (MonadCData m) => (Word32 -> m FormalDefault) -> Int -> Word32 -> m [EvalFormal]
 decodeFormalEntries _ 0 _ = pure []
 decodeFormalEntries unknownKind n off = do
   nameSym <- cbcData off
-  kind <- cbcData (off + 1)
-  code <- cbcData (off + 2)
+  kind <- cbcData (off + 2)
+  code <- cbcData (off + 3)
   def <- maybe (unknownKind kind) pure (formalDefaultFromWords kind code)
-  rest <- decodeFormalEntries unknownKind (n - 1) (off + 3)
+  rest <- decodeFormalEntries unknownKind (n - 1) (off + formalEntryWords)
   pure (EvalFormal (Symbol nameSym) def : rest)
+
+-- | The words of one formal entry in the data buffer
+-- ('decodeFormalEntries').
+formalEntryWords :: Word32
+formalEntryWords = 4
 
 -- ---------------------------------------------------------------------------
 -- Capture info reading (for evalBcLambda, evalBcAttrs and evalBcLet)
