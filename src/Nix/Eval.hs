@@ -2525,9 +2525,11 @@ coercePathToStore p = do
   pure (TE.encodeUtf8 spText, ctx)
 
 -- | @builtins.toString@'s coercion: permissive, a path verbatim
--- (upstream's @coerceMore@ without @copyToStore@).
+-- (upstream's @coerceMore@ without @copyToStore@).  A refusal, and the
+-- failure of a list's element, carry the line of context that names the
+-- argument, as upstream's do.
 coerceToStringPermissive :: (MonadEval m) => m NixValue -> m (BS.ByteString, StringContext)
-coerceToStringPermissive = coerceToString CoerceMore force applyCell coercePathVerbatim
+coerceToStringPermissive = coerceToStringIn (Just "while evaluating the first argument passed to builtins.toString") CoerceMore force applyCell coercePathVerbatim
 
 -- | Coerce a value to a string for a DERIVATION field (an env value or an
 -- arg).  Like 'coerceToStringPermissive', but a path is copied into
