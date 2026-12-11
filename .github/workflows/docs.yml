@@ -1,18 +1,18 @@
 name: Docs
 
 # Runs the console sessions the documentation pages show, each page on the
-# operating system it is written for, as a reader would type them: the
+# operating system it is written for, as a reader would type them: a
 # page's own install command installs the latest release, so this checks
 # the pages against what a reader gets, not against this commit's build.
 # That makes it depend on the network and on the latest release, so it is
 # not one of CI's required checks: it runs on a pull request that changes
-# a page or this check, every night to catch drift from a release or from
-# the package set, and on dispatch.
+# a page or this check, every night to catch drift from a release, a cache
+# or the package set, and on dispatch.
 on:
   pull_request:
     paths:
       - "docs/**"
-      - ".github/docs/**"
+      - ".github/actions/docs-page/**"
       - ".github/workflows/docs.yml"
   schedule:
     - cron: "17 6 * * *"
@@ -28,22 +28,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  windows:
-    name: Windows pages
-    runs-on: windows-latest
-    # The install downloads the release and the build downloads the
-    # toolchain from the public cache; an hour bounds a cache that has
-    # stopped answering, which would otherwise build from the seed.
+  page:
+    name: ${{ matrix.page }}
+    strategy:
+      # Each page is its own verdict; one failing says nothing of the rest.
+      fail-fast: false
+      matrix:
+        include:
+          - page: docs/get-started/windows.md
+            runner: windows-latest
+          - page: docs/get-started/macos.md
+            runner: macos-latest
+          - page: docs/get-started/linux.md
+            runner: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    # A page downloads a release and what a cache holds; an hour bounds a
+    # cache that has stopped answering, which would otherwise build from
+    # source.
     timeout-minutes: 60
-    defaults:
-      run:
-        # Windows PowerShell 5.1, the PowerShell a reader has by default.
-        shell: powershell
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: The session reader reads its cases
-        run: .github/docs/run-console-cases.ps1
-
-      - name: Get started on Windows
-        run: .github/docs/run-console.ps1 -Page docs/get-started/windows.md
+      - uses: ./.github/actions/docs-page
+        with:
+          page: ${{ matrix.page }}

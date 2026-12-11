@@ -61,6 +61,11 @@ try {
         '```console', "> nova-nix build '<nova-pkgs>' -A hello", '```'
     ) @("> nova-nix build '<nova-pkgs>' -A hello")
 
+    Test-Reads 'a-file-to-save' @(
+        '```text file="src/hello.txt"', 'line one', '', 'line three', '```',
+        '```console', '> Get-Content src/hello.txt', '```'
+    ) @('= src/hello.txt', 'line one', '', 'line three', '> Get-Content src/hello.txt')
+
     Test-Refuses 'output-before-a-command' @(
         '```console', 'stray', '> a', '```'
     ) 'before its first command'

@@ -1,0 +1,42 @@
+name: Docs page
+description: >-
+  Runs the console sessions a documentation page shows, in order, as a
+  reader would type them, and fails when a command fails or prints other
+  than the page says. A page for Windows runs in Windows PowerShell 5.1
+  with "> " prompts; a page for macOS or Linux runs in bash with "$ "
+  prompts. Other repositories use it by commit, as
+  Novavero-AI/nova-nix/.github/actions/docs-page@COMMIT.
+
+inputs:
+  page:
+    description: The page to run, a Markdown file relative to the workspace.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The page goes through the environment rather than into the script's
+    # text, so a page path is never parsed as code.
+    - name: The session reader reads its cases
+      if: runner.os == 'Windows'
+      shell: powershell
+      run: '& "$env:GITHUB_ACTION_PATH\run-console-cases.ps1"'
+
+    - name: The page's sessions run as it shows them
+      if: runner.os == 'Windows'
+      shell: powershell
+      env:
+        PAGE: ${{ inputs.page }}
+      run: '& "$env:GITHUB_ACTION_PATH\run-console.ps1" -Page $env:PAGE'
+
+    - name: The session reader reads its cases
+      if: runner.os != 'Windows'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/run-console-cases.sh"
+
+    - name: The page's sessions run as it shows them
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        PAGE: ${{ inputs.page }}
+      run: bash "$GITHUB_ACTION_PATH/run-console.sh" "$PAGE"
