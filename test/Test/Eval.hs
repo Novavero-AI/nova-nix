@@ -238,7 +238,7 @@ import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
 import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), addErrorTrace, attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
 import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
-import Nix.Expr.Resolve (resolveVars, staticGlobalNames)
+import Nix.Expr.Resolve (SymbolOrder (..), resolveVars, staticGlobalNames)
 import Nix.Expr.Types
 import Nix.Fetch.Cache (DownloadCache (..), Entry (..), Key (..), recordEntry)
 import Nix.Fetch.FileUrl (FileRead (..), FileUrlRefusal (..), fileOpenDetail, fileUrlRead, fileUrlRefusalDetail)
@@ -558,6 +558,27 @@ testEvalComparison = do
         afterEvaluating <- evalNixIO dir "builtins.seq (builtins.listToAttrs [ { name = \"mergeRankEvaluated\"; value = 0; } ]) (import ./evaluated.nix)"
         forceRemoveIfExists dir
         pure (refused "mergeRankParsed" afterParsing `andThen` refused "mergeRankEvaluated" afterEvaluating),
+      -- Binding meets a set's names in their symbols' order, which a name
+      -- the session interned before the import, by parsing or by
+      -- evaluating, moves ahead of one the file names first.
+      runTestM "an imported file's undefined variable is the one in the binding whose name the session interned first" $ do
+        tmpBase <- getTemporaryDirectory
+        let dir = tmpBase </> "nova-nix-test-undefined-order"
+            undefinedNamed name = \case
+              Left err | ("undefined variable '" <> name <> "'") `T.isInfixOf` err -> Pass
+              other -> Fail ("expected " <> name <> " undefined, got " <> T.pack (show other))
+        forceRemoveIfExists dir
+        createDirectoryIfMissing True dir
+        BS.writeFile (dir </> "undefined.nix") "{ zq = undefinedRankFirst; zr = undefinedRankSecond; }\n"
+        alone <- evalNixIO dir "import ./undefined.nix"
+        afterParsing <- evalNixIO dir "let zr = 1; in import ./undefined.nix"
+        afterEvaluating <- evalNixIO dir "builtins.seq (builtins.listToAttrs [ { name = \"z\" + \"r\"; value = 1; } ]) (import ./undefined.nix)"
+        forceRemoveIfExists dir
+        pure
+          ( undefinedNamed "undefinedRankFirst" alone
+              `andThen` undefinedNamed "undefinedRankSecond" afterParsing
+              `andThen` undefinedNamed "undefinedRankSecond" afterEvaluating
+          ),
       -- Under the IO evaluator, which keeps the output set once it is
       -- forced, so d and d.out are one set holding one outPath; the pure
       -- one builds the set again at each use.
@@ -3444,7 +3465,7 @@ testFrameKnots = do
         assertEqual "not a string" (Right (VInt 2)) (runPureEval (eval emptyEnv (dynamicLet (ELit (NixInt 1)))))
           `andThen` assertEqual "a static name's" (Right (VInt 2)) (runPureEval (eval emptyEnv (ELet [NamedBinding (testPos 1 1) (StaticKey "a") (ELit (NixInt 2)), NamedBinding (testPos 1 1) (DynamicKey (EStr [StrLit "a"])) (ELit NixNull)] (EVar "a") NoCaptureInfo))),
       runTest "the resolver binds no name in a let's dynamic binding" $
-        assertRight "resolved" (resolveVars staticGlobalNames (dynamicLet (EVar "nope"))) (const Pass),
+        assertRight "resolved" (resolveVars (SymbolOrder compare) staticGlobalNames (dynamicLet (EVar "nope"))) (const Pass),
       -- Functions compare equal only as the same cell, so this holds only
       -- when the set's attribute and the frame's slot are one cell.  The
       -- IO evaluator keeps s once forced; the pure one rebuilds it at each

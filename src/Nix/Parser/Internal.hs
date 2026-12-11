@@ -33,6 +33,7 @@ module Nix.Parser.Internal
     recordName,
     SymbolPlace,
     symbolPlace,
+    statePlace,
 
     -- * Errors
     parseError,
@@ -62,9 +63,11 @@ data ParseState = ParseState
     -- | The names 'recordName' has noted, latest first.
     psNames :: ![Text],
     -- | Each name noted so far, numbered by the order it was first noted
-    -- in.  Only a merge reads it ('symbolPlace'), so it is lazy, each name
-    -- added on as it is noted: a parse that merges nothing never builds
-    -- it, and one that does builds it once, as far as it has noted.
+    -- in.  Only a merge, the check of a lambda whose formals write two
+    -- names twice each, and a parse whose variables fail to bind read it
+    -- ('symbolPlace', 'statePlace'), so it is lazy, each name added on as
+    -- it is noted: a parse that does none of them never builds it, and
+    -- one that does builds it once, as far as it has noted.
     psFirstNoted :: Map Text Int
   }
 
@@ -257,10 +260,16 @@ data SymbolPlace = HeldBefore !Word32 | InternedHere !Int
 -- which every name a binding defines is, as the binding is read; any
 -- other comes last.
 symbolPlace :: Parser (Text -> SymbolPlace)
-symbolPlace = Parser $ \st ->
-  let InternedNames held = psInterned st
-      place name = maybe (InternedHere (Map.findWithDefault maxBound name (psFirstNoted st))) HeldBefore (held name)
-   in Right (place, st)
+symbolPlace = Parser $ \st -> Right (statePlace st, st)
+
+-- | Where a name's symbol stands in the table a parse in the state given
+-- interns into: its place there if the table held it before the parse,
+-- else the order the parse first noted it in, last if neither
+-- ('symbolPlace').
+statePlace :: ParseState -> Text -> SymbolPlace
+statePlace st name = maybe (InternedHere (Map.findWithDefault maxBound name (psFirstNoted st))) HeldBefore (held name)
+  where
+    InternedNames held = psInterned st
 
 -- ---------------------------------------------------------------------------
 -- Helpers

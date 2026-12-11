@@ -1511,8 +1511,33 @@ testUndefinedVariables = do
         assertUnbound "tryEval" "builtins.tryEval (let x = y; in 1)" "y",
       runTest "the failure reads as upstream's" $
         assertEvalError "message" "builtins.tryEval (let x = y; in 1)" "undefined variable 'y'",
-      runTest "the first unbound variable in source order is reported" $
-        assertUnbound "first" "let a = b; c = d; in 1" "b",
+      -- Upstream binds a set's and a let's bindings by their names'
+      -- symbols, the sources of inherit (...) first and dynamic names last,
+      -- and a set pattern's defaults by their formals' symbols.  name is
+      -- interned as the evaluator starts, so it comes before zz.
+      runTest "of several unbound variables, the one upstream binds first is reported" $
+        assertUnbound "first" "let a = b; c = d; in 1" "b"
+          `andThen` assertUnbound "set" "{ zz = x1; name = x2; }" "x2"
+          `andThen` assertUnbound "rec" "rec { zz = x1; name = x2; }" "x2"
+          `andThen` assertUnbound "let" "let zz = x1; name = x2; in 1" "x2"
+          `andThen` assertUnbound "defaults" "({ zz ? x1, name ? x2 }: 1) { }" "x2"
+          `andThen` assertUnbound "inherit source" "{ name = x2; inherit (y1) zz; }" "y1"
+          `andThen` assertUnbound "dynamic" "{ ${toString \"d\"} = d1; zz = x2; }" "x2"
+          `andThen` assertUnbound "inherited" "{ zz = x1; inherit name; }" "name"
+          `andThen` assertUnbound "merged" "{ a.zz = x1; b = x3; a.name = x2; }" "x2"
+          -- A formal is interned once its default is parsed, so b, whose
+          -- name the default of a writes first, comes first.
+          `andThen` assertUnbound "default naming a later formal" "({ a ? (b: x1), b ? x2 }: 1) { }" "x2"
+          -- a > b is b < a upstream and a <= b is !(b < a), so their
+          -- right operands are bound first; a select binds its default
+          -- before its dynamic names.
+          `andThen` assertUnbound "greater" "x1 > x2" "x2"
+          `andThen` assertUnbound "at most" "x1 <= x2" "x2"
+          `andThen` assertUnbound "less" "x1 < x2" "x1"
+          `andThen` assertUnbound "at least" "x1 >= x2" "x1"
+          `andThen` assertUnbound "select default" "{}.${x2} or x3" "x3"
+          `andThen` assertUnbound "select default after two names" "{}.${x2}.${x3} or x4" "x4"
+          `andThen` assertUnbound "has-attr" "{} ? ${x2}" "x2",
       runTest "a name under a with binds" $
         assertBinds "with-binds" "with {}; y",
       runTest "a name no with supplies fails when evaluated" $

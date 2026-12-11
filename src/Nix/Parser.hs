@@ -79,6 +79,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
 import Data.Containers.ListUtils (nubOrd)
+import Data.Function (on)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import Data.Text (Text)
@@ -86,10 +87,10 @@ import Data.Word (Word32, Word8)
 import Nix.Eval.Policy (EvalPolicy, unrestrictedPolicy)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Expr.ClosureTrim (trimClosures)
-import Nix.Expr.Resolve (resolveRelativePaths, resolveVars, resolveVarsIn, staticGlobalNames)
+import Nix.Expr.Resolve (SymbolOrder (..), resolveRelativePaths, resolveVars, resolveVarsIn, staticGlobalNames)
 import Nix.Expr.Types (Expr, SourceOrigin (..), sourceName)
 import Nix.Parser.Expr (parseTopLevel)
-import Nix.Parser.Internal (InternedNames (..), ParseState (..), runParser)
+import Nix.Parser.Internal (InternedNames (..), ParseState (..), runParser, statePlace)
 import Nix.Parser.Lexer (positionAfter, tokenize)
 import Nix.Parser.ParseError (ParseError (..))
 
@@ -161,23 +162,24 @@ parseNix = parseNixWithScope (startupNames unrestrictedPolicy) staticGlobalNames
 -- ('Nix.Builtins.rootScopeNames').  Every one binds like a global, so a
 -- @with@ in the source cannot shadow it.
 parseNixWithScope :: InternedNames -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
-parseNixWithScope interned globals = parsedWith interned (resolveVars globals)
+parseNixWithScope interned globals = parsedWith interned (`resolveVars` globals)
 
 -- | 'parseNixWithScope' with a @scopedImport@ scope's attributes over the
 -- root environment's names, which upstream binds in a static environment
 -- of their own over the base one ('resolveVarsIn').
 parseNixInScope :: InternedNames -> Set Text -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
-parseNixInScope interned scope globals = parsedWith interned (resolveVarsIn scope globals)
+parseNixInScope interned scope globals = parsedWith interned (\order -> resolveVarsIn order scope globals)
 
 -- | Parse source bytes into the symbol table given and bind its variables
--- with @resolve@.
-parsedWith :: InternedNames -> (Expr -> Either Text Expr) -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+-- with @resolve@, given the order of the names' symbols in that table once
+-- the parse has interned its own.
+parsedWith :: InternedNames -> (SymbolOrder -> Expr -> Either Text Expr) -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
 parsedWith interned resolve baseDir origin source = do
   utf8 <- first SyntaxError (sourceUtf8 (sourceName origin) source)
   tokens <- first SyntaxError (tokenize (sourceName origin) utf8)
   let st = ParseState {psTokens = tokens, psOrigin = origin, psInterned = interned, psNames = [], psFirstNoted = Map.empty}
   (expr, final) <- first SyntaxError (runParser parseTopLevel st)
-  resolved <- first UndefinedVariable (resolve expr)
+  resolved <- first UndefinedVariable (resolve (SymbolOrder (compare `on` statePlace final)) expr)
   pure (ParsedSource (reverse (psNames final)) (resolveRelativePaths baseDir (trimClosures resolved)))
 
 -- | The names a new evaluator's symbol table holds under a policy before
