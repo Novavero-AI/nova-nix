@@ -93,9 +93,10 @@ import Data.Version (showVersion)
 import Data.Void (Void)
 import Data.Word (Word32)
 import qualified Network.HTTP.Client as HTTP
-import qualified Network.HTTP.Client.TLS as HTTPS
 import Network.HTTP.Types.Header (Header, hETag, hIfNoneMatch, hRetryAfter, hUserAgent)
 import qualified Network.HTTP.Types.Status as HTTP
+import Nix.Http.Manager (transferManager)
+import Nix.Http.Proxy (ProxyRefusal (..), proxyRefusalMessage)
 import Nix.Logger (Logger, logWarning)
 import Paths_nova_nix (version)
 import System.Random (randomRIO)
@@ -230,9 +231,10 @@ exceptionMessage = T.pack . displayException
 -- Download
 -- ---------------------------------------------------------------------------
 
--- | Request a URL with nova-nix's own linked HTTP client, on the
--- process's one TLS manager so connections are pooled, and hand the body
--- of a success to the consumer.  A status other than 200, or a failure of
+-- | Request a URL with nova-nix's own linked HTTP client, on the manager
+-- for the proxy variables the environment holds ('transferManager'),
+-- which pools its connections, and hand the body of a success to the
+-- consumer.  A status other than 200, or a failure of
 -- the transfer or of the consumer's writes, becomes a 'Left' carrying its
 -- retry class ('transferFailureHandlers'); an asynchronous exception
 -- propagates.  One call is one attempt: 'retryTransient' makes the
@@ -309,7 +311,7 @@ downloadUrlConditional held url consume
   | otherwise = pure (Left (FatalFailure ("URL '" <> url <> "' doesn't have a scheme")))
   where
     fetch = do
-      manager <- HTTPS.getGlobalManager
+      manager <- transferManager
       request <- withUserAgent . withValidator (fst <$> held) <$> HTTP.parseRequest (T.unpack url)
       withTransferHistory request manager $ \history -> do
         let response = HTTP.hrFinalResponse history
@@ -717,7 +719,8 @@ responseFailure url response = case responseError status (erBody response) of
 -- (@CURLE_UNSUPPORTED_PROTOCOL@) is an 'HTTP.InvalidUrlException' too, or
 -- 'HTTP.TlsNotSupported' when the manager has no TLS.  A redirect loop
 -- (@CURLE_TOO_MANY_REDIRECTS@) and a body whose content encoding cannot
--- be decoded (@CURLE_BAD_CONTENT_ENCODING@) complete the set.  Every
+-- be decoded (@CURLE_BAD_CONTENT_ENCODING@) complete the set, beside a
+-- refused proxy upstream does not retry ('proxyRefusalFailure').  Every
 -- other transport failure is transient, name resolution and TLS included.
 -- A timeout is too, where 2.36.0 retries none (@CURLE_OPERATION_TIMEDOUT@),
 -- until nova-nix models upstream's @connect-timeout@ and
@@ -741,7 +744,27 @@ exceptionFailure describe err = case err of
     HTTP.TlsNotSupported -> FatalFailure (describe "TLS is not supported")
     HTTP.TooManyRedirects _ -> FatalFailure (describe "too many redirects")
     HTTP.HttpZlibException _ -> FatalFailure (describe (show content))
+    HTTP.InternalException inner
+      | Just refusal <- fromException inner -> proxyRefusalFailure describe refusal
     _ -> TransientFailure noRetryHint (describe (show content))
+
+-- | A refused proxy as an attempt's failure, as upstream classifies the
+-- curl code behind it ('ProxyRefusal'): a value curl's parser refuses
+-- (@CURLE_COULDNT_RESOLVE_PROXY@) and a scheme it names no proxy by
+-- (@CURLE_COULDNT_CONNECT@) are retried, as upstream's @classifyError@
+-- retries every code it does not name, and so is a Unix socket's path
+-- that does not decode (@CURLE_OUT_OF_MEMORY@); credentials that do not
+-- decode (@CURLE_URL_MALFORMAT@) are not, and neither is an HTTPS proxy,
+-- which no retry lets nova-nix reach.
+proxyRefusalFailure :: (String -> Text) -> ProxyRefusal -> AttemptFailure
+proxyRefusalFailure describe refusal = case refusal of
+  UnparsableProxy {} -> TransientFailure noRetryHint message
+  UnknownProxyScheme {} -> TransientFailure noRetryHint message
+  UndecodableSocketPath -> TransientFailure noRetryHint message
+  MalformedProxyUrl -> FatalFailure message
+  HttpsProxyUnsupported {} -> FatalFailure message
+  where
+    message = describe (proxyRefusalMessage refusal)
 
 -- | A failure writing what the transfer delivered: upstream's
 -- @CURLE_WRITE_ERROR@, never retried, since the disk that refused one

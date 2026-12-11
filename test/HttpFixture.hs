@@ -4,7 +4,8 @@
 -- @builtin:fetchurl@ tries, and the binary cache the substituter reads;
 -- and for the push tests, a server that reads each request's body, and
 -- one that serves a directory's files, closing each connection or keeping
--- it open for the next request.
+-- it open for the next request; and the loop a stub server of another
+-- protocol serves its listener with.
 module HttpFixture
   ( Reply (..),
     FixtureRequest (..),
@@ -20,6 +21,9 @@ module HttpFixture
     withRequestServer,
     withDirectoryServer,
     withKeepAliveDirectoryServer,
+    Clients (..),
+    serveListener,
+    readHeaders,
   )
 where
 
@@ -215,23 +219,31 @@ withLoopbackServer :: Clients -> (Socket.Socket -> IO ()) -> (Text -> IO a) -> I
 withLoopbackServer clients serve action = Socket.withSocketsDo $
   bracket listen Socket.close $ \listener -> do
     base <- loopbackBase listener
-    threads <- newIORef []
-    let acceptOne = case clients of
-          OneAtATime -> bracket (fst <$> Socket.accept listener) Socket.close serve
-          EachOnItsOwnThread -> bracketOnError (fst <$> Socket.accept listener) Socket.close $ \client -> do
-            thread <- async (serve client `finally` Socket.close client)
-            atomicModifyIORef' threads (\started -> (thread : started, ()))
-    withAsync (forever acceptOne) $ \worker -> do
-      -- WinSock accept is a blocking safe FFI call. Close the listener before
-      -- withAsync waits for cancellation, or that wait can never finish.
-      outcome <- race (wait worker) (action base) `finally` (Socket.close listener >> readIORef threads >>= mapM_ cancel)
-      case outcome of
-        Left () -> fail "fixture server stopped unexpectedly"
-        Right result -> pure result
+    serveListener clients listener serve (action base)
   where
     listen = bracketOnError bindLoopback Socket.close $ \sock -> do
       Socket.listen sock fixtureBacklog
       pure sock
+
+-- | Serve each client a listening socket accepts with the first action,
+-- for as long as the second runs, closing the listener and stopping every
+-- client's thread when it ends.  Served one at a time, a client the server
+-- fails to serve fails the second action.
+serveListener :: Clients -> Socket.Socket -> (Socket.Socket -> IO ()) -> IO a -> IO a
+serveListener clients listener serve action = do
+  threads <- newIORef []
+  let acceptOne = case clients of
+        OneAtATime -> bracket (fst <$> Socket.accept listener) Socket.close serve
+        EachOnItsOwnThread -> bracketOnError (fst <$> Socket.accept listener) Socket.close $ \client -> do
+          thread <- async (serve client `finally` Socket.close client)
+          atomicModifyIORef' threads (\started -> (thread : started, ()))
+  withAsync (forever acceptOne) $ \worker -> do
+    -- WinSock accept is a blocking safe FFI call. Close the listener before
+    -- withAsync waits for cancellation, or that wait can never finish.
+    outcome <- race (wait worker) action `finally` (Socket.close listener >> readIORef threads >>= mapM_ cancel)
+    case outcome of
+      Left () -> fail "fixture server stopped unexpectedly"
+      Right result -> pure result
 
 -- | A loopback port nothing listens on, as the base URL a client is
 -- refused at: a port the system handed out and the fixture gave back, so a
