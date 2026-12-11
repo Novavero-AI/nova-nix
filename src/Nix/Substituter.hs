@@ -228,7 +228,6 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import qualified Network.HTTP.Client as HTTP
-import qualified Network.HTTP.Client.TLS as HTTPS
 import qualified Network.HTTP.Types.Status as HTTP
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..), cacheFilePath, cacheInfoFileName, fileUrlDirectory, openCacheDirectory, readCacheInfo)
 import Nix.Compression (NarCompression (..), parseNarCompression)
@@ -236,6 +235,7 @@ import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), Signature
 import Nix.Fetch.FileUrl (fragmentStart, queryStart)
 import Nix.Hash (FileIngestionMethod (..), ModuloHash, moduloHashFinalize, moduloHashInit, moduloHashUpdate)
 import Nix.Http (AttemptFailure (..), ErrorResponse (..), FetchRetryPolicy, RetryEffects, TransferError (..), attemptFailureMessage, catchSync, exceptionMessage, noRetryHint, readBodyCapped, readErrorResponse, responseError, responseFailure, retryTransient, transferFailureHandlers, withTransfer, withUserAgent)
+import Nix.Http.Manager (transferManager)
 import Nix.Key (keyRefusalReason, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
@@ -1243,14 +1243,15 @@ readCacheFile cache file consume = case openedTransport cache of
 -- retry it.  The rule given says whether a 403 ('Forbidden') says it too.
 -- Any other status is a failure, retried when upstream retries it, and the
 -- transfer layer classifies what the request throws
--- ('transferFailureHandlers').  The process-global TLS manager serves
--- every request, for its connection pooling and keep-alive.
+-- ('transferFailureHandlers').  The manager for the proxy variables the
+-- environment holds serves every request ('transferManager'), for its
+-- routing and its connection pooling and keep-alive.
 readHttpFile :: AbsenceRule -> Text -> Text -> (IO BS.ByteString -> IO (Either AttemptFailure a)) -> IO (Either AttemptFailure (Maybe a))
 readHttpFile rule base file consume = overHttp `catches` transferFailureHandlers url
   where
     url = base <> "/" <> file
     overHttp = do
-      manager <- HTTPS.getGlobalManager
+      manager <- transferManager
       request <- withUserAgent <$> HTTP.parseRequest (T.unpack url)
       withTransfer request manager $ \response ->
         if HTTP.responseStatus response == HTTP.status200

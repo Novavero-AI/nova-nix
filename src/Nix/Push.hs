@@ -135,10 +135,10 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Network.HTTP.Client as HTTP
-import qualified Network.HTTP.Client.TLS as HTTPS
 import qualified Network.HTTP.Types as HTTP
 import Nix.Compression (compressionNameNone, compressionNameZstd)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
+import Nix.Http.Manager (transferManager)
 import Nix.Logger (Logger, logMessage)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import qualified Nix.Store.ExecBit as ExecBit
@@ -489,7 +489,7 @@ pushPaths cfg source roots =
     logger = psLogger source
     run :: ExceptT Text IO PushSummary
     run = do
-      manager <- liftIO newPushManager
+      manager <- liftIO transferManager
       closure <- ExceptT (computeClosure source roots)
       remote <- fetchRemoteHashes manager cfg
       let missing = planMissing remote closure
@@ -516,14 +516,6 @@ pushPaths cfg source roots =
         ((sp, _, _) : _) -> verifySignedRoundTrip logger manager cfg sp
         [] -> pure ()
       pure PushSummary {psPushed = length uploaded, psSkipped = skipped}
-
--- | HTTP manager for pushes.  Large NAR uploads over residential uplinks
--- can take many minutes, so the response timeout is disabled rather than
--- guessed at.
-newPushManager :: IO HTTP.Manager
-newPushManager =
-  HTTP.newManager
-    HTTPS.tlsManagerSettings {HTTP.managerResponseTimeout = HTTP.responseTimeoutNone}
 
 -- | Fetch the set of narinfo hashes the cache already stores.  The
 -- endpoint is push-tool plumbing and the server requires the write key
@@ -812,7 +804,11 @@ tryRequest manager method url headers body = try $ do
           request0
             { HTTP.method = method,
               HTTP.requestHeaders = headers,
-              HTTP.requestBody = maybe (HTTP.requestBody request0) HTTP.RequestBodyBS body
+              HTTP.requestBody = maybe (HTTP.requestBody request0) HTTP.RequestBodyBS body,
+              -- Large NAR uploads over residential uplinks can take many
+              -- minutes, so the response timeout is disabled rather than
+              -- guessed at.
+              HTTP.responseTimeout = HTTP.responseTimeoutNone
             }
   withTransfer request manager $ \response -> do
     chunks <- HTTP.brConsume (HTTP.responseBody response)

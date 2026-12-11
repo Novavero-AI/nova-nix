@@ -37,6 +37,7 @@ import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, test
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Key (testKeys)
 import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testShownExpr, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
+import Test.Proxy (testProxyRoutingIO, testProxyRules)
 import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure, testPushSource)
 import Test.Realise (testDepGraph, testRealise)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
@@ -321,6 +322,8 @@ runSuite = do
           testNixConfigHomeCLI,
           testStoreChoiceCLI,
           testBuildCores,
+          testProxyRules,
+          testProxyRoutingIO,
           testPushPure,
           testPushClosureIO,
           testPushSource,
