@@ -10,7 +10,7 @@ rather than building on your machine.
 
 - Windows 10 or 11 on x64, or Windows 11 on Arm, which runs the x64 build
   under emulation.
-- Developer Mode on (Settings, System, For developers), or an elevated
+- Developer Mode on (in Settings, under For developers), or an elevated
   PowerShell. nova-nix makes symbolic links, which Windows allows only in one
   of the two, and the installer says so when neither is on.
 
@@ -71,18 +71,25 @@ as `history` numbers them.
 
 ## Uninstall
 
-Remove nova-nix from Settings, Apps, Installed apps. That keeps the store in
-`C:\nix`, so a later install finds everything you built or downloaded. To
-remove the store too:
+Remove nova-nix from Settings, Apps, Installed apps (Apps & features on
+Windows 10). That keeps the store in `C:\nix`, so a later install finds
+everything you built or downloaded. To remove the store too:
 
 ```console
 > powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\nova-nix\uninstall.ps1" -RemoveStore
 ```
 
+The `result` link the build left in the current folder leads into the store
+that is gone. This removes the link alone:
+
+```console
+> cmd /c rmdir result
+```
+
 ## Where to go next
 
-- [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs#readme): the packages
-  it holds, pinning it in a project, and its Rust support.
+- [nova-pkgs](https://github.com/Novavero-AI/nova-pkgs#readme): the package
+  set, pinning it in a project, and how its toolchain is built.
 - [The command-line reference](https://novavero.ai/docs/nova-nix/cli): every
   command and flag.
 - [install-nova-nix](https://github.com/Novavero-AI/install-nova-nix#readme):

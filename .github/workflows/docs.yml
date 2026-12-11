@@ -6,12 +6,14 @@ name: Docs
 # the pages against what a reader gets, not against this commit's build.
 # That makes it depend on the network and on the latest release, so it is
 # not one of CI's required checks: it runs on a pull request that changes
-# a page or this check, every night to catch drift from a release, a cache
-# or the package set, and on dispatch.
+# a page it runs or this check, every night to catch drift from a release,
+# a cache or the package set, and on dispatch.  The paths are the pages the
+# matrix runs, so a pull request that only regenerates docs/cli.json or
+# edits a page no session of which runs starts none of these jobs.
 on:
   pull_request:
     paths:
-      - "docs/**"
+      - "docs/get-started/**"
       - ".github/actions/docs-page/**"
       - ".github/workflows/docs.yml"
   schedule:
@@ -47,7 +49,10 @@ jobs:
     # source.
     timeout-minutes: 60
     steps:
+      # The page runs downloaded installers, so the checkout keeps no token.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/docs-page
         with:
