@@ -7,8 +7,9 @@
 -- whether a derivation may forbid substitutes
 -- (@always-allow-substitutes@), how many cores a builder is told it may
 -- use (@cores@), how deep function calls may nest, how far an evaluation
--- may reach (@restrict-eval@, @pure-eval@, @allowed-uris@), whether
--- @builtins.traceVerbose@ traces (@trace-verbose@), whether a path
+-- may reach (@restrict-eval@, @pure-eval@, @allowed-uris@), where
+-- @\<name\>@ is looked up (@nix-path@), whether @builtins.traceVerbose@
+-- traces (@trace-verbose@), whether a path
 -- reader may build what its argument's context names
 -- (@allow-import-from-derivation@, @trace-import-from-derivation@), how
 -- builds are sandboxed (@sandbox@ and the settings beside it, macOS's
@@ -87,7 +88,8 @@
 -- ('defaultNixConfig') the files, in the order the caller lists them, then
 -- @NIX_CONFIG@, which overrides every file, as upstream Nix orders them.
 -- The command line is not a source here: the CLI applies its flags over
--- the resolved settings.
+-- the resolved settings.  Nor is @NIX_PATH@, which replaces whatever the
+-- sources gave @nix-path@ ("Nix.SearchPath").
 --
 -- == Settings a source set
 --
@@ -157,6 +159,9 @@ module Nix.Config
     IncludeMode (..),
     ConfigAssignment (..),
     parseConfigLines,
+    configTokens,
+    trimConfigSpace,
+    collapsedAbsolutePath,
     parseUnsignedSetting,
     applyAssignment,
     resolveConfig,
@@ -234,6 +239,11 @@ data NixConfig = NixConfig
     ncMaxCallDepth :: !Word32,
     -- | URI prefixes a fetch may reach under @restrict-eval@.
     ncAllowedUris :: ![Text],
+    -- | Upstream's @nix-path@: the entries of the lookup path a source
+    -- gave, each a whitespace-separated token and kept as bytes, as the
+    -- search path's entries are.  @NIX_PATH@ and the command line apply
+    -- over it ("Nix.SearchPath").
+    ncNixPath :: ![ByteString],
     -- | Upstream @restrict-eval@.
     ncRestrictEval :: !Bool,
     -- | Upstream @pure-eval@.
@@ -341,8 +351,9 @@ defaultNixConfig = defaultNixConfigFor currentHost
 -- and its key, no secret key files, signatures required, no fallback,
 -- @allowSubstitutes@ heeded, @cores@ unset so that the
 -- machine's default applies, upstream's call-depth ceiling, no allowed
--- URIs, both evaluation modes off, @trace-verbose@ off, an import from
--- derivation allowed and not traced, upstream's sandbox settings,
+-- URIs, no @nix-path@ entries, both evaluation modes off, @trace-verbose@
+-- off, an import from derivation allowed and not traced, upstream's
+-- sandbox settings,
 -- those whose defaults take the platform or IO unset or kept for the
 -- caller, the default profile's link in the home, the three prompt
 -- settings empty, as upstream's are, nothing kept of a build that
@@ -369,6 +380,7 @@ defaultNixConfigFor host =
       ncCores = Nothing,
       ncMaxCallDepth = defaultMaxCallDepth,
       ncAllowedUris = [],
+      ncNixPath = [],
       ncRestrictEval = False,
       ncPureEval = False,
       ncTraceVerbose = False,
@@ -655,17 +667,22 @@ expandLine readConfigFile chain@(from :| _) (LineInclude mode target) =
 resolveIncludePath :: OsPath -> OsPath -> Either Text OsPath
 resolveIncludePath from target = canonicalAbsolutePath (OP.takeDirectory from </> target)
 
--- | An absolute native path collapsed lexically, or upstream's own
--- complaint (@canonPath@, file-system.cc at 2.24.9) for a relative one.
--- The drive 'OP.splitDrive' finds (the POSIX root, a Windows drive letter
--- or UNC server) is kept as spelled, and the path beneath it collapses as
--- upstream's @canonPath@ collapses ('collapseUnits'), from the drive's
--- last separator on, so a UNC root survives rather than folding to the
--- current drive.
+-- | An absolute native path collapsed lexically ('collapsedAbsolutePath'),
+-- or upstream's own complaint for a relative one.
 canonicalAbsolutePath :: OsPath -> Either Text OsPath
-canonicalAbsolutePath path
-  | OP.isAbsolute path = Right (OP.pack (root ++ collapseUnits (lastSeparator ++ OP.unpack below)))
-  | otherwise = Left (configErrorPrefix <> "not an absolute path: '" <> hostPathText path <> "'")
+canonicalAbsolutePath path =
+  maybe (Left (configErrorPrefix <> "not an absolute path: '" <> hostPathText path <> "'")) Right (collapsedAbsolutePath path)
+
+-- | An absolute native path collapsed lexically as upstream's path
+-- canonicalisation collapses one ('collapseUnits'), and 'Nothing' for a
+-- relative one.  The drive 'OP.splitDrive' finds (the POSIX root, a
+-- Windows drive letter or UNC server) is kept as spelled, and the path
+-- beneath it collapses from the drive's last separator on, so a UNC root
+-- survives rather than folding to the current drive.
+collapsedAbsolutePath :: OsPath -> Maybe OsPath
+collapsedAbsolutePath path
+  | OP.isAbsolute path = Just (OP.pack (root ++ collapseUnits (lastSeparator ++ OP.unpack below)))
+  | otherwise = Nothing
   where
     (drive, below) = OP.splitDrive path
     driveUnits = OP.unpack drive
@@ -791,6 +808,13 @@ parseConfigLines name = fmap catMaybes . traverse (parseLine . BS8.takeWhile (/=
 -- 2.24.9): the maximal runs of bytes other than space, tab, CR and LF.
 configTokens :: ByteString -> [ByteString]
 configTokens = filter (not . BS.null) . BS8.splitWith (`BS8.elem` tokenSeparators)
+
+-- | A value without the separators 'configTokens' cuts at around it; one
+-- inside it stays.
+trimConfigSpace :: ByteString -> ByteString
+trimConfigSpace = BS8.dropWhileEnd isSeparator . BS8.dropWhile isSeparator
+  where
+    isSeparator = (`BS8.elem` tokenSeparators)
 
 -- | Parse an unsigned integer setting the way upstream parses one of an
 -- @unsigned int@ or a @size_t@: decimal digits with an optional leading
@@ -934,6 +958,7 @@ resolveName name =
       | n == allowedUsersKey = Just (WordsSetting AllowedUsersField)
       | n == trustedSubstitutersKey || n == trustedSubstitutersAlias = Just (ListSetting TrustedSubstitutersField)
       | n == allowedUrisKey = Just (ListSetting AllowedUrisField)
+      | n == nixPathKey = Just (WordsSetting NixPathField)
       | n == fallbackKey || n == fallbackAlias = Just (BoolSetting FallbackField)
       | n == substituteKey || n == substituteAlias = Just (BoolSetting SubstituteField)
       | n == alwaysAllowSubstitutesKey = Just (BoolSetting AlwaysAllowSubstitutesField)
@@ -996,9 +1021,9 @@ data ListField
   deriving (Eq, Show)
 
 -- | The settings whose value is a list of tokens kept as bytes: user and
--- group names, which the system spells in bytes, and the files of secret
--- keys.
-data WordsField = TrustedUsersField | AllowedUsersField | SecretKeyFilesField
+-- group names, which the system spells in bytes, the files of secret
+-- keys, and the entries of the lookup path.
+data WordsField = TrustedUsersField | AllowedUsersField | SecretKeyFilesField | NixPathField
   deriving (Eq, Show)
 
 -- | The Boolean settings.
@@ -1060,16 +1085,19 @@ getWords :: WordsField -> NixConfig -> [ByteString]
 getWords TrustedUsersField = ncTrustedUsers
 getWords AllowedUsersField = ncAllowedUsers
 getWords SecretKeyFilesField = ncSecretKeyFiles
+getWords NixPathField = ncNixPath
 
 setWords :: WordsField -> [ByteString] -> NixConfig -> NixConfig
 setWords TrustedUsersField v config = config {ncTrustedUsers = v}
 setWords AllowedUsersField v config = config {ncAllowedUsers = v}
 setWords SecretKeyFilesField v config = config {ncSecretKeyFiles = v}
+setWords NixPathField v config = config {ncNixPath = v}
 
 wordsFieldKey :: WordsField -> ByteString
 wordsFieldKey TrustedUsersField = trustedUsersKey
 wordsFieldKey AllowedUsersField = allowedUsersKey
 wordsFieldKey SecretKeyFilesField = secretKeyFilesKey
+wordsFieldKey NixPathField = nixPathKey
 
 bytesFieldKey :: BytesField -> ByteString
 bytesFieldKey SandboxBuildDirField = sandboxBuildDirKey
@@ -1366,9 +1394,10 @@ data Carriage
     InOptions
   | -- | Not at all: the client's own.  These are the settings of
     -- upstream's other configuration objects (the evaluator's, which says
-    -- how deep calls nest, what an evaluation may reach and whether an
-    -- import from a derivation builds and traces; the @develop@ command's
-    -- prompt; the daemon command's, who it trusts and who may connect),
+    -- how deep calls nest, what an evaluation may reach, where a lookup
+    -- path finds a file and whether an import from a derivation builds
+    -- and traces; the @develop@ command's prompt; the daemon command's,
+    -- who it trusts and who may connect),
     -- and the two its client takes out of its overrides because they are
     -- its own: @experimental-features@, which a daemon ignores from a
     -- client, and @use-xdg-base-directories@, which places the client's
@@ -1432,6 +1461,7 @@ wordsCarriage :: WordsField -> Carriage
 wordsCarriage TrustedUsersField = ClientsOwn
 wordsCarriage AllowedUsersField = ClientsOwn
 wordsCarriage SecretKeyFilesField = everySystem
+wordsCarriage NixPathField = ClientsOwn
 
 -- | Upstream declares @require-drop-supplementary-groups@ on every system
 -- but Windows and @darwin-log-sandbox-violations@ on macOS alone.
@@ -1544,9 +1574,10 @@ downloadAttemptsKey, downloadAttemptsAlias :: ByteString
 downloadAttemptsKey = "filetransfer-retry-attempts"
 downloadAttemptsAlias = "download-attempts"
 
-allowImportFromDerivationKey, allowedUrisKey, alwaysAllowSubstitutesKey, maxCallDepthKey, pureEvalKey, restrictEvalKey, traceImportFromDerivationKey, traceVerboseKey :: ByteString
+allowImportFromDerivationKey, allowedUrisKey, alwaysAllowSubstitutesKey, maxCallDepthKey, nixPathKey, pureEvalKey, restrictEvalKey, traceImportFromDerivationKey, traceVerboseKey :: ByteString
 allowImportFromDerivationKey = "allow-import-from-derivation"
 allowedUrisKey = "allowed-uris"
+nixPathKey = "nix-path"
 alwaysAllowSubstitutesKey = "always-allow-substitutes"
 maxCallDepthKey = "max-call-depth"
 pureEvalKey = "pure-eval"

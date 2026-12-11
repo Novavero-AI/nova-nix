@@ -107,8 +107,8 @@ while read -r label expr <&3 || [ -n "$label" ]; do
   upStatus=$?
   novaSecs=$(timed "$scratch/nova.out" "$scratch/nova.err" \
     "$novaBin" eval --read-write-mode --store "$scratch/store" \
-    --nix-path "nixpkgs=$nixpkgs" --nix-path "nixpkgs-in-store=$inStore" \
-    --nix-path "nix=$repoRoot/data/nix" --expr "$wrapped")
+    -I "nixpkgs=$nixpkgs" -I "nixpkgs-in-store=$inStore" \
+    -I "nix=$repoRoot/data/nix" --expr "$wrapped")
   novaStatus=$?
 
   upstream=$(describe "$upStatus" "$scratch/up.out" "$scratch/up.err")

@@ -104,7 +104,7 @@ check() {
   expr=$2
   upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
   upstreamStatus=$?
-  nova=$(cd "$fixture" && "$novaBin" eval ${novaStore:+--store "$novaStore"} --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
+  nova=$(cd "$fixture" && "$novaBin" eval ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
   verdict
 }
@@ -119,7 +119,7 @@ checkValue() {
   expr=$2
   upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>"$streams/upstream")
   upstreamStatus=$?
-  nova=$(cd "$fixture" && "$novaBin" eval ${novaStore:+--store "$novaStore"} --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>"$streams/nova")
+  nova=$(cd "$fixture" && "$novaBin" eval ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" --expr "$expr" 2>"$streams/nova")
   novaStatus=$?
   verdict || {
     printf '          upstream stderr  %s\n' "$(cat "$streams/upstream")"
@@ -138,7 +138,7 @@ checkBytes() {
   (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" >"$streams/upstream.out" 2>"$streams/upstream.err")
   upstreamStatus=$?
   # shellcheck disable=SC2086
-  (cd "$fixture" && "$novaBin" eval $evalFlags --nix-path "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  (cd "$fixture" && "$novaBin" eval $evalFlags -I "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
   novaStatus=$?
   bytesVerdict
 }
@@ -152,7 +152,7 @@ checkFileBytes() {
   (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" "$expr" >"$streams/upstream.out" 2>"$streams/upstream.err")
   upstreamStatus=$?
   # shellcheck disable=SC2086
-  (cd "$fixture" && "$novaBin" eval $evalFlags --nix-path "nix=$repoRoot/data/nix" "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  (cd "$fixture" && "$novaBin" eval $evalFlags -I "nix=$repoRoot/data/nix" "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
   novaStatus=$?
   bytesVerdict
 }
@@ -167,7 +167,7 @@ checkPartialBytes() {
   (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" >"$streams/upstream.out" 2>"$streams/upstream.err")
   upstreamStatus=$?
   # shellcheck disable=SC2086
-  (cd "$fixture" && "$novaBin" eval $evalFlags --nix-path "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  (cd "$fixture" && "$novaBin" eval $evalFlags -I "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
   novaStatus=$?
   checked=$((checked + 1))
   if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -eq "$upstreamStatus" ] && cmp -s "$streams/upstream.out" "$streams/nova.out"; then
@@ -246,7 +246,7 @@ refusedOn() {
   upstream=$(cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
   upstreamStatus=$?
   # shellcheck disable=SC2086
-  nova=$(cd "$fixture" && "$novaBin" eval $evalFlags --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
+  nova=$(cd "$fixture" && "$novaBin" eval $evalFlags -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
   upstreamError=$("$pick" "$upstream")
   novaError=$("$pick" "$nova")
@@ -282,7 +282,7 @@ unparsed() {
   checked=$((checked + 1))
   upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
   upstreamStatus=$?
-  nova=$(cd "$fixture" && "$novaBin" eval --nix-path "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
+  nova=$(cd "$fixture" && "$novaBin" eval -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
   upstreamAt=$(printf '%s\n' "$upstream" | sed -n 's/^ *at [^ ]*:\([0-9][0-9]*\):\([0-9][0-9]*\):$/\1:\2/p' | head -n1)
   novaAt=$(printf '%s\n' "$nova" | sed -n 's/^ *at [^ ]*:\([0-9][0-9]*\):\([0-9][0-9]*\):$/\1:\2/p' | head -n1)
@@ -2242,6 +2242,75 @@ if upstreamAtLeast 2.36.0; then
   ln -s "$fixture/registries/loop2" "$fixture/registries/loop1"
   ln -s "$fixture/registries/loop1" "$fixture/registries/loop2"
   withConfig "experimental-features = nix-command flakes${newline}flake-registry = $fixture/registries/loop1" refused "a registry in a symlink loop fails the lookup" 'builtins.findFile [ { prefix = "p"; path = "flake:nope"; } ] "p"'
+fi
+echo
+
+echo "== where the lookup path comes from =="
+# builtins.nixPath, and lookups, under the flags and the environment of each
+# row, which both evaluators are given as they are.  Nothing adds the bundled
+# files' entry here, so the path is what its sources give: the -I entries,
+# then the nix-path setting (nix.conf and NIX_CONFIG's, replaced by a
+# NIX_PATH that is set, then --nix-path and --extra-nix-path in the order
+# given), then the default entries that exist, which restrict-eval leaves
+# out.  Each row names a home of its own, so the runner's channels are no
+# entry; the state directory is the machine's, and both evaluators look for
+# root's channels in it alike.  A NIX_PATH of the runner's is dropped: it
+# would replace the nix.conf rows' setting on both sides and let them pass
+# with no setting read, and a row that wants one gives it.
+unset NIX_PATH
+checkPath() {
+  label=$1
+  expr=$2
+  shift 2
+  upstream=$(cd "$fixture" && nix-instantiate --eval --strict "$@" -E "$expr" 2>&1)
+  upstreamStatus=$?
+  nova=$(cd "$fixture" && "$novaBin" eval --strict "$@" --expr "$expr" 2>&1)
+  novaStatus=$?
+  verdict
+}
+
+# A call with the home, shell and configuration directories of the one given.
+withHome() {
+  local HOME=$1 ZDOTDIR=$1 XDG_CONFIG_HOME=$1/.config
+  export HOME ZDOTDIR XDG_CONFIG_HOME
+  shift
+  "$@"
+}
+
+emptyHome=$fixture/empty-home
+channelsHome=$fixture/channels-home
+mkdir -p "$emptyHome" "$channelsHome/.nix-defexpr/channels/parity-chan"
+printf 'channel\n' >"$channelsHome/.nix-defexpr/channels/parity-chan/data.txt"
+paths='builtins.nixPath'
+
+NIX_PATH="n=$fixture/sub" withHome "$emptyHome" checkPath "-I entries come before NIX_PATH's" "$paths" -I "i=$fixture/sub" -I "$fixture"
+withHome "$emptyHome" checkPath "-I takes its value attached before a character that is no letter" "$paths" "-I$fixture/sub"
+withConfig "nix-path = c=$fixture/sub d=$fixture" withHome "$emptyHome" checkPath "nix.conf's nix-path gives the entries, cut at whitespace" "$paths"
+withConfig "nix-path = c=$fixture/sub${newline}extra-nix-path = d=$fixture" withHome "$emptyHome" checkPath "nix.conf's extra-nix-path adds to its nix-path" "$paths"
+NIX_PATH="n=$fixture/sub" withConfig "nix-path = c=$fixture${newline}extra-nix-path = d=$fixture" withHome "$emptyHome" checkPath "a NIX_PATH replaces nix.conf's nix-path and extra-nix-path" "$paths"
+NIX_PATH="" withConfig "nix-path = c=$fixture" withHome "$emptyHome" checkPath "an empty NIX_PATH replaces nix.conf's nix-path with no entry" "$paths"
+NIX_PATH=" " withHome "$emptyHome" checkPath "a NIX_PATH of whitespace gives no entry" "$paths"
+NIX_PATH="n=$fixture/sub" withHome "$emptyHome" checkPath "--nix-path replaces NIX_PATH's entries, and is cut at whitespace" "$paths" --nix-path "a=$fixture/sub b=$fixture"
+NIX_PATH="n=$fixture/sub" withHome "$emptyHome" checkPath "--extra-nix-path adds to NIX_PATH's entries" "$paths" --extra-nix-path "e=$fixture"
+NIX_PATH="n=$fixture/sub" withHome "$emptyHome" checkPath "--nix-path and --extra-nix-path apply in the order given" "$paths" --extra-nix-path "x=$fixture" --nix-path "y=$fixture/sub" --extra-nix-path "z=$fixture"
+withConfig "nix-path = c=$fixture/sub" withHome "$emptyHome" checkPath "--extra-nix-path adds to nix.conf's nix-path" "$paths" --extra-nix-path "e=$fixture"
+NIX_PATH="n=$fixture/sub" withConfig "nix-path = c=$fixture" withHome "$emptyHome" checkPath "under --pure-eval no source gives an entry" "$paths" --pure-eval -I "i=$fixture" --nix-path "a=$fixture"
+
+NIX_PATH="n=$fixture/sub" withHome "$channelsHome" checkPath "an existing channels directory ends the path, after -I and NIX_PATH's entries" "$paths" -I "i=$fixture"
+NIX_PATH="n=$fixture/sub" withHome "$channelsHome" checkPath "--nix-path of nothing leaves the default entries" "$paths" --nix-path ""
+NIX_PATH="n=$fixture/sub" withHome "$channelsHome" checkPath "restrict-eval leaves the default entries out" "$paths" --restrict-eval
+withConfig "restrict-eval = true" withHome "$channelsHome" checkPath "restrict-eval in nix.conf leaves them out too" "$paths"
+withHome "$channelsHome" checkPath "pure-eval leaves no entry at all" "$paths" --pure-eval
+withHome "$channelsHome" checkPath "a name is found in a default entry" 'builtins.readFile <parity-chan/data.txt>'
+withHome "$channelsHome" checkPath "an -I entry is looked in before a default entry" 'builtins.readFile <parity-chan/data.txt>' -I "parity-chan=$fixture/sub"
+# A link that leads nowhere is an entry to older releases, which ask as lstat
+# does, and none to newer ones, which ask as stat does; the row is for the
+# newer.
+if upstreamAtLeast 2.34.9; then
+  danglingHome=$fixture/dangling-home
+  mkdir -p "$danglingHome/.nix-defexpr"
+  ln -s "$fixture/nowhere" "$danglingHome/.nix-defexpr/channels"
+  withHome "$danglingHome" checkPath "a channels directory that is a link leading nowhere is no entry" "$paths"
 fi
 echo
 

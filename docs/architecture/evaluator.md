@@ -279,13 +279,17 @@ the same file again gives the same value. `scopedImport` parses against
 its scope's names too, and is not cached.
 
 The search path is `builtins.nixPath`, a list of `{ prefix, path }` sets
-made as the session starts ([`src/Nix/Builtins.hs`]). It holds the
-entries `--nix-path` gives, then `NIX_PATH`'s, then the data directory
-nova-nix ships ([`data/`](../../data)), whose `nix/fetchurl.nix` answers
-`<nix/fetchurl.nix>`. That directory is `NIX_DATA_DIR` when it is set,
-otherwise `share/nova-nix` beside the executable's `bin/`, as a release
-archive lays it out, otherwise the one Cabal installed
-([`resolveDataDir`][main]).
+made as the session starts ([`src/Nix/SearchPath.hs`] orders its sources,
+[`src/Nix/Builtins.hs`] makes each entry). It holds the entries `-I` gives,
+then those of the `nix-path` setting, then, unless `restrict-eval` is on,
+the default entries that exist. It is empty under `pure-eval`.
+
+The data directory nova-nix ships ([`data/`](../../data)) is no entry of
+that list. Its `nix/fetchurl.nix` answers `<nix/fetchurl.nix>`, and any
+other name below `nix/` that no entry holds, as upstream's built-in
+expressions do. That directory is `NIX_DATA_DIR` when it is set, otherwise
+`share/nova-nix` beside the executable's `bin/`, as a release archive lays
+it out, otherwise the one Cabal installed ([`resolveDataDir`][main]).
 
 ## Pure and restricted evaluation
 
@@ -298,10 +302,10 @@ search path's roots and grows by every store object the evaluation
 copies, fetches or writes. `builtins.getEnv` answers empty.
 
 - Under `restrict-eval`, a fetch must also match `allowed-uris`.
-- Under `pure-eval`, the search path holds only the bundled expressions,
-  `builtins.currentTime` and `builtins.currentSystem` do not exist,
-  `builtins.storePath` is refused, and the fetchers demand a hash or a
-  revision.
+- Under `pure-eval`, the search path is empty, so only the bundled
+  expressions answer a `<name>`; `builtins.currentTime` and
+  `builtins.currentSystem` do not exist, `builtins.storePath` is refused,
+  and the fetchers demand a hash or a revision.
 
 The settings come from `nix.conf`, and a command-line flag only moves one
 toward confinement, never away from it: `--restrict-eval` and
@@ -368,6 +372,7 @@ realisation and once evaluation ends ([`soAddEvalObjects`][ops]).
 [`cbits/nn_thunk.h`]: ../../cbits/nn_thunk.h
 [`cbits/nn_tracker.h`]: ../../cbits/nn_tracker.h
 [`src/Nix/Builtins.hs`]: ../../src/Nix/Builtins.hs
+[`src/Nix/SearchPath.hs`]: ../../src/Nix/SearchPath.hs
 [`src/Nix/Derivation.hs`]: ../../src/Nix/Derivation.hs
 [`src/Nix/Eval/Arena.hs`]: ../../src/Nix/Eval/Arena.hs
 [`src/Nix/Eval/CData.hs`]: ../../src/Nix/Eval/CData.hs

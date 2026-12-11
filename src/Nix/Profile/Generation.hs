@@ -48,11 +48,14 @@ module Nix.Profile.Generation
     ProfileEnvironment (..),
     ProfileLinkPlace (..),
     stateDirectory,
+    stateDirectoryFrom,
     profilesDirectory,
     profileLinkPath,
     defaultProfilePath,
     absolutePath,
     readProfileEnvironment,
+    readDefaultExpressionDirectory,
+    variablePath,
     resolveDefaultProfile,
 
     -- * Generations
@@ -112,6 +115,7 @@ import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toUpper)
 import Data.Either (fromRight)
 import Data.Foldable (traverse_)
+import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import Data.List (isPrefixOf, sort, sortOn, stripPrefix, unsnoc)
 import qualified Data.Map.Strict as Map
@@ -187,11 +191,17 @@ data ProfileLinkPlace
 -- | The state directory (@getStateDir@ in users.cc).  A variable is used
 -- as it is set, an empty one included, as upstream's @getEnv@ reads it.
 stateDirectory :: ProfileEnvironment -> OsPath
-stateDirectory env = case peStateHome env of
-  NixStateHome dir -> dir
-  XdgStateHome (Just dir) -> dir </> asciiPath "nix"
-  XdgStateHome Nothing -> peHome env </> asciiPath ".local" </> asciiPath "state" </> asciiPath "nix"
-  LocalAppDataHome dir -> dir </> asciiPath "nix" </> asciiPath "state"
+stateDirectory env = runIdentity (stateDirectoryFrom (Identity (peHome env)) (peStateHome env))
+
+-- | The state directory of a state home, given how to find the user's
+-- home, which only a state home that is neither @NIX_STATE_HOME@ nor
+-- @XDG_STATE_HOME@ is under, so only that one runs it.
+stateDirectoryFrom :: (Applicative f) => f OsPath -> StateHome -> f OsPath
+stateDirectoryFrom home stateHome = case stateHome of
+  NixStateHome dir -> pure dir
+  XdgStateHome (Just dir) -> pure (dir </> asciiPath "nix")
+  XdgStateHome Nothing -> (\found -> found </> asciiPath ".local" </> asciiPath "state" </> asciiPath "nix") <$> home
+  LocalAppDataHome dir -> pure (dir </> asciiPath "nix" </> asciiPath "state")
 
 -- | The directory a user's profiles are in (@profilesDir@ in profiles.cc).
 profilesDirectory :: ProfileEnvironment -> OsPath
@@ -213,12 +223,27 @@ defaultProfilePath env = profilesDirectory env </> asciiPath "profile"
 -- @NIX_STATE_HOME@ is unset; and the home, with any warning finding it
 -- gives told to the logger.
 readProfileEnvironment :: Logger -> IO (Either Text ProfileEnvironment)
-readProfileEnvironment logger = runExceptT $ do
+readProfileEnvironment logger = runExceptT $ ProfileEnvironment <$> ExceptT readStateHome <*> ExceptT (readHome logger)
+
+-- | The state home: @NIX_STATE_HOME@ when it is set, else the host's own.
+readStateHome :: IO (Either Text StateHome)
+readStateHome = runExceptT $ do
   nixStateHome <- ExceptT (variablePath "NIX_STATE_HOME")
-  stateHome <- case nixStateHome of
-    Just dir -> pure (NixStateHome dir)
-    Nothing -> ExceptT hostStateHome
-  ProfileEnvironment stateHome <$> ExceptT (readHome logger)
+  maybe (ExceptT hostStateHome) (pure . NixStateHome) nixStateHome
+
+-- | The directory of the user's default expression, where their channels
+-- are: @~\/.nix-defexpr@, or under 'StateProfileLink' @defexpr@ in the
+-- state directory.  Only what the place needs is read: under
+-- 'HomeProfileLink' the home, and under 'StateProfileLink' the state home
+-- (on Windows by asking for the Local AppData folder), and the home only
+-- when neither @NIX_STATE_HOME@ nor @XDG_STATE_HOME@ is set.
+readDefaultExpressionDirectory :: ProfileLinkPlace -> Logger -> IO (Either Text OsPath)
+readDefaultExpressionDirectory place logger = case place of
+  HomeProfileLink -> fmap (</> asciiPath ".nix-defexpr") <$> readHome logger
+  StateProfileLink -> runExceptT $ do
+    stateHome <- ExceptT readStateHome
+    stateDir <- stateDirectoryFrom (ExceptT (readHome logger)) stateHome
+    pure (stateDir </> asciiPath "defexpr")
 
 -- | A variable's value as a host path, 'Nothing' when it is unset.
 variablePath :: ByteString -> IO (Either Text (Maybe OsPath))

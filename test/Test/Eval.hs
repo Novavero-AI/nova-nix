@@ -11102,6 +11102,11 @@ testPhase4 = do
         assertEqual "flake" [Just "nixpkgs", Just "", Nothing, Nothing] (map nixPathFlakeRef ["flake:nixpkgs", "flake:", "channel:x", "/flake:x"]),
       runTest "splitNixPath drops a trailing empty entry" $
         assertEqual "split-trail" ["a"] (splitNixPath "a:"),
+      runTest "splitNixPath drops an entry of nothing but whitespace, trims the whitespace around the rest, and keeps a space inside one" $
+        assertEqual "split-blank" [] (splitNixPath " ")
+          `andThen` assertEqual "split-blanks" ["a", "b c"] (splitNixPath "a: \t\n:b c")
+          `andThen` assertEqual "split-padded" ["a=/x", "y"] (splitNixPath "a=/x : \ty ")
+          `andThen` assertEqual "split-padded-one" ["a=/x"] (splitNixPath "a=/x "),
       runTestM "splitNixPath long entry splits in linear time" $ do
         let entry = TE.encodeUtf8 (T.replicate 2000000 "p")
             split = splitNixPath ("first:" <> entry) == ["first", entry]
@@ -11182,7 +11187,7 @@ testPhase4IO = do
             Right (VInt 42) -> Pass
             Right other -> Fail ("expected VInt 42, got " <> T.pack (show other))
             Left err -> Fail ("eval error: " <> err),
-        -- Search path with --nix-path equivalent (populated nixPath)
+        -- A search path with an entry, as -I or NIX_PATH gives one (populated nixPath)
         runTestM "search path with populated nixPath" $ do
           nixPaths <- parseNixPath (TE.encodeUtf8 ("mypkg=" <> T.pack subDir))
           st <- newEvalStateWith testLogger unrestrictedPolicy nixPaths (ReadOnlySession (localQueries platformStoreDir) unexpectedOps) platformStoreDir testDir

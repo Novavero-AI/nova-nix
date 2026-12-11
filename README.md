@@ -266,7 +266,7 @@ its tarball, which nova-nix downloads into the store and unpacks, so Git is not
 needed. In PowerShell:
 
 ```console
-> nova-nix build --nix-path nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz '<nova-pkgs>' -A hello
+> nova-nix build -I nova-pkgs=https://github.com/Novavero-AI/nova-pkgs/archive/main.tar.gz '<nova-pkgs>' -A hello
 > .\result\bin\hello.exe
 Hello, world!
 ```

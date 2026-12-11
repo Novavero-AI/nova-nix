@@ -36,6 +36,7 @@ module Nix.Cli.Args
   )
 where
 
+import Data.Char (isAsciiLower, isAsciiUpper)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -49,13 +50,18 @@ import Nix.Daemon.StoreChoice (StoreFlag (..))
 import Nix.Develop.Shell (EnvironmentBase (..))
 import Nix.Eval.Print (XmlLocations (..))
 import Nix.Profile.Generation (Changes (..))
+import Nix.SearchPath (NixPathFlag (..))
 
 -- | Parsed CLI options.
 data CliOpts = CliOpts
-  { -- | @--nix-path@ entries, as the command line spells them: their
-    -- bytes are taken where the search path is built, so a byte with no
-    -- UTF-8 reading names what it names.
-    optNixPaths :: ![String],
+  { -- | The @-I@ and @--include@ entries, as the command line spells
+    -- them: their bytes are taken where the search path is built, so a
+    -- byte with no UTF-8 reading names what it names.
+    optIncludes :: ![String],
+    -- | The flags that set the @nix-path@ setting, @--nix-path@ and
+    -- @--extra-nix-path@, in the order given, each value as the command
+    -- line spells it.
+    optNixPathFlags :: ![NixPathFlag String],
     -- | @--arg@ and @--argstr@: what a function the target evaluates to
     -- is called with, by name as the command line spells it.  A later
     -- flag for a name replaces an earlier one, as upstream's
@@ -611,12 +617,12 @@ emptyPushArgs = PushArgs Nothing Nothing Nothing Nothing False []
 -- silent drop: an unknown or misspelled flag fails the parse, so nothing
 -- after it (a requested @--substituter@, say) is quietly discarded.
 parseArgs :: [String] -> Either String CliOpts
-parseArgs = go (CliOpts [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing [] CmdUsage)
+parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
-    go opts ("--nix-path" : val : rest) =
-      go (opts {optNixPaths = optNixPaths opts ++ [val]}) rest
+    go opts args
+      | Just (apply, rest) <- lookupPathFlag args = go (apply opts) rest
     go opts (flag : features : rest)
       | flag == extraFeaturesFlag = go (withFeatures features opts) rest
     go opts (flag : name : value : rest)
@@ -679,8 +685,8 @@ parseArgs = go (CliOpts [] Map.empty False (OutputValue AsPrinted) XmlWithLocati
     goEval opts ("--aterm" : rest) = goEval (opts {optOutput = OutputAterm}) rest
     goEval opts (flag : rest)
       | Just setOutput <- outputFlag flag = goEval (setOutput opts) rest
-    goEval opts ("--nix-path" : val : rest) =
-      goEval (opts {optNixPaths = optNixPaths opts ++ [val]}) rest
+    goEval opts args
+      | Just (apply, rest) <- lookupPathFlag args = goEval (apply opts) rest
     goEval opts (flag : features : rest)
       | flag == extraFeaturesFlag = goEval (withFeatures features opts) rest
     goEval opts (flag : name : value : rest)
@@ -735,8 +741,8 @@ parseArgs = go (CliOpts [] Map.empty False (OutputValue AsPrinted) XmlWithLocati
       goTarget kind (opts {optSubstituter = Just url}) targetArgs rest
     goTarget kind opts targetArgs ("--trusted-key" : key : rest) =
       goTarget kind (opts {optTrustedKey = Just key}) targetArgs rest
-    goTarget kind opts targetArgs ("--nix-path" : val : rest) =
-      goTarget kind (opts {optNixPaths = optNixPaths opts ++ [val]}) targetArgs rest
+    goTarget kind opts targetArgs args
+      | Just (apply, rest) <- lookupPathFlag args = goTarget kind (apply opts) targetArgs rest
     goTarget kind opts targetArgs (flag : features : rest)
       | flag == extraFeaturesFlag = goTarget kind (withFeatures features opts) targetArgs rest
     goTarget kind opts targetArgs (flag : name : value : rest)
@@ -1059,11 +1065,28 @@ parseArgs = go (CliOpts [] Map.empty False (OutputValue AsPrinted) XmlWithLocati
     sandboxFlag _ = Nothing
     -- Flags that consume the following argument as their value.
     valueFlags =
-      [extraFeaturesFlag, "--nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path"]
+      [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path"]
         ++ attrFlags
         ++ outLinkFlags
     -- Attribute selection, under both of upstream's spellings.
     attrFlags = ["-A", "--attr"]
+    -- The flags that give the lookup path entries: @-I@ and @--include@,
+    -- and the two the @nix-path@ setting has.  Upstream takes a short
+    -- flag's value attached to it (@-I./dir@ is @-I ./dir@) by expanding
+    -- a compound argument.  A letter after the flag expands into one
+    -- short flag per letter, so upstream's @-Inixpkgs=x@ is @-I@ with the
+    -- value @-n@ and then more flags, which is no way to give an entry;
+    -- compound arguments are not expanded here, so it is refused as an
+    -- unknown flag.  Only @-I@ takes an attached value.
+    lookupPathFlag ("-I" : val : rest) = Just (withInclude val, rest)
+    lookupPathFlag ("--include" : val : rest) = Just (withInclude val, rest)
+    lookupPathFlag (('-' : 'I' : attached@(first : _)) : rest)
+      | not (isAsciiLower first || isAsciiUpper first) = Just (withInclude attached, rest)
+    lookupPathFlag ("--nix-path" : val : rest) = Just (withNixPathFlag (SetNixPath val), rest)
+    lookupPathFlag ("--extra-nix-path" : val : rest) = Just (withNixPathFlag (ExtendNixPath val), rest)
+    lookupPathFlag _ = Nothing
+    withInclude value opts = opts {optIncludes = optIncludes opts ++ [value]}
+    withNixPathFlag nixPathFlag opts = opts {optNixPathFlags = optNixPathFlags opts ++ [nixPathFlag]}
     -- Upstream's setting flag for experimental features, which adds its
     -- value to the configured ones.
     extraFeaturesFlag = "--extra-experimental-features"
