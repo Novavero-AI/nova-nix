@@ -220,7 +220,7 @@ import Nix.Eval.CList (CList (..), clistDrop, clistFromThunks, clistIndex, clist
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), Census (..), EnvSiteFigures (..), EnvSize (..), Figures (..), PerKind (..), SetSiteFigures (..), SiteCounts (..), countSites, envSitesCounted, renderCensus, setSitesCounted, takeCensus, valueRoots)
 import Nix.Eval.CStatus (CStatusError (..), checkCount)
-import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkReplaceComputed, cthunkState)
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPath, canonPathValue)
 import Nix.Eval.Compile (BcBindings (..), BcShares (..), SiblingVar (..), compileExpr, compileParsed, foldBcShares, siblingShares)
@@ -239,7 +239,7 @@ import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
-import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
+import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (SymbolOrder (..), resolveVars, staticGlobalNames)
@@ -251,7 +251,7 @@ import Nix.Fetch.Url
     resolvePseudoUrl,
   )
 import qualified Nix.Fetch.Url as Url
-import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
@@ -1587,6 +1587,15 @@ testValuePrinter = do
           "print-blackhole-type-error"
           "let x = { a = builtins.length x; }; in x.a"
           ("expected a list but found a set: { a = " <> marker "potential infinite recursion" <> "; }"),
+      -- A deferred application is not marked while it is forced, as
+      -- upstream's app value is not, so it prints as a thunk then.
+      runTestM "a type error prints a deferred application being forced as a thunk" $
+        assertEvalErrorIO
+          tmpBase
+          "print-application-under-force"
+          "let xs = map (x: builtins.attrNames xs) [ 1 ]; in builtins.elemAt xs 0"
+          ("expected a set but found a list: [ " <> marker "thunk" <> " ]"),
+      emits "a trace prints a deferred application being forced as a thunk" "let xs = map (x: builtins.trace xs x) [ 1 ]; in builtins.elemAt xs 0" ["trace: [ " <> marker "thunk" <> " ]"],
       -- A set or list the print reaches again prints as upstream's
       -- repeated marker: a set by its bindings, any empty one among them,
       -- and a list with elements by the cell holding it (printAttrs and
@@ -2339,19 +2348,16 @@ testCensus = do
           assertEqual "thunks" (Figures (Just 4) (4 * censusCellBytes)) (kindThunks (censusReached census))
             `andThen` assertEqual "envs" (Figures (Just 1) (envWordBytes + 3 * censusPointerBytes)) (kindEnvs (censusReached census))
             `andThen` assertEqual "unplaced" 0 (censusUnplaced census),
-      -- A deferred application's cells are a pointer each beside no env,
-      -- and a blackholed one keeps them for the force that restores it.
-      runTestM "a census follows a deferred application to its cells, a pointer each, pending or blackholed" $ do
+      -- A deferred application's cells are a pointer each beside no env.
+      runTestM "a census follows a deferred application to its cells, a pointer each" $ do
         fn <- Thunk <$> cthunkNewComputedInt 1
         first <- Thunk <$> cthunkNewComputedInt 2
         second <- Thunk <$> cthunkNewComputedInt 3
         one <- mkApplyThunk fn first
         two <- mkApply2Thunk fn first second
-        blackholed <- mkApplyThunk second first
-        _ <- cthunkMarkBlackhole (unThunk blackholed)
-        withCensus [RootThunk one, RootThunk two, RootThunk blackholed] $ \census ->
-          assertEqual "thunks" (Figures (Just 6) (6 * censusCellBytes)) (kindThunks (censusReached census))
-            `andThen` assertEqual "applications" (Figures (Just 3) ((2 + 3 + 2) * censusPointerBytes)) (kindApps (censusReached census))
+        withCensus [RootThunk one, RootThunk two] $ \census ->
+          assertEqual "thunks" (Figures (Just 5) (5 * censusCellBytes)) (kindThunks (censusReached census))
+            `andThen` assertEqual "applications" (Figures (Just 2) ((2 + 3) * censusPointerBytes)) (kindApps (censusReached census))
             `andThen` assertEqual "envs" (Figures (Just 0) 0) (kindEnvs (censusReached census))
             `andThen` assertEqual "unplaced" 0 (censusUnplaced census),
       -- A cell made BLACKHOLE to be filled holds nothing yet, and forcing
@@ -2378,6 +2384,35 @@ testCensus = do
         pure $
           assertEqual "cells" (map unThunk [fn, first], map unThunk [fn, first, second]) (cellsOf readOne, cellsOf readTwo)
             `andThen` assertEqual "applied" (Right (VInt 5)) (runPureEval (force two)),
+      -- A deferred application is never blackholed, as upstream marks no
+      -- app value, so the C layer refuses to mark one.
+      runTestM "a deferred application is refused BLACKHOLE and stays PENDING" $ do
+        fn <- Thunk <$> cthunkNewComputedInt 1
+        first <- Thunk <$> cthunkNewComputedInt 2
+        second <- Thunk <$> cthunkNewComputedInt 3
+        one <- mkApplyThunk fn first
+        two <- mkApply2Thunk fn first second
+        marked <- mapM (cthunkMarkBlackhole . unThunk) [one, two]
+        states <- mapM (cthunkState . unThunk) [one, two]
+        pure (assertEqual "marked" [False, False] marked `andThen` assertEqual "states" [ThunkPending, ThunkPending] states),
+      -- An application's store over a value a re-entry stored first takes
+      -- another cell's value in place of the cell's own; a static cell and
+      -- a pending one are not COMPUTED values to replace.
+      runTestM "a COMPUTED cell takes another cell's value in place of its own, and a static or pending one does not" $ do
+        cell <- cthunkNewComputedInt 1
+        value <- cthunkNewComputedInt 2
+        fn <- Thunk <$> cthunkNewComputedInt 3
+        pending <- mkApplyThunk fn fn
+        replaced <- cthunkReplaceComputed cell value
+        refusedStatic <- cthunkReplaceComputed cthunkNull value
+        refusedPending <- cthunkReplaceComputed (unThunk pending) value
+        refusedFrom <- cthunkReplaceComputed cell (unThunk pending)
+        values <- mapM readComputed [cell, cthunkNull]
+        pendingState <- cthunkState (unThunk pending)
+        pure $
+          assertEqual "answers" [True, False, False, False] [replaced, refusedStatic, refusedPending, refusedFrom]
+            `andThen` assertEqual "values" [VInt 2, VNull] values
+            `andThen` assertEqual "pending" ThunkPending pendingState,
       runTestM "a cell with no value is named as upstream's showType names a value in its state, and one with a value is read" $ do
         fn <- evaluated (VBuiltin Builtin.Add [])
         first <- Thunk <$> cthunkNewComputedInt 2
@@ -2386,7 +2421,7 @@ testCensus = do
         pendingCode <- compileExpr (ELit (NixInt 0)) >>= mkThunkBc env
         one <- mkApplyThunk fn first
         two <- mkApply2Thunk fn first second
-        underForce <- mkApplyThunk fn first
+        underForce <- compileExpr (ELit (NixInt 0)) >>= mkThunkBc env
         _ <- cthunkMarkBlackhole (unThunk underForce)
         madeBlackhole <- Thunk <$> cthunkNewBlackhole
         named <- mapM readThunkValueOrKind [pendingCode, one, two, underForce, madeBlackhole, first]
@@ -8005,6 +8040,29 @@ testCallDepth = do
       failsAt 10 "a mapAttrs callback at the ceiling fails" (wrapped 10 "(builtins.mapAttrs (n: v: v) { a = 0; }).a"),
       passesAt 10 "a zipAttrsWith callback under the ceiling passes" (wrapped 9 "(builtins.zipAttrsWith (n: vs: 0) [ { a = 1; } ]).a") (VInt 0),
       failsAt 10 "a zipAttrsWith callback at the ceiling fails" (wrapped 10 "(builtins.zipAttrsWith (n: vs: 0) [ { a = 1; } ]).a"),
+      -- A deferred application is not marked while it is forced, as
+      -- upstream's app value is not, so one whose function forces it again
+      -- applies the function again, until the ceiling refuses a call,
+      -- where a marked thunk would be infinite recursion.
+      failsAt 10 "a map element that forces itself runs out of call depth" mapForcingItself,
+      failsIO "a map element that forces itself runs out of call depth under the default ceiling" mapForcingItself,
+      failsAt 10 "a genList element that forces itself runs out of call depth" "let xs = builtins.genList (x: builtins.elemAt xs 0) 1; in builtins.elemAt xs 0",
+      failsAt 10 "a mapAttrs value that forces itself runs out of call depth" "let s = builtins.mapAttrs (n: v: s.a) { a = 1; }; in s.a",
+      failsAt 10 "a zipAttrsWith value that forces itself runs out of call depth" "let s = builtins.zipAttrsWith (n: vs: s.a) [ { a = 1; } ]; in s.a",
+      -- A re-entry finishes first only where evaluation is impure: here
+      -- the outer force writes the store path the re-entry then finds,
+      -- named in the canonical spelling a value holds.
+      -- The outer force's value replaces the re-entry's, as upstream
+      -- 2.36.0's callFunction writes its result over the app value.
+      runTestM "an application a re-entry finished first takes its outer force's value" $ do
+        tmpBase <- getTemporaryDirectory
+        let storeDir = StoreDir (tmpBase </> "nova-nix-test-application-reentry")
+            marker = either (const "") (storePathToText defaultStoreDir) (makeTextPath "marker573" (sha256Digest "x") [])
+            source = "let p = \"" <> marker <> "\"; xs = map (x: if builtins.pathExists p then 1 else builtins.seq (builtins.toFile \"marker573\" \"x\") (builtins.elemAt xs 0 + 10)) [ 0 ]; in builtins.seq (builtins.elemAt xs 0) (builtins.elemAt xs 0)"
+            cleanup = forceRemoveIfExists (unStoreDir storeDir)
+        bracket_ cleanup cleanup $ do
+          result <- evalNixIOStore storeDir "." source
+          pure (assertRight "reentry" result (assertEqual "reentry" (VInt 11))),
       -- A sort by builtins.lessThan itself opens no frame per comparison
       -- (upstream's prim_sort bypass); a lambda comparator costs its call
       -- and the < inside it.
@@ -8039,6 +8097,7 @@ testCallDepth = do
     countedFunctor :: Int -> Text
     countedFunctor calls = "(let f = n: if n == 0 then (self: x: x) else f (n - 1); in f " <> T.pack (show calls) <> ")"
     scope = "let f = x: x; g = { __functor = self: x: x; }; s = { __toString = self: \"a\"; }; in "
+    mapForcingItself = "let xs = map (x: builtins.elemAt xs 0) [ 1 ]; in builtins.elemAt xs 0"
 
 -- | The levels of call depth upstream's walks over a value add: @eqValues@,
 -- @coerceToString@, @peelToStringOutPath@ and @forceValueDeep@ (eval.cc

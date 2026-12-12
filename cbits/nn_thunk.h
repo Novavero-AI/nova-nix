@@ -92,10 +92,12 @@
  *            NULL: ignored
  *            PRIMOP: (uintptr_t) cast of the builtin's index
  *            others: a pointer to the C object
- * BLACKHOLE: form, bc_idx and payload as they were PENDING, kept for
- *            nn_thunk_mark_pending, which puts the thunk back to work;
- *            or NONE, with no payload, for a cell made BLACKHOLE
- *            (nn_thunk_new_blackhole), which has no work to go back to */
+ * BLACKHOLE: a code thunk whose code runs, its form, bc_idx and payload
+ *            as they were PENDING, kept for nn_thunk_mark_pending, which
+ *            puts the thunk back to work; or NONE, with no payload, for a
+ *            cell made BLACKHOLE (nn_thunk_new_blackhole), which has no
+ *            work to go back to.  An application is never BLACKHOLE, as
+ *            upstream marks no app value (nn_thunk_mark_blackhole). */
 typedef struct nn_thunk {
     uint8_t   state;
     uint8_t   val_tag;
@@ -177,9 +179,8 @@ uint32_t nn_thunk_get_bc_idx(const nn_thunk_t *thunk);
 /* Read the form of a PENDING or BLACKHOLE thunk (NN_PENDING_*). */
 uint8_t nn_thunk_pending_form(const nn_thunk_t *thunk);
 
-/* Cell `i` of a PENDING or BLACKHOLE application, the function's at 0.
- * A thunk of another state or form, or `i` past its cells, aborts
- * (NN_ASSERT). */
+/* Cell `i` of a PENDING application, the function's at 0.  A thunk of
+ * another state or form, or `i` past its cells, aborts (NN_ASSERT). */
 nn_thunk_t *nn_thunk_apply_cell(const nn_thunk_t *thunk, uint32_t i);
 
 /* Allocate pre-COMPUTED thunks with inline scalar values. */
@@ -203,7 +204,7 @@ nn_thunk_t *nn_thunk_new_computed_primop_app(void *app);
  * arena memory, so each has one address in every init .. destroy window
  * and outside all of them: a constant built from one before
  * nn_thunk_init, or kept across nn_thunk_destroy, still reads correctly.
- * Every state transition refuses a COMPUTED thunk, so nothing writes
+ * Every state transition refuses a static cell, so nothing writes
  * them.  nn_thunk_bool answers the true cell for any nonzero value. */
 nn_thunk_t *nn_thunk_null(void);
 nn_thunk_t *nn_thunk_bool(uint8_t value);
@@ -249,9 +250,11 @@ uint32_t nn_thunk_get_primop(const nn_thunk_t *thunk);
 
 /* --- State transitions --- */
 
-/* Transition PENDING -> BLACKHOLE (thunk is being evaluated).
- * Payload remains unchanged (caller reads it before this call).
- * Returns 1 on success, 0 if thunk is not PENDING. */
+/* Transition a code thunk PENDING -> BLACKHOLE (its code is being run).
+ * Payload remains unchanged (caller reads it before this call).  An
+ * application is never marked, as upstream's forceValue marks no app
+ * value (eval-inline.hh at 2.24.9 and 2.36.0).
+ * Returns 1 on success, 0 if the thunk is not PENDING or not code. */
 int nn_thunk_mark_blackhole(nn_thunk_t *thunk);
 
 /* Transition BLACKHOLE -> PENDING (a force threw and was caught upstream).
@@ -280,6 +283,16 @@ int nn_thunk_set_computed_ctxstr(nn_thunk_t *thunk, void *ctxstr);
 int nn_thunk_set_computed_lambda(nn_thunk_t *thunk, void *lambda);
 int nn_thunk_set_computed_primop(nn_thunk_t *thunk, uint32_t primop);
 int nn_thunk_set_computed_primop_app(nn_thunk_t *thunk, void *app);
+
+/* Replace the value of a COMPUTED cell with the value the COMPUTED cell
+ * `value` holds: an application's store over the value a force that
+ * re-entered the application stored first, as upstream's callFunction
+ * writes an app value's result over whatever it holds by then
+ * (forceValue in eval-inline.hh at 2.36.0).  A store of an object is
+ * recorded for regions, as a setter's is.  Returns 1, or 0 with the cell
+ * unchanged if it is not COMPUTED, is a static cell, or `value` is not
+ * COMPUTED. */
+int nn_thunk_replace_computed(nn_thunk_t *thunk, const nn_thunk_t *value);
 
 /* --- Census (nn_stats.h) --- */
 

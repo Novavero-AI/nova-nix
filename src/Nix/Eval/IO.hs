@@ -106,7 +106,7 @@ import Nix.Eval.CList (CList (..))
 import Nix.Eval.CRegion (Regions (..), inRegion, regionsRunning, withRegions)
 import Nix.Eval.CRoots (crootsAddEnv, crootsAddThunk, crootsMark, crootsRelease)
 import Nix.Eval.CStatus (arenaLive, cInvariantViolated)
-import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthunkReplaceComputed, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkState)
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPathValue)
 import Nix.Eval.Context (contextRequest)
@@ -114,7 +114,7 @@ import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
 import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinUnder, noAllowedPaths, pathsRestricted, readTarget, symlinkedAncestor, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
-import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
+import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
@@ -1515,15 +1515,16 @@ instance MonadEval EvalIO where
     pure (canonPathValue (T.pack absolute))
 
   forceThunk evalFn (Thunk ptr) = do
-    -- Force protocol: PENDING to BLACKHOLE to COMPUTED with memoization.
+    -- Force protocol: a code thunk goes PENDING to BLACKHOLE to COMPUTED,
+    -- a deferred application PENDING to COMPUTED, with memoization.
     -- Scalar values (int/float/bool/null) are stored inline in the
     -- thunk payload, dispatched via val_tag.
     --
-    -- Blackhole detection: PENDING thunks are marked BLACKHOLE before
+    -- Blackhole detection: a PENDING code thunk is marked BLACKHOLE before
     -- evaluation begins.  If evaluation re-enters the same thunk, it
     -- sees BLACKHOLE and reports infinite recursion.  This is safe with
     -- knot-tying (evalBcRecAttrs, evalBcLet, matchFormalSet) because those
-    -- patterns create distinct thunks sharing an env - no thunk ever
+    -- patterns create distinct thunks sharing an env, so no thunk ever
     -- forces itself.
     state <- cthunkState ptr
     case state of
@@ -1533,44 +1534,55 @@ instance MonadEval EvalIO where
         -- tryEval must NOT catch blackholes - using abortEvaluation ensures
         -- the error propagates through tryEval/catchEvalError.
         abortEvaluation "infinite recursion encountered"
-      ThunkPending -> do
-        pending <- readPending ptr
-        -- Mark blackhole BEFORE evaluation - any re-entry hits the
-        -- BLACKHOLE branch above.
-        marked <- cthunkMarkBlackhole ptr
-        unless marked $
-          EvalIO (liftIO (cInvariantViolated "nn_thunk_mark_blackhole" "a thunk read as PENDING was not PENDING"))
-        -- If the force throws (a builtins.throw caught by an upstream tryEval,
-        -- a type error, a failed import), restore the thunk to PENDING and
-        -- rethrow, so a later force of this shared thunk re-evaluates instead of
-        -- taking the BLACKHOLE branch above and aborting with a bogus "infinite
-        -- recursion".  Mirrors C++ Nix forceValue: catch (...) { restore; throw }.
-        -- A genuine self-recursion still rethrows its NixAbortError, which
-        -- escapes tryEval.  Storing the value is inside the restore too,
-        -- since copying or marshalling it can fail.  The
-        -- restore's own answer is not needed: it refuses only a thunk that is
-        -- no longer BLACKHOLE, which a later force already handles, and the
-        -- exception in flight is the one to report.
-        -- While regions run the force is a region, closed once its value
-        -- is stored or it throws, so the store, which can allocate, is
-        -- inside it.  Whatever in the C data layer the value handed back
-        -- points at, the cell reaches too, so a collecting close, which
-        -- frees only what nothing older reaches, leaves it.
-        EvalIO $ do
-          st <- ask
-          liftIO
-            ( inRegion
-                (esRegions st)
-                ( ( do
-                      result <- runReaderT (unEvalIO (evalFn pending)) st
-                      storeComputed ptr result
-                      pure result
-                  )
-                    `onException` cthunkMarkPending ptr
-                )
-            )
+      ThunkPending ->
+        readPending ptr >>= \case
+          code@PendingCode {} -> do
+            -- Mark blackhole BEFORE evaluation: any re-entry hits the
+            -- BLACKHOLE branch above.
+            marked <- cthunkMarkBlackhole ptr
+            unless marked $
+              EvalIO (liftIO (cInvariantViolated "nn_thunk_mark_blackhole" "a code thunk read as PENDING was not marked"))
+            -- If the force throws (a builtins.throw caught by an upstream tryEval,
+            -- a type error, a failed import), restore the thunk to PENDING and
+            -- rethrow, so a later force of this shared thunk re-evaluates instead of
+            -- taking the BLACKHOLE branch above and aborting with a bogus "infinite
+            -- recursion".  Mirrors C++ Nix forceValue: catch (...) { restore; throw }.
+            -- A genuine self-recursion still rethrows its NixAbortError, which
+            -- escapes tryEval.  Storing the value is inside the restore too,
+            -- since copying or marshalling it can fail.  The
+            -- restore's own answer is not needed: it refuses only a thunk that is
+            -- no longer BLACKHOLE, which a later force already handles, and the
+            -- exception in flight is the one to report.
+            computed (`onException` cthunkMarkPending ptr) storeComputed code
+          -- A deferred application is not marked, as upstream's forceValue
+          -- calls an app value's function without marking it (eval-inline.hh
+          -- at 2.24.9 and 2.36.0): a force that re-enters the cell applies
+          -- the function again, and one that throws leaves the cell PENDING,
+          -- with nothing to restore.
+          application@PendingApply {} -> computed id storeApplication application
+          application@PendingApply2 {} -> computed id storeApplication application
       other ->
         EvalIO (liftIO (cInvariantViolated "nn_thunk_state" ("no thunk has state " ++ show other)))
+    where
+      -- While regions run the force is a region, closed once its value
+      -- is stored or it throws, so the store, which can allocate, is
+      -- inside it.  Whatever in the C data layer the value handed back
+      -- points at, the cell reaches too, so a collecting close, which
+      -- frees only what nothing older reaches, leaves it.
+      computed :: (IO NixValue -> IO NixValue) -> (CThunkPtr -> NixValue -> IO ()) -> Pending -> EvalIO NixValue
+      computed guarded store pending = EvalIO $ do
+        st <- ask
+        liftIO
+          ( inRegion
+              (esRegions st)
+              ( guarded
+                  ( do
+                      result <- runReaderT (unEvalIO (evalFn pending)) st
+                      store ptr result
+                      pure result
+                  )
+              )
+          )
 
 -- | The references of a store path this session wrote: the ones recorded
 -- with a write, and none for a copy of a path value, which is stored with
@@ -1588,9 +1600,11 @@ sessionReferences st sp = do
 -- Scalars (int, float, bool, null) and a builtin with no argument taken
 -- are stored inline; strings and paths (over the C object their bytes are
 -- held in, or a copy), lists, sets, lambdas and partial applications as
--- their C objects.  The cell is BLACKHOLE while its force runs, which
--- keeps every other path from computing it, so a setter's refusal is an
--- invariant violation rather than a value to drop.
+-- their C objects.  The cell is not COMPUTED: a code thunk's is BLACKHOLE
+-- while its force runs, which keeps every other path from computing it,
+-- and an application's value goes through 'storeApplication', which
+-- calls this only on a cell no re-entry has computed.  So a setter's
+-- refusal is an invariant violation rather than a value to drop.
 storeComputed :: CThunkPtr -> NixValue -> IO ()
 storeComputed ptr val = do
   stored <- case val of
@@ -1613,6 +1627,25 @@ storeComputed ptr val = do
         PrimopCell primop -> cthunkSetComputedPrimop ptr primop
         PrimopAppCell app -> cthunkSetComputedPrimopApp ptr (castPtr app)
   unless stored (cInvariantViolated "nn_thunk_set_computed_*" "a thunk being forced was already COMPUTED")
+
+-- | Store a deferred application's value in its cell ('storeComputed'),
+-- or, when a force that re-entered the application while this one ran
+-- stored a value first, replace that value with this one, as upstream's
+-- @callFunction@ writes an app value's result over whatever the value
+-- holds by then (@forceValue@ in eval-inline.hh at 2.36.0).  A re-entry
+-- finishes first only where evaluation is impure, as when the outer force
+-- writes a store path the re-entry then finds, so the replacing value is
+-- first made in a cell of its own ('evaluated').  An application is never
+-- BLACKHOLE, so a cell in any other state is an invariant violation.
+storeApplication :: CThunkPtr -> NixValue -> IO ()
+storeApplication ptr val =
+  cthunkState ptr >>= \case
+    ThunkPending -> storeComputed ptr val
+    ThunkComputed -> do
+      made <- evaluated val
+      replaced <- cthunkReplaceComputed ptr (unThunk made)
+      unless replaced (cInvariantViolated "nn_thunk_replace_computed" "an application a re-entry computed did not take its outer force's value")
+    other -> cInvariantViolated "nn_thunk_state" ("an application being forced has state " ++ show other)
 
 -- ---------------------------------------------------------------------------
 -- Constants
