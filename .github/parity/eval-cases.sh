@@ -94,9 +94,9 @@ verdict() {
   fi
 }
 
-# The output flags both evaluators are given (--json, --xml, --raw,
-# --no-location, --strict), for the row a withFlags call runs.  They are
-# split into words where they are used.
+# The flags both evaluators are given, the output flags (--json, --xml,
+# --raw, --no-location, --strict) and --read-write-mode, for the row a
+# withFlags call runs.  They are split into words where they are used.
 evalFlags=""
 withFlags() {
   local evalFlags=$1
@@ -108,9 +108,11 @@ withFlags() {
 check() {
   label=$1
   expr=$2
-  upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
+  # shellcheck disable=SC2086
+  upstream=$(cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
   upstreamStatus=$?
-  nova=$(cd "$fixture" && "$novaBin" eval ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
+  # shellcheck disable=SC2086
+  nova=$(cd "$fixture" && "$novaBin" eval $evalFlags ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
   verdict
 }
@@ -403,6 +405,12 @@ unparsed() {
   fi
 }
 
+# nova-nix's store for one call.
+withNovaStore() {
+  local novaStore="$fixture/nova-store"
+  "$@"
+}
+
 # A setting added to whatever NIX_CONFIG already holds, for one call.
 newline=$'\n'
 withConfig() {
@@ -487,6 +495,31 @@ echo "== what builtins.trace prints, and when it forces its message =="
 check "a traced list that holds itself" 'let l = [ l ]; in builtins.trace l null'
 check "a traced list that holds itself after another element" 'let l = [ 1 l ]; in builtins.trace l null'
 check "a partial application of trace leaves its message unforced" 'builtins.typeOf (builtins.trace (throw "a"))'
+echo
+
+# A builtin's deferred application (map, genList, mapAttrs, zipAttrsWith)
+# is not marked while it is forced, as upstream's app value is not: one
+# whose function forces it again applies the function again until the
+# call depth runs out, and it prints as a thunk meanwhile.
+echo "== a deferred application while it is forced =="
+refusedAtPosition "a map element that forces itself runs out of call depth" 'let xs = map (x: builtins.elemAt xs 0) [ 1 ]; in builtins.elemAt xs 0'
+refusedAtPosition "a genList element that forces itself runs out of call depth" 'let xs = builtins.genList (x: builtins.elemAt xs 0) 1; in builtins.elemAt xs 0'
+refusedAtPosition "a mapAttrs value that forces itself runs out of call depth" 'let s = builtins.mapAttrs (n: v: s.a) { a = 1; }; in s.a'
+refusedAtPosition "a zipAttrsWith value that forces itself runs out of call depth" 'let s = builtins.zipAttrsWith (n: vs: s.a) [ { a = 1; } ]; in s.a'
+check "a map element traced while it is forced shows as a thunk" 'let xs = map (x: builtins.trace xs x) [ 1 ]; in builtins.elemAt xs 0'
+refusedAtPosition "a type error shows a map element being forced as a thunk" 'let xs = map (x: builtins.attrNames xs) [ 1 ]; in builtins.elemAt xs 0'
+# A re-entry finishes first only where evaluation is impure: here the
+# outer force writes the store path the re-entry then finds, and the outer
+# force's value replaces the re-entry's, as 2.36.0's callFunction writes
+# its result over the app value.  2.24.9 and 2.34.9 fail before any
+# re-entry, toFile reporting that the path it has just written does not
+# exist: their file accessor keeps for the process what lstat found at a
+# path, and pathExists found it absent (posix-source-accessor.cc).
+# The path is the one toFile gives in /nix/store, so the row wants a store
+# that does not hold it yet, as a fresh runner's does not.
+if upstreamAtLeast 2.36.0; then
+  withNovaStore withFlags "--read-write-mode" check "an application a re-entry finished first takes its outer force's value" 'let p = "/nix/store/1mypdr8kvdgj61xa0hbaxm1mh9x69jn9-marker573"; xs = map (x: if builtins.pathExists p then 1 else builtins.seq (builtins.toFile "marker573" "x") (builtins.elemAt xs 0 + 10)) [ 0 ]; in builtins.seq (builtins.elemAt xs 0) xs'
+fi
 echo
 
 # 2.34 layers a right operand of at most 16 attributes on the left, eight
@@ -2411,11 +2444,6 @@ git init --quiet "$fixture/repo"
 printf 'in a repository\n' >"$fixture/repo/f"
 git -C "$fixture/repo" add f
 git -C "$fixture/repo" -c user.name=parity -c user.email=parity@localhost commit --quiet -m f
-# nova-nix's store for one call.
-withNovaStore() {
-  local novaStore="$fixture/nova-store"
-  "$@"
-}
 fetchedFile="builtins.fetchurl \"file://$fixture/parity-fetched\""
 fetchedTarball="builtins.fetchTarball \"file://$fixture/parity.tar.gz\""
 fetchedRepo="(builtins.fetchGit { url = \"$fixture/repo\"; }).outPath"

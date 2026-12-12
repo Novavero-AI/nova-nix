@@ -240,7 +240,8 @@ bytesToTextLossy = TE.decodeUtf8With lenientDecode
 -- On first force, the cell transitions PENDING to BLACKHOLE to COMPUTED,
 -- which detects infinite recursion (BLACKHOLE) and overwrites the
 -- pending work ('Pending') with the value, as upstream mutates a thunk in
--- place.
+-- place.  A deferred application ('mkApplyThunk') goes from PENDING to
+-- COMPUTED, never BLACKHOLE, as upstream's app value is never marked.
 --
 -- A pending cell holds its env as the C pointer, so the env exists before
 -- the cell does: 'mkThunkBc' takes a built t'Env', and 'tieFrame' builds a
@@ -297,7 +298,9 @@ pattern ValuePrimopApp = 11
 
 -- | Whether a thunk is being forced right now, so it holds no value yet:
 -- the cell's BLACKHOLE state.  An answer about this moment: the state
--- changes when the force finishes or is unwound.
+-- changes when the force finishes or is unwound.  A deferred application
+-- is never marked ('mkApplyThunk'), so its answer is 'False' while its
+-- force runs, as upstream's printer shows an app value as a thunk then.
 thunkUnderEvaluation :: (MonadCData m) => Thunk -> m Bool
 thunkUnderEvaluation (Thunk ptr) = (== ThunkBlackhole) <$> cthunkState ptr
 
@@ -314,7 +317,8 @@ readThunkValue (Thunk ptr) = do
 -- is: the value a COMPUTED cell holds, and otherwise the words upstream's
 -- @showType@ gives a value in the same state: "a black hole" for a cell
 -- whose force is running, "a function application" for a pending
--- application, and "a thunk" for any other pending code.  A cell whose
+-- application, whose force may be running ('mkApplyThunk'), and "a
+-- thunk" for any other pending code.  A cell whose
 -- force failed holds its pending work again, as nova-nix restores it, so
 -- it is named by that work; upstream from 2.34.0 marks such a value failed
 -- and names it "an error", a state nova-nix's cells do not record.
@@ -982,9 +986,11 @@ mkThunkBc (Env envPtr) bcIdx = Thunk <$> cthunkNewBc bcIdx (castPtr envPtr)
 -- | A pending thunk applying the function in one cell to the argument in
 -- another when it is forced, as upstream's app value does (@mkApp@,
 -- value.hh at 2.24.9): a fresh PENDING cell holding the two cells, which
--- live in the env pages, and no env.  Unlike an app value, which upstream
--- never blackholes, the cell is blackholed while it is forced, as every
--- pending cell is.
+-- live in the env pages, and no env.  Like an app value, which upstream's
+-- @forceValue@ never marks (eval-inline.hh at 2.24.9 and 2.36.0), the
+-- cell is not blackholed while it is forced: a force that re-enters it
+-- applies the function again, and the outer force's value replaces one
+-- the re-entry stored.
 mkApplyThunk :: (MonadCData m) => Thunk -> Thunk -> m Thunk
 mkApplyThunk (Thunk fn) (Thunk arg) = Thunk <$> cthunkNewApply1 fn arg
 

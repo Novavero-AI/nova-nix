@@ -239,8 +239,8 @@ nn_thunk_pending_form(const nn_thunk_t *thunk)
 nn_thunk_t *
 nn_thunk_apply_cell(const nn_thunk_t *thunk, uint32_t i)
 {
-    NN_ASSERT(thunk->state != NN_THUNK_COMPUTED,
-              "nn_thunk_apply_cell: the thunk is COMPUTED");
+    NN_ASSERT(thunk->state == NN_THUNK_PENDING,
+              "nn_thunk_apply_cell: the thunk is not PENDING");
     NN_ASSERT(thunk->form == NN_PENDING_APPLY1 || thunk->form == NN_PENDING_APPLY2,
               "nn_thunk_apply_cell: the thunk is no application");
     NN_ASSERT(i <= thunk->form, "nn_thunk_apply_cell: i is past the application's cells");
@@ -433,7 +433,7 @@ nn_thunk_get_primop(const nn_thunk_t *thunk)
 int
 nn_thunk_mark_blackhole(nn_thunk_t *thunk)
 {
-    if (thunk->state != NN_THUNK_PENDING) return 0;
+    if (thunk->state != NN_THUNK_PENDING || thunk->form != NN_PENDING_CODE) return 0;
     thunk->state = NN_THUNK_BLACKHOLE;
     return 1;
 }
@@ -556,6 +556,19 @@ int
 nn_thunk_set_computed_primop_app(nn_thunk_t *thunk, void *app)
 {
     return set_computed(thunk, NN_VALUE_PRIMOP_APP, app);
+}
+
+/* The value's tag and payload are copied as they are, a float's bytes
+ * among them. */
+int
+nn_thunk_replace_computed(nn_thunk_t *thunk, const nn_thunk_t *value)
+{
+    if (thunk->state != NN_THUNK_COMPUTED || nn_thunk_is_static(thunk) || value->state != NN_THUNK_COMPUTED)
+        return 0;
+    thunk->val_tag = value->val_tag;
+    thunk->payload = value->payload;
+    if (nn_region_mode && holds_object(value->val_tag)) nn_region_record_cell(thunk);
+    return 1;
 }
 
 /* --- Census --- */

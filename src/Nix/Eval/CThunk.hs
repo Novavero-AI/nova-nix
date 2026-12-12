@@ -6,9 +6,10 @@
 -- scalar or builtin index, or a pointer to a C object).  Each cell is a 16-byte C struct in an arena, invisible to
 -- GHC's GC.
 --
--- Includes blackhole detection: a thunk being forced is marked
+-- Includes blackhole detection: a code thunk being forced is marked
 -- BLACKHOLE; if forced again before completion, infinite recursion
--- is detected (matching C++ Nix behavior).  A cell for a value that holds
+-- is detected (matching C++ Nix behavior).  A deferred application is
+-- not marked, as upstream's app value is not.  A cell for a value that holds
 -- it is made BLACKHOLE with nothing to run until a setter fills it
 -- ('cthunkNewBlackhole').
 --
@@ -76,6 +77,7 @@ module Nix.Eval.CThunk
     cthunkSetComputedLambda,
     cthunkSetComputedPrimop,
     cthunkSetComputedPrimopApp,
+    cthunkReplaceComputed,
   )
 where
 
@@ -230,6 +232,9 @@ foreign import ccall unsafe "nn_thunk_set_computed_primop"
 foreign import ccall unsafe "nn_thunk_set_computed_primop_app"
   c_nn_thunk_set_computed_primop_app :: CThunkPtr -> Ptr () -> IO CInt
 
+foreign import ccall unsafe "nn_thunk_replace_computed"
+  c_nn_thunk_replace_computed :: CThunkPtr -> CThunkPtr -> IO CInt
+
 -- ---------------------------------------------------------------------------
 -- Allocation
 -- ---------------------------------------------------------------------------
@@ -286,9 +291,9 @@ noCode = maxBound
 cthunkPendingForm :: (MonadCData m) => CThunkPtr -> m Word8
 cthunkPendingForm = cdataIO . c_nn_thunk_pending_form
 
--- | Cell @i@ of a PENDING or BLACKHOLE application, the function's at
--- 0.  The caller reads the form first ('cthunkPendingForm'); a thunk of
--- another state or form, or an index past its cells, aborts in C.
+-- | Cell @i@ of a PENDING application, the function's at 0.  The caller
+-- reads the form first ('cthunkPendingForm'); a thunk of another state or
+-- form, or an index past its cells, aborts in C.
 cthunkApplyCell :: (MonadCData m) => CThunkPtr -> Word32 -> m CThunkPtr
 cthunkApplyCell ptr i = cdataIO (c_nn_thunk_apply_cell ptr i)
 
@@ -404,8 +409,9 @@ cthunkGetPrimop = cdataIO . c_nn_thunk_get_primop
 -- State transitions
 -- ---------------------------------------------------------------------------
 
--- | Mark a PENDING thunk as BLACKHOLE (being evaluated).
--- Returns 'True' on success, 'False' if not PENDING.
+-- | Mark a PENDING code thunk as BLACKHOLE (its code is being run).
+-- Returns 'True' on success, 'False' if it is not PENDING or is a deferred
+-- application, which is never marked, as upstream marks no app value.
 cthunkMarkBlackhole :: (MonadCData m) => CThunkPtr -> m Bool
 cthunkMarkBlackhole ptr = cdataIO (accepted <$> c_nn_thunk_mark_blackhole ptr)
 
@@ -469,6 +475,15 @@ cthunkSetComputedPrimop ptr primop = cdataIO (accepted <$> c_nn_thunk_set_comput
 -- | Store a CPrimopApp pointer.
 cthunkSetComputedPrimopApp :: (MonadCData m) => CThunkPtr -> Ptr () -> m Bool
 cthunkSetComputedPrimopApp ptr app = cdataIO (accepted <$> c_nn_thunk_set_computed_primop_app ptr app)
+
+-- | Replace the value of a COMPUTED cell with the value another COMPUTED
+-- cell holds: a deferred application's store over the value a force that
+-- re-entered it stored first, as upstream's @callFunction@ writes an app
+-- value's result over whatever it holds by then.  'False', with the cell
+-- unchanged, if it is not COMPUTED, is a static cell, or the other cell is
+-- not COMPUTED.
+cthunkReplaceComputed :: (MonadCData m) => CThunkPtr -> CThunkPtr -> m Bool
+cthunkReplaceComputed ptr value = cdataIO (accepted <$> c_nn_thunk_replace_computed ptr value)
 
 -- | A transition's C answer: 1 when it ran, 0 when the thunk's state
 -- refused it.

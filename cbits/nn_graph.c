@@ -29,10 +29,12 @@ static void array(const nn_graph_visitor_t *v, void *ctx, int kind, const void *
     if (base && count > 0) v->array(ctx, kind, owner, base, count);
 }
 
-/* A pending or blackholed thunk holds what it will run: a blackhole keeps
- * its pending form and payload (nn_thunk_mark_pending puts it back to
- * work), and one made BLACKHOLE to be filled holds nothing yet.  A
- * computed one holds its value's object, if the value is one. */
+/* A pending thunk holds what it will run: its code's env or an
+ * application's cells.  A blackholed code thunk keeps its form and
+ * payload (nn_thunk_mark_pending puts it back to work), one made
+ * BLACKHOLE to be filled holds nothing yet, and an application is never
+ * BLACKHOLE (nn_thunk_mark_blackhole).  A computed one holds its value's
+ * object, if the value is one. */
 static void thunk_children(const nn_thunk_t *t, const nn_graph_visitor_t *v, void *ctx)
 {
     uint8_t state = nn_thunk_state(t);
@@ -44,7 +46,12 @@ static void thunk_children(const nn_thunk_t *t, const nn_graph_visitor_t *v, voi
             return;
         case NN_PENDING_APPLY1:
         case NN_PENDING_APPLY2:
-            /* One more cell than the form's arguments: the function's. */
+            /* Never BLACKHOLE.  One more cell than the form's arguments:
+             * the function's. */
+            if (state != NN_THUNK_PENDING) {
+                v->unknown(ctx);
+                return;
+            }
             array(v, ctx, NN_GRAPH_APP_CELLS, t, (void *const *)nn_thunk_payload(t), (uint32_t)form + 1);
             return;
         case NN_PENDING_NONE:
