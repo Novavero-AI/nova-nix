@@ -20,7 +20,7 @@ import Control.Concurrent (forkFinally, killThread, yield)
 import Control.Concurrent.Async (async, asyncThreadId, poll, wait, withAsync)
 import Control.Concurrent.Chan (newChan, writeChan)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, bracket, displayException, finally, throwIO, try)
+import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, bracket, displayException, finally, onException, throwIO, try)
 import Control.Monad (void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, withExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -38,14 +38,14 @@ import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef,
 import Data.List (find, isSuffixOf, nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
-import Data.Maybe (mapMaybe)
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Foreign.C.Error (Errno (..), eAGAIN)
-import GHC.Conc (BlockReason (BlockedOnForeignCall), ThreadStatus (ThreadBlocked), threadStatus)
+import Foreign.C.Error (Errno (..), eAGAIN, eNOENT, eSRCH)
+import Foreign.C.Types (CLong (..))
 import GHC.IO.Exception (ioe_errno)
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
 import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Stream), accept, bind, close, connect, defaultProtocol, listen, socket)
@@ -114,6 +114,7 @@ import System.FilePath (takeFileName, (</>))
 import System.IO.Error (ioeGetErrorString, ioeSetErrorString, mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
+import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (socketTestMicros, untrustedBuildRefusal, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
@@ -664,6 +665,37 @@ rawSocketTests
                 short <- servedAt (deep </> "socket")
                 long <- servedAt (deep </> replicate 100 'n')
                 pure (short `andThen` long),
+            runTestM "a program started while a daemon listens, or while a client is connected, does not hold the socket, which is closed on exec as upstream's is" $
+              withScratch "nn-dial" $ \dir -> do
+                shell <- findTestShell
+                let listened = dir </> "listened"
+                    connected = dir </> "connected"
+                    -- A program that keeps every descriptor it is started
+                    -- with, its standard input a pipe nothing is written
+                    -- to, started before a socket is closed and running
+                    -- until the action after has run.
+                    holder = (Proc.proc (T.unpack shell) ["-c", "read held"]) {Proc.std_in = Proc.CreatePipe}
+                    heldOver closeSocket after = bracket (Proc.createProcess holder `finally` closeSocket) Proc.cleanupProcess (const after)
+                -- A listening socket some process still holds queues a
+                -- client's connection; one that none holds refuses it.
+                afterListening <-
+                  Listen.openListener (BS8.pack listened) >>= \case
+                    Left refusal -> pure (Left (Listen.listenFailureText refusal))
+                    Right listener -> heldOver (Listen.closeListener listener) (connectsTo (BS8.pack listened))
+                -- The daemon's end of a connection reads the end once no
+                -- process holds the client's.
+                afterConnecting <-
+                  bracket (socket AF_UNIX Stream defaultProtocol) close $ \listener -> do
+                    bind listener (SockAddrUnix connected)
+                    listen listener 1
+                    connectDaemon (BS8.pack connected) >>= \case
+                      Left reason -> pure (Left reason)
+                      Right connection ->
+                        bracket (fst <$> accept listener `onException` closeDaemonConnection connection) close $ \peer ->
+                          Right <$> heldOver (closeDaemonConnection connection) (timeout socketTestMicros (recv peer 1))
+                pure $
+                  assertEqual "a client, once the daemon has stopped listening" (Left ("cannot connect to socket at \"" <> T.pack listened <> "\": Connection refused")) afterListening
+                    `andThen` assertEqual "the daemon's end, once the client has closed its own" (Right (Just "")) afterConnecting,
             runTestM "a socket whose file name alone is too long for a socket address is refused, to the daemon and to a client, as upstream refuses it on the system" $
               withScratch "nn-dial" $ \dir -> do
                 let path = dir </> replicate 107 'n'
@@ -741,12 +773,12 @@ fullQueueTests
                     Right queued ->
                       ( do
                           connecting <- async (connectDaemon (BS8.pack (dir </> "socket")))
-                          entered <- timeout socketTestMicros (inConnect connecting)
+                          waiting <- timeout socketTestMicros (asleepInConnect connecting)
                           (room, _) <- accept listener
                           connected <- timeout socketTestMicros (wait connecting) `finally` close room
                           traverse_ (traverse_ closeDaemonConnection) connected
                           pure $
-                            assertEqual "in the foreign call that connects, not failed, while the queue is full" (Just True) entered
+                            assertEqual "asleep in the connect system call, not failed, while the queue is full" (Just (Right True)) waiting
                               `andThen` assertEqual "connected once the queue has room" (Just (Right ())) (void <$> connected)
                       )
                         `finally` mapM_ close queued
@@ -769,17 +801,43 @@ fullQueueTests
                   | fmap Errno (ioe_errno err) == Just eAGAIN -> Right queued <$ close sock
                   | otherwise -> Left (T.pack (displayException err)) <$ mapM_ close (sock : queued)
         queueAttempts = 64
-    -- Until the connect has ended, False, or has entered the foreign call
-    -- that makes it, True.  Entering it is not yet waiting: the assertion
-    -- that it connects once the queue has room is what catches a connect
-    -- that fails rather than waits.
-    inConnect connecting =
-      poll connecting >>= \case
-        Just _ -> pure False
-        Nothing ->
-          threadStatus (asyncThreadId connecting) >>= \case
-            ThreadBlocked BlockedOnForeignCall -> pure True
-            _ -> yield >> inConnect connecting
+    -- Until the connect has ended, False, or a thread of this process is
+    -- asleep in the connect system call, True, which is the wait itself:
+    -- the test accepts nothing before it, so the queue is still full.  The
+    -- kernel says which call each thread is asleep in, by its number,
+    -- "running" of a thread that is not asleep, and -1 of one asleep
+    -- outside any call (proc(5), on /proc/PID/task/TID/syscall).  Where
+    -- the headers name no connect call its number here is -1, which would
+    -- be taken for such a thread, so that is a failure before any look,
+    -- as a failure to ask the kernel is one when it is met.
+    asleepInConnect connecting
+      | c_connect_syscall < 0 = pure (Left "the system's headers name no connect system call")
+      | otherwise = watch
+      where
+        watch =
+          poll connecting >>= \case
+            Just _ -> pure (Right False)
+            Nothing ->
+              try (Dir.listDirectory threads >>= traverse callOf) >>= \case
+                Left (err :: IOException) -> pure (Left (T.pack (displayException err)))
+                Right calls
+                  | Just connectCall `elem` calls -> pure (Right True)
+                  | otherwise -> yield >> watch
+    -- The call a thread is asleep in, or none for a thread that ended as
+    -- it was asked about, whose file is then not there to open (ENOENT) or
+    -- has no process to read of (ESRCH).  Any other failure is raised.
+    callOf thread =
+      try (BS.readFile (threads </> thread </> "syscall")) >>= \case
+        Right said -> pure (listToMaybe (BS8.words said))
+        Left (err :: IOException)
+          | fmap Errno (ioe_errno err) `elem` [Just eNOENT, Just eSRCH] -> pure Nothing
+          | otherwise -> throwIO err
+    threads = "/proc/self/task"
+    connectCall = BS8.pack (show c_connect_syscall)
+
+-- | The number Linux names the connect system call by, and -1 elsewhere
+-- ("connect_syscall.c").
+foreign import ccall unsafe "nova_test_connect_syscall" c_connect_syscall :: CLong
 
 -- | The store's operations over a daemon in memory.
 memoryTests :: Proto.NarHash -> IO [Bool]

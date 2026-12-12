@@ -26,6 +26,7 @@ module Nix.Daemon.Listen
     authSettingsFor,
     Listener,
     ListenFailure (..),
+    listenFailureText,
     openListener,
     closeListener,
     serveListener,
@@ -154,14 +155,17 @@ newtype Listener = Listener Socket
 data ListenFailure
   = -- | The socket could not be made, bound or listened on, as upstream's
     -- daemon says it.
-    SocketFailure
-      { -- | What is said of the failure.
-        listenFailureText :: !Text
-      }
+    SocketFailure !Text
   | -- | The named pipe could not be listened on, in nova-nix's own words,
     -- as upstream has no daemon on Windows.
-    PipeFailure {listenFailureText :: !Text}
+    PipeFailure !Text
   deriving (Eq, Show)
+
+-- | What is said of a failure to listen, whoever's words it is in.
+listenFailureText :: ListenFailure -> Text
+listenFailureText = \case
+  SocketFailure said -> said
+  PipeFailure said -> said
 
 -- | Make the socket at a path and listen on it, or say why not
 -- ('SocketFailure').  On Windows the path is a named pipe's,

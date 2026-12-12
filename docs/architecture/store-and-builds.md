@@ -333,7 +333,11 @@ and functions upstream's do for a derivation of nixpkgs' stdenv, with and
 without structured attributes. A build that fails must exit with the
 status upstream's does, whether its builder failed, its fixed output has
 another hash or a check found an output different, and so must an
-evaluation whose import from derivation fails to build.
+evaluation whose import from derivation fails to build. Upstream's client
+must add a file through nova-nix's daemon at a socket path too long for a
+socket address, and a socket whose file name alone is too long must be
+refused, to a client and to a daemon, in the words of the newest release
+the parity jobs pin.
 [nova-nix and upstream Nix](../concepts/upstream-differences.md#how-it-is-checked)
 says how the parity jobs are pinned.
 

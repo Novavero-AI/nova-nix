@@ -47,8 +47,13 @@ enum nn_unix_outcome {
  * directory: on Linux by the link /proc/self/fd gives a descriptor of the
  * directory, and where that cannot be done, as everywhere else, by a
  * child that changes into the directory and gives FD the file name alone.
- * A connect a signal interrupts is made again.  Returns an
- * nn_unix_outcome, with the errno in *ERROR where the outcome has one. */
+ * A bind or a connect a signal interrupts is made again.  The signals
+ * upstream's signal thread waits for are blocked in all its threads, so
+ * none of those interrupts its own; the threads of GHC's runtime leave
+ * unblocked the signals the runtime handles, which land on whichever
+ * thread the system picks and are not sent to interrupt the call.
+ * Returns an nn_unix_outcome, with the errno in *ERROR where the outcome
+ * has one. */
 int nn_unix_address(int fd, int connecting, const char *path, int *error);
 
 #endif

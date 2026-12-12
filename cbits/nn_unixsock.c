@@ -64,8 +64,16 @@ static void fill_address(struct sockaddr_un *address, const char *path, size_t l
   memcpy(address->sun_path, path, length + 1);
 }
 
-/* Bind FD to ADDRESS, or connect it, making again a connect a signal
- * interrupts while it waits for room in the listener's queue. */
+/* Bind FD to ADDRESS, or connect it, making either again where a signal
+ * interrupts it.  Upstream blocks in every thread the signals its signal
+ * thread waits for (startSignalHandlerThread in signals.cc at 2.36.0), so
+ * none of those interrupts its bind or its connect; one it leaves
+ * unblocked under a handler does, as NIX_SIG_MULTI_INT is (initNix in
+ * libmain/shared.cc), which upstream sends by pthread_kill to the thread
+ * it means to interrupt.  A worker thread of GHC's runtime, which this
+ * runs on, leaves unblocked the signals the runtime handles, so one lands
+ * on whichever thread the system picks, this call's among them, and is
+ * not sent to interrupt the call. */
 static int operate(int fd, int connecting, const struct sockaddr_un *address) {
   int answer;
   do {
@@ -174,6 +182,10 @@ static int through_child(int fd, int connecting, const char *directory, const ch
   if (child == 0) {
     close(answer[0]);
     child_run(fd, connecting, directory, name, length, answer[1]);
+    /* Not reached: child_run ends the child.  Were it to return, the child
+     * would run the parent's code below with CHILD 0, which kill takes for
+     * the caller's whole process group. */
+    _exit(1);
   }
   if (child < 0) {
     *error = errno;
