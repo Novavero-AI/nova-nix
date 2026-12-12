@@ -3762,9 +3762,25 @@ testBuildLogIO = do
               map BS.unpack (logLinesOf chunks) QC.=== upstreamLogLines (concatMap BS.unpack chunks)
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTest "a terminal's build log keeps colour escapes and drops the rest" $
-        assertEqual "line" "\ESC[1;31mred\ESC[0mx0;t" (filterLogLine KeepColour "\ESC[1;31mred\ESC[0m\ESC[2J\ESC[Hx\ESC]0;t\a"),
+        assertEqual "line" "\ESC[1;31mred\ESC[0mx" (filterLogLine KeepColour "\ESC[1;31mred\ESC[0m\ESC[2J\ESC[Hx\ESC]0;t\a"),
       runTest "a build log that is not a terminal drops every escape" $
-        assertEqual "line" "redx0;t" (filterLogLine DropEscapes "\ESC[1;31mred\ESC[0m\ESC[2J\ESC[Hx\ESC]0;t\a"),
+        assertEqual "line" "redx" (filterLogLine DropEscapes "\ESC[1;31mred\ESC[0m\ESC[2J\ESC[Hx\ESC]0;t\a"),
+      runTest "an operating system command is dropped whole, ended by ESC and a backslash or by a bell, on a terminal and off one" $
+        assertEqual
+          "lines"
+          (replicate 4 "alinkb")
+          [ filterLogLine escapes ("a\ESC]8;;http://x" <> end <> "link\ESC]8;;" <> end <> "b")
+          | escapes <- [KeepColour, DropEscapes],
+            end <- ["\ESC\\", "\a"]
+          ],
+      runTest "an operating system command that nothing ends takes the rest of the text, its line feeds included" $
+        assertEqual "message" "a" (filterLogLine DropEscapes "a\ESC]8;;http://x\nb\tc"),
+      runTest "the ESC that ends an operating system command takes a backslash after it and no other byte" $
+        assertEqual "lines" ["ab", "a[31mb", "a"] (map (filterLogLine KeepColour) ["a\ESC]0;t\ESC\\b", "a\ESC]0;t\ESC[31mb", "a\ESC]0;t\ESC"]),
+      runTest "the bytes of an operating system command take no column" $
+        assertEqual "line" ("a" <> BS8.replicate 7 ' ' <> "b") (filterLogLine DropEscapes "a\ESC]0;\tt\xe6\xbc\xa2\a\tb"),
+      runTest "an escape sequence cut short is dropped as far as it goes" $
+        assertEqual "lines" ["a", "a", "a\SOHb", "acb", "ab"] (map (filterLogLine KeepColour) ["a\ESC", "a\ESC[31", "a\ESC[31\SOHb", "a\ESCcb", "a\ESCMb"]),
       runTest "a tab in a build-log line expands to the next tab stop, a UTF-8 character one column" $
         assertEqual
           "line"
@@ -4030,8 +4046,8 @@ testBuildLogIO = do
     -- Weighted to the bytes escape sequences, tabs and UTF-8 are read by.
     genEscapeByte =
       QC.frequency
-        [ (4, QC.elements [logEscape, logCsi, logSgrFinal, 0x3B, 0x31, 0x4A, 0x5D, 0x20, 0x2F]),
-          (2, QC.elements [logTab, logBell, logCarriageReturn]),
+        [ (4, QC.elements [logEscape, logCsi, logSgrFinal, 0x3B, 0x31, 0x4A, logOsc, logBackslash, 0x20, 0x2F]),
+          (2, QC.elements [logTab, logBell, logCarriageReturn, logLineFeed]),
           (2, QC.elements [0xC3, 0xE2, 0xF0, 0x80, 0xA9, 0xFF]),
           (3, QC.elements [0x61, 0x62]),
           (1, QC.arbitrary)
@@ -4316,9 +4332,11 @@ upstreamLogLines = go False [] 0
           | returned && byte /= logLineFeed = 0
           | otherwise = pos
 
--- | Upstream's terminal filter at the unlimited width its logger passes,
--- where a line feed takes no column as no control character does: the
--- oracle the build log's filter is held to.
+-- | Upstream's terminal filter at the unlimited width its logger passes
+-- (@filterANSIEscapes@ and @eatEscape@ in terminal.cc at 2.36.0), with
+-- each character taking one column, as the build log's filter counts
+-- them, and a line feed none, as no control character does: the oracle
+-- the build log's filter is held to.
 upstreamFilterEscapes :: EscapeFilter -> [Word8] -> [Word8]
 upstreamFilterEscapes escapes = go 0
   where
@@ -4345,6 +4363,13 @@ upstreamFilterEscapes escapes = go 0
                 final : after
                   | final >= 0x40 && final <= 0x7E -> (next : parameters <> intermediates <> [final], Just final, after)
                 _ -> (next : parameters <> intermediates, Nothing, afterIntermediates)
+      | next == logOsc =
+          let (command, ended) = break (\b -> b == logEscape || b == logBell) rest
+           in case ended of
+                end : backslash : after
+                  | end == logEscape && backslash == logBackslash -> (next : command <> [end, backslash], Nothing, after)
+                end : after -> (next : command <> [end], Nothing, after)
+                [] -> (next : command, Nothing, [])
       | next >= 0x40 && next <= 0x5F = ([next], Nothing, rest)
     escape rest = ([], Nothing, rest)
     utf8Character lead rest
@@ -4358,9 +4383,10 @@ upstreamFilterEscapes escapes = go 0
            in (lead : taken, drop (length taken) rest)
 
 -- | The control bytes the build-log tests write and read: line feed,
--- carriage return, escape, tab, bell, and the @[@ and @m@ a colour
--- sequence opens and ends with.
-logLineFeed, logCarriageReturn, logEscape, logTab, logBell, logCsi, logSgrFinal :: Word8
+-- carriage return, escape, tab, bell, the @[@ and @m@ a colour sequence
+-- opens and ends with, and the @]@ an operating system command opens
+-- with and the backslash that ends one after an ESC.
+logLineFeed, logCarriageReturn, logEscape, logTab, logBell, logCsi, logSgrFinal, logOsc, logBackslash :: Word8
 logLineFeed = 0x0A
 logCarriageReturn = 0x0D
 logEscape = 0x1B
@@ -4368,6 +4394,8 @@ logTab = 0x09
 logBell = 0x07
 logCsi = 0x5B
 logSgrFinal = 0x6D
+logOsc = 0x5D
+logBackslash = 0x5C
 
 -- | The builder hands a Windows build a fixed SOURCE_DATE_EPOCH
 -- (1980-01-01), the reproducible-builds.org convention that

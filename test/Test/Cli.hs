@@ -2495,7 +2495,11 @@ testTargetArgsCLI = do
           ("nixpkgs" </> "default.nix", "{ ... }: { hello = " <> derivationWriting "\"hello\"" "hello" <> "; }"),
           ("ellipsis.nix", "{ x, ... }@given: given.z"),
           ("functor.nix", "{ k = 10; __functor = self: { x }: x + self.k; }"),
-          ("undefined.nix", "{\n  a = 1;\n  b = y;\n}\n")
+          ("undefined.nix", "{\n  a = 1;\n  b = y;\n}\n"),
+          -- A terminal's hyperlinks, one ended by a bell and one by ESC and
+          -- a backslash, in a message and on the lines around a position.
+          ("thrown-hyperlink.nix", "throw \"a\ESC]8;;http://x\alink\ESC]8;;\ESC\\\\b\"\n"),
+          ("undefined-hyperlink.nix", "{\n  a = \"\ESC]8;;http://x\alink\ESC]8;;\a\";\n  b = y; # \ESC]8;;http://x\ESC\\link\ESC]8;;\ESC\\\n}\n")
         ]
       -- A store path holding a default.nix whose value is a path literal,
       -- which names a place in the store path when the file is read as
@@ -2554,6 +2558,8 @@ testTargetArgsCLI = do
         (mergedCode, _, mergedErr) <- runCLIBytes ["eval", "--arg", "x", "{ zz = 1; }", "--arg", "y", "{ a = { pp = 1; zz = 1; }; a = { pp = 2; zz = 2; }; }", "--expr", "{ x, y }: 1"]
         (unboundCode, _, unboundErr) <- runCLIBytes ["eval", "--expr", "let a = 1; in a + b"]
         (unboundFileCode, _, unboundFileErr) <- runCLIBytes ["eval", at "undefined.nix"]
+        (thrownLinkCode, _, thrownLinkErr) <- runCLIBytes ["eval", at "thrown-hyperlink.nix"]
+        (unboundLinkCode, _, unboundLinkErr) <- runCLIBytes ["eval", at "undefined-hyperlink.nix"]
         aterm <- runCLI ["eval", "--aterm", at "pkg"]
         storeOutput <- build ["--expr", T.unpack storeDerivation]
         let storeBase = maybe "" takeFileName (printed storeOutput)
@@ -2730,6 +2736,18 @@ testTargetArgsCLI = do
                           "file"
                           ("error: undefined variable 'y'" : ["            2|   a = 1;", "            3|   b = y;", "             |       ^", "            4| }"])
                           (message : excerpt)
+                  other -> Fail (T.pack (show other)),
+              -- The logger drops an operating system command with all it
+              -- holds, as upstream's does (filterANSIEscapes in terminal.cc).
+              runTest "a thrown message is printed without the terminal hyperlinks it holds" $
+                assertEqual "message" (ExitFailure 1, ["error: alinkb"]) (thrownLinkCode, BS8.lines (BS8.filter (/= '\r') thrownLinkErr)),
+              runTest "the lines of source under a position are printed without the terminal hyperlinks they hold" $
+                case (unboundLinkCode, BS8.lines (BS8.filter (/= '\r') unboundLinkErr)) of
+                  (ExitFailure 1, message : _ : excerpt) ->
+                    assertEqual
+                      "file"
+                      ("error: undefined variable 'y'" : ["            2|   a = \"link\";", "            3|   b = y; # link", "             |       ^", "            4| }"])
+                      (message : excerpt)
                   other -> Fail (T.pack (show other)),
               runTest "--aterm takes a file target and calls its function with the defaults" $
                 case printed aterm of
