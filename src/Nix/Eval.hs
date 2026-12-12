@@ -527,18 +527,35 @@ evalBcBinary env bcIdx0 = do
             -- next is evaluated.
             OpUpdate -> updateChainOperands leftIdx rightIdx >>= evalUpdateChain . fmap updateOperandAt
             -- Upstream's parser makes these a call of a builtin (@__sub@,
-            -- @__mul@, @__div@ or @__lessThan@; parser.y at 2.24.9), which
-            -- costs a call frame while its operands are forced, and @<=@
-            -- and @>=@ the negation of one, an @ExprOpNot@ whose argument a
-            -- failure in the call is under.
+            -- @__mul@ or @__div@; parser.y at 2.24.9), which costs a call
+            -- frame while its operands are forced.
             OpSub -> withCallFrame operate
             OpMul -> withCallFrame operate
             OpDiv -> withCallFrame operate
-            OpLt -> withCallFrame operate
-            OpGt -> withCallFrame operate
-            OpLte -> addErrorTrace notArgumentLine (withCallFrame operate)
-            OpGte -> addErrorTrace notArgumentLine (withCallFrame operate)
+            -- The comparisons are a call of @__lessThan@ ('lessThanCall'),
+            -- and @<=@ and @>=@ the negation of one, an @ExprOpNot@ whose
+            -- argument a failure in the call is under.  The negation is
+            -- what makes NaN compare as upstream's does: @nan <= x@ and
+            -- @nan >= x@ are true, where @nan < x@ and @nan > x@ are false.
+            OpLt -> boolValue <$> lessThanCall env leftIdx rightIdx
+            OpGt -> boolValue <$> lessThanCall env rightIdx leftIdx
+            OpLte -> addErrorTrace notArgumentLine (boolValue . not <$> lessThanCall env rightIdx leftIdx)
+            OpGte -> addErrorTrace notArgumentLine (boolValue . not <$> lessThanCall env leftIdx rightIdx)
     Nothing -> corruptBytecode "binary operator tag" flags_
+
+-- | A call of upstream's @__lessThan@ on two operands, as its parser
+-- writes each comparison (parser.y at 2.24.9 and 2.36.0): @a < b@ is
+-- @__lessThan a b@, @a > b@ is @__lessThan b a@, @a <= b@ is
+-- @!(__lessThan b a)@ and @a >= b@ is @!(__lessThan a b)@.  The call
+-- costs a call frame while the operands are forced, and @prim_lessThan@
+-- forces its first argument before its second (primops.cc), so @>@ and
+-- @<=@ evaluate their right operand first.  The order of the two also
+-- decides which value an incomparable pair names first.
+lessThanCall :: (MonadEval m) => Env -> Word32 -> Word32 -> m Bool
+lessThanCall env firstIdx secondIdx = withCallFrame $ do
+  firstVal <- evalBytecode env firstIdx
+  secondVal <- evalBytecode env secondIdx
+  nixCompare force firstVal secondVal
 
 -- | The operands of the chain of @//@ an update's two operands start,
 -- first to last, each with the line naming it ('updateOperands').

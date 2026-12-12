@@ -462,6 +462,14 @@ testEvalComparison = do
       failsInChild "a failure in an operand of <= is under the argument of !" "(throw \"x\") <= 1" (evalFailed ["in the argument of '!'"] "x"),
       failsInChild "a refusal to compare with >= is under the argument of !" "1 >= \"a\"" (evalFailed ["in the argument of '!'"] "cannot compare an integer with a string; values are 1 and \"a\""),
       failsInChild "a failure in an operand of < is under no operand's line" "(throw \"x\") < 1" (evalFailed [] "x"),
+      -- a > b is __lessThan b a and a <= b its negation (parser.y), and
+      -- the builtin forces its first argument first (primops.cc), so of
+      -- two operands that fail, > and <= report the right, < and >= the
+      -- left.
+      failsInChild "of two operands of > that fail, the right is reported" "(throw \"x\") > (throw \"y\")" (evalFailed [] "y"),
+      failsInChild "of two operands of <= that fail, the right is reported" "(throw \"x\") <= (throw \"y\")" (evalFailed ["in the argument of '!'"] "y"),
+      failsInChild "of two operands of < that fail, the left is reported" "(throw \"x\") < (throw \"y\")" (evalFailed [] "x"),
+      failsInChild "of two operands of >= that fail, the left is reported" "(throw \"x\") >= (throw \"y\")" (evalFailed ["in the argument of '!'"] "x"),
       runTest "int neq" $
         assertEval "neq" "1 != 2" (VBool True),
       runTest "int lt" $

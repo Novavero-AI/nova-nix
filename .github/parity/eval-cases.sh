@@ -536,6 +536,22 @@ unparsed "an indented string with text beside an interpolation is no name" "let 
 unparsed "an inherited indented string that is no name" "let a = 1; in { inherit \${''a\${\"\"}b''}; }"
 echo
 
+echo "== which operand of a comparison is evaluated first =="
+# a > b is __lessThan b a and a <= b its negation (parser.y), and the
+# builtin forces its first argument first (prim_lessThan in primops.cc), so
+# of two operands that fail, > and <= report the right and < and >= the
+# left, and of two that trace, > and <= trace the right first.  A name only
+# a with could supply is looked up as its operand is evaluated.
+refused "of two operands of > that fail, the right" '(throw "x") > (throw "y")'
+refused "of two operands of <= that fail, the right" '(throw "x") <= (throw "y")'
+refused "of two operands of < that fail, the left" '(throw "x") < (throw "y")'
+refused "of two operands of >= that fail, the left" '(throw "x") >= (throw "y")'
+check "> evaluates its right operand first" '(builtins.trace "L" 1) > (builtins.trace "R" 2)'
+check "<= evaluates its right operand first" '(builtins.trace "L" 1) <= (builtins.trace "R" 2)'
+refusedAtPosition "of two names a with lacks in a >, the right" 'with { }; x > y'
+refusedAtPosition "of two names a with lacks in a <=, the right" 'with { }; x <= y'
+echo
+
 echo "== the line naming an operand that fails =="
 # A failure while an operand is evaluated gains the line naming the operand
 # (evalBool, evalAttrs and Expr::eval with an error context, eval.cc).
