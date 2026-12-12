@@ -13134,7 +13134,33 @@ testClassIFollowups = do
             | a == b -> Pass
             | otherwise ->
                 Fail ("store-read and in-session arms disagree: " <> bytesText a <> " vs " <> bytesText b)
-          other -> Fail ("expected two drvPaths, got: " <> T.pack (show other))
+          other -> Fail ("expected two drvPaths, got: " <> T.pack (show other)),
+      -- Upstream types an input before it hashes it (hashInput in
+      -- derivation/masked.cc at 2.36.0).  These are the inputs of the
+      -- parity rows "an input whose outputs make no kind of derivation",
+      -- each fixed output at the path its hash makes, which upstream's
+      -- reader checks, and each oracle refuses a dependent of each in
+      -- these words.
+      runTest "an input read from the store whose outputs make no kind of derivation is refused in upstream's words" $
+        let output name base = DerivationOutput name (StorePath (T.take 32 base) (T.drop 33 base))
+            fixedHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            input outputs = Derivation outputs Map.empty [] X86_64_Linux "/bin/sh" [] Map.empty
+            inputPath = "/nix/store/" <> T.replicate 32 "1" <> "-x.drv"
+            dependent =
+              "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; dep = builtins.appendContext \"x\" { \""
+                <> inputPath
+                <> "\" = { outputs = [ \"out\" ]; }; }; }).drvPath"
+            out = output "out" "9zicq1m4wy4bv50xa4l1jk4kpyy41kih-x" "sha256" fixedHash
+            cases =
+              [ ([output "dev" "00000000000000000000000000000000-x-dev" "" "", out], "can't mix derivation output types"),
+                ([out, output "z" "8ca4k5mg6j3294zycgf7acl4vm1zn769-x-z" "sha256" fixedHash], "only one fixed output is allowed for now"),
+                ([output "dev" "pk1cnwg5nak36775nf7nn4iy32gj8qdh-x-dev" "sha256" fixedHash], "single fixed output must be named \"out\""),
+                ([], "must have at least one output")
+              ]
+         in assertEqual
+              "refusals"
+              [Left refusal | (_, refusal) <- cases]
+              [void (evalNixStub (Map.singleton inputPath (input outputs)) dependent) | (outputs, _) <- cases]
     ]
 
 -- | Filesystem-touching upstream conformance cases.

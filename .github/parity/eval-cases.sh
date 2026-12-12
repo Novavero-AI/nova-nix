@@ -306,7 +306,9 @@ refusedAtPosition() {
 # that picks the line the two outputs must agree on.  Upstream runs with
 # show-trace off, its default, as the parity workflow configures it: under
 # show-trace upstream adds a line of context for each function call a
-# failure passes through, and nova-nix has no show-trace.
+# failure passes through, and nova-nix has no show-trace.  Each evaluator
+# reads the store a caller names in upstreamStore and novaStore, and its
+# default store when none is named.
 refusedOn() {
   pick=$1
   label=$2
@@ -314,10 +316,10 @@ refusedOn() {
   marker=${4-}
   checked=$((checked + 1))
   # shellcheck disable=SC2086
-  upstream=$(cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
+  upstream=$(cd "$fixture" && nix-instantiate --eval $evalFlags ${upstreamStore:+--store "$upstreamStore"} -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
   upstreamStatus=$?
   # shellcheck disable=SC2086
-  nova=$(cd "$fixture" && "$novaBin" eval $evalFlags -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
+  nova=$(cd "$fixture" && "$novaBin" eval $evalFlags ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
   upstreamError=$("$pick" "$upstream")
   novaError=$("$pick" "$nova")
@@ -1835,6 +1837,37 @@ echo "== what a derivation and appendContext refuse =="
 refusedAtPosition "a derivation name ending in .drv" '(derivation { name = "a.drv"; system = "x"; builder = "/bin/sh"; }).drvPath'
 refusedAtPosition "args that are not a list" '(derivation { name = "a"; system = "x"; builder = "/bin/sh"; args = 1; }).drvPath'
 refusedAtPosition "a context key that is not a store path" 'builtins.appendContext "x" { "not-a-store-path" = { path = true; }; }'
+echo
+
+echo "== an input whose outputs make no kind of derivation =="
+# Upstream works out the kind of derivation an input is before it hashes the
+# input for the derivation that takes it (hashInput in
+# derivation/masked.cc at 2.36.0, hashDerivationModulo in derivations.cc at
+# 2.24.9), reading the input's file whether or not the path is valid, and a
+# read-only evaluation does not ask whether a path a context names is.  So
+# each evaluator reads a store of its own, the same file at the same path
+# in each.  Upstream refuses a store under a symbolic link, as macOS's
+# temporary directory is, so the stores are under the fixture's resolved
+# path.  A fixed output's path is the one its hash makes, which upstream's
+# reader checks.  These are outputs a derivation the evaluator makes never
+# has: derivationStrict refuses them sooner, as the next section shows.
+untypedRoot="$(cd "$fixture" && pwd -P)/untyped"
+untypedDrv=11111111111111111111111111111111-x.drv
+untypedHash=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+mkdir -p "$untypedRoot/upstream/nix/store" "$untypedRoot/nova"
+# refused, for a derivation that takes as an input the .drv of one with the
+# outputs given, each evaluator reading its store.
+refusedInput() {
+  local upstreamStore="$untypedRoot/upstream" novaStore="$untypedRoot/nova"
+  local aterm="Derive([$2],[],[],\"x86_64-linux\",\"/bin/sh\",[],[])"
+  printf '%s' "$aterm" >"$upstreamStore/nix/store/$untypedDrv"
+  printf '%s' "$aterm" >"$novaStore/$untypedDrv"
+  refused "$1" "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; dep = builtins.appendContext \"x\" { \"/nix/store/$untypedDrv\" = { outputs = [ \"out\" ]; }; }; }).drvPath"
+}
+refusedInput "a fixed output beside an input-addressed one" "(\"dev\",\"/nix/store/00000000000000000000000000000000-x-dev\",\"\",\"\"),(\"out\",\"/nix/store/9zicq1m4wy4bv50xa4l1jk4kpyy41kih-x\",\"sha256\",\"$untypedHash\")"
+refusedInput "two fixed outputs" "(\"out\",\"/nix/store/9zicq1m4wy4bv50xa4l1jk4kpyy41kih-x\",\"sha256\",\"$untypedHash\"),(\"z\",\"/nix/store/8ca4k5mg6j3294zycgf7acl4vm1zn769-x-z\",\"sha256\",\"$untypedHash\")"
+refusedInput "one fixed output not named out" "(\"dev\",\"/nix/store/pk1cnwg5nak36775nf7nn4iy32gj8qdh-x-dev\",\"sha256\",\"$untypedHash\")"
+refusedInput "no output" ""
 echo
 
 echo "== what makes a derivation fixed-output, and what its hash reads as =="

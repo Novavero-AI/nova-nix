@@ -9,6 +9,7 @@ module Test.Derivation
     testStructuredAttrs,
     testFromATerm,
     testInputAddressed,
+    testDerivationType,
     testDevelopCapture,
     testDevelopEnvironment,
     testDevelopShell,
@@ -28,7 +29,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Nix.Cli.Args as Cli
-import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Machine (..), Platform (..), X86_64Level (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, extraPlatforms, fromATerm, inputAddressed, plainMachine, platformToText, textToPlatform, toATerm, toATermForHash)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), DrvFile, Machine (..), Platform (..), X86_64Level (..), currentPlatform, derivationType, drvFileATerm, drvFileDerivation, drvFilePath, extraPlatforms, fixedOutput, fromATerm, inputAddressed, plainMachine, platformToText, textToPlatform, toATerm, toATermForHash)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), decodeStructuredAttrs, encodeStructuredAttrs, renderAttrsShell, stringsAttr, withOutputPlaceholders)
 import Nix.Develop.Capture (CaptureFailure (..), OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptPath, noEnvironmentMessage)
 import Nix.Develop.Environment (AttrsFiles (..), BuildEnvironment (..), EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), ShellMode (..), Variable (..), buildEnvironmentJson, environmentScript, escapeShellArgAlways, ignoreVars, parseBuildEnvironment, renderRcfile)
@@ -60,6 +61,13 @@ import qualified Test.QuickCheck as QC
 stringBytes :: NixValue -> BS.ByteString
 stringBytes (VStr bytes _) = bytes
 stringBytes _ = BS.empty
+
+-- | Whether a property holds for the cases QuickCheck generates, with
+-- QuickCheck's report of the case it fails for.
+quickCheckPasses :: (QC.Testable prop) => prop -> IO TestResult
+quickCheckPasses property = do
+  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
+  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- ---------------------------------------------------------------------------
 -- Tests: Derivation (existing)
@@ -454,12 +462,10 @@ testStructuredAttrs = do
           (\bad acc -> assertLeft ("parse-refuses " <> bad) (parseJson bad) `andThen` acc)
           Pass
           ["\"a\tb\"", "01", "[1,]", "1e400", "{\"a\" 1}", "tru", "1 2", "\"\\ud800\"", "\"\\udc00\"", "\"\\x\"", "1.", "-", "\"unterminated", ""],
-      runTestM "rendered JSON parses back to the value it came from" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll (genJson 3) $ \json ->
-              (parseJson =<< either (Left . T.pack . show) Right (TE.decodeUtf8' (renderJson json))) QC.=== Right json
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "rendered JSON parses back to the value it came from" $
+        quickCheckPasses $
+          QC.forAll (genJson 3) $ \json ->
+            (parseJson =<< either (Left . T.pack . show) Right (TE.decodeUtf8' (renderJson json))) QC.=== Right json
     ]
 
 -- | A subset of the @.attrs.json@ a Nix 2.33.2 build handed its builder
@@ -719,10 +725,6 @@ testFromATerm = do
               | "/nix/store/" `BS.isPrefixOf` op -> Pass
             _ -> Fail ("drvEnv keys: " <> T.pack (show (Map.toList (drvEnv drv))))
     ]
-  where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- ---------------------------------------------------------------------------
 -- Tests: input-addressed derivations
@@ -786,9 +788,6 @@ testInputAddressed = do
         quickCheckPasses (QC.forAll genStrictCase (QC.ioProperty . strictCaseAgrees storeDir))
     ]
   where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     aFile = inputAddressed "a" [] (plainDerivation "a" [])
     -- The modulo hash a dependent substitutes for a filled-in derivation:
     -- upstream's hashDerivationModulo, unmasked, over its own inputs' hashes.
@@ -1006,6 +1005,89 @@ strictCaseAgrees storeDir (StrictCase name source) = case parseNix testBaseDir t
       lookupDrvHash inputText >>= maybe (throwEvalError ("no modulo hash was cached for " <> inputText)) (\hash -> pure (hash, outputs))
 
 -- ---------------------------------------------------------------------------
+-- Tests: the kind of derivation
+-- ---------------------------------------------------------------------------
+
+-- | The kind of derivation a derivation's outputs make, and upstream's
+-- refusals of outputs that make none, in 2.36.0's order
+-- (@derivation::type@ in derivations.cc), which the oracles confirm.
+testDerivationType :: IO [Bool]
+testDerivationType = do
+  putStrLn "derivation/type"
+  sequence
+    [ runTest "outputs of one kind make a derivation of that kind, and one fixed output named out a fixed-output one of it" $
+        assertEqual
+          "kinds"
+          (map Right [InputAddressed, FloatingContentAddressed, Impure, FixedOutput (fixed "out")])
+          (map derivationType ([withOutputs [kindOutput kind "dev", kindOutput kind "out"] | kind <- [AddressedKind, FloatingKind, ImpureKind]] <> [withOutputs [fixed "out"]]))
+          `andThen` assertEqual
+            "floating outputs hashing with one algorithm by two methods"
+            (Right FloatingContentAddressed)
+            (derivationType (withOutputs [floating "r:sha256" "dev", floating "sha256" "out"])),
+      runTest "outputs that make no kind are refused at the first output in name order that breaks a rule" $
+        assertEqual
+          "refusals"
+          [(label, Left expected) | (label, _, expected) <- refusals]
+          [(label, derivationType (withOutputs outputs)) | (label, outputs, _) <- refusals],
+      runTestM "a derivation has a fixed output exactly when its one output is a fixed one named out" $
+        quickCheckPasses $
+          QC.forAll genKindedDerivation $ \drv ->
+            fixedOutput drv QC.=== case drvOutputs drv of
+              [out] | doName out == "out", not (T.null (doHashAlgo out)), not (T.null (doHash out)), doHash out /= "impure" -> Just out
+              _ -> Nothing
+    ]
+  where
+    withOutputs outputs = (plainDerivation "x" []) {drvOutputs = outputs}
+    fixed = kindOutput FixedKind
+    addressed = kindOutput AddressedKind
+    mixed = "can't mix derivation output types"
+    onlyOne = "only one fixed output is allowed for now"
+    namedOut = "single fixed output must be named \"out\""
+    floating algo name = (kindOutput FloatingKind name) {doHashAlgo = algo}
+    refusals :: [(Text, [DerivationOutput], Text)]
+    refusals =
+      [ ("no output", [], "must have at least one output"),
+        ("a fixed output after out", [fixed "out", fixed "z"], onlyOne),
+        -- 2.24.9 refuses this as onlyOne, counting the fixed outputs first.
+        ("a fixed output before out", [fixed "a", fixed "out"], namedOut),
+        ("one fixed output named otherwise", [fixed "dev"], namedOut),
+        ("a fixed output after an input-addressed one", [addressed "dev", fixed "out"], mixed),
+        -- 2.24.9 refuses this as mixed, taking the mix last.
+        ("an input-addressed output after a fixed one not named out", [fixed "a", addressed "out"], namedOut),
+        ("an input-addressed output after a fixed one", [fixed "out", addressed "z"], mixed),
+        ("a floating output beside an input-addressed one", [addressed "out", kindOutput FloatingKind "z"], mixed),
+        ("an impure output beside a floating one", [kindOutput ImpureKind "dev", kindOutput FloatingKind "out"], mixed),
+        ("floating outputs hashing with two algorithms", [floating "sha1" "dev", floating "r:sha256" "out"], "all floating outputs must use the same hash algorithm"),
+        -- 2.24.9 refuses this for the algorithms, reading every output's
+        -- before it looks at the kinds.
+        ("an input-addressed output between floating ones", [floating "sha1" "a", addressed "b", floating "sha256" "c"], mixed),
+        -- The order of the list is not the order of the names.
+        ("outputs listed out of name order", [fixed "z", fixed "out"], onlyOne)
+      ]
+
+-- | The kinds of output there are.
+data OutputKind = AddressedKind | FixedKind | FloatingKind | ImpureKind
+  deriving (Eq, Show, Enum, Bounded)
+
+-- | An output of a kind, named so, with the fields that kind has.
+kindOutput :: OutputKind -> Text -> DerivationOutput
+kindOutput kind name = case kind of
+  AddressedKind -> DerivationOutput name path "" ""
+  FixedKind -> DerivationOutput name path "sha256" (T.replicate 64 "0")
+  FloatingKind -> DerivationOutput name path "sha256" ""
+  ImpureKind -> DerivationOutput name path "sha256" "impure"
+  where
+    path = StorePath (T.replicate 32 "0") ("x-" <> name)
+
+-- | A derivation whose outputs are of any kinds, under any of the names
+-- 'outputPool' holds, none of them perhaps, in any order.
+genKindedDerivation :: QC.Gen Derivation
+genKindedDerivation = do
+  names <- QC.sublistOf outputPool >>= QC.shuffle
+  outputs <- traverse (\name -> (`kindOutput` name) <$> QC.elements [minBound .. maxBound]) names
+  pure (plainDerivation "x" []) {drvOutputs = outputs}
+
+-- ---------------------------------------------------------------------------
 -- Tests: develop's capture
 -- ---------------------------------------------------------------------------
 
@@ -1085,9 +1167,6 @@ testDevelopCapture = do
           `andThen` assertEqual "message" "get-env.sh failed to produce an environment" noEnvironmentMessage
     ]
   where
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
     bash = "/nix/store/00000000000000000000000000000000-bash/bin/bash"
     source = StorePath "11111111111111111111111111111111" "builder.sh"
     pathBytes = TE.encodeUtf8 . storePathToText defaultStoreDir
@@ -1289,9 +1368,6 @@ testDevelopEnvironment = do
     structuredScript variables = environmentScript (ScriptDirectories "/w" "/t") (BuildEnvironment (Map.fromList variables) Map.empty (Just (AttrsFiles "" "")))
     -- The names a script assigns a quoted string to.
     assignedNames script = [name | line <- BS8.lines (scriptText script), (name, rest) <- [BS8.break (== '=') line], "='" `BS.isPrefixOf` rest]
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
 
 -- | The fixtures get-env.sh wrote, each with goldens in every mode.
 developFixtures :: [Text]
@@ -1360,9 +1436,8 @@ shellWordLaw :: FilePath -> IO Bool
 shellWordLaw scriptPath
   | SI.os == "mingw32" = True <$ putStrLn "  SKIP  a POSIX sh reads an escapeShellArgAlways word back: POSIX only"
   | otherwise =
-      runTestM "a POSIX sh reads an escapeShellArgAlways word back as the same bytes" $ do
-        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genWord (QC.ioProperty . readBack))
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+      runTestM "a POSIX sh reads an escapeShellArgAlways word back as the same bytes" $
+        quickCheckPasses (QC.forAll genWord (QC.ioProperty . readBack))
   where
     genWord = BS.pack <$> QC.resize 16 (QC.listOf (QC.frequency [(1, pure 0x27), (1, QC.elements [0x5c, 0x22, 0x24, 0x60, 0x0a]), (4, QC.choose (1, 255))]))
     readBack word = do
@@ -1479,6 +1554,3 @@ testDevelopShell = do
     genNames = Set.fromList <$> QC.listOf genName
     genCaller = Map.fromList <$> QC.listOf ((,) <$> genName <*> QC.elements ["1", "2", ""])
     genChanges = EnvironmentChanges EmptyEnvironment <$> genNames <*> pure Set.empty <*> (Map.fromList <$> QC.listOf ((,) <$> genName <*> QC.elements ["s", ""]))
-    quickCheckPasses property = do
-      result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
-      pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
