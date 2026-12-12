@@ -1,0 +1,15 @@
+name: Apt sources
+description: >-
+  Remove the apt sources the runner image lists for Microsoft's package
+  repository, which nothing this repository installs comes from.  apt-get
+  update fails when any one source fails, so a Microsoft repository that
+  answers 403, or whose signature has lapsed, would otherwise fail a job
+  that installs only Ubuntu's packages.  A source is found by the
+  repository it names, whatever its file is called.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        { grep -rlF --null packages.microsoft.com /etc/apt/sources.list.d || true; } | xargs -0r sudo rm -fv --

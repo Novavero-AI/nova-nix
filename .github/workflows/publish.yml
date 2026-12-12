@@ -124,6 +124,10 @@ jobs:
           cp LICENSE NOTICE README.md "$stem/"
           echo "stem=$stem" >> "$GITHUB_ENV"
 
+      - name: Drop the apt sources nothing here installs from (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-sources
+
       # A Linux archive carries a static busybox as the shell a sandboxed
       # build sees at /bin/sh, as packaged upstream Nix carries its
       # busybox-sandbox-shell: nova-nix defaults sandbox-paths to it when

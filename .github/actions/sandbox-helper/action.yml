@@ -16,6 +16,8 @@ description: >-
 runs:
   using: composite
   steps:
+    - uses: ./.github/actions/apt-sources
+
     - shell: bash
       run: |
         set -euo pipefail

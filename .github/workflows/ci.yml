@@ -1280,6 +1280,10 @@ jobs:
       - name: Install nova-nix and its sandbox helper
         run: cabal install exe:nova-nix exe:nova-nix-sandbox --install-method=copy --installdir="$RUNNER_TEMP/bin" --overwrite-policy=always
 
+      - name: Drop the apt sources nothing here installs from (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-sources
+
       # Ubuntu gives a user namespace capabilities only to a program that an
       # AppArmor profile with a userns rule covers.  This profile covers the
       # installed helper, as .github/actions/sandbox-helper's covers the one
@@ -1704,6 +1708,9 @@ jobs:
       # reaches it when the index-state moves.
       - name: Install nova-cache-server from Hackage
         run: cabal install nova-cache -f server --install-method=copy --installdir="$RUNNER_TEMP/bin" --overwrite-policy=always
+
+      - name: Drop the apt sources nothing here installs from
+        uses: ./.github/actions/apt-sources
 
       # GNU time prints the substituting process's peak RSS - the
       # observable behind the memory claim; the shell keyword of the same
