@@ -133,7 +133,6 @@ module Nix.Eval.Types
 
     -- * Evaluation monad
     MonadEval (..),
-    addErrorTrace,
     evalFails,
     warnMessage,
     PathExistence (..),
@@ -1487,6 +1486,12 @@ class (MonadCData m) => MonadEval m where
   -- primops.cc at 2.36.0).
   addEvaluatedTrace :: (Text -> Text) -> m Text -> m a -> m a
 
+  -- | 'addEvaluatedTrace' with a line that is already made, which cannot
+  -- fail.  An evaluator may add it at less cost, since nothing is run to
+  -- make it.
+  addErrorTrace :: Text -> m a -> m a
+  addErrorTrace line = addEvaluatedTrace (const line) (pure line)
+
   -- | @handleEvalFailure handler action@ runs the action; a failure
   -- escaping it (a throw, an eval error or an abort) runs the handler in
   -- the action's place, given the action that raises that failure again
@@ -1838,11 +1843,6 @@ class (MonadCData m) => MonadEval m where
 -- before anything is written.
 storePathOrThrow :: (MonadEval m) => Either BadStorePath a -> m a
 storePathOrThrow = either (throwEvalError . badStorePathText) pure
-
--- | 'addEvaluatedTrace' with a line that is already made, which cannot
--- fail.
-addErrorTrace :: (MonadEval m) => Text -> m a -> m a
-addErrorTrace line = addEvaluatedTrace (const line) (pure line)
 
 -- | Whether the action fails, its failure dropped, as a C++
 -- @catch (Error &)@ that does not rethrow drops one.

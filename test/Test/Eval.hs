@@ -235,7 +235,7 @@ import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
-import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), addErrorTrace, attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
+import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed)
 import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (SymbolOrder (..), resolveVars, staticGlobalNames)
@@ -450,6 +450,18 @@ testEvalComparison = do
   sequence
     [ runTest "int eq" $
         assertEval "eq" "1 == 1" (VBool True),
+      -- A failure while an operand is evaluated gains the line naming it,
+      -- as upstream's Expr::eval with an error context adds it (eval.cc at
+      -- 2.36.0); comparing the two values adds none.
+      failsInChild "a failure in an == operand is under its line" "(throw \"x\") == 1" (evalFailed ["in the left operand of '=='"] "x"),
+      failsInChild "a failure in a != operand is under its line" "1 != (throw \"x\")" (evalFailed ["in the right operand of '!='"] "x"),
+      failsInChild "a failure comparing the values of == is under no operand's line" "{ a = throw \"x\"; } == { a = 1; }" (evalFailed [] "x"),
+      -- Upstream's parser makes <= and >= the negation of a call of
+      -- __lessThan (parser.y), so a failure in either, the comparison's
+      -- refusal among them, is under the line of the argument of '!'.
+      failsInChild "a failure in an operand of <= is under the argument of !" "(throw \"x\") <= 1" (evalFailed ["in the argument of '!'"] "x"),
+      failsInChild "a refusal to compare with >= is under the argument of !" "1 >= \"a\"" (evalFailed ["in the argument of '!'"] "cannot compare an integer with a string; values are 1 and \"a\""),
+      failsInChild "a failure in an operand of < is under no operand's line" "(throw \"x\") < 1" (evalFailed [] "x"),
       runTest "int neq" $
         assertEval "neq" "1 != 2" (VBool True),
       runTest "int lt" $
@@ -688,6 +700,16 @@ testEvalLogic = do
       failsInChild "an -> operand that is not a Boolean is refused under its line" "true -> 1" (evalFailed ["in the right operand of '->'"] "expected a Boolean but found an integer: 1"),
       failsInChild "a ! argument that is not a Boolean is refused under its line" "!1" (evalFailed ["in the argument of '!'"] "expected a Boolean but found an integer: 1"),
       failsInChild "a ++ operand that is not a list is refused under its line, the left first" "\"a\" ++ 1" (evalFailed ["while evaluating one of the elements to concatenate"] "expected a list but found a string: \"a\""),
+      -- A failure while an operand is evaluated gains the line naming the
+      -- operand too, as upstream's evalBool adds it (eval.cc at 2.36.0),
+      -- an abort among them, and tryEval still catches a throw under it.
+      failsInChild "a failure in an && operand is under its line" "(throw \"x\") && true" (evalFailed ["in the left operand of '&&'"] "x"),
+      failsInChild "a failure in an || operand is under its line" "false || (throw \"x\")" (evalFailed ["in the right operand of '||'"] "x"),
+      failsInChild "a failure in an -> operand is under its line" "(throw \"x\") -> true" (evalFailed ["in the left operand of '->'"] "x"),
+      failsInChild "a failure in a ! argument is under its line" "!(throw \"x\")" (evalFailed ["in the argument of '!'"] "x"),
+      failsInChild "an abort in an operand is under its line" "true && (abort \"x\")" (evalFailed ["in the right operand of '&&'"] "evaluation aborted with the following error message: 'x'"),
+      runTest "a throw in an operand is still caught by tryEval" $
+        assertEval "operand-try-eval" "(builtins.tryEval ((throw \"x\") && true)).success" (VBool False),
       runTest "and short-circuit" $
         assertEval "and-short" "false && true" (VBool False),
       runTest "or true" $
@@ -712,6 +734,16 @@ testEvalStrings = do
   sequence
     [ runTest "string concat" $
         assertEval "concat" "\"hello\" + \" world\"" (mkStr "hello world"),
+      -- A failure while an operand of + or an interpolated piece is
+      -- evaluated gains upstream's line for an operand of its
+      -- ExprConcatStrings, one for each + it is under (eval.cc at 2.36.0);
+      -- the coercion that follows is not under it.
+      failsInChild "a failure in an operand of + is under its line" "1 + 2 + (throw \"x\")" (evalFailed ["in an operand of '+'"] "x"),
+      failsInChild "a failure under two + is under two lines" "(throw \"x\") + 1 + 2" (evalFailed ["in an operand of '+'", "in an operand of '+'"] "x"),
+      failsInChild "a failure in an interpolated piece is under the + line" "\"a${throw \"x\"}\"" (evalFailed ["in an operand of '+'"] "x"),
+      failsInChild "a failure in a path's interpolated piece is under the + line" "./a${throw \"x\"}" (evalFailed ["in an operand of '+'"] "x"),
+      failsInChild "a failure in an interpolated attribute name is under the + line" "{ \"a${throw \"x\"}\" = 1; }" (evalFailed ["in an operand of '+'"] "x"),
+      failsInChild "a refusal to coerce an operand of + is under no operand's line" "\"a\" + { }" (evalFailed [] "cannot coerce a set to a string: { }"),
       runTest "string interpolation" $
         assertEval "interp" "let x = \"world\"; in \"hello ${x}\"" (mkStr "hello world"),
       runTest "interpolation coerce int" $
@@ -1156,6 +1188,17 @@ testEvalAttrs = do
   sequence
     [ runTest "simple select" $
         assertEval "select" "{ a = 1; }.a" (VInt 1),
+      -- A failure while an operand of // is evaluated, or its refusal of
+      -- a value that is not a set, gains the line naming it in the update
+      -- it is an operand of, as upstream's evalAttrs adds it (eval.cc at
+      -- 2.36.0); an operand that is itself an update adds none of its own.
+      failsInChild "a failure in a // operand is under its line, the right evaluated first" "(throw \"a\") // (throw \"b\")" (evalFailed ["in the right operand of '//'"] "b"),
+      failsInChild "an operand of a // operand is under the line it has in its own update" "{ } // (throw \"x\") // { }" (evalFailed ["in the left operand of '//'"] "x"),
+      failsInChild "an operand of a // operand on the left is under the line it has in its own update" "({ } // (throw \"x\")) // { }" (evalFailed ["in the right operand of '//'"] "x"),
+      failsInChild "a // operand that is not a set is refused under its line" "{ } // 1" (evalFailed ["in the right operand of '//'"] "expected a set but found an integer: 1"),
+      -- A failure while the value a ? asks is evaluated gains the line
+      -- naming it (ExprOpHasAttr::eval in eval.cc at 2.36.0).
+      failsInChild "a failure in the argument of ? is under its line" "(throw \"x\") ? a" (evalFailed ["in the argument of '?'"] "x"),
       runTest "nested select" $
         assertEval "nested" "{ a = { b = 2; }; }.a.b" (VInt 2),
       runTest "select or default" $
@@ -3583,6 +3626,9 @@ testEvalLists = do
   sequence
     [ runTest "list head" $
         assertEval "head" "builtins.head [ 1 2 3 ]" (VInt 1),
+      -- A failure while an operand of ++ is evaluated gains the line
+      -- naming it (ExprOpConcatLists::eval in eval.cc at 2.36.0).
+      failsInChild "a failure in a ++ operand is under its line" "[ ] ++ (throw \"x\")" (evalFailed ["in the right operand of '++'"] "x"),
       runTest "list length" $
         assertEval "length" "builtins.length [ 1 2 3 ]" (VInt 3),
       runTest "list concat" $

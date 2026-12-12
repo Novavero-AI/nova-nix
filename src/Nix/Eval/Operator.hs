@@ -1,17 +1,20 @@
 {-# LANGUAGE LambdaCase #-}
 
--- | Binary and unary operator evaluation for Nix.
+-- | Binary operator evaluation for Nix.
 --
 -- Short-circuiting operators ('OpAnd', 'OpOr', 'OpImpl') are handled in
 -- "Nix.Eval" because they must not evaluate both operands, and so is @+@
 -- ('OpAdd'), which coerces strings and paths through the evaluator and
--- comes here for its numeric cases ('addToInteger', 'addToFloat').
--- Everything else lives here.
+-- comes here for its numeric cases ('addToInteger', 'addToFloat'), and so
+-- are the unary operators, @!@ an operand that must be a Boolean and
+-- negation a subtraction from 0 ('primSub').  Everything else lives here.
 module Nix.Eval.Operator
   ( evalBinary,
-    evalUnary,
     evalUpdate,
     evalUpdateChain,
+    updateOperand,
+    updateLeftLine,
+    updateRightLine,
     addToInteger,
     addToFloat,
     nixCompare,
@@ -46,7 +49,6 @@ import Nix.Eval.Types
     MonadEval (..),
     NixValue (..),
     Thunk (..),
-    addErrorTrace,
     attrSetAllPairs,
     attrSetEntries,
     attrSetLookup,
@@ -55,7 +57,7 @@ import Nix.Eval.Types
     typeName,
     typeOfValue,
   )
-import Nix.Expr.Types (BinaryOp (..), UnaryOp (..))
+import Nix.Expr.Types (BinaryOp (..))
 
 -- | Force function passed by the caller to break the import cycle.
 -- Needed for deep equality on lists and attribute sets.
@@ -91,18 +93,6 @@ evalBinary forceFn op left right = case op of
   OpAnd -> throwEvalError "internal error: OpAnd should be handled by eval"
   OpOr -> throwEvalError "internal error: OpOr should be handled by eval"
   OpImpl -> throwEvalError "internal error: OpImpl should be handled by eval"
-
--- | Evaluate a unary operator on a forced value.
-evalUnary :: (MonadEval m) => UnaryOp -> NixValue -> m NixValue
-evalUnary OpNot val = case val of
-  VBool b -> pure (VBool (not b))
-  other -> addErrorTrace "in the argument of '!'" (expectedFailure "a Boolean" other)
--- Upstream's parser turns -e into __sub 0 e (parser.y at 2.24.9), so
--- negation is builtins.sub with 0 on the left in every respect: minBound
--- reports the checked-subtraction overflow, a float zero comes out positive
--- (0 - 0.0, where negate would give -0.0), and a non-number fails sub's
--- forceInt on its second argument.
-evalUnary OpNegate val = primSub (VInt 0) val
 
 -- | @+@ once its left operand is an integer, given the right: upstream's
 -- @ExprConcatStrings::eval@ (eval.cc at 2.24.9) adds a number and refuses
@@ -517,21 +507,37 @@ evalConcat left right =
 
 -- | Attribute set merge (//).  Right-biased: keys in the right
 -- operand shadow keys in the left.  The chain of the two
--- ('evalUpdateChain').
+-- ('evalUpdateChain'), each operand under the line naming it.
 evalUpdate :: (MonadEval m) => m NixValue -> m NixValue -> m NixValue
-evalUpdate evalLeft evalRight = evalUpdateChain (evalLeft :| [evalRight])
+evalUpdate evalLeft evalRight =
+  evalUpdateChain (updateOperand updateLeftLine evalLeft :| [updateOperand updateRightLine evalRight])
 
--- | A chain of @//@, given its operands first to last.
+-- | The lines upstream puts a failure in an update's left and right
+-- operand under (@ExprOpUpdate::evalForUpdate@, eval.cc at 2.36.0).
+updateLeftLine, updateRightLine :: Text
+updateLeftLine = "in the left operand of '//'"
+updateRightLine = "in the right operand of '//'"
+
+-- | An operand of @//@, as upstream's @evalAttrs@ evaluates one (eval.cc
+-- at 2.36.0): the set it evaluates to, a failure while it is evaluated,
+-- and its refusal of a value that is not a set, gaining the line given,
+-- the one naming the operand.
+updateOperand :: (MonadEval m) => Text -> m NixValue -> m AttrSet
+updateOperand line evalOperand =
+  addErrorTrace line $
+    evalOperand >>= \case
+      VAttrs set -> pure set
+      other -> expectedFailure "a set" other
+
+-- | A chain of @//@, given its operands first to last, each as the action
+-- that evaluates it to a set ('updateOperand').
 --
 -- Each operand is evaluated and checked for a set in turn, last to
 -- first, as upstream Nix gathers a chain: each update evaluates its right
 -- operand and then its left.  A non-set fails before an operand before it
 -- is evaluated at all, and the refusal is upstream's message for a value
 -- that is not a set.  Older upstream releases evaluate and check the left
--- operand first; the newest pinned release is followed.  Upstream adds a
--- trace line naming the operand ("in the left operand of the update (//)
--- operator") above the message; this refusal adds no line of context, so
--- only the final line is reproduced.
+-- operand first; the newest pinned release is followed.
 --
 -- Once every operand is a set, the sets are merged from the first, each
 -- into the result of those before it, as the update queue folds a chain
@@ -539,14 +545,11 @@ evalUpdate evalLeft evalRight = evalUpdateChain (evalLeft :| [evalRight])
 -- (@ExprOpUpdate::eval@ in eval.cc): each small operand layers on the sets
 -- before it ('mergeAttrSets'), and a chain one of whose operands fails
 -- merges none.
-evalUpdateChain :: (MonadEval m) => NonEmpty (m NixValue) -> m NixValue
+evalUpdateChain :: (MonadEval m) => NonEmpty (m AttrSet) -> m NixValue
 evalUpdateChain operands = do
-  lastFirst <- traverse (>>= expectSet) (NE.reverse operands)
+  lastFirst <- sequence (NE.reverse operands)
   case NE.reverse lastFirst of
     start :| rest -> VAttrs <$> foldM mergeAttrSets start rest
-  where
-    expectSet (VAttrs set) = pure set
-    expectSet other = expectedFailure "a set" other
 
 -- | Merge two t'AttrSet's, right-biased (@//@).  An empty operand gives
 -- the other operand's set itself, the left checked first, as upstream's

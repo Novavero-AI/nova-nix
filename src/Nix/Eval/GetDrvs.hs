@@ -42,7 +42,7 @@ import Nix.Derivation (drvExtension)
 import Nix.Eval (MonadEval (..), NixValue (..), Thunk (..), attrSetLookup, attrSetMember, attrSetToAscList, coerceToStorePath, decodedText, force, forceBool, forceStringNoCtx)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
 import Nix.Eval.CList (clistThunks)
-import Nix.Eval.Types (AttrSet (..), addErrorTrace)
+import Nix.Eval.Types (AttrSet (..))
 import Nix.Store.Path (StorePath (spName), storePathBasename)
 
 -- | A derivation found: its set.  The set is valid while the evaluation

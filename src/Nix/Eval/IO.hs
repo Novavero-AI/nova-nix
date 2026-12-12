@@ -64,7 +64,7 @@ module Nix.Eval.IO
   )
 where
 
-import Control.Exception (Exception, Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catches, displayException, fromException, onException, throwIO, toException, try, tryJust)
+import Control.Exception (Exception, ExceptionWithContext (..), Handler (..), IOException, SomeAsyncException, SomeException, bracket, bracket_, catch, catchNoPropagate, catches, displayException, fromException, onException, rethrowIO, throwIO, toException, try, tryJust)
 import Control.Monad (foldM, forM, guard, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT)
 import Control.Monad.IO.Class (liftIO)
@@ -114,7 +114,7 @@ import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
 import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinUnder, noAllowedPaths, pathsRestricted, readTarget, symlinkedAncestor, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
-import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), addErrorTrace, attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
+import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
@@ -988,6 +988,26 @@ instance MonadEval EvalIO where
       Right (Right val) -> pure val
       Right (Left abort) -> unEvalIO (handler (EvalIO (liftIO (throwIO (abort :: NixAbortError)))))
       Left failure -> unEvalIO (handler (EvalIO (liftIO (throwIO (failure :: NixEvalError)))))
+
+  -- The line is made already, so it is added in the handler, which raises
+  -- the failure again with the context it was raised with ('rethrowIO'),
+  -- where a 'throwIO' would collect a new one.  An action that succeeds
+  -- costs a catch frame and the two closures @catch#@ takes, the action
+  -- and the handler that holds the line.
+  addErrorTrace line (EvalIO action) = EvalIO $ do
+    st <- ask
+    liftIO (runReaderT action st `catchNoPropagate` retrace)
+    where
+      retrace :: ExceptionWithContext SomeException -> IO a
+      retrace (ExceptionWithContext context raised)
+        | Just (NixEvalError kind failure) <- fromException raised = again (NixEvalError kind (traced failure))
+        | Just (NixAbortError failure) <- fromException raised = again (NixAbortError (traced failure))
+        | otherwise = rethrowIO (ExceptionWithContext context raised)
+        where
+          again :: (Exception e) => e -> IO a
+          again = rethrowIO . ExceptionWithContext context
+      traced failure = failure {failureTrace = line : failureTrace failure}
+  {-# INLINE addErrorTrace #-}
 
   -- An abort is another exception type and never enters the 'try'.
   addThrownTrace line (EvalIO action) = EvalIO $ do
