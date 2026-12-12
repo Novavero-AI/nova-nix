@@ -15,7 +15,6 @@ import Control.Monad (void)
 import qualified Data.ByteString as BS
 import Data.Functor ((<&>))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
-import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe)
 import qualified Data.Set as Set
@@ -27,7 +26,7 @@ import GHC.IO.Encoding (getFileSystemEncoding, mkTextEncoding, setFileSystemEnco
 import GHC.IO.Exception (IOErrorType (InvalidArgument), IOException (IOError))
 import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, httpResponseWith, withBinaryCache, withHttpServer, withRefusingPort)
 import qualified Network.HTTP.Client as HTTP
-import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig, substitutePaths)
+import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig, substituteOffered)
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..))
 import Nix.Config (NixConfig (..), defaultNixConfigFor)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, parseContentAddress, parseSignature, renderContentAddress)
@@ -57,7 +56,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermis
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, failedText, forceRemoveIfExists, narInfoRequest, narRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, servedPaths, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, canonicalAs, chunkReader, failedText, forceRemoveIfExists, narInfoRequest, offeredSubstitute, offeredThenFetched, posixOnlyEntries, quotedAsCxx, runTest, runTestM, sigTestKeyText, sigTestSecretKeyFile, sigTestWrongKeyText, signedTestNarInfo, testLogger, textLogger)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -415,8 +414,7 @@ testSubstituter = do
                 bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
                   result <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [Subst.CacheConfig base [publicKey] [] Subst.RequireSigs] sp
                   case result of
-                    Subst.SubstSuccess reg lock -> do
-                      releasePathLock lock
+                    Subst.SubstArrived reg -> do
                       onDisk <- BS.readFile (storePathToFilePath (stDir store) sp)
                       pure
                         ( assertEqual
@@ -893,7 +891,7 @@ testSubstituter = do
       -- synchronous exception becomes the handler's value, and so a failed
       -- substitute the realisation passes to the next cache.
       runTestM "catchSync folds a synchronous exception into the handler's value" $ do
-        result <- Subst.catchSync (throwIO (ErrorCall "disk full")) (pure . Subst.SubstError . T.pack . show)
+        result <- Subst.catchSync (throwIO (ErrorCall "disk full")) (pure . Subst.SubstError . T.pack . show) :: IO (Subst.SubstResult ())
         pure $ case result of
           Subst.SubstError err
             | "disk full" `T.isInfixOf` err -> Pass
@@ -903,7 +901,7 @@ testSubstituter = do
       -- substitute and from there a local build.
       runTestM "catchSync passes an asynchronous exception through" $ do
         outcome <- try (Subst.catchSync (throwIO (asyncExceptionToException (ErrorCall "cancelled"))) (pure . Subst.SubstError . T.pack . show))
-        pure $ case (outcome :: Either SomeException Subst.SubstResult) of
+        pure $ case (outcome :: Either SomeException (Subst.SubstResult ())) of
           Left escaped -> case fromException escaped of
             Just (SomeAsyncException _) -> Pass
             Nothing -> Fail ("wrong exception escaped: " <> T.pack (show escaped))
@@ -973,11 +971,9 @@ testSubstituter = do
             info = (streamTestNarInfo rawNar) {NarInfo.niStorePath = storePathToText defaultStoreDir sp}
         forceRemoveIfExists tmpStore
         store <- openStore testLogger (StoreDir tmpStore)
-        result <- Subst.unpackAndVerify store sp info rawNar
+        result <- Subst.unpackAndVerify store sp info rawNar pure
         onDisk <- case result of
-          Subst.SubstSuccess _ lock -> do
-            releasePathLock lock
-            Right <$> NAR.serialiseFromPath (storePathToFilePath (stDir store) sp)
+          Subst.SubstArrived _ -> Right <$> NAR.serialiseFromPath (storePathToFilePath (stDir store) sp)
           other -> pure (Left (T.pack (show other)))
         closeStore store
         forceRemoveIfExists tmpStore
@@ -1306,18 +1302,12 @@ testSubstituter = do
                   NarInfo.niSigs = [],
                   NarInfo.niCA = Nothing
                 }
-        result <- Subst.unpackAndVerify store sp info rawNar
+        result <- Subst.unpackAndVerify store sp info rawNar pure
         onDisk <- BS.readFile (storePathToFilePath (stDir store) sp </> "data.txt")
-        -- A success carries the path lock still held; release it before
-        -- the store teardown (Windows cannot delete a file a handle
-        -- holds open).
-        case result of
-          Subst.SubstSuccess _ lock -> releasePathLock lock
-          _ -> pure ()
         closeStore store
         forceRemoveIfExists tmpStore
         pure $ case result of
-          Subst.SubstSuccess reg _ ->
+          Subst.SubstArrived reg ->
             if prNarHash reg == narHash && onDisk == "verified bytes"
               then Pass
               else Fail "registration or on-disk bytes diverge from the declared hash"
@@ -1350,10 +1340,9 @@ testSubstituter = do
                   NarInfo.niSigs = [],
                   NarInfo.niCA = Nothing
                 }
-        result <- Subst.unpackAndVerify store sp info rawNar
+        result <- Subst.unpackAndVerify store sp info rawNar pure
         outcome <- case result of
-          Subst.SubstSuccess _ lock -> do
-            releasePathLock lock
+          Subst.SubstArrived _ ->
             foldr andThen Pass
               <$> traverse
                 (uncurry canonicalAs)
@@ -1390,8 +1379,8 @@ testSubstituter = do
             wrongHash = consistent {NarInfo.niNarHash = CHash.formatNixHash (CHash.hashBytes "not the nar")}
             wrongSize = consistent {NarInfo.niNarSize = toInteger (BS.length rawNar) + 1}
             destPath = storePathToFilePath (stDir store) sp
-        hashResult <- Subst.unpackAndVerify store sp wrongHash rawNar
-        sizeResult <- Subst.unpackAndVerify store sp wrongSize rawNar
+        hashResult <- Subst.unpackAndVerify store sp wrongHash rawNar pure
+        sizeResult <- Subst.unpackAndVerify store sp wrongSize rawNar pure
         written <- Dir.doesPathExist destPath
         reLock <- tryAcquirePathLock (StoreDir tmpStore) sp
         mapM_ releasePathLock reLock
@@ -1419,7 +1408,7 @@ testSubstituter = do
             narInfo = strictNarInfo sp rawNar (Just ("fixed:r:sha256:" <> Nix32.encode (fromMaybe BS.empty (rawHashWithAlgo "sha256" rawNar))))
         forceRemoveIfExists tmpStore
         store <- openStore recording (StoreDir tmpStore)
-        result <- Subst.unpackAndVerify store sp narInfo rawNar
+        result <- Subst.unpackAndVerify store sp narInfo rawNar pure
         written <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
         closeStore store
         forceRemoveIfExists tmpStore
@@ -1443,11 +1432,10 @@ testSubstituter = do
           Right sp -> do
             forceRemoveIfExists tmpStore
             store <- openStore testLogger (StoreDir tmpStore)
-            result <- Subst.unpackAndVerify store sp (strictNarInfo sp rawNar (Just address)) rawNar
+            result <- Subst.unpackAndVerify store sp (strictNarInfo sp rawNar (Just address)) rawNar pure
             written <- Dir.doesPathExist (storePathToFilePath (stDir store) sp)
             judged <- case result of
-              Subst.SubstSuccess reg lock -> do
-                releasePathLock lock
+              Subst.SubstArrived reg ->
                 pure (assertEqual "registration" (either (const Nothing) Just (parseContentAddress address), True) (prContentAddress reg, written))
               other -> pure (Fail ("expected a verified path, got: " <> T.pack (show other)))
             closeStore store
@@ -1695,7 +1683,7 @@ offerCache offer = case offer of
   Realise.QueryFailed failure -> Realise.QueryFailed failure
 
 -- | What substituting one path came to: what the store logged, how the
--- batch ended, whether the path is valid after, whether its tree is on
+-- fetch ended, whether the path is valid after, whether its tree is on
 -- disk, and the content address the store records for it, if it
 -- records the path.
 data Substituted = Substituted
@@ -1809,35 +1797,11 @@ testSubstituterRetry = do
                 bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
                   result <- offeredThenFetched defaultFetchRetryPolicy effects store [cache] sp
                   outcome <- case result of
-                    Subst.SubstSuccess _ lock -> do
-                      releasePathLock lock
-                      Right <$> BS.readFile (storePathToFilePath (stDir store) sp </> "data")
+                    Subst.SubstArrived _ -> Right <$> BS.readFile (storePathToFilePath (stDir store) sp </> "data")
                     other -> pure (Left other)
                   (,,,,) base outcome <$> requests <*> readIORef sleeps <*> readIORef warnings
        in sequence $
-            [ -- The order two processes meet the locks in decides whether they
-              -- can deadlock, and each path's NAR is requested under its lock,
-              -- so the requests show the order without a race to observe.
-              runTestM "a substitution takes its output locks in the order a build does" $ do
-                let low = StorePath (T.replicate 32 "a") "lock-order-lib"
-                    high = StorePath (T.replicate 32 "z") "lock-order-bin"
-                case servedPaths [(high, []), (low, [])] of
-                  Left err -> pure (Fail (T.pack err))
-                  Right (key, serve) ->
-                    withBinaryCache (\target _ -> serve target) $ \base requests -> do
-                      tmpBase <- getTemporaryDirectory
-                      let root = tmpBase </> "nova-nix-test-substitute-lock-order"
-                          caches = [Subst.CacheConfig base [key] [] Subst.RequireSigs]
-                          config = (defaultBuildConfig (StoreDir root)) {bcCaches = caches}
-                      bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $
-                        bracket (openStore testLogger (StoreDir root)) closeStore $ \store -> do
-                          offers <- Subst.runQueries Subst.OpeningsPerRun (traverse (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry Realise.NoFallback caches) (high :| [low]))
-                          case traverse offeredSubstitute offers of
-                            Nothing -> pure (Fail ("not offered: " <> T.pack (show (fmap offerCache offers))))
-                            Just batch -> do
-                              _ <- substitutePaths config store Realise.RegisterAll batch
-                              assertEqual "NAR requests" (map narRequest [low, high]) . filter (`elem` map narRequest [low, high]) <$> requests,
-              runTestM "a reference query believes a signed narinfo for the path" $
+            [ runTestM "a reference query believes a signed narinfo for the path" $
                 withBinaryCache (route (const narInfoOk) (const narOk)) $ \base _ ->
                   assertEqual "references" (Realise.Offered base [])
                     <$> queryOffer Realise.NoFallback [trustingCache base] sp,
@@ -1873,13 +1837,13 @@ testSubstituterRetry = do
                 substitutedAs "misaddressed-unsigned" lenientCache sp (renderedNarInfo (statingAddress (narAddressIn "sha256"))) $ \base result ->
                   assertEqual
                     "refused, nothing registered"
-                    (Substituted [(LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] (undelivered sp) False False Nothing)
+                    (Substituted [(LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] undelivered False False Nothing)
                     result,
               runTestM "under require-sigs off a narinfo whose content address makes no path is refused at registration, in upstream's words" $
                 substitutedAs "no-path-unsigned" lenientCache sp (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1")))) $ \base result ->
                   assertEqual
                     "refused, nothing registered"
-                    (Substituted [(LevelInfo, "  [subst] retry: " <> base <> ": " <> fixedRefusal)] (undelivered sp) False False Nothing)
+                    (Substituted [(LevelInfo, "  [subst] retry: " <> base <> ": " <> fixedRefusal)] undelivered False False Nothing)
                     result,
               runTestM "a signed narinfo whose content address makes another path is warned of at the query and again at registration, then refused" $
                 case signedNarInfoFor (statingAddress (narAddressIn "sha256")) of
@@ -1888,7 +1852,7 @@ testSubstituterRetry = do
                     substitutedAs "misaddressed-signed" trustingCache sp (TE.encodeUtf8 signedText) $ \base result ->
                       assertEqual
                         "refused, nothing registered"
-                        (Substituted [(LevelError, claimWarning sp), (LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] (undelivered sp) False False Nothing)
+                        (Substituted [(LevelError, claimWarning sp), (LevelError, claimWarning sp), (LevelInfo, "  [subst] retry: " <> base <> ": " <> claimRefusal sp)] undelivered False False Nothing)
                         result,
               runTestM "an unsigned narinfo whose content address makes its path is substituted and registered with that address, though signatures are required" $
                 case addressedPath of
@@ -2488,8 +2452,8 @@ testSubstituterRetry = do
     claimRefusal target = "cannot add path '" <> storePathToText defaultStoreDir target <> "' to the Nix store because it claims to be content-addressed but isn't"
     -- Upstream's refusal of a fixed address stated with references.
     fixedRefusal = "fixed output derivation 'retry' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
-    -- What a failed batch of the fixture's path reports.
-    undelivered target = Realise.NotFetched ((target, Realise.DeliveryFailed) :| [])
+    -- What a failed fetch of the fixture's path reports.
+    undelivered = Realise.NotFetched Realise.DeliveryFailed
     -- Substitute a path as a build does, in a store of its own, from a
     -- cache serving the narinfo given for it and the fixture's NAR, and
     -- judge what came of it.
@@ -2508,7 +2472,7 @@ testSubstituterRetry = do
             case offeredSubstitute offer of
               Nothing -> pure (Fail ("not offered: " <> T.pack (show (offerCache offer))))
               Just substitute -> do
-                outcome <- substitutePaths config store Realise.RegisterAll (substitute :| [])
+                outcome <- substituteOffered config store substitute
                 valid <- isValid store target
                 onDisk <- Dir.doesPathExist (storePathToFilePath storeDir target)
                 recorded <- queryPathInfo (stDB store) target

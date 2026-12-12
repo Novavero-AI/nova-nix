@@ -91,7 +91,7 @@ module Nix.Builder
     substitutablePaths,
     realiseWithoutWriting,
     checkStored,
-    substitutePaths,
+    substituteOffered,
     substituteFromCaches,
 
     -- * Build configuration
@@ -134,8 +134,8 @@ import qualified Data.ByteString as BS
 import Data.Char (isAscii, isSpace, toLower, toUpper)
 import Data.Foldable (for_, traverse_)
 import Data.Functor ((<&>))
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (sortOn, uncons)
+import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.List (sort, uncons)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
@@ -170,8 +170,8 @@ import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, h
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), Registration (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
-import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathLock, PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, releasePathLock, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
@@ -714,7 +714,10 @@ noOutputsMessage = "no outputs defined"
 -- can hold a lock the other needs while waiting on one it holds.  A
 -- build holds locks for its own outputs only - dependencies are
 -- resolved before 'buildDerivation' is called, never underneath it - so
--- that sequence is the only one there is to agree on.
+-- that sequence is the only one there is to agree on.  Each lock is held
+-- within a bracket of its own, nested in that order, so every lock taken
+-- is released however the build ends, an interrupt that comes between
+-- two of them included.
 --
 -- The validity re-check happens under the locks, not before them:
 -- checked earlier it would answer about a moment that has already
@@ -728,24 +731,16 @@ withOutputLocks config store drv act = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
   maybe locked (\reason -> pure (Left (BuildStop reason ordinaryFailureStatus))) refusal
   where
-    locked = do
-      heldLocks <- newIORef []
-      let takeLock sp = do
-            lock <- acquirePathLock (stLogger store) (bcStoreDir config) sp
-            atomicModifyIORef' heldLocks (\locks -> (lock : locks, ()))
-      ( do
-          mapM_ takeLock (lockOrder id (map doPath (drvOutputs drv)))
-          finishedElsewhere <- allOutputsValid store drv
-          act finishedElsewhere
-        )
-        `finally` (readIORef heldLocks >>= mapM_ releasePathLock)
+    locked = foldr underLock (allOutputsValid store drv >>= act) (lockOrder (map doPath (drvOutputs drv)))
+    underLock sp rest = withPathLock (stLogger store) (bcStoreDir config) sp (const rest)
 
--- | The order a process takes more than one path lock in.  Substitution
--- holds each lock until its batch registers, and a build until it finishes,
--- so both have to use this order: the blocking lock has no timeout, and two
--- processes taking the same paths in different orders would wait forever.
-lockOrder :: (a -> StorePath) -> [a] -> [a]
-lockOrder = sortOn
+-- | The order a build takes its outputs' locks in, and holds them until it
+-- finishes.  A substitution holds one path's lock at a time, so builds
+-- are what has to agree on this order: the blocking lock has no timeout,
+-- and two processes taking the same paths in different orders would wait
+-- forever.
+lockOrder :: [StorePath] -> [StorePath]
+lockOrder = sort
 
 -- | The derivation's first output path when EVERY output is already
 -- registered, otherwise 'Nothing'.
@@ -3331,7 +3326,7 @@ realiseWithoutWriting logger config valid reason = realiseRequestsWith logger co
               { seValid = liftIO . valid,
                 seReferences = refused,
                 seNextOffer = const . refused,
-                seFetch = \_ batch -> pure (NotFetched (fmap (\(path, _) -> (path, DeliveryFailed)) batch))
+                seFetch = \_ _ -> pure (NotFetched DeliveryFailed)
               },
           reBuild = \_ _ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
           reCheck = \_ _ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
@@ -3447,19 +3442,19 @@ realiseEffects config store =
     asActivity start action = withActivity (stLogger store) start (\logger -> action store {stLogger = logger})
 
 -- | The store and caches a substitution uses: 'bcCaches' asked under
--- 'bcFallback' and 'bcFetchRetry', and what arrives registered in the
--- store ('substitutePaths').  Under 'RefuseSubstitution' the first path
--- asked about is refused instead, a failed query, which ends the call
--- whatever 'bcFallback' says, as upstream's refusal is thrown before
--- @fallback@ is read.  A t'Substitute' names the path it was offered
--- for, which is the path "Nix.Realise" pairs it with.
+-- 'bcFallback' and 'bcFetchRetry', and each path that arrives registered
+-- in the store ('substituteOffered').  Under 'RefuseSubstitution' the
+-- first path asked about is refused instead, a failed query, which ends
+-- the call whatever 'bcFallback' says, as upstream's refusal is thrown
+-- before @fallback@ is read.  A t'Substitute' names the path it was
+-- offered for, which is the path "Nix.Realise" pairs it with.
 substEffects :: BuildConfig -> Store -> SubstEffects Substitute Realising
 substEffects config store =
   SubstEffects
     { seValid = liftIO . isValid store,
       seReferences = queryCaches queryReferencesWith config store,
       seNextOffer = const (queryNextOfferWith (stLogger store) (bcFetchRetry config) (ioRetryEffects (stLogger store)) (bcFallback config)),
-      seFetch = \registration -> liftIO . substitutePaths config store registration . fmap snd
+      seFetch = const (liftIO . substituteOffered config store)
     }
 
 -- | A query of the caches in 'bcCaches', made by the function given under
@@ -3499,12 +3494,11 @@ substitutablePaths config store paths = runRealising config (fmap (Set.fromList 
 
 -- | Substitute paths from 'bcCaches' with everything they reference,
 -- references first ('substituteClosure'), as a build substitutes a
--- derivation's outputs, and build nothing.  The paths are one batch: when
--- no cache holds one of them, or one references a path no cache holds,
--- none of them is substituted, though a reference that arrived first
--- stays.  A store
--- upstream Nix's database may also manage refuses each path once its
--- narinfo is read ('fetchSubstituteWith'), and the outcome is a failed one.
+-- derivation's outputs, and build nothing.  Each path is substituted on
+-- its own, so one that arrives stays valid though no cache holds another,
+-- or something another references.  A store upstream Nix's database may
+-- also manage refuses each path once its narinfo is read
+-- ('fetchSubstituteWith'), and the outcome is a failed one.
 substituteFromCaches :: BuildConfig -> Store -> [StorePath] -> IO ClosureOutcome
 substituteFromCaches config store paths =
   runRealising config (substituteClosure (substEffects config store) paths)
@@ -3546,84 +3540,43 @@ logRealised :: Logger -> Realised -> Derivation -> IO ()
 logRealised logger status drv =
   logMessage logger ("  " <> statusTag status <> " " <> formatDrvName drv)
 
--- | Substitute paths, each from the cache that offered it, every one of
--- them or none ('FetchOutcome'), or under 'RegisterNone' fetch them and
--- register nothing, to learn which a cache delivers.
+-- | Substitute a path from the cache that offered it, as the narinfo the
+-- reference query read describes it ('fetchSubstituteWith'), asking no
+-- cache again, and register it, as upstream's goal for one path copies it
+-- from the substituter whose path info it read
+-- (@PathSubstitutionGoal::tryToRun@ at 2.24.9).  What the path references
+-- has to be valid first.  A path another process registered meanwhile is
+-- adopted.
 --
--- Registration is all-or-nothing and batched: every path is verified and
--- unpacked first, then recorded in one 'registerPaths' transaction, so
--- reference edges between the outputs of one derivation land after both
--- endpoints' rows exist and a partial substitution registers nothing (the
--- subsequent build starts from unregistered outputs and 'runPlannedBuild'
--- replaces the leftover unpacked trees).
+-- The path is registered under its lock, which the fetch takes before
+-- anything is deleted or downloaded and releases once the registration
+-- has ended, however it ends: released before the row commits, it would
+-- let another process meet the unpacked but unregistered tree and delete
+-- it as the row is about to describe it.
 --
--- Each substituted path arrives with its path lock STILL HELD (see
--- 'Nix.Substituter.SubstSuccess'), and the exclusion must survive until
--- the registration transaction commits - released earlier, another
--- process could meet the unpacked-but-unregistered window and delete
--- the tree the row is about to describe.  Every held lock is released
--- here on every exit path (finally), including failures that never
--- reach registration.
---
--- A registration the database REFUSES - its unregistered-referent guard,
+-- A registration the database REFUSES (its unregistered-referent guard,
 -- reachable only through cache-declared references this store has never
--- seen - is a failed substitution like any other: the transaction
--- recorded nothing, so every path of the batch counts as not delivered
--- ('DeliveryFailed').  Upstream's copy of the path fails the same way when
--- a reference is not valid.
---
--- Each path comes from the cache that offered it, as the narinfo the
--- reference query read describes it ('fetchSubstituteWith'), and no
--- narinfo is requested again.
-substitutePaths :: BuildConfig -> Store -> Registration -> NonEmpty Substitute -> IO FetchOutcome
-substitutePaths config store registration offered = do
-  heldLocks <- newIORef []
-  registerSubstituted heldLocks
-    `finally` (readIORef heldLocks >>= mapM_ releasePathLock)
+-- seen) is a failed substitution like any other ('DeliveryFailed'), and
+-- the tree stays unpacked and unregistered, for the next cache's
+-- substitute or a build to replace.  Upstream's copy of the path fails the
+-- same way when a reference is not valid.
+substituteOffered :: BuildConfig -> Store -> Substitute -> IO FetchOutcome
+substituteOffered config store substitute = do
+  result <-
+    withActivity (stLogger store) (Substituting path (ccUrl (substituteCache substitute))) $ \logger ->
+      fetchSubstituteWith (bcFetchRetry config) (ioRetryEffects logger) store {stLogger = logger} substitute register
+  case result of
+    SubstArrived outcome -> pure outcome
+    SubstAlreadyValid -> pure Fetched
+    SubstNotFound -> pure (NotFetched Gone)
+    SubstError err -> NotFetched DeliveryFailed <$ logMessage (stLogger store) ("  [subst] " <> spName path <> ": " <> err)
   where
-    registerSubstituted :: IORef [PathLock] -> IO FetchOutcome
-    registerSubstituted heldLocks = do
-      results <- traverse (substituteOne heldLocks) (lockOrder substitutePath (NE.toList offered))
-      case (batchRegistrations results, registration) of
-        (Left outcome, _) -> pure outcome
-        -- The trees stay unpacked and unregistered, as a batch that does
-        -- not land leaves them.
-        (Right _, RegisterNone) -> pure Fetched
-        (Right rows, RegisterAll) -> do
-          registered <- try (registerPaths (stDB store) rows)
-          case registered of
-            Right () -> pure Fetched
-            Left (e :: IOException) -> do
-              logMessage (stLogger store) ("  [subst] registration refused: " <> T.pack (displayException e))
-              pure (NotFetched (fmap (\substitute -> (substitutePath substitute, DeliveryFailed)) offered))
-    -- Record a returned lock the moment it exists, so the enclosing
-    -- finally owns it even when a later path's attempt fails or throws.
-    substituteOne heldLocks substitute = do
-      let sp = substitutePath substitute
-      result <-
-        withActivity (stLogger store) (Substituting sp (ccUrl (substituteCache substitute))) $ \logger ->
-          fetchSubstituteWith (bcFetchRetry config) (ioRetryEffects logger) store {stLogger = logger} substitute
-      case result of
-        SubstSuccess _ lock -> atomicModifyIORef' heldLocks (\locks -> (lock : locks, ()))
-        SubstError err -> logMessage (stLogger store) ("  [subst] " <> spName sp <> ": " <> err)
-        _ -> pure ()
-      pure (sp, result)
-
--- | What one batch's results come to: the rows to register when every path
--- arrived, or the paths that did not.  Nothing is registered unless every
--- path arrived, as one failed output fails upstream's derivation goal.
-batchRegistrations :: [(StorePath, SubstResult)] -> Either FetchOutcome [PathRegistration]
-batchRegistrations results =
-  case NE.nonEmpty [(sp, why) | (sp, result) <- results, Just why <- [undelivered result]] of
-    Just short -> Left (NotFetched short)
-    -- An already-valid path counts as arrived but contributes no
-    -- registration row (and holds no lock).
-    Nothing -> Right [reg | (_, SubstSuccess reg _) <- results]
-  where
-    undelivered (SubstSuccess _ _) = Nothing
-    undelivered SubstAlreadyValid = Nothing
-    undelivered SubstNotFound = Just Gone
-    undelivered (SubstError _) = Just DeliveryFailed
+    path = substitutePath substitute
+    register row = do
+      registered <- try (registerPaths (stDB store) [row])
+      case registered of
+        Right () -> pure Fetched
+        Left (e :: IOException) -> NotFetched DeliveryFailed <$ logMessage (stLogger store) ("  [subst] registration refused: " <> T.pack (displayException e))
 
 -- | Format a derivation name for status output (display-only, so the
 -- byte-string env value decodes lossily).

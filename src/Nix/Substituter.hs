@@ -1,3 +1,5 @@
+{-# LANGUAGE DeriveTraversable #-}
+
 -- | Binary substituter - download pre-built paths from remote caches.
 --
 -- == How substitution works
@@ -42,7 +44,7 @@
 -- narinfo is judged and before any deletion or NAR download, validity
 -- re-checked under it (another process's
 -- finished path is adopted without touching disk), and held until the
--- caller's registration transaction commits.
+-- path's registration, which the caller makes under it, commits.
 --
 -- == Caches in a directory
 --
@@ -239,7 +241,7 @@ import Nix.Http.Manager (transferManager)
 import Nix.Key (keyRefusalReason, trustedKeys)
 import Nix.Logger (Level (..), Logger (..), logMessage, logTextAt, logWarning)
 import Nix.Realise (Fallback (..), Offer (..))
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathLock, SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, acquirePathLock, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narSizeMismatch, newNarUnpackSink, notContentAddressed, releasePathLock, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), SignatureRequirement (..), Store (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, finishNarUnpack, isValid, narHashMismatch, narSizeMismatch, newNarUnpackSink, notContentAddressed, sinkNarStream, unpackNarEntry, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir, StorePath (spHash, spName), defaultStoreDir, parseStorePathBaseName, storePathHashLen, storePathToFilePath, storePathToText)
@@ -313,23 +315,21 @@ data RequireSigs
   deriving (Eq, Show)
 
 -- | Result of fetching a path from the cache that offered it
--- ('fetchSubstituteWith').
-data SubstResult
-  = -- | Verified and unpacked on disk, NOT yet registered: the carried
-    -- registration is recorded by the caller, which batches every output
-    -- of a derivation into one 'Nix.Store.DB.registerPaths' transaction so
-    -- cross-output reference edges are never dropped.  The path's lock
-    -- rides along STILL HELD, because the exclusion must survive until
-    -- that transaction commits - released earlier, another process could
-    -- meet the unpacked-but-unregistered window and delete the tree the
-    -- row is about to describe.  The caller releases it after
-    -- registration, on every exit path ("Nix.Builder").
-    SubstSuccess !PathRegistration !PathLock
-  | -- | The path was already valid under its lock - another process
-    -- registered it while this one waited - so its work is adopted:
+-- ('fetchSubstituteWith'), whose registration was handed to an action
+-- that answers @a@ ('underPathLock').
+data SubstResult a
+  = -- | Verified and unpacked on disk, and the action given ran on the
+    -- path's registration while its lock was still held, answering this.
+    -- The action records the registration ('Nix.Store.DB.registerPaths')
+    -- once what the path references is valid, under the lock, because
+    -- the exclusion must last until the row commits: released earlier,
+    -- it would let another process meet the unpacked but unregistered
+    -- tree and delete it as the row is about to describe it.
+    SubstArrived !a
+  | -- | The path was already valid under its lock, as another process
+    -- registered it while this one waited, so its work is adopted:
     -- nothing was downloaded, nothing touched disk, and no registration
-    -- is needed.  The caller treats this as success.  No lock rides
-    -- along; it was released before returning.
+    -- is needed.  The caller treats this as success.
     SubstAlreadyValid
   | -- | The cache no longer holds the path's NAR, which upstream passes
     -- over without failing the substitution (@SubstituteGone@).
@@ -339,7 +339,7 @@ data SubstResult
     -- upstream Nix's database may also manage, refused before the NAR is
     -- asked for ("Nix.Store.Upstream").
     SubstError !Text
-  deriving (Eq, Show)
+  deriving (Eq, Show, Functor, Foldable, Traversable)
 
 -- ---------------------------------------------------------------------------
 -- Main substitution logic
@@ -454,20 +454,19 @@ runQueries scope queries = do
 -- substitution whose reference query already read the narinfo
 -- ('queryReferencesWith').  The path is the one the narinfo was checked
 -- for, which the t'Substitute' carries, and the caller has made what it
--- references valid first, or the database refuses the registration this
--- returns.
+-- references valid first, or the database refuses the registration it
+-- makes.
 --
 -- Upstream's per-path substitution protocol: take the path's exclusive
 -- lock FIRST, before any deletion or download, and re-check validity
--- under it - another process may have registered the path while this
--- one waited, and its finished work must be adopted
+-- under it, since another process may have registered the path while
+-- this one waited, and its finished work must be adopted
 -- ('SubstAlreadyValid') rather than deleted and redone.  The lock then
--- holds across the delete, the download, materialization, and the
--- on-disk recheck; a successful result carries it still held (see
--- 'SubstSuccess'), and every other exit releases it here.  On success the
--- path is unpacked and read-only on disk but NOT registered - the caller
--- records the returned t'PathRegistration'.  The NAR request runs under
--- the given retry policy.
+-- holds across the delete, the download, materialization, the on-disk
+-- recheck and the action given, which is handed the path's
+-- t'PathRegistration' once the path is unpacked and read-only on disk,
+-- and records it ('underPathLock', 'SubstArrived').  The NAR request
+-- runs under the given retry policy.
 --
 -- A store upstream Nix's database may also manage is refused
 -- ('SubstError') before the lock is taken and before the NAR is asked for
@@ -478,41 +477,33 @@ runQueries scope queries = do
 -- ('catchSync'), while an asynchronous one propagates: an interrupt
 -- mid-download must abort the substitution, never send the path to the
 -- next cache and from there to a local build.
-fetchSubstituteWith :: FetchRetryPolicy -> RetryEffects IO -> Store -> Substitute -> IO SubstResult
+fetchSubstituteWith :: FetchRetryPolicy -> RetryEffects IO -> Store -> Substitute -> (PathRegistration -> IO a) -> IO (SubstResult a)
 fetchSubstituteWith policy effects store (Substitute sp cache narInfo _) =
-  underPathLock store sp $ \lock -> do
+  underPathLock store sp $ do
     result <-
-      streamFromCache (Retrying policy effects) store cache sp narInfo lock
+      streamFromCache (Retrying policy effects) store cache sp narInfo
         `catchSync` \err -> pure (SubstError ("substitution exception: " <> exceptionMessage err))
     pure $ case result of
       SubstError err -> SubstError (ccUrl (openedConfig cache) <> ": " <> err)
       other -> other
 
--- | Run a substitution of a path under its lock: refuse a store upstream
--- Nix's database may also manage before the lock is taken, adopt a path
--- valid under the lock ('SubstAlreadyValid'), and release the lock on
--- every exit but a success, which carries it still held.
-underPathLock :: Store -> StorePath -> (PathLock -> IO SubstResult) -> IO SubstResult
-underPathLock store sp substituteLocked = do
+-- | Run a substitution of a path under its lock, and hand the
+-- registration of a path that arrived to the action given while the lock
+-- is still held, so that the row commits before another process can take
+-- the lock.  A store upstream Nix's database may also manage is refused
+-- before the lock is taken, and a path valid under the lock is adopted
+-- ('SubstAlreadyValid').  The lock is held within one bracket and
+-- released on every exit, the action's included.
+underPathLock :: Store -> StorePath -> IO (SubstResult PathRegistration) -> (PathRegistration -> IO a) -> IO (SubstResult a)
+underPathLock store sp substituteLocked arrived = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (stDir store)
-  maybe substitute (pure . SubstError) refusal
+  maybe (withPathLock (stLogger store) (stDir store) sp (const locked)) (pure . SubstError) refusal
   where
-    substitute = do
-      lock <- acquirePathLock (stLogger store) (stDir store) sp
-      locked lock `onException` releasePathLock lock
-    locked lock = do
+    locked = do
       valid <- isValid store sp
       if valid
-        then do
-          releasePathLock lock
-          pure SubstAlreadyValid
-        else do
-          result <- substituteLocked lock
-          case result of
-            SubstSuccess _ _ -> pure result
-            other -> do
-              releasePathLock lock
-              pure other
+        then pure SubstAlreadyValid
+        else substituteLocked >>= traverse arrived
 
 -- | What the caches say about a path's references, from the first cache
 -- whose narinfo may be used, with the t'Substitute' that fetches the path
@@ -763,11 +754,11 @@ attemptOn (Retrying policy effects) cache attempt = case openedTransport cache o
 -- still a failed substitute, as upstream's decompressor fails one.  The
 -- strict 'decompressorFor' encodes the same support set; the suite pins
 -- their agreement.
-streamFromCache :: Retrying -> Store -> OpenedCache -> StorePath -> NarInfo.NarInfo -> PathLock -> IO SubstResult
-streamFromCache retry store cache sp narInfo lock =
+streamFromCache :: Retrying -> Store -> OpenedCache -> StorePath -> NarInfo.NarInfo -> IO (SubstResult PathRegistration)
+streamFromCache retry store cache sp narInfo =
   case streamingDecompressionSupported (NarInfo.niCompression narInfo) of
     Left err -> pure (SubstError err)
-    Right () -> streamWithRetry retry store cache sp narInfo lock
+    Right () -> streamWithRetry retry store cache sp narInfo
 
 -- | One cache's narinfo for a path, judged before anything is downloaded.
 data NarInfoAnswer
@@ -960,18 +951,19 @@ verifyNar narInfo rawNar = do
   pure (VerifiedNar rawNar declared (NarInfo.niCA narInfo))
 
 -- | Verify the NAR hash and size, deserialize, unpack to the store, and
--- set permissions: 'verifyNar', then 'unpackVerifiedNar'.  Returns the
--- path's registration for the caller to record; no database write
--- happens here (see 'SubstSuccess').  The strict counterpart of the
--- streaming pipeline, kept as its differential oracle: the suite
--- materializes the same NAR through both and requires identical trees.
-unpackAndVerify :: Store -> StorePath -> NarInfo.NarInfo -> BS.ByteString -> IO SubstResult
-unpackAndVerify store sp narInfo rawNar =
+-- set permissions: 'verifyNar', then 'unpackVerifiedNar'.  The path's
+-- registration is handed to the action given, under the path's lock, to
+-- record; no database write happens here (see 'SubstArrived').  The
+-- strict counterpart of the streaming pipeline, kept as its differential
+-- oracle: the suite materializes the same NAR through both and requires
+-- identical trees.
+unpackAndVerify :: Store -> StorePath -> NarInfo.NarInfo -> BS.ByteString -> (PathRegistration -> IO a) -> IO (SubstResult a)
+unpackAndVerify store sp narInfo rawNar arrived =
   -- Narinfo metadata is parsed before any disk write: a malformed
   -- narinfo must not leave an unpacked-but-unregistered path behind.
   case verifiedInputs of
     Left err -> pure (SubstError err)
-    Right (verified, refs, deriver) -> unpackVerifiedNar store sp verified refs deriver (narInfoSignatures narInfo)
+    Right (verified, refs, deriver) -> unpackVerifiedNar store sp verified refs deriver (narInfoSignatures narInfo) arrived
   where
     verifiedInputs = do
       verified <- verifyNar narInfo rawNar
@@ -982,85 +974,71 @@ unpackAndVerify store sp narInfo rawNar =
 -- | The strict pipeline's unpack sink: deserialize a t'VerifiedNar',
 -- materialize it at the store path, seal it read-only, and recheck the
 -- tree on disk against the carried digest before building its
--- registration from the references, deriver and signatures.  Follows the same
--- per-path lock protocol as the live pipeline: the lock is taken
--- before the stale destination is cleared, validity re-checks under
--- it, and a success carries the lock still held.  A store upstream
--- Nix's database may also manage is refused before the lock, as the
--- live pipeline refuses it.
-unpackVerifiedNar :: Store -> StorePath -> VerifiedNar -> [StorePath] -> Maybe Text -> Set Signature -> IO SubstResult
-unpackVerifiedNar store sp verified refs deriver sigs =
+-- registration from the references, deriver and signatures.  Follows
+-- the same per-path lock protocol as the live pipeline
+-- ('underPathLock'): the lock is taken before the stale destination is
+-- cleared, validity re-checks under it, and the action given is handed
+-- the registration before it is released.  A store upstream Nix's
+-- database may also manage is refused before the lock, as the live
+-- pipeline refuses it.
+unpackVerifiedNar :: Store -> StorePath -> VerifiedNar -> [StorePath] -> Maybe Text -> Set Signature -> (PathRegistration -> IO a) -> IO (SubstResult a)
+unpackVerifiedNar store sp verified refs deriver sigs arrived =
   case NAR.deserialise (verifiedNarBytes verified) of
     Left err -> pure (SubstError ("NAR deserialisation failed: " <> T.pack err))
-    Right narEntry -> do
-      refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (stDir store)
-      maybe (unpackUnderLock narEntry) (pure . SubstError) refusal
+    Right narEntry -> underPathLock store sp (unpackLocked narEntry) arrived
   where
-    unpackUnderLock narEntry = do
-      lock <- acquirePathLock (stLogger store) (stDir store) sp
-      result <- unpackLocked narEntry lock `onException` releasePathLock lock
-      case result of
-        SubstSuccess _ _ -> pure result
-        other -> do
-          releasePathLock lock
-          pure other
     digest = verifiedNarDigest verified
     destPath = storePathToFilePath (stDir store) sp
-    unpackLocked narEntry lock = do
-      alreadyValid <- isValid store sp
-      if alreadyValid
-        then pure SubstAlreadyValid
-        else do
-          unpackResult <-
-            fmap
-              Right
-              ( do
-                  clearStaleDestination destPath
-                  unpackNarEntry (stCaseSensitivity store) destPath narEntry
-              )
-              `catchSync` (pure . Left)
-          case (unpackResult :: Either SomeException (Either Text ())) of
-            Left err -> pure (SubstError ("unpack failed: " <> exceptionMessage err))
-            Right (Left err) -> pure (SubstError ("unpack failed: " <> err))
-            Right (Right ()) -> do
-              canonicalizeMetadata destPath
-              -- A path registered valid must match its recorded hash ON
-              -- DISK, not merely in the verified bytes: any divergence
-              -- the filesystem introduced between the NAR and the
-              -- materialized tree (name folding, link replication) must
-              -- surface here, before the row exists.  A mismatching tree
-              -- is removed - left in place it would be adopted by
-              -- existence checks at this path.
-              onDisk <- ExecBit.serialiseFromPath (volumeCaseHack (stCaseSensitivity store)) destPath
-              addressed <-
-                if Hash.hashBytes (NAR.serialise onDisk) /= digest
-                  then pure (Left ("unpacked tree does not reproduce the declared NAR hash at " <> T.pack destPath))
-                  else checkRegistrableAddress store sp refs destPath (verifiedNarAddress verified)
-              case addressed of
-                Left err -> do
-                  Dir.removePathForcibly destPath
-                  pure (SubstError err)
-                Right address ->
-                  pure $
-                    SubstSuccess
-                      PathRegistration
-                        { prPath = sp,
-                          -- The canonical spelling of the verified digest,
-                          -- so the DB converges on one hash spelling
-                          -- regardless of the cache's.
-                          prNarHash = Hash.formatNixHash digest,
-                          -- The verified actual byte count (equal to the
-                          -- declared NarSize per 'verifyNarSize') - no
-                          -- Integer conversion that could wrap.
-                          prNarSize = BS.length (verifiedNarBytes verified),
-                          prDeriver = deriver,
-                          prReferences = refs,
-                          prUltimate = NotUltimate,
-                          prSignatures = sigs,
-                          prContentAddress = address,
-                          prRegistrationTime = RegisteredNow
-                        }
-                      lock
+    unpackLocked narEntry = do
+      unpackResult <-
+        fmap
+          Right
+          ( do
+              clearStaleDestination destPath
+              unpackNarEntry (stCaseSensitivity store) destPath narEntry
+          )
+          `catchSync` (pure . Left)
+      case (unpackResult :: Either SomeException (Either Text ())) of
+        Left err -> pure (SubstError ("unpack failed: " <> exceptionMessage err))
+        Right (Left err) -> pure (SubstError ("unpack failed: " <> err))
+        Right (Right ()) -> do
+          canonicalizeMetadata destPath
+          -- A path registered valid must match its recorded hash ON
+          -- DISK, not merely in the verified bytes: any divergence
+          -- the filesystem introduced between the NAR and the
+          -- materialized tree (name folding, link replication) must
+          -- surface here, before the row exists.  A mismatching tree
+          -- is removed: left in place it would be adopted by
+          -- existence checks at this path.
+          onDisk <- ExecBit.serialiseFromPath (volumeCaseHack (stCaseSensitivity store)) destPath
+          addressed <-
+            if Hash.hashBytes (NAR.serialise onDisk) /= digest
+              then pure (Left ("unpacked tree does not reproduce the declared NAR hash at " <> T.pack destPath))
+              else checkRegistrableAddress store sp refs destPath (verifiedNarAddress verified)
+          case addressed of
+            Left err -> do
+              Dir.removePathForcibly destPath
+              pure (SubstError err)
+            Right address ->
+              pure $
+                SubstArrived
+                  PathRegistration
+                    { prPath = sp,
+                      -- The canonical spelling of the verified digest,
+                      -- so the DB converges on one hash spelling
+                      -- regardless of the cache's.
+                      prNarHash = Hash.formatNixHash digest,
+                      -- The verified actual byte count (equal to the
+                      -- declared NarSize per 'verifyNarSize'), with no
+                      -- Integer conversion that could wrap.
+                      prNarSize = BS.length (verifiedNarBytes verified),
+                      prDeriver = deriver,
+                      prReferences = refs,
+                      prUltimate = NotUltimate,
+                      prSignatures = sigs,
+                      prContentAddress = address,
+                      prRegistrationTime = RegisteredNow
+                    }
 
 -- | Hold a substituted tree to the content address its narinfo states, as
 -- upstream's store holds a path it adds once the NAR's hash and size are
@@ -1304,11 +1282,11 @@ fetchNarInfoOnce cache file = readCacheFile cache file $ \body -> do
 -- substitute like one that never existed rather than as a failure.  A
 -- narinfo the cache does not hold is a miss handled earlier in 'askCache'
 -- and never reaches here.
-streamWithRetry :: Retrying -> Store -> OpenedCache -> StorePath -> NarInfo.NarInfo -> PathLock -> IO SubstResult
-streamWithRetry retry store cache sp narInfo lock = do
+streamWithRetry :: Retrying -> Store -> OpenedCache -> StorePath -> NarInfo.NarInfo -> IO (SubstResult PathRegistration)
+streamWithRetry retry store cache sp narInfo = do
   outcome <- attemptOn retry cache (streamNarIntoStore cache store sp narInfo)
   case outcome of
-    Right (Just registration) -> pure (SubstSuccess registration lock)
+    Right (Just registration) -> pure (SubstArrived registration)
     Right Nothing -> do
       reportCache (stLogger store) (openedConfig cache) sp ("file '" <> NarInfo.niUrl narInfo <> "' does not exist in the binary cache")
       pure SubstNotFound

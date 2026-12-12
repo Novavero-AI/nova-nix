@@ -9,7 +9,10 @@
 -- (@DerivationGoal::haveDerivation@ at 2.24.9).  A substituted path needs its
 -- references instead, and those arrive first, so the store stays closed under
 -- references at every step (@PathSubstitutionGoal::init@).  The references
--- realised are the ones the cache the path then comes from declares.
+-- realised are the ones the cache the path then comes from declares.  Each
+-- output asked for is substituted on its own, as upstream gives each a goal
+-- of its own, so one a cache holds arrives though another has to be built,
+-- and the build leaves it as the store holds it.
 --
 -- A cache that lacks a path and one that fails are told apart, as upstream
 -- tells them apart.  What no cache holds builds.  A substitute that a cache
@@ -45,7 +48,6 @@ module Nix.Realise
   ( -- * Substituting a closure
     SubstEffects (..),
     Offer (..),
-    Registration (..),
     FetchOutcome (..),
     Undelivered (..),
     ClosureOutcome (..),
@@ -155,20 +157,11 @@ data SubstEffects s m = SubstEffects
     -- once the substitute did not arrive.  Only caches after the given
     -- one are asked, so a path runs out of caches.
     seNextOffer :: !(StorePath -> s -> m (Offer s)),
-    -- | Fetch these paths, each from its substitute, and register them as
-    -- the 'Registration' says.  The paths an outcome names are among these.
-    seFetch :: !(Registration -> NonEmpty (StorePath, s) -> m FetchOutcome)
+    -- | Fetch a path from its substitute and register it, once what it
+    -- references is valid, as upstream's goal for the path copies it into
+    -- the store (@PathSubstitutionGoal::tryToRun@ at 2.24.9).
+    seFetch :: !(StorePath -> s -> m FetchOutcome)
   }
-
--- | What a fetch registers of the paths that arrive.
-data Registration
-  = -- | Every one of them if every one arrives, and none otherwise.
-    RegisterAll
-  | -- | None: another path of the batch has no cache left to offer it, so
-    -- the batch cannot land.  The fetch learns which of these a cache
-    -- delivers, which decides whether the substitution failed.
-    RegisterNone
-  deriving (Eq, Show)
 
 -- | What the caches answer for one path, before anything is fetched.
 data Offer s
@@ -185,13 +178,13 @@ data Offer s
     QueryFailed !Text
   deriving (Eq, Show)
 
--- | How fetching a batch of paths ended.
+-- | How fetching a path ended.
 data FetchOutcome
-  = -- | Every path arrived, and under 'RegisterAll' is valid.
+  = -- | It arrived and is valid.
     Fetched
-  | -- | Nothing was registered.  These paths did not arrive from their
-    -- substitutes, and the others of the batch did.
-    NotFetched !(NonEmpty (StorePath, Undelivered))
+  | -- | It did not arrive from its substitute, for this reason, and nothing
+    -- was registered.
+    NotFetched !Undelivered
   deriving (Eq, Show)
 
 -- | Why a path did not arrive from the cache that offered it.
@@ -205,215 +198,191 @@ data Undelivered
     DeliveryFailed
   deriving (Eq, Show)
 
--- | How an attempt to substitute a set of paths ended.
+-- | How an attempt to substitute a set of paths ended ('substituteClosure'),
+-- ordered by how far it fell short, the worst of the paths' outcomes being
+-- the set's.  Upstream's derivation goal weighs the goals for its outputs
+-- so (@DerivationGoal::outputsSubstitutionTried@ in derivation-goal.cc at
+-- 2.24.9): a failed substitute stops the build unless @fallback@ is set,
+-- whatever the others came to; a path no cache supplied builds the
+-- derivation; and the substitution is retried after the inputs only when
+-- each path that did not arrive lacked something it references.
 data ClosureOutcome
   = -- | The paths and everything they reference are valid.
     ClosureComplete
-  | -- | No cache could supply the paths themselves.
-    ClosureUnavailable
-  | -- | A cache has the paths but not something they reference.  Building
-    -- the inputs can supply the hole, so substitution is worth retrying
-    -- afterwards.
+  | -- | Each path that is not valid is one a cache has, short of something
+    -- it references that no cache supplied, whether or not the substitute
+    -- for another thing it references failed.  Building the inputs can
+    -- fill such a hole, so substitution is worth retrying afterwards.
     ClosureIncomplete
-  | -- | A substitute for the paths, or for something they reference, failed
-    -- ('DeliveryFailed'), and no later cache delivered it.
+  | -- | No cache supplied one of the paths, and none of them failed, though
+    -- a substitute may have failed for something that an incomplete one
+    -- references.
+    ClosureUnavailable
+  | -- | A substitute for one of the paths failed ('DeliveryFailed') and no
+    -- later cache delivered it, or one for something a path references
+    -- did where nothing else that path references is a hole.
     ClosureFailed
-  | -- | A cache could not be asked about one of them ('QueryFailed').
+  | -- | A cache could not be asked about one of the paths, or about
+    -- something they reference ('QueryFailed').
     ClosureQueryFailed !Text
-  deriving (Eq, Show)
+  deriving (Eq, Ord, Show)
 
--- | Substitute paths with their closure, references first.
+-- | Substitute paths with their closure, each path on its own, as upstream
+-- gives each a goal of its own (@PathSubstitutionGoal@ at 2.24.9 and
+-- 2.36.0): what a path references arrives first, then the path, which is
+-- registered whatever becomes of the others, so one that arrives stays
+-- valid though another does not.  A path that another references, or that
+-- two of them reference, is substituted once ('Reach').  A reference that
+-- lands before a later failure stays too, a valid path like any other, and
+-- so can leave its own derivation with only some outputs valid.
 --
--- The paths arrive together through 'seFetch', because the outputs of one
--- derivation may reference each other and a batch that cannot land whole
--- registers nothing.  Anything else they reference arrives first, each path
--- on its own, as upstream's does: a reference that lands before a later
--- failure stays, a valid path like any other, and so can leave its own
--- derivation with only some outputs valid.
+-- The caches are asked about every path before any is fetched, in
+-- 'substitutionOrder', as upstream's worker at 2.24.9 starts the goal for
+-- each, which asks about its path, before any of them has fetched one
+-- (@Worker::run@ in worker.cc); a cache that cannot be asked ends the
+-- attempt there, so the first cache that fails, or the first refusal, is
+-- the one upstream reports.  The goals then run in that order
+-- ('goalsFor').
+--
+-- The outcome is the worst of the paths' ('ClosureOutcome').
 substituteClosure :: (Monad m) => SubstEffects s m -> [StorePath] -> m ClosureOutcome
-substituteClosure effects paths =
-  fst <$> closureOf effects (Set.fromList paths) paths
+substituteClosure effects paths = either ClosureQueryFailed (foldr max ClosureComplete) . fst <$> goalsFor effects Map.empty paths
 
--- | 'substituteClosure', threading the paths already visited.  A cache's
--- declared references are not trusted to be acyclic: a cycle ends here at the
--- visited set, and the registration it reaches refuses the unregistered
--- referent.  A batch is asked about in 'substitutionOrder', so the first
--- cache that fails, or the first refusal, is the one upstream reports.
-closureOf ::
-  (Monad m) =>
-  SubstEffects s m ->
-  Set StorePath ->
-  [StorePath] ->
-  m (ClosureOutcome, Set StorePath)
-closureOf effects visited paths = do
-  missing <- filterM (fmap not . seValid effects) (sortOn substitutionOrder paths)
-  case NE.nonEmpty missing of
-    Nothing -> pure (ClosureComplete, visited)
-    Just batch -> do
-      offered <- offersFor (fmap (\path -> (path, seReferences effects path)) batch)
-      case offered of
-        Left failure -> pure (ClosureQueryFailed failure, visited)
-        Right Nothing -> pure (ClosureUnavailable, visited)
-        Right (Just pending) -> fetchRounds effects visited (fmap (Offering NoneFailed) pending)
+-- | The paths a substitution has reached, each with where its goal stands.
+type Reached s = Map StorePath (Reach s)
 
--- | One path of a batch with the substitute a cache offered it as, and the
--- references that cache declares.
-data Pending s = Pending
-  { pendingPath :: !StorePath,
-    pendingSubstitute :: !s,
-    pendingReferences :: ![StorePath]
-  }
+-- | Where the goal for a path stands.  Upstream's worker keeps one goal for
+-- a path, which every goal that needs the path waits on
+-- (@Worker::makePathSubstitutionGoal@ in worker.cc), so a path is
+-- substituted once however many paths reference it, and each of them
+-- learns how it ended.
+data Reach s
+  = -- | The caches were asked about it and answered this, and its goal has
+    -- not started.
+    Asked !(Offer s)
+  | -- | What it references is being realised, so reaching it again closes
+    -- a cycle a cache declared, since a cache's declared references are
+    -- not trusted to be acyclic: the cycle ends there, and the
+    -- registration it reaches refuses the referent that is not valid.
+    UnderWay
+  | -- | Its goal ended with this outcome.
+    Ended !ClosureOutcome
+
+-- | Run the goals for several paths, as upstream's worker runs the goals
+-- another goal waits on, and say how each ended.  Each path not reached
+-- already is reached in 'substitutionOrder' ('reach'), so the caches are
+-- asked about every one that is not valid, and then each goal runs to its
+-- end in that order.
+-- A cache that cannot be asked ends them where it does ('Left'), as
+-- upstream's goal throws then, which ends the build.
+--
+-- Without @keep-going@, which nova-nix does not offer, the goal waiting on
+-- these stops waiting at the first of them that fails and drops the rest
+-- (@Goal::waiteeDone@ at 2.24.9, @Goal::work@ in goal.cc at 2.36.0).  A
+-- dropped goal already copying its path finishes the copy, and one still
+-- waiting on what its path references is cancelled, so timing decides only
+-- whether those land.  Running each goal to its end is the reading where
+-- every copy has started by the time one fails, and every one lands.
+goalsFor :: (Monad m) => SubstEffects s m -> Reached s -> [StorePath] -> m (Either Text [ClosureOutcome], Reached s)
+goalsFor effects reached paths = do
+  found <- runExceptT (traverse (\path -> (,) path <$> ExceptT (reach effects path)) [path | path <- ordered, Map.notMember path reached])
+  either (\failure -> pure (Left failure, reached)) (\reaches -> inTurn (Map.union reached (Map.fromList reaches)) ordered) found
+  where
+    ordered = sortOn substitutionOrder (Set.toList (Set.fromList paths))
+    inTurn known [] = pure (Right [], known)
+    inTurn known (path : rest) = do
+      (outcome, deeper) <- goalFor effects known path
+      case outcome of
+        ClosureQueryFailed failure -> pure (Left failure, deeper)
+        _ -> first (fmap (outcome :)) <$> inTurn deeper rest
+
+-- | Reach a path for the first time: a valid one has ended complete, and
+-- the caches are asked about any other, which is the 'Left' when one of
+-- them cannot be asked.
+reach :: (Monad m) => SubstEffects s m -> StorePath -> m (Either Text (Reach s))
+reach effects path =
+  seValid effects path >>= \case
+    True -> pure (Right (Ended ClosureComplete))
+    False ->
+      seReferences effects path <&> \case
+        QueryFailed failure -> Left failure
+        offer -> Right (Asked offer)
+
+-- | The goal for a path, whether a substitution was given it or reached it
+-- as something a path references, reaching it first if it has not been
+-- ('reach').  One that ended answers as it ended, and one under way closes
+-- a cycle ('UnderWay') and is complete.  Any other is substituted from
+-- what the caches answered about it.
+goalFor :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> m (ClosureOutcome, Reached s)
+goalFor effects reached path = case Map.lookup path reached of
+  Just (Ended outcome) -> pure (outcome, reached)
+  Just UnderWay -> pure (ClosureComplete, reached)
+  Just (Asked offer) -> do
+    (outcome, deeper) <- fromOffer effects (Map.insert path UnderWay reached) path NoneFailed offer
+    pure (outcome, Map.insert path (Ended outcome) deeper)
+  Nothing -> reach effects path >>= either (\failure -> pure (ClosureQueryFailed failure, reached)) (\found -> goalFor effects (Map.insert path found reached) path)
 
 -- | Whether a cache has failed to deliver a path, which upstream's goal for
 -- the path records as @substituterFailed@.
 data Attempts = NoneFailed | SomeFailed
 
--- | Where one path of a batch stands between fetches.
-data Standing s
-  = -- | A cache offers it, and none it was asked of before has delivered it.
-    Offering !Attempts !(Pending s)
-  | -- | It arrived from its substitute, and was not registered.
-    Arrived !Attempts !(Pending s)
-  | -- | No cache is left to offer it: 'DeliveryFailed' when one failed to
-    -- deliver it, and 'Gone' when none did.
-    RanOut !StorePath !Undelivered
-
--- | The path a standing is about.
-standingPath :: Standing s -> StorePath
-standingPath (Offering _ pending) = pendingPath pending
-standingPath (Arrived _ pending) = pendingPath pending
-standingPath (RanOut path _) = path
-
--- | Each path's offer, asked in order.  A failed query ends the build, so it
--- is the last one asked; a path no cache offers does not stop the others
--- being asked, and makes the answer 'Nothing'.
-offersFor :: (Monad m) => NonEmpty (StorePath, m (Offer s)) -> m (Either Text (Maybe (NonEmpty (Pending s))))
-offersFor asks = fmap sequence <$> runExceptT (traverse (\(path, ask) -> ExceptT (pendingFor path <$> ask)) asks)
-  where
-    pendingFor path (Offered substitute references) = Right (Just (Pending path substitute references))
-    pendingFor _ NotOffered = Right Nothing
-    pendingFor _ (QueryFailed failure) = Left failure
-
--- | Fetch a batch until it lands or can tell why not.  Each fetch realises
--- what the paths it takes reference first; a reference that cannot be
--- realised ends the batch, whatever later caches offer, as upstream's goal
--- for a path is done once a reference's goal fails
--- (@PathSubstitutionGoal::tryToRun@ at 2.24.9).
---
--- While every path has a cache to offer it, the whole batch is fetched and
--- registered if it all arrives.  A path that does not arrive is asked of
--- the caches after the one that offered it, that cache's references come
--- first, and the batch is fetched again, the paths that arrived included,
--- since nothing was registered: upstream's goal for each path moves on to
--- its next substituter (@PathSubstitutionGoal::init@).  Once a path has no
--- cache left the batch cannot land, and the paths still offered are
--- fetched, registering nothing, until each arrives or runs out too, as each
--- of upstream's goals runs its own course.  The batch then failed when a
--- path ran out after a cache failed to deliver it, and is otherwise
--- unavailable, as a path no cache delivers and none failed to counts as one
--- no cache offered: upstream's derivation fails only when a goal failed
--- other than for want of a substitute or a reference
--- (@DerivationGoal::outputsSubstitutionTried@ in derivation-goal.cc at
--- 2.24.9).
-fetchRounds ::
-  (Monad m) =>
-  SubstEffects s m ->
-  Set StorePath ->
-  NonEmpty (Standing s) ->
-  m (ClosureOutcome, Set StorePath)
-fetchRounds effects visited standings =
-  case NE.nonEmpty (concatMap fetching standings) of
-    Nothing -> pure (exhaustedOutcome standings, visited)
-    Just batch -> do
-      let outside = Set.fromList (concatMap pendingReferences batch) `Set.difference` Set.fromList (map standingPath (NE.toList standings))
-      (held, deeper) <- referencesFirst effects visited (Set.toAscList outside)
-      case held of
-        ClosureComplete -> do
-          fetched <- seFetch effects registration (fmap (\each -> (pendingPath each, pendingSubstitute each)) batch)
-          case (registration, fetched) of
-            (RegisterAll, Fetched) -> pure (ClosureComplete, deeper)
-            _ -> do
-              next <- runExceptT (traverse (ExceptT . afterFetch effects (undeliveredIn fetched)) standings)
-              either (\failure -> pure (ClosureQueryFailed failure, deeper)) (fetchRounds effects deeper) next
-        _ -> pure (held, deeper)
-  where
-    whole = not (any ranOut standings)
-    registration
-      | whole = RegisterAll
-      | otherwise = RegisterNone
-    fetching (Offering _ pending) = [pending]
-    fetching (Arrived _ pending) = [pending | whole]
-    fetching (RanOut _ _) = []
-    ranOut (RanOut _ _) = True
-    ranOut _ = False
-
--- | The paths a fetch names as not delivered.
-undeliveredIn :: FetchOutcome -> Map StorePath Undelivered
-undeliveredIn Fetched = Map.empty
-undeliveredIn (NotFetched undelivered) = Map.fromList (NE.toList undelivered)
-
--- | Where a path stands after a fetch that registered nothing.  One the fetch
--- took has arrived unless it is named, and one named is asked of the caches
--- after its substitute's.  A path the fetch did not take stands as it did.
-afterFetch :: (Monad m) => SubstEffects s m -> Map StorePath Undelivered -> Standing s -> m (Either Text (Standing s))
-afterFetch effects undelivered standing = case standing of
-  Offering attempts pending -> fetched attempts pending
-  Arrived attempts pending -> fetched attempts pending
-  RanOut _ _ -> pure (Right standing)
-  where
-    fetched attempts pending@(Pending path substitute _) = case Map.lookup path undelivered of
-      Nothing -> pure (Right (Arrived attempts pending))
-      Just why -> fromNext path (attemptsAfter why attempts) <$> seNextOffer effects path substitute
-    fromNext path attempts (Offered substitute references) = Right (Offering attempts (Pending path substitute references))
-    fromNext path attempts NotOffered = Right (RanOut path (ranOutBecause attempts))
-    fromNext _ _ (QueryFailed failure) = Left failure
+-- | Substitute a path that is not valid from what a cache offered, as
+-- upstream's goal for it does (@PathSubstitutionGoal::init@ and
+-- @tryToRun@ at 2.24.9).  What that cache says the path references is
+-- realised first, then the path is fetched from it and registered.  A path
+-- that does not arrive is asked of the caches after that one, and the
+-- next that offers it is tried the same way, its own references first.
+-- Once no cache is left the path failed if a cache failed to deliver it,
+-- and is otherwise unavailable, as a path no cache delivers and none
+-- failed to counts as one no cache offered.  A reference that cannot be
+-- realised ends the goal, whatever later caches offer, as upstream's goal
+-- for a path is done once a reference's goal fails.
+fromOffer :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> Attempts -> Offer s -> m (ClosureOutcome, Reached s)
+fromOffer effects reached path attempts = \case
+  NotOffered -> pure (ranOut attempts, reached)
+  QueryFailed failure -> pure (ClosureQueryFailed failure, reached)
+  Offered substitute references -> do
+    (held, deeper) <- referencesOf effects reached path references
+    case held of
+      ClosureComplete ->
+        seFetch effects path substitute >>= \case
+          Fetched -> pure (ClosureComplete, deeper)
+          NotFetched why -> seNextOffer effects path substitute >>= fromOffer effects deeper path (attemptsAfter why attempts)
+      _ -> pure (held, deeper)
 
 -- | A path's attempts once a cache has not delivered it, for this reason.
 attemptsAfter :: Undelivered -> Attempts -> Attempts
 attemptsAfter DeliveryFailed _ = SomeFailed
 attemptsAfter Gone attempts = attempts
 
--- | Why a path with no cache left did not arrive.
-ranOutBecause :: Attempts -> Undelivered
-ranOutBecause SomeFailed = DeliveryFailed
-ranOutBecause NoneFailed = Gone
+-- | What a path no cache is left to offer comes to: failed when a cache
+-- failed to deliver it, and otherwise unavailable.
+ranOut :: Attempts -> ClosureOutcome
+ranOut SomeFailed = ClosureFailed
+ranOut NoneFailed = ClosureUnavailable
 
--- | What a batch comes to when it cannot land and nothing is left to fetch:
--- failed when some path ran out after a cache failed to deliver it, and
--- otherwise unavailable.
-exhaustedOutcome :: NonEmpty (Standing s) -> ClosureOutcome
-exhaustedOutcome standings
-  | any failedPath standings = ClosureFailed
-  | otherwise = ClosureUnavailable
+-- | Realise what a path references, every one of them ('goalsFor'), and
+-- say what that comes to for the path's goal, as upstream's goal reads the
+-- goals it waited on (@PathSubstitutionGoal::tryToRun@ at 2.24.9,
+-- @PathSubstitutionGoal::substitute@ at 2.36.0): complete when each
+-- landed; otherwise incomplete when one had no substitute, or lacked
+-- something of its own, a hole the inputs may fill; and otherwise failed,
+-- as a reference's substitute failed.  Upstream's goal stops waiting at
+-- the first reference that fails, and by then, in the reading 'goalsFor'
+-- takes, each reference no cache holds has been asked about and counted.
+-- A failed query is passed on.  A path's reference to itself is none.
+referencesOf :: (Monad m) => SubstEffects s m -> Reached s -> StorePath -> [StorePath] -> m (ClosureOutcome, Reached s)
+referencesOf effects reached path references =
+  first (either ClosureQueryFailed heldBy) <$> goalsFor effects reached (filter (/= path) references)
   where
-    failedPath (RanOut _ DeliveryFailed) = True
-    failedPath _ = False
+    heldBy outcomes
+      | all (== ClosureComplete) outcomes = ClosureComplete
+      | any lacking outcomes = ClosureIncomplete
+      | otherwise = ClosureFailed
+    lacking outcome = outcome == ClosureUnavailable || outcome == ClosureIncomplete
 
--- | Realise references one at a time, stopping at the first that fails.  A
--- reference no cache supplies is a hole the inputs may fill, so the paths
--- naming it are incomplete.  A reference whose substitute or query failed
--- passes that failure on, as upstream's goal for a path fails when a
--- reference's goal does (@PathSubstitutionGoal::tryToRun@ at 2.24.9).
-referencesFirst ::
-  (Monad m) =>
-  SubstEffects s m ->
-  Set StorePath ->
-  [StorePath] ->
-  m (ClosureOutcome, Set StorePath)
-referencesFirst _ visited [] = pure (ClosureComplete, visited)
-referencesFirst effects visited (reference : rest)
-  | reference `Set.member` visited = referencesFirst effects visited rest
-  | otherwise = do
-      (outcome, deeper) <- closureOf effects (Set.insert reference visited) [reference]
-      case outcome of
-        ClosureComplete -> referencesFirst effects deeper rest
-        ClosureUnavailable -> pure (ClosureIncomplete, deeper)
-        ClosureIncomplete -> pure (ClosureIncomplete, deeper)
-        ClosureFailed -> pure (ClosureFailed, deeper)
-        ClosureQueryFailed failure -> pure (ClosureQueryFailed failure, deeper)
-
--- | The order upstream's worker runs the substitution goals of a batch in:
--- by key, @a$@ then the path's name, @$@ and the path
+-- | The order upstream's worker runs the substitution goals of several
+-- paths in: by key, @a$@ then the path's name, @$@ and the path
 -- (@PathSubstitutionGoal::key@ in substitution-goal.hh, @Worker::run@ in
 -- worker.cc).  A @$@ sorts before every character a store path name may
 -- hold, so the keys sort as the names do and then as the paths do.
@@ -856,9 +825,14 @@ faultStatus = \case
 data Realised
   = -- | Every output asked of it was already valid.
     AlreadyValid
-  | -- | Every output asked of it came from a cache.
+  | -- | Every output asked of it that was not valid came from a cache.
     Substituted
-  | -- | The derivation was built here.
+  | -- | The derivation was built here, for an output asked of it that no
+    -- cache supplied.  Others asked of it may have come from a cache
+    -- first, and upstream reports the derivation built then too: at
+    -- 2.24.9 its one goal for the derivation ends built
+    -- (@DerivationGoal::buildDone@), and at 2.36.0 it reports the least of
+    -- what became of each output (@DerivationTrampolineGoal::haveDerivation@).
     Built
   | -- | The derivation was built again here, and every output came out as
     -- the store holds it ('BuildCheck').
@@ -897,8 +871,10 @@ data RealiseEffects s m = RealiseEffects
     reSubst :: !(SubstEffects s m),
     -- | Build one derivation, whose inputs are realised, given its @.drv@
     -- path and the outputs the request that led to the build asks of it.
-    -- A build makes every output, so the store's builder leaves those
-    -- unread; they say what the build was for.
+    -- A build makes every output that is not valid, and leaves one that
+    -- is, such as one a cache supplied first, as the store holds it, as
+    -- upstream's builder does; so the store's builder leaves the outputs
+    -- asked unread, and they say what the build was for.
     reBuild :: !(Derivation -> StorePath -> Set Text -> m (Either FailedBuild ())),
     -- | Build one derivation, whose inputs are realised, again beside its
     -- valid outputs, given its @.drv@ path and the outputs asked of it,
@@ -922,8 +898,11 @@ data RealiseEffects s m = RealiseEffects
 -- ('dnDeps').  Only those are checked for validity and substituted
 -- (@checkPathValidity@, @haveDerivation@), so an output nothing asks for
 -- is neither fetched nor a reason to build, and asking for one the
--- derivation does not have fails ('MissingOutputs').  A build makes
--- every output.
+-- derivation does not have fails ('MissingOutputs').  Each is substituted
+-- on its own ('substituteClosure'), as upstream gives each a goal of its
+-- own (@DerivationGoal@ for one output at 2.36.0), so one a cache holds
+-- arrives though another is short, and the derivation is built only while
+-- one is.  A build makes every output.
 --
 -- The graph has to be acyclic ('Nix.DependencyGraph.topoSort' decides that).
 realise :: (Monad m) => RealiseSettings -> BuildMode -> RealiseEffects s m -> DepGraph -> StorePath -> m (Either RealiseFailure ())
@@ -982,10 +961,11 @@ allValid effects = fmap and . traverse (seValid (reSubst effects))
 --
 -- Asking for an output the derivation does not have fails the check
 -- ('MissingOutputs'), as upstream's @checkPathValidity@ refuses it.  An
--- output asked for that is not valid is substituted first, as under any
--- mode (@haveDerivation@ starts the substitution goals before it looks at
--- the mode again), and a derivation still short of one cannot be checked
--- (@outputsSubstitutionTried@ at 2.24.9).  That error comes before any
+-- output asked for that is not valid is substituted first, each on its
+-- own, as under any mode (@haveDerivation@ starts the substitution goals
+-- before it looks at the mode again), and a derivation still short of one
+-- cannot be checked (@outputsSubstitutionTried@ at 2.24.9), though the
+-- outputs that arrived stay valid.  That error comes before any
 -- input is looked at, so a substitute with a hole in its closure is not
 -- retried here as 'realiseNode' retries it.  An output nothing asks for
 -- need not be valid, and no cache is asked for it.
@@ -1038,8 +1018,9 @@ checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGra
     checked drv OutputsMatch = Right () <$ reReport effects Checked drv
     checked _ (OutputDiffers output differing) = pure (rootFailed (NotDeterministic root output differing))
 
--- | Substitute outputs of a derivation, if it may be substituted.  One
--- that must build asks no cache, which leaves it where one that no cache
+-- | Substitute outputs of a derivation, each on its own
+-- ('substituteClosure'), if it may be substituted.  One that must build
+-- asks no cache, which leaves it where one that no cache
 -- holds is: upstream starts no substitution for it.
 outputsFromCaches :: (Monad m) => RealiseEffects s m -> Substitutes -> [StorePath] -> m ClosureOutcome
 outputsFromCaches _ MustBuild _ = pure ClosureUnavailable

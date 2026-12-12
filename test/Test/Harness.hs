@@ -171,7 +171,7 @@ import Nix.Parser (SourceError (..), parseNix, parseNixInScope, parseNixWithScop
 import Nix.Push (storePathBasename)
 import Nix.Push.Directory (ed25519SeedBytes)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), Store (..), closeStore, deleteStorePathRaw, materializeEvalSources, materializeEvalStoreWrites, openStore, storeEntryName)
+import Nix.Store (DeleteOutcome (..), PathRegistration, Store (..), closeStore, deleteStorePathRaw, materializeEvalSources, materializeEvalStoreWrites, openStore, storeEntryName)
 import Nix.Store.EntryName (NameRules, hostNameRules)
 import Nix.Store.Inputs (InputClosure, newInputClosureWith)
 import Nix.Store.Metadata (storeModificationTime)
@@ -923,14 +923,15 @@ narSpecFileVector =
       ]
 
 -- | Fetch a path as a build does, from the first cache that offers it: the
--- reference query, then the fetch from its substitute.  A path no cache
--- offers is 'Subst.SubstNotFound', and a query that fails is
+-- reference query, then the fetch from its substitute, answering the
+-- registration of a path that arrived, which nothing records.  A path no
+-- cache offers is 'Subst.SubstNotFound', and a query that fails is
 -- 'Subst.SubstError' with its message.
-offeredThenFetched :: FetchRetryPolicy -> RetryEffects IO -> Store -> [Subst.CacheConfig] -> StorePath -> IO Subst.SubstResult
+offeredThenFetched :: FetchRetryPolicy -> RetryEffects IO -> Store -> [Subst.CacheConfig] -> StorePath -> IO (Subst.SubstResult PathRegistration)
 offeredThenFetched policy effects store caches sp = do
   offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger policy effects Realise.NoFallback caches sp)
   case offer of
-    Realise.Offered substitute _ -> Subst.fetchSubstituteWith policy effects store substitute
+    Realise.Offered substitute _ -> Subst.fetchSubstituteWith policy effects store substitute pure
     Realise.NotOffered -> pure Subst.SubstNotFound
     Realise.QueryFailed failure -> pure (Subst.SubstError failure)
 

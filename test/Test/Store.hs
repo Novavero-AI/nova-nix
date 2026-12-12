@@ -35,7 +35,7 @@ module Test.Store
 where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
-import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket, bracket_, evaluate, finally, throwIO, try)
+import Control.Exception (AsyncException (ThreadKilled), ErrorCall (..), IOException, SomeAsyncException (..), SomeException, asyncExceptionToException, bracket, bracket_, evaluate, finally, fromException, throwIO, try)
 import Control.Monad (filterM, forM, join, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bits (complement, popCount, shiftR, xor, (.&.), (.|.))
@@ -658,7 +658,7 @@ testPathLocks = do
         reg <- registrationFor store sp Nothing []
         registerPath (stDB store) reg
         let differentNar = NAR.serialise (NAR.NarDirectory [("other", NAR.NarRegular False "different bytes")])
-        result <- Subst.unpackAndVerify store sp (lockTestNarInfo sp differentNar) differentNar
+        result <- Subst.unpackAndVerify store sp (lockTestNarInfo sp differentNar) differentNar pure
         survivor <- BS.readFile (destPath </> "payload")
         closeStore store
         forceRemoveIfExists tmpStore
@@ -667,6 +667,28 @@ testPathLocks = do
             | survivor == "registered bytes" -> Pass
             | otherwise -> Fail "tree touched during already-valid adoption"
           other -> Fail ("expected SubstAlreadyValid, got: " <> T.pack (show other)),
+      -- An interrupt that reaches the action a path's registration is
+      -- handed to under its lock, as a daemon client's hang-up does,
+      -- leaves through the lock's bracket as it came, and the lock is let
+      -- go on the way.
+      runTestM "an asynchronous exception the action under a path's lock throws escapes as one, and the lock is free after" $ do
+        tmpBase <- getTemporaryDirectory
+        let tmpStore = tmpBase </> "nova-nix-test-lock-interrupted"
+            sp = StorePath (T.replicate 32 "f") "interrupted"
+            rawNar = NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False "interrupted payload")])
+        forceRemoveIfExists tmpStore
+        store <- openStore testLogger (StoreDir tmpStore)
+        outcome <- try (Subst.unpackAndVerify store sp (lockTestNarInfo sp rawNar) rawNar (const (throwIO (asyncExceptionToException (ErrorCall "hung up")))))
+        reLock <- tryAcquirePathLock (StoreDir tmpStore) sp
+        mapM_ releasePathLock reLock
+        closeStore store
+        forceRemoveIfExists tmpStore
+        pure $ case (outcome :: Either SomeException (Subst.SubstResult ()), reLock) of
+          (Left escaped, Just _)
+            | Just (SomeAsyncException _) <- fromException escaped -> Pass
+            | otherwise -> Fail ("escaped other than as an asynchronous exception: " <> T.pack (show escaped))
+          (Left _, Nothing) -> Fail "the lock is still held after the action threw"
+          (Right result, _) -> Fail ("the exception was folded into " <> T.pack (show result)),
       -- The race the locks exist for: two concurrent substitutions of
       -- one path, independent lock handles.  Exactly one materializes;
       -- the other waits at the lock and adopts the winner's registered
@@ -679,20 +701,12 @@ testPathLocks = do
         let sp = StorePath (T.replicate 32 "e") "racepath"
             destPath = storePathToFilePath (StoreDir tmpStore) sp
             rawNar = NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False "race payload")])
-            -- The caller's contract per attempt: register under the
-            -- still-held lock, then release it.
-            attempt = do
-              result <- Subst.unpackAndVerify store sp (lockTestNarInfo sp rawNar) rawNar
-              case result of
-                Subst.SubstSuccess winnerReg lock -> do
-                  registerPath (stDB store) winnerReg
-                  releasePathLock lock
-                _ -> pure ()
-              pure result
+            -- Each attempt registers the path under its lock.
+            attempt = Subst.unpackAndVerify store sp (lockTestNarInfo sp rawNar) rawNar (registerPath (stDB store))
         firstDone <- newEmptyMVar
         secondDone <- newEmptyMVar
-        _ <- forkIO ((try attempt :: IO (Either SomeException Subst.SubstResult)) >>= putMVar firstDone)
-        _ <- forkIO ((try attempt :: IO (Either SomeException Subst.SubstResult)) >>= putMVar secondDone)
+        _ <- forkIO ((try attempt :: IO (Either SomeException (Subst.SubstResult ()))) >>= putMVar firstDone)
+        _ <- forkIO ((try attempt :: IO (Either SomeException (Subst.SubstResult ()))) >>= putMVar secondDone)
         outcomeA <- timeout raceWatchdogMicros (takeMVar firstDone)
         outcomeB <- timeout raceWatchdogMicros (takeMVar secondDone)
         rowCount <- length <$> queryAllValidPaths (stDB store)
@@ -702,7 +716,7 @@ testPathLocks = do
         pure $ case (outcomeA, outcomeB) of
           (Just (Right resultA), Just (Right resultB)) ->
             let outcomes = [resultA, resultB]
-                materialized = length [() | Subst.SubstSuccess _ _ <- outcomes]
+                materialized = length [() | Subst.SubstArrived _ <- outcomes]
                 adopted = length [() | Subst.SubstAlreadyValid <- outcomes]
              in if materialized == 1 && adopted == 1 && rowCount == 1 && NAR.serialise onDisk == rawNar
                   then Pass
@@ -848,11 +862,9 @@ testCaseSensitiveVolumeBody base = do
           assertEqual "stCaseSensitivity" CaseSensitive (stCaseSensitivity store),
         runTestM "strict substitution materializes true names" $ do
           let sp = StorePath (T.replicate 32 "c") "case-strict"
-          result <- Subst.unpackAndVerify store sp (narInfoFor sp) rawNar
+          result <- Subst.unpackAndVerify store sp (narInfoFor sp) rawNar pure
           case result of
-            Subst.SubstSuccess _ lock -> do
-              releasePathLock lock
-              trueNames sp
+            Subst.SubstArrived _ -> trueNames sp
             other -> pure (Fail ("substitution failed: " <> T.pack (show other))),
         runTestM "streaming substitution materializes true names" $ do
           let sp = StorePath (T.replicate 32 "d") "case-stream"
@@ -867,11 +879,9 @@ testCaseSensitiveVolumeBody base = do
         -- as spelled.
         runTestM "a name carrying the case-hack suffix substitutes verbatim, strict" $ do
           let sp = StorePath (T.replicate 32 "e") "suffix-strict"
-          result <- Subst.unpackAndVerify store sp (narInfoOf suffixNar sp) suffixNar
+          result <- Subst.unpackAndVerify store sp (narInfoOf suffixNar sp) suffixNar pure
           case result of
-            Subst.SubstSuccess _ lock -> do
-              releasePathLock lock
-              suffixNames sp
+            Subst.SubstArrived _ -> suffixNames sp
             other -> pure (Fail ("substitution failed: " <> T.pack (show other))),
         runTestM "a name carrying the case-hack suffix substitutes verbatim, streaming" $ do
           let sp = StorePath (T.replicate 32 "f") "suffix-stream"
@@ -4278,9 +4288,6 @@ testStoreWritesUpstreamManaged = do
           -- The refusal names upstream's database and this store's
           -- directory as the handle spells it, and what a write would do.
           refuses store msg = all (`T.isInfixOf` msg) ["upstream Nix's database", "db.sqlite", "' also manages the store '" <> T.pack (unStoreDir (stDir store)) <> "'", "nova-nix would replace those paths as unregistered"]
-          releaseHeld result = case result of
-            Subst.SubstSuccess _ lock -> releasePathLock lock
-            _ -> pure ()
           -- Each expression's relative path names the source directory
           -- under the root.
           evalIn store = evalNixIOStore (stDir store) root
@@ -4332,12 +4339,8 @@ testStoreWritesUpstreamManaged = do
             runTestM "fetching a substitute refuses a store upstream's database manages before it asks for the NAR, and leaves its tree" $
               withBinaryCache route $ \base requests ->
                 withPlantedStore "store" $ \store _ -> do
-                  -- A substitution that went ahead holds the path's lock,
-                  -- which the next one would wait on forever.
                   streamed <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [cache base] substPath
-                  releaseHeld streamed
-                  unpacked <- Subst.unpackAndVerify store substPath narInfo nar
-                  releaseHeld unpacked
+                  unpacked <- Subst.unpackAndVerify store substPath narInfo nar pure
                   seen <- requests
                   treeKept <- kept store substPath
                   pure $ case (streamed, unpacked) of
@@ -4367,9 +4370,7 @@ testStoreWritesUpstreamManaged = do
                   restored <- try (materializeEvalSources store Map.empty) :: IO (Either IOException ())
                   substituted <- offeredThenFetched defaultFetchRetryPolicy (ioRetryEffects testLogger) store [cache base] substPath
                   fetched <- case substituted of
-                    Subst.SubstSuccess _ lock -> do
-                      releasePathLock lock
-                      Right <$> BS.readFile (storePathToFilePath (stDir store) substPath </> "data")
+                    Subst.SubstArrived _ -> Right <$> BS.readFile (storePathToFilePath (stDir store) substPath </> "data")
                     other -> pure (Left other)
                   built <- buildDerivation config store buildDrv testDrvPath
                   builtFile <- Dir.doesFileExist (storePathToFilePath (stDir store) builtPath)
