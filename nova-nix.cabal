@@ -528,12 +528,14 @@ test-suite nova-nix-test
   -- The sandbox helper's parsers, which the suite holds to the plans the
   -- library renders and the mount tables it reads, the key the Linux
   -- sandbox tests plant, the wait for a process the build user tests
-  -- expect killed, and the Windows calls the Windows sandbox tests make,
-  -- which build elsewhere as stubs.  No -std or -pedantic: GHC
-  -- compiles the C it generates for the executable's link with these
-  -- options too, and the RTS headers it includes are not strict C99; the
-  -- C99-strict CI job compiles these sources that way.
-  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/nn_test_sandbox_windows.c
+  -- expect killed, the number Linux names the connect system call by,
+  -- which the daemon's socket tests find a thread asleep in, and the
+  -- Windows calls the Windows sandbox tests make, which build elsewhere
+  -- as stubs.  No -std or -pedantic: GHC compiles the C it generates for
+  -- the executable's link with these options too, and the RTS headers it
+  -- includes are not strict C99; the C99-strict CI job compiles these
+  -- sources that way.
+  c-sources:        sandbox/plan.c sandbox/mountinfo.c test/cbits/sandbox_check.c test/cbits/keyring.c test/cbits/process_wait.c test/cbits/connect_syscall.c test/cbits/nn_test_sandbox_windows.c
   include-dirs:     sandbox
   cc-options:       -Wall -Wextra
 

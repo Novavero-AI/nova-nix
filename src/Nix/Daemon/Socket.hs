@@ -1,3 +1,5 @@
+{-# LANGUAGE CApiFFI #-}
+
 -- | A daemon connection's Unix socket on a POSIX system: made, bound and
 -- connected as upstream's is (unix-domain-socket.cc at 2.36.0), a path
 -- too long for a socket address reached through its directory, a failure
@@ -19,6 +21,7 @@ import Control.Exception (IOException, mask, onException, try)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
+import Data.List (find)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -83,30 +86,55 @@ addressed addressing path = mask $ \restore ->
         given <- restore (withFdSocket sock giveAddress) `onException` close sock
         either (\failure -> Left failure <$ close sock) (\() -> pure (Right sock)) given
   where
+    -- Each outcome as upstream words it, with the system's reason for
+    -- the errno of one that has an errno.
     giveAddress fd =
       BS.useAsCString path $ \cPath ->
         alloca $ \errorPtr -> do
           poke errorPtr 0
-          outcome <- c_nn_unix_address fd connecting cPath errorPtr
-          if outcome == 0
-            then Right () <$ setNonBlockIfNeeded fd
-            else Left . failureText addressing path outcome . Errno <$> peek errorPtr
+          outcome <- c_nn_unix_address fd connecting cPath errorPtr >>= outcomeOf
+          reason <- errnoReason . Errno <$> peek errorPtr
+          case outcome of
+            Done -> Right () <$ setNonBlockIfNeeded fd
+            Failed -> refused (addressFailureText addressing shown (Just reason))
+            NameTooLong -> refused ("socket path " <> quoted shown <> " is too long")
+            ChildFailed -> refused (addressFailureText addressing shown Nothing)
+            PipeFailed -> refused (withReason "creating pipe" reason)
+            ForkFailed -> refused (withReason "unable to fork" reason)
+    refused = pure . Left
+    shown = TE.decodeUtf8Lenient path
     connecting = case addressing of
       Bind -> 0
       Connect -> 1
 
--- | Why a socket could not be given its path, from the outcome
--- @nn_unix_address@ answers and its errno, as upstream words it.
-failureText :: Addressing -> ByteString -> CInt -> Errno -> Text
-failureText addressing path outcome errno = case outcome of
-  -- The values of nn_unix_outcome in nn_unixsock.h.
-  1 -> addressFailureText addressing shown (Just (errnoReason errno))
-  2 -> "socket path " <> quoted shown <> " is too long"
-  4 -> withReason "creating pipe" (errnoReason errno)
-  5 -> withReason "unable to fork" (errnoReason errno)
-  _ -> addressFailureText addressing shown Nothing
+-- | What @nn_unix_address@ answers, one for each name of
+-- @enum nn_unix_outcome@ in @cbits\/nn_unixsock.h@, which says what each
+-- is and alone gives each its value.
+data Outcome
+  = Done
+  | Failed
+  | NameTooLong
+  | ChildFailed
+  | PipeFailed
+  | ForkFailed
+  deriving (Bounded, Enum)
+
+-- | The value the header gives an outcome's name.
+outcomeValue :: Outcome -> CInt
+outcomeValue outcome = case outcome of
+  Done -> c_NN_UNIX_DONE
+  Failed -> c_NN_UNIX_FAILED
+  NameTooLong -> c_NN_UNIX_NAME_TOO_LONG
+  ChildFailed -> c_NN_UNIX_CHILD_FAILED
+  PipeFailed -> c_NN_UNIX_PIPE_FAILED
+  ForkFailed -> c_NN_UNIX_FORK_FAILED
+
+-- | The outcome that has a value @nn_unix_address@ answered.  A value none
+-- has is a fault of the helper, raised as an 'IOError' that shows it.
+outcomeOf :: CInt -> IO Outcome
+outcomeOf answered = maybe unnamed pure (find ((== answered) . outcomeValue) [minBound .. maxBound])
   where
-    shown = TE.decodeUtf8Lenient path
+    unnamed = ioError (userError ("nn_unix_address gave " <> show answered <> ", which is not an nn_unix_outcome"))
 
 -- | A socket that could not be bound or connected, given its path as it is
 -- shown, as upstream words it: the operation and the path in double
@@ -135,6 +163,25 @@ quoted shownPath = "\"" <> shownPath <> "\""
 
 foreign import ccall unsafe "nn_unixsock.h nn_unix_socket"
   c_nn_unix_socket :: IO CInt
+
+-- The values of enum nn_unix_outcome, read from the header.
+foreign import capi unsafe "nn_unixsock.h value NN_UNIX_DONE"
+  c_NN_UNIX_DONE :: CInt
+
+foreign import capi unsafe "nn_unixsock.h value NN_UNIX_FAILED"
+  c_NN_UNIX_FAILED :: CInt
+
+foreign import capi unsafe "nn_unixsock.h value NN_UNIX_NAME_TOO_LONG"
+  c_NN_UNIX_NAME_TOO_LONG :: CInt
+
+foreign import capi unsafe "nn_unixsock.h value NN_UNIX_CHILD_FAILED"
+  c_NN_UNIX_CHILD_FAILED :: CInt
+
+foreign import capi unsafe "nn_unixsock.h value NN_UNIX_PIPE_FAILED"
+  c_NN_UNIX_PIPE_FAILED :: CInt
+
+foreign import capi unsafe "nn_unixsock.h value NN_UNIX_FORK_FAILED"
+  c_NN_UNIX_FORK_FAILED :: CInt
 
 -- Safe: a connect waits while the listener's queue is full, and a path too
 -- long for the address forks a child and waits for it.
