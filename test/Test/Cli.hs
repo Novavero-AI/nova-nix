@@ -1904,6 +1904,9 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
   ignored <- develop store (["-i", "-k", "DEVELOP_KEEP", "-k", "PATH"] <> inShell probe)
   changed <- develop store (["-u", "DEVELOP_DROP", "-s", "DEVELOP_NEW", "new"] <> inShell probe)
   emptyName <- developIn (("", "x") : env) store (inShell "true")
+  -- The runtime takes no +RTS ... -RTS from the command line, so the words
+  -- reach the command, as upstream passes every word through.
+  rtsWords <- develop store (inShell "printf '%s ' \"$0\" \"$@\"" <> ["+RTS", "-s", "-RTS"])
   unsetIgnored <- develop store ["-i", "-u", "X", "--command", "true"]
   keptWithout <- develop store ["-k", "X", "--command", "true"]
   both <- develop store ["--phase", "build", "--command", "true"]
@@ -1974,6 +1977,8 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
         assertEqual "seen" (ExitSuccess, "kept/unset/new") (fst3 changed, snd3 changed),
       runTest "an environment entry with an empty name, which unsetenv refuses, does not stop the shell" $
         assertEqual "status" ExitSuccess (fst3 emptyName),
+      runTest "+RTS ... -RTS among the command's words reaches the command" $
+        assertEqual "seen" (ExitSuccess, "+RTS -s -RTS ") (fst3 rtsWords, snd3 rtsWords),
       runTest "upstream's refusals once the environment is built are its whole lines" $
         refusedWith "error: --unset-env-var does not make sense with --ignore-env" unsetIgnored
           `andThen` refusedWith "error: --keep-env-var does not make sense without --ignore-env" keptWithout
@@ -5339,7 +5344,11 @@ testResultPrinterCLI = do
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-result"
   ambient <- isolatedStoreEnvironment root
-  let file = root </> "latin1"
+  -- Built, if it is not, before it is run by its path.
+  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
+  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+  let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+      file = root </> "latin1"
       notUtf8 = "a" <> BS.singleton 0xfc <> "b"
       -- A string, as in testEvalPolicyCLI: a drive-letter path is no
       -- path literal.
@@ -5349,6 +5358,14 @@ testResultPrinterCLI = do
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
       cliProcess args = (Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just isolated, Proc.std_out = Proc.CreatePipe}
       printsThrough label args expected = runTestM label (Proc.withCreateProcess (cliProcess args) (checkPrinted label expected))
+      -- The binary's heap is capped for a derivation, which holds itself:
+      -- an eval that forgets what it has entered then exhausts the cap
+      -- and fails, where it would run until the machine had no memory
+      -- left.  The eval needs a few megabytes.  The cap is the runtime's
+      -- option, which it reads from GHCRTS alone, so the binary runs by
+      -- its path: cabal, a GHC program too, would take the cap itself.
+      cappedProcess args = (Proc.proc exe args) {Proc.env = Just (("GHCRTS", "-M64m") : filter ((/= "GHCRTS") . fst) isolated), Proc.std_out = Proc.CreatePipe}
+      printsCapped label args expected = runTestM label (Proc.withCreateProcess (cappedProcess args) (checkPrinted label expected))
       checkPrinted label expected _ stdoutPipe _ process = case stdoutPipe of
         Nothing -> pure (Fail "no stdout pipe")
         Just out -> do
@@ -5357,23 +5374,24 @@ testResultPrinterCLI = do
           pure $ case code of
             ExitSuccess -> assertEqual label expected printed
             ExitFailure _ -> Fail ("CLI: " <> T.pack (show code))
-      -- The binary's heap is capped for a derivation, which holds itself:
-      -- an eval that forgets what it has entered then exhausts the cap
-      -- and fails, where it would run until the machine had no memory
-      -- left.  The eval needs a few megabytes.
-      heapCapped args = ["+RTS", "-M64m", "-RTS"] ++ args
   bracket_
     (forceRemoveIfExists root >> createDirectoryIfMissing True root >> BS.writeFile file notUtf8)
     (forceRemoveIfExists root)
     $ sequence
       [ printsThrough "CLI eval writes a string's bytes and a bare newline" ["eval", "--expr", "builtins.readFile \"" ++ fileString ++ "\""] ("\"" <> notUtf8 <> "\"\n"),
-        printsThrough
+        -- The runtime takes no +RTS ... -RTS from the command line, so the
+        -- words reach the parser, which refuses them as eval refuses any
+        -- argument it does not take; the runtime reads GHCRTS instead.
+        runTestM "+RTS ... -RTS on the command line is the program's, not the runtime's" $ do
+          (code, _, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc exe ["eval", "--expr", "1", "+RTS", "-s", "-RTS"]) {Proc.env = Just isolated}) ""
+          pure (assertEqual "refused" (ExitFailure 1, ["unknown argument: +RTS (run nova-nix --help for usage)"]) (code, lines (filter (/= '\r') err))),
+        printsCapped
           "CLI eval prints a derivation once and its output as repeated"
-          (heapCapped ["eval", "--expr", T.unpack selfHoldingDerivation])
+          ["eval", "--expr", T.unpack selfHoldingDerivation]
           (TE.encodeUtf8 selfHoldingPrinted <> "\n"),
-        printsThrough
+        printsCapped
           "CLI eval --strict prints a derivation, its outputs in all and out as repeated"
-          (heapCapped ["eval", "--strict", "--expr", T.unpack selfHoldingDerivation])
+          ["eval", "--strict", "--expr", T.unpack selfHoldingDerivation]
           (TE.encodeUtf8 selfHoldingPrintedStrict <> "\n")
       ]
 

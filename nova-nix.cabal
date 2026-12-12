@@ -411,7 +411,10 @@ executable nova-nix
   default-language:  Haskell2010
   default-extensions:
     OverloadedStrings
-  ghc-options:      -Wall -Wcompat -threaded -rtsopts
+  -- -rtsopts=ignore: +RTS ... -RTS on the command line is an argument like
+  -- any other, as every word is upstream's; the runtime reads its options
+  -- from GHCRTS alone.
+  ghc-options:      -Wall -Wcompat -threaded -rtsopts=ignore
 
   -- file-io reads a config file, and on Linux /proc/mounts,
   -- /proc/self/cgroup and a cgroup's cpu.max, by the bytes of its path.  0.1.1 is the first whose read does not create a

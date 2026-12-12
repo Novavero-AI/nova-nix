@@ -648,7 +648,7 @@ censusTarget = mfilter (not . BS.null) <$> configVariable censusVar
 -- are what the process still holds once the evaluation has returned: the
 -- result and the root environment, and every root the session registered
 -- ("Nix.Eval.CRoots"), the import cache's values among them.  A census of GHC's heap
--- follows, which a run under a heap profile (@+RTS -hT@) records as its
+-- follows, which a run under a heap profile (@GHCRTS=-hT@) records as its
 -- last sample: taken after the C census, so that no periodic sample falls
 -- between it and the end however long the mark runs, in the major
 -- collection that leaves nothing in GHC's heap the evaluation has dropped.
