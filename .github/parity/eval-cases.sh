@@ -576,6 +576,33 @@ if upstreamAtLeast 2.36.0; then
 fi
 echo
 
+echo "== the line a refusal to coerce a piece of a concatenation is under =="
+# ExprConcatStrings::eval coerces each operand of a + whose sum is no
+# number, and each piece a string or path interpolates, under "while
+# evaluating a path segment" (eval.cc), which coerceToString adds to its
+# refusal of a value, that of what a set's outPath gives included, and
+# from 2.36.0 that of what its __toString gives.  A path that cannot be
+# copied to the store is refused under no line.
+refused "a set after a string" '"a" + { }' "while evaluating a path segment"
+refused "a set before a string" '{ } + "a"' "while evaluating a path segment"
+refused "a set after a path" './a + { }' "while evaluating a path segment"
+# The ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+refused "a set a string interpolates" '"a${ { } }"' "while evaluating a path segment"
+# shellcheck disable=SC2016
+refused "a set a path interpolates" './a${ { } }' "while evaluating a path segment"
+# shellcheck disable=SC2016
+refused "a set an attribute name interpolates" '{ "a${ { } }" = 1; }' "while evaluating a path segment"
+refused "an integer after a string" '"a" + 1' "while evaluating a path segment"
+refused "a list after a string" '"a" + [ ]' "while evaluating a path segment"
+refused "a set whose outPath does not coerce" '"a" + { outPath = 1; }' "while evaluating a path segment"
+refused "a set in an operand of an outer +" '("a" + { }) + "b"' "while evaluating a path segment"
+refusedReport "a path after a string that is not there, under no line" '"a" + ./missing'
+if upstreamAtLeast 2.36.0; then
+  refused "a set whose __toString gives what does not coerce" '"a" + { __toString = self: 1; }' "while evaluating a path segment"
+fi
+echo
+
 echo "== how an operator refuses an operand of the wrong type =="
 # evalBool and concatLists' forceList (eval-inline.hh, eval.cc), under the
 # line naming the operand, which 2.36.0 words anew.  Before 2.36.0 evalBool

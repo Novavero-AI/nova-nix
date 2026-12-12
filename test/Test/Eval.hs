@@ -731,19 +731,28 @@ testEvalLogic = do
 testEvalStrings :: IO [Bool]
 testEvalStrings = do
   putStrLn "eval/strings"
+  let pathSegmentLine = "while evaluating a path segment"
   sequence
     [ runTest "string concat" $
         assertEval "concat" "\"hello\" + \" world\"" (mkStr "hello world"),
       -- A failure while an operand of + or an interpolated piece is
       -- evaluated gains upstream's line for an operand of its
-      -- ExprConcatStrings, one for each + it is under (eval.cc at 2.36.0);
-      -- the coercion that follows is not under it.
+      -- ExprConcatStrings, one for each + it is under (eval.cc at 2.36.0).
       failsInChild "a failure in an operand of + is under its line" "1 + 2 + (throw \"x\")" (evalFailed ["in an operand of '+'"] "x"),
       failsInChild "a failure under two + is under two lines" "(throw \"x\") + 1 + 2" (evalFailed ["in an operand of '+'", "in an operand of '+'"] "x"),
       failsInChild "a failure in an interpolated piece is under the + line" "\"a${throw \"x\"}\"" (evalFailed ["in an operand of '+'"] "x"),
       failsInChild "a failure in a path's interpolated piece is under the + line" "./a${throw \"x\"}" (evalFailed ["in an operand of '+'"] "x"),
       failsInChild "a failure in an interpolated attribute name is under the + line" "{ \"a${throw \"x\"}\" = 1; }" (evalFailed ["in an operand of '+'"] "x"),
-      failsInChild "a refusal to coerce an operand of + is under no operand's line" "\"a\" + { }" (evalFailed [] "cannot coerce a set to a string: { }"),
+      -- The coercion that follows is not under that line: its refusal is
+      -- under the line ExprConcatStrings gives coerceToString, naming a
+      -- path segment whatever the concatenation makes.
+      failsInChild "a refusal to coerce an operand of + is under the path segment line" "\"a\" + { }" (evalFailed [pathSegmentLine] "cannot coerce a set to a string: { }"),
+      failsInChild "a refusal to coerce the left operand of + is under the path segment line" "{ } + \"a\"" (evalFailed [pathSegmentLine] "cannot coerce a set to a string: { }"),
+      failsInChild "a refusal to coerce an operand of + after a path is under the path segment line" "./a + { }" (evalFailed [pathSegmentLine] "cannot coerce a set to a string: { }"),
+      failsInChild "a refusal to coerce an interpolated piece is under the path segment line" "\"a${ { } }\"" (evalFailed [pathSegmentLine] "cannot coerce a set to a string: { }"),
+      failsInChild "a refusal to coerce a path's interpolated piece is under the path segment line" "./a${ { } }" (evalFailed [pathSegmentLine] "cannot coerce a set to a string: { }"),
+      failsInChild "a refusal to coerce in an interpolated attribute name is under the path segment line" "{ \"a${ { } }\" = 1; }" (evalFailed [pathSegmentLine] "cannot coerce a set to a string: { }"),
+      failsInChild "a refusal to coerce in an operand of + is under the operand's line too" "(\"a\" + { }) + \"b\"" (evalFailed ["in an operand of '+'", pathSegmentLine] "cannot coerce a set to a string: { }"),
       runTest "string interpolation" $
         assertEval "interp" "let x = \"world\"; in \"hello ${x}\"" (mkStr "hello world"),
       runTest "interpolation coerce int" $
@@ -1662,10 +1671,8 @@ testCoercionErrors = do
         assertEvalError "tostring-set" "builtins.toString { }" "cannot coerce a set to a string: { }",
       runTest "concatStringsSep refuses an integer element" $
         assertEvalError "concatsep-int" "builtins.concatStringsSep \",\" [ 1 ]" "cannot coerce an integer to a string: 1",
-      -- An interpolated path literal concatenates as + does with a path
-      -- first, and refuses a context only after every piece coerced.
-      runTest "a path segment refuses a set" $
-        assertEvalError "path-segment-set" "./a${{}}" "cannot coerce a set to a string: { }",
+      -- An interpolated path literal refuses a context only after every
+      -- piece coerced.
       failsIO
         "a later path segment that fails to coerce is reported over an earlier one's context"
         ("./a${" <> withContext <> "}${1}")
