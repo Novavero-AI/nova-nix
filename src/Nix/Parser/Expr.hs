@@ -457,7 +457,7 @@ parseAtom = do
       | name == curPosIdentifier -> EPos <$> currentPos <* advance
       -- Upstream interns a variable's name where it reads it
       -- (expr_simple in parser.y), however the variable is later bound.
-      | otherwise -> advance >> EVar name <$ recordName name
+      | otherwise -> EVar . Just <$> currentPos <*> (name <$ advance) <* recordName name
     TokStringOpen -> parseString
     TokIndStringOpen -> parseIndString
     TokLParen -> parseParen
@@ -487,10 +487,11 @@ curPosIdentifier = "__curPos"
 -- @expr_simple@, parser.y at 2.24.9).  Both are variables, so a binding
 -- of either in scope is the one the call uses.  Upstream interns both
 -- names as its evaluator starts ("Nix.Eval.StartupSymbols"), so the
--- parser notes neither for the interning order.
+-- parser notes neither for the interning order.  Upstream makes both
+-- variables from their symbols alone, with no position.
 searchPathCall :: Text -> Expr
 searchPathCall name =
-  EApp (EApp (EVar findFileVariable) (EVar nixPathVariable)) (EStr [StrLit (TE.encodeUtf8 name)])
+  EApp (EApp (EVar Nothing findFileVariable) (EVar Nothing nixPathVariable)) (EStr [StrLit (TE.encodeUtf8 name)])
 
 -- | The variables a search path's call names: upstream's @findFile@ and
 -- @nixPath@ symbols.
@@ -783,7 +784,7 @@ parseInherit = do
     _ -> do
       names <- parseInheritNames
       expect TokSemicolon
-      pure [Inherit pos name (EVar name) | InheritedName pos name <- names]
+      pure [Inherit pos name (EVar (Just pos) name) | InheritedName pos name <- names]
 
 -- | The names of an @inherit@, each noted as upstream's parser interns it
 -- (the @attrs@ rule of parser.y).

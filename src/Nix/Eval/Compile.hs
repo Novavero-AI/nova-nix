@@ -190,7 +190,7 @@ compileWith recorder = go
     go (EStr parts) = compileString (quotedString parts)
     go (EIndStr parts) = compileString (indentedString parts)
     go (EPathStr headPiece parts) = compilePieces OpPathStr (Left (TE.encodeUtf8 headPiece) : textRuns parts)
-    go (EVar name) = compileSymbolOp OpVar name
+    go (EVar _ name) = compileSymbolOp OpVar name
     go (EWithVar name) = compileSymbolOp OpWithVar name
     go (EResolvedVar level idx) =
       cbcEmit OpResolvedVar 0 0 (fi level) (fi idx) 0
@@ -967,7 +967,7 @@ nameShares bindings = do
   siblings <-
     sequence
       [ (\sym target -> SiblingVar sym sym target) <$> symbolIntern own <*> symbolIntern name
-      | NamedBinding _ (StaticKey own) (EVar name) <- bindings,
+      | NamedBinding _ (StaticKey own) (EVar _ name) <- bindings,
         Set.member name staticNames
       ]
   pure [(unSymbol key, unSymbol target) | (key, target) <- siblingShares Just siblings]

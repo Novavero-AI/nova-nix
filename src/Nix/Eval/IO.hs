@@ -116,7 +116,6 @@ import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), Pendin
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), PrimopCell (..), StringCell (..), Thunk (..), addErrorTrace, attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.ExperimentalFeature (noFeatures)
-import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
 import Nix.Fetch.Attrs (AttrValue (..), maybeStrAttr)
@@ -132,8 +131,7 @@ import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, 
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
 import Nix.Http (Delivery (..), ETag, FetchRetryPolicy, Provenance (..), attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
-import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixInScope, parseNixWithScope)
-import Nix.Parser.ParseError (renderParseError)
+import Nix.Parser (ParsedSource, SourceError, SourceOrigin (..), parseNixInScope, parseNixWithScope, renderSourceError)
 import Nix.Realise (ordinaryFailureStatus)
 import Nix.Refusal (refusalText)
 import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, newNarUnpackSink, sinkNarStream, unpackNarEntry, upstreamManagedRefusal)
@@ -2225,13 +2223,12 @@ canonicalStorePathText = SP.storePathToText SP.defaultStoreDir
 
 -- | Fail an import whose file does not parse or bind.  Both are uncatchable,
 -- as upstream's ParseError and UndefinedVarError are to @builtins.tryEval@.
--- An unbound variable reads exactly as upstream's message does, and a
--- syntax error is laid out as upstream lays one out, its position naming
--- the file ('renderParseError').
+-- Each is laid out as 'renderSourceError' lays it out, its position naming
+-- the file.  The position, and an undefined variable's lines of source
+-- under it, are part of the message, since an evaluation's failure carries
+-- no position of its own.
 rejectSource :: SourceError -> EvalIO a
-rejectSource err = throwEvalError $ case err of
-  SyntaxError syntax -> renderParseError syntax
-  UndefinedVariable name -> undefinedVariableMessage name
+rejectSource = throwEvalError . renderSourceError
 
 -- | The file an import reads ('resolveImportTarget').
 data ImportTarget = ImportTarget

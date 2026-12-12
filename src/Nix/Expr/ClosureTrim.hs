@@ -185,7 +185,7 @@ collectFreeVars depth expr = case expr of
   EStr parts -> foldParts depth parts
   EIndStr parts -> foldParts depth parts
   EPathStr _ parts -> foldParts depth parts
-  EVar _ ->
+  EVar {} ->
     -- Any EVar in the body means we need the parent chain for name lookup.
     -- This makes the lambda untrimable.
     (Set.empty, True, False)

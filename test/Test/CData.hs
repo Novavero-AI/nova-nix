@@ -70,7 +70,7 @@ import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (hPutStrLn, stderr)
 import qualified System.Process as Proc
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, censusStoreHash, compiledBindings, decodeFormals, evalNix, evalNixIO, inTestSession, runTest, runTestM, setLayerRhsMax, setMaxLayers, sitesAdded, testOrigin, testPos)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, censusStoreHash, compiledBindings, decodeFormals, evalNix, evalNixIO, inTestSession, runTest, runTestM, setLayerRhsMax, setMaxLayers, sitesAdded, testOrigin, testPos, testVar)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1031,7 +1031,7 @@ childExpr idx = do
   pure $ case op of
     OpLitInt -> ELit (NixInt (reassembleInt64 lo hi))
     OpResolvedVar -> EResolvedVar (fromIntegral lo) (fromIntegral hi)
-    _ -> EVar ("<opcode " <> T.pack (show op) <> ">")
+    _ -> EVar Nothing ("<opcode " <> T.pack (show op) <> ">")
 
 -- | A recorded position read back in the test origin.  One that does not
 -- read back as text reads as line 0, which nothing generated has.
@@ -1527,7 +1527,7 @@ testBytecodeCompile = do
                   )
           ),
       runTestM "compile EVar" $ do
-        idx <- compileExpr (EVar "hello")
+        idx <- compileExpr (testVar "hello")
         op <- cbcOpcode idx
         sym <- cbcArg1 idx
         let symText = symbolText (Symbol sym)
@@ -1537,7 +1537,7 @@ testBytecodeCompile = do
               else Fail ("op=" <> T.pack (show op) <> " sym=" <> symText)
           ),
       runTestM "compile EApp" $ do
-        idx <- compileExpr (EApp (EVar "f") (ELit (NixInt 1)))
+        idx <- compileExpr (EApp (testVar "f") (ELit (NixInt 1)))
         op <- cbcOpcode idx
         funcIdx <- cbcArg1 idx
         argIdx <- cbcArg2 idx
@@ -1625,7 +1625,7 @@ testBytecodeCompile = do
       runTestM "compile EStr with interpolation" $ do
         idx <-
           compileExpr
-            (EStr [StrLit "hello ", StrInterp (EVar "name"), StrLit "!"])
+            (EStr [StrLit "hello ", StrInterp (testVar "name"), StrLit "!"])
         op <- cbcOpcode idx
         count <- cbcShortArg idx
         dataOff <- cbcArg1 idx
@@ -1658,7 +1658,7 @@ testBytecodeCompile = do
                   )
           ),
       runTestM "compile EWith" $ do
-        idx <- compileExpr (EWith (EVar "lib") (EVar "x"))
+        idx <- compileExpr (EWith (testVar "lib") (testVar "x"))
         op <- cbcOpcode idx
         scopeIdx <- cbcArg1 idx
         bodyIdx <- cbcArg2 idx
@@ -1770,7 +1770,7 @@ testBytecodeCompile = do
       runTestM "compile ESelect" $ do
         idx <-
           compileExpr
-            (ESelect (EVar "x") [StaticKey "a"] Nothing)
+            (ESelect (testVar "x") [StaticKey "a"] Nothing)
         op <- cbcOpcode idx
         fl <- cbcFlags idx
         pure
@@ -1781,7 +1781,7 @@ testBytecodeCompile = do
       runTestM "compile ESelect with default" $ do
         idx <-
           compileExpr
-            (ESelect (EVar "x") [StaticKey "a"] (Just (ELit NixNull)))
+            (ESelect (testVar "x") [StaticKey "a"] (Just (ELit NixNull)))
         op <- cbcOpcode idx
         fl <- cbcFlags idx
         defIdx <- cbcArg3 idx
@@ -1794,7 +1794,7 @@ testBytecodeCompile = do
       runTestM "compile EHasAttr" $ do
         idx <-
           compileExpr
-            (EHasAttr (EVar "x") [StaticKey "a", StaticKey "b"])
+            (EHasAttr (testVar "x") [StaticKey "a", StaticKey "b"])
         op <- cbcOpcode idx
         pathLen <- cbcShortArg idx
         pure
@@ -1810,7 +1810,7 @@ testBytecodeCompile = do
           ),
       runTestM "op_count grows after compilation" $ do
         before <- cbcOpCount
-        _ <- compileExpr (EApp (EVar "f") (ELit (NixInt 1)))
+        _ <- compileExpr (EApp (testVar "f") (ELit (NixInt 1)))
         after <- cbcOpCount
         pure
           ( if after > before
@@ -1850,7 +1850,7 @@ testBytecodeCompile = do
           compileExpr
             ( EAttrs
                 False
-                [InheritFrom (EVar "s") [InheritedName (testPos 1 15) "x", InheritedName (testPos 1 17) "y"]]
+                [InheritFrom (testVar "s") [InheritedName (testPos 1 15) "x", InheritedName (testPos 1 17) "y"]]
                 NoCaptureInfo
             )
         op <- cbcOpcode idx

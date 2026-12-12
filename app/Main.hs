@@ -80,7 +80,6 @@ import Nix.Eval.SourcePos (stringOrigin)
 import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
 import Nix.ExperimentalFeature (addFeatures, featureSetWarnings, parseFeatures)
-import Nix.Expr.Resolve (undefinedVariableMessage)
 import Nix.Fetch.CacheHome (lazyDownloadCache)
 import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.Host (Host (..), currentHost)
@@ -88,8 +87,7 @@ import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
 import Nix.Logger (Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logWarning)
-import Nix.Parser (ParsedSource, SourceError (..), SourceOrigin (..), parseNixWithScope)
-import Nix.Parser.ParseError (renderParseError)
+import Nix.Parser (ParsedSource, SourceError, SourceOrigin (..), parseNixWithScope, renderSourceError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readHome, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
 import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
 import Nix.Profile.Tree (buildEnvFailureText)
@@ -2508,8 +2506,7 @@ exitWithStatus = exitWith . statusExitCode
 -- evaluation error upstream, raised before evaluation starts, and reads as
 -- one here.
 failSource :: SourceError -> IO a
-failSource (SyntaxError err) = failError (renderParseError err)
-failSource (UndefinedVariable name) = failWith ("error: " <> undefinedVariableMessage name)
+failSource = failError . renderSourceError
 
 -- ---------------------------------------------------------------------------
 -- Output formatting

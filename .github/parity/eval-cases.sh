@@ -178,6 +178,72 @@ checkPartialBytes() {
   fi
 }
 
+# An expression both evaluators must refuse with the same status and the
+# same report on stderr, byte for byte, the position and the lines of
+# source under it included.  For a failure that carries no line of
+# context, whose report holds nothing show-trace changes.
+refusedReport() {
+  label=$1
+  expr=$2
+  # shellcheck disable=SC2086
+  (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" >"$streams/upstream.out" 2>"$streams/upstream.err")
+  upstreamStatus=$?
+  # shellcheck disable=SC2086
+  (cd "$fixture" && "$novaBin" eval $evalFlags -I "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  novaStatus=$?
+  reportVerdict
+}
+
+# refusedReport for a file in the fixture, which the report names.
+refusedFileReport() {
+  label=$1
+  expr=$2
+  # shellcheck disable=SC2086
+  (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" "$expr" >"$streams/upstream.out" 2>"$streams/upstream.err")
+  upstreamStatus=$?
+  # shellcheck disable=SC2086
+  (cd "$fixture" && "$novaBin" eval $evalFlags -I "nix=$repoRoot/data/nix" "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  novaStatus=$?
+  reportVerdict
+}
+
+# refusedReport for an import of a file with an undefined variable in it,
+# from the report's message on.  Above the report upstream prints a line of
+# context, with its position and source lines, for each builtin call the
+# failure passes through, the import's among them, which nova-nix does not
+# print, and indents the message's line under them; the lines below the
+# message are nova-nix's.  Where upstream prints no such message, its whole
+# stderr is shown.
+refusedImportReport() {
+  label=$1
+  expr=$2
+  # shellcheck disable=SC2086
+  (cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" >"$streams/upstream.out" 2>"$streams/upstream.whole")
+  upstreamStatus=$?
+  awk 'reported { print; next } /^ *error: undefined variable / { sub(/^ +/, ""); print; reported = 1 }' "$streams/upstream.whole" >"$streams/upstream.err"
+  [ -s "$streams/upstream.err" ] || cp "$streams/upstream.whole" "$streams/upstream.err"
+  # shellcheck disable=SC2086
+  (cd "$fixture" && "$novaBin" eval $evalFlags -I "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.err")
+  novaStatus=$?
+  reportVerdict
+}
+
+# Count a row of refusedReport and print its verdict, each side's report
+# with its control characters spelled out and its end marked when the two
+# differ.
+reportVerdict() {
+  checked=$((checked + 1))
+  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -eq "$upstreamStatus" ] && cmp -s "$streams/upstream.err" "$streams/nova.err"; then
+    printf '  ok    %s\n' "$label"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s\n' "$label"
+    printf '          expression  %s\n' "$expr"
+    printf '          upstream    (exit %s) %s<end>\n' "$upstreamStatus" "$(cat -v "$streams/upstream.err")"
+    printf '          nova-nix    (exit %s) %s<end>\n' "$novaStatus" "$(cat -v "$streams/nova.err")"
+  fi
+}
+
 # Count a row of checkBytes and print its verdict.
 bytesVerdict() {
   checked=$((checked + 1))
@@ -226,8 +292,10 @@ refused() {
 
 # An expression both evaluators must refuse with the same message, where
 # upstream reports the error at a position: it follows the message with the
-# source there and any suggestion, which nova-nix does not print.  A
-# marker is checked as refused checks it.
+# source there and any suggestion, which nova-nix prints only under an
+# undefined variable (refusedReport), and some reports carry lines of
+# context nova-nix does not print.  A marker is checked as refused checks
+# it.
 refusedAtPosition() {
   refusedOn messageLine "$@"
 }
@@ -892,6 +960,30 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== where an undefined variable is reported =="
+# Binding refuses a variable nothing binds at the position its name is
+# written (ExprVar::bindVars in nixexpr.cc), and the error printer follows
+# the message with the position and the lines of source around it
+# (printPosMaybe in error.cc), so the whole report is compared.  The lines
+# of a source end at an LF, a CRLF or a bare CR, and one that ends in a
+# line ending has an empty line after it.
+printf 'let\n  a = 1;\nin\n  a + b\n' >"$fixture/undefined-in-let.nix"
+printf '{\r\n  a = 1;\r  b = y;\n}' >"$fixture/undefined-line-endings.nix"
+refusedReport "an undefined variable in an expression" 'let a = 1; in a + b'
+refusedReport "an undefined variable on a later line of an expression" '{ a = 1;
+  b = y; }'
+refusedReport "an undefined inherited variable" '{ a = 1; inherit x; }'
+refusedFileReport "an undefined variable in a file, the file's last line after it" undefined-in-let.nix
+refusedFileReport "an undefined variable in a file whose lines end three ways" undefined-line-endings.nix
+# The logger expands a tab to the next multiple of eight columns, counting
+# the columns of the whole report, a line feed taking none from 2.26.0
+# (filterANSIEscapes in terminal.cc), as nova-nix's logger counts them.
+printf '{\n\ta = 1;\tb = y;\n}\n' >"$fixture/undefined-after-tabs.nix"
+if upstreamAtLeast 2.26.0; then
+  refusedFileReport "an undefined variable on a line with tabs" undefined-after-tabs.nix
+fi
+echo
+
 echo "== where a duplicate attribute is refused =="
 # A duplicate is refused at its second definition (dupAttr in
 # parser-state.hh), as each binding is added, so the first duplicate
@@ -934,31 +1026,31 @@ fi
 # order, so of several undefined variables the one refused is in the binding
 # whose name was interned first, after the source of each inherit (...) and
 # before each dynamic name (ExprAttrs::bindVars in nixexpr.cc).
-refusedAtPosition "of two undefined variables in a set, the one in the binding named at startup" '{ zz = x1; name = x2; }'
-refusedAtPosition "of two undefined variables in a recursive set, the one named at startup" 'rec { zz = x1; name = x2; }'
-refusedAtPosition "of two undefined variables in a let, the one named at startup" 'let zz = x1; name = x2; in 1'
-refusedAtPosition "of two undefined defaults in a set pattern, the one named at startup" '({ zz ? x1, name ? x2 }: 1) { }'
-refusedAtPosition "an undefined inherit source before an undefined value" '{ name = x2; inherit (y1) zz; }'
-refusedAtPosition "an inherited name named at startup before a value" '{ zz = x1; inherit name; }'
+refusedReport "of two undefined variables in a set, the one in the binding named at startup" '{ zz = x1; name = x2; }'
+refusedReport "of two undefined variables in a recursive set, the one named at startup" 'rec { zz = x1; name = x2; }'
+refusedReport "of two undefined variables in a let, the one named at startup" 'let zz = x1; name = x2; in 1'
+refusedReport "of two undefined defaults in a set pattern, the one named at startup" '({ zz ? x1, name ? x2 }: 1) { }'
+refusedReport "an undefined inherit source before an undefined value" '{ name = x2; inherit (y1) zz; }'
+refusedReport "an inherited name named at startup before a value" '{ zz = x1; inherit name; }'
 # The ${ is Nix's interpolation, not the shell's.
 # shellcheck disable=SC2016
-refusedAtPosition "an undefined value before an undefined dynamic one" '{ ${toString "d"} = d1; zz = x2; }'
-refusedAtPosition "of two undefined variables in a merged set, the one named at startup" '{ a.zz = x1; b = x3; a.name = x2; }'
-refusedAtPosition "a formal whose name a default writes first is bound first" '({ a ? (b: x1), b ? x2 }: 1) { }'
+refusedReport "an undefined value before an undefined dynamic one" '{ ${toString "d"} = d1; zz = x2; }'
+refusedReport "of two undefined variables in a merged set, the one named at startup" '{ a.zz = x1; b = x3; a.name = x2; }'
+refusedReport "a formal whose name a default writes first is bound first" '({ a ? (b: x1), b ? x2 }: 1) { }'
 # a > b is b < a and a <= b is !(b < a) (parser.y), so their right
 # operands are bound first, and a select binds its default before its
 # dynamic names (ExprSelect::bindVars).
-refusedAtPosition "the right operand of > is bound first" 'x1 > x2'
-refusedAtPosition "the right operand of <= is bound first" 'x1 <= x2'
-refusedAtPosition "the left operand of < is bound first" 'x1 < x2'
-refusedAtPosition "the left operand of >= is bound first" 'x1 >= x2'
+refusedReport "the right operand of > is bound first" 'x1 > x2'
+refusedReport "the right operand of <= is bound first" 'x1 <= x2'
+refusedReport "the left operand of < is bound first" 'x1 < x2'
+refusedReport "the left operand of >= is bound first" 'x1 >= x2'
 # The ${ is Nix's interpolation, not the shell's.
 # shellcheck disable=SC2016
-refusedAtPosition "a select's default is bound before its dynamic names" '{}.${x2}.${x3} or x4'
+refusedReport "a select's default is bound before its dynamic names" '{}.${x2}.${x3} or x4'
 printf '{ zq = parityUndefinedFirst; zr = parityUndefinedSecond; }\n' >"$fixture/undefined-twice.nix"
-refusedAtPosition "of two undefined variables in an imported set, the one named before the import" 'let zr = 1; in import ./undefined-twice.nix'
-refusedAtPosition "of two undefined variables in an imported set, the one evaluation named before the import" 'builtins.seq (builtins.listToAttrs [ { name = "z" + "r"; value = 1; } ]) (import ./undefined-twice.nix)'
-refusedAtPosition "of two undefined variables in an imported set, the file's first" 'import ./undefined-twice.nix'
+refusedImportReport "of two undefined variables in an imported set, the one named before the import" 'let zr = 1; in import ./undefined-twice.nix'
+refusedImportReport "of two undefined variables in an imported set, the one evaluation named before the import" 'builtins.seq (builtins.listToAttrs [ { name = "z" + "r"; value = 1; } ]) (import ./undefined-twice.nix)'
+refusedImportReport "of two undefined variables in an imported set, the file's first" 'import ./undefined-twice.nix'
 echo
 
 echo "== where a duplicate formal is refused =="
