@@ -264,6 +264,21 @@ int nn_thunk_mark_blackhole(nn_thunk_t *thunk);
  * (NN_PENDING_NONE), as no force made it BLACKHOLE. */
 int nn_thunk_mark_pending(nn_thunk_t *thunk);
 
+/* Make a PENDING application of a function to two arguments in turn
+ * apply `inner`, the cell holding the value the function gave for the
+ * first, to the second, as upstream's outer app value applies its inner
+ * one once that holds a value (prim_mapAttrs and prim_zipAttrsWith at
+ * 2.24.9 and 2.36.0): its cells become a new array of two in the env
+ * pages, `inner` and its last cell, and its form NN_PENDING_APPLY1.  One
+ * a force that re-entered it made so already takes `inner` in place of
+ * the cell it applies, as upstream's inner app value takes each value
+ * written into it.  The new array is a pointer stored into a cell that
+ * may be older than the force making it, which a census of regions
+ * records, as a setter's store is.  Returns 1, 0 with the thunk unchanged
+ * if it is no PENDING application, or -1 with the thunk unchanged when
+ * the array cannot be allocated.  `inner` is not NULL (asserted). */
+int nn_thunk_set_inner_applied(nn_thunk_t *thunk, nn_thunk_t *inner);
+
 /* Set a non-COMPUTED thunk to COMPUTED, the setter naming the value
  * kind: an inline scalar, a builtin's index, or a C object.  Accepts PENDING or BLACKHOLE state (skips
  * blackhole for direct memoization, and fills a cell made BLACKHOLE by

@@ -1695,6 +1695,22 @@ echo "== what partition forces =="
 refused "partition forces each element" 'builtins.partition (x: true) [ (throw "element") ]'
 echo
 
+# A mapAttrs or zipAttrsWith value is upstream's app value of an inner
+# one, the function applied to the name, which holds its value once
+# forced, so a value retried after that value's application failed, or
+# forced again while it is applied, applies the function to the name no
+# more.
+echo "== what a mapAttrs or zipAttrsWith value retried applies again =="
+# shellcheck disable=SC2016
+check "a mapAttrs value retried after a failure applies the function to the name once" 'let s = builtins.mapAttrs (n: builtins.trace "inner ${n}" (v: throw "x")) { a = 1; }; v = [ (builtins.tryEval s.a).success (builtins.tryEval s.a).success ]; in builtins.deepSeq v v'
+# shellcheck disable=SC2016
+check "a zipAttrsWith value retried after a failure applies the function to the name once" 'let s = builtins.zipAttrsWith (n: builtins.trace "inner ${n}" (vs: throw "x")) [ { a = 1; } ]; v = [ (builtins.tryEval s.a).success (builtins.tryEval s.a).success ]; in builtins.deepSeq v v'
+# shellcheck disable=SC2016
+refusedAtPosition "a mapAttrs value forced again while its function's value is applied applies the function to the name once" 'let s = builtins.mapAttrs (n: builtins.trace "inner ${n}" (v: s.a)) { a = 1; }; in s.a' "inner a"
+# shellcheck disable=SC2016
+refusedAtPosition "a zipAttrsWith value forced again while its function's value is applied applies the function to the name once" 'let s = builtins.zipAttrsWith (n: builtins.trace "inner ${n}" (vs: s.a)) [ { a = 1; } ]; in s.a' "inner a"
+echo
+
 echo "== what a list builtin refuses =="
 # A negative genList length, in the same words at every release; an empty
 # head or tail and an index out of bounds name the builtin from 2.26.0

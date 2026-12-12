@@ -996,9 +996,10 @@ mkApplyThunk (Thunk fn) (Thunk arg) = Thunk <$> cthunkNewApply1 fn arg
 
 -- | 'mkApplyThunk' applying the function to a first argument and the
 -- result to a second, as upstream's @mapAttrs@ and @zipAttrsWith@ nest
--- two app values.  The inner application's result is not kept, where
--- upstream's inner app value holds it once forced, so a force retried
--- after a failure applies the function to the first argument again.
+-- two app values.  Its force keeps the function's value for the first
+-- argument as soon as the function gives it, before applying it to the
+-- second ('keepInnerApplication'), as upstream's inner app value holds
+-- its value once forced.
 mkApply2Thunk :: (MonadCData m) => Thunk -> Thunk -> Thunk -> m Thunk
 mkApply2Thunk (Thunk fn) (Thunk first) (Thunk second) = Thunk <$> cthunkNewApply2 fn first second
 
@@ -1740,8 +1741,21 @@ class (MonadCData m) => MonadEval m where
   -- IO evaluators store the value in the thunk's C cell; pure
   -- evaluators re-evaluate each time.
   -- The first argument runs what a pending thunk holds ('readPending'),
-  -- passed in to break the Eval.Types to Eval circular dependency.
-  forceThunk :: (Pending -> m NixValue) -> Thunk -> m NixValue
+  -- given the thunk too, passed in to break the Eval.Types to Eval
+  -- circular dependency.
+  forceThunk :: (Thunk -> Pending -> m NixValue) -> Thunk -> m NixValue
+
+  -- | Keep in a pending application of a function to two arguments
+  -- ('mkApply2Thunk') the value the function gave for the first, once it
+  -- has given it and before the value is applied to the second, as
+  -- upstream's inner app value holds its value once forced (@prim_mapAttrs@
+  -- and @prim_zipAttrsWith@ at 2.24.9 and 2.36.0): the thunk becomes the
+  -- application of a cell holding the value to the second argument.  So a
+  -- force retried after that application fails, and one that re-enters
+  -- the thunk while it runs, apply the value and not the function again.
+  -- IO evaluators write the thunk's C cell, unless a force that re-entered
+  -- it has computed it; pure evaluators keep nothing a force computes.
+  keepInnerApplication :: Thunk -> NixValue -> m ()
 
   -- | Look up a cached derivation modulo-hash (hex) by its @.drv@ store
   -- path.  Populated bottom-up as each derivation is computed; used by the
@@ -2049,4 +2063,7 @@ instance MonadEval PureEval where
       ThunkComputed -> readComputed ptr
       -- Non-catchable: must escape tryEval like in C++ Nix
       ThunkBlackhole -> abortEvaluation "infinite recursion encountered"
-      _ {- PENDING -} -> readPending ptr >>= evalFn
+      _ {- PENDING -} -> readPending ptr >>= evalFn (Thunk ptr)
+
+  -- Writes no cell it did not allocate.
+  keepInnerApplication _ _ = pure ()

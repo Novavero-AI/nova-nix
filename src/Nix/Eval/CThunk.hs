@@ -65,6 +65,7 @@ module Nix.Eval.CThunk
     -- * State transitions
     cthunkMarkBlackhole,
     cthunkMarkPending,
+    cthunkSetInnerApplied,
     cthunkSetComputedInt,
     cthunkSetComputedFloat,
     cthunkSetComputedBool,
@@ -86,7 +87,7 @@ import Data.Word (Word32, Word8)
 import Foreign.C.Types (CDouble (..), CInt (..))
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Eval.CData (MonadCData, cdataIO)
-import Nix.Eval.CStatus (cInvariantViolated, checkedCPtr)
+import Nix.Eval.CStatus (cInvariantViolated, cStatusFailure, checkedCPtr)
 import Nix.Eval.CStr (CStrPtr)
 
 -- | Phantom type for C-side @nn_thunk_t@.
@@ -189,6 +190,9 @@ foreign import ccall unsafe "nn_thunk_get_bool"
 
 foreign import ccall unsafe "nn_thunk_get_primop"
   c_nn_thunk_get_primop :: CThunkPtr -> IO Word32
+
+foreign import ccall unsafe "nn_thunk_set_inner_applied"
+  c_nn_thunk_set_inner_applied :: CThunkPtr -> CThunkPtr -> IO CInt
 
 foreign import ccall unsafe "nn_thunk_mark_blackhole"
   c_nn_thunk_mark_blackhole :: CThunkPtr -> IO CInt
@@ -421,6 +425,21 @@ cthunkMarkBlackhole ptr = cdataIO (accepted <$> c_nn_thunk_mark_blackhole ptr)
 -- made BLACKHOLE with nothing to run ('cthunkNewBlackhole').
 cthunkMarkPending :: (MonadCData m) => CThunkPtr -> m Bool
 cthunkMarkPending ptr = cdataIO (accepted <$> c_nn_thunk_mark_pending ptr)
+
+-- | Make a PENDING application of a function to two arguments in turn
+-- apply the cell holding the value the function gave for the first to the
+-- second, as upstream's outer app value applies its inner one once that
+-- holds a value: its cells become a new pair, the inner value's cell and
+-- the second argument's.  One a force that re-entered it made so already
+-- takes the new inner cell in place of its own.  Returns 'True', or
+-- 'False' with the thunk unchanged if it is no PENDING application; raises
+-- 'Nix.Eval.CStatus.CAllocationFailed' when the pair cannot be allocated.
+cthunkSetInnerApplied :: (MonadCData m) => CThunkPtr -> CThunkPtr -> m Bool
+cthunkSetInnerApplied ptr inner = cdataIO $ do
+  status <- c_nn_thunk_set_inner_applied ptr inner
+  if status < 0
+    then cStatusFailure "nn_thunk_set_inner_applied" "the cells of the application could not be allocated"
+    else pure (accepted status)
 
 -- The setters below store a value in a thunk that is not yet COMPUTED, a
 -- cell made BLACKHOLE to be filled among them, and answer 'True', or
