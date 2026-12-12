@@ -36,6 +36,7 @@ module Nix.Cli.Args
   )
 where
 
+import Control.Applicative ((<|>))
 import Data.Char (isAsciiLower, isAsciiUpper)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
@@ -205,9 +206,8 @@ data Command
     -- as the override says, at the socket path given, as the command line
     -- spells it, or the default one.
     CmdDaemon !TrustOverride !(Maybe String)
-  | -- | No command given, or @eval@ given no target.  Usage on stderr,
-    -- non-zero: a bare invocation is
-    -- a usage error, and a caller testing the exit status must see one.
+  | -- | No command given.  Usage on stderr, non-zero: a bare invocation
+    -- is a usage error, and a caller testing the exit status must see one.
     CmdUsage
   | -- | @--help@.  The same text on stdout, zero: it is a request that
     -- succeeded, and pipeable without redirecting stderr.
@@ -263,6 +263,32 @@ data Target
     -- working directory, since there is no file to sit beside.
     TargetExpr !String
   deriving (Eq, Show)
+
+-- | The file @nix-instantiate@ reads given no file and no @--expr@
+-- (nix-instantiate.cc at 2.36.0): what @eval@ and @instantiate@ read
+-- given no target.
+instantiatedByDefault :: Target
+instantiatedByDefault = TargetFile "./default.nix"
+
+-- | What @nix-build@ builds given no target, the working directory, so
+-- its @default.nix@ (nix-build.cc at 2.36.0): what @build@ and @trust@
+-- read given none.
+builtByDefault :: Target
+builtByDefault = TargetFile "."
+
+-- | The target a command reads given none, for one that has a default.
+-- @develop@, @print-dev-env@, @derivation show@ and @profile add@ model
+-- @nix@ commands, whose default installable is the flake @.@, which
+-- nova-nix does not read, so each still asks for a target.
+defaultTarget :: TargetCommand -> Maybe Target
+defaultTarget kind = case kind of
+  BuildsTarget -> Just builtByDefault
+  TrustsTarget -> Just builtByDefault
+  InstantiatesTarget -> Just instantiatedByDefault
+  DevelopsTarget -> Nothing
+  PrintsDevEnv -> Nothing
+  ShowsDerivation -> Nothing
+  AddsToProfile -> Nothing
 
 -- | The target a file argument names: a search path lookup when it is
 -- longer than two characters and written in angle brackets, as upstream's
@@ -661,25 +687,34 @@ parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLoc
       go (opts {optReadWriteMode = True}) rest
     go opts (flag : rest)
       | Just mode <- sandboxFlag flag = go (opts {optSandbox = Just mode}) rest
-    go opts ("eval" : rest) = goEval opts rest
-    go opts ("instantiate" : rest) = goTarget InstantiatesTarget opts emptyBuildArgs rest
-    go opts ("build" : rest) = goTarget BuildsTarget opts emptyBuildArgs rest
-    go opts ("develop" : rest) = goTarget DevelopsTarget opts emptyBuildArgs rest
-    go opts ("print-dev-env" : rest) = goTarget PrintsDevEnv opts emptyBuildArgs rest
-    go opts ("trust" : rest) = goTarget TrustsTarget opts emptyBuildArgs rest
-    go opts ("derivation" : rest) = goDerivation opts rest
-    go opts ("push" : rest) = goPush opts emptyPushArgs rest
-    go opts ("store" : rest) = goStore opts rest
-    go opts ("profile" : rest) = goProfile opts rest
-    go opts ("key" : rest) = goKey opts rest
-    go opts ("daemon" : rest) = goDaemon opts DefaultTrust Nothing rest
+    -- A command word is one only before a command is chosen: after eval's
+    -- target it is an argument like any other, which eval does not take.
+    go opts (word : rest)
+      | CmdUsage <- optCommand opts,
+        Just start <- lookup word commands =
+          start opts rest
     go _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     go _ (flag : _)
       | flag `elem` autoArgFlags = Left (flag ++ autoArgShortfall)
     go _ (arg : _) = Left ("unknown argument: " ++ arg ++ " (run nova-nix --help for usage)")
+    -- Each command by the word that names it.
+    commands =
+      [ ("eval", goEval),
+        ("instantiate", \opts -> goTarget InstantiatesTarget opts emptyBuildArgs),
+        ("build", \opts -> goTarget BuildsTarget opts emptyBuildArgs),
+        ("develop", \opts -> goTarget DevelopsTarget opts emptyBuildArgs),
+        ("print-dev-env", \opts -> goTarget PrintsDevEnv opts emptyBuildArgs),
+        ("trust", \opts -> goTarget TrustsTarget opts emptyBuildArgs),
+        ("derivation", goDerivation),
+        ("push", (`goPush` emptyPushArgs)),
+        ("store", goStore),
+        ("profile", goProfile),
+        ("key", goKey),
+        ("daemon", \opts -> goDaemon opts DefaultTrust Nothing)
+      ]
     -- Sub-parser for eval: handles --strict and --expr interleaved with the file arg.
-    goEval opts [] = Right opts
+    goEval opts [] = Right opts {optCommand = CmdEval instantiatedByDefault}
     goEval opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
     goEval opts ("--strict" : rest) = goEval (opts {optStrict = True}) rest
     goEval opts ("--aterm" : rest) = goEval (opts {optOutput = OutputAterm}) rest
@@ -853,7 +888,7 @@ parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLoc
     withTarget kind opts targetArgs target rest = case baTarget targetArgs of
       Just _ -> Left (targetWord kind ++ " takes one PATH, <NAME> or --expr, not two")
       Nothing -> goTarget kind opts (targetArgs {baTarget = Just target}) rest
-    finishTarget kind opts targetArgs = case (baTarget targetArgs, kind) of
+    finishTarget kind opts targetArgs = case (baTarget targetArgs <|> defaultTarget kind, kind) of
       (Nothing, _) -> Left (targetWord kind ++ " requires a PATH, <NAME> or --expr EXPR")
       (Just target, BuildsTarget) -> Right opts {optCommand = CmdBuild target (baAttrPath targetArgs) (baOutLink targetArgs)}
       (Just target, InstantiatesTarget) -> Right opts {optCommand = CmdInstantiate target (baAttrPath targetArgs) (baAddRoot targetArgs)}
