@@ -908,17 +908,10 @@ testAssertionText = do
           "([ ((1 + 1)) ] == [ ])"
           []
           "list of size '1' is not equal to list of size '0', left hand side is '[ \171thunk\187 ]', right hand side is '[ ]'",
-        -- Upstream shows this one as @\171lambda f \@ FILE:LINE:COLUMN\187@.
-        -- The function printer omits the @\@ position@ upstream writes, and
-        -- so does every message that shows a function, @eval --raw@ of one
-        -- ("cannot coerce a function to a string") among them, which upstream
-        -- shows as @\171lambda \@ \171string\187:1:1\187@.  A closure's code carries
-        -- its position ('lambdaCodePos'), so the divergence can go once
-        -- the printer reads it from there.
-        failsInChild "differing: a function, shown without its name and where it is written" "let f = x: x; in assert f == 1; 1" $
+        failsInChild "a function, shown with its name and where it is written" "let f = x: x; in assert f == 1; 1" $
           EvalFailure
             ["while evaluating the condition of the assertion '(f == 1)'"]
-            "a function of value '\171lambda\187' is not equal to an integer of value '1'"
+            "a function of value '\171lambda f @ \171string\187:1:9\187' is not equal to an integer of value '1'"
             ordinaryFailureStatus,
         differs
           "a derivation and a set that is none, as two sets"
@@ -1360,6 +1353,13 @@ testValuePrinter = do
         | left <= 0 = ""
         | left == 1 = marker ("1 " <> single <> " elided") <> " "
         | otherwise = marker (T.pack (show left) <> " " <> plural <> " elided") <> " "
+      -- The IO evaluator keeps a forced cell's value, as upstream's does,
+      -- so a set evaluated once is not evaluated again.
+      lambdaPrints label source shown =
+        runTestM label (assertEvalErrorIO tmpBase label source ("cannot coerce a function to a string: " <> marker shown))
+      -- A function a dynamic attribute binds under a, then under b, and
+      -- printed through a's set.
+      renamedLater = "let mk = n: { ${n} = x: x; }; a = mk \"a\"; b = mk \"b\"; in builtins.seq a.a (builtins.seq b.b (builtins.toString a.a))"
       quickCheckPasses property = do
         result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
@@ -1566,6 +1566,40 @@ testValuePrinter = do
           "print-primop-app"
           "{} // builtins.map (x: x)"
           ("expected a set but found the partially applied built-in function 'map': " <> marker "partially applied primop map"),
+      -- Upstream's printFunction (print.cc): a lambda prints the name its
+      -- ExprLambda holds, if a binding gave it one, then where its first
+      -- token is written.
+      lambdaPrints "an anonymous lambda prints where it is written" "builtins.toString (x: x)" "lambda @ \x00ABstring\x00BB:1:20",
+      lambdaPrints "a set pattern prints where its brace is written" "builtins.toString ({ a }: a)" "lambda @ \x00ABstring\x00BB:1:20",
+      lambdaPrints "an @-pattern prints where its name is written" "builtins.toString (a@{ b }: a)" "lambda @ \x00ABstring\x00BB:1:20",
+      lambdaPrints "a pattern with a trailing @ prints where its brace is written" "builtins.toString ({ b }@a: a)" "lambda @ \x00ABstring\x00BB:1:20",
+      lambdaPrints "a lambda after a comment prints where its first token is written" "builtins.toString ( /* c */ x: x)" "lambda @ \x00ABstring\x00BB:1:29",
+      lambdaPrints "a lambda's column counts bytes" "builtins.toString (let a = \"\x00e9\"; in x: x)" "lambda @ \x00ABstring\x00BB:1:37",
+      lambdaPrints "a lambda bound by a let prints its name" "let f = x: x; in builtins.toString f" "lambda f @ \x00ABstring\x00BB:1:9",
+      lambdaPrints "a lambda an attribute path binds prints its last name" "let s = { a.b = x: x; }; in builtins.toString s.a.b" "lambda b @ \x00ABstring\x00BB:1:17",
+      lambdaPrints "a lambda a rec set binds prints its name" "let s = rec { f = x: x; }; in builtins.toString s.f" "lambda f @ \x00ABstring\x00BB:1:19",
+      lambdaPrints "a lambda a binding's lambda returns prints the binding's name" "let f = x: y: x; in builtins.toString (f 1)" "lambda f @ \x00ABstring\x00BB:1:12",
+      lambdaPrints "a lambda in parentheses a binding's lambda returns prints the binding's name" "let f = x: (y: x); in builtins.toString (f 1)" "lambda f @ \x00ABstring\x00BB:1:13",
+      lambdaPrints "a lambda a let in a binding's lambda returns is anonymous" "let f = x: let g = 1; in y: x; in builtins.toString (f 1)" "lambda @ \x00ABstring\x00BB:1:26",
+      lambdaPrints "a lambda under an assert is anonymous" "let f = assert true; x: x; in builtins.toString f" "lambda @ \x00ABstring\x00BB:1:22",
+      lambdaPrints "a lambda a formal defaults to is anonymous" "builtins.toString (({ f ? x: x }: f) { })" "lambda @ \x00ABstring\x00BB:1:27",
+      lambdaPrints "a lambda passed as an argument is anonymous" "builtins.toString ((g: g) (x: x))" "lambda @ \x00ABstring\x00BB:1:28",
+      lambdaPrints "a lambda's name prints as a symbol does" "let s = { \"a b\" = x: x; }; in builtins.toString s.\"a b\"" "lambda \"a b\" @ \x00ABstring\x00BB:1:19",
+      lambdaPrints "a lambda a dynamic attribute binds prints the name it evaluates to" "let n = \"q\"; s = { ${n} = x: x; }; in builtins.toString s.q" "lambda q @ \x00ABstring\x00BB:1:27",
+      -- ExprAttrs::eval names the ExprLambda each time it evaluates the
+      -- set (eval.cc), and every closure of it prints the name it has.
+      lambdaPrints "a lambda a dynamic attribute binds prints the name a later evaluation gives it" renamedLater "lambda b @ \x00ABstring\x00BB:1:22",
+      -- The pure evaluator memoizes no thunk, so toString's force of a
+      -- evaluates mk "a" again, which names the function a again.
+      runTest "the pure evaluator names a dynamic attribute's lambda again each time it forces the set" $
+        assertEvalError "print-lambda-renamed-pure" renamedLater ("cannot coerce a function to a string: " <> marker "lambda a @ \x00ABstring\x00BB:1:22"),
+      runTestM "a lambda an inherit binds prints the name its binding gave it" $
+        assertEvalErrorIO
+          tmpBase
+          "print-lambda-inherited"
+          "let f = x: x; in builtins.seq f \"${{ inherit f; }}\""
+          (setFound ("{ f = " <> marker "lambda f @ \x00ABstring\x00BB:1:9" <> "; }")),
+      emits "trace prints a lambda where it is written" "builtins.trace (x: x) null" ["trace: \x00ABlambda @ \x00ABstring\x00BB:1:17\x00BB"],
       -- builtins.trace's defaults bound nothing and sort only by name.
       runTestM "a set prints in full by name as trace prints it"
         $ assertRightM "print-full-set" (evalNix "{ type = 1; a = 2; }")
@@ -1671,10 +1705,8 @@ testCoercionErrors = do
           "tostring-primop-app"
           "builtins.toString (builtins.map (x: x))"
           "cannot coerce the partially applied built-in function 'map' to a string: \x00ABpartially applied primop map\x00BB",
-      -- Upstream prints a lambda's source position after the word, which
-      -- a nova-nix function value does not carry.
       runTest "toString of a lambda is refused" $
-        assertEvalError "tostring-lambda" "builtins.toString (x: x)" "cannot coerce a function to a string: \x00ABlambda\x00BB",
+        assertEvalError "tostring-lambda" "builtins.toString (x: x)" "cannot coerce a function to a string: \x00ABlambda @ \x00ABstring\x00BB:1:20\x00BB",
       runTest "toString of a set without outPath is refused" $
         assertEvalError "tostring-set" "builtins.toString { }" "cannot coerce a set to a string: { }",
       runTest "concatStringsSep refuses an integer element" $
@@ -5721,7 +5753,7 @@ testToStringTraceIO = do
       elementLine = "while evaluating one element of the list"
   sequence
     [ toStringFailure "a set no coercion takes" "{ }" (evalFailed [argumentLine] "cannot coerce a set to a string: { }"),
-      toStringFailure "a function" "(x: x)" (evalFailed [argumentLine] "cannot coerce a function to a string: \x00ABlambda\x00BB"),
+      toStringFailure "a function" "(x: x)" (evalFailed [argumentLine] "cannot coerce a function to a string: \x00ABlambda @ \x00ABstring\x00BB:1:20\x00BB"),
       toStringFailure "a set whose outPath no coercion takes" "{ outPath = { }; }" (evalFailed [argumentLine] "cannot coerce a set to a string: { }"),
       toStringFailure "an element no coercion takes, under its own line and the argument's" "[ { } ]" (evalFailed [argumentLine, elementLine] "cannot coerce a set to a string: { }"),
       toStringFailure "an element of an element, under the line of each list" "[ [ { } ] ]" (evalFailed [argumentLine, elementLine, elementLine] "cannot coerce a set to a string: { }"),
@@ -11914,7 +11946,7 @@ testSharedVariableCellsIO = do
         flags <- cbcFlags idx
         decoded <- cbcArg1 idx >>= decodeFormals flags
         defaults <- case decoded of
-          Just (EFNamedSet _ _ entries _) -> traverse (defaultSlot . efDefault) entries
+          Just (EFNamedSet _ entries _) -> traverse (defaultSlot . efDefault) entries
           _ -> pure []
         pure (assertEqual "defaults" [("default", 4), ("shared", 1), ("shared", 2), ("shared", 0)] defaults)
     ]
@@ -12519,6 +12551,19 @@ testCallErrorsIO = do
       fails "a select reads a name before forcing the value it selects from" "{ a = throw \"x\"; }.a.${throw \"y\"}" (evalFailed [] "y"),
       fails "a function is named by its binding as written" "{ \"a b\" = { a }: a; }.\"a b\" { }" (missing "a b" "a"),
       fails "a function bound to the empty name is named by it" "{ \"\" = { a }: a; }.\"\" { }" (missing "" "a"),
+      -- ExprAttrs::eval names the ExprLambda a dynamic attribute binds
+      -- each time it evaluates the set (eval.cc), and a call reads the
+      -- name the ExprLambda has then.
+      fails "a function under a dynamic name is named by the name it evaluates to" "let n = \"q\"; in { ${n} = { a }: a; }.q { }" (missing "q" "a"),
+      fails "a function under a dynamic name names the function its body is" "let n = \"q\"; in { ${n} = x: { a }: a; }.q 1 { }" (missing "q" "a"),
+      fails
+        "a function made under one dynamic name is named by the name a later evaluation gives it"
+        "let mk = n: { ${n} = { a }: a; }; a = mk \"a\"; b = mk \"b\"; in builtins.seq a.a (builtins.seq b.b (a.a { }))"
+        (missing "b" "a"),
+      fails
+        "a null dynamic name names no function"
+        "let mk = n: { ${n} = { a }: a; }; a = mk \"a\"; in builtins.seq a.a (builtins.seq (mk null) (a.a { }))"
+        (missing "a" "a"),
       fails "a missing argument prints bare" "({ a'-b }: 1) { }" (missing "anonymous lambda" "a'-b"),
       fails "an unexpected identifier prints bare" "({ }: null) { a'-b = 1; }" (unexpected "a'-b"),
       fails "an unexpected argument that is not an identifier prints as a string" "({ }: null) { \"a b\" = 1; }" (unexpected "\"a b\""),

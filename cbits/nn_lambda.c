@@ -79,7 +79,6 @@ nn_lambda_shape_formal_count(uint32_t shape)
 nn_lambda_t *
 nn_lambda_new(struct nn_env *env, uint32_t code_idx,
               uint8_t formals_type, uint32_t name_sym,
-              uint32_t lambda_name_sym,
               uint8_t allow_extra, uint32_t formal_count)
 {
     NN_ASSERT(is_formals_type(formals_type), "nn_lambda_new: unknown formals type");
@@ -94,11 +93,10 @@ nn_lambda_new(struct nn_env *env, uint32_t code_idx,
     nn_lambda_t *lam = (nn_lambda_t *)malloc(sizeof(nn_lambda_t));
     if (!lam) return NULL;
 
-    lam->env             = env;
-    lam->code_idx        = code_idx;
-    lam->name_sym        = name_sym;
-    lam->lambda_name_sym = lambda_name_sym;
-    lam->shape           = nn_lambda_shape(formals_type, allow_extra, formal_count);
+    lam->env      = env;
+    lam->code_idx = code_idx;
+    lam->name_sym = name_sym;
+    lam->shape    = nn_lambda_shape(formals_type, allow_extra, formal_count);
 
     if (formal_count > 0) {
         lam->entries = (nn_formal_entry_t *)malloc(entry_bytes);
@@ -176,12 +174,6 @@ uint32_t
 nn_lambda_name_sym(const nn_lambda_t *lam)
 {
     return lam->name_sym;
-}
-
-uint32_t
-nn_lambda_lambda_name_sym(const nn_lambda_t *lam)
-{
-    return lam->lambda_name_sym;
 }
 
 uint8_t

@@ -35,6 +35,8 @@ module Nix.Eval.Compile
     decodeBcFormals,
     lambdaCodeBody,
     lambdaCodePos,
+    lambdaCodeName,
+    nameLambdaCode,
     lambdaCodeFormalPositions,
     BcCaptureInfo (..),
     BcCapturedSlots (..),
@@ -59,6 +61,7 @@ module Nix.Eval.Compile
   )
 where
 
+import Control.Monad (when)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
@@ -104,6 +107,8 @@ import Nix.Eval.CBytecode
     cbcEmitString,
     cbcEmitText,
     cbcFlags,
+    cbcOpcode,
+    cbcSetData,
     formalDefault,
     formalName,
     formalNamedSet,
@@ -381,7 +386,8 @@ compileWith recorder = go
 
     -- \| A function and, when its body is a function too, the body under
     -- the same name, as upstream's @ExprLambda::setName@ names the body
-    -- (nixexpr.cc).  The function's position leads its formals' words.
+    -- (nixexpr.cc).  The function's position and name lead its formals'
+    -- words.
     compileLambda :: SrcPos -> LambdaName -> Formals -> Expr -> CaptureInfo -> IO Word32
     compileLambda pos name formals body captureInfo = do
       bodyIdx <- compileNamed name body
@@ -396,12 +402,12 @@ compileWith recorder = go
     compileNamed name (ELambda pos formals body captureInfo) = compileLambda pos name formals body captureInfo
     compileNamed _ expr = go expr
 
-    -- \| A function's words: its position, then its formals', which for a
-    -- set pattern start with the function's name ('lambdaNameSymbol').
+    -- \| A function's words: its position, its name ('lambdaNameSymbol'),
+    -- then its formals'.
     compileFormals :: Word32 -> LambdaName -> Formals -> IO Word32
-    compileFormals posWord _ (FormalName name) = do
-      Symbol sym <- symbolIntern name
-      emitWordList [posWord, sym]
+    compileFormals posWord name (FormalName argName) = do
+      Symbol argSym <- symbolIntern argName
+      emitWordList [posWord, lambdaNameSymbol name, argSym]
     compileFormals posWord name (FormalSet formals ellipsis) = do
       formalWords <- compileFormalEntries setFirstFormalSlot formals
       emitWordList $
@@ -469,10 +475,9 @@ compileWith recorder = go
 
     -- \| A function bound to a static name is named by it, as upstream's
     -- @addAttr@ names the value of an attribute path's last name
-    -- (parser-state.hh).  Upstream names a function under a dynamic key too,
-    -- with the name the key evaluates to, each time it evaluates the set
-    -- (@ExprAttrs::eval@ in eval.cc); a name the compiler cannot know, so
-    -- such a function is anonymous here.
+    -- (parser-state.hh).  One under a dynamic key compiles anonymous and
+    -- takes the name the key evaluates to each time the set is evaluated
+    -- ('nameLambdaCode').
     compileOneBinding :: Binding -> IO [Word32]
     compileOneBinding (NamedBinding pos (StaticKey name) expr) = do
       sym <- symbolIntern name
@@ -740,29 +745,30 @@ decodeBinaryOp tag
 -- | Decode formals from the bytecode data buffer: @flags@ is the lambda's
 -- formal type ('formalName', 'formalSet' or 'formalNamedSet'), @dataOff@
 -- the offset of the function's words, which lead with its position and
--- then hold the formals'.  'Nothing' for any other type, and a formal's
--- default kind the compiler never writes ('formalDefaultFromWords') is
--- handed to @unknownKind@.  The offset is strict, though an unknown type
--- never reads it, so a caller passes it evaluated rather than as a thunk.
+-- name ('lambdaNameWord'), then, for a plain name and a named set
+-- pattern, the name its argument binds ('lambdaArgWord'), then the
+-- formals'.  'Nothing' for any other type, and a formal's default kind
+-- the compiler never writes ('formalDefaultFromWords') is handed to
+-- @unknownKind@.  The offset is strict, though an unknown type never
+-- reads it, so a caller passes it evaluated rather than as a thunk.
 decodeBcFormals :: (MonadCData m) => (Word32 -> m FormalDefault) -> Word8 -> Word32 -> m (Maybe EvalFormals)
 decodeBcFormals unknownKind flags !dataOff
-  | flags == formalName = Just . EFName . Symbol <$> cbcData (dataOff + 1)
+  | flags == formalName = Just . EFName . Symbol <$> cbcData (lambdaArgWord dataOff)
   | Just (countOff, entriesOff) <- formalEntriesAt flags dataOff = do
-      lambdaName <- lambdaNameFromSymbol <$> cbcData (dataOff + 1)
       count <- cbcData countOff
       allowExtra <- (/= 0) <$> cbcData (countOff + 1)
       formals <- decodeFormalEntries unknownKind (fromIntegral count) entriesOff
       if flags == formalSet
-        then pure (Just (EFSet lambdaName formals allowExtra))
-        else (\nameSym -> Just (EFNamedSet lambdaName (Symbol nameSym) formals allowExtra)) <$> cbcData (dataOff + 2)
+        then pure (Just (EFSet formals allowExtra))
+        else (\nameSym -> Just (EFNamedSet (Symbol nameSym) formals allowExtra)) <$> cbcData (lambdaArgWord dataOff)
   | otherwise = pure Nothing
 
 -- | Where a set pattern's formal entries are among a function's words,
 -- from its formal type and the offset of its words: the offset of their
 -- count, which the ellipsis flag follows, and that of the first entry.
--- The words lead with the function's position, which only the XML writer
--- reads, and its name's symbol; a named set pattern's name comes next.
--- None for a function of one argument.
+-- The words lead with the function's position and its name's symbol; a
+-- named set pattern's name comes next.  None for a function of one
+-- argument.
 formalEntriesAt :: Word8 -> Word32 -> Maybe (Word32, Word32)
 formalEntriesAt flags dataOff
   | flags == formalSet = Just (dataOff + 2, dataOff + 4)
@@ -779,6 +785,41 @@ lambdaCodeBody (LambdaCode code) = cbcArg2 code
 -- argument of its 'OpLambda' instruction offsets.
 lambdaCodePos :: (MonadCData m) => LambdaCode -> m PosIdx
 lambdaCodePos (LambdaCode code) = PosIdx <$> (cbcArg1 code >>= cbcData)
+
+-- | The name the function that made a closure has: the one the binding
+-- it is compiled under gave it, or the one a dynamic attribute gave it
+-- last ('nameLambdaCode').
+lambdaCodeName :: (MonadCData m) => LambdaCode -> m LambdaName
+lambdaCodeName (LambdaCode code) = lambdaNameFromSymbol <$> (cbcArg1 code >>= cbcData . lambdaNameWord)
+
+-- | Name the function the code at a bytecode index makes, if it makes
+-- one, and the function that is its body, and so on, as upstream's
+-- @ExprAttrs::eval@ names the value of a dynamic attribute, through
+-- @ExprLambda::setName@, each time it evaluates the set (eval.cc,
+-- nixexpr.cc).  The name is the code's, which every closure the code
+-- makes shares, as upstream's closures share their @ExprLambda@: a closure
+-- made under one name prints, and fails a call, under the name a later
+-- evaluation gives the code.
+nameLambdaCode :: (MonadCData m) => Symbol -> Word32 -> m ()
+nameLambdaCode (Symbol sym) = nameFrom
+  where
+    nameFrom idx = do
+      opcode <- cbcOpcode idx
+      when (opcode == OpLambda) $ do
+        dataOff <- cbcArg1 idx
+        cbcSetData (lambdaNameWord dataOff) sym
+        cbcArg2 idx >>= nameFrom
+
+-- | The offset of a function's name among its words, from the offset of
+-- its words: the word after its position.
+lambdaNameWord :: Word32 -> Word32
+lambdaNameWord dataOff = dataOff + 1
+
+-- | The offset of the name a function's argument binds among its words,
+-- from the offset of its words: the word after its name, for a plain name
+-- (@x: body@) and a named set pattern alike.
+lambdaArgWord :: Word32 -> Word32
+lambdaArgWord dataOff = dataOff + 2
 
 -- | Each formal of the function that made a closure, its name and the
 -- position it is written at, in the order of the function's formal

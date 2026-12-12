@@ -34,15 +34,21 @@
 --   evaluation ('Nix.Eval.Types.runPureEval').  Such a computation
 --   writes only memory it allocated, the with-scope array entries it
 --   resolves ('Nix.Eval.Types.resolveWithScopeAt'), each from a set's
---   thunk to the set the thunk evaluates to, and the static cell
+--   thunk to the set the thunk evaluates to, the static cell
 --   of a builtin it binds ('Nix.Eval.CThunk.cthunkPrimop'), which it
---   fills with the one value that cell ever holds.  Two runs that resolve
---   one entry make two sets with the same contents in different cells, so
---   a value carried from one run into another can meet the other run's
---   set where it would have met its own, which the repeated marker and
+--   fills with the one value that cell ever holds, and the name a
+--   dynamic attribute gives a function in the code it runs
+--   ('Nix.Eval.Compile.nameLambdaCode').  Two runs that resolve one
+--   entry make two sets with the same contents in different cells, so a
+--   value carried from one run into another can meet the other run's set
+--   where it would have met its own, which the repeated marker and
 --   @==@'s shortcut for one cell tell apart.  Only an environment whose
 --   with-scope is still unresolved when it passes between runs can show
---   this, and only tests pass one.
+--   this, and only tests pass one.  A run names functions only in code
+--   it compiled itself, unless it runs code compiled outside it, which
+--   only tests do: a name written there is what any other run of that
+--   code reads, and which write comes last is decided by demand, not by
+--   the order the runs are written in.
 --
 -- Whatever runs, reads or allocates through these outside an evaluation
 -- session ('Nix.Eval.IO.withEvalSession') raises
@@ -110,9 +116,13 @@ readImmutable (CData io) = unsafeDupablePerformIO io
 
 -- | Run a computation that allocates as a value.  Sound for a computation
 -- that writes only memory it allocated, with-scope entries it resolves,
--- with what two runs resolving one entry can show, and builtins' static
--- cells, which every run fills alike (see the module header): each run
--- allocates memory of its own, and a run GHC shares or never makes is not
--- observable except through the addresses of the values it returns.
+-- with what two runs resolving one entry can show, builtins' static
+-- cells, which every run fills alike, and the names dynamic attributes
+-- give functions in code it compiled itself (see the module header):
+-- each run allocates memory of its own, and a run GHC shares or never
+-- makes is not observable except through the addresses of the values it
+-- returns.  Code compiled outside the run, which only tests run, is the
+-- exception: a name one run writes in it is what another run of it
+-- reads, in an order demand decides.
 runCDataPure :: CData a -> a
 runCDataPure (CData io) = unsafePerformIO io

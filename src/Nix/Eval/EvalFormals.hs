@@ -53,13 +53,15 @@ hasDefault NoDefault = False
 hasDefault (Default _) = True
 hasDefault (SharedDefault _) = True
 
--- | The name a function's call errors give it.  Upstream names a function
--- after the attribute a set or @let@ binds it to, and names a function
--- that is its body the same (@addAttr@ in parser-state.hh, and
--- @ExprLambda::setName@ in nixexpr.cc).  Only a set pattern raises such an
--- error, so only its formals carry the name.
+-- | The name a function's code holds, which a printed function and a
+-- set pattern's call errors give it, as upstream's @ExprLambda@ holds its
+-- @name@ (nixexpr.hh).  Upstream names a function after the attribute a
+-- set or @let@ binds it to, as it parses the binding or, under a dynamic
+-- name, each time it evaluates the set, and names a function that is its
+-- body the same (@addAttr@ in parser-state.hh, @ExprAttrs::eval@ in
+-- eval.cc and @ExprLambda::setName@ in nixexpr.cc).
 data LambdaName
-  = -- | Bound to no static attribute name.
+  = -- | Bound to no attribute name.
     AnonymousLambda
   | -- | Bound to this attribute name.
     NamedLambda !Symbol
@@ -70,9 +72,9 @@ lambdaNameText :: LambdaName -> Text
 lambdaNameText AnonymousLambda = "anonymous lambda"
 lambdaNameText (NamedLambda name) = symbolText name
 
--- | The symbol a set pattern's bytecode and a C lambda hold for the name:
--- the name's own, or the invalid symbol for an anonymous function, which
--- no name interns to.
+-- | The symbol a function's bytecode holds for the name: the name's own,
+-- or the invalid symbol for an anonymous function, which no name interns
+-- to.
 lambdaNameSymbol :: LambdaName -> Word32
 lambdaNameSymbol AnonymousLambda = invalidSymbolId
 lambdaNameSymbol (NamedLambda name) = unSymbol name
@@ -89,7 +91,7 @@ data EvalFormals
   = -- | @x: body@ - single named parameter
     EFName !Symbol
   | -- | @{ a, b, ... }: body@ - destructuring set pattern
-    EFSet !LambdaName ![EvalFormal] !Bool
+    EFSet ![EvalFormal] !Bool
   | -- | @args\@{ a, b, ... }: body@ - named set pattern
-    EFNamedSet !LambdaName !Symbol ![EvalFormal] !Bool
+    EFNamedSet !Symbol ![EvalFormal] !Bool
   deriving (Eq, Show)

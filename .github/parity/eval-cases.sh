@@ -65,6 +65,8 @@ printf '{ a = 1;\n  f = x: x;\n  g = { b, c ? 2 }: b;\n  h = args@{ d }: d;\n  n
 printf '\n  __curPos\n' >"$fixture/curpos.nix"
 printf 'builtins.unsafeGetAttrPos "a" {\n  a = 1;\n}\n' >"$fixture/attrpos.nix"
 printf '{ a\n, b ? 1\n}@args: a\n' >"$fixture/formals.nix"
+# A function written after a character past ASCII, whose column counts bytes.
+printf 'let a = "\303\251"; in x: x\n' >"$fixture/lambda-after-e-acute.nix"
 
 # Outputs are compared byte for byte, markers included: this evaluator
 # prints an unforced element and a function with the markers upstream's
@@ -662,6 +664,34 @@ unparsed "inherit in an attribute path" '{ a.inherit = 1; }'
 unparsed "a dynamic key in a let" 'let ${"a" + ""} = 1; in a'
 # shellcheck disable=SC2016
 unparsed "a let's body, before its dynamic key" 'let ${"a" + ""} = 1; in ('
+echo
+
+echo "== what a function prints as in a message =="
+# Upstream's printFunction (print.cc) prints a lambda's name, which a
+# binding gives it as the source is parsed, or a dynamic attribute each
+# time its set is evaluated, and where its first token is written.
+check "a traced lambda" 'builtins.trace (x: x) null'
+check "a traced set pattern" 'builtins.trace ({ a }: a) null'
+check "traced @-patterns, at their first token" 'let l = [ (a@{ b }: a) ({ b }@a: a) ]; in builtins.deepSeq l (builtins.trace l null)'
+check "a traced lambda after a comment" 'builtins.trace ( /* c */ x: x) null'
+check "a traced lambda in a set a let binds" 'let s = { f = x: x; }; in builtins.seq s.f (builtins.trace s null)'
+refused "toString of a lambda" 'builtins.toString (x: x)'
+refused "a lambda in a file, after a character past ASCII" 'builtins.toString (import ./lambda-after-e-acute.nix)'
+refused "a lambda a let binds" 'let f = x: x; in builtins.toString f'
+# shellcheck disable=SC2016
+refused "a lambda an inherit binds" 'let f = x: x; in builtins.seq f "${{ inherit f; }}"'
+refused "a lambda an attribute path binds, by its last name" 'let s = { a.b = x: x; }; in builtins.toString s.a.b'
+refused "a lambda a binding's lambda returns" 'let f = x: y: x; in builtins.toString (f 1)'
+refused "a lambda a let in a binding's lambda returns" 'let f = x: let g = 1; in y: x; in builtins.toString (f 1)'
+refused "a lambda passed as an argument" 'builtins.toString ((g: g) (x: x))'
+refused "a lambda bound to a name that is not an identifier" 'let s = { "a b" = x: x; }; in builtins.toString s."a b"'
+# shellcheck disable=SC2016
+refused "a lambda a dynamic attribute binds" 'let n = "q"; s = { ${n} = x: x; }; in builtins.toString s.q'
+# shellcheck disable=SC2016
+refused "a lambda under the name a later evaluation of its set gives it" 'let mk = n: { ${n} = x: x; }; a = mk "a"; b = mk "b"; in builtins.seq a.a (builtins.seq b.b (builtins.toString a.a))'
+# shellcheck disable=SC2016
+refusedAtPosition "a call under the name a later evaluation of its set gives the function" 'let mk = n: { ${n} = { a }: a; }; a = mk "a"; b = mk "b"; in builtins.seq a.a (builtins.seq b.b (a.a { }))'
+refused "an assertion's operand that is a lambda" 'let f = x: x; in assert f == 1; 1'
 echo
 
 echo "== what a float and a function print as =="

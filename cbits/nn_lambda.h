@@ -59,22 +59,20 @@ typedef struct nn_formal_entry {
 #define NN_LAMBDA_MAX_FORMALS ((UINT32_C(1) << NN_LAMBDA_COUNT_BITS) - 1)
 
 /* Lambda closure: env + code + formals specification.  Two pointers and
- * four words with no padding: a closure is allocated per lambda value,
- * so its size is held at NN_LAMBDA_BYTES, the size on the 64-bit
- * targets nn_thunk.h requires.  code_idx is the index of the bytecode
- * instruction the closure was made from, which this module stores and
- * hands back without reading: the Haskell side, which writes the
- * bytecode and so owns its layout (nn_bytecode.h keeps words
- * uninterpreted), reads the function's body and position from it.
- * lambda_name_sym is the name a set pattern's call errors give the
- * function, the attribute it is bound to, or NN_SYMBOL_INVALID for an
- * anonymous one; a Name lambda holds NN_SYMBOL_INVALID there. */
+ * three words, padded to the pointers' alignment: a closure is allocated
+ * per lambda value, so its size is held at NN_LAMBDA_BYTES, the size on
+ * the 64-bit targets nn_thunk.h requires.  code_idx is the index of the
+ * bytecode instruction the closure was made from, which this module
+ * stores and hands back without reading: the Haskell side, which writes
+ * the bytecode and so owns its layout (nn_bytecode.h keeps words
+ * uninterpreted), reads the function's body, position and name from it,
+ * so every closure of one function shares them, as upstream's closures
+ * share their ExprLambda. */
 typedef struct nn_lambda {
     struct nn_env         *env;          /* captured closure environment */
     nn_formal_entry_t     *entries;      /* formal entries (malloc'd, or NULL) */
     uint32_t               code_idx;     /* bytecode index of the closure's code */
     uint32_t               name_sym;     /* symbol for Name/NamedSet binding */
-    uint32_t               lambda_name_sym; /* the function's own name */
     uint32_t               shape;        /* nn_lambda_shape() */
 } nn_lambda_t;
 
@@ -106,7 +104,6 @@ uint32_t nn_lambda_shape_formal_count(uint32_t shape);
  * the UINT32_MAX byte limit - the caller must check. */
 nn_lambda_t *nn_lambda_new(struct nn_env *env, uint32_t code_idx,
                            uint8_t formals_type, uint32_t name_sym,
-                           uint32_t lambda_name_sym,
                            uint8_t allow_extra, uint32_t formal_count);
 
 /* Set a formal entry at the given index (for construction).
@@ -126,7 +123,6 @@ struct nn_env *nn_lambda_env(const nn_lambda_t *lam);
 uint32_t       nn_lambda_code(const nn_lambda_t *lam);
 uint8_t        nn_lambda_formals_type(const nn_lambda_t *lam);
 uint32_t       nn_lambda_name_sym(const nn_lambda_t *lam);
-uint32_t       nn_lambda_lambda_name_sym(const nn_lambda_t *lam);
 uint8_t        nn_lambda_allow_extra(const nn_lambda_t *lam);
 uint32_t       nn_lambda_formal_count(const nn_lambda_t *lam);
 

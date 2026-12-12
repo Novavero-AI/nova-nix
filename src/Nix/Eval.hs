@@ -164,9 +164,9 @@ import Nix.Eval.CList (CList, clistDrop, clistIndex)
 import Nix.Eval.CStr (cstrText)
 import Nix.Eval.CThunk (CThunkPtr)
 import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValue)
-import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodePos, reassembleDouble, reassembleInt64)
+import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodeName, lambdaCodePos, nameLambdaCode, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
-import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
+import Nix.Eval.EvalFormals (FormalDefault (..), hasDefault, lambdaNameText)
 import Nix.Eval.Operator (addToFloat, addToInteger, assertEqual, evalBinary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual, updateLeftLine, updateOperand, updateRightLine)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
@@ -783,7 +783,7 @@ callWith :: (MonadEval m) => m Thunk -> m NixValue -> (NixValue -> m NixValue) -
 callWith takeCell takeValue callAgain = \case
   VLambda closureEnv formals code -> do
     argThunk <- takeCell
-    extEnv <- matchFormals closureEnv formals argThunk
+    extEnv <- matchFormals closureEnv formals code argThunk
     evalLambdaBody extEnv code
   VBuiltin builtin taken -> applyBuiltin builtin taken $ \case
     ForceOnApply -> ArgForced <$> takeValue
@@ -1273,8 +1273,10 @@ bindStaticAttrs mkValueThunk thunkEnv outerEnv = foldBindings addBinding Map.emp
 -- ('resolveBcDynamicKey'), and binds nothing if it is null.  A name
 -- already bound, static or dynamic, raises upstream's error, which says
 -- where the name was defined, before the next name is evaluated.  Any
--- other name is bound at its binding's position to its value, a thunk in
--- @dynamicEnv@ made as the caller's @mkValueThunk@ makes one.
+-- other name names the function its value's code makes, if it makes one
+-- ('nameLambdaCode'), and is bound at its binding's position to its
+-- value, a thunk in @dynamicEnv@ made as the caller's @mkValueThunk@
+-- makes one.
 bindDynamicAttrs :: (MonadEval m) => (Env -> Word32 -> m Thunk) -> Env -> BcBindings -> Map Symbol AttrEntry -> m (Map Symbol AttrEntry)
 bindDynamicAttrs mkValueThunk dynamicEnv bindings statics = foldBindings bindDynamic statics bindings
   where
@@ -1286,7 +1288,9 @@ bindDynamicAttrs mkValueThunk dynamicEnv bindings statics = foldBindings bindDyn
           Just earlier -> do
             definedAt <- printPos (entryPos earlier)
             throwEvalError ("dynamic attribute '" <> printSymbol (symbolText sym) <> "' already defined at " <> definedAt)
-          Nothing -> (\thunk -> Map.insert sym (AttrEntry pos thunk) bound) <$> mkValueThunk dynamicEnv valBcIdx
+          Nothing -> do
+            nameLambdaCode sym valBcIdx
+            (\thunk -> Map.insert sym (AttrEntry pos thunk) bound) <$> mkValueThunk dynamicEnv valBcIdx
     bindDynamic !bound _ = pure bound
 
 -- | The name a dynamic attribute binds, its expression evaluated in
@@ -1372,16 +1376,17 @@ evalWithVarScopes name withArr count idx
 -- Formals matching + env helpers (used by evalBcApp, applyValue, etc.)
 -- ---------------------------------------------------------------------------
 
--- | Match a lambda's formals against an argument thunk.
-matchFormals :: (MonadEval m) => Env -> EvalFormals -> Thunk -> m Env
-matchFormals closureEnv (EFName _) argThunk =
+-- | Match a lambda's formals against an argument thunk.  A set pattern's
+-- call errors name the function as its code does ('lambdaCodeName').
+matchFormals :: (MonadEval m) => Env -> EvalFormals -> LambdaCode -> Thunk -> m Env
+matchFormals closureEnv (EFName _) _ argThunk =
   newEnv EnvCall (Just closureEnv) [argThunk]
-matchFormals closureEnv (EFSet lambdaName formals allowExtra) argThunk = do
+matchFormals closureEnv (EFSet formals allowExtra) code argThunk = do
   argVal <- force argThunk
-  matchFormalSet closureEnv lambdaName formals allowExtra argVal Nothing
-matchFormals closureEnv (EFNamedSet lambdaName _ formals allowExtra) argThunk = do
+  matchFormalSet closureEnv code formals allowExtra argVal Nothing
+matchFormals closureEnv (EFNamedSet _ formals allowExtra) code argThunk = do
   argVal <- force argThunk
-  matchFormalSet closureEnv lambdaName formals allowExtra argVal (Just argThunk)
+  matchFormalSet closureEnv code formals allowExtra argVal (Just argThunk)
 
 -- | Match destructuring set pattern formals against an attrset value, as
 -- upstream's @callFunction@ in eval.cc does: the argument must be a set, then
@@ -1392,12 +1397,12 @@ matchFormals closureEnv (EFNamedSet lambdaName _ formals allowExtra) argThunk = 
 -- another formal or the @-pattern, and its slots hold the defaults'
 -- cells ('formalCell', 'shareFormalSlots').  'tieFrame' builds it as
 -- upstream's @callFunction@ builds @env2@.
-matchFormalSet :: (MonadEval m) => Env -> LambdaName -> [EvalFormal] -> Bool -> NixValue -> Maybe Thunk -> m Env
-matchFormalSet closureEnv lambdaName formals allowExtra argVal atThunk =
+matchFormalSet :: (MonadEval m) => Env -> LambdaCode -> [EvalFormal] -> Bool -> NixValue -> Maybe Thunk -> m Env
+matchFormalSet closureEnv code formals allowExtra argVal atThunk =
   case argVal of
     VAttrs attrs -> do
-      slots <- formalSlots lambdaName attrs formals
-      unless allowExtra (checkExtraKeys lambdaName formals (length [() | Given _ <- slots]) attrs)
+      slots <- formalSlots code attrs formals
+      unless allowExtra (checkExtraKeys code formals (length [() | Given _ <- slots]) attrs)
       let atSlot = maybeToList atThunk
       (formalEnv, _) <-
         tieFrame
@@ -1432,13 +1437,15 @@ callSiteError = addErrorTrace "from call site"
 -- @Bindings@.  The message names the function as its binding spells it
 -- and the argument as a symbol prints ('printSymbol'), as upstream passes
 -- the one as a string and the other as a symbol.
-checkExtraKeys :: (MonadEval m) => LambdaName -> [EvalFormal] -> Int -> AttrSet -> m ()
-checkExtraKeys lambdaName formals given attrs = do
+checkExtraKeys :: (MonadEval m) => LambdaCode -> [EvalFormal] -> Int -> AttrSet -> m ()
+checkExtraKeys code formals given attrs = do
   size <- attrSetSize attrs
   when (given /= size) $
     attrSetFindName (`notElem` map efName formals) attrs >>= mapM_ unexpected
   where
-    unexpected name = callSiteError (throwEvalError ("function '" <> lambdaNameText lambdaName <> "' called with unexpected argument '" <> printSymbol (symbolText name) <> "'"))
+    unexpected name = do
+      lambdaName <- lambdaCodeName code
+      callSiteError (throwEvalError ("function '" <> lambdaNameText lambdaName <> "' called with unexpected argument '" <> printSymbol (symbolText name) <> "'"))
 
 -- | What fills a formal's slot at a call.
 data FormalSlot
@@ -1506,12 +1513,13 @@ shareFormalSlots frame firstFormal slots =
 -- first such in symbol order named, as upstream sorts a set pattern's
 -- formals by symbol (@validateFormals@ in parser-state.hh) and stops at
 -- the first it cannot fill (@callFunction@ in eval.cc).
-formalSlots :: (MonadEval m) => LambdaName -> AttrSet -> [EvalFormal] -> m [FormalSlot]
-formalSlots lambdaName attrs formals = do
+formalSlots :: (MonadEval m) => LambdaCode -> AttrSet -> [EvalFormal] -> m [FormalSlot]
+formalSlots code attrs formals = do
   slots <- mapM formalSlot formals
   case partitionEithers slots of
     ([], found) -> pure found
-    (name : names, _) ->
+    (name : names, _) -> do
+      lambdaName <- lambdaCodeName code
       callSiteError (throwEvalError ("function '" <> lambdaNameText lambdaName <> "' called without required argument '" <> printSymbol (symbolText (minimum (name :| names))) <> "'"))
   where
     formalSlot (EvalFormal name def) =
@@ -1835,7 +1843,7 @@ applyCell funThunk arg = withCallFrame (force funThunk >>= (`applyForced` arg))
 -- | 'applyValue' inside the caller's frame.
 applyForced :: (MonadEval m) => NixValue -> NixValue -> m NixValue
 applyForced (VLambda closureEnv formals code) arg = do
-  extEnv <- evaluated arg >>= matchFormals closureEnv formals
+  extEnv <- evaluated arg >>= matchFormals closureEnv formals code
   evalLambdaBody extEnv code
 applyForced (VBuiltin builtin taken) arg =
   applyBuiltin builtin taken (const (pure (ArgForced arg)))
@@ -1854,7 +1862,7 @@ applyValueLazy fun argThunk = withCallFrame (applyUnforced fun argThunk)
 -- | 'applyValueLazy' inside the caller's frame.
 applyUnforced :: (MonadEval m) => NixValue -> Thunk -> m NixValue
 applyUnforced (VLambda closureEnv formals code) argThunk = do
-  extEnv <- matchFormals closureEnv formals argThunk
+  extEnv <- matchFormals closureEnv formals code argThunk
   evalLambdaBody extEnv code
 applyUnforced (VBuiltin builtin taken) argThunk = applyBuiltin builtin taken $ \case
   ForceOnApply -> ArgForced <$> force argThunk
@@ -2984,8 +2992,8 @@ builtinFunctionArgs _ = throwEvalError "'functionArgs' requires a function"
 -- position given for it.
 formalsToAttrs :: (MonadEval m) => EvalFormals -> Map Symbol PosIdx -> m NixValue
 formalsToAttrs (EFName _) _ = valuesSet SetFunctionArgs Map.empty
-formalsToAttrs (EFSet _ formals _) positions = formalsListToAttrs positions formals
-formalsToAttrs (EFNamedSet _ _ formals _) positions = formalsListToAttrs positions formals
+formalsToAttrs (EFSet formals _) positions = formalsListToAttrs positions formals
+formalsToAttrs (EFNamedSet _ formals _) positions = formalsListToAttrs positions formals
 
 -- | The set of formals, each at its position.  Every closure's formals are
 -- decoded from the code it holds, so a formal that code gives no position
@@ -6581,8 +6589,8 @@ xmlDerivationIdentity forcing attrs = do
 formalsToXML :: Int -> EvalFormals -> BB.Builder
 formalsToXML depth formals = case formals of
   EFName name -> xmlEmpty depth "varpat" [("name", symbolBytes name)]
-  EFSet _ entries ellipsis -> attrsPattern (ellipsisAttr ellipsis) entries
-  EFNamedSet _ name entries ellipsis -> attrsPattern (ellipsisAttr ellipsis <> [("name", symbolBytes name)]) entries
+  EFSet entries ellipsis -> attrsPattern (ellipsisAttr ellipsis) entries
+  EFNamedSet name entries ellipsis -> attrsPattern (ellipsisAttr ellipsis <> [("name", symbolBytes name)]) entries
   where
     symbolBytes = TE.encodeUtf8 . symbolText
     ellipsisAttr ellipsis = [("ellipsis", "1") | ellipsis]

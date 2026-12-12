@@ -6,9 +6,10 @@
  *   - g_data:    uint32_t values for variable-length operands
  *   - g_strings: the code's strings, indexed by uint32
  *
- * All use realloc-doubling.  Write-once during compilation, random
- * access during evaluation.  Indices remain stable across realloc, and
- * the strings the table points at live in an arena, so they never move.
+ * All use realloc-doubling.  Written during compilation, read at random
+ * during evaluation, which writes data words only through
+ * nn_bc_set_data.  Indices remain stable across realloc, and the strings
+ * the table points at live in an arena, so they never move.
  */
 
 #include "nn_bytecode.h"
@@ -163,6 +164,14 @@ uint32_t nn_bc_data(uint32_t offset)   { NN_ASSERT(offset < g_data_count, "nn_bc
 nn_str_t *nn_bc_string(uint32_t index)
 {
     return index < g_string_count ? g_strings[index] : NULL;
+}
+
+/* --- Write data --- */
+
+void nn_bc_set_data(uint32_t offset, uint32_t value)
+{
+    NN_ASSERT(offset < g_data_count, "nn_bc_set_data: offset out of bounds");
+    g_data[offset] = value;
 }
 
 /* --- Diagnostics --- */

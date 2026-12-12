@@ -25,7 +25,6 @@ module Nix.Eval.CLambda
     clambdaCode,
     clambdaFormalsType,
     clambdaNameSym,
-    clambdaLambdaNameSym,
     clambdaAllowExtra,
     clambdaFormalCount,
     clambdaEntryName,
@@ -59,8 +58,9 @@ type CLambdaPtr = Ptr NnLambda
 
 -- | The bytecode index of the 'Nix.Eval.CBytecode.OpLambda' instruction
 -- that made a closure.  The closure holds the index without reading the
--- instruction, whose body and position "Nix.Eval.Compile" reads
--- ('Nix.Eval.Compile.lambdaCodeBody', 'Nix.Eval.Compile.lambdaCodePos').
+-- instruction, whose body, position and name "Nix.Eval.Compile" reads
+-- ('Nix.Eval.Compile.lambdaCodeBody', 'Nix.Eval.Compile.lambdaCodePos',
+-- 'Nix.Eval.Compile.lambdaCodeName').
 newtype LambdaCode = LambdaCode Word32
   deriving (Eq, Show)
 
@@ -69,7 +69,7 @@ newtype LambdaCode = LambdaCode Word32
 -- ---------------------------------------------------------------------------
 
 foreign import ccall unsafe "nn_lambda_new"
-  c_nn_lambda_new :: Ptr NnEnv -> Word32 -> Word8 -> Word32 -> Word32 -> Word8 -> Word32 -> IO CLambdaPtr
+  c_nn_lambda_new :: Ptr NnEnv -> Word32 -> Word8 -> Word32 -> Word8 -> Word32 -> IO CLambdaPtr
 
 foreign import ccall unsafe "nn_lambda_set_entry"
   c_nn_lambda_set_entry :: CLambdaPtr -> Word32 -> Word32 -> Word32 -> Word32 -> IO ()
@@ -85,9 +85,6 @@ foreign import ccall unsafe "nn_lambda_formals_type"
 
 foreign import ccall unsafe "nn_lambda_name_sym"
   c_nn_lambda_name_sym :: CLambdaPtr -> IO Word32
-
-foreign import ccall unsafe "nn_lambda_lambda_name_sym"
-  c_nn_lambda_lambda_name_sym :: CLambdaPtr -> IO Word32
 
 foreign import ccall unsafe "nn_lambda_allow_extra"
   c_nn_lambda_allow_extra :: CLambdaPtr -> IO Word8
@@ -122,15 +119,14 @@ foreign import ccall unsafe "nn_lambda_shape_formal_count"
 -- ---------------------------------------------------------------------------
 
 -- | Allocate a new lambda closure with space for @formalCount@ entries:
--- its env, the code that made it, formals type, binding name symbol, the
--- function's own name symbol ('Nix.Eval.EvalFormals.lambdaNameSymbol'),
+-- its env, the code that made it, formals type, binding name symbol,
 -- ellipsis flag and formal count.  Fill entries via 'clambdaSetEntry'
 -- after construction.
 -- The NULL @nn_lambda_new@ answers when it refuses (@cbits/nn_lambda.h@
 -- says when) is raised as 'Nix.Eval.CStatus.CStatusError'.
-clambdaNew :: (MonadCData m) => Ptr NnEnv -> LambdaCode -> Word8 -> Word32 -> Word32 -> Word8 -> Word32 -> m CLambdaPtr
-clambdaNew env (LambdaCode code) formalsType nameSym lambdaNameSym allowExtra formalCount =
-  cdataIO (checkedCPtr "nn_lambda_new" =<< c_nn_lambda_new env code formalsType nameSym lambdaNameSym allowExtra formalCount)
+clambdaNew :: (MonadCData m) => Ptr NnEnv -> LambdaCode -> Word8 -> Word32 -> Word8 -> Word32 -> m CLambdaPtr
+clambdaNew env (LambdaCode code) formalsType nameSym allowExtra formalCount =
+  cdataIO (checkedCPtr "nn_lambda_new" =<< c_nn_lambda_new env code formalsType nameSym allowExtra formalCount)
 
 -- | Set a formal entry at the given index: its name's symbol, then its
 -- default's kind ('Nix.Eval.CBytecode.formalNoDefault' and its siblings)
@@ -158,11 +154,6 @@ clambdaFormalsType = cdataIO . c_nn_lambda_formals_type
 -- | Read the binding name symbol (for Name/NamedSet).
 clambdaNameSym :: (MonadCData m) => CLambdaPtr -> m Word32
 clambdaNameSym = cdataIO . c_nn_lambda_name_sym
-
--- | Read the function's own name symbol (for Set/NamedSet), the one
--- 'clambdaNew' was given.
-clambdaLambdaNameSym :: (MonadCData m) => CLambdaPtr -> m Word32
-clambdaLambdaNameSym = cdataIO . c_nn_lambda_lambda_name_sym
 
 -- | Read the ellipsis flag (1 if ... present).
 clambdaAllowExtra :: (MonadCData m) => CLambdaPtr -> m Word8

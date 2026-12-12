@@ -105,6 +105,14 @@ uint32_t nn_bc_data(uint32_t offset);
  * nn_bytecode_destroy(), or NULL for an index it did not return. */
 nn_str_t *nn_bc_string(uint32_t index);
 
+/* --- Write data --- */
+
+/* Overwrite the data word at an offset nn_bc_emit_data returned: a word
+ * the code's layout leaves for evaluation to write, as the Haskell side
+ * says which (Nix.Eval.CBytecode.cbcSetData).  An offset past the buffer
+ * aborts (NN_ASSERT). */
+void nn_bc_set_data(uint32_t offset, uint32_t value);
+
 /* --- Diagnostics --- */
 
 uint32_t nn_bc_op_count(void);
