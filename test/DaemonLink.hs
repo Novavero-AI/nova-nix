@@ -19,8 +19,8 @@ where
 
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
-import Data.Maybe (fromMaybe, listToMaybe)
 import System.Environment (getEnvironment)
+import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import qualified System.Process as Proc
 import Test.Harness (TestResult, assertEqual)
@@ -187,13 +187,27 @@ withEmptyHome root environment = emptied ++ filter ((`notElem` map fst emptied) 
         ("NIX_STATE_HOME", home </> "nix-state")
       ]
 
--- | The path of the built executable, built first if it is not.  A
--- command run by this path takes whatever environment a test gives it.
+-- | The path of the built executable, built first if it is not.  Cabal
+-- runs in the suite's own environment, which it needs, and a command run
+-- by this path takes whatever environment a test gives it.  A cabal that
+-- fails, building the executable or naming it, throws with what it wrote
+-- to stderr; one that succeeds but names no path throws saying so.  No
+-- @nova-nix@ on @PATH@ stands in for the one under test.  A group asks for the path in its
+-- setup, outside any test's runner, so the exception stops the suite at
+-- that group.
 builtExecutable :: IO FilePath
 builtExecutable = do
-  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-  pure (fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed))))))
+  _ <- cabal ["build", "-v0", "exe:nova-nix"]
+  listed <- cabal ["list-bin", "-v0", "exe:nova-nix"]
+  case reverse (filter (not . null) (lines (filter (/= '\r') listed))) of
+    path : _ -> pure path
+    [] -> ioError (userError "cabal list-bin -v0 exe:nova-nix printed no path")
+  where
+    cabal args = do
+      (code, out, err) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" args) ""
+      case code of
+        ExitSuccess -> pure out
+        ExitFailure status -> ioError (userError ("cabal " <> unwords args <> " exited " <> show status <> ": " <> err))
 
 -- | A nix.conf that replaces the default substituters and trusted keys
 -- with none.

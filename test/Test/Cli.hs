@@ -135,12 +135,9 @@ testProfileCLI = do
   if not canLink
     then [] <$ putStrLn "  SKIP  a profile's links need symlink privilege (Windows needs Developer Mode or elevation)"
     else bracket_ (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True . (root </>)) ["work", "home", "home-xdg", "home-state-link", "real", "hist"]) (forceRemoveIfExists root) $ do
-      -- Built, if it is not, with the ambient environment cabal needs, then
-      -- run by its path, so the isolated environment reaches only it.
-      _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-      (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-      let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-          locations homeDir stateVars extra =
+      -- Run by its path, so the isolated environment reaches only it.
+      exe <- builtExecutable
+      let locations homeDir stateVars extra =
             [ ("HOME", homeDir),
               ("USERPROFILE", homeDir),
               ("ZDOTDIR", homeDir),
@@ -1079,12 +1076,9 @@ testKeyCLI = do
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]) ambient
       upstreamSecret = "cache.example.org-0:E7lAO+MsPwTFfPXsdPtW8GKui/5ho4KQHVcAGnX+Tti1V4dUxoVoqLyWJ4YESuZJwQ67GVIksDt47og+tPVUZw=="
   bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $ do
-    -- Built, if it is not, with the ambient environment cabal needs, then
-    -- run by its path, so stdin and stdout reach it as bytes.
-    _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-    (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-    let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-        run = runWithBytes exe isolatedEnv
+    -- Run by its path, so stdin and stdout reach it as bytes.
+    exe <- builtExecutable
+    let run = runWithBytes exe isolatedEnv
     generated@(_, secret, _) <- run ["key", "generate-secret", "--key-name", "cache.example.org-1"] ""
     converted <- run ["key", "convert-secret-to-public"] secret
     upstream <- run ["key", "convert-secret-to-public"] (upstreamSecret <> "\n")
@@ -1180,6 +1174,8 @@ testEvalOutputCLI = do
             [Left ("unknown instantiate flag: " <> flag) | flag <- outputFlags]
             [void (Cli.parseArgs ["instantiate", flag, "--expr", "1"]) | flag <- outputFlags]
       ]
+  -- Run by its path, so stdout reaches the test as bytes.
+  exe <- builtExecutable
   runs <-
     bracket_
       ( do
@@ -1190,12 +1186,7 @@ testEvalOutputCLI = do
       )
       (forceRemoveIfExists root)
       $ do
-        -- Built, if it is not, with the ambient environment cabal needs,
-        -- then run by its path, so stdout reaches the test as bytes.
-        _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-        (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-        let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-            evalWith flags target = runWithBytes exe isolatedEnv (["eval", "--store", at "store"] ++ flags ++ target) ""
+        let evalWith flags target = runWithBytes exe isolatedEnv (["eval", "--store", at "store"] ++ flags ++ target) ""
             evalExpr flags expr = evalWith flags ["--expr", T.unpack expr]
             -- A call, which is a thunk until something forces it.
             call = "builtins.add 1 1"
@@ -1267,9 +1258,7 @@ testEvalOutputCLI = do
         (forceRemoveIfExists root >> createDirectoryIfMissing True root >> BS.writeFile (at "located.nix") "{ a = 1; }\n")
         (forceRemoveIfExists root)
         $ do
-          (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-          let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-              rawOf expr = runWithBytes exe isolatedEnv ["eval", "--store", at "store", "--raw", "--expr", T.unpack expr] ""
+          let rawOf expr = runWithBytes exe isolatedEnv ["eval", "--store", at "store", "--raw", "--expr", T.unpack expr] ""
               file = "/. + " <> nixQuotedPath (at "located.nix")
           (_, written, _) <- rawOf file
           (_, interpolated, _) <- rawOf ("\"${" <> file <> "}\"")
@@ -1883,17 +1872,13 @@ testDevelopCLI = do
       case builder of
         Nothing -> [True] <$ putStrLn "  SKIP  no bash whose declare -p prints declare commands"
         Just bash -> do
-          (built, _, buildErr) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["build", "-v0", "exe:nova-nix"]) ""
-          (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
+          binary <- builtExecutable
           dataDir <- Dir.makeAbsolute "data"
           fixture <- Dir.makeAbsolute ("test" </> "data" </> "develop" </> "shell.nix")
-          case (built, lines listed) of
-            (ExitSuccess, [binary]) ->
-              bracket_
-                (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True) [root </> "home", shellTemp])
-                (forceRemoveIfExists root)
-                (runDevelopCLI bash binary fixture (isolatedEnv dataDir) root store marker shellTemp)
-            _ -> sequence [runTest "the CLI builds" (Fail (T.pack buildErr))]
+          bracket_
+            (forceRemoveIfExists root >> mapM_ (createDirectoryIfMissing True) [root </> "home", shellTemp])
+            (forceRemoveIfExists root)
+            (runDevelopCLI bash binary fixture (isolatedEnv dataDir) root store marker shellTemp)
   where
     -- A bash get-env.sh can run: the first whose declare -p, given no
     -- name as get-env.sh gives it none, prints a declare command for a
@@ -2197,11 +2182,8 @@ testTerminationCLI = do
         (forceRemoveIfExists root >> createDirectoryIfMissing True root)
         (killLeft >> forceRemoveIfExists root)
         ( do
-            -- Built, if it is not, with the ambient environment cabal needs,
-            -- then run by its path, so the signal reaches the CLI itself.
-            _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-            (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-            let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
+            -- Run by its path, so the signal reaches the CLI itself.
+            exe <- builtExecutable
             (code, descendant) <- withBinaryFile errFile WriteMode $ \errHandle ->
               Proc.withCreateProcess ((Proc.proc exe ["build", "--expr", expression, "--store", root </> "store", "--no-out-link"]) {Proc.env = Just isolated, Proc.std_err = Proc.UseHandle errHandle}) $ \_ _ _ cli -> do
                 descendant <- descendantOf
@@ -2459,7 +2441,6 @@ testTargetArgsCLI = do
           if SI.os == "mingw32"
             then [True] <$ putStrLn "  SKIP  a command-line value keeps a byte with no UTF-8 reading: a Windows command line cannot hold one"
             else do
-              (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
               -- The shell makes the byte, 0xFF, so no codec on this side
               -- stands between it and the binary's arguments, and the
               -- binary runs itself: cabal run drops such a byte from the
@@ -2467,8 +2448,8 @@ testTargetArgsCLI = do
               -- its path, the binary takes an environment whose home holds
               -- no channels, which a lookup path that is printed must not
               -- find.
-              let exe = fromMaybe "nova-nix" (lastLine listed)
-                  emptyHomeEnv = withEmptyHome root isolatedEnv
+              exe <- builtExecutable
+              let emptyHomeEnv = withEmptyHome root isolatedEnv
                   withFf script =
                     Proc.readCreateProcessWithExitCode
                       ((Proc.proc (T.unpack shell) ["-c", "ff=$(printf '\\377'); " <> script, exe, at "evaldir"]) {Proc.env = Just emptyHomeEnv})
@@ -2786,10 +2767,8 @@ testInstantiateCLI = do
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nn-inst"
   ambient <- isolatedStoreEnvironment root
-  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-  let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-      isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]
+  exe <- builtExecutable
+  let isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]
       environment =
         [ ("NIX_CONFIG", noCachesConfig <> "sandbox = false\n"),
           ("NIX_CONF_DIR", root </> "system"),
@@ -5487,11 +5466,8 @@ testResultPrinterCLI = do
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-result"
   ambient <- isolatedStoreEnvironment root
-  -- Built, if it is not, before it is run by its path.
-  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-  let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-      file = root </> "latin1"
+  exe <- builtExecutable
+  let file = root </> "latin1"
       notUtf8 = "a" <> BS.singleton 0xfc <> "b"
       -- A string, as in testEvalPolicyCLI: a drive-letter path is no
       -- path literal.
@@ -5551,10 +5527,8 @@ testNixConfigHomeCLI = do
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-nix-config-home"
   ambient <- isolatedStoreEnvironment root
-  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-  let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-      home = root </> "home"
+  exe <- builtExecutable
+  let home = root </> "home"
       pureConf dir = createDirectoryIfMissing True dir >> BS.writeFile (dir </> "nix.conf") "pure-eval = true\n"
       isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "HOME", "USERPROFILE", "APPDATA", "ZDOTDIR"]
       environment configHome nixConfigHome =
@@ -5775,10 +5749,8 @@ testStoreChoiceCLI = do
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nn-sc"
   ambient <- isolatedStoreEnvironment root
-  _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
-  (_, listed, _) <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["list-bin", "-v0", "exe:nova-nix"]) ""
-  let exe = fromMaybe "nova-nix" (listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') listed)))))
-      noDaemon = fromMaybe "" (lookup "NIX_DAEMON_SOCKET_PATH" ambient)
+  exe <- builtExecutable
+  let noDaemon = fromMaybe "" (lookup "NIX_DAEMON_SOCKET_PATH" ambient)
       isolatedNames = ["NIX_CONFIG", "NIX_CONF_DIR", "NIX_USER_CONF_FILES", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"]
       environment config additions =
         additions

@@ -1153,16 +1153,11 @@ run_scoreboard() {
   [[ "$walks_complete" == true ]]
 }
 
-# The resource pass over the label's nova-nix walk and, with
-# nix-instantiate on PATH and an upstream walk that settled every unit,
-# over upstream's, one after the other under the same bound, its figures
-# written to resources/resources.md.  A pass settles every unit its walk
-# did not evaluate, so it needs a walk that settled them all: one that
-# stopped would leave the units it never reached for the pass to begin.
-# nova-nix takes its runtime's options from GHCRTS, which the runtime
-# splits at whitespace, and the resource pass and the memory suite name
-# their statistics and heap profile files there, under the results
-# directory, so its path must hold none.
+# Whether GHCRTS can name a file under the results directory.  nova-nix
+# takes its runtime's options from GHCRTS, which the runtime splits at
+# whitespace, and the resource pass and the memory suite name their
+# statistics and heap profile files there, under the results directory,
+# so its path must hold none.  Returns 2, saying so, where it holds some.
 #   ghcrts_names_results
 ghcrts_names_results() {
   if [[ "$RESULTS_DIR" =~ [[:space:]] ]]; then
@@ -1171,6 +1166,12 @@ ghcrts_names_results() {
   fi
 }
 
+# The resource pass over the label's nova-nix walk and, with
+# nix-instantiate on PATH and an upstream walk that settled every unit,
+# over upstream's, one after the other under the same bound, its figures
+# written to resources/resources.md.  A pass settles every unit its walk
+# did not evaluate, so it needs a walk that settled them all: one that
+# stopped would leave the units it never reached for the pass to begin.
 run_resources() {
   local walk="$RESULTS_DIR/nova-nix" theirs="$RESULTS_DIR/upstream" resources="$RESULTS_DIR/resources"
   local theirs_evaluated=""
