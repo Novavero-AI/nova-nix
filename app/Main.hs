@@ -51,7 +51,7 @@ import qualified Nix.Config as Config
 import Nix.Daemon.ClientStore (DaemonAddress, DaemonStoreConfig (..), clientSettings, dialDaemon, withDaemonFixedOutputs, withDaemonPushSource, withDaemonStore)
 import Nix.Daemon.Connection (ServerConfig (..))
 import Nix.Daemon.Dial (addressPresence)
-import Nix.Daemon.Listen (DaemonOptions (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, openListener, serveListener)
+import Nix.Daemon.Listen (DaemonOptions (..), ListenFailure (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, openListener, serveListener)
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import Nix.Daemon.Ops (ClientSettings (..))
 import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWithPath, latestVersionNumber)
@@ -1882,7 +1882,10 @@ storeGcCommand storeDir printRoots = do
 -- the wire under @\/nix\/store@, the directory every store path is
 -- computed under, wherever the store's files are, as upstream's daemon
 -- names the paths of a store whose files are elsewhere by its logical
--- directory.
+-- directory.  A failure to listen is printed as its words say
+-- ('ListenFailure'): a socket it cannot make or listen on as upstream's
+-- daemon prints it, after @error: @, and a named pipe it cannot listen on
+-- in nova-nix's own words, after @daemon: @ as its other refusals are.
 daemonCommand :: NixConfig -> StoreDir -> TrustOverride -> Maybe String -> IO ()
 daemonCommand config storeDir trust socketPathArg = do
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon: " <>))
@@ -1900,10 +1903,13 @@ daemonCommand config storeDir trust socketPathArg = do
               scVerbosity = daemonVerbosity,
               scConfig = config
             }
-    listener <- openListener socketPath >>= either (failWith . ("daemon: " <>)) pure
+    listener <- openListener socketPath >>= either (failWith . listenRefusal) pure
     serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener `finally` closeListener listener
   where
     socketPathBytes arg = argumentBytes arg >>= maybe (failWith ("daemon: the socket path '" <> T.pack arg <> "' has no spelling as bytes")) pure
+    listenRefusal = \case
+      SocketFailure message -> "error: " <> message
+      PipeFailure message -> "daemon: " <> message
 
 -- | How much the daemon tells a client that has not set its own
 -- verbosity: upstream's default, the info level.

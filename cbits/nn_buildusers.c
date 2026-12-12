@@ -1,8 +1,8 @@
-/* glibc declares setgroups, syscall, pipe2 and strsignal only past strict
- * C99. */
+/* glibc declares setgroups, syscall and strsignal only past strict C99. */
 #define _GNU_SOURCE
 
 #include "nn_buildusers.h"
+#include "nn_pipe.h"
 
 #ifndef _WIN32
 
@@ -180,26 +180,6 @@ static void child_run(const char *program, char *const argv[], char *const envp[
   child_fail(report, NN_SPAWN_EXEC);
 }
 
-/* A pipe whose ends close at an exec, made so in one call where the
- * system has one, so a fork in another thread cannot inherit an end. */
-static int report_pipe(int ends[2]) {
-#if defined(__linux__)
-  return pipe2(ends, O_CLOEXEC);
-#else
-  if (pipe(ends) < 0) {
-    return -1;
-  }
-  if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(ends[1], F_SETFD, FD_CLOEXEC) < 0) {
-    int error = errno;
-    close(ends[0]);
-    close(ends[1]);
-    errno = error;
-    return -1;
-  }
-  return 0;
-#endif
-}
-
 /* Fork a child that starts PROGRAM, as IDS where there are any, and wait
  * until it has executed the program or failed to. */
 static int spawn_builder(const char *program, char *const argv[], char *const envp[], const char *cwd, int input_fd,
@@ -215,7 +195,7 @@ static int spawn_builder(const char *program, char *const argv[], char *const en
 
   /* The report pipe closes at the exec, so a read that finds its end
    * means the program started. */
-  if (report_pipe(report) < 0) {
+  if (nn_cloexec_pipe(report) < 0) {
     *step = NN_SPAWN_PIPE;
     return errno;
   }

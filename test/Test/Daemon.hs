@@ -2126,7 +2126,7 @@ withSocketDaemon trust configure body =
       Nothing -> pure (Fail "the socket path has no spelling as bytes")
       Just address ->
         Listen.openListener address >>= \case
-          Left refusal -> pure (Fail refusal)
+          Left refusal -> pure (Fail (Listen.listenFailureText refusal))
           Right listener -> do
             stopped <- newEmptyMVar
             let options = Listen.DaemonOptions trust auth (serveLocal served (servedConfig config))
