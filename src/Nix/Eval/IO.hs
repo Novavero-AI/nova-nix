@@ -129,7 +129,7 @@ import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
 import Nix.Fetch.Url (resolvePseudoUrl, runChecked)
 import Nix.Flake.Ref (FlakeRef (..))
 import Nix.Flake.Registry (RegistryEntry, RegistrySource (..), lookupInRegistries, readRegistry, showInput)
-import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, parseNarHash, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeFixedOutputPathWithReferences, makeTextPath, parseNarHash, sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
 import Nix.Http (Delivery (..), ETag, FetchRetryPolicy, Provenance (..), attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
@@ -424,12 +424,14 @@ data SessionStore
   = -- | One the session asks what it holds through queries that write
     -- no row, as @nova-nix eval@ asks it ('Nix.Store.Ops.localQueries'),
     -- and whose operations write and add what a fetcher fetched, as
-    -- upstream's fetchers add theirs in any mode, and realise an output a
-    -- context names.  What evaluation computed is named and never
-    -- written.  The operations' build refuses every substitution and
-    -- builds an output that may not be substituted, as upstream's
-    -- read-only evaluation realises one: a 'Nix.Store.Ops.withLocalStore'
-    -- under 'Nix.Builder.RefuseSubstitution'.  What a fetcher fetched
+    -- upstream's fetchers add theirs in any mode, add a copy of a store
+    -- path that has references, as upstream's @addPath@ adds one in any
+    -- mode, and realise an output a context names.  What else evaluation
+    -- computed is named and never written.  The operations' build
+    -- refuses every substitution and builds an output that may not be
+    -- substituted, as upstream's read-only evaluation realises one: a
+    -- 'Nix.Store.Ops.withLocalStore' under
+    -- 'Nix.Builder.RefuseSubstitution'.  What a fetcher fetched
     -- reaches the store as 'soEvalWrites' says: written in its directory
     -- by the session, or handed to the store as it is made.
     ReadOnlySession !(StoreQueries IO) !(StoreOps IO)
@@ -832,14 +834,14 @@ fetchFlakeInput entry input = do
       -- held to.
       stated <- either throwEvalError pure (fst (runChecked (maybeStrAttr "narHash" (inputAttrs input))))
       traverse_ (either (throwEvalError . refusalText (icFeatures ctx)) pure . parseNarHash . bytesToTextLossy) stated
-      copySource HostSource Fetched path "source" Nothing
+      copySource HostSource Fetched path "source" Set.empty Nothing
     (Just SchemeTarball, _, Just (Right url)) -> fetching $ do
       pin <- traverse narHashPin (textAttr "narHash")
       fetchArchiveToStore url name pin >>= either fetchFailure pure
     (Just SchemeFile, _, Just (Right url)) -> fetching $ do
       pin <- traverse narHashPin (textAttr "narHash")
       bytes <- fetchUrlBytes url >>= either throwEvalError pure
-      storeNarEntry Fetched name pin (NAR.NarRegular False bytes)
+      storeNarEntry Fetched name Set.empty pin (NAR.NarRegular False bytes)
     _ -> throwEvalError ("search path entry '" <> bytesToTextLossy entry <> "' names the flake '" <> shown <> "', which nova-nix does not fetch")
   where
     textAttr name = case Map.lookup name (inputAttrs input) of
@@ -1453,7 +1455,7 @@ instance MonadEval EvalIO where
     target <- wrapIO (OP.encodeFS resolved >>= OsDir.getSymbolicLinkTarget)
     maybe (throwEvalError ("the target of the symlink '" <> path <> "' has no UTF-8 form")) pure (hostPathBytes target)
 
-  addSourceNar name narBytes =
+  addSourceNar name refs pin narBytes =
     case NAR.deserialise narBytes of
       -- The bytes are the NAR of a tree the filter walk just built, so
       -- they fail to parse only when the tree holds what a filesystem can
@@ -1463,15 +1465,7 @@ instance MonadEval EvalIO where
       -- refuses such an archive in its parser's words, and the refusal
       -- here is the parser's too.
       Left err -> throwEvalError (T.pack err)
-      Right entry -> do
-        sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion (sha256Digest narBytes))
-        let destPath = canonicalStorePathText sp
-        writtenFor Computed sp (pure (NarWrite name narBytes)) $ do
-          destFilePath <- evalFilePath sp
-          wrapIO (unpackToStoreVerified destFilePath entry (sha256Digest narBytes)) >>= either throwEvalError pure
-        recordStoreWrite Computed destPath [] SP.WriteRecursive
-        allowPath destPath
-        pure destPath
+      Right entry -> storeNar Computed name refs pin entry narBytes
 
   addFixedOutputFile origin name bytes = do
     -- Canonical fixed-output path: a sha256-pinned fetch must land at the same
@@ -2006,6 +2000,11 @@ addMade ops = do
         let paths = map canonicalStorePathText (Map.keys (eoSources objects)) <> Map.keys (eoStoreWrites objects) <> Map.keys (eoDerivations objects)
         Right () <$ EvalIO (liftIO (modifyIORef' (esAdded st) (<> Set.fromList paths)))
 
+-- | 'addMade', failing with the refusal's message under the lines of
+-- context it carries when the store refuses ('throwRefusal').
+addMadeOrFail :: StoreOps IO -> EvalIO ()
+addMadeOrFail ops = addMade ops >>= either (throwRefusal contextRefusalMessage) pure
+
 -- | Under a restricting policy, make readable every path in the closures
 -- of a realisation's outputs, as upstream's @allowClosure@ does
 -- (eval.cc at 2.34.9).  A no-op otherwise, and nothing is asked.
@@ -2404,7 +2403,7 @@ writtenFor origin sp makeWrite inDirectory = do
         when (stored /= sp) $ throwEvalError (madeAnotherPath stored sp)
         EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert (canonicalStorePathText sp))))
     addReferencedFirst ops write = case write of
-      TextWrite _ refs _ | not (Set.null refs) -> addMade ops >>= either (throwRefusal contextRefusalMessage) pure
+      TextWrite _ refs _ | not (Set.null refs) -> addMadeOrFail ops
       _ -> pure ()
 
 -- | Fail with a store's refusal: its message under the lines of context
@@ -3064,8 +3063,8 @@ data SourceReach = CheckedSource | HostSource
 
 -- | Copy a path (file or directory) to the store, as 'copyPathToStore'
 -- does, reading the source as the reach says.
-copySource :: SourceReach -> PendingOrigin -> Text -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO Text
-copySource reach origin srcPath name pin = do
+copySource :: SourceReach -> PendingOrigin -> Text -> Text -> Set SP.StorePath -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO Text
+copySource reach origin srcPath name refs pin = do
   (shown, source) <- case reach of
     -- The tree behind the root's symlinks, under the root's own name, as
     -- upstream's copyPathToStore and addPath store path.resolveSymlinks()
@@ -3077,33 +3076,72 @@ copySource reach origin srcPath name pin = do
     HostSource -> pure (srcPath, T.unpack srcPath)
   caseHack <- readCaseHack shown
   (entry, _) <- serialiseSource reach shown caseHack source
-  storeNarEntry origin name pin entry
+  storeNarEntry origin name refs pin entry
 
 -- | Add a tree to the store under the name, held to the pin, and allow
--- it.  Content-addressed like upstream addToStore: recursive NAR sha256
--- under the caller's name.  Same content means same path, so the
--- existence check in 'unpackToStoreVerified' is sound: changed source
--- content can never serve stale bytes from an earlier copy.
-storeNarEntry :: PendingOrigin -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> NAR.NarEntry -> EvalIO Text
-storeNarEntry origin name pin entry = do
-  let nar = NAR.serialise entry
-      narDigest = sha256Digest nar
-  case pin of
-    Just (expected, mismatch) | expected /= narDigest -> throwEvalError (mismatch narDigest)
-    _ -> pure ()
-  -- The name is refused only once the tree is hashed, as upstream's is:
-  -- the refusal names the path the copy would have had.
-  sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion narDigest)
-  let destPath = canonicalStorePathText sp
-  -- Restored from the entry just hashed, not copied from the source:
-  -- the store's volume may fold a pair the source's keeps apart, and
-  -- the tree that lands is exactly the one the address names.
-  writtenFor origin sp (pure (NarWrite name nar)) $ do
-    destFilePath <- evalFilePath sp
-    wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
-  recordStoreWrite origin destPath [] SP.WriteRecursive
-  allowPath destPath
-  pure destPath
+-- it, as 'storeNar' does with the tree's NAR.
+storeNarEntry :: PendingOrigin -> Text -> Set SP.StorePath -> Maybe (BS.ByteString, BS.ByteString -> Text) -> NAR.NarEntry -> EvalIO Text
+storeNarEntry origin name refs pin entry = storeNar origin name refs pin entry (NAR.serialise entry)
+
+-- | Add a tree, given as its entry and the NAR of it, to the store under
+-- the name, held to the pin, and allow it.  Content-addressed like
+-- upstream addToStore: recursive NAR sha256 under the caller's name.
+-- Same content means same path, so the existence check in
+-- 'unpackToStoreVerified' is sound: changed source content can never
+-- serve stale bytes from an earlier copy.  A tree with references is
+-- added with them ('addedWithReferences') and then held to the pin by its
+-- path, as upstream's addPath adds such a copy before it compares the
+-- path added with the one the pin makes (primops.cc), so one the pin
+-- refuses stays in the store; under one name and one set of references
+-- the two paths differ exactly when the digests do, and the NAR is not
+-- serialised again to compare them.  Any other tree is held to the pin
+-- before anything is written.
+storeNar :: PendingOrigin -> Text -> Set SP.StorePath -> Maybe (BS.ByteString, BS.ByteString -> Text) -> NAR.NarEntry -> BS.ByteString -> EvalIO Text
+storeNar origin name refs pin entry nar
+  | not (Set.null refs) = do
+      sp <- addedWithReferences name refs entry
+      for_ pin $ \(expected, mismatch) ->
+        when (makeFixedOutputPathWithReferences name "sha256" NarIngestion expected refs /= Right sp) $
+          throwEvalError (mismatch narDigest)
+      let destPath = canonicalStorePathText sp
+      allowPath destPath
+      pure destPath
+  | otherwise = do
+      heldToPin
+      -- The name is refused only once the tree is hashed, as upstream's
+      -- is: the refusal names the path the copy would have had.
+      sp <- storePathOrThrow (makeFixedOutputPath name "sha256" NarIngestion narDigest)
+      let destPath = canonicalStorePathText sp
+      -- Restored from the entry just hashed, not copied from the source:
+      -- the store's volume may fold a pair the source's keeps apart, and
+      -- the tree that lands is exactly the one the address names.
+      writtenFor origin sp (pure (NarWrite name nar)) $ do
+        destFilePath <- evalFilePath sp
+        wrapIO (unpackToStoreVerified destFilePath entry narDigest) >>= either throwEvalError pure
+      recordStoreWrite origin destPath [] SP.WriteRecursive
+      allowPath destPath
+      pure destPath
+  where
+    narDigest = sha256Digest nar
+    heldToPin = traverse_ throwEvalError (pinMismatch pin narDigest)
+
+-- | Add a copy of a store path that has references to the session's
+-- store at once, with those references, at the @source@ path they and
+-- its NAR make ('Nix.Store.addSourceTree'), answering that path.
+-- Upstream's addPath adds such a copy through addToStore in any mode,
+-- where it only names one with none in read-only evaluation (primops.cc,
+-- 2.33.0 and later).  The references are those of a path the store
+-- holds, or of one evaluation made, which a read-write session adds first
+-- with the rest of what evaluation made, as 'writtenFor' adds what a text
+-- refers to; a read-only session adds nothing of its own, so a reference
+-- the store does not hold is the store's to refuse.
+addedWithReferences :: Text -> Set SP.StorePath -> NAR.NarEntry -> EvalIO SP.StorePath
+addedWithReferences name refs entry = do
+  st <- EvalIO ask
+  ops <- case esStore st of
+    ReadOnlySession _ ops -> pure ops
+    ReadWriteSession ops -> ops <$ addMadeOrFail ops
+  wrapIO (soAddSourceTree ops name refs entry) >>= either throwStoreRefusal pure
 
 -- | The archive a URL serves, unpacked as upstream's tarball fetcher
 -- unpacks one and added to the store under the name, as

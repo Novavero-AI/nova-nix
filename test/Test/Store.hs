@@ -82,7 +82,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Import (addTextToStore, importNar, replacePath)
 import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..), Ownership (..), canonicalPermissions, executablePermissions, metadataChanges, readOnlyPermissions, storeModificationTime)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
-import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
+import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), badStorePathText, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), refusalReport, refusedWhile, untracedRefusal)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal)
@@ -256,7 +256,22 @@ testStorePaths = do
           QC.forAll ((,) <$> genDrvName <*> genSourceDigest) $ \(name, digest) ->
             makeFixedOutputPath name "sha256" NarIngestion digest
               QC.=== Hash.makeSourcePath name digest Set.empty
-              QC..&&. Hash.makeSourcePath name digest Set.empty QC.=== Hash.makeStorePath defaultStoreDir "source" digest name
+              QC..&&. Hash.makeSourcePath name digest Set.empty QC.=== Hash.makeStorePath defaultStoreDir "source" digest name,
+      -- Upstream's makeFixedOutputPath of a FixedOutputInfo
+      -- (store-dir-config.cc at 2.36.0), under every algorithm and
+      -- method: with no references it is the path makeFixedOutputPath
+      -- gives, and with some it is their source path under a NAR's
+      -- SHA-256 and refused under any other hash.
+      runTestM "a fixed output with no references is makeFixedOutputPath's path, and one with references their source path under a NAR SHA-256 and refused otherwise" $
+        property $
+          QC.forAll ((,,,,) <$> genDrvName <*> QC.resize 4 (QC.listOf1 (genFixturePath "")) <*> genSourceDigest <*> QC.elements ["md5", "sha1", "sha256", "sha512"] <*> QC.elements [FlatIngestion, NarIngestion]) $ \(name, refs, digest, algo, method) ->
+            let made = Hash.makeFixedOutputPathWithReferences name algo method digest
+                pathOrRefusal = either (Left . badStorePathText) Right
+                withReferences
+                  | algo == "sha256" && method == NarIngestion = pathOrRefusal (Hash.makeSourcePath name digest (Set.fromList refs))
+                  | otherwise = Left ("fixed output derivation '" <> name <> "' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details.")
+             in made Set.empty QC.=== pathOrRefusal (makeFixedOutputPath name algo method digest)
+                  QC..&&. made (Set.fromList refs) QC.=== withReferences
     ]
   where
     genSourceDigest = sha256Digest . BS.pack <$> QC.resize 16 (QC.listOf QC.arbitrary)
@@ -4499,6 +4514,23 @@ testStoreWritesUpstreamManaged = do
           -- Each expression's relative path names the source directory
           -- under the root.
           evalIn store = evalNixIOStore (stDir store) root
+          -- A store upstream's database manages, in a directory of its
+          -- own under the root, with what the action plants at the path of
+          -- 'heldEntry': that path, where it is on disk, the store's
+          -- answer to an add of the entry, and whether the add made this
+          -- store's database there.
+          addedOver :: FilePath -> (FilePath -> IO ()) -> IO (StorePath, FilePath, Either StoreRefusal StorePath, Bool)
+          addedOver dir plant = do
+            let storeDir = StoreDir (root </> dir </> "nix" </> "store")
+                dbDir = root </> dir </> "nix" </> "var" </> "nix" </> "db"
+            heldPath <- either (fail . show) pure (Hash.makeSourcePath "tree" (sha256Digest (NAR.serialise heldEntry)) Set.empty)
+            createDirectoryIfMissing True dbDir
+            BS.writeFile (dbDir </> "db.sqlite") ""
+            createDirectoryIfMissing True (unStoreDir storeDir)
+            plant (storePathToFilePath storeDir heldPath)
+            added <- withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops -> soAddSourceTree ops "tree" Set.empty heldEntry
+            madeDatabase <- Dir.doesPathExist (unStoreDir storeDir </> metaDirName)
+            pure (heldPath, storePathToFilePath storeDir heldPath, added, madeDatabase)
           landsIn store value = case value of
             Right (VStr bytes _) | Right text <- TE.decodeUtf8' bytes -> Dir.doesPathExist (storeTextToFilePath (stDir store) text)
             _ -> pure False
@@ -4599,6 +4631,48 @@ testStoreWritesUpstreamManaged = do
               pure $ case added of
                 Left (StoreRefusal [] reason) | "upstream Nix's database" `T.isInfixOf` reason, not madeDatabase -> Pass
                 other -> Fail ("expected the refusal and no database, got: " <> T.pack (show (other, madeDatabase))),
+            -- Rooting an out-link opens the store, so it is refused, as an
+            -- add is, before the store is opened and anything is linked.
+            runTestM "rooting an out-link refuses a store upstream's database manages before it opens the store" $ do
+              let linked = root </> "linked"
+                  linkedDir = StoreDir (linked </> "nix" </> "store")
+                  link = linked </> "result"
+              createDirectoryIfMissing True (linked </> "nix" </> "var" </> "nix" </> "db")
+              BS.writeFile (linked </> "nix" </> "var" </> "nix" </> "db" </> "db.sqlite") ""
+              rooted <- withLocalStore testLogger (defaultBuildConfig linkedDir) $ \ops -> soAddOutLinkRoot ops link substPath
+              madeDatabase <- Dir.doesPathExist (unStoreDir linkedDir </> metaDirName)
+              madeLink <- elem "result" <$> Dir.listDirectory linked
+              pure $ case rooted of
+                Left reason | all (`T.isInfixOf` reason) ["upstream Nix's database", "so a root nova-nix records would keep none of those paths"], not madeDatabase, not madeLink -> Pass
+                other -> Fail ("expected the refusal, no database and no link, got: " <> T.pack (show (other, madeDatabase, madeLink))),
+            -- Such a store holds a tree when the tree at its path
+            -- serialises to the NAR added, as a path upstream registered
+            -- does, so the add answers its path, as an add passes over a
+            -- valid path, and still opens nothing.
+            runTestM "adding a source tree a store upstream's database manages holds already answers its path, opening nothing" $ do
+              (heldPath, _, added, madeDatabase) <- addedOver "held" $ \dest -> do
+                createDirectoryIfMissing True dest
+                BS.writeFile (dest </> "a") "a\n"
+                BS.writeFile (dest </> "b") "b\n"
+              pure (assertEqual "answer and database" (Right heldPath, False) (added, madeDatabase)),
+            -- A tree there that does not, planted or left partial, is
+            -- refused rather than read as the copy, and left as it is.
+            runTestM "adding a source tree refuses a planted or partial tree at its path in a store upstream's database manages, touching nothing" $ do
+              (_, plantedDest, plantedAnswer, plantedDatabase) <- addedOver "planted" (`BS.writeFile` "garbage\n")
+              (_, partialDest, partialAnswer, partialDatabase) <- addedOver "partial" $ \dest -> do
+                createDirectoryIfMissing True dest
+                BS.writeFile (dest </> "a") "a\n"
+              plantedAfter <- BS.readFile plantedDest
+              partialAfter <- Dir.listDirectory partialDest
+              pure $ case (plantedAnswer, partialAnswer) of
+                (Left (StoreRefusal [] plantedReason), Left (StoreRefusal [] partialReason))
+                  | all ("upstream Nix's database" `T.isInfixOf`) [plantedReason, partialReason],
+                    not plantedDatabase,
+                    not partialDatabase,
+                    plantedAfter == "garbage\n",
+                    partialAfter == ["a"] ->
+                      Pass
+                other -> Fail ("expected both refused, left as they were, opening nothing, got: " <> T.pack (show (other, plantedDatabase, partialDatabase, plantedAfter, partialAfter))),
             runTestM "a sibling store under the same directory takes an evaluation's store writes" $
               withPlantedStore "nova-store" $ \store _ -> do
                 written <- mapM (evalIn store) evalWrites
@@ -4610,6 +4684,8 @@ testStoreWritesUpstreamManaged = do
   where
     upstreamBytes = "upstream's" :: BS.ByteString
     cacheBytes = "the cache's" :: BS.ByteString
+    -- The tree a store upstream's database manages is asked to add.
+    heldEntry = NAR.NarDirectory [("a", NAR.NarRegular False "a\n"), ("b", NAR.NarRegular False "b\n")]
     -- The two kinds of eval-time write: text the expression holds, and a
     -- tree copied from disk.
     evalWrites = ["builtins.toFile \"greeting\" \"hello\"", "builtins.path { path = ./source; name = \"source\"; }"]

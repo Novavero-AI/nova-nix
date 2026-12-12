@@ -3221,6 +3221,34 @@ if upstreamAtLeast 2.36.0; then
 fi
 echo
 
+echo "== what a copy of a store path refers to =="
+# builtins.path and filterSource of a store path a string with context names
+# record the references the store holds for it, the copy's path is the one
+# they make, and the copy is added in any mode, so a read-only evaluation
+# reads it (addPath in primops.cc, from 2.33.0; 2.24.9 drops them).  Each
+# evaluator makes the source in a read-write evaluation first: upstream in
+# its store, and nova-nix in a store of its own, since it refuses to write
+# into one upstream's database manages.  nova-nix reads no references from
+# that database either, so in upstream's store it names a copy of a store
+# path whose references only that database records without them, at
+# 2.24.9's path.  It knows the references of a text it wrote from its
+# session, so the flat row, which is refused before anything is written,
+# can read the source from upstream's store.
+if upstreamAtLeast 2.33.0; then
+  # The ${ is Nix's interpolation, not the shell's.
+  # shellcheck disable=SC2016
+  referring='let dep = builtins.toFile "parity-copy-dep" "x"; in builtins.toFile "parity-copy-src" "refers to ${dep}"'
+  referringPath=$(nix-instantiate --read-write-mode --eval -E "$referring" | tr -d '"')
+  (cd "$fixture" && "$novaBin" eval --store "$fixture/nova-store" --read-write-mode --expr "$referring" >/dev/null)
+  referringPin=$(nix-store --query --hash "$referringPath")
+  withNovaStore check "builtins.path of a store path with references" "builtins.path { path = ($referring); }"
+  withNovaStore check "filterSource of one" "builtins.filterSource (p: t: true) ($referring)"
+  withNovaStore check "a pinned builtins.path of one" "builtins.path { path = ($referring); name = \"parity-copy-pinned\"; sha256 = \"$referringPin\"; }"
+  withNovaStore check "a read-only evaluation reads such a copy" "builtins.readFile (builtins.path { path = ($referring); name = \"parity-copy-read\"; })"
+  refusedAtPosition "a flat copy of one" "builtins.path { path = ($referring); recursive = false; }"
+fi
+echo
+
 echo "== a pinned fetch the store holds already =="
 # A pinned fetch whose path is valid returns it without downloading or
 # writing anything (the pinned early exit of fetch in fetchTree.cc).  2.34.9

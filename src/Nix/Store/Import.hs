@@ -82,14 +82,14 @@ import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), derivationType, drvExtension, drvFileDerivation, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
 import Nix.ExperimentalFeature (noFeatures)
-import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, fixedOutputReferences, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPathWithReferences, makeTextPath, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
 import Nix.Refusal (refusalText)
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fingerprintNarInfo, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fingerprintNarInfo, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal, refusedWhile, untracedRefusal)
 import Nix.Substituter (checkContentAddress)
 import qualified NovaCache.Hash as Hash
@@ -331,15 +331,14 @@ beginDumpAdd store name method algo refs = runExceptT . untraced $ do
 -- | Whether a content address can make a path with these references, or
 -- why not.  Only a NAR's SHA-256 address may come with references, as
 -- upstream makes a path from an address, and the others are refused in
--- its words.  A text's path is made from its SHA-256 alone, and upstream
--- has no words for another algorithm: its store stops on an assertion.
+-- its words ('fixedOutputReferences').  A text's path is made from its
+-- SHA-256 alone, and upstream has no words for another algorithm: its
+-- store stops on an assertion.
 addressAdmits :: Text -> ContentAddressMethod -> Text -> Set StorePath -> Either Text ()
 addressAdmits name method algo refs = case method of
   TextMethod
     | algo /= sha256Algo -> Left ("cannot add '" <> name <> "' as a text hashed with " <> algo <> ": a text's content address is its " <> sha256Algo <> " hash")
-  FixedMethod ingestion
-    | not (Set.null refs) && not (ingestion == NarIngestion && algo == sha256Algo) ->
-        Left (fixedReferencesRefusal name)
+  FixedMethod ingestion -> fixedOutputReferences name algo ingestion refs
   _ -> Right ()
 
 -- | Write the next chunk of a dump, an empty chunk writing nothing: the
@@ -396,19 +395,20 @@ endDumpAdd add = (runExceptT (untraced ending) >>= either (\refusal -> Left refu
         ArchiveRead sink digest -> Just . ReadArchive digest <$> ExceptT (closeNarUnpack sink)
         ReadingFile handle -> Nothing <$ liftIO (hClose handle)
       let digest = hashFinalizeBytes (daHash add)
-      sp <- liftEither (first badStorePathText (dumpPath add digest))
+      sp <- liftEither (dumpPath add digest)
       address <- maybe (throwError (refusalText noFeatures (hashAlgoRefusal (daAlgo add)))) pure (contentAddressFromParts (daMethod add) (daAlgo add) digest)
       pure (EndedDump add sp address archive)
 
--- | The path a dump's address makes, given the dump's hash.
-dumpPath :: DumpAdd -> BS.ByteString -> Either BadStorePath StorePath
+-- | The path a dump's address makes, given the dump's hash, as
+-- upstream's @makeFixedOutputPathFromCA@ makes it (store-dir-config.cc),
+-- or upstream's refusal of the name.
+dumpPath :: DumpAdd -> BS.ByteString -> Either Text StorePath
 dumpPath add digest = case daMethod add of
-  TextMethod -> makeTextPath name digest (Set.toAscList (daReferences add))
-  FixedMethod NarIngestion
-    | daAlgo add == sha256Algo -> makeSourcePath name digest (daReferences add)
-  FixedMethod ingestion -> makeFixedOutputPath name (daAlgo add) ingestion digest
+  TextMethod -> first badStorePathText (makeTextPath name digest (Set.toAscList refs))
+  FixedMethod ingestion -> makeFixedOutputPathWithReferences name (daAlgo add) ingestion digest refs
   where
     name = daName add
+    refs = daReferences add
 
 -- | Make an ended dump's path valid, under the path's lock, unless it is
 -- valid by then: the contents are moved to the path, the links a NAR

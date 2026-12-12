@@ -73,6 +73,8 @@ module Nix.Hash
     FileIngestionMethod (..),
     fileIngestionPrefix,
     makeFixedOutputPath,
+    makeFixedOutputPathWithReferences,
+    fixedOutputReferences,
     makeSourcePath,
     makeOutputPath,
     outputPathName,
@@ -89,6 +91,7 @@ module Nix.Hash
 where
 
 import qualified Crypto.Hash as CH
+import Data.Bifunctor (first)
 import Data.Bits (shiftL, shiftR, xor, (.|.))
 import qualified Data.ByteArray as BA
 import qualified Data.ByteString as BS
@@ -101,7 +104,7 @@ import Data.Text.Encoding (encodeUtf8)
 import Data.Word (Word8)
 import Nix.ExperimentalFeature (blake3HashesFeature)
 import Nix.Refusal (Refusal (..))
-import Nix.Store.Path (BadStorePath (BadStorePath), StoreDir (..), StorePath, checkStorePathName, defaultStoreDir, nix32DigitValue, storePathToText)
+import Nix.Store.Path (BadStorePath (BadStorePath), StoreDir (..), StorePath, badStorePathText, checkStorePathName, defaultStoreDir, nix32DigitValue, storePathToText)
 import Nix.Store.Path.Internal (StorePath (StorePath))
 import qualified NovaCache.Base32 as Nix32
 import NovaCache.Hash (formatNixHash, hashBytes, parseNixHash)
@@ -592,20 +595,56 @@ fileIngestionPrefix NarIngestion = "r:"
 -- 'Left' on an invalid name, as 'makeStorePath'.
 makeFixedOutputPath :: Text -> Text -> FileIngestionMethod -> BS.ByteString -> Either BadStorePath StorePath
 makeFixedOutputPath name algo method foHashDigest
-  | NarIngestion <- method,
-    algo == "sha256" =
-      makeSourcePath name foHashDigest Set.empty
+  | sourceAddressed algo method = makeSourcePath name foHashDigest Set.empty
   | otherwise =
       let inner = "fixed:out:" <> fileIngestionPrefix method <> algo <> ":" <> bytesToHexText foHashDigest <> ":"
           innerDigest = sha256Digest (encodeUtf8 inner)
        in makeStorePath defaultStoreDir "output:out" innerDigest name
 
+-- | The path of a fixed output that refers to the store paths given, as
+-- upstream makes one from its hash and references (@makeFixedOutputPath@
+-- of a @FixedOutputInfo@ in store-dir-config.cc, which
+-- @makeFixedOutputPathFromCA@ calls for a fixed content address): under
+-- a NAR's SHA-256 the @source@ path the digest and the references make
+-- ('makeSourcePath'), and under any other hash the path
+-- 'makeFixedOutputPath' gives, which may have no references
+-- ('fixedOutputReferences').  'Left' with upstream's words for a
+-- reference refused, which is refused before the name is looked at, or
+-- for a name refused ('badStorePathText').
+makeFixedOutputPathWithReferences :: Text -> Text -> FileIngestionMethod -> BS.ByteString -> Set.Set StorePath -> Either Text StorePath
+makeFixedOutputPathWithReferences name algo method digest refs
+  | sourceAddressed algo method = first badStorePathText (makeSourcePath name digest refs)
+  | otherwise = do
+      fixedOutputReferences name algo method refs
+      first badStorePathText (makeFixedOutputPath name algo method digest)
+
+-- | Upstream's rule for the store paths a fixed output of the name given
+-- may refer to (@makeFixedOutputPath@ in store-dir-config.cc): any when
+-- its hash is a NAR's SHA-256, whose path is the @source@ path that names
+-- them ('makeSourcePath'), and none under any other hash, where a
+-- reference is refused in upstream's words.
+fixedOutputReferences :: Text -> Text -> FileIngestionMethod -> Set.Set StorePath -> Either Text ()
+fixedOutputReferences name algo method refs
+  | Set.null refs || sourceAddressed algo method = Right ()
+  | otherwise =
+      Left
+        ( "fixed output derivation '"
+            <> name
+            <> "' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+        )
+
+-- | Whether a fixed output hashed under the algorithm and method given
+-- has a @source@ path, which may name references: a NAR's SHA-256.
+sourceAddressed :: Text -> FileIngestionMethod -> Bool
+sourceAddressed algo method = method == NarIngestion && algo == "sha256"
+
 -- | The path of a tree added by the SHA-256 of its NAR, @narDigest@, with
--- the store paths it references: the path 'makeFixedOutputPath' gives under
--- 'NarIngestion' and SHA-256.  Its type is @source@ followed by each
--- reference after a colon, in path order.  A reference to the path itself
--- would add @:self@ to the type, which no caller here asks for.  'Left' on
--- an invalid name, as 'makeStorePath'.
+-- the store paths it references: the path
+-- 'makeFixedOutputPathWithReferences' gives under 'NarIngestion' and
+-- SHA-256.  Its type is @source@ followed by each reference after a
+-- colon, in path order.  A reference to the path itself would add @:self@
+-- to the type, which no caller here asks for.  'Left' on an invalid name,
+-- as 'makeStorePath'.
 makeSourcePath :: Text -> BS.ByteString -> Set.Set StorePath -> Either BadStorePath StorePath
 makeSourcePath name narDigest refs =
   makeStorePath defaultStoreDir typ narDigest name

@@ -52,6 +52,7 @@ module Test.Eval
     testPathArguments,
     testPathArgumentsIO,
     testPathMethodIO,
+    testPathReferencesIO,
     testDerivationTraceIO,
     testErrorContext,
     testErrorContextIO,
@@ -204,7 +205,7 @@ import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, httpResponseWith, withHttpServer, withRefusingPort, withRequestServer)
 import qualified Network.Socket as Socket
-import Nix.Builder (BuildResult (..), BuildStop (..), BuilderEnding (..))
+import Nix.Builder (BuildResult (..), BuildStop (..), BuilderEnding (..), defaultBuildConfig)
 import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, splitNixPath)
 import qualified Nix.Cli.Args as Cli
 import Nix.Config (NixConfig (..))
@@ -271,7 +272,7 @@ import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, probeCaseSen
 import Nix.Store.DB (dbFileName, metaDirName, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions, storeModificationTime)
-import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, localQueries)
+import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath, badStorePathText, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, isInStoreText, parseStorePath, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
@@ -5905,6 +5906,117 @@ testPathMethodIO = do
   Dir.removePathForcibly dir
   pure results
 
+-- | The copy @builtins.path@ or @builtins.filterSource@ makes of a store
+-- path a string with context names records the references the store
+-- holds for that store path, and is at the path they make, as upstream's
+-- addPath gives it from 2.33.0 (primops.cc): the references are the
+-- session's for a text it wrote and the store's otherwise, a copy of a
+-- path below the store path and a filtered copy take the whole store
+-- path's, a self-reference names the source, and a read-only session adds
+-- the copy, so it can read it, and keeps one its pin refuses.  A flat copy
+-- cannot have references, and a path value, which has no context, is
+-- copied with none.  Each case runs against a store of its own holding
+-- the fixture, or against an empty one, and the paths are
+-- nix-instantiate 2.36.0's.
+testPathReferencesIO :: IO [Bool]
+testPathReferencesIO = do
+  putStrLn "eval/path-references-io"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-path-references"
+      storeDir = StoreDir (root </> "store")
+      dep = StorePath "wkb38adhw4i46sxpcl84c1g6wxsylyag" "dep"
+      src = StorePath "52zk4wl8fwdz6pr6x5hbyyzgm4j7klh2" "src"
+      tree = StorePath (T.replicate 32 "1") "tree"
+      logical = storePathToText defaultStoreDir
+      srcContents = "dep: " <> TE.encodeUtf8 (logical dep)
+      srcPin = Hash.bytesToHexText (sha256Digest (NAR.serialise (NAR.NarRegular False srcContents)))
+      written = "let dep = builtins.toFile \"dep\" \"x\"; src = builtins.toFile \"src\" \"dep: ${dep}\"; in "
+      treeValue = "builtins.storePath \"" <> logical tree <> "\""
+      oracle base = defaultStoreDirText <> "/" <> base
+      -- The store a case starts from: the two texts and a tree that
+      -- refers to one of them and to itself.
+      placeFixture = do
+        forceRemoveIfExists root
+        bracket (openStore testLogger storeDir) closeStore $ \store -> do
+          let at = storePathToFilePath (stDir store)
+              registered sp refs = registrationFor store sp Nothing refs >>= registerPath (stDB store)
+          BS.writeFile (at dep) "x"
+          BS.writeFile (at src) srcContents
+          createDirectoryIfMissing True (at tree </> "sub")
+          BS.writeFile (at tree </> "a") ("refers to " <> TE.encodeUtf8 (logical dep) <> "\n")
+          BS.writeFile (at tree </> "b") "plain\n"
+          BS.writeFile (at tree </> "sub" </> "c") ("self " <> TE.encodeUtf8 (logical tree) <> "\n")
+          registered dep []
+          registered src [dep]
+          registered tree [dep, tree]
+      readWrite source = placeFixture >> evalNixIOStore storeDir root source
+      readWriteEmpty source = do
+        forceRemoveIfExists root
+        createDirectoryIfMissing True root
+        evalNixIOStore storeDir root source
+      readOnly source = do
+        placeFixture
+        withLocalStore testLogger (defaultBuildConfig storeDir) $ \ops -> do
+          st <- newEvalStateWith testLogger unrestrictedPolicy [] (ReadOnlySession (localQueries storeDir) ops) storeDir root
+          evalNixIOIn st root source
+      recordedFor base = maybe (pure (Left ("no store path: " <> base))) (sqReferences (localQueries storeDir)) (parseStorePath defaultStoreDir (oracle base))
+      -- The copy is at the oracle's path, and the store holds it with
+      -- these references.
+      copiesIn session label source base refs = runTestM label $ do
+        answer <- session source
+        recorded <- recordedFor base
+        pure $ case answer of
+          Right (VStr bytes _) ->
+            assertEqual "path" (oracle base) (bytesText bytes)
+              `andThen` assertEqual "references" (Right (Set.fromList refs)) recorded
+          other -> Fail ("expected the copy, got: " <> T.pack (show other))
+      copies = copiesIn readWrite
+      fails label source expected = runTestM label $ do
+        answer <- readWrite source
+        pure $ case answer of
+          Left err -> assertEqual label expected err
+          Right val -> Fail ("expected a failure, got: " <> T.pack (show val))
+      flatRefusal name = "fixed output derivation '" <> name <> "' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
+  results <-
+    sequence
+      [ copies "builtins.path of a store path a string names records its references on the copy, at the path they make" (written <> "builtins.path { path = src; }") "hks450x41f17v2nw8npz64yzp1hx9kqp-52zk4wl8fwdz6pr6x5hbyyzgm4j7klh2-src" [dep],
+        copies "builtins.filterSource of one does the same, under its base name" (written <> "builtins.filterSource (p: t: true) src") "hks450x41f17v2nw8npz64yzp1hx9kqp-52zk4wl8fwdz6pr6x5hbyyzgm4j7klh2-src" [dep],
+        copies "a pinned copy is at the path the pin and the references make" (written <> "builtins.path { path = src; name = \"pinned\"; sha256 = \"" <> srcPin <> "\"; }") "rqj32br4p6kmgxml60m0d6p3dn471n08-pinned" [dep],
+        copies "a copy of a path below a store path takes that store path's references, its self-reference among them" ("builtins.path { path = \"${" <> treeValue <> "}/sub\"; name = \"s\"; }") "wwcmnkrhi6m387ssg9ri80arcb4a7b39-s" [dep, tree],
+        copies "a filtered copy keeps the references though the filter drops what named them" ("builtins.path { path = " <> treeValue <> "; name = \"f\"; filter = p: t: baseNameOf p == \"b\"; }") "xab6ql42alya0x25zvqk3yva5k7384p6-f" [dep, tree],
+        runTestM "a read-only session adds such a copy, and reads it" $ do
+          answer <- readOnly ("builtins.readFile \"${builtins.path { path = " <> treeValue <> "; name = \"ro\"; }}/b\"")
+          recorded <- recordedFor "8jf5wac6j4cab6jma755bp72hb9ilbv5-ro"
+          pure (assertEqual "read" (Right (mkStr "plain\n")) answer `andThen` assertEqual "references" (Right (Set.fromList [dep, tree])) recorded),
+        -- The context names another path, valid by then, so the
+        -- realisation adds nothing, and the source and what it refers to
+        -- are added first because the copy refers to them.
+        copiesIn
+          readWriteEmpty
+          "a read-write session adds the source evaluation made, and what it refers to, before the copy that refers to them"
+          "let other = builtins.toFile \"other\" \"o\"; dep = builtins.toFile \"dep\" \"x\"; src = builtins.toFile \"src\" \"dep: ${dep}\"; in builtins.seq (builtins.readFile other) (builtins.path { path = builtins.appendContext (builtins.unsafeDiscardStringContext src) { ${builtins.unsafeDiscardStringContext other} = { path = true; }; }; name = \"made\"; })"
+          "fwn9cfc4vqlys38ac5i9fyk2y2346gci-made"
+          [dep],
+        runTestM "a copy its pin refuses is refused once it is added, and stays in the store with its references" $ do
+          answer <- readWrite (written <> "builtins.path { path = src; name = \"wrongpin\"; sha256 = \"" <> T.replicate 64 "0" <> "\"; }")
+          recorded <- recordedFor "11ykgnnlpgllhdj0gwhskhd4r4zjdl8d-wrongpin"
+          pure
+            ( assertEqual "refusal" (Left ("store path mismatch in (possibly filtered) path added from '" <> logical src <> "'")) answer
+                `andThen` assertEqual "references" (Right (Set.singleton dep)) recorded
+            ),
+        -- The control: a path value has no context, so the same tree is
+        -- copied with no references.
+        runTestM "a path value of a store path, the control, is copied with no references" $ do
+          answer <- readWrite ("builtins.path { path = " <> logical src <> "; name = \"copy\"; }")
+          pure (assertEqual "path" (Right (storePathStringValue (StorePath "r6jwzhzxj45nqij3vh0k2zplcfrif77x" "copy"))) answer),
+        fails "a flat copy of one is refused once its file is read" (written <> "builtins.path { path = src; recursive = false; }") (flatRefusal (spHash src <> "-src")),
+        fails "an unpinned flat copy reads its file before it is refused, so a missing one fails as missing" (written <> "builtins.path { path = \"${src}/absent\"; recursive = false; }") ("path '" <> logical src <> "/absent' does not exist"),
+        fails "a pinned flat copy of one is refused before anything is read" (written <> "builtins.path { path = \"${src}/absent\"; name = \"flat-pinned\"; recursive = false; sha256 = \"" <> srcPin <> "\"; }") (flatRefusal "flat-pinned"),
+        fails "a component below the store directory that names no store path is refused" (written <> "builtins.path { path = \"${src}/../zzz\"; name = \"x\"; }") "'zzz' is too short to be a valid store path basename"
+      ]
+  forceRemoveIfExists root
+  pure results
+
 -- | The lines of context a failure gathers on its way out of
 -- derivationStrict, and how the CLI reports them.  Only the IO
 -- evaluator keeps them.
@@ -6699,7 +6811,7 @@ testPathFilterBody = do
         runTestM "a filtered source the NAR parser refuses fails with the parser's refusal" $ do
           storeDir <- evalNixIOStoreDir
           st <- testEvalState storeDir srcDir
-          outcome <- runEvalIO st (EvalTypes.addSourceNar "filtered" (NAR.serialise (NAR.NarDirectory [("a/b", NAR.NarRegular False "x")])))
+          outcome <- runEvalIO st (EvalTypes.addSourceNar "filtered" Set.empty Nothing (NAR.serialise (NAR.NarDirectory [("a/b", NAR.NarRegular False "x")])))
           pure (assertEqual "refusal" (Left "unsafe NAR directory entry name: \"a/b\"") outcome)
       ]
 
@@ -14096,7 +14208,7 @@ instance MonadEval StubStoreEval where
   runProcess _ _ _ = throwEvalError "runProcess: not available in the stub evaluator"
   createScratchDir _ = throwEvalError "createScratchDir: not available in the stub evaluator"
   removeScratchDir _ = pure ()
-  copyPathToStore _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
+  copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in the stub evaluator"
   lookupFetchCache key = stubAnswer (Map.lookup key . seFetchCache)
@@ -14105,7 +14217,7 @@ instance MonadEval StubStoreEval where
   isExecutableFile _ = throwEvalError "builtins.path: not available in the stub evaluator"
   readSymlinkTarget _ = throwEvalError "builtins.path: not available in the stub evaluator"
   resolveSymlinks path = stubAnswer (Map.findWithDefault path path . seLinks)
-  addSourceNar _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
+  addSourceNar _ _ _ _ = throwEvalError "builtins.path: not available in the stub evaluator"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in the stub evaluator"

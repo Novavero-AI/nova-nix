@@ -59,6 +59,7 @@ module Nix.Store
     -- * Store operations
     addToStore,
     addSourceTree,
+    sourceTreePath,
     copyPathInto,
     placeInStore,
     moveOutput,
@@ -113,7 +114,6 @@ module Nix.Store
     AddressedPath (..),
     addressMakesPath,
     addressRegistrable,
-    fixedReferencesRefusal,
     notContentAddressed,
 
     -- * Link ordering (exposed for testing)
@@ -157,7 +157,7 @@ import qualified Data.Text.Encoding as TE
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), caAlgo, caDigest, caMethod, contentAddressFromParts)
 import Nix.Derivation (Derivation (..), readStoredDerivation, toATerm)
 import Nix.ExperimentalFeature (noFeatures)
-import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), fixedOutputReferences, makeFixedOutputPath, makeFixedOutputPathWithReferences, makeStorePath, makeTextPath, sha256Digest)
 import Nix.HostPath (asciiPath)
 import Nix.Key (SecretKey, addSignatures)
 import Nix.Logger (Level (..), Logger, logTextAt)
@@ -1397,15 +1397,15 @@ data AddressedPath
 -- a path, as upstream makes a path from a content address: a text by its
 -- SHA-256 with its references; a NAR by its SHA-256 as a @source@ path
 -- with its references, and @self@ when it references itself; any other
--- fixed address only with no references at all.
+-- fixed address only with no references at all ('fixedOutputReferences').
 addressMakesPath :: StorePath -> [StorePath] -> ContentAddress -> AddressedPath
 addressMakesPath sp refs address = case caMethod address of
   TextMethod -> madeIf (caAlgo address == sha256Algo && makeTextPath name digest refs == Right sp)
   FixedMethod NarIngestion
     | caAlgo address == sha256Algo -> madeIf (makeStorePath defaultStoreDir sourceType digest name == Right sp)
-  FixedMethod method
-    | not (null refs) -> MakesNoPath (fixedReferencesRefusal name)
-    | otherwise -> madeIf (makeFixedOutputPath name (caAlgo address) method digest == Right sp)
+  FixedMethod method -> case fixedOutputReferences name (caAlgo address) method (Set.fromList refs) of
+    Left refusal -> MakesNoPath refusal
+    Right () -> madeIf (makeFixedOutputPath name (caAlgo address) method digest == Right sp)
   where
     madeIf made
       | made = MakesItsPath
@@ -1415,14 +1415,6 @@ addressMakesPath sp refs address = case caMethod address of
     self = sp `elem` refs
     others = Set.toAscList (Set.delete sp (Set.fromList refs))
     sourceType = "source" <> T.concat [":" <> storePathToText defaultStoreDir r | r <- others] <> (if self then ":self" else "")
-
--- | Upstream's refusal to make a path, of the name given, from a fixed
--- content address other than a NAR's SHA-256 that comes with references.
-fixedReferencesRefusal :: Text -> Text
-fixedReferencesRefusal name =
-  "fixed output derivation '"
-    <> name
-    <> "' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
 
 -- | Upstream's warning of a stated content address that does not make its
 -- path.  Upstream prints it, @warning:@ and all, at its error level, each
@@ -1624,7 +1616,7 @@ evalStoreWriteRegistrations store storeWrites = catMaybes <$> mapM prepare (Map.
                       (\reg -> Just reg {prContentAddress = Just reproduced}) <$> registrationFor store sp Nothing refs
 
 -- | Add a tree, given as its NAR, as the path the SHA-256 of the NAR, a
--- name and the store paths it references make ('makeSourcePath'), and
+-- name and the store paths it references make ('sourceTreePath'), and
 -- answer the path: upstream's @addToStore@ of a dump under @NixArchive@
 -- and SHA-256 with those references, which @nix profile@ adds each
 -- generation by (@ProfileManifest::build@ in profile.cc).  A valid path is
@@ -1638,8 +1630,8 @@ evalStoreWriteRegistrations store storeWrites = catMaybes <$> mapM prepare (Map.
 -- ("Nix.Store.Upstream").
 addSourceTree :: Store -> Text -> Set StorePath -> NAR.NarEntry -> IO (Either Text StorePath)
 addSourceTree store name refs entry =
-  case makeSourcePath name (sha256Digest nar) refs of
-    Left bad -> pure (Left (badStorePathText bad))
+  case sourceTreePath name refs nar of
+    Left refusal -> pure (Left refusal)
     Right sp -> do
       refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (stDir store)
       case refusal of
@@ -1661,6 +1653,14 @@ addSourceTree store name refs entry =
       canonicalizeMetadata dest
       reg <- registrationFor store sp Nothing (Set.toAscList refs)
       pure (if prNarHash reg == Hash.formatNixHash (Hash.hashBytes nar) then Just reg {prContentAddress = contentAddressFromParts (FixedMethod NarIngestion) sha256Algo (sha256Digest nar)} else Nothing)
+
+-- | The path an add of a tree makes, given the name, the store paths the
+-- tree references and its NAR, as upstream's @addToStore@ makes it from
+-- the NAR's SHA-256 ('makeFixedOutputPathWithReferences'): the @source@
+-- path of the name, the digest and the references, or upstream's refusal
+-- of the name.
+sourceTreePath :: Text -> Set StorePath -> BS.ByteString -> Either Text StorePath
+sourceTreePath name refs nar = makeFixedOutputPathWithReferences name sha256Algo NarIngestion (sha256Digest nar) refs
 
 -- | The content address under which on-disk content re-derives exactly
 -- the store path it is about to be registered under, by the scheme that
