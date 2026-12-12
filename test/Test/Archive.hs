@@ -707,6 +707,14 @@ testFetchTarballIO = do
           (_, unpacked) <- unpackArchive scratch source
           contents <- traverse (readBlobs scratch) unpacked
           pure (assertEqual "tree" (Right (dir [("PK\x03\x04name", TreeFile False "x")])) (either (Left . fetchMessage) Right contents)),
+        runTestM "a compressed tar whose first name begins as a zip's entry does is read as tar, as the bids are made once the compression is removed" $ do
+          let scratch = root </> "compressed-bid-scratch"
+          forceRemoveIfExists scratch
+          createDirectoryIfMissing True scratch
+          source <- chunkSource (BL.toChunks (GZip.compress (archiveOf [file "PK\x03\x04name" "x"])))
+          (_, unpacked) <- unpackArchive scratch source
+          contents <- traverse (readBlobs scratch) unpacked
+          pure (assertEqual "tree" (Right (dir [("PK\x03\x04name", TreeFile False "x")])) (either (Left . fetchMessage) Right contents)),
         runTestM "a zstd tarball unpacks to the same tree as a plain one" $
           andThen <$> fetchedAs folded "folded.tar" <*> fetchedAs folded "folded.tar.zst",
         runTestM "a pair of names the store's volume folds keeps both names" $ do

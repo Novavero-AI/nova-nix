@@ -2119,6 +2119,141 @@ if upstreamAtLeast 2.35.0; then
 fi
 echo
 
+echo "== zips unpacked as upstream unpacks them =="
+# libarchive removes each compression an archive's bytes announce, up to
+# 24 of them, before it tells a zip from a tar, and reads a zip inside one
+# forward, as an archive it cannot seek in, so the mode only the central
+# directory holds is lost where a zip a .zip URL names keeps it.  It reads
+# entries that bzip2, xz and zstd compress, refusing one zstd compresses
+# whose last decode call fills its output buffer, and refuses an extended
+# timestamp field with no flags and an AES field under six bytes.  It
+# passes over a directory whose sizes follow its data without checking
+# them, a failure of that skip it does not report standing when the
+# archive then ends, and refuses the entry after an encrypted directory.
+# zip writes none of these, so the archives that hold them are written
+# byte by byte, a zstd entry's data by the zstd tool.  Each row compares
+# the value alone, as the tarball rows below do.
+zips="$fixture/zips"
+mkdir -p "$zips/tree/pkg"
+printf 'alpha\n' >"$zips/tree/pkg/a"
+printf '#!/bin/sh\n' >"$zips/tree/pkg/run"
+chmod +x "$zips/tree/pkg/run"
+(cd "$zips/tree" && zip -q -X -r "$zips/plain.zip" pkg)
+gzip -c "$zips/plain.zip" >"$zips/plain.zip.gz"
+bzip2 -c "$zips/plain.zip" >"$zips/plain.zip.bz2"
+xz -c "$zips/plain.zip" >"$zips/plain.zip.xz"
+zstd -q -c "$zips/plain.zip" >"$zips/plain.zip.zst"
+xz -c "$zips/plain.zip.gz" >"$zips/plain.zip.gz.xz"
+cp "$zips/plain.zip" "$zips/layered.gz"
+for _ in $(seq 1 25); do
+  gzip -c "$zips/layered.gz" >"$zips/layered.next" && mv "$zips/layered.next" "$zips/layered.gz"
+done
+printf 'gamma gamma gamma\n' >"$zips/gamma"
+zstd -q -c "$zips/gamma" >"$zips/gamma.zst"
+head -c 131072 /dev/zero | tr '\0' 'z' >"$zips/whole"
+zstd -q -c "$zips/whole" >"$zips/whole.zst"
+head -c 262144 /dev/zero | tr '\0' 'z' >"$zips/twice"
+zstd -q -c "$zips/twice" >"$zips/twice.zst"
+python3 -I - "$zips" <<'EOF'
+import bz2, gzip, lzma, os, struct, sys, zlib
+zips = sys.argv[1]
+def crc(data):
+    return zlib.crc32(data) & 0xffffffff
+def entry(name, body, method=0, data=None, extra=b"", trailing=False, checksum=None, mode=0o100644):
+    data = body if data is None else data
+    checksum = crc(body) if checksum is None else checksum
+    sizes = (0, 0, 0) if trailing else (checksum, len(data), len(body))
+    local = b"PK\x03\x04" + struct.pack("<HHHHHIIIHH", 20, 8 if trailing else 0, method, 0, 0x21, *sizes, len(name), len(extra)) + name + extra + data
+    if trailing:
+        local += b"PK\x07\x08" + struct.pack("<III", checksum, len(data), len(body))
+    central = struct.pack("<HHHHHHIIIHHHHHI", 0x0314, 20, 8 if trailing else 0, method, 0, 0x21, checksum, len(data), len(body), len(name), 0, 0, 0, 0, mode << 16)
+    return local, central, name
+def archive(entries):
+    out, directory = b"", b""
+    for local, central, name in entries:
+        directory += b"PK\x01\x02" + central + struct.pack("<I", len(out)) + name
+        out += local
+    return out + directory + b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, len(entries), len(entries), len(directory), len(out), 0)
+def write(name, data):
+    with open(os.path.join(zips, name), "wb") as f:
+        f.write(data)
+alpha, beta = b"alpha alpha alpha\n", b"beta beta beta\n"
+with open(os.path.join(zips, "gamma"), "rb") as f:
+    gamma = f.read()
+with open(os.path.join(zips, "gamma.zst"), "rb") as f:
+    gammaZstd = f.read()
+xzOf = lambda data: lzma.compress(data, format=lzma.FORMAT_XZ)
+methods = archive([entry(b"pkg/a", alpha, 12, bz2.compress(alpha)), entry(b"pkg/b", beta, 95, xzOf(beta)), entry(b"pkg/c", gamma, 93, gammaZstd)])
+write("methods.zip", methods)
+write("methods.zip.gz", gzip.compress(methods))
+write("trailing.zip.gz", gzip.compress(archive([entry(b"pkg/a", alpha, 12, bz2.compress(alpha), trailing=True), entry(b"pkg/b", beta, 95, xzOf(beta), trailing=True)])))
+write("trailing-zstd.zip.gz", gzip.compress(archive([entry(b"pkg/c", gamma, 93, gammaZstd, trailing=True)])))
+write("times.zip", archive([entry(b"pkg/a", alpha, extra=b"\x55\x54\x00\x00")]))
+write("aes.zip", archive([entry(b"pkg/a", alpha, extra=b"\x01\x99\x05\x00\x02\x00AE\x03")]))
+write("skipped.zip.gz", gzip.compress(archive([entry(b"pkg/d/", b"junk", trailing=True, checksum=0x1234, mode=0o040755), entry(b"pkg/a", alpha)])))
+# A directory whose Zip64 field has libarchive pass a descriptor of 24
+# bytes, in an archive that ends after the 16 written; and an encrypted
+# directory followed by no signature.  Neither has a central directory.
+first, _, _ = entry(b"pkg/a", alpha)
+cut, _, _ = entry(b"pkg/d/", b"junk", extra=b"\x01\x00\x00\x00", trailing=True, mode=0o040755)
+write("wide-cut.zip.gz", gzip.compress(first + cut))
+encrypted = b"PK\x03\x04" + struct.pack("<HHHHHIIIHH", 20, 9, 0, 0, 0x21, 0, 0, 0, 6, 0) + b"pkg/d/" + b"0123456789abjunkjunk"
+write("encrypted.zip.gz", gzip.compress(first + encrypted))
+# An entry zstd compresses whose output is exactly libarchive's 128 KiB
+# output buffer, which its last decode call fills.
+with open(os.path.join(zips, "whole"), "rb") as f:
+    whole = f.read()
+with open(os.path.join(zips, "whole.zst"), "rb") as f:
+    wholeZstd = f.read()
+filled = archive([entry(b"pkg/w", whole, 93, wholeZstd)])
+write("filled.zip", filled)
+write("filled.zip.gz", gzip.compress(filled))
+# And one whose output is two of those buffers.
+with open(os.path.join(zips, "twice"), "rb") as f:
+    twice = f.read()
+with open(os.path.join(zips, "twice.zst"), "rb") as f:
+    twiceZstd = f.read()
+filledTwice = archive([entry(b"pkg/w", twice, 93, twiceZstd)])
+write("filled-twice.zip", filledTwice)
+write("filled-twice.zip.gz", gzip.compress(filledTwice))
+EOF
+zipOf() {
+  printf 'builtins.fetchTarball "file://%s"' "$zips/$1"
+}
+withNovaStore checkValue "a zip at a .zip URL keeps the modes its central directory gives" "$(zipOf plain.zip)"
+for compressed in plain.zip.gz plain.zip.bz2 plain.zip.xz plain.zip.zst plain.zip.gz.xz; do
+  withNovaStore checkValue "a zip inside the compressions of $compressed is read forward" "$(zipOf "$compressed")"
+done
+refused "a zip inside 25 compressions" "$(zipOf layered.gz)"
+withNovaStore checkValue "entries bzip2, xz and zstd compress, read through the central directory" "$(zipOf methods.zip)"
+withNovaStore checkValue "entries bzip2, xz and zstd compress, read forward" "$(zipOf methods.zip.gz)"
+withNovaStore checkValue "the contents of an entry zstd compresses" "builtins.readFile \"\${$(zipOf methods.zip)}/c\""
+refused "an extended timestamp field with no flags" "$(zipOf times.zip)"
+refused "an AES field under six bytes" "$(zipOf aes.zip)"
+withNovaStore checkValue "a directory whose sizes follow its data is passed over unchecked" "$(zipOf skipped.zip.gz)"
+refused "a Zip64 descriptor passed over that the archive ends inside" "$(zipOf wide-cut.zip.gz)"
+refused "an encrypted directory that no entry follows" "$(zipOf encrypted.zip.gz)"
+# Each libarchive the releases link refuses a zstd entry whose last decode
+# call fills its output buffer: 3.7.4 in 2.24.9, 3.8.4 in 2.34.9 and 3.8.10
+# in 2.36.0.  2.24.9 words a file it cannot read without libarchive's
+# reason.
+if upstreamAtLeast 2.34.0; then
+  refused "an entry zstd compresses whose last call fills the output buffer, read through the central directory" "$(zipOf filled.zip)"
+  refused "an entry zstd compresses whose last call fills the output buffer, read forward" "$(zipOf filled.zip.gz)"
+  refused "an entry zstd compresses whose output is two buffers, read through the central directory" "$(zipOf filled-twice.zip)"
+  refused "an entry zstd compresses whose output is two buffers, read forward" "$(zipOf filled-twice.zip.gz)"
+fi
+# libarchive reads an entry bzip2, xz or zstd compresses whose sizes follow
+# its data from 3.8.9: the 2.36.0 release links 3.8.10.  Before, it cuts
+# the decoder's input to the compressed size the header gives, which for
+# such an entry is nothing, and refuses the entry as truncated, as the
+# 3.8.4 that the 2.34.9 release links does.
+if upstreamAtLeast 2.36.0; then
+  withNovaStore checkValue "entries bzip2 and xz compress, whose sizes follow their data" "$(zipOf trailing.zip.gz)"
+  withNovaStore checkValue "an entry zstd compresses, whose sizes follow its data" "$(zipOf trailing-zstd.zip.gz)"
+fi
+echo
+
 echo "== tarballs unpacked as upstream unpacks them =="
 # The tree is the archive's own: a lone top-level directory is its root,
 # and anything else at the top stays.  A macOS archive's AppleDouble
