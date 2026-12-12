@@ -431,7 +431,7 @@ buildPaths :: Working -> [Proto.DerivedPath] -> Proto.BuildMode -> IO (Either Da
 buildPaths working@(Working config store) targets = \case
   Proto.BuildRepair -> pure (Left repairingRefusal)
   Proto.BuildNormal -> realised (\requests -> (>>= stopped) <$> reading (buildRequests config store requests))
-  Proto.BuildCheck -> realised (foldlM (\done (drvPath, _) -> either (pure . Left) (const ((>>= stopped) <$> reading (checkStored config store drvPath))) done) (Right ()))
+  Proto.BuildCheck -> realised (foldlM (\done (drvPath, outputs) -> either (pure . Left) (const ((>>= stopped) <$> reading (checkStored config store drvPath outputs))) done) (Right ()))
   where
     realised build =
       requestsFor working targets >>= \case

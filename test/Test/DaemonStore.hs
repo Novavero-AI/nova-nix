@@ -33,6 +33,7 @@ import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find, nub, sort)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
 import Data.Set (Set)
@@ -90,7 +91,7 @@ import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), ed25519SeedBytes, pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
-import Nix.Store (GcRoot (..), Store (..), addToStore, closeStore, drvReferences, findRoots, isValid, openStore, queryReferences)
+import Nix.Store (GcRoot (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, isValid, openStore, queryReferences, storeEntryName)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -955,13 +956,15 @@ memoryTests narHash =
               [([(path, Proto.outputsSpecNames spec) | Proto.DerivedBuilt path spec <- targets], mode) | (targets, mode) <- heldBuilds state]
             `andThen` assertEqual "nothing to build" (Right (), Right ()) nothingAsked
             `andThen` assertEqual "connections made" (0, 0) dials,
-      runTestM "a check asks the daemon for every output of the derivation under the check mode" $ do
+      -- nix-build asks a check of the output it selected alone
+      -- (nix-build.cc at 2.36.0).
+      runTestM "a check asks the daemon for the outputs it names under the check mode" $ do
         daemon <- newFakeDaemon narHash contentPath []
-        checked <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) (`soCheck` fooPath)
+        checked <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) (\ops -> soCheck ops fooPath ("out" :| []))
         state <- readIORef (fakeHeld daemon)
         pure $
           assertEqual "checked" (Right ()) checked
-            `andThen` assertEqual "asked" [([Proto.DerivedBuilt fooPath Proto.AllOutputs], Proto.BuildCheck)] (heldBuilds state),
+            `andThen` assertEqual "asked" [([Proto.DerivedBuilt fooPath (Proto.someOutputs (Proto.OutputName "out" :| []))], Proto.BuildCheck)] (heldBuilds state),
       runTestM "a build the daemon fails stops with its message, and with status 1 from protocol 1.26 on, the activities it left open stopped, and one that cannot ask the daemon stops with the reason" $ do
         let building = Building fooPath
             report =
@@ -973,7 +976,7 @@ memoryTests narHash =
               daemon <- newFakeDaemonServing narHash version contentPath []
               modifyIORef' (fakeHeld daemon) (\held -> held {heldBuildReport = report, heldBuildFailure = Just failure})
               (logger, events) <- eventLogger
-              built <- withDaemonStore (storeConfig unusedDir) {dscLogger = logger} (fakeConnector daemon) $ \ops -> (,) <$> soBuild ops [(fooPath, Set.singleton "out")] <*> soCheck ops fooPath
+              built <- withDaemonStore (storeConfig unusedDir) {dscLogger = logger} (fakeConnector daemon) $ \ops -> (,) <$> soBuild ops [(fooPath, Set.singleton "out")] <*> soCheck ops fooPath ("out" :| [])
               logged <- events
               pure (built, logged)
             unreachable = pure (Left "Connection refused")
@@ -997,7 +1000,7 @@ memoryTests narHash =
                 node = DepNode drvPath drv Map.empty
             daemon <- newFakeDaemon narHash contentPath []
             modifyIORef' (fakeHeld daemon) (\held -> held {heldBuildFailure = Just (Ops.daemonErrorBytes report)})
-            (built, checked) <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops -> (,) <$> soBuild ops [(fooPath, Set.singleton "out")] <*> soCheck ops fooPath
+            (built, checked) <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops -> (,) <$> soBuild ops [(fooPath, Set.singleton "out")] <*> soCheck ops fooPath ("out" :| [])
             fetched <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const (Just aterm)) (`fosFetch` node)
             pure $
               assertEqual "build" (Left (RealisationStopped report 1)) built
@@ -1442,6 +1445,25 @@ servedTests =
                   `andThen` assertEqual "contents" (Right "built\n") (first (\(err :: IOException) -> displayException err) contents)
                   `andThen` assertEqual "the build an activity of the logger, its builder's line the activity's" [LoggedStart building, LoggedActivityLine building "hi", LoggedStop building] activity
                   `andThen` rooted,
+      -- Upstream's daemon checks the outputs a client names, each of
+      -- which alone has to be valid (DerivationGoal::checkPathValidity at
+      -- 2.36.0).  dev is deleted from the daemon's store once both are
+      -- built.
+      runTestM "a check through the daemon needs the outputs it names valid, and no other" $ do
+        shell <- findTestShell
+        withServedDaemonConfigured unsandboxed $ \served -> case pairRecipe shell of
+          Left failure -> pure (Fail failure)
+          Right (pair@(drvPath, _, _), devPath) -> do
+            built <- withDaemonStore (servedConfig served) (servedConnector served) $ \ops ->
+              soAddEvalObjects ops noObjects {eoDerivations = derivationMap [pair]} *> soBuild ops [(drvPath, Set.singleton "out")]
+            deleted <- either (pure . Left) (\name -> deleteStorePaths (servedStore served) [name] (\_ _ -> pure ())) (storeEntryName (spHash devPath <> "-" <> spName devPath))
+            (checkedOut, checkedDev) <- withDaemonStore (servedConfig served) (servedConnector served) $ \ops ->
+              (,) <$> soCheck ops drvPath ("out" :| []) <*> soCheck ops drvPath ("dev" :| [])
+            pure $
+              assertEqual "built" (Right ()) built
+                `andThen` assertEqual "deleted" (Right ()) deleted
+                `andThen` assertEqual "out checked" (Right ()) checkedOut
+                `andThen` assertEqual "dev refused" (Left (RealisationStopped (TE.encodeUtf8 ("some outputs of '" <> storePathToText defaultStoreDir drvPath <> "' are not valid, so checking is not possible")) 1)) checkedDev,
       runTestM "a push through the daemon writes to a cache byte for byte what a push of the store opened directly writes" $
         withServedDaemon $ \served -> case throwawayKey (BS.replicate ed25519SeedBytes 5) >>= Signing.parseSecretKey . fst of
           Left failure -> pure (Fail (T.pack failure))
@@ -1592,6 +1614,17 @@ builtRecipe shell = do
   case drvOutputs (drvFileDerivation file) of
     [output] -> Right ((drvFilePath file, drvFileDerivation file, drvFileATerm file), doPath output)
     other -> Left ("expected the one output, got " <> T.pack (show (length other)))
+
+-- | A derivation named @pair@ whose builder, run by the shell given, writes
+-- its two outputs, @out@ and @dev@, as evaluation records it, and the path
+-- of @dev@: input-addressed, as a daemon checks it is before it builds.
+pairRecipe :: Text -> Either Text (Recorded, StorePath)
+pairRecipe shell = do
+  let lone = mkTestBuildDrv shell (StorePath (T.replicate 32 "0") "pair") "echo out > $out && echo dev > $dev"
+  file <- first badStorePathText (inputAddressed "pair" [] lone {drvOutputs = drvOutputs lone ++ [DerivationOutput "dev" (StorePath (T.replicate 32 "0") "pair-dev") "" ""]})
+  case [doPath output | output <- drvOutputs (drvFileDerivation file), doName output == "dev"] of
+    [dev] -> Right ((drvFilePath file, drvFileDerivation file, drvFileATerm file), dev)
+    other -> Left ("expected the one dev output, got " <> T.pack (show (length other)))
 
 -- | The link a build's output is given in the working directory, a
 -- directory of its own, by name alone: made, pointing at the output, and

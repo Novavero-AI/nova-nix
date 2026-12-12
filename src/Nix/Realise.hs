@@ -29,9 +29,10 @@
 --
 -- Under 'BuildCheck' the derivation asked for is not realised but checked:
 -- built again beside its valid outputs, each compared with the one the
--- store holds ('checkRoot').  This is upstream's @bmCheck@, which
--- @nix-build --check@ selects, and it covers that derivation alone: its
--- inputs are realised as under 'BuildNormal'.
+-- store holds, once the outputs asked of it are valid ('checkRoot').
+-- This is upstream's @bmCheck@, which @nix-build --check@ selects, and it
+-- covers that derivation alone: its inputs are realised as under
+-- 'BuildNormal'.
 --
 -- Several derivations can be realised in one call, each for the outputs a
 -- request asks of it, as upstream's @Store::buildPaths@ realises several
@@ -606,8 +607,8 @@ data RealiseFailure
   | -- | A derivation's attributes could not be read ('derivationAttrs',
     -- 'substitutesAllowed').
     InvalidDerivation !Text
-  | -- | Under 'BuildCheck', this derivation has an output that is not
-    -- valid and that no cache supplied, so a rebuild has nothing to be
+  | -- | Under 'BuildCheck', an output asked of this derivation is not
+    -- valid and no cache supplied it, so a rebuild has nothing to be
     -- compared with.
     OutputsNotValid !StorePath
   | -- | Under 'BuildCheck', rebuilding this derivation gave this output
@@ -885,12 +886,12 @@ data RealiseEffects s m = RealiseEffects
     -- A build makes every output, so the store's builder leaves those
     -- unread; they say what the build was for.
     reBuild :: !(Derivation -> StorePath -> Set Text -> m (Either FailedBuild ())),
-    -- | Build one derivation, whose outputs are valid and whose inputs are
-    -- realised, again beside those outputs, given its @.drv@ path, and
-    -- compare what comes out with what the store holds.  It registers
-    -- nothing, and keeps nothing it built but a rebuild that differs,
-    -- where the verdict says it was kept.
-    reCheck :: !(Derivation -> StorePath -> m (Either FailedBuild CheckVerdict)),
+    -- | Build one derivation, whose inputs are realised, again beside its
+    -- valid outputs, given its @.drv@ path and the outputs asked of it,
+    -- which are valid, and compare each valid output with what the store
+    -- holds.  It registers nothing, and keeps nothing it built but a
+    -- rebuild that differs, where the verdict says it was kept.
+    reCheck :: !(Derivation -> StorePath -> Set Text -> m (Either FailedBuild CheckVerdict)),
     -- | Report how a derivation was realised.
     reReport :: !(Realised -> Derivation -> m ())
   }
@@ -914,7 +915,7 @@ data RealiseEffects s m = RealiseEffects
 realise :: (Monad m) => RealiseSettings -> BuildMode -> RealiseEffects s m -> DepGraph -> StorePath -> m (Either RealiseFailure ())
 realise settings mode effects graph root = case mode of
   BuildNormal -> bimap stoppedFailure (const ()) <$> realiseNode settings effects graph nothingRealised (root, everyOutput)
-  BuildCheck -> first stoppedFailure <$> checkRoot settings effects graph root
+  BuildCheck -> first stoppedFailure <$> checkRoot settings effects graph (root, everyOutput)
   where
     everyOutput = maybe Set.empty (outputNames . dnDerivation) (Map.lookup root (unDepGraph graph))
 
@@ -961,40 +962,50 @@ namedOutputPaths names drv = [doPath output | output <- drvOutputs drv, doName o
 allValid :: (Monad m) => RealiseEffects s m -> [StorePath] -> m Bool
 allValid effects = fmap and . traverse (seValid (reSubst effects))
 
--- | Check the root: upstream's @DerivationGoal@ under @bmCheck@ at 2.24.9.
+-- | Check the root for the outputs asked of it: upstream's
+-- @DerivationGoal@ under @bmCheck@ (derivation-goal.cc at 2.24.9 and
+-- 2.36.0), which @nix-build --check@ asks for the output it selected.
 --
--- An output that is not valid is substituted first, as under any mode
--- (@haveDerivation@ starts the substitution goals before it looks at the
--- mode again), and a derivation still short of an output cannot be checked
--- (@outputsSubstitutionTried@).  That error comes before any input is
--- looked at, so a substitute with a hole in its closure is not retried
--- here as 'realiseNode' retries it.
+-- Asking for an output the derivation does not have fails the check
+-- ('MissingOutputs'), as upstream's @checkPathValidity@ refuses it.  An
+-- output asked for that is not valid is substituted first, as under any
+-- mode (@haveDerivation@ starts the substitution goals before it looks at
+-- the mode again), and a derivation still short of one cannot be checked
+-- (@outputsSubstitutionTried@ at 2.24.9).  That error comes before any
+-- input is looked at, so a substitute with a hole in its closure is not
+-- retried here as 'realiseNode' retries it.  An output nothing asks for
+-- need not be valid, and no cache is asked for it.
 --
--- With every output valid the inputs are realised as under 'BuildNormal'
--- (@gaveUpOnSubstitution@ gives each input's goal @bmNormal@): the rebuild
--- needs them, and a root that was substituted never fetched them.  Then
--- the derivation is built again and compared ('reCheck').
+-- With the outputs asked for valid the inputs are realised as under
+-- 'BuildNormal' (@gaveUpOnSubstitution@ gives each input's goal
+-- @bmNormal@): the rebuild needs them, and a root that was substituted
+-- never fetched them.  Then the derivation is built again and compared
+-- ('reCheck').
 --
 -- @allowSubstitutes@ is read whether or not the outputs are valid, where
 -- 'realiseNode' leaves it unread for a valid derivation: upstream reads it
--- before it starts a substitution goal for each output, a valid one
--- included, and such a goal ends at once.
+-- before it starts a substitution goal for each output asked, a valid one
+-- included, and such a goal ends at once.  It is read with the other
+-- attributes before the outputs are looked at, as 2.36.0's goal parses
+-- the derivation's options first (2.24.9 reads it after
+-- @checkPathValidity@, so an output it lacks is refused first there).
 --
 -- A root the graph does not hold fails the check, where 'realiseNode' has
 -- nothing to realise for such a node: a check that compared nothing has
 -- not passed.
-checkRoot :: (Monad m) => RealiseSettings -> RealiseEffects s m -> DepGraph -> StorePath -> m (Either Stopped ())
-checkRoot settings effects graph root = case Map.lookup root (unDepGraph graph) of
+checkRoot :: (Monad m) => RealiseSettings -> RealiseEffects s m -> DepGraph -> (StorePath, Set Text) -> m (Either Stopped ())
+checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGraph graph) of
   Nothing -> pure (rootFailed (MissingDerivation root))
   Just depNode ->
     let drv = dnDerivation depNode
-     in either (pure . rootFailed . InvalidDerivation) (checkAllowed depNode) $
-          derivationAttrs root drv >>= substitutesAllowed (rsSubstitutes settings) root
+     in either (pure . rootFailed) (checkAllowed depNode) $ do
+          allowed <- first InvalidDerivation (derivationAttrs root drv >>= substitutesAllowed (rsSubstitutes settings) root)
+          maybe (Right allowed) (Left . MissingOutputs root) (NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)))
   where
     rootFailed failure = Left (Stopped root failure nothingRealised [])
     checkAllowed depNode allowed = do
       let drv = dnDerivation depNode
-          outputs = map doPath (drvOutputs drv)
+          outputs = namedOutputPaths wanted drv
       valid <- allValid effects outputs
       if valid
         then rebuild depNode
@@ -1009,7 +1020,7 @@ checkRoot settings effects graph root = case Map.lookup root (unDepGraph graph) 
       inputs <- realiseAll settings effects graph (withOutputs root (outputNames drv) nothingRealised) (Map.toList (dnDeps depNode))
       case inputs of
         Left stopped -> pure (Left (waitingOn depNode stopped))
-        Right _ -> reCheck effects drv root >>= either (pure . rootFailed . buildFailure) (checked drv)
+        Right _ -> reCheck effects drv root wanted >>= either (pure . rootFailed . buildFailure) (checked drv)
     checked drv OutputsMatch = Right () <$ reReport effects Checked drv
     checked _ (OutputDiffers output differing) = pure (rootFailed (NotDeterministic root output differing))
 
@@ -1366,8 +1377,8 @@ requestOutcomeLog realDir = \case
 -- as the last of its realisations in the call says, which for one built
 -- as another's input is built; failed; or not realised because a
 -- derivation it needs failed.  Under 'BuildCheck' each derivation is
--- checked instead, every output of it, as 'realise' checks one, in the
--- order the requests are realised in.  A request left unrealised when
+-- checked instead, for the outputs the requests ask of it ('checkRoot'),
+-- in the order the requests are realised in.  A request left unrealised when
 -- another failed is not there, as upstream leaves out of its results a
 -- goal that never finished, and neither is one that needs a derivation
 -- another request asked for that failed.  A failure that ends the whole
@@ -1382,14 +1393,14 @@ realiseEach ::
   m (Either RealiseFailure (Map StorePath RequestOutcome))
 realiseEach settings mode effects graph requests = case mode of
   BuildNormal -> outcomesOf <$> realiseRun settings effects graph requests
-  BuildCheck -> checkInTurn Map.empty (sortOn goalOrder (Set.toList (Set.fromList (map fst requests))))
+  BuildCheck -> checkInTurn Map.empty (sortOn (goalOrder . fst) (Map.toList (Map.fromListWith Set.union requests)))
   where
     outcomesOf run = case runStop run of
       Just (FailedWith failure) | EndsCall <- failureReach failure -> Left failure
       _ -> Right (runOutcomes run)
     checkInTurn outcomes [] = pure (Right outcomes)
-    checkInTurn outcomes (root : rest) =
-      checkRoot settings effects graph root >>= \case
+    checkInTurn outcomes (request@(root, _) : rest) =
+      checkRoot settings effects graph request >>= \case
         Left (Stopped failedAt failure _ through)
           | EndsCall <- failureReach failure -> pure (Left failure)
           | otherwise -> pure (Right (Map.insert root (failedOutcome (riseOf graph (Set.singleton root) root [] failedAt failure through) failedAt failure) outcomes))

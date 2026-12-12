@@ -44,6 +44,7 @@ import Data.Char (isDigit)
 import Data.Either (fromLeft, isLeft, isRight)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf, nub, sort)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import qualified Data.Set as Set
@@ -3019,7 +3020,7 @@ testStoreOpsIO = do
                 <$> soAddEvalObjects ops noObjects
                 <*> soAddEvalObjects ops (EvalObjects Map.empty (Map.singleton (storePathToText defaultStoreDir (StorePath (T.replicate 32 "t") "tree")) ([], WriteRecursive)) Map.empty)
                 <*> soBuild ops []
-                <*> soCheck ops (StorePath (T.replicate 32 "c") "checked.drv")
+                <*> soCheck ops (StorePath (T.replicate 32 "c") "checked.drv") ("out" :| [])
           opened <- Dir.doesDirectoryExist (metaDir plantedDir)
           pure $ case refusal of
             Just reason ->
@@ -3070,9 +3071,9 @@ testStoreOpsIO = do
             (,,,,)
               <$> soAddEvalObjects ops recipes
               <*> soBuild ops [(failingDrv, Set.singleton "out")]
-              <*> soCheck ops failingDrv
+              <*> soCheck ops failingDrv ("out" :| [])
               <*> soBuild ops [(buildingDrv, Set.singleton "out")]
-              <*> soCheck ops buildingDrv
+              <*> soCheck ops buildingDrv ("out" :| [])
           value <- try (T.strip <$> TIO.readFile (storePathToFilePath storeDir buildingOut </> "value"))
           pure $ case (directBuild, directCheck) of
             (BuildFailure buildMsg buildCode, BuildFailure checkMsg checkCode) ->
@@ -3083,6 +3084,32 @@ testStoreOpsIO = do
                 `andThen` assertEqual "checked" (Right ()) checked
                 `andThen` assertEqual "value" (Right "built" :: Either IOException Text) value
             other -> Fail ("expected buildWithDeps to fail to build and to check, got: " <> T.pack (show other)),
+        -- nix-build asks a check of the output it selected, and upstream's
+        -- goal for an output needs that one valid and no other
+        -- (DerivationGoal::checkPathValidity at 2.36.0).  The derivation
+        -- of out alone makes out valid without dev.
+        runTestM "a check through the store's operations needs the outputs it names valid, and no other" $ do
+          fresh
+          let outSP = StorePath (T.replicate 32 "n") "ops-pair"
+              devSP = StorePath (T.replicate 32 "p") "ops-pair-dev"
+              pairDrv = StorePath (T.replicate 32 "q") "ops-pair.drv"
+              loneDrv = StorePath (T.replicate 32 "r") "ops-pair-out.drv"
+              lone = mkTestBuildDrv shell outSP "echo built > $out"
+              pair = lone {drvArgs = ["-c", "echo built > $out && echo dev > $dev"], drvOutputs = drvOutputs lone ++ [DerivationOutput "dev" devSP "" ""]}
+              recipes = noObjects {eoDerivations = Map.fromList [(storePathToText defaultStoreDir sp, toATerm drv) | (sp, drv) <- [(pairDrv, pair), (loneDrv, lone)]]}
+          (added, built, checkedOut, checkedDev) <- withLocalStore testLogger config $ \ops ->
+            (,,,)
+              <$> soAddEvalObjects ops recipes
+              <*> soBuild ops [(loneDrv, Set.singleton "out")]
+              <*> soCheck ops pairDrv ("out" :| [])
+              <*> soCheck ops pairDrv ("dev" :| [])
+          devValid <- bracket (openStore testLogger storeDir) closeStore (`isValid` devSP)
+          pure $
+            assertEqual "added" (Right ()) added
+              `andThen` assertEqual "built" (Right ()) built
+              `andThen` assertEqual "out checked" (Right ()) checkedOut
+              `andThen` assertEqual "dev refused" (Left (RealisationStopped (TE.encodeUtf8 ("some outputs of '" <> storePathToText defaultStoreDir pairDrv <> "' are not valid, so checking is not possible")) 1)) checkedDev
+              `andThen` assertEqual "dev valid" False devValid,
         -- The lines are the builder's own bytes, which the result holds as
         -- written.
         runTestM "a build that fails reports a line of its builder's log that is not UTF-8 as the byte the builder wrote" $ do
@@ -4273,7 +4300,7 @@ testStoreWritesUpstreamManaged = do
               withBinaryCache route $ \base requests ->
                 withPlantedStore "store" $ \store config -> do
                   built <- buildDerivation config store buildDrv testDrvPath
-                  checked <- checkDerivation config store buildDrv testDrvPath
+                  checked <- checkDerivation config store buildDrv testDrvPath (Set.singleton "out")
                   realised <- buildWithDeps config {bcCaches = [cache base]} store buildDrv testDrvPath
                   seen <- requests
                   treeKept <- kept store builtPath

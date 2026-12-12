@@ -1659,6 +1659,9 @@ testCheckCLI = do
         expression
           "check-differs"
           "stem=${out%-check-differs}; front=${stem%????????????????}; printf '%s\\n%s\\n' \"$front\" \"${stem#\"$front\"}\" > \"$out\""
+      -- It has two outputs, the second selected by its attribute.
+      pair = expressionWith "check-pair" "echo out > $out; echo dev > $dev" "outputs = [ \"out\" \"dev\" ]; "
+      pairDev = "(" <> pair <> ").dev"
       -- It leaves a file where it works, then fails.
       failing = expression "keep-failed" "echo left > left; exit 1"
       -- A fixed-output derivation whose builder fails, and one whose
@@ -1702,6 +1705,10 @@ testCheckCLI = do
         differingChecked@(differingCode, _, differingErr) <- build differing "differing" ["--check"]
         keptChecked@(keptCode, _, keptErr) <- build differing "differing" ["--check", "--keep-failed"]
         keptRebuild <- traverse (\path -> Dir.doesPathExist (path <> ".check")) (printed differingOut)
+        pairDevBuilt@(_, pairDevOut, _) <- build pairDev "pair" []
+        pairDeleted@(pairDeletedCode, _, _) <- maybe (pure (ExitFailure 1, "", "no path printed")) (\path -> runCLIWith "" ["store", "delete", "--store", root </> "pair", path]) (printed pairDevOut)
+        pairChecked@(pairCode, pairCheckedOut, _) <- build pair "pair" ["--check"]
+        pairDevChecked@(pairDevCode, _, pairDevErr) <- build pairDev "pair" ["--check"]
         flagKept@(flagKeptCode, _, flagKeptErr) <- build failing "failing-flag" ["-K"]
         flagLeft <- traverse leftIn (keptDirs flagKeptErr)
         configKept@(configKeptCode, _, configKeptErr) <- buildWith "keep-failed = true\n" failing "failing-config" []
@@ -1729,6 +1736,18 @@ testCheckCLI = do
                       && null (keptDirs differingErr) ->
                       Pass
                 _ -> Fail ("build: " <> outcome differingBuilt <> "; check: " <> outcome differingChecked),
+            -- nix-build asks a check of the output it selected alone, and
+            -- upstream's goal for it needs that output valid and no other.
+            runTest "a check needs the output selected valid, and no other" $
+              case printed pairCheckedOut of
+                Just path
+                  | pairDeletedCode == ExitSuccess
+                      && pairCode == ExitSuccess
+                      && "-check-pair" `isSuffixOf` path
+                      && pairDevCode == ExitFailure 1
+                      && "are not valid, so checking is not possible" `T.isInfixOf` T.pack pairDevErr ->
+                      Pass
+                _ -> Fail ("build: " <> outcome pairDevBuilt <> "; delete: " <> outcome pairDeleted <> "; check of out: " <> outcome pairChecked <> "; check of dev: " <> outcome pairDevChecked),
             -- The check's failure keeps its build directory too, as any
             -- failure does under keep-failed.
             runTest "a check under --keep-failed that finds a difference keeps the rebuild as PATH.check and names it" $

@@ -69,7 +69,10 @@ data FakeWorld = FakeWorld
     fwEvents :: ![RealiseEvent],
     -- | Each build's event name and the outputs its request asked,
     -- newest first.
-    fwBuiltFor :: ![(Text, Set.Set Text)]
+    fwBuiltFor :: ![(Text, Set.Set Text)],
+    -- | Each check's event name and the outputs asked of it, newest
+    -- first.
+    fwCheckedFor :: ![(Text, Set.Set Text)]
   }
 
 -- | Which of the fake's caches offered a path.
@@ -89,7 +92,8 @@ fakeWorld cache valid =
       fwUnreachable = Set.empty,
       fwUnstable = Set.empty,
       fwEvents = [],
-      fwBuiltFor = []
+      fwBuiltFor = [],
+      fwCheckedFor = []
     }
 
 -- | Cache entries by name.
@@ -152,14 +156,17 @@ fakeRealiseEffects failing =
             fakeEvent (EvBuilt name)
             modify' (\world -> world {fwValid = fwValid world <> Set.fromList (map doPath (drvOutputs drv)), fwBuiltFor = (name, wanted) : fwBuiltFor world})
             pure (Right ()),
-      Realise.reCheck = \drv _ -> do
+      Realise.reCheck = \drv _ wanted -> do
         let name = fakeDrvName drv
         fakeEvent (EvChecked name)
-        unstable <- gets fwUnstable
+        modify' (\world -> world {fwCheckedFor = (name, wanted) : fwCheckedFor world})
+        world <- get
+        -- Only a valid output is compared.
+        let differs path = Set.member path (fwUnstable world) && Set.member path (fwValid world)
         pure $
           if Set.member name failing
             then Left (Realise.BuilderStopped Realise.PermanentFault (TE.encodeUtf8 ("building " <> name <> " failed")))
-            else Right (maybe Realise.OutputsMatch (`Realise.OutputDiffers` Realise.RebuildDiscarded) (find (`Set.member` unstable) (map doPath (drvOutputs drv)))),
+            else Right (maybe Realise.OutputsMatch (`Realise.OutputDiffers` Realise.RebuildDiscarded) (find differs (map doPath (drvOutputs drv)))),
       Realise.reReport = \status drv -> fakeEvent (EvReported status (fakeDrvName drv))
     }
 
@@ -1230,6 +1237,26 @@ testRealise = do
       runTest "one output of two that no cache holds leaves nothing to check" $
         let (result, events, _) = runCheck Set.empty [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []] [] ["pkg-bin"] "pkg"
          in assertEqual "check" (Left (Realise.OutputsNotValid (fakePath "pkg.drv")), []) (result, realiseWork events),
+      -- nix-build asks a check of the output it selected alone, and
+      -- upstream's goal for an output looks at that output alone
+      -- (DerivationGoal::checkPathValidity at 2.36.0, the wanted outputs'
+      -- statuses at 2.24.9).
+      runTest "a check of one output of two needs that one valid, asks no cache about the other, and is handed the output asked" $
+        let (checked, ended) = checkingEach (fakeWorld [("pkg-lib", [])] ["pkg-bin"]) [(pkgDrv, Set.singleton "pkg-bin")]
+         in assertEqual "checked" (Right (Map.singleton pkgDrv (Realise.RequestRealised Realise.Checked))) checked
+              `andThen` assertEqual "work" [EvChecked "pkg-bin"] (realiseWork (reverse (fwEvents ended)))
+              `andThen` assertEqual "asked about the other" False (EvQueried (fakePath "pkg-lib") `elem` fwEvents ended)
+              `andThen` assertEqual "handed" [("pkg-bin", Set.singleton "pkg-bin")] (fwCheckedFor ended),
+      runTest "a check of the one output of two that is not valid, and that no cache holds, leaves nothing to check" $
+        let (checked, ended) = checkingEach (fakeWorld [] ["pkg-bin"]) [(pkgDrv, Set.singleton "pkg-lib")]
+         in assertEqual "checked" (Left (Realise.OutputsNotValid pkgDrv), []) (checked, realiseWork (fwEvents ended)),
+      runTest "a check of an output the derivation does not have fails as upstream's goal for it does, before anything is done" $
+        let (checked, ended) = checkingEach (fakeWorld [] ["pkg-bin", "pkg-lib"]) [(pkgDrv, Set.fromList ["pkg-bin", "pkg-dev"])]
+         in assertEqual "checked" (Left (Realise.MissingOutputs pkgDrv ("pkg-dev" :| [])), []) (checked, realiseWork (fwEvents ended))
+              `andThen` assertEqual
+                "message"
+                (Left ("derivation '/nix/store/" <> T.replicate 32 "p" <> "-pkg.drv' does not have wanted outputs 'pkg-dev'"))
+                (messageOf checked),
       runTest "a root that forbids substitutes is not fetched to be checked" $
         let (result, events, _) =
               runCheck Set.empty [fakeNodeWith forbidding "hello" ["hello-out"] []] [("hello-out", [])] [] "hello"
@@ -1635,6 +1662,15 @@ testRealise = do
     helloDrv = fakePath "hello.drv"
     helloOut = fakePath "hello-out"
     helloAndGcc = [fakeNode "hello" ["hello-out"] [("gcc", ["gcc-out"])], fakeNode "gcc" ["gcc-out"] []]
+    pkgDrv = fakePath "pkg.drv"
+    -- Check requests of a derivation with two outputs, in the world given.
+    checkingEach world =
+      (`runState` world)
+        . Realise.realiseEach
+          (Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes)
+          Realise.BuildCheck
+          (fakeRealiseEffects Set.empty)
+          (DepGraph.DepGraph (Map.fromList [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []]))
     threeOutputLib = fakeNode "lib" ["lib-out", "lib-dev", "lib-doc"] []
     -- app asks lib for lib-dev, and mid, which app also asks for, asks it
     -- for lib-out.

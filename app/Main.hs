@@ -20,11 +20,11 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import Data.Char (isDigit)
-import Data.Containers.ListUtils (nubOrd)
 import Data.Foldable (traverse_)
 import Data.IORef (readIORef)
 import Data.Int (Int32)
 import Data.List (find, intercalate, mapAccumL, sort)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import qualified Data.Set as Set
@@ -956,10 +956,10 @@ buildCommand config opts store openings dataDir target attrPath outLink = do
         -- realizes before building anything.
         outputPaths <- traverse (\(drvSP, outputName) -> evalOrExit st (derivationAt drvSP) >>= (`namedOutputPath` outputName)) wanted
         (,,) wanted outputPaths <$> sessionObjects st
-    let -- The derivations in the order they were found, each once: a
-        -- link is named for how many came before its derivation.
-        distinct = nubOrd (map fst wanted)
-        links = [(link, path) | ((earlier, (_, outputName)), path) <- zip (derivationPositions fst wanted) outputPaths, Just link <- [outLinkFor outLink earlier outputName]]
+    let -- Each package with how many derivations were found before its
+        -- own: a link is named for that number.
+        positioned = derivationPositions fst wanted
+        links = [(link, path) | ((earlier, (_, outputName)), path) <- zip positioned outputPaths, Just link <- [outLinkFor outLink earlier outputName]]
         -- Evaluation computes the paths of the sources it coerced and of
         -- the .drv files it recorded, and writes trees such as
         -- builtins.toFile's.  An import from derivation adds all of it
@@ -967,12 +967,14 @@ buildCommand config opts store openings dataDir target attrPath outLink = do
         -- over what is valid.  The whole recorded .drv closure goes in,
         -- each root's own recipe among it, since the build reads each one
         -- back.
-        -- With --check each derivation is checked, every output of it,
-        -- and otherwise the outputs the derivations name are realised,
-        -- the only ones nix-build realises.
+        -- With --check each derivation is checked, in the order found, for
+        -- the outputs its packages select, as nix-build asks a check of
+        -- them alone, and otherwise those outputs are realised, the only
+        -- ones nix-build realises.
+        checks = Map.elems (Map.fromListWith (\(_, added) (drvSP, outputs) -> (drvSP, outputs <> added)) [(earlier, (drvSP, outputName :| [])) | (earlier, (drvSP, outputName)) <- positioned])
         build = case buildModeFor opts of
           BuildNormal -> soBuild ops (Map.toAscList (Map.fromListWith Set.union [(drvSP, Set.singleton outputName) | (drvSP, outputName) <- wanted]))
-          BuildCheck -> runExceptT (traverse_ (ExceptT . soCheck ops) distinct)
+          BuildCheck -> runExceptT (traverse_ (ExceptT . uncurry (soCheck ops)) checks)
     outcome <- runExceptT $ do
       ExceptT (first AddRefused <$> soAddEvalObjects ops evalObjects)
       ExceptT (first BuildStopped <$> build)

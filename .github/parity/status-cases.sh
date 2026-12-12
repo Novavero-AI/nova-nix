@@ -21,8 +21,8 @@
 # the machine does not build for is 100 at 2.34.9 and 2.36.0 and 1 at
 # 2.24.9.
 #
-# NOVA_NIX_BIN names the executable under test; nix-build and
-# nix-instantiate come from PATH.  Linux only, where the parity workflow
+# NOVA_NIX_BIN names the executable under test; nix-build, nix-instantiate
+# and nix-store come from PATH.  Linux only, where the parity workflow
 # runs: the check's builder reads /proc.  Bash 4.4 or newer, for a named
 # descriptor and the process a process substitution starts.
 #
@@ -35,7 +35,7 @@
 set -uo pipefail
 
 novaBin=${NOVA_NIX_BIN:?set NOVA_NIX_BIN to the nova-nix executable}
-for tool in nix-build nix-instantiate sudo python3; do
+for tool in nix-build nix-instantiate nix-store sudo python3; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "$tool is not on PATH; this script needs it" >&2
     exit 1
@@ -48,6 +48,7 @@ sudo -n true 2>/dev/null || {
 # sudo resets PATH, so root is given each tool by its path.
 nixBuild=$(command -v nix-build)
 nixInstantiate=$(command -v nix-instantiate)
+nixStore=$(command -v nix-store)
 
 # A registered store path is read-only, so the cleanup makes the scratch
 # tree writable before removing it.
@@ -85,11 +86,15 @@ read -r port <&"$serverOut"
   exit 1
 }
 
-# Run an upstream tool as root, on the local store.
+# Run an upstream tool as root, on the local store.  sudo puts the command
+# it runs, with its arguments, in SUDO_COMMAND, and upstream's collector
+# takes a store path in any process's environment for a root, its own
+# included (findRuntimeRoots), so the tool runs without that variable:
+# with it, `nix-store --delete PATH` finds PATH alive.
 asRoot() {
   local tool=$1
   shift
-  sudo -n env NIX_CONFIG="$config" "$tool" --store local "$@"
+  sudo -n env -u SUDO_COMMAND NIX_CONFIG="$config" "$tool" --store local "$@"
 }
 
 # A derivation of the run's, so no row finds its output built, from a name
@@ -109,6 +114,16 @@ buildBoth() {
   asRoot "$nixBuild" --no-out-link -E "$expr" "$@" >/dev/null 2>"$scratch/upstream.log"
   upstreamStatus=$?
   NIX_CONFIG=$config "$novaBin" build --no-out-link --store "$scratch/store" --expr "$expr" "$@" >/dev/null 2>"$scratch/nova.log"
+  novaStatus=$?
+}
+
+# Delete the output an expression stands for from both stores.
+deleteBoth() {
+  local path
+  path=$("$nixInstantiate" --eval -E "($1).outPath" | tr -d '"')
+  asRoot "$nixStore" --delete "$path" >/dev/null 2>"$scratch/upstream.log"
+  upstreamStatus=$?
+  NIX_CONFIG=$config "$novaBin" store delete --store "$scratch/store" "$path" >/dev/null 2>"$scratch/nova.log"
   novaStatus=$?
 }
 
@@ -157,6 +172,22 @@ buildBoth "let failing = $(derivationOf beneath-failing 'exit 1'); in $(derivati
 exits "a failing builder beneath the derivation asked for" 100
 buildBoth "let mismatched = $(derivationOf beneath-mismatched 'echo built > $out' "$fixedOutput"); in $(derivationOf above-mismatched 'echo ${mismatched} > $out')"
 exits "a fixed output of another hash beneath the derivation asked for" 102
+echo
+
+echo "== a check of the output selected =="
+# nix-build asks a check of the output it selected alone, and upstream's
+# goal for it needs that output valid and no other (checkPathValidity in
+# derivation-goal.cc at 2.24.9 and 2.36.0).  Each store deletes dev once
+# both outputs are built.
+pair=$(derivationOf pair 'echo out > $out; echo dev > $dev' 'outputs = [ "out" "dev" ];')
+buildBoth "($pair).dev"
+exits "the first build" 0
+deleteBoth "($pair).dev"
+exits "the deletion of dev" 0
+buildBoth "$pair" --check
+exits "a check of out" 0
+buildBoth "($pair).dev" --check
+exits "a check of dev" 1 "are not valid, so checking is not possible"
 echo
 
 echo "== a check that finds an output different =="

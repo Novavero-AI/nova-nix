@@ -53,6 +53,8 @@ import Control.Concurrent.MVar (modifyMVarMasked, newMVar, swapMVar)
 import Control.Exception (bracket, catch, displayException)
 import Control.Monad (filterM)
 import Data.ByteString (ByteString)
+import Data.List.NonEmpty (NonEmpty)
+import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
@@ -135,9 +137,11 @@ data StoreOps m = StoreOps
     -- | Realise each derivation for the outputs a request names, with the
     -- message and status of a build that stops.
     soBuild :: !([(StorePath, Set Text)] -> m (Either BuildStop ())),
-    -- | Check one derivation, every output of it, as @nova-nix build
-    -- --check@ does, with the message and status of a check that stops.
-    soCheck :: !(StorePath -> m (Either BuildStop ())),
+    -- | Check one derivation for the outputs named, as @nova-nix build
+    -- --check@ does for the outputs it selected, with the message and
+    -- status of a check that stops: those outputs have to be valid, and
+    -- every output that is valid is compared.
+    soCheck :: !(StorePath -> NonEmpty Text -> m (Either BuildStop ())),
     -- | Link a path to a store path and register the link as a root,
     -- answering the link as the root records it, or why it was refused.
     soAddOutLinkRoot :: !(FilePath -> StorePath -> m (Either Text FilePath)),
@@ -254,7 +258,7 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
               Just reason -> case bcSubstitution config of
                 SubstituteFromCaches -> pure (Left (BuildStop reason ordinaryFailureStatus))
                 RefuseSubstitution -> realiseWithoutWriting logger config (heldIn (localQueries dir)) reason requests,
-          soCheck = \drvPath -> building (\store -> checkStored config store drvPath),
+          soCheck = \drvPath outputs -> building (\store -> checkStored config store drvPath (Set.fromList (NE.toList outputs))),
           soAddOutLinkRoot = \link path -> useStore >>= \store -> addOutLinkRoot store link path,
           soEvalWrites = WrittenInDirectory
         }
