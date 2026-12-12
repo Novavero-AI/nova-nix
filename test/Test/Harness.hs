@@ -42,11 +42,14 @@ module Test.Harness
     sitesAdded,
     evalNixIOStoreDir,
     evalNixIO,
+    evalNixIOReadOnly,
     testEvalState,
+    testReadOnlyEvalState,
     testSessionStore,
     evalDerivationIO,
     evalDerivationIOStore,
     runTestIO,
+    runTestIOReadOnly,
     nixQuotedPath,
     symlinksAvailable,
     inputClosureOf,
@@ -84,6 +87,7 @@ module Test.Harness
     fixtureGit,
     makeGitFixture,
     evalNixIOStore,
+    evalNixIOStoreReadOnly,
     evalNixIOIn,
     canonicalAs,
     simpleTestDrv,
@@ -518,6 +522,20 @@ evalNixIO baseDir source = do
 testEvalState :: StoreDir -> FilePath -> IO EvalState
 testEvalState storeDir = newEvalStateWith testLogger unrestrictedPolicy [] (testSessionStore storeDir) storeDir
 
+-- | 'testEvalState' for a read-only session, as @nova-nix eval@ runs one:
+-- the store is asked what it holds, and nothing is added to it or
+-- realised there ('unexpectedOps').  Nor is a path a builtin names made
+-- valid, so evaluation may name a store path the store does not hold, as
+-- @nix-instantiate --eval@ may.
+testReadOnlyEvalState :: StoreDir -> FilePath -> IO EvalState
+testReadOnlyEvalState storeDir = newEvalStateWith testLogger unrestrictedPolicy [] (ReadOnlySession (localQueries storeDir) unexpectedOps) storeDir
+
+-- | 'evalNixIO' in a read-only session ('testReadOnlyEvalState').
+evalNixIOReadOnly :: FilePath -> Text -> IO (Either Text NixValue)
+evalNixIOReadOnly baseDir source = do
+  storeDir <- evalNixIOStoreDir
+  evalNixIOStoreReadOnly storeDir baseDir source
+
 -- | The store a test's evaluation realises contexts against: the local
 -- store in the directory, read-write as a build's session is, so what
 -- evaluation writes reads back.  Each operation opens the store for
@@ -540,6 +558,7 @@ eachOpening config =
       soAddEvalObjects = \objects -> withLocalStore testLogger config (`soAddEvalObjects` objects),
       soAddSourceTree = \name refs entry -> withLocalStore testLogger config (\ops -> soAddSourceTree ops name refs entry),
       soBuild = \requests -> withLocalStore testLogger config (`soBuild` requests),
+      soEnsurePath = \path -> withLocalStore testLogger config (`soEnsurePath` path),
       soCheck = \drvPath outputs -> withLocalStore testLogger config (\ops -> soCheck ops drvPath outputs),
       soAddOutLinkRoot = \link path -> withLocalStore testLogger config (\ops -> soAddOutLinkRoot ops link path),
       soEvalWrites = WrittenInDirectory
@@ -572,6 +591,13 @@ evalDerivationIOStore storeDir baseDir source = case parseNix baseDir testOrigin
 runTestIO :: Text -> FilePath -> Text -> NixValue -> IO Bool
 runTestIO label baseDir source expected = do
   result <- evalNixIO baseDir source
+  runTest label $ assertRight label result $ \actual ->
+    assertEqual label expected actual
+
+-- | 'runTestIO' in a read-only session ('evalNixIOReadOnly').
+runTestIOReadOnly :: Text -> FilePath -> Text -> NixValue -> IO Bool
+runTestIOReadOnly label baseDir source expected = do
+  result <- evalNixIOReadOnly baseDir source
   runTest label $ assertRight label result $ \actual ->
     assertEqual label expected actual
 
@@ -1014,6 +1040,12 @@ evalNixIOStore storeDir baseDir source = do
   st <- testEvalState storeDir baseDir
   evalNixIOIn st baseDir source
 
+-- | 'evalNixIOStore' in a read-only session ('testReadOnlyEvalState').
+evalNixIOStoreReadOnly :: StoreDir -> FilePath -> Text -> IO (Either Text NixValue)
+evalNixIOStoreReadOnly storeDir baseDir source = do
+  st <- testReadOnlyEvalState storeDir baseDir
+  evalNixIOIn st baseDir source
+
 -- | Evaluate the source under the IO evaluator in the given state, parsed
 -- into the session's symbol table, as the evaluation's imports are.
 evalNixIOIn :: EvalState -> FilePath -> Text -> IO (Either Text NixValue)
@@ -1226,6 +1258,7 @@ unexpectedOps =
       soAddEvalObjects = \_ -> pure (Left "an add no test asked for"),
       soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
       soBuild = \requests -> pure (Left (BuildStop ("a build no test asked for: " <> T.pack (show requests)) 1)),
+      soEnsurePath = \path -> pure (Left (BuildStop ("an ensure no test asked for: " <> T.pack (show path)) 1)),
       soCheck = \_ _ -> pure (Left (BuildStop "a check no test asked for" 1)),
       soAddOutLinkRoot = \_ _ -> pure (Left "a root no test asked for"),
       soEvalWrites = WrittenInDirectory

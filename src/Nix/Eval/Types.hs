@@ -1797,6 +1797,15 @@ class (MonadCData m) => MonadEval m where
   -- evaluators have no store and realise nothing.
   realiseContext :: StringContext -> m (Either ContextRefusal ())
 
+  -- | Make a store path valid unless the session's store is read-only, as
+  -- upstream's @builtins.storePath@ and @builtins.appendContext@ do
+  -- (@ensurePath@ unless @settings.readOnlyMode@, in primops.cc and
+  -- context.cc): a path the store holds, or evaluation made, is valid,
+  -- and another is substituted with what it references, or evaluation
+  -- fails with the store's message and status.  Pure evaluators have no
+  -- store and ensure nothing.
+  ensureStorePath :: StorePath -> m ()
+
   -- | Compute the store path a source file/directory gets when copied into
   -- the store (recursive NAR sha256 to a fixed-output path), WITHOUT
   -- performing the copy.  The copy is named as given, or by the path's base
@@ -2014,6 +2023,7 @@ instance MonadEval PureEval where
           <> " - pure evaluation has no store to say whether it is valid (all-outputs references need the IO evaluator)"
       )
   realiseContext _ = pure (Right ())
+  ensureStorePath _ = pure ()
 
   -- Pure eval cannot read files: a path coerces to itself (no store copy);
   -- the real copy-to-store happens only under 'EvalIO'.

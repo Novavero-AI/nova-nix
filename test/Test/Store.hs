@@ -3015,22 +3015,45 @@ testStoreOpsIO = do
           pure $
             assertEqual "added" (Left ("error parsing derivation '" <> storePathToText defaultStoreDir broken <> "': ATerm parse error: expected 'D' but got 'n'")) added
               `andThen` assertEqual "written" [False, False] written,
-        runTestM "an add, a build or a check in a store upstream's database manages is refused before the store is opened" $ do
+        -- Worker::ensurePath (build/entry-points.cc at 2.36.0): a valid
+        -- path is done, and one no substituter has fails with the goal's
+        -- message.
+        runTestM "an ensure in the local store answers a valid path, and refuses one no cache holds in upstream's words" $ do
+          fresh
+          let missing = StorePath (T.replicate 32 "n") "no-cache-holds"
+          ensured <-
+            withLocalStore testLogger config $ \ops -> do
+              added <- soAddSourceTree ops "ensured" Set.empty (NAR.NarRegular False "ensured\n")
+              traverse (\path -> (,) <$> soEnsurePath ops path <*> soEnsurePath ops missing) added
+          pure $
+            assertEqual
+              "ensured"
+              (Right (Right (), Left (BuildStop ("path '" <> storePathToText defaultStoreDir missing <> "' is required, but there is no substituter that can build it") 1)))
+              ensured,
+        -- An ensure there takes a path whose tree is there as valid, as
+        -- the store's queries take it, and would have to register any
+        -- other.
+        runTestM "an add, a build, a check or an ensure of a path the tree lacks in a store upstream's database manages is refused before the store is opened" $ do
           fresh
           let planted = StoreDir (root </> "nix" </> "store")
               upstreamDb = root </> "nix" </> "var" </> "nix" </> "db" </> "db.sqlite"
+              held = StorePath (T.replicate 32 "h") "held"
           createDirectoryIfMissing True (takeDirectory upstreamDb)
           BS.writeFile upstreamDb ""
           createDirectoryIfMissing True (unStoreDir planted)
           plantedDir <- canonicalStoreDir planted
+          BS.writeFile (storePathToFilePath plantedDir held) "held\n"
           refusal <- upstreamManagedRefusal ReplacesUpstreamPaths plantedDir
-          (nothingAdded, added, built, checked) <-
+          ((nothingAdded, added, built, checked), (heldEnsured, missingEnsured)) <-
             withLocalStore testLogger (defaultBuildConfig plantedDir) $ \ops ->
-              (,,,)
-                <$> soAddEvalObjects ops noObjects
-                <*> soAddEvalObjects ops (EvalObjects Map.empty (Map.singleton (storePathToText defaultStoreDir (StorePath (T.replicate 32 "t") "tree")) ([], WriteRecursive)) Map.empty)
-                <*> soBuild ops []
-                <*> soCheck ops (StorePath (T.replicate 32 "c") "checked.drv") ("out" :| [])
+              (,)
+                <$> ( (,,,)
+                        <$> soAddEvalObjects ops noObjects
+                        <*> soAddEvalObjects ops (EvalObjects Map.empty (Map.singleton (storePathToText defaultStoreDir (StorePath (T.replicate 32 "t") "tree")) ([], WriteRecursive)) Map.empty)
+                        <*> soBuild ops []
+                        <*> soCheck ops (StorePath (T.replicate 32 "c") "checked.drv") ("out" :| [])
+                    )
+                <*> ((,) <$> soEnsurePath ops held <*> soEnsurePath ops (StorePath (T.replicate 32 "m") "missing"))
           opened <- Dir.doesDirectoryExist (metaDir plantedDir)
           pure $ case refusal of
             Just reason ->
@@ -3038,6 +3061,8 @@ testStoreOpsIO = do
                 `andThen` assertEqual "add" (Left reason) added
                 `andThen` assertEqual "build" (Left (BuildStop reason 1)) built
                 `andThen` assertEqual "check" (Left (BuildStop reason 1)) checked
+                `andThen` assertEqual "ensure of a path whose tree is there" (Right ()) heldEnsured
+                `andThen` assertEqual "ensure of a path the tree lacks" (Left (BuildStop reason 1)) missingEnsured
                 `andThen` assertEqual "opened" False opened
             Nothing -> Fail "the planted store was not refused",
         -- Upstream's worker logs the failure that left a request unrealised

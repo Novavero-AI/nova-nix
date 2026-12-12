@@ -1169,6 +1169,21 @@ instance MonadEval EvalIO where
           Just (Right found) -> Right ((,) named . doPath <$> find ((== output) . doName) (drvOutputs found))
           Nothing -> Right Nothing
 
+  -- A read-only session ensures nothing, as upstream's read-only
+  -- evaluation skips ensurePath.  A read-write one asks its store to
+  -- ensure every path but what evaluation made, which upstream's would
+  -- have added as it made it, and this session adds before anything
+  -- reads it.
+  ensureStorePath sp = do
+    st <- EvalIO ask
+    case esStore st of
+      ReadOnlySession _ _ -> pure ()
+      ReadWriteSession ops -> do
+        made <- isJust <$> pendingOrigin sp
+        unless made (wrapIO (soEnsurePath ops sp) >>= either refused pure)
+    where
+      refused stop = let (message, status) = stopReported stop in throwEvalErrorWithStatus status (TE.decodeUtf8Lenient message)
+
   storeSourcePath given rawPath = do
     ref <- EvalIO (asks esSourcePathCache)
     -- Upstream names the copy a coercion makes by the path's base name,
@@ -1638,10 +1653,32 @@ validAmong queries paths
 storePathHeld :: SP.StorePath -> EvalIO Bool
 storePathHeld sp = do
   st <- EvalIO ask
-  pending <- pendingPaths
+  origin <- pendingOrigin sp
   let (mode, queries) = sessionQueries (esStore st)
   valid <- validAmong queries (Set.singleton sp)
-  pure (readableIn mode pending valid sp)
+  pure (readableIn mode (maybe Map.empty (Map.singleton sp) origin) valid sp)
+
+-- | The entry 'pendingPaths' holds for one store path, if any, found by
+-- a lookup in each cache rather than by making the whole map: how the
+-- path came to be when evaluation made it and the session has not added
+-- it to its store, or when a fetcher fetched it.
+pendingOrigin :: SP.StorePath -> EvalIO (Maybe PendingOrigin)
+pendingOrigin sp = do
+  st <- EvalIO ask
+  EvalIO . liftIO $ do
+    copied <- Set.member sp <$> readIORef (esSourceCopyPaths st)
+    written <- Map.member text <$> readIORef (esStoreWriteCache st)
+    recorded <- Map.member text <$> readIORef (esDrvClosure st)
+    fetched <- Set.member text <$> readIORef (esFetched st)
+    added <- Set.member text <$> readIORef (esAdded st)
+    pure (originOf (copied || written || recorded) fetched added)
+  where
+    text = canonicalStorePathText sp
+    originOf made fetched added
+      | not made = Nothing
+      | fetched = Just Fetched
+      | added = Nothing
+      | otherwise = Just Computed
 
 -- | The store paths of what evaluation has made and the session has not
 -- added to its store, each with how it came to be: the sources it named,

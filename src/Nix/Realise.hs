@@ -53,6 +53,9 @@ module Nix.Realise
     ClosureOutcome (..),
     substituteClosure,
     noWriteAccessMessage,
+    PathEnsured (..),
+    EnsureFailure (..),
+    ensureFailureMessage,
 
     -- * Whether a derivation may be substituted
     DerivationAttrs (..),
@@ -396,6 +399,39 @@ substitutionOrder path = (spName path, path)
 -- @printStorePath@ names it.
 noWriteAccessMessage :: StorePath -> Text
 noWriteAccessMessage path = "cannot substitute path '" <> storePathToText defaultStoreDir path <> "' - no write access to the Nix store"
+
+-- | How a path was made valid ('Nix.Builder.ensurePath'), as upstream's
+-- goal for substituting a path reports a success.
+data PathEnsured
+  = -- | The store held it already.
+    PathWasValid
+  | -- | It was substituted, with what it references.
+    PathSubstituted
+  deriving (Eq, Show)
+
+-- | Why a path could not be made valid, as upstream's goal for
+-- substituting it fails (@PathSubstitutionGoal::substitute@ in
+-- substitution-goal.cc at 2.36.0) and its worker's @ensurePath@ then
+-- throws (@Worker::ensurePath@ in build\/entry-points.cc).
+data EnsureFailure
+  = -- | No cache offers the path, or none that offers it delivered it:
+    -- upstream's @NoSubstituters@.
+    NoSubstituter !StorePath
+  | -- | A cache offers the path, and something it references could not
+    -- be substituted: upstream's @DependencyFailed@.
+    ReferencesUnsubstituted !StorePath
+  | -- | A cache could not be asked, with why, which upstream's goal
+    -- throws.
+    CacheUnasked !Text
+  deriving (Eq, Show)
+
+-- | An 'EnsureFailure' in upstream's words, the path named under the
+-- logical store directory, as upstream's @printStorePath@ names it.
+ensureFailureMessage :: EnsureFailure -> Text
+ensureFailureMessage = \case
+  NoSubstituter path -> "path '" <> storePathToText defaultStoreDir path <> "' is required, but there is no substituter that can build it"
+  ReferencesUnsubstituted path -> "some references of path '" <> storePathToText defaultStoreDir path <> "' could not be realised"
+  CacheUnasked why -> why
 
 -- ---------------------------------------------------------------------------
 -- Whether a derivation may be substituted

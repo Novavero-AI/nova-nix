@@ -194,6 +194,7 @@ import Nix.Eval.Types
     StringContextElement (..),
     Thunk (..),
     attrSetElems,
+    attrSetEntries,
     attrSetFindName,
     attrSetFoldM,
     attrSetFromMap,
@@ -2823,27 +2824,32 @@ builtinAppendContext :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinAppendContext (VStr s ctx) contextArg =
   argValue contextArg >>= \case
     VAttrs contextAttrs -> do
-      newCtx <- attrSetToMap contextAttrs >>= parseContextAttrs
+      newCtx <- parseContextAttrs contextAttrs
       pure (VStr s (ctx <> newCtx))
     other -> expectedFailure "a set" other
 builtinAppendContext other _ = expectedFailure "a string" other
 
--- | Parse a context attrset into a StringContext.
--- Each key is a store path; each value is an attrset with optional
--- @path@, @allOutputs@, and @outputs@ fields.
-parseContextAttrs :: (MonadEval m) => Map Text Thunk -> m StringContext
+-- | Parse a context attrset into a StringContext, walking it in symbol
+-- order, as upstream's prim_appendContext walks its @Bindings@
+-- (context.cc).  Each key is a store path; each value is an attrset with
+-- optional @path@, @allOutputs@, and @outputs@ fields.
+parseContextAttrs :: (MonadEval m) => AttrSet -> m StringContext
 parseContextAttrs attrs = do
-  elements <- mapM parseOneCtx (Map.toList attrs)
+  elements <- mapM parseOneCtx =<< attrSetEntries attrs
   pure (StringContext (Set.fromList (concat elements)))
   where
     -- The key must parse as a store path, checked before its value is
     -- forced, as upstream's prim_appendContext checks it (context.cc); a
-    -- fabricated identity here would flow into derivation inputs.
-    parseOneCtx (pathText, thunk) = do
+    -- fabricated identity here would flow into derivation inputs.  The
+    -- path is then made valid unless the store is read-only, before the
+    -- value is forced, as upstream ensures it there.
+    parseOneCtx (name, entry) = do
+      let pathText = symbolText name
       sp <- case parseStorePath defaultStoreDir pathText of
         Just parsed -> pure parsed
         Nothing -> throwEvalError ("context key '" <> pathText <> "' is not a store path")
-      val <- force thunk
+      ensureStorePath sp
+      val <- force (entryThunk entry)
       case val of
         VAttrs inner -> do
           hasPath <- getBoolAttr "path" inner
@@ -3997,12 +4003,13 @@ builtinStorePath arg = do
 --
 -- A path outside the store is upstream's @isInStore@ refusal; one inside
 -- it whose component is no store path is its @StorePath@ constructor's
--- ('storePathFromBaseName').
+-- ('storePathFromBaseName').  The store path is then made valid unless
+-- the store is read-only ('ensureStorePath'), as upstream ensures it.
 validateStorePath :: (MonadEval m) => StringContext -> Text -> m NixValue
 validateStorePath context p = case T.stripPrefix storeDirPrefix p of
   Just rest
     | not (T.null rest) ->
-        either throwEvalError (\sp -> pure (VStr (TE.encodeUtf8 p) (context <> plainContext sp))) (storePathFromBaseName (T.takeWhile (/= '/') rest))
+        either throwEvalError (\sp -> VStr (TE.encodeUtf8 p) (context <> plainContext sp) <$ ensureStorePath sp) (storePathFromBaseName (T.takeWhile (/= '/') rest))
   _ -> throwEvalError ("path '" <> p <> "' is not in the Nix store")
 
 -- ---------------------------------------------------------------------------

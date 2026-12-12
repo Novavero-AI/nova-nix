@@ -832,7 +832,7 @@ flag name = case name of
   NoLocationFlag ->
     long "no-location" Nothing "Leave the positions of attributes and functions out of the `--xml` document" evalOnly
   ReadWriteModeFlag ->
-    long "read-write-mode" Nothing "Write what evaluation makes (`builtins.toFile`, `builtins.path` and the like) to the store and register it, and build or substitute what a path's context names, as `build` does; without it `eval` computes those paths, writes only what a fetcher fetches, and of the outputs a path's context names builds only those that may not be substituted, every one under `substitute = false` and otherwise those of a derivation whose `allowSubstitutes` is false while `always-allow-substitutes` is off, refusing to substitute any other" evalOnly
+    long "read-write-mode" Nothing "Write what evaluation makes (`builtins.toFile`, `builtins.path` and the like) to the store and register it, build or substitute what a path's context names, and make the store path `builtins.storePath` or `builtins.appendContext` names valid, substituting it and failing when no cache has it, as `build` does; without it `eval` computes those paths, writes only what a fetcher fetches, leaves the paths those two builtins name as they are, and of the outputs a path's context names builds only those that may not be substituted, every one under `substitute = false` and otherwise those of a derivation whose `allowSubstitutes` is false while `always-allow-substitutes` is off, refusing to substitute any other" evalOnly
   IncludeFlag ->
     short 'I' "include" (Just "NAME=PATH") "Add a search path entry (repeatable), ahead of the entries of `nix-path`; `PATH` may be the URL of an archive, which is downloaded into the store and unpacked" evaluating
   NixPathFlag ->

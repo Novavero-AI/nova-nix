@@ -108,6 +108,7 @@ module Test.Eval
     testScratchDirs,
     testRealiseContext,
     testRealiseContextIO,
+    testEnsureStorePathIO,
     testTargetArgs,
     testPhase4,
     testPhase4IO,
@@ -164,6 +165,7 @@ import Control.Exception (IOException, bracket, bracket_, displayException, eval
 import Control.Monad (filterM, foldM, forM, forM_, replicateM, replicateM_, unless, void, when, zipWithM)
 import DaemonLink (isolatedStoreEnvironment)
 import Data.Bits (shiftL, shiftR, (.|.))
+import Data.Bool (bool)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
@@ -277,7 +279,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOStore, evalNixIOStoreDir, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testSessionStore, testVar, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOReadOnly, evalNixIOStore, evalNixIOStoreDir, evalNixIOStoreReadOnly, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestIOReadOnly, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testReadOnlyEvalState, testSessionStore, testVar, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -4505,6 +4507,14 @@ testBatch1 = do
       runTest "appendContext checks a key before it forces the key's value" $
         assertEvalError "appendContext-key-first" "builtins.appendContext \"x\" { \"bad\" = throw \"v\"; }" "context key 'bad' is not a store path"
           `andThen` assertEvalError "appendContext-key-before-set" "builtins.appendContext \"x\" { \"bad\" = 1; }" "context key 'bad' is not a store path",
+      -- prim_appendContext walks its Bindings, which are sorted by symbol
+      -- (context.cc), so the key whose name was interned first, here the
+      -- one written first, is read first.
+      runTest "appendContext reads its keys in symbol order, not by name" $
+        assertEvalError
+          "appendContext-symbol-order"
+          "builtins.appendContext \"x\" { \"/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-appendcontext-walk\" = throw \"written first\"; \"/nix/store/00000000000000000000000000000000-appendcontext-walk\" = throw \"written second\"; }"
+          "written first",
       runTest "appendContext accepts a store-path key" $
         assertEval
           "appendContext-ok"
@@ -7066,6 +7076,9 @@ testPlainStringContext = do
 
 -- | The readers of a plain string that reach the store or the
 -- filesystem, with a string without context: each reads it as before.
+-- The string comes from one whose context names a path no store holds,
+-- so each evaluation is read-only, as nix-instantiate --eval runs, which
+-- leaves that path as it is.
 testPlainStringContextIO :: IO [Bool]
 testPlainStringContextIO = do
   putStrLn "eval/plain-string-context-io"
@@ -7077,9 +7090,9 @@ testPlainStringContextIO = do
   BS.writeFile (dir </> "f") "contents"
   results <-
     sequence
-      [ runTestIO "toFile reads a name without context" dir (withPlainStrings "a" "builtins.toFile p \"x\" == builtins.toFile \"a\" \"x\"") (VBool True),
-        runTestIO "hashFile reads an algorithm without context" dir (withPlainStrings "sha256" ("builtins.hashFile p " <> file)) (mkStr "d1b2a59fbea7e20077af9f91b27e95e865061b270be03ff539ab3b73587882e8"),
-        runTestIO
+      [ runTestIOReadOnly "toFile reads a name without context" dir (withPlainStrings "a" "builtins.toFile p \"x\" == builtins.toFile \"a\" \"x\"") (VBool True),
+        runTestIOReadOnly "hashFile reads an algorithm without context" dir (withPlainStrings "sha256" ("builtins.hashFile p " <> file)) (mkStr "d1b2a59fbea7e20077af9f91b27e95e865061b270be03ff539ab3b73587882e8"),
+        runTestIOReadOnly
           "findFile reads a name without context"
           dir
           (withPlainStrings "a" ("builtins.findFile [ { prefix = \"a\"; path = " <> nixQuotedPath dir <> "; } ] p"))
@@ -7527,8 +7540,9 @@ testBatchB = do
           (VBool True),
       -- Under the IO evaluator, which hashes a dependent derivation's
       -- inputs as upstream's does; the pure one has no store to read them
-      -- from.
-      runTestIO
+      -- from.  Read-only, as nix-instantiate --eval runs, which does not
+      -- make the output valid.
+      runTestIOReadOnly
         "a derivation naming storePath of an output depends on its derivation"
         testBaseDir
         "let drv = derivation { name = \"d\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }; in builtins.unsafeDiscardStringContext (derivation { name = \"e\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; src = builtins.storePath \"${drv}\"; }).drvPath"
@@ -10215,12 +10229,15 @@ data FakeCall
     FakeWritten !EvalWrite
   | -- | A path held before the store was asked about it.
     FakeHeld !StorePath
+  | -- | A path the store was asked to make valid.
+    FakeEnsured !StorePath
   deriving (Eq, Show)
 
 -- | A store holding the paths the predicate admits and what is added to
 -- it, answering every add and build as done and the build's with the stop
--- given, and recording each call.  Evaluation writes its trees in the
--- store's directory.
+-- given, refusing to make valid a path it does not hold
+-- ('fakeEnsureRefusal'), and recording each call.  Evaluation writes its
+-- trees in the store's directory.
 fakeRealiseStore :: (StorePath -> Bool) -> Maybe BuildStop -> IO (StoreOps IO, IO [FakeCall])
 fakeRealiseStore = fakeStore FakeWrittenInDirectory
 
@@ -10265,6 +10282,7 @@ fakeStore writes holds stop = do
             soAddEvalObjects = \objects -> Right () <$ (record FakeAdded >> modifyIORef' added (<> objectPaths objects)),
             soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
             soBuild = \requests -> maybe (Right ()) Left stop <$ record (FakeBuilt requests),
+            soEnsurePath = \path -> record (FakeEnsured path) >> held path <&> bool (Left (fakeEnsureRefusal path)) (Right ()),
             soCheck = \_ _ -> pure (Right ()),
             soAddOutLinkRoot = \link _ -> pure (Right link),
             soEvalWrites = case writes of
@@ -10272,6 +10290,10 @@ fakeStore writes holds stop = do
               FakeAddedAsMade -> AddedAsMade (MadeOps {moAdd = takeWrite, moHold = \path -> Right () <$ record (FakeHeld path)})
           }
   pure (ops, reverse <$> readIORef calls)
+
+-- | How a fake store refuses to make valid a path it does not hold.
+fakeEnsureRefusal :: StorePath -> BuildStop
+fakeEnsureRefusal path = BuildStop ("no cache holds '" <> storePathToText defaultStoreDir path <> "'") 7
 
 -- | A read-only session over a fake store's queries and build.
 readOnlyOver :: StoreOps IO -> SessionStore
@@ -11090,6 +11112,85 @@ testRealiseContextIO = do
   forceRemoveIfExists root
   pure (readerResults <> results)
 
+-- | @builtins.storePath@ and @builtins.appendContext@ make the path they
+-- name valid unless the session is read-only, as upstream's do unless
+-- its store is (@prim_storePath@ in primops.cc and @prim_appendContext@
+-- in context.cc, at 2.36.0): a read-write session asks its store to
+-- ensure each path evaluation did not make and fails with the store's
+-- refusal, and a read-only one asks nothing.
+testEnsureStorePathIO :: IO [Bool]
+testEnsureStorePathIO = do
+  putStrLn "eval/ensure-store-path-io"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-ensure-store-path"
+      storeDir = StoreDir (root </> "store")
+      writtenFirst = StorePath (T.replicate 32 "5") "ensure-first"
+      writtenSecond = StorePath (T.replicate 32 "4") "ensure-second"
+      absent = StorePath (T.replicate 32 "6") "ensure-absent"
+      quoted path = "\"" <> storePathToText defaultStoreDir path <> "\""
+      storePathOf path = "builtins.storePath " <> quoted path
+      appending entries = "builtins.appendContext \"x\" { " <> T.concat [quoted path <> " = " <> value <> "; " | (path, value) <- entries] <> "}"
+      plainly path = (path, "{ path = true; }")
+      evalIn store source = do
+        st <- newEvalStateWith testLogger unrestrictedPolicy [] store storeDir root
+        evalTracedIn st root source
+      -- The answer and the paths the store was asked to make valid.
+      ensuring holds session source = do
+        (ops, calls) <- fakeRealiseStore holds Nothing
+        answer <- evalIn (session ops) source
+        asked <- calls
+        pure (answer, [path | FakeEnsured path <- asked])
+      refusedWith path answer = case (answer, fakeEnsureRefusal path) of
+        (Left failure, BuildStop message status) -> failureMessage failure == message && failureStatus failure == status
+        _ -> False
+  forceRemoveIfExists root
+  results <-
+    sequence
+      [ runTestM "storePath in a read-write session asks the store to make the path valid, and returns it" $ do
+          (answer, asked) <- ensuring (== writtenFirst) ReadWriteSession (storePathOf writtenFirst)
+          pure $ case answer of
+            Right (VStr bytes _) | TE.decodeUtf8 bytes == storePathToText defaultStoreDir writtenFirst, asked == [writtenFirst] -> Pass
+            other -> Fail ("expected the path after one ensure, got: " <> T.pack (show (other, asked))),
+        runTestM "storePath in a read-write session fails with the store's refusal of a path it cannot make valid, and its status" $ do
+          (answer, asked) <- ensuring (const False) ReadWriteSession (storePathOf absent)
+          pure (if refusedWith absent answer && asked == [absent] then Pass else Fail (T.pack (show (answer, asked)))),
+        -- prim_appendContext walks its Bindings, sorted by symbol, and
+        -- ensures each key before it forces the key's value.
+        runTestM "appendContext in a read-write session makes each key valid in symbol order, each before its value is forced" $ do
+          (answer, asked) <- ensuring (`elem` [writtenFirst, writtenSecond]) ReadWriteSession (appending [plainly writtenFirst, plainly writtenSecond])
+          (refused, refusedAsked) <- ensuring (const False) ReadWriteSession (appending [(absent, "throw \"forced\"")])
+          pure $
+            assertEqual "ensured" (Right (mkStr "x"), [writtenFirst, writtenSecond]) (fmap stripContext answer, asked)
+              `andThen` assertEqual ("refused: " <> T.pack (show refused)) (True, [absent]) (refusedWith absent refused, refusedAsked),
+        -- prim_tryEval catches an AssertionError alone (primops.cc), and
+        -- the store's failure to make a path valid is an Error.
+        runTestM "builtins.tryEval does not catch the store's refusal to make a path valid, from storePath or appendContext" $ do
+          (stored, _) <- ensuring (const False) ReadWriteSession ("builtins.tryEval (" <> storePathOf absent <> ")")
+          (appended, _) <- ensuring (const False) ReadWriteSession ("builtins.tryEval (" <> appending [plainly absent] <> ")")
+          pure (if refusedWith absent stored && refusedWith absent appended then Pass else Fail (T.pack (show (stored, appended)))),
+        runTestM "a path evaluation made is not asked of the store, by storePath or appendContext" $ do
+          let made = "builtins.toFile \"ensure-made\" \"made\""
+          (stored, storedAsked) <- ensuring (const False) ReadWriteSession ("builtins.storePath (" <> made <> ")")
+          (appended, appendedAsked) <- ensuring (const False) ReadWriteSession ("let f = " <> made <> "; in builtins.appendContext \"x\" { ${builtins.unsafeDiscardStringContext f} = { path = true; }; }")
+          pure $ case (stored, appended) of
+            (Right _, Right _) | null storedAsked, null appendedAsked -> Pass
+            other -> Fail ("expected both answered with nothing asked, got: " <> T.pack (show (other, storedAsked, appendedAsked))),
+        -- nix-instantiate --eval runs read-only (nix-instantiate.cc), and
+        -- both builtins ensure a path only unless settings.readOnlyMode.
+        runTestM "a read-only session asks nothing of the store, by storePath or appendContext" $ do
+          (stored, storedAsked) <- ensuring (const False) readOnlyOver (storePathOf absent)
+          (appended, appendedAsked) <- ensuring (const False) readOnlyOver (appending [plainly absent])
+          pure $ case (stored, appended) of
+            (Right _, Right _) | null storedAsked, null appendedAsked -> Pass
+            other -> Fail ("expected both answered with nothing asked, got: " <> T.pack (show (other, storedAsked, appendedAsked)))
+      ]
+  forceRemoveIfExists root
+  pure results
+  where
+    stripContext = \case
+      VStr bytes _ -> VStr bytes emptyContext
+      other -> other
+
 -- | Upstream's @autoCallFunction@ (eval.cc at 2.24.9) over the pure
 -- evaluator, each case a set of @fun@, the value called, and @args@,
 -- whose attributes are the arguments, unforced; and the targets and
@@ -11392,10 +11493,12 @@ testStorePathLinksIO = do
       createDirectoryIfMissing True dir
       Dir.createFileLink target (dir </> "path")
       Dir.createFileLink (target <> "/bin") (dir </> "sub")
+      -- Read-only, as nix-instantiate --eval runs, which leaves the path
+      -- the store does not hold as it is.
       results <-
         sequence
-          [ runTestIO "a link into the store names the store path" dir (through "path") (VStr (TE.encodeUtf8 (T.pack target)) (Context.plainContext (StorePath "00000000000000000000000000000000" "x"))),
-            runTestIO "a link to a subpath names the subpath" dir (through "sub") (VStr (TE.encodeUtf8 (T.pack (target <> "/bin"))) (Context.plainContext (StorePath "00000000000000000000000000000000" "x")))
+          [ runTestIOReadOnly "a link into the store names the store path" dir (through "path") (VStr (TE.encodeUtf8 (T.pack target)) (Context.plainContext (StorePath "00000000000000000000000000000000" "x"))),
+            runTestIOReadOnly "a link to a subpath names the subpath" dir (through "sub") (VStr (TE.encodeUtf8 (T.pack (target <> "/bin"))) (Context.plainContext (StorePath "00000000000000000000000000000000" "x")))
           ]
       Dir.removePathForcibly dir
       pure results
@@ -11633,7 +11736,9 @@ namesOnlyChild source = case parseNix testBaseDir (SourceFile namesOnlyFile) (TE
   Left err -> putStrLn ("error: " <> show err)
   Right parsed -> do
     storeDir <- evalNixIOStoreDir
-    st <- testEvalState storeDir testBaseDir
+    -- Read-only, as nova-nix eval evaluates, so a context naming a path
+    -- the store does not hold is not made valid.
+    st <- testReadOnlyEvalState storeDir testBaseDir
     before <- symbolCount
     result <- runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
     after <- symbolCount
@@ -12004,7 +12109,9 @@ testStringSharing = do
                   "in",
                   "builtins.deepSeq l l"
                 ]
-        result <- evalNixIO tmpBase source
+        -- The context names a path no store holds, which a read-only
+        -- evaluation leaves as it is.
+        result <- evalNixIOReadOnly tmpBase source
         case result of
           Left failure -> pure (Fail failure)
           Right (VList list) -> do
@@ -12938,6 +13045,7 @@ instance MonadEval StubStoreEval where
     let key = storePathToText defaultStoreDir sp
      in Map.member key (seDrvs env) || Map.member key (seUnreadable env)
   realiseContext _ = pure (Right ())
+  ensureStorePath _ = pure ()
   storeSourcePath _ = pure
   evalPolicy = pure unrestrictedPolicy
   corepkgsDir = pure Nothing
@@ -13211,17 +13319,24 @@ testInStoreCopyIO = do
         forceRemoveIfExists linkSources
         forceRemoveIfExists buildStore
         pure outcome
-      inEval label source expected = runTestM label $ do
-        result <- evalNixIOStore (StoreDir evalStore) tmpBase source
+      inEval = inEvalBy evalNixIOStore
+      inEvalBy evaluator label source expected = runTestM label $ do
+        result <- evaluator (StoreDir evalStore) tmpBase source
         pure (assertRight label result (assertEqual label expected))
       -- The same evaluation through a store directory that is a symlink
       -- to the evaluation's store.
-      inLinkedStore label source expected = runTestM label $ do
+      inLinkedStore = inLinkedStoreBy evalNixIOStore
+      inLinkedStoreBy evaluator label source expected = runTestM label $ do
         forceRemoveIfExists linkedStore
         Dir.createDirectoryLink evalStore linkedStore
-        result <- evalNixIOStore (StoreDir linkedStore) tmpBase source
+        result <- evaluator (StoreDir linkedStore) tmpBase source
         Dir.removeDirectoryLink linkedStore
         pure (assertRight label result (assertEqual label expected))
+      -- storePath read-only, as nix-instantiate --eval evaluates: the
+      -- trees placed here are not registered, and a read-only
+      -- evaluation does not make them valid.
+      storePathIn = inEvalBy evalNixIOStoreReadOnly
+      storePathInLinkedStore = inLinkedStoreBy evalNixIOStoreReadOnly
   placeTree evalStore
   -- A folding volume holds the case-variant sibling under the suffix and
   -- reads it back without it, as the store reads its own paths.
@@ -13263,14 +13378,14 @@ testInStoreCopyIO = do
                 ("\"${" <> inTree "abslink/f" <> "}\"")
                 (storePathStringValue otherCopy),
               inEval "builtins.path copies what a link inside a store path points to" ("builtins.path { path = " <> inTree "link" <> "; }") (storePathStringValue linkTargetCopy),
-              inEval
+              storePathIn
                 "storePath names what a link inside a store path points to"
                 ("builtins.storePath " <> inTree "link")
                 (VStr (TE.encodeUtf8 (inTree "data.txt")) (StringContext (Set.singleton (SCPlain treePath)))),
               -- The store directory stands for the store wherever it is,
               -- so following links never leaves store text for the
               -- directory a symlinked store resolves to.
-              inLinkedStore
+              storePathInLinkedStore
                 "a store directory that is a symlink keeps resolved store text in the store"
                 ("builtins.storePath " <> inTree "link")
                 (VStr (TE.encodeUtf8 (inTree "data.txt")) (StringContext (Set.singleton (SCPlain treePath)))),
@@ -13288,7 +13403,7 @@ testInStoreCopyIO = do
               inEval "builtins.path follows a host link into the store and an absolute link inside it" ("builtins.path { path = " <> onHost "abs" <> "; }") (storePathStringValue absCopy),
               inEval "builtins.path follows a host link into the store and a relative link inside it" ("builtins.path { path = " <> onHost "rel" <> "; }") (storePathStringValue relCopy),
               inEval "filterSource follows a host link into the store and the links inside it" ("builtins.filterSource (p: t: true) " <> onHost "abs") (storePathStringValue absCopy),
-              inEval
+              storePathIn
                 "storePath follows a host link into the store and the links inside it"
                 ("builtins.storePath " <> onHost "abs")
                 (VStr (TE.encodeUtf8 (inStore otherBase)) (StringContext (Set.singleton (SCPlain otherPath)))),

@@ -1623,6 +1623,35 @@ echo "== what a deprecated hash format name warns of =="
 check "base32, which is warned of as a deprecated alias of nix32" 'builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base32"; }'
 echo
 
+echo "== what storePath and appendContext make valid =="
+# Unless the store is read-only, each makes the path it names valid,
+# substituting it, and fails when no substituter has it (ensurePath in
+# prim_storePath, primops.cc, and in prim_appendContext, context.cc).
+# nix-instantiate --eval runs read-only unless given --read-write-mode
+# (main_nix_instantiate in nix-instantiate.cc), so a read-only evaluation
+# returns the path the store does not hold.  No substituter is configured
+# for the rows that write.  2.34.0 reports the substitution goal's failure
+# (Worker::ensurePath in entry-points.cc), where 2.24.9 says the path does
+# not exist and cannot be created.  appendContext takes its keys in symbol
+# order, the order in which their names were first interned, which here is
+# the order they are written in, and makes each valid before it forces the
+# key's value.
+unheld="/nix/store/00000000000000000000000000000000-parity-ensure-unheld"
+unheldToo="/nix/store/11111111111111111111111111111111-parity-ensure-unheld-too"
+check "storePath of a path the store does not hold, read-only" "builtins.storePath \"$unheld\""
+check "appendContext naming a path the store does not hold, read-only" "builtins.appendContext \"x\" { \"$unheld\" = { path = true; }; }"
+refusedAtPosition "appendContext forces its values in symbol order" "builtins.appendContext \"x\" { \"$unheldToo\" = throw \"forced first\"; \"$unheld\" = throw \"forced second\"; }"
+if upstreamAtLeast 2.34.0; then
+  withConfig "substituters =" withFlags --read-write-mode refusedAtPosition "storePath of a path no substituter has, under --read-write-mode" "builtins.storePath \"$unheld\""
+  withConfig "substituters =" withFlags --read-write-mode refusedAtPosition "appendContext naming a path no substituter has, under --read-write-mode" "builtins.appendContext \"x\" { \"$unheld\" = { path = true; }; }"
+  withConfig "substituters =" withFlags --read-write-mode refusedAtPosition "appendContext makes its keys valid in symbol order, under --read-write-mode" "builtins.appendContext \"x\" { \"$unheldToo\" = { path = true; }; \"$unheld\" = { path = true; }; }"
+  withConfig "substituters =" withFlags --read-write-mode refusedAtPosition "appendContext makes a key valid before it forces the value, under --read-write-mode" "builtins.appendContext \"x\" { \"$unheld\" = throw \"forced\"; }"
+  # prim_tryEval catches an AssertionError alone (primops.cc).
+  withConfig "substituters =" withFlags --read-write-mode refusedAtPosition "tryEval does not catch storePath's failure, under --read-write-mode" "builtins.tryEval (builtins.storePath \"$unheld\")"
+  withConfig "substituters =" withFlags --read-write-mode refusedAtPosition "tryEval does not catch appendContext's failure, under --read-write-mode" "builtins.tryEval (builtins.appendContext \"x\" { \"$unheld\" = { path = true; }; })"
+fi
+echo
+
 echo "== what storePath refuses of a name that is no store path =="
 # The StorePath constructor's refusals (path.cc): 2.35.2 refuses a hash not
 # followed by a dash, and 2.36.0 calls the name a basename in the others.
