@@ -2325,6 +2325,7 @@ testTargetArgsCLI :: IO [Bool]
 testTargetArgsCLI = do
   putStrLn "cli/target-args"
   shell <- findTestShell
+  projectDir <- Dir.getCurrentDirectory
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-target-args"
   ambient <- isolatedStoreEnvironment root
@@ -2338,6 +2339,12 @@ testTargetArgsCLI = do
           ((Proc.proc "cabal" (cliArgs args)) {Proc.env = Just environment})
           ""
       runCLI = runCLIWith isolatedEnv
+      -- cabal finds the project from the directory it runs in, so the
+      -- project is named for a run in another directory.
+      runCLIIn dir args =
+        Proc.readCreateProcessWithExitCode
+          ((Proc.proc "cabal" (["run", "-v0", "--project-dir", projectDir, "exe:nova-nix", "--"] ++ args)) {Proc.env = Just isolatedEnv, Proc.cwd = Just dir})
+          ""
       -- Read as bytes: a message's position may name a guillemet-quoted
       -- origin, which the locale's encoding need not decode.
       runCLIBytes args = runWithBytes "cabal" isolatedEnv (cliArgs args) ""
@@ -2388,6 +2395,12 @@ testTargetArgsCLI = do
         missing <- runCLI ["eval", "--arg", "y", "1", at "needs.nix"]
         unused <- runCLI ["eval", "--arg", "x", "1", "--arg", "z", "throw \"never\"", at "only-x.nix"]
         directory <- runCLI ["eval", at "evaldir"]
+        -- nix-instantiate reads ./default.nix given no file, and nix-build
+        -- builds . given no target (nix-instantiate.cc and nix-build.cc).
+        noTargetEval <- runCLIIn (at "evaldir") ["eval"]
+        noTargetBuild <- runCLIIn (at "pkg") ["build", "--store", root </> "store", "--no-out-link"]
+        createDirectoryIfMissing True (at "empty")
+        noDefault <- runCLIIn (at "empty") ["eval"]
         defaulted <- build [at "pkg"]
         renamed <- build ["--argstr", "name", "renamed", at "pkg"]
         found <- build ["-I", "nixpkgs=" <> at "nixpkgs", "<nixpkgs>", "-A", "hello"]
@@ -2498,6 +2511,16 @@ testTargetArgsCLI = do
                 prints "1" unused,
               runTest "eval reads a directory's default.nix" $
                 prints "\"read from default.nix\"" directory,
+              runTest "eval given no target reads ./default.nix, as nix-instantiate does" $
+                prints "\"read from default.nix\"" noTargetEval,
+              runTest "build given no target builds the working directory's default.nix, as nix-build builds ." $
+                case (printed noTargetBuild, printed defaulted) of
+                  (Just built, Just expected) | built == expected -> Pass
+                  _ -> Fail ("no target: " <> outcome noTargetBuild <> "; the directory named: " <> outcome defaulted),
+              runTest "eval given no target where no default.nix exists fails naming ./default.nix" $
+                case errorLines noDefault of
+                  (ExitFailure 1, line : _) | "cannot read ./default.nix: " `isPrefixOf` line -> Pass
+                  _ -> Fail (outcome noDefault),
               runTest "build reads a directory's default.nix and calls its function with the defaults" $
                 case printed defaulted of
                   Just path | "-pkg" `isSuffixOf` path -> Pass
@@ -2791,8 +2814,22 @@ testInstantiateCLI = do
         runTest "instantiate takes the targets and the attribute path build does" $
           assertEqual "a file" (Right (Cli.CmdInstantiate (Cli.TargetFile "f.nix") (Just "a.b") Nothing)) (parsed ["instantiate", "f.nix", "-A", "a.b"])
             `andThen` assertEqual "a search path name" (Right (Cli.CmdInstantiate (Cli.TargetSearchPath "nixpkgs") (Just "hello") Nothing)) (parsed ["instantiate", "<nixpkgs>", "--attr", "hello"])
-            `andThen` assertEqual "no target" (Left "instantiate requires a PATH, <NAME> or --expr EXPR") (parsed ["instantiate"])
+            `andThen` assertEqual "no target" (Right (Cli.CmdInstantiate (Cli.TargetFile "./default.nix") Nothing Nothing)) (parsed ["instantiate"])
             `andThen` assertEqual "two targets" (Left "instantiate takes one PATH, <NAME> or --expr, not two") (parsed ["instantiate", "a.nix", "b.nix"]),
+        -- nix-instantiate reads ./default.nix given no file and nix-build
+        -- builds . given no target; a bare nova-nix is still a usage error.
+        runTest "eval and instantiate given no target read nix-instantiate's default, build and trust nix-build's, and the rest still ask for one" $
+          assertEqual "eval" (Right (Cli.CmdEval (Cli.TargetFile "./default.nix"))) (parsed ["eval"])
+            `andThen` assertEqual "eval with a flag" (Right (Cli.CmdEval (Cli.TargetFile "./default.nix"))) (parsed ["eval", "--strict"])
+            `andThen` assertEqual "build" (Right (Cli.CmdBuild (Cli.TargetFile ".") (Just "hello") (Cli.OutLinkAt "result"))) (parsed ["build", "-A", "hello"])
+            `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.TargetFile ".") Nothing Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust"])
+            `andThen` assertEqual "no command" (Right Cli.CmdUsage) (parsed [])
+            `andThen` assertEqual "develop" (Left "develop requires a PATH, <NAME> or --expr EXPR") (parsed ["develop"])
+            `andThen` assertEqual "print-dev-env" (Left "print-dev-env requires a PATH, <NAME> or --expr EXPR") (parsed ["print-dev-env"])
+            `andThen` assertEqual "profile add" (Left "profile add requires a PATH, <NAME> or --expr EXPR") (parsed ["profile", "add"]),
+        runTest "a command's name after eval's target is an argument eval does not take, not a second command" $
+          assertEqual "eval" (Left "unknown argument: eval (run nova-nix --help for usage)") (parsed ["eval", "f.nix", "eval"])
+            `andThen` assertEqual "build with a target" (Left "unknown argument: build (run nova-nix --help for usage)") (parsed ["eval", "f.nix", "build", "g.nix"]),
         runTest "instantiate takes none of the flags build and eval take for what they print" $
           assertEqual "--check" (Left "unknown instantiate flag: --check") (parsed ["instantiate", "--check", "--expr", "1"])
             `andThen` assertEqual "--no-out-link" (Left "unknown instantiate flag: --no-out-link") (parsed ["instantiate", "--no-out-link", "--expr", "1"])

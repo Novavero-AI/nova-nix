@@ -157,6 +157,10 @@
         {
           "summary": "Evaluate an inline expression",
           "usage": "nova-nix eval --expr 'EXPR'"
+        },
+        {
+          "summary": "Evaluate ./default.nix, as nix-instantiate does given no file",
+          "usage": "nova-nix eval"
         }
       ]
     },
@@ -224,6 +228,10 @@
         {
           "summary": "Write the derivations an inline expression holds to the store and print their paths",
           "usage": "nova-nix instantiate --expr 'EXPR'"
+        },
+        {
+          "summary": "Write the derivations in ./default.nix to the store and print their paths, as nix-instantiate does given no file",
+          "usage": "nova-nix instantiate"
         }
       ]
     },
@@ -313,6 +321,10 @@
         {
           "summary": "Build a derivation from an inline expression",
           "usage": "nova-nix build --expr 'EXPR'"
+        },
+        {
+          "summary": "Build a derivation from the working directory's default.nix, as nix-build builds . given no target",
+          "usage": "nova-nix build"
         }
       ]
     },
@@ -489,6 +501,10 @@
         {
           "summary": "Report what an inline derivation's closure relies on",
           "usage": "nova-nix trust --expr 'EXPR'"
+        },
+        {
+          "summary": "Report what the closure of a derivation in the working directory's default.nix relies on",
+          "usage": "nova-nix trust"
         }
       ]
     },
