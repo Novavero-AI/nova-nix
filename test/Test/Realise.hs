@@ -1051,6 +1051,20 @@ testRealise = do
         let (result, events, _) =
               runRealiseUnder alwaysAllowing Realise.BuildNormal (fakeWorld [("hello-out", [])] []) Set.empty [fakeNodeWith forbidding "hello" ["hello-out"] []] "hello"
          in assertEqual "realise" (Right (), [EvFetched [fakePath "hello-out"]]) (result, realiseWork events),
+      -- Upstream asks its substitute setting before the attribute, and
+      -- while it is false starts no substitution for a derivation's
+      -- outputs (DerivationGoal::haveDerivation in derivation-goal.cc).
+      runTest "under substitute = false every derivation builds though a cache holds its outputs, and no cache is asked" $
+        let (result, events, _) =
+              runRealiseUnder noSubstituting Realise.BuildNormal (fakeWorld [("hello-out", []), ("gcc-out", [])] []) Set.empty helloAndGcc "hello"
+         in assertEqual
+              "realise"
+              (Right (), [EvBuilt "gcc-out", EvBuilt "hello-out"], [])
+              (result, realiseWork events, [path | EvQueried path <- events]),
+      runTest "under substitute = false a check of an output that is not valid asks no cache, and cannot be made" $
+        let (result, events, _) =
+              runRealiseUnder noSubstituting Realise.BuildCheck (fakeWorld [("hello-out", [])] []) Set.empty [fakeNode "hello" ["hello-out"] []] "hello"
+         in assertEqual "check" (Left notValid, []) (messageOf result, [path | EvQueried path <- events]),
       runTest "a structured allowSubstitutes that is no Boolean stops the build, naming the derivation as upstream does" $
         let (result, events, _) =
               runRealise Set.empty [fakeNodeWith mistyped "hello" ["hello-out"] []] [("hello-out", [])] [] "hello"
@@ -1070,11 +1084,14 @@ testRealise = do
               "realise"
               (Right (), [EvBuilt "pkg-bin"], [], True)
               (result, realiseWork events, [path | EvQueried path <- events], Set.member (fakePath "pkg-lib") valid),
-      runTest "it is not read for a derivation whose outputs are valid, nor under always-allow-substitutes" $
+      runTest "it is not read for a derivation whose outputs are valid, nor under always-allow-substitutes or substitute = false" $
         let nodes = [fakeNodeWith mistyped "hello" ["hello-out"] []]
             (valid, _, _) = runRealise Set.empty nodes [] ["hello-out"] "hello"
             (always, _, _) = runRealiseUnder alwaysAllowing Realise.BuildNormal (fakeWorld [("hello-out", [])] []) Set.empty nodes "hello"
-         in assertEqual "valid" (Right ()) valid `andThen` assertEqual "always" (Right ()) always,
+            (none, _, _) = runRealiseUnder noSubstituting Realise.BuildNormal (fakeWorld [("hello-out", [])] []) Set.empty nodes "hello"
+         in assertEqual "valid" (Right ()) valid
+              `andThen` assertEqual "always" (Right ()) always
+              `andThen` assertEqual "none" (Right ()) none,
       runTest "allowSubstitutes is read as upstream's getBoolAttr reads it" $
         let cases =
               [ ("absent", Map.empty, Realise.MaySubstitute),
@@ -1118,6 +1135,10 @@ testRealise = do
         property $
           QC.forAll genAttributes $ \attrs ->
             Realise.substitutesAllowed Realise.AlwaysAllowSubstitutes helloDrv attrs QC.=== Right Realise.MaySubstitute,
+      runTestM "substitute = false forbids a derivation whatever its attributes hold" $
+        property $
+          QC.forAll genAttributes $ \attrs ->
+            Realise.substitutesAllowed Realise.NoSubstitutes helloDrv attrs QC.=== Right Realise.MustBuild,
       -- Upstream's bmCheck.  A valid output's substitution goal ends at
       -- once (PathSubstitutionGoal::init), so the cache that holds hello
       -- is never asked about it, and gaveUpOnSubstitution gives the input
@@ -1603,24 +1624,20 @@ testRealise = do
               (Right (Map.fromList [(fakePath "a.drv", Realise.RequestRealised Realise.Checked), (fakePath "b.drv", Realise.RequestFailed (Realise.BuildFailed Realise.PermanentFault "building b-out failed") [])]))
               outcomes,
       runTest "what realising would take: nothing for a valid path, a substitute with what it references, a build with its inputs, and the rest unknown" $
-        let (_, topNode) = fakeNode "top" ["top-out"] []
-            (_, libNode) = fakeNode "lib" ["lib-out"] []
-            top = (DepGraph.dnDerivation topNode) {drvInputDrvs = Map.singleton (fakePath "lib.drv") ["lib-out"]}
-            derivations = Map.fromList [(fakePath "top.drv", top), (fakePath "lib.drv", DepGraph.dnDerivation libNode)]
-            effects =
-              Realise.MissingEffects
-                { Realise.meValid = Realise.seValid fakeSubst,
-                  Realise.meDerivation = \path -> pure (maybe (Left ("no derivation at " <> spName path)) Right (Map.lookup path derivations)),
-                  Realise.meOffer = Realise.seReferences fakeSubst,
-                  Realise.meSizes = const (10, 20)
-                }
-            wanted = [Realise.WantedOutputs (fakePath "top.drv") Realise.EveryOutput, Realise.WantedPath (fakePath "here"), Realise.WantedPath (fakePath "ghost"), Realise.WantedOutputs (fakePath "absent.drv") Realise.EveryOutput]
+        let wanted = [Realise.WantedOutputs topDrv Realise.EveryOutput, Realise.WantedPath (fakePath "here"), Realise.WantedPath (fakePath "ghost"), Realise.WantedOutputs (fakePath "absent.drv") Realise.EveryOutput]
             world = fakeWorld [("lib-out", ["dep-out"]), ("dep-out", [])] ["top.drv", "lib.drv", "here"]
-            (planned, _) = runState (Realise.planMissing Realise.HeedAllowSubstitutes effects wanted) world
+            (planned, _) = runState (Realise.planMissing Realise.HeedAllowSubstitutes topAndLib wanted) world
          in assertEqual
               "plan"
-              (Right (Realise.MissingPaths (Set.singleton (fakePath "top.drv")) (Set.fromList [fakePath "lib-out", fakePath "dep-out"]) (Set.fromList [fakePath "ghost", fakePath "absent.drv"]) 20 40))
+              (Right (Realise.MissingPaths (Set.singleton topDrv) (Set.fromList [fakePath "lib-out", fakePath "dep-out"]) (Set.fromList [fakePath "ghost", fakePath "absent.drv"]) 20 40))
               planned,
+      runTest "what realising would take under substitute = false: a build of each derivation, with no cache asked about its outputs" $
+        let world = fakeWorld [("top-out", []), ("lib-out", [])] ["top.drv", "lib.drv"]
+            (planned, final) = runState (Realise.planMissing Realise.NoSubstitutes topAndLib [Realise.WantedOutputs topDrv Realise.EveryOutput]) world
+         in assertEqual
+              "plan"
+              (Right (Realise.MissingPaths (Set.fromList [topDrv, fakePath "lib.drv"]) Set.empty Set.empty 0 0), [])
+              (planned, [path | EvQueried path <- fwEvents final]),
       runTest "what realising would take stops at a cache that cannot be asked" $
         let effects =
               Realise.MissingEffects
@@ -1659,6 +1676,21 @@ testRealise = do
     structured = Map.singleton "__json"
     mistyped = structured "{\"allowSubstitutes\":\"no\"}"
     alwaysAllowing = Realise.RealiseSettings Realise.NoFallback Realise.AlwaysAllowSubstitutes
+    noSubstituting = Realise.RealiseSettings Realise.NoFallback Realise.NoSubstitutes
+    -- What planning reads over the fake caches: top, which takes lib's
+    -- output as an input, and lib.
+    topDrv = fakePath "top.drv"
+    topAndLib =
+      let (_, topNode) = fakeNode "top" ["top-out"] []
+          (_, libNode) = fakeNode "lib" ["lib-out"] []
+          top = (DepGraph.dnDerivation topNode) {drvInputDrvs = Map.singleton (fakePath "lib.drv") ["lib-out"]}
+          derivations = Map.fromList [(topDrv, top), (fakePath "lib.drv", DepGraph.dnDerivation libNode)]
+       in Realise.MissingEffects
+            { Realise.meValid = Realise.seValid fakeSubst,
+              Realise.meDerivation = \path -> pure (maybe (Left ("no derivation at " <> spName path)) Right (Map.lookup path derivations)),
+              Realise.meOffer = Realise.seReferences fakeSubst,
+              Realise.meSizes = const (10, 20)
+            }
     helloDrv = fakePath "hello.drv"
     helloOut = fakePath "hello-out"
     helloAndGcc = [fakeNode "hello" ["hello-out"] [("gcc", ["gcc-out"])], fakeNode "gcc" ["gcc-out"] []]

@@ -80,7 +80,8 @@ upstream tells them apart. What no cache holds is built, but a cache
 that opened and then fails a query stops the build, and so does a path
 the caches offer and none of them delivers, unless `fallback` is on. A
 derivation that sets `allowSubstitutes = false` is built even when a
-cache holds it, unless `always-allow-substitutes` is on.
+cache holds it, unless `always-allow-substitutes` is on, and with
+`substitute` off every derivation is, with no cache asked.
 
 These decisions are pure. Every effect they need, from asking a cache to
 running a build, is a field of a record, so the decision logic runs in

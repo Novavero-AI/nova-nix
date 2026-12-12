@@ -23,7 +23,8 @@
 -- each stops the build too.
 --
 -- A derivation whose @allowSubstitutes@ attribute is false builds here even
--- when a cache holds its outputs, unless @always-allow-substitutes@ is set
+-- when a cache holds its outputs, unless @always-allow-substitutes@ is set,
+-- and under @substitute = false@ every derivation does, with no cache asked
 -- ('substitutesAllowed').  Its attributes are read first, as upstream Nix
 -- reads them ('derivationAttrs').
 --
@@ -455,13 +456,18 @@ derivationAttrs drvPath drv = case Map.lookup structuredAttrsKey env of
     unreadable reason =
       "cannot process " <> structuredAttrsKey <> " attribute of '" <> storePathBasename drvPath <> "': " <> reason
 
--- | Upstream's @always-allow-substitutes@ setting.
+-- | Upstream's @substitute@ and @always-allow-substitutes@ settings, which
+-- together decide whether a derivation's outputs may be substituted
+-- (@DerivationGoal::haveDerivation@ in derivation-goal.cc).
 data SubstitutesSetting
   = -- | A derivation's @allowSubstitutes@ attribute decides, upstream's
     -- default.
     HeedAllowSubstitutes
   | -- | Every derivation may be substituted, whatever its attribute says.
     AlwaysAllowSubstitutes
+  | -- | No derivation may be substituted, whatever its attribute says:
+    -- upstream's @substitute = false@.
+    NoSubstitutes
   deriving (Eq, Show)
 
 -- | Whether a derivation's own outputs may come from a cache.
@@ -545,17 +551,24 @@ attributeRefusal :: StorePath -> Text -> Text -> Text
 attributeRefusal drvPath name refusal =
   "while parsing derivation '" <> storePathToText defaultStoreDir drvPath <> "': while parsing attribute \"" <> name <> "\": " <> refusal
 
--- | Upstream's @ParsedDerivation::substitutesAllowed@ at 2.24.9, for the
--- derivation at a @.drv@ path.  Under 'AlwaysAllowSubstitutes' every
--- derivation may be substituted and the attribute is not read.  Otherwise
--- @allowSubstitutes@ decides ('derivationBoolAttr'), and a derivation
--- without it may be substituted.
+-- | Upstream's @ParsedDerivation::substitutesAllowed@ at 2.24.9, behind
+-- its @substitute@ setting, for the derivation at a @.drv@ path.  Under
+-- 'NoSubstitutes' no derivation may be substituted, as upstream starts
+-- no substitution for one while @substitute@ is false, and under
+-- 'AlwaysAllowSubstitutes' every derivation may be; neither reads the
+-- attribute.  Otherwise @allowSubstitutes@ decides ('derivationBoolAttr'),
+-- and a derivation without it may be substituted.  Leaving it unread
+-- follows 2.24.9, which asks the settings first; 2.34.9 and 2.36.0 parse
+-- it whatever they say (@derivationOptionsFromStructuredAttrs@ in
+-- derivation-options.cc), so a structured one that is no Boolean is
+-- refused under either setting too.
 --
 -- The rule covers a derivation's own outputs alone.  A path that another
 -- substituted output references is substituted as a path, whichever
 -- derivation built it: upstream's @PathSubstitutionGoal@ never reads the
 -- attribute.
 substitutesAllowed :: SubstitutesSetting -> StorePath -> DerivationAttrs -> Either Text Substitutes
+substitutesAllowed NoSubstitutes _ _ = Right MustBuild
 substitutesAllowed AlwaysAllowSubstitutes _ _ = Right MaySubstitute
 substitutesAllowed HeedAllowSubstitutes drvPath attrs =
   (\allowed -> if allowed then MaySubstitute else MustBuild) <$> derivationBoolAttr drvPath allowSubstitutesAttr True attrs
@@ -584,9 +597,10 @@ data BuildMode
   deriving (Eq, Show)
 
 -- | The settings that decide how a graph is realised, as upstream's
--- @fallback@ and @always-allow-substitutes@ do.  What is done with the
--- derivation asked for is the 'BuildMode' a call to 'realise' is given,
--- as upstream's @Store::buildPaths@ is given its mode with each call.
+-- @fallback@, @substitute@ and @always-allow-substitutes@ do.  What is
+-- done with the derivation asked for is the 'BuildMode' a call to
+-- 'realise' is given, as upstream's @Store::buildPaths@ is given its mode
+-- with each call.
 data RealiseSettings = RealiseSettings
   { rsFallback :: !Fallback,
     rsSubstitutes :: !SubstitutesSetting

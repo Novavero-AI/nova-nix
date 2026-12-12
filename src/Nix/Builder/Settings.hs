@@ -174,10 +174,14 @@ settingsFallback config
   | ncFallback config = BuildFromSource
   | otherwise = NoFallback
 
--- | Whether a derivation's @allowSubstitutes@ attribute is heeded: not
--- under @always-allow-substitutes@.
+-- | Whether a derivation's outputs may be substituted: none under
+-- @substitute = false@, whatever @always-allow-substitutes@ says, as
+-- upstream asks @substitute@ first; otherwise as the derivation's
+-- @allowSubstitutes@ attribute says, unless @always-allow-substitutes@
+-- allows every derivation.
 settingsSubstitutes :: NixConfig -> SubstitutesSetting
 settingsSubstitutes config
+  | not (ncSubstitute config) = NoSubstitutes
   | ncAlwaysAllowSubstitutes config = AlwaysAllowSubstitutes
   | otherwise = HeedAllowSubstitutes
 
@@ -208,8 +212,8 @@ settingsFetchRetry config =
 -- @trusted-public-keys@ are independent.
 --
 -- Under @substitute = false@ there is none, as upstream's worker gives a
--- substitution no substituter then and a derivation's outputs no
--- substitution at all.
+-- substitution no substituter then; a derivation's outputs start no
+-- substitution at all ('settingsSubstitutes').
 --
 -- A substituter listed again is dropped and the first listing keeps its
 -- place, as upstream drops one it already has before it opens them, so a

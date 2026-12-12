@@ -2386,7 +2386,16 @@ testDaemonBuilds = do
                  in map ccUrl (bcCaches (settingsBuildConfig testDefaults OpeningsPerRun (Ops.connConfig applied) defaultStoreDir))
            in assertEqual "the client's off over the daemon's on" [] (caches True False Map.empty)
                 `andThen` assertEqual "the client's on over the daemon's off" ["https://cache.example"] (caches False True Map.empty)
-                `andThen` assertEqual "an override after the flag" [] (caches True True (Map.singleton "substitute" "false"))
+                `andThen` assertEqual "an override after the flag" [] (caches True True (Map.singleton "substitute" "false")),
+        -- Upstream starts a substitution for a derivation's outputs only
+        -- under substitute, before it reads always-allow-substitutes
+        -- (DerivationGoal::haveDerivation in derivation-goal.cc).
+        runTest "with substitute false no derivation's outputs may be substituted, whatever always-allow-substitutes says" $
+          let allowed substituting allowingAll = bcSubstitutes (settingsBuildConfig testDefaults OpeningsPerRun defaultNixConfig {ncSubstitute = substituting, ncAlwaysAllowSubstitutes = allowingAll} defaultStoreDir)
+           in assertEqual
+                "settings"
+                [Realise.HeedAllowSubstitutes, Realise.AlwaysAllowSubstitutes, Realise.NoSubstitutes, Realise.NoSubstitutes]
+                [allowed substituting allowingAll | substituting <- [True, False], allowingAll <- [False, True]]
       ]
   shell <- findTestShell
   served <-

@@ -115,6 +115,9 @@ data CliOpts = CliOpts
     -- | @--sandbox@, @--no-sandbox@ or @--relaxed-sandbox@, the last given:
     -- upstream's @sandbox@ on this run.
     optSandbox :: !(Maybe SandboxMode),
+    -- | @--substitute@ or @--no-substitute@, the last given: upstream's
+    -- @substitute@ on this run.
+    optSubstitute :: !(Maybe Bool),
     -- | Each @--extra-experimental-features@ value, in order: features
     -- turned on for this run beside those the configuration turns on.
     optExtraExperimentalFeatures :: ![String],
@@ -643,7 +646,7 @@ emptyPushArgs = PushArgs Nothing Nothing Nothing Nothing False []
 -- silent drop: an unknown or misspelled flag fails the parse, so nothing
 -- after it (a requested @--substituter@, say) is quietly discarded.
 parseArgs :: [String] -> Either String CliOpts
-parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing [] CmdUsage)
+parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -687,6 +690,8 @@ parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLoc
       go (opts {optReadWriteMode = True}) rest
     go opts (flag : rest)
       | Just mode <- sandboxFlag flag = go (opts {optSandbox = Just mode}) rest
+    go opts (flag : rest)
+      | Just substitutes <- substituteFlag flag = go (opts {optSubstitute = Just substitutes}) rest
     -- A command word is one only before a command is chosen: after eval's
     -- target it is an argument like any other, which eval does not take.
     go opts (word : rest)
@@ -753,6 +758,8 @@ parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLoc
       goEval (opts {optExecWrappers = optExecWrappers opts ++ [spec]}) rest
     goEval opts (flag : rest)
       | Just mode <- sandboxFlag flag = goEval (opts {optSandbox = Just mode}) rest
+    goEval opts (flag : rest)
+      | Just substitutes <- substituteFlag flag = goEval (opts {optSubstitute = Just substitutes}) rest
     goEval opts ("--expr" : expr : rest) =
       go (opts {optCommand = CmdEval (TargetExpr expr)}) rest
     goEval _ [flag]
@@ -805,6 +812,8 @@ parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLoc
       goTarget BuildsTarget (opts {optCheck = True}) targetArgs rest
     goTarget kind opts targetArgs (flag : rest)
       | Just mode <- sandboxFlag flag = goTarget kind (opts {optSandbox = Just mode}) targetArgs rest
+    goTarget kind opts targetArgs (flag : rest)
+      | Just substitutes <- substituteFlag flag = goTarget kind (opts {optSubstitute = Just substitutes}) targetArgs rest
     goTarget kind opts targetArgs ("--expr" : expr : rest) =
       withTarget kind opts targetArgs (TargetExpr expr) rest
     goTarget kind opts targetArgs (flag : path : rest)
@@ -1098,6 +1107,16 @@ parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLoc
     sandboxFlag "--build-use-chroot" = Just SandboxRelaxed
     sandboxFlag "--build-use-sandbox" = Just SandboxRelaxed
     sandboxFlag _ = Nothing
+    -- Upstream's two flags for the @substitute@ setting, those of every
+    -- Boolean setting (@BaseSetting<bool>::convertToArg@ in
+    -- configuration.cc).  Both are registered under the setting's older
+    -- name too, and the later registration holds it, so upstream's
+    -- @--build-use-substitutes@ is @--no-substitute@, as the sandbox
+    -- flags' older names are @--relaxed-sandbox@.
+    substituteFlag "--substitute" = Just True
+    substituteFlag "--no-substitute" = Just False
+    substituteFlag "--build-use-substitutes" = Just False
+    substituteFlag _ = Nothing
     -- Flags that consume the following argument as their value.
     valueFlags =
       [extraFeaturesFlag, "-I", "--include", "--nix-path", "--extra-nix-path", "--store", "--substituter", "--trusted-key", "--exec-wrapper", "--expr", "--add-root", "--cache", "--key-file", "--secret-key-file", "--compression", "--profile", "--priority", "--regex", "--to", "--older-than", "--key-name", "--socket-path"]

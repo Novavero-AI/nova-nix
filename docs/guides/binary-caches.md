@@ -77,18 +77,13 @@ An empty `substituters` asks no cache, so every path is built:
 substituters =
 ```
 
-For one command, set it in the environment. In a shell:
+`substitute = false` asks no cache whatever `substituters` holds, and goes
+further: `eval` without `--read-write-mode` then builds an output an import
+needs, where under an empty `substituters` it refuses to substitute it. For
+one command, `--no-substitute` turns substitution off:
 
 ```sh
-NIX_CONFIG='substituters =' nova-nix build .
-```
-
-In PowerShell:
-
-```powershell
-$env:NIX_CONFIG = 'substituters ='
-nova-nix build .
-Remove-Item Env:NIX_CONFIG
+nova-nix build --no-substitute .
 ```
 
 On Windows, a nova-pkgs build with no cache starts from the seed and takes
