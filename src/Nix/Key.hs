@@ -1,6 +1,10 @@
+{-# LANGUAGE LambdaCase #-}
+
 -- | Signing keys as upstream spells, reads and makes them, for
--- @key generate-secret@ and @key convert-secret-to-public@, and the
--- public keys a store trusts ('trustedKeys').
+-- @key generate-secret@ and @key convert-secret-to-public@, the
+-- signatures a secret key makes ('signDetached'), the public keys a store
+-- trusts ('trustedKeys'), and the secret keys it signs the paths it builds
+-- with ('signingKeys').
 --
 -- A key, like a signature, is spelled as a name, a colon and the base64 of
 -- its bytes ('parseColonBase64').  An Ed25519 secret key is 64 bytes: the
@@ -8,7 +12,8 @@
 -- lays one out, and its public key is read off as those last 32 bytes, as
 -- upstream reads it, rather than derived again from the seed.  The two
 -- agree for every key 'generateSecretKey' makes; for a key whose halves do
--- not match, the second half is what upstream prints.
+-- not match, the second half is what upstream prints and what it signs
+-- with.
 --
 -- Names and keys are bytes from end to end: a name is whatever the command
 -- line or standard input gave, and is printed back unchanged.
@@ -30,15 +35,29 @@ module Nix.Key
     renderSecretKey,
     renderPublicKey,
 
+    -- * Signatures
+    Signature,
+    signatureFromParts,
+    sigKeyName,
+    sigBytes,
+    parseSignature,
+    renderSignature,
+    signDetached,
+
     -- * The keys a store trusts
     trustedKeys,
     verifyingKey,
+
+    -- * The keys a store signs with
+    signingKeys,
   )
 where
 
-import Control.Exception (IOException, try)
+import Control.Exception (try)
+import Control.Monad.Except (ExceptT (..), runExceptT)
+import Crypto.Error (CryptoFailable (..))
 import qualified Crypto.PubKey.Ed25519 as Ed25519
-import Data.Bifunctor (first)
+import Data.Bifunctor (bimap, first)
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -49,11 +68,16 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
+import Foreign.C.Error (eISDIR, errnoToIOError)
+import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
 import Nix.ErrorText (errorPrefix, traceMarker)
 import Nix.Hash (base64ToBytes)
 import Nix.HostPath (hostPathFromBytes)
+import Nix.Logger (indentedUnder)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Signing as Signing
+import qualified System.Directory.OsPath as OsDir
+import qualified System.Info
 import qualified System.OsPath as OP
 
 -- ---------------------------------------------------------------------------
@@ -122,14 +146,17 @@ paddingByte = 0x3d
 -- Secret keys
 -- ---------------------------------------------------------------------------
 
--- | An Ed25519 secret key and its name.  Only 'parseSecretKey' and
--- 'generateSecretKey' make one, so the bytes are always 64.
-data SecretKey = SecretKey !ByteString !ByteString
+-- | An Ed25519 secret key and its name: the seed it signs with, and the
+-- public key after the seed in the 64 bytes libsodium lays a secret key
+-- out in, which is the key's public key as upstream reads it and signs
+-- with it ('signDetached'), whether or not it is the seed's.  Only
+-- 'parseSecretKey' and 'generateSecretKey' make one.
+data SecretKey = SecretKey !ByteString !Ed25519.SecretKey !Ed25519.PublicKey
 
--- | The bytes of an Ed25519 secret key, libsodium's
--- @crypto_sign_SECRETKEYBYTES@.
-ed25519SecretKeyBytes :: Int
-ed25519SecretKeyBytes = 64
+-- | The bytes of an Ed25519 seed, the first of a secret key's,
+-- libsodium's @crypto_sign_SEEDBYTES@.
+ed25519SeedBytes :: Int
+ed25519SeedBytes = 32
 
 -- | The bytes of an Ed25519 public key, the last of a secret key's,
 -- libsodium's @crypto_sign_PUBLICKEYBYTES@.
@@ -154,48 +181,44 @@ keyRefusalReason SecretKeyNotValid = "secret key is not valid"
 keyRefusalReason PublicKeyNotValid = "public key is not valid"
 
 -- | A refused secret key as upstream's command reports it on standard
--- error where that is not a terminal, without the final line feed.  A key
--- that is not a name, a colon and base64 fails with the trace upstream
--- adds as it decodes one, which names the key it has not yet read, so the
--- name is always empty; upstream sets the trace and then the error on
--- lines of their own below an @error:@ line, indented by that prefix's
--- width, the trace after an ellipsis.  A key of the wrong size fails on
--- one line.
+-- error where that is not a terminal, without the final line feed: its
+-- report ('keyRefusalReport') under an @error:@ lead, each line after the
+-- first indented by that lead's width ('indentedUnder').
 keyRefusalMessage :: KeyRefusal -> ByteString
-keyRefusalMessage refusal = case refusal of
+keyRefusalMessage = indentedUnder (TE.encodeUtf8 errorPrefix) . keyRefusalReport
+
+-- | Why upstream refuses a key, as the bytes of its error below the
+-- @error:@ lead.  A key that is not a name, a colon and base64 fails with
+-- the trace upstream adds as it decodes one, which names the key it has
+-- not yet read, so the name is always empty: the trace on a line of its
+-- own after an ellipsis, then a blank line and the reason after an
+-- @error:@ of its own.  A key of the wrong size fails with the reason
+-- alone.
+keyRefusalReport :: KeyRefusal -> ByteString
+keyRefusalReport refusal = case refusal of
   KeyUnreadable unreadable ->
-    BS.intercalate
-      "\n"
-      [ "error:",
-        indentation <> TE.encodeUtf8 traceMarker <> "while decoding key named ''",
-        "",
-        indentation <> prefix <> unreadableMessage unreadable
-      ]
-  SecretKeyNotValid -> prefix <> "secret key is not valid"
-  PublicKeyNotValid -> prefix <> "public key is not valid"
+    "\n" <> TE.encodeUtf8 traceMarker <> "while decoding key named ''\n\n" <> TE.encodeUtf8 errorPrefix <> unreadableReason unreadable
+  SecretKeyNotValid -> TE.encodeUtf8 (keyRefusalReason refusal)
+  PublicKeyNotValid -> TE.encodeUtf8 (keyRefusalReason refusal)
   where
-    prefix = TE.encodeUtf8 errorPrefix
-    indentation = BS.replicate (BS.length prefix) spaceByte
-    unreadableMessage unreadable = case unreadable of
+    unreadableReason unreadable = case unreadable of
       ColonBase64Corrupt -> "key is corrupt"
       ColonBase64BadCharacter byte -> "invalid character in Base64 string: '" <> BS.singleton byte <> "'"
 
--- | A space.
-spaceByte :: Word8
-spaceByte = 0x20
-
 -- | A secret key from its spelling, all of it as given, as upstream reads
--- one: 'parseColonBase64', then 64 bytes.  Nothing around it is trimmed,
--- but the base64 is read up to its first @=@, so what follows a padded
--- key, a line feed or a carriage return, is not read, while a carriage
--- return or a space before the padding is refused and a line feed there
--- skipped.
+-- one: 'parseColonBase64', then 64 bytes, a seed and a public key of 32
+-- each.  Nothing around it is trimmed, but the base64 is read up to its
+-- first @=@, so what follows a padded key, a line feed or a carriage
+-- return, is not read, while a carriage return or a space before the
+-- padding is refused and a line feed there skipped.
 parseSecretKey :: ByteString -> Either KeyRefusal SecretKey
 parseSecretKey spelled = do
   (name, bytes) <- first KeyUnreadable (parseColonBase64 spelled)
-  if BS.length bytes == ed25519SecretKeyBytes
-    then Right (SecretKey name bytes)
-    else Left SecretKeyNotValid
+  -- crypton takes a seed of 32 bytes and a public key of 32, so both
+  -- halves read exactly when the key is 64 bytes.
+  case bimap Ed25519.secretKey Ed25519.publicKey (BS.splitAt ed25519SeedBytes bytes) of
+    (CryptoPassed seed, CryptoPassed public) -> Right (SecretKey name seed public)
+    _ -> Left SecretKeyNotValid
 
 -- | A public key's name and bytes from its spelling, as upstream reads
 -- one: 'parseColonBase64', then 32 bytes.
@@ -212,16 +235,68 @@ parsePublicKey spelled = do
 generateSecretKey :: ByteString -> IO SecretKey
 generateSecretKey name = do
   seed <- Ed25519.generateSecretKey
-  pure (SecretKey name (BA.convert seed <> BA.convert (Ed25519.toPublic seed)))
+  pure (SecretKey name seed (Ed25519.toPublic seed))
 
--- | A secret key spelled as upstream spells one.
+-- | A secret key spelled as upstream spells one: its name, and its seed
+-- and then its public key.
 renderSecretKey :: SecretKey -> ByteString
-renderSecretKey (SecretKey name bytes) = renderColonBase64 name bytes
+renderSecretKey (SecretKey name seed public) = renderColonBase64 name (BA.convert seed <> BA.convert public)
 
 -- | The public key of a secret key, spelled as upstream spells one: the
 -- secret key's name and its last 32 bytes.
 renderPublicKey :: SecretKey -> ByteString
-renderPublicKey (SecretKey name bytes) = renderColonBase64 name (BS.takeEnd ed25519PublicKeyBytes bytes)
+renderPublicKey (SecretKey name _ public) = renderColonBase64 name (BA.convert public)
+
+-- ---------------------------------------------------------------------------
+-- Signatures
+-- ---------------------------------------------------------------------------
+
+-- | A signature: the name of the key that made it and its bytes, spelled
+-- @name:base64@ ('renderSignature').  It is built by 'signatureFromParts',
+-- by reading, and by a secret key signing ('signDetached').  One made from
+-- parts or read reads back from its spelling, and so does one a key read
+-- from its spelling makes, whose name is read as a signature's is.
+data Signature = Signature !ByteString !ByteString
+  deriving (Eq, Ord, Show)
+
+-- | The name of the key that made a signature.
+sigKeyName :: Signature -> ByteString
+sigKeyName (Signature name _) = name
+
+-- | A signature's bytes.
+sigBytes :: Signature -> ByteString
+sigBytes (Signature _ bytes) = bytes
+
+-- | A signature from its key's name and its bytes: a name that is not
+-- empty and has no colon, and bytes that are not empty, which is every
+-- signature that reads back from its spelling.
+signatureFromParts :: ByteString -> ByteString -> Maybe Signature
+signatureFromParts name bytes
+  | BS.null name || BS.elem colonByte name || BS.null bytes = Nothing
+  | otherwise = Just (Signature name bytes)
+
+-- | A signature from its spelling, as upstream reads one
+-- ('parseColonBase64'): the name before the first colon, and the base64
+-- after it, neither empty.
+parseSignature :: ByteString -> Either Text Signature
+parseSignature = either (Left . colonBase64Message "signature") (Right . uncurry Signature) . parseColonBase64
+
+-- | A signature as upstream spells it, its bytes in padded base64.
+renderSignature :: Signature -> ByteString
+renderSignature (Signature name bytes) = renderColonBase64 name bytes
+
+-- | A secret key's signature of the bytes given, as upstream's signer
+-- makes one (@SecretKey::signDetached@ in local-keys.cc at 2.36.0), under
+-- the key's name: libsodium's @crypto_sign_detached@, Ed25519 under the
+-- key's seed with the public key the key carries as the one hashed with
+-- the bytes.  That is crypton's @unsafeSign@: its @sign@ hashes the seed's
+-- own public key, which for a key whose halves do not match is not the
+-- one upstream hashes.  The hazard @sign@ guards against is libsodium's
+-- too: two keys that share a seed under different public halves sign one
+-- message with one nonce and two hashes, and the two signatures give the
+-- seed's scalar away.
+signDetached :: SecretKey -> ByteString -> Signature
+signDetached (SecretKey name seed public) message = Signature name (BA.convert (Ed25519.unsafeSign seed public message))
 
 -- ---------------------------------------------------------------------------
 -- The keys a store trusts
@@ -243,15 +318,9 @@ trustedKeys given files = fmap (firstOfEachName . (given ++) . mapMaybe (>>= ver
 -- | The public key of the secret key in a file named by the bytes given,
 -- or nothing for a file that cannot be read.
 secretKeyFileHalf :: ByteString -> IO (Either KeyRefusal (Maybe (ByteString, ByteString)))
-secretKeyFileHalf spelled = case hostPathFromBytes spelled of
-  Nothing -> pure (Right Nothing)
-  Just path -> do
-    contents <- try (OP.decodeFS path >>= BS.readFile) :: IO (Either IOException ByteString)
-    pure $ case contents of
-      Left _ -> Right Nothing
-      Right bytes -> Just . publicHalf <$> parseSecretKey bytes
+secretKeyFileHalf spelled = either (const (Right Nothing)) (fmap (Just . publicHalf) . parseSecretKey) <$> readKeyFile spelled
   where
-    publicHalf (SecretKey name bytes) = (name, BS.takeEnd ed25519PublicKeyBytes bytes)
+    publicHalf (SecretKey name _ public) = (name, BA.convert public)
 
 -- | A key a signature is checked with, from its name and bytes: none for
 -- a name that is not UTF-8, since no signature is read as one by a key so
@@ -267,3 +336,45 @@ firstOfEachName = go Set.empty
     go seen (key : rest)
       | Signing.pkName key `Set.member` seen = go seen rest
       | otherwise = key : go (Set.insert (Signing.pkName key) seen) rest
+
+-- ---------------------------------------------------------------------------
+-- The keys a store signs with
+-- ---------------------------------------------------------------------------
+
+-- | The secret keys in the files named, upstream's @secret-key-files@, in
+-- order, as upstream reads them to sign a path it built
+-- (@Store::signPathInfo@ in store-api.cc at 2.36.0): each file whole, as
+-- one key ('parseSecretKey').  Where 'trustedKeys' passes over a file it
+-- cannot read, here the first file that cannot be read, or that holds no
+-- key, refuses them all, with upstream's error as the bytes below its
+-- @error:@ lead ('keyRefusalReport').  On Windows a file whose name is not
+-- UTF-8 names no file, and is refused in nova-nix's own words
+-- ('readKeyFile').
+signingKeys :: [ByteString] -> IO (Either ByteString [SecretKey])
+signingKeys = runExceptT . traverse (\spelled -> ExceptT ((>>= first keyRefusalReport . parseSecretKey) <$> readKeyFile spelled))
+
+-- | The bytes of the file named by the bytes given, read whole, or why
+-- not in upstream's words (@readFile@ in file-system.cc and
+-- unix\/file-descriptor.cc at 2.36.0), the file named as it is named: the
+-- failure to open it, or on Unix for a directory, which upstream opens and
+-- then fails to read in the 64 KiB it reads at a time, where GHC refuses
+-- to open one as of an inappropriate type.  On Windows a name that is not
+-- UTF-8 has no UTF-16 form ('hostPathFromBytes'), so it names no file,
+-- and its refusal is nova-nix's own, after upstream's opening words.
+readKeyFile :: ByteString -> IO (Either ByteString ByteString)
+readKeyFile spelled = case hostPathFromBytes spelled of
+  Nothing -> pure (Left (opening <> "its name is not valid UTF-8, so it names no Windows file"))
+  Just path ->
+    try (OP.decodeFS path >>= BS.readFile) >>= \case
+      Right bytes -> pure (Right bytes)
+      Left err -> Left <$> refusal path err
+  where
+    opening = "opening file \"" <> spelled <> "\": "
+    refusal path err = do
+      directory <- if ioe_type err == InappropriateType && unixHost then OsDir.doesDirectoryExist path else pure False
+      pure $
+        if directory
+          then "read of 65536 bytes: " <> reason (errnoToIOError "" eISDIR Nothing Nothing)
+          else opening <> reason err
+    reason = TE.encodeUtf8 . T.pack . ioe_description
+    unixHost = System.Info.os /= "mingw32"

@@ -1198,7 +1198,8 @@ shownDerivations storeDir st shown drvSPs = evalOrExit st $ case shown of
 
 -- | What trust asks of a store opened directly: an input a builtin fetches
 -- is built, which fetches or substitutes it, under the configuration's
--- caches, and any other is substituted from them.  Each of those runs
+-- caches, and any other is substituted from them; what is built is signed
+-- with the keys of the configuration's @secret-key-files@.  Each of those runs
 -- opens the caches in the command's scope, so a cache is opened once for
 -- all of them.
 localFixedOutputs :: NixConfig -> CliOpts -> OpeningScope -> Store -> FixedOutputStore IO
@@ -1217,6 +1218,7 @@ localFixedOutputs config opts openings store =
           bcFallback = settingsFallback settings,
           bcSubstitutes = settingsSubstitutes settings,
           bcFetchRetry = settingsFetchRetry settings,
+          bcSecretKeyFiles = ncSecretKeyFiles settings,
           bcExperimentalFeatures = ncExperimentalFeatures config,
           bcCacheOpenings = openings
         }

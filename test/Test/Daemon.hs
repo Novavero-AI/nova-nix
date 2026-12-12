@@ -70,10 +70,11 @@ import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), Jitter (..), defaultDownloadAttempts, defaultFetchRetryPolicy)
+import Nix.Key (generateSecretKey, renderSecretKey, signDetached)
 import Nix.Logger (ActivityStart (..), Logger)
 import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
-import Nix.Store (Store (..), closeStore, isValid, openStore)
+import Nix.Store (Store (..), closeStore, fingerprintNarInfo, isValid, openStore)
 import Nix.Store.Access (Sid, novaNixServiceSid, serviceSid, sidFromText, sidText)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), StoreDB, Ultimate (..), closeStoreDB, openStoreDB, queryPathInfo, queryReferences, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
@@ -2374,6 +2375,17 @@ testDaemonBuilds = do
                   "untrusted"
                   (Set.singleton I686_Linux, ["warning: ignoring the client-specified setting 'extra-platforms', because it is a restricted setting and you are not a trusted user\n"])
                   (platformsFor Proto.NotTrusted [("extra-platforms", "aarch64-linux")]),
+        runTest "a trusted client's secret-key-files names the files its builds are signed with, and an untrusted client's is refused with upstream's warning" $
+          let current = Ops.ConnectionSettings (Proto.Verbosity 3) defaultNixConfig {ncSecretKeyFiles = ["/daemon-key"]} Nothing
+              client = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True (Map.singleton "secret-key-files" "/client-key")
+              filesFor trust =
+                let (applied, warned) = Ops.applyClientSettings trust client current
+                 in (bcSecretKeyFiles (settingsBuildConfig testDefaults OpeningsPerRun (Ops.connConfig applied) defaultStoreDir), warned)
+           in assertEqual "trusted" (["/client-key"], []) (filesFor Proto.Trusted)
+                `andThen` assertEqual
+                  "untrusted"
+                  (["/daemon-key"], ["warning: ignoring the client-specified setting 'secret-key-files', because it is a restricted setting and you are not a trusted user\n"])
+                  (filesFor Proto.NotTrusted),
         runTestM "for any machine count, 0 and nothing give it and a positive count is the build's" $
           codecProperty $ \machine (QC.Positive count) ->
             let buildCores cores = bcCores (settingsBuildConfig testDefaults {mdCores = machine} OpeningsPerRun defaultNixConfig {ncCores = cores} defaultStoreDir)
@@ -2432,6 +2444,25 @@ testDaemonBuilds = do
                 "results"
                 (Right [Proto.KeyedBuildResult requested (Proto.BuildResult (Proto.Succeeded (Proto.Success Proto.Built outputs)) 1 0 0 Nothing Nothing)])
                 (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply),
+        -- Upstream's daemon builds in its own store, which signs a path
+        -- it builds with the keys of the daemon's secret-key-files.
+        runTestM "a build through the daemon signs its output with the key in each file the daemon's secret-key-files names" $
+          withServedStore $ \root store served _ _ -> do
+            key <- generateSecretKey "daemon.example.org-1"
+            let keyFile = root </> "secret-key"
+            BS.writeFile keyFile (renderSecretKey key)
+            keyFileBytes <- argumentBytes keyFile
+            case keyFileBytes of
+              Nothing -> pure (Fail "the key file's path has no spelling as bytes")
+              Just file -> do
+                holdDerivation (stDB store) (stDir store) builtDrvPath (mkTestBuildDrv shell builtPath "echo built > $out")
+                (transport, _) <- memoryTransport [clientHello 38, le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+                _ <- serveLocal served (servedConfig buildableConfig {ncSecretKeyFiles = [file]}) Proto.Trusted transport
+                info <- queryPathInfo (stDB store) builtPath
+                let signedBy recorded = Set.singleton (signDetached key (TE.encodeUtf8 (Signing.fingerprint (fingerprintNarInfo builtPath (piNarHash recorded) (piNarSize recorded) []))))
+                pure $ case info of
+                  Nothing -> Fail "the output is not valid"
+                  Just recorded -> assertEqual "signatures" (signedBy recorded) (piSignatures recorded),
         runTestM "what realising a derivation and a path would take: a build of the one, and the other unknown" $
           withBuildable shell $ \_ serve -> do
             (_, reply) <- serve [le64 40 <> wstrs [pathOnWire builtDrvPath <> "!*", pathOnWire missingPath]]

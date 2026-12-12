@@ -179,10 +179,11 @@ import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), unpackDirectory)
 import Nix.Fetch.Tree (Blob, Tree, withTreeNarSource)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, hashInitWithAlgo, hashPlaceholder, hashUpdateChunk, hexToBytes, makeStorePath, sha256Digest)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
+import Nix.Key (signingKeys)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
 import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
-import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
+import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
@@ -464,6 +465,14 @@ data BuildConfig = BuildConfig
     -- nova-nix runs as ("Nix.Builder.BuildUser").  A builtin runs in this
     -- process, as that user, whatever it says.
     bcBuildUsers :: !BuildUsers,
+    -- | Upstream's @secret-key-files@: the files of the keys that sign each
+    -- output a build registers, read once the builder has ended and its
+    -- outputs are scanned ('registerOutputs'), and each output a check
+    -- finds the same that is not ultimately trusted already, read once it
+    -- is found so ('trustChecked').  A file that cannot be read or holds
+    -- no key fails the build, or the check, when it is read
+    -- ('Nix.Key.signingKeys').
+    bcSecretKeyFiles :: ![ByteString],
     -- | What a build that does not succeed leaves, upstream's
     -- @keep-failed@: its directory ("Nix.Builder.BuildDir"), unless its
     -- builder is a builtin, and for a check that found an output
@@ -516,7 +525,8 @@ data SubstitutionAccess
 -- upstream's default asks of it ('Nix.Derivation.plainMachine'), since
 -- what the machine has takes IO to find.  It builds as the user nova-nix
 -- runs as, where upstream builds as a build user for root, since whether
--- this process is root takes IO to find.  A build that fails
+-- this process is root takes IO to find.  It signs nothing, as upstream's
+-- @secret-key-files@ names no file by default.  A build that fails
 -- keeps nothing, as upstream's @keep-failed@ defaults off.  Each run opens
 -- the caches it asks ('OpeningsPerRun'), since a cell to share takes IO to
 -- make: this is the configuration of a test or a library caller that makes
@@ -539,6 +549,7 @@ defaultBuildConfig dir =
       bcFetchRetry = defaultFetchRetryPolicy,
       bcSandbox = defaultSandboxConfig,
       bcBuildUsers = NoBuildUsers,
+      bcSecretKeyFiles = [],
       bcFailedBuilds = RemoveFailed,
       bcLogLines = defaultLogLines,
       bcExperimentalFeatures = noFeatures,
@@ -618,6 +629,11 @@ data BuildStop
     -- ('realiseFailureStatus'); or a daemon refused a build, with its
     -- message, as the bytes it sent, and its status.
     RealisationStopped !ByteString !Int
+  | -- | A file of the keys outputs are signed with cannot be read or holds
+    -- no key, with upstream's error, as bytes, since it names the file as
+    -- the setting spells it ('Nix.Key.signingKeys').  It exits as a build
+    -- that stops otherwise does ('stopReported').
+    SigningRefused !ByteString
   deriving (Eq, Show)
 
 -- | Why a fixed output was refused ('verifyFixedOutput').
@@ -644,6 +660,7 @@ stopReported = \case
   OutputsRejected message -> (TE.encodeUtf8 message, ordinaryFailureStatus)
   FixedOutputRefused refusal -> (TE.encodeUtf8 (refusalMessage refusal), ordinaryFailureStatus)
   RealisationStopped message code -> (message, code)
+  SigningRefused report -> (report, ordinaryFailureStatus)
 
 -- | The build result a stopped build reports: the message, and the code
 -- the builder ended with where it ran and failed, otherwise the status the
@@ -655,6 +672,7 @@ stoppedResult stop = case stop of
   OutputsRejected {} -> reported
   FixedOutputRefused {} -> reported
   RealisationStopped {} -> reported
+  SigningRefused {} -> reported
   where
     reported = uncurry BuildFailure (stopReported stop)
 
@@ -674,7 +692,7 @@ buildOutputs config store drv drvPath =
   stoppingOnException $
     withOutputLocks config store drv (maybe build (pure . Right))
   where
-    build = buildUnderLock config store drvPath drv RedirectValid (const BuildSucceeded) (registerOutputs store drv drvPath)
+    build = buildUnderLock config store drvPath drv RedirectValid (const BuildSucceeded) (registerOutputs (bcSecretKeyFiles config) store drv drvPath)
 
 -- | Check a derivation, given its @.drv@ path and the outputs asked of it:
 -- build it again beside its valid outputs and compare what comes out with
@@ -683,7 +701,9 @@ buildOutputs config store drv drvPath =
 -- for that is not valid and realises the inputs, and 'buildWithDeps' under
 -- 'BuildCheck' does both.
 --
--- The rebuild registers nothing and leaves the outputs as they are.  It
+-- The rebuild registers nothing and leaves the outputs as they are, but
+-- for a valid output it finds the same that is not ultimately trusted,
+-- which it marks so and signs ('trustChecked'), as upstream does.  It
 -- keeps nothing it wrote, but under 'KeepFailed' the rebuild of the first
 -- output that differs, which it moves to the output's path with @.check@
 -- after it ('checkedOutputPath'), removing what was there, as upstream
@@ -692,8 +712,9 @@ buildOutputs config store drv drvPath =
 -- 'buildWithDeps' names one that failed to build: the rebuild failed (an
 -- input missing, its builder failing, or what it wrote refused: an output
 -- missing or open to other users, a cycle between outputs, a fixed
--- output's wrong hash); the derivation has no output, or one asked for is
--- not valid, so there is nothing to compare a rebuild with; or the store is
+-- output's wrong hash, a key file that cannot be read or holds no key);
+-- the derivation has no output, or one asked for is not valid, so there
+-- is nothing to compare a rebuild with; or the store is
 -- one upstream Nix's database may also manage, refused before anything
 -- is touched ("Nix.Store.Upstream").
 checkDerivation :: BuildConfig -> Store -> Derivation -> StorePath -> Set Text -> IO (Either FailedBuild CheckVerdict)
@@ -710,7 +731,8 @@ checkDerivation config store drv drvPath wanted =
 -- What a check compares with is each output's registration, so that is
 -- what it asks for once the locks are held, and it is the one place that
 -- decides whether the outputs are valid: the rebuild that follows is
--- handed the recorded hashes and asks the database nothing more.  An
+-- handed the registrations and asks the database nothing more but the
+-- references of an output it marks ultimately trusted ('trustChecked').  An
 -- output asked for with no registration fails the check with upstream's
 -- message for that state, and so do outputs none of which has one, which
 -- leave nothing to compare.  Upstream reaches it after running the builder
@@ -734,7 +756,7 @@ checkOutputs config store drv drvPath wanted =
           | any unregisteredWanted recorded || all isNothing registrations ->
               pure (Left (BuildStop unexpectedlyInvalidMessage ordinaryFailureStatus))
           | otherwise ->
-              buildUnderLock config store drvPath drv (RedirectRegistered (map isJust registrations)) verdictEnding (compareOutputs (bcFailedBuilds config) store drv drvPath (map (fmap piNarHash) registrations))
+              buildUnderLock config store drvPath drv (RedirectRegistered (map isJust registrations)) verdictEnding (compareOutputs (bcFailedBuilds config) (bcSecretKeyFiles config) store drv drvPath registrations)
     unregisteredWanted (output, info) = doName output `Set.member` wanted && isNothing info
 
 -- | How a check ended: one that found an output different failed, as
@@ -1846,14 +1868,15 @@ resolveInputOutputs config drv =
 -- A recorded reference that does not parse is a corrupt database, and fails
 -- the build rather than dropping out of the scan.
 inputClosure :: Store -> [StorePath] -> IO (Either Text (Set StorePath))
-inputClosure store = runExceptT . closureUnder recorded
+inputClosure store = runExceptT . closureUnder (ExceptT . recordedReferences store)
+
+-- | The references the store records of a path, or why one does not
+-- parse, which is a corrupt database.
+recordedReferences :: Store -> StorePath -> IO (Either Text [StorePath])
+recordedReferences store sp = traverse parseRecorded <$> queryReferences (stDB store) sp
   where
-    recorded :: StorePath -> ExceptT Text IO [StorePath]
-    recorded sp = do
-      referenceTexts <- liftIO (queryReferences (stDB store) sp)
-      liftEither (traverse parseRecorded referenceTexts)
     parseRecorded text = case parseStorePath (stDir store) text of
-      Just sp -> Right sp
+      Just reference -> Right reference
       Nothing -> Left ("unparseable reference in store DB: " <> text)
 
 -- | Every node reachable from the roots through the references lookup, the
@@ -2852,8 +2875,19 @@ malformedExpectedHash label url = label <> ": malformed expected hash for " <> u
 -- none is registered.
 --
 -- The placed outputs register together in one transaction, so a
--- cross-output reference finds its referent's row (see 'registerPaths').
+-- cross-output reference finds its referent's row (see 'registerPaths'),
+-- each signed with the key in every file given, upstream's
+-- @secret-key-files@ ('signRegistration'), as upstream signs each output
+-- it registers.  The files are read once the outputs are ordered and
+-- before any is placed; upstream reads them as it signs each output, once
+-- it is placed and before a fixed output's hash is refused.  So a file
+-- that cannot be read or holds no key fails the build after a refusal of
+-- what the builder made, a flat fixed output's form among them, and
+-- before a fixed output's hash or references are refused, with upstream's
+-- error, which ends the call as the error upstream throws does
+-- ('Nix.Realise.BuildErrored').
 registerOutputs ::
+  [ByteString] ->
   Store ->
   Derivation ->
   StorePath ->
@@ -2862,11 +2896,12 @@ registerOutputs ::
   Written ->
   Commit ->
   IO (Either BuildStop StorePath)
-registerOutputs store drv drvPath inputPaths plans written commit = runExceptT $ do
+registerOutputs keyFiles store drv drvPath inputPaths plans written commit = runExceptT $ do
   scanned <- withExceptT OutputsRejected (traverse (scanOutput store scan written) (zip (drvOutputs drv) plans))
   ordered <- liftEither (orderScanned drvPath (siblingsReferenced (drvOutputs drv)) scanned)
+  keys <- withExceptT SigningRefused (ExceptT (signingKeys keyFiles))
   regs <- withExceptT FixedOutputRefused (traverse (ExceptT . placeOutput store drvPath deriver . snd) ordered)
-  liftIO (commit (registerPaths (stDB store) (catMaybes regs)))
+  liftIO (commit (registerPaths (stDB store) (map (signRegistration keys) (catMaybes regs))))
   case drvOutputs drv of
     (firstOut : _) -> pure (doPath firstOut)
     [] -> throwError (BuildStop noOutputsMessage ordinaryFailureStatus)
@@ -2891,31 +2926,33 @@ registerOutputs store drv drvPath inputPaths plans written commit = runExceptT $
 -- ends the comparison, where upstream's loop throws (its @bmCheck@
 -- branch).  An output that is not valid is compared with nothing
 -- (upstream's @isValidPath@ test there), and its rebuild is discarded
--- with the rest.
+-- with the rest.  A valid output found the same is marked ultimately
+-- trusted and signed with the key in every file given, upstream's
+-- @secret-key-files@, if it is not ultimately trusted already, before the
+-- next output is compared ('trustChecked').
 --
--- Nothing is registered and no valid output is touched.  The rebuild of
--- the output that differs is discarded with the rest, or under
+-- Nothing else is registered, and no valid output's tree is touched.  The
+-- rebuild of the output that differs is discarded with the rest, or under
 -- 'KeepFailed' moved to the output's path with @.check@ after it
 -- ('checkedOutputPath'), as upstream moves it under @keep-failed@:
 -- rewritten and canonical, as it was compared, unregistered, and
--- replacing whatever was at that path.  Upstream marks a path it has
--- checked as ultimately trusted and signs it; the check here does
--- neither.
+-- replacing whatever was at that path.
 compareOutputs ::
   FailedBuilds ->
+  [ByteString] ->
   Store ->
   Derivation ->
   StorePath ->
-  [Maybe Text] ->
+  [Maybe PathInfo] ->
   Set StorePath ->
   [OutputPlan] ->
   Written ->
   Commit ->
   IO (Either BuildStop CheckVerdict)
-compareOutputs failedBuilds store drv drvPath recordedHashes inputPaths plans written _ = runExceptT $ do
-  built <- withExceptT OutputsRejected (traverse rebuilt (zip3 (drvOutputs drv) plans recordedHashes))
+compareOutputs failedBuilds keyFiles store drv drvPath registrations inputPaths plans written _ = runExceptT $ do
+  built <- withExceptT OutputsRejected (traverse rebuilt (zip3 (drvOutputs drv) plans registrations))
   ordered <- liftEither (orderScanned drvPath (siblings . boReferences . fst) built)
-  differing <- ExceptT (firstDifference (volumeCaseHack (stCaseSensitivity store)) drvPath (map snd ordered))
+  differing <- firstDifference (volumeCaseHack (stCaseSensitivity store)) drvPath (trustChecked keyFiles store) (map snd ordered)
   liftIO (maybe (pure OutputsMatch) (differingVerdict failedBuilds store) differing)
   where
     scan = outputScan drv inputPaths plans
@@ -3042,8 +3079,12 @@ scanOutput store scan written (output, plan) = do
 -- holding a node a user other than the builder's owns; it is made canonical, so nothing in it is setuid or writable by
 -- another user, before it is read or changed; a fixed output is replaced with
 -- a fresh copy of itself, made canonical again, so a descriptor the builder
--- passed out names an inode that is not registered; and its hashes are
--- rewritten and its references scanned ('scanBuilt').  Whether others could
+-- passed out names an inode that is not registered; a fixed output under a
+-- flat hash that is not a regular file its owner may not execute is
+-- refused ('flatOutputRefusal'), as upstream refuses one before it hashes
+-- the output or signs it (@newInfoFromCA@ in @registerOutputs@,
+-- derivation-builder-impl.cc at 2.36.0); and its hashes are rewritten and
+-- its references scanned ('scanBuilt').  Whether others could
 -- write the output is read from what the builder left, before a Linux
 -- sandboxed build's seal changed its mode.  Its chroot is closed to
 -- other users before this ('Nix.Builder.Sandbox.Spawn.sealChroot'); a process
@@ -3059,7 +3100,12 @@ preparedOutput scan output outDir open owner = do
   -- read: its inodes are new, so no descriptor another user holds
   -- reaches what is scanned, hashed and moved into the store.
   unless (T.null (doHashAlgo output)) (liftIO (replaceWithCopy outDir *> canonicalizeMetadata outDir))
+  when (flatFixed output) $ do
+    plain <- liftIO (isPlainFile outDir)
+    unless plain (throwError (flatOutputRefusal outDir))
   liftIO (scanBuilt scan output outDir)
+  where
+    flatFixed out = not (T.null (doHashAlgo out)) && not (fst (splitHashMode (doHashAlgo out)))
 
 -- | Rewrite scratch hashes in an output the builder wrote, then scan it
 -- for references to the input closure and this derivation's outputs.
@@ -3089,16 +3135,49 @@ siblingsReferenced outputs = referencedBy
     referencedBy AlreadyRegistered = Set.empty
     referencedBy (NeedsRegistering built) = siblings (boReferences built)
 
--- | Compare rebuilt outputs, each with the NAR hash the store recorded for
--- it if it is valid, in order, up to the first that differs, which is
--- answered, or cannot be compared.
-firstDifference :: NAR.CaseHack -> StorePath -> [(BuiltOutput, Maybe Text)] -> IO (Either BuildStop (Maybe BuiltOutput))
-firstDifference _ _ [] = pure (Right Nothing)
-firstDifference caseHack drvPath (rebuilt : rest) = do
-  compared <- compareOutput caseHack drvPath rebuilt
+-- | Compare rebuilt outputs, each with what the store recorded for it if
+-- it is valid, in order, up to the first that differs, which is answered,
+-- or cannot be compared.  Each valid output found the same is given to
+-- the action given before the next is compared.
+firstDifference :: NAR.CaseHack -> StorePath -> (StorePath -> PathInfo -> ExceptT BuildStop IO ()) -> [(BuiltOutput, Maybe PathInfo)] -> ExceptT BuildStop IO (Maybe BuiltOutput)
+firstDifference _ _ _ [] = pure Nothing
+firstDifference caseHack drvPath same ((built, recorded) : rest) = do
+  compared <- ExceptT (compareOutput caseHack drvPath (built, piNarHash <$> recorded))
   case compared of
-    Right Nothing -> firstDifference caseHack drvPath rest
-    ended -> pure ended
+    Nothing -> traverse_ (same (doPath (boOutput built))) recorded *> firstDifference caseHack drvPath same rest
+    Just _ -> pure compared
+
+-- | Mark a valid output its check found the same ultimately trusted and
+-- sign it with the key in each file given, as upstream's check does
+-- (@registerOutputs@ under @bmCheck@, derivation-builder-impl.cc at
+-- 2.36.0): the info the store recorded for it, its recorded references
+-- among it, is signed ('signRegistration') and registered again.  The key
+-- files are read here, so one that cannot be read or holds no key stops
+-- the check with upstream's error.  An output already ultimately trusted
+-- is left as it is, and no key file is read for it.  The row is written in
+-- a transaction of its own, not through the build's commit, which would
+-- keep an interruption after it from removing the rebuilt trees.
+trustChecked :: [ByteString] -> Store -> StorePath -> PathInfo -> ExceptT BuildStop IO ()
+trustChecked keyFiles store sp info = case piUltimate info of
+  Ultimate -> pure ()
+  NotUltimate -> do
+    keys <- withExceptT SigningRefused (ExceptT (signingKeys keyFiles))
+    refs <- withExceptT stopped (ExceptT (recordedReferences store sp))
+    liftIO (registerPaths (stDB store) [signRegistration keys (recorded refs)])
+  where
+    stopped reason = BuildStop reason ordinaryFailureStatus
+    recorded refs =
+      PathRegistration
+        { prPath = sp,
+          prNarHash = piNarHash info,
+          prNarSize = piNarSize info,
+          prDeriver = piDeriver info,
+          prReferences = refs,
+          prUltimate = Ultimate,
+          prSignatures = piSignatures info,
+          prContentAddress = piContentAddress info,
+          prRegistrationTime = RegisteredNow
+        }
 
 -- | The verdict on a rebuilt output that differs from the valid one, its
 -- rebuild kept or discarded as 'compareOutputs' says.
@@ -3308,18 +3387,19 @@ fixedOutputDigest caseHack out path
       plain <- isPlainFile path
       if plain
         then maybe unsupported Right <$> hashFileWithAlgo algo path
-        else
-          pure
-            ( Left
-                ( "output path '"
-                    <> T.pack path
-                    <> "' should be a non-executable regular file since recursive hashing is not enabled (one of outputHashMode={flat,text} is true)"
-                )
-            )
+        else pure (Left (flatOutputRefusal path))
   where
     (recursive, algo) = splitHashMode (doHashAlgo out)
     subject = fixedOutputSubject out
     unsupported = Left (subject <> ": unsupported hash algorithm '" <> algo <> "'")
+
+-- | Upstream's refusal of an output under a flat hash that is not a
+-- regular file its owner may not execute, naming where it is.
+flatOutputRefusal :: FilePath -> Text
+flatOutputRefusal path =
+  "output path '"
+    <> T.pack path
+    <> "' should be a non-executable regular file since recursive hashing is not enabled (one of outputHashMode={flat,text} is true)"
 
 -- | How a fixed output's check names it.
 fixedOutputSubject :: DerivationOutput -> Text
@@ -3699,6 +3779,7 @@ failedBuild stop = case stop of
   -- A realisation's stop does not come of one build; it is an error that
   -- ended the call, as any other.
   RealisationStopped report _ -> BuildThrew report
+  SigningRefused report -> BuildThrew report
 
 -- | Format a status tag for display.
 statusTag :: Realised -> Text

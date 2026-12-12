@@ -103,6 +103,10 @@ module Nix.Store
     narHashMismatch,
     narSizeMismatch,
 
+    -- * Signatures
+    signRegistration,
+    fingerprintNarInfo,
+
     -- * Paths copied in
     SignatureRequirement (..),
     AddressedPath (..),
@@ -154,6 +158,7 @@ import Nix.Derivation (Derivation (..), readStoredDerivation, toATerm)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest)
 import Nix.HostPath (asciiPath)
+import Nix.Key (SecretKey, signDetached)
 import Nix.Logger (Level (..), Logger, logTextAt)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB
@@ -171,6 +176,7 @@ import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NAR.Stream as Stream
+import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
 import System.Directory
   ( doesDirectoryExist,
@@ -316,6 +322,37 @@ registrationFor store sp deriver refs = do
         prContentAddress = Nothing,
         prRegistrationTime = RegisteredNow
       }
+
+-- | A registration with a signature by each key given beside those it
+-- carries, each over the path's fingerprint ('fingerprintNarInfo'), as
+-- upstream signs a path it built with every key in @secret-key-files@
+-- (@Store::signPathInfo@ in store-api.cc and @ValidPathInfo::sign@ in
+-- path-info.cc at 2.36.0).
+signRegistration :: [SecretKey] -> PathRegistration -> PathRegistration
+signRegistration keys reg =
+  reg {prSignatures = foldr (Set.insert . (`signDetached` fingerprint)) (prSignatures reg) keys}
+  where
+    fingerprint = TE.encodeUtf8 (Signing.fingerprint (fingerprintNarInfo (prPath reg) (prNarHash reg) (prNarSize reg) (prReferences reg)))
+
+-- | The narinfo a path's fingerprint is read from ('Signing.fingerprint'),
+-- given its NAR hash and size and its references, which is what a
+-- signature of the path signs (@ValidPathInfo::fingerprint@ in
+-- path-info.cc at 2.36.0).  The fields no signature covers are empty.
+fingerprintNarInfo :: StorePath -> Text -> Int -> [StorePath] -> NarInfo.NarInfo
+fingerprintNarInfo sp narHash narSize refs =
+  NarInfo.NarInfo
+    { NarInfo.niStorePath = storePathToText defaultStoreDir sp,
+      NarInfo.niUrl = "",
+      NarInfo.niCompression = "",
+      NarInfo.niFileHash = Nothing,
+      NarInfo.niFileSize = Nothing,
+      NarInfo.niNarHash = narHash,
+      NarInfo.niNarSize = toInteger narSize,
+      NarInfo.niReferences = map storePathBasename refs,
+      NarInfo.niDeriver = Nothing,
+      NarInfo.niSigs = [],
+      NarInfo.niCA = Nothing
+    }
 
 -- | Move a file or directory, by a rename, as upstream's @movePath@
 -- does (local-derivation-goal.cc at 2.24.9, unix\/file-system.cc at 2.36.0):

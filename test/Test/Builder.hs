@@ -61,6 +61,7 @@ module Test.Builder
     testReferenceClosureIO,
     testOutputOrderIO,
     testOutputCycleBuildIO,
+    testSignedBuildIO,
     testExecWrapper,
     testFetchMirrors,
     testFetchFileUrl,
@@ -144,12 +145,14 @@ import qualified Nix.Config as Config
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), X86_64Level (..), currentPlatform, platformToText)
+import Nix.Environment (argumentBytes)
 import Nix.Eval (NixValue (..))
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Http (FetchRetryPolicy (..), Jitter (..), RateLimit (..), RetryAfter (..), RetryEffects (..), RetryHint (..), TransferError (..), defaultFetchRetryPolicy, errorResponse, fetchExceptionFailure, ioRetryEffects, noRetryHint, responseError, responseFailure, retryAfterHeader, retryAfterMs, retryDelayBounds, retryTransient, s3ErrorCode, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
+import Nix.Key (generateSecretKey, renderPublicKey, renderSecretKey, renderSignature, sigKeyName)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logError, logMessage, logWarning, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
@@ -157,7 +160,7 @@ import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listi
 import Nix.Push (PushCompression (..), mkNarInfo, preparePath, storePathBasename)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), Store (..), acquirePathLock, addToStore, canonicalizeMetadata, closeStore, collectGarbage, createTreeDirectory, deleteStorePaths, freshCopyPath, gcRootsDir, isValid, openStore, pathLockFilePath, registrationFor, releasePathLock, replaceWithCopy, rewriteRegularFile, storeEntryName, tryAcquirePathLock, waitingForLockMessage, withNewTreeFile, writeDrv)
+import Nix.Store (DeleteOutcome (..), Store (..), acquirePathLock, addToStore, canonicalizeMetadata, closeStore, collectGarbage, createTreeDirectory, deleteStorePaths, fingerprintNarInfo, freshCopyPath, gcRootsDir, isValid, openStore, pathLockFilePath, registrationFor, releasePathLock, replaceWithCopy, rewriteRegularFile, storeEntryName, tryAcquirePathLock, waitingForLockMessage, withNewTreeFile, writeDrv)
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import qualified Nix.Store.Access as Access
 import Nix.Store.CaseSensitive (volumeCaseHack)
@@ -174,6 +177,7 @@ import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as CHash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NarInfo as NarInfo
+import qualified NovaCache.Signing as Signing
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermissions, getTemporaryDirectory)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
@@ -8091,6 +8095,175 @@ testOutputCycleBuildIO = do
             (_, _, BuildFailure msg code) -> Fail ("the rebuild failed (exit " <> T.pack (show code) <> "): " <> bytesText msg)
             _ -> Fail "the setup did not reach a registered dev and an unregistered out"
       ]
+
+-- | Each output a build registers is signed with the key in every file
+-- @secret-key-files@ names, over the output's fingerprint, a fixed output
+-- among them, as upstream signs each output it builds (@registerOutputs@
+-- in derivation-builder-impl.cc and @Store::signPathInfo@ in store-api.cc
+-- at 2.36.0).  Upstream reads the files once the builder has ended well,
+-- as it signs an output, after it refuses a flat fixed output's form and
+-- before it refuses a fixed output's hash: a file that holds no key fails
+-- a build with upstream's error and leaves its output not valid, but not
+-- a build whose builder failed, and it fails a fixed output whose hash is
+-- wrong before the hash is refused.  A check that finds a valid output the
+-- same marks it ultimately trusted and signs it, reading the files then,
+-- or with none only marks it, unless it is ultimately trusted already,
+-- when it reads none.  A check that finds the first of two outputs the
+-- same and the second different fails, and leaves the first ultimately
+-- trusted and signed and the second as it was.
+testSignedBuildIO :: IO [Bool]
+testSignedBuildIO = do
+  putStrLn "builder/signed-outputs"
+  shell <- findTestShell
+  tmpBase <- getTemporaryDirectory
+  let keyDir = tmpBase </> "nova-nix-test-signed-build-keys"
+      keyFile name contents = do
+        let path = keyDir </> name
+        BS.writeFile path contents
+        argumentBytes path >>= maybe (ioError (userError ("'" <> path <> "' has no spelling as bytes"))) pure
+  bracket_ (forceRemoveIfExists keyDir >> createDirectoryIfMissing True keyDir) (forceRemoveIfExists keyDir) $
+    withTempStore $ \store -> do
+      keys <- traverse generateSecretKey ["build.example.org-1", "build.example.org-2"]
+      files <- traverse (\(number, key) -> keyFile ("key-" <> show number) (renderSecretKey key)) (zip [1 :: Int ..] keys)
+      corrupt <- keyFile "corrupt" "not a key\n"
+      let sd = stDir store
+          signingWith keyFiles = (defaultBuildConfig sd) {bcSecretKeyFiles = keyFiles}
+          hashOf = T.replicate 32
+          selfSP = StorePath (hashOf "a") "signed"
+          fixedSP = StorePath (hashOf "b") "signed-fixed"
+          refusedSP = StorePath (hashOf "c") "refused"
+          failingSP = StorePath (hashOf "e") "failing"
+          mismatchSP = StorePath (hashOf "f") "mismatch"
+          flatExecSP = StorePath (hashOf "g") "flat-exec"
+          checkedSP = StorePath (hashOf "h") "checked"
+          trustedSP = StorePath (hashOf "i") "checked-trusted"
+          untrustedSP = StorePath (hashOf "j") "checked-untrusted"
+          keylessSP = StorePath (hashOf "k") "checked-keyless"
+          firstSP = StorePath (hashOf "l") "checked-first"
+          secondSP = StorePath (hashOf "m") "checked-second"
+          printing sp = mkTestBuildDrv shell sp "printf built > \"$out\""
+          -- Outputs first and second, the second holding the word given.
+          twoOutputs word =
+            (printing firstSP)
+              { drvOutputs = [DerivationOutput "first" firstSP "" "", DerivationOutput "second" secondSP "" ""],
+                drvArgs = ["-c", "printf built > \"$first\" && printf " <> word <> " > \"$second\""]
+              }
+          -- Valid paths that are not ultimately trusted: the outputs a
+          -- build makes in a store of its own, added here as paths that
+          -- reached the store other than by their build are.  Nothing, or
+          -- why the build failed.
+          addedUnbuilt drv paths = do
+            let scratchRoot = keyDir </> "scratch"
+                scratchDir = StoreDir (scratchRoot </> "store")
+            forceRemoveIfExists scratchRoot
+            createDirectoryIfMissing True scratchRoot
+            built <- bracket (openStore testLogger scratchDir) closeStore $ \scratch -> buildDerivation (defaultBuildConfig scratchDir) scratch drv testDrvPath
+            case built of
+              BuildSuccess _ -> Nothing <$ for_ paths (\sp -> addToStore store (storePathToFilePath scratchDir sp) sp Nothing [])
+              failure -> pure (Just failure)
+          trustOf sp = fmap (\info -> (piUltimate info, piSignatures info)) <$> queryPathInfo (stDB store) sp
+          fixedDrv sp = mkFixedOutputDrv shell sp "printf 'fixed output payload\\n' > $out" "sha256"
+          payloadDigest = maybe "" Hash.bytesToHexText (Hash.rawHashWithAlgo "sha256" "fixed output payload\n")
+          corruptReport = "\n" <> T.singleton '\x2026' <> " while decoding key named ''\n\nerror: key is corrupt"
+          -- The key names of a valid path's signatures, whether each
+          -- verifies under its key's public key over the path's
+          -- fingerprint as it is recorded with the references given, and
+          -- its references.
+          signatures sp refs = do
+            info <- queryPathInfo (stDB store) sp
+            recorded <- queryReferences (stDB store) sp
+            pure $ flip fmap info $ \pathInfo ->
+              let sigs = Set.toAscList (piSignatures pathInfo)
+                  signed = fingerprintNarInfo sp (piNarHash pathInfo) (piNarSize pathInfo) refs
+                  verifies key sig = either (const False) (\publicKey -> Signing.verify publicKey signed (TE.decodeLatin1 (renderSignature sig))) (Signing.parsePublicKey (TE.decodeLatin1 (renderPublicKey key)))
+               in (map sigKeyName sigs, zipWith verifies keys sigs, recorded)
+          succeeded result = case result of
+            BuildSuccess _ -> Pass
+            BuildFailure msg code -> Fail ("build failed (exit " <> T.pack (show code) <> "): " <> bytesText msg)
+      selfBuilt <- buildDerivation (signingWith files) store (mkTestBuildDrv shell selfSP "echo \"$out\" > \"$out\"") testDrvPath
+      selfSigned <- signatures selfSP [selfSP]
+      fixedBuilt <- buildDerivation (signingWith files) store (fixedDrv fixedSP payloadDigest) testDrvPath
+      fixedSigned <- signatures fixedSP []
+      refused <- buildDerivation (signingWith (files ++ [corrupt])) store (mkTestBuildDrv shell refusedSP "echo built > \"$out\"") testDrvPath
+      refusedValid <- isValid store refusedSP
+      refusedOnDisk <- Dir.doesPathExist (storePathToFilePath sd refusedSP)
+      failing <- buildDerivation (signingWith [corrupt]) store (mkTestBuildDrv shell failingSP "exit 1") testDrvPath
+      mismatched <- buildDerivation (signingWith [corrupt]) store (fixedDrv mismatchSP (T.replicate 64 "0")) testDrvPath
+      mismatchValid <- isValid store mismatchSP
+      checkedAdded <- addedUnbuilt (printing checkedSP) [checkedSP]
+      checkedBefore <- fmap piUltimate <$> queryPathInfo (stDB store) checkedSP
+      checked <- checkDerivation (signingWith files) store (printing checkedSP) testDrvPath (Set.singleton "out")
+      checkedAfter <- fmap piUltimate <$> queryPathInfo (stDB store) checkedSP
+      checkedSigned <- signatures checkedSP []
+      trustedBuilt <- buildDerivation (defaultBuildConfig sd) store (printing trustedSP) testDrvPath
+      trustedChecked <- checkDerivation (signingWith [corrupt]) store (printing trustedSP) testDrvPath (Set.singleton "out")
+      trustedSigned <- signatures trustedSP []
+      untrustedAdded <- addedUnbuilt (printing untrustedSP) [untrustedSP]
+      untrustedChecked <- checkDerivation (signingWith [corrupt]) store (printing untrustedSP) testDrvPath (Set.singleton "out")
+      untrustedRow <- trustOf untrustedSP
+      keylessAdded <- addedUnbuilt (printing keylessSP) [keylessSP]
+      keylessChecked <- checkDerivation (defaultBuildConfig sd) store (printing keylessSP) testDrvPath (Set.singleton "out")
+      keylessRow <- trustOf keylessSP
+      pairAdded <- addedUnbuilt (twoOutputs "one") [firstSP, secondSP]
+      pairChecked <- buildWithDeps ((signingWith files) {bcMode = Realise.BuildCheck}) store (twoOutputs "two") testDrvPath
+      firstSigned <- signatures firstSP []
+      firstTrust <- fmap fst <$> trustOf firstSP
+      secondRow <- trustOf secondSP
+      built <-
+        sequence
+          [ runTest "an output referencing itself builds under two key files" (succeeded selfBuilt),
+            runTest "an output is signed by the key in each file secret-key-files names, over its fingerprint" $
+              assertEqual "names, verified, references" (Just (["build.example.org-1", "build.example.org-2"], [True, True], [T.pack (storePathToFilePath sd selfSP)])) selfSigned,
+            runTest "a fixed output builds under two key files" (succeeded fixedBuilt),
+            runTest "a fixed output is signed by the key in each file as well" $
+              assertEqual "names, verified, references" (Just (["build.example.org-1", "build.example.org-2"], [True, True], [])) fixedSigned,
+            runTest "a key file that holds no key fails the build with upstream's error, its trace above it, and leaves nothing registered or in the store" $
+              assertEqual "result, valid, on disk" (failedText corruptReport 1, False, False) (refused, refusedValid, refusedOnDisk),
+            runTest "a build whose builder fails reports the builder's failure, its key files not read" $
+              assertEqual "result" (failedText (exitedMessage testDrvPath 1 [failingSP]) 1) failing,
+            runTest "a fixed output of the wrong hash fails for a key file that holds no key, read before the hash is refused" $
+              assertEqual "result, valid" (failedText corruptReport 1, False) (mismatched, mismatchValid)
+          ]
+      -- The Windows shell's chmod sets no exec stream.
+      flatFormed <-
+        if SI.os == "mingw32"
+          then [] <$ putStrLn "  SKIP  a flat fixed output that is executable is made with a POSIX shell's chmod"
+          else do
+            result <- buildDerivation (signingWith [corrupt]) store (mkFixedOutputDrv shell flatExecSP "printf 'fixed output payload\\n' > $out && chmod +x $out" "sha256" payloadDigest) testDrvPath
+            sequence
+              [ runTest "a flat fixed output that is executable is refused for its form before a key file that holds no key is read" $
+                  case result of
+                    BuildFailure msg 1 | flatOutputRefusal `T.isInfixOf` bytesText msg -> Pass
+                    other -> Fail ("expected upstream's refusal of the output's form, got: " <> T.pack (show other))
+              ]
+      checks <-
+        sequence
+          [ runTest "a check that finds the same a valid output not built here marks it ultimately trusted and signs it with each key" $
+              assertEqual
+                "added, before, check, after, signatures"
+                (Nothing, Just NotUltimate, Right Realise.OutputsMatch, Just Ultimate, Just (["build.example.org-1", "build.example.org-2"], [True, True], []))
+                (checkedAdded, checkedBefore, checked, checkedAfter, checkedSigned),
+            runTest "a check of an ultimately trusted output reads no key file, so one that holds no key does not fail it" $
+              assertEqual "build, check, signatures" (BuildSuccess trustedSP, Right Realise.OutputsMatch, Just ([], [], [])) (trustedBuilt, trustedChecked, trustedSigned),
+            runTest "a check of an output not built here fails with upstream's error for a key file that holds no key, and the output stays as it was" $
+              assertEqual
+                "added, check, row"
+                (Nothing, Left (Realise.BuildThrew (TE.encodeUtf8 corruptReport)), Just (NotUltimate, Set.empty))
+                (untrustedAdded, untrustedChecked, untrustedRow),
+            runTest "a check with no key file marks a valid output not built here that it finds the same ultimately trusted, unsigned" $
+              assertEqual "added, check, row" (Nothing, Right Realise.OutputsMatch, Just (Ultimate, Set.empty)) (keylessAdded, keylessChecked, keylessRow),
+            runTest "a check whose first output is the same and second differs leaves the first ultimately trusted and signed, and fails with status 104" $
+              assertEqual
+                "added, check, first, first signatures, second"
+                ( Nothing,
+                  failedText ("derivation '" <> storePathToText defaultStoreDir testDrvPath <> "' may not be deterministic: output \"" <> T.pack (storePathToFilePath sd secondSP) <> "\" differs") 104,
+                  Just Ultimate,
+                  Just (["build.example.org-1", "build.example.org-2"], [True, True], []),
+                  Just (NotUltimate, Set.empty)
+                )
+                (pairAdded, pairChecked, firstTrust, firstSigned, secondRow)
+          ]
+      pure (built ++ flatFormed ++ checks)
 
 -- ---------------------------------------------------------------------------
 -- Tests: NAR and hash known-answer vectors

@@ -111,10 +111,14 @@ and then builds the derivation itself again, beside its valid outputs. The
 rebuild is always built, never downloaded. It compares each output of the
 rebuild that is valid in the store with the one there by NAR hash, and builds
 any other without comparing it. The rebuild registers nothing, and what it
-wrote is removed. When an output selected is not valid and no cache holds it,
-there is nothing to compare, and the check fails with `some outputs of 'DRV'
-are not valid, so checking is not possible`, where `DRV` is the derivation's
-path, before it looks at the inputs.
+wrote is removed. An output it finds the same that is not yet ultimately
+trusted, as one nova-nix built is, such as one a cache supplied, is marked so
+and signed with the key in each file `secret-key-files` names, as upstream Nix
+does; a file there that cannot be read or holds no key then fails the check.
+When an output selected is not valid and no cache holds it, there is nothing
+to compare, and the check fails with `some outputs of 'DRV' are not valid, so
+checking is not possible`, where `DRV` is the derivation's path, before it
+looks at the inputs.
 
 ```sh
 nova-nix build '<nova-pkgs>' -A hello --check
