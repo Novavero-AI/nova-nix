@@ -26,7 +26,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Eval.CList (clistLen, clistThunks)
 import Nix.Eval.Print (PrintOptions (..), printValue)
-import Nix.Eval.Types (MonadEval (..), NixValue (..), StringContext, Thunk (..), addErrorTrace, attrSetLookup, emptyContext, typeName)
+import Nix.Eval.Types (MonadEval (..), NixValue (..), StringContext, Thunk (..), attrSetLookup, emptyContext, typeName)
 import Numeric (showFFloat)
 
 -- | Force a thunk to a value.

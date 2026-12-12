@@ -167,7 +167,7 @@ import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValu
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodePos, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
 import Nix.Eval.EvalFormals (FormalDefault (..), LambdaName, hasDefault, lambdaNameText)
-import Nix.Eval.Operator (addToFloat, addToInteger, assertEqual, evalBinary, evalUnary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual)
+import Nix.Eval.Operator (addToFloat, addToInteger, assertEqual, evalBinary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual, updateLeftLine, updateOperand, updateRightLine)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (Forcing (..), PrintOptions (..), XmlLocations (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
@@ -193,7 +193,6 @@ import Nix.Eval.Types
     StringContext (..),
     StringContextElement (..),
     Thunk (..),
-    addErrorTrace,
     attrSetElems,
     attrSetFindName,
     attrSetFoldM,
@@ -411,13 +410,14 @@ evalBytecode env bcIdx =
       flags_ <- cbcFlags bcIdx
       operandIdx <- cbcArg1 bcIdx
       case decodeUnaryOp flags_ of
-        Just unop ->
-          let operate = evalBytecode env operandIdx >>= evalUnary unop
-           in case unop of
-                -- Upstream's parser turns @-e@ into @__sub 0 e@, a
-                -- call frame around the operand's forcing.
-                OpNegate -> withCallFrame operate
-                OpNot -> operate
+        -- Upstream's parser turns @-e@ into @__sub 0 e@ (parser.y at
+        -- 2.24.9), so negation is builtins.sub with 0 on the left in every
+        -- respect, a call frame around the operand's forcing included:
+        -- minBound reports the checked subtraction's overflow, a float zero
+        -- comes out positive, and a non-number fails sub's forceInt on its
+        -- second argument.
+        Just OpNegate -> withCallFrame (evalBytecode env operandIdx >>= primSub (VInt 0))
+        Just OpNot -> boolValue . not <$> evalBool notArgumentLine env operandIdx
         Nothing -> corruptBytecode "unary operator tag" flags_
     OpBinary -> evalBcBinary env bcIdx
     OpPos -> cbcArg1 bcIdx >>= positionValue . PosIdx
@@ -493,28 +493,6 @@ withBcCaptureInfo captureOff next =
   decodeBcCaptureInfo captureOff >>= either (corruptBytecode "capture info tag") next
 {-# INLINE withBcCaptureInfo #-}
 
--- | Whether upstream's parser desugars the operator into a builtin call
--- (@__sub@, @__mul@, @__div@ or @__lessThan@; parser.y at 2.24.9), which
--- then costs a call frame while its operands are forced.  The others are
--- @Expr@ nodes of their own there and cost nothing.
-desugaredToCall :: BinaryOp -> Bool
-desugaredToCall op = case op of
-  OpSub -> True
-  OpMul -> True
-  OpDiv -> True
-  OpLt -> True
-  OpLte -> True
-  OpGt -> True
-  OpGte -> True
-  OpAdd -> False
-  OpAnd -> False
-  OpOr -> False
-  OpImpl -> False
-  OpEq -> False
-  OpNeq -> False
-  OpConcat -> False
-  OpUpdate -> False
-
 -- | Evaluate a binary operation from bytecode, with short-circuit
 -- support for &&, ||, ->.
 evalBcBinary :: (MonadEval m) => Env -> Word32 -> m NixValue
@@ -528,34 +506,70 @@ evalBcBinary env bcIdx0 = do
             leftVal <- evalBytecode env leftIdx
             rightVal <- evalBytecode env rightIdx
             evalBinary force op leftVal rightVal
+          -- Each operand under the line naming it, which a failure while
+          -- the operand is evaluated gains, as upstream's @Expr::eval@ with
+          -- an error context adds it (eval.cc at 2.36.0).
+          operateNamed leftLine rightLine = do
+            leftVal <- addErrorTrace leftLine (evalBytecode env leftIdx)
+            rightVal <- addErrorTrace rightLine (evalBytecode env rightIdx)
+            evalBinary force op leftVal rightVal
+          updateOperandAt (line, idx) = updateOperand line (evalBytecode env idx)
        in case op of
             OpAnd -> evalShortCircuitAnd env leftIdx rightIdx
             OpOr -> evalShortCircuitOr env leftIdx rightIdx
             OpImpl -> evalShortCircuitImpl env leftIdx rightIdx
-            OpAdd -> evalAddition (evalBytecode env leftIdx) (evalBytecode env rightIdx)
+            OpAdd -> evalAddition (concatOperand env leftIdx) (concatOperand env rightIdx)
+            OpEq -> operateNamed "in the left operand of '=='" "in the right operand of '=='"
+            OpNeq -> operateNamed "in the left operand of '!='" "in the right operand of '!='"
+            OpConcat -> operateNamed "in the left operand of '++'" "in the right operand of '++'"
             -- Not through 'operate', which forces both operands before either
             -- is looked at: each operand of a chain is checked before the
             -- next is evaluated.
-            OpUpdate -> do
-              operands <- (<>) <$> updateOperands leftIdx <*> updateOperands rightIdx
-              evalUpdateChain (evalBytecode env <$> operands)
-            _
-              | desugaredToCall op -> withCallFrame operate
-              | otherwise -> operate
+            OpUpdate -> updateChainOperands leftIdx rightIdx >>= evalUpdateChain . fmap updateOperandAt
+            -- Upstream's parser makes these a call of a builtin (@__sub@,
+            -- @__mul@, @__div@ or @__lessThan@; parser.y at 2.24.9), which
+            -- costs a call frame while its operands are forced, and @<=@
+            -- and @>=@ the negation of one, an @ExprOpNot@ whose argument a
+            -- failure in the call is under.
+            OpSub -> withCallFrame operate
+            OpMul -> withCallFrame operate
+            OpDiv -> withCallFrame operate
+            OpLt -> withCallFrame operate
+            OpGt -> withCallFrame operate
+            OpLte -> addErrorTrace notArgumentLine (withCallFrame operate)
+            OpGte -> addErrorTrace notArgumentLine (withCallFrame operate)
     Nothing -> corruptBytecode "binary operator tag" flags_
 
+-- | The operands of the chain of @//@ an update's two operands start,
+-- first to last, each with the line naming it ('updateOperands').
+updateChainOperands :: (MonadCData m) => Word32 -> Word32 -> m (NonEmpty (Text, Word32))
+updateChainOperands leftIdx rightIdx =
+  (<>) <$> updateOperands updateLeftLine leftIdx <*> updateOperands updateRightLine rightIdx
+
 -- | The operands of the chain of @//@ an operand starts, first to last:
--- the operand itself, or, for an update, its two operands' own, as
+-- the operand itself, under the line given, or, for an update, its two
+-- operands' own, each under the line naming it in that update, as
 -- upstream's @evalForUpdate@ queues a chain, descending into an operand
--- only when it is an @ExprOpUpdate@ (eval.cc at 2.34.9).  Parentheses make no
--- node, so a chain however they group it is one.
-updateOperands :: (MonadCData m) => Word32 -> m (NonEmpty Word32)
-updateOperands bcIdx = do
+-- only when it is an @ExprOpUpdate@, and naming the operand it does not
+-- descend into (eval.cc at 2.36.0).  Parentheses make no node, so a chain
+-- however they group it is one.
+updateOperands :: (MonadCData m) => Text -> Word32 -> m (NonEmpty (Text, Word32))
+updateOperands line bcIdx = do
   opcode <- cbcOpcode bcIdx
   flags_ <- cbcFlags bcIdx
   case (opcode, decodeBinaryOp flags_) of
-    (OpBinary, Just OpUpdate) -> (<>) <$> (cbcArg1 bcIdx >>= updateOperands) <*> (cbcArg2 bcIdx >>= updateOperands)
-    _ -> pure (bcIdx :| [])
+    (OpBinary, Just OpUpdate) -> do
+      leftIdx <- cbcArg1 bcIdx
+      rightIdx <- cbcArg2 bcIdx
+      updateChainOperands leftIdx rightIdx
+    _ -> pure ((line, bcIdx) :| [])
+
+-- | An operand of @+@, or a piece a string interpolates, evaluated as
+-- upstream's @ExprConcatStrings::eval@ evaluates each (eval.cc at
+-- 2.36.0): a failure while it is evaluated gains the line naming it.  The
+-- coercion that follows is not under the line.
+concatOperand :: (MonadEval m) => Env -> Word32 -> m NixValue
+concatOperand env idx = addErrorTrace "in an operand of '+'" (evalBytecode env idx)
 
 -- | @+@, as upstream's @ExprConcatStrings::eval@ runs it over two operands
 -- (eval.cc at 2.24.9, the same in 2.36.0).  The left operand is evaluated
@@ -595,46 +609,49 @@ evalAddition evalLeft evalRight =
           VPath . canonPathValue <$> decodedText "path concatenation" (leftStr <> rightStr)
         _ -> pure (VStr (leftStr <> rightStr) (leftCtx <> rightCtx))
 
--- | Bytecode short-circuit &&.  An operand that is not a Boolean is refused
--- as upstream's @evalBool@ refuses it (eval-inline.hh), under the line
--- naming the operand, here and in @||@ and @->@.
+-- | An operand that must be a Boolean, as upstream's @evalBool@ evaluates
+-- one (eval.cc at 2.36.0): a failure while it is evaluated, and its
+-- refusal of a value that is not a Boolean, gain the line naming it.
+evalBool :: (MonadEval m) => Text -> Env -> Word32 -> m Bool
+evalBool line env idx =
+  addErrorTrace line $
+    evalBytecode env idx >>= \case
+      VBool b -> pure b
+      other -> expectedFailure "a Boolean" other
+
+-- | Bytecode short-circuit &&, each operand through 'evalBool', here and
+-- in @||@ and @->@.
 evalShortCircuitAnd :: (MonadEval m) => Env -> Word32 -> Word32 -> m NixValue
-evalShortCircuitAnd env leftIdx rightIdx = do
-  leftVal <- evalBytecode env leftIdx
-  case leftVal of
-    VBool False -> pure (VBool False)
-    VBool True -> do
-      rightVal <- evalBytecode env rightIdx
-      case rightVal of
-        VBool _ -> pure rightVal
-        _ -> addErrorTrace "in the right operand of '&&'" (expectedFailure "a Boolean" rightVal)
-    _ -> addErrorTrace "in the left operand of '&&'" (expectedFailure "a Boolean" leftVal)
+evalShortCircuitAnd env leftIdx rightIdx =
+  evalBool "in the left operand of '&&'" env leftIdx >>= \case
+    False -> pure (VBool False)
+    True -> boolValue <$> evalBool "in the right operand of '&&'" env rightIdx
 
 -- | Bytecode short-circuit ||
 evalShortCircuitOr :: (MonadEval m) => Env -> Word32 -> Word32 -> m NixValue
-evalShortCircuitOr env leftIdx rightIdx = do
-  leftVal <- evalBytecode env leftIdx
-  case leftVal of
-    VBool True -> pure (VBool True)
-    VBool False -> do
-      rightVal <- evalBytecode env rightIdx
-      case rightVal of
-        VBool _ -> pure rightVal
-        _ -> addErrorTrace "in the right operand of '||'" (expectedFailure "a Boolean" rightVal)
-    _ -> addErrorTrace "in the left operand of '||'" (expectedFailure "a Boolean" leftVal)
+evalShortCircuitOr env leftIdx rightIdx =
+  evalBool "in the left operand of '||'" env leftIdx >>= \case
+    True -> pure (VBool True)
+    False -> boolValue <$> evalBool "in the right operand of '||'" env rightIdx
 
 -- | Bytecode short-circuit ->
 evalShortCircuitImpl :: (MonadEval m) => Env -> Word32 -> Word32 -> m NixValue
-evalShortCircuitImpl env leftIdx rightIdx = do
-  leftVal <- evalBytecode env leftIdx
-  case leftVal of
-    VBool False -> pure (VBool True)
-    VBool True -> do
-      rightVal <- evalBytecode env rightIdx
-      case rightVal of
-        VBool _ -> pure rightVal
-        _ -> addErrorTrace "in the right operand of '->'" (expectedFailure "a Boolean" rightVal)
-    _ -> addErrorTrace "in the left operand of '->'" (expectedFailure "a Boolean" leftVal)
+evalShortCircuitImpl env leftIdx rightIdx =
+  evalBool "in the left operand of '->'" env leftIdx >>= \case
+    False -> pure (VBool True)
+    True -> boolValue <$> evalBool "in the right operand of '->'" env rightIdx
+
+-- | A Boolean as a value: one of the two constants GHC makes once, where
+-- @VBool b@ would allocate a value each time.
+boolValue :: Bool -> NixValue
+boolValue b = if b then VBool True else VBool False
+
+-- | The line upstream puts a failure in the argument of @!@ under
+-- (@ExprOpNot::eval@, eval.cc at 2.36.0), and any failure in a comparison
+-- by @<=@ or @>=@, its operands' included, which its parser makes the
+-- negation of a comparison.
+notArgumentLine :: Text
+notArgumentLine = "in the argument of '!'"
 
 -- | Evaluate a concatenation from the bytecode data buffer: a
 -- double-quoted or an indented string upstream's parser makes an
@@ -675,7 +692,8 @@ evalBcPathStr env bcIdx0 = do
 -- 2.36.0) evaluates a piece and coerces it before it evaluates the next,
 -- a literal piece like any other, and a coercion takes a level of call
 -- depth.  So a concatenation that starts with text is refused at the
--- ceiling before anything it interpolates is evaluated.
+-- ceiling before anything it interpolates is evaluated.  A piece it
+-- interpolates is evaluated as an operand of @+@ ('concatOperand').
 --
 -- The context comes back with each piece, since a path refuses a piece
 -- carrying one only once every piece has coerced ('evalBcPathStr').
@@ -690,7 +708,7 @@ evalBcPieces coercePath env n off = do
   where
     decodePiece tag val
       | tag == strpartLit = cbcStringBytes val >>= withCallFrame . pure . (,emptyContext)
-      | tag == strpartInterp = evalBytecode env val >>= coerceToString CoerceBasic force applyCell coercePath . pure
+      | tag == strpartInterp = concatOperand env val >>= coerceToString CoerceBasic force applyCell coercePath . pure
       | otherwise = corruptBytecode "string part tag" tag
 
 -- | Evaluate a list from bytecode data buffer.
@@ -805,12 +823,15 @@ evalBcSelect env bcIdx0 = do
       hasDef <- (/= 0) <$> cbcFlags bcIdx0
       if hasDef then cbcArg3 bcIdx0 >>= evalBytecode env else failure
 
--- | Evaluate a hasAttr expression from bytecode.
+-- | Evaluate a hasAttr expression from bytecode.  A failure while the
+-- value asked is evaluated gains the line naming it, as upstream's
+-- @ExprOpHasAttr::eval@ evaluates it (eval.cc at 2.36.0); the names after
+-- it are read under none.
 evalBcHasAttr :: (MonadEval m) => Env -> Word32 -> m NixValue
 evalBcHasAttr env bcIdx0 = do
   targetIdx <- cbcArg1 bcIdx0
   (pathLen, pathOff) <- cbcCountedPayload bcIdx0 =<< cbcArg2 bcIdx0
-  targetVal <- evalBytecode env targetIdx
+  targetVal <- addErrorTrace "in the argument of '?'" (evalBytecode env targetIdx)
   VBool <$> hasBcAttrPath env pathLen pathOff targetVal
 
 -- | Resolve one attr-path element (two words at @off@) to the name it

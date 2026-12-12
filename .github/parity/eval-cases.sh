@@ -468,6 +468,46 @@ unparsed "an indented string with text beside an interpolation is no name" "let 
 unparsed "an inherited indented string that is no name" "let a = 1; in { inherit \${''a\${\"\"}b''}; }"
 echo
 
+echo "== the line naming an operand that fails =="
+# A failure while an operand is evaluated gains the line naming the operand
+# (evalBool, evalAttrs and Expr::eval with an error context, eval.cc).
+# 2.36.0 names so the operands of each operator its parser keeps as one,
+# where -, *, / and the comparisons are calls of builtins and <= and >= the
+# negation of one; before it only those of the logical operators, ! and //
+# gain one, worded otherwise, so the lines are compared from 2.36.0.
+refused "a failure in an && operand" '(throw "x") && true'
+refused "a failure in an || operand" 'false || (throw "x")'
+refused "a failure in a -> operand" '(throw "x") -> true'
+refused "a failure in a ! argument" '!(throw "x")'
+refused "a failure in an == operand" '(throw "x") == 1'
+refused "a failure in a != operand" '1 != (throw "x")'
+refused "a failure in a // operand" '{ } // (throw "x") // { }'
+refused "a // operand that is not a set" '{ } // 1'
+refused "a failure in a ++ operand" '[ ] ++ (throw "x")'
+refused "a failure in an operand of +" '(throw "x") + 1 + 2'
+# shellcheck disable=SC2016
+refused "a failure in an interpolated piece" '"a${throw "x"}"'
+refused "a failure in the argument of ?" '(throw "x") ? a'
+refused "a failure in an operand of <=" '(throw "x") <= 1'
+if upstreamAtLeast 2.36.0; then
+  refused "a failure in an && operand, under its line" '(throw "x") && true' "in the left operand of '&&'"
+  refused "a failure in an || operand, under its line" 'false || (throw "x")' "in the right operand of '||'"
+  refused "a failure in a -> operand, under its line" '(throw "x") -> true' "in the left operand of '->'"
+  refused "a failure in a ! argument, under its line" '!(throw "x")' "in the argument of '!'"
+  refused "a failure in an == operand, under its line" '(throw "x") == 1' "in the left operand of '=='"
+  refused "a failure in a != operand, under its line" '1 != (throw "x")' "in the right operand of '!='"
+  refused "a failure in a // operand, under the line it has in its own update" '{ } // (throw "x") // { }' "operand of '//'"
+  refused "a // operand that is not a set, under its line" '{ } // 1' "in the right operand of '//'"
+  refused "a failure in a ++ operand, under its line" '[ ] ++ (throw "x")' "in the right operand of '++'"
+  refused "a failure in an operand of +, under a line for each +" '(throw "x") + 1 + 2' "in an operand of '+'"
+  # shellcheck disable=SC2016
+  refused "a failure in an interpolated piece, under the + line" '"a${throw "x"}"' "in an operand of '+'"
+  refused "a failure in the argument of ?, under its line" '(throw "x") ? a' "in the argument of '?'"
+  refused "a failure in an operand of <=, under the argument of !" '(throw "x") <= 1' "in the argument of '!'"
+  refused "a refusal to compare with >=, under the argument of !" '1 >= "a"' "in the argument of '!'"
+fi
+echo
+
 echo "== how an operator refuses an operand of the wrong type =="
 # evalBool and concatLists' forceList (eval-inline.hh, eval.cc), under the
 # line naming the operand, which 2.36.0 words anew.  Before 2.36.0 evalBool

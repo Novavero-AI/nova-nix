@@ -29,7 +29,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Derivation (Derivation (..), DerivationOutput (..))
 import Nix.Eval (MonadEval (..), NixValue (..), derivationAt)
-import Nix.Eval.Types (StringContext (..), StringContextElement (..), addErrorTrace)
+import Nix.Eval.Types (StringContext (..), StringContextElement (..))
 import Nix.Hash (byteToHex)
 import Nix.Store.Path (StorePath, defaultStoreDir, parseStorePath, storePathToText)
 
