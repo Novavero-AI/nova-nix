@@ -105,15 +105,16 @@ cache that holds it, since making it would run its builder.
 ## What a rebuild proves
 
 `build --check` holds what you have to a build. For each derivation the target
-holds, nova-nix downloads an output that is not valid from a cache that holds
-it, builds or downloads the derivation's inputs as in any build, and then builds
-the derivation itself again, beside its valid outputs. The rebuild is always
-built, never downloaded. It compares each output of the rebuild with the one
-in the store by NAR hash. The rebuild registers nothing, and what it wrote is
-removed. When an output is not valid and no cache holds it, there is nothing to
-compare, and the check fails with `some outputs of 'DRV' are not valid, so
-checking is not possible`, where `DRV` is the derivation's path, before it
-looks at the inputs.
+holds, nova-nix downloads each output selected that is not valid from a cache
+that holds it, builds or downloads the derivation's inputs as in any build,
+and then builds the derivation itself again, beside its valid outputs. The
+rebuild is always built, never downloaded. It compares each output of the
+rebuild that is valid in the store with the one there by NAR hash, and builds
+any other without comparing it. The rebuild registers nothing, and what it
+wrote is removed. When an output selected is not valid and no cache holds it,
+there is nothing to compare, and the check fails with `some outputs of 'DRV'
+are not valid, so checking is not possible`, where `DRV` is the derivation's
+path, before it looks at the inputs.
 
 ```sh
 nova-nix build '<nova-pkgs>' -A hello --check

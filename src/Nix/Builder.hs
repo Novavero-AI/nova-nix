@@ -140,7 +140,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, isNothing, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -614,11 +614,12 @@ buildOutputs config store drv drvPath =
   where
     build = buildUnderLock config store drvPath drv RedirectValid (const BuildSucceeded) (registerOutputs store drv drvPath)
 
--- | Check a derivation, given its @.drv@ path: build it again beside its
--- valid outputs and compare what comes out with what the store holds.
--- This is the build upstream runs under @bmCheck@, without what comes
--- before it: "Nix.Realise" substitutes an output that is not valid and
--- realises the inputs, and 'buildWithDeps' under 'BuildCheck' does both.
+-- | Check a derivation, given its @.drv@ path and the outputs asked of it:
+-- build it again beside its valid outputs and compare what comes out with
+-- what the store holds.  This is the build upstream runs under @bmCheck@,
+-- without what comes before it: "Nix.Realise" substitutes an output asked
+-- for that is not valid and realises the inputs, and 'buildWithDeps' under
+-- 'BuildCheck' does both.
 --
 -- The rebuild registers nothing and leaves the outputs as they are.  It
 -- keeps nothing it wrote, but under 'KeepFailed' the rebuild of the first
@@ -629,41 +630,50 @@ buildOutputs config store drv drvPath =
 -- 'buildWithDeps' names one that failed to build: the rebuild failed (an
 -- input missing, its builder failing, or what it wrote refused: an output
 -- missing or open to other users, a cycle between outputs, a fixed
--- output's wrong hash); the derivation has no output, or one is not
--- valid, so there is nothing to compare a rebuild with; or the store is
+-- output's wrong hash); the derivation has no output, or one asked for is
+-- not valid, so there is nothing to compare a rebuild with; or the store is
 -- one upstream Nix's database may also manage, refused before anything
 -- is touched ("Nix.Store.Upstream").
-checkDerivation :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either FailedBuild CheckVerdict)
-checkDerivation config store drv drvPath =
-  first failedBuild <$> checkOutputs config store drv drvPath
+checkDerivation :: BuildConfig -> Store -> Derivation -> StorePath -> Set Text -> IO (Either FailedBuild CheckVerdict)
+checkDerivation config store drv drvPath wanted =
+  first failedBuild <$> checkOutputs config store drv drvPath wanted
 
 -- | 'checkDerivation', under the outputs' path locks, which upstream holds
 -- through a check as through any build (@DerivationGoal::tryToBuild@ at
--- 2.24.9).  The builder writes every output to a scratch path
--- ('RedirectAll'), so the store's copies stay as they are, and what it
+-- 2.24.9).  The builder writes each output with a registration to a
+-- scratch path and each other to its own path ('RedirectRegistered'), as
+-- upstream's does, so the store's copies stay as they are, and what it
 -- wrote is gone when this returns, but for a rebuild 'KeepFailed' keeps.
 --
 -- What a check compares with is each output's registration, so that is
 -- what it asks for once the locks are held, and it is the one place that
 -- decides whether the outputs are valid: the rebuild that follows is
 -- handed the recorded hashes and asks the database nothing more.  An
--- output with no registration fails the check with upstream's message for
--- that state.  Upstream reaches it after running the builder
--- (@assertPathValidity@); the builder's work could only replace that
--- failure with another, so it is not run.
-checkOutputs :: BuildConfig -> Store -> Derivation -> StorePath -> IO (Either BuildStop CheckVerdict)
-checkOutputs config store drv drvPath =
+-- output asked for with no registration fails the check with upstream's
+-- message for that state, and so do outputs none of which has one, which
+-- leave nothing to compare.  Upstream reaches it after running the builder
+-- (@assertPathValidity@, for the output its goal wants); the builder's
+-- work could only replace that failure with another, so it is not run.
+-- Each other output is compared if it has a registration, as upstream's
+-- builder compares every output that is valid, and otherwise built and
+-- compared with nothing.
+checkOutputs :: BuildConfig -> Store -> Derivation -> StorePath -> Set Text -> IO (Either BuildStop CheckVerdict)
+checkOutputs config store drv drvPath wanted =
   stoppingOnException $
     withOutputLocks config store drv (const compareUnderLock)
   where
     compareUnderLock = do
-      recorded <- traverse (queryPathInfo (stDB store) . doPath) (drvOutputs drv)
-      case sequence recorded of
-        Nothing -> pure (Left (BuildStop unexpectedlyInvalidMessage ordinaryFailureStatus))
+      recorded <- traverse (\output -> (,) output <$> queryPathInfo (stDB store) (doPath output)) (drvOutputs drv)
+      let registrations = map snd recorded
+      case recorded of
         -- A check that compared nothing has not passed.
-        Just [] -> pure (Left (BuildStop noOutputsMessage ordinaryFailureStatus))
-        Just registrations ->
-          buildUnderLock config store drvPath drv RedirectAll verdictEnding (compareOutputs (bcFailedBuilds config) store drv drvPath (map piNarHash registrations))
+        [] -> pure (Left (BuildStop noOutputsMessage ordinaryFailureStatus))
+        _
+          | any unregisteredWanted recorded || all isNothing registrations ->
+              pure (Left (BuildStop unexpectedlyInvalidMessage ordinaryFailureStatus))
+          | otherwise ->
+              buildUnderLock config store drvPath drv (RedirectRegistered (map isJust registrations)) verdictEnding (compareOutputs (bcFailedBuilds config) store drv drvPath (map (fmap piNarHash) registrations))
+    unregisteredWanted (output, info) = doName output `Set.member` wanted && isNothing info
 
 -- | How a check ended: one that found an output different failed, as
 -- upstream's does, so it keeps the build's directory under @keep-failed@
@@ -797,13 +807,23 @@ outputOwnerOf identity = case identity of
   AsBuildUser user -> OwnedByBuildUser (buUid user)
 
 -- | Which outputs the builder is handed a scratch path for
--- ('outputPlan').
+-- ('outputPlan'), and which of the trees it writes stay once it has
+-- finished ('keptAfter').
 data Redirected
-  = -- | Those that are valid, which a build has to leave as they are.
+  = -- | Those that are valid, which a build has to leave as they are; the
+    -- others are registered where they were written.
     RedirectValid
-  | -- | Every one.  A check's outputs are all valid: 'checkOutputs' has
-    -- their registrations in hand, under the locks this runs under.
-    RedirectAll
+  | -- | Those a check found registered, one flag for each output in order:
+    -- 'checkOutputs' has the registrations in hand, under the locks this
+    -- runs under.  A check registers none of what it builds.
+    RedirectRegistered ![Bool]
+
+-- | Whether the tree the builder wrote for an output stays once the
+-- build has finished: one a build registered where it was written, and
+-- nothing a check wrote.
+keptAfter :: Redirected -> OutputPlan -> Bool
+keptAfter RedirectValid = not . opValid
+keptAfter (RedirectRegistered _) = const False
 
 -- | The build itself, of the derivation at a @.drv@ path, with every
 -- output's lock already held, given how its result says it ended, which
@@ -830,7 +850,7 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
   --    outlive the directory it named.
   outputValidity <- liftIO $ case redirected of
     RedirectValid -> mapM (isValid store . doPath) (drvOutputs drv)
-    RedirectAll -> pure (map (const True) (drvOutputs drv))
+    RedirectRegistered registered -> pure registered
   plans <- liftEither (first (\nameErr -> stopped ("output name is not a store path name: " <> T.pack (show nameErr))) (traverse outputPlan (zip (drvOutputs drv) outputValidity)))
   -- 3. Decide how the builder runs, which says where in the build
   --    directory it works, refusing a sandbox that cannot be had before
@@ -847,7 +867,7 @@ buildUnderLock config store drvPath drv redirected succeeded finish = runExceptT
     asBuilder config context run (takeDirectory (buildDirFor (bcStoreDir config) (doPath firstOutput))) $ \identity ->
       withBuildDir (stLogger store) (bcStoreDir config) (doPath firstOutput) (runWorkDir run) (failedBuildsFor config run) (either (const BuildFailed) succeeded) $ \buildDir -> do
         for_ (buildUserOf identity) (\user -> giveToBuildUser user (workDirIn (runWorkDir run) buildDir))
-        runPlannedBuild config context drv run identity buildDir plans (finish inputPaths plans)
+        runPlannedBuild config context drv run identity buildDir plans (keptAfter redirected) (finish inputPaths plans)
   where
     stopped reason = BuildStop reason ordinaryFailureStatus
 
@@ -1009,15 +1029,18 @@ runWorkDir run = case run of
 -- that is already valid, which the builder is still handed (a package with
 -- a @dev@ output has one builder writing both) but which must not be
 -- touched: it is registered, its @NarHash@ describes its current bytes,
--- and 'placeInStore' has already sealed it read-only.  A check builds a
--- derivation whose outputs are all valid, so there every output is written
--- to a scratch path, as upstream writes a valid output wherever it builds
+-- and 'placeInStore' has already sealed it read-only.  A valid output is
+-- written to a scratch path as upstream writes one wherever it builds
 -- outside a Linux chroot (@startBuilder@ in local-derivation-goal.cc at
 -- 2.24.9, @startBuild@ in unix-derivation-builder.cc at 2.36.0).
 -- nova-nix's sandbox writes one to a scratch path too, where upstream's
 -- chroot leaves the output's own path free (@needsHashRewrite@, in
 -- local-derivation-goal.cc at 2.24.9 and chroot-derivation-builder.hh at
--- 2.36.0).
+-- 2.36.0).  A check plans its outputs the same way, from the
+-- registrations it compares with, and registers none of them: every tree
+-- it writes is discarded once compared, where upstream's build outside a
+-- chroot leaves the rebuild of an output that is not valid at its own
+-- path, unregistered.
 data OutputPlan = OutputPlan
   { -- | The derivation output's name, as it reaches the environment.
     opName :: !Text,
@@ -1154,9 +1177,10 @@ logCommandFor features
 
 -- | The build, once every output knows where it is written and where it
 -- belongs and the builder where it runs: run the builder, then @finish@
--- with where each output it wrote is now.
-runPlannedBuild :: BuildConfig -> BuildContext -> Derivation -> BuilderRun -> BuilderIdentity -> FilePath -> [OutputPlan] -> (Written -> Commit -> IO (Either BuildStop a)) -> IO (Either BuildStop a)
-runPlannedBuild config context drv run identity buildDir plans finish = do
+-- with where each output it wrote is now, and once it has finished
+-- remove every tree but those the predicate given keeps.
+runPlannedBuild :: BuildConfig -> BuildContext -> Derivation -> BuilderRun -> BuilderIdentity -> FilePath -> [OutputPlan] -> (OutputPlan -> Bool) -> (Written -> Commit -> IO (Either BuildStop a)) -> IO (Either BuildStop a)
+runPlannedBuild config context drv run identity buildDir plans kept finish = do
   let scratchDir = scratchPathOf config
       outputDirs = [(opName p, scratchDir p) | p <- plans]
       -- Every scratch path is the build's to use: the ones that are final
@@ -1168,10 +1192,9 @@ runPlannedBuild config context drv run identity buildDir plans finish = do
   -- The cleanup contract: outputs are written at their store paths, not
   -- in the build directory, so an interrupt or a throw between the
   -- builder starting and registration committing would otherwise strand
-  -- an unregistered tree at a real store path.  Once @finish@ has
-  -- succeeded there is nothing left to take back, and the flag says so: a
-  -- build's registrations are committed, and a check wrote to scratch
-  -- paths alone.
+  -- an unregistered tree at a real store path.  Once a build's
+  -- registrations are committed, or a check's trees removed, there is
+  -- nothing left to take back, and the flag says so.
   committed <- newIORef False
   let cleanupUnlessCommitted = do
         done <- readIORef committed
@@ -1195,17 +1218,17 @@ runPlannedBuild config context drv run identity buildDir plans finish = do
             finished <- finish written commit
             case finished of
               Right _ -> do
-                writeIORef committed True
-                -- Only the fallbacks go; the registered trees stay.
-                -- After a build they are the redirected copies of outputs
-                -- that were already valid, which upstream discards
-                -- unread.  After a check they are every output the
+                -- The trees not kept go.  After a build they are the
+                -- redirected copies of outputs that were already valid,
+                -- which upstream discards unread, and the registered
+                -- trees stay.  After a check they are every output the
                 -- builder wrote, compared by now and not kept, whatever
                 -- the comparison found, but a rebuild that differs, which
                 -- under 'KeepFailed' is at its @.check@ path by now.  A
                 -- Linux sandboxed build's are still in its chroot, which
                 -- goes with them.
-                for_ [p | p <- plans, opValid p] (removePathForcibly . scratchDir)
+                for_ [p | p <- plans, not (kept p)] (removePathForcibly . scratchDir)
+                writeIORef committed True
               Left _ -> clearScratch
             pure finished
       inStore = Written scratchDir (writableByOthers . scratchDir) OwnedByInvoker
@@ -2706,15 +2729,19 @@ registerOutputs store drv drvPath inputPaths plans written commit = runExceptT $
     -- substituted path's deriver takes ('Nix.Substituter.parseDeriver').
     deriver = Just (T.pack (storePathToFilePath (stDir store) drvPath))
 
--- | After a successful rebuild under 'BuildCheck', compare every output
--- with the NAR hash the store recorded for it, the hashes in the order of
--- the derivation's outputs: upstream's @registerOutputs@ under @bmCheck@
--- (local-derivation-goal.cc at 2.24.9).  Every output is scanned and the
--- outputs ordered as a build's are, so a reference cycle between them
--- fails a check as it fails a build (its @wanted@ flag and its @topoSort@
--- of the outputs).  Each is then compared in that order, an output after
--- the siblings it references, and the first that differs ends the
--- comparison, where upstream's loop throws (its @bmCheck@ branch).
+-- | After a successful rebuild under 'BuildCheck', compare every valid
+-- output with the NAR hash the store recorded for it, given in the order
+-- of the derivation's outputs, none for an output that is not valid:
+-- upstream's @registerOutputs@ under @bmCheck@ (local-derivation-goal.cc
+-- at 2.24.9, derivation-builder-impl.cc at 2.36.0).  Every output is
+-- scanned and the outputs ordered as a build's are, so a reference cycle
+-- between them fails a check as it fails a build (its @wanted@ flag and
+-- its @topoSort@ of the outputs).  Each is then compared in that order, an
+-- output after the siblings it references, and the first that differs
+-- ends the comparison, where upstream's loop throws (its @bmCheck@
+-- branch).  An output that is not valid is compared with nothing
+-- (upstream's @isValidPath@ test there), and its rebuild is discarded
+-- with the rest.
 --
 -- Nothing is registered and no valid output is touched.  The rebuild of
 -- the output that differs is discarded with the rest, or under
@@ -2729,7 +2756,7 @@ compareOutputs ::
   Store ->
   Derivation ->
   StorePath ->
-  [Text] ->
+  [Maybe Text] ->
   Set StorePath ->
   [OutputPlan] ->
   Written ->
@@ -2913,9 +2940,9 @@ siblingsReferenced outputs = referencedBy
     referencedBy (NeedsRegistering built) = siblings (boReferences built)
 
 -- | Compare rebuilt outputs, each with the NAR hash the store recorded for
--- it, in order, up to the first that differs, which is answered, or
--- cannot be compared.
-firstDifference :: NAR.CaseHack -> StorePath -> [(BuiltOutput, Text)] -> IO (Either BuildStop (Maybe BuiltOutput))
+-- it if it is valid, in order, up to the first that differs, which is
+-- answered, or cannot be compared.
+firstDifference :: NAR.CaseHack -> StorePath -> [(BuiltOutput, Maybe Text)] -> IO (Either BuildStop (Maybe BuiltOutput))
 firstDifference _ _ [] = pure (Right Nothing)
 firstDifference caseHack drvPath (rebuilt : rest) = do
   compared <- compareOutput caseHack drvPath rebuilt
@@ -2937,7 +2964,8 @@ differingVerdict failedBuilds store built =
 -- | Compare one rebuilt output with the NAR hash the store recorded for
 -- the valid one, which is all upstream compares (@newInfo.narHash !=
 -- oldInfo.narHash@ in @registerOutputs@, local-derivation-goal.cc at
--- 2.24.9, derivation-builder-impl.cc at 2.36.0).  The rebuilt tree's hash
+-- 2.24.9, derivation-builder-impl.cc at 2.36.0), and one that is not
+-- valid, given no hash, with nothing.  The rebuilt tree's hash
 -- is 'ExecBit.narHashOfPath', which streams the archive that registration
 -- serialises whole ('Nix.Store.registrationFor'), under the same case-hack
 -- mode and source of the executable bit.
@@ -2947,14 +2975,15 @@ differingVerdict failedBuilds store built =
 -- reaches the comparison (the @CAFixed@ case, the @bmCheck@ branch and the
 -- final rethrow of @delayedException@ in @registerOutputs@ at 2.24.9).
 -- 'Right' answers the output when it differs.
-compareOutput :: NAR.CaseHack -> StorePath -> (BuiltOutput, Text) -> IO (Either BuildStop (Maybe BuiltOutput))
+compareOutput :: NAR.CaseHack -> StorePath -> (BuiltOutput, Maybe Text) -> IO (Either BuildStop (Maybe BuiltOutput))
 compareOutput caseHack drvPath (built, recorded) = do
   fixedCheck <- verifyFixedOutput caseHack drvPath (boOutput built) (boReferences built) (boDir built)
-  case fixedCheck of
-    Left err -> pure (Left (FixedOutputRefused err))
-    Right () -> do
+  case (fixedCheck, recorded) of
+    (Left err, _) -> pure (Left (FixedOutputRefused err))
+    (Right (), Nothing) -> pure (Right Nothing)
+    (Right (), Just recordedHash) -> do
       rebuilt <- Hash.formatNixHash <$> ExecBit.narHashOfPath caseHack (boDir built)
-      pure (Right (if narHashMatches recorded rebuilt then Nothing else Just built))
+      pure (Right (if narHashMatches recordedHash rebuilt then Nothing else Just built))
 
 -- | Place a scanned output in the store and check a fixed output's
 -- content, returning its t'PathRegistration'; @Nothing@ for an output
@@ -3301,7 +3330,7 @@ realiseWithoutWriting logger config valid reason = realiseRequestsWith logger co
                 seFetch = \_ batch -> pure (NotFetched (fmap (\(path, _) -> (path, DeliveryFailed)) batch))
               },
           reBuild = \_ _ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
-          reCheck = \_ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
+          reCheck = \_ _ _ -> pure (Left (BuildThrew (TE.encodeUtf8 reason))),
           reReport = \status drv -> liftIO (logRealised logger status drv)
         }
 
@@ -3320,16 +3349,17 @@ realiseRequestsWith logger config effects requests = do
       either (traverse_ (logError logger) . requestsFailureLog (bcStoreDir config)) pure result
       pure (first (\failure -> RealisationStopped (requestsFailureMessage (bcStoreDir config) failure) (requestsFailureStatus failure)) result)
 
--- | Check one derivation the store holds, every output of it, as
--- 'buildWithDeps' does under 'BuildCheck', whatever 'bcMode' says: its
--- @.drv@ is read from the store, and a check that passes answers
--- @Right ()@.  A check that could not be made because an input failed
--- fails as a request that was not built does ('buildRequests'): with the
--- report that a dependency failed, after the input's failure, which is
--- logged as an error.  A store upstream Nix's database may also manage is
--- refused, with status 1, before anything is read ("Nix.Store.Upstream").
-checkStored :: BuildConfig -> Store -> StorePath -> IO (Either BuildStop ())
-checkStored config store drvPath = do
+-- | Check one derivation the store holds for the outputs given, as
+-- 'buildWithDeps' does for every output under 'BuildCheck', whatever
+-- 'bcMode' says: its @.drv@ is read from the store, and a check that
+-- passes answers @Right ()@.  A check that could not be made because an
+-- input failed fails as a request that was not built does
+-- ('buildRequests'): with the report that a dependency failed, after the
+-- input's failure, which is logged as an error.  A store upstream Nix's
+-- database may also manage is refused, with status 1, before anything is
+-- read ("Nix.Store.Upstream").
+checkStored :: BuildConfig -> Store -> StorePath -> Set Text -> IO (Either BuildStop ())
+checkStored config store drvPath wanted = do
   refusal <- upstreamManagedRefusal ReplacesUpstreamPaths (bcStoreDir config)
   maybe (readDrvFromStore config drvPath >>= either (pure . Left . unreadableGraph) check) (\reason -> pure (Left (BuildStop reason ordinaryFailureStatus))) refusal
   where
@@ -3337,8 +3367,7 @@ checkStored config store drvPath = do
       graph <- acyclicGraph <$> buildDepGraph (readDrvFromStore config) drv drvPath
       either (pure . Left) (checked drv) graph
     checked drv depGraph = do
-      let request = (drvPath, Set.fromList (map doName (drvOutputs drv)))
-      realised <- runRealising config (realiseEach (realiseSettings config) BuildCheck (realiseEffects config store) depGraph [request])
+      realised <- runRealising config (realiseEach (realiseSettings config) BuildCheck (realiseEffects config store) depGraph [(drvPath, wanted)])
       case realised of
         Left failure -> pure (Left (failureStop config failure))
         Right outcomes -> do
@@ -3407,7 +3436,7 @@ realiseEffects config store =
   RealiseEffects
     { reSubst = substEffects config store,
       reBuild = \drv drvPath _ -> liftIO (asActivity (Building drvPath) (\reporting -> buildReporting config reporting drv drvPath)),
-      reCheck = \drv drvPath -> liftIO (asActivity (Checking drvPath) (\reporting -> checkDerivation config reporting drv drvPath)),
+      reCheck = \drv drvPath wanted -> liftIO (asActivity (Checking drvPath) (\reporting -> checkDerivation config reporting drv drvPath wanted)),
       reReport = \status drv -> liftIO (logRealised (stLogger store) status drv)
     }
   where

@@ -45,15 +45,15 @@
 -- == Builds
 --
 -- A build asks the daemon to build each derivation's named outputs, and a
--- check to build every output of a derivation again under the check mode,
--- as upstream's client asks.  What the daemon says while it works reaches
--- the command's logger as the calls the local store makes for the same
--- work ('Nix.Daemon.Client.relayMessage'), and any activity a failed
--- operation leaves open is stopped when it ends.  A build the daemon fails
--- stops with the daemon's message and status; from protocol 1.26 on the
--- status is not sent and reads as 1, as upstream's client reads it.  A
--- read-only evaluation's realisation substitutes in the daemon, as
--- upstream's does through its daemon.
+-- check to build a derivation again under the check mode for the outputs
+-- it names, as upstream's client asks.  What the daemon says while it
+-- works reaches the command's logger as the calls the local store makes
+-- for the same work ('Nix.Daemon.Client.relayMessage'), and any activity
+-- a failed operation leaves open is stopped when it ends.  A build the
+-- daemon fails stops with the daemon's message and status; from protocol
+-- 1.26 on the status is not sent and reads as 1, as upstream's client
+-- reads it.  A read-only evaluation's realisation substitutes in the
+-- daemon, as upstream's does through its daemon.
 --
 -- == Push and trust
 --
@@ -153,6 +153,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
 import Data.IORef (atomicModifyIORef', newIORef)
+import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -189,7 +190,7 @@ import Nix.Daemon.Client
 import Nix.Daemon.Connection (Transport)
 import qualified Nix.Daemon.Dial as Dial
 import Nix.Daemon.Ops (AddToStoreRequest (..), ClientSettings (..), Repair (..), Substitute (..), unsetCores)
-import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest)
+import Nix.Daemon.Protocol (BuildOutcome (..), BuildResult (..), DaemonError (..), DerivedPath (..), Failure (..), FailureStatus (DependencyFailed, NoSubstituters), KeyedBuildResult (..), OutputName (..), OutputsSpec (..), StderrMessage, UnkeyedValidPathInfo (..), ValidPathInfo (..), Verbosity (..), Version (..), featureDisableSetOptions, namedOutputs, narHashDigest, someOutputs)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation, toATerm)
@@ -648,7 +649,7 @@ daemonOps config session =
       soAddEvalObjects = addEvalObjects config session,
       soAddSourceTree = addSourceTree session,
       soBuild = buildRequested session,
-      soCheck = \drv -> buildThrough session [DerivedBuilt drv AllOutputs] Proto.BuildCheck,
+      soCheck = \drv outputs -> buildThrough session [DerivedBuilt drv (someOutputs (NE.map OutputName outputs))] Proto.BuildCheck,
       soAddOutLinkRoot = makeOutLinkRoot (dscFileDir config) (outLinkRooting session),
       soEvalWrites = AddedAsMade (MadeOps {moAdd = addEvalWrite session, moHold = holdPath session})
     }

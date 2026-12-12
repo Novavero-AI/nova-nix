@@ -534,7 +534,7 @@ eachOpening config =
       soAddEvalObjects = \objects -> withLocalStore testLogger config (`soAddEvalObjects` objects),
       soAddSourceTree = \name refs entry -> withLocalStore testLogger config (\ops -> soAddSourceTree ops name refs entry),
       soBuild = \requests -> withLocalStore testLogger config (`soBuild` requests),
-      soCheck = \drvPath -> withLocalStore testLogger config (`soCheck` drvPath),
+      soCheck = \drvPath outputs -> withLocalStore testLogger config (\ops -> soCheck ops drvPath outputs),
       soAddOutLinkRoot = \link path -> withLocalStore testLogger config (\ops -> soAddOutLinkRoot ops link path),
       soEvalWrites = WrittenInDirectory
     }
@@ -1219,7 +1219,7 @@ unexpectedOps =
       soAddEvalObjects = \_ -> pure (Left "an add no test asked for"),
       soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
       soBuild = \requests -> pure (Left (BuildStop ("a build no test asked for: " <> T.pack (show requests)) 1)),
-      soCheck = \_ -> pure (Left (BuildStop "a check no test asked for" 1)),
+      soCheck = \_ _ -> pure (Left (BuildStop "a check no test asked for" 1)),
       soAddOutLinkRoot = \_ _ -> pure (Left "a root no test asked for"),
       soEvalWrites = WrittenInDirectory
     }

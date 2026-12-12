@@ -101,6 +101,7 @@ module Nix.Daemon.Protocol
     putOutputName,
     OutputsSpec (AllOutputs),
     namedOutputs,
+    someOutputs,
     outputsSpecNames,
     DerivedPath (..),
     getDerivedPath,
@@ -184,6 +185,8 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.ByteString.Builder (Builder)
 import Data.Int (Int64)
+import Data.List.NonEmpty (NonEmpty)
+import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -808,6 +811,10 @@ namedOutputs :: Set OutputName -> Maybe OutputsSpec
 namedOutputs names
   | Set.null names = Nothing
   | otherwise = Just (SomeOutputs names)
+
+-- | Some outputs by name, at least one.
+someOutputs :: NonEmpty OutputName -> OutputsSpec
+someOutputs = SomeOutputs . Set.fromList . NE.toList
 
 -- | The outputs named, or 'Nothing' for every output.
 outputsSpecNames :: OutputsSpec -> Maybe (Set OutputName)

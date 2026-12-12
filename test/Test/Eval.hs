@@ -10172,7 +10172,7 @@ fakeStore writes holds stop = do
             soAddEvalObjects = \objects -> Right () <$ (record FakeAdded >> modifyIORef' added (<> objectPaths objects)),
             soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
             soBuild = \requests -> maybe (Right ()) Left stop <$ record (FakeBuilt requests),
-            soCheck = \_ -> pure (Right ()),
+            soCheck = \_ _ -> pure (Right ()),
             soAddOutLinkRoot = \link _ -> pure (Right link),
             soEvalWrites = case writes of
               FakeWrittenInDirectory -> WrittenInDirectory
