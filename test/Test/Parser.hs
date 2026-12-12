@@ -38,7 +38,7 @@ import Nix.ErrorText (codeLines, lineNumberWidth)
 import Nix.Eval (NixValue (..), currentSystemStr, emptyContext, unrestrictedPolicy)
 import Nix.Eval.CEnv (cenvNameTable)
 import Nix.Eval.Types (AttrSet (..), Env (..), attrSetKeys)
-import Nix.Expr.Resolve (UnboundVariable (..), impureOnlyGlobalNames, staticGlobalNames)
+import Nix.Expr.Resolve (SymbolOrder (..), UnboundVariable (..), impureOnlyGlobalNames, resolveVars, staticGlobalNames)
 import Nix.Expr.Show (assertion, shownExpr)
 import Nix.Expr.Types
 import Nix.Parser (ParseError (..), SourceError (..), parseNix, parsedExpr, parsedNames, renderSourceError)
@@ -753,6 +753,26 @@ testParserExprs = do
         assertParse "eq" "1 == 2" (EBinary OpEq (ELit (NixInt 1)) (ELit (NixInt 2))),
       runTest "parse lt" $
         assertParse "lt" "1 < 2" (EBinary OpLt (ELit (NixInt 1)) (ELit (NixInt 2))),
+      -- Upstream's parser makes -, *, /, negation and the comparisons
+      -- calls of builtins read as variables (parser.y): where a scope binds
+      -- the name, the operator is the call of the binding, and otherwise
+      -- the operator, which a with does not change.
+      runTest "an operator whose builtin a let binds is the call of the binding" $
+        assertParse
+          "let-bound sub"
+          "let __sub = 1; in 2 - 3"
+          (ELet [NamedBinding (testPos 1 5) (StaticKey "__sub") (ELit (NixInt 1))] (EApp (EApp (EResolvedVar 0 0) (ELit (NixInt 2))) (ELit (NixInt 3))) NoCaptureInfo),
+      runTest "a negation whose builtin a scope binds is the call of the binding from 0" $
+        assertParseIn ["__sub"] "scoped negate" "-1" (EApp (EApp (EVar Nothing "__sub") (ELit (NixInt 0))) (ELit (NixInt 1))),
+      runTest "a comparison whose builtin a scope binds passes the operands in the call's order" $
+        assertParseIn ["__lessThan"] "scoped greater" "1 > 2" (EApp (EApp (EVar Nothing "__lessThan") (ELit (NixInt 2))) (ELit (NixInt 1)))
+          `andThen` assertParseIn ["__lessThan"] "scoped at most" "1 <= 2" (EUnary OpNot (EApp (EApp (EVar Nothing "__lessThan") (ELit (NixInt 2))) (ELit (NixInt 1))))
+          `andThen` assertParseIn ["__lessThan"] "scoped at least" "1 >= 2" (EUnary OpNot (EApp (EApp (EVar Nothing "__lessThan") (ELit (NixInt 1))) (ELit (NixInt 2)))),
+      runTest "an operator under a with binding its builtin stays the operator" $
+        assertParse
+          "with sub"
+          "with { __sub = 1; }; 2 - 3"
+          (EWith (EAttrs False [NamedBinding (testPos 1 8) (StaticKey "__sub") (ELit (NixInt 1))] NoCaptureInfo) (EBinary OpSub (ELit (NixInt 2)) (ELit (NixInt 3)))),
       -- Right-associative
       runTest "parse implication" $
         assertParseIn
@@ -1559,10 +1579,24 @@ testUndefinedVariables = do
           `andThen` assertUnboundAt "inherited" "{ a = 1; inherit x; }" (testPos 1 18) "x"
           `andThen` assertUnboundAt "dynamic name" "{ ${x} = 1; }" (testPos 1 5) "x",
       -- A variable the parser makes has no position, which upstream's
-      -- printer passes over, so the report is the message alone.  Only a
-      -- search path's variables are made so, and they are never undefined.
+      -- printer passes over, so the report is the message alone: a search
+      -- path's variables and the name of the builtin an operator calls.
       runTest "an unbound variable with no position is reported by its message alone" $
         assertEqual "report" "undefined variable 'x'" (renderSourceError (UndefinedVariable (UnboundVariable Nothing "x") "x")),
+      -- The name of the builtin an operator calls binds as any variable,
+      -- before the operands, as upstream's ExprCall::bindVars binds its
+      -- function first.  The base environment binds every such builtin,
+      -- so only names bound around the expression that lack it leave the
+      -- name to a with, or with none undefined, at no position.
+      runTest "an operator whose builtin the names bound around it lack calls what a with supplies, or fails on the name first" $
+        assertEqual
+          "with"
+          (Right (EWith (ELit NixNull) (EApp (EApp (EWithVar "__sub") (ELit (NixInt 1))) (ELit (NixInt 2)))))
+          (resolveVars (SymbolOrder compare) Set.empty (EWith (ELit NixNull) (EBinary OpSub (ELit (NixInt 1)) (ELit (NixInt 2)))))
+          `andThen` assertEqual
+            "undefined"
+            (Left (UnboundVariable Nothing "__lessThan"))
+            (resolveVars (SymbolOrder compare) Set.empty (EBinary OpLte (testVar "x1") (testVar "x2"))),
       -- Upstream's error printer follows the message with the position and
       -- the lines of source around it (printPosMaybe in error.cc).
       runTest "an unbound variable is reported with its position and the lines around it" $
@@ -1594,6 +1628,9 @@ testUndefinedVariables = do
           `andThen` assertUnbound "at most" "x1 <= x2" "x2"
           `andThen` assertUnbound "less" "x1 < x2" "x1"
           `andThen` assertUnbound "at least" "x1 >= x2" "x1"
+          -- The same where the comparison is the call of a binding.
+          `andThen` assertUnbound "greater, calling a binding" "let __lessThan = a: b: true; in x1 > x2" "x2"
+          `andThen` assertUnbound "at most, calling a binding" "let __lessThan = a: b: true; in x1 <= x2" "x2"
           `andThen` assertUnbound "select default" "{}.${x2} or x3" "x3"
           `andThen` assertUnbound "select default after two names" "{}.${x2}.${x3} or x4" "x4"
           `andThen` assertUnbound "has-attr" "{} ? ${x2}" "x2",

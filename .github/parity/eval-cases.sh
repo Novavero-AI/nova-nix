@@ -42,6 +42,7 @@ printf '{ p = ./data.txt; }\n' >"$fixture/sub/attrs.nix"
 printf 'p: p\n' >"$fixture/sub/id.nix"
 printf 'builtins.readFile q\n' >"$fixture/sub/readq.nix"
 printf '[ true null ]\n' >"$fixture/usetrue.nix"
+printf '[ (1 - 2) (-3) (2 * 3) (6 / 2) (1 < 2) (1 > 2) ]\n' >"$fixture/operators.nix"
 # A position names a file: an expression given on the command line has none.
 printf 'let s = { a = 1; }; in s // { b = 2; }\n' >"$fixture/layered.nix"
 # Indented strings whose whitespace upstream strips.  Tabs and
@@ -536,6 +537,46 @@ unparsed "an indented string with a dollar before a quote is no name" "let \${''
 unparsed "an indented string with a quote before a dollar is no name" "let \${''a'\$b''} = 1; in 1"
 unparsed "an indented string with text beside an interpolation is no name" "let \${''\${\"a\"}  ''} = 1; in 1"
 unparsed "an inherited indented string that is no name" "let a = 1; in { inherit \${''a\${\"\"}b''}; }"
+echo
+
+echo "== what binds an operator's builtin is what the operator calls =="
+# Upstream's parser makes -, * and / calls of __sub, __mul and __div, -a
+# the call __sub 0 a, and the comparisons calls of __lessThan, <= and >=
+# the negation of one (parser.y), each name read as a variable.  So the
+# innermost let, recursive set, function argument or scopedImport scope
+# binding the name, by inherit or not, is what the operator calls, the
+# operands passed unevaluated in the order the call passes them; a set that
+# is not recursive binds nothing, and a with cannot, as the builtins bind
+# before any with is looked at.  A call of a binding that is no function,
+# or that takes one argument, is refused at the operator's position.
+check "a let binding __sub is what - calls" 'let __sub = a: b: [ a b ]; in 1 - 2'
+check "a let binding __sub is what negation calls, from 0" 'let __sub = a: b: [ a b ]; in -5'
+check "a function's argument named __mul is what * calls" '(__mul: 2 * 3) (a: b: [ a b ])'
+check "a set pattern's formal named __div is what / calls" '({ __div }: 6 / 2) { __div = a: b: [ a b ]; }'
+check "a recursive set binding __lessThan is what < calls" 'rec { __lessThan = a: b: [ a b ]; x = 1 < 2; }.x'
+check "> calls a binding of __lessThan with its right operand first" 'let __lessThan = a: b: [ a b ]; in 1 > 2'
+check "<= is the negation of a call of a binding of __lessThan, its right operand first" 'let __lessThan = a: b: a == 2; in 1 <= 2'
+check ">= is the negation of a call of a binding of __lessThan, its left operand first" 'let __lessThan = a: b: a == 2; in 2 >= 1'
+check "a scopedImport scope binding the builtins is what the operators of its file call" 'builtins.toJSON (builtins.scopedImport { __sub = a: b: [ a b ]; __mul = a: b: [ a b ]; __div = a: b: [ a b ]; __lessThan = a: b: [ a b ]; } ./operators.nix)'
+check "a recursive set's __overrides replaces the binding an operator calls" 'rec { __overrides = { __sub = a: b: 8; }; __sub = a: b: 7; x = 1 - 2; }.x'
+check "a set that is not recursive binds nothing an operator calls" '{ __sub = a: b: 7; x = 1 - 2; }.x'
+check "a binding of __sub in an enclosing scope is what - calls" '(__sub: x: x - 1) (a: b: [ a b ]) 5'
+check "the innermost binding of __sub is what - calls" 'let __sub = a: b: "outer"; in let __sub = a: b: "inner"; in 1 - 2'
+check "a set pattern's name for the whole argument named __mul is what * calls" '(__mul@{ __functor, ... }: 2 * 3) { __functor = self: a: b: [ a b ]; }'
+check "a binding of __sub is what - calls in a formal's default" '({ __sub ? (a: b: [ a b ]), x ? 1 - 2 }: x) { }'
+check "a let inheriting __sub from a set is what - calls" 'let inherit ({ __sub = a: b: [ a b ]; }) __sub; in 1 - 2'
+check "a let inheriting __sub from an enclosing scope is what - calls" 'let __sub = a: b: [ a b ]; in let inherit __sub; in 1 - 2'
+check "the operands are passed to a binding unevaluated" 'let __sub = a: b: 7; in 1 - throw "x"'
+check "an application of an operator adds to the call of a binding" 'let __sub = a: b: c: [ a b c ]; in (1 - 2) 3'
+check "a with binding __sub is not what - calls" 'with { __sub = a: b: 9; }; 5 - 1'
+check "a function's argument bound to the builtin is what - calls" '(__sub: 1 - 2) builtins.sub'
+refusedAtPosition "a binding of __sub that is no function" 'let __sub = 1; in 1 - 2'
+refusedAtPosition "a binding of __sub that takes one argument" 'let __sub = a: a; in 1 - 2'
+refused "a binding of __sub that throws" 'let __sub = a: b: throw "x"; in 1 - 2'
+refusedAtPosition "a binding of __lessThan giving <= no Boolean" 'let __lessThan = a: b: "hi"; in 1 <= 2'
+if upstreamAtLeast 2.36.0; then
+  refusedAtPosition "a binding of __lessThan giving <= no Boolean, under the argument of !" 'let __lessThan = a: b: "hi"; in 1 <= 2' "in the argument of '!'"
+fi
 echo
 
 echo "== which operand of a comparison is evaluated first =="

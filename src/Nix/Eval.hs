@@ -411,8 +411,10 @@ evalBytecode env bcIdx =
       operandIdx <- cbcArg1 bcIdx
       case decodeUnaryOp flags_ of
         -- Upstream's parser turns @-e@ into @__sub 0 e@ (parser.y at
-        -- 2.24.9), so negation is builtins.sub with 0 on the left in every
-        -- respect, a call frame around the operand's forcing included:
+        -- 2.24.9), and the resolver leaves the negation only where that
+        -- name is the builtin ('Nix.Expr.Resolve.resolveVars'), so
+        -- negation is builtins.sub with 0 on the left in every respect, a
+        -- call frame around the operand's forcing included:
         -- minBound reports the checked subtraction's overflow, a float zero
         -- comes out positive, and a non-number fails sub's forceInt on its
         -- second argument.
@@ -527,7 +529,9 @@ evalBcBinary env bcIdx0 = do
             -- next is evaluated.
             OpUpdate -> updateChainOperands leftIdx rightIdx >>= evalUpdateChain . fmap updateOperandAt
             -- Upstream's parser makes these a call of a builtin (@__sub@,
-            -- @__mul@ or @__div@; parser.y at 2.24.9), which costs a call
+            -- @__mul@ or @__div@; parser.y at 2.24.9), and the resolver
+            -- leaves the operator only where that name is the builtin
+            -- ('Nix.Expr.Resolve.resolveVars'), whose call costs a call
             -- frame while its operands are forced.
             OpSub -> withCallFrame operate
             OpMul -> withCallFrame operate
@@ -543,8 +547,9 @@ evalBcBinary env bcIdx0 = do
             OpGte -> addErrorTrace notArgumentLine (boolValue . not <$> lessThanCall env leftIdx rightIdx)
     Nothing -> corruptBytecode "binary operator tag" flags_
 
--- | A call of upstream's @__lessThan@ on two operands, as its parser
--- writes each comparison (parser.y at 2.24.9 and 2.36.0): @a < b@ is
+-- | A call of upstream's @__lessThan@ builtin on two operands, as its
+-- parser writes each comparison (parser.y at 2.24.9 and 2.36.0) where the
+-- name is the builtin ('Nix.Expr.Resolve.resolveVars'): @a < b@ is
 -- @__lessThan a b@, @a > b@ is @__lessThan b a@, @a <= b@ is
 -- @!(__lessThan b a)@ and @a >= b@ is @!(__lessThan a b)@.  The call
 -- costs a call frame while the operands are forced, and @prim_lessThan@
