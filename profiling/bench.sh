@@ -31,13 +31,14 @@
 # Without it, a pass run inside a cgroup v2 reports that cgroup's.
 #
 # --resources then takes a completed walk of the same label and forces
-# every attribute that evaluated in one nova-nix process, under +RTS -s,
-# for its max residency and GC productivity, and, where upstream walked
-# too, every attribute upstream's walk evaluated in one nix-instantiate
-# process, under NIX_SHOW_STATS for its Boehm heap, each with
-# /usr/bin/time for its OS peak RSS.  It runs apart from the walk so that a pass that exhausts the
-# machine costs only its own figures.  Under a memory bound it reports that
-# bound and the processes the kernel's OOM killer ended during the pass.
+# every attribute that evaluated in one nova-nix process, under the
+# runtime's -s, for its max residency and GC productivity, and, where
+# upstream walked too, every attribute upstream's walk evaluated in one
+# nix-instantiate process, under NIX_SHOW_STATS for its Boehm heap, each
+# with /usr/bin/time for its OS peak RSS.  It runs apart from the walk so
+# that a pass that exhausts the machine costs only its own figures.  Under
+# a memory bound it reports that bound and the processes the kernel's OOM
+# killer ended during the pass.
 #
 # --memory measures where one evaluation's memory goes, over a slice of the
 # walk: its first MEMORY_SLICE attributes (2000 unless the environment says
@@ -46,8 +47,8 @@
 # then one process of each visits the slice with those passed over,
 # through profiling/memory.nix,
 # which keeps the package set held when evaluation returns.  nova-nix runs
-# twice: once measured (+RTS -s, /usr/bin/time), and once under a heap
-# profile by closure type (+RTS -hT) with NOVA_NIX_C_STATS set, for a
+# twice: once measured (the runtime's -s, /usr/bin/time), and once under a
+# heap profile by closure type (-hT) with NOVA_NIX_C_STATS set, for a
 # census of GHC's heap and of the C data layer when the slice ends: what
 # the C side holds by kind, what the result, the root environment, the
 # import cache and the search path reach, and what the mark cost, and the
@@ -383,8 +384,8 @@ walk_both() {
     } &
     SCOREBOARD_UPSTREAM_PID=$!
   fi
-  walk_package_set nova-nix "$out/nova-nix" "$NOVA_BUDGET" "$limit" error "${SCOREBOARD_NOVA[@]}" \
-    --store "$SCOREBOARD_SCRATCH/walk-store" +RTS "$HEAP_CAP" -RTS || complete=false
+  walk_package_set nova-nix "$out/nova-nix" "$NOVA_BUDGET" "$limit" error env GHCRTS="$HEAP_CAP" "${SCOREBOARD_NOVA[@]}" \
+    --store "$SCOREBOARD_SCRATCH/walk-store" || complete=false
   if [[ -n "$SCOREBOARD_UPSTREAM_PID" ]]; then
     wait "$SCOREBOARD_UPSTREAM_PID" || complete=false
     SCOREBOARD_UPSTREAM_PID=""
@@ -461,8 +462,8 @@ pass_seconds() {
   esac
 }
 
-# A figure from a +RTS -s report: residency in MiB, productivity, or the
-# GC's or the whole run's CPU and elapsed seconds ("CPU ELAPSED").
+# A figure from the runtime's -s report: residency in MiB, productivity,
+# or the GC's or the whole run's CPU and elapsed seconds ("CPU ELAPSED").
 #   rts_figure <stats-file> residency|productivity|gc|total
 rts_figure() {
   [[ -s "$1" ]] || return 0
@@ -552,8 +553,8 @@ exit_figure() {
 
 # The resource pass's figures as Markdown, nova-nix's and, where upstream
 # walked too, upstream's beside them.  A pass the OOM killer ended has no
-# +RTS -s report or NIX_SHOW_STATS file, which each writes only on its way
-# out.
+# runtime -s report or NIX_SHOW_STATS file, which each writes only on its
+# way out.
 #   write_resources <resources-dir> <attributes-nova-nix-evaluated> <attributes-upstream-evaluated-or-empty>
 write_resources() {
   local resources="$1" evaluated="$2" theirs_evaluated="$3" figure bound=""
@@ -562,7 +563,7 @@ write_resources() {
   [[ -s "$upstream/exit.txt" ]] && upstream_column="upstream: $SCOREBOARD_UPSTREAM_VERSION"
   echo "## Resource pass: $LABEL"
   echo
-  echo "One process of each evaluator forcing every attribute its walk evaluated, nova-nix under +RTS $HEAP_CAP:"
+  echo "One process of each evaluator forcing every attribute its walk evaluated, nova-nix under the runtime option $HEAP_CAP:"
   echo
   if [[ ! -s "$upstream/exit.txt" ]]; then
     echo "No upstream pass ran, so its column is empty."
@@ -760,7 +761,7 @@ write_memory() {
   echo
   echo "One process of each evaluator over the first $MEMORY_SLICE attributes of the scoreboard's walk of" \
     "\`$NIXPKGS_PATH\`, passing over the $(($(wc -l < "$dir/settled.txt"))) that end a process in either" \
-    "evaluator or ran out of memory in one.  nova-nix runs under +RTS $HEAP_CAP; its census is taken when the slice ends, with the package" \
+    "evaluator or ran out of memory in one.  nova-nix runs under the runtime option $HEAP_CAP; its census is taken when the slice ends, with the package" \
     "set still held, from the result, the root environment, the import cache and the search path."
   if [[ ! -s "$dir/upstream/visited.txt" ]]; then
     echo "No upstream pass ran, so its column is empty."
@@ -1158,10 +1159,23 @@ run_scoreboard() {
 # written to resources/resources.md.  A pass settles every unit its walk
 # did not evaluate, so it needs a walk that settled them all: one that
 # stopped would leave the units it never reached for the pass to begin.
+# nova-nix takes its runtime's options from GHCRTS, which the runtime
+# splits at whitespace, and the resource pass and the memory suite name
+# their statistics and heap profile files there, under the results
+# directory, so its path must hold none.
+#   ghcrts_names_results
+ghcrts_names_results() {
+  if [[ "$RESULTS_DIR" =~ [[:space:]] ]]; then
+    echo "the results directory '$RESULTS_DIR' holds whitespace, which GHCRTS cannot carry; run from a checkout whose path holds none" >&2
+    return 2
+  fi
+}
+
 run_resources() {
   local walk="$RESULTS_DIR/nova-nix" theirs="$RESULTS_DIR/upstream" resources="$RESULTS_DIR/resources"
   local theirs_evaluated=""
   scoreboard_prepare || return
+  ghcrts_names_results || return
   if [[ ! -s "$walk/processes.txt" ]]; then
     echo "no nova-nix walk under $RESULTS_DIR; run --scoreboard with this label first" >&2
     return 2
@@ -1173,8 +1187,8 @@ run_resources() {
   rm -rf "${resources:?}"
   # A store of its own, so that the pass writes what a fresh evaluation
   # writes (builtins.toFile's files, say) rather than finding the walk's.
-  resource_pass nova-nix "$walk" "$resources" "${SCOREBOARD_NOVA[@]}" --store "$SCOREBOARD_SCRATCH/pass-store" \
-    +RTS -s"$resources/rts-stats.txt" "$HEAP_CAP" -RTS
+  resource_pass nova-nix "$walk" "$resources" env GHCRTS="-s$resources/rts-stats.txt $HEAP_CAP" \
+    "${SCOREBOARD_NOVA[@]}" --store "$SCOREBOARD_SCRATCH/pass-store"
   if [[ ${#SCOREBOARD_UPSTREAM[@]} -gt 0 ]]; then
     if [[ -s "$theirs/processes.txt" && ! -e "$theirs/stopped.txt" ]]; then
       theirs_evaluated=$(count_kind "$theirs/results.txt" drv)
@@ -1216,6 +1230,7 @@ attrset_benchmark() {
 run_memory() {
   local dir="$RESULTS_DIR/memory" bench_bin evaluator
   scoreboard_prepare || return
+  ghcrts_names_results || return
   if [[ ! "$MEMORY_SLICE" =~ ^[1-9][0-9]*$ ]]; then
     echo "MEMORY_SLICE must be a positive number of attributes, not '$MEMORY_SLICE'" >&2
     return 2
@@ -1245,18 +1260,17 @@ run_memory() {
 
   # Stores of their own, as the resource pass's.
   measured_pass "$dir/nova-nix" "$dir/settled.json" "$(pass_budget "$dir/settled.txt" "$dir/slice/nova-nix/settled.txt")" \
-    "$MEMORY_WALK" "${SCOREBOARD_NOVA[@]}" --store "$SCOREBOARD_SCRATCH/memory-store" \
-    +RTS -s"$dir/nova-nix/rts-stats.txt" "$HEAP_CAP" -RTS
+    "$MEMORY_WALK" env GHCRTS="-s$dir/nova-nix/rts-stats.txt $HEAP_CAP" "${SCOREBOARD_NOVA[@]}" \
+    --store "$SCOREBOARD_SCRATCH/memory-store"
   echo "memory: nova-nix's pass visited $(($(wc -l < "$dir/nova-nix/visited.txt"))) attributes, exit $(cat "$dir/nova-nix/exit.txt")"
   measured_pass "$dir/census" "$dir/settled.json" "$(pass_budget "$dir/settled.txt" "$dir/slice/nova-nix/settled.txt")" \
-    "$MEMORY_WALK" env NOVA_NIX_C_STATS="$dir/census/census.txt" "${SCOREBOARD_NOVA[@]}" \
-    --store "$SCOREBOARD_SCRATCH/census-store" \
-    +RTS -hT -i"$HEAP_SAMPLE_SECONDS" -po"$dir/census/heap" "$HEAP_CAP" -RTS
+    "$MEMORY_WALK" env NOVA_NIX_C_STATS="$dir/census/census.txt" \
+    GHCRTS="-hT -i$HEAP_SAMPLE_SECONDS -po$dir/census/heap $HEAP_CAP" "${SCOREBOARD_NOVA[@]}" \
+    --store "$SCOREBOARD_SCRATCH/census-store"
   echo "memory: nova-nix's census pass exited $(cat "$dir/census/exit.txt")"
   measured_pass "$dir/regions" "$dir/settled.json" "$(pass_budget "$dir/settled.txt" "$dir/slice/nova-nix/settled.txt")" \
-    "$MEMORY_WALK" env NOVA_NIX_REGION_STATS="$dir/regions/regions.txt" "${SCOREBOARD_NOVA[@]}" \
-    --store "$SCOREBOARD_SCRATCH/regions-store" \
-    +RTS "$HEAP_CAP" -RTS
+    "$MEMORY_WALK" env NOVA_NIX_REGION_STATS="$dir/regions/regions.txt" GHCRTS="$HEAP_CAP" \
+    "${SCOREBOARD_NOVA[@]}" --store "$SCOREBOARD_SCRATCH/regions-store"
   echo "memory: nova-nix's region census pass exited $(cat "$dir/regions/exit.txt")"
   if [[ ${#SCOREBOARD_UPSTREAM[@]} -gt 0 ]]; then
     measured_pass "$dir/upstream" "$dir/settled.json" "$(pass_budget "$dir/settled.txt" "$dir/slice/upstream/settled.txt")" \
