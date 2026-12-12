@@ -291,7 +291,11 @@ these parts to upstream on Linux. `instantiate` must print the lines
 prints. Upstream Nix must download from a cache that `push` writes under
 the key that signed it, and refuse it under another. A profile must go
 through the generations upstream's does, step for step, and
-`builtin:buildenv` must make the tree upstream's makes.
+`builtin:buildenv` must make the tree upstream's makes. A build that
+fails must exit with the status upstream's does, whether its builder
+failed, its fixed output has another hash or a check found an output
+different, and so must an evaluation whose import from derivation fails
+to build.
 [nova-nix and upstream Nix](../concepts/upstream-differences.md#how-it-is-checked)
 says how the parity jobs are pinned.
 
