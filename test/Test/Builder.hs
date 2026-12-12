@@ -79,9 +79,9 @@ where
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import qualified Codec.Compression.GZip as GZip
-import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (async, cancel, poll, wait, waitCatch, withAsync, withAsyncBound)
-import Control.Concurrent.MVar (newEmptyMVar, takeMVar, tryPutMVar)
+import Control.Concurrent (forkIO, threadDelay, throwTo)
+import Control.Concurrent.Async (AsyncCancelled (..), async, asyncThreadId, cancel, poll, wait, waitCatch, withAsync, withAsyncBound)
+import Control.Concurrent.MVar (isEmptyMVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException (..), Exception, IOException, SomeException, bracket, bracket_, catches, finally, fromException, throwIO, toException, try)
 import Control.Monad (guard, replicateM, replicateM_, unless, void, when, (>=>))
 import Control.Monad.Except (runExceptT)
@@ -117,11 +117,12 @@ import Foreign.C.Types (CChar, CInt (..), CLong (..), CSize (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, free)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
+import GHC.Conc (BlockReason (..), ThreadStatus (..), threadStatus)
 import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substitutePaths, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
@@ -3745,6 +3746,39 @@ testBuildLogIO = do
                 [ReportedMessage (waitingForLockMessage lockFile), ReportedLine "one", ReportedLine "two", ReportedLine "three"]
                 reported
           BuildFailure msg code -> Fail ("build failed (exit " <> T.pack (show code) <> "): " <> bytesText msg),
+      -- The test holds the lock the build takes second and, once the build
+      -- waits on it holding the first, interrupts the build and lets the
+      -- lock go.  Where a wait for a lock can be interrupted the interrupt
+      -- ends it; where it cannot, as on Windows, the interrupt is pending
+      -- before the lock is let go and comes as the build is granted it.
+      -- Either way each lock the build took is let go.
+      runTestM "a build interrupted while it waits on an output's lock lets go of each lock it took" $ do
+        forceRemoveIfExists tmpStore
+        waiting <- newEmptyMVar
+        thrown <- newEmptyMVar
+        let firstOut = StorePath (T.replicate 32 "a") "locked-first"
+            secondOut = StorePath (T.replicate 32 "b") "locked-second"
+            twoOutputs = (mkTestBuildDrv shell firstOut "exit 1") {drvOutputs = [DerivationOutput "out" firstOut "" "", DerivationOutput "dev" secondOut "" ""]}
+            waitMessage = waitingForLockMessage (pathLockFilePath (StoreDir tmpStore) secondOut)
+            capturing = textLogger (\_ message -> when (message == waitMessage) (void (tryPutMVar waiting ()))) (const (pure ()))
+            lockFree store path = tryAcquirePathLock (stDir store) path >>= maybe (pure False) (\lock -> True <$ releasePathLock lock)
+            -- The interrupt is delivered, or waits to be.
+            pending thrower = do
+              delivered <- not <$> isEmptyMVar thrown
+              blocked <- (== ThreadBlocked BlockedOnException) <$> threadStatus thrower
+              pure (delivered || blocked)
+            interrupt store =
+              bracket (acquirePathLock testLogger (stDir store) secondOut) releasePathLock $ \holder -> do
+                build <- async (buildDerivation (defaultBuildConfig (stDir store)) store twoOutputs testDrvPath)
+                announced <- timeout processWaitMicros (takeMVar waiting)
+                thrower <- forkIO (throwTo (asyncThreadId build) AsyncCancelled `finally` putMVar thrown ())
+                _ <- waitUntil (pending thrower)
+                releasePathLock holder
+                takeMVar thrown
+                ended <- waitCatch build
+                (,,) announced (either (isJust . (fromException :: SomeException -> Maybe AsyncCancelled)) (const False) ended) <$> traverse (lockFree store) [firstOut, secondOut]
+        (announced, interrupted, freed) <- bracket (openStore capturing (StoreDir tmpStore)) closeStore interrupt `finally` forceRemoveIfExists tmpStore
+        pure (assertEqual "the wait announced, the build interrupted, and both locks free" (Just (), True, [True, True]) (announced, interrupted, freed)),
       runTestM "a realised build is an activity of the store's logger, its builder's lines inside it" $ do
         forceRemoveIfExists tmpStore
         reports <- newIORef []
@@ -8332,12 +8366,14 @@ testFetchurlUnpack = do
       "/Td6WFoAAATm1rRGBMC0AegGIQEcAAAAAAAAAECWtWrgA2cArF0ABoA2H++mzr92uhp6TyvqpFMk7aEjBHH/W7+XabrzKb4lenEr6bTaDX6aj51eJG3iFAbZDd8GA2XaYJrrkAHWgeGGgmFdILNyZZxSeSX3iaFCjpuwFBhssFJc2PhwJiJi0g8PV0XUxS/A206A1s9Roe9EEHR69sTLQiQYEFLSL17xYPIJsVKtCwROwCBJbpmdSTKWs6h14bbSSD5mKx99dPudGvwbMcpAf7NyGABJYU2iEzNN3AAB0AHoBgAAJ/RN+7HEZ/sCAAAAAARZWg==" :: Text
 
 -- | 'substituteFromCaches' against loopback caches.  A path's reference
--- arrives first, so the path's registration finds it valid; 'substitutePaths'
--- fetches only the paths it is given, and the store refuses to register a
--- path whose reference is not valid.  A run asks each cache about each path
--- once, and a path's NAR comes from the cache whose narinfo gave the
--- references realised before it, as upstream's substitution goal takes
--- both from one substituter (@PathSubstitutionGoal@ at 2.24.9).
+-- arrives first, so the path's registration finds it valid;
+-- 'substituteOffered' fetches only the path it is given, and the store
+-- refuses to register a path whose reference is not valid.  A run asks
+-- each cache about each path once, and a path's NAR comes from the cache
+-- whose narinfo gave the references realised before it, as upstream's
+-- substitution goal takes both from one substituter
+-- (@PathSubstitutionGoal@ at 2.24.9).  A derivation's outputs are each
+-- substituted on their own.
 testSubstituteFromCaches :: IO [Bool]
 testSubstituteFromCaches = do
   putStrLn "builder/substitute-from-caches"
@@ -8365,14 +8401,17 @@ testSubstituteFromCaches = do
             drvEnv = Map.singleton "name" "multi"
           }
       -- Realise the derivation with two outputs: the result, then what its
-      -- out holds, which the builder writes and a cache serves otherwise.
+      -- out and its dev hold, which the builder writes and a cache serves
+      -- otherwise.
       builtMulti config store = do
         writeDrv store multiDrv multiDrvSP
         result <- buildWithDeps config store multiDrv multiDrvSP
-        let outFile = storePathToFilePath (stDir store) multiOut
-        present <- Dir.doesFileExist outFile
-        held <- if present then Just <$> BS.readFile outFile else pure Nothing
+        held <- traverse (heldAt store) [multiOut, multiDev]
         pure (result, held)
+      heldAt store path = do
+        let file = storePathToFilePath (stDir store) path
+        present <- Dir.doesFileExist file
+        if present then Just <$> BS.readFile file else pure Nothing
       -- Run a substitution in a store of its own against caches answering
       -- as given, in priority order, all trusting the fixture's key and
       -- retrying without a real wait: what it returns, then the requests
@@ -8398,24 +8437,15 @@ testSubstituteFromCaches = do
         references <- queryReferences (stDB store) path
         pure (valid, map (T.pack . takeFileName . T.unpack) references)
       baseName path = spHash path <> "-" <> spName path
-      -- The top path's own offer fetched without what it references, then
-      -- whether each path is valid.
-      fetchedAlone config store = do
-        offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) top)
-        outcome <- traverse (substitutePaths config store Realise.RegisterAll . (:| [])) (offeredSubstitute offer)
-        (,) outcome <$> mapM (isValid store) [dep, top]
-      -- The dep path's own substitute: the path it names, then what fetching
-      -- it registering nothing and then registering it gives, each with
-      -- whether the path is valid after.
-      probedThenFetched config store = do
-        offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) dep)
+      -- A path's own substitute fetched without what it references: the
+      -- path it names, what fetching it gives, whether dep and top are
+      -- valid after, and whether the path's lock is free again.
+      fetchedOffered path config store = do
+        offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy (ioRetryEffects testLogger) Realise.NoFallback (bcCaches config) path)
         let substitute = offeredSubstitute offer
-            fetchAs registration = do
-              outcome <- traverse (substitutePaths config store registration . (:| [])) substitute
-              (,) outcome <$> isValid store dep
-        probed <- fetchAs Realise.RegisterNone
-        fetched <- fetchAs Realise.RegisterAll
-        pure (map Subst.substitutePath (maybeToList substitute), probed, fetched)
+        outcome <- traverse (substituteOffered config store) substitute
+        (,,,) (map Subst.substitutePath (maybeToList substitute)) outcome <$> mapM (isValid store) [dep, top] <*> lockFree store path
+      lockFree store path = tryAcquirePathLock (stDir store) path >>= maybe (pure False) (\lock -> True <$ releasePathLock lock)
   case (,,,,,) <$> servedPaths [(dep, []), (top, [dep])] <*> servedPaths chainEntries <*> servedPaths [(top, [])] <*> servedPaths [(top, [other]), (other, [])] <*> servedPaths [(multiOut, []), (multiDev, [])] <*> servedPaths [(multiOut, [])] of
     Left err -> (: []) <$> runTest "substitute-from-caches setup" (Fail (T.pack err))
     Right ((key, withDep), (_, links), (_, bare), (_, naming), (_, bothOutputs), (_, outOnly)) ->
@@ -8424,14 +8454,23 @@ testSubstituteFromCaches = do
             assertEqual "outcome and validity" (Realise.ClosureComplete, [True, True])
               . (\((outcome, paths), _) -> (outcome, map fst paths))
               <$> substitutedFrom "closure" key [const . withDep] (substitutedClosure [top] [dep, top]),
-          runTestM "substituting the path alone is refused, since what it references is not valid" $
-            assertEqual "outcome and validity" (Just (Realise.NotFetched ((top, Realise.DeliveryFailed) :| [])), [False, False])
+          -- Each substitution holds the path's lock within the fetch, its
+          -- registration included, and lets it go however it ends.
+          runTestM "substituting the path alone is refused, since what it references is not valid, and its lock is let go" $
+            assertEqual "path, outcome, validity and the lock free" ([top], Just (Realise.NotFetched Realise.DeliveryFailed), [False, False], True)
               . fst
-              <$> substitutedFrom "alone" key [const . withDep] fetchedAlone,
-          runTestM "a substitute fetches the path its narinfo was checked for, and registers it only when asked to" $
-            assertEqual "path, then outcome and validity unregistered and registered" ([dep], (Just Realise.Fetched, False), (Just Realise.Fetched, True))
+              <$> substitutedFrom "alone" key [const . withDep] (fetchedOffered top),
+          runTestM "a substitute fetches and registers the path its narinfo was checked for, and lets its lock go" $
+            assertEqual "path, outcome, validity and the lock free" ([dep], Just Realise.Fetched, [True, False], True)
               . fst
-              <$> substitutedFrom "own-path" key [const . withDep] probedThenFetched,
+              <$> substitutedFrom "own-path" key [const . withDep] (fetchedOffered dep),
+          runTestM "a substitute whose NAR fails is not fetched, and lets its lock go" $ do
+            let failing target _
+                  | target == narRequest dep = Send (httpResponse "501 Not Implemented" "")
+                  | otherwise = withDep target
+            assertEqual "path, outcome, validity and the lock free" ([dep], Just (Realise.NotFetched Realise.DeliveryFailed), [False, False], True)
+              . fst
+              <$> substitutedFrom "nar-error" key [failing] (fetchedOffered dep),
           runTestM "a path whose NAR one cache fails to deliver comes from the next cache" $ do
             let failing target _
                   | target == narRequest dep = Send (httpResponse "501 Not Implemented" "")
@@ -8546,15 +8585,27 @@ testSubstituteFromCaches = do
             unwanted <- massQueried "StoreDir: /nix/store\nPriority: 40\n"
             wanted <- massQueried (cacheInfoStating 40)
             pure (assertEqual "the paths found, of a cache that states no WantMassQuery and of one that states 1" (Right Set.empty, Right (Set.singleton top)) (unwanted, wanted)),
+          -- Upstream gives each wanted output a goal of its own
+          -- (DerivationGoal::haveDerivation in derivation-goal.cc at
+          -- 2.24.9, one DerivationGoal for each output at 2.36.0): out's
+          -- arrives and is registered, dev's finds no substitute, and the
+          -- derivation builds beside out, which it leaves as the cache
+          -- served it.
+          runTestM "of two outputs the one a cache holds is substituted and registered, and the build makes the other beside it" $ do
+            result <- substitutedFrom "one-of-two" key [const . outOnly] builtMulti
+            pure $
+              assertEqual
+                "result, what out and dev hold, and requests"
+                ((BuildSuccess multiOut, [Just "multi\n", Just "built\n"]), [map narInfoRequest [multiOut, multiDev] ++ [narRequest multiOut]])
+                result,
           -- The first cache no longer holds dev's NAR and fails to deliver
           -- out's, and the next holds out alone.  Upstream's goal for out
           -- arrives from the next cache and dev's ends for want of a
-          -- substitute, so no goal failed and the derivation builds
-          -- (DerivationGoal::outputsSubstitutionTried in derivation-goal.cc
-          -- at 2.24.9, DerivationGoal::haveDerivation at 2.36.0).  Out is
-          -- fetched from the next cache to learn that, and not registered,
-          -- since dev cannot arrive.
-          runTestM "an output that fails at one cache and arrives from the next builds its derivation when a sibling has no cache left" $ do
+          -- substitute, so no goal failed and the derivation builds beside
+          -- out (DerivationGoal::outputsSubstitutionTried in
+          -- derivation-goal.cc at 2.24.9, DerivationGoal::haveDerivation at
+          -- 2.36.0).
+          runTestM "an output that fails at one cache and arrives from the next is registered, and its derivation builds when a sibling has no cache left" $ do
             let first target _
                   | target == narRequest multiDev = notFound
                   | target == narRequest multiOut = unavailable
@@ -8562,29 +8613,29 @@ testSubstituteFromCaches = do
             result <- substitutedFrom "sibling-out" key [first, const . outOnly] builtMulti
             pure $
               assertEqual
-                "result, out's contents and requests"
-                ( (BuildSuccess multiOut, Just "built\n"),
+                "result, what out and dev hold, and requests"
+                ( (BuildSuccess multiOut, [Just "multi\n", Just "built\n"]),
                   [ map narInfoRequest [multiOut, multiDev] ++ replicate 5 (narRequest multiOut) ++ [narRequest multiDev],
-                    [narInfoRequest multiOut, narInfoRequest multiDev, narRequest multiOut]
+                    [narInfoRequest multiOut, narRequest multiOut, narInfoRequest multiDev]
                   ]
                 )
                 result,
-          -- Out fails at the first cache and arrives from the next, and the
-          -- first cache's dev NAR, delivered once, is gone when the batch is
-          -- fetched again.  Out's failure is behind it, so the batch is only
-          -- unavailable, and the derivation builds.
-          runTestM "an output that failed at one cache and arrived from the next fails nothing when its sibling is gone" $ do
+          -- Out fails at the first cache and arrives from the next, and dev
+          -- arrives from the first, which would no longer hold its NAR if
+          -- asked again.  Each goal runs its own course, so dev is fetched
+          -- once, and with both outputs valid nothing builds.
+          runTestM "an output that fails at one cache and arrives from the next leaves its sibling to arrive from the first, fetched once" $ do
             let first target earlier
                   | target == narRequest multiOut = unavailable
                   | target == narRequest multiDev && earlier > 0 = notFound
                   | otherwise = bothOutputs target
-            result <- substitutedFrom "sibling-gone" key [first, const . outOnly] builtMulti
+            result <- substitutedFrom "sibling-once" key [first, const . outOnly] builtMulti
             pure $
               assertEqual
-                "result, out's contents and requests"
-                ( (BuildSuccess multiOut, Just "built\n"),
-                  [ map narInfoRequest [multiOut, multiDev] ++ replicate 5 (narRequest multiOut) ++ [narRequest multiDev, narRequest multiDev],
-                    [narInfoRequest multiOut, narRequest multiOut, narInfoRequest multiDev]
+                "result, what out and dev hold, and requests"
+                ( (BuildSuccess multiOut, [Just "multi\n", Just "multi-dev\n"]),
+                  [ map narInfoRequest [multiOut, multiDev] ++ replicate 5 (narRequest multiOut) ++ [narRequest multiDev],
+                    [narInfoRequest multiOut, narRequest multiOut]
                   ]
                 )
                 result

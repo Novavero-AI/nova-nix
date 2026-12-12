@@ -41,7 +41,7 @@ import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushS
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), ed25519SeedBytes, loadSecretKeyFile, pushTarget, pushToDirectory, signNarInfo)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (Store (..), addToStore, closeStore, openStore, releasePathLock, writeDrv)
+import Nix.Store (Store (..), addToStore, closeStore, openStore, writeDrv)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..), dbFileName, metaDirName, queryReferences, registerPaths)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -826,11 +826,7 @@ testPushDirectory = do
     -- into a fresh store.
     fetchedInto root label caches =
       bracket (openStore testLogger (StoreDir (root </> label </> "dest"))) closeStore $ \store -> do
-        result <- offeredThenFetched defaultFetchRetryPolicy quietEffects store caches top
-        case result of
-          Subst.SubstSuccess _ lock -> releasePathLock lock
-          _ -> pure ()
-        pure result
+        offeredThenFetched defaultFetchRetryPolicy quietEffects store caches top
     substitutionCases root secretKey publicKey = do
       let pushTo cache = pushToDirectory (DirectoryPush cache secretKey PushNone) . localPushSource
           missing = StorePath (T.replicate 32 "m") "missing"

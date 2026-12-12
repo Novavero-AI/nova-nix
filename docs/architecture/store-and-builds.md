@@ -70,10 +70,13 @@ A build first writes the whole closure of `.drv` files evaluation
 recorded, then reads the graph back from the store and orders it,
 refusing a cycle. Each derivation is then taken as upstream's goals take
 it. Its outputs are tried before its inputs, so a package a cache holds
-never pulls in the compiler it was built with. A substituted path's
-references, as the cache that serves it declares them, are realised
-before the path itself, so the store holds the closure of every path at
-every step. A derivation is built only once its inputs are realised.
+never pulls in the compiler it was built with. Each output asked for is
+substituted on its own, so those a cache holds arrive though another has
+to be built, and the build leaves them as the store holds them. A
+substituted path's references, as the cache that serves it declares
+them, are realised before the path itself, so the store holds the
+closure of every path at every step. A derivation is built only once its
+inputs are realised.
 
 A cache that lacks a path is told apart from one that fails, as
 upstream tells them apart. What no cache holds is built, but a cache

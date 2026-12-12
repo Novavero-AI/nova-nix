@@ -15,7 +15,6 @@ import Data.Either (isLeft, isRight)
 import Data.Functor.Identity (Identity (..))
 import Data.List (find)
 import Data.List.NonEmpty (NonEmpty (..))
-import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, listToMaybe)
 import qualified Data.Set as Set
@@ -40,8 +39,7 @@ import qualified Test.QuickCheck as QC
 data RealiseEvent
   = EvQueried StorePath
   | EvQueriedNext StorePath
-  | EvFetched [StorePath]
-  | EvProbed [StorePath]
+  | EvFetched StorePath
   | EvBuilt Text
   | EvChecked Text
   | EvReported Realise.Realised Text
@@ -53,9 +51,9 @@ data RealiseEvent
 -- outputs valid.  The first cache fails to deliver the broken paths it
 -- offers, no longer holds the gone ones, and cannot be asked about the
 -- unreachable ones at all; the next cache is asked only about a path the
--- first did not deliver, and delivers what it offers.  A fetch that
--- registers nothing records what arrived as probed.  Building a derivation
--- again gives its unstable outputs other contents, and changes no path.
+-- first did not deliver, and delivers what it offers.  Building a
+-- derivation again gives its unstable outputs other contents, and changes
+-- no path.
 -- Each build is recorded with the outputs the request that led to it
 -- asked.
 data FakeWorld = FakeWorld
@@ -121,26 +119,20 @@ fakeSubst =
           fakeEvent (EvQueriedNext sp)
           gets (maybe Realise.NotOffered (Realise.Offered NextCache) . Map.lookup sp . fwNextCache)
         NextCache -> pure Realise.NotOffered,
-      Realise.seFetch = \registration batch -> do
+      Realise.seFetch = \sp offered -> do
         world <- get
-        let paths = map fst (NE.toList batch)
-            incoming = Set.fromList paths
-            landed sp = Set.member sp (fwValid world) || Set.member sp incoming
-            declared (sp, FirstCache) = Map.findWithDefault [] sp (fwCache world)
-            declared (sp, NextCache) = Map.findWithDefault [] sp (fwNextCache world)
-            undelivered (sp, FirstCache)
-              | Set.member sp (fwBroken world) = Just Realise.DeliveryFailed
-              | Set.member sp (fwGone world) = Just Realise.Gone
-            undelivered _ = Nothing
-            short = [(sp, why) | each@(sp, _) <- NE.toList batch, Just why <- [undelivered each]]
-            refused = registration == Realise.RegisterAll && not (all (all landed . declared) batch)
-        case (NE.nonEmpty short, registration) of
-          (Just undeliveredPaths, _) -> pure (Realise.NotFetched undeliveredPaths)
-          (Nothing, _) | refused -> pure (Realise.NotFetched (fmap (\(sp, _) -> (sp, Realise.DeliveryFailed)) batch))
-          (Nothing, Realise.RegisterNone) -> Realise.Fetched <$ fakeEvent (EvProbed paths)
-          (Nothing, Realise.RegisterAll) -> do
-            fakeEvent (EvFetched paths)
-            modify' (\updated -> updated {fwValid = fwValid updated <> incoming})
+        let declared = Map.findWithDefault [] sp (case offered of FirstCache -> fwCache world; NextCache -> fwNextCache world)
+            landed reference = reference == sp || Set.member reference (fwValid world)
+            undelivered
+              | offered == FirstCache && Set.member sp (fwBroken world) = Just Realise.DeliveryFailed
+              | offered == FirstCache && Set.member sp (fwGone world) = Just Realise.Gone
+              | not (all landed declared) = Just Realise.DeliveryFailed
+              | otherwise = Nothing
+        case undelivered of
+          Just why -> pure (Realise.NotFetched why)
+          Nothing -> do
+            fakeEvent (EvFetched sp)
+            modify' (\updated -> updated {fwValid = Set.insert sp (fwValid updated)})
             pure Realise.Fetched
     }
 
@@ -473,7 +465,7 @@ runCheckCase mode checkCase = (result, steps, fwValid ended, reverse (fwBuiltFor
     -- names the first.
     builtOutputs = Map.fromList [(first, paths outputs) | node <- nodes, outputs@(first : _) <- [outputsOf node]]
     landed valid event = case event of
-      EvFetched fetched -> valid <> Set.fromList fetched
+      EvFetched fetched -> Set.insert fetched valid
       EvBuilt built -> valid <> Map.findWithDefault Set.empty built builtOutputs
       _ -> valid
 
@@ -504,7 +496,7 @@ checkLaw checkCase =
         QC.counterexample "checked before its outputs and inputs were valid" (all (needed `Set.isSubsetOf`) checks),
         QC.counterexample "the result is not the rebuild's" resultIsRebuilds,
         QC.counterexample "built something for a root it could not check" (not (unbuildable result) || null [() | EvBuilt _ <- events]),
-        QC.counterexample "fetched an output of the root that was valid" (Set.null (Set.fromList (concat [fetched | EvFetched fetched <- events]) `Set.intersection` validAtStart)),
+        QC.counterexample "fetched an output of the root that was valid" (Set.null (Set.fromList [fetched | EvFetched fetched <- events] `Set.intersection` validAtStart)),
         QC.counterexample "asked a cache about a root whose outputs were valid" (not allValidAtStart || null [() | EvQueried asked <- events, asked `Set.member` rootOutputs]),
         QC.counterexample "did something for a root that forbids substitutes and lacks an output" (not mustBuildShort || (result, events) == (Left (Realise.OutputsNotValid rootDrv), [])),
         QC.counterexample "an ordinary build checked" (null [() | (_, EvChecked _) <- ordinary])
@@ -560,7 +552,7 @@ realiseLaw checkCase =
       [ QC.counterexample "a build was not recorded with its request" (map fst builtFor == map snd buildSteps),
         QC.counterexample "built a derivation whose outputs the request asked were valid" (and [not (Set.map fakePath wanted `Set.isSubsetOf` valid) | ((valid, _), (_, wanted)) <- zip buildSteps builtFor]),
         QC.counterexample "built before the outputs it wants of its inputs were valid" (all inputsValid buildSteps),
-        QC.counterexample "fetched what no request reaches" (all (all (`Set.member` reachable)) [fetched | (_, EvFetched fetched) <- steps]),
+        QC.counterexample "fetched what no request reaches" (all (`Set.member` reachable) [fetched | (_, EvFetched fetched) <- steps]),
         QC.counterexample "succeeded short of an output of the root" (either (const True) (const (paths (outputsOf root) `Set.isSubsetOf` final)) result)
       ]
   where
@@ -668,7 +660,7 @@ testRealise = do
                 "hello"
          in assertEqual
               "realise"
-              (Right (), [EvFetched [fakePath "glibc-out"], EvFetched [fakePath "hello-out"]], False)
+              (Right (), [EvFetched (fakePath "glibc-out"), EvFetched (fakePath "hello-out")], False)
               (result, realiseWork events, EvQueried (fakePath "gcc-out") `elem` events),
       runTest "a root the cache lacks realises its inputs, then builds" $
         let (result, events, _) =
@@ -678,7 +670,7 @@ testRealise = do
                 [("gcc-out", [])]
                 []
                 "hello"
-         in assertEqual "realise" (Right (), [EvFetched [fakePath "gcc-out"], EvBuilt "hello-out"]) (result, realiseWork events),
+         in assertEqual "realise" (Right (), [EvFetched (fakePath "gcc-out"), EvBuilt "hello-out"]) (result, realiseWork events),
       runTest "a reference the cache lacks fails the substitution and builds" $
         let (result, events, valid) =
               runRealise
@@ -701,12 +693,15 @@ testRealise = do
                 [("hello-out", ["lib-out"])]
                 []
                 "hello"
-         in assertEqual "realise" (Right (), [EvBuilt "lib-out", EvFetched [fakePath "hello-out"]]) (result, realiseWork events),
+         in assertEqual "realise" (Right (), [EvBuilt "lib-out", EvFetched (fakePath "hello-out")]) (result, realiseWork events),
       runTest "a root with a missing output is not retried when no reference was at fault" $
         let (_, events, _) =
               runRealise Set.empty [fakeNode "hello" ["hello-out"] []] [] [] "hello"
          in assertEqual "narinfo queries" (1 :: Int) (length [() | EvQueried _ <- events]),
-      runTest "outputs arrive together, and one referencing another is no hole" $
+      -- Upstream's goal for each output asks about its path before any
+      -- fetches, and bin's goal waits on lib's, the one goal the worker
+      -- keeps for lib (Worker::makePathSubstitutionGoal in worker.cc).
+      runTest "each output arrives on its own, after one of them it references, which is asked about and fetched once" $
         let (result, events, _) =
               runRealise
                 Set.empty
@@ -714,25 +709,69 @@ testRealise = do
                 [("pkg-bin", ["pkg-lib"]), ("pkg-lib", [])]
                 []
                 "pkg"
-         in assertEqual "realise" (Right (), [EvFetched [fakePath "pkg-bin", fakePath "pkg-lib"]]) (result, realiseWork events),
-      runTest "one missing output of two builds rather than half substituting" $
-        let (result, events, valid) =
-              runRealise
-                Set.empty
-                [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []]
-                [("pkg-bin", [])]
-                []
-                "pkg"
          in assertEqual
               "realise"
-              (Right (), [EvBuilt "pkg-bin"], True)
-              (result, realiseWork events, Set.member (fakePath "pkg-lib") valid),
+              ( Right (),
+                [ EvQueried (fakePath "pkg-bin"),
+                  EvQueried (fakePath "pkg-lib"),
+                  EvFetched (fakePath "pkg-lib"),
+                  EvFetched (fakePath "pkg-bin"),
+                  EvReported Realise.Substituted "pkg-bin"
+                ]
+              )
+              (result, events),
+      -- Upstream gives each wanted output a goal of its own
+      -- (DerivationGoal::haveDerivation in derivation-goal.cc at 2.24.9,
+      -- one DerivationGoal for each output at 2.36.0): bin's arrives and is
+      -- registered, lib's finds no substitute, and the derivation builds,
+      -- leaving bin as the store holds it.
+      runTest "of two outputs the one a cache holds is substituted and registered, and the build makes the other beside it" $
+        let settings = Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes
+            nodes = [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []]
+            start = fakeWorld [("pkg-bin", [])] []
+            (result, world) = runRealiseWorld settings Realise.BuildNormal start Set.empty nodes "pkg"
+            events = reverse (fwEvents world)
+            requested = evalState (Realise.realiseEach settings Realise.BuildNormal (fakeRealiseEffects Set.empty) (DepGraph.DepGraph (Map.fromList nodes)) [(pkgDrv, Set.fromList ["pkg-bin", "pkg-lib"])]) start
+         in assertEqual
+              "realise"
+              (Right (), [EvFetched (fakePath "pkg-bin"), EvBuilt "pkg-bin"], [Realise.Built])
+              (result, realiseWork events, [status | EvReported status _ <- events])
+              `andThen` assertEqual "the build and the outputs it was asked" [("pkg-bin", Set.fromList ["pkg-bin", "pkg-lib"])] (fwBuiltFor world)
+              `andThen` assertEqual "valid" (Set.fromList [fakePath "pkg-bin", fakePath "pkg-lib"]) (fwValid world)
+              `andThen` assertEqual "the request's outcome, which a daemon reports" (Right (Map.singleton pkgDrv (Realise.RequestRealised Realise.Built))) requested,
+      -- Upstream retries after the inputs only when every goal that did
+      -- not land lacked something its path references
+      -- (DerivationGoal::outputsSubstitutionTried in derivation-goal.cc at
+      -- 2.24.9).
+      runTest "an output with a hole an input fills is retried after the inputs, though its sibling arrived, and not when another output has no substitute" $
+        let nodes = [fakeNode "pkg" ["pkg-bin", "pkg-lib"] [("dep", ["dep-out"])], fakeNode "dep" ["dep-out"] []]
+            (holed, holedEvents, _) = runRealise Set.empty nodes [("pkg-bin", ["dep-out"]), ("pkg-lib", [])] [] "pkg"
+            (short, shortEvents, _) = runRealise Set.empty nodes [("pkg-bin", ["dep-out"])] [] "pkg"
+            binQueries events = length [() | EvQueried path <- events, path == fakePath "pkg-bin"]
+         in assertEqual
+              "retried"
+              (Right (), [EvFetched (fakePath "pkg-lib"), EvBuilt "dep-out", EvFetched (fakePath "pkg-bin")], 2)
+              (holed, realiseWork holedEvents, binQueries holedEvents)
+              `andThen` assertEqual "not retried" (Right (), [EvBuilt "dep-out", EvBuilt "pkg-bin"], 1) (short, realiseWork shortEvents, binQueries shortEvents),
+      -- One goal for a path, which both outputs' goals wait on.
+      runTest "a reference two outputs share whose substitute fails is tried once, and fails both" $
+        let shared fallback =
+              let (result, events, _) =
+                    runRealiseIn
+                      fallback
+                      (fakeWorld [("pkg-bin", ["dep-out"]), ("pkg-lib", ["dep-out"]), ("dep-out", [])] []) {fwBroken = Set.singleton (fakePath "dep-out")}
+                      Set.empty
+                      [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []]
+                      "pkg"
+               in (result, realiseWork events, [path | EvQueriedNext path <- events], length [() | EvQueried path <- events, path == fakePath "dep-out"])
+         in assertEqual "no fallback" (Left (Realise.SubstitutesFailed (fakePath "pkg.drv")), [], [fakePath "dep-out"], 1) (shared Realise.NoFallback)
+              `andThen` assertEqual "fallback" (Right (), [EvBuilt "pkg-bin"], [fakePath "dep-out"], 1) (shared Realise.BuildFromSource),
       runTest "a self-reference is no hole" $
         let (result, events, _) =
               runRealise Set.empty [fakeNode "hello" ["hello-out"] []] [("hello-out", ["hello-out"])] [] "hello"
-         in assertEqual "realise" (Right (), [EvFetched [fakePath "hello-out"]]) (result, realiseWork events),
-      -- The cycle ends at the visited set, and the registration it reaches
-      -- refuses the unregistered referent: a failed substitute.
+         in assertEqual "realise" (Right (), [EvFetched (fakePath "hello-out")]) (result, realiseWork events),
+      -- The cycle ends at the goal under way, and the registration it
+      -- reaches refuses the unregistered referent: a failed substitute.
       runTest "a reference cycle a cache declares ends, and fails the substitution" $
         let (result, events, _) =
               runRealise
@@ -775,7 +814,7 @@ testRealise = do
                 "hello"
          in assertEqual
               "realise"
-              (Right (), [EvFetched [fakePath "gcc-out"], EvBuilt "hello-out"], 1 :: Int)
+              (Right (), [EvFetched (fakePath "gcc-out"), EvBuilt "hello-out"], 1 :: Int)
               (result, realiseWork events, length [() | EvQueried sp <- events, sp == fakePath "hello-out"]),
       runTest "a reference whose substitute fails stops the build of what names it" $
         let (result, events, _) =
@@ -805,8 +844,8 @@ testRealise = do
                 [ EvQueried (fakePath "hello-out"),
                   EvQueriedNext (fakePath "hello-out"),
                   EvQueried (fakePath "lib-out"),
-                  EvFetched [fakePath "lib-out"],
-                  EvFetched [fakePath "hello-out"],
+                  EvFetched (fakePath "lib-out"),
+                  EvFetched (fakePath "hello-out"),
                   EvReported Realise.Substituted "hello-out"
                 ]
               )
@@ -824,13 +863,14 @@ testRealise = do
                 "pkg"
          in assertEqual
               "realise"
-              (Right (), [fakePath "pkg-bin"], [EvFetched [fakePath "pkg-bin", fakePath "pkg-lib"]])
+              (Right (), [fakePath "pkg-bin"], [EvFetched (fakePath "pkg-bin"), EvFetched (fakePath "pkg-lib")])
               (result, [sp | EvQueriedNext sp <- events], realiseWork events),
       -- Upstream's goal for each output runs its own course: dev's ends for
       -- want of a substitute and out's arrives from the next cache, so no
-      -- goal failed and the derivation builds (outputsSubstitutionTried in
-      -- derivation-goal.cc at 2.24.9, haveDerivation at 2.36.0).
-      runTest "an output whose cache failed and that the next cache delivers fails nothing, though its sibling has no cache left" $
+      -- goal failed and the derivation builds beside out
+      -- (outputsSubstitutionTried in derivation-goal.cc at 2.24.9,
+      -- haveDerivation at 2.36.0).
+      runTest "an output whose cache failed and that the next cache delivers arrives and fails nothing, though its sibling has no cache left" $
         let (result, events, _) =
               runRealiseIn
                 Realise.NoFallback
@@ -842,10 +882,7 @@ testRealise = do
                 Set.empty
                 [fakeNode "pkg" ["pkg-out", "pkg-dev"] []]
                 "pkg"
-         in assertEqual
-              "realise"
-              (Right (), [EvBuilt "pkg-out"], [[fakePath "pkg-out"]])
-              (result, realiseWork events, [probed | EvProbed probed <- events]),
+         in assertEqual "realise" (Right (), [EvFetched (fakePath "pkg-out"), EvBuilt "pkg-out"]) (result, realiseWork events),
       runTest "an output whose every cache failed to deliver it stops the build, though its sibling is gone" $
         let (result, events, _) =
               runRealiseIn
@@ -886,8 +923,32 @@ testRealise = do
                 "hello"
          in assertEqual
               "realise"
-              (Right (), [EvFetched [fakePath "a-out"], EvBuilt "hello-out"], True)
+              (Right (), [EvFetched (fakePath "a-out"), EvBuilt "hello-out"], True)
               (result, realiseWork events, Set.member (fakePath "a-out") valid),
+      -- Upstream's goal for a path waits on the goal for every reference,
+      -- and is incomplete when one had no substitute, whichever failed
+      -- (PathSubstitutionGoal::tryToRun at 2.24.9).
+      runTest "every reference a cache holds lands though one sorting before it is a hole" $
+        let (result, events, valid) =
+              runRealise
+                Set.empty
+                [fakeNode "hello" ["hello-out"] []]
+                [("hello-out", ["a-out", "b-out"]), ("b-out", [])]
+                []
+                "hello"
+         in assertEqual
+              "realise"
+              (Right (), [EvFetched (fakePath "b-out"), EvBuilt "hello-out"], True)
+              (result, realiseWork events, Set.member (fakePath "b-out") valid),
+      runTest "a reference whose substitute fails beside one that is a hole leaves the path incomplete, so it builds" $
+        let (result, events, _) =
+              runRealiseIn
+                Realise.NoFallback
+                (fakeWorld [("hello-out", ["a-out", "b-out"]), ("a-out", [])] []) {fwBroken = Set.singleton (fakePath "a-out")}
+                Set.empty
+                [fakeNode "hello" ["hello-out"] []]
+                "hello"
+         in assertEqual "realise" (Right (), [EvBuilt "hello-out"]) (result, realiseWork events),
       runTestM "a closure lands exactly when all of it is cached, and stays closed" $ do
         result <-
           QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -939,7 +1000,7 @@ testRealise = do
                 "app"
          in assertEqual
               "realise"
-              (Right (), [EvFetched [fakePath "lib-out"], EvFetched [fakePath "lib-dev"], EvBuilt "app-out"], False)
+              (Right (), [EvFetched (fakePath "lib-out"), EvFetched (fakePath "lib-dev"), EvBuilt "app-out"], False)
               (result, realiseWork events, Set.member (fakePath "lib-doc") valid),
       runTest "an output nothing wants and no cache holds builds nothing" $
         let (result, events, _) =
@@ -951,7 +1012,7 @@ testRealise = do
                 "app"
          in assertEqual
               "realise"
-              (Right (), [EvFetched [fakePath "lib-out"], EvFetched [fakePath "lib-dev"], EvBuilt "app-out"])
+              (Right (), [EvFetched (fakePath "lib-out"), EvFetched (fakePath "lib-dev"), EvBuilt "app-out"])
               (result, realiseWork events),
       -- lib.drv sorts before mid.drv, so app asks lib for lib-dev, and mid
       -- asks it for lib-out after that request is done.
@@ -959,13 +1020,13 @@ testRealise = do
         let (result, events, _) = runRealise Set.empty laterRequest [("lib-dev", []), ("lib-out", [])] [] "app"
          in assertEqual
               "realise"
-              (Right (), [EvFetched [fakePath "lib-dev"], EvFetched [fakePath "lib-out"], EvBuilt "mid-out", EvBuilt "app-out"])
+              (Right (), [EvFetched (fakePath "lib-dev"), EvFetched (fakePath "lib-out"), EvBuilt "mid-out", EvBuilt "app-out"])
               (result, realiseWork events),
       runTest "a later request for another output no cache holds builds the derivation" $
         let (result, events, _) = runRealise Set.empty laterRequest [("lib-dev", [])] [] "app"
          in assertEqual
               "realise"
-              (Right (), [EvFetched [fakePath "lib-dev"], EvBuilt "lib-out", EvBuilt "mid-out", EvBuilt "app-out"])
+              (Right (), [EvFetched (fakePath "lib-dev"), EvBuilt "lib-out", EvBuilt "mid-out", EvBuilt "app-out"])
               (result, realiseWork events),
       -- checkPathValidity refuses an output name the derivation does not
       -- have (derivation-goal.cc at 2.24.9), before anything is
@@ -1035,7 +1096,7 @@ testRealise = do
                 [("hello-out", []), ("gcc-out", [])]
                 []
                 "hello"
-         in assertEqual "realise" (Right (), [EvFetched [fakePath "gcc-out"], EvBuilt "hello-out"]) (result, realiseWork events),
+         in assertEqual "realise" (Right (), [EvFetched (fakePath "gcc-out"), EvBuilt "hello-out"]) (result, realiseWork events),
       -- Upstream's PathSubstitutionGoal knows paths, not the derivations
       -- that built them.
       runTest "its output is substituted as a path another substituted output references" $
@@ -1046,11 +1107,11 @@ testRealise = do
                 [("app-out", ["lib-out"]), ("lib-out", [])]
                 []
                 "app"
-         in assertEqual "realise" (Right (), [EvFetched [fakePath "lib-out"], EvFetched [fakePath "app-out"]]) (result, realiseWork events),
+         in assertEqual "realise" (Right (), [EvFetched (fakePath "lib-out"), EvFetched (fakePath "app-out")]) (result, realiseWork events),
       runTest "under always-allow-substitutes it is substituted" $
         let (result, events, _) =
               runRealiseUnder alwaysAllowing Realise.BuildNormal (fakeWorld [("hello-out", [])] []) Set.empty [fakeNodeWith forbidding "hello" ["hello-out"] []] "hello"
-         in assertEqual "realise" (Right (), [EvFetched [fakePath "hello-out"]]) (result, realiseWork events),
+         in assertEqual "realise" (Right (), [EvFetched (fakePath "hello-out")]) (result, realiseWork events),
       -- Upstream asks its substitute setting before the attribute, and
       -- while it is false starts no substitution for a derivation's
       -- outputs (DerivationGoal::haveDerivation in derivation-goal.cc).
@@ -1147,7 +1208,7 @@ testRealise = do
         let (result, events, _) = runCheck Set.empty helloAndGcc [("hello-out", []), ("gcc-out", [])] ["hello-out"] "hello"
          in assertEqual
               "check"
-              (Right (), [EvFetched [fakePath "gcc-out"], EvChecked "hello-out"], [EvReported Realise.Substituted "gcc-out", EvReported Realise.Checked "hello-out"], False)
+              (Right (), [EvFetched (fakePath "gcc-out"), EvChecked "hello-out"], [EvReported Realise.Substituted "gcc-out", EvReported Realise.Checked "hello-out"], False)
               (result, realiseWork events, [event | event@(EvReported _ _) <- events], EvQueried helloOut `elem` events),
       runTest "a check builds an input no cache holds, and never the root" $
         let (result, events, _) = runCheck Set.empty helloAndGcc [] ["hello-out"] "hello"
@@ -1240,12 +1301,12 @@ testRealise = do
         let (result, events, _) = runCheck Set.empty helloAndGcc [("hello-out", []), ("gcc-out", [])] [] "hello"
          in assertEqual
               "check"
-              (Right (), [EvFetched [helloOut], EvFetched [fakePath "gcc-out"], EvChecked "hello-out"], [Realise.Substituted, Realise.Substituted, Realise.Checked])
+              (Right (), [EvFetched helloOut, EvFetched (fakePath "gcc-out"), EvChecked "hello-out"], [Realise.Substituted, Realise.Substituted, Realise.Checked])
               (result, realiseWork events, [status | EvReported status _ <- events]),
       runTest "of two outputs only the one that is not valid is fetched before the check" $
         let (result, events, _) =
               runCheck Set.empty [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []] [("pkg-bin", []), ("pkg-lib", [])] ["pkg-bin"] "pkg"
-         in assertEqual "check" (Right (), [EvFetched [fakePath "pkg-lib"], EvChecked "pkg-bin"]) (result, realiseWork events),
+         in assertEqual "check" (Right (), [EvFetched (fakePath "pkg-lib"), EvChecked "pkg-bin"]) (result, realiseWork events),
       -- outputsSubstitutionTried throws before gaveUpOnSubstitution, so no
       -- input is looked at.
       runTest "a root no cache holds cannot be checked, and nothing is asked about its inputs or built" $
@@ -1258,6 +1319,14 @@ testRealise = do
       runTest "one output of two that no cache holds leaves nothing to check" $
         let (result, events, _) = runCheck Set.empty [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []] [] ["pkg-bin"] "pkg"
          in assertEqual "check" (Left (Realise.OutputsNotValid (fakePath "pkg.drv")), []) (result, realiseWork events),
+      -- outputsSubstitutionTried throws once every goal has ended, lib's
+      -- having registered it.
+      runTest "of two outputs that are not valid, the one a cache holds is substituted, and the other leaves nothing to check" $
+        let (result, events, valid) = runCheck Set.empty [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []] [("pkg-lib", [])] [] "pkg"
+         in assertEqual
+              "check"
+              (Left (Realise.OutputsNotValid (fakePath "pkg.drv")), [EvFetched (fakePath "pkg-lib")], True)
+              (result, realiseWork events, Set.member (fakePath "pkg-lib") valid),
       -- nix-build asks a check of the output it selected alone, and
       -- upstream's goal for an output looks at that output alone
       -- (DerivationGoal::checkPathValidity at 2.36.0, the wanted outputs'
@@ -1346,7 +1415,7 @@ testRealise = do
               runRequests (fakeWorld [("lib-out", []), ("lib-dev", []), ("lib-doc", [])] []) Set.empty [threeOutputLib] [("lib", ["lib-dev"])]
          in assertEqual
               "requests"
-              (Right (), [EvFetched [fakePath "lib-dev"]], [fakePath "lib-dev"], Set.singleton (fakePath "lib-dev"))
+              (Right (), [EvFetched (fakePath "lib-dev")], [fakePath "lib-dev"], Set.singleton (fakePath "lib-dev"))
               (result, realiseWork events, [path | EvQueried path <- events], fwValid final),
       -- One worker keeps one goal for a derivation, whichever request
       -- reaches it (Worker::makeDerivationGoalCommon in worker.cc at
@@ -1374,7 +1443,7 @@ testRealise = do
                 [("pkg", ["pkg-lib"]), ("pkg", ["pkg-bin"])]
          in assertEqual
               "requests"
-              (Right (), [EvFetched [fakePath "pkg-bin", fakePath "pkg-lib"]], [Realise.Substituted])
+              (Right (), [EvFetched (fakePath "pkg-bin"), EvFetched (fakePath "pkg-lib")], [Realise.Substituted])
               (result, realiseWork events, [status | EvReported status _ <- events]),
       -- A failed goal ends every other unless keep-going is set
       -- (Worker::removeGoal in worker.cc), and buildPaths then names every
