@@ -68,8 +68,10 @@ import Data.Traversable (for)
 import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), SubstitutionAccess (..), buildRequests, checkStored, ensurePath, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
 import Nix.Realise (ensureFailureMessage, ordinaryFailureStatus)
-import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeEvalClosure)
+import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, sourceTreePath, storeTablesExist, upstreamManagedRefusal, writeEvalClosure)
 import Nix.Store.Access (checkStateDirectory)
+import Nix.Store.CaseSensitive (probeCaseSensitivity, volumeCaseHack)
+import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal, untracedRefusal)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
@@ -140,7 +142,7 @@ data StoreOps m = StoreOps
     -- | Add a tree, given as its NAR, as the path the NAR's SHA-256, a
     -- name and the store paths it references make, answering the path,
     -- or why it was refused ('Nix.Store.addSourceTree'), under the lines
-    -- of context a daemon's error carries.
+    -- of context a daemon's error carries.  A valid path is passed over.
     soAddSourceTree :: !(Text -> Set StorePath -> NAR.NarEntry -> m (Either StoreRefusal StorePath)),
     -- | Realise each derivation for the outputs a request names, with the
     -- message and status of a build that stops.
@@ -245,16 +247,20 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- 'checkStored'), whatever its 'bcMode' says.  The operations report
 -- through the logger given.
 --
--- An add, a build or a check in a store upstream Nix's database may also
--- manage is refused before the store is opened, since opening it would
--- make this store's database there ("Nix.Store.Upstream").  Under
--- 'RefuseSubstitution' a build there opens nothing and refuses only what
--- it would build ('realiseWithoutWriting'), so a substitution is refused
--- in upstream's read-only words first.  An ensure there opens nothing:
--- a path whose tree is there is valid, and any other is refused for the
--- store, since substituting it would register it there.  An add answers
--- a source whose tree cannot be read with the words of the access that
--- failed, and its other failures are those of
+-- An add, a build, a check or the rooting of an out-link in a store
+-- upstream Nix's database may also manage is refused before the store is
+-- opened, since opening it would make this store's database there
+-- ("Nix.Store.Upstream").  Under 'RefuseSubstitution' a build there opens
+-- nothing and refuses only what it would build ('realiseWithoutWriting'),
+-- so a substitution is refused in upstream's read-only words first.  An
+-- ensure there opens nothing: a path whose tree is there is valid, and any
+-- other is refused for the store, since substituting it would register it
+-- there.  An add there answers the path of a tree present on disk only
+-- when that tree serialises to the NAR added, and refuses any other
+-- ('heldSourceTree').  The rooting of an out-link is refused with words
+-- of its own: a root recorded there would keep none of upstream's paths.
+-- An add answers a source whose tree cannot be read with the words of the
+-- access that failed, and its other failures are those of
 -- 'Nix.Store.materializeEvalSources' and 'Nix.Store.writeEvalClosure',
 -- which throw.  A derivation that does not read is answered, before
 -- anything is written, with the words of
@@ -271,7 +277,11 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
             if nothingToAdd objects
               then pure (Right ())
               else first untracedRefusal <$> (refusing >>= maybe (unreadableRefused (useStore >>= (`addEvalObjects` objects))) (pure . Left)),
-          soAddSourceTree = \name refs entry -> first untracedRefusal <$> (refusing >>= maybe (useStore >>= \store -> addSourceTree store name refs entry) (pure . Left)),
+          soAddSourceTree = \name refs entry ->
+            first untracedRefusal <$> do
+              refusing >>= \case
+                Nothing -> useStore >>= \store -> addSourceTree store name refs entry
+                Just reason -> heldSourceTree dir reason name refs entry,
           soBuild = \requests ->
             refusing >>= \case
               Nothing -> useStore >>= \store -> buildRequests config store requests
@@ -286,7 +296,7 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
                   True -> Right ()
                   False -> Left (BuildStop reason ordinaryFailureStatus),
           soCheck = \drvPath outputs -> building (\store -> checkStored config store drvPath outputs),
-          soAddOutLinkRoot = \link path -> useStore >>= \store -> addOutLinkRoot store link path,
+          soAddOutLinkRoot = \link path -> upstreamManagedRefusal RootsUpstreamPaths dir >>= maybe (useStore >>= \store -> addOutLinkRoot store link path) (pure . Left),
           soEvalWrites = WrittenInDirectory
         }
       where
@@ -346,6 +356,41 @@ queriesOf rawDir withDatabase =
       query dir upstreamManaged
     onDisk dir path = (/= WalkAbsent) <$> classifyWalkNode (storePathToFilePath dir path)
     named role dir text = maybe (Left ("unparseable " <> role <> " in store DB: " <> text)) Right (parseStorePath dir text)
+
+-- | What a store upstream Nix's database manages, in the directory
+-- given, answers for a tree it refuses, for the reason given, to add: the
+-- path the add would make ('Nix.Store.sourceTreePath') when the tree at
+-- that path serialises to the NAR added, as upstream's @addToStore@
+-- returns a valid path it holds, and the refusal otherwise, since nova-nix
+-- does not write to that store; a name the path cannot have is refused as
+-- the add refuses it.  nova-nix does not read upstream's database, so the
+-- tree is what says the store holds the copy: a path upstream registered
+-- serialises to the NAR its address was made from, and a planted or
+-- partial tree, which does not, is refused rather than read as the copy.
+heldSourceTree :: StoreDir -> Text -> Text -> Set StorePath -> NAR.NarEntry -> IO (Either Text StorePath)
+heldSourceTree dir reason name refs entry = case sourceTreePath name refs nar of
+  Left refusal -> pure (Left refusal)
+  Right sp -> (\held -> if held then Right sp else Left reason) <$> treeSerialisesTo dir sp nar
+  where
+    nar = NAR.serialise entry
+
+-- | Whether the tree at a store path in the store directory given
+-- serialises to the NAR given, read under its volume's case hack as the
+-- store reads its trees ('ExecBit.serialiseIfReadable'), once the
+-- directories on the way pass the check a database's open makes first
+-- ('checkStateDirectory'): an absent tree, or one that cannot be read,
+-- does not.
+treeSerialisesTo :: StoreDir -> StorePath -> ByteString -> IO Bool
+treeSerialisesTo rawDir sp nar = do
+  dir <- canonicalStoreDir rawDir
+  checkStateDirectory (unStoreDir dir </> metaDirName)
+  let path = storePathToFilePath dir sp
+  present <- (/= WalkAbsent) <$> classifyWalkNode path
+  if not present
+    then pure False
+    else do
+      sensitivity <- probeCaseSensitivity (unStoreDir dir)
+      (== Just nar) . fmap NAR.serialise <$> ExecBit.serialiseIfReadable (volumeCaseHack sensitivity) path
 
 -- | Whether an evaluation made nothing to add: no source, tree or
 -- derivation.

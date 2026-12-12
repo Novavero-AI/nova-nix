@@ -1663,12 +1663,20 @@ class (MonadCData m) => MonadEval m where
   -- | Copy a path (file or directory) to the store, returning the store
   -- path.  Content-addressed like upstream addToStore: recursive NAR
   -- sha256 under the given name.  Arguments: how the copy came to be (a
-  -- fetcher's, or @builtins.path@'s), source path, store name, and an
-  -- optional sha256 pin as (expected digest, refusal): a copy whose
-  -- digest is another fails before anything is written, with the refusal
-  -- of the digest it has.  @builtins.path@ and @builtins.fetchTarball@
-  -- share this pin.
-  copyPathToStore :: PendingOrigin -> Text -> Text -> Maybe (ByteString, ByteString -> Text) -> m Text
+  -- fetcher's, or @builtins.path@'s), source path, store name, the
+  -- references of the store path the source lies in, and an optional
+  -- sha256 pin as (expected digest, refusal), the refusal given the
+  -- digest the copy has.  @builtins.path@ and @builtins.fetchTarball@
+  -- share this pin.  A copy with no references is at the path its NAR's
+  -- SHA-256 makes under the name, and one whose digest is not the pinned
+  -- one fails before anything is written.  A copy with references is at
+  -- the @source@ path the NAR's SHA-256 and the references make
+  -- ('Nix.Hash.makeFixedOutputPathWithReferences'), and is added to the
+  -- store with them at once, whatever the session's mode, and only then
+  -- held to the pin, so one whose digest is not the pinned one fails once
+  -- it is added and stays in the store, as upstream's @addPath@ leaves it
+  -- (primops.cc).
+  copyPathToStore :: PendingOrigin -> Text -> Text -> Set StorePath -> Maybe (ByteString, ByteString -> Text) -> m Text
 
   -- | Recursive NAR sha256 digest of a path, without copying it anywhere.
   -- Used by @builtins.fetchGit@ to report @narHash@.
@@ -1711,12 +1719,16 @@ class (MonadCData m) => MonadEval m where
   -- A NAR writes them through @narLinkTarget@.
   readSymlinkTarget :: Text -> m ByteString
 
-  -- | Unpack a serialized NAR into the store under the given name at its
-  -- canonical recursive fixed-output path (sha256 of the bytes),
-  -- returning the store path text.  Used by @builtins.path@ and
-  -- @builtins.filterSource@ with a filter, whose filtered tree exists
-  -- only as a NAR value and never on the source filesystem.
-  addSourceNar :: Text -> ByteString -> m Text
+  -- | Add a tree given as a serialised NAR to the store under the given
+  -- name, returning the store path text, as 'copyPathToStore' adds a tree
+  -- it reads: with no references at the path the NAR's SHA-256 makes
+  -- under the name, and with the references of the store path the source
+  -- lies in at the @source@ path the NAR's SHA-256 and those references
+  -- make, held to the pin as 'copyPathToStore' holds it in each case.
+  -- Used by @builtins.path@ and @builtins.filterSource@ with a filter,
+  -- whose filtered tree exists only as a NAR value and never on the
+  -- source filesystem.
+  addSourceNar :: Text -> Set StorePath -> Maybe (ByteString, ByteString -> Text) -> ByteString -> m Text
 
   -- | Write raw bytes to the store at a canonical flat fixed-output path
   -- (@makeFixedOutputPath name "sha256" FlatIngestion@), so a hash-pinned
@@ -2043,7 +2055,7 @@ instance MonadEval PureEval where
   runProcess _ _ _ = throwEvalError "runProcess: not available in pure evaluation"
   createScratchDir _ = throwEvalError "createScratchDir: not available in pure evaluation"
   removeScratchDir _ = pure ()
-  copyPathToStore _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
+  copyPathToStore _ _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   narHashOfPath _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
   isExecutableFile _ = throwEvalError "builtins.path: not available in pure evaluation"
   setExecutableFile _ = throwEvalError "builtins.fetchGit: not available in pure evaluation"
@@ -2052,7 +2064,7 @@ instance MonadEval PureEval where
   pinnedFetchHeld _ = pure False
   writeFetchCache _ _ = pure ()
   readSymlinkTarget _ = throwEvalError "builtins.path: not available in pure evaluation"
-  addSourceNar _ _ = throwEvalError "builtins.path: not available in pure evaluation"
+  addSourceNar _ _ _ _ = throwEvalError "builtins.path: not available in pure evaluation"
   addFixedOutputFile _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in pure evaluation"

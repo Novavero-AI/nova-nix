@@ -207,17 +207,16 @@ import Nix.DependencyGraph (DepNode (..))
 import Nix.Derivation (Derivation, toATerm)
 import Nix.Eval.Policy (hostPathRules)
 import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
-import Nix.Hash (makeSourcePath, sha256Digest)
 import Nix.Http (catchSync)
 import Nix.Logger (Logger)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import Nix.Realise (ClosureOutcome (..), ordinaryFailureStatus)
-import Nix.Store (drvReferences, readRecordedDerivations)
+import Nix.Store (drvReferences, readRecordedDerivations, sourceTreePath)
 import Nix.Store.CaseSensitive (CaseSensitivity, pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
 import Nix.Store.Ops (BuildStop (..), Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
-import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
+import Nix.Store.Path (StoreDir (..), StorePath (spName), defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
 import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import Nix.Trust.Fetch (FixedOutputStore (..))
 import Nix.Trust.Scan (scanFetched)
@@ -778,12 +777,12 @@ addDerivation session path drv aterm = do
   when (vpiPath info /= path) $ throwError (untracedRefusal (madeAnotherPath (vpiPath info) path))
 
 -- | Add a tree, given as its NAR, as the path its SHA-256, the name and
--- the references make, or the daemon's refusal with the lines of context
--- its error carries.
+-- the references make ('Nix.Store.sourceTreePath'), or the daemon's
+-- refusal with the lines of context its error carries.
 addSourceTree :: StoreSession -> Text -> Set StorePath -> NAR.NarEntry -> IO (Either StoreRefusal StorePath)
 addSourceTree session name refs entry = runExceptT $ do
   let nar = NAR.serialise entry
-  expected <- liftEither (first (untracedRefusal . badStorePathText) (makeSourcePath name (sha256Digest nar) refs))
+  expected <- liftEither (first untracedRefusal (sourceTreePath name refs nar))
   source <- liftIO (chunkSource [nar])
   info <- viaDaemon session (addToStore (AddToStoreRequest (TE.encodeUtf8 name) narMethod refs NoRepair) source)
   expected <$ when (vpiPath info /= expected) (throwError (untracedRefusal (madeAnotherPath (vpiPath info) expected)))

@@ -133,7 +133,7 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (chr, digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isOctDigit)
-import Data.Either (partitionEithers)
+import Data.Either (fromRight, partitionEithers)
 import Data.Foldable (toList)
 import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int64)
@@ -278,12 +278,12 @@ import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inp
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
-import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
 import Nix.Parser (InternedNames (..), ParsedSource)
 import Nix.Refusal (Refusal (..), refusalText)
-import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isInStoreText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
+import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
 import Nix.Store.Path.Internal (maskedOutputPath)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
@@ -3999,14 +3999,25 @@ realisePath label val = do
 
 -- | Upstream's @addPath@ around the copy @builtins.path@ and
 -- @builtins.filterSource@ make of a path, once their arguments are read
--- (primops.cc): a path in the store has its context realised first, and any
--- failure from there on, the realisation's, the filter's and the copy's,
--- carries the line of context @while adding path \'...\'@.
-addingPath :: (MonadEval m) => Text -> StringContext -> m a -> m a
+-- (primops.cc).  A path in the store given with context has its context
+-- realised first, and the copy is handed the references recorded for the
+-- store path it lies in ('storeReferences'), found as upstream finds it
+-- ('toStorePath') and refused in its words when the component names no
+-- store path.  A store path with none recorded, or whose query fails,
+-- gives none, as upstream drops a failure of its query, and so does any
+-- other path.  Any failure from there on, the realisation's, the
+-- filter's and the copy's, carries the line of context
+-- @while adding path \'...\'@.
+addingPath :: (MonadEval m) => Text -> StringContext -> (Set.Set StorePath -> m a) -> m a
 addingPath path ctx copy =
   addErrorTrace ("while adding path '" <> path <> "'") $ do
-    when (isInStoreText path && not (contextIsEmpty ctx)) (realisedOrRefused ctx)
-    copy
+    refs <- case toStorePath path of
+      Just located | not (contextIsEmpty ctx) -> do
+        realisedOrRefused ctx
+        sp <- either throwEvalError pure located
+        fromRight Set.empty <$> storeReferences sp
+      _ -> pure Set.empty
+    copy refs
 
 -- | Realise a context, failing with the refusal's message when it cannot
 -- be.
@@ -4195,14 +4206,22 @@ builtinStorePath arg = do
 --
 -- A path outside the store is upstream's @isInStore@ refusal; one inside
 -- it whose component is no store path is its @StorePath@ constructor's
--- ('storePathFromBaseName').  The store path is then made valid unless
--- the store is read-only ('ensureStorePath'), as upstream ensures it.
+-- ('toStorePath').  The store path is then made valid unless the store
+-- is read-only ('ensureStorePath'), as upstream ensures it.
 validateStorePath :: (MonadEval m) => StringContext -> Text -> m NixValue
-validateStorePath context p = case T.stripPrefix storeDirPrefix p of
-  Just rest
-    | not (T.null rest) ->
-        either throwEvalError (\sp -> VStr (TE.encodeUtf8 p) (context <> plainContext sp) <$ ensureStorePath sp) (storePathFromBaseName (T.takeWhile (/= '/') rest))
-  _ -> throwEvalError ("path '" <> p <> "' is not in the Nix store")
+validateStorePath context p = case toStorePath p of
+  Just located -> either throwEvalError (\sp -> VStr (TE.encodeUtf8 p) (context <> plainContext sp) <$ ensureStorePath sp) located
+  Nothing -> throwEvalError ("path '" <> p <> "' is not in the Nix store")
+
+-- | The store path a path lies in, as upstream's @isInStore@ and
+-- @toStorePath@ find it (store-dir-config.cc): for a path below the store
+-- directory, the first component there, refused as upstream's @StorePath@
+-- constructor refuses it when it names no store path
+-- ('storePathFromBaseName'); 'Nothing' for any other path.
+toStorePath :: Text -> Maybe (Either Text StorePath)
+toStorePath p = case T.stripPrefix storeDirPrefix p of
+  Just rest | not (T.null rest) -> Just (storePathFromBaseName (T.takeWhile (/= '/') rest))
+  _ -> Nothing
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - Nix search path
@@ -4526,7 +4545,7 @@ fetchString who what value =
 -- naming the input, as upstream's does.
 fetchAndExtractTarball :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
 fetchAndExtractTarball url pin name = do
-  held <- heldPinnedPath name NarIngestion pin
+  held <- heldPinnedPath name NarIngestion Set.empty pin
   maybe (fetchTarballInput url pin name) (pure . storePathString) held
 
 -- | The fetch of 'fetchAndExtractTarball', for a tarball the store does
@@ -4969,7 +4988,7 @@ fetchGitInClone args checkedRef cloneDir = do
       else decodeDecimal ctx =<< git ["rev-list", "--count", "HEAD"]
   lastModifiedText <- git ["show", "-s", "--format=%ct", "HEAD"]
   removeGitMetadata ctx cloneDir
-  storePath <- copyPathToStore Fetched cloneDir name Nothing
+  storePath <- copyPathToStore Fetched cloneDir name Set.empty Nothing
   narHash <- narHashOfPath cloneDir
   removeScratchDir cloneDir
   lastModified <- decodeDecimal ctx lastModifiedText
@@ -5172,7 +5191,7 @@ decodeDecimal ctx t = case TR.decimal t of
 -- the URL downloaded under the name, its hash held to the pin.
 fetchUrlSimple :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
 fetchUrlSimple url pin name = do
-  held <- heldPinnedPath name FlatIngestion pin
+  held <- heldPinnedPath name FlatIngestion Set.empty pin
   case held of
     Just storePath -> pure (storePathString storePath)
     Nothing -> do
@@ -5185,20 +5204,23 @@ fetchUrlSimple url pin name = do
 
 -- | Upstream's early exit for a fetch or a @builtins.path@ a sha256 pins:
 -- the path the pin names, when the store holds it already, which is then
--- the result, nothing downloaded, read or written.  @builtins.path@'s
--- (@addPath@ in primops.cc) asks whether the path is valid in every
--- release.  A fetch's did at 2.24.9 (@fetch@ in fetchTree.cc); 2.34.9
--- ensures the path instead (@fetch@ in fetchTree.cc): a
--- valid one returns at once (@Store::ensurePath@ in
+-- the result, nothing downloaded, read or written.  The path is made from
+-- the pin and the references of what is copied, none for a fetch, as
+-- upstream makes it ('makeFixedOutputPathWithReferences'), and refused in
+-- its words before anything is asked when it cannot be.
+-- @builtins.path@'s (@addPath@ in primops.cc) asks whether the path is
+-- valid in every release.  A fetch's did at 2.24.9 (@fetch@ in
+-- fetchTree.cc); 2.34.9 ensures the path instead (@fetch@ in
+-- fetchTree.cc): a valid one returns at once (@Store::ensurePath@ in
 -- build\/entry-points.cc), and one the store lacks is substituted where a
 -- substituter has it, by a daemon, which is not read-only (the
 -- @EnsurePath@ case of @performOp@ in daemon.cc), or refused by a local
 -- store in read-only mode (@PathSubstitutionGoal::init@ in
 -- substitution-goal.cc) and then downloaded.  nova-nix downloads it.
-heldPinnedPath :: (MonadEval m) => Text -> FileIngestionMethod -> Maybe BS.ByteString -> m (Maybe Text)
-heldPinnedPath _ _ Nothing = pure Nothing
-heldPinnedPath name method (Just pin) = do
-  sp <- storePathOrThrow (makeFixedOutputPath name "sha256" method pin)
+heldPinnedPath :: (MonadEval m) => Text -> FileIngestionMethod -> Set.Set StorePath -> Maybe BS.ByteString -> m (Maybe Text)
+heldPinnedPath _ _ _ Nothing = pure Nothing
+heldPinnedPath name method refs (Just pin) = do
+  sp <- either throwEvalError pure (makeFixedOutputPathWithReferences name "sha256" method pin refs)
   held <- pinnedFetchHeld sp
   pure (if held then Just (storePathToText defaultStoreDir sp) else Nothing)
 
@@ -6863,24 +6885,22 @@ builtinPath (VAttrs attrs) = do
       -- gives (addPath in primops.cc); under one name and one method the two
       -- differ exactly when the digests do.
       mismatch = "store path mismatch in (possibly filtered) path added from '" <> pathStr <> "'"
-  addingPath pathStr pathContext $ do
-    -- A pinned copy's path follows from the pin.  Upstream's addPath
-    -- builds it once the context is realised and before it reads the tree
-    -- (primops.cc), so a name it refuses is refused under the pinned hash,
-    -- before the filter is applied, and when the store holds that path it
-    -- is the result, the source never read and the filter never called.
-    held <- heldPinnedPath name (paMethod args) expectedDigest
+  addingPath pathStr pathContext $ \refs -> do
+    -- A pinned copy's path follows from the pin and the references.
+    -- Upstream's addPath builds it once the context is realised and
+    -- before it reads the tree (primops.cc), so a name it refuses is
+    -- refused under the pinned hash, before the filter is applied, and
+    -- when the store holds that path it is the result, the source never
+    -- read and the filter never called.
+    held <- heldPinnedPath name (paMethod args) refs expectedDigest
     storePathText <- case (held, paMethod args, paFilter args) of
       (Just pinned, _, _) -> pure pinned
-      (Nothing, FlatIngestion, _) -> flatFileCopy pathStr name expectedDigest mismatch
-      (Nothing, NarIngestion, Nothing) -> copyPathToStore Computed pathStr name (fmap (,const mismatch) expectedDigest)
+      (Nothing, FlatIngestion, _) -> flatFileCopy pathStr name refs expectedDigest mismatch
+      (Nothing, NarIngestion, Nothing) -> copyPathToStore Computed pathStr name refs (fmap (,const mismatch) expectedDigest)
       (Nothing, NarIngestion, Just keep) -> do
         narBytes <- filteredSourceNar keep pathStr
         -- The sha256 pin applies to the FILTERED tree, as upstream.
-        case expectedDigest of
-          Just expected | expected /= sha256Digest narBytes -> throwEvalError mismatch
-          _ -> pure ()
-        addSourceNar name narBytes
+        addSourceNar name refs (fmap (,const mismatch) expectedDigest) narBytes
     pure (storePathString storePathText)
 builtinPath other = expectedFailure "a set" other
 
@@ -6926,13 +6946,16 @@ readPathArgument args name entry = case key of
 -- (@dumpPath@ in file-content-address.cc), which refuses what is no
 -- regular file, a directory among them, as 'readFileBytes' does
 -- (@PosixDirectorySourceAccessor::readFile@ in posix-source-accessor.cc
--- at 2.36.0).
-flatFileCopy :: (MonadEval m) => Text -> Text -> Maybe BS.ByteString -> Text -> m Text
-flatFileCopy rawPath name pin mismatch = do
+-- at 2.36.0).  A flat copy cannot have references, so one of a store
+-- path that has some is refused once the file is read, as upstream's
+-- addToStore refuses to make its path ('fixedOutputReferences').
+flatFileCopy :: (MonadEval m) => Text -> Text -> Set.Set StorePath -> Maybe BS.ByteString -> Text -> m Text
+flatFileCopy rawPath name refs pin mismatch = do
   bytes <- readFileBytes =<< resolveSymlinks rawPath
   case pin of
     Just expected | expected /= sha256Digest bytes -> throwEvalError mismatch
     _ -> pure ()
+  either throwEvalError pure (fixedOutputReferences name "sha256" FlatIngestion refs)
   addFixedOutputFile Computed name bytes
 
 -- | A store path as upstream's @mkStorePathString@ gives it (eval.cc): its
@@ -7021,8 +7044,8 @@ builtinFilterSource filterArg pathVal = do
   filterFn <- forceFunctionArg filterArg
   addingPath path ctx (filterSourceInto filterFn path)
 
-filterSourceInto :: (MonadEval m) => NixValue -> Text -> m NixValue
-filterSourceInto filterFn path = do
+filterSourceInto :: (MonadEval m) => NixValue -> Text -> Set.Set StorePath -> m NixValue
+filterSourceInto filterFn path refs = do
   narBytes <- filteredSourceNar filterFn path
-  storePathText <- addSourceNar (canonBaseName path) narBytes
+  storePathText <- addSourceNar (canonBaseName path) refs Nothing narBytes
   pure (storePathString storePathText)

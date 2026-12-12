@@ -266,13 +266,16 @@ A session's store is one of two kinds. `eval` uses a read-only one
 unless asked otherwise, as `nix-instantiate --eval` does: it asks the
 database what is valid, names the paths evaluation makes without writing
 them, and writes only what a fetcher downloads (`builtins.fetchGit` runs
-`git` from `PATH`) and what it builds for an import from derivation: an
-output whose derivation sets `allowSubstitutes = false`. It substitutes
-nothing. `build`, `derivation show` and the other commands that add what
-they evaluate to the store use a read-write one, as `nix-build` and
+`git` from `PATH`), a copy `builtins.path` or `builtins.filterSource`
+makes of a store path with references that a string with context names,
+and what it builds for an import from derivation: an output whose
+derivation sets `allowSubstitutes = false`. It substitutes nothing.
+`build`, `derivation show` and the other commands that add what they
+evaluate to the store use a read-write one, as `nix-build` and
 `nix derivation show` evaluate read-write, and once evaluation ends they
 add everything it made, references first, before anything is realised or
-printed.
+printed. Such a copy of a store path with references is added with them as
+it is made, in either kind, as upstream adds it.
 
 In a read-write session `builtins.storePath` and `builtins.appendContext`
 make the store path they name valid as they run, as upstream's do unless

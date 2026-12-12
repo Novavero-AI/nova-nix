@@ -10,14 +10,15 @@
 -- it and write their own tree in its place.  An evaluation's write
 -- clears only a tree that does not reproduce its address, but which
 -- tree that is depends on how the names on disk are read, and upstream
--- may be writing the path at that moment.  Each of these operations
--- refuses, before it touches anything, a store whose
--- directory, as spelled or as its links resolve, has upstream's database
--- where upstream's local store keeps it ('upstreamDatabasePath'):
--- @\/nix\/var\/nix\/db\/db.sqlite@ for @\/nix\/store@.  They refuse, too,
--- when that path cannot be examined.  An upstream whose state directory
--- is moved (@NIX_STATE_DIR@, or a build configured with another one) and
--- a store reached through a bind mount are not recognised.
+-- may be writing the path at that moment.  A root keeps only a path with
+-- a row, so the root of an out-link made there would keep no such path.
+-- Each of these operations refuses, before it touches anything, a store
+-- whose directory, as spelled or as its links resolve, has upstream's
+-- database where upstream's local store keeps it ('upstreamDatabasePath'):
+-- @\/nix\/var\/nix\/db\/db.sqlite@ for @\/nix\/store@.  They refuse,
+-- too, when that path cannot be examined.  An upstream whose state
+-- directory is moved (@NIX_STATE_DIR@, or a build configured with another
+-- one) and a store reached through a bind mount are not recognised.
 --
 -- The look runs as each such operation starts, not when the store is
 -- opened or an evaluation begins: a handle on such a store still lists
@@ -92,6 +93,9 @@ data UpstreamHazard
     -- their place: a build, a substitution, the restore of evaluation's
     -- sources or an evaluation's own store write.
     ReplacesUpstreamPaths
+  | -- | Record a root that keeps none of them, as a root keeps only a
+    -- path this store's database holds: the rooting of an out-link.
+    RootsUpstreamPaths
   deriving (Eq, Show)
 
 -- | Why an operation on this store directory is refused, or 'Nothing'
@@ -129,16 +133,14 @@ upstreamManagedMessage hazard dir db =
     <> T.pack dir
     <> "': the paths it registers have no row in this store's database, so "
     <> unkept hazard
-    <> "nova-nix would "
-    <> hazardVerb hazard
-    <> " those paths as unregistered"
+    <> hazardOutcome hazard "those paths"
   where
     -- A root keeps a path only when the database has a row for it, so
     -- none keeps a path upstream registered, not even one of the roots
     -- upstream's own clients keep, which a store in upstream's directory
     -- reads.
     unkept DeletesUpstreamPaths = "no root keeps one and "
-    unkept ReplacesUpstreamPaths = ""
+    unkept _ = ""
 
 -- | The refusal of a store when upstream Nix's database cannot be looked
 -- for.
@@ -150,12 +152,13 @@ upstreamUnknownMessage hazard dir db err =
     <> T.pack dir
     <> "' ("
     <> T.pack (displayException err)
-    <> "): if it does, nova-nix would "
-    <> hazardVerb hazard
-    <> " the paths it registers as unregistered"
+    <> "): if it does, "
+    <> hazardOutcome hazard "the paths it registers"
 
--- | What the refused operation would do to upstream's paths, as the
--- refusal words it.
-hazardVerb :: UpstreamHazard -> Text
-hazardVerb DeletesUpstreamPaths = "delete"
-hazardVerb ReplacesUpstreamPaths = "replace"
+-- | What the refused operation would do to upstream's paths, named as
+-- given, as the refusal words it.
+hazardOutcome :: UpstreamHazard -> Text -> Text
+hazardOutcome hazard paths = case hazard of
+  DeletesUpstreamPaths -> "nova-nix would delete " <> paths <> " as unregistered"
+  ReplacesUpstreamPaths -> "nova-nix would replace " <> paths <> " as unregistered"
+  RootsUpstreamPaths -> "a root nova-nix records would keep none of " <> paths
