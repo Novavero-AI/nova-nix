@@ -65,12 +65,15 @@ type Force m = Thunk -> m NixValue
 
 -- | Evaluate a binary operator on two forced values.
 --
--- The caller must handle 'OpAdd' and the short-circuit operators
--- ('OpAnd', 'OpOr', 'OpImpl') before calling this: each looks at its left
--- operand before the right is evaluated, and @+@ coerces through the
--- evaluator.  The @Force@ function is used only to force the elements of
--- compound values: for deep structural equality, and for the element-wise
--- ordering of lists.
+-- The caller must handle 'OpAdd', the short-circuit operators ('OpAnd',
+-- 'OpOr', 'OpImpl') and the comparisons ('OpLt', 'OpLte', 'OpGt',
+-- 'OpGte') before calling this, as each evaluates its operands in an order
+-- of its own: @+@ and the short-circuit operators look at the left operand
+-- before the right is evaluated, and @+@ coerces through the evaluator; a
+-- comparison evaluates them in the order upstream's parser passes them to
+-- @__lessThan@, and compares them with 'nixCompare'.  The @Force@ function
+-- is used only to force the elements of compound values: for deep
+-- structural equality.
 evalBinary :: (MonadEval m) => Force m -> BinaryOp -> NixValue -> NixValue -> m NixValue
 evalBinary forceFn op left right = case op of
   OpSub -> primSub left right
@@ -78,21 +81,17 @@ evalBinary forceFn op left right = case op of
   OpDiv -> primDiv left right
   OpEq -> VBool <$> nixEqual forceFn left right
   OpNeq -> VBool . not <$> nixEqual forceFn left right
-  OpLt -> VBool <$> nixCompare forceFn left right
-  -- <= and >= are negated swapped <, never (< or ==): upstream's parser
-  -- desugars them that way (parser.y: a <= b becomes !(b < a)), which
-  -- fixes NaN (nan <= x is true), matches the swapped operand order in
-  -- incomparable-type errors, and needs one comparison instead of two.
-  OpLte -> VBool . not <$> nixCompare forceFn right left
-  OpGt -> VBool <$> nixCompare forceFn right left
-  OpGte -> VBool . not <$> nixCompare forceFn left right
   OpConcat -> evalConcat left right
   OpUpdate -> evalUpdate (pure left) (pure right)
-  -- Left-first ops must be handled by the caller
+  -- Ops whose operands the caller evaluates in an order of their own
   OpAdd -> throwEvalError "internal error: OpAdd should be handled by eval"
   OpAnd -> throwEvalError "internal error: OpAnd should be handled by eval"
   OpOr -> throwEvalError "internal error: OpOr should be handled by eval"
   OpImpl -> throwEvalError "internal error: OpImpl should be handled by eval"
+  OpLt -> throwEvalError "internal error: OpLt should be handled by eval"
+  OpLte -> throwEvalError "internal error: OpLte should be handled by eval"
+  OpGt -> throwEvalError "internal error: OpGt should be handled by eval"
+  OpGte -> throwEvalError "internal error: OpGte should be handled by eval"
 
 -- | @+@ once its left operand is an integer, given the right: upstream's
 -- @ExprConcatStrings::eval@ (eval.cc at 2.24.9) adds a number and refuses
