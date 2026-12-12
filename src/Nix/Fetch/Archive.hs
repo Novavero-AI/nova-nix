@@ -2,10 +2,10 @@
 {-# LANGUAGE TupleSections #-}
 
 -- | A downloaded archive unpacked into a tree, as upstream's tarball
--- fetcher unpacks one: decompressed by what its first bytes announce,
--- read as libarchive reads tar ("Nix.Fetch.Tar") or zip
--- ("Nix.Fetch.Zip"), and its entries placed by the rules of upstream's
--- tar sink.
+-- fetcher unpacks one: decompressed by what its first bytes announce, as
+-- many times as they announce a compression, read as libarchive reads tar
+-- ("Nix.Fetch.Tar") or zip ("Nix.Fetch.Zip"), and its entries placed by
+-- the rules of upstream's tar sink.
 --
 -- The rules are pure: an entry's path is read as upstream reads a path,
 -- the last entry at a path wins, a non-empty directory cannot be
@@ -32,9 +32,9 @@
 --
 -- It reads the compressions gzip, bzip2, xz and zstd, and tar, and zip.
 -- Upstream's libarchive also reads lzip, lzma, lz4, lzop, compress,
--- uuencode, RPM, lrzip and grzip streams, a zip inside a compressed
--- stream, and the zip methods bzip2, xz and zstd, which this reads as an
--- archive it does not recognize, or as a method it does not support.
+-- uuencode, RPM, lrzip and grzip streams, which this reads as an archive
+-- it does not recognize, and the zip methods LZMA and PPMd, which it reads
+-- as methods it does not support.
 module Nix.Fetch.Archive
   ( -- * Failures
     FetchFailure (..),
@@ -85,7 +85,7 @@ import Nix.Compression.Stream (Compression (..), compressionMagicBytes, compress
 import Nix.Fetch.Tar (FileStep (..), TarEntry (..), TarFailure (..), TarNode (..), TarStep (..), bidsAsTar, tarReader)
 import Nix.Fetch.Tree (Blob (..), Tree (..), blobFile, dereferenceSingleton)
 import Nix.Fetch.Url (bytesToTextLossy)
-import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipFailure (..), ZipStep (..), rawInflate, seekableZip, startsZip, zipReader)
+import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipFailure (..), ZipStep (..), seekableZip, startsZip, zipDecoders, zipReader)
 import System.IO (Handle, IOMode (ReadMode, WriteMode), SeekMode (AbsoluteSeek), hFileSize, hSeek, withBinaryFile)
 
 -- ---------------------------------------------------------------------------
@@ -434,7 +434,7 @@ budgetRefusal kind label = "extraction exceeds the " <> kind <> " budget at: " <
 -- | Unpack the archive a source gives, as upstream's tarball fetcher does
 -- for a download it reads as it arrives: the tree 'finishSink' makes.
 unpackArchive :: FilePath -> IO ByteString -> IO ([Text], Either FetchFailure (Tree Blob))
-unpackArchive = unpackStream (Unpacking OpenedStream finishSink Unbounded blobBytes)
+unpackArchive = unpackStream ReadLikeLibarchive (Unpacking OpenedStream finishSink Unbounded blobBytes)
 
 -- | The bytes a blob holds.
 blobBytes :: Blob -> Int64
@@ -453,9 +453,11 @@ unpackArchiveFile = unpackFile ReadLikeLibarchive (Unpacking OpenedFile finishSi
 -- Git refuses is not refused, since no Git tree is built.  A zip is read
 -- as Info-ZIP's @unzip@ reads one ('ReadLikeUnzip'), from its central
 -- directory and from no other place, and is refused when it lists no
--- entry.  Writing past the allowance is a failure: the bytes of each file
--- count against its bytes, and a hard link counts the bytes of the file it
--- copies, as each path of the tree is written with its own.
+-- entry.  Anything else is read as a tar archive inside at most one
+-- compression, as nixpkgs' unpack hands it to GNU tar.  Writing past the
+-- allowance is a failure: the bytes of each file count against its bytes,
+-- and a hard link counts the bytes of the file it copies, as each path of
+-- the tree is written with its own.
 unpackDirectory :: Allowance -> FilePath -> FilePath -> IO ([Text], Either FetchFailure (Tree Blob))
 unpackDirectory allowance = unpackFile ReadLikeUnzip (Unpacking OpenedFile sinkedTree allowance blobBytes)
 
@@ -470,17 +472,18 @@ tarHeaderBytes = 512
 
 -- | Unpack the archive in a file.  A zip that no compression wraps, and
 -- that is not the start of a tar archive, which libarchive prefers where
--- both bid, is read through the seeking reader; any other archive is read
--- as the stream its bytes make.
+-- both bid, is read through the seeking reader, which a compressed stream
+-- gives libarchive no way to seek in; any other archive is read as the
+-- stream its bytes make.
 unpackFile :: Reading -> Unpacking Blob -> FilePath -> FilePath -> IO ([Text], Either FetchFailure (Tree Blob))
 unpackFile reading unpacking scratch archive = withBinaryFile archive ReadMode $ \handle -> do
   size <- hFileSize handle
   lead <- BS.hGet handle tarHeaderBytes
-  let streamed = hSeek handle AbsoluteSeek 0 >> unpackStream unpacking scratch (BS.hGetSome handle fileChunkBytes)
+  let streamed = hSeek handle AbsoluteSeek 0 >> unpackStream reading unpacking scratch (BS.hGetSome handle fileChunkBytes)
       random = Random (fromIntegral size) (\offset -> hSeek handle AbsoluteSeek (fromIntegral offset) >> pure (BS.hGetSome handle fileChunkBytes))
-  if compressionOf lead == Uncompressed && not (bidsAsTar lead)
+  if compressionOf lead == Uncompressed && not (tarBids lead)
     then
-      seekableZip reading entryLimit rawInflate random >>= \case
+      seekableZip reading entryLimit zipDecoders random >>= \case
         Just start -> readZipArchive zipUnpacking (storeZip scratch) start
         Nothing -> case reading of
           ReadLikeLibarchive -> streamed
@@ -504,24 +507,74 @@ unpackFile reading unpacking scratch archive = withBinaryFile archive ReadMode $
 -- as it is written.  A corrupt compressed stream, an archive libarchive
 -- would not read and an entry the sink refuses are failures; anything else
 -- the source throws, a failed download among them, is left to the caller.
--- A zip is read forward, and so is an uncompressed tar that begins with
--- what looks like a zip's signature, since libarchive's tar bid outranks
--- its zip bid for an archive it cannot seek in.
-unpackStream :: Unpacking Blob -> FilePath -> IO ByteString -> IO ([Text], Either FetchFailure (Tree Blob))
-unpackStream unpacking scratch source = do
-  (lead, replayed) <- peek leadBytes source
-  if startsZip lead && not (bidsAsTar (BS.take tarHeaderBytes lead))
-    then readZipArchive unpacking (storeZip scratch) (zipReader rawInflate replayed)
-    else withDecompressed (compressionOf lead) replayed $ \decompressed ->
-      let pull = decodingFailure decompressed
+--
+-- Read as libarchive reads, the compressions the bytes announce are
+-- removed one inside another, refusing an archive inside more than
+-- 'compressionLimit' of them, and what is left is read forward as a zip
+-- when it starts one, unless it starts a tar archive, whose bid outranks
+-- the zip bid of a stream, and as a tar archive otherwise.  Read for
+-- nixpkgs' unpack ('ReadLikeUnzip'), which hands an archive that is not a
+-- zip to GNU tar, one compression is removed and what is left is read as
+-- a tar archive.  Each compression has a decoder of its own, all of them
+-- live at once, so the bound an xz decoder's memory is held to
+-- ("Nix.Compression.Stream") holds for each xz layer, not for them all.
+unpackStream :: Reading -> Unpacking Blob -> FilePath -> IO ByteString -> IO ([Text], Either FetchFailure (Tree Blob))
+unpackStream reading unpacking scratch = unwrap layers
+  where
+    layers = case reading of
+      ReadLikeLibarchive -> compressionLimit
+      ReadLikeUnzip -> 1
+    unwrap remaining source =
+      decodingFailure (peek leadBytes source) >>= \case
+        Left reason -> pure ([], Left (unreadable reason))
+        Right (lead, replayed) -> case compressionOf lead of
+          Uncompressed -> formatOf lead replayed
+          compression
+            | remaining > 0 -> withDecompressed compression replayed (unwrap (remaining - 1))
+            | ReadLikeLibarchive <- reading -> pure ([], Left (FetchFailure [] (openFailure (unpackOpening unpacking) "Input requires too many filters for decoding")))
+            | otherwise -> tarOf replayed
+    formatOf lead bytes
+      | ReadLikeLibarchive <- reading, startsZip lead, not (tarBids lead) = readZipArchive unpacking (storeZip scratch) (decodedSteps (zipReader zipDecoders bytes))
+      | otherwise = tarOf bytes
+    tarOf bytes =
+      let pull = decodingFailure bytes
           store count allowed entry size contents = do
             let blob = Blob count size
             fmap (blob,) <$> withBinaryFile (blobFile scratch blob) WriteMode (fileSink allowed entry >=> \sink -> drainFile pull sink contents)
        in readArchive unpacking pull store
-  where
     -- Enough to tell what compression an archive has, and whether it is a
     -- tar archive.
     leadBytes = max compressionMagicBytes tarHeaderBytes
+
+-- | The most compressions libarchive removes from an archive, one inside
+-- another: it refuses the input once it has put 25 decompressing filters
+-- in place, without asking whether the bytes need another, so an archive
+-- inside 25 compressions is refused and one inside 24 is read.
+compressionLimit :: Int
+compressionLimit = 24
+
+-- | Whether libarchive's tar bidder takes the bytes an archive starts
+-- with, of which it needs a whole header.
+tarBids :: ByteString -> Bool
+tarBids lead = BS.length lead >= tarHeaderBytes && bidsAsTar (BS.take tarHeaderBytes lead)
+
+-- | The steps of a zip read from bytes a decompressor gives, a decoder's
+-- failure, which they throw, made the failure of the step it stops, so
+-- that what the reading said before it is kept.
+decodedSteps :: IO (ZipStep IO) -> IO (ZipStep IO)
+decodedSteps steps =
+  decodingFailure steps >>= \case
+    Left reason -> pure (ZipFail (ZipUnreadable reason))
+    Right (ZipFile entry body) -> pure (ZipFile entry (decodedBody body))
+    Right (ZipOther entry node next) -> pure (ZipOther entry node (decodedSteps next))
+    Right step -> pure step
+  where
+    decodedBody body =
+      decodingFailure body >>= \case
+        Left reason -> pure (ZipBodyFail (ZipUnreadable reason))
+        Right (ZipChunk bytes next) -> pure (ZipChunk bytes (decodedBody next))
+        Right (ZipEnd next) -> pure (ZipEnd (decodedSteps next))
+        Right failed -> pure failed
 
 -- | Write a zip file's contents to its blob, as 'drainZip' gives them.
 storeZip :: FilePath -> Int -> Int64 -> TarEntry -> IO (ZipBody IO) -> IO (Either FetchFailure (Blob, IO (ZipStep IO)))
@@ -640,13 +693,15 @@ drainZip sink start = start >>= go 0
       ZipBodyFail failure -> pure (Left (zipFailure failure))
 
 -- | A zip's failure as a fetch failure: a header's or a file's contents' in
--- the words the same failure of a tar's reader takes, and a refusal in
--- the words it gives, with nothing around them.
+-- the words the same failure of a tar's reader takes, a refusal in the
+-- words it gives, with nothing around them, and bytes that could not be
+-- decompressed as a compressed stream the decoder refused.
 zipFailure :: ZipFailure -> FetchFailure
 zipFailure failure = case failure of
   ZipHeaderFailure name reason -> tarFailure OpenedStream (TarHeaderFailure name reason)
   ZipDataFailure reason -> tarFailure OpenedStream (TarDataFailure reason)
   ZipRefusal reason -> FetchFailure [] reason
+  ZipUnreadable reason -> unreadable reason
 
 -- | A compressed stream the decoder refused, as a fetch failure.
 unreadable :: Text -> FetchFailure
@@ -662,12 +717,17 @@ tarFailure opening = FetchFailure [] . tarFailureMessage opening
 -- failed to extract, and a body as a file it cannot read.
 tarFailureMessage :: Opening -> TarFailure -> Text
 tarFailureMessage opening failure = case failure of
-  TarUnrecognized -> case opening of
-    OpenedStream -> "Failed to open archive (Unrecognized archive format)"
-    OpenedFile -> "failed to open archive: Unrecognized archive format"
+  TarUnrecognized -> openFailure opening "Unrecognized archive format"
   TarHeaderFailure Nothing reason -> "cannot get archive member name: " <> reason
   TarHeaderFailure (Just _) reason -> "failed to extract archive (" <> reason <> ")"
   TarDataFailure reason -> "cannot read file from tarball: " <> reason
+
+-- | Upstream's words for an archive libarchive failed to open, for the
+-- reason given.
+openFailure :: Opening -> Text -> Text
+openFailure opening reason = case opening of
+  OpenedStream -> "Failed to open archive (" <> reason <> ")"
+  OpenedFile -> "failed to open archive: " <> reason
 
 -- | Read at least @n@ bytes from a source, or all it has when it has
 -- fewer, and give them with a source that gives them again first.

@@ -3,8 +3,9 @@
 
 -- | Tests of the zip readers, as libarchive's two zip readers read an
 -- archive: the entries a header gives, the contents of each as stored or
--- inflated, the checks made of them, and what a damaged or unsupported
--- archive is refused with.  The streaming reader reads the local headers
+-- decoded, the checks made of them, what is passed over, and what a
+-- damaged or unsupported archive is refused with, and a zip unpacked from
+-- inside compressions.  The streaming reader reads the local headers
 -- in the order they come; the seeking reader reads the central directory
 -- first, which is where a file's mode and sizes are.  Archives are
 -- written here, member by member, so every field a case turns on is set
@@ -29,7 +30,10 @@ module Test.Zip
   )
 where
 
+import qualified Codec.Compression.GZip as GZip
+import qualified Codec.Compression.Lzma as Lzma
 import qualified Codec.Compression.Zlib.Raw as Raw
+import qualified Codec.Compression.Zstd as Zstd
 import Control.Exception (evaluate)
 import Control.Monad (void, when)
 import Data.Bits (shiftL, (.|.))
@@ -46,20 +50,25 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word16, Word32, Word64, Word8)
+import Foreign.C.Types (CChar, CInt (..), CUInt (..))
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
-import Foreign.Ptr (minusPtr, nullPtr, plusPtr)
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Ptr (Ptr, castPtr, minusPtr, nullPtr, plusPtr)
+import Foreign.Storable (peek, poke)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats, getRTSStatsEnabled)
+import Nix.Compression.Decoder (zstdOutputBytes)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainZip, readZipArchive, sinkedTree, unpackArchive, unpackArchiveFile, unpackDirectory)
 import Nix.Fetch.Cover (coverAdd, emptyCover, spanOf)
 import Nix.Fetch.Download (DownloadSource (..), isZipDownload)
 import Nix.Fetch.FileUrl (FileRead (..), fileUrlRead)
 import Nix.Fetch.Tar (TarEntry)
 import Nix.Fetch.Tree (Blob (..), Tree (..), blobFile)
-import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipStep (..), crc32, crc32In, rawInflate, retainEntry, seekableZip, startsZip, zipReader)
+import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipStep (..), crc32, crc32In, retainEntry, seekableZip, startsZip, zipDecoders, zipReader)
 import Nix.Store.Path (windowsStoreDir)
 import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
+import System.IO.Unsafe (unsafeDupablePerformIO)
 import System.Mem (performMajorGC)
 import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, runTest, runTestM)
 import qualified Test.QuickCheck as QC
@@ -83,8 +92,9 @@ data Trailer
 data Member = Member
   { memberName :: !ByteString,
     memberBody :: !ByteString,
-    -- | The compression method written, 0 for stored or 8 for deflated;
-    -- the body is compressed to match when it is 8.
+    -- | The compression method written: 0 for stored, 8 for deflated, 12
+    -- for bzip2, 93 for zstd or 95 for xz, which the body is compressed to
+    -- match.
     memberMethod :: !Word16,
     memberTrailer :: !Trailer,
     memberFlags :: !Word16,
@@ -194,6 +204,10 @@ stored = member 0
 deflated :: ByteString -> ByteString -> Member
 deflated = member 8
 
+-- | A member compressed by the method given.
+compressedWith :: Word16 -> ByteString -> ByteString -> Member
+compressedWith = member
+
 -- | A directory member, whose name ends in a slash.
 directoryMember :: ByteString -> Member
 directoryMember name = stored (name <> "/") BS.empty
@@ -219,11 +233,40 @@ littleEndian64 = BL.toStrict . B.toLazyByteString . B.word64LE . fromIntegral
 
 -- | The bytes a member's data takes, compressed as its method says.
 payloadOf :: Member -> ByteString
-payloadOf m = case memberPayload m of
-  Just bytes -> bytes
-  Nothing
-    | memberMethod m == 8 -> BL.toStrict (Raw.compress (BL.fromStrict (memberBody m)))
-    | otherwise -> memberBody m
+payloadOf m = fromMaybe (compressedAs (memberMethod m) (memberBody m)) (memberPayload m)
+
+-- | Bytes compressed by a zip method: deflated, bzip2, zstd or xz, and as
+-- they are by any other.
+compressedAs :: Word16 -> ByteString -> ByteString
+compressedAs method bytes = case method of
+  8 -> BL.toStrict (Raw.compress (BL.fromStrict bytes))
+  12 -> bzip2Compressed bytes
+  93 -> Zstd.compress zstdDefaultLevel bytes
+  95 -> BL.toStrict (Lzma.compress (BL.fromStrict bytes))
+  _ -> bytes
+
+-- | The level the @zstd@ tool compresses at unless told otherwise.
+zstdDefaultLevel :: Int
+zstdDefaultLevel = 3
+
+-- | libbz2's compression of a buffer into a buffer, which the library
+-- nova-nix decodes bzip2 with holds.
+foreign import ccall unsafe "bzlib.h BZ2_bzBuffToBuffCompress"
+  c_bzBuffToBuffCompress :: Ptr CChar -> Ptr CUInt -> Ptr CChar -> CUInt -> CInt -> CInt -> CInt -> IO CInt
+
+-- | Bytes as bzip2 compresses them, in blocks of its largest size.
+bzip2Compressed :: ByteString -> ByteString
+bzip2Compressed bytes = unsafeDupablePerformIO $
+  -- libbz2 compresses only the bytes it is given into a buffer of its own
+  -- bound, a hundredth larger and 600 bytes, so the call has no effect for
+  -- the pure caller to see.
+  BS.useAsCStringLen bytes $ \(input, size) -> alloca $ \written -> do
+    let room = size + size `div` 100 + 600
+    poke written (fromIntegral room)
+    BSI.createAndTrim room $ \output -> do
+      status <- c_bzBuffToBuffCompress (castPtr output) written input (fromIntegral size) 9 0 0
+      when (status /= 0) (ioError (userError ("bzip2 compression failed with status " <> show status)))
+      fromIntegral <$> peek written
 
 -- | An extra field record: its id, then its body.
 record :: Word16 -> ByteString -> ByteString
@@ -432,7 +475,7 @@ holdContents _ _ _ start = do
 readChunks :: Finish ByteString -> [ByteString] -> IO ([Text], Either FetchFailure (Tree ByteString))
 readChunks finish chunks = do
   pull <- chunkSource chunks
-  readZipArchive (Unpacking OpenedStream finish Unbounded (const 0)) holdContents (zipReader rawInflate pull)
+  readZipArchive (Unpacking OpenedStream finish Unbounded (const 0)) holdContents (zipReader zipDecoders pull)
 
 -- | Read an archive through the seeking reader, as an archive in a file is
 -- read, with the bytes served in pieces of the size given.  Nothing is the
@@ -444,7 +487,7 @@ readSeeking = readSeekingAs ReadLikeLibarchive Nothing Unbounded
 -- reader holds of the directory, and the consumer held to an allowance.
 readSeekingAs :: Reading -> Maybe Int -> Allowance -> Int -> Finish ByteString -> ByteString -> IO (Maybe ([Text], Either FetchFailure (Tree ByteString)))
 readSeekingAs reading limit allowance piece finish bytes = do
-  started <- seekableZip reading limit rawInflate (Random (fromIntegral (BS.length bytes)) open)
+  started <- seekableZip reading limit zipDecoders (Random (fromIntegral (BS.length bytes)) open)
   traverse (readZipArchive (Unpacking OpenedFile finish allowance (const 0)) holdContents) started
   where
     open offset = chunkSource (chunkedBy [piece] (BS.drop (fromIntegral offset) bytes))
@@ -453,7 +496,7 @@ readSeekingAs reading limit allowance piece finish bytes = do
 -- offset at or past the archive's end, as a seek there may fail on a disk.
 guardedTree :: ByteString -> IO (Either Text (Tree ByteString))
 guardedTree bytes = do
-  started <- seekableZip ReadLikeLibarchive Nothing rawInflate (Random size open)
+  started <- seekableZip ReadLikeLibarchive Nothing zipDecoders (Random size open)
   maybe (pure (Left "not taken")) (fmap (either (Left . fetchMessage) Right . snd) . readZipArchive (Unpacking OpenedFile sinkedTree Unbounded (const 0)) holdContents) started
   where
     size = fromIntegral (BS.length bytes)
@@ -486,7 +529,7 @@ heapRiseStreaming :: ByteString -> IO (Either Text (Word64, Int))
 heapRiseStreaming archive = do
   baseline <- liveHeapBytes
   pull <- chunkSource (chunkedBy [heapStreamPiece] archive)
-  zipReader rawInflate pull >>= \case
+  zipReader zipDecoders pull >>= \case
     ZipFile _ start -> start >>= go baseline 0 0
     _ -> pure (Left "the archive's first entry is not a file")
   where
@@ -550,7 +593,7 @@ heapRiseInDirectory limit (archive, directoryAt) = do
                 writeIORef risen (Just (if live > baseline then live - baseline else 0))
               source
             else source
-  started <- seekableZip ReadLikeLibarchive limit rawInflate (Random (fromIntegral (BS.length archive)) open)
+  started <- seekableZip ReadLikeLibarchive limit zipDecoders (Random (fromIntegral (BS.length archive)) open)
   void (maybe (pure ([], Right (TreeDirectory Map.empty))) (readZipArchive (Unpacking OpenedFile sinkedTree Unbounded (const 0)) holdContents) started)
   readIORef risen
 
@@ -616,6 +659,42 @@ seekingTree bytes =
 -- every header and record is read across pieces.
 seekingPiece :: Int
 seekingPiece = 7
+
+-- | A zstd frame of one segment whose blocks each repeat a byte, by their
+-- sizes and bytes, as an RLE block holds them: four bytes a block.
+zstdRleFrame :: [(Int, Word8)] -> ByteString
+zstdRleFrame blocks = zstdFrameHeader (sum (map fst blocks)) <> BS.concat (zipWith block [1 :: Int ..] blocks)
+  where
+    block index (size, byte) = zstdBlockHeader (index == length blocks) zstdRleBlock size <> BS.singleton byte
+
+-- | A zstd frame of one segment holding the bytes in one stored block,
+-- which a decoder gives out as the block's bytes arrive.
+zstdRawFrame :: ByteString -> ByteString
+zstdRawFrame bytes = zstdFrameHeader (BS.length bytes) <> zstdBlockHeader True zstdRawBlock (BS.length bytes) <> bytes
+
+-- | A zstd skippable frame of the count of zero bytes given.
+zstdSkippableFrame :: Int -> ByteString
+zstdSkippableFrame count = littleEndian32 0x184D2A50 <> littleEndian32 (fromIntegral count) <> BS.replicate count 0
+
+-- | A zstd frame's header: its magic, a descriptor of one segment with a
+-- four-byte content size, and the size.
+zstdFrameHeader :: Int -> ByteString
+zstdFrameHeader size = littleEndian32 0xFD2FB528 <> BS.singleton 0xA0 <> littleEndian32 (fromIntegral size)
+
+-- | A zstd block's three-byte header: whether it is the frame's last, its
+-- type, and its size.
+zstdBlockHeader :: Bool -> Word32 -> Int -> ByteString
+zstdBlockHeader isLast kind size = BS.take 3 (littleEndian32 (fromIntegral size `shiftL` 3 .|. kind `shiftL` 1 .|. (if isLast then 1 else 0)))
+
+-- | The zstd block types of stored bytes and of a byte repeated.
+zstdRawBlock, zstdRleBlock :: Word32
+zstdRawBlock = 0
+zstdRleBlock = 1
+
+-- | Bytes of the given count that compress well: a short pattern,
+-- repeated.
+repeated :: Int -> ByteString
+repeated count = BS.take count (BS.concat (replicate (count `div` 8 + 1) "abcdefgh"))
 
 -- | A directory of entries.
 dir :: [(ByteString, Tree blob)] -> Tree blob
@@ -737,7 +816,11 @@ testZipReader = do
             (deflated "pkg/b" "second second") {memberTrailer = DescriptorSigned},
             (deflated "pkg/c" "third third") {memberTrailer = DescriptorBare},
             stored "pkg/d" "fourth",
-            (stored "pkg/e" ("fifth" <> falseDescriptor <> "PK")) {memberTrailer = DescriptorSigned}
+            (stored "pkg/e" ("fifth" <> falseDescriptor <> "PK")) {memberTrailer = DescriptorSigned},
+            compressedWith 12 "pkg/f" "sixth sixth sixth",
+            (compressedWith 95 "pkg/g" "seventh seventh") {memberTrailer = DescriptorSigned},
+            (compressedWith 93 "pkg/h" "eighth eighth") {memberTrailer = DescriptorBare},
+            (compressedWith 93 "pkg/i" "ninth, then tenth") {memberPayload = Just (compressedAs 93 "ninth, " <> compressedAs 93 "then tenth")}
           ]
       mixedTree =
         dir
@@ -747,13 +830,18 @@ testZipReader = do
                   ("b", plain "second second"),
                   ("c", plain "third third"),
                   ("d", plain "fourth"),
-                  ("e", plain ("fifth" <> falseDescriptor <> "PK"))
+                  ("e", plain ("fifth" <> falseDescriptor <> "PK")),
+                  ("f", plain "sixth sixth sixth"),
+                  ("g", plain "seventh seventh"),
+                  ("h", plain "eighth eighth"),
+                  ("i", plain "ninth, then tenth")
                 ]
             )
           ]
       overlapRefusal = "invalid zip file with overlapped components (possible zip bomb)"
       gitSeeked = dir [("pkg", dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", TreeSymlink "a.txt"), ("run", TreeFile True "#!/bin/sh\n")])]
-      gitStreamed = dir [("pkg", dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", plain "a.txt"), ("run", plain "#!/bin/sh\n")])]
+      gitStreamedRoot = dir [("a.txt", plain "alpha alpha alpha alpha"), ("link", plain "a.txt"), ("run", plain "#!/bin/sh\n")]
+      gitStreamed = dir [("pkg", gitStreamedRoot)]
   mixedOnce <- treeOf mixed
   everyNameCopied <-
     QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
@@ -798,6 +886,22 @@ testZipReader = do
         QC.ioProperty $ do
           seeked <- readSeeking piece sinkedTree mixed
           pure (fmap (either (Left . fetchMessage) Right . snd) seeked == Just mixedOnce)
+  -- A zstd entry whose last frame fills the output buffer, and one of
+  -- frames that each end short of a whole buffer, with a skippable frame.
+  let filledZstd = zipOf [(compressedWith 93 "f" (repeated zstdOutputBytes)) {memberPayload = Just (zstdSkippableFrame 100 <> compressedAs 93 (repeated zstdOutputBytes))}]
+      shortZstd = zipOf [(compressedWith 93 "f" (repeated (zstdOutputBytes + 10))) {memberPayload = Just (compressedAs 93 (repeated zstdOutputBytes) <> zstdSkippableFrame 100 <> compressedAs 93 (BS.take 10 (repeated zstdOutputBytes)))}]
+  filledOnce <- treeOf filledZstd
+  shortOnce <- treeOf shortZstd
+  everyZstdReading <-
+    QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+      QC.forAll (QC.listOf1 (QC.choose (1, 40))) $ \sizes ->
+        QC.forAll (QC.choose (1, 200)) $ \piece ->
+          QC.ioProperty $ do
+            let agreed archive once = do
+                  (_, streamed) <- readChunks sinkedTree (chunkedBy sizes archive)
+                  seeked <- readSeeking piece sinkedTree archive
+                  pure (either (Left . fetchMessage) Right streamed == once && fmap (either (Left . fetchMessage) Right . snd) seeked == Just once)
+            (&&) <$> agreed filledZstd filledOnce <*> agreed shortZstd shortOnce
   sequence
     [ runTestM "a zip's files and directories unpack, stored and deflated alike" $
         assertEqual "tree" (Right (dir [("pkg", sampleTree)])) <$> treeOf sample,
@@ -883,7 +987,194 @@ testZipReader = do
       runTestM "an encrypted entry is refused as libarchive refuses one it has no passphrase for" $
         assertEqual "refusal" (Left "cannot read file from tarball: Passphrase required for this entry") <$> treeOfMembers [(stored "f" "x") {memberFlags = 1}],
       runTestM "an entry another method compresses is refused, naming the method" $
-        assertEqual "refusal" (Left "cannot read file from tarball: Unsupported ZIP compression method (12: bzip)") <$> treeOfMembers [(stored "f" "x") {memberMethod = 12}],
+        assertEqual "refusal" (Left "cannot read file from tarball: Unsupported ZIP compression method (14: lzma)") <$> treeOfMembers [(stored "f" "x") {memberMethod = 14}],
+      runTestM "entries bzip2, xz and zstd compress are read, their sizes in their headers or after their data, streamed and seeked" $ do
+        let members method =
+              [ compressedWith method "a" "alpha alpha alpha",
+                (compressedWith method "b" "beta beta") {memberTrailer = DescriptorSigned},
+                (compressedWith method "c" "gamma") {memberTrailer = DescriptorBare},
+                compressedWith method "d" ""
+              ]
+            expected = Right (dir [("a", plain "alpha alpha alpha"), ("b", plain "beta beta"), ("c", plain "gamma"), ("d", plain "")])
+            both method = do
+              streamed <- treeOfMembers (members method)
+              seeked <- seekingTree (zipOf (members method))
+              pure (assertEqual (T.pack (show method) <> " streamed") expected streamed `andThen` assertEqual (T.pack (show method) <> " seeked") expected seeked)
+        foldr andThen Pass <$> traverse both [12, 93, 95],
+      runTestM "a bzip2 entry's stream that ends before its bytes, that they end inside, or that is damaged is refused in libarchive's words" $ do
+        let full = bzip2Compressed body
+            entry payload = [(compressedWith 12 "f" body) {memberPayload = Just payload}]
+        early <- treeOfMembers (entry (full <> "abc"))
+        cut <- treeOfMembers (entry (BS.take (BS.length full `div` 2) full))
+        damaged <- treeOfMembers (entry ("BZh9" <> BS.replicate 40 0x2a))
+        pure
+          ( assertEqual "early" (Left ("cannot read file from tarball: ZIP compressed data is wrong size (read " <> T.pack (show (BS.length full)) <> ", expected " <> T.pack (show (BS.length full + 3)) <> ")")) early
+              `andThen` assertEqual "cut" (Left "cannot read file from tarball: Truncated bzip2 file body") cut
+              `andThen` assertEqual "damaged" (Left "cannot read file from tarball: bzip2 decompression failed") damaged
+          ),
+      runTestM "an xz entry's stream that ends before its bytes, that they end inside, or that is no xz stream is refused in libarchive's words" $ do
+        let full = compressedAs 95 body
+            entry payload = [(compressedWith 95 "f" body) {memberPayload = Just payload}]
+        early <- treeOfMembers (entry (full <> "abc"))
+        cut <- treeOfMembers (entry (BS.take (BS.length full `div` 2) full))
+        notXz <- treeOfMembers (entry (BS.replicate 40 0x2a))
+        pure
+          ( assertEqual "early" (Left "cannot read file from tarball: xz premature end of stream") early
+              `andThen` assertEqual "cut" (Left "cannot read file from tarball: xz unknown error (10)") cut
+              `andThen` assertEqual "not xz" (Left "cannot read file from tarball: xz unknown error (7)") notXz
+          ),
+      runTestM "a zstd entry goes on to another frame after one that ends before its bytes, and is refused in libarchive's words when they end inside one or hold no frame" $ do
+        let full = compressedAs 93 body
+            entry payload = [(compressedWith 93 "f" (body <> body)) {memberPayload = Just payload}]
+        twice <- treeOfMembers (entry (full <> full))
+        junk <- treeOfMembers (entry (full <> "abc"))
+        cut <- treeOfMembers (entry (full <> BS.take (BS.length full `div` 2) full))
+        pure
+          ( assertEqual "two frames" (Right (dir [("f", plain (body <> body))])) twice
+              `andThen` assertEqual "junk" (Left "cannot read file from tarball: Error during zstd decompression: Unknown frame descriptor") junk
+              `andThen` assertEqual "cut" (Left "cannot read file from tarball: Truncated zstd file body") cut
+          ),
+      runTestM "a zstd entry of two frames whose header counts its bytes is read whole, whatever piece of the archive its first frame ends with" $ do
+        let first = compressedAs 93 "first frame"
+            two = zipOf [(compressedWith 93 "f" "first frame, second frame") {memberPayload = Just (first <> compressedAs 93 ", second frame")}, stored "g" "after"]
+            boundary = localHeaderSize + BS.length "f" + BS.length first
+            expected = Right (dir [("f", plain "first frame, second frame"), ("g", plain "after")])
+        streamed <- either (Left . fetchMessage) Right . snd <$> readChunks sinkedTree [BS.take boundary two, BS.drop boundary two]
+        seeked <- readSeeking boundary sinkedTree two
+        pure
+          ( assertEqual "streamed" expected streamed
+              `andThen` assertEqual "seeked" (Just expected) (fmap (either (Left . fetchMessage) Right . snd) seeked)
+          ),
+      runTestM "a zstd entry whose last call fills libarchive's output buffer is refused as cut short, unless its sizes follow its data" $ do
+        let filling = repeated zstdOutputBytes
+            past = repeated (zstdOutputBytes + 1)
+        filled <- treeOfMembers [compressedWith 93 "f" filling]
+        seekedFilled <- seekingTree (zipOf [compressedWith 93 "f" filling])
+        overflowing <- treeOfMembers [compressedWith 93 "f" past]
+        following <- treeOfMembers [(compressedWith 93 "f" filling) {memberTrailer = DescriptorSigned}]
+        let refusal = Left "cannot read file from tarball: Truncated zstd file body"
+        pure
+          ( assertEqual "filled" refusal filled
+              `andThen` assertEqual "filled, seeked" refusal seekedFilled
+              `andThen` assertEqual "past" (Right (dir [("f", plain past)])) overflowing
+              `andThen` assertEqual "following" (Right (dir [("f", plain filling)])) following
+          ),
+      runTestM "a zstd entry is ended as if each decode call had all of its bytes left, so the streamed and seeked readers agree at every size of read" $
+        pure
+          ( assertEqual "filled" (Left "cannot read file from tarball: Truncated zstd file body") filledOnce
+              `andThen` assertEqual "short" (Right (dir [("f", plain (repeated (zstdOutputBytes + 10)))])) shortOnce
+              `andThen` (if QC.isSuccess everyZstdReading then Pass else Fail (T.pack (QC.output everyZstdReading)))
+          ),
+      runTestM "a zstd frame whose output is a whole number of buffers is refused at the entry's end, whatever its blocks and wherever a read ends" $ do
+        let entry frames contents = zipOf [(compressedWith 93 "f" contents) {memberPayload = Just (BS.concat frames)}]
+            halves = BS.replicate 65536 0x61 <> BS.replicate 65536 0x62
+            rle = zstdRleFrame [(65536, 0x61), (65536, 0x62)]
+            stored' = zstdRawFrame (repeated zstdOutputBytes)
+            skipped = zstdSkippableFrame 65000
+            -- Where a read ends, counted from the archive's start: the end
+            -- of the first block of the frame that follows a skippable
+            -- frame, and the end of a skippable frame.
+            header = localHeaderSize + BS.length "f"
+            splitRead at archive = either (Left . fetchMessage) Right . snd <$> readChunks sinkedTree [BS.take at archive, BS.drop at archive]
+            refusal = Left "cannot read file from tarball: Truncated zstd file body"
+        whole <- treeOf (entry [rle] halves)
+        split <- splitRead (header + BS.length skipped + 13) (entry [skipped, rle] halves)
+        storedWhole <- treeOf (entry [stored'] (repeated zstdOutputBytes))
+        storedSplit <- splitRead (header + 65536) (entry [stored'] (repeated zstdOutputBytes))
+        afterSkip <- splitRead (header + BS.length skipped) (entry [skipped, zstdRleFrame [(10, 0x71)]] (BS.replicate 10 0x71))
+        let twoBuffers = BS.replicate 131072 0x61 <> BS.replicate 131072 0x62
+            uneven = BS.replicate 102400 0x61 <> BS.replicate 102400 0x62 <> BS.replicate 57344 0x63
+        twoWhole <- treeOf (entry [zstdRleFrame [(131072, 0x61), (131072, 0x62)]] twoBuffers)
+        twoUneven <- treeOf (entry [zstdRleFrame [(102400, 0x61), (102400, 0x62), (57344, 0x63)]] uneven)
+        afterShort <- treeOf (entry [zstdRleFrame [(10, 0x71)], zstdRleFrame [(131072, 0x61), (131072, 0x62)]] (BS.replicate 10 0x71 <> twoBuffers))
+        skipLast <- treeOf (entry [rle, zstdSkippableFrame 8] halves)
+        pure
+          ( assertEqual "two RLE blocks" refusal whole
+              `andThen` assertEqual "two RLE blocks, a read ending between them" refusal split
+              `andThen` assertEqual "a stored block" refusal storedWhole
+              `andThen` assertEqual "a stored block, a read ending inside it" refusal storedSplit
+              `andThen` assertEqual "a read ending with a skippable frame" (Right (dir [("f", plain (BS.replicate 10 0x71))])) afterSkip
+              `andThen` assertEqual "two buffers of output" refusal twoWhole
+              `andThen` assertEqual "two buffers of output from three blocks" refusal twoUneven
+              `andThen` assertEqual "two buffers of output in a frame after a short one" refusal afterShort
+              `andThen` assertEqual "a skippable frame after one of a whole buffer" (Right (dir [("f", plain halves)])) skipLast
+          ),
+      runTestM "read as unzip reads, a bzip2 entry is read, and xz and zstd ones are refused as methods it does not support" $ do
+        let entries method = zipOf [compressedWith method "f" body]
+        bzip2 <- seekingTreeAs ReadLikeUnzip (entries 12)
+        xz <- seekingTreeAs ReadLikeUnzip (entries 95)
+        zstd <- seekingTreeAs ReadLikeUnzip (entries 93)
+        pure
+          ( assertEqual "bzip2" (Right (dir [("f", plain body)])) bzip2
+              `andThen` assertEqual "xz" (Left "cannot read file from tarball: Unsupported ZIP compression method (95: xz)") xz
+              `andThen` assertEqual "zstd" (Left "cannot read file from tarball: Unsupported ZIP compression method (93: zstd)") zstd
+          ),
+      runTestM "an extended timestamp field with no flags and an AES field under six bytes are refused, as unzip does not refuse them" $ do
+        let with extra = zipOf [(stored "a" "1") {memberExtra = extra}, stored "b" "2"]
+            timestamps = with (record 0x5455 BS.empty)
+            aes = with (record 0x9901 (littleEndian16 2 <> "AE" <> BS.singleton 3))
+            flagged = with (record 0x5455 (BS.singleton 1))
+            whole = with (record 0x9901 (littleEndian16 2 <> "AE" <> BS.pack [3, 0]))
+            expected = Right (dir [("a", plain "1"), ("b", plain "2")])
+        streamedTimestamps <- treeOf timestamps
+        seekedAes <- seekingTree aes
+        unzipped <- traverse (seekingTreeAs ReadLikeUnzip) [timestamps, aes]
+        kept <- traverse treeOf [flagged, whole]
+        pure
+          ( assertEqual "timestamps" (Left "failed to extract archive (Incomplete extended time field)") streamedTimestamps
+              `andThen` assertEqual "aes" (Left "failed to extract archive (Incomplete AES field)") seekedAes
+              `andThen` assertEqual "unzip" [expected, expected] unzipped
+              `andThen` assertEqual "whole fields" [expected, expected] kept
+          ),
+      runTestM "the stream passes over a directory whose sizes follow its data without checking it, inflating it when it is deflated" $ do
+        let junk = (directoryMember "pkg/d") {memberBody = "junk", memberTrailer = DescriptorSigned, memberCrc = Just 0x1234}
+            deflatedJunk = (compressedWith 8 "pkg/d/" "junk") {memberTrailer = DescriptorSigned, memberCrc = Just 0x1234}
+            xzJunk = (compressedWith 95 "pkg/d/" "junk") {memberTrailer = DescriptorSigned, memberCrc = Just 0x1234}
+            expected = Right (dir [("pkg", dir [("b", plain "b"), ("d", dir [])])])
+        outcomes <- traverse (\d -> treeOfMembers [d, stored "pkg/b" "b"]) [junk, deflatedJunk, xzJunk]
+        pure (assertEqual "trees" [expected, expected, expected] outcomes),
+      runTestM "the stream refuses a directory passed over to no descriptor signature, cut short in its counted bytes, or deflated damaged, as libarchive's skip does" $ do
+        let refusal reason = Left ("cannot get archive member name: " <> reason)
+            counted = patched localCompressedField (littleEndian32 1000) (localEntry ((directoryMember "pkg/d") {memberBody = "short"}))
+        bare <- treeOfMembers [(directoryMember "pkg/d") {memberBody = "junk", memberTrailer = DescriptorBare}, stored "pkg/b" "b"]
+        cut <- treeOf counted
+        damaged <- treeOfMembers [(compressedWith 8 "pkg/d/" "x") {memberPayload = Just (BS.replicate 4 0xff), memberTrailer = DescriptorSigned}, stored "pkg/b" "b"]
+        pure
+          ( assertEqual "bare" (refusal "Truncated ZIP file data") bare
+              `andThen` assertEqual "cut" (refusal "Truncated input file (needed 1000 bytes, only 5 available)") cut
+              `andThen` assertEqual "damaged" (refusal "ZIP decompression failed (-3)") damaged
+          ),
+      runTestM "a descriptor the stream passes after a Zip64 field is of eight-byte sizes, so a shorter one takes the start of the next header with it" $ do
+        let directory extra = (directoryMember "pkg/d") {memberBody = "junk", memberTrailer = DescriptorSigned, memberExtra = extra}
+            after = [stored "pkg/b" "b", stored "pkg/c" "c"]
+        wide <- treeOfMembers (((directoryMember "pkg/d") {memberBody = "junk", memberTrailer = DescriptorSigned, memberZip64 = True}) : after)
+        narrow <- treeOfMembers (directory (record 0x0001 BS.empty) : after)
+        cut <- treeOf (localEntry (stored "pkg/b" "b") <> localEntry (directory (record 0x0001 BS.empty)))
+        pure
+          ( assertEqual "wide" (Right (dir [("pkg", dir [("b", plain "b"), ("c", plain "c"), ("d", dir [])])])) wide
+              `andThen` assertEqual "narrow" (Right (dir [("pkg", dir [("c", plain "c"), ("d", dir [])])])) narrow
+              `andThen` assertEqual "cut" (Left "cannot get archive member name: Truncated input file (needed 28 bytes, only 20 available)") cut
+          ),
+      runTestM "an encrypted directory the stream cannot pass over refuses the entry after it, if there is one" $ do
+        let encrypted = (directoryMember "pkg/d") {memberBody = "0123456789abjunk", memberTrailer = DescriptorSigned, memberFlags = 1}
+        before <- treeOfMembers [encrypted, stored "pkg/b" "b"]
+        last' <- treeOfMembers [stored "pkg/b" "b", encrypted]
+        short <- treeOf (localEntry (stored "pkg/b" "b") <> localEntry ((directoryMember "pkg/d") {memberFlags = 9}) <> "PK\x05\x06")
+        unsigned <- treeOf (localEntry (stored "pkg/b" "b") <> localEntry ((directoryMember "pkg/d") {memberBody = "0123456789abjunk", memberTrailer = DescriptorBare, memberFlags = 1}))
+        pure
+          ( assertEqual "before" (Left "failed to extract archive (Passphrase required for this entry)") before
+              `andThen` assertEqual "last" (Right (dir [("pkg", dir [("b", plain "b"), ("d", dir [])])])) last'
+              `andThen` assertEqual "short" (Left "cannot get archive member name: Truncated ZIP file data") short
+              `andThen` assertEqual "no signature after" (Left "cannot get archive member name: Passphrase required for this entry") unsigned
+          ),
+      runTestM "a stored link whose sizes follow its data is passed over from its target to its descriptor's signature" $ do
+        let link trailer = withMode 0o120777 ((stored "l" "b") {memberTrailer = trailer})
+        signed <- treeOfMembers [link DescriptorSigned, stored "g" "x"]
+        bare <- treeOfMembers [link DescriptorBare, stored "g" "x"]
+        pure
+          ( assertEqual "signed" (Right (dir [("g", plain "x"), ("l", TreeSymlink "")])) signed
+              `andThen` assertEqual "bare" (Left "cannot get archive member name: Truncated ZIP file data") bare
+          ),
       runTestM "a link with a target over sixty-four kibibytes is refused" $
         assertEqual "refusal" (Left "failed to extract archive (Zip file with oversized link entry)")
           <$> treeOfMembers [withMode 0o120777 (stored "l" (BS.replicate 70000 0x61))],
@@ -975,6 +1266,43 @@ testZipReader = do
             ( assertEqual "libarchive" (Right sampleTree) lenient
                 `andThen` assertEqual "unzip" (Left "failed to open archive: Unrecognized archive format") (void strict)
             ),
+      runTestM "a zip inside gzip, bzip2, xz or zstd is read forward, from a stream and from a file, as libarchive reads one it cannot seek in" $
+        withScratch "nova-nix-test-zip-wrapped" $ \scratch -> do
+          let wrappers =
+                [ ("gzip", BL.toStrict . GZip.compress . BL.fromStrict),
+                  ("bzip2", bzip2Compressed),
+                  ("xz", BL.toStrict . Lzma.compress . BL.fromStrict),
+                  ("zstd", Zstd.compress zstdDefaultLevel)
+                ]
+              unwrapped (label, wrap) = do
+                streamed <- unpackStream scratch (wrap gitArchive) >>= traverse (readBlobs scratch)
+                filed <- unpackFromFile unpackArchiveFile scratch (wrap gitArchive) >>= traverse (readBlobs scratch)
+                pure (assertEqual (label <> " stream") (Right gitStreamedRoot) streamed `andThen` assertEqual (label <> " file") (Right gitStreamedRoot) filed)
+          foldr andThen Pass <$> traverse unwrapped wrappers,
+      runTestM "a zip inside 24 compressions is read, and one inside 25 is refused as libarchive refuses it" $
+        withScratch "nova-nix-test-zip-layers" $ \scratch -> do
+          let wrapped count = iterate (BL.toStrict . GZip.compress . BL.fromStrict) gitArchive !! count
+          deepest <- unpackStream scratch (wrapped 24) >>= traverse (readBlobs scratch)
+          tooDeep <- unpackStream scratch (wrapped 25)
+          tooDeepFile <- unpackFromFile unpackArchiveFile scratch (wrapped 25)
+          pure
+            ( assertEqual "24" (Right gitStreamedRoot) deepest
+                `andThen` assertEqual "25" (Left "Failed to open archive (Input requires too many filters for decoding)") (void tooDeep)
+                `andThen` assertEqual "25 in a file" (Left "failed to open archive: Input requires too many filters for decoding") (void tooDeepFile)
+            ),
+      runTestM "a compressed zip is refused when unpacked as nixpkgs' unpack does, which hands it to GNU tar" $
+        withScratch "nova-nix-test-zip-tar" $ \scratch ->
+          assertEqual "refusal" (Left "failed to open archive: Unrecognized archive format") . void
+            <$> unpackFromFile (unpackDirectory Unbounded) scratch (BL.toStrict (GZip.compress (BL.fromStrict gitArchive))),
+      runTestM "a compressed zip whose compression is damaged is refused as its decoder refuses it" $
+        withScratch "nova-nix-test-zip-damaged-gzip" $ \scratch -> do
+          let wrapped = BL.toStrict (GZip.compress (BL.fromStrict (zipOf [stored "f" "x"])))
+              -- The deflate stream starts after the gzip header's ten bytes.
+              damaged = patched 10 (BS.replicate 4 0xff) wrapped
+          outcome <- unpackStream scratch damaged
+          pure $ case outcome of
+            Left message | "cannot read the archive: gzip stream error: " `T.isPrefixOf` message -> Pass
+            other -> Fail ("expected the decoder's refusal, got " <> T.pack (show (void other))),
       runTestM "a zip that lists no entry is an empty tree for libarchive and is refused when it is unpacked as a directory" $
         withScratch "nova-nix-test-zip-empty" $ \scratch -> do
           lenient <- unpackFromFile unpackArchiveFile scratch (zipOf []) >>= traverse (readBlobs scratch)

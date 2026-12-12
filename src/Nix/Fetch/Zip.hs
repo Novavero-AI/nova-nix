@@ -57,29 +57,38 @@
 -- directory, and a name with only backslashes in it, from a writer that
 -- marks itself MS-DOS, is read with slashes.
 --
--- A file's contents are stored or deflated, and each entry's CRC-32 and
--- sizes are checked against its header, or against the data descriptor
--- after it when the header says they follow the data.  A deflated entry
--- ends where its stream does, and a stored one whose sizes follow its data
--- ends at the first descriptor signature that is followed by the checksum
--- of the bytes before it, so a descriptor without its signature ends no
--- stored entry.  Read as @unzip@ reads, a deflated entry is checked by its
--- CRC-32 alone, so its stream may end before the compressed size its
--- header gives and inflate to a size other than the one it gives, and a
--- stored entry's uncompressed size must be its compressed size, as
--- @unzip@ warns of a difference, which fails nixpkgs' unpack.  Zip64
--- sizes are read.  An encrypted entry, and one that another method
--- compresses (which libarchive reads when it is built with the library),
--- is refused in libarchive's words.
+-- A file's contents are stored, deflated, or compressed by bzip2, xz or
+-- zstd, the methods libarchive reads with the libraries upstream builds
+-- it with, and each entry's CRC-32 and sizes are checked against its
+-- header, or against the data descriptor after it when the header says
+-- they follow the data.  A compressed entry ends where its stream does,
+-- as libarchive's decoder for its method finds that end, and a stored one
+-- whose sizes follow its data ends at the first descriptor signature that
+-- is followed by the checksum of the bytes before it, so a descriptor
+-- without its signature ends no stored entry.  Read as @unzip@ reads, the
+-- methods are those of nixpkgs' @unzip@, which is built with bzip2: a
+-- compressed entry is checked by its CRC-32 alone, so its stream may end
+-- before the compressed size its header gives and decode to a size other
+-- than the one it gives, and a stored entry's uncompressed size must be
+-- its compressed size, as @unzip@ warns of a difference, which fails
+-- nixpkgs' unpack.  Zip64 sizes are read.  An encrypted entry, and one
+-- that another method compresses, which libarchive reads when it is LZMA
+-- or PPMd, is refused in libarchive's words.
 --
--- The readers are machines run in a monad, since inflating is stateful:
--- the monad and the inflater are arguments, so the machines run in @IO@
--- over zlib and could run in a pure monad over a stand-in.  Their entries
--- are "Nix.Fetch.Tar"'s, which describe what libarchive gives a caller
--- whatever the format.
+-- The streaming reader passes over an entry that is not a regular file as
+-- libarchive's does, checking nothing: its compressed bytes are dropped
+-- when its header counts them, and otherwise a deflated entry is inflated
+-- to the end of its stream and any other's bytes are passed up to the
+-- first data descriptor signature, and the descriptor after it.
+--
+-- The readers are machines run in a monad, since decoding is stateful:
+-- the monad and the decoders are arguments, so the machines run in @IO@
+-- over zlib, libbz2, liblzma and libzstd ('zipDecoders'), and could run in
+-- a pure monad over stand-ins.  Their entries are "Nix.Fetch.Tar"'s, which
+-- describe what libarchive gives a caller whatever the format.
 module Nix.Fetch.Zip
   ( -- * Reading
-    Inflate,
+    Decoders (..),
     ZipStep (..),
     ZipBody (..),
     ZipFailure (..),
@@ -92,8 +101,8 @@ module Nix.Fetch.Zip
     seekableZip,
     retainEntry,
 
-    -- * Inflating
-    rawInflate,
+    -- * Decoding
+    zipDecoders,
 
     -- * Checksums
     crc32,
@@ -101,6 +110,7 @@ module Nix.Fetch.Zip
   )
 where
 
+import qualified Codec.Compression.Lzma as Lzma
 import qualified Codec.Compression.Zlib.Internal as Zlib
 import Control.Applicative ((<|>))
 import Control.Monad (unless, when)
@@ -119,8 +129,10 @@ import qualified Data.Text as T
 import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.C.Types (CUInt (..), CULong (..))
 import Foreign.Ptr (Ptr, castPtr)
+import Nix.Compression.Decoder (Call (..), Decoder (..), Status (..), bzip2Decoder, zstdDecoder, zstdOutputBytes)
 import Nix.Fetch.Cover (Cover, Span, coverAdd, emptyCover, spanOf)
 import Nix.Fetch.Tar (TarEntry (..), TarNode (..), cString, truncatedInput)
+import qualified NovaCache.Xz as Xz
 import Numeric (showHex)
 import Numeric.Natural (Natural)
 import System.IO.Unsafe (unsafeDupablePerformIO)
@@ -129,9 +141,17 @@ import System.IO.Unsafe (unsafeDupablePerformIO)
 -- Steps
 -- ---------------------------------------------------------------------------
 
--- | How a reader starts the inflating of one deflated stream, which is
--- raw: a zip entry carries no zlib or gzip frame.
-type Inflate m = m (Zlib.DecompressStream m)
+-- | What a reader decodes an entry's compressed bytes with: for each
+-- method it reads besides storing, what starts the decoding of one
+-- entry's stream.  A deflate stream is raw, as a zip entry carries no zlib
+-- or gzip frame.  A decoder that cannot be started gives its library's
+-- reason, and so does one that fails.
+data Decoders m = Decoders
+  { decodeDeflate :: m (Zlib.DecompressStream m),
+    decodeBzip2 :: m (Either Int (Decoder m Int)),
+    decodeXz :: m (Lzma.DecompressStream m),
+    decodeZstd :: m (Either Text (Decoder m Text))
+  }
 
 -- | Why a zip stopped reading.  A header and a file's contents fail in
 -- libarchive's words, and a refusal that only a reading as @unzip@ reads
@@ -144,6 +164,10 @@ data ZipFailure
   | -- | A refusal in @unzip@'s words, which are the whole failure: no
     -- entry's name goes with it.
     ZipRefusal !Text
+  | -- | The compressed bytes the archive is read from could not be
+    -- decompressed, for the decompressor's reason: the failure of a source
+    -- the reader is given, which its caller makes this of.
+    ZipUnreadable !Text
   deriving (Eq, Show)
 
 -- | A reader between entries.  Every continuation is an action, so an
@@ -156,7 +180,7 @@ data ZipStep m
   | ZipDone
   | ZipFail !ZipFailure
 
--- | The contents of a regular file, as the inflater gives them.
+-- | The contents of a regular file, as the decoder gives them.
 data ZipBody m
   = ZipChunk !ByteString (m (ZipBody m))
   | -- | The contents are complete and agree with the header's checks, and
@@ -164,10 +188,10 @@ data ZipBody m
     ZipEnd (m (ZipStep m))
   | ZipBodyFail !ZipFailure
 
--- | Where a reader gets bytes, how it inflates, and where it goes when an
+-- | Where a reader gets bytes, how it decodes, and where it goes when an
 -- entry is done.
 data Env m = Env
-  { envInflate :: Inflate m,
+  { envDecoders :: Decoders m,
     -- | The next chunk of the archive, empty at its end.
     envPull :: m ByteString,
     -- | What follows a regular file's contents, given the bytes read past
@@ -182,19 +206,33 @@ data Env m = Env
 
 -- | Start the streaming reader over an archive's chunks, which end with an
 -- empty one.
-zipReader :: (Monad m) => Inflate m -> m ByteString -> m (ZipStep m)
-zipReader inflate pull = nextHeader (streamingEnv inflate pull) BS.empty
+zipReader :: (Monad m) => Decoders m -> m ByteString -> m (ZipStep m)
+zipReader decoders pull = nextHeader (streamingEnv decoders pull) BS.empty
 
 -- | The streaming reader's environment: an entry is followed by the next
 -- local header in the bytes, whatever lies between.
-streamingEnv :: (Monad m) => Inflate m -> m ByteString -> Env m
-streamingEnv inflate pull = env
+streamingEnv :: (Monad m) => Decoders m -> m ByteString -> Env m
+streamingEnv decoders pull = env
   where
-    env = Env inflate pull (nextHeader env) (skipEntry env) ReadLikeLibarchive
+    env = Env decoders pull (nextHeader env) (skipEntry env) ReadLikeLibarchive
 
--- | An inflater of a raw deflate stream, in @IO@.
-rawInflate :: Inflate IO
-rawInflate = pure (Zlib.decompressIO Zlib.rawFormat Zlib.defaultDecompressParams)
+-- | The decoders of zlib, libbz2, liblzma and libzstd, in @IO@, started as
+-- libarchive's zip reader starts them: an xz entry holds one xz stream,
+-- not a run of them.  Its decoder's memory is held to the bound an xz
+-- download's is ("Nix.Compression.Stream"), where libarchive's has none.
+zipDecoders :: Decoders IO
+zipDecoders =
+  Decoders
+    { decodeDeflate = pure (Zlib.decompressIO Zlib.rawFormat Zlib.defaultDecompressParams),
+      decodeBzip2 = bzip2Decoder,
+      decodeXz =
+        Lzma.decompressIO
+          Lzma.defaultDecompressParams
+            { Lzma.decompressConcatenated = False,
+              Lzma.decompressMemLimit = Xz.defaultXzDecoderMemoryBytes
+            },
+      decodeZstd = zstdDecoder
+    }
 
 -- ---------------------------------------------------------------------------
 -- Layout
@@ -280,21 +318,35 @@ flagEncrypted = 0x0001
 flagLengthAtEnd = 0x0008
 flagStrongEncryption = 0x0040
 
--- | The compression methods read here, and the 32-bit size that stands
--- for a 64-bit one in the Zip64 extra field.
-methodStored, methodDeflated :: Word16
+-- | The compression methods read here, the method WinZip's AES encryption
+-- names, and the 32-bit size that stands for a 64-bit one in the Zip64
+-- extra field.
+methodStored, methodDeflated, methodBzip2, methodZstd, methodXz, methodAes :: Word16
 methodStored = 0
 methodDeflated = 8
+methodBzip2 = 12
+methodZstd = 93
+methodXz = 95
+methodAes = 99
 
 zip64Marker :: Word64
 zip64Marker = 0xffffffff
 
 -- | The extra fields that change what an entry is: Zip64 sizes, the path
--- Info-ZIP's Unicode field gives, and libarchive's own attributes field.
-extraZip64, extraUnicodePath, extraAttributes :: Word16
+-- Info-ZIP's Unicode field gives, and libarchive's own attributes field;
+-- and those libarchive refuses when they are too short to hold what they
+-- must: the extended timestamp field and WinZip's AES field.
+extraZip64, extraUnicodePath, extraAttributes, extraTimestamps, extraAes :: Word16
 extraZip64 = 0x0001
 extraUnicodePath = 0x7075
 extraAttributes = 0x6c78
+extraTimestamps = 0x5455
+extraAes = 0x9901
+
+-- | The bytes of WinZip's AES field: a vendor version, the vendor's two
+-- letters, a key strength and the method the data is compressed with.
+aesFieldBytes :: Int
+aesFieldBytes = 6
 
 -- | The file type bits of a mode, and the types libarchive tells apart.
 typeMask, typeRegular, typeDirectory, typeSymlink, typeFifo :: Word16
@@ -379,12 +431,15 @@ data Local = Local
     localOffset :: !Int64,
     -- | The file type and permission bits, none until a field gives them.
     localMode :: !Word16,
-    localPath :: !ByteString
+    localPath :: !ByteString,
+    -- | Whether a Zip64 extra field was read, which makes the sizes of a
+    -- data descriptor eight bytes each to libarchive's skip.
+    localWide :: !Bool
   }
 
 -- | A header that says nothing yet, which the headers read fill in.
 blankLocal :: Local
-blankLocal = Local 0 0 0 0 0 0 0 0 BS.empty
+blankLocal = Local 0 0 0 0 0 0 0 0 BS.empty False
 
 hasFlag :: Word16 -> Local -> Bool
 hasFlag flag local = localFlags local .&. flag /= 0
@@ -452,12 +507,16 @@ applyExtras reading extra local
                 else applyRecord reading (fromIntegral (field 0 2 rest)) body current >>= records (BS.drop (extraRecordHeaderBytes + size) rest)
 
 -- | One extra field record's effect on an entry.  libarchive's attributes
--- field is its own, so a reading that follows @unzip@ leaves it unread.
+-- field is its own, so a reading that follows @unzip@ leaves it unread,
+-- and refuses an extended timestamp field with no flags byte and an AES
+-- field too short for its six bytes, both of which @unzip@ passes over.
 applyRecord :: Reading -> Word16 -> ByteString -> Local -> Either Text Local
 applyRecord reading ident body local
-  | ident == extraZip64 = zip64Fields body local
+  | ident == extraZip64 = (\widened -> widened {localWide = True}) <$> zip64Fields body local
   | ident == extraUnicodePath = Right (unicodePath body local)
-  | ident == extraAttributes, ReadLikeLibarchive <- reading = Right (attributes body local)
+  | ReadLikeLibarchive <- reading, ident == extraAttributes = Right (attributes body local)
+  | ReadLikeLibarchive <- reading, ident == extraTimestamps, BS.null body = Left "Incomplete extended time field"
+  | ReadLikeLibarchive <- reading, ident == extraAes, BS.length body < aesFieldBytes = Left "Incomplete AES field"
   | otherwise = Right local
 
 -- | The 64-bit fields a Zip64 record holds, in the order of the 32-bit
@@ -599,14 +658,21 @@ truncatedHeader name = ZipHeaderFailure name "Truncated ZIP file header"
 -- directory and the records after it end it, and anything else, a data
 -- descriptor's signature among it, is passed over.
 nextHeader :: (Monad m) => Env m -> ByteString -> m (ZipStep m)
-nextHeader env held = do
+nextHeader env = searchHeader env Nothing
+
+-- | The next entry, as 'nextHeader' finds it, after a skip that left a
+-- failure, if it did, which libarchive has set but not reported: its
+-- search sets no message of its own when the archive ends before a
+-- signature, so the one pending is the failure then.
+searchHeader :: (Monad m) => Env m -> Maybe Text -> ByteString -> m (ZipStep m)
+searchHeader env pending held = do
   window <- fill (envPull env) signatureBytes held
   if BS.length window < signatureBytes
-    then pure (ZipFail (truncatedHeader Nothing))
+    then pure (ZipFail (maybe (truncatedHeader Nothing) (ZipHeaderFailure Nothing) pending))
     else case findSignature window of
       Just (offset, LocalHeader) -> localHeader env (BS.drop offset window)
       Just (_, EndOfEntries) -> pure ZipDone
-      Nothing -> nextHeader env (BS.drop (BS.length window - (signatureBytes - 1)) window)
+      Nothing -> searchHeader env pending (BS.drop (BS.length window - (signatureBytes - 1)) window)
 
 -- | What a signature found in a stream is.
 data Found = LocalHeader | EndOfEntries
@@ -691,7 +757,7 @@ entryOf env opened = case kind of
   KindSymlink ->
     linkTarget env local path rest >>= \case
       Left failure -> pure (ZipFail failure)
-      Right (target, after) -> pure (ZipOther entry (TarSymlink target) (envNext env after))
+      Right (target, after) -> pure (ZipOther entry (TarSymlink target) (afterLink after))
   where
     local = openedLocal opened
     warning = openedWarning opened
@@ -701,28 +767,134 @@ entryOf env opened = case kind of
     path = BS.copy settled
     entry = TarEntry {tarPath = path, tarExecutable = mode .&. ownerExecute /= 0, tarWarning = warning}
     skipped = envSkip env local rest
+    -- libarchive takes a link's compressed size as nothing once it has
+    -- read the target, so a stored link is passed over as an entry of no
+    -- counted bytes, and a deflated one ends where its stream ended.
+    afterLink after
+      | localMethod local == methodStored = envSkip env local {localCompressed = 0} after
+      | otherwise = envNext env after
 
 -- | Read past an entry of the streaming reader that is not a regular
--- file, its bytes dropped when the header says how many there are and
--- otherwise read as a file's are, and give what comes after.
+-- file, as libarchive's streaming reader skips one, and give what comes
+-- after.  Its compressed bytes are dropped when the header counts them,
+-- and an archive that ends first is a truncated input.  Otherwise an
+-- encrypted entry is not passed over, since its decryption cannot start
+-- without a passphrase: libarchive reads on from its header, and refuses
+-- the next entry, if there is one, for the entry ('refusingNext').  A
+-- deflated entry is inflated to the end of its stream, and any other's
+-- bytes are passed up to the first data descriptor signature that a whole
+-- descriptor can follow, and the descriptor, with sizes of eight bytes
+-- after a Zip64 field.  Nothing passed is checked.
 skipEntry :: (Monad m) => Env m -> Local -> ByteString -> m (ZipStep m)
 skipEntry env local rest
-  | knownLength local = discard (envPull env) (localCompressed local) rest >>= nextHeader env
-  | otherwise = bodyOf env local rest >>= drained
+  | knownLength local = skipCount (envPull env) 0 (localCompressed local) rest >>= either (pure . ZipFail . ZipHeaderFailure Nothing) (nextHeader env)
+  | hasFlag flagEncrypted local = encryptedSkip
+  | localMethod local == methodDeflated = inflateThrough env rest >>= either (pure . ZipFail) (nextHeader env)
+  | otherwise = passDescriptor env (signedLayout (localWide local)) rest
   where
-    drained = \case
-      ZipChunk _ next -> next >>= drained
-      ZipEnd next -> next
-      ZipBodyFail failure -> pure (ZipFail failure)
+    -- The cipher of WinZip's AES and the strong one read headers of their
+    -- own before they ask for a passphrase, which are not read here: an
+    -- entry either encrypts is refused as reading its contents refuses
+    -- it.  The traditional cipher's header is its first twelve bytes.
+    encryptedSkip
+      | hasFlag flagStrongEncryption local || localMethod local == methodAes = refusingNext env (encryptionRefusal local) rest
+      | otherwise =
+          fill (envPull env) traditionalHeaderBytes rest >>= \held ->
+            if BS.length held < traditionalHeaderBytes
+              then pure (ZipFail (ZipHeaderFailure Nothing truncatedData))
+              else refusingNext env (encryptionRefusal local) held
+
+-- | The bytes of the header the traditional PKWARE cipher puts before an
+-- entry's data.
+traditionalHeaderBytes :: Int
+traditionalHeaderBytes = 12
+
+-- | What reading on from where an entry was not passed over gives: the
+-- next entry is refused with the reason it was not, as libarchive's
+-- failure to skip outranks that entry's success, and so is an archive
+-- that ends before another signature; the end of the entries, or a
+-- failure to read the next entry, is as it is.
+refusingNext :: (Monad m) => Env m -> Text -> ByteString -> m (ZipStep m)
+refusingNext env reason held =
+  searchHeader env (Just reason) held >>= \case
+    ZipFile entry _ -> pure (refused entry)
+    ZipOther entry _ _ -> pure (refused entry)
+    step -> pure step
+  where
+    refused entry = ZipFail (ZipHeaderFailure (Just (tarPath entry)) reason)
 
 -- | Drop a count of bytes from what is held and what follows, and give
--- the bytes left in the last chunk read.
-discard :: (Monad m) => m ByteString -> Word64 -> ByteString -> m ByteString
-discard pull remaining held
-  | remaining <= byteCount held = pure (BS.drop (fromIntegral remaining) held)
-  | otherwise =
-      pull >>= \chunk ->
-        if BS.null chunk then pure BS.empty else discard pull (remaining - byteCount held) chunk
+-- the bytes left in the last chunk read, or libarchive's refusal when the
+-- archive ends first, which says how many bytes it was asked to drop and
+-- how many there were, counting the bytes given as passed before.
+skipCount :: (Monad m) => m ByteString -> Word64 -> Word64 -> ByteString -> m (Either Text ByteString)
+skipCount pull passed count = go 0
+  where
+    go dropped held
+      | count - dropped <= byteCount held = pure (Right (BS.drop (fromIntegral (count - dropped)) held))
+      | otherwise =
+          pull >>= \chunk ->
+            if BS.null chunk
+              then pure (Left (truncatedInputFile (passed + count) (passed + dropped + byteCount held)))
+              else go (dropped + byteCount held) chunk
+    truncatedInputFile needed available =
+      "Truncated input file (needed " <> T.pack (show needed) <> " bytes, only " <> T.pack (show available) <> " available)"
+
+-- | Inflate a deflate stream to its end, dropping its output, and give
+-- the bytes after it, or the header failure that a damaged stream, or one
+-- the archive ends inside, is to libarchive's skip.
+inflateThrough :: (Monad m) => Env m -> ByteString -> m (Either ZipFailure ByteString)
+inflateThrough env start = decodeDeflate (envDecoders env) >>= \stream -> go (inflating stream) start
+  where
+    go decoding held = case decoding of
+      DecodingInput supply -> do
+        source <- if BS.null held then envPull env else pure held
+        if BS.null source
+          then pure (Left (ZipHeaderFailure Nothing (inflateReason zlibBufferError)))
+          else supply source >>= \next -> go next BS.empty
+      DecodingOutput _ next -> next >>= \following -> go following held
+      DecodingEnd leftover -> pure (Right (leftover <> held))
+      DecodingFailed reason -> pure (Left (ZipHeaderFailure Nothing reason))
+
+-- | Pass the bytes up to the first data descriptor signature and a
+-- descriptor of the layout given from it, and give the step after them.
+-- libarchive looks for the signature with the 16 bytes of a descriptor of
+-- four-byte sizes in hand, so an archive that does not hold that many from
+-- its first signature on, or holds no signature, is refused as cut short.
+-- It does not check that its drop of a descriptor of eight-byte sizes
+-- succeeds: the archive ending inside one leaves the truncated input as
+-- the failure pending when the search for the next entry finds the
+-- archive's end ('searchHeader').  libarchive counts the bytes it was to
+-- drop from the start of its read-ahead window, which follows its
+-- buffering; they are counted here from the entry's data, where its
+-- window starts when it holds the entry's bytes through the 16 bytes
+-- from the signature that it looks for the signature with.
+passDescriptor :: (Monad m) => Env m -> Layout -> ByteString -> m (ZipStep m)
+passDescriptor env layout = go 0
+  where
+    -- The bytes passed before what is held.
+    go passed held = case BS.breakSubstring descriptorMarker held of
+      (before, found)
+        | BS.null found ->
+            envPull env >>= \chunk ->
+              if BS.null chunk
+                then pure (ZipFail (ZipHeaderFailure Nothing truncatedData))
+                else
+                  let kept = min (BS.length held) (signatureBytes - 1)
+                   in go (passed + byteCount held - fromIntegral kept) (BS.drop (BS.length held - kept) held <> chunk)
+        | otherwise -> do
+            let at = BS.length before
+                whole = at + layoutBytes (signedLayout False)
+            window <- fill (envPull env) whole held
+            if BS.length window < whole
+              then pure (ZipFail (ZipHeaderFailure Nothing truncatedData))
+              else
+                skipCount (envPull env) passed (fromIntegral (at + layoutBytes layout)) window
+                  >>= either (\pending -> searchHeader env (Just pending) BS.empty) (nextHeader env)
+
+-- | libarchive's refusal of an entry's data the archive ends inside.
+truncatedData :: Text
+truncatedData = "Truncated ZIP file data"
 
 -- | A link's target and what comes after it: the entry's bytes, inflated
 -- when deflated, as long as the header gives their count and it is small.
@@ -752,7 +924,7 @@ linkTarget env local path rest
 -- | All of a small deflate stream's output, or none when it is damaged,
 -- cut short or gives more than a link's target may take.
 inflateWhole :: (Monad m) => Env m -> ByteString -> m (Maybe ByteString)
-inflateWhole env input = envInflate env >>= \stream -> go stream input BS.empty
+inflateWhole env input = decodeDeflate (envDecoders env) >>= \stream -> go stream input BS.empty
   where
     go stream pending collected = case stream of
       Zlib.DecompressInputRequired supply
@@ -765,12 +937,176 @@ inflateWhole env input = envInflate env >>= \stream -> go stream input BS.empty
       Zlib.DecompressStreamError _ -> pure Nothing
 
 -- ---------------------------------------------------------------------------
+-- Decoding
+-- ---------------------------------------------------------------------------
+
+-- | An entry's stream as the reader decodes it: the decoder wants more of
+-- the entry's bytes, gives output, has ended, with the bytes it was given
+-- and did not take, or has failed, in libarchive's words.
+data Decoding m
+  = DecodingInput (ByteString -> m (Decoding m))
+  | DecodingOutput !ByteString (m (Decoding m))
+  | DecodingEnd !ByteString
+  | DecodingFailed !Text
+
+-- | How the entries a method compresses are decoded: what starts an
+-- entry's stream, libarchive's words for a stream the entry's bytes end
+-- inside, and its words for one that ends before the compressed size the
+-- header gives, where it refuses that before any other check.
+data Codec m = Codec
+  { codecStart :: Local -> m (Decoding m),
+    codecTruncated :: !Text,
+    codecEarly :: !(Maybe Text)
+  }
+
+-- | The codec of a method the reading reads.  Both read deflate and bzip2,
+-- which nixpkgs' @unzip@ is built with; xz and zstd are libarchive's.
+-- Each codec's words are libarchive's: when the entry's bytes run out, zlib
+-- has no more input to inflate, libbz2 and libzstd are given none, and
+-- liblzma, given none twice, can make no progress.
+codecOf :: (Monad m) => Reading -> Decoders m -> Word16 -> Maybe (Codec m)
+codecOf reading decoders method
+  | method == methodDeflated = Just (Codec (const (inflating <$> decodeDeflate decoders)) (inflateReason zlibBufferError) Nothing)
+  | method == methodBzip2 = Just (Codec (const (either bzip2Unstarted bunzipping <$> decodeBzip2 decoders)) "Truncated bzip2 file body" Nothing)
+  | reading == ReadLikeUnzip = Nothing
+  | method == methodXz = Just (Codec (const (unxzing <$> decodeXz decoders)) (xzReason lzmaBufferError) (Just "xz premature end of stream"))
+  | method == methodZstd = Just (Codec (\local -> either zstdUnstarted (unzstding (counted local)) <$> decodeZstd decoders) "Truncated zstd file body" Nothing)
+  | otherwise = Nothing
+  where
+    bzip2Unstarted status = DecodingFailed ("bzip2 initialization failed (" <> T.pack (show status) <> ")")
+    zstdUnstarted reason = DecodingFailed ("Error initializing zstd decompressor: " <> reason)
+    counted local
+      | sizesInHeader local = Just (localCompressed local)
+      | otherwise = Nothing
+
+-- | Output before what comes after it, when there is output.
+giving :: (Monad m) => ByteString -> m (Decoding m) -> m (Decoding m)
+giving output after
+  | BS.null output = after
+  | otherwise = pure (DecodingOutput output after)
+
+-- | A raw deflate stream as zlib inflates it, failing with zlib's code.
+inflating :: (Monad m) => Zlib.DecompressStream m -> Decoding m
+inflating = \case
+  Zlib.DecompressInputRequired supply -> DecodingInput (fmap inflating . supply)
+  Zlib.DecompressOutputAvailable output next -> DecodingOutput output (inflating <$> next)
+  Zlib.DecompressStreamEnd leftover -> DecodingEnd leftover
+  Zlib.DecompressStreamError failure -> DecodingFailed (inflateReason (zlibCode failure))
+
+-- | libarchive's words for a failure of zlib's @inflate@: its code.
+inflateReason :: Int -> Text
+inflateReason code = "ZIP decompression failed (" <> T.pack (show code) <> ")"
+
+-- | A bzip2 stream through its decoder's calls, each over what the reader
+-- gives it.  libarchive names no status of a failure.  The decoder is
+-- released once its stream ends or fails.
+bunzipping :: (Monad m) => Decoder m Int -> Decoding m
+bunzipping decoder = DecodingInput call
+  where
+    call window = do
+      Call output used status <- decoderCall decoder window
+      let rest = BS.drop used window
+      giving output $ case status of
+        Going
+          | BS.null rest -> pure (DecodingInput call)
+          | otherwise -> call rest
+        Ended -> DecodingEnd rest <$ decoderRelease decoder
+        Failed _ -> DecodingFailed "bzip2 decompression failed" <$ decoderRelease decoder
+
+-- | An xz stream as liblzma decodes it.  libarchive names a failure by
+-- liblzma's code, as a data error when it is one; a decoder that cannot be
+-- started fails at once, which it words as its start's failure.
+unxzing :: (Monad m) => Lzma.DecompressStream m -> Decoding m
+unxzing = \case
+  Lzma.DecompressStreamError failure -> DecodingFailed ("xz initialization failed (" <> T.pack (show (lzmaCode failure)) <> ")")
+  started -> decoded started
+  where
+    decoded = \case
+      Lzma.DecompressInputRequired supply -> DecodingInput (fmap decoded . supply)
+      Lzma.DecompressOutputAvailable output next -> DecodingOutput output (decoded <$> next)
+      Lzma.DecompressStreamEnd leftover -> DecodingEnd leftover
+      Lzma.DecompressStreamError failure -> DecodingFailed (xzReason (lzmaCode failure))
+
+-- | libarchive's words for a failure of liblzma's decoder: its code.
+xzReason :: Int -> Text
+xzReason code
+  | code == lzmaDataError = "xz data error (" <> T.pack (show code) <> ")"
+  | otherwise = "xz unknown error (" <> T.pack (show code) <> ")"
+
+-- | liblzma's codes for a stream that is damaged and for one that can
+-- make no progress.
+lzmaDataError, lzmaBufferError :: Int
+lzmaDataError = 9
+lzmaBufferError = 10
+
+-- | liblzma's code for a status the binding names.
+lzmaCode :: Lzma.LzmaRet -> Int
+lzmaCode failure = case failure of
+  Lzma.LzmaRetOK -> 0
+  Lzma.LzmaRetStreamEnd -> 1
+  Lzma.LzmaRetUnsupportedCheck -> 3
+  Lzma.LzmaRetGetCheck -> 4
+  Lzma.LzmaRetMemError -> 5
+  Lzma.LzmaRetMemlimitError -> 6
+  Lzma.LzmaRetFormatError -> 7
+  Lzma.LzmaRetOptionsError -> 8
+  Lzma.LzmaRetDataError -> lzmaDataError
+  Lzma.LzmaRetBufError -> lzmaBufferError
+  Lzma.LzmaRetProgError -> 11
+
+-- | zstd frames through their decoder's calls, each over what the reader
+-- gives it, ended where libarchive's zip reader ends an entry zstd
+-- compresses, given the compressed bytes the header counts, if it counts
+-- them.  An entry whose sizes follow its data ends at the end of a frame.
+-- libarchive ends one whose header counts its bytes at the end of a frame
+-- in a call that took all of its read-ahead window, which it cuts to the
+-- entry's bytes, and did not fill its output buffer, and otherwise goes
+-- on to the next frame; so an entry whose last call fills the buffer
+-- wants bytes past its own, which it refuses as a body cut short.  Its
+-- window and its calls follow its buffering, so the rule is read here as
+-- if each call had all of the entry's bytes left, as it does whenever its
+-- window holds the rest of the entry: a call then ends with the buffer
+-- full or at the end of a frame, so the entry ends at the end of the
+-- frame that takes its last counted byte, unless that frame's output,
+-- which its calls give out a full buffer at a time, is one or more whole
+-- buffers.  That is fixed by the archive's bytes, whoever reads it and
+-- however it arrives.  Where libarchive's window ends inside the entry
+-- its answer can be the other.  Reading a file 64 KiB at a time, it reads
+-- an entry whose last frame gives whole buffers of output when a read
+-- ends inside that frame and splits the output over more calls, as for
+-- one stored 128 KiB block; and it ends an entry early where one of its
+-- frames, a skippable one say, ends with a read.  libarchive names a
+-- failure by libzstd's name for it.
+unzstding :: (Monad m) => Maybe Word64 -> Decoder m Text -> Decoding m
+unzstding counted decoder = DecodingInput (call 0 0)
+  where
+    -- The compressed bytes taken, and the output of the frame so far.
+    call taken framed window = do
+      Call output used status <- decoderCall decoder window
+      let rest = BS.drop used window
+          took = taken + fromIntegral used
+          made = framed + byteCount output
+          onward framedNext
+            | BS.null rest = pure (DecodingInput (call took framedNext))
+            | otherwise = call took framedNext rest
+      giving output $ case status of
+        Failed reason -> DecodingFailed ("Error during zstd decompression: " <> reason) <$ decoderRelease decoder
+        Ended
+          | ends took made -> DecodingEnd rest <$ decoderRelease decoder
+          | otherwise -> onward 0
+        Going -> onward made
+    ends took made = case counted of
+      Nothing -> True
+      Just count -> took == count && not (fillsBuffers made)
+    fillsBuffers made = made > 0 && made `mod` fromIntegral zstdOutputBytes == 0
+
+-- ---------------------------------------------------------------------------
 -- Contents
 -- ---------------------------------------------------------------------------
 
 -- | What has been read of one entry's contents.
 data Tally = Tally
-  { -- | The compressed bytes the inflater has taken, or the stored ones passed.
+  { -- | The compressed bytes the decoder has taken, or the stored ones passed.
     tallyCompressed :: !Word64,
     tallyUncompressed :: !Word64,
     tallyCrc :: !Crc
@@ -789,14 +1125,14 @@ produced bytes tally =
 -- its header or, when they follow the data, from its descriptor.  @unzip@
 -- warns when a stored entry's uncompressed size is not its compressed size,
 -- which fails nixpkgs' unpack, so a stored entry is held to its sizes.  It
--- checks a deflated entry's checksum alone, so that entry's stream may end
--- before its compressed size and inflate to any size.  Its input is still
--- bounded by the compressed size: read as @unzip@ reads, an entry's sizes
--- are always its header's or the central directory's, since 'holdToCentral'
--- clears the flag that says they follow the data, and the inflater is given
--- no more bytes than that.  Its output is bounded by the byte allowance of
--- the consumer, which "Nix.Fetch.Archive" holds an unpacking to as each
--- chunk is written.
+-- checks a compressed entry's checksum alone, so that entry's stream may
+-- end before its compressed size and decode to any size.  Its input is
+-- still bounded by the compressed size: read as @unzip@ reads, an entry's
+-- sizes are always its header's or the central directory's, since
+-- 'holdToCentral' clears the flag that says they follow the data, and the
+-- decoder is given no more bytes than that.  Its output is bounded by the
+-- byte allowance of the consumer, which "Nix.Fetch.Archive" holds an
+-- unpacking to as each chunk is written.
 holdsSizes :: Reading -> Local -> Bool
 holdsSizes reading local = case reading of
   ReadLikeLibarchive -> True
@@ -819,10 +1155,6 @@ emit reading local chunk tally continue
         )
   | otherwise = ZipChunk chunk continue
 
--- | A failure of the inflater, as libarchive words it: zlib's code.
-inflateFailure :: Int -> ZipBody m
-inflateFailure code = ZipBodyFail (ZipDataFailure ("ZIP decompression failed (" <> T.pack (show code) <> ")"))
-
 -- | The code zlib gives for why a stream cannot go on.
 zlibCode :: Zlib.DecompressError -> Int
 zlibCode failure = case failure of
@@ -836,21 +1168,24 @@ zlibCode failure = case failure of
 -- sizes and a compressed size of nothing ends at its header, with no check
 -- of its checksum.  Read as @unzip@ reads, no entry does: one of no
 -- compressed bytes is checked against its checksum when stored, and is no
--- deflate stream when deflated.
+-- stream when compressed.
 bodyOf :: (Monad m) => Env m -> Local -> ByteString -> m (ZipBody m)
 bodyOf env local rest
   | endsAtHeader (envReading env) local = pure (ZipEnd (envNext env rest))
-  | Just refusal <- encryption = pure (ZipBodyFail (ZipDataFailure refusal))
+  | hasFlag flagStrongEncryption local || hasFlag flagEncrypted local = pure (ZipBodyFail (ZipDataFailure (encryptionRefusal local)))
   | method == methodStored && hasFlag flagLengthAtEnd local = storedUntilDescriptor env local rest
   | method == methodStored = storedBody env local rest
-  | method == methodDeflated = deflatedBody env local rest
+  | Just codec <- codecOf (envReading env) (envDecoders env) method = decodedBody env codec local rest
   | otherwise = pure (ZipBodyFail (ZipDataFailure ("Unsupported ZIP compression method (" <> methodDescription method <> ")")))
   where
     method = localMethod local
-    encryption
-      | hasFlag flagStrongEncryption local = Just "Encrypted file is unsupported"
-      | hasFlag flagEncrypted local = Just "Passphrase required for this entry"
-      | otherwise = Nothing
+
+-- | libarchive's refusal of an encrypted entry's contents: it does not
+-- decrypt the strong cipher, and has no passphrase for another.
+encryptionRefusal :: Local -> Text
+encryptionRefusal local
+  | hasFlag flagStrongEncryption local = "Encrypted file is unsupported"
+  | otherwise = "Passphrase required for this entry"
 
 -- | Whether an entry ends at its header with its checksum unchecked:
 -- libarchive's reading ends there an entry whose header holds its sizes
@@ -904,7 +1239,7 @@ storedBody env local start = go start (localCompressed local) startTally
       | otherwise = do
           source <- if BS.null held then envPull env else pure held
           if BS.null source
-            then pure (ZipBodyFail (ZipDataFailure "Truncated ZIP file data"))
+            then pure (ZipBodyFail (ZipDataFailure truncatedData))
             else do
               let (piece, kept) = BS.splitAt (fromIntegral (min remaining (byteCount source))) source
                   counted = (produced piece tally) {tallyCompressed = tallyCompressed tally + byteCount piece}
@@ -922,7 +1257,7 @@ storedUntilDescriptor env local start = go start startTally
     go held !tally = do
       window <- fill (envPull env) descriptorLookahead held
       if BS.length window < descriptorLookahead
-        then pure (ZipBodyFail (ZipDataFailure "Truncated ZIP file data"))
+        then pure (ZipBodyFail (ZipDataFailure truncatedData))
         else
           if endsHere window tally
             then finishBody env local window tally
@@ -940,24 +1275,25 @@ storedUntilDescriptor env local start = go start startTally
         | BS.null rest -> BS.length window - (BS.length descriptorMarker - 1)
         | otherwise -> 1 + BS.length before
 
--- | A deflated entry, inflated as its bytes arrive.  The inflater takes
+-- | A compressed entry, decoded as its bytes arrive.  The decoder takes
 -- no more than the header's compressed size when the header holds the
--- sizes, and reports the bytes it did not use when its stream ends, which
--- are the entry's when the sizes follow the data.  A stream that wants
--- bytes the entry does not have, or that the archive does not have, fails
--- as zlib's @inflate@ does when it can go no further.  A stream that ends
--- before the compressed size ends the entry there, and the entry is held to
--- its sizes only where the reading holds it to them ('holdsSizes').
-deflatedBody :: (Monad m) => Env m -> Local -> ByteString -> m (ZipBody m)
-deflatedBody env local start = envInflate env >>= \stream -> run stream start startTally
+-- sizes, and gives back the bytes it did not take when its stream ends,
+-- which are the entry's when the sizes follow the data.  A stream that
+-- wants bytes the entry does not have, or that the archive does not have,
+-- fails in the codec's words for that.  A stream that ends before the
+-- compressed size ends the entry there, unless the codec refuses that
+-- ('codecEarly'), and the entry is held to its sizes only where the
+-- reading holds it to them ('holdsSizes').
+decodedBody :: (Monad m) => Env m -> Codec m -> Local -> ByteString -> m (ZipBody m)
+decodedBody env codec local start = codecStart codec local >>= \decoding -> run decoding start startTally
   where
-    run stream held !tally = case stream of
-      Zlib.DecompressInputRequired supply
-        | allowed == 0 -> pure (inflateFailure zlibBufferError)
+    run decoding held !tally = case decoding of
+      DecodingInput supply
+        | allowed == 0 -> cutShort
         | otherwise -> do
             source <- if BS.null held then envPull env else pure held
             if BS.null source
-              then pure (inflateFailure zlibBufferError)
+              then cutShort
               else do
                 let (piece, kept) = BS.splitAt (fromIntegral (min allowed (byteCount source))) source
                 next <- supply piece
@@ -966,12 +1302,19 @@ deflatedBody env local start = envInflate env >>= \stream -> run stream start st
           allowed
             | sizesInHeader local = localCompressed local - tallyCompressed tally
             | otherwise = maxBound
-      Zlib.DecompressOutputAvailable output next ->
+      DecodingOutput output next ->
         let counted = produced output tally
          in pure (emit (envReading env) local output counted (next >>= \following -> run following held counted))
-      Zlib.DecompressStreamEnd leftover ->
-        finishBody env local (leftover <> held) tally {tallyCompressed = tallyCompressed tally - byteCount leftover}
-      Zlib.DecompressStreamError failure -> pure (inflateFailure (zlibCode failure))
+      DecodingEnd leftover
+        | Just refusal <- codecEarly codec,
+          sizesInHeader local,
+          tallyCompressed taken /= localCompressed local ->
+            pure (ZipBodyFail (ZipDataFailure refusal))
+        | otherwise -> finishBody env local (leftover <> held) taken
+        where
+          taken = tally {tallyCompressed = tallyCompressed tally - byteCount leftover}
+      DecodingFailed reason -> pure (ZipBodyFail (ZipDataFailure reason))
+    cutShort = pure (ZipBodyFail (ZipDataFailure (codecTruncated codec)))
 
 -- | The end of an entry's contents: the checks the header, or the data
 -- descriptor that follows the data, makes of them, in libarchive's order,
@@ -1020,6 +1363,11 @@ layouts = [Layout 4 8, Layout 0 8, Layout 4 4, Layout 0 4]
 -- | The bytes a layout takes: its signature, a checksum and two sizes.
 layoutBytes :: Layout -> Int
 layoutBytes (Layout marker size) = marker + 4 + 2 * size
+
+-- | A descriptor that its signature leads, with sizes of eight bytes when
+-- wide and of four otherwise.
+signedLayout :: Bool -> Layout
+signedLayout wide = Layout signatureBytes (if wide then 8 else 4)
 
 -- | The checksum and sizes an entry whose sizes follow its data is held
 -- to, and the bytes of the descriptor to pass over, given the
@@ -1073,9 +1421,10 @@ data Random m = Random
 -- and Info-ZIP's @unzip@'s differ: how much of the archive's end it
 -- searches for the end record, which systems' attributes give a mode, what
 -- makes an entry a directory or a link, where an entry's checksum and
--- sizes are taken from, what a deflated entry is checked by, whether
--- libarchive's @xl@ extra field is read, and whether an archive whose parts
--- overlap is refused.
+-- sizes are taken from, which compression methods are read and what a
+-- compressed entry is checked by, whether libarchive's @xl@ extra field is
+-- read and its refusals of short extra fields made, and whether an archive
+-- whose parts overlap is refused.
 data Reading = ReadLikeLibarchive | ReadLikeUnzip
   deriving (Eq, Show)
 
@@ -1118,8 +1467,8 @@ data Directory = Directory
 -- the order of their local headers' offsets.  Given a limit of entries, the
 -- reader holds of the central directory no more than the first one past
 -- it, which is what a consumer that stops at the limit reads.
-seekableZip :: (Monad m) => Reading -> Maybe Int -> Inflate m -> Random m -> m (Maybe (m (ZipStep m)))
-seekableZip reading limit inflate random
+seekableZip :: (Monad m) => Reading -> Maybe Int -> Decoders m -> Random m -> m (Maybe (m (ZipStep m)))
+seekableZip reading limit decoders random
   | randomSize random == 0 = pure Nothing
   | otherwise = do
       tailBytes <- readAt random tailOffset (fromIntegral searched)
@@ -1138,7 +1487,7 @@ seekableZip reading limit inflate random
               if index >= zip64LocatorBytes && startsWithSignature zip64LocatorSignature locator
                 then fmap (\(directory, zip64Span) -> (directory, [zip64Span, locatorSpan, endSpan])) <$> zip64Directory random locator
                 else pure Nothing
-            pure (fmap (uncurry (readEntries reading limit inflate random)) (wide <|> regular))
+            pure (fmap (uncurry (readEntries reading limit decoders random)) (wide <|> regular))
   where
     searched = min (fromIntegral (searchBytes reading)) (randomSize random)
     tailOffset = randomSize random - searched
@@ -1207,13 +1556,13 @@ zip64Directory random locator
 -- locator before it and the Zip64 record the locator points to.  Read as
 -- @unzip@ reads, the entries are held apart from the directory and the end
 -- records, and the archive fails when those overlap one another.
-readEntries :: (Monad m) => Reading -> Maybe Int -> Inflate m -> Random m -> Directory -> [Span] -> m (ZipStep m)
-readEntries reading limit inflate random directory ends =
+readEntries :: (Monad m) => Reading -> Maybe Int -> Decoders m -> Random m -> Directory -> [Span] -> m (ZipStep m)
+readEntries reading limit decoders random directory ends =
   centralEntries reading limit random directory >>= \case
     Left failure -> pure (ZipFail failure)
     Right (entries, directorySpan) -> case foldlM (claim reading) emptyCover (directorySpan : ends) of
       Left failure -> pure (ZipFail failure)
-      Right covered -> entriesFrom reading inflate random covered entries
+      Right covered -> entriesFrom reading decoders random covered entries
 
 -- | The entries of the central directory, in the order of their local
 -- headers' offsets, and the range of the archive that the directory takes:
@@ -1390,8 +1739,8 @@ mergeCentral central local = (merged, warning)
 -- local header, given what the archive's parts already take.  Read as
 -- @unzip@ reads, each entry's header and data are added to it, and an entry
 -- that overlaps a part already taken fails the archive.
-entriesFrom :: (Monad m) => Reading -> Inflate m -> Random m -> Cover -> [Local] -> m (ZipStep m)
-entriesFrom reading inflate random covered remaining = case remaining of
+entriesFrom :: (Monad m) => Reading -> Decoders m -> Random m -> Cover -> [Local] -> m (ZipStep m)
+entriesFrom reading decoders random covered remaining = case remaining of
   [] -> pure ZipDone
   central : rest -> do
     pull <- openAt random (fromIntegral (localOffset central))
@@ -1400,8 +1749,8 @@ entriesFrom reading inflate random covered remaining = case remaining of
       Right opened -> case claimEntry reading covered central opened of
         Left failure -> pure (ZipFail failure)
         Right taken ->
-          let next = entriesFrom reading inflate random taken rest
-              env = Env inflate pull (const next) (\_ _ -> next) reading
+          let next = entriesFrom reading decoders random taken rest
+              env = Env decoders pull (const next) (\_ _ -> next) reading
            in entryOf env opened
 
 -- | The cover with an entry's local header and compressed data added, where

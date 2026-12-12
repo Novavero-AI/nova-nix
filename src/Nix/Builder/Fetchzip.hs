@@ -38,11 +38,13 @@
 -- not otherwise, and a symbolic link when its mode says so, its contents
 -- are not empty and a system that makes links (Unix, VMS, Atari, BeOS or
 -- AtheOS) wrote it; and a name ends at its first NUL.  Like @unzip@, the
--- unpacking takes an entry's checksum and sizes from its local header as
--- they are, or from the central directory when the header says they follow
--- the data, and checks a deflated entry by its checksum alone;
--- @builtins.fetchTarball@ takes the directory's for any the header leaves
--- out, and holds a deflated entry's sizes too.  The root is made as the
+-- unpacking reads an entry stored, deflated or compressed by bzip2, which
+-- nixpkgs builds @unzip@ with, takes an entry's checksum and sizes from
+-- its local header as they are, or from the central directory when the
+-- header says they follow the data, and checks a compressed entry by its
+-- checksum alone; @builtins.fetchTarball@ also reads xz and zstd entries,
+-- takes the directory's checksum and sizes for any the header leaves out,
+-- and holds a compressed entry's sizes too.  The root is made as the
 -- @postFetch@ script makes it, with the same refusal.  So the tree of an
 -- archive that @unzip@ extracts without a warning is the tree nixpkgs
 -- makes, with these exceptions:

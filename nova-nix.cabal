@@ -146,6 +146,7 @@ library
     Nix.Builder.Unpack
     Nix.CacheDirectory
     Nix.Compression
+    Nix.Compression.Decoder
     Nix.Compression.Stream
     Nix.Config
     Nix.Daemon.Auth
@@ -216,6 +217,10 @@ library
     , array               >= 0.5 && < 0.6
     , binary              >= 0.8 && < 0.9
     , bytestring          >= 0.11 && < 0.13
+    -- libbz2's sources and header, over which cbits/nn_bunzip.c decodes a
+    -- zip entry that bzip2 compresses a call at a time
+    -- (Nix.Compression.Decoder), as nova-cache's bzip2 decoder runs them.
+    , bzip2-clib          >= 1.0.8 && < 1.1
     , containers          >= 0.6.0.1 && < 0.9
     , crypton             >= 1.1 && < 2
     -- The connection package TLS goes through (Nix.Http.Manager), which a
@@ -262,6 +267,9 @@ library
     -- DecompressError a corrupt stream throws, which builtin:unpack catches.
     , zlib                >= 0.7 && < 0.8
     , zstd                >= 0.1 && < 0.2
+    -- liblzma's binding, whose decoder gives back the bytes after an xz
+    -- stream, as a zip entry that xz compresses needs (Nix.Fetch.Zip).
+    , xz                  >= 5.6.3 && < 5.7
 
   -- Platform calls base cannot express: the exclusive create behind NAR
   -- unpacking (Nix.Store.Exclusive), reading the environment as bytes on
@@ -327,6 +335,7 @@ library
     cbits/nn_pipe.c
     cbits/nn_service.c
     cbits/nn_peer.c
+    cbits/nn_bunzip.c
   include-dirs:     cbits
   -- -Werror deliberately NOT baked in: a future gcc/clang adding a new
   -- -Wall diagnostic must not retroactively break installing published
@@ -528,6 +537,9 @@ test-suite nova-nix-test
       base                >= 4.22 && < 5
     , async               >= 2.2 && < 2.3
     , bytestring          >= 0.11 && < 0.13
+    -- libbz2's one-shot compression, which writes the bzip2 entries the
+    -- zip tests read (Test.Zip).
+    , bzip2-clib          >= 1.0.8 && < 1.1
     , containers          >= 0.6 && < 0.9
     , mtl                 >= 2.2 && < 2.4
     , directory           >= 1.3 && < 1.4
@@ -547,6 +559,7 @@ test-suite nova-nix-test
     , time                >= 1.9 && < 1.17
     , zlib                >= 0.7 && < 0.8
     , zstd                >= 0.1 && < 0.2
+    , xz                  >= 5.6.3 && < 5.7
 
   -- On Windows the store access tests read a directory's DACL back
   -- through advapi32 (DirDacl), the daemon's pipe tests make tokens and

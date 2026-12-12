@@ -304,6 +304,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Drop the apt sources nothing here installs from
+        uses: ./.github/actions/apt-sources
+      # cbits/nn_bunzip.c includes bzip2's header, which a build takes from
+      # the bzip2-clib package and this job, which builds nothing, takes
+      # from Ubuntu's.
+      - name: Install bzip2's header
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libbz2-dev
       # The sources that build on Linux: test/cbits/nn_test_dacl.c and
       # sandbox/windows.c build on Windows alone, and sandbox/darwin.c on
       # macOS alone, against headers this runner does not have.  The macOS
@@ -630,7 +637,10 @@ jobs:
       # build against Windows' headers alone, so the C99 Strict job, on
       # Linux, which sees only their other branches, leaves them to this
       # step, which compiles each as the build does, with GHC's own C
-      # compiler, and fails on any warning.
+      # compiler, and fails on any warning.  GHC runs in the package
+      # environment of the build's own plan, tests and all, so cabal plans
+      # nothing again, and is given bzip2-clib, whose bzlib.h
+      # cbits/nn_bunzip.c includes, as the build gives it.
       - name: Compile the Windows C as C99 with strict warnings (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -640,7 +650,7 @@ jobs:
           mkdir -p "$out"
           for f in sandbox/windows.c cbits/*.c test/cbits/*.c; do
             echo "Checking $f ..."
-            ghc -c "$f" -Isandbox -Icbits -optc-std=c99 -optc-Wall -optc-Wextra -optc-pedantic -optc-Werror -o "$out/$(basename "$f" .c).o"
+            cabal exec --enable-tests -v0 -- ghc -c "$f" -package bzip2-clib -Isandbox -Icbits -optc-std=c99 -optc-Wall -optc-Wextra -optc-pedantic -optc-Werror -o "$out/$(basename "$f" .c).o"
           done
 
       # The suite's macOS and Windows sandbox groups run the helper this job
