@@ -245,8 +245,9 @@ data Expr
     EPathStr !Text ![StringPart]
   | -- | Variable reference, at the position its name is written, which an
     -- undefined variable is reported at (@ExprVar@, nixexpr.hh), or at none
-    -- for a variable the parser makes rather than reads: a search path's
-    -- @__findFile@ and @__nixPath@.
+    -- for a variable made rather than read: a search path's @__findFile@
+    -- and @__nixPath@, and the name of the builtin an operator calls
+    -- ('Nix.Expr.Resolve.resolveVars').
     EVar !(Maybe SrcPos) !Text
   | -- | Attribute set: @{ bindings }@ or @rec { bindings }@.
     --

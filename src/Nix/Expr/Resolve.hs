@@ -20,6 +20,13 @@
 -- their literals.
 -- A name only a @with@ could supply becomes 'EWithVar'.
 --
+-- Upstream's parser turns @-@, @*@, @/@, negation and the comparisons
+-- into calls of the builtins @__sub@, @__mul@, @__div@ and @__lessThan@,
+-- each named by a variable, which binds as any other does.  Where it
+-- binds to the base environment's builtin, the operator stays, and the
+-- evaluator runs it as the builtin; otherwise it becomes the call upstream
+-- builds, of whatever the variable resolves to.
+--
 -- Path resolution rewrites a relative path literal to an absolute one, so
 -- what it names is fixed by the file it was written in.
 --
@@ -87,8 +94,11 @@ data UnboundVariable = UnboundVariable !(Maybe SrcPos) !Text
 -- Replaces 'EVar' with 'EResolvedVar' where a lambda formal or an
 -- eligible let\/rec binding binds the variable, with 'EWithVar' where only
 -- an enclosing @with@ could, and with a literal where it names one of the
--- base environment's constants ('globalConstant').  'Left' is the
--- first unbound variable upstream's binding meets.
+-- base environment's constants ('globalConstant').  Each of @-@, @*@, @/@,
+-- negation and the comparisons, which upstream's parser turns into a call
+-- of a builtin by its name, becomes that call where the name does not
+-- resolve to the base environment's builtin ('operatorFunction').  'Left'
+-- is the first unbound variable upstream's binding meets.
 resolveVars :: SymbolOrder -> Set Text -> Expr -> Either UnboundVariable Expr
 resolveVars order globals = resolve order [GlobalNames globals]
 
@@ -187,70 +197,167 @@ resolve order stack expr = case expr of
     EWith <$> resolve order stack scope <*> resolve order (WithBarrier : stack) body
   EAssert shown cond body ->
     EAssert shown <$> resolve order stack cond <*> resolve order stack body
-  EUnary op operand -> EUnary op <$> resolve order stack operand
-  EBinary op l r -> case operandBoundFirst op of
-    LeftOperand -> EBinary op <$> resolve order stack l <*> resolve order stack r
-    RightOperand -> flip (EBinary op) <$> resolve order stack r <*> resolve order stack l
+  EUnary OpNot operand -> EUnary OpNot <$> resolve order stack operand
+  EUnary OpNegate operand -> do
+    -- @-e@ is @__sub 0 e@.
+    function <- operatorFunction stack subVariable
+    resolved <- resolve order stack operand
+    pure $ case function of
+      BaseBuiltin -> EUnary OpNegate resolved
+      BoundFunction called -> callOf called (ELit (NixInt 0)) resolved
+  EBinary op l r -> case builtinCallOf op of
+    Nothing -> EBinary op <$> resolve order stack l <*> resolve order stack r
+    Just (BuiltinCall name negation passedFirst) -> do
+      -- The call binds its function, then its arguments in the order it
+      -- passes them.
+      function <- operatorFunction stack name
+      let (first, second) = inCallOrder passedFirst (l, r)
+      resolvedFirst <- resolve order stack first
+      resolvedSecond <- resolve order stack second
+      pure $ case function of
+        BaseBuiltin -> uncurry (EBinary op) (inCallOrder passedFirst (resolvedFirst, resolvedSecond))
+        BoundFunction called -> negated negation (callOf called resolvedFirst resolvedSecond)
   where
+    callOf called first = EApp (EApp called first)
     recAttrs resolved = EAttrs True resolved NoCaptureInfo
     letIn resolved body = ELet resolved body NoCaptureInfo
+    negated Unnegated = id
+    negated Negated = EUnary OpNot
+
+-- | The variables the calls upstream's parser makes of operators name:
+-- its @sub@, @mul@, @div@ and @lessThan@ symbols.
+subVariable, mulVariable, divVariable, lessThanVariable :: Text
+subVariable = "__sub"
+mulVariable = "__mul"
+divVariable = "__div"
+lessThanVariable = "__lessThan"
+
+-- | The call of a builtin upstream's parser makes of a binary operator
+-- it has no expression of its own for (the @expr_op@ rules of parser.y):
+-- the variable naming the builtin, whether the call is the argument of a
+-- @!@, and the operand it passes first.
+data BuiltinCall = BuiltinCall !Text !Negation !Operand
+
+-- | Whether the call of a builtin an operator is made of is the argument
+-- of a @!@ (an @ExprOpNot@), as @<=@ and @>=@ are.
+data Negation = Unnegated | Negated
 
 -- | An operand of a binary operator.
 data Operand = LeftOperand | RightOperand
 
--- | The operand of a binary operator upstream binds first.  @a > b@ is
--- @b < a@ upstream, and @a <= b@ is @!(b < a)@, so their right operand is
--- bound first (parser.y); every other operator binds its left operand
--- first, as the expression it parses to holds it first.
-operandBoundFirst :: BinaryOp -> Operand
-operandBoundFirst op = case op of
-  OpGt -> RightOperand
-  OpLte -> RightOperand
-  OpAdd -> LeftOperand
-  OpSub -> LeftOperand
-  OpMul -> LeftOperand
-  OpDiv -> LeftOperand
-  OpAnd -> LeftOperand
-  OpOr -> LeftOperand
-  OpImpl -> LeftOperand
-  OpEq -> LeftOperand
-  OpNeq -> LeftOperand
-  OpLt -> LeftOperand
-  OpGte -> LeftOperand
-  OpConcat -> LeftOperand
-  OpUpdate -> LeftOperand
+-- | The call of a builtin upstream's parser makes of a binary operator,
+-- or 'Nothing' for an operator it has an expression of its own for, which
+-- holds its left operand first.  @a > b@ is @__lessThan b a@ and @a <= b@
+-- is @!(__lessThan b a)@, so the right operand is passed first; @a >= b@
+-- is @!(__lessThan a b)@.
+builtinCallOf :: BinaryOp -> Maybe BuiltinCall
+builtinCallOf op = case op of
+  OpSub -> Just (BuiltinCall subVariable Unnegated LeftOperand)
+  OpMul -> Just (BuiltinCall mulVariable Unnegated LeftOperand)
+  OpDiv -> Just (BuiltinCall divVariable Unnegated LeftOperand)
+  OpLt -> Just (BuiltinCall lessThanVariable Unnegated LeftOperand)
+  OpGt -> Just (BuiltinCall lessThanVariable Unnegated RightOperand)
+  OpLte -> Just (BuiltinCall lessThanVariable Negated RightOperand)
+  OpGte -> Just (BuiltinCall lessThanVariable Negated LeftOperand)
+  OpAdd -> Nothing
+  OpAnd -> Nothing
+  OpOr -> Nothing
+  OpImpl -> Nothing
+  OpEq -> Nothing
+  OpNeq -> Nothing
+  OpConcat -> Nothing
+  OpUpdate -> Nothing
 
--- | Resolve a variable by walking the scope stack.
+-- | A binary operator's operands in the order a call passes them, given
+-- them as written, the operand passed first; and back, as the swap is its
+-- own inverse.
+inCallOrder :: Operand -> (a, a) -> (a, a)
+inCallOrder LeftOperand operands = operands
+inCallOrder RightOperand (left, right) = (right, left)
+
+-- | What the call of a builtin an operator is made of calls.
+data OperatorFunction
+  = -- | The base environment's builtin, which the operator runs.
+    BaseBuiltin
+  | -- | The variable some other binding of the name makes, which the
+    -- operator calls.
+    BoundFunction Expr
+
+-- | The function the call of a builtin an operator is made of calls: its
+-- variable resolved as any other, with no position, as upstream's parser
+-- makes the variable with none.  Where that is the base environment's
+-- builtin the operator runs it.  Elsewhere it is the binding of a scope
+-- above the base environment, a name only a @with@ could supply, or, with
+-- neither, an undefined variable; only base names that lack the builtin's
+-- name leave the last two.
+operatorFunction :: [ScopeEntry] -> Text -> Either UnboundVariable OperatorFunction
+operatorFunction stack name = case findBinder stack name of
+  GlobalBinder -> Right BaseBuiltin
+  binder@SlotBinder {} -> bound binder
+  binder@NameBinder -> bound binder
+  binder@WithBinder -> bound binder
+  binder@NoBinder -> bound binder
+  where
+    bound binder = BoundFunction <$> variableBoundBy binder Nothing name
+
+-- | Resolve a variable by what binds it ('findBinder', 'variableBoundBy').
+resolveVar :: [ScopeEntry] -> Maybe SrcPos -> Text -> Either UnboundVariable Expr
+resolveVar stack pos name = variableBoundBy (findBinder stack name) pos name
+
+-- | A variable, at the position given, as what binds it makes it: a
+-- 'LexicalScope' makes it 'EResolvedVar', a 'NameBarrier' or the globals
+-- an 'EVar' (name-based lookup at runtime), but for a constant of the
+-- base environment ('globalConstant'), and only a @with@ an 'EWithVar'.
+-- With none to supply it, the name is undefined, an t'UnboundVariable' at
+-- the position.
+variableBoundBy :: Binder -> Maybe SrcPos -> Text -> Either UnboundVariable Expr
+variableBoundBy binder pos name = case binder of
+  SlotBinder level idx -> Right (EResolvedVar level idx)
+  NameBinder -> Right (EVar pos name)
+  GlobalBinder -> Right (maybe (EVar pos name) ELit (globalConstant name))
+  WithBinder -> Right (EWithVar name)
+  NoBinder -> Left (UnboundVariable pos name)
+
+-- | What binds a name, as the scope stack says ('findBinder').
+data Binder
+  = -- | A 'LexicalScope', at a level and an index.
+    SlotBinder !Int !Int
+  | -- | A 'NameBarrier'.
+    NameBinder
+  | -- | The names bound around the whole expression ('GlobalNames').
+    GlobalBinder
+  | -- | No scope, but an enclosing @with@ might supply it.
+    WithBinder
+  | -- | Nothing.
+    NoBinder
+
+-- | What binds a name, found by walking the scope stack.
 --
 -- The level counts how many scope entries we've crossed (each corresponds
--- to one parent hop at runtime).  A 'LexicalScope' hit yields
--- 'EResolvedVar'; a 'NameBarrier' hit yields 'EVar' (name-based lookup at
--- runtime).  Both are LEXICAL bindings, so a hit ends the walk no matter
--- how many 'WithBarrier's were crossed on the way out - in Nix a
--- with-scope never shadows a binding introduced by other means.  That
--- includes the globals at the bottom of the stack: like C++ Nix's
--- staticBaseEnv, a global (@map@, @toString@, @builtins@, ...) binds at
--- parse time, so @with { map = 42; }; map@ is the builtin upstream and
--- here.
+-- to one parent hop at runtime).  A 'LexicalScope' and a 'NameBarrier'
+-- are LEXICAL bindings, so a hit ends the walk no matter how many
+-- 'WithBarrier's were crossed on the way out - in Nix a with-scope never
+-- shadows a binding introduced by other means.  That includes the globals
+-- at the bottom of the stack: like C++ Nix's staticBaseEnv, a global
+-- (@map@, @toString@, @builtins@, ...) binds at parse time, so
+-- @with { map = 42; }; map@ is the builtin upstream and here.
 --
--- Only a name bound by NEITHER becomes a with-variable, and only under a
--- @with@; with none to supply it, the name is undefined, an
--- t'UnboundVariable' at the position the variable is written.
-resolveVar :: [ScopeEntry] -> Maybe SrcPos -> Text -> Either UnboundVariable Expr
-resolveVar fullStack pos name = go fullStack 0 False
+-- Only a name bound by NEITHER is left to a @with@, and only under one.
+findBinder :: [ScopeEntry] -> Text -> Binder
+findBinder fullStack name = go fullStack 0 False
   where
     go [] _ crossedWith
-      | crossedWith = Right (EWithVar name)
-      | otherwise = Left (UnboundVariable pos name)
+      | crossedWith = WithBinder
+      | otherwise = NoBinder
     go (LexicalScope scope : rest) level crossedWith =
       case Map.lookup name scope of
-        Just idx -> Right (EResolvedVar level idx)
+        Just idx -> SlotBinder level idx
         Nothing -> go rest (level + 1) crossedWith
     go (NameBarrier names : rest) level crossedWith
-      | Set.member name names = Right (EVar pos name)
+      | Set.member name names = NameBinder
       | otherwise = go rest (level + 1) crossedWith
     go (GlobalNames names : rest) level crossedWith
-      | Set.member name names = Right (maybe (EVar pos name) ELit (globalConstant name))
+      | Set.member name names = GlobalBinder
       | otherwise = go rest (level + 1) crossedWith
     -- WithBarrier does NOT increment level (with doesn't create an env
     -- level at runtime); it only records that an enclosing with exists.

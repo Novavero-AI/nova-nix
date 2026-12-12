@@ -381,6 +381,47 @@ testEvalArithmetic = do
         assertEval "neg-zero" "builtins.toJSON [ (-(0.0)) (-(-0.0)) ]" (mkStr "[0.0,0.0]"),
       runTest "negating a non-number fails as builtins.sub does" $
         assertEvalError "neg-set" "-{ }" "expected an integer but found a set: { }",
+      -- Upstream's parser makes -, * and / calls of __sub, __mul and
+      -- __div, and -e the call __sub 0 e (parser.y), each name read as a
+      -- variable, so what a let, a recursive set or a function's argument
+      -- binds the name to is called, the operands passed unevaluated in
+      -- order; a with cannot change it, as the builtin binds first.
+      runTest "a let binding __sub is what - calls" $
+        assertEval "let-sub" "let __sub = a: b: \"${toString a} minus ${toString b}\"; in 1 - 2" (mkStr "1 minus 2"),
+      runTest "a let binding __sub is what negation calls, from 0" $
+        assertEval "let-negate" "let __sub = a: b: \"${toString a} minus ${toString b}\"; in -5" (mkStr "0 minus 5"),
+      runTest "a function's argument named __mul is what * calls" $
+        assertEval "formal-mul" "(__mul: 2 * 3) (a: b: \"${toString a} times ${toString b}\")" (mkStr "2 times 3"),
+      runTest "a set pattern's formal named __div is what / calls" $
+        assertEval "pattern-div" "({ __div }: 6 / 2) { __div = a: b: \"${toString a} over ${toString b}\"; }" (mkStr "6 over 2"),
+      runTest "a recursive set binding __sub is what - calls" $
+        assertEval "rec-sub" "rec { __sub = a: b: \"rec\"; x = 1 - 2; }.x" (mkStr "rec"),
+      runTest "a recursive set's __overrides replaces the binding - calls" $
+        assertEval "overrides-sub" "rec { __overrides = { __sub = a: b: \"overridden\"; }; __sub = a: b: \"rec\"; x = 1 - 2; }.x" (mkStr "overridden"),
+      runTest "a set that is not recursive binds nothing - calls" $
+        assertEval "set-sub" "{ __sub = a: b: 7; x = 1 - 2; }.x" (VInt (-1)),
+      runTest "a binding of __sub in an enclosing scope is what - calls" $
+        assertEval "outer-sub" "(__sub: x: x - 1) (a: b: \"${toString a} minus ${toString b}\") 5" (mkStr "5 minus 1"),
+      runTest "the innermost binding of __sub is what - calls" $
+        assertEval "inner-sub" "let __sub = a: b: \"outer\"; in let __sub = a: b: \"inner\"; in 1 - 2" (mkStr "inner"),
+      runTest "a set pattern's name for the whole argument named __mul is what * calls" $
+        assertEval "at-name-mul" "(__mul@{ __functor, ... }: 2 * 3) { __functor = self: a: b: \"${toString a} times ${toString b}\"; }" (mkStr "2 times 3"),
+      runTest "a binding of __sub is what - calls in a formal's default" $
+        assertEval "default-sub" "({ __sub ? (a: b: \"${toString a} minus ${toString b}\"), x ? 1 - 2 }: x) { }" (mkStr "1 minus 2"),
+      runTest "a let inheriting __sub from a set is what - calls" $
+        assertEval "inherit-from-sub" "let inherit ({ __sub = a: b: \"inherited\"; }) __sub; in 1 - 2" (mkStr "inherited"),
+      runTest "a let inheriting __sub from an enclosing scope is what - calls" $
+        assertEval "inherit-sub" "let __sub = a: b: \"inherited\"; in let inherit __sub; in 1 - 2" (mkStr "inherited"),
+      runTest "the operands are passed to a binding of __sub unevaluated" $
+        assertEval "lazy-operands" "let __sub = a: b: 7; in 1 - throw \"x\"" (VInt 7),
+      runTest "an application of - adds an argument to the call of a binding" $
+        assertEval "applied-sub" "let __sub = a: b: c: a + b + c; in (1 - 2) 3" (VInt 6),
+      runTest "a with binding __sub is not what - calls" $
+        assertEval "with-sub" "with { __sub = a: b: 9; }; 5 - 1" (VInt 4),
+      runTest "a binding of __sub that is no function is refused as a call" $
+        assertEvalError "sub-not-function" "let __sub = 1; in 1 - 2" "attempt to call something which is not a function but an integer: 1",
+      runTest "a binding of __sub that takes one argument is refused as a call of what it gives" $
+        assertEvalError "sub-one-argument" "let __sub = a: a; in 1 - 2" "attempt to call something which is not a function but an integer: 1",
       -- -, *, / and the arithmetic builtins are upstream's prim_sub,
       -- prim_mul, prim_div and prim_add (primops.cc at 2.24.9): forceInt
       -- on both operands, or forceFloat on both once either is a float.
@@ -472,6 +513,16 @@ testEvalComparison = do
       failsInChild "of two operands of <= that fail, the right is reported" "(throw \"x\") <= (throw \"y\")" (evalFailed ["in the argument of '!'"] "y"),
       failsInChild "of two operands of < that fail, the left is reported" "(throw \"x\") < (throw \"y\")" (evalFailed [] "x"),
       failsInChild "of two operands of >= that fail, the left is reported" "(throw \"x\") >= (throw \"y\")" (evalFailed ["in the argument of '!'"] "x"),
+      -- Each comparison is a call of __lessThan read as a variable
+      -- (parser.y), so a binding of the name is what it calls, with the
+      -- operands in the call's order, and <= and >= negate what it gives.
+      runTest "a let binding __lessThan is what < and > call, > with its right operand first" $
+        assertEval "let-less-than" "let __lessThan = a: b: \"${toString a}<${toString b}\"; in (1 < 2) + \" \" + (1 > 2)" (mkStr "1<2 2<1"),
+      runTest "<= negates a binding of __lessThan called with its right operand first" $
+        assertEval "let-at-most" "let __lessThan = a: b: a == 2; in 1 <= 2" (VBool False),
+      runTest ">= negates a binding of __lessThan called with its left operand first" $
+        assertEval "let-at-least" "let __lessThan = a: b: a == 2; in 2 >= 1" (VBool False),
+      failsInChild "a binding of __lessThan giving <= no Boolean is refused under the argument of !" "let __lessThan = a: b: \"hi\"; in 1 <= 2" (evalFailed ["in the argument of '!'"] "expected a Boolean but found a string: \"hi\""),
       runTest "int neq" $
         assertEval "neq" "1 != 2" (VBool True),
       runTest "int lt" $
@@ -8075,6 +8126,7 @@ testBatchEIO = do
         createDirectoryIfMissing True testDir
         TIO.writeFile (testDir </> "scoped.nix") "x"
         TIO.writeFile (testDir </> "usetrue.nix") "[ true null ]"
+        TIO.writeFile (testDir </> "subtract.nix") "1 - 2"
     )
     ( do
         exists <- doesDirectoryExist testDir
@@ -8092,6 +8144,12 @@ testBatchEIO = do
           "scopedImport's scope shadows true and null"
           testDir
           ("builtins.scopedImport { true = 5; } " <> nixQuotedPath (testDir </> "usetrue.nix") <> " == [ 5 null ]")
+          (VBool True),
+        -- So is the builtin an operator calls.
+        runTestIO
+          "scopedImport's scope binding __sub is what - calls"
+          testDir
+          ("builtins.scopedImport { __sub = a: b: [ a b ]; } " <> nixQuotedPath (testDir </> "subtract.nix") <> " == [ 1 2 ]")
           (VBool True)
       ]
 
