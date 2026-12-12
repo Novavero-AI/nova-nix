@@ -9,7 +9,8 @@ name: Parity
 # `nova-nix instantiate` prints the lines `nix-instantiate` prints, that
 # upstream substitutes from a binary cache that `nova-nix push` writes to a
 # directory, that it builds what upstream builds and refuses what upstream
-# refuses, that a profile nova-nix keeps goes through the generations
+# refuses, that a build that fails exits with the status upstream's does,
+# that a profile nova-nix keeps goes through the generations
 # upstream's does, that `derivation show` prints the JSON upstream's does,
 # and, on the row of the Nix the package set holds itself to, that both
 # evaluators print the same derivation graph for the package set that
@@ -247,6 +248,17 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/build-cases.sh
+
+      # Builds that fail, by both, compared by the status each exits with:
+      # a builder's failure, a fixed output's hash mismatch, a check's
+      # difference and an import from derivation.  Upstream's daemon reports
+      # every failed build as 1, so upstream runs as root, through sudo, on
+      # the local store.  It reads nothing of the nixpkgs tree, so it runs
+      # whatever the evaluator cases found.
+      - name: Failed builds' statuses vs upstream Nix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/status-cases.sh
 
       # A file:// cache that nova-nix pushes, signed with a key made for the
       # run and then made read-only, which this row's upstream must
