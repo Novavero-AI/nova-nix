@@ -3,13 +3,14 @@
 
 -- | The store a command works against, as a record of its operations:
 -- what it holds, adding what an evaluation wrote, adding a tree by its
--- content, building, checking, and rooting an out-link, and whether
--- evaluation writes its trees in the store's directory or hands each to
--- the store ('EvalWrites').  A command runs over the record rather than
--- an open t'Nix.Store.Handle.Store', so it runs as well over a store
--- reached some other way ("Nix.Daemon.ClientStore" reaches one through a
--- daemon), and over a fake one in tests, in the pattern of
--- "Nix.Realise"'s 'Nix.Realise.RealiseEffects'.
+-- content, building, making a path valid, checking, and rooting an
+-- out-link, and whether evaluation writes its trees in the store's
+-- directory or hands each to the store ('EvalWrites').  A command runs
+-- over the record rather than an open t'Nix.Store.Handle.Store', so it
+-- runs as well over a store reached some other way
+-- ("Nix.Daemon.ClientStore" reaches one through a daemon), and over a
+-- fake one in tests, in the pattern of "Nix.Realise"'s
+-- 'Nix.Realise.RealiseEffects'.
 --
 -- 'withLocalStore' gives the operations of the store in a directory,
 -- which it opens when an operation first needs it and closes once, when
@@ -52,7 +53,9 @@ where
 import Control.Concurrent.MVar (modifyMVarMasked, newMVar, swapMVar)
 import Control.Exception (bracket, catch, displayException)
 import Control.Monad (filterM)
+import Data.Bifunctor (bimap)
 import Data.ByteString (ByteString)
+import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
@@ -63,9 +66,9 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Traversable (for)
-import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), SubstitutionAccess (..), buildRequests, checkStored, realiseWithoutWriting, stopReported)
+import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), SubstitutionAccess (..), buildRequests, checkStored, ensurePath, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
-import Nix.Realise (ordinaryFailureStatus)
+import Nix.Realise (ensureFailureMessage, ordinaryFailureStatus)
 import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
@@ -137,6 +140,14 @@ data StoreOps m = StoreOps
     -- | Realise each derivation for the outputs a request names, with the
     -- message and status of a build that stops.
     soBuild :: !([(StorePath, Set Text)] -> m (Either BuildStop ())),
+    -- | Make a path valid, as upstream's @ensurePath@ does: one the store
+    -- holds is, and another is substituted with what it references, or
+    -- the stop says why it cannot be, in upstream's words.  The local
+    -- store substitutes from the configuration's caches
+    -- ('Nix.Builder.ensurePath'), and a store reached through a daemon
+    -- asks the daemon to ensure the path, which roots it for the
+    -- connection.
+    soEnsurePath :: !(StorePath -> m (Either BuildStop ())),
     -- | Check one derivation for the outputs named, as @nova-nix build
     -- --check@ does for the outputs it selected, with the message and
     -- status of a check that stops: those outputs have to be valid, and
@@ -233,9 +244,11 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- make this store's database there ("Nix.Store.Upstream").  Under
 -- 'RefuseSubstitution' a build there opens nothing and refuses only what
 -- it would build ('realiseWithoutWriting'), so a substitution is refused
--- in upstream's read-only words first.  An add answers a source whose
--- tree cannot be read with the words of the access that failed, and its
--- other failures are those of 'Nix.Store.materializeEvalSources',
+-- in upstream's read-only words first.  An ensure there opens nothing:
+-- a path whose tree is there is valid, and any other is refused for the
+-- store, since substituting it would register it there.  An add answers
+-- a source whose tree cannot be read with the words of the access that
+-- failed, and its other failures are those of 'Nix.Store.materializeEvalSources',
 -- 'Nix.Store.materializeEvalStoreWrites' and 'Nix.Store.writeDrvClosure',
 -- which throw.  A derivation that does not read is answered, before
 -- anything is written, with the words of 'Nix.Store.readRecordedDerivations'.
@@ -258,6 +271,13 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
               Just reason -> case bcSubstitution config of
                 SubstituteFromCaches -> pure (Left (BuildStop reason ordinaryFailureStatus))
                 RefuseSubstitution -> realiseWithoutWriting logger config (heldIn (localQueries dir)) reason requests,
+          soEnsurePath = \path ->
+            refusing >>= \case
+              Nothing -> useStore >>= \store -> bimap ensureStop (const ()) <$> ensurePath config store path
+              Just reason ->
+                heldIn (localQueries dir) path <&> \case
+                  True -> Right ()
+                  False -> Left (BuildStop reason ordinaryFailureStatus),
           soCheck = \drvPath outputs -> building (\store -> checkStored config store drvPath (Set.fromList (NE.toList outputs))),
           soAddOutLinkRoot = \link path -> useStore >>= \store -> addOutLinkRoot store link path,
           soEvalWrites = WrittenInDirectory
@@ -265,6 +285,7 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
       where
         building run = refusing >>= maybe (useStore >>= run) (pure . Left . (`BuildStop` ordinaryFailureStatus))
         heldIn queries path = Set.member path <$> sqValidPaths queries (Set.singleton path)
+        ensureStop failure = BuildStop (ensureFailureMessage failure) ordinaryFailureStatus
 
 -- | The queries of the store in a directory for a session that only
 -- reads: each opens the store's database read-only for itself and closes

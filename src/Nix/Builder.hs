@@ -93,6 +93,7 @@ module Nix.Builder
     checkStored,
     substituteOffered,
     substituteFromCaches,
+    ensurePath,
 
     -- * Build configuration
     BuildConfig (..),
@@ -170,7 +171,7 @@ import Nix.Hash (FileIngestionMethod (..), IncrementalHash, hashFinalizeBytes, h
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, attemptFailureMessage, catchSync, defaultFetchRetryPolicy, downloadUrlWith, exceptionMessage, ioRetryEffects, retryTransient)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome, DifferingRebuild (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
@@ -3502,6 +3503,26 @@ substitutablePaths config store paths = runRealising config (fmap (Set.fromList 
 substituteFromCaches :: BuildConfig -> Store -> [StorePath] -> IO ClosureOutcome
 substituteFromCaches config store paths =
   runRealising config (substituteClosure (substEffects config store) paths)
+
+-- | Make a path valid, as upstream's worker does for @ensurePath@
+-- (@Worker::ensurePath@ in build\/entry-points.cc at 2.36.0): one the
+-- store holds is valid already, and another is substituted from
+-- 'bcCaches' with what it references ('substituteFromCaches'), or fails
+-- as the substitution ended: no cache supplying the path, a cache
+-- lacking something it references, or a cache that could not be asked.
+-- Under 'RefuseSubstitution' the substitution is refused in upstream's
+-- read-only words.
+ensurePath :: BuildConfig -> Store -> StorePath -> IO (Either EnsureFailure PathEnsured)
+ensurePath config store path =
+  isValid store path >>= \case
+    True -> pure (Right PathWasValid)
+    False ->
+      substituteFromCaches config store [path] <&> \case
+        ClosureComplete -> Right PathSubstituted
+        ClosureUnavailable -> Left (NoSubstituter path)
+        ClosureFailed -> Left (NoSubstituter path)
+        ClosureIncomplete -> Left (ReferencesUnsubstituted path)
+        ClosureQueryFailed why -> Left (CacheUnasked why)
 
 -- | Build one derivation, a failure as the realisation takes it
 -- ('failedBuild').

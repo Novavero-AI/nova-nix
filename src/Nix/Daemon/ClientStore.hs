@@ -53,7 +53,11 @@
 -- daemon fails stops with the daemon's message and status; from protocol
 -- 1.26 on the status is not sent and reads as 1, as upstream's client
 -- reads it.  A read-only evaluation's realisation substitutes in the
--- daemon, as upstream's does through its daemon.
+-- daemon, as upstream's does through its daemon.  A path is made valid
+-- by asking the daemon to ensure it, as upstream's client asks
+-- (@RemoteBuilder::ensurePath@ in remote-store.cc at 2.36.0), which
+-- roots it for the connection, and one the daemon cannot make valid
+-- stops as a failed build does.
 --
 -- == Push and trust
 --
@@ -175,6 +179,7 @@ import Nix.Daemon.Client
     buildPaths,
     buildPathsWithResults,
     continueSession,
+    ensurePath,
     newRelay,
     offeredVersion,
     openSession,
@@ -648,6 +653,7 @@ daemonOps config session =
       soAddEvalObjects = addEvalObjects config session,
       soAddSourceTree = addSourceTree session,
       soBuild = buildRequested session,
+      soEnsurePath = \path -> first buildStop <$> operate session (ensurePath path),
       soCheck = \drv outputs -> buildThrough session [DerivedBuilt drv (someOutputs (NE.map OutputName outputs))] Proto.BuildCheck,
       soAddOutLinkRoot = makeOutLinkRoot (dscFileDir config) (outLinkRooting session),
       soEvalWrites = AddedAsMade (MadeOps {moAdd = addEvalWrite session, moHold = holdPath session})

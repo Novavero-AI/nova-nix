@@ -11,6 +11,7 @@ module Test.Cli
     testKeyCLI,
     testEvalOutputCLI,
     testImportFromDerivationCLI,
+    testEnsurePathCLI,
     testCheckCLI,
     testDevelopCLI,
     testBuildUmaskCLI,
@@ -87,7 +88,7 @@ import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
 import qualified Nix.Profile.Generation as Gen
 import Nix.Push.Directory (ed25519SeedBytes)
-import Nix.Store (Store (..), addToStore, canonicalizeMetadata, closeStore, isValid, openStore)
+import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, isValid, openStore)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePathBaseName, storePathToFilePath, storePathToText)
@@ -977,37 +978,35 @@ testExecWrapperCLI = do
 
 -- | A failure no command handles prints as upstream's handleExceptions
 -- prints one, a single @error:@ line and exit status 1, not GHC's
--- "Uncaught exception" report.  A derivation whose context names a path
--- the store never registered meets the store's refusal while its @.drv@
--- is written, before anything builds.
+-- "Uncaught exception" report.  A store made at one directory and moved
+-- to another meets the store's refusal of its rows as a build opens it,
+-- once evaluation is done, to add what evaluation made.
 testUncaughtIOFailureCLI :: IO [Bool]
 testUncaughtIOFailureCLI = do
   putStrLn "cli/uncaught-io-failure"
   tmpBase <- getTemporaryDirectory
   let root = tmpBase </> "nova-nix-test-cli-io-failure"
   ambient <- isolatedStoreEnvironment root
-  let missing :: String
-      missing = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gone"
-      source =
-        "derivation { name = \"unregistered\"; system = builtins.currentSystem; builder = \"/bin/sh\"; dep = builtins.appendContext \"\" { \""
-          <> missing
-          <> "\" = { path = true; }; }; }"
+  let source = "derivation { name = \"moved\"; system = builtins.currentSystem; builder = \"/bin/sh\"; }"
       isolatedEnv =
         ("NIX_CONFIG", noCachesConfig)
           : ("XDG_CONFIG_HOME", root </> "config")
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME"]) ambient
+      runCLI args = Proc.readCreateProcessWithExitCode ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just isolatedEnv}) ""
   bracket_
     (forceRemoveIfExists root >> createDirectoryIfMissing True root)
     (forceRemoveIfExists root)
     ( do
-        (code, _, err) <-
-          Proc.readCreateProcessWithExitCode
-            ((Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "build", "--expr", source, "--store", root </> "store"]) {Proc.env = Just isolatedEnv})
-            ""
+        made <- runCLI ["eval", "--read-write-mode", "--expr", "builtins.toFile \"moved\" \"x\"", "--store", root </> "made"]
+        madeAt <- canonicalStoreDir (StoreDir (root </> "made"))
+        Dir.renameDirectory (root </> "made") (root </> "moved")
+        movedTo <- canonicalStoreDir (StoreDir (root </> "moved"))
+        (code, _, err) <- runCLI ["build", "--no-out-link", "--expr", source, "--store", root </> "moved"]
+        let refusal = "error: store '" <> unStoreDir movedTo <> "' was made at '" <> unStoreDir madeAt <> "', and its paths and the outputs built in it name that directory; use it from there"
         sequence
-          [ runTest "uncaught I/O failure exits 1" (assertEqual "exit code" (ExitFailure 1) code),
+          [ runTest "uncaught I/O failure exits 1" (assertEqual ("exit code; making the store: " <> T.pack (show made)) (ExitFailure 1) code),
             runTest "uncaught I/O failure prints upstream's error line" $
-              assertEqual "stderr" ["error: path '" <> missing <> "' is not valid"] (map (filter (/= '\r')) (lines err))
+              assertEqual "stderr" [refusal] (map (filter (/= '\r')) (lines err))
           ]
     )
 
@@ -1640,6 +1639,88 @@ testImportFromDerivationCLI = do
                     not readOnlyStoreMade ->
                       Pass
                 _ -> Fail (outcome refusedRun)
+          ]
+    )
+
+-- | @builtins.storePath@ and @builtins.appendContext@ through the real
+-- CLI: under @build@ and @eval --read-write-mode@ each makes the path it
+-- names valid during evaluation, substituting it from a cache that holds
+-- it and failing in upstream's words when none does, and a read-only
+-- @eval@ does neither, as upstream's do unless its store is read-only
+-- (@prim_storePath@ in primops.cc and @prim_appendContext@ in
+-- context.cc, at 2.36.0).
+testEnsurePathCLI :: IO [Bool]
+testEnsurePathCLI = do
+  putStrLn "cli/ensure-path"
+  tmpBase <- getTemporaryDirectory
+  let root = tmpBase </> "nova-nix-test-cli-ensure-path"
+  ambient <- isolatedStoreEnvironment root
+  let isolatedEnv =
+        ("NIX_CONFIG", noCachesConfig)
+          : ("XDG_CONFIG_HOME", root </> "config")
+          : ("XDG_CACHE_HOME", root </> "cache")
+          : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) ambient
+      runCLI args =
+        Proc.readCreateProcessWithExitCode
+          ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just isolatedEnv})
+          ""
+      cachedBytes = "held by a cache\n" :: BS.ByteString
+      cachedNar = NAR.serialise (NAR.NarRegular False cachedBytes)
+      quoted path = "\"" <> T.unpack (storePathToText defaultStoreDir path) <> "\""
+      storePathOf path = "builtins.storePath " <> quoted path
+      appending path = "builtins.appendContext " <> quoted path <> " { " <> quoted path <> " = { path = true; }; }"
+      dependingOn source = "derivation { name = \"ensure-dependent\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; src = " <> source <> "; }"
+      readThrough source = "builtins.readFile (" <> source <> ")"
+      evalIn store flags source = runCLI (["eval"] ++ flags ++ ["--expr", source, "--store", root </> store])
+      lastLineOf err = listToMaybe (reverse (filter (not . T.null) (map T.strip (T.lines (T.pack err)))))
+      printed out = listToMaybe (reverse (filter (not . null) (lines (filter (/= '\r') out))))
+      outcome (code, out, err) = "exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err
+  absent <- either (fail . show) pure (makeFixedOutputPath "ensure-absent" "sha256" FlatIngestion (sha256Digest "no cache holds this\n"))
+  cached <- either (fail . show) pure (makeFixedOutputPath "ensure-cached" "sha256" FlatIngestion (sha256Digest cachedBytes))
+  (trustedKey, cachedNarInfo) <- either fail pure (signedTestNarInfo cached [] "nar/cached.nar" cachedNar)
+  let route target _
+        | target == "/" <> TE.encodeUtf8 (spHash cached) <> ".narinfo" = Send (httpResponse "200 OK" (TE.encodeUtf8 cachedNarInfo))
+        | target == "/nar/cached.nar" = Send (httpResponse "200 OK" cachedNar)
+        | otherwise = Send (httpResponse "404 Not Found" "missing")
+      cacheFlags base = ["--substituter", T.unpack base, "--trusted-key", T.unpack trustedKey]
+      unobtainable = "error: path '" <> storePathToText defaultStoreDir absent <> "' is required, but there is no substituter that can build it"
+      refusedAbsent run@(code, _, err) = case lastLineOf err of
+        Just line | code == ExitFailure 1, line == unobtainable -> Pass
+        _ -> Fail (outcome run)
+  bracket_
+    (forceRemoveIfExists root >> createDirectoryIfMissing True root)
+    (forceRemoveIfExists root)
+    ( do
+        storedRun <- evalIn "read-write" ["--read-write-mode"] (storePathOf absent)
+        appendedRun <- evalIn "read-write" ["--read-write-mode"] (appending absent)
+        builtRuns <- traverse (\source -> runCLI ["build", "--no-out-link", "--expr", dependingOn source, "--store", root </> "build"]) [storePathOf absent, appending absent]
+        (readOnlyRuns, readOnlyRequests) <-
+          withBinaryCache route $ \base requests ->
+            (,) <$> traverse (evalIn "read-only" (cacheFlags base)) [storePathOf absent, appending absent, storePathOf cached] <*> requests
+        readOnlyStoreMade <- Dir.doesPathExist (root </> "read-only")
+        substitutedRuns <-
+          withBinaryCache route $ \base _ ->
+            traverse
+              (\(store, source) -> evalIn store ("--read-write-mode" : cacheFlags base) (readThrough source))
+              [("substituted-by-storepath", storePathOf cached), ("substituted-by-appendcontext", appending cached)]
+        sequence
+          [ runTest "eval --read-write-mode fails storePath of a path no cache holds during evaluation, in upstream's words" (refusedAbsent storedRun),
+            runTest "eval --read-write-mode fails appendContext naming a path no cache holds during evaluation, in upstream's words" (refusedAbsent appendedRun),
+            runTest "build fails evaluating a derivation that depends on a storePath or an appendContext no cache holds, in upstream's words" (allFailures (map refusedAbsent builtRuns)),
+            runTest "eval returns storePath and appendContext of a path the store does not hold, asks no cache and makes no store" $
+              case readOnlyRuns of
+                [(ExitSuccess, storedOut, _), (ExitSuccess, appendedOut, _), (ExitSuccess, cachedOut, _)]
+                  | printed storedOut == Just (quoted absent),
+                    printed appendedOut == Just (quoted absent),
+                    printed cachedOut == Just (quoted cached),
+                    null readOnlyRequests,
+                    not readOnlyStoreMade ->
+                      Pass
+                runs -> Fail (T.intercalate "; " (map outcome runs) <> "; requests=" <> T.pack (show readOnlyRequests)),
+            runTest "eval --read-write-mode substitutes the path storePath and appendContext name from a cache before they return" $
+              if map (\(_, out, _) -> printed out) substitutedRuns == replicate 2 (Just "\"held by a cache\\n\"")
+                then Pass
+                else Fail (T.intercalate "; " (map outcome substitutedRuns))
           ]
     )
 

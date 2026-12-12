@@ -283,12 +283,14 @@ data Held = Held
   }
 
 -- | What the daemon in memory was asked: to root a path, which paths it
--- holds, a path's record, and which paths a substituter offers.
+-- holds, a path's record, which paths a substituter offers, and to make
+-- a path valid.
 data Called
   = TempRooted !StorePath
   | Queried !(Set StorePath)
   | InfoQueried !StorePath
   | OfferQueried !(Set StorePath)
+  | Ensured !StorePath
   deriving (Eq, Show)
 
 -- | An upload as the daemon in memory was sent it.
@@ -303,6 +305,11 @@ data Upload = Upload
 
 -- | The path the daemon in memory makes of an upload, or why it refuses.
 type PathFor = Ops.DumpUpload -> BS.ByteString -> Either Proto.DaemonError StorePath
+
+-- | How the daemon in memory refuses to make valid a path it does not
+-- hold.
+unensuredText :: StorePath -> Text
+unensuredText path = "no substituter holds " <> spName path
 
 -- | The path an upload's content makes, as the daemon makes it.
 contentPath :: PathFor
@@ -346,7 +353,9 @@ unavailableStore =
 
 -- | The daemon in memory: it answers which paths are valid and a path's
 -- info, takes temporary roots and indirect roots, records every dump it is
--- sent and every build it is asked for, and makes the path 'PathFor' says.
+-- sent and every build it is asked for, makes the path 'PathFor' says,
+-- and makes valid only a path it holds, refusing any other with
+-- 'unensuredText'.
 fakeDaemonStore :: Proto.NarHash -> PathFor -> IORef Held -> Ops.DaemonStore IO
 fakeDaemonStore narHash pathFor state =
   unavailableStore
@@ -354,6 +363,10 @@ fakeDaemonStore narHash pathFor state =
         modifyIORef' state (\held -> held {heldCalls = heldCalls held ++ [Queried paths], heldSettings = heldSettings held ++ [Ops.connClient (Ops.workSettings work)]})
         Right . Set.intersection paths . Map.keysSet . heldValid <$> readIORef state,
       Ops.dsAddTempRoot = \_ path -> Right () <$ modifyIORef' state (\held -> held {heldCalls = heldCalls held ++ [TempRooted path]}),
+      Ops.dsEnsurePath = \_ path -> do
+        modifyIORef' state (\held -> held {heldCalls = heldCalls held ++ [Ensured path]})
+        holds <- Map.member path . heldValid <$> readIORef state
+        pure (if holds then Right () else Left (Ops.daemonError (unensuredText path))),
       Ops.dsAddIndirectRoot = \_ bytes -> Right () <$ modifyIORef' state (\held -> held {heldIndirectRoots = heldIndirectRoots held ++ [bytes]}),
       Ops.dsBuildPaths = \work targets mode -> do
         modifyIORef' state (\held -> held {heldBuilds = heldBuilds held ++ [(targets, mode)]})
@@ -1096,6 +1109,15 @@ memoryTests narHash =
               [([(path, Proto.outputsSpecNames spec) | Proto.DerivedBuilt path spec <- targets], mode) | (targets, mode) <- heldBuilds state]
             `andThen` assertEqual "nothing to build" (Right (), Right ()) nothingAsked
             `andThen` assertEqual "connections made" (0, 0) dials,
+      -- Upstream's client sends the path to the daemon, which ensures it
+      -- (RemoteBuilder::ensurePath in remote-store.cc at 2.36.0).
+      runTestM "a path is made valid by asking the daemon to ensure it, and one the daemon cannot make valid stops with its refusal" $ do
+        daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
+        ensured <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops -> (,) <$> soEnsurePath ops fooPath <*> soEnsurePath ops missingPath
+        state <- readIORef (fakeHeld daemon)
+        pure $
+          assertEqual "ensured" (Right (), Left (RealisationStopped (TE.encodeUtf8 (unensuredText missingPath)) 1)) ensured
+            `andThen` assertEqual "asked" [Ensured fooPath, Ensured missingPath] [call | call@(Ensured _) <- heldCalls state],
       -- nix-build asks a check of the output it selected alone
       -- (nix-build.cc at 2.36.0).
       runTestM "a check asks the daemon for the outputs it names under the check mode" $ do

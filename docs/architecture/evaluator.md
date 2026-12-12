@@ -259,6 +259,12 @@ nothing. `build`, and the other commands that add what they evaluate to
 the store, use a read-write one, and once evaluation ends they add
 everything it made, references first, before anything is realised.
 
+In a read-write session `builtins.storePath` and `builtins.appendContext`
+make the store path they name valid as they run, as upstream's do unless
+its store is read-only: a path the store holds, or evaluation made, is
+valid already, another is substituted from the caches, and one no cache
+has fails the evaluation. A read-only session leaves the path as it is.
+
 Coercing a path to a string, as `"${./src}"` does, hashes the tree and
 names its store path without copying it. The session records the copy,
 and when its objects are added to the store, the copy is made from the

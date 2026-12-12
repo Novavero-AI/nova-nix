@@ -73,6 +73,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
 import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEach, checkStored, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
+import qualified Nix.Builder as Builder
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
 import Nix.Daemon.Connection (ConnectionEnd, ServerConfig (..), Transport, serveConnection)
@@ -92,7 +93,7 @@ import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, readStored
 import Nix.HostPath (hostPathBytes)
 import Nix.Key (KeyRefusal (..), keyRefusalReason, parsePublicKey, trustedKeys, verifyingKey)
 import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), logWarning)
-import Nix.Realise (ClosureOutcome (..), MissingPaths (..), OutputSelection (..), RequestOutcome (..), Wanted (..), realiseFailureMessage)
+import Nix.Realise (ClosureOutcome (..), EnsureFailure (..), MissingPaths (..), OutputSelection (..), PathEnsured (..), RequestOutcome (..), Wanted (..), ensureFailureMessage, realiseFailureMessage)
 import qualified Nix.Realise as Realise
 import Nix.Store (SignatureRequirement (..), Store (..), isValid)
 import Nix.Store.CaseSensitive (volumeCaseHack)
@@ -390,37 +391,28 @@ queryValid (Working config store) substitute paths = case substitute of
     substituteOne path =
       reading (substituteFromCaches config store [path]) >>= \case
         Right ClosureComplete -> pure ()
-        _ -> logWarning (stLogger store) (requiredMessage path)
+        _ -> logWarning (stLogger store) (ensureFailureMessage (NoSubstituter path))
 
 -- | Make a path valid: one that is already valid is, and another is
 -- substituted with what it references, or fails in upstream's words.
 ensurePath :: Working -> StorePath -> IO (Either DaemonError ())
 ensurePath working path = (>>= either (Left . daemonError . snd) (const (Right ()))) <$> pathOutcome working path
 
--- | How making a path valid ends, as upstream's goal for substituting it
--- ends: valid already, or substituted; or failed, with the kind of
--- failure and upstream's message, no cache holding the path or something
--- it references.  A cache that cannot be asked ends the whole call, as
--- upstream's goal throws then.
+-- | How making a path valid ends ('Nix.Builder.ensurePath'), as
+-- upstream's goal for substituting it ends: valid already, or
+-- substituted; or failed, with the kind of failure and upstream's
+-- message, no cache holding the path or something it references.  A
+-- cache that cannot be asked ends the whole call, as upstream's goal
+-- throws then.
 pathOutcome :: Working -> StorePath -> IO (Either DaemonError (Either (Proto.FailureStatus, Text) Proto.SuccessStatus))
 pathOutcome (Working config store) path =
-  reading (isValid store path) >>= \case
-    Left err -> pure (Left err)
-    Right True -> pure (Right (Right Proto.AlreadyValid))
-    Right False ->
-      reading (substituteFromCaches config store [path]) <&> \case
-        Left err -> Left err
-        Right ClosureComplete -> Right (Right Proto.Substituted)
-        Right (ClosureQueryFailed why) -> Left (daemonError why)
-        Right ClosureIncomplete -> Right (Left (Proto.DependencyFailed, "some references of path '" <> spelled <> "' could not be realised"))
-        Right ClosureUnavailable -> Right (Left (Proto.NoSubstituters, requiredMessage path))
-        Right ClosureFailed -> Right (Left (Proto.NoSubstituters, requiredMessage path))
-  where
-    spelled = storePathToText defaultStoreDir path
-
--- | Upstream's report of a path no cache could substitute.
-requiredMessage :: StorePath -> Text
-requiredMessage path = "path '" <> storePathToText defaultStoreDir path <> "' is required, but there is no substituter that can build it"
+  reading (Builder.ensurePath config store path) <&> \case
+    Left err -> Left err
+    Right (Right PathWasValid) -> Right (Right Proto.AlreadyValid)
+    Right (Right PathSubstituted) -> Right (Right Proto.Substituted)
+    Right (Left (CacheUnasked why)) -> Left (daemonError why)
+    Right (Left failure@(ReferencesUnsubstituted _)) -> Right (Left (Proto.DependencyFailed, ensureFailureMessage failure))
+    Right (Left failure@(NoSubstituter _)) -> Right (Left (Proto.NoSubstituters, ensureFailureMessage failure))
 
 -- | Realise derived paths as upstream's daemon builds them: each store
 -- path as it is made valid ('ensurePath'), and the outputs of each
