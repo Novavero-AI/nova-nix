@@ -192,15 +192,16 @@ data EscapeFilter
 
 -- | A build-log line, or a message of several lines, as upstream's default
 -- logger writes it to standard error, at no width limit: an escape
--- sequence is dropped unless the filter keeps it, a tab becomes spaces up
--- to the next multiple of eight columns, a bell or carriage return is
--- dropped, and every other byte is kept.  A column is one character: a
--- UTF-8 lead byte with as many continuation bytes as it announces and as
--- follow it, or any other byte alone, except that a line feed takes no
--- column, so that the columns of a message count on through its lines.
--- Every character takes one column, where a terminal gives a wide one two
--- and a combining mark or a control character none, which moves where a
--- tab after one stops.
+-- sequence is dropped unless the filter keeps it, an operating system
+-- command, such as a terminal's hyperlink, with all it holds; a tab
+-- becomes spaces up to the next multiple of eight columns; a bell or
+-- carriage return is dropped; and every other byte is kept.  A column is
+-- one character: a UTF-8 lead byte with as many continuation bytes as it
+-- announces and as follow it, or any other byte alone, except that a line
+-- feed takes no column, so that the columns of a message count on through
+-- its lines.  Every character takes one column, where a terminal gives a
+-- wide one two and a combining mark or a control character none, which
+-- moves where a tab after one stops.
 filterLogLine :: EscapeFilter -> BS.ByteString -> BS.ByteString
 filterLogLine escapes = BL.toStrict . BB.toLazyByteString . go 0
   where
@@ -239,21 +240,34 @@ data EscapeKind = ColourEscape | OtherEscape
   deriving (Eq)
 
 -- | The kind of escape the bytes after an ESC begin, and the bytes after
--- its sequence, which upstream's filter reads as a CSI's parameter,
--- intermediate and final bytes, or the one byte a two-byte escape takes,
--- or nothing.
+-- its sequence, as upstream's filter reads one (@eatEscape@ in
+-- terminal.cc at 2.36.0).  After @[@ it is a control sequence: its
+-- parameter bytes, its intermediate bytes and its final byte, where one
+-- follows them.  After @]@ it is an operating system command, a
+-- terminal's hyperlink or window title: every byte up to the ESC or the
+-- bell that ends it, that byte, and the backslash after such an ESC, or
+-- every byte left where nothing ends it.  Else it is the one byte a
+-- two-byte escape takes, or nothing.
 escapeSequence :: BS.ByteString -> (EscapeKind, BS.ByteString)
 escapeSequence bytes = case BS.uncons bytes of
-  Just (byte, afterBracket)
+  Just (byte, afterIntroducer)
     | byte == csiByte ->
-        let afterParameters = BS.dropWhile (within csiParameterBytes) afterBracket
+        let afterParameters = BS.dropWhile (within csiParameterBytes) afterIntroducer
             afterIntermediates = BS.dropWhile (within csiIntermediateBytes) afterParameters
          in case BS.uncons afterIntermediates of
               Just (final, after)
                 | within csiFinalBytes final -> (if final == sgrFinalByte then ColourEscape else OtherEscape, after)
               _ -> (OtherEscape, afterIntermediates)
-    | within escapeFinalBytes byte -> (OtherEscape, afterBracket)
+    | byte == oscByte -> (OtherEscape, afterCommandEnd (BS.dropWhile (not . endsCommand) afterIntroducer))
+    | within escapeFinalBytes byte -> (OtherEscape, afterIntroducer)
   _ -> (OtherEscape, bytes)
+  where
+    endsCommand byte = byte == escapeByte || byte == bellByte
+    afterCommandEnd ended = case BS.uncons ended of
+      Just (end, after)
+        | end == escapeByte, Just (next, afterBackslash) <- BS.uncons after, next == backslashByte -> afterBackslash
+        | otherwise -> after
+      Nothing -> ended
 
 -- | How many continuation bytes a UTF-8 lead byte announces.
 continuationCount :: Word8 -> Int
@@ -281,11 +295,14 @@ carriageReturnByte = 0x0D
 lineFeedByte = 0x0A
 spaceByte = 0x20
 
--- | The byte opening a control sequence after an ESC (@[@), and the
--- final byte of a colour one (@m@).
-csiByte, sgrFinalByte :: Word8
+-- | The byte opening a control sequence after an ESC (@[@), the final
+-- byte of a colour one (@m@), the byte opening an operating system
+-- command (@]@), and the backslash that ends one after an ESC.
+csiByte, sgrFinalByte, oscByte, backslashByte :: Word8
 csiByte = 0x5B
 sgrFinalByte = 0x6D
+oscByte = 0x5D
+backslashByte = 0x5C
 
 -- | The ECMA-48 byte ranges upstream's filter reads a sequence by.
 csiParameterBytes, csiIntermediateBytes, csiFinalBytes, escapeFinalBytes :: (Word8, Word8)

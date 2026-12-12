@@ -598,6 +598,40 @@ if upstreamAtLeast 2.36.0; then
 fi
 echo
 
+echo "== what the logger drops from a message =="
+# The logger drops an escape sequence with all it holds, colour included off
+# a terminal, and a carriage return and a bell (filterANSIEscapes in
+# terminal.cc).  A sequence cut short goes as far as it is written.
+esc=$'\033'
+bel=$'\007'
+check "a colour sequence and a screen clear are dropped" "builtins.trace \"a${esc}[31mred${esc}[0m${esc}[2Jb\" 1"
+check "an escape sequence cut short is dropped as far as it goes" "builtins.trace \"a${esc}[31\" (builtins.trace \"b${esc}\" (builtins.trace \"c${esc}cd${esc}Me\" 1))"
+check "a carriage return and a bell are dropped" "builtins.trace \"a\\rb${bel}c\" 1"
+# An operating system command, a terminal's hyperlink among them, runs to
+# the ESC or the bell that ends it, with the backslash after that ESC, or
+# to the end of the text where nothing ends it.  2.24.12 and 2.25.3 are the
+# first to read one, up to an ESC, and 2.28.4 and 2.29.0 the first to end
+# one at a bell and with its ESC; before, the ESC and the byte after it
+# were dropped and what the command holds was printed.  The backslash is
+# written twice, for a Nix string.
+linkBackslash="${esc}]8;;http://x${esc}\\\\link${esc}]8;;${esc}\\\\"
+linkBell="${esc}]8;;http://x${bel}link${esc}]8;;${bel}"
+if upstreamAtLeast 2.25.3; then
+  check "a traced hyperlink ended by ESC and a backslash is dropped" "builtins.trace \"a${linkBackslash}b\" 1"
+  refused "a thrown hyperlink ended by ESC and a backslash is dropped" "throw \"a${linkBackslash}b\""
+  check "an operating system command nothing ends takes the rest of the message" "builtins.trace \"a${esc}]8;;http://x
+b\" 1"
+fi
+printf '{\n  a = "\033]8;;http://x\007link\033]8;;\007";\n  b = y; # \033]8;;http://x\033\\link\033]8;;\033\\\n}\n' >"$fixture/undefined-after-hyperlinks.nix"
+if upstreamAtLeast 2.29.0; then
+  check "a traced hyperlink ended by a bell is dropped" "builtins.trace \"a${linkBell}b\" 1"
+  refused "a thrown hyperlink ended by a bell is dropped" "throw \"a${linkBell}b\""
+  check "the ESC that ends an operating system command takes a backslash after it and no other byte" "builtins.trace \"a${esc}]0;t${esc}[31mb\" 1"
+  check "what an operating system command holds takes no column" "builtins.trace \"a${esc}]0;\\tt${bel}\\tb\" 1"
+  refusedFileReport "the lines of source under a position lose the hyperlinks they hold" undefined-after-hyperlinks.nix
+fi
+echo
+
 echo "== what builtins.trace prints, and when it forces its message =="
 check "a traced list that holds itself" 'let l = [ l ]; in builtins.trace l null'
 check "a traced list that holds itself after another element" 'let l = [ 1 l ]; in builtins.trace l null'
