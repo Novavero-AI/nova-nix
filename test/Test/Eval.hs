@@ -220,7 +220,7 @@ import Nix.Eval.CList (CList (..), clistDrop, clistFromThunks, clistIndex, clist
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), Census (..), EnvSiteFigures (..), EnvSize (..), Figures (..), PerKind (..), SetSiteFigures (..), SiteCounts (..), countSites, envSitesCounted, renderCensus, setSitesCounted, takeCensus, valueRoots)
 import Nix.Eval.CStatus (CStatusError (..), checkCount)
-import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkReplaceComputed, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkReplaceComputed, cthunkSetInnerApplied, cthunkState)
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPath, canonPathValue)
 import Nix.Eval.Compile (BcBindings (..), BcShares (..), SiblingVar (..), compileExpr, compileParsed, foldBcShares, siblingShares)
@@ -2414,6 +2414,38 @@ testCensus = do
           assertEqual "answers" [True, False, False, False] [replaced, refusedStatic, refusedPending, refusedFrom]
             `andThen` assertEqual "values" [VInt 2, VNull] values
             `andThen` assertEqual "pending" ThunkPending pendingState,
+      -- An application of two arguments keeps the value its function gave
+      -- for the first as an application of a cell holding it to the
+      -- second, as upstream's outer app value applies its inner one, and
+      -- one kept so takes a later value in place of its own, as the inner
+      -- app value takes each value written into it; a COMPUTED cell keeps
+      -- nothing.
+      runTestM "a deferred application of two arguments keeps its inner value by applying it to the second" $ do
+        fn <- evaluated (VBuiltin Builtin.Add [])
+        first <- Thunk <$> cthunkNewComputedInt 2
+        second <- Thunk <$> cthunkNewComputedInt 3
+        one <- mkApplyThunk fn first
+        two <- mkApply2Thunk fn first second
+        case runPureEval (force one) of
+          Left failure -> pure (Fail ("the inner application failed: " <> failure))
+          Right inner -> do
+            earlier <- evaluated inner
+            later <- evaluated inner
+            kept <- cthunkSetInnerApplied (unThunk two) (unThunk earlier)
+            keptAgain <- cthunkSetInnerApplied (unThunk two) (unThunk later)
+            refused <- cthunkSetInnerApplied (unThunk later) (unThunk earlier)
+            readTwo <- readPending (unThunk two)
+            innerValue <- readThunkValueOrKind later
+            let cellsOf pending = case pending of
+                  PendingApply f a -> map unThunk [f, a]
+                  PendingApply2 f a b -> map unThunk [f, a, b]
+                  PendingCode _ _ -> []
+            withCensus [RootThunk two] $ \census ->
+              assertEqual "answers" [True, True, False] [kept, keptAgain, refused]
+                `andThen` assertEqual "two's cells" (map unThunk [later, second]) (cellsOf readTwo)
+                `andThen` assertEqual "the inner value" (Right inner) innerValue
+                `andThen` assertEqual "two's applications" (Figures (Just 1) (2 * censusPointerBytes)) (kindApps (censusReached census))
+                `andThen` assertEqual "applied" (Right (VInt 5)) (runPureEval (force two)),
       runTestM "a cell with no value is named as upstream's showType names a value in its state, and one with a value is read" $ do
         fn <- evaluated (VBuiltin Builtin.Add [])
         first <- Thunk <$> cthunkNewComputedInt 2
@@ -2930,6 +2962,7 @@ testRegionCensus = do
             [ ["--expr", withScopes],
               ["--strict", "--expr", setsAndStrings],
               ["--expr", listAndTail],
+              ["--expr", keptInner],
               [root </> "main.nix"]
             ]
         pure (foldr andThen Pass results),
@@ -3004,6 +3037,12 @@ testRegionCensus = do
     listAndTail =
       "let f = _: let l = builtins.genList (x: x) 1000; t = builtins.tail l; c = builtins.seq t (builtins.length t); in builtins.seq c l; "
         <> "d = f null; in builtins.foldl' (a: x: a + x) 0 d"
+    -- s.a keeps its function's value for the name, a lambda the failed
+    -- force made, in a new pair of cells of its own, which the close of
+    -- that force must reach through the record of s.a's cell: k's close
+    -- reaches s.a's cell again through k's value.
+    keptInner =
+      "let s = builtins.mapAttrs (n: v: throw n) { a = 1; }; k = builtins.seq (builtins.tryEval s.a) s; in (builtins.tryEval k.a).success"
     setsAndStrings =
       "let mk = i: { name = \"n${toString i}\"; value = builtins.genList (x: { inherit x; }) 10; }; "
         <> "s = builtins.listToAttrs (builtins.genList mk 100); "
@@ -3383,8 +3422,12 @@ testAllocSites = do
         [(SetLiteral, SetSiteFigures 1 0 72), (SetMapAttrs, SetSiteFigures 1 0 72)],
       appsTest "map defers one application per element" "builtins.deepSeq (builtins.map (x: x) [ 1 2 3 ]) null" 3,
       appsTest "genList defers one application per index" "builtins.deepSeq (builtins.genList (i: i) 4) null" 4,
-      appsTest "mapAttrs defers one application per attribute" "builtins.deepSeq (builtins.mapAttrs (n: v: v) { a = 1; b = 2; }) null" 2,
-      appsTest "zipAttrsWith defers one application per name" "builtins.deepSeq (builtins.zipAttrsWith (n: vs: vs) [ { a = 1; } { b = 2; } ]) null" 2,
+      appsTest "mapAttrs defers one application per attribute" "builtins.seq (builtins.mapAttrs (n: v: v) { a = 1; b = 2; }) null" 2,
+      appsTest "zipAttrsWith defers one application per name" "builtins.seq (builtins.zipAttrsWith (n: vs: vs) [ { a = 1; } { b = 2; } ]) null" 2,
+      -- A forced value keeps its function's value for the name, as
+      -- upstream's inner app value holds it, in a pair of cells of its own.
+      appsTest "a mapAttrs value forced keeps its function's value in a pair of cells" "builtins.deepSeq (builtins.mapAttrs (n: v: v) { a = 1; b = 2; }) null" 4,
+      appsTest "a zipAttrsWith value forced keeps its function's value in a pair of cells" "builtins.deepSeq (builtins.zipAttrsWith (n: vs: vs) [ { a = 1; } { b = 2; } ]) null" 4,
       appsTest "concatMap calls its function and defers no application" "builtins.deepSeq (builtins.concatMap (x: [ x ]) [ 1 2 ]) null" 0,
       sitesTest
         "functionArgs of a lambda without formals or with no formal is the shared empty set"
@@ -6111,7 +6154,27 @@ testBlackholeRecoveryIO = do
       runTestIOFail
         "genuine infinite recursion still escapes tryEval"
         "."
-        "builtins.tryEval (let y = y; in y)"
+        "builtins.tryEval (let y = y; in y)",
+      -- A mapAttrs or zipAttrsWith value retried after applying its
+      -- function's value for the name failed, or forced again while that
+      -- value is applied, applies the value again, not the function to the
+      -- name, as upstream's inner app value holds it.
+      emits
+        "a mapAttrs value retried after a failure applies the function to the name once"
+        "let s = builtins.mapAttrs (n: builtins.trace \"inner ${n}\" (v: throw \"x\")) { a = 1; }; v = [ (builtins.tryEval s.a).success (builtins.tryEval s.a).success ]; in builtins.deepSeq v null"
+        ["trace: inner a"],
+      emits
+        "a zipAttrsWith value retried after a failure applies the function to the name once"
+        "let s = builtins.zipAttrsWith (n: builtins.trace \"inner ${n}\" (vs: throw \"x\")) [ { a = 1; } ]; v = [ (builtins.tryEval s.a).success (builtins.tryEval s.a).success ]; in builtins.deepSeq v null"
+        ["trace: inner a"],
+      emits
+        "a mapAttrs value forced again while its function's value is applied applies the function to the name once"
+        "let s = builtins.mapAttrs (n: builtins.trace \"inner ${n}\" (v: s.a)) { a = 1; }; in s.a"
+        ["trace: inner a", "error: stack overflow; max-call-depth exceeded"],
+      emits
+        "a zipAttrsWith value forced again while its function's value is applied applies the function to the name once"
+        "let s = builtins.zipAttrsWith (n: builtins.trace \"inner ${n}\" (vs: s.a)) [ { a = 1; } ]; in s.a"
+        ["trace: inner a", "error: stack overflow; max-call-depth exceeded"]
     ]
 
 -- | builtins.path/filterSource with a filter: the tree is serialized with
@@ -13450,7 +13513,8 @@ instance MonadEval StubStoreEval where
     cthunkState ptr >>= \case
       ThunkComputed -> readComputed ptr
       ThunkBlackhole -> abortEvaluation "infinite recursion encountered"
-      _ {- PENDING -} -> readPending ptr >>= evalFn
+      _ {- PENDING -} -> readPending ptr >>= evalFn (Thunk ptr)
+  keepInnerApplication _ _ = pure ()
 
 -- | Parse and evaluate under the stubbed-store evaluator.
 evalNixStub :: Map.Map Text Derivation -> Text -> Either Text NixValue

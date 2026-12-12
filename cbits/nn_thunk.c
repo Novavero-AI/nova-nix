@@ -451,6 +451,28 @@ nn_thunk_mark_pending(nn_thunk_t *thunk)
     return 1;
 }
 
+/* The second argument moves to a new array beside the inner value's cell:
+ * the old array may be older than the force making this one, and a
+ * region's mark stops at an older array, so it would not find a pointer
+ * stored into it, while it enters a new one the recorded cell holds. */
+int
+nn_thunk_set_inner_applied(nn_thunk_t *thunk, nn_thunk_t *inner)
+{
+    void **held;
+    NN_ASSERT(inner != NULL, "nn_thunk_set_inner_applied: inner is NULL");
+    if (thunk->state != NN_THUNK_PENDING || (thunk->form != NN_PENDING_APPLY1 && thunk->form != NN_PENDING_APPLY2))
+        return 0;
+    held = nn_env_alloc_app_cells(2);
+    if (!held) return -1;
+    held[0] = inner;
+    /* The last cell, one past the form's arguments: the second argument. */
+    held[1] = ((void *const *)thunk->payload)[thunk->form];
+    thunk->form = NN_PENDING_APPLY1;
+    thunk->payload = held;
+    if (nn_region_mode) nn_region_record_cell(thunk);
+    return 1;
+}
+
 /* Whether a value of this tag holds a pointer into the data layer. */
 static int
 holds_object(uint8_t tag)

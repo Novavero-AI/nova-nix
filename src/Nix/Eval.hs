@@ -333,12 +333,17 @@ force = forceThunk runPending
 -- function inside it, as upstream's @forceValue@ on an app value is a
 -- @callFunction@ that forces the function after the depth check.  One
 -- of two arguments applies the function to the first in a second frame,
--- as the inner of upstream's two nested app values does.
-runPending :: (MonadEval m) => Pending -> m NixValue
-runPending (PendingCode env bcIdx) = evalBytecode env bcIdx
-runPending (PendingApply fn arg) = withCallFrame (force fn >>= callCell arg)
-runPending (PendingApply2 fn first second) =
-  withCallFrame (withCallFrame (force fn >>= callCell first) >>= callCell second)
+-- as the inner of upstream's two nested app values does, and keeps that
+-- application's value in the thunk before applying it to the second
+-- ('keepInnerApplication'), as the inner app value holds it once forced.
+runPending :: (MonadEval m) => Thunk -> Pending -> m NixValue
+runPending _ (PendingCode env bcIdx) = evalBytecode env bcIdx
+runPending _ (PendingApply fn arg) = withCallFrame (force fn >>= callCell arg)
+runPending cell (PendingApply2 fn first second) =
+  withCallFrame $ do
+    inner <- withCallFrame (force fn >>= callCell first)
+    keepInnerApplication cell inner
+    callCell second inner
 
 -- | Strict UTF-8 decode at a Text-typed boundary (attr names, filesystem
 -- paths, algorithm names, ...).  A Nix string is a byte string; where the

@@ -106,7 +106,7 @@ import Nix.Eval.CList (CList (..))
 import Nix.Eval.CRegion (Regions (..), inRegion, regionsRunning, withRegions)
 import Nix.Eval.CRoots (crootsAddEnv, crootsAddThunk, crootsMark, crootsRelease)
 import Nix.Eval.CStatus (arenaLive, cInvariantViolated)
-import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthunkReplaceComputed, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthunkReplaceComputed, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkSetInnerApplied, cthunkState)
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPathValue)
 import Nix.Eval.Context (contextRequest)
@@ -1500,6 +1500,23 @@ instance MonadEval EvalIO where
     let absolute = if isRelative expanded then baseDir </> expanded else expanded
     pure (canonPathValue (T.pack absolute))
 
+  -- A cell, the value's object and a pair of cells for each application
+  -- of two arguments forced.  A cell a re-entry has computed keeps its
+  -- value, which this force's own replaces ('storeApplication'), and has
+  -- nothing allocated for it.  An application is never BLACKHOLE, and a
+  -- PENDING one takes the kept value, so any other answer is an invariant
+  -- violation.
+  keepInnerApplication (Thunk cell) inner =
+    cthunkState cell >>= \case
+      ThunkPending -> do
+        innerCell <- evaluated inner
+        kept <- cthunkSetInnerApplied cell (unThunk innerCell)
+        unless kept $
+          EvalIO (liftIO (cInvariantViolated "nn_thunk_set_inner_applied" "a PENDING application refused its inner value"))
+      ThunkComputed -> pure ()
+      other ->
+        EvalIO (liftIO (cInvariantViolated "nn_thunk_state" ("an application being forced has state " ++ show other)))
+
   forceThunk evalFn (Thunk ptr) = do
     -- Force protocol: a code thunk goes PENDING to BLACKHOLE to COMPUTED,
     -- a deferred application PENDING to COMPUTED, with memoization.
@@ -1563,7 +1580,7 @@ instance MonadEval EvalIO where
               (esRegions st)
               ( guarded
                   ( do
-                      result <- runReaderT (unEvalIO (evalFn pending)) st
+                      result <- runReaderT (unEvalIO (evalFn (Thunk ptr) pending)) st
                       store ptr result
                       pure result
                   )
