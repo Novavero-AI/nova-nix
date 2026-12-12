@@ -1,0 +1,1 @@
+- **Downloads, substitution and pushes offer TLS 1.2 and 1.3 only, with no CBC cipher suite.** nova-nix's own builds linked the `tls` 1.6 library, which also offered TLS 1.0 and 1.1, both deprecated by RFC 8996, and they now link `tls` 2.4, as a build from Hackage already did.

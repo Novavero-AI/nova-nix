@@ -50,20 +50,6 @@ data-files:
     nix/fetchurl.nix
 data-dir: data
 
--- The connection package TLS goes through (Nix.Http.Manager), which a
--- transfer through a SOCKS proxy shares its TLS context with, so it must
--- be the one http-client-tls uses: crypton-connection from
--- http-client-tls 0.3.6.2, and connection before.  A build without
--- cabal.project, as Hackage's, takes crypton-connection.  The project's
--- index-state predates the serialise and cborg releases that build with
--- GHC 9.14, which tls 2 needs, so its builds turn the flag off and take
--- connection; a later index-state can drop the flag.  The code is the
--- same for both.
-flag crypton-connection
-  description: Use crypton-connection, else connection, for TLS
-  default:     True
-  manual:      False
-
 -- ---------------------------------------------------------------------------
 -- Library: core modules (parser, evaluator, store, builder, substituter)
 -- ---------------------------------------------------------------------------
@@ -229,10 +215,13 @@ library
     , bytestring          >= 0.11 && < 0.13
     , containers          >= 0.6.0.1 && < 0.9
     , crypton             >= 1.1 && < 2
+    -- The connection package TLS goes through (Nix.Http.Manager), which a
+    -- transfer through a SOCKS proxy shares its TLS context with, so it
+    -- is the one http-client-tls uses.
+    , crypton-connection  >= 0.4 && < 0.5
     -- The TLS settings' defaults (Nix.Http.Manager), as http-client-tls
-    -- takes them.  From 0.2 its class is data-default's, so the instance
-    -- connection declares and the one crypton-connection declares are
-    -- one class's.
+    -- takes them.  From 0.2 its class is data-default's, which the
+    -- instance crypton-connection declares is of.
     , data-default-class  >= 0.2 && < 0.3
     -- 1.3.9 is the first whose removePathForcibly works relative to each
     -- directory's descriptor and never follows a link, which removing a
@@ -242,6 +231,8 @@ library
     -- 0.7.14 is the first that exports redactHeaders, which hides a
     -- proxy's credentials when a request is shown.
     , http-client         >= 0.7.14 && < 0.8
+    -- 0.3.6.2 is the first whose TLS goes through crypton-connection.
+    , http-client-tls     >= 0.3.6.2 && < 0.5
     , http-types          >= 0.12 && < 0.13
     , ram                 >= 0.20 && < 1
     , filelock            >= 0.1.1 && < 0.2
@@ -268,16 +259,6 @@ library
     -- DecompressError a corrupt stream throws, which builtin:unpack catches.
     , zlib                >= 0.7 && < 0.8
     , zstd                >= 0.1 && < 0.2
-
-  if flag(crypton-connection)
-    build-depends:
-        crypton-connection >= 0.4 && < 0.5
-      , http-client-tls    >= 0.3.6.2 && < 0.5
-  else
-    build-depends:
-        connection         >= 0.3 && < 0.4
-      -- 0.3.2 is the first with mkManagerSettingsContext.
-      , http-client-tls    >= 0.3.2 && < 0.3.6.2
 
   -- Platform calls base cannot express: the exclusive create behind NAR
   -- unpacking (Nix.Store.Exclusive), reading the environment as bytes on
