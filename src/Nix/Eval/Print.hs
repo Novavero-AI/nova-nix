@@ -17,9 +17,7 @@
 -- literal written in the list or set itself, for a function's argument,
 -- and for anything already forced.  It is not where upstream hands over a
 -- value without a thunk and nova-nix makes one (an indented string, a
--- @~\/@ path).  A function value carries neither the name nor
--- the source position upstream prints after @lambda@, so its marker holds
--- the word alone.
+-- @~\/@ path).
 --
 -- Upstream's @printAmbiguous@ (print-ambiguous.cc) writes what
 -- @nix-instantiate --eval@ prints, and 'printAmbiguous' writes what
@@ -61,8 +59,13 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Eval.Builtin (builtinName)
 import Nix.Eval.CData (MonadCData)
+import Nix.Eval.CLambda (LambdaCode)
 import Nix.Eval.CList (CListPtr)
 import Nix.Eval.CThunk (CThunkPtr)
+import Nix.Eval.Compile (lambdaCodeName, lambdaCodePos)
+import Nix.Eval.EvalFormals (LambdaName (..))
+import Nix.Eval.SourcePos (printPos)
+import Nix.Eval.Symbol (symbolText)
 import Nix.Eval.Types (AttrSet (..), CAttrSet, CList (..), NixValue (..), Thunk (..), attrSetNull, attrSetToAscList, clistLen, clistThunks, readThunkValue, thunkUnderEvaluation)
 import Nix.Expr.Print (builderText, formatXmlFloat, printIdentifier, printSymbol, quotedBytes)
 
@@ -174,10 +177,21 @@ printAt options depth cell val = case val of
     key <- lift (printedList cell cl)
     entering repeatedMarker key (printList options depth cl)
   VAttrs attrs -> entering repeatedMarker (Just (printedSet attrs)) (printAttrs options depth attrs)
-  -- What upstream prints for a lambda whose expression it cannot reach.
-  VLambda {} -> pure (marker "lambda")
+  VLambda _ _ code -> lift (printLambda code)
   VBuiltin builtin [] -> pure (marker ("primop " <> builtinName builtin))
   VBuiltin builtin _ -> pure (marker ("partially applied primop " <> builtinName builtin))
+
+-- | Upstream's @printFunction@ for a lambda (print.cc): the name its code
+-- holds, if a binding gave it one ('lambdaCodeName'), as a symbol prints,
+-- then where it is written.
+printLambda :: (MonadCData m) => LambdaCode -> m Text
+printLambda code = do
+  name <- lambdaCodeName code
+  written <- lambdaCodePos code >>= printPos
+  pure (marker ("lambda" <> namePart name <> " @ " <> written))
+  where
+    namePart AnonymousLambda = ""
+    namePart (NamedLambda sym) = " " <> printSymbol (symbolText sym)
 
 -- | Upstream's @printAttrs@.  A set's attributes count toward the bound
 -- after the attributes of any set inside them, as upstream counts one

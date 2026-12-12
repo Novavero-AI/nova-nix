@@ -50,8 +50,8 @@ autoCallFunction args fun = case fun of
         self <- evaluated fun
         deferApply functor self >>= force >>= autoCallFunction args
       Nothing -> pure fun
-  VLambda _ (EFSet _ formals ellipsis) _ -> callWith formals ellipsis
-  VLambda _ (EFNamedSet _ _ formals ellipsis) _ -> callWith formals ellipsis
+  VLambda _ (EFSet formals ellipsis) _ -> callWith formals ellipsis
+  VLambda _ (EFNamedSet _ formals ellipsis) _ -> callWith formals ellipsis
   _ -> pure fun
   where
     callWith formals ellipsis = do

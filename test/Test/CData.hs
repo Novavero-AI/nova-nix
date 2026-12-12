@@ -56,7 +56,7 @@ import Nix.Eval.CStats (SiteCounts (..))
 import Nix.Eval.CStatus (CStatusError (..), arenaLive)
 import Nix.Eval.CStr (cstrNew)
 import Nix.Eval.CThunk (cthunkBool, cthunkGetBool, cthunkGetInt, cthunkMarkBlackhole, cthunkMarkPending, cthunkNewBc, cthunkNewBlackhole, cthunkNewComputedInt, cthunkNull, cthunkPayload, cthunkPendingForm, cthunkPrimop, cthunkSetComputedInt, cthunkSetComputedNull, cthunkState, cthunkValueTag)
-import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodePos, reassembleInt64)
+import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcInheritedNames, compileExpr, decodeBcCaptureInfo, decodeBinaryOp, decodeUnaryOp, encodeBinaryOp, encodeUnaryOp, foldBcBindings, foldBcCapturedSlots, foldBcInheritedNames, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodeName, lambdaCodePos, nameLambdaCode, reassembleInt64)
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..), LambdaName (..))
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, newPosRecorder, noPos, printPos, recordPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolCount, symbolIntern, symbolLen, symbolText, symbolsInterned)
@@ -142,7 +142,7 @@ arenaGuardPaths =
     -- allocator stores what it is given without reading it, so the
     -- tracker's refusal is what stops it.
     noArena "set" "nn_attrset_new" (void (cattrsetNew SetLiteral 1)),
-    noArena "lambda" "nn_lambda_new" (void (clambdaNew nullPtr (LambdaCode 0) 0 0 0 0 0)),
+    noArena "lambda" "nn_lambda_new" (void (clambdaNew nullPtr (LambdaCode 0) 0 0 0 0)),
     noArena "partial-application" "nn_primop_app_new" (void (cprimopAppNew 0 0 [cthunkNull])),
     noArena "context-string" "nn_ctxstr_new" (void (cctxstrNew nullPtr 0)),
     noArena "after-session" "nn_bc_emit" (inTestSession (pure ()) >> evalNamelessProgram),
@@ -1046,10 +1046,10 @@ srcPosBack idx =
 formalsBack :: [PosIdx] -> EvalFormals -> IO Formals
 formalsBack positions formals = case formals of
   EFName name -> pure (FormalName (symbolText name))
-  EFSet _ entries ellipsis -> do
+  EFSet entries ellipsis -> do
     back <- zipWithM formalBack positions entries
     pure (FormalSet back ellipsis)
-  EFNamedSet _ name entries ellipsis -> do
+  EFNamedSet name entries ellipsis -> do
     back <- zipWithM formalBack positions entries
     pure (FormalNamedSet (symbolText name) back ellipsis)
   where
@@ -1110,7 +1110,7 @@ testLambdaShape = do
       runTest "a nonzero flag packs as 1" $
         assertEqual "flag" 1 (clambdaShapeAllowExtra (clambdaShape 2 255 0)),
       runTestM "a closure reads back the shape it was made with" $ do
-        lam <- clambdaNew nullPtr (LambdaCode 0) 2 0 0 1 3
+        lam <- clambdaNew nullPtr (LambdaCode 0) 2 0 1 3
         formalsType <- clambdaFormalsType lam
         flag <- clambdaAllowExtra lam
         count <- clambdaFormalCount lam
@@ -1119,8 +1119,8 @@ testLambdaShape = do
         outcomes <-
           mapM
             try
-            [ clambdaNew nullPtr (LambdaCode 0) 1 0 0 0 (maxFormals + 1),
-              clambdaNew nullPtr (LambdaCode 0) 1 0 0 0 maxBound
+            [ clambdaNew nullPtr (LambdaCode 0) 1 0 0 (maxFormals + 1),
+              clambdaNew nullPtr (LambdaCode 0) 1 0 0 maxBound
             ]
         let site = \case
               Left (CAllocationFailed at _) -> Just at
@@ -1147,7 +1147,7 @@ testUnknownTags = do
         pure (assertEqual "site" (Just "nn_lambda_formals_type") (violatedAt outcome)),
       runTestM "a closure whose formal holds no default kind raises CInvariantViolated" $ do
         name <- symbolIntern "x"
-        cell <- evaluated (VLambda emptyEnv (EFSet AnonymousLambda [EvalFormal name NoDefault] False) (LambdaCode 0))
+        cell <- evaluated (VLambda emptyEnv (EFSet [EvalFormal name NoDefault] False) (LambdaCode 0))
         lam <- cthunkPayload (unThunk cell)
         entries <- peekByteOff lam pointerBytes
         outcome <- withFieldAt entries entryKindOffset (unknownTag :: Word32) (readComputed (unThunk cell))
@@ -1163,9 +1163,9 @@ testUnknownTags = do
     -- two bits of formals type the tags leave unnamed.
     unnamedTag = 3 :: Word8
     pointerBytes = sizeOf (nullPtr :: Ptr ())
-    -- An nn_lambda_t's shape follows its two pointers and three words,
+    -- An nn_lambda_t's shape follows its two pointers and two words,
     -- and its entries are its second pointer.
-    lambdaShapeOffset = 2 * pointerBytes + 3 * sizeOf (0 :: Word32)
+    lambdaShapeOffset = 2 * pointerBytes + 2 * sizeOf (0 :: Word32)
     -- A formal entry's kind follows its name's symbol.
     entryKindOffset = sizeOf (0 :: Word32)
     -- An nn_ctxstr_t's elements follow its text pointer and its count,
@@ -1208,53 +1208,48 @@ testBytecodeTags = do
         literal <- cbcArg1 body
         pure (assertEqual "body" compiled body `andThen` assertEqual "opcode" OpLitInt opcode `andThen` assertEqual "literal" 7 literal),
       runTestM "a lambda stored in a cell reads back with the symbols and the code it was stored with" . quickCheckPasses $
-        QC.forAll ((,,) <$> genFormals <*> QC.oneof [pure Nothing, Just <$> genName] <*> (LambdaCode <$> QC.arbitrary)) $ \(formals, binding, code) -> QC.ioProperty $ do
-          name <- maybe (pure AnonymousLambda) (fmap NamedLambda . symbolIntern) binding
+        QC.forAll ((,) <$> genFormals <*> (LambdaCode <$> QC.arbitrary)) $ \(formals, code) -> QC.ioProperty $ do
           idx <- compileExpr (ELambda (testPos 1 1) formals (ELit NixNull) NoCaptureInfo)
           decoded <- cbcFlags idx >>= \flags -> cbcArg1 idx >>= decodeFormals flags
           case decoded of
             Nothing -> pure (QC.counterexample "the formals did not decode" False)
             Just stored -> do
-              let lambda = VLambda emptyEnv (namedBy name stored) code
+              let lambda = VLambda emptyEnv stored code
               cell <- evaluated lambda
               (QC.=== lambda) <$> readComputed (unThunk cell),
       -- Upstream's addAttr in parser-state.hh names the function an
       -- attribute path's last name binds, and ExprLambda::setName in
-      -- nixexpr.cc the function that is its body.
-      runTestM "a set pattern bound to a static name reads back named, as does the one its body is" $ do
-        let inner = ELambda (testPos 1 1) (FormalSet [Formal (testPos 1 3) "a" Nothing] False) (ELit NixNull) NoCaptureInfo
+      -- nixexpr.cc the function that is its body.  Under a dynamic name
+      -- it names them as the set is evaluated (ExprAttrs::eval in
+      -- eval.cc), which nameLambdaCode does here.
+      runTestM "a function bound to a static name compiles named, as does the function its body is, and one under a dynamic name when it is named" $ do
+        let inner = ELambda (testPos 1 9) (FormalName "x") (ELit NixNull) NoCaptureInfo
             outer = ELambda (testPos 1 1) (FormalNamedSet "args" [] True) inner NoCaptureInfo
             boundBy key = ELet [NamedBinding (testPos 1 1) key outer] (ELit NixNull) NoCaptureInfo
-            -- The two names a binding's lambda and its body decode with.
-            lambdaNames expr = do
+            -- The bytecode index of the value a binding's name is bound to.
+            boundCode expr = do
               bindings <- compileExpr expr >>= compiledBindings >>= bindingList
-              case bindings of
-                Right [binding]
-                  | Just outerIdx <- boundValue binding -> do
-                      outerFormals <- formalsAt outerIdx
-                      innerFormals <- formalsAt =<< cbcArg2 outerIdx
-                      pure (lambdaNameOf =<< outerFormals, lambdaNameOf =<< innerFormals)
-                _ -> pure (Nothing, Nothing)
-            -- The value a static or a dynamic name is bound to.
-            boundValue = \case
-              BcNamed _ _ valIdx -> Just valIdx
-              BcDynamic _ _ valIdx -> Just valIdx
-              _ -> Nothing
-            formalsAt idx = do
-              flags <- cbcFlags idx
-              decodeFormals flags =<< cbcArg1 idx
-            lambdaNameOf = \case
-              EFSet name _ _ -> Just name
-              EFNamedSet name _ _ _ -> Just name
-              EFName _ -> Nothing
-        named <- lambdaNames (boundBy (StaticKey "f"))
-        dynamic <- lambdaNames (boundBy (DynamicKey (ELit (NixInt 0))))
-        bare <- formalsAt =<< compileExpr inner
+              pure $ case bindings of
+                Right [BcNamed _ _ valIdx] -> Just valIdx
+                Right [BcDynamic _ _ valIdx] -> Just valIdx
+                _ -> Nothing
+            -- The names a function's code and the code of its body hold.
+            codeNames idx = do
+              body <- lambdaCodeBody (LambdaCode idx)
+              (,) <$> lambdaCodeName (LambdaCode idx) <*> lambdaCodeName (LambdaCode body)
+        static <- boundCode (boundBy (StaticKey "f")) >>= traverse codeNames
+        dynamicCode <- boundCode (boundBy (DynamicKey (ELit (NixInt 0))))
+        compiledDynamic <- traverse codeNames dynamicCode
+        g <- symbolIntern "g"
+        mapM_ (nameLambdaCode g) dynamicCode
+        namedDynamic <- traverse codeNames dynamicCode
+        bare <- compileExpr inner >>= lambdaCodeName . LambdaCode
         f <- NamedLambda <$> symbolIntern "f"
         pure $
-          assertEqual "static" (Just f, Just f) named
-            `andThen` assertEqual "dynamic" (Just AnonymousLambda, Just AnonymousLambda) dynamic
-            `andThen` assertEqual "unbound" (Just AnonymousLambda) (lambdaNameOf =<< bare),
+          assertEqual "static" (Just (f, f)) static
+            `andThen` assertEqual "dynamic as compiled" (Just (AnonymousLambda, AnonymousLambda)) compiledDynamic
+            `andThen` assertEqual "dynamic once named" (Just (NamedLambda g, NamedLambda g)) namedDynamic
+            `andThen` assertEqual "unbound" AnonymousLambda bare,
       runTestM "a compiled let's bindings, their counts and its capture info read back as compiled" . quickCheckPasses $
         QC.forAll ((,) <$> QC.listOf genBinding <*> genCaptureInfo) $ \(bindings, captures) -> QC.ioProperty $ do
           idx <- compileExpr (ELet bindings (ELit NixNull) captures)
@@ -1264,11 +1259,6 @@ testBytecodeTags = do
           pure ((decodedBindings, (names, dynamics), decodedCaptures) QC.=== (Right bindings, nameCounts bindings, Right captures))
     ]
   where
-    -- A set pattern under the name a binding gives it.
-    namedBy name = \case
-      EFSet _ entries ellipsis -> EFSet name entries ellipsis
-      EFNamedSet _ arg entries ellipsis -> EFNamedSet name arg entries ellipsis
-      plain@(EFName _) -> plain
     -- The names bindings bind statically, one per static key, inherited
     -- variable and inherited name, and the bindings with a dynamic name.
     nameCounts bindings = (sum (map staticNames bindings), length [() | NamedBinding _ (DynamicKey _) _ <- bindings])
@@ -1434,7 +1424,7 @@ testBytecodeCorrupt = do
     -- @x: 1@, built by hand with the given formals type and capture tag.
     lambdaWith formalsType captureTag = do
       Symbol name <- symbolIntern "x"
-      formalsOff <- dataWords noPosWord [name]
+      formalsOff <- dataWords noPosWord [invalidSymbolId, name]
       captureOff <- cbcEmitData captureTag
       body <- literalOne
       cbcEmit OpLambda formalsType 0 formalsOff body captureOff

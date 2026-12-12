@@ -40,6 +40,9 @@ module Nix.Eval.CBytecode
     cbcStringBytes,
     cbcStringText,
 
+    -- * Write data
+    cbcSetData,
+
     -- * Counted payloads (short_arg spill)
     spilledCountSentinel,
     cbcCountedPayload,
@@ -182,6 +185,9 @@ foreign import ccall unsafe "nn_bc_arg3"
 foreign import ccall unsafe "nn_bc_data"
   c_nn_bc_data :: Word32 -> IO Word32
 
+foreign import ccall unsafe "nn_bc_set_data"
+  c_nn_bc_set_data :: Word32 -> Word32 -> IO ()
+
 foreign import ccall unsafe "nn_bc_op_count"
   c_nn_bc_op_count :: IO Word32
 
@@ -296,6 +302,16 @@ cbcStringBytes index = cbcString index >>= cstrBytes
 -- | The text of the code's string at an index 'cbcEmitText' answered.
 cbcStringText :: (MonadCData m) => Word32 -> m Text
 cbcStringText index = cbcString index >>= cstrText
+
+-- ---------------------------------------------------------------------------
+-- Write data
+-- ---------------------------------------------------------------------------
+
+-- | Overwrite entry @i@ of the bytecode data pool.  The code is written
+-- once as it compiles but for one word evaluation writes: the name of a
+-- function a dynamic attribute binds ('Nix.Eval.Compile.nameLambdaCode').
+cbcSetData :: (MonadCData m) => Word32 -> Word32 -> m ()
+cbcSetData offset value = cdataIO (c_nn_bc_set_data offset value)
 
 -- ---------------------------------------------------------------------------
 -- Counted payloads (short_arg spill)

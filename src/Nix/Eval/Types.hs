@@ -169,7 +169,7 @@ import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcCountedPayload, cbcFlags, cbcOpc
 import Nix.Eval.CCtxStr (CCtxStrPtr, cctxstrCtxCount, cctxstrElemHash, cctxstrElemName, cctxstrElemOutput, cctxstrElemTag, cctxstrNew, cctxstrSetAllOutputs, cctxstrSetDrvOutput, cctxstrSetPlain, cctxstrText, pattern SceAllOutputs, pattern SceDrvOutput, pattern ScePlain)
 import Nix.Eval.CData (CData, MonadCData (..), cdataIO, runCDataPure)
 import Nix.Eval.CEnv (NnEnv, cenvEmpty, cenvLookupResolved, cenvNameTable, cenvNew, cenvNewScoped, cenvParent, cenvPushWith, cenvResolveWith, cenvSlotCount, cenvSlots, cenvWithCount, cenvWithOwner, cenvWithScopes)
-import Nix.Eval.CLambda (LambdaCode (..), clambdaAllowExtra, clambdaCode, clambdaEntryDefault, clambdaEntryHasDefault, clambdaEntryName, clambdaEnv, clambdaFormalCount, clambdaFormalsType, clambdaLambdaNameSym, clambdaNameSym, clambdaNew, clambdaSetEntry, pattern FormalsName, pattern FormalsNamedSet, pattern FormalsSet)
+import Nix.Eval.CLambda (LambdaCode (..), clambdaAllowExtra, clambdaCode, clambdaEntryDefault, clambdaEntryHasDefault, clambdaEntryName, clambdaEnv, clambdaFormalCount, clambdaFormalsType, clambdaNameSym, clambdaNew, clambdaSetEntry, pattern FormalsName, pattern FormalsNamedSet, pattern FormalsSet)
 import Nix.Eval.CList (CList (..), clistFromThunks, clistLen, clistThunks, emptyCList)
 import Nix.Eval.CPrimop (CPrimopAppPtr, cprimopAppArg, cprimopAppForced, cprimopAppNew, cprimopAppPrimop, cprimopAppTaken)
 import Nix.Eval.CStatus (cInvariantViolated)
@@ -178,7 +178,7 @@ import Nix.Eval.CThunk (CThunkPtr, cthunkApplyCell, cthunkBool, cthunkEmptyList,
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.Compile (BcCaptureInfo (..), BcCapturedSlots (..), compileExpr, compileParsed, decodeBcFormals, foldBcCapturedSlots, formalDefaultFromWords, formalDefaultWords)
-import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), lambdaNameFromSymbol, lambdaNameSymbol)
+import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..))
 import Nix.Eval.Policy (EvalPolicy (..), unrestrictedPolicy)
 import Nix.Eval.RealiseContext (ContextRefusal, PendingOrigin)
 import Nix.Eval.SourcePos (PosIdx, noPos)
@@ -405,7 +405,8 @@ data NixValue
     VAttrs !AttrSet
   | -- | Lambda closure: captures environment, formals, and the code of
     -- the function, the 'Nix.Eval.CBytecode.OpLambda' that made it, which
-    -- holds the body and the position the function is written at.
+    -- holds the body, the position the function is written at and its
+    -- name.
     VLambda !Env !EvalFormals !LambdaCode
   | -- | Built-in function, with the arguments a partial application has
     -- taken so far, first to last.
@@ -1206,18 +1207,18 @@ pathCell path _ = cstrFromText path
 marshalLambda :: (MonadCData m) => Ptr NnEnv -> EvalFormals -> LambdaCode -> m (Ptr ())
 marshalLambda envPtr formals code = case formals of
   EFName (Symbol nameSym) -> do
-    lam <- clambdaNew envPtr code FormalsName nameSym invalidSymbolId 0 0
+    lam <- clambdaNew envPtr code FormalsName nameSym 0 0
     pure (castPtr lam)
-  EFSet lambdaName entries allowExtra -> do
+  EFSet entries allowExtra -> do
     let count = fromIntegral (length entries) :: Word32
         extraFlag = if allowExtra then 1 else 0 :: Word8
-    lam <- clambdaNew envPtr code FormalsSet invalidSymbolId (lambdaNameSymbol lambdaName) extraFlag count
+    lam <- clambdaNew envPtr code FormalsSet invalidSymbolId extraFlag count
     fillEntries lam 0 entries
     pure (castPtr lam)
-  EFNamedSet lambdaName (Symbol nameSym) entries allowExtra -> do
+  EFNamedSet (Symbol nameSym) entries allowExtra -> do
     let count = fromIntegral (length entries) :: Word32
         extraFlag = if allowExtra then 1 else 0 :: Word8
-    lam <- clambdaNew envPtr code FormalsNamedSet nameSym (lambdaNameSymbol lambdaName) extraFlag count
+    lam <- clambdaNew envPtr code FormalsNamedSet nameSym extraFlag count
     fillEntries lam 0 entries
     pure (castPtr lam)
   where
@@ -1239,18 +1240,16 @@ unmarshalLambdaValue rawPtr = do
   formals <- case formalsType of
     FormalsName -> EFName . Symbol <$> clambdaNameSym lamPtr
     FormalsSet -> do
-      lambdaSym <- clambdaLambdaNameSym lamPtr
       count <- clambdaFormalCount lamPtr
       extra <- clambdaAllowExtra lamPtr
       entries <- readLambdaEntries lamPtr count
-      pure (EFSet (lambdaNameFromSymbol lambdaSym) entries (extra /= 0))
+      pure (EFSet entries (extra /= 0))
     FormalsNamedSet -> do
-      lambdaSym <- clambdaLambdaNameSym lamPtr
       nameSym <- clambdaNameSym lamPtr
       count <- clambdaFormalCount lamPtr
       extra <- clambdaAllowExtra lamPtr
       entries <- readLambdaEntries lamPtr count
-      pure (EFNamedSet (lambdaNameFromSymbol lambdaSym) (Symbol nameSym) entries (extra /= 0))
+      pure (EFNamedSet (Symbol nameSym) entries (extra /= 0))
     other -> cdataIO (cInvariantViolated "nn_lambda_formals_type" ("no lambda has formals type " ++ show other))
   pure (VLambda (Env envPtr) formals code)
   where
@@ -1857,15 +1856,28 @@ data PureError = PThrow !Text | PError !Text | PAbort !Text
 
 -- | Pure evaluation monad: given the call depth, a t'CData' action
 -- answering @Either PureError@, so its only effect is the C data layer.
--- IO builtins (@builtins.readFile@, @import@) are unavailable, and
--- everything else evaluates identically to the IO version, the
--- @max-call-depth@ ceiling included, at its upstream default.  It carries
--- no filesystem policy: there is no filesystem, environment or network
--- behind it to gate, so it reports 'unrestrictedPolicy' and every URI
--- check passes.  It writes no cell it did not allocate but a builtin's
--- static cell, which it fills with the one value that cell ever holds
--- ('Nix.Eval.CThunk.cthunkPrimop'): a force reads a thunk and evaluates
--- it without memoizing, so it marks no blackhole either.
+-- IO builtins (@builtins.readFile@, @import@) are unavailable.  It
+-- carries no filesystem policy: there is no filesystem, environment or
+-- network behind it to gate, so it reports 'unrestrictedPolicy' and every
+-- URI check passes.
+--
+-- A force reads a thunk and evaluates it without memoizing or marking
+-- it, and where that shows it differs from the IO version and from
+-- upstream: a thunk forced while it is being forced is evaluated again,
+-- not refused as infinite recursion; a cell forced before still prints
+-- as the thunk marker; and a set forced again is evaluated again, its
+-- dynamic attributes naming the functions they bind again
+-- ('Nix.Eval.Compile.nameLambdaCode'), so a function prints, and fails a
+-- call, under the name of the set forced last, where upstream, which
+-- evaluates a set once, names it after the set evaluated last.
+-- Otherwise it evaluates as the IO version does, the @max-call-depth@
+-- ceiling included, at its upstream default.
+--
+-- It writes no cell it did not allocate but a builtin's static cell,
+-- which it fills with the one value that cell ever holds
+-- ('Nix.Eval.CThunk.cthunkPrimop'), and it writes the word of a
+-- function's code that holds the function's name, which a dynamic
+-- attribute names.
 newtype PureEval a = PureEval (CallDepth -> CData (Either PureError a))
 
 instance Functor PureEval where
@@ -1894,9 +1906,10 @@ pureFailure failure = PureEval (\_ -> pure (Left failure))
 -- | Run a pure evaluation, flattening the internal error into 'Text': a
 -- failure's message, as t'Nix.Eval.IO.EvalIO' reports it.  The run is a
 -- value ('runCDataPure'): the evaluation writes only cells it allocates,
--- the with-scope entries it resolves ("Nix.Eval.CData" says what two
--- runs resolving one entry can show) and the builtins' static cells it
--- binds.
+-- the with-scope entries it resolves and the names dynamic attributes
+-- give the functions they bind ("Nix.Eval.CData" says what two runs
+-- resolving one entry, or running one code, can show), and the builtins'
+-- static cells it binds.
 runPureEval :: PureEval a -> Either Text a
 runPureEval action =
   case runCDataPure (runPure action (topLevelCallDepth defaultMaxCallDepth)) of

@@ -124,7 +124,6 @@ static void lambda_children(const nn_lambda_t *lam, const nn_graph_visitor_t *v,
     uint32_t formals = nn_lambda_formal_count(lam);
     object(v, ctx, NN_GRAPH_ENV, lam->env);
     v->symbol(ctx, lam->name_sym);
-    v->symbol(ctx, lam->lambda_name_sym);
     for (i = 0; i < formals; i++) v->symbol(ctx, lam->entries[i].name_sym);
 }
 
