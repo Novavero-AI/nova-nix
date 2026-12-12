@@ -172,21 +172,20 @@ push_from() {
     --key-file "$API_KEY_FILE" --compression "$compression" "$path"
 }
 
-# Substitute FIXTURE into STORE from the loop cache; extra arguments are
-# appended to the invocation (the memory gate passes the RTS cap), and
-# MEASURE_PREFIX (a word-split command prefix, /usr/bin/time when set)
-# wraps the process so its report lands in the same stderr log.
+# Substitute FIXTURE into STORE from the loop cache, under the environment
+# the caller gives (the memory gate's heap cap is GHCRTS); MEASURE_PREFIX
+# (a word-split command prefix, /usr/bin/time when set) wraps the process
+# so its report lands in the same stderr log.
 # Asserts the path arrived by substitution, never by the local-build
 # fallback, which would produce a fresh (nonce-differing) tree.
 MEASURE_PREFIX=""
 substitute_into() {
   store=$1
   fixture=$2
-  shift 2
   stderr_log="$LOG_DIR/substitute-$fixture.log"
   # shellcheck disable=SC2086
   $MEASURE_PREFIX "$NOVA_NIX_BIN" build "$SCRIPT_DIR/$fixture" --store "$store" --no-out-link \
-    --substituter "$LOOP_URL" --trusted-key "$PUB_KEY" "$@" \
+    --substituter "$LOOP_URL" --trusted-key "$PUB_KEY" \
     2> "$stderr_log" | tail -n 1
   grep -Fq '[subst]' "$stderr_log" || {
     cat "$stderr_log" >&2
@@ -346,7 +345,7 @@ cmp "$OUT_A/nonce" "$OUT_B/nonce" || fail "the check changed the output store B 
 # Memory gate: large fixture under a hard RTS heap cap
 # --------------------------------------------------------------------------
 
-echo "== large fixture: push (zstd), substitute under +RTS $RTS_HEAP_CAP =="
+echo "== large fixture: push (zstd), substitute under GHCRTS=$RTS_HEAP_CAP =="
 OUT_LARGE_A=$(build_into "$STORE_A" large.nix)
 echo "store A path: $OUT_LARGE_A"
 push_from "$STORE_A" "$LOOP_URL" zstd "$OUT_LARGE_A"
@@ -363,7 +362,7 @@ if [ -x /usr/bin/time ]; then
   esac
 fi
 
-OUT_LARGE_B=$(substitute_into "$STORE_B" large.nix +RTS "$RTS_HEAP_CAP" -RTS)
+OUT_LARGE_B=$(GHCRTS="$RTS_HEAP_CAP" substitute_into "$STORE_B" large.nix)
 echo "store B path: $OUT_LARGE_B"
 if [ -n "$MEASURE_PREFIX" ]; then
   echo "peak memory of the substituting process:"
