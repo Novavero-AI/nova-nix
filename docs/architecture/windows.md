@@ -257,11 +257,15 @@ holds enabled for ownership, as an elevated administrator's holds
 Administrators, unless it holds the restore privilege. So another user
 who is not elevated cannot make a pipe a client trusts.
 
-The daemon runs as whoever starts it. It is designed to run as a Windows
-service under the virtual account `NT SERVICE\nova-nix`, which would keep
-the store in place of the installing user, so that a user who cannot
-write the store builds into it through the service. That service is not
-built.
+Started by the Service Control Manager, the daemon runs as a Windows
+service: it reports its state, stops when it is asked to stop or the
+machine shuts down, and writes what it says to the Application event log
+under the source `nova-nix`. Started any other way, it runs in the
+console as whoever starts it. It is designed to run as a service under
+the virtual account `NT SERVICE\nova-nix`, which would keep the store in
+place of the installing user, so that a user who cannot write the store
+builds into it through the service. The install that registers the
+service, and that account, are not built.
 
 ## How Windows is checked
 
@@ -271,8 +275,9 @@ Windows, apart from the spellings above. The rest is checked on Windows
 itself: CI builds nova-nix there and runs its test suite, checks
 that a new store and its build directories are closed to other users and
 that a store under a directory another account could change is refused,
-runs the sandbox helper as build accounts under a test service, and with
-each change that lands builds the start of nova-pkgs' bootstrap chain,
+runs the sandbox helper as build accounts under a test service, runs the
+daemon as a service that `sc start` and `sc stop` control, and with each
+change that lands builds the start of nova-pkgs' bootstrap chain,
 from its seed to `kaem`, on x64 and Arm, and GNU Hello on x64. A pull
 request that changes only light paths, such as documentation and the
 evaluator, skips those builds, and the merge queue runs them. The Hello

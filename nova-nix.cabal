@@ -170,6 +170,7 @@ library
     Nix.Daemon.LocalStore
     Nix.Daemon.Ops
     Nix.Daemon.Protocol
+    Nix.Daemon.Service
     Nix.Daemon.StoreChoice
     Nix.Daemon.Wire
     Nix.Environment
@@ -205,6 +206,7 @@ library
     Nix.Trust
     Nix.Trust.Fetch
     Nix.Trust.Scan
+    Nix.Utf16
     Nix.Builtins
     Nix.Hash
     Nix.Http
@@ -290,13 +292,15 @@ library
   -- POSIX a develop shell's temporary files, environment and exec
   -- (Nix.Develop.Shell), a build user's lookup, lock file and files
   -- (Nix.Builder.BuildUser), and on Windows the daemon's named pipe and
-  -- the accounts its clients are named by (Nix.Daemon.Pipe).
+  -- the accounts its clients are named by (Nix.Daemon.Pipe), and its run
+  -- as a service (Nix.Daemon.Service).
   -- Win32 2.12 is the first whose setFileTime leaves a time it is not
   -- given as it is; unix 2.8 is the first whose openFd takes creat and
   -- cloexec in its flags, and 2.8.8 the first whose readdir gives each
   -- entry's type (dirEntType).  advapi32 holds the token, account and
   -- security-descriptor calls cbits/nn_winfs.c makes, and authz the
-  -- groups it computes for an account.
+  -- groups it computes for an account.  The same advapi32 holds the
+  -- service control and event log calls cbits/nn_service.c makes.
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
@@ -339,6 +343,7 @@ library
     cbits/nn_openat2.c
     cbits/nn_unixsock.c
     cbits/nn_pipe.c
+    cbits/nn_service.c
   include-dirs:     cbits
   -- -Werror deliberately NOT baked in: a future gcc/clang adding a new
   -- -Wall diagnostic must not retroactively break installing published
@@ -491,6 +496,7 @@ test-suite nova-nix-test
     Test.Daemon
     Test.DaemonClient
     Test.DaemonPipe
+    Test.DaemonService
     Test.DaemonStore
     Test.Derivation
     Test.DerivationShow
