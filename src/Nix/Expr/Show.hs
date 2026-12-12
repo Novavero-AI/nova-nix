@@ -104,7 +104,7 @@ printed expr = case expr of
   -- after it, a string for each token of the text among them (the
   -- @path_start@ and @string_parts_interpolated@ rules of parser.y).
   EPathStr headPiece parts -> concatenation (pathHead headPiece : map (piece . partPiece) parts)
-  EVar name -> identifier name
+  EVar _ name -> identifier name
   EWithVar name -> identifier name
   EResolvedVar level index -> text ("(" <> BB.intDec level <> ", " <> BB.intDec index <> ")")
   EPos _ -> "__curPos"

@@ -243,8 +243,11 @@ data Expr
     -- the pieces (parser.y), and the parser here gives the text among
     -- them as the tokens upstream's lexer reads, a part each.
     EPathStr !Text ![StringPart]
-  | -- | Variable reference.
-    EVar !Text
+  | -- | Variable reference, at the position its name is written, which an
+    -- undefined variable is reported at (@ExprVar@, nixexpr.hh), or at none
+    -- for a variable the parser makes rather than reads: a search path's
+    -- @__findFile@ and @__nixPath@.
+    EVar !(Maybe SrcPos) !Text
   | -- | Attribute set: @{ bindings }@ or @rec { bindings }@.
     --
     -- The 'CaptureInfo' field is populated by 'Nix.Expr.ClosureTrim.trimClosures'

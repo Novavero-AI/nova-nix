@@ -2333,7 +2333,8 @@ testTargetArgsCLI = do
           ("pkg" </> "default.nix", "{ name ? \"pkg\" }: " <> derivationWriting "name" "pkg"),
           ("nixpkgs" </> "default.nix", "{ ... }: { hello = " <> derivationWriting "\"hello\"" "hello" <> "; }"),
           ("ellipsis.nix", "{ x, ... }@given: given.z"),
-          ("functor.nix", "{ k = 10; __functor = self: { x }: x + self.k; }")
+          ("functor.nix", "{ k = 10; __functor = self: { x }: x + self.k; }"),
+          ("undefined.nix", "{\n  a = 1;\n  b = y;\n}\n")
         ]
       -- A store path holding a default.nix whose value is a path literal,
       -- which names a place in the store path when the file is read as
@@ -2379,6 +2380,8 @@ testTargetArgsCLI = do
         strictCalled <- runCLI ["eval", "--strict", "--arg", "x", "1", "--expr", "{ x }: { a = x + 1; }"]
         lazyCalled <- runCLI ["eval", "--arg", "x", "1", "--expr", "{ x }: { a = x + 1; }"]
         (mergedCode, _, mergedErr) <- runCLIBytes ["eval", "--arg", "x", "{ zz = 1; }", "--arg", "y", "{ a = { pp = 1; zz = 1; }; a = { pp = 2; zz = 2; }; }", "--expr", "{ x, y }: 1"]
+        (unboundCode, _, unboundErr) <- runCLIBytes ["eval", "--expr", "let a = 1; in a + b"]
+        (unboundFileCode, _, unboundFileErr) <- runCLIBytes ["eval", at "undefined.nix"]
         aterm <- runCLI ["eval", "--aterm", at "pkg"]
         storeOutput <- build ["--expr", T.unpack storeDerivation]
         let storeBase = maybe "" takeFileName (printed storeOutput)
@@ -2504,6 +2507,25 @@ testTargetArgsCLI = do
                   "merge"
                   (ExitFailure 1, map TE.encodeUtf8 ["error: attribute 'a.zz' already defined at \x00ABstring\x00BB:1:17", "       at \x00ABstring\x00BB:1:42:"])
                   (mergedCode, BS8.lines (BS8.filter (/= '\r') mergedErr)),
+              -- Upstream follows the message with the position and the
+              -- lines of source around it (printPosMaybe in error.cc).
+              runTest "an undefined variable is reported at its position, above the lines around it" $
+                assertEqual
+                  "expression"
+                  (ExitFailure 1, map TE.encodeUtf8 ["error: undefined variable 'b'", "       at \x00ABstring\x00BB:1:19:", "            1| let a = 1; in a + b", "             |                   ^"])
+                  (unboundCode, BS8.lines (BS8.filter (/= '\r') unboundErr)),
+              -- The file is named by the path given, which is checked by
+              -- its name alone.
+              runTest "an undefined variable in a file is reported at its position in the file" $
+                case (unboundFileCode, BS8.lines (BS8.filter (/= '\r') unboundFileErr)) of
+                  (ExitFailure 1, message : position : excerpt)
+                    | "       at " `BS.isPrefixOf` position,
+                      "undefined.nix:3:7:" `BS.isSuffixOf` position ->
+                        assertEqual
+                          "file"
+                          ("error: undefined variable 'y'" : ["            2|   a = 1;", "            3|   b = y;", "             |       ^", "            4| }"])
+                          (message : excerpt)
+                  other -> Fail (T.pack (show other)),
               runTest "--aterm takes a file target and calls its function with the defaults" $
                 case printed aterm of
                   Just line | "Derive(" `isPrefixOf` line, "-pkg\"" `isInfixOf` line -> Pass

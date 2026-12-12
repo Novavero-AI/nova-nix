@@ -277,7 +277,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOStore, evalNixIOStoreDir, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testSessionStore, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOStore, evalNixIOStoreDir, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testSessionStore, testVar, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -3506,9 +3506,9 @@ testFrameKnots = do
       -- that is not a string nor one a static name binds is refused.
       runTest "a hand-built let never evaluates a dynamic name" $
         assertEqual "not a string" (Right (VInt 2)) (runPureEval (eval emptyEnv (dynamicLet (ELit (NixInt 1)))))
-          `andThen` assertEqual "a static name's" (Right (VInt 2)) (runPureEval (eval emptyEnv (ELet [NamedBinding (testPos 1 1) (StaticKey "a") (ELit (NixInt 2)), NamedBinding (testPos 1 1) (DynamicKey (EStr [StrLit "a"])) (ELit NixNull)] (EVar "a") NoCaptureInfo))),
+          `andThen` assertEqual "a static name's" (Right (VInt 2)) (runPureEval (eval emptyEnv (ELet [NamedBinding (testPos 1 1) (StaticKey "a") (ELit (NixInt 2)), NamedBinding (testPos 1 1) (DynamicKey (EStr [StrLit "a"])) (ELit NixNull)] (testVar "a") NoCaptureInfo))),
       runTest "the resolver binds no name in a let's dynamic binding" $
-        assertRight "resolved" (resolveVars (SymbolOrder compare) staticGlobalNames (dynamicLet (EVar "nope"))) (const Pass),
+        assertRight "resolved" (resolveVars (SymbolOrder compare) staticGlobalNames (dynamicLet (testVar "nope"))) (const Pass),
       -- Functions compare equal only as the same cell, so this holds only
       -- when the set's attribute and the frame's slot are one cell.  The
       -- IO evaluator keeps s once forced; the pure one rebuilds it at each
@@ -3551,17 +3551,17 @@ testFrameKnots = do
         pure (assertEqual "sites" (replicate 3 (Just "nn_env_lookup_resolved")) (map site outcomes))
     ]
   where
-    dynamicLet key = ELet [NamedBinding (testPos 1 1) (DynamicKey key) (EVar "nope")] (ELit (NixInt 2)) NoCaptureInfo
+    dynamicLet key = ELet [NamedBinding (testPos 1 1) (DynamicKey key) (testVar "nope")] (ELit (NixInt 2)) NoCaptureInfo
     dynamicLetLater =
       let at = testPos 1 1
        in ELet
-            [ NamedBinding at (StaticKey "a") (EVar "b"),
+            [ NamedBinding at (StaticKey "a") (testVar "b"),
               NamedBinding at (DynamicKey (EStr [StrLit "d"])) (ELit (NixInt 3)),
-              InheritFrom (EVar "t") [InheritedName at "c"],
+              InheritFrom (testVar "t") [InheritedName at "c"],
               NamedBinding at (StaticKey "b") (ELit (NixInt 1)),
               NamedBinding at (StaticKey "t") (EAttrs False [NamedBinding at (StaticKey "c") (ELit (NixInt 2))] NoCaptureInfo)
             ]
-            (EApp (EVar "toString") (EList [EVar "a", EVar "c"]))
+            (EApp (testVar "toString") (EList [testVar "a", testVar "c"]))
             NoCaptureInfo
     quickCheckPasses property = do
       result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
@@ -3820,7 +3820,7 @@ testEvalWith = do
       -- AST test: parse "with a; b" produces EWithVar
       runTest "parse with produces EWithVar" $
         assertRight "with-ast" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "with a; b") $ \case
-          EWith (EVar "a") (EWithVar "b") -> Pass
+          EWith (EVar _ "a") (EWithVar "b") -> Pass
           other -> Fail ("expected EWith (EVar a) (EWithVar b), got: " <> T.pack (show other)),
       -- AST test: formal wins over with
       runTest "parse lambda formal wins over with" $
@@ -11217,9 +11217,9 @@ testPhase4 = do
       -- A search path parses as the call __findFile __nixPath "name", as
       -- upstream's parser makes it.
       runTest "parse <nixpkgs>" $
-        assertParse "search path" "<nixpkgs>" (EApp (EApp (EVar "__findFile") (EVar "__nixPath")) (EStr [StrLit "nixpkgs"])),
+        assertParse "search path" "<nixpkgs>" (EApp (EApp (EVar Nothing "__findFile") (EVar Nothing "__nixPath")) (EStr [StrLit "nixpkgs"])),
       runTest "parse <nixpkgs/lib>" $
-        assertParse "search path with subpath" "<nixpkgs/lib>" (EApp (EApp (EVar "__findFile") (EVar "__nixPath")) (EStr [StrLit "nixpkgs/lib"])),
+        assertParse "search path with subpath" "<nixpkgs/lib>" (EApp (EApp (EVar Nothing "__findFile") (EVar Nothing "__nixPath")) (EStr [StrLit "nixpkgs/lib"])),
       -- The test evaluator has no search path, so the lookup misses.
       runTest "eval <nixpkgs> fails without path" $
         assertEvalFail "search path not found" "<nixpkgs>",
@@ -11284,7 +11284,7 @@ testPhase4IO = do
         runTestM "search path with populated nixPath" $ do
           nixPaths <- parseNixPath (TE.encodeUtf8 ("mypkg=" <> T.pack subDir))
           st <- newEvalStateWith testLogger unrestrictedPolicy nixPaths (ReadOnlySession (localQueries platformStoreDir) unexpectedOps) platformStoreDir testDir
-          result <- runEvalIO st (eval (evalBaseEnv st) (EApp (EApp (EVar "__findFile") (EVar "__nixPath")) (EStr [StrLit "mypkg"])))
+          result <- runEvalIO st (eval (evalBaseEnv st) (EApp (EApp (testVar "__findFile") (testVar "__nixPath")) (EStr [StrLit "mypkg"])))
           pure $ case result of
             Right (VPath _) -> Pass
             Right other -> Fail ("expected VPath, got " <> T.pack (show other))
@@ -11882,7 +11882,7 @@ testSharedVariableCellsIO = do
       runTestM "a plain set and a recursive set that binds __overrides hold no shares" $ do
         let bound name = NamedBinding (testPos 1 1) (StaticKey name)
             sharesOf expr = compileExpr expr >>= compiledBindings >>= \(BcBindings _ (BcShares count _) _ _) -> pure count
-        plain <- sharesOf (EAttrs False [bound "zshareF" (ELit NixNull), bound "zshareG" (EVar "zshareF")] NoCaptureInfo)
+        plain <- sharesOf (EAttrs False [bound "zshareF" (ELit NixNull), bound "zshareG" (testVar "zshareF")] NoCaptureInfo)
         overridden <- sharesOf (EAttrs True [bound "__overrides" (EAttrs False [] NoCaptureInfo), bound "zshareH" (ELit NixNull), bound "zshareI" (EResolvedVar 0 1)] NoCaptureInfo)
         pure (assertEqual "plain" 0 plain `andThen` assertEqual "__overrides" 0 overridden),
       runTestM "a set pattern's defaults naming its slots share where upstream's do, each naming the slot it reads" $ do

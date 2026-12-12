@@ -34,19 +34,20 @@ import qualified Data.Text.IO as TIO
 import Data.Word (Word8)
 import Foreign.Ptr (castPtr)
 import Nix.Builtins (builtinEnv, rootScopeNames)
+import Nix.ErrorText (codeLines, lineNumberWidth)
 import Nix.Eval (NixValue (..), currentSystemStr, emptyContext, unrestrictedPolicy)
 import Nix.Eval.CEnv (cenvNameTable)
 import Nix.Eval.Types (AttrSet (..), Env (..), attrSetKeys)
-import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
+import Nix.Expr.Resolve (UnboundVariable (..), impureOnlyGlobalNames, staticGlobalNames)
 import Nix.Expr.Show (assertion, shownExpr)
 import Nix.Expr.Types
-import Nix.Parser (ParseError (..), SourceError (..), parseNix, parsedExpr, parsedNames)
+import Nix.Parser (ParseError (..), SourceError (..), parseNix, parsedExpr, parsedNames, renderSourceError)
 import Nix.Parser.Lexer (Located (..), Token (..), tokenize)
 import Nix.Parser.ParseError (renderParseError)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertParse, assertParseFail, assertParseIn, assertRight, emits, evalNix, evalNixBytes, evalNixIO, evalNixWith, jsonInFile, nixQuotedPath, positionJson, positionsFile, purePolicy, runTest, runTestIO, runTestM, testBaseDir, testOrigin, testPos, upstreamBaseEnvNames, walkWatchdogMicros)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertParse, assertParseFail, assertParseIn, assertRight, emits, evalNix, evalNixBytes, evalNixIO, evalNixWith, jsonInFile, nixQuotedPath, positionJson, positionsFile, purePolicy, runTest, runTestIO, runTestM, testBaseDir, testOrigin, testPos, testVar, upstreamBaseEnvNames, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -83,18 +84,18 @@ testExprTypes = do
       runTest "null literal" $
         assertEqual "ELit NixNull" (ELit NixNull) (ELit NixNull),
       runTest "var" $
-        assertEqual "EVar" (EVar "x") (EVar "x"),
+        assertEqual "EVar" (testVar "x") (testVar "x"),
       runTest "string parts" $
-        let parts = [StrLit "hello ", StrInterp (EVar "name")]
+        let parts = [StrLit "hello ", StrInterp (testVar "name")]
          in assertEqual "EStr" (EStr parts) (EStr parts),
       runTest "binary op" $
         let expr = EBinary OpAdd (ELit (NixInt 1)) (ELit (NixInt 2))
          in assertEqual "EBinary" expr expr,
       runTest "lambda" $
-        let expr = ELambda (testPos 1 1) (FormalName "x") (EVar "x") NoCaptureInfo
+        let expr = ELambda (testPos 1 1) (FormalName "x") (testVar "x") NoCaptureInfo
          in assertEqual "ELambda" expr expr,
       runTest "let binding" $
-        let expr = ELet [NamedBinding (testPos 1 5) (StaticKey "x") (ELit (NixInt 1))] (EVar "x") NoCaptureInfo
+        let expr = ELet [NamedBinding (testPos 1 5) (StaticKey "x") (ELit (NixInt 1))] (testVar "x") NoCaptureInfo
          in assertEqual "ELet" expr expr,
       runTest "attrs" $
         let expr = EAttrs False [NamedBinding (testPos 1 3) (StaticKey "a") (ELit (NixInt 1))] NoCaptureInfo
@@ -450,9 +451,39 @@ testLineEndings = do
           QC.forAll genLineEndingSource $ \pieces ->
             case tokensOutsideStrings (renderSource (map withLf pieces)) of
               Left err -> QC.counterexample (show err) False
-              Right expected -> tokensOutsideStrings (renderSource pieces) QC.=== Right expected
+              Right expected -> tokensOutsideStrings (renderSource pieces) QC.=== Right expected,
+      -- What an error prints under a position (printCodeLines in error.cc
+      -- at 2.36.0): the lines around it, numbered in five columns, and a
+      -- caret under its column.
+      runTest "the lines under a position are the one before, its own with a caret, and the one after" $
+        assertEqual "middle" ["     1| a", "     2| bc", "      |  ^", "     3| d"] (codeLines (testPos 2 2) "a\nbc\nd")
+          `andThen` assertEqual "first" ["     1| x", "      | ^"] (codeLines (testPos 1 1) "x")
+          `andThen` assertEqual "last, after a line ending" ["     1| a", "      | ^", "     2| "] (codeLines (testPos 1 1) "a\n")
+          `andThen` assertEqual "a CRLF and a bare CR" ["     1| a", "     2| b", "      | ^", "     3| c"] (codeLines (testPos 2 1) "a\r\nb\rc")
+          `andThen` assertEqual "an LF before a CR" ["     2| ", "     3| b", "      | ^"] (codeLines (testPos 3 1) "a\n\rb")
+          `andThen` assertEqual "a wide number" ["    99| ", "   100| x", "      | ^"] (codeLines (testPos 100 1) (BS.replicate 99 10 <> "x"))
+          `andThen` assertEqual "no source" [] (codeLines (testPos 1 1) "")
+          `andThen` assertEqual "a number past five columns" [" 99999| ", " 100000| x", "      | ^"] (codeLines (testPos 100000 1) (BS.replicate 99999 10 <> "x"))
+          `andThen` assertEqual "a byte that is not UTF-8" ["     1| \xFFFD x", "      |   ^"] (codeLines (testPos 1 3) "\xff x"),
+      runTestM "the line printed under a position is the line the lexer counts it on" $
+        quickCheckPasses $
+          QC.forAll genLineEndingSource $ \pieces ->
+            let source = renderSource pieces
+             in case tokenize "<test>" source of
+                  Left err -> QC.counterexample (show err) False
+                  Right toks -> QC.conjoin [printedAt source (locLine tok) (locCol tok) | tok <- toks, locToken tok == TokIdent "x"]
     ]
   where
+    -- The position's line is printed with x at its column, the caret under
+    -- it.  The column counts bytes, so the line is compared as its bytes.
+    printedAt source line column =
+      let numbered = " " <> T.justifyRight lineNumberWidth ' ' (T.pack (show line)) <> "| "
+       in case break (numbered `T.isPrefixOf`) (codeLines (testPos line column) source) of
+            (_, printed : caret : _) ->
+              QC.counterexample (show (printed, caret)) $
+                BS.take 1 (BS.drop (column - 1) (TE.encodeUtf8 (T.drop (T.length numbered) printed))) == "x"
+                  && caret == " " <> T.replicate lineNumberWidth " " <> "|" <> T.replicate column " " <> "^"
+            other -> QC.counterexample (show other) False
     -- A string's content is not compared: an indented string keeps its
     -- CRs, and the content after an opener starts on the opening line
     -- unless an LF ends it.
@@ -558,14 +589,14 @@ testPathTokens = do
                   QC.=== Right (concat [concatMap start headPiece, concatMap text rest, interpolated "x", [TokPathEnd]]),
       -- The tree holds a part for each token.
       runTest "a home path's tree holds each token after an interpolation" $
-        assertParseIn ["b"] "tree" "~/a/${b}//c" (EPathStr "~/a/" [StrInterp (EVar "b"), StrLit "/", StrLit "/c"]),
+        assertParseIn ["b"] "tree" "~/a/${b}//c" (EPathStr "~/a/" [StrInterp (EVar (Just (testPos 1 7)) "b"), StrLit "/", StrLit "/c"]),
       runTest "a relative path's tree holds the token before its interpolation" $
-        assertParseIn ["b"] "tree" "./a//${b}" (EPathStr (T.pack (testBaseDir </> "./a/")) [StrLit "/", StrInterp (EVar "b")]),
+        assertParseIn ["b"] "tree" "./a//${b}" (EPathStr (T.pack (testBaseDir </> "./a/")) [StrLit "/", StrInterp (EVar (Just (testPos 1 8)) "b")]),
       runTest "the tree holds each of several tokens after an interpolation" $
-        assertParseIn ["b"] "tree" "/a/${b}///c" (EPathStr "/a/" [StrInterp (EVar "b"), StrLit "/", StrLit "/", StrLit "/c"]),
+        assertParseIn ["b"] "tree" "/a/${b}///c" (EPathStr "/a/" [StrInterp (EVar (Just (testPos 1 6)) "b"), StrLit "/", StrLit "/", StrLit "/c"]),
       -- Coverage.
       runTest "an absolute path's tree holds names joined by slashes as one part" $
-        assertParseIn ["b"] "tree" "/a/${b}/c/d" (EPathStr "/a/" [StrInterp (EVar "b"), StrLit "/c/d"]),
+        assertParseIn ["b"] "tree" "/a/${b}/c/d" (EPathStr "/a/" [StrInterp (EVar (Just (testPos 1 6)) "b"), StrLit "/c/d"]),
       -- The error is at the character that ends the path, and at the
       -- path's last token where the input ends with the path.
       trailingSlash "a plain path a space ends" "./a/b/ " 7,
@@ -635,7 +666,7 @@ testShownExpr = do
       -- root's path, a drive's root on Windows, the piece as written is
       -- that one character.
       shown "the root alone has no slash after it" (EPathStr "/" interpolation) [ShownText "(", ShownPath "/", ShownText " + x)"],
-      shown "each part of a path's text is a string of its own" (EPathStr "/a/" [StrInterp (EVar "x"), StrLit "/", StrLit "/c"]) [ShownText "(", ShownPath "/a/", ShownText "/ + x + \"/\" + \"/c\")"],
+      shown "each part of a path's text is a string of its own" (EPathStr "/a/" [StrInterp (testVar "x"), StrLit "/", StrLit "/c"]) [ShownText "(", ShownPath "/a/", ShownText "/ + x + \"/\" + \"/c\")"],
       -- The parser prints a condition before the resolver rewrites it,
       -- and an assert in a rewritten tree still prints that.
       resolved "an assert in a resolved tree prints the condition the parser read" "x: assert x; x" "(x: assert x; (0, 0))",
@@ -652,7 +683,7 @@ testShownExpr = do
           other -> Fail ("expected an assert, got " <> T.pack (show other))
     ]
   where
-    interpolation = [StrInterp (EVar "x")]
+    interpolation = [StrInterp (testVar "x")]
     shown label expr expected = runTest label (assertEqual "parts" expected (shownExpr expr))
     resolved label source expected =
       runTest label $
@@ -679,7 +710,7 @@ testParserExprs = do
       runTest "parse null" $
         assertParse "null" "null" (ELit NixNull),
       runTest "parse var" $
-        assertParseIn ["x"] "var" "x" (EVar "x"),
+        assertParseIn ["x"] "var" "x" (EVar (Just (testPos 1 1)) "x"),
       runTest "parse empty string" $
         assertParse "empty string" "\"\"" (EStr []),
       runTest "parse string literal" $
@@ -689,7 +720,7 @@ testParserExprs = do
           ["name"]
           "interp"
           "\"hello ${name}\""
-          (EStr [StrLit "hello ", StrInterp (EVar "name")]),
+          (EStr [StrLit "hello ", StrInterp (EVar (Just (testPos 1 10)) "name")]),
       runTest "parse nested string interpolation" $
         assertParse
           "nested interp"
@@ -728,32 +759,32 @@ testParserExprs = do
           ["a", "b", "c"]
           "impl"
           "a -> b -> c"
-          (EBinary OpImpl (EVar "a") (EBinary OpImpl (EVar "b") (EVar "c"))),
+          (EBinary OpImpl (EVar (Just (testPos 1 1)) "a") (EBinary OpImpl (EVar (Just (testPos 1 6)) "b") (EVar (Just (testPos 1 11)) "c"))),
       runTest "parse concat right" $
         assertParseIn
           ["a", "b", "c"]
           "concat"
           "a ++ b ++ c"
-          (EBinary OpConcat (EVar "a") (EBinary OpConcat (EVar "b") (EVar "c"))),
+          (EBinary OpConcat (EVar (Just (testPos 1 1)) "a") (EBinary OpConcat (EVar (Just (testPos 1 6)) "b") (EVar (Just (testPos 1 11)) "c"))),
       runTest "parse update right" $
         assertParseIn
           ["a", "b", "c"]
           "update"
           "a // b // c"
-          (EBinary OpUpdate (EVar "a") (EBinary OpUpdate (EVar "b") (EVar "c"))),
+          (EBinary OpUpdate (EVar (Just (testPos 1 1)) "a") (EBinary OpUpdate (EVar (Just (testPos 1 6)) "b") (EVar (Just (testPos 1 11)) "c"))),
       -- Upstream's grammar binds -, then ?, then ++ tighter than * and +.
       runTest "negation binds tighter than ?" $
-        assertParseIn ["a"] "negate over has-attr" "-a ? b" (EHasAttr (EUnary OpNegate (EVar "a")) [StaticKey "b"]),
+        assertParseIn ["a"] "negate over has-attr" "-a ? b" (EHasAttr (EUnary OpNegate (EVar (Just (testPos 1 2)) "a")) [StaticKey "b"]),
       runTest "negation's operand is an application" $
-        assertParseIn ["f", "x"] "negate an application" "-f x ? y" (EHasAttr (EUnary OpNegate (EApp (EVar "f") (EVar "x"))) [StaticKey "y"]),
+        assertParseIn ["f", "x"] "negate an application" "-f x ? y" (EHasAttr (EUnary OpNegate (EApp (EVar (Just (testPos 1 2)) "f") (EVar (Just (testPos 1 4)) "x"))) [StaticKey "y"]),
       runTest "? binds tighter than ++" $
-        assertParseIn ["a", "b"] "has-attr over concat" "a ++ b ? c" (EBinary OpConcat (EVar "a") (EHasAttr (EVar "b") [StaticKey "c"])),
+        assertParseIn ["a", "b"] "has-attr over concat" "a ++ b ? c" (EBinary OpConcat (EVar (Just (testPos 1 1)) "a") (EHasAttr (EVar (Just (testPos 1 6)) "b") [StaticKey "c"])),
       runTest "++ binds tighter than * and +" $
         assertParseIn
           ["a", "b", "c", "d"]
           "concat over arithmetic"
           "a * b ++ c + d"
-          (EBinary OpAdd (EBinary OpMul (EVar "a") (EBinary OpConcat (EVar "b") (EVar "c"))) (EVar "d")),
+          (EBinary OpAdd (EBinary OpMul (EVar (Just (testPos 1 1)) "a") (EBinary OpConcat (EVar (Just (testPos 1 5)) "b") (EVar (Just (testPos 1 10)) "c"))) (EVar (Just (testPos 1 14)) "d")),
       -- A prefix operator's operand runs to the end of the operators
       -- tighter than it, wherever the prefix operator stands.
       runTest "! as the operand of a tighter operator takes in the operators tighter than !" $
@@ -761,18 +792,18 @@ testParserExprs = do
           ["a", "b", "c"]
           "not under add"
           "a + !b + c"
-          (EBinary OpAdd (EVar "a") (EUnary OpNot (EBinary OpAdd (EVar "b") (EVar "c")))),
+          (EBinary OpAdd (EVar (Just (testPos 1 1)) "a") (EUnary OpNot (EBinary OpAdd (EVar (Just (testPos 1 6)) "b") (EVar (Just (testPos 1 10)) "c")))),
       runTest "! binds tighter than //" $
-        assertParseIn ["a", "b"] "not over update" "!a // b" (EBinary OpUpdate (EUnary OpNot (EVar "a")) (EVar "b")),
+        assertParseIn ["a", "b"] "not over update" "!a // b" (EBinary OpUpdate (EUnary OpNot (EVar (Just (testPos 1 2)) "a")) (EVar (Just (testPos 1 7)) "b")),
       runTest "negation of ! takes in what ! takes in" $
-        assertParseIn ["a", "b"] "negate a not" "-!a + b" (EUnary OpNegate (EUnary OpNot (EBinary OpAdd (EVar "a") (EVar "b")))),
+        assertParseIn ["a", "b"] "negate a not" "-!a + b" (EUnary OpNegate (EUnary OpNot (EBinary OpAdd (EVar (Just (testPos 1 3)) "a") (EVar (Just (testPos 1 7)) "b")))),
       runTest "operators that group neither way do not chain" $
         foldr
           andThen
           Pass
           [assertParseFail source source | source <- ["1 == 2 == 3", "1 == 2 != 3", "1 < 2 > 3", "1 == 2 < 3 == 4"]],
       runTest "a second ? applies to the first's whole" $
-        assertParseIn ["a"] "has-attr twice" "a ? b ? c" (EHasAttr (EHasAttr (EVar "a") [StaticKey "b"]) [StaticKey "c"]),
+        assertParseIn ["a"] "has-attr twice" "a ? b ? c" (EHasAttr (EHasAttr (EVar (Just (testPos 1 1)) "a") [StaticKey "b"]) [StaticKey "c"]),
       runTest "a negated number has no attribute, as upstream reads -5 ? a" $
         assertEval "negate has-attr" "-5 ? a" (VBool False),
       runTest "! under a tighter operator parses, and an unforced binding of it never fails" $
@@ -835,32 +866,32 @@ testParserExprs = do
           ),
       -- Application
       runTest "parse application" $
-        assertParseIn ["f", "x"] "app" "f x" (EApp (EVar "f") (EVar "x")),
+        assertParseIn ["f", "x"] "app" "f x" (EApp (EVar (Just (testPos 1 1)) "f") (EVar (Just (testPos 1 3)) "x")),
       runTest "parse left-assoc application" $
-        assertParseIn ["f", "x", "y"] "app left" "f x y" (EApp (EApp (EVar "f") (EVar "x")) (EVar "y")),
+        assertParseIn ["f", "x", "y"] "app left" "f x y" (EApp (EApp (EVar (Just (testPos 1 1)) "f") (EVar (Just (testPos 1 3)) "x")) (EVar (Just (testPos 1 5)) "y")),
       runTest "parse application with parens" $
         assertParseIn
           ["f"]
           "app parens"
           "f (1 + 2)"
-          (EApp (EVar "f") (EBinary OpAdd (ELit (NixInt 1)) (ELit (NixInt 2)))),
+          (EApp (EVar (Just (testPos 1 1)) "f") (EBinary OpAdd (ELit (NixInt 1)) (ELit (NixInt 2)))),
       -- Select
       runTest "parse select" $
-        assertParseIn ["a"] "select" "a.b" (ESelect (EVar "a") [StaticKey "b"] Nothing),
+        assertParseIn ["a"] "select" "a.b" (ESelect (EVar (Just (testPos 1 1)) "a") [StaticKey "b"] Nothing),
       runTest "parse nested select" $
         assertParseIn
           ["a"]
           "nested select"
           "a.b.c"
-          (ESelect (EVar "a") [StaticKey "b", StaticKey "c"] Nothing),
+          (ESelect (EVar (Just (testPos 1 1)) "a") [StaticKey "b", StaticKey "c"] Nothing),
       runTest "parse select or default" $
         assertParseIn
           ["a"]
           "select or"
           "a.b or 1"
-          (ESelect (EVar "a") [StaticKey "b"] (Just (ELit (NixInt 1)))),
+          (ESelect (EVar (Just (testPos 1 1)) "a") [StaticKey "b"] (Just (ELit (NixInt 1)))),
       runTest "parse has-attr" $
-        assertParseIn ["a"] "has-attr" "a ? b" (EHasAttr (EVar "a") [StaticKey "b"]),
+        assertParseIn ["a"] "has-attr" "a ? b" (EHasAttr (EVar (Just (testPos 1 1)) "a") [StaticKey "b"]),
       -- Attr sets
       runTest "parse empty attrs" $
         assertParse "empty attrs" "{ }" (EAttrs False [] NoCaptureInfo),
@@ -881,13 +912,13 @@ testParserExprs = do
           ["x", "y"]
           "inherit"
           "{ inherit x y; }"
-          (EAttrs False [Inherit (testPos 1 11) "x" (EVar "x"), Inherit (testPos 1 13) "y" (EVar "y")] NoCaptureInfo),
+          (EAttrs False [Inherit (testPos 1 11) "x" (EVar (Just (testPos 1 11)) "x"), Inherit (testPos 1 13) "y" (EVar (Just (testPos 1 13)) "y")] NoCaptureInfo),
       runTest "parse inherit from" $
         assertParseIn
           ["a"]
           "inherit from"
           "{ inherit (a) x; }"
-          (EAttrs False [InheritFrom (EVar "a") [InheritedName (testPos 1 15) "x"]] NoCaptureInfo),
+          (EAttrs False [InheritFrom (EVar (Just (testPos 1 12)) "a") [InheritedName (testPos 1 15) "x"]] NoCaptureInfo),
       -- Let/if/with/assert
       runTest "parse let" $
         assertParse
@@ -904,7 +935,7 @@ testParserExprs = do
           ["a"]
           "with"
           "with a; b"
-          (EWith (EVar "a") (EWithVar "b")),
+          (EWith (EVar (Just (testPos 1 6)) "a") (EWithVar "b")),
       runTest "parse assert" $
         assertParse
           "assert"
@@ -923,7 +954,7 @@ testParserExprs = do
         assertParse "parens" "(42)" (ELit (NixInt 42)),
       -- 'or' as identifier
       runTest "or as identifier" $
-        assertParseIn ["or"] "or ident" "or" (EVar "or"),
+        assertParseIn ["or"] "or ident" "or" (EVar (Just (testPos 1 1)) "or"),
       -- 'or' as attr key
       runTest "or as attr key" $
         assertParse
@@ -1488,7 +1519,16 @@ testStaticGlobalsSync = do
 -- anything is evaluated.
 assertUnbound :: Text -> Text -> Text -> TestResult
 assertUnbound label source name = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
-  Left err -> assertEqual label (UndefinedVariable name) err
+  Left (UndefinedVariable (UnboundVariable _ unbound) _) -> assertEqual label name unbound
+  Left (SyntaxError syntax) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
+  Right parsed -> Fail (label <> ": bound, got " <> T.pack (show (parsedExpr parsed)))
+
+-- | Assert that binding rejects a source for the named variable at the
+-- position given.
+assertUnboundAt :: Text -> Text -> SrcPos -> Text -> TestResult
+assertUnboundAt label source pos name = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+  Left (UndefinedVariable (UnboundVariable at unbound) _) -> assertEqual label (Just pos, name) (at, unbound)
+  Left (SyntaxError syntax) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
   Right parsed -> Fail (label <> ": bound, got " <> T.pack (show (parsedExpr parsed)))
 
 -- | Assert that every variable in a source binds.
@@ -1511,6 +1551,25 @@ testUndefinedVariables = do
         assertUnbound "tryEval" "builtins.tryEval (let x = y; in 1)" "y",
       runTest "the failure reads as upstream's" $
         assertEvalError "message" "builtins.tryEval (let x = y; in 1)" "undefined variable 'y'",
+      -- The variable is reported at the position its name is written, as
+      -- upstream's ExprVar holds it, an inherited name's at the name.
+      runTest "an unbound variable is reported where its name is written" $
+        assertUnboundAt "expression" "let a = 1; in a + b" (testPos 1 19) "b"
+          `andThen` assertUnboundAt "lines" "{\n  a = 1;\n  b = y;\n}\n" (testPos 3 7) "y"
+          `andThen` assertUnboundAt "inherited" "{ a = 1; inherit x; }" (testPos 1 18) "x"
+          `andThen` assertUnboundAt "dynamic name" "{ ${x} = 1; }" (testPos 1 5) "x",
+      -- A variable the parser makes has no position, which upstream's
+      -- printer passes over, so the report is the message alone.  Only a
+      -- search path's variables are made so, and they are never undefined.
+      runTest "an unbound variable with no position is reported by its message alone" $
+        assertEqual "report" "undefined variable 'x'" (renderSourceError (UndefinedVariable (UnboundVariable Nothing "x") "x")),
+      -- Upstream's error printer follows the message with the position and
+      -- the lines of source around it (printPosMaybe in error.cc).
+      runTest "an unbound variable is reported with its position and the lines around it" $
+        assertEqual
+          "report"
+          (Left "undefined variable 'y'\nat \x00ABstring\x00BB:3:7:\n     2|   a = 1;\n     3|   b = y;\n      |       ^\n     4| }")
+          (either (Left . renderSourceError) (const (Right ())) (parseNix testBaseDir testOrigin "{\n  a = 1;\n  b = y;\n}")),
       -- Upstream binds a set's and a let's bindings by their names'
       -- symbols, the sources of inherit (...) first and dynamic names last,
       -- and a set pattern's defaults by their formals' symbols.  name is
@@ -1617,6 +1676,26 @@ testUndefinedVariablesIO = do
         runTest label $ case result of
           Left err -> assertEqual label expected err
           Right val -> Fail (label <> ": expected an error, got " <> T.pack (show val))
+      -- An import that fails to bind fails with the message, the position,
+      -- which names the file by the path the import read and so is checked
+      -- by the file's name, and the lines of source around it.
+      expectUnbound label source name file position excerpt = do
+        result <- evalNixIO testDir source
+        runTest label $ case result of
+          Left err
+            | message : at : excerptLines <- T.splitOn "\n" err,
+              message == "undefined variable '" <> name <> "'",
+              "at " `T.isPrefixOf` at,
+              (T.pack file <> ":" <> position <> ":") `T.isSuffixOf` at ->
+                assertEqual label excerpt excerptLines
+          Left err -> Fail (label <> ": got " <> err)
+          Right val -> Fail (label <> ": expected an error, got " <> T.pack (show val))
+      branchExcerpt =
+        [ "     1| { flag }:",
+          "     2| if flag then 1 else unboundName",
+          "      |                     ^",
+          "     3| "
+        ]
   bracket_
     ( do
         createDirectoryIfMissing True testDir
@@ -1629,23 +1708,35 @@ testUndefinedVariablesIO = do
         when exists (removeDirectoryRecursive testDir)
     )
     $ sequence
-      [ expectError
-          "an import fails on an unbound variable on a branch not taken"
+      [ expectUnbound
+          "an import fails on an unbound variable on a branch not taken, at its position"
           ("(import " <> branchFile <> ") { flag = true; }")
-          "undefined variable 'unboundName'",
-        expectError
+          "unboundName"
+          "branch.nix"
+          "2:21"
+          branchExcerpt,
+        expectUnbound
           "tryEval cannot catch an import that fails to bind"
           ("builtins.tryEval (import " <> branchFile <> ")")
-          "undefined variable 'unboundName'",
+          "unboundName"
+          "branch.nix"
+          "2:21"
+          branchExcerpt,
         runTestIO
           "an import that is never forced does not fail"
           testDir
           ("let f = import " <> branchFile <> "; in 1")
           (VInt 1),
-        expectError
+        expectUnbound
           "scopedImport binds against its scope"
           ("builtins.scopedImport { fromScope = 7; } " <> scopedFile)
-          "undefined variable 'notInScope'",
+          "notInScope"
+          "scoped.nix"
+          "1:15"
+          [ "     1| if false then notInScope else fromScope",
+            "      |               ^",
+            "     2| "
+          ],
         runTestIO
           "scopedImport scope names bind"
           testDir

@@ -26,6 +26,7 @@
 -- Both are called once at parse time ('Nix.Parser.parseNix').
 module Nix.Expr.Resolve
   ( SymbolOrder (..),
+    UnboundVariable (..),
     resolveVars,
     resolveVarsIn,
     resolveRelativePaths,
@@ -73,22 +74,29 @@ data ScopeEntry
 -- attributes and a set pattern's formals in, and so binds them in.
 newtype SymbolOrder = SymbolOrder (Text -> Text -> Ordering)
 
+-- | A variable no scope binds and no @with@ could supply: the position
+-- its name is written at, if it is written ('EVar'), and the name, as
+-- upstream's @UndefinedVarError@ reports it (@ExprVar::bindVars@ in
+-- nixexpr.cc).
+data UnboundVariable = UnboundVariable !(Maybe SrcPos) !Text
+  deriving (Eq, Show)
+
 -- | Bind every variable in an expression, given the order of its names'
 -- symbols and the names the base environment binds around it
 -- ('staticGlobalNames', less 'impureOnlyGlobalNames' under @pure-eval@).
 -- Replaces 'EVar' with 'EResolvedVar' where a lambda formal or an
 -- eligible let\/rec binding binds the variable, with 'EWithVar' where only
 -- an enclosing @with@ could, and with a literal where it names one of the
--- base environment's constants ('globalConstant').  'Left' names the
+-- base environment's constants ('globalConstant').  'Left' is the
 -- first unbound variable upstream's binding meets.
-resolveVars :: SymbolOrder -> Set Text -> Expr -> Either Text Expr
+resolveVars :: SymbolOrder -> Set Text -> Expr -> Either UnboundVariable Expr
 resolveVars order globals = resolve order [GlobalNames globals]
 
 -- | 'resolveVars' for an expression a @scopedImport@ scope's names are
 -- bound around, over the base environment's, as upstream's
 -- @prim_scopedImport@ binds them in a static environment of their own
 -- (primops.cc): a constant's name the scope binds is the scope's.
-resolveVarsIn :: SymbolOrder -> Set Text -> Set Text -> Expr -> Either Text Expr
+resolveVarsIn :: SymbolOrder -> Set Text -> Set Text -> Expr -> Either UnboundVariable Expr
 resolveVarsIn order scope globals = resolve order [NameBarrier scope, GlobalNames globals]
 
 -- | The constants upstream's base environment binds as names, which its
@@ -108,13 +116,13 @@ undefinedVariableMessage :: Text -> Text
 undefinedVariableMessage name = "undefined variable '" <> name <> "'"
 
 -- | Walk the AST, maintaining a scope stack.
-resolve :: SymbolOrder -> [ScopeEntry] -> Expr -> Either Text Expr
+resolve :: SymbolOrder -> [ScopeEntry] -> Expr -> Either UnboundVariable Expr
 resolve order stack expr = case expr of
   ELit _ -> Right expr
   EStr parts -> EStr <$> traverse (resolvePart order stack) parts
   EIndStr parts -> EIndStr <$> traverse (resolvePart order stack) parts
   EPathStr headPiece parts -> EPathStr headPiece <$> traverse (resolvePart order stack) parts
-  EVar name -> resolveVar stack name
+  EVar pos name -> resolveVar stack pos name
   EResolvedVar _ _ -> Right expr
   EPos _ -> Right expr
   EAttrs True bindings _captureInfo
@@ -226,22 +234,23 @@ operandBoundFirst op = case op of
 -- here.
 --
 -- Only a name bound by NEITHER becomes a with-variable, and only under a
--- @with@; with none to supply it, the name is undefined.
-resolveVar :: [ScopeEntry] -> Text -> Either Text Expr
-resolveVar fullStack name = go fullStack 0 False
+-- @with@; with none to supply it, the name is undefined, an
+-- t'UnboundVariable' at the position the variable is written.
+resolveVar :: [ScopeEntry] -> Maybe SrcPos -> Text -> Either UnboundVariable Expr
+resolveVar fullStack pos name = go fullStack 0 False
   where
     go [] _ crossedWith
       | crossedWith = Right (EWithVar name)
-      | otherwise = Left name
+      | otherwise = Left (UnboundVariable pos name)
     go (LexicalScope scope : rest) level crossedWith =
       case Map.lookup name scope of
         Just idx -> Right (EResolvedVar level idx)
         Nothing -> go rest (level + 1) crossedWith
     go (NameBarrier names : rest) level crossedWith
-      | Set.member name names = Right (EVar name)
+      | Set.member name names = Right (EVar pos name)
       | otherwise = go rest (level + 1) crossedWith
     go (GlobalNames names : rest) level crossedWith
-      | Set.member name names = Right (maybe (EVar name) ELit (globalConstant name))
+      | Set.member name names = Right (maybe (EVar pos name) ELit (globalConstant name))
       | otherwise = go rest (level + 1) crossedWith
     -- WithBarrier does NOT increment level (with doesn't create an env
     -- level at runtime); it only records that an enclosing with exists.
@@ -428,20 +437,20 @@ collectBindingNames = foldl' addNames Set.empty
     addNames acc (InheritFrom _ names) = foldl' (flip Set.insert) acc [name | InheritedName _ name <- names]
 
 -- | Resolve variables inside string parts.
-resolvePart :: SymbolOrder -> [ScopeEntry] -> StringPart -> Either Text StringPart
+resolvePart :: SymbolOrder -> [ScopeEntry] -> StringPart -> Either UnboundVariable StringPart
 resolvePart _ _ p@(StrLit _) = Right p
 resolvePart _ _ p@(StrEsc _) = Right p
 resolvePart order stack (StrInterp e) = StrInterp <$> resolve order stack e
 
 -- | Resolve variables inside attribute keys.
-resolveKey :: SymbolOrder -> [ScopeEntry] -> AttrKey -> Either Text AttrKey
+resolveKey :: SymbolOrder -> [ScopeEntry] -> AttrKey -> Either UnboundVariable AttrKey
 resolveKey _ _ k@(StaticKey _) = Right k
 resolveKey order stack (DynamicKey e) = DynamicKey <$> resolve order stack e
 
 -- | Resolve variables inside a non-recursive set's binding.  The set adds
 -- no env level, so an inherited variable resolves where the set stands,
 -- like every other value.
-resolveBinding :: SymbolOrder -> [ScopeEntry] -> Binding -> Either Text Binding
+resolveBinding :: SymbolOrder -> [ScopeEntry] -> Binding -> Either UnboundVariable Binding
 resolveBinding order stack (NamedBinding pos key bodyExpr) =
   NamedBinding pos <$> resolveKey order stack key <*> resolve order stack bodyExpr
 resolveBinding order stack (Inherit pos name var) = Inherit pos name <$> resolve order stack var
@@ -487,7 +496,7 @@ lexicalScopeFromBindings bindings =
 -- @ExprLet::eval@ evaluate an Inherited attribute (eval.cc at 2.24.9):
 -- the inherited name references the enclosing scope, never the block being
 -- defined, whose own @x@ would make it a self-reference.
-resolveLetBinding :: SymbolOrder -> [ScopeEntry] -> [ScopeEntry] -> Binding -> Either Text Binding
+resolveLetBinding :: SymbolOrder -> [ScopeEntry] -> [ScopeEntry] -> Binding -> Either UnboundVariable Binding
 resolveLetBinding order _ innerStack (NamedBinding pos key bodyExpr) =
   NamedBinding pos <$> resolveKey order innerStack key <*> resolve order innerStack bodyExpr
 resolveLetBinding order _ innerStack (InheritFrom fromExpr names) =
@@ -496,7 +505,7 @@ resolveLetBinding order outerStack _ (Inherit pos name var) =
   Inherit pos name <$> resolve order outerStack var
 
 -- | Resolve variables inside formal default expressions.
-resolveFormalsDefaults :: SymbolOrder -> [ScopeEntry] -> Formals -> Either Text Formals
+resolveFormalsDefaults :: SymbolOrder -> [ScopeEntry] -> Formals -> Either UnboundVariable Formals
 resolveFormalsDefaults _ _ f@(FormalName _) = Right f
 resolveFormalsDefaults order stack (FormalSet formals ellipsis) =
   (`FormalSet` ellipsis) <$> inFormalOrder order (resolveFormal order stack) formals
@@ -508,7 +517,7 @@ resolveFormalsDefaults order stack (FormalNamedSet name formals ellipsis) =
 -- 2.36.0): the source of each @inherit (...)@ as written, then each named
 -- binding by its name's symbol, then each dynamic one as written.  The
 -- bindings keep the order they were written in.
-inBindingOrder :: SymbolOrder -> (Binding -> Either Text Binding) -> [Binding] -> Either Text [Binding]
+inBindingOrder :: SymbolOrder -> (Binding -> Either UnboundVariable Binding) -> [Binding] -> Either UnboundVariable [Binding]
 inBindingOrder (SymbolOrder compareNames) = inOrderOf bindingOrder
   where
     bindingOrder left right = case (passOf left, passOf right) of
@@ -531,7 +540,7 @@ data BindingPass = SourcesPass | NamesPass | DynamicsPass
 -- their formals' symbols, as its parser sorts the formals
 -- (@ExprLambda::bindVars@ in nixexpr.cc, and @validateFormals@).  The
 -- formals keep the order they were written in.
-inFormalOrder :: SymbolOrder -> (Formal -> Either Text Formal) -> [Formal] -> Either Text [Formal]
+inFormalOrder :: SymbolOrder -> (Formal -> Either UnboundVariable Formal) -> [Formal] -> Either UnboundVariable [Formal]
 inFormalOrder (SymbolOrder compareNames) = inOrderOf (\left right -> compareNames (fName left) (fName right))
 
 -- | Run an action on each element, giving the results in the list's
@@ -548,7 +557,7 @@ inOrderOf ordering act items = case sequenceA results of
     results = map act items
 
 -- | Resolve variables inside a single formal's default expression.
-resolveFormal :: SymbolOrder -> [ScopeEntry] -> Formal -> Either Text Formal
+resolveFormal :: SymbolOrder -> [ScopeEntry] -> Formal -> Either UnboundVariable Formal
 resolveFormal order stack (Formal pos name defExpr) =
   Formal pos name <$> traverse (resolve order stack) defExpr
 
@@ -586,7 +595,7 @@ resolveRelativePaths dir = goExpr
       -- the same absolutization as a plain literal, for the same
       -- closure-capture reason; the interpolated pieces only recurse.
       EPathStr headPiece parts -> EPathStr (goPath headPiece) (map goPart parts)
-      EVar _ -> expr
+      EVar {} -> expr
       EWithVar _ -> expr
       EResolvedVar _ _ -> expr
       EPos _ -> expr

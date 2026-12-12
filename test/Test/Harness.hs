@@ -19,6 +19,7 @@ module Test.Harness
     testBaseDir,
     testOrigin,
     testPos,
+    testVar,
     assertParse,
     assertParseIn,
     withGlobals,
@@ -160,7 +161,7 @@ import Nix.Eval.CStats (EnvSiteFigures (..), SetSiteFigures (..), SiteCounts (..
 import Nix.Eval.Compile (BcBindings (..), decodeBcBindings, decodeBcFormals)
 import Nix.Eval.EvalFormals (EvalFormals (..))
 import Nix.Eval.IO (EvalState (..), SessionSettings (..), SessionStore (..), evalBaseEnv, newEvalStateWith, runEvalIO, sourceCopies, withEvalSession)
-import Nix.Expr.Resolve (staticGlobalNames, undefinedVariableMessage)
+import Nix.Expr.Resolve (UnboundVariable (..), staticGlobalNames, undefinedVariableMessage)
 import Nix.Expr.Types
 import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
@@ -294,6 +295,11 @@ testOrigin = SourceText "<test>"
 testPos :: Int -> Int -> SrcPos
 testPos = SrcPos testOrigin
 
+-- | A variable written at the start of the test origin, for a tree built
+-- by hand, which no message reports the position of.
+testVar :: Text -> Expr
+testVar = EVar (Just (testPos 1 1))
+
 -- | Helper: parse and check result.
 assertParse :: Text -> Text -> Expr -> TestResult
 assertParse = assertParseIn []
@@ -330,7 +336,7 @@ parseErrorTag = "parse error: "
 -- upstream raises for it, before evaluating anything.
 sourceFailure :: SourceError -> Text
 sourceFailure (SyntaxError err) = parseErrorTag <> T.pack (show err)
-sourceFailure (UndefinedVariable name) = undefinedVariableMessage name
+sourceFailure (UndefinedVariable (UnboundVariable _ name) _) = undefinedVariableMessage name
 
 -- | Assert that a Nix expression evaluates to the expected value.
 assertEval :: Text -> Text -> NixValue -> TestResult

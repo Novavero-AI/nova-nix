@@ -68,6 +68,7 @@ module Nix.Parser
 
     -- * Errors
     SourceError (..),
+    renderSourceError,
     ParseError (..),
   )
 where
@@ -83,16 +84,19 @@ import Data.Function (on)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Word (Word32, Word8)
+import Nix.ErrorText (codeLines)
 import Nix.Eval.Policy (EvalPolicy, unrestrictedPolicy)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Expr.ClosureTrim (trimClosures)
-import Nix.Expr.Resolve (SymbolOrder (..), resolveRelativePaths, resolveVars, resolveVarsIn, staticGlobalNames)
+import Nix.Expr.Print (printSrcPos)
+import Nix.Expr.Resolve (SymbolOrder (..), UnboundVariable (..), resolveRelativePaths, resolveVars, resolveVarsIn, staticGlobalNames, undefinedVariableMessage)
 import Nix.Expr.Types (Expr, SourceOrigin (..), sourceName)
 import Nix.Parser.Expr (parseTopLevel)
 import Nix.Parser.Internal (InternedNames (..), ParseState (..), runParser, statePlace)
 import Nix.Parser.Lexer (positionAfter, tokenize)
-import Nix.Parser.ParseError (ParseError (..))
+import Nix.Parser.ParseError (ParseError (..), renderParseError)
 
 -- | Source the parser has read: its expression, and the names in it in
 -- the order upstream's parser interns them (its @symbols.create@ calls,
@@ -119,11 +123,26 @@ data SourceError
   = -- | The text is not a Nix expression.
     SyntaxError !ParseError
   | -- | A variable that no enclosing scope binds and no enclosing @with@
-    -- could supply.  Upstream raises this while binding variables, before
-    -- evaluating anything, so it fails the expression wherever the
+    -- could supply, and the source as the lexer read it, which its
+    -- position is in.  Upstream raises this while binding variables,
+    -- before evaluating anything, so it fails the expression wherever the
     -- variable sits, and @builtins.tryEval@ cannot catch it.
-    UndefinedVariable !Text
+    UndefinedVariable !UnboundVariable !ByteString
   deriving (Eq, Show)
+
+-- | A source error as it is reported under its @error: @ lead.  An
+-- undefined variable is reported as upstream's error printer reports it:
+-- its message, then its position and the lines of source around it
+-- (@printPosMaybe@ in error.cc at 2.36.0, 'codeLines'), or nothing more
+-- where it has no position.  A syntax error is laid out as
+-- 'renderParseError' lays it out, its message and its position, without
+-- the lines of source upstream prints under the position.
+renderSourceError :: SourceError -> Text
+renderSourceError (SyntaxError err) = renderParseError err
+renderSourceError (UndefinedVariable (UnboundVariable at name) source) =
+  T.intercalate "\n" (undefinedVariableMessage name : maybe [] placed at)
+  where
+    placed pos = ("at " <> printSrcPos pos <> ":") : codeLines pos source
 
 -- | Parse a Nix expression from source bytes, as the first parse of a new
 -- evaluator under the default policy, whose symbol table holds the names
@@ -173,13 +192,13 @@ parseNixInScope interned scope globals = parsedWith interned (\order -> resolveV
 -- | Parse source bytes into the symbol table given and bind its variables
 -- with @resolve@, given the order of the names' symbols in that table once
 -- the parse has interned its own.
-parsedWith :: InternedNames -> (SymbolOrder -> Expr -> Either Text Expr) -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parsedWith :: InternedNames -> (SymbolOrder -> Expr -> Either UnboundVariable Expr) -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
 parsedWith interned resolve baseDir origin source = do
   utf8 <- first SyntaxError (sourceUtf8 (sourceName origin) source)
   tokens <- first SyntaxError (tokenize (sourceName origin) utf8)
   let st = ParseState {psTokens = tokens, psOrigin = origin, psInterned = interned, psNames = [], psFirstNoted = Map.empty}
   (expr, final) <- first SyntaxError (runParser parseTopLevel st)
-  resolved <- first UndefinedVariable (resolve (SymbolOrder (compare `on` statePlace final)) expr)
+  resolved <- first (`UndefinedVariable` utf8) (resolve (SymbolOrder (compare `on` statePlace final)) expr)
   pure (ParsedSource (reverse (psNames final)) (resolveRelativePaths baseDir (trimClosures resolved)))
 
 -- | The names a new evaluator's symbol table holds under a policy before
