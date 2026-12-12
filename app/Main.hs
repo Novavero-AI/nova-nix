@@ -1373,8 +1373,9 @@ openedDirectly commandName doing = \case
 -- flags that set one applied over them, as upstream's flags set
 -- settings.  @--substituter@ and @--trusted-key@ append to theirs, so a
 -- flag adds to the configured set rather than being overridden by it;
--- @--fallback@ and @--keep-failed@ only turn theirs on; and a sandbox
--- flag replaces @sandbox@.
+-- @--fallback@ and @--keep-failed@ only turn theirs on; @--substitute@
+-- and @--no-substitute@ set @substitute@ either way; and a sandbox flag
+-- replaces @sandbox@.
 cliSettings :: CliOpts -> NixConfig -> NixConfig
 cliSettings opts config =
   config
@@ -1382,6 +1383,7 @@ cliSettings opts config =
       ncTrustedPublicKeys = ncTrustedPublicKeys config ++ maybe [] (\key -> [T.pack key]) (optTrustedKey opts),
       ncFallback = optFallback opts || ncFallback config,
       ncKeepFailed = optKeepFailed opts || ncKeepFailed config,
+      ncSubstitute = fromMaybe (ncSubstitute config) (optSubstitute opts),
       ncSandbox = optSandbox opts <|> ncSandbox config
     }
 
@@ -1392,9 +1394,10 @@ cliSettings opts config =
 -- one, and only the setting each names is recorded.  This mirrors
 -- 'cliSettings', which applies the same flags to the configuration, and
 -- is what tells a daemon which settings the command line set.
--- @--fallback@ and @--keep-failed@ are sent as the options they are, and
--- @--store@ is not recorded here: the @store@ setting is sent by
--- 'storeOverride', which knows how the command's flag sets it.
+-- @--fallback@, @--keep-failed@ and the substitute flags are sent as the
+-- options they are, and @--store@ is not recorded here: the @store@
+-- setting is sent by 'storeOverride', which knows how the command's flag
+-- sets it.
 cliAssignments :: CliOpts -> [Config.ConfigAssignment]
 cliAssignments opts =
   [Config.ConfigAssignment extraSubstitutersSetting (spelled url) | Just url <- [optSubstituter opts]]

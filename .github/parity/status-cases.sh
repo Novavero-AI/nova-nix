@@ -127,6 +127,24 @@ deleteBoth() {
   novaStatus=$?
 }
 
+# Evaluate an expression with both, read-only, with any flags after it.
+evalBoth() {
+  local expr=$1
+  shift
+  asRoot "$nixInstantiate" --eval -E "$expr" "$@" >/dev/null 2>"$scratch/upstream.log"
+  upstreamStatus=$?
+  NIX_CONFIG=$config "$novaBin" eval --store "$scratch/store" --expr "$expr" "$@" >/dev/null 2>"$scratch/nova.log"
+  novaStatus=$?
+}
+
+# Run a command with substitute = false beside the script's settings.  The
+# functions it runs see this config because bash scopes a local
+# dynamically, to every function called while it is in scope.
+withoutSubstitutes() {
+  local config="$config"$'\n'"substitute = false"
+  "$@"
+}
+
 # Write an expression's derivations with both.
 instantiateBoth() {
   asRoot "$nixInstantiate" -E "$1" >/dev/null 2>"$scratch/upstream.log"
@@ -204,6 +222,29 @@ instantiateBoth "let failing = $(derivationOf imported-failing 'exit 1'); in $(d
 exits "a failing builder" 100
 instantiateBoth "let mismatched = $(derivationOf imported-mismatched 'echo built > $out' "$fixedOutput"); in $(derivationOf importing-mismatched '${import mismatched}')"
 exits "a fixed output of another hash" 102
+echo
+
+echo "== an import from derivation in a read-only evaluation =="
+# nix-instantiate --eval runs read-only (main_nix_instantiate in
+# nix-instantiate.cc), so the substitution goal of an output that is not
+# valid refuses it before any cache is asked, an error that exits 1
+# (PathSubstitutionGoal::init in substitution-goal.cc at 2.24.9,
+# PathSubstitutionGoal::substitute at 2.36.0).
+# Under substitute = false no substitution goal starts for a derivation's
+# outputs, so the output is built, and its builder's failure exits 100
+# (DerivationGoal::haveDerivation in derivation-goal.cc).  The derivation
+# is written first, as a read-only evaluation does not write it.
+readOnly=$(derivationOf read-only-failing 'exit 1')
+instantiateBoth "$readOnly"
+exits "the derivation written" 0
+evalBoth "import ($readOnly)"
+exits "a substitution refused" 1 "no write access to the Nix store"
+evalBoth "import ($readOnly)" --no-substitute
+exits "a build under --no-substitute" 100
+withoutSubstitutes evalBoth "import ($readOnly)"
+exits "a build under substitute = false" 100
+withoutSubstitutes evalBoth "import ($readOnly)" --substitute
+exits "a substitution refused under --substitute over substitute = false" 1 "no write access to the Nix store"
 echo
 
 printf '%d checked, %d differing\n' "$checked" "$failures"

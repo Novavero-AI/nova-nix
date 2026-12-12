@@ -1348,7 +1348,11 @@ testImportFromDerivationCLI = do
       -- derivation evaluation recorded goes in, and builds neither.
       unsubstitutable = derivationOf "ifd-unsubstitutable" "mkdir $out && printf built-read-only > $out/data" "allowSubstitutes = false;"
       substitutable = derivationOf "ifd-substitutable" "mkdir $out && printf never > $out/data" ""
-      holder = T.unpack ("builtins.seq (" <> unsubstitutable <> ").drvPath (builtins.seq (" <> substitutable <> ").drvPath (" <> derivationOf "ifd-holder" "printf held > $out" "" <> "))")
+      -- Two that may be substituted, for evaluations that substitute
+      -- nothing: under substitute = false, and under --no-substitute.
+      substituteOff = derivationOf "ifd-substitute-off" "mkdir $out && printf built-substitute-off > $out/data" ""
+      noSubstitute = derivationOf "ifd-no-substitute" "mkdir $out && printf built-no-substitute > $out/data" ""
+      holder = T.unpack ("builtins.seq (" <> unsubstitutable <> ").drvPath (builtins.seq (" <> substitutable <> ").drvPath (builtins.seq (" <> substituteOff <> ").drvPath (builtins.seq (" <> noSubstitute <> ").drvPath (" <> derivationOf "ifd-holder" "printf held > $out" "" <> "))))")
       readData derivation = T.unpack ("builtins.readFile \"${" <> derivation <> "}/data\"")
       -- A derivation the store holds that nothing has built: a build of
       -- something else adds it, as every derivation evaluation recorded
@@ -1407,6 +1411,9 @@ testImportFromDerivationCLI = do
         holderRun@(holderCode, _, _) <- build "read-only-build" holder []
         unsubstitutableRun@(_, unsubstitutableOut, _) <- evalAt "read-only-build" (readData unsubstitutable)
         substitutableRun@(substitutableCode, _, substitutableErr) <- evalAt "read-only-build" (readData substitutable)
+        substituteOffRun@(_, substituteOffOut, _) <- runCLIWith "substitute = false\n" ["eval", "--expr", readData substituteOff, "--store", root </> "read-only-build"]
+        noSubstituteRun@(_, noSubstituteOut, _) <- runCLI ["eval", "--no-substitute", "--expr", readData noSubstitute, "--store", root </> "read-only-build"]
+        substituteFlagRun@(substituteFlagCode, _, substituteFlagErr) <- runCLIWith "substitute = false\n" ["eval", "--substitute", "--expr", readData substitutable, "--store", root </> "read-only-build"]
         (_, drvPathOut, _) <- evalAt "upstream-source" substitutableDrvPath
         (_, atermOfSubstitutable, _) <- runCLI ["eval", "--aterm", "--expr", T.unpack substitutable, "--store", root </> "upstream-source"]
         createDirectoryIfMissing True upstreamStore
@@ -1415,6 +1422,7 @@ testImportFromDerivationCLI = do
         forM_ (printed drvPathOut) $ \quoted ->
           BS.writeFile (upstreamStore </> takeFileName (filter (/= '"') quoted)) (BS8.pack (filter (`notElem` ("\r\n" :: String)) atermOfSubstitutable))
         upstreamRun@(upstreamCode, _, upstreamErr) <- runCLI ["eval", "--expr", readData substitutable, "--store", upstreamStore]
+        upstreamOffRun@(upstreamOffCode, _, upstreamOffErr) <- runCLIWith "substitute = false\n" ["eval", "--expr", readData substitutable, "--store", upstreamStore]
         -- A target that imports a derivation the store holds, on the
         -- commands that read a target's derivation: evaluation records
         -- none for it.
@@ -1526,6 +1534,21 @@ testImportFromDerivationCLI = do
                     "-ifd-substitutable' - no write access to the Nix store" `T.isSuffixOf` line ->
                       Pass
                 _ -> Fail (outcome substitutableRun),
+            -- Under substitute = false upstream starts no substitution for
+            -- the output, so nothing refuses it and the output is built
+            -- (DerivationGoal::haveDerivation in derivation-goal.cc).
+            runTest "eval under substitute = false in NIX_CONFIG builds an output of a derivation the store holds, and reads it" $
+              if printed substituteOffOut == Just "\"built-substitute-off\"" then Pass else Fail (outcome substituteOffRun),
+            runTest "eval --no-substitute builds an output of a derivation the store holds, and reads it" $
+              if printed noSubstituteOut == Just "\"built-no-substitute\"" then Pass else Fail (outcome noSubstituteRun),
+            runTest "eval --substitute over substitute = false refuses to substitute an output, in upstream's words" $
+              case lastLineOf substituteFlagErr of
+                Just line
+                  | substituteFlagCode == ExitFailure 1,
+                    "error: cannot substitute path '/nix/store/" `T.isPrefixOf` line,
+                    "-ifd-substitutable' - no write access to the Nix store" `T.isSuffixOf` line ->
+                      Pass
+                _ -> Fail (outcome substituteFlagRun),
             -- Upstream's substitution goal refuses before anything is built
             -- or written (PathSubstitutionGoal::init in substitution-goal.cc
             -- at 2.24.9, PathSubstitutionGoal::substitute at 2.36.0), so the
@@ -1538,6 +1561,12 @@ testImportFromDerivationCLI = do
                     "-ifd-substitutable' - no write access to the Nix store" `T.isSuffixOf` line ->
                       Pass
                 _ -> Fail (outcome upstreamRun),
+            -- With no substitution to refuse, the build that follows is
+            -- refused, as one in that store always is.
+            runTest "eval under substitute = false in a store upstream Nix manages refuses the build of an output, as the store refuses any" $
+              if upstreamOffCode == ExitFailure 1 && "upstream Nix's database '" `isInfixOf` upstreamOffErr && not ("cannot substitute path" `isInfixOf` upstreamOffErr)
+                then Pass
+                else Fail (outcome upstreamOffRun),
             -- nix-instantiate --eval computes these paths without writing
             -- them (prim_toFile and addPath in primops.cc).
             runTest "eval prints a toFile result's path and makes no store" $
@@ -3536,30 +3565,50 @@ testSubstituterListingsCLI = do
         | target == "/file" = Send (httpResponse "200 OK" fileBytes)
         | otherwise = Send (httpResponse "404 Not Found" "missing")
       -- A build in a store of its own, with nix.conf's substituters as
-      -- given and the flags after them: its status and how often the NAR
-      -- was asked for.
-      buildWith label listed flags = withBinaryCache route $ \base requests -> do
-        let config = "substituters = " <> T.unwords (map ($ base) listed) <> "\ntrusted-public-keys = " <> trustedKey <> "\n"
+      -- given, the settings after them and the flags after those: its
+      -- status, every request the server was sent, and its stderr.
+      buildWith label listed settings flags = withOpenedBinaryCache route $ \base requests -> do
+        let config = "substituters = " <> T.unwords (map ($ base) listed) <> "\ntrusted-public-keys = " <> trustedKey <> "\n" <> settings
         (code, _, err) <-
           Proc.readCreateProcessWithExitCode
             ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--", "build", "--store", root </> label, "--no-out-link", "--expr", T.unpack (expression base)] ++ map ($ T.unpack base) flags)) {Proc.env = Just (environment (T.unpack config))})
             ""
         seen <- requests
-        pure (code, length (filter (== narTarget) seen), err)
-      asks expected (code, asked, err)
-        | (code, asked) == (ExitSuccess, expected) = Pass
-        | otherwise = Fail ("exit " <> T.pack (show code) <> ", the NAR asked for " <> T.pack (show asked) <> " times; stderr=" <> T.pack err)
+        pure (code, seen, err)
+      outcome (code, seen, err) = "exit " <> T.pack (show code) <> ", requests " <> T.pack (show seen) <> "; stderr=" <> T.pack err
+      asks expected run@(code, seen, _)
+        | (code, length (filter (== narTarget) seen)) == (ExitSuccess, expected) = Pass
+        | otherwise = Fail (outcome run)
+      -- Built by its builder, which downloads the file, with the cache
+      -- never opened.
+      builtUnasked run@(code, seen, _)
+        | (code, seen) == (ExitSuccess, ["/file"]) = Pass
+        | otherwise = Fail (outcome run)
+      substituteOff = "substitute = false\n"
   bracket_ (forceRemoveIfExists root >> createDirectoryIfMissing True root) (forceRemoveIfExists root) $ do
-    inConfig <- buildWith "in-config" [id, id] []
-    withFlag <- buildWith "with-flag" [id] [const "--substituter", id]
-    spelledTwice <- buildWith "spelled-twice" [id, (<> "/")] []
+    inConfig <- buildWith "in-config" [id, id] "" []
+    withFlag <- buildWith "with-flag" [id] "" [const "--substituter", id]
+    spelledTwice <- buildWith "spelled-twice" [id, (<> "/")] "" []
+    offInConfig <- buildWith "substitute-off" [id] substituteOff []
+    offByFlag <- buildWith "no-substitute" [id] "" [const "--no-substitute"]
+    onByFlag <- buildWith "substitute-flag" [id] substituteOff [const "--substitute"]
     sequence
       [ runTest "a substituter nix.conf lists twice is asked once" $
           asks 1 inConfig,
         runTest "a substituter nix.conf lists and --substituter names again is asked once" $
           asks 1 withFlag,
         runTest "a substituter spelled with a trailing slash and without is two, as upstream reads them" $
-          asks 2 spelledTwice
+          asks 2 spelledTwice,
+        -- Upstream's worker has no substituter under substitute = false
+        -- (Worker::getSubstituters in worker.cc) and starts no
+        -- substitution for a derivation's outputs
+        -- (DerivationGoal::haveDerivation in derivation-goal.cc).
+        runTest "substitute = false in NIX_CONFIG builds what a substituter holds, and opens no cache" $
+          builtUnasked offInConfig,
+        runTest "--no-substitute builds what a substituter holds, and opens no cache" $
+          builtUnasked offByFlag,
+        runTest "--substitute substitutes over substitute = false in NIX_CONFIG" $
+          asks 1 onByFlag
       ]
 
 -- ---------------------------------------------------------------------------
@@ -4085,6 +4134,22 @@ testNixConfig = do
           `andThen` assertEqual "off" (Right False) (substitute ["substitute = false"])
           `andThen` assertEqual "alias" (Right False) (substitute ["build-use-substitutes = 0"])
           `andThen` assertEqual "refused" (Left "Boolean setting 'substitute' has invalid value 'maybe'") (substitute ["build-use-substitutes = maybe"]),
+      -- Upstream's two flags for a Boolean setting, each registered under
+      -- the setting's older name too, the later registration holding it
+      -- (BaseSetting<bool>::convertToArg in configuration.cc,
+      -- Args::addFlag in args.cc).
+      runTest "build, eval and trust take upstream's --substitute and --no-substitute, its older name meaning --no-substitute as upstream's does, the later flag winning" $
+        let substituting args = Cli.optSubstitute <$> Cli.parseArgs args
+         in foldr
+              andThen
+              Pass
+              [ assertEqual (T.pack (unwords arguments)) (Right (Just expected)) (substituting arguments)
+              | (flag, expected) <- [("--substitute", True), ("--no-substitute", False), ("--build-use-substitutes", False)],
+                command <- ["build", "eval", "trust"],
+                arguments <- [[flag, command, "--expr", "1"], [command, flag, "--expr", "1"], [command, "--expr", "1", flag]]
+              ]
+              `andThen` assertEqual "the later" (Right (Just True)) (substituting ["build", "--no-substitute", "--expr", "1", "--substitute"])
+              `andThen` assertEqual "none" (Right Nothing) (substituting ["build", "--expr", "1"]),
       runTest "keep-failed is a Boolean, off by default" $
         assertEqual "default" (Right False) (keepFailed [])
           `andThen` assertEqual "on" (Right True) (keepFailed ["keep-failed = yes"])

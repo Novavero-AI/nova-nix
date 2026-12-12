@@ -361,8 +361,9 @@ data BuildConfig = BuildConfig
     bcCaches :: ![CacheConfig],
     -- | What a failed substitute leads to: upstream's @fallback@.
     bcFallback :: !Fallback,
-    -- | Whether a derivation's @allowSubstitutes@ attribute is heeded:
-    -- upstream's @always-allow-substitutes@.
+    -- | Whether a derivation's outputs may be substituted, and whether
+    -- its @allowSubstitutes@ attribute is heeded: upstream's @substitute@
+    -- and @always-allow-substitutes@.
     bcSubstitutes :: !SubstitutesSetting,
     -- | Whether a substitute may be fetched and written to the store.
     bcSubstitution :: !SubstitutionAccess,
@@ -438,9 +439,11 @@ data SubstitutionAccess
   | -- | It refuses each substitution before any cache is asked, as
     -- upstream's substitution goal refuses one in a read-only evaluation
     -- ('Nix.Realise.noWriteAccessMessage').  An output that may not be
-    -- substituted is still built, as upstream builds one there: nothing
-    -- on its build path checks for read-only mode
-    -- (@DerivationGoal::haveDerivation@ in derivation-goal.cc).
+    -- substituted ('bcSubstitutes'), as none may under
+    -- @substitute = false@, is still built, as upstream builds one there:
+    -- it starts no substitution goal for it, and nothing on its build path
+    -- checks for read-only mode (@DerivationGoal::haveDerivation@ in
+    -- derivation-goal.cc).
     RefuseSubstitution
   deriving (Eq, Show)
 
@@ -3312,7 +3315,8 @@ failureStop config failure = RealisationStopped (realiseFailureMessage (bcStoreD
 -- runs read-only.  A path is valid as the answer given says, every
 -- substitution is refused before a cache is asked, as upstream's
 -- read-only evaluation refuses it ('Nix.Realise.noWriteAccessMessage'),
--- and an output that has to be built is refused for the reason given.
+-- and an output that has to be built, as every missing one does under
+-- @substitute = false@ ('bcSubstitutes'), is refused for the reason given.
 -- Nothing is written, and nothing is opened but the @.drv@ files it reads
 -- and what the validity answer reads, so a refusal of a substitution comes
 -- before the refusal of the store.
