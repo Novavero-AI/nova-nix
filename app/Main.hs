@@ -55,6 +55,7 @@ import Nix.Daemon.Listen (DaemonOptions (..), ListenFailure (..), TrustOverride,
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import Nix.Daemon.Ops (ClientSettings (..))
 import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWithPath, latestVersionNumber)
+import Nix.Daemon.Service (ServiceHost (..), hostLogger, reportRunning, serviceName, withServiceHost)
 import Nix.Daemon.StoreChoice (StoreChoice (..), StoreProbe (..), StoreTarget (..), chooseStore, parseStoreTarget, storeOverride, storeReference)
 import Nix.DependencyGraph (DepNode (..), buildDepGraphFrom)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileATerm, drvFileDerivation, drvFilePath, toATerm)
@@ -86,7 +87,7 @@ import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
-import Nix.Logger (Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logWarning)
+import Nix.Logger (Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logTextAt, logWarning)
 import Nix.Parser (ParsedSource, SourceError, SourceOrigin (..), parseNixWithScope, renderSourceError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readHome, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
 import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
@@ -292,7 +293,7 @@ main = withUtf8Console $ do
     CmdProfileWipeHistory selection olderThan changes -> chosenStore >>= \store -> profileWipeHistoryCommand config (commandStoreDir store) selection olderThan changes
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
-    CmdDaemon trust socketPath -> daemonStoreDir opts >>= \storeDir -> daemonCommand config storeDir trust socketPath
+    CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -540,9 +541,12 @@ attributePath = traverse $ \path -> do
 -- | The bytes of a command-line argument ('argumentBytes'), the command
 -- failing for a Windows argument with no UTF-8 form.
 commandLineBytes :: T.Text -> String -> IO BS.ByteString
-commandLineBytes what arg =
-  argumentBytes arg
-    >>= maybe (failWith ("error: " <> what <> " holds an unpaired UTF-16 surrogate, which has no UTF-8 form")) pure
+commandLineBytes what arg = argumentBytes arg >>= maybe (failWith (unspellableArgument what)) pure
+
+-- | The refusal of a Windows argument with no UTF-8 form, which names what
+-- holds it.
+unspellableArgument :: T.Text -> T.Text
+unspellableArgument what = "error: " <> what <> " holds an unpaired UTF-16 surrogate, which has no UTF-8 form"
 
 -- | Where a target's expression is read from: the directory relative
 -- paths in it resolve against, its origin and its bytes.  A @\<NAME\>@
@@ -1315,15 +1319,19 @@ directoryStore spelling = do
 -- | The store the daemon command serves, from @--store@ alone: it serves
 -- a store it opens itself, so neither the @store@ setting nor
 -- @NIX_REMOTE@ is read, and a store reached through a daemon is refused.
-daemonStoreDir :: CliOpts -> IO StoreDir
-daemonStoreDir opts = do
-  flag <- traverse (commandLineBytes "--store") (optStore opts)
-  target <- either (failWith . ("error: " <>)) pure (parseStoreTarget (storeReference flag Nothing Nothing))
-  case target of
-    DaemonSocket _ -> failWith "daemon: --store names a store reached through a daemon; the daemon serves a store it opens itself"
-    LocalStore (Just directory) -> directoryStore directory
-    AutoStore -> canonicalStoreDir platformStoreDir
-    LocalStore Nothing -> canonicalStoreDir platformStoreDir
+-- A refusal goes to the function given, which says it where the daemon
+-- says what it says.
+daemonStoreDir :: (T.Text -> IO StoreDir) -> CliOpts -> IO StoreDir
+daemonStoreDir refuse opts = case optStore opts of
+  Nothing -> resolve Nothing
+  Just arg -> argumentBytes arg >>= maybe (refuse (unspellableArgument "--store")) (resolve . Just)
+  where
+    resolve flag = case parseStoreTarget (storeReference flag Nothing Nothing) of
+      Left message -> refuse ("error: " <> message)
+      Right (DaemonSocket _) -> refuse "daemon: --store names a store reached through a daemon; the daemon serves a store it opens itself"
+      Right (LocalStore (Just directory)) -> directoryStore directory
+      Right (LocalStore Nothing) -> canonicalStoreDir platformStoreDir
+      Right AutoStore -> canonicalStoreDir platformStoreDir
 
 -- | Run an action over a command's store, with the build configuration
 -- the command's settings give for the store's directory.  A store opened
@@ -1889,14 +1897,28 @@ storeGcCommand storeDir printRoots = do
 -- ('ListenFailure'): a socket it cannot make or listen on as upstream's
 -- daemon prints it, after @error: @, and a named pipe it cannot listen on
 -- in nova-nix's own words, after @daemon: @ as its other refusals are.
-daemonCommand :: NixConfig -> StoreDir -> TrustOverride -> Maybe String -> IO ()
-daemonCommand config storeDir trust socketPathArg = do
-  upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon: " <>))
-  socketPath <- maybe (daemonSocketPath >>= either (failWith . ("daemon: " <>)) pure) socketPathBytes socketPathArg
+--
+-- The command runs in the host 'withServiceHost' gives it, from choosing
+-- its store on.  On Windows, started by the Service Control Manager, the
+-- daemon is a service: it is reported as running once it listens, stops
+-- when it is asked to, and says what it says, its refusals included, in
+-- the Application event log.  Started any other way, here and on every
+-- other system, it says it on stderr.  What comes before the command, the
+-- arguments and the settings read, fails on stderr in either case, which a
+-- service has none of, so a service whose command line or @nix.conf@ is
+-- refused exits before it connects, the Service Control Manager reports a
+-- start that failed, and the event log holds nothing.
+daemonCommand :: NixConfig -> CliOpts -> TrustOverride -> Maybe String -> IO ()
+daemonCommand config opts trust socketPathArg = void . withServiceHost serviceName $ \host -> do
+  logger <- hostLogger host <$> cliLogger
+  let refuse :: T.Text -> IO a
+      refuse = refuseDaemon host logger
+  storeDir <- daemonStoreDir refuse opts
+  upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (refuse . ("daemon: " <>))
+  socketPath <- maybe (daemonSocketPath >>= either (refuse . ("daemon: " <>)) pure) (socketPathBytes refuse) socketPathArg
   auth <- authSettingsFor config
-  logger <- cliLogger
   bracket (openStore logger storeDir) closeStore $ \store -> do
-    defaults <- machineDefaults readKernelFile >>= either (failWith . ("daemon: " <>)) pure
+    defaults <- machineDefaults readKernelFile >>= either (refuse . ("daemon: " <>)) pure
     served <- newServedStore defaults store
     let server =
           ServerConfig
@@ -1906,13 +1928,22 @@ daemonCommand config storeDir trust socketPathArg = do
               scVerbosity = daemonVerbosity,
               scConfig = config
             }
-    listener <- openListener socketPath >>= either (failWith . listenRefusal) pure
-    serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener `finally` closeListener listener
+    listener <- openListener socketPath >>= either (refuse . listenRefusal) pure
+    (reportRunning host >> serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener) `finally` closeListener listener
   where
-    socketPathBytes arg = argumentBytes arg >>= maybe (failWith ("daemon: the socket path '" <> T.pack arg <> "' has no spelling as bytes")) pure
+    socketPathBytes refuse arg = argumentBytes arg >>= maybe (refuse ("daemon: the socket path '" <> T.pack arg <> "' has no spelling as bytes")) pure
     listenRefusal = \case
       SocketFailure message -> "error: " <> message
       PipeFailure message -> "daemon: " <> message
+
+-- | Refuse to run the daemon, as 'failWith' does in a console: the message
+-- on stderr and exit status 1.  A service has no stderr, so the message
+-- goes to its logger, the event log, before the exit that ends the
+-- service with a code ('withServiceHost').
+refuseDaemon :: ServiceHost -> Logger -> T.Text -> IO a
+refuseDaemon host logger message = case host of
+  InConsole -> failWith message
+  AsService -> logTextAt logger LevelError message >> exitWithStatus ordinaryFailureStatus
 
 -- | How much the daemon tells a client that has not set its own
 -- verbosity: upstream's default, the info level.

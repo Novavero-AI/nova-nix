@@ -24,6 +24,7 @@ import Test.Cli (cliJsonPath, testBuildCoresCLI, testBuildUmaskCLI, testCheckCLI
 import Test.Daemon (testDaemonAdds, testDaemonAuth, testDaemonBuilds, testDaemonFixtures, testDaemonProtocol, testDaemonServer, testDaemonSocketIO, testDaemonWire)
 import Test.DaemonClient (testDaemonClient, testDaemonClientIO)
 import Test.DaemonPipe (daemonPipeAccounts, daemonPipeAccountsFlag, testDaemonPipe, testDaemonPipeIO)
+import Test.DaemonService (testDaemonService, testDaemonServiceIO)
 import Test.DaemonStore (testDaemonStore, testDaemonStoreIO)
 import Test.Derivation (testBatchG, testDerivation, testDerivationWrapper, testDevelopCapture, testDevelopEnvironment, testDevelopShell, testFromATerm, testInputAddressed, testStructuredAttrs)
 import Test.DerivationShow (testDerivationFormat, testDerivationGoldens, testDerivationJson, testDerivationRefusals, testDerivationShowArgs)
@@ -364,6 +365,8 @@ runSuite = do
           testDaemonSocketIO,
           testDaemonPipe,
           testDaemonPipeIO,
+          testDaemonService,
+          testDaemonServiceIO,
           testDaemonBuilds,
           testDaemonAdds,
           testDaemonClient,

@@ -749,25 +749,142 @@ jobs:
           & $suite --daemon-pipe-accounts
           exit $LASTEXITCODE
 
+      # The daemon as the service the Service Control Manager runs.  The
+      # step registers a service whose command is the built nova-nix.exe
+      # daemon, over a store and a pipe of its own, as LocalSystem, the
+      # account a service has until its install makes the virtual one.  It
+      # starts the service and waits for it to be running, has a command of
+      # nova-nix's add a file to the service's store through the pipe,
+      # stops the service, and checks that it is stopped with exit code 0
+      # and that the Application event log holds a line the daemon said
+      # under the source nova-nix, which nothing else writes.  Every wait
+      # is bounded, and the service and its store are removed however the
+      # step ends; the step that removes leftovers below takes a service a
+      # killed step left.  The store's parent is made by the daemon, not by
+      # the step: nova-nix uses a directory already on the way to a store
+      # only when no other account could change it, which a directory the
+      # runner makes at the drive root is not.
+      - name: The daemon runs as a service (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # How long the service may take to reach a state, the event
+          # source the daemon logs under (serviceName in
+          # src/Nix/Daemon/Service.hs), and how many of its entries a
+          # failure prints.
+          $statusTimeout = [TimeSpan]::FromSeconds(60)
+          $eventSource = 'nova-nix'
+          $eventsShown = 20
+          $exe = cabal list-bin exe:nova-nix
+          if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
+          $name = "nova-nix-ci-$PID"
+          $parent = Join-Path $env:SystemDrive $name
+          $store = Join-Path $parent 'store'
+          $pipe = "\\.\pipe\$name"
+
+          function Wait-ServiceStatus([string]$Status) {
+            $controller = Get-Service -Name $name
+            try {
+              $controller.WaitForStatus($Status, $statusTimeout)
+            } catch {
+              $controller.Refresh()
+              throw "$name is $($controller.Status), not $Status, after $($statusTimeout.TotalSeconds) seconds"
+            }
+          }
+
+          try {
+            $command = '"{0}" daemon --store "{1}" --socket-path {2} --force-trusted' -f $exe, $store, $pipe
+            New-Service -Name $name -BinaryPathName $command -StartupType Manual | Out-Null
+            sc.exe start $name | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc start failed with $LASTEXITCODE" }
+            Wait-ServiceStatus 'Running'
+
+            # Windows PowerShell drops the double quotes inside an argument
+            # it passes to a program, so the expression goes in a file.
+            $exprFile = Join-Path $env:RUNNER_TEMP 'service-check.nix'
+            [IO.File]::WriteAllText($exprFile, 'builtins.toFile "service-check" "served"')
+            $printed = (& $exe eval --read-write-mode --store "unix://$pipe" $exprFile | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "nova-nix eval through the service failed with $LASTEXITCODE" }
+            if ($printed -match '(?<base>[0-9a-df-np-sv-z]{32}-service-check)') {
+              $served = Join-Path $store $Matches['base']
+            } else {
+              throw "nova-nix eval printed $printed, which names no path in the store"
+            }
+            if (-not (Test-Path -LiteralPath $served)) { throw "the service's store holds no $served" }
+
+            sc.exe stop $name | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc stop failed with $LASTEXITCODE" }
+            Wait-ServiceStatus 'Stopped'
+            $stopped = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$name'"
+            if ($stopped.ExitCode -ne 0 -or $stopped.ServiceSpecificExitCode -ne 0) {
+              throw "the service stopped with exit code $($stopped.ExitCode), service-specific $($stopped.ServiceSpecificExitCode)"
+            }
+
+            $events = @(Get-EventLog -LogName Application -Source $eventSource -ErrorAction SilentlyContinue)
+            $accepted = @($events | Where-Object { $_.ReplacementStrings -match 'accepted connection from pid' })
+            if ($accepted.Count -eq 0) { throw "the Application log holds no entry from $eventSource saying the daemon accepted a connection" }
+            "the Application log holds $($events.Count) entries from $eventSource, among them:"
+            $accepted | Select-Object -First 1 | Format-List TimeGenerated, EntryType, ReplacementStrings
+          } catch {
+            # The service's state and what it logged, for a failure that
+            # leaves no other trace of the service.
+            sc.exe query $name
+            @(Get-EventLog -LogName Application -Source $eventSource -Newest $eventsShown -ErrorAction SilentlyContinue) |
+              Format-List TimeGenerated, EntryType, ReplacementStrings
+            throw
+          } finally {
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
+              sc.exe stop $name | Out-Null
+              try {
+                (Get-Service -Name $name).WaitForStatus('Stopped', $statusTimeout)
+              } catch {
+                # A service stuck stopping is deleted once its process has
+                # ended.
+                $stuck = (Get-CimInstance -ClassName Win32_Service -Filter "Name = '$name'").ProcessId
+                "$name did not stop; ending its process $stuck"
+                if ($stuck) { Stop-Process -Id $stuck -Force -ErrorAction SilentlyContinue }
+              }
+              sc.exe delete $name | Out-Null
+            }
+            Remove-Item -LiteralPath $parent -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       # The account checks remove the accounts, the group and the test
-      # service they make, and their rights; this removes any a run that
+      # service they make, and their rights, and the step that runs the
+      # daemon as a service removes its own; this removes any a run that
       # ended early left, by the name prefixes the checks give them
       # (test/Test/WindowsSandbox.hs, which the daemon pipe's checks use
-      # too) and the group's name, and leaves such
-      # an account's or service's rights on its SID, which the discarded
-      # runner takes with it.  Windows PowerShell carries the LocalAccounts
-      # module itself, where PowerShell 7 loads it through a compatibility
-      # session, and sc.exe deletes a service, for which it has no cmdlet.
+      # too), nova-nix-ci- for the daemon's service, and the group's name.
+      # A service that does not stop when asked has its process ended, so
+      # that it can be deleted.  It leaves such an account's or service's
+      # rights on its SID, which the discarded runner takes with it.
+      # Windows PowerShell carries the LocalAccounts module itself, where
+      # PowerShell 7 loads it through a compatibility session, and sc.exe
+      # deletes a service, for which it has no cmdlet.
       - name: Remove leftover build accounts and test services (Windows)
         if: always() && runner.os == 'Windows'
         shell: powershell
         run: |
+          # How long a service may take to stop before its process is ended.
+          $stopTimeout = [TimeSpan]::FromSeconds(30)
           # Listed in full first, so that removing one does not cut the
           # listing short.
-          @(Get-Service -Name 'nnsandbox*') | ForEach-Object {
-            "removing the leftover service $($_.Name)"
-            if ($_.Status -ne 'Stopped') { Stop-Service -Name $_.Name -Force }
-            sc.exe delete $_.Name
+          @(Get-Service -Name 'nnsandbox*', 'nova-nix-ci-*') | ForEach-Object {
+            $service = $_
+            "removing the leftover service $($service.Name)"
+            if ($service.Status -ne 'Stopped') {
+              sc.exe stop $service.Name
+              try {
+                $service.WaitForStatus('Stopped', $stopTimeout)
+              } catch {
+                $stuck = (Get-CimInstance -ClassName Win32_Service -Filter "Name = '$($service.Name)'").ProcessId
+                "$($service.Name) did not stop; ending its process $stuck"
+                if ($stuck) { Stop-Process -Id $stuck -Force -ErrorAction SilentlyContinue }
+              }
+            }
+            sc.exe delete $service.Name
           }
           @(Get-LocalUser | Where-Object Name -like 'nnslot*') | ForEach-Object {
             "removing the leftover account $($_.Name)"

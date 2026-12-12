@@ -121,7 +121,6 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (ord)
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -136,6 +135,7 @@ import Foreign.Storable (peek)
 import Nix.Daemon.Auth (AccountDatabase (..), AccountKind (..), AccountPeer (..), trustsPipeOwner)
 import Nix.Daemon.Connection (Transport (..), receiveChunkSize)
 import Nix.Store.Access (Sid, administratorsSid, sidFromText, sidText)
+import Nix.Utf16 (utf16Length)
 import Numeric (showHex)
 import System.Win32.Event (setEvent)
 import System.Win32.File (closeHandle)
@@ -169,7 +169,6 @@ pipePath bytes = case TE.decodeUtf8' bytes of
     | otherwise -> Left notAPipe
   where
     notAPipe = "not a named pipe's path, which is \\\\.\\pipe\\ and a name"
-    utf16Length = sum . map (\c -> if ord c > 0xFFFF then 2 else 1) . T.unpack
 
 -- | Where a pipe's path starts, as Windows spells the local machine's
 -- pipes, in lower case.

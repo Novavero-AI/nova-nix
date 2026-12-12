@@ -19,9 +19,11 @@ user, or fails with `sandbox-fallback = false`
 registers on Windows gets a valid path's owner and list, and a store
 directory nova-nix creates on a machine with a local `nixbld` group gets
 the layout for build accounts
-([The store's access lists](#the-stores-access-lists)). The service, its
-pools of build accounts and the network rule are designed and not built,
-and a slot's build directory is not designed yet
+([The store's access lists](#the-stores-access-lists)). The daemon runs
+as a Windows service when the Service Control Manager starts it
+([Windows](windows.md#the-daemon-and-the-service)); the service's
+install and account, its pools of build accounts and the network rule are
+designed and not built, and a slot's build directory is not designed yet
 ([What is open](#what-is-open)).
 
 ## What a build may reach
@@ -401,8 +403,8 @@ Rejected:
 
 ## What is open
 
-Not built: the service and its install; the probe that the service and
-its slots are there; the pool a build's kind names; a Windows test that
+Not built: the service's install and account; the probe that the service
+and its slots are there; the pool a build's kind names; a Windows test that
 pins the fallback; a build of nova-pkgs in the sandbox; and the network
 rule.
 

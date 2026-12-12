@@ -1,0 +1,361 @@
+{-# LANGUAGE CPP #-}
+{-# LANGUAGE PatternSynonyms #-}
+
+-- | The daemon as a Windows service.  A process the Service Control
+-- Manager starts for the service connects to it, reports its state, hears
+-- its requests to stop, and writes what it says to the Application event
+-- log.  A process started any other way, and any process on another
+-- system, runs in a console.  'withServiceHost' tells the two apart, and
+-- the code it runs is told which it is in a t'ServiceHost'.
+--
+-- == As a service
+--
+-- The connection to the Service Control Manager is made by a thread that
+-- @cbits\/nn_service.c@ starts, which also handles the Service Control
+-- Manager's requests, and the service's main function runs on a thread the
+-- connection starts, so no Haskell code runs on either: they touch that
+-- file's state and kernel events alone.  A process makes the connection
+-- once, as Windows allows no more, so a process the Service Control
+-- Manager did not start finds that out on its first call of
+-- 'withServiceHost' and every later call runs in a console, and a call
+-- after a service has run fails.
+--
+-- The work of the service runs on a thread of its own, and the thread that
+-- called 'withServiceHost' waits in a call that returns when the service is
+-- asked to stop or the work has ended.  A request to stop, or a system
+-- shutdown, is reported as pending to the Service Control Manager and
+-- cancels the work as any thread is cancelled, so the daemon ends its
+-- connections as it does on any cancellation, and the wait is for them.
+-- Only then is the service reported stopped, since the Service Control
+-- Manager may end the process once it has been: with exit code 0 where the
+-- work ended by that cancellation or returned, and otherwise with the
+-- service-specific code 'serviceExitCode' gives the exception that ended
+-- it, which the Service Control Manager shows as the service's exit code
+-- @ERROR_SERVICE_SPECIFIC_ERROR@.  That exception is thrown on from
+-- 'withServiceHost' once the service is reported stopped, and written to
+-- the event log first unless it is an exit status, which the command said
+-- as it ended the work.  The threads wait beside one another only under
+-- GHC's threaded runtime, which nova-nix is built with.
+--
+-- == The event log
+--
+-- A service has no console, so 'hostLogger' gives it a logger that writes
+-- each message to the Application event log under the source
+-- 'serviceName', at the level the message has.  No message file is
+-- registered for the source, so the event viewer shows each message after
+-- a note that the source has none.
+module Nix.Daemon.Service
+  ( -- * The host
+    ServiceHost (InConsole, AsService),
+    serviceName,
+    withServiceHost,
+    reportRunning,
+
+    -- * What the service says
+    hostLogger,
+
+    -- * How it ends
+    Ending (..),
+    endingOutcome,
+    serviceExitCode,
+  )
+where
+
+import Data.Bits (toIntegralSized)
+import Data.Text (Text)
+import Data.Word (Word32)
+import System.Exit (ExitCode (..))
+#if defined(mingw32_HOST_OS)
+import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (AsyncException (ThreadKilled), SomeException, displayException, fromException, mask, onException, throwIO, try)
+import Control.Monad (unless)
+import qualified Data.ByteString as BS
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Foreign.C.String (CWString, withCWString)
+import Foreign.C.Types (CInt (..), CULong (..))
+import Nix.Logger (BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine)
+import Nix.Utf16 (takeUtf16)
+import System.Win32.Types (ErrCode, failWith)
+#else
+import Control.Exception (AsyncException (ThreadKilled), SomeException, fromException)
+import Nix.Logger (Logger)
+#endif
+
+-- ---------------------------------------------------------------------------
+-- The host
+-- ---------------------------------------------------------------------------
+
+-- | How the process runs.  'InConsole' is built by anyone; 'AsService' is
+-- matched, and 'withServiceHost' alone makes it.
+data ServiceHost
+  = -- | The host of a process in a console.
+    HostConsole
+  | -- | The host of a process that is a service.
+    HostService
+  deriving (Eq, Show)
+
+-- | As any process does: started by a user in a console, or on a system
+-- with no services.  Nothing is reported to a service manager, and the
+-- logger the command line gives is the one in use.
+pattern InConsole :: ServiceHost
+pattern InConsole = HostConsole
+
+-- | As the service the Service Control Manager started the process for.
+-- It is matched and never built, so that only a process the Service
+-- Control Manager started, which 'withServiceHost' finds, can be in it.
+pattern AsService :: ServiceHost
+pattern AsService <- HostService
+
+{-# COMPLETE InConsole, AsService #-}
+
+-- | The name of the service, which is also the event source its messages
+-- are written under.
+serviceName :: Text
+serviceName = "nova-nix"
+
+-- | Run an action as the service the Service Control Manager started this
+-- process for, or in a console where it did not.  A service is reported as
+-- starting by the time the action runs, and as running once the action
+-- says so ('reportRunning'); it is reported as stopped once the action has
+-- ended, however it ended.  The result is what the action returns, or
+-- @Nothing@ where the service was asked to stop, which cancels the action.
+-- An exception the action throws, an exit status included, is thrown on by
+-- this, once the service is reported stopped.  A connection to the Service
+-- Control Manager that fails for any reason but the Service Control
+-- Manager's not having started the process is thrown as the failure it is.
+-- The name is the service's ('serviceName').
+withServiceHost :: Text -> (ServiceHost -> IO a) -> IO (Maybe a)
+#if defined(mingw32_HOST_OS)
+withServiceHost name action = do
+  started <- withCWString (T.unpack name) c_service_start
+  case started of
+    0 -> runAsService (action HostService)
+    code
+      | code == errorNotAService -> Just <$> action HostConsole
+      | otherwise -> failWith "nn_service_start" code
+#else
+withServiceHost _ action = Just <$> action HostConsole
+#endif
+
+-- | Report the service as running, which it is once it is listening.  A
+-- console has nothing to report to.
+reportRunning :: ServiceHost -> IO ()
+reportRunning HostConsole = pure ()
+#if defined(mingw32_HOST_OS)
+reportRunning HostService = do
+  reported <- c_service_running
+  unless (reported == 0) (failWith "nn_service_running" reported)
+#else
+reportRunning HostService = pure ()
+#endif
+
+-- ---------------------------------------------------------------------------
+-- What the service says
+-- ---------------------------------------------------------------------------
+
+-- | The logger a host reports through, given the one the command line
+-- uses: that one in a console, and as a service one that writes each
+-- message to the Application event log, an error at its error level, a
+-- warning at its warning level and any other message at its information
+-- level.  A service has no console, so a builder's lines are not written
+-- anywhere, and a failed build's report holds the last of them.
+hostLogger :: ServiceHost -> Logger -> Logger
+hostLogger HostConsole console = console
+#if defined(mingw32_HOST_OS)
+hostLogger HostService _ = eventLogLogger
+#else
+hostLogger HostService console = console
+#endif
+
+-- ---------------------------------------------------------------------------
+-- How it ends
+-- ---------------------------------------------------------------------------
+
+-- | The service-specific exit code a service that ended with an exception
+-- reports: 0 for @ExitSuccess@, the status of an @ExitFailure@ where it is
+-- one a code can hold (1 to 4294967295), and 1 for any other exception.
+serviceExitCode :: SomeException -> Word32
+serviceExitCode failure = case fromException failure of
+  Just ExitSuccess -> 0
+  Just (ExitFailure status)
+    | Just code <- toIntegralSized status, code /= 0 -> code
+  _ -> failureExitCode
+
+-- | The code of a service that failed with an exception that is no exit
+-- status, or one whose status is no code.
+failureExitCode :: Word32
+failureExitCode = 1
+
+-- | How a service's work ended, and what it came to: on its own, or after
+-- the request to stop that cancelled it, where it may have come to its
+-- result before the cancellation reached it.
+data Ending a
+  = -- | The service was asked to stop, which cancels the work: what the work
+    -- came to is the cancellation, unless it came to a result first.
+    StopRequested !(Either SomeException a)
+  | -- | The work ended with no request to stop.
+    WorkEnded !(Either SomeException a)
+
+-- | What a service's work came to, as 'withServiceHost' answers it: its
+-- result, @Nothing@ where the request to stop cancelled it, which is how a
+-- service ends as it should, or the exception that is a failure of it.  A
+-- cancellation that no request to stop made is a failure.
+endingOutcome :: Ending a -> Either SomeException (Maybe a)
+endingOutcome (WorkEnded result) = Just <$> result
+endingOutcome (StopRequested result) = case result of
+  Left failure | Just ThreadKilled <- fromException failure -> Right Nothing
+  _ -> Just <$> result
+
+#if defined(mingw32_HOST_OS)
+-- ---------------------------------------------------------------------------
+-- As a service
+-- ---------------------------------------------------------------------------
+
+-- | Run the work of a service that has started, and report the service
+-- stopped as it ends.  A failure of the work is written to the event log,
+-- unless it is an exit status, and thrown on once the service is reported
+-- stopped.
+runAsService :: IO a -> IO (Maybe a)
+runAsService work = do
+  ending <- serveUntilStopped work `onException` stopService failureExitCode
+  case endingOutcome ending of
+    Right result -> result <$ stopService 0
+    Left failure -> do
+      logFailure failure
+      stopService (serviceExitCode failure)
+      throwIO failure
+
+-- | Run the work on a thread of its own and wait, in the one call that the
+-- Service Control Manager's stop request and the work's end both end.  A
+-- stop request cancels the work, and its cancellation, with everything the
+-- work releases as it ends, is waited for.  The thread ends the wait
+-- before it hands over its outcome, so that nothing it does after this
+-- returns uses what is released next.
+serveUntilStopped :: IO a -> IO (Ending a)
+serveUntilStopped work = mask $ \restore -> do
+  ended <- newEmptyMVar
+  worker <- forkIO $ do
+    result <- attempt (restore work)
+    c_service_work_ended
+    putMVar ended result
+  stop <- c_service_wait_stop
+  if stop /= 0
+    then do
+      killThread worker
+      StopRequested <$> takeMVar ended
+    else WorkEnded <$> takeMVar ended
+
+-- | An action's result, or the exception that ended it, of whatever kind,
+-- so that the thread that runs the work always hands an outcome over.  No
+-- exception is lost by it: 'endingOutcome' says which are a service's end and
+-- which a failure, which 'runAsService' throws on.
+attempt :: IO a -> IO (Either SomeException a)
+attempt = try
+
+-- | Report the service stopped with a service-specific code, 0 meaning it
+-- ended as it was meant to.  A report the Service Control Manager does not
+-- take, and a connection to it that does not end in time, are thrown in
+-- their own words.  Nothing is written to the event log after the report,
+-- since the Service Control Manager may end the process once it has it.
+stopService :: Word32 -> IO ()
+stopService code = do
+  reported <- c_service_stopped (fromIntegral code)
+  unless (reported == 0) (stopFailure reported)
+
+-- | Throw what @nn_service_stopped@ answered where it did not report the
+-- service stopped.
+stopFailure :: ErrCode -> IO a
+stopFailure reported
+  | reported == errorJoinTimeout =
+      ioError (userError "the service is stopped, but its connection to the Service Control Manager did not end in time")
+  | otherwise = failWith "nn_service_stopped" reported
+
+-- | Write an exception that ended the work to the event log, unless it is
+-- an exit status, which the command already said as it ended the work.
+logFailure :: SomeException -> IO ()
+logFailure failure = case (fromException failure :: Maybe ExitCode) of
+  Just _ -> pure ()
+  Nothing -> writeEvent eventError (T.pack (displayException failure))
+
+-- | The Win32 error @nn_service_start@ answers where the Service Control
+-- Manager did not start the process: @ERROR_FAILED_SERVICE_CONTROLLER_CONNECT@,
+-- which @NN_SERVICE_NOT_A_SERVICE@ in @cbits\/nn_service.h@ is too.
+errorNotAService :: ErrCode
+errorNotAService = 1063
+
+-- | The Win32 error @nn_service_stopped@ answers where the connection to
+-- the Service Control Manager did not end in time: @ERROR_TIMEOUT@, which
+-- @NN_SERVICE_JOIN_TIMEOUT@ in @cbits\/nn_service.h@ is too.
+errorJoinTimeout :: ErrCode
+errorJoinTimeout = 1460
+
+-- ---------------------------------------------------------------------------
+-- The event log
+-- ---------------------------------------------------------------------------
+
+-- | The logger of a service: each message is written to the event log.
+eventLogLogger :: Logger
+eventLogLogger =
+  Logger
+    { logAt = \level bytes -> writeEvent (eventLevel level) (eventText bytes),
+      logErrorInfo = writeEvent eventError . eventText,
+      logBuildDisplay = OmitsBuildLog,
+      logBuildLine = const (pure ()),
+      logActivity = const (pure (const (pure ()), pure ()))
+    }
+
+-- | A message's text as the event log takes it: its escape sequences
+-- dropped, which no reader of the log shows.
+eventText :: BS.ByteString -> Text
+eventText = TE.decodeUtf8Lenient . filterLogLine DropEscapes
+
+-- | Write a message to the event log at a level ('eventInformation',
+-- 'eventWarning', 'eventError'), cut to what an event's string can hold.
+writeEvent :: CInt -> Text -> IO ()
+writeEvent level message = withCWString (T.unpack (takeUtf16 eventStringLimit message)) (c_service_log level)
+
+-- | The level a message of a logger is written at.
+eventLevel :: Level -> CInt
+eventLevel LevelError = eventError
+eventLevel LevelWarn = eventWarning
+eventLevel LevelInfo = eventInformation
+
+-- | The levels @cbits\/nn_service.h@ writes a message at, as the event
+-- log's information, warning and error types.
+eventInformation, eventWarning, eventError :: CInt
+eventInformation = 0
+eventWarning = 1
+eventError = 2
+
+-- | The most UTF-16 code units one string of an event may hold, which is
+-- the characters Windows counts it in.
+eventStringLimit :: Int
+eventStringLimit = 31839
+
+-- ---------------------------------------------------------------------------
+-- Foreign calls
+-- ---------------------------------------------------------------------------
+
+-- The calls that wait or reach another process are safe, so they block only
+-- the thread that makes them.
+
+foreign import ccall safe "nn_service.h nn_service_start"
+  c_service_start :: CWString -> IO ErrCode
+
+foreign import ccall safe "nn_service.h nn_service_running"
+  c_service_running :: IO ErrCode
+
+foreign import ccall safe "nn_service.h nn_service_wait_stop"
+  c_service_wait_stop :: IO CInt
+
+foreign import ccall unsafe "nn_service.h nn_service_work_ended"
+  c_service_work_ended :: IO ()
+
+foreign import ccall safe "nn_service.h nn_service_stopped"
+  c_service_stopped :: CULong -> IO ErrCode
+
+foreign import ccall safe "nn_service.h nn_service_log"
+  c_service_log :: CInt -> CWString -> IO ()
+#endif

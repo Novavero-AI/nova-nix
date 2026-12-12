@@ -150,8 +150,8 @@ without building Hello when the cache lacks a rung a change altered.
 - `develop` and `print-dev-env` on Windows.
 - A sandbox on Windows, and on macOS unless `sandbox = true`. On Linux a build
   is sandboxed as upstream's is, without upstream's seccomp filter.
-- The daemon as a Windows service, and a multi-user install that starts it at
-  boot.
+- Installing the daemon as a Windows service, and a multi-user install that
+  starts it at boot.
 - A URL as a target. A target is a file, a directory or a `<NAME>` the search
   path finds.
 - Automatic garbage collection, and roots for the files a running program has
