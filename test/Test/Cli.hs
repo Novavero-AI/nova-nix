@@ -104,6 +104,7 @@ import System.IO.Error (ioeGetErrorString)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
+import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
 import qualified Test.QuickCheck as QC
@@ -2754,7 +2755,6 @@ testInstantiateCLI = do
   putStrLn "cli/instantiate"
   canLink <- symlinksAvailable
   tmpBase <- getTemporaryDirectory
-  -- Short, as a daemon's socket path may not be long.
   let root = tmpBase </> "nn-inst"
   ambient <- isolatedStoreEnvironment root
   _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
@@ -5708,7 +5708,6 @@ testStoreChoiceCLI = do
   putStrLn "cli/store-choice"
   shell <- findTestShell
   tmpBase <- getTemporaryDirectory
-  -- Short, as a socket's path may not be long.
   let root = tmpBase </> "nn-sc"
   ambient <- isolatedStoreEnvironment root
   _ <- Proc.readCreateProcessWithExitCode (Proc.proc "cabal" ["run", "-v0", "exe:nova-nix", "--", "--version"]) ""
@@ -5781,7 +5780,19 @@ testStoreChoiceCLI = do
             pure (assertEqual "status, stdout and stderr" (ExitSuccess, "2\n", "") (code, out, err))
         ]
           ++ posixOnly
-            [ runTestM "a daemon that is not there fails in upstream's words, whether --store or NIX_REMOTE names it" $ do
+            [ runTestM "a daemon whose socket's path a directory holds fails to bind in upstream's words, the directory left as it was" $ do
+                -- Upstream removes what is at the path and ignores a
+                -- failure to, as removing a directory fails, and its bind
+                -- then fails.  A daemon that bound would serve until
+                -- stopped, so the wait for it is bounded.
+                let occupied = root </> "occupied"
+                createDirectoryIfMissing True (occupied </> "kept")
+                failed <- timeout startWaitMicros (run quiet [] ["daemon", "--store", root </> "occupied-store", "--socket-path", occupied])
+                kept <- doesDirectoryExist (occupied </> "kept")
+                pure $
+                  assertEqual "status, stdout and stderr" (Just (ExitFailure 1, "", "error: cannot bind to socket at \"" <> occupied <> "\": Address already in use\n")) failed
+                    `andThen` assertEqual "kept" True kept,
+              runTestM "a daemon that is not there fails in upstream's words, whether --store or NIX_REMOTE names it" $ do
                 named <- run quiet [] ["build", "--no-out-link", "--store", "unix://" <> noSuchSocket, "--expr", buildExpression]
                 environmental <- run quiet [("NIX_REMOTE", "daemon"), ("NIX_DAEMON_SOCKET_PATH", noSuchSocket)] ["build", "--no-out-link", "--expr", buildExpression]
                 pure $

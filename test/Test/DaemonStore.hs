@@ -15,7 +15,8 @@ module Test.DaemonStore
   )
 where
 
-import Control.Concurrent.Async (async, asyncThreadId, wait)
+import Control.Concurrent (yield)
+import Control.Concurrent.Async (async, asyncThreadId, poll, wait, withAsync)
 import Control.Concurrent.Chan (newChan, writeChan)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, bracket, displayException, finally, throwIO, try)
@@ -41,8 +42,11 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Foreign.C.Error (Errno (..), eAGAIN)
+import GHC.Conc (BlockReason (BlockedOnForeignCall), ThreadStatus (ThreadBlocked), threadStatus)
+import GHC.IO.Exception (ioe_errno)
 import HttpFixture (Reply (..), httpResponse, withHttpServer)
-import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Stream), accept, bind, close, defaultProtocol, listen, socket)
+import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), SocketType (Stream), accept, bind, close, connect, defaultProtocol, listen, socket)
 import Network.Socket.ByteString (recv, sendAll)
 import Nix.Builder (BuildStop (..), defaultBuildConfig)
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
@@ -57,7 +61,6 @@ import Nix.Daemon.ClientStore
     DaemonOpFailure (..),
     DaemonStoreConfig (..),
     clientSettings,
-    connectFailureText,
     daemonAddressPath,
     daemonOperation,
     daemonStoreName,
@@ -76,7 +79,7 @@ import Nix.Daemon.ClientStore
     withDaemonStore,
   )
 import qualified Nix.Daemon.Connection as Conn
-import Nix.Daemon.Dial (closeDaemonConnection, connectDaemon, connectionTransport)
+import Nix.Daemon.Dial (closeDaemonConnection, connectDaemon, connectFailureText, connectionTransport)
 import qualified Nix.Daemon.Listen as Listen
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import qualified Nix.Daemon.Ops as Ops
@@ -104,7 +107,8 @@ import qualified System.Directory as Dir
 import System.FilePath (takeFileName, (</>))
 import System.IO.Error (ioeGetErrorString, ioeSetErrorString, mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
-import Test.Daemon (withSocketDaemon)
+import System.Timeout (timeout)
+import Test.Daemon (socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
 import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawayKey)
 import Test.Push (cacheListing)
@@ -159,7 +163,7 @@ testDaemonStore = do
       runTest "a connection that cannot be made or opened, and a refusal, are worded as upstream words them" $
         let socketAddress = DefaultSocket "/s"
             named = NamedSocket "/run/s"
-         in assertEqual "connect" ("cannot connect to " <> connectEndpoint <> " at \"/s\": Connection refused") (connectFailureText socketAddress "Connection refused")
+         in assertEqual "connect" ("cannot connect to " <> connectEndpoint <> " at \"/s\": Connection refused") (connectFailureText "/s" "Connection refused")
               `andThen` assertEqual "previously failed" "opening a connection to remote store 'daemon' previously failed" (previouslyFailedText socketAddress)
               `andThen` assertEqual "previously failed, named" "opening a connection to remote store 'unix:///run/s' previously failed" (previouslyFailedText named)
               `andThen` assertEqual "open" "cannot open connection to remote store 'daemon': error: Nix daemon disconnected unexpectedly (maybe it crashed?)" (openFailureText socketAddress (Client.ConnectionLost Client.disconnectedMessage))
@@ -175,6 +179,11 @@ testDaemonStore = do
 -- words of a failure to make one.
 connectEndpoint :: Text
 connectEndpoint = if onWindows then "named pipe" else "socket"
+
+-- | What a connector to a daemon nobody listens for at an address says of
+-- it, as a connection to the daemon says it.
+refusedAt :: DaemonAddress -> Text
+refusedAt address = connectFailureText (TE.decodeUtf8Lenient (daemonAddressPath address)) "Connection refused"
 
 -- | Whether this is Windows, where the daemon listens on a named pipe and
 -- not a Unix socket.
@@ -524,26 +533,27 @@ socketTests = do
   raw <- rawSocketTests
   rest <-
     sequence
-      [ runTestM "an address nobody listens at and one that cannot name a daemon fail to connect, in the platform's words" $
+      [ runTestM "an address nobody listens at and one that cannot name a daemon fail to connect, in upstream's words and the platform's reason" $
           if onWindows
             then do
-              absent <- reached (connectDaemon "\\\\.\\pipe\\nn-dial-absent")
-              long <- reached (connectDaemon (BS.replicate 300 97))
+              let absentPipe = "\\\\.\\pipe\\nn-dial-absent"
+                  notPipe = BS.replicate 300 97
+              absent <- connectsTo absentPipe
+              long <- connectsTo notPipe
               pure $
-                assertEqual "absent" True (either ("CreateFileW: " `T.isPrefixOf`) (const False) absent)
-                  `andThen` assertEqual "not a pipe" (Left "not a named pipe's path, which is \\\\.\\pipe\\ and a name") long
+                assertEqual "absent" True (either (connectFailureText (TE.decodeUtf8Lenient absentPipe) "CreateFileW: " `T.isPrefixOf`) (const False) absent)
+                  `andThen` assertEqual "not a pipe" (Left (connectFailureText (TE.decodeUtf8Lenient notPipe) "not a named pipe's path, which is \\\\.\\pipe\\ and a name")) long
             else withScratch "nn-dial" $ \dir -> do
               let stale = dir </> "stale"
+                  absentPath = dir </> "absent"
               bound <- socket AF_UNIX Stream defaultProtocol
               bind bound (SockAddrUnix stale)
               close bound
-              absent <- reached (connectDaemon (BS8.pack (dir </> "absent")))
-              refused <- reached (connectDaemon (BS8.pack stale))
-              long <- reached (connectDaemon (BS.replicate 300 97))
+              absent <- connectsTo (BS8.pack absentPath)
+              refused <- connectsTo (BS8.pack stale)
               pure $
-                assertEqual "absent" (Left "No such file or directory") absent
-                  `andThen` assertEqual "refused" (Left "Connection refused") refused
-                  `andThen` assertEqual "too long" (Left "path is too long") long,
+                assertEqual "absent" (Left ("cannot connect to socket at \"" <> T.pack absentPath <> "\": No such file or directory")) absent
+                  `andThen` assertEqual "refused" (Left ("cannot connect to socket at \"" <> T.pack stale <> "\": Connection refused")) refused,
         runTestM "a store over a daemon listening on a socket, or on Windows a named pipe, reads what the daemon's store holds and adds to it" $
           withSocketDaemon Listen.ForceTrusted id $ \_ address _ -> do
             let daemonAt = NamedSocket address
@@ -559,43 +569,173 @@ socketTests = do
                   `andThen` assertEqual "valid after" (either (const []) (pure . Set.singleton) added) validAfter
       ]
   pure (raw <> rest)
-  where
-    reached connect = connect >>= either (pure . Left) (\connection -> Right () <$ closeDaemonConnection connection)
 
--- | A Unix socket's connection, which a test binds and listens on itself.
+-- | Connect to the daemon at an address and close the connection made, or
+-- say why none was.
+connectsTo :: ByteString -> IO (Either Text ())
+connectsTo address = connectDaemon address >>= either (pure . Left) (\connection -> Right () <$ closeDaemonConnection connection)
+
+-- | A Unix socket's connection, which a test binds and listens on itself
+-- or a daemon's listener makes.
 rawSocketTests :: IO [Bool]
 rawSocketTests
   | onWindows = [] <$ putStrLn "  SKIP  Windows connects to the daemon's named pipe, not a Unix socket a test binds"
+  | otherwise = do
+      shared <-
+        sequence
+          [ runTestM "a daemon's socket connects, its transport carries bytes both ways, and a read after the daemon closes is the end" $
+              withScratch "nn-dial" $ \dir -> do
+                let path = dir </> "socket"
+                listener <- socket AF_UNIX Stream defaultProtocol
+                ( do
+                    bind listener (SockAddrUnix path)
+                    listen listener 1
+                    connected <- connectDaemon (BS8.pack path)
+                    case connected of
+                      Left reason -> pure (Fail reason)
+                      Right connection -> do
+                        (peer, _) <- accept listener
+                        let transport = connectionTransport connection
+                        sendAll peer "from the daemon"
+                        heard <- Conn.transportReceive transport
+                        Conn.transportSend transport (BB.byteString "from the client")
+                        received <- recv peer 64
+                        close peer
+                        ended <- Conn.transportReceive transport
+                        endedAgain <- Conn.transportReceive transport
+                        closeDaemonConnection connection
+                        pure $
+                          assertEqual "heard" (Just "from the daemon") heard
+                            `andThen` assertEqual "received" "from the client" received
+                            `andThen` assertEqual "ended" (Nothing, Nothing) (ended, endedAgain)
+                  )
+                  `finally` close listener,
+            runTestM "a daemon listens on, and a client connects to, a socket whose path is too long for a socket address, through its directory, as upstream's do" $
+              withScratch "nn-dial" $ \dir -> do
+                -- Past the room any system's socket address has: under a
+                -- name that fits it, and under one that fits it alone but
+                -- not after the link Linux reaches a directory by.
+                let level = replicate 50 'd'
+                    deep = dir </> level </> level </> level
+                short <- servedAt (deep </> "socket")
+                long <- servedAt (deep </> replicate 100 'n')
+                pure (short `andThen` long),
+            runTestM "a socket whose file name alone is too long for a socket address is refused, to the daemon and to a client, as upstream refuses it on the system" $
+              withScratch "nn-dial" $ \dir -> do
+                let path = dir </> replicate 107 'n'
+                    quoted = "\"" <> T.pack path <> "\""
+                listened <- Listen.openListener (BS8.pack path) >>= either (pure . Left) (\listener -> Right () <$ Listen.closeListener listener)
+                connected <- connectsTo (BS8.pack path)
+                -- Linux finds the name too long before anything else; on
+                -- macOS the child that changes into the directory finds it,
+                -- and says no more.
+                pure $
+                  if SI.os == "linux"
+                    then
+                      assertEqual "listen" (Left (Listen.SocketFailure ("socket path " <> quoted <> " is too long"))) listened
+                        `andThen` assertEqual "connect" (Left ("socket path " <> quoted <> " is too long")) connected
+                    else
+                      assertEqual "listen" (Left (Listen.SocketFailure ("cannot bind to socket at " <> quoted))) listened
+                        `andThen` assertEqual "connect" (Left ("cannot connect to socket at " <> quoted)) connected,
+            runTestM "a daemon whose socket's directory cannot be made fails in upstream's words, naming the directory" $
+              withScratch "nn-dial" $ \dir -> do
+                -- A regular file above the socket's directory, which no
+                -- directory can be made under.
+                let file = dir </> "file"
+                    directory = file </> "sub"
+                writeFile file "not a directory"
+                listened <- Listen.openListener (BS8.pack (directory </> "socket")) >>= either (pure . Left) (\listener -> Right () <$ Listen.closeListener listener)
+                pure (assertEqual "listen" (Left (Listen.SocketFailure ("creating directory \"" <> T.pack directory <> "\": Not a directory"))) listened),
+            runTestM "a client connecting to a socket too long for a socket address under a directory that is not there fails with the system's reason, as upstream's does" $
+              withScratch "nn-dial" $ \dir -> do
+                -- On Linux the directory cannot be opened, so the child
+                -- tries, and answers the errno its change of directory
+                -- failed with; elsewhere the child is the only way.
+                let level = replicate 50 'd'
+                    path = dir </> "missing" </> level </> level </> "socket"
+                connected <- connectsTo (BS8.pack path)
+                pure (assertEqual "connect" (Left ("cannot connect to socket at \"" <> T.pack path <> "\": No such file or directory")) connected)
+          ]
+      queued <- fullQueueTests
+      pure (shared <> queued)
+  where
+    -- A daemon at a path that greets each client and closes the
+    -- connection, and what a client connecting to it hears.
+    servedAt path = do
+      auth <- Listen.authSettingsFor defaultNixConfig
+      let greet _ transport = Conn.ClientClosed <$ Conn.transportSend transport (BB.byteString "served")
+          quiet = plainLogger (\_ _ -> pure ()) (\_ -> pure ())
+      Listen.openListener (BS8.pack path) >>= \case
+        Left refusal -> pure (Fail (Listen.listenFailureText refusal))
+        Right listener ->
+          withAsync (Listen.serveListener quiet (Listen.DaemonOptions Listen.ForceTrusted auth greet) listener) (\_ -> heardAt path)
+            `finally` Listen.closeListener listener
+    heardAt path =
+      connectDaemon (BS8.pack path) >>= \case
+        Left reason -> pure (Fail reason)
+        Right connection -> do
+          heard <- Conn.transportReceive (connectionTransport connection) `finally` closeDaemonConnection connection
+          pure (assertEqual (T.pack path) (Just "served") heard)
+
+-- | A client connecting to a listener whose queue of connections is full,
+-- which Linux makes wait for room and macOS refuses, upstream's client
+-- alike.
+fullQueueTests :: IO [Bool]
+fullQueueTests
+  | SI.os /= "linux" = [] <$ putStrLn "  SKIP  only Linux makes a connect wait for room in a listener's full queue; macOS refuses it, upstream's too"
   | otherwise =
       sequence
-        [ runTestM "a daemon's socket connects, its transport carries bytes both ways, and a read after the daemon closes is the end" $
+        [ runTestM "a client connecting while the daemon's queue of connections is full waits for room, as upstream's blocking connect does, and connects" $
             withScratch "nn-dial" $ \dir -> do
-              let path = dir </> "socket"
+              let address = SockAddrUnix (dir </> "socket")
               listener <- socket AF_UNIX Stream defaultProtocol
               ( do
-                  bind listener (SockAddrUnix path)
+                  bind listener address
                   listen listener 1
-                  connected <- connectDaemon (BS8.pack path)
-                  case connected of
+                  fillQueue address >>= \case
                     Left reason -> pure (Fail reason)
-                    Right connection -> do
-                      (peer, _) <- accept listener
-                      let transport = connectionTransport connection
-                      sendAll peer "from the daemon"
-                      heard <- Conn.transportReceive transport
-                      Conn.transportSend transport (BB.byteString "from the client")
-                      received <- recv peer 64
-                      close peer
-                      ended <- Conn.transportReceive transport
-                      endedAgain <- Conn.transportReceive transport
-                      closeDaemonConnection connection
-                      pure $
-                        assertEqual "heard" (Just "from the daemon") heard
-                          `andThen` assertEqual "received" "from the client" received
-                          `andThen` assertEqual "ended" (Nothing, Nothing) (ended, endedAgain)
+                    Right queued ->
+                      ( do
+                          connecting <- async (connectDaemon (BS8.pack (dir </> "socket")))
+                          entered <- timeout socketTestMicros (inConnect connecting)
+                          (room, _) <- accept listener
+                          connected <- timeout socketTestMicros (wait connecting) `finally` close room
+                          traverse_ (traverse_ closeDaemonConnection) connected
+                          pure $
+                            assertEqual "in the foreign call that connects, not failed, while the queue is full" (Just True) entered
+                              `andThen` assertEqual "connected once the queue has room" (Just (Right ())) (void <$> connected)
+                      )
+                        `finally` mapM_ close queued
                 )
                 `finally` close listener
         ]
+  where
+    -- Connect without waiting until the queue has no room, which Linux
+    -- answers with EAGAIN: the connections queued, which the listener does
+    -- not accept.
+    fillQueue address = go [] (0 :: Int)
+      where
+        go queued count
+          | count >= queueAttempts = Left "the queue never filled" <$ mapM_ close queued
+          | otherwise = do
+              sock <- socket AF_UNIX Stream defaultProtocol
+              try (connect sock address) >>= \case
+                Right () -> go (sock : queued) (count + 1)
+                Left (err :: IOException)
+                  | fmap Errno (ioe_errno err) == Just eAGAIN -> Right queued <$ close sock
+                  | otherwise -> Left (T.pack (displayException err)) <$ mapM_ close (sock : queued)
+        queueAttempts = 64
+    -- Until the connect has ended, False, or has entered the foreign call
+    -- that makes it, True.  Entering it is not yet waiting: the assertion
+    -- that it connects once the queue has room is what catches a connect
+    -- that fails rather than waits.
+    inConnect connecting =
+      poll connecting >>= \case
+        Just _ -> pure False
+        Nothing ->
+          threadStatus (asyncThreadId connecting) >>= \case
+            ThreadBlocked BlockedOnForeignCall -> pure True
+            _ -> yield >> inConnect connecting
 
 -- | The store's operations over a daemon in memory.
 memoryTests :: Proto.NarHash -> IO [Bool]
@@ -629,8 +769,8 @@ memoryTests narHash =
       runTestM "a daemon that cannot be reached fails the operation that tried in upstream's words and every one after in its words for a failed connection, and is not tried again" $ do
         calls <- newIORef (0 :: Int)
         let config = storeConfig unusedDir
-            unreachable = modifyIORef' calls (+ 1) $> Left "Connection refused"
-            expected = connectFailureText (dscAddress config) "Connection refused"
+            unreachable = modifyIORef' calls (+ 1) $> Left (refusedAt (dscAddress config))
+            expected = refusedAt (dscAddress config)
             entry = NAR.NarRegular False "x"
         (queried, added, addedAgain) <-
           withDaemonStore config unreachable $ \ops ->
@@ -979,7 +1119,7 @@ memoryTests narHash =
               built <- withDaemonStore (storeConfig unusedDir) {dscLogger = logger} (fakeConnector daemon) $ \ops -> (,) <$> soBuild ops [(fooPath, Set.singleton "out")] <*> soCheck ops fooPath ("out" :| [])
               logged <- events
               pure (built, logged)
-            unreachable = pure (Left "Connection refused")
+            unreachable = pure (Left (refusedAt (dscAddress (storeConfig unusedDir))))
         (current, currentLogged) <- failing daemonVersion
         (older, _) <- failing (Proto.Version (Proto.VersionNumber 1 25) Set.empty)
         cannot <- withDaemonStore (storeConfig unusedDir) unreachable $ \ops -> soBuild ops [(fooPath, Set.singleton "out")]
@@ -988,7 +1128,7 @@ memoryTests narHash =
           assertEqual "current" (Left (RealisationStopped "builder for the derivation failed" 1), Left (RealisationStopped "builder for the derivation failed" 1)) current
             `andThen` assertEqual "older" (Left (RealisationStopped "builder for the derivation failed" 104), Left (RealisationStopped "builder for the derivation failed" 104)) older
             `andThen` assertEqual "each operation's activity started, given its line and stopped" (stopped <> stopped) currentLogged
-            `andThen` assertEqual "cannot ask" (Left (BuildStop (connectFailureText (dscAddress (storeConfig unusedDir)) "Connection refused") 1)) cannot,
+            `andThen` assertEqual "cannot ask" (Left (BuildStop (refusedAt (dscAddress (storeConfig unusedDir))) 1)) cannot,
       -- A daemon's report of a failed builder holds the last lines of the
       -- builder's log, which are the builder's bytes, and the client reports
       -- them as they came: a build, a check and a fetch each stop with them.
@@ -1093,13 +1233,13 @@ pushTrustTests narHash =
             `andThen` assertEqual "connections made and closed" (1, 1) dials,
       runTestM "a push through a daemon that cannot be reached fails each read with the reason, and is not tried again, and one that asks nothing never connects" $ do
         let config = storeConfig unusedDir
-            unreachable = pure (Left "Connection refused")
+            unreachable = pure (Left (refusedAt (dscAddress config)))
         (info, listed) <- withDaemonPushSource config unreachable $ \source -> (,) <$> psPathInfo source fooPath <*> psAllValid source
         idle <- newFakeDaemon narHash contentPath []
         withDaemonPushSource config (fakeConnector idle) (\_ -> pure ())
         dials <- dialCounts (fakeDials idle)
         pure $
-          assertEqual "info" (Left (connectFailureText (dscAddress config) "Connection refused")) info
+          assertEqual "info" (Left (refusedAt (dscAddress config))) info
             `andThen` assertEqual "listing" (Left (previouslyFailedText (dscAddress config))) listed
             `andThen` assertEqual "no connection for a source asked nothing" (0, 0) dials,
       runTestM "a fetch through the daemon adds the fetch's derivation as a text with no references, unless the daemon holds it, and builds all its outputs, and a build it fails stops as a build does" $
@@ -1196,11 +1336,11 @@ pushTrustTests narHash =
         daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
         held <- withDaemonFixedOutputs (storeConfig unusedDir) (fakeConnector daemon) (const Nothing) (\fixed -> traverse (fosHeld fixed) [fooPath, barPath])
         state <- readIORef (fakeHeld daemon)
-        unreachable <- withDaemonFixedOutputs (storeConfig unusedDir) (pure (Left "Connection refused")) (const Nothing) (\fixed -> (,) <$> fosHeld fixed fooPath <*> fosSubstitute fixed fooPath)
+        unreachable <- withDaemonFixedOutputs (storeConfig unusedDir) (pure (Left (refusedAt (dscAddress (storeConfig unusedDir))))) (const Nothing) (\fixed -> (,) <$> fosHeld fixed fooPath <*> fosSubstitute fixed fooPath)
         pure $
           assertEqual "held" [Right True, Right False] held
             `andThen` assertEqual "each path rooted, then asked" [TempRooted fooPath, Queried (Set.singleton fooPath), TempRooted barPath, Queried (Set.singleton barPath)] (heldCalls state)
-            `andThen` assertEqual "unreachable" (Left (connectFailureText (dscAddress (storeConfig unusedDir)) "Connection refused"), Left (previouslyFailedText (dscAddress (storeConfig unusedDir)))) unreachable
+            `andThen` assertEqual "unreachable" (Left (refusedAt (dscAddress (storeConfig unusedDir))), Left (previouslyFailedText (dscAddress (storeConfig unusedDir)))) unreachable
     ]
 
 -- ---------------------------------------------------------------------------

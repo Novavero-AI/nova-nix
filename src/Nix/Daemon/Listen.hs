@@ -25,6 +25,7 @@ module Nix.Daemon.Listen
     daemonSocketPath,
     authSettingsFor,
     Listener,
+    ListenFailure (..),
     openListener,
     closeListener,
     serveListener,
@@ -48,22 +49,20 @@ import Nix.Daemon.Protocol (Trust (..))
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.Logger (Logger, logMessage)
 #if !defined(mingw32_HOST_OS)
+import Data.Bifunctor (bimap)
 import Nix.StateDir (readSystemStateDirectoryBytes)
 import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId, throwTo)
 import Control.Exception (Exception (..), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, displayException, finally, mask, mask_, onException, try)
-import Control.Monad (forever, unless, when)
+import Control.Monad (forever, when)
 import Foreign.C.Types (CInt (..))
-import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BS8
 import Data.Word (Word32)
-import Network.Socket (Family (AF_UNIX), SockAddr (SockAddrUnix), Socket, SocketType (Stream), accept, bind, close, defaultProtocol, getPeerCredential, listen, socket, withFdSocket)
-import Nix.Daemon.Dial (sunPathSize)
-import Nix.Daemon.Socket (socketTransport)
-import Nix.HostPath (hostPathFromBytes)
+import GHC.IO.Exception (ioe_description)
+import Network.Socket (Socket, accept, close, getPeerCredential, listen, withFdSocket)
+import Nix.Daemon.Socket (bindSocket, quoted, socketTransport, withReason)
+import Nix.HostPath (hostPathFromBytes, hostPathText)
 import qualified System.Directory.OsPath as OsDir
-import System.IO.Error (isDoesNotExistError)
 import qualified System.OsPath as OP
-import System.Posix.Files.ByteString (removeLink, setFileMode)
+import System.Posix.Files.ByteString (setFileMode)
 import System.Posix.IO (FdOption (CloseOnExec), closeFd, createPipe, setFdOption)
 import qualified System.Posix.User.ByteString as Posix
 #endif
@@ -148,18 +147,33 @@ newtype Listener = Listener (MVar (Maybe Pipe.PipeInstance))
 newtype Listener = Listener Socket
 #endif
 
--- | Make the socket at a path and listen on it, or say why it cannot be
--- made.  On Windows the path is a named pipe's, @\\\\.\\pipe\\NAME@,
--- and a pipe some process already has is refused.
-openListener :: ByteString -> IO (Either Text Listener)
+-- | Why a daemon cannot listen at its address, which says whose words
+-- the failure is in.
+data ListenFailure
+  = -- | The socket could not be made, bound or listened on, as upstream's
+    -- daemon says it.
+    SocketFailure
+      { -- | What is said of the failure.
+        listenFailureText :: !Text
+      }
+  | -- | The named pipe could not be listened on, in nova-nix's own words,
+    -- as upstream has no daemon on Windows.
+    PipeFailure {listenFailureText :: !Text}
+  deriving (Eq, Show)
+
+-- | Make the socket at a path and listen on it, or say why not
+-- ('SocketFailure').  On Windows the path is a named pipe's,
+-- @\\\\.\\pipe\\NAME@, and a pipe some process already has is refused
+-- ('PipeFailure').
+openListener :: ByteString -> IO (Either ListenFailure Listener)
 #if defined(mingw32_HOST_OS)
 openListener path = case Pipe.pipePath path of
   Left reason -> pure (Left (refused reason))
   Right pipe -> Pipe.listenPipe pipe >>= either (pure . Left . refused) (fmap (Right . Listener) . newMVar . Just)
   where
-    refused reason = "cannot listen on '" <> TE.decodeUtf8Lenient path <> "': " <> reason
+    refused reason = PipeFailure ("cannot listen on '" <> TE.decodeUtf8Lenient path <> "': " <> reason)
 #else
-openListener path = fmap Listener <$> listenAt path
+openListener path = bimap SocketFailure Listener <$> listenAt path
 #endif
 
 -- | Stop listening, once the thread serving the listener has stopped.  The
@@ -281,29 +295,26 @@ listenBacklog = 100
 socketMode :: Word32
 socketMode = 0o666
 
--- | Make the socket as upstream's daemon makes it: the directories above
--- it, any file in its place removed, bound, given 'socketMode', and
--- listening.  A path longer than a socket address holds is refused,
--- where upstream binds it from its directory.
+-- | Make the socket as upstream's daemon makes it: the directory it is
+-- in, with those above it, then bound ('bindSocket'), a path too long for
+-- a socket address through its directory, given 'socketMode', and
+-- listening, each failure in upstream's words.
 listenAt :: ByteString -> IO (Either Text Socket)
-listenAt path
-  | BS.length path >= sunPathSize = pure (Left ("cannot bind to socket at '" <> shown <> "': path is too long"))
-  | otherwise = case hostPathFromBytes path of
-      Nothing -> pure (Left ("cannot bind to socket at '" <> shown <> "': not a path"))
-      Just osPath ->
-        stepping ("creating directory '" <> shown <> "'") (OsDir.createDirectoryIfMissing True (OP.takeDirectory osPath)) `andThen` \() ->
-          stepping ("removing '" <> shown <> "'") (removeLink path `catch` \(err :: IOException) -> unless (isDoesNotExistError err) (ioError err)) `andThen` \() ->
-            stepping "creating a Unix socket" (socket AF_UNIX Stream defaultProtocol) `andThen` \sock ->
-              let bound = do
-                    bind sock (SockAddrUnix (BS8.unpack path))
-                    setFileMode path (fromIntegral socketMode)
-                    listen sock listenBacklog
-               in stepping ("cannot bind to socket at '" <> shown <> "'") (bound `onException` close sock) `andThen` \() ->
-                    pure (Right sock)
+listenAt path = case hostPathFromBytes path of
+  Nothing -> pure (Left ("cannot bind to socket at " <> shown <> ": not a path"))
+  Just osPath ->
+    let directory = OP.takeDirectory osPath
+     in calling ("creating directory " <> quoted (hostPathText directory)) (OsDir.createDirectoryIfMissing True directory) `andThen` \() ->
+          bindSocket path `andThen` \sock ->
+            let ready =
+                  calling ("setting permissions on " <> shown) (setFileMode path (fromIntegral socketMode)) `andThen` \() ->
+                    calling ("cannot listen on socket " <> shown) (listen sock listenBacklog)
+             in (ready `onException` close sock) >>= either (\failure -> Left failure <$ close sock) (\() -> pure (Right sock))
   where
-    shown = TE.decodeUtf8Lenient path
+    shown = quoted (TE.decodeUtf8Lenient path)
     andThen step next = step >>= either (pure . Left) next
-    stepping what action = either (\(err :: IOException) -> Left (what <> ": " <> T.pack (displayException err))) Right <$> try action
+    -- A system call that failed and the system's reason.
+    calling what action = either (\(err :: IOException) -> Left (withReason what (T.pack (ioe_description err)))) Right <$> try action
 
 -- | Serve one client: admit it, say so, and serve it, or say why not.
 serveClient :: Logger -> DaemonOptions -> Socket -> IO ()

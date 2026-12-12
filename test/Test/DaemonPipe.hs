@@ -233,7 +233,7 @@ pipeTests user name =
       runTestM "a second daemon on the pipe is refused while the first listens" $
         withSocketDaemon Listen.DefaultTrust id $ \_ address _ ->
           Listen.openListener address >>= \opened -> case opened of
-            Left refusal -> pure (assertEqual "refused" ("cannot listen on '" <> TE.decodeUtf8Lenient address <> "': a process already has the pipe open") refusal)
+            Left refusal -> pure (assertEqual "refused" (Listen.PipeFailure ("cannot listen on '" <> TE.decodeUtf8Lenient address <> "': a process already has the pipe open")) refusal)
             Right second -> Fail "a second daemon listened on the pipe" <$ Listen.closeListener second,
       runTestM "a client of a pipe no daemon has is refused, in Windows' words" $
         daemonAddress "" >>= \unused -> case unused of
@@ -372,7 +372,7 @@ pipeTests user name =
             Left reason -> pure (Fail reason)
             Right path ->
               Listen.openListener address >>= \opened -> case opened of
-                Left refusal -> pure (Fail refusal)
+                Left refusal -> pure (Fail (Listen.listenFailureText refusal))
                 Right listener -> do
                   ( Pipe.connectPipe path >>= \first -> case first of
                       Left reason -> pure (Fail ("the first client was refused: " <> reason))
@@ -400,7 +400,7 @@ pipeTests user name =
             Right path -> do
               before <- Pipe.pipePresent path
               Listen.openListener address >>= \opened -> case opened of
-                Left refusal -> pure (Fail refusal)
+                Left refusal -> pure (Fail (Listen.listenFailureText refusal))
                 Right listener -> do
                   (during, connects) <-
                     ( do

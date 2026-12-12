@@ -136,7 +136,6 @@ module Nix.Daemon.ClientStore
     flatMethod,
 
     -- * What is said of a failure
-    connectFailureText,
     openFailureText,
     previouslyFailedText,
   )
@@ -247,12 +246,12 @@ daemonStoreName = \case
   NamedSocket path -> "unix://" <> shown (encodeUrlPath (pathToUrlPath hostPathRules path))
 
 -- | How a connection to the daemon is made: a transport over it and the
--- action that closes it, or why none could be made.
+-- action that closes it, or what is said of why none could be made.
 type Connector = IO (Either Text (Transport IO, IO ()))
 
--- | Connect to the daemon at an address ("Nix.Daemon.Dial"); the reason
--- for a connection that cannot be made is the operating system's, or on
--- Windows the pipe client's.
+-- | Connect to the daemon at an address ("Nix.Daemon.Dial"); a connection
+-- that cannot be made is said as upstream's client says it, with the
+-- operating system's reason, or on Windows the pipe client's.
 dialDaemon :: DaemonAddress -> Connector
 dialDaemon address = fmap (\connection -> (Dial.connectionTransport connection, Dial.closeDaemonConnection connection)) <$> Dial.connectDaemon (daemonAddressPath address)
 
@@ -405,7 +404,7 @@ openLink session = mask $ \restore ->
   where
     address = sessionAddress session
     report = sessionReport session
-    connecting = (first (connectFailureText address) <$> sessionConnector session) `catchSync` (pure . Left . exceptionText)
+    connecting = sessionConnector session `catchSync` (pure . Left . exceptionText)
     greeting transport = first (openFailureText address) <$> (openSession defaultStoreDir offeredVersion transport report `catchSync` (pure . Left . ConnectionLost . exceptionText))
     settling transport close fresh = settled `catchSync` (pure . Left . exceptionText)
       where
@@ -826,11 +825,6 @@ visit known (placed, order) path
 -- ---------------------------------------------------------------------------
 -- What is said of a failure
 -- ---------------------------------------------------------------------------
-
--- | A connection that cannot be made, given the reason the operating
--- system gives, as upstream words it ('Nix.Daemon.Dial.connectFailureText').
-connectFailureText :: DaemonAddress -> Text -> Text
-connectFailureText address = Dial.connectFailureText (shown (daemonAddressPath address))
 
 -- | A handshake that fails, as upstream words it: the store's name and
 -- the daemon's message, or the reason the connection failed or the client
