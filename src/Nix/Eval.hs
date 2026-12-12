@@ -5107,13 +5107,15 @@ resolveInputModulo (sp, outs) = do
 -- substitutes each input's modulo hash into its ATerm and hashes that.  These
 -- are the same two rules 'builtinDerivationStrict' applies when it first
 -- computes a derivation's hash, so a store-read input yields the value it had
--- in-session.
+-- in-session.  A derivation whose outputs make no kind of derivation is
+-- refused in upstream's words ('Nix.Derivation.fixedOutputModulo').
 derivationModuloHex :: (MonadEval m) => Derivation -> m Text
-derivationModuloHex drv = case fixedOutputModulo drv of
-  Just modulo -> pure (bytesToHexText modulo)
-  Nothing -> do
-    inputSubst <- inputModuloHashes (drvInputDrvs drv)
-    pure (bytesToHexText (inputAddressedModulo inputSubst drv))
+derivationModuloHex drv =
+  either throwEvalError pure (fixedOutputModulo drv) >>= \case
+    Just modulo -> pure (bytesToHexText modulo)
+    Nothing -> do
+      inputSubst <- inputModuloHashes (drvInputDrvs drv)
+      pure (bytesToHexText (inputAddressedModulo inputSubst drv))
 
 -- | The modulo hash (hex) of each input derivation, with the outputs taken
 -- from it, in path order, as 'Nix.Derivation.inputAddressed' and

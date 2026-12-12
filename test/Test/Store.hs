@@ -36,7 +36,7 @@ where
 
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception (AsyncException (ThreadKilled), ErrorCall (..), IOException, SomeAsyncException (..), SomeException, asyncExceptionToException, bracket, bracket_, evaluate, finally, fromException, throwIO, try)
-import Control.Monad (filterM, forM, join, when)
+import Control.Monad (filterM, forM, join, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bits (complement, popCount, shiftR, xor, (.&.), (.|.))
 import qualified Data.ByteString as BS
@@ -60,7 +60,7 @@ import HttpFixture (Reply (..), httpResponse, withBinaryCache)
 import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, checkDerivation, defaultBuildConfig)
 import Nix.Builder.BuildDir (createBuildDir)
 import qualified Nix.Daemon.Protocol as Proto
-import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Eval (NixValue (..))
 import Nix.Eval.CanonPath (canonPath, canonPathValue)
 import Nix.Eval.IO (EvalState (..), sourceCopies)
@@ -1667,6 +1667,28 @@ testStoreImports = do
         pure (drvFileDerivation made, drvFileATerm made, drvFilePath made)
       textClaim sp contents refs =
         (claimFor sp (narOf contents)) {prReferences = refs, prContentAddress = Proto.contentAddressFromParts Proto.TextMethod "sha256" (sha256Digest contents)}
+      -- The .drv of a derivation named so, with the outputs given, each
+      -- named in its environment: its path and its ATerm.
+      shapeFile name outputs = do
+        made <- either (Left . T.pack . show) Right (traverse ($ name) outputs)
+        let aterm = toATerm (Derivation made Map.empty [] X86_64_Linux "/bin/sh" [] (Map.fromList [(doName out, TE.encodeUtf8 (storePathToText defaultStoreDir (doPath out))) | out <- made]))
+        sp <- either (Left . T.pack . show) Right (makeTextPath (name <> ".drv") (sha256Digest aterm) [])
+        pure (sp, aterm)
+      -- An input-addressed output of a name, and a fixed one at the path
+      -- its flat SHA-256, all zeros, makes, given the derivation's name.
+      addressedOutput output name = Right (DerivationOutput output (at "0" (outputPathName name output)) "" "")
+      fixedShapeOutput output name =
+        (\path -> DerivationOutput output path "sha256" (T.replicate 64 "0")) <$> makeFixedOutputPath (outputPathName name output) "sha256" FlatIngestion (BS.replicate 32 0)
+      outputPathName name output = if output == "out" then name else name <> "-" <> output
+      -- Outputs that make no kind of derivation, each with upstream's
+      -- refusal: a fixed output beside an input-addressed one, beside
+      -- another fixed one, and named other than out, and no output.
+      untyped =
+        [ ("mixed", [addressedOutput "dev", fixedShapeOutput "out"], "can't mix derivation output types"),
+          ("two-fixed", [fixedShapeOutput "out", fixedShapeOutput "z"], "only one fixed output is allowed for now"),
+          ("fixed-dev", [fixedShapeOutput "dev"], "single fixed output must be named \"out\""),
+          ("no-output", [], "must have at least one output")
+        ]
       registration sp refs = PathRegistration sp "sha256:x" 1 Nothing refs NotUltimate Set.empty Nothing RegisteredNow
       plant store sp = do
         createDirectoryIfMissing True (storePathToFilePath dir sp)
@@ -1796,6 +1818,35 @@ testStoreImports = do
                       `andThen` assertEqual "added" (Left (fromLeft "" expected)) added
                       `andThen` assertEqual "the wrong one, valid" False wrongValid
                       `andThen` assertEqual "the right one" (Right drvPath) taken,
+      -- Each fixed output is at the path its hash makes and each output
+      -- is named in the environment, so upstream's reader and its checks
+      -- of the paths pass, and each oracle refuses these bytes in these
+      -- words: 2.36.0 and 2.24 work out the kind before they check a path
+      -- (checkInvariants in derivations.cc), 2.34.9 once it has checked
+      -- the fixed outputs' variables.
+      runTestM "a .drv whose outputs make no kind of derivation is refused, imported or added, in upstream's words" $
+        inStore $ \store -> do
+          outcomes <- forM untyped $ \(name, outputs, _) ->
+            case shapeFile name outputs of
+              Left err -> pure (Left err, Left "", True)
+              Right (sp, aterm) -> do
+                imported <- importWith store SignaturesNotRequired (textClaim sp aterm []) (narOf aterm)
+                added <- addTextToStore store (name <> ".drv") aterm []
+                valid <- isValid store sp
+                pure (imported, void added, valid)
+          pure (assertEqual "imported, added, valid" [(Left refusal, Left refusal, False) | (_, _, refusal) <- untyped] outcomes),
+      -- Upstream reads an input it hashes from its file, valid or not
+      -- (readInvalidDerivation), and types it first (hashInput in
+      -- derivation/masked.cc at 2.36.0).
+      runTestM "a .drv whose input's outputs make no kind of derivation is refused in upstream's words" $
+        inStore $ \store -> do
+          case shapeFile "input" [addressedOutput "dev", fixedShapeOutput "out"] of
+            Left err -> pure (Fail err)
+            Right (inputPath, inputAterm) -> do
+              BS.writeFile (storePathToFilePath dir inputPath) inputAterm
+              let outer = Derivation [DerivationOutput "out" (at "0" "outer") "" ""] (Map.singleton inputPath ["out"]) [] X86_64_Linux "/bin/sh" [] Map.empty
+              added <- addTextToStore store "outer.drv" (toATerm outer) []
+              pure (assertEqual "added" (Left "can't mix derivation output types") added),
       -- The store hashes the input as the evaluator did, so a derivation
       -- the evaluator made is taken by its outputs.
       runTestM "a .drv the evaluator made, with an input derivation, is taken once its input is" $ do

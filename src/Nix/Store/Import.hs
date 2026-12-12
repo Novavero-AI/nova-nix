@@ -11,8 +11,9 @@
 -- A NAR is taken when one of the caller's keys signed its path's info, or
 -- when its content address and references make exactly its path, which
 -- its bytes then have to reproduce.  Its hash and size are held to the
--- bytes that arrive.  A derivation, by any route, is taken only when each
--- of its outputs is the path its inputs make ('checkDerivationOutputs').
+-- bytes that arrive.  A derivation, by any route, is taken only when its
+-- outputs make a kind of derivation and each is the path its inputs make
+-- ('checkDerivationOutputs').
 --
 -- A NAR and a dump arrive a chunk at a time, each step taking the next
 -- chunk, so a daemon can feed them as its client sends them.  What they
@@ -71,7 +72,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
-import Nix.Derivation (Derivation (..), DerivationOutput (..), drvExtension, drvFileDerivation, fixedOutput, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), derivationType, drvExtension, drvFileDerivation, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
@@ -607,24 +608,26 @@ addTextToStore store name contents refs = runExceptT $ do
 -- ---------------------------------------------------------------------------
 
 -- | Whether a derivation's outputs are the paths its inputs make, as
--- upstream checks a derivation it registers: a fixed output's path is the
--- one its hash makes, each output of any other the one the derivation's
--- masked modulo hash makes, its inputs' modulo hashes read from their
--- @.drv@ files in the store, and each output's environment variable
--- names its path.  The refusals are upstream's.  A derivation with
--- outputs that are neither, a floating content address or more than one
--- fixed output, is refused: nova-nix builds neither.
+-- upstream checks a derivation it registers: its outputs must make a kind
+-- of derivation ('derivationType'), a fixed output's path is the one its
+-- hash makes, each output of an input-addressed derivation the one the
+-- derivation's masked modulo hash makes, its inputs' modulo hashes read
+-- from their @.drv@ files in the store, and each output's environment
+-- variable names its path.  The kind is checked first, as 2.36.0 and
+-- 2.24.9 check it; 2.34.9 checks it after each fixed output's variable.
+-- The refusals are upstream's.  A derivation whose outputs are floating
+-- content-addressed or impure is refused: nova-nix builds neither.
 checkDerivationOutputs :: StoreDir -> StorePath -> Derivation -> IO (Either Text ())
 checkDerivationOutputs dir sp drv = runExceptT $ do
-  expected <- case fixedOutput drv of
-    Just out -> liftEither (fixedOutputPaths out)
-    Nothing
-      | not (all (T.null . doHashAlgo) (drvOutputs drv)) ->
-          throwError ("derivation '" <> storePathToText defaultStoreDir sp <> "' has outputs with content addresses nova-nix does not check")
-      | otherwise -> do
-          inputs <- evalStateT (inputModuloHashes dir drv) Map.empty
-          made <- liftEither (either (Left . badStorePathText) Right (inputAddressed drvName inputs drv))
-          pure (Map.fromList [(doName out, doPath out) | out <- drvOutputs (drvFileDerivation made)])
+  expected <-
+    liftEither (derivationType drv) >>= \case
+      FixedOutput out -> liftEither (fixedOutputPaths out)
+      InputAddressed -> do
+        inputs <- evalStateT (inputModuloHashes dir drv) Map.empty
+        made <- liftEither (either (Left . badStorePathText) Right (inputAddressed drvName inputs drv))
+        pure (Map.fromList [(doName out, doPath out) | out <- drvOutputs (drvFileDerivation made)])
+      FloatingContentAddressed -> throwError unchecked
+      Impure -> throwError unchecked
   for_ (drvOutputs drv) $ \out -> do
     let stated = doPath out
     for_ (Map.lookup (doName out) expected) $ \path ->
@@ -639,6 +642,7 @@ checkDerivationOutputs dir sp drv = runExceptT $ do
         | otherwise -> pure ()
   where
     drvName = fromMaybe (spName sp) (T.stripSuffix drvExtension (spName sp))
+    unchecked = "derivation '" <> storePathToText defaultStoreDir sp <> "' has outputs with content addresses nova-nix does not check"
     fixedOutputPaths out = case hexToBytes (doHash out) of
       Nothing -> Left ("derivation '" <> storePathToText defaultStoreDir sp <> "' has a malformed hash for output '" <> doName out <> "'")
       Just digest ->
@@ -650,7 +654,8 @@ checkDerivationOutputs dir sp drv = runExceptT $ do
 -- | The modulo hash (hex) of each input derivation with the outputs taken
 -- from it, in path order, as 'Nix.Derivation.inputAddressed' takes them,
 -- each read from its @.drv@ file in the store, and each derivation hashed
--- once however many paths reach it.
+-- once however many paths reach it.  An input whose outputs make no kind
+-- of derivation is refused ('Nix.Derivation.fixedOutputModulo').
 inputModuloHashes :: StoreDir -> Derivation -> StateT (Map StorePath Text) (ExceptT Text IO) [(Text, [Text])]
 inputModuloHashes dir drv = traverse (\(input, outs) -> (,outs) <$> moduloHashOf input) (Map.toList (drvInputDrvs drv))
   where
@@ -660,9 +665,10 @@ inputModuloHashes dir drv = traverse (\(input, outs) -> (,outs) <$> moduloHashOf
         Just hex -> pure hex
         Nothing -> do
           inputDrv <- liftEither =<< liftIO (readDerivationAt dir input)
-          hex <- case fixedOutputModulo inputDrv of
-            Just modulo -> pure (bytesToHexText modulo)
-            Nothing -> bytesToHexText . (`inputAddressedModulo` inputDrv) <$> inputModuloHashes dir inputDrv
+          hex <-
+            liftEither (fixedOutputModulo inputDrv) >>= \case
+              Just modulo -> pure (bytesToHexText modulo)
+              Nothing -> bytesToHexText . (`inputAddressedModulo` inputDrv) <$> inputModuloHashes dir inputDrv
           modify' (Map.insert input hex)
           pure hex
 

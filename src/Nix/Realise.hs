@@ -29,7 +29,8 @@
 -- when a cache holds its outputs, unless @always-allow-substitutes@ is set,
 -- and under @substitute = false@ every derivation does, with no cache asked
 -- ('substitutesAllowed').  Its attributes are read first, as upstream Nix
--- reads them ('derivationAttrs').
+-- reads them ('derivationAttrs'), and then its outputs have to make a kind
+-- of derivation ('Nix.Derivation.derivationType').
 --
 -- Under 'BuildCheck' the derivation asked for is not realised but checked:
 -- built again beside its valid outputs, each compared with the one the
@@ -133,7 +134,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Nix.DependencyGraph (DepGraph (..), DepNode (..), transitiveDeps)
-import Nix.Derivation (Derivation (..), DerivationOutput (..))
+import Nix.Derivation (Derivation (..), DerivationOutput (..), derivationType)
 import Nix.Derivation.StructuredAttrs (structuredAttrsKey)
 import Nix.Json (Json (..), expectJson, parseJsonBytes, refusalText)
 import Nix.Store.Path (StoreDir, StorePath (spName), defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
@@ -624,7 +625,8 @@ data RealiseFailure
     -- reference, failed under 'NoFallback'.
     SubstitutesFailed !StorePath
   | -- | A derivation's attributes could not be read ('derivationAttrs',
-    -- 'substitutesAllowed').
+    -- 'substitutesAllowed'), or its outputs make no kind of derivation
+    -- ('Nix.Derivation.derivationType').
     InvalidDerivation !Text
   | -- | Under 'BuildCheck', an output asked of this derivation is not
     -- valid and no cache supplied it, so a rebuild has nothing to be
@@ -1029,7 +1031,7 @@ checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGra
   Just depNode ->
     let drv = dnDerivation depNode
      in either (pure . rootFailed) (checkAllowed depNode) $ do
-          allowed <- first InvalidDerivation (derivationAttrs root drv >>= substitutesAllowed (rsSubstitutes settings) root)
+          allowed <- first InvalidDerivation (goalAttrs root drv >>= substitutesAllowed (rsSubstitutes settings) root)
           maybe (Right allowed) (Left . MissingOutputs root) (NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)))
   where
     rootFailed failure = Left (Stopped root failure nothingRealised [])
@@ -1078,9 +1080,9 @@ data Assessment
 -- | Assess a request against what has been realised so far, reading what
 -- upstream's goal for it reads before it asks any cache
 -- (@DerivationGoal::haveDerivation@ at 2.24.9): the derivation's
--- attributes, whether it has every output asked, whether those are valid,
--- and, when one is not, whether the derivation may be substituted.  A node
--- outside the graph has nothing to realise.
+-- attributes and kind ('goalAttrs'), whether it has every output asked,
+-- whether those are valid, and, when one is not, whether the derivation
+-- may be substituted.  A node outside the graph has nothing to realise.
 assess ::
   (Monad m) =>
   RealiseSettings ->
@@ -1093,7 +1095,7 @@ assess settings effects graph realised (node, wanted) = case Map.lookup node (un
   Nothing -> pure (Right NothingToRealise)
   Just depNode
     | wanted `Set.isSubsetOf` Map.findWithDefault Set.empty node (roOutputs realised) -> pure (Right NothingToRealise)
-    | otherwise -> either (pure . Left . InvalidDerivation) (parsed depNode) (derivationAttrs node (dnDerivation depNode))
+    | otherwise -> either (pure . Left . InvalidDerivation) (parsed depNode) (goalAttrs node (dnDerivation depNode))
   where
     parsed depNode attrs = case NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)) of
       Just absent -> pure (Left (MissingOutputs node absent))
@@ -1106,6 +1108,14 @@ assess settings effects graph realised (node, wanted) = case Map.lookup node (un
       where
         drv = dnDerivation depNode
         outputs = namedOutputPaths wanted drv
+
+-- | What upstream's goal for a derivation reads of it before it looks at
+-- the outputs (@DerivationGoal::haveDerivation@ in derivation-goal.cc at
+-- 2.36.0): its attributes ('derivationAttrs'), and then the kind of
+-- derivation its outputs make, which refuses outputs that make none
+-- ('derivationType').
+goalAttrs :: StorePath -> Derivation -> Either Text DerivationAttrs
+goalAttrs drvPath drv = derivationAttrs drvPath drv <* derivationType drv
 
 -- | Realise one node for the outputs asked of it, threading what has been
 -- realised so far.  A request for outputs already realised does nothing,
@@ -1344,8 +1354,9 @@ failureReach failure = case failure of
 -- Every request is assessed before any is realised, as the worker's first
 -- pass works every goal until it waits for a substitute, an input or a
 -- build (@Worker::run@ in worker.cc): one whose outputs are valid is realised
--- there, and one whose derivation's attributes cannot be read, that asks for
--- an output the derivation does not have, or that has an output that is not
+-- there, and one whose derivation's attributes cannot be read or whose
+-- outputs make no kind of derivation, that asks for an output the
+-- derivation does not have, or that has an output that is not
 -- valid and an @allowSubstitutes@ that cannot be read stops the call before
 -- any substitute or build has finished (@DerivationGoal::haveDerivation@ in
 -- derivation-goal.cc at 2.24.9).  Both passes take the requests in the order

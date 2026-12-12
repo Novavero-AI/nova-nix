@@ -57,6 +57,8 @@ module Nix.Derivation
   ( -- * Derivation type
     Derivation (..),
     DerivationOutput (..),
+    DerivationType (..),
+    derivationType,
     fixedOutput,
     impureOutputHash,
 
@@ -89,16 +91,16 @@ module Nix.Derivation
   )
 where
 
-import Control.Monad (unless, when)
+import Control.Monad (foldM, unless, when)
 import qualified Data.Bifunctor as Bifunctor
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as B
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as LBS
-import Data.Foldable (for_)
+import Data.Foldable (asum, for_)
 import Data.Function (on)
-import Data.List (sort, sortBy)
+import Data.List (sort, sortBy, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -279,19 +281,78 @@ data Derivation = Derivation
   }
   deriving (Eq, Show)
 
+-- | The kind of a derivation, which its outputs make it: upstream's
+-- derivation type (@derivation::Type@ in derivations.hh at 2.36.0), as
+-- 'derivationType' finds it.  Upstream also has input-addressed outputs
+-- whose paths are deferred until they can be known, which no derivation
+-- here has: an output with no path is not read ('outputOf').
+data DerivationType
+  = -- | Each output's path is made from the derivation and its inputs.
+    InputAddressed
+  | -- | Its one output, @out@, which is fixed by a hash given beforehand
+    -- ('fixedOutput').
+    FixedOutput !DerivationOutput
+  | -- | Its outputs are content-addressed with no hash given beforehand.
+    FloatingContentAddressed
+  | -- | Its outputs are impure.
+    Impure
+  deriving (Eq, Show)
+
+-- | The kind of derivation an output makes, as its fields say: with no
+-- algorithm an input-addressed one, and with one an impure one for the
+-- @impure@ marker, a floating one for no hash and a fixed one, of this
+-- output, for a hash.
+outputType :: DerivationOutput -> DerivationType
+outputType out
+  | T.null (doHashAlgo out) = InputAddressed
+  | doHash out == impureOutputHash = Impure
+  | T.null (doHash out) = FloatingContentAddressed
+  | otherwise = FixedOutput out
+
+-- | The kind of derivation a derivation's outputs make, or why they make
+-- none, in upstream's words (@derivation::type@ in derivations.cc at
+-- 2.36.0).  The outputs are taken in name order, as upstream's map holds
+-- them, and the first one that breaks a rule is refused: each must be of
+-- the kind of the one before it, a fixed one must be the only one and be
+-- named @out@, and floating ones must hash with one algorithm, whatever
+-- their methods.  A derivation with no output is refused.  2.24.9 refuses
+-- more than one fixed output before it reads a name, and mixed kinds last,
+-- so it words some of these refusals otherwise.
+derivationType :: Derivation -> Either Text DerivationType
+derivationType drv = foldM decide (Nothing, Nothing) (sortOn doName (drvOutputs drv)) >>= maybe (Left "must have at least one output") Right . fst
+  where
+    -- The kind of the outputs so far, and the algorithm of the first
+    -- floating one.
+    decide (before, floatingAlgo) out = do
+      let kind = outputType out
+      for_ before $ \known -> case (known, kind) of
+        (FixedOutput _, FixedOutput _) -> Left "only one fixed output is allowed for now"
+        _ -> when (known /= kind) (Left "can't mix derivation output types")
+      case kind of
+        FixedOutput _ | doName out /= fixedOutputName -> Left "single fixed output must be named \"out\""
+        _ -> pure ()
+      algo <- case kind of
+        FloatingContentAddressed -> Just <$> sameAlgorithm floatingAlgo (outputHashAlgo (doHashAlgo out))
+        _ -> pure floatingAlgo
+      pure (Just kind, algo)
+    sameAlgorithm Nothing algo = Right algo
+    sameAlgorithm (Just first) algo
+      | first == algo = Right first
+      | otherwise = Left "all floating outputs must use the same hash algorithm"
+
+-- | The hash algorithm an output's algorithm field names, less the prefix
+-- that names its method, as upstream takes it off
+-- (@ContentAddressMethod::parsePrefix@ in content-address.cc).
+outputHashAlgo :: Text -> Text
+outputHashAlgo algoField = fromMaybe algoField (asum [T.stripPrefix prefix algoField | prefix <- [fileIngestionPrefix NarIngestion, gitMethodPrefix, textMethodPrefix]])
+
 -- | The output of a fixed-output derivation: its one output, @out@, with
--- the hash that fixes it.  A floating content-addressed output names an
--- algorithm and no hash, and an impure one the @impure@ marker; neither is
--- fixed.  Nor is a fixed output beside others or named otherwise, whose
--- derivation upstream refuses.
+-- the hash that fixes it, which 'derivationType' finds.  Any other
+-- derivation has none, as does one whose outputs make no kind of
+-- derivation, such as a fixed output beside others.
 fixedOutput :: Derivation -> Maybe DerivationOutput
-fixedOutput drv = case drvOutputs drv of
-  [out]
-    | doName out == fixedOutputName,
-      not (T.null (doHashAlgo out)),
-      not (T.null (doHash out)),
-      doHash out /= impureOutputHash ->
-        Just out
+fixedOutput drv = case derivationType drv of
+  Right (FixedOutput out) -> Just out
   _ -> Nothing
 
 -- | The name of the one output a fixed-output derivation has.
@@ -537,16 +598,20 @@ drvExtension = ".drv"
 -- for what depends on it: the SHA-256 of
 -- @fixed:out:\<algo\>:\<hash\>:\<path\>@, which leaves the rest of the
 -- derivation out, so what depends on a fixed output does not change when
--- the way it is fetched does.  'Nothing' for a derivation that is not one
--- output named @out@ with a hash.
-fixedOutputModulo :: Derivation -> Maybe ByteString
-fixedOutputModulo drv = case drvOutputs drv of
-  [DerivationOutput name outPath algoField hashHex]
-    | name == fixedOutputName,
-      not (T.null algoField),
-      not (T.null hashHex) ->
-        Just (sha256Digest (TE.encodeUtf8 ("fixed:out:" <> algoField <> ":" <> hashHex <> ":" <> SP.storePathToText SP.defaultStoreDir outPath)))
-  _ -> Nothing
+-- the way it is fetched does.  'Nothing' for an input-addressed
+-- derivation, which its inputs hash ('inputAddressedModulo').  A
+-- derivation whose outputs make no kind of derivation is refused
+-- ('derivationType'), as upstream refuses one it is asked to hash.  A
+-- floating or an impure one, whose hash upstream defers until it is
+-- built, cannot arise: such outputs are neither read ('outputOf') nor
+-- made here.
+fixedOutputModulo :: Derivation -> Either Text (Maybe ByteString)
+fixedOutputModulo drv = ofKind <$> derivationType drv
+  where
+    ofKind (FixedOutput out) = Just (fixedModulo out)
+    ofKind _ = Nothing
+    fixedModulo (DerivationOutput _ outPath algoField hashHex) =
+      sha256Digest (TE.encodeUtf8 ("fixed:out:" <> algoField <> ":" <> hashHex <> ":" <> SP.storePathToText SP.defaultStoreDir outPath))
 
 -- | The modulo hash of any other derivation, as upstream hashes it, given
 -- the modulo hash (hex) of each input
@@ -845,7 +910,7 @@ outputOf name pathStr algoField hashVal
       _ <- Bifunctor.first Refused (digestByLength algo hashVal)
       pure (DerivationOutput name sp algoField hashVal)
   where
-    algo = fromMaybe algoField (T.stripPrefix (fileIngestionPrefix NarIngestion) algoField)
+    algo = outputHashAlgo algoField
     storePath = Bifunctor.first (Refused . Stated) (canonicalStorePath pathStr)
 
 -- | The prefixes of the algorithm field that name the Git and the text
