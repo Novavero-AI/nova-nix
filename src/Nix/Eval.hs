@@ -567,9 +567,22 @@ updateOperands line bcIdx = do
 -- | An operand of @+@, or a piece a string interpolates, evaluated as
 -- upstream's @ExprConcatStrings::eval@ evaluates each (eval.cc at
 -- 2.36.0): a failure while it is evaluated gains the line naming it.  The
--- coercion that follows is not under the line.
+-- coercion that follows is not under the line: its refusal is under a line
+-- of its own ('coerceConcatOperand').
 concatOperand :: (MonadEval m) => Env -> Word32 -> m NixValue
 concatOperand env idx = addErrorTrace "in an operand of '+'" (evalBytecode env idx)
+
+-- | An operand of a @+@ whose sum is no number, or a piece a string or
+-- path interpolates, coerced to a string as upstream's
+-- @ExprConcatStrings::eval@ coerces each (eval.cc at 2.36.0): strictly, a
+-- path as the 'CoercePath' given makes it, and a refusal under the line
+-- naming a path segment, whether the result is a string or a path.  Only
+-- the coercion's own refusal is under the line ('coerceToStringIn'), that
+-- of what a set's @outPath@ or @__toString@ gives included, not a failure
+-- to peel the set or to copy a path to the store.
+coerceConcatOperand :: (MonadEval m) => CoercePath m -> NixValue -> m (BS.ByteString, StringContext)
+coerceConcatOperand coercePath =
+  coerceToStringIn (Just "while evaluating a path segment") CoerceBasic force applyCell coercePath . pure
 
 -- | @+@, as upstream's @ExprConcatStrings::eval@ runs it over two operands
 -- (eval.cc at 2.24.9, the same in 2.36.0).  The left operand is evaluated
@@ -577,11 +590,12 @@ concatOperand env idx = addErrorTrace "in an operand of '+'" (evalBytecode env i
 -- what @+@ means: an integer or float makes it arithmetic, a path makes the
 -- result a path, and anything else makes it string concatenation, each
 -- operand coerced strictly (no numbers, Booleans, null or lists), with
--- upstream's message for a value that does not coerce.  So @{} + throw
--- "b"@ fails on the set without evaluating the throw, and @true + 1@ is a
--- coercion failure, not a refused addition.  A path on the left is
--- coerced like any other left operand, in the coercion's level of call
--- depth, before the right is evaluated.
+-- upstream's message and line for a value that does not coerce
+-- ('coerceConcatOperand').  So @{} + throw "b"@ fails on the set without
+-- evaluating the throw, and @true + 1@ is a coercion failure, not a
+-- refused addition.  A path on the left is coerced like any other left
+-- operand, in the coercion's level of call depth, before the right is
+-- evaluated.
 --
 -- Only a string on the left copies a path into the store, as upstream
 -- copies only when the first operand is a string: @"x" + ./src@ carries
@@ -599,7 +613,7 @@ evalAddition evalLeft evalRight =
       let coercePath = case left of
             VStr {} -> coercePathToStore
             _ -> coercePathVerbatim
-          coerce = coerceToString CoerceBasic force applyCell coercePath . pure
+          coerce = coerceConcatOperand coercePath
       (leftStr, leftCtx) <- coerce left
       (rightStr, rightCtx) <- evalRight >>= coerce
       case left of
@@ -693,7 +707,8 @@ evalBcPathStr env bcIdx0 = do
 -- a literal piece like any other, and a coercion takes a level of call
 -- depth.  So a concatenation that starts with text is refused at the
 -- ceiling before anything it interpolates is evaluated.  A piece it
--- interpolates is evaluated as an operand of @+@ ('concatOperand').
+-- interpolates is evaluated and coerced as an operand of @+@
+-- ('concatOperand', 'coerceConcatOperand').
 --
 -- The context comes back with each piece, since a path refuses a piece
 -- carrying one only once every piece has coerced ('evalBcPathStr').
@@ -708,7 +723,7 @@ evalBcPieces coercePath env n off = do
   where
     decodePiece tag val
       | tag == strpartLit = cbcStringBytes val >>= withCallFrame . pure . (,emptyContext)
-      | tag == strpartInterp = concatOperand env val >>= coerceToString CoerceBasic force applyCell coercePath . pure
+      | tag == strpartInterp = concatOperand env val >>= coerceConcatOperand coercePath
       | otherwise = corruptBytecode "string part tag" tag
 
 -- | Evaluate a list from bytecode data buffer.
