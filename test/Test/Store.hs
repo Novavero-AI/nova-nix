@@ -68,11 +68,12 @@ import Nix.Hash (FileIngestionMethod (..), compressHash, makeFixedOutputPath, ma
 import qualified Nix.Hash as Hash
 import Nix.HostPath (asciiPath, hostPathBytes, hostPathFromBytes)
 import Nix.Http (defaultFetchRetryPolicy, ioRetryEffects)
+import Nix.Key (parseSecretKey, renderSignature)
 import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (logBuildDisplay), plainLogger)
 import Nix.Push (computeClosure)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LinkRooting (..), SignatureRequirement (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
+import Nix.Store (DeleteOutcome (..), GcResults (..), GcRoot (..), LinkRooting (..), SignatureRequirement (..), Store (..), SweepPlan (..), acquirePathLock, addOutLinkRoot, addToStore, autoRootsDir, canonicalStoreDir, canonicalizeMetadata, closeStore, collectGarbage, copyPathInto, deleteSpecificPaths, deleteStorePathRaw, deleteStorePaths, findRoots, gcLockFilePath, gcRootsDir, gcSummaryLine, indirectRootRecordName, isValid, makeOutLinkRoot, materializeEvalSources, materializeEvalStoreWrites, openStore, orderLinks, pathExists, reachableFrom, referencesMap, referrersFirst, registrationFor, releasePathLock, resolveDeleteTarget, rewriteBytes, rewriteStoreHashes, scanReferences, showFreedBytes, signRegistration, specificStillAliveMessage, storeEntryName, storeEntryNameText, sweepPlan, tryAcquirePathLock, unpackNarEntry, upstreamDatabasePath, withCollectorLock, writeDrv)
 import Nix.Store.Access (AclEntry (..), DirAccess (..), DirSecurity (..), Distrust (..), StoreAccounts (..), ValidNode (..), accessSddl, createDirectoryWith, descriptorDistrust, distrustMessage, parseSecurityDescriptor, securityDistrust, sidFromText, stateDirectories, storeDirectories, trustedFileEntries, trustedFileSddl, validPathSddl)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), probeCaseSensitivity, processCaseHack)
 import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), UnregisterResult (..), closeStoreDB, dbFileName, foreignStoreDir, isValidPath, metaDirName, openStoreDB, openStoreDBReadOnly, queryAllValidPaths, queryDeriver, queryPathFromHashPart, queryPathInfo, queryReferences, queryReferrers, queryValidDerivers, registerPath, registerPaths, statedRegistrationTime, storeRowRange, unregisterPathRow)
@@ -1402,6 +1403,8 @@ testPathInfo = do
       registration sp refs = PathRegistration sp "sha256:x" 1 Nothing refs NotUltimate Set.empty Nothing RegisteredNow
       trustOf info = (piUltimate info, piSignatures info, piContentAddress info)
       signature name bytes = maybe Set.empty Set.singleton (Proto.signatureFromParts name bytes)
+      generated = "test-1:FL5fExVmdQuhGIwSbzgixbJIH6Z2jqS23Aec12Okb1Ss5aQxNPSHDkttN5wdG5bv1pfzRl9/AHtS/Un7sKu0jg=="
+      mixed = "mixed:FL5fExVmdQuhGIwSbzgixbJIH6Z2jqS23Aec12Okb1SkiVJn+IdI6qhHXaKmKSv5HXTjEVKrFkGup43jWSNoRA=="
       zeroAddress = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (BS.replicate 32 0)
       inFreshStore action = do
         forceRemoveIfExists root
@@ -1424,6 +1427,21 @@ testPathInfo = do
                   info <- queryPathInfo db sp
                   pure (fmap trustOf info QC.=== Just trust)
           pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      -- What upstream's nix store sign wrote, at 2.36.0, 2.34.9 and
+      -- 2.24.9 alike, for a path nix store add-file made of "hello\n",
+      -- with a key nix key generate-secret made and with one holding that
+      -- key's seed and another key's public half, which libsodium hashes
+      -- in place of the seed's own.
+      runTest "a path is signed by each key over its fingerprint as upstream signs it, a key whose halves do not match included" $
+        case traverse parseSecretKey [generated, mixed] of
+          Left refusal -> Fail ("a key did not read: " <> T.pack (show refusal))
+          Right keys ->
+            assertEqual
+              "signatures"
+              (Just (Set.fromList ["mixed:Zs8tkXpSoUNZWabJB86shWyiDRUGLXxhd4bgaaJl7sf10VrBemBGq3cEqgCYBXP98EBtRGKcW5R06mdatm1cDw==", "test-1:Zs8tkXpSoUNZWabJB86shWyiDRUGLXxhd4bgaaJl7sck1HX4ejg4Qy7f0F05KfBN2DWdfiM2fLjoRJn51YjyBg=="]))
+              ( (\sp -> Set.map renderSignature (prSignatures (signRegistration keys (PathRegistration sp "sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw" 120 Nothing [] Ultimate Set.empty Nothing RegisteredNow))))
+                  <$> parseStorePath defaultStoreDir "/nix/store/gy454w1cxaq731grqwylhzf4pp9r5izh-hello.txt"
+              ),
       -- Upstream writes 1 or NULL, the signatures separated by spaces or
       -- NULL, and the address as it renders one or NULL.
       runTestM "the trust columns hold what upstream's schema holds" $ do

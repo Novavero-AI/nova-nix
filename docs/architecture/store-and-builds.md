@@ -184,8 +184,9 @@ however the build spelled the store directory. The outputs are ordered
 so that each follows those it refers to, and a cycle among them fails
 the build. Each is made canonical and, for a fixed-output derivation,
 checked against the declared hash, and all of them are registered
-together in one transaction. A failure or an interrupt before then
-removes what the builder wrote.
+together in one transaction, each signed with the key in every file
+`secret-key-files` names, as upstream Nix signs what it builds. A failure
+or an interrupt before then removes what the builder wrote.
 
 A derivation whose builder is `builtin:fetchurl`, `builtin:fetchzip`,
 `builtin:unpack` or `builtin:buildenv` runs in nova-nix's own process,

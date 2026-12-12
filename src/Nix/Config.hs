@@ -218,8 +218,10 @@ import qualified System.OsPath as OP
 data NixConfig = NixConfig
   { ncSubstituters :: ![Text],
     ncTrustedPublicKeys :: ![Text],
-    -- | Upstream's @secret-key-files@: files of secret keys, whose public
-    -- halves are trusted beside @trusted-public-keys@, as bytes.
+    -- | Upstream's @secret-key-files@: files of secret keys, as bytes,
+    -- whose keys sign each output a build registers and each path a check
+    -- finds the same that is not ultimately trusted already, and whose
+    -- public halves are trusted beside @trusted-public-keys@.
     ncSecretKeyFiles :: ![ByteString],
     -- | Upstream's @require-sigs@: a path copied into the store that is
     -- not content-addressed must be signed by a trusted key.

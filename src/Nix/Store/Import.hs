@@ -83,15 +83,14 @@ import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
 import Nix.Refusal (refusalText)
-import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
+import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fingerprintNarInfo, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
 import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
+import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Substituter (checkContentAddress)
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
-import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
 import qualified System.Directory as Dir
 import System.FilePath ((</>))
@@ -542,23 +541,7 @@ signedByOneOf :: [Signing.PublicKey] -> PathRegistration -> Hash.NixHash -> Bool
 signedByOneOf keys claim narHash =
   any (\sig -> any (\key -> either (const False) (Signing.verify key fingerprinted) (TE.decodeUtf8' (renderSignature sig))) keys) (Set.toList (prSignatures claim))
   where
-    -- The fields a path's fingerprint is made of, which is what its
-    -- signatures sign; a narinfo's transport fields, which no signature
-    -- covers, are empty.
-    fingerprinted =
-      NarInfo.NarInfo
-        { NarInfo.niStorePath = storePathToText defaultStoreDir (prPath claim),
-          NarInfo.niUrl = "",
-          NarInfo.niCompression = "",
-          NarInfo.niFileHash = Nothing,
-          NarInfo.niFileSize = Nothing,
-          NarInfo.niNarHash = Hash.formatNixHash narHash,
-          NarInfo.niNarSize = toInteger (prNarSize claim),
-          NarInfo.niReferences = map storePathBasename (prReferences claim),
-          NarInfo.niDeriver = Nothing,
-          NarInfo.niSigs = [],
-          NarInfo.niCA = Nothing
-        }
+    fingerprinted = fingerprintNarInfo (prPath claim) (Hash.formatNixHash narHash) (prNarSize claim) (prReferences claim)
 
 -- | Whether a claim may be registered as it lies on disk: its content
 -- address, if it states one, makes its path ('addressRegistrable'), and a

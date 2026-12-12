@@ -199,7 +199,7 @@ import Nix.Daemon.Wire (Decoder, getBool, getBytes, getCount, getInt64, getList,
 import Nix.ExperimentalFeature (missingFeatureMessage, noFeatures)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, digestByLength, hashAlgoBytes, parseAnyHash, parseHashAlgo)
 import Nix.Json (Json (..), expectJson, jsonText, parseJson, renderJson)
-import Nix.Key (colonBase64Message, parseColonBase64, renderColonBase64)
+import Nix.Key (Signature, parseSignature, renderSignature, sigBytes, sigKeyName, signatureFromParts)
 import Nix.Refusal (refusalText)
 import Nix.Store.Path (StoreDir (..), StorePath, checkStorePathName, spName, storePathBasename, storePathFromBaseName, storePathNameUpstreamText, storePathToText)
 import qualified NovaCache.Base32 as Nix32
@@ -541,42 +541,6 @@ getNarHash = getBytes >>= either (malformed . refusalText noFeatures) (pure . Na
 -- | Write a NAR hash in base16, with no algorithm, as upstream does.
 putNarHash :: NarHash -> Builder
 putNarHash (NarHash digest) = putBytes (TE.encodeUtf8 (bytesToHexText digest))
-
--- | A signature: the name of the key that made it and its bytes, spelled
--- @name:base64@ on the wire.  It is built only by 'signatureFromParts' and
--- by reading, so every one reads back from its spelling.
-data Signature = Signature !ByteString !ByteString
-  deriving (Eq, Ord, Show)
-
--- | The name of the key that made a signature.
-sigKeyName :: Signature -> ByteString
-sigKeyName (Signature name _) = name
-
--- | A signature's bytes.
-sigBytes :: Signature -> ByteString
-sigBytes (Signature _ bytes) = bytes
-
--- | A signature from its key's name and its bytes: a name that is not
--- empty and has no colon, and bytes that are not empty, which is every
--- signature that reads back from its spelling.
-signatureFromParts :: ByteString -> ByteString -> Maybe Signature
-signatureFromParts name bytes
-  | BS.null name || BS.elem colon name || BS.null bytes = Nothing
-  | otherwise = Just (Signature name bytes)
-
--- | A signature from its spelling, as upstream reads one
--- ('parseColonBase64'): the name before the first colon, and the base64
--- after it, neither empty.
-parseSignature :: ByteString -> Either Text Signature
-parseSignature = either (Left . colonBase64Message "signature") (Right . uncurry Signature) . parseColonBase64
-
--- | The byte that ends a signature's key name.
-colon :: Word8
-colon = 0x3a
-
--- | A signature as upstream spells it, its bytes in padded base64.
-renderSignature :: Signature -> ByteString
-renderSignature (Signature name bytes) = renderColonBase64 name bytes
 
 -- | A set of signatures.
 getSignatureSet :: Decoder (Set Signature)
