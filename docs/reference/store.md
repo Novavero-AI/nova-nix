@@ -41,6 +41,28 @@ Windows allows them only in Developer Mode or an elevated shell. Without
 either, building or downloading a path that holds a symlink fails, and so does
 a build's `result` link, unless `--no-out-link` is given.
 
+To let users who cannot write the store use it, install the daemon as a
+service from a terminal started as an administrator, running the copy of
+nova-nix that only administrators can change, such as one under Program
+Files:
+
+```powershell
+nova-nix daemon install
+```
+
+The service `nova-nix` starts at boot and runs as `NT SERVICE\nova-nix`; start
+it now with `sc start nova-nix`. The install gives that account the store, so
+other users read it and add to it through the daemon's pipe and cannot write it
+themselves. It hands over the directory that holds the store directory, `C:\nix`
+for the default store, and everything in it. It refuses, before it changes
+anything, a file with a name outside the store's root, a store that is not
+on NTFS (a ReFS Dev Drive is not), a store that does not exist, a root that
+holds more than the store directory, and a copy of nova-nix that other users
+can change. `nova-nix daemon install --store
+DIR` installs it for the store `DIR`. `nova-nix daemon uninstall`, from an
+elevated terminal, removes the service and gives the store back to you, and
+with `--store DIR` gives back the store of a service that is already removed.
+
 Expressions see store paths as `/nix/store/...` on Windows too, so a
 derivation has the same store path whichever platform evaluates it, except
 where it copies a source tree from outside the store that holds executable

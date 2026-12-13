@@ -760,10 +760,13 @@ jobs:
           exit $LASTEXITCODE
 
       # The daemon as the service the Service Control Manager runs.  The
-      # step registers a service whose command is the built nova-nix.exe
-      # daemon, over a store and a pipe of its own, as LocalSystem, the
-      # account a service has until its install makes the virtual one.  It
-      # starts the service and waits for it to be running, has a command of
+      # step copies the built nova-nix.exe into a directory it makes under
+      # Program Files, since a service refuses to run a program an account
+      # other than an administrator could change, and registers a service
+      # whose command is that copy's daemon, over a store and a pipe of its
+      # own, as LocalSystem, since the install, which makes the virtual
+      # account, is checked by the step after this one.  It starts the
+      # service and waits for it to be running, has a command of
       # nova-nix's add a file to the service's store through the pipe,
       # stops the service, and checks that it is stopped with exit code 0
       # and that the Application event log holds a line the daemon said
@@ -790,6 +793,8 @@ jobs:
           $exe = cabal list-bin exe:nova-nix
           if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
           $name = "nova-nix-ci-$PID"
+          $programs = Join-Path $env:ProgramFiles $name
+          $installed = Join-Path $programs 'nova-nix.exe'
           $parent = Join-Path $env:SystemDrive $name
           $store = Join-Path $parent 'store'
           $pipe = "\\.\pipe\$name"
@@ -805,7 +810,9 @@ jobs:
           }
 
           try {
-            $command = '"{0}" daemon --store "{1}" --socket-path {2} --force-trusted' -f $exe, $store, $pipe
+            New-Item -ItemType Directory -Path $programs | Out-Null
+            Copy-Item -LiteralPath $exe -Destination $installed
+            $command = '"{0}" daemon --store "{1}" --socket-path {2} --force-trusted' -f $installed, $store, $pipe
             New-Service -Name $name -BinaryPathName $command -StartupType Manual | Out-Null
             sc.exe start $name | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "sc start failed with $LASTEXITCODE" }
@@ -858,21 +865,643 @@ jobs:
               }
               sc.exe delete $name | Out-Null
             }
+            Remove-Item -LiteralPath $programs -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $parent -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+      # The service's install and uninstall, over a real Service Control
+      # Manager, registry, event log and file system.  The step installs a
+      # copy of nova-nix.exe under Program Files, a directory only
+      # administrators can change, which the install requires of the
+      # executable the service runs, and makes a store as the runner's
+      # administrator with a file in it.  Four installs are refused before
+      # anything changes, and the access lists of the store and what a link
+      # in it leads to are the same after each, and no service is
+      # registered: from a directory any user can change, from a path with
+      # a percent sign in it, over a store holding a file with a second
+      # name, and under a directory any user can change.  The install then
+      # registers the service for the store and the step checks what it
+      # made: the service's account, start type, failure actions, SID type
+      # and command line as the Service Control Manager reports them, the
+      # Event Log source's message file, and the access lists of the store,
+      # its state directory, the parent made for it and the file in it,
+      # which grant the service and no longer the runner's user, each in a
+      # protected list with the rights it is given, and which leave a
+      # junction in the store and the directory it leads to as they were.
+      # A second install updates the service and changes nothing in the
+      # store; an install for another store is refused.  A standard local
+      # user, made for the step and run as a scheduled task, then reads the
+      # store, is refused a write into it and into its state directory,
+      # refused the install, adds a file through the daemon's pipe, whose
+      # result the service owns, and is refused a build through it.  The
+      # runner's administrator, a trusted user, builds through the pipe.
+      # The service's event log entries show their messages, not a note
+      # that the source has no description.  The uninstall stops the running
+      # service, removes it and its source, and gives the store back to the
+      # runner's user, who then uses it directly again; a second uninstall
+      # finds nothing to do.  An install again, the service deleted and an
+      # uninstall that names the store hands the store back where no
+      # service is left to name it, and an uninstall that names another
+      # store than the service's is refused.  The account, its task, the
+      # service and the directories are removed however the step ends; the
+      # step that removes leftovers below takes what a killed step left.
+      # The service runs with no substituter named, so a build runs
+      # rather than being looked for in a cache.  Windows PowerShell
+      # passes a native program's arguments with their double quotes
+      # dropped, so expressions go in files.
+      - name: The installed service takes the store, serves a standard user, and the uninstall gives the store back (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 25
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The service's name and its virtual account's SID, as
+          # src/Nix/Daemon/Service.hs and src/Nix/Store/Access.hs give
+          # them, the key the Event Log source is registered at, how long a
+          # wait may take, how often it looks, what Task Scheduler
+          # reports as the result of a task that has not run yet and of one
+          # that is running, and the rights an access list entry holds as
+          # Windows reports them: FILE_ALL_ACCESS, the entries' full
+          # control, and read and execute with the rights to read the
+          # entry and synchronize; and, of a service that stopped, the Win32
+          # error that says its own code is the reason
+          # (ERROR_SERVICE_SPECIFIC_ERROR) and the code the daemon stops
+          # with when its executable cannot be trusted.
+          $serviceName = 'nova-nix'
+          $account = "NT SERVICE\$serviceName"
+          $serviceSid = 'S-1-5-80-3559003300-525236055-3252912499-3879747958-1619201019'
+          $sourceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\$serviceName"
+          $statusTimeout = [TimeSpan]::FromSeconds(60)
+          $taskStartTimeout = [TimeSpan]::FromMinutes(2)
+          $taskTimeout = [TimeSpan]::FromMinutes(10)
+          $pollSeconds = 2
+          $eventsShown = 20
+          $taskNotRun = 267011
+          $taskRunning = 267009
+          $fullControl = 2032127
+          $readAndExecute = 1179817
+          $serviceSpecificError = 1066
+          $untrustedExecutableStatus = 3
+          $exe = cabal list-bin exe:nova-nix
+          if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
+          $id = "nova-nix-install-$PID"
+          $parent = Join-Path $env:SystemDrive $id
+          $store = Join-Path $parent 'store'
+          $state = Join-Path $store '.nova-nix'
+          $other = Join-Path $parent 'other'
+          $hardLink = Join-Path $store 'second-name'
+          $junction = Join-Path $store 'link-out'
+          $outside = Join-Path $env:SystemDrive "$id-outside"
+          $work = Join-Path $env:SystemDrive "$id-user"
+          $weak = Join-Path $env:SystemDrive "$id-weak"
+          $loose = Join-Path $env:SystemDrive "$id-loose"
+          $looseStore = Join-Path $loose 'root\store'
+          $open = Join-Path $env:SystemDrive "$id-open"
+          $openStore = Join-Path $open 'store'
+          $crowded = Join-Path $env:SystemDrive "$id-crowded"
+          $crowdedStore = Join-Path $crowded 'store'
+          $stray = Join-Path $crowded 'stray'
+          $missingStore = Join-Path $parent 'missing'
+          $nowhereStore = Join-Path $env:SystemDrive "$id-nowhere\store"
+          $programFiles = Join-Path $env:ProgramFiles $id
+          $percent = Join-Path $env:ProgramFiles "$id%"
+          $installed = Join-Path $programFiles 'nova-nix.exe'
+          $userName = "nnuser$PID"
+          $runner = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          $administrators = 'BUILTIN\Administrators'
+          $system = 'NT AUTHORITY\SYSTEM'
+          $users = 'BUILTIN\Users'
+
+          # A native program run with its streams kept apart, so that a
+          # refusal on stderr is read and does not end the step.
+          function Invoke-Native([string]$File, [string[]]$Arguments) {
+            $stdout = Join-Path $env:RUNNER_TEMP 'native.out'
+            $stderr = Join-Path $env:RUNNER_TEMP 'native.err'
+            $process = Start-Process -FilePath $File -ArgumentList $Arguments -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $result = [pscustomobject]@{
+              ExitCode = $process.ExitCode
+              Output = ((Get-Content -Raw -LiteralPath $stdout) + '').Trim()
+              Error = ((Get-Content -Raw -LiteralPath $stderr) + '').Trim()
+            }
+            @($result.Output, $result.Error) | Where-Object { $_ } | ForEach-Object { Write-Host $_ }
+            return $result
+          }
+
+          function Wait-ServiceStatus([string]$Status) {
+            $controller = Get-Service -Name $serviceName
+            try {
+              $controller.WaitForStatus($Status, $statusTimeout)
+            } catch {
+              $controller.Refresh()
+              throw "$serviceName is $($controller.Status), not $Status, after $($statusTimeout.TotalSeconds) seconds"
+            }
+          }
+
+          # A deleted service lingers while a handle to it is open.
+          function Wait-ServiceGone([string]$Label) {
+            $deadline = (Get-Date) + $statusTimeout
+            while ((Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Seconds $pollSeconds
+            }
+            if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw "$serviceName is still a service after $Label" }
+          }
+
+          # The accounts a path's access list allows, as the names Windows
+          # resolves them to, and the rights each is given.  Windows names
+          # the service's SID only while the service exists, so it is named
+          # here either way.
+          function Get-Name($Rule) {
+            $name = $Rule.IdentityReference.Value
+            if ($name -eq $serviceSid) { return $account }
+            return $name
+          }
+          function Get-Allowed([string]$Path) {
+            return @((Get-Acl -LiteralPath $Path).Access |
+              Where-Object { $_.AccessControlType -eq 'Allow' } |
+              ForEach-Object { Get-Name $_ } |
+              Sort-Object -Unique)
+          }
+          function Get-Grants([string]$Path) {
+            return @((Get-Acl -LiteralPath $Path).Access |
+              Where-Object { $_.AccessControlType -eq 'Allow' } |
+              ForEach-Object { '{0}={1}' -f (Get-Name $_), ([int]$_.FileSystemRights) } |
+              Sort-Object -Unique)
+          }
+          function New-Grant([string]$Identity, [int]$Rights) { return '{0}={1}' -f $Identity, $Rights }
+          function Assert-Grants([string]$Label, [string]$Path, [string[]]$Expected) {
+            $found = (Get-Grants $Path) -join ', '
+            $want = ($Expected | Sort-Object -Unique) -join ', '
+            if ($found -ne $want) { throw "$Label grants $found, not $want" }
+            if (-not (Get-Acl -LiteralPath $Path).AreAccessRulesProtected) { throw "$Label takes entries from its parent" }
+            "ok    $Label grants exactly $want, in a protected list"
+          }
+          function Assert-Owner([string]$Label, [string]$Path, [string]$Expected) {
+            $owner = (Get-Acl -LiteralPath $Path).Owner
+            if ($owner -ne $Expected) { throw "$Label is owned by $owner, not $Expected" }
+            "ok    $Label is owned by $Expected"
+          }
+          function Assert-Match([string]$Label, [string]$Text, [string]$Pattern) {
+            if ($Text -notmatch $Pattern) { throw "$Label does not match $Pattern; it is: $Text" }
+            "ok    $Label"
+          }
+          function Assert-Refused([string]$Label, $Result, [string]$Pattern) {
+            if ($Result.ExitCode -eq 0) { throw "$Label succeeded" }
+            if ($Result.Error -notmatch $Pattern) { throw "$Label was refused, but not as $Pattern; it said: $($Result.Error)" }
+            "ok    $Label is refused"
+          }
+
+          # The access lists a refused install must leave alone: the
+          # store's, its state directory's, the parent's and a file's in
+          # it, and those of what a link in the store leads to, which no
+          # install changes.
+          function Get-Sddls([string[]]$Paths) {
+            return (($Paths | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }) -join "`n")
+          }
+          function Get-Outside {
+            return Get-Sddls @($outside, (Join-Path $outside 'kept.txt'))
+          }
+          function Get-Snapshot {
+            return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside)
+          }
+          function Assert-Unchanged([string]$Label, [string]$Snapshot) {
+            if ((Get-Snapshot) -ne $Snapshot) { throw "$Label changed an access list" }
+            if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw "$Label registered the service" }
+            "ok    $Label changed no access list and registered no service"
+          }
+
+          function Get-StorePath([string]$Printed, [string]$Name) {
+            if ($Printed -match "(?<base>[0-9a-df-np-sv-z]{32}-$Name)") {
+              return Join-Path $store $Matches['base']
+            }
+            throw "nova-nix printed $Printed, which names no $Name in the store"
+          }
+
+          try {
+            # The executable, installed where only administrators can
+            # change it, which the directory made under Program Files
+            # inherits; and copies of it where the install refuses it.
+            New-Item -ItemType Directory -Path $programFiles | Out-Null
+            Assert-Owner 'the directory made under Program Files' $programFiles $administrators
+            Copy-Item -LiteralPath $exe -Destination $installed
+            foreach ($directory in $percent, $weak) {
+              New-Item -ItemType Directory -Path $directory | Out-Null
+              Copy-Item -LiteralPath $exe -Destination (Join-Path $directory 'nova-nix.exe')
+            }
+
+            # The store, made as this user, and a file in it, a junction
+            # that leads out of it and a file with a second name.
+            $env:NIX_CONFIG = 'substituters ='
+            $seedExpr = Join-Path $env:RUNNER_TEMP 'install-seed.nix'
+            [IO.File]::WriteAllText($seedExpr, 'builtins.toFile "install-seed" "seeded before the install"')
+            $seeded = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $store, $seedExpr)
+            if ($seeded.ExitCode -ne 0) { throw "making the store failed with $($seeded.ExitCode)" }
+            $seededPath = Get-StorePath $seeded.Output 'install-seed'
+            Assert-Grants 'the store before the install' $store @((New-Grant $runner $fullControl), (New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $users $readAndExecute))
+            New-Item -ItemType Directory -Path $outside | Out-Null
+            [IO.File]::WriteAllText((Join-Path $outside 'kept.txt'), 'outside the store')
+            New-Item -ItemType Junction -Path $junction -Value $outside | Out-Null
+            New-Item -ItemType HardLink -Path $hardLink -Value $seededPath | Out-Null
+            $outsideLink = Join-Path $store 'outside-name'
+            New-Item -ItemType HardLink -Path $outsideLink -Value (Join-Path $outside 'kept.txt') | Out-Null
+            foreach ($directory in $looseStore, $openStore, $crowdedStore, $stray) {
+              New-Item -ItemType Directory -Path $directory -Force | Out-Null
+            }
+            $snapshot = Get-Snapshot
+            $outsideBefore = Get-Outside
+
+            # Installs that are refused, each before anything changes.
+            $refused = Invoke-Native (Join-Path $weak 'nova-nix.exe') @('daemon', 'install', '--store', $store)
+            Assert-Refused 'an install from a directory any user can change' $refused 'where only administrators can change it'
+            Assert-Match 'the refusal names the directory' $refused.Error ([regex]::Escape($weak))
+            Assert-Unchanged 'the install from a directory any user can change' $snapshot
+            $refused = Invoke-Native (Join-Path $percent 'nova-nix.exe') @('daemon', 'install', '--store', $store)
+            Assert-Refused 'an install from a path with a percent sign' $refused 'percent sign'
+            Assert-Unchanged 'the install from a path with a percent sign' $snapshot
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+            Assert-Refused 'an install over a file with a name outside the store' $refused 'has another name outside the root'
+            Assert-Match 'the refusal names the file' $refused.Error ([regex]::Escape($outsideLink))
+            Assert-Unchanged 'the install over a file with a name outside the store' $snapshot
+            Remove-Item -LiteralPath $outsideLink
+            $snapshot = Get-Snapshot
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $looseStore)
+            Assert-Refused 'an install under a directory any user can change' $refused 'it is above'
+            Assert-Match 'the refusal names the directory' $refused.Error ([regex]::Escape($loose))
+            Assert-Unchanged 'the install under a directory any user can change' $snapshot
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $missingStore)
+            Assert-Refused 'an install of a store that does not exist' $refused 'does not exist'
+            Assert-Match 'the refusal names the store' $refused.Error ([regex]::Escape($missingStore))
+            if (Test-Path -LiteralPath $missingStore) { throw "the refused install made $missingStore" }
+            Assert-Unchanged 'the install of a store that does not exist' $snapshot
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $crowdedStore)
+            Assert-Refused 'an install whose root holds more than the store' $refused 'is not the store'
+            Assert-Match 'the refusal names the entry' $refused.Error ([regex]::Escape($stray))
+            Assert-Unchanged 'the install whose root holds more than the store' $snapshot
+            $refused = Invoke-Native $installed @('daemon', 'install', '--store', $openStore)
+            Assert-Refused 'an install of a store the service would refuse' $refused 'the service refuses a store whose directories any other account can change'
+            Assert-Unchanged 'the install of a store the service would refuse' $snapshot
+
+            $first = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+            if ($first.ExitCode -ne 0) { throw "daemon install failed with $($first.ExitCode)" }
+            Assert-Match 'the install registers the service' $first.Output '^Registered the service nova-nix'
+
+            # What the Service Control Manager holds for the service.
+            $service = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'"
+            if ($service.StartName -ne $account) { throw "the service runs as $($service.StartName), not $account" }
+            if ($service.StartMode -ne 'Auto' -or -not $service.DelayedAutoStart) { throw "the service starts $($service.StartMode), delayed $($service.DelayedAutoStart), not Auto and delayed" }
+            if ($service.ServiceType -ne 'Own Process') { throw "the service is of type $($service.ServiceType)" }
+            $command = '"{0}" daemon --store {1}' -f $installed, $store
+            if ($service.PathName -ne $command) { throw "the service's command is $($service.PathName), not $command" }
+            "ok    the service is Auto (delayed), its own process, as $account, running $command"
+            "ok    the service's ImagePath is a $((Get-Item -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName").GetValueKind('ImagePath')) value, which is why a path with a percent sign is refused"
+            Assert-Match 'the service restarts after each of three failures' ((sc.exe qfailure $serviceName) -join "`n") '(?s)RESET_PERIOD[^\n]*: 86400.*RESTART -- Delay = 5000 milliseconds.*RESTART -- Delay = 30000 milliseconds.*RESTART -- Delay = 60000 milliseconds'
+            Assert-Match 'a service that stops with an error is restarted too' ((sc.exe qfailureflag $serviceName) -join "`n") 'NONCRASH_FAILURES\s*:\s*TRUE'
+            Assert-Match 'the service has its own SID in its token' ((sc.exe qsidtype $serviceName) -join "`n") 'UNRESTRICTED'
+            $privileges = (sc.exe qprivs $serviceName) -join "`n"
+            $kept = @([regex]::Matches($privileges, 'Se\w+Privilege') | ForEach-Object { $_.Value })
+            if ($kept.Count -ne 1 -or $kept[0] -ne 'SeChangeNotifyPrivilege') { throw "the service keeps $($kept -join ', '), not SeChangeNotifyPrivilege alone; sc said: $privileges" }
+            'ok    the service keeps SeChangeNotifyPrivilege alone'
+            Assert-Match 'the service has a description' ((sc.exe qdescription $serviceName) -join "`n") 'nova-nix'
+            $translated = ([System.Security.Principal.NTAccount]$account).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            if ($translated -ne $serviceSid) { throw "Windows maps $account to $translated, not $serviceSid" }
+
+            # The Event Log source.
+            $sourceItem = Get-Item -LiteralPath $sourceKey
+            $messageFile = $sourceItem.GetValue('EventMessageFile', $null, 'DoNotExpandEnvironmentNames')
+            if ($messageFile -ne '%SystemRoot%\System32\EventCreate.exe' -or $sourceItem.GetValueKind('EventMessageFile') -ne 'ExpandString') {
+              throw "the event source's message file is $messageFile"
+            }
+            if ($sourceItem.GetValue('TypesSupported') -ne 7) { throw "the event source supports types $($sourceItem.GetValue('TypesSupported')), not 7" }
+            'ok    the Event Log source names EventCreate.exe as its message file, for the three levels'
+
+            # What the store's access lists grant now.
+            $trusted = @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $account $fullControl))
+            Assert-Grants 'the store' $store ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the state directory' $state ($trusted + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the parent made for the store' $parent $trusted
+            Assert-Owner 'the store' $store $administrators
+            if ((Get-Allowed $seededPath) -contains $runner) { throw "$seededPath still names $runner" }
+            if ((Get-Allowed $seededPath) -notcontains $account) { throw "$seededPath does not name $account" }
+            "ok    a path registered before the install names $account and not $runner"
+            if ((Get-Allowed $hardLink) -notcontains $account -or (Get-Allowed $hardLink) -contains $runner) { throw "$hardLink, a second name of that file under the store, was not handed over with it" }
+            "ok    a file with two names under the store is handed over for both"
+            if ((Get-Outside) -ne $outsideBefore) { throw 'the install changed what a link in the store leads to' }
+            'ok    the junction in the store is handed over as itself and what it leads to is as it was'
+
+            # A second install updates the service and has nothing to hand
+            # over; an install for another store is refused and changes
+            # nothing.
+            $again = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+            if ($again.ExitCode -ne 0) { throw "the second daemon install failed with $($again.ExitCode)" }
+            Assert-Match 'a second install updates the service' $again.Output '^Updated the service nova-nix'
+            Assert-Match 'a second install has nothing to hand over' $again.Output '(?m)^0 entries of the store'
+            $elsewhere = Invoke-Native $installed @('daemon', 'install', '--store', $other)
+            Assert-Refused 'an install for another store' $elsewhere ('installed for the store ' + [regex]::Escape($store))
+            if (Test-Path -LiteralPath $other) { throw "the refused install made $other" }
+
+            # The daemon's environment, which the service reads when it starts.
+            Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @('NIX_CONFIG=substituters =')
+            sc.exe start $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc start failed with $LASTEXITCODE" }
+            Wait-ServiceStatus 'Running'
+
+            # The standard user and what it does through the pipe.
+            New-Item -ItemType Directory -Path (Join-Path $work 'out') -Force | Out-Null
+            $addExpr = Join-Path $work 'add.nix'
+            $buildExpr = Join-Path $work 'build.nix'
+            [IO.File]::WriteAllText($addExpr, 'builtins.toFile "user-added" "added through the service"')
+            [IO.File]::WriteAllText($buildExpr, 'derivation { name = "user-built"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built for a standard user>%out%" ]; }')
+            Set-Content -LiteralPath (Join-Path $work 'client.ps1') -Value @'
+          param([string]$Exe, [string]$Store, [string]$Seeded, [string]$Work)
+          $ErrorActionPreference = 'Stop'
+          $env:NIX_CONFIG = 'substituters ='
+          $out = Join-Path $Work 'out'
+          $log = Join-Path $out 'client.log'
+          function Say([string]$Line) { Add-Content -LiteralPath $log -Value $Line }
+          function Invoke-Native([string]$File, [string[]]$Arguments) {
+            $stdout = Join-Path $out 'native.out'
+            $stderr = Join-Path $out 'native.err'
+            $process = Start-Process -FilePath $File -ArgumentList $Arguments -NoNewWindow -Wait -PassThru `
+              -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            return [pscustomobject]@{
+              ExitCode = $process.ExitCode
+              Output = ((Get-Content -Raw -LiteralPath $stdout) + '').Trim()
+              Error = ((Get-Content -Raw -LiteralPath $stderr) + '').Trim()
+            }
+          }
+          function Get-StorePath([string]$Printed, [string]$Name) {
+            if ($Printed -match "(?<base>[0-9a-df-np-sv-z]{32}-$Name)") {
+              return Join-Path $Store $Matches['base']
+            }
+            throw "nova-nix printed $Printed, which names no $Name in the store"
+          }
+          # A write that must be refused, tried with Set-Content.
+          function Assert-WriteRefused([string]$Directory) {
+            $wrote = $false
+            try {
+              Set-Content -LiteralPath (Join-Path $Directory 'direct-write.txt') -Value 'written directly'
+              $wrote = $true
+            } catch {
+              Say "ok    a direct write into $Directory is refused: $($_.Exception.Message)"
+            }
+            if ($wrote) { throw "a write into $Directory succeeded" }
+          }
+          $code = 1
+          try {
+            $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            if ((New-Object System.Security.Principal.WindowsPrincipal($identity)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+              throw "$($identity.Name) is an administrator"
+            }
+            Say "ok    running as $($identity.Name), who is no administrator"
+
+            if ((Get-Content -Raw -LiteralPath $Seeded).Trim() -ne 'seeded before the install') { throw "$Seeded does not read as it was written" }
+            Say 'ok    reads a path the store held before the install'
+
+            Assert-WriteRefused $Store
+            Assert-WriteRefused (Join-Path $Store '.nova-nix')
+
+            $direct = Invoke-Native $Exe @('eval', '--read-write-mode', '--store', $Store, (Join-Path $Work 'add.nix'))
+            if ($direct.ExitCode -eq 0) { throw 'nova-nix opened the store directly' }
+            Say "ok    nova-nix does not open the store directly: $($direct.Error)"
+
+            $changes = [ordered]@{ install = @('daemon', 'install', '--store', $Store); uninstall = @('daemon', 'uninstall') }
+            foreach ($verb in $changes.Keys) {
+              $refused = Invoke-Native $Exe $changes[$verb]
+              if ($refused.ExitCode -eq 0 -or $refused.Error -notmatch 'elevated') { throw "daemon $verb as a standard user was not refused for want of elevation: $($refused.Error)" }
+              Say "ok    daemon $verb is refused without elevation"
+            }
+
+            $added = Invoke-Native $Exe @('eval', '--read-write-mode', '--store', 'daemon', (Join-Path $Work 'add.nix'))
+            if ($added.ExitCode -ne 0) { throw "eval through the service exited $($added.ExitCode): $($added.Error)" }
+            $addedPath = Get-StorePath $added.Output 'user-added'
+            if ((Get-Content -Raw -LiteralPath $addedPath).Trim() -ne 'added through the service') { throw "$addedPath does not hold what was added" }
+            Say "ok    a file added through the service is in the store"
+
+            $built = Invoke-Native $Exe @('build', '--store', 'daemon', '--no-out-link', (Join-Path $Work 'build.nix'))
+            if ($built.ExitCode -eq 0) { throw "a build through the service by an untrusted user succeeded: $($built.Output)" }
+            Say "ok    a build through the service by an untrusted user is refused: $($built.Error)"
+
+            Set-Content -LiteralPath (Join-Path $out 'paths.txt') -Value @($addedPath)
+            $code = 0
+          } catch {
+            Say "failed: $($_ | Out-String)"
+          }
+          Set-Content -LiteralPath (Join-Path $out 'exit.txt') -Value $code
+          '@
+
+            # net user asks for confirmation of a password longer than 14
+            # characters, so this one is 14.
+            $password = 'Aa1-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+            Write-Output "::add-mask::$password"
+            net user $userName $password /add | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "could not make the user $userName" }
+            $userSid = ([System.Security.Principal.NTAccount]$userName).Translate([System.Security.Principal.SecurityIdentifier]).Value
+
+            # A task that keeps a password logs its user on as a batch job,
+            # a right Windows Server gives only to Administrators, Backup
+            # Operators and Performance Log Users unless told otherwise.
+            $policy = Join-Path $env:RUNNER_TEMP 'batch-logon.inf'
+            $database = Join-Path $env:RUNNER_TEMP 'batch-logon.sdb'
+            secedit /export /cfg $policy /areas USER_RIGHTS | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'could not read the user rights' }
+            $lines = @(Get-Content -LiteralPath $policy)
+            if ($lines -match '^SeBatchLogonRight\s*=') {
+              $lines = $lines -replace '^(SeBatchLogonRight\s*=.*)$', "`$1,*$userSid"
+            } else {
+              $lines = $lines -replace '^\[Privilege Rights\]$', "[Privilege Rights]`r`nSeBatchLogonRight = *$userSid"
+            }
+            Set-Content -LiteralPath $policy -Value $lines -Encoding Unicode
+            secedit /configure /db $database /cfg $policy /areas USER_RIGHTS | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'could not give the user the right to log on as a batch job' }
+
+            $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Exe "{1}" -Store "{2}" -Seeded "{3}" -Work "{4}"' -f (Join-Path $work 'client.ps1'), $installed, $store, $seededPath, $work
+            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
+            [void](Register-ScheduledTask -TaskName $userName -Action $action -User $userName -Password $password -RunLevel Limited)
+            $lastRun = (Get-ScheduledTaskInfo -TaskName $userName).LastRunTime
+            Start-ScheduledTask -TaskName $userName
+
+            # A task that does not start in time, as when its logon is
+            # refused, fails here and not at the timeout.
+            $startBy = (Get-Date) + $taskStartTimeout
+            while ((Get-ScheduledTaskInfo -TaskName $userName).LastRunTime -eq $lastRun -and (Get-Date) -lt $startBy) {
+              Start-Sleep -Seconds $pollSeconds
+            }
+            $started = (Get-ScheduledTaskInfo -TaskName $userName).LastRunTime -ne $lastRun
+            $exitFile = Join-Path $work 'out\exit.txt'
+            $deadline = (Get-Date) + $taskTimeout
+            while ($started -and -not (Test-Path -LiteralPath $exitFile) -and (Get-Date) -lt $deadline) {
+              $result = (Get-ScheduledTaskInfo -TaskName $userName).LastTaskResult
+              if ((Get-ScheduledTask -TaskName $userName).State -ne 'Running' -and @($taskNotRun, $taskRunning) -notcontains $result) { break }
+              Start-Sleep -Seconds $pollSeconds
+            }
+            $clientLog = Join-Path $work 'out\client.log'
+            if (Test-Path -LiteralPath $clientLog) { Get-Content -LiteralPath $clientLog }
+            if (-not (Test-Path -LiteralPath $exitFile)) {
+              $info = Get-ScheduledTaskInfo -TaskName $userName
+              if (-not $started) { throw "the task did not start within $($taskStartTimeout.TotalSeconds) seconds (last result $($info.LastTaskResult))" }
+              throw "the task did not finish (last result $($info.LastTaskResult))"
+            }
+            if ((Get-Content -LiteralPath $exitFile).Trim() -ne '0') { throw 'the standard user failed a check, above' }
+            if (@(Get-ChildItem -LiteralPath $store -Filter '*-user-built').Count -ne 0) { throw 'the refused build left its output in the store' }
+
+            # A build by a trusted user, which the daemon runs.  The
+            # runner's administrator is one, as the default of
+            # trusted-users is the Administrators group, which only an
+            # elevated token enables.
+            $adminExpr = Join-Path $env:RUNNER_TEMP 'admin-build.nix'
+            [IO.File]::WriteAllText($adminExpr, 'derivation { name = "admin-built"; system = builtins.currentSystem; builder = "cmd.exe"; args = [ "/c" "echo built for an administrator>%out%" ]; }')
+            $built = Invoke-Native $exe @('build', '--store', 'daemon', '--no-out-link', $adminExpr)
+            if ($built.ExitCode -ne 0) { throw "build through the service by an administrator exited $($built.ExitCode)" }
+            $builtPath = Get-StorePath (($built.Output -split "`n")[-1]) 'admin-built'
+            if ((Get-Content -Raw -LiteralPath $builtPath).Trim() -ne 'built for an administrator') { throw "$builtPath does not hold what was built" }
+            'ok    a build through the service by a trusted user is in the store'
+
+            # The service owns what it made for them.
+            $paths = @(Get-Content -LiteralPath (Join-Path $work 'out\paths.txt')) + @($builtPath)
+            foreach ($path in $paths) {
+              Assert-Owner $path $path $account
+              if (@(Get-Allowed $path | Where-Object { $_ -like "*\$userName" }).Count -ne 0) { throw "$path names the standard user" }
+            }
+
+            # The event log shows the service's messages as they were
+            # written, not after the note that their source has no
+            # description.
+            $events = @(Get-EventLog -LogName Application -Source $serviceName -ErrorAction SilentlyContinue)
+            if (@($events | Where-Object { $_.Message -match 'accepted connection from pid' }).Count -eq 0) { throw "no entry of $serviceName in the Application log says the daemon accepted a connection" }
+            $undescribed = @($events | Where-Object { $_.Message -match 'cannot be found' })
+            if ($undescribed.Count -ne 0) { throw "$($undescribed.Count) entries of $serviceName show the note that their source has no description: $($undescribed[0].Message)" }
+            "ok    the Application log shows $($events.Count) entries of $serviceName as written"
+
+            # The uninstall, of the service while it runs.
+            $removed = Invoke-Native $installed @('daemon', 'uninstall')
+            if ($removed.ExitCode -ne 0) { throw "daemon uninstall failed with $($removed.ExitCode)" }
+            Assert-Match 'the uninstall removes the service' $removed.Output '^Removed the service nova-nix'
+            Wait-ServiceGone 'the uninstall'
+            if (Test-Path -LiteralPath $sourceKey) { throw "the Event Log source is still registered at $sourceKey" }
+            'ok    the service and its Event Log source are gone'
+            $handedBack = @((New-Grant $runner $fullControl), (New-Grant $administrators $fullControl), (New-Grant $system $fullControl))
+            Assert-Grants 'the store' $store ($handedBack + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the parent made for the store' $parent $handedBack
+            foreach ($path in $paths + @($seededPath)) {
+              if ((Get-Allowed $path) -contains $account) { throw "$path still names the service" }
+              if ((Get-Allowed $path) -notcontains $runner) { throw "$path does not name $runner again" }
+            }
+            foreach ($path in $paths) { Assert-Owner $path $path $runner }
+            'ok    the store names the runner again'
+            if ((Get-Outside) -ne $outsideBefore) { throw 'the uninstall changed what a link in the store leads to' }
+            $afterwards = Invoke-Native $exe @('eval', '--read-write-mode', '--store', $store, $seedExpr)
+            if ($afterwards.ExitCode -ne 0) { throw "this user cannot use the store directly again: $($afterwards.ExitCode)" }
+            $nothing = Invoke-Native $installed @('daemon', 'uninstall')
+            if ($nothing.ExitCode -ne 0) { throw "the second daemon uninstall failed with $($nothing.ExitCode)" }
+            Assert-Match 'a second uninstall finds nothing to remove' $nothing.Output 'is not installed'
+
+            # An uninstall that names the store, which hands it back where
+            # the service is already gone, and is refused for another store
+            # than the service's.
+            $installedAgain = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+            if ($installedAgain.ExitCode -ne 0) { throw "the daemon install after the uninstall failed with $($installedAgain.ExitCode)" }
+            Assert-Match 'the install after an uninstall registers the service' $installedAgain.Output '^Registered the service nova-nix'
+            Assert-Match 'the install after an uninstall hands the store over again' $installedAgain.Output '(?m)^[1-9][0-9]* entries of the store'
+            $elsewhere = Invoke-Native $installed @('daemon', 'uninstall', '--store', $other)
+            Assert-Refused 'an uninstall for another store' $elsewhere ('installed for the store ' + [regex]::Escape($store))
+
+            # A service whose executable an account other than
+            # administrators could change does not run: the daemon checks
+            # its own executable as it starts, stops with its own code, and
+            # says why in the event log.  The restart a failed service gets
+            # is turned off for the check, so that the service is not
+            # started again once the executable is as it was.
+            $tampered = Get-Acl -LiteralPath $installed
+            $savedAccess = $tampered.GetSecurityDescriptorSddlForm('Access')
+            sc.exe failureflag $serviceName 0 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc failureflag failed with $LASTEXITCODE" }
+            $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+            $tampered.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, 'Modify', 'Allow')))
+            Set-Acl -LiteralPath $installed -AclObject $tampered
+            try {
+              sc.exe start $serviceName | Out-Null
+              $deadline = (Get-Date) + $statusTimeout
+              do {
+                Start-Sleep -Seconds $pollSeconds
+                $ended = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'"
+              } until ($ended.ServiceSpecificExitCode -ne 0 -or (Get-Date) -ge $deadline)
+              if ($ended.ExitCode -ne $serviceSpecificError -or $ended.ServiceSpecificExitCode -ne $untrustedExecutableStatus) {
+                throw "the service ended with exit code $($ended.ExitCode) and service-specific code $($ended.ServiceSpecificExitCode), not $serviceSpecificError and $untrustedExecutableStatus"
+              }
+              Wait-ServiceStatus 'Stopped'
+              $refusals = (@(Get-EventLog -LogName Application -Source $serviceName -Newest $eventsShown -ErrorAction SilentlyContinue) | ForEach-Object { $_.Message }) -join "`n"
+              Assert-Match 'the event log says the executable cannot be trusted' $refusals 'cannot be trusted as the program the service runs'
+              Assert-Match 'the event log names the executable and who may change it' $refusals ([regex]::Escape($installed) + '.*lets S-1-5-32-545 change it')
+            } finally {
+              $restored = Get-Acl -LiteralPath $installed
+              $restored.SetSecurityDescriptorSddlForm($savedAccess, 'Access')
+              Set-Acl -LiteralPath $installed -AclObject $restored
+            }
+            if ((Get-Acl -LiteralPath $installed).GetSecurityDescriptorSddlForm('Access') -ne $savedAccess) { throw "$installed does not have the access list it had" }
+            'ok    a service whose executable users could change stops with its own code and says why'
+            sc.exe delete $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc delete failed with $LASTEXITCODE" }
+            Wait-ServiceGone 'sc delete'
+            Assert-Grants 'the store whose service was deleted' $store ($trusted + @((New-Grant $users $readAndExecute)))
+            $orphan = Invoke-Native $installed @('daemon', 'uninstall', '--store', $store)
+            if ($orphan.ExitCode -ne 0) { throw "daemon uninstall --store failed with $($orphan.ExitCode)" }
+            Assert-Match 'an uninstall of a store whose service is gone says so' $orphan.Output 'is not installed'
+            Assert-Match 'an uninstall of a store whose service is gone hands the store back' $orphan.Output '(?m)^[1-9][0-9]* entries of the store were handed back'
+            if (Test-Path -LiteralPath $sourceKey) { throw "the Event Log source is still registered at $sourceKey" }
+            Assert-Grants 'the store handed back without its service' $store ($handedBack + @((New-Grant $users $readAndExecute)))
+            Assert-Grants 'the parent handed back without its service' $parent $handedBack
+            $nowhere = Invoke-Native $installed @('daemon', 'uninstall', '--store', $nowhereStore)
+            if ($nowhere.ExitCode -ne 0) { throw "daemon uninstall of a store that does not exist failed with $($nowhere.ExitCode): $($nowhere.Error)" }
+            if ($nowhere.Output -match 'handed back') { throw "daemon uninstall of a store that does not exist handed something back: $($nowhere.Output)" }
+            Assert-Match 'an uninstall of a store that does not exist has nothing to hand back' $nowhere.Output 'is not installed'
+          } catch {
+            # The service's state and what it logged, for a failure that
+            # leaves no other trace of the service.
+            sc.exe query $serviceName
+            @(Get-EventLog -LogName Application -Source $serviceName -Newest $eventsShown -ErrorAction SilentlyContinue) |
+              Format-List TimeGenerated, EntryType, Message
+            throw
+          } finally {
+            Unregister-ScheduledTask -TaskName $userName -Confirm:$false -ErrorAction SilentlyContinue
+            $leftoverUser = Get-LocalUser -Name $userName -ErrorAction SilentlyContinue
+            if ($leftoverUser) { Remove-LocalUser -SID $leftoverUser.SID }
+            if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
+              sc.exe stop $serviceName | Out-Null
+              try {
+                (Get-Service -Name $serviceName).WaitForStatus('Stopped', $statusTimeout)
+              } catch {
+                # A service stuck stopping is deleted once its process has
+                # ended.
+                $stuck = (Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'").ProcessId
+                "$serviceName did not stop; ending its process $stuck"
+                if ($stuck) { Stop-Process -Id $stuck -Force -ErrorAction SilentlyContinue }
+              }
+              sc.exe delete $serviceName | Out-Null
+            }
+            Remove-Item -LiteralPath $sourceKey -ErrorAction SilentlyContinue
+            # A junction is removed itself, so that removing the store does
+            # not follow it.
+            if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+            Remove-Item -LiteralPath $parent, $outside, $work, $weak, $loose, $open, $crowded, $programFiles, $percent -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       # The account checks remove the accounts, the group and the test
-      # service they make, and their rights, and the step that runs the
-      # daemon as a service removes its own; this removes any a run that
-      # ended early left, by the name prefixes the checks give them
-      # (test/Test/WindowsSandbox.hs, which the daemon pipe's checks use
-      # too), nova-nix-ci- for the daemon's service, and the group's name.
-      # A service that does not stop when asked has its process ended, so
-      # that it can be deleted.  It leaves such an account's or service's
-      # rights on its SID, which the discarded runner takes with it.
-      # Windows PowerShell carries the LocalAccounts module itself, where
-      # PowerShell 7 loads it through a compatibility session, and sc.exe
-      # deletes a service, for which it has no cmdlet.
+      # service they make, and their rights, and the steps that run the
+      # daemon as a service and install it remove their own; this removes
+      # any a run that ended early left, by the name prefixes the checks
+      # give them (test/Test/WindowsSandbox.hs, which the daemon pipe's
+      # checks use too), nova-nix-ci- for the daemon's test service, the
+      # installed service's own name and the Event Log source it
+      # registers, nnuser for the standard user the install check runs a
+      # task as, the directories under Program Files the service and
+      # install checks make, and
+      # the group's name.  A service that does not stop when
+      # asked has its process ended, so that it can be deleted.  It leaves
+      # such an account's or service's rights on its SID, which the
+      # discarded runner takes with it.  Windows PowerShell carries the
+      # LocalAccounts module itself, where PowerShell 7 loads it through a
+      # compatibility session, and sc.exe deletes a service, for which it
+      # has no cmdlet.
       - name: Remove leftover build accounts and test services (Windows)
         if: always() && runner.os == 'Windows'
         shell: powershell
@@ -881,7 +1510,7 @@ jobs:
           $stopTimeout = [TimeSpan]::FromSeconds(30)
           # Listed in full first, so that removing one does not cut the
           # listing short.
-          @(Get-Service -Name 'nnsandbox*', 'nova-nix-ci-*') | ForEach-Object {
+          @(Get-Service -Name 'nnsandbox*', 'nova-nix*') | ForEach-Object {
             $service = $_
             "removing the leftover service $($service.Name)"
             if ($service.Status -ne 'Stopped') {
@@ -896,9 +1525,23 @@ jobs:
             }
             sc.exe delete $service.Name
           }
-          @(Get-LocalUser | Where-Object Name -like 'nnslot*') | ForEach-Object {
+          @(Get-ScheduledTask -TaskName 'nnuser*' -ErrorAction SilentlyContinue) | ForEach-Object {
+            "removing the leftover task $($_.TaskName)"
+            Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false
+          }
+          @(Get-LocalUser | Where-Object { $_.Name -like 'nnslot*' -or $_.Name -like 'nnuser*' }) | ForEach-Object {
             "removing the leftover account $($_.Name)"
             Remove-LocalUser -SID $_.SID
+          }
+          $source = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\nova-nix'
+          if (Test-Path -LiteralPath $source) {
+            'removing the leftover Event Log source nova-nix'
+            Remove-Item -LiteralPath $source
+          }
+          @(Get-ChildItem -LiteralPath $env:ProgramFiles -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'nova-nix-install-*' -or $_.Name -like 'nova-nix-ci-*' }) | ForEach-Object {
+            "removing the leftover directory $($_.FullName)"
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force
           }
           # The runner has no nixbld group of its own, so one here is the
           # checks'.

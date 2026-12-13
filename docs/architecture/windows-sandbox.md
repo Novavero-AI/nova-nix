@@ -20,11 +20,12 @@ registers on Windows gets a valid path's owner and list, and a store
 directory nova-nix creates on a machine with a local `nixbld` group gets
 the layout for build accounts
 ([The store's access lists](#the-stores-access-lists)). The daemon runs
-as a Windows service when the Service Control Manager starts it
-([Windows](windows.md#the-daemon-and-the-service)); the service's
-install and account, its pools of build accounts and the network rule are
-designed and not built, and a slot's build directory is not designed yet
-([What is open](#what-is-open)).
+as a Windows service when the Service Control Manager starts it, and
+`nova-nix daemon install` registers it as one that runs as
+`NT SERVICE\nova-nix` and keeps the store
+([Windows](windows.md#the-daemon-and-the-service)); its pools of build
+accounts and the network rule are designed and not built, and a slot's
+build directory is not designed yet ([What is open](#what-is-open)).
 
 ## What a build may reach
 
@@ -120,8 +121,9 @@ a pseudoconsole ([The pseudoconsole](#the-pseudoconsole)).
 
 ![The processes of one sandboxed build, as designed. The service, designed to run as NT SERVICE\nova-nix and played in CI by a test service, logs the build slot on and starts nova-nix-sandbox run as itself, handing it the slot's token. The helper starts conhost, the pseudoconsole's host, which runs as the service outside the build's job and the slot's logon. It starts the builder as the slot, nixbld1 in the design's naming, inside the slot's logon, on its window station, and inside the build's job; the builder and the processes it starts share the pseudoconsole. A process WMI starts for the build runs as the slot in session 0, in no job. The helper's sweep ends every process running as the slot, the builder, the processes it starts and the one WMI started, before the build and after it.](windows-sandbox-build.svg)
 
-The service is to run as the virtual account `NT SERVICE\nova-nix`. As
-the design has it, the service takes a free slot for each build, logs it
+The service runs as the virtual account `NT SERVICE\nova-nix` once
+`nova-nix daemon install` has registered it. As the design has it, the
+service takes a free slot for each build, logs it
 on and starts the helper, `nova-nix-sandbox run`, as itself, handing it
 the slot's token as an inherited handle and closing its own copy after
 the build. The helper makes the sandbox and runs the
@@ -403,12 +405,13 @@ Rejected:
 
 ## What is open
 
-Not built: the service's install and account; a build through the daemon
-as a slot's account, until which the daemon runs no program, and no
-builtin that decodes data the client supplies, for a client it does not
-trust; the probe that the service and its slots are there; the pool a
-build's kind names; a Windows test that pins the fallback; a build of
-nova-pkgs in the sandbox; and the network rule.
+Not built: the install's part in the slots, which is to make their groups
+and accounts and the network rule's filters, and the uninstall's, which is
+to remove them; a build through the daemon as a slot's account, until which
+the daemon runs no program, and no builtin that decodes data the client
+supplies, for a client it does not trust; the probe that the service and its
+slots are there; the pool a build's kind names; a Windows test that pins the
+fallback; a build of nova-pkgs in the sandbox; and the network rule.
 
 Not designed:
 

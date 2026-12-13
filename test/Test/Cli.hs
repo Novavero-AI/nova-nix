@@ -4211,6 +4211,8 @@ cliOperands name flagName = case name of
   Ref.KeyGenerateSecretCommand -> concat [["--key-name", "value"] | flagName /= Ref.KeyNameFlag]
   Ref.KeyConvertSecretToPublicCommand -> []
   Ref.DaemonCommand -> []
+  Ref.DaemonInstallCommand -> []
+  Ref.DaemonUninstallCommand -> []
   where
     expression = concat [["--expr", "1"] | flagName /= Ref.ExprFlag]
 
@@ -4236,6 +4238,8 @@ cliSelects name parsed = case (name, parsed) of
   (Ref.KeyGenerateSecretCommand, Cli.CmdKeyGenerateSecret _) -> True
   (Ref.KeyConvertSecretToPublicCommand, Cli.CmdKeyConvertSecretToPublic) -> True
   (Ref.DaemonCommand, Cli.CmdDaemon {}) -> True
+  (Ref.DaemonInstallCommand, Cli.CmdDaemonInstall) -> True
+  (Ref.DaemonUninstallCommand, Cli.CmdDaemonUninstall) -> True
   _ -> False
 
 -- | One word read back as a POSIX shell reads it, for what

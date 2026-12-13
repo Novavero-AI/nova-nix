@@ -109,6 +109,64 @@
 -- On POSIX nothing is checked, as upstream checks nothing: there only
 -- root can create a directory in @/@.
 --
+-- == Handing a store to the service
+--
+-- A store the service keeps ('novaNixServiceSid') is owned by the
+-- service and grants it what a single-user store grants its user, so that
+-- the service, which runs as no one's user, is the account that writes
+-- it.  'handStore' makes a store the user nova-nix runs as keeps the
+-- service's, or hands it back, by replacing one account with the other in
+-- the owner and the DACL of the store's root and of everything in it
+-- ('handoverLayout': the store directory's parent, @C:\\nix@ by default).
+-- A node that names neither account is left as it is, and one that does
+-- keeps its other entries, which are written as a protected DACL of its
+-- own, the form every one of a store's own directories and registered
+-- paths has, so a store already handed over, or one a run stopped
+-- partway through, is finished by a run again.  A node the first account
+-- owns is given to Administrators, which an elevated administrator may
+-- assign, when it is handed to the service, and to the user when it is
+-- handed back; a node another account owns keeps its owner.  Only plain
+-- allow entries are carried over: a node with a deny, audit, compound,
+-- object or callback entry that it would have to rewrite is refused,
+-- naming it.  A file with more than one name has one security for all of
+-- them, so it is handed over only where every name is in a directory under
+-- the root, and refused, naming it, where one is elsewhere.
+--
+-- The store must exist, which a handover to the service does not make, and
+-- the root holds the store's directory alone, since a handover changes all
+-- it holds ('rootForeignEntry').  No directory above the root is written.
+-- Each must already be closed to every account but the service, SYSTEM and
+-- Administrators, which 'checkHandover' says, since an account that can
+-- change one can replace the root.  The volume's root is not one.  The
+-- root, the store's directory and its state directory must also pass the
+-- service's own check of a store ('securityDistrust') as the handover
+-- leaves them, so that no handover leaves a store the service refuses.
+--
+-- A node is opened once, with the right to read and to change its
+-- attributes' and security's owner and DACL and no right to its data or to
+-- delete it, which a process that holds the file open could refuse to
+-- share, and everything that is done to it is done through that handle.
+-- The DACL is set through the handle by the kernel call that changes the
+-- node alone, where the usual call passes the inheritable entries of an
+-- access list on to the node's existing children, which a handover writes
+-- itself.  A node that refuses the open, for want of one of those rights,
+-- is refused to the handover, naming it.  A directory's entries are opened
+-- by the file IDs the directory lists, never by a name looked up again, so
+-- what is read is what is written even where names change meanwhile; an
+-- entry listed and gone when it is opened is passed over.  A link, or any other
+-- reparse point, is opened as itself, has its own security handed over,
+-- and is never followed.  A volume that is not NTFS is refused, as the
+-- file IDs are those of NTFS.  'checkHandover' walks the whole root and
+-- writes nothing, working out each node's new descriptor and every
+-- refusal, so a refusal comes before the first node changes; 'handStore'
+-- then walks it again and writes, the entries of a directory before the
+-- directory, and holds to the directories the first walk found.
+--
+-- The service's own executable must be where only SYSTEM, Administrators
+-- and TrustedInstaller can change it, and it and each directory on the way
+-- to it readable and runnable by the service or a group its token holds
+-- ('checkServiceBinary').
+--
 -- == Whether this process can keep a store
 --
 -- 'probeStoreWriting' says whether a store's state directory can be
@@ -155,6 +213,29 @@ module Nix.Store.Access
     ValidNode (..),
     withValidPathAccess,
 
+    -- * Handing a store to the service
+    HandoverDirection (..),
+    Handover (..),
+    handoverFor,
+    handoverUserRefusal,
+    handoverEntries,
+    handoverResult,
+    handoverSddl,
+    HandoverLayout (..),
+    handoverLayout,
+    rootForeignEntry,
+    HandoverPlan,
+    planNodes,
+    checkHandover,
+    handStore,
+    linkedInside,
+    sameDirectory,
+
+    -- * The service's executable
+    binaryDistrust,
+    plainFinalPath,
+    checkServiceBinary,
+
     -- * The Windows access control list
     Sid,
     sidFromText,
@@ -169,9 +250,11 @@ module Nix.Store.Access
     administratorsSid,
     serviceSid,
     novaNixServiceSid,
+    trustedInstallerSid,
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Exception (IOException, try, tryJust)
 import Control.Monad (guard)
 import qualified Crypto.Hash as CH
@@ -179,9 +262,12 @@ import Data.Bits (complement, shiftL, (.&.), (.|.))
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Char (isDigit, isHexDigit)
+import Data.Char (isDigit, isHexDigit, toLower)
 import Data.Foldable (toList)
+import Data.List (find, intercalate, nub, stripPrefix)
 import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -197,21 +283,25 @@ import System.Random (randomIO)
 
 import Control.Concurrent (threadDelay)
 import Control.Exception (bracket, finally)
-import Control.Monad (unless, void, when)
+import Control.Monad (forM_, unless, void, when)
+import Control.Monad.Except (ExceptT (..), runExceptT, throwError)
+import Control.Monad.IO.Class (liftIO)
 import Data.Foldable (traverse_)
 import Data.Maybe (fromMaybe, isNothing)
-import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
-import Foreign.C.Types (CInt, CULong (..))
+import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
+import Foreign.C.Types (CInt (..), CULLong (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Array (peekArray)
 import Foreign.Marshal.Utils (maybePeek)
-import Foreign.Ptr (Ptr, castPtr)
-import Foreign.Storable (peek)
+import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
+import Foreign.Storable (peek, peekByteOff)
 import Nix.Store.Win32Path (win32FilePath)
-import System.Directory (doesDirectoryExist)
+import System.Directory (doesDirectoryExist, doesPathExist)
 import System.FilePath (takeDirectory)
 import System.IO.Error (alreadyExistsErrorType, catchIOError, ioeSetFileName, mkIOError, modifyIOError)
+import System.Win32.File (closeHandle, fILE_ATTRIBUTE_DIRECTORY, fILE_ATTRIBUTE_REPARSE_POINT)
 import System.Win32.Info (getFullPathName)
-import System.Win32.Types (ErrCode, failUnlessSuccess, failWith, localFree)
+import System.Win32.Types (ErrCode, HANDLE, failUnlessSuccess, failWith, localFree)
 
 #else
 
@@ -574,11 +664,16 @@ distrustedStateDirectory :: FilePath -> IO (Maybe (FilePath, FilePath, Distrust)
 distrustedStateDirectory stateDir = do
   accounts <- storeAccounts
   full <- getFullPathName stateDir
-  let store = takeDirectory full
-      distrusted (dir, access) = do
-        descriptor <- entrySecurity dir
-        pure ((\reason -> (dir, store, reason)) <$> (descriptor >>= descriptorDistrust accounts access))
-  firstJust distrusted (stateDirectories full)
+  fmap (\(dir, reason) -> (dir, takeDirectory full, reason)) <$> distrustedDirectories accounts (stateDirectories full)
+
+-- | The first of the directories, in order, that exists and cannot be
+-- trusted with a store kept by the accounts given, and why.
+distrustedDirectories :: StoreAccounts -> [(FilePath, DirAccess)] -> IO (Maybe (FilePath, Distrust))
+distrustedDirectories accounts = firstJust distrusted
+  where
+    distrusted (dir, access) = do
+      descriptor <- entrySecurity dir
+      pure ((,) dir <$> (descriptor >>= descriptorDistrust accounts access))
 
 -- | The first answer that is not 'Nothing' of an action over a list's
 -- elements in order, which runs no action after it.
@@ -715,10 +810,15 @@ data DirSecurity = DirSecurity
 
 -- | An entry of a DACL, by what it grants.
 data AclEntry
-  = -- | An allow entry of any kind and any inheritance, an inherit-only
-    -- entry among them: its flags, the inheritance ones among them, the
-    -- rights it grants and the account it grants them to.
+  = -- | A plain allow entry (@ACCESS_ALLOWED_ACE_TYPE@) of any inheritance,
+    -- an inherit-only entry among them: its flags, the inheritance ones
+    -- among them, the rights it grants and the account it grants them to.
     AllowEntry !Word8 !Word32 !Sid
+  | -- | An allow entry of another type: a compound, object or callback
+    -- entry, which grants its rights to its account only where its type's
+    -- further conditions hold, and which nova-nix does not read beyond the
+    -- account and the rights.  Its type, then what 'AllowEntry' holds.
+    SpecialAllowEntry !Word8 !Word8 !Word32 !Sid
   | -- | A deny, audit or alarm entry of any kind, which grants nothing.
     OtherEntry
   | -- | An entry of any other type, given: one winnt.h numbers after the
@@ -727,10 +827,12 @@ data AclEntry
     UnknownEntry !Word8
   deriving (Eq, Show)
 
--- | Why a directory on the way to a store cannot be trusted with it.
+-- | Why a directory on the way to a store, or the service's executable
+-- and the directories on the way to it, cannot be trusted.
 data Distrust
   = -- | Its owner, 'Nothing' for none, is not the user, SYSTEM or
-    -- Administrators.
+    -- Administrators (for an executable, not SYSTEM, Administrators or
+    -- TrustedInstaller).
     OwnedBy !(Maybe Sid)
   | -- | It has no DACL, or a null one.
     NoDacl
@@ -742,6 +844,13 @@ data Distrust
   | -- | Its security descriptor does not parse
     -- ('parseSecurityDescriptor').
     UnreadableDescriptor
+  | -- | An allow entry grants this account, which is none of the service's
+    -- executable's owners, these rights that change it ('binaryDistrust').
+    ChangeableBy !Sid !Word32
+  | -- | An executable, or a directory on the way to it, that no entry grants
+    -- reading and running to the service itself, Users, Everyone,
+    -- Authenticated Users or SERVICE ('binaryDistrust').
+    NotOpenToService
   deriving (Eq, Show)
 
 -- | Why a directory with the owner and DACL given, of the access given,
@@ -759,11 +868,13 @@ securityDistrust accounts access (DirSecurity owner dacl)
   where
     trusted sid = sid `elem` [saService accounts, localSystemSid, administratorsSid]
     entryDistrust entry = case entry of
-      AllowEntry flags rights sid
-        | rights .&. changeRights == 0 || trusted sid || buildersCreating flags rights sid -> Nothing
-        | otherwise -> Just (WritableBy sid)
+      AllowEntry flags rights sid -> allowDistrust flags rights sid
+      SpecialAllowEntry _ flags rights sid -> allowDistrust flags rights sid
       OtherEntry -> Nothing
       UnknownEntry _ -> Just UnreadableEntry
+    allowDistrust flags rights sid
+      | rights .&. changeRights == 0 || trusted sid || buildersCreating flags rights sid = Nothing
+      | otherwise = Just (WritableBy sid)
     buildersCreating flags rights sid =
       access == StoreAccess
         && Just sid == saBuilders accounts
@@ -785,35 +896,52 @@ passingDown = 0x1 .|. 0x2 .|. 0x8
 -- install-nova-nix's words where it has them.
 distrustMessage :: FilePath -> FilePath -> Distrust -> String
 distrustMessage dir store reason =
-  dir <> " " <> why <> ", so the store in " <> store <> " cannot be trusted; move " <> dir <> " aside and let nova-nix or install-nova-nix create it"
-  where
-    why = case reason of
-      OwnedBy owner -> "belongs to " <> maybe "no one" (T.unpack . sidText) owner <> ", not to you, SYSTEM or Administrators"
-      NoDacl -> "has no DACL, which lets every account change it"
-      UnreadableEntry -> "carries an access entry of a kind nova-nix cannot read"
-      WritableBy sid -> "lets " <> T.unpack (sidText sid) <> " change it"
-      UnreadableDescriptor -> "has a security descriptor nova-nix cannot read"
+  dir <> " " <> distrustWhy "you, SYSTEM or Administrators" reason <> ", so the store in " <> store <> " cannot be trusted; move " <> dir <> " aside and let nova-nix or install-nova-nix create it"
+
+-- | What is wrong with a directory or file that 'Distrust' says, to
+-- follow its path, given the accounts that may own it, as the phrase that
+-- follows "not to".
+distrustWhy :: String -> Distrust -> String
+distrustWhy trusted reason = case reason of
+  OwnedBy owner -> "belongs to " <> maybe "no one" (T.unpack . sidText) owner <> ", not to " <> trusted
+  NoDacl -> noDaclNode
+  UnreadableEntry -> "carries an access entry of a kind nova-nix cannot read"
+  WritableBy sid -> "lets " <> T.unpack (sidText sid) <> " change it"
+  UnreadableDescriptor -> unreadableNode
+  ChangeableBy sid rights -> "lets " <> T.unpack (sidText sid) <> " change it, granting " <> intercalate ", " (namedRights changeRightNames rights)
+  NotOpenToService -> "is not open for reading and running to the service: no entry grants it to the service itself, Users, Everyone, Authenticated Users or SERVICE"
 
 -- | The rights that let an account change a directory, install-nova-nix's
 -- write rights (winnt.h).  The generic two are among them because an
 -- inherit-only entry can hold them in place of the rights they map to
 -- once inherited.
 changeRights :: Word32
-changeRights =
-  foldl'
-    (.|.)
-    0
-    [ 0x2, -- FILE_WRITE_DATA: on a directory, adding a file
-      0x4, -- FILE_APPEND_DATA: on a directory, adding a subdirectory
-      0x10, -- FILE_WRITE_EA
-      0x40, -- FILE_DELETE_CHILD
-      0x100, -- FILE_WRITE_ATTRIBUTES
-      0x10000, -- DELETE
-      0x40000, -- WRITE_DAC
-      0x80000, -- WRITE_OWNER
-      0x10000000, -- GENERIC_ALL
-      0x40000000 -- GENERIC_WRITE
-    ]
+changeRights = foldl' (.|.) 0 (map fst changeRightNames)
+
+-- | The rights of 'changeRights', each with its name in winnt.h.
+changeRightNames :: [(Word32, String)]
+changeRightNames =
+  [ (0x2, "FILE_WRITE_DATA"), -- on a directory, adding a file
+    (0x4, "FILE_APPEND_DATA"), -- on a directory, adding a subdirectory
+    (0x10, "FILE_WRITE_EA"),
+    (0x40, "FILE_DELETE_CHILD"),
+    (0x100, "FILE_WRITE_ATTRIBUTES"),
+    (0x10000, "DELETE"),
+    (writeDac, "WRITE_DAC"),
+    (writeOwner, "WRITE_OWNER"),
+    (0x10000000, "GENERIC_ALL"),
+    (0x40000000, "GENERIC_WRITE")
+  ]
+
+-- | The names, from a table of rights, of those a mask holds.
+namedRights :: [(Word32, String)] -> Word32 -> [String]
+namedRights table mask = [name | (right, name) <- table, mask .&. right /= 0]
+
+-- | @WRITE_DAC@ and @WRITE_OWNER@ (winnt.h): changing a node's access
+-- list and its owner.
+writeDac, writeOwner :: Word32
+writeDac = 0x40000
+writeOwner = 0x80000
 
 -- | The owner and DACL a self-relative security descriptor holds, the
 -- form GetSecurityInfo returns one in, or 'Nothing' when the bytes are
@@ -888,8 +1016,12 @@ entryIn entry = do
       rights <- word32At aceHeaderSize entry
       sidStart <- sidOffset layout
       sid <- sidIn (BS.drop sidStart entry)
-      Just (if kind `elem` allowTypes then AllowEntry flags rights sid else OtherEntry)
+      Just (entryOf kind flags rights sid)
   where
+    entryOf kind flags rights sid
+      | kind == accessAllowedType = AllowEntry flags rights sid
+      | kind `elem` allowTypes = SpecialAllowEntry kind flags rights sid
+      | otherwise = OtherEntry
     sidOffset layout = case layout of
       CommonLayout -> Just 8
       CompoundLayout -> Just 12
@@ -940,7 +1072,11 @@ objectTypes = [0x5, 0x6, 0x7, 0x8, 0xB, 0xC, 0xF, 0x10]
 -- type, @ACCESS_ALLOWED_OBJECT_ACE_TYPE@ and the callback forms of the
 -- first and the last.
 allowTypes :: [Word8]
-allowTypes = [0x0, compoundType, 0x5, 0x9, 0xB]
+allowTypes = [accessAllowedType, compoundType, 0x5, 0x9, 0xB]
+
+-- | @ACCESS_ALLOWED_ACE_TYPE@ (winnt.h), the plain allow entry.
+accessAllowedType :: Word8
+accessAllowedType = 0x0
 
 -- | @SECURITY_DESCRIPTOR_REVISION@ (winnt.h).
 descriptorRevision :: Word8
@@ -994,6 +1130,877 @@ word32At offset bytes = do
   low <- word16At offset bytes
   high <- word16At (offset + 2) bytes
   Just (fromIntegral low .|. fromIntegral high `shiftL` 16)
+
+-- ---------------------------------------------------------------------------
+-- Handing a store to the service
+-- ---------------------------------------------------------------------------
+
+-- | Which way a store is handed: from the user nova-nix runs as to the
+-- service ('novaNixServiceSid'), or back.
+data HandoverDirection
+  = -- | The service keeps the store in the user's place.
+    ToService
+  | -- | The user keeps the store in the service's place.
+    FromService
+  deriving (Eq, Show)
+
+-- | The accounts one hand over of a store is between: the one that
+-- keeps it, the one that is to, and who owns the nodes the first owned.
+data Handover = Handover
+  { -- | The account that keeps the store now: it is replaced.
+    hoFrom :: !Sid,
+    -- | The account that is to keep it.
+    hoTo :: !Sid,
+    -- | The owner of a node the first account owns: an account the one
+    -- that hands the store over may assign.
+    hoOwner :: !Sid
+  }
+  deriving (Eq, Show)
+
+-- | The hand over a direction is, for the user nova-nix runs as.  To the
+-- service, the user's nodes become Administrators', which a token that
+-- holds the group enabled for ownership may assign to any node it can
+-- change, where the service's SID is one only a process with the restore
+-- privilege may assign.  Back, the service's nodes become the user's, who
+-- may always assign themselves.  A node another account owns keeps its
+-- owner either way.
+handoverFor :: HandoverDirection -> Sid -> Handover
+handoverFor ToService user = Handover {hoFrom = user, hoTo = novaNixServiceSid, hoOwner = administratorsSid}
+handoverFor FromService user = Handover {hoFrom = novaNixServiceSid, hoTo = user, hoOwner = user}
+
+-- | Why a handover is refused to the account that runs it, or 'Nothing'
+-- for one it is made for: SYSTEM, Administrators and the service are
+-- accounts a store already trusts and a handover never replaces, so one
+-- run as any of them would replace the account it hands the store over
+-- from with itself.
+handoverUserRefusal :: Sid -> Maybe String
+handoverUserRefusal user
+  | user `elem` trustedSids novaNixServiceSid = Just ("this runs as " <> T.unpack (sidText user) <> ", an account every store already trusts, whose entries a handover would replace; run it as the user whose store it is")
+  | otherwise = Nothing
+
+-- | The entries a DACL holds once the account that is replaced is the
+-- one that replaces it, in their order, an entry that then repeats an
+-- earlier one dropped, and none of them marked inherited, since the DACL
+-- they are written in is protected.  'Nothing' when one of them is not a
+-- plain allow entry: a deny, audit, alarm, compound, object, callback or
+-- unknown entry is not carried over, since its type and conditions are
+-- not kept.
+handoverEntries :: Handover -> [AclEntry] -> Maybe [AclEntry]
+handoverEntries handover = fmap (nub . map replaced) . traverse allowed
+  where
+    allowed entry = case entry of
+      AllowEntry flags rights sid -> Just (AllowEntry (flags .&. complement inheritedAce) rights sid)
+      _ -> Nothing
+    replaced entry = case entry of
+      AllowEntry flags rights sid
+        | sid == hoFrom handover -> AllowEntry flags rights (hoTo handover)
+      _ -> entry
+
+-- | The owner and DACL a node is to have once the accounts are handed
+-- over, or 'Nothing' when it names neither as its owner or in its DACL,
+-- so there is nothing to change.  It is the DACL of the node with the
+-- first account in place of the second, and its owner only where that is
+-- the first account ('hoOwner').  A reason, to follow the node's path,
+-- where the node cannot be carried over: it has no DACL, or an entry that
+-- 'handoverEntries' does not carry.
+handoverResult :: Handover -> DirSecurity -> Either String (Maybe DirSecurity)
+handoverResult handover (DirSecurity owner dacl)
+  | not (ownsNode || namesAccount) = Right Nothing
+  | otherwise = case dacl of
+      Nothing -> Left noDaclNode
+      Just entries -> maybe (Left uncarriableNode) (Right . Just . DirSecurity newOwner . Just) (handoverEntries handover entries)
+  where
+    ownsNode = owner == Just (hoFrom handover)
+    namesAccount = maybe False (any names) dacl
+    names entry = case entry of
+      AllowEntry _ _ sid -> sid == hoFrom handover
+      SpecialAllowEntry _ _ _ sid -> sid == hoFrom handover
+      _ -> False
+    newOwner
+      | ownsNode = Just (hoOwner handover)
+      | otherwise = owner
+
+-- | The security descriptor, in SDDL, a node is to have once the accounts
+-- are handed over ('handoverResult'), or 'Nothing' when there is nothing
+-- to change: its DACL, protected, and its owner only where that changes.
+-- A reason, to follow the node's path, where the node cannot be carried
+-- over.
+handoverSddl :: Handover -> DirSecurity -> Either String (Maybe Text)
+handoverSddl handover security@(DirSecurity owner _) = handoverResult handover security >>= traverse descriptor
+  where
+    descriptor (DirSecurity _ Nothing) = Left noDaclNode
+    descriptor (DirSecurity newOwner (Just entries)) = case traverse entrySddl entries of
+      Just grants -> Right (ownerSddl newOwner <> protectedDacl <> mconcat grants)
+      Nothing -> Left uncarriableNode
+    ownerSddl newOwner
+      | newOwner /= owner = maybe "" (("O:" <>) . sidText) newOwner
+      | otherwise = ""
+
+-- | An allow entry as SDDL writes it, its flags as the letters SDDL gives
+-- the inheritance bits, or 'Nothing' for an entry of another kind.
+entrySddl :: AclEntry -> Maybe Text
+entrySddl entry = case entry of
+  AllowEntry flags rights sid -> Just ("(A;" <> aceFlagsSddl flags <> ";0x" <> T.pack (showHex rights "") <> ";;;" <> sidText sid <> ")")
+  _ -> Nothing
+
+-- | The letters SDDL writes an entry's inheritance flags as.
+aceFlagsSddl :: Word8 -> Text
+aceFlagsSddl flags = T.concat [letters | (bit, letters) <- inheritanceLetters, flags .&. bit /= 0]
+
+-- | @OBJECT_INHERIT_ACE@, @CONTAINER_INHERIT_ACE@,
+-- @NO_PROPAGATE_INHERIT_ACE@ and @INHERIT_ONLY_ACE@ (winnt.h), with the
+-- letters SDDL writes them as.
+inheritanceLetters :: [(Word8, Text)]
+inheritanceLetters = [(0x1, "OI"), (0x2, "CI"), (0x4, "NP"), (0x8, "IO")]
+
+-- | @INHERITED_ACE@ (winnt.h): the entry came from the node's parent.
+inheritedAce :: Word8
+inheritedAce = 0x10
+
+-- | What a node's security descriptor is when it cannot be read as the
+-- owner and DACL it holds, as a refusal says it.
+unreadableNode :: String
+unreadableNode = "has a security descriptor nova-nix cannot read"
+
+-- | What a node with no DACL is, as a refusal says it, to follow the
+-- node's path.
+noDaclNode :: String
+noDaclNode = "has no DACL, which lets every account change it"
+
+-- | What a node with an access entry that is not a plain allow entry is
+-- to a handover, as a refusal says it, to follow the node's path.
+uncarriableNode :: String
+uncarriableNode = "carries an access entry of a kind nova-nix cannot carry over, as it carries plain allow entries only"
+
+-- | The directories a handover of a store is made of.
+data HandoverLayout = HandoverLayout
+  { -- | The directories above the root, below the drive's root,
+    -- outermost first.  None is written; each must already be closed to
+    -- every account but the service, SYSTEM and Administrators.
+    hlAbove :: ![FilePath],
+    -- | The root: the directory the handover walks, and changes with all
+    -- it holds.
+    hlRoot :: !FilePath,
+    -- | The store's directory: the root, or the one directory the root
+    -- holds.
+    hlStore :: !FilePath
+  }
+  deriving (Eq, Show)
+
+-- | The layout of the handover of the store whose directory is given, in
+-- full: its root is the store directory's parent, @C:\\nix@ for the
+-- default store, which the installer and nova-nix make for the store and
+-- is the store's own, and the store directory itself where that parent
+-- is the drive's root, which is no directory to hand over.  'Nothing' for
+-- a path with no directory below the drive's root, the drive's root
+-- itself.  It follows Windows' path rules on every platform.
+handoverLayout :: FilePath -> Maybe HandoverLayout
+handoverLayout store = case reverse (map fst (storeDirectories store)) of
+  [] -> Nothing
+  [only] -> Just (HandoverLayout [] only only)
+  deepest : parent : above -> Just (HandoverLayout (reverse above) parent deepest)
+
+-- | The first of the entries a store's root holds that is not the store's
+-- directory, which the root may hold alone: a handover changes everything
+-- under the root, so a root with another entry in it would hand that over
+-- too.  Names compare without regard to case, as Windows compares them.
+-- A root that is the store directory holds the store, and no entry of it
+-- is foreign.
+rootForeignEntry :: HandoverLayout -> [FilePath] -> Maybe FilePath
+rootForeignEntry layout entries
+  | hlRoot layout == hlStore layout = Nothing
+  | otherwise = find (not . sameName storeName) entries
+  where
+    storeName = Windows.takeFileName (hlStore layout)
+    sameName first second = map toLower first == map toLower second
+
+-- | Whether two spellings are one directory, as Windows compares them:
+-- without regard to case, to the separators used, or to a separator
+-- ending the path.  Two spellings of one directory that differ in any
+-- other way, as a link does, are two.
+sameDirectory :: FilePath -> FilePath -> Bool
+sameDirectory first second = comparable first == comparable second
+  where
+    comparable = map toLower . Windows.dropTrailingPathSeparator . Windows.normalise
+
+-- | What a read-only pass over a store found, which the pass that writes
+-- holds to: how many nodes it would rewrite, and which directories the
+-- root holds.
+data HandoverPlan
+  = HandoverPlan
+      -- | The nodes the pass would rewrite.
+      !Int
+      -- | The record numbers of the root and of every directory below it
+      -- that the pass entered.
+      !(Set Word64)
+  deriving (Eq, Show)
+
+-- | How many nodes the pass that found a plan would rewrite.
+planNodes :: HandoverPlan -> Int
+planNodes (HandoverPlan nodes _) = nodes
+
+-- | Whether every directory that holds a name of a file is among the
+-- directories of the root, each given by its whole file reference number,
+-- the count of the times its record was reused included, so that a
+-- directory whose record has been reused is another directory.  A file
+-- has one security for all its names, so handing it over would hand over
+-- a name outside the root too.
+linkedInside :: Set Word64 -> [Word64] -> Bool
+linkedInside directories = all (`Set.member` directories)
+
+-- | Whether the store whose state directory is given can be handed over
+-- in the direction given, and what a pass that hands it over holds to, or
+-- why it cannot.  Nothing is written: every node under the store's root
+-- is read and its new descriptor, and each reason a node cannot be carried
+-- over, worked out first, so that a refusal comes before the first node
+-- changes.  The store is the state directory's parent, and the root is
+-- the store's parent ('handoverLayout').
+--
+-- A handover to the service needs the store, which it does not make, to
+-- exist; the directories above the root closed to every account but the
+-- service, SYSTEM and Administrators already, since none is changed; the
+-- root to hold nothing but the store's directory ('rootForeignEntry'); and
+-- the root, the store's directory and its state directory to pass the
+-- service's own check of a store ('securityDistrust') as the handover
+-- leaves them, so that an install cannot succeed with a store the service
+-- then refuses.  A handover back of a root that does not exist hands
+-- nothing back.  Every node must be open to the process for reading and
+-- changing its owner and DACL, a file with more than one name must have
+-- every name under the root, and the volume must be NTFS, whose file IDs
+-- a directory's entries are opened by.  Either direction is refused to an
+-- account no handover is made for ('handoverUserRefusal').  A failure to
+-- read a node is thrown, naming it.  On POSIX nothing is handed over, so
+-- nothing is refused.
+checkHandover :: HandoverDirection -> FilePath -> IO (Either String HandoverPlan)
+
+-- | Hand over the store whose state directory is given, in the direction
+-- given (the module header says what it does to each node), holding to
+-- the plan 'checkHandover' made of it, and say how many nodes it rewrote:
+-- 0 for a store already handed over, so a second run changes nothing.  The
+-- user is the one nova-nix runs as, and its process must hold the rights
+-- to change every node: an elevated administrator's does.  A node that
+-- cannot be carried over, and a file with a name in a directory the plan
+-- did not find under the root, fail the run naming the node, and a node
+-- that cannot be written throws; the nodes below it are handed over
+-- already, and a run again finishes them.  On POSIX it does nothing.
+handStore :: HandoverPlan -> HandoverDirection -> FilePath -> IO (Either String Int)
+
+#if defined(mingw32_HOST_OS)
+
+-- | What a node's refusal says a file with a name outside the root is,
+-- to follow the file's path.
+linkedOutsideNode :: String
+linkedOutsideNode = "has another name outside the root, and its security is one for every name, so handing it over would hand over that name too; remove the other name first"
+
+checkHandover direction stateDir = runExceptT (handoverPass Preview direction stateDir)
+
+handStore plan direction stateDir = fmap planNodes <$> runExceptT (handoverPass (Apply plan) direction stateDir)
+
+-- | Whether a pass over the store writes what it works out.
+data Pass
+  = -- | It reads every node and writes none.
+    Preview
+  | -- | It writes each node that is to change, and holds to what a preview
+    -- found.
+    Apply !HandoverPlan
+
+-- | What a walk over a store works from.
+data Env = Env
+  { envPass :: !Pass,
+    envHandover :: !Handover,
+    envLayout :: !HandoverLayout,
+    -- | The directories the service checks before it serves a store, each
+    -- with the access it requires of it, which a preview for the service
+    -- checks as the handover leaves them; none otherwise.
+    envServiceChecks :: ![(FilePath, DirAccess)],
+    -- | The accounts those checks are made for.
+    envAccounts :: !StoreAccounts
+  }
+
+-- | What a walk over a part of the store found.
+data Walk = Walk
+  { -- | The nodes it rewrote, or on a preview would have.
+    wkNodes :: !Int,
+    -- | The file reference number of each directory it entered.
+    wkDirectories :: !(Set Word64),
+    -- | The files it found with more than one name, with the file
+    -- reference number of the directory each name is in, where it could
+    -- not yet tell whether every one is under the root.
+    wkLinked :: ![(FilePath, [Word64])]
+  }
+
+instance Semigroup Walk where
+  first <> second = Walk (wkNodes first + wkNodes second) (wkDirectories first <> wkDirectories second) (wkLinked first <> wkLinked second)
+
+instance Monoid Walk where
+  mempty = Walk 0 Set.empty []
+
+-- | One pass of a handover: the account that runs it, the layout of the
+-- store, the directories above its root, and the walk below.
+handoverPass :: Pass -> HandoverDirection -> FilePath -> ExceptT String IO HandoverPlan
+handoverPass pass direction stateDir = do
+  user <- liftIO tokenUserSid
+  forM_ (handoverUserRefusal user) throwError
+  state <- liftIO (getFullPathName stateDir)
+  let store = takeDirectory state
+  layout <- maybe (throwError (store <> " is a drive's root, which is no store directory to hand over")) pure (handoverLayout store)
+  rootThere <- liftIO (doesPathExist (hlRoot layout))
+  case direction of
+    ToService -> do
+      storeThere <- liftIO (doesPathExist (hlStore layout))
+      unless (rootThere && storeThere) (throwError (missingStore (hlStore layout)))
+      closedAbove layout
+      builders <- liftIO (localGroupSid buildersGroupName)
+      let checks = case pass of
+            Preview -> serviceChecks layout state
+            Apply _ -> []
+      walkStore (Env pass (handoverFor direction user) layout checks (StoreAccounts novaNixServiceSid builders))
+    FromService
+      | rootThere -> walkStore (Env pass (handoverFor direction user) layout [] serviceAlone)
+      | otherwise -> pure (HandoverPlan 0 Set.empty)
+  where
+    serviceAlone = StoreAccounts novaNixServiceSid Nothing
+
+-- | Why a store that does not exist is refused a handover to the service,
+-- given its directory.
+missingStore :: FilePath -> String
+missingStore store = store <> " does not exist, and install hands over a store that is there and makes none; use the store once with nova-nix, which makes it, and run install again"
+
+-- | The directories the service checks of a store before it serves it, by
+-- path, given the layout of the handover and the store's state directory:
+-- the root, where it is not the store's directory, and the store's
+-- directory and its state directory, each with the access the service
+-- requires of it ('storeDirectories', 'stateDirectories').
+serviceChecks :: HandoverLayout -> FilePath -> [(FilePath, DirAccess)]
+serviceChecks layout state =
+  [(hlRoot layout, ParentAccess) | hlRoot layout /= hlStore layout] <> [(hlStore layout, StoreAccess), (state, StateAccess)]
+
+-- | Fail where a directory above the root of a handover could be changed
+-- by an account other than the service, SYSTEM and Administrators, which
+-- could then replace the root.  Those are the directories the service's
+-- own check of a store accepts above it.
+closedAbove :: HandoverLayout -> ExceptT String IO ()
+closedAbove layout = do
+  found <- liftIO (distrustedDirectories (StoreAccounts novaNixServiceSid Nothing) [(dir, ParentAccess) | dir <- hlAbove layout])
+  forM_ found $ \(dir, reason) ->
+    throwError (dir <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> ", and it is above " <> hlRoot layout <> ", which the service is to keep: a handover changes no directory above the root, and an account that can change one can replace the root; make it changeable by administrators alone first")
+
+-- | Walk the tree below the root of the layout, which must be a directory
+-- on an NTFS volume, handing each node over, the entries of a directory
+-- before it, and say what was found.  A node is opened once and
+-- everything is done through its handle; a directory's entries are
+-- opened by the file IDs it lists them with and by no name.
+walkStore :: Env -> ExceptT String IO HandoverPlan
+walkStore env = ExceptT . withNodeAt root $ \node -> runExceptT $ do
+  info <- liftIO (nodeInfo root node)
+  case nodeKind (niAttributes info) of
+    LeafNode -> throwError (root <> " is not a directory, or is a link, which a handover does not follow")
+    DirectoryNode -> pure ()
+  volume <- liftIO (nodeVolume root node)
+  forM_ (volumeRefusal root volume) throwError
+  walk <- visit env root node
+  forM_ (find (not . linkedInside (wkDirectories walk) . snd) (wkLinked walk)) $ \(file, _) ->
+    throwError (file <> " " <> linkedOutsideNode)
+  pure (HandoverPlan (wkNodes walk) (wkDirectories walk))
+  where
+    root = hlRoot (envLayout env)
+
+-- | Which file system a node's volume has.
+data Volume
+  = NtfsVolume
+  | -- | ReFS, which a Dev Drive is.
+    ReFsVolume
+  | OtherVolume
+
+-- | Why a handover is refused for the root on the volume given, or
+-- 'Nothing' for NTFS.
+volumeRefusal :: FilePath -> Volume -> Maybe String
+volumeRefusal root volume = case volume of
+  NtfsVolume -> Nothing
+  ReFsVolume -> Just (root <> " is on a ReFS volume, as a Dev Drive is, whose 128-bit file IDs a handover cannot open a directory's entries by; keep the store on an NTFS volume")
+  OtherVolume -> Just (root <> " is not on an NTFS volume, whose file IDs a handover opens a directory's entries by")
+
+-- | What a node is to a walk.
+data NodeKind
+  = -- | A directory, whose entries the walk visits.
+    DirectoryNode
+  | -- | A file, a link, or any other reparse point, which the walk does not
+    -- enter: what a link leads to is not the store's.  Its own security
+    -- is handed over.
+    LeafNode
+
+-- | What a node with the attributes given is.
+nodeKind :: Word32 -> NodeKind
+nodeKind attributes
+  | attributes .&. fILE_ATTRIBUTE_REPARSE_POINT /= 0 = LeafNode
+  | attributes .&. fILE_ATTRIBUTE_DIRECTORY /= 0 = DirectoryNode
+  | otherwise = LeafNode
+
+-- | Hand over the node at the path, which is open as given, and what is
+-- under it, and say what was found.
+visit :: Env -> FilePath -> Node -> ExceptT String IO Walk
+visit env path node = do
+  info <- liftIO (nodeInfo path node)
+  case nodeKind (niAttributes info) of
+    LeafNode -> do
+      linked <- linkedNames env path node info
+      own <- handoverNode env path node
+      pure (linked <> nodesWalk own)
+    DirectoryNode -> do
+      children <- liftIO (nodeChildren path node)
+      vetRoot env path children
+      inside <- traverse (visitChild env path node) children
+      own <- handoverNode env path node
+      pure (mconcat inside <> nodesWalk own <> directoryWalk (niId info))
+
+-- | A walk that rewrote the number of nodes given.
+nodesWalk :: Int -> Walk
+nodesWalk count = Walk count Set.empty []
+
+-- | A walk that entered the directory with the file ID given.
+directoryWalk :: Word64 -> Walk
+directoryWalk identifier = Walk 0 (Set.singleton identifier) []
+
+-- | A walk that found the file at the path, which has a name in each of
+-- the directories with the file reference numbers given.
+linkedWalk :: FilePath -> [Word64] -> Walk
+linkedWalk path parents = Walk 0 Set.empty [(path, parents)]
+
+-- | Where the other names of a file with more than one are.  A preview
+-- notes them, to compare with the directories it finds in all; the pass
+-- that writes holds to the directories the preview found, and refuses a
+-- file with a name anywhere else, naming it.
+linkedNames :: Env -> FilePath -> Node -> NodeInfo -> ExceptT String IO Walk
+linkedNames env path node info
+  | niNames info <= 1 = pure mempty
+  | otherwise = do
+      parents <- liftIO (nodeLinkParents path node)
+      -- Windows may list fewer names than a file has, none at all where
+      -- memory runs short, so a file whose names are not all listed is
+      -- refused, as its unlisted names cannot be checked.
+      when (length parents /= fromIntegral (niNames info)) $
+        throwError (path <> " has " <> show (niNames info) <> " names and Windows listed " <> show (length parents) <> ", so not every name can be checked to be under the root")
+      case envPass env of
+        Preview -> pure (linkedWalk path parents)
+        Apply (HandoverPlan _ directories) -> do
+          unless (linkedInside directories parents) (throwError (path <> " " <> linkedOutsideNode))
+          pure mempty
+
+-- | Refuse a root that holds an entry other than the store's directory,
+-- given the root's entries, as 'rootForeignEntry' says.
+vetRoot :: Env -> FilePath -> [Child] -> ExceptT String IO ()
+vetRoot env path children
+  | path /= hlRoot layout = pure ()
+  | otherwise = forM_ (rootForeignEntry layout (map childName children)) $ \entry ->
+      throwError (path </> entry <> " is not the store, and " <> path <> " holds the store's directory alone, since a handover changes everything under it; move " <> entry <> " out of " <> path <> " first")
+  where
+    layout = envLayout env
+
+-- | 'visit' of an entry of the directory at the path, opened through the
+-- directory's handle.  An entry that was listed and is gone when it is
+-- opened is passed over, and one it is refused is a refusal.
+visitChild :: Env -> FilePath -> Node -> Child -> ExceptT String IO Walk
+visitChild env parent parentNode child = do
+  opened <- liftIO (withChildNode parentNode child (runExceptT . visit env path))
+  case opened of
+    Right walked -> either throwError pure walked
+    Left (called, code)
+      | code `elem` entryGone -> pure mempty
+      | code == errorAccessDenied -> throwError (path <> " cannot be opened: access is denied")
+      | otherwise -> liftIO (modifyIOError (`ioeSetFileName` path) (failWith called code))
+  where
+    path = parent </> childName child
+
+-- | The errors opening an entry by its file ID answers when it is no
+-- longer there: @ERROR_FILE_NOT_FOUND@, and @ERROR_INVALID_PARAMETER@ for
+-- an ID no file has any more.
+entryGone :: [ErrCode]
+entryGone = [errorFileNotFound, errorInvalidParameter]
+
+-- | @ERROR_INVALID_PARAMETER@.
+errorInvalidParameter :: ErrCode
+errorInvalidParameter = 87
+
+-- | @ERROR_ACCESS_DENIED@ (winerror.h).
+errorAccessDenied :: ErrCode
+errorAccessDenied = 5
+
+-- | Hand over the one node at the path, open as given: 1 where it names
+-- the first account and was, or on a preview would be, rewritten, 0
+-- where it did not.  A node that cannot be carried over ('handoverResult')
+-- is refused, naming it, and so is one the service would refuse as the
+-- handover leaves it, where the preview is of a handover to the service
+-- and the node is one of the directories the service checks.
+handoverNode :: Env -> FilePath -> Node -> ExceptT String IO Int
+handoverNode env path node = do
+  bytes <- liftIO (nodeSecurity path node)
+  security <- maybe (throwError (path <> " " <> unreadableNode)) pure (parseSecurityDescriptor bytes)
+  changed <- either refuse pure (handoverResult (envHandover env) security)
+  forM_ (watchedAccess env path) $ \access ->
+    forM_ (securityDistrust (envAccounts env) access (fromMaybe security changed)) (throwError . serviceRefusal path)
+  case (envPass env, changed) of
+    (Apply _, Just _) -> do
+      sddl <- either refuse pure (handoverSddl (envHandover env) security)
+      forM_ sddl (\text -> liftIO (withSddlDescriptor text (setNodeSecurity path node)))
+    _ -> pure ()
+  pure (maybe 0 (const 1) changed)
+  where
+    refuse :: String -> ExceptT String IO a
+    refuse reason = throwError (path <> " " <> reason)
+
+-- | The access the service requires of the directory at the path, where
+-- it is one the service checks.
+watchedAccess :: Env -> FilePath -> Maybe DirAccess
+watchedAccess env path = snd <$> find (sameDirectory path . fst) (envServiceChecks env)
+
+-- | The refusal of a directory the service would refuse once handed over,
+-- given its path and why.
+serviceRefusal :: FilePath -> Distrust -> String
+serviceRefusal path reason =
+  path <> " " <> distrustWhy "the service, SYSTEM or Administrators" reason <> " as the handover leaves it, and the service refuses a store whose directories any other account can change; correct that first"
+
+-- | An open filesystem node, as nn_winfs opens one.
+newtype Node = Node HANDLE
+
+-- | An entry a directory lists: the file ID it is opened by, whether it is
+-- a directory, and its name.
+data Child = Child
+  { childId :: !Word64,
+    childIsDirectory :: !Bool,
+    childName :: !FilePath
+  }
+
+-- | What a node's handle says of it: its attributes, the number of names
+-- it has, and its file ID.
+data NodeInfo = NodeInfo
+  { niAttributes :: !Word32,
+    niNames :: !Word32,
+    niId :: !Word64
+  }
+
+foreign import ccall unsafe "nn_winfs.h nn_node_open"
+  c_nn_node_open :: CWString -> Ptr HANDLE -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_node_open_child"
+  c_nn_node_open_child :: HANDLE -> CULLong -> CInt -> Ptr HANDLE -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_node_info"
+  c_nn_node_info :: HANDLE -> Ptr CULong -> Ptr CULong -> Ptr CULLong -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_node_link_parents"
+  c_nn_node_link_parents :: HANDLE -> Ptr (Ptr CULLong) -> Ptr CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_node_volume"
+  c_nn_node_volume :: HANDLE -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_node_children"
+  c_nn_node_children :: HANDLE -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_node_security"
+  c_nn_node_security :: HANDLE -> Ptr (Ptr ()) -> Ptr CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall unsafe "nn_winfs.h nn_node_set_security"
+  c_nn_node_set_security :: HANDLE -> Ptr () -> Ptr CString -> IO ErrCode
+
+-- | The call a node call named as having failed, or the fallback.
+failedCall :: String -> Ptr CString -> IO String
+failedCall fallback failedOut = fromMaybe fallback <$> (maybePeek peekCString =<< peek failedOut)
+
+-- | Make a call on a node that answers an error code and names the call
+-- that failed, and throw its failure naming the path of the node.
+nodeCall :: FilePath -> String -> (Ptr CString -> IO ErrCode) -> IO ()
+nodeCall path fallback call = alloca $ \failedOut -> do
+  code <- call failedOut
+  when (code /= 0) $ do
+    called <- failedCall fallback failedOut
+    modifyIOError (`ioeSetFileName` path) (failWith called code)
+
+-- | Run an action on the node at the path, which is closed after it.
+withNodeAt :: FilePath -> (Node -> IO a) -> IO a
+withNodeAt path = bracket open (\(Node handle) -> closeHandle handle)
+  where
+    open = do
+      target <- win32FilePath path
+      withCWString target $ \cTarget -> alloca $ \nodeOut -> do
+        nodeCall path "nn_node_open" (c_nn_node_open cTarget nodeOut)
+        Node <$> peek nodeOut
+
+-- | Run an action on an entry of the directory whose node is given,
+-- opened by its file ID and closed after the action; or say, as the name
+-- of the call and its error code, why it could not be opened.
+withChildNode :: Node -> Child -> (Node -> IO a) -> IO (Either (String, ErrCode) a)
+withChildNode (Node parent) child action = alloca $ \nodeOut -> alloca $ \failedOut -> do
+  code <- c_nn_node_open_child parent (fromIntegral (childId child)) (if childIsDirectory child then 1 else 0) nodeOut failedOut
+  if code /= 0
+    then do
+      called <- failedCall "nn_node_open_child" failedOut
+      pure (Left (called, code))
+    else do
+      handle <- peek nodeOut
+      Right <$> (action (Node handle) `finally` closeHandle handle)
+
+-- | A node's attributes, the number of names it has and its file ID.
+nodeInfo :: FilePath -> Node -> IO NodeInfo
+nodeInfo path (Node handle) = alloca $ \attributesOut -> alloca $ \namesOut -> alloca $ \idOut -> do
+  nodeCall path "nn_node_info" (c_nn_node_info handle attributesOut namesOut idOut)
+  NodeInfo <$> (fromIntegral <$> peek attributesOut) <*> (fromIntegral <$> peek namesOut) <*> (fromIntegral <$> peek idOut)
+
+-- | The file reference number of the directory that holds each name of
+-- the node's file.
+nodeLinkParents :: FilePath -> Node -> IO [Word64]
+nodeLinkParents path (Node handle) = alloca $ \parentsOut -> alloca $ \countOut -> do
+  nodeCall path "nn_node_link_parents" (c_nn_node_link_parents handle parentsOut countOut)
+  count <- fromIntegral <$> peek countOut
+  bracket (peek parentsOut) (void . localFree) $ \parents -> map fromIntegral <$> peekArray count parents
+
+-- | Which file system the volume a node is on has.
+nodeVolume :: FilePath -> Node -> IO Volume
+nodeVolume path (Node handle) = alloca $ \kindOut -> do
+  nodeCall path "nn_node_volume" (c_nn_node_volume handle kindOut)
+  volumeOf <$> peek kindOut
+
+-- | The file system nn_node_volume's answer stands for.
+volumeOf :: CInt -> Volume
+volumeOf kind
+  | kind == volumeNtfs = NtfsVolume
+  | kind == volumeReFs = ReFsVolume
+  | otherwise = OtherVolume
+
+-- | What nn_node_volume answers for NTFS and for ReFS.
+volumeNtfs, volumeReFs :: CInt
+volumeNtfs = 0
+volumeReFs = 1
+
+-- | The entries of a directory's node, other than the directory and its
+-- parent.
+nodeChildren :: FilePath -> Node -> IO [Child]
+nodeChildren path (Node handle) = alloca $ \listOut -> alloca $ \bytesOut -> do
+  nodeCall path "nn_node_children" (c_nn_node_children handle listOut bytesOut)
+  size <- fromIntegral <$> peek bytesOut
+  bracket (peek listOut) (\list -> unless (list == nullPtr) (void (localFree list))) $ \list ->
+    if list == nullPtr then pure [] else childrenIn list size
+
+-- | The entries in a block nn_node_children made: each a 64-bit file ID,
+-- the attributes and the name's length in wide characters as 32 bits
+-- each, and the name, padded to a multiple of 'childRecordAlignment'
+-- bytes.
+childrenIn :: Ptr () -> Int -> IO [Child]
+childrenIn block size = go 0
+  where
+    go offset
+      | offset + childRecordHeaderBytes > size = pure []
+      | otherwise = do
+          identifier <- peekByteOff block offset :: IO Word64
+          attributes <- peekByteOff block (offset + childAttributesOffset) :: IO Word32
+          chars <- fromIntegral <$> (peekByteOff block (offset + childNameLengthOffset) :: IO Word32)
+          name <- peekCWStringLen (castPtr (block `plusPtr` (offset + childRecordHeaderBytes)), chars)
+          rest <- go (offset + paddedSize (childRecordHeaderBytes + chars * wideCharBytes))
+          pure (Child identifier (attributes .&. fILE_ATTRIBUTE_DIRECTORY /= 0) name : rest)
+    paddedSize bytes = (bytes + childRecordAlignment - 1) `div` childRecordAlignment * childRecordAlignment
+
+-- | The layout of an entry nn_node_children writes, in bytes: where the
+-- attributes and the name's length are, where the name starts, and the
+-- multiple of bytes each entry is padded to.
+childAttributesOffset, childNameLengthOffset, childRecordHeaderBytes, childRecordAlignment :: Int
+childAttributesOffset = 8
+childNameLengthOffset = 12
+childRecordHeaderBytes = 16
+childRecordAlignment = 8
+
+-- | The size of a wide character, a UTF-16 unit, in bytes.
+wideCharBytes :: Int
+wideCharBytes = 2
+
+-- | A node's owner and DACL.
+nodeSecurity :: FilePath -> Node -> IO ByteString
+nodeSecurity path (Node handle) = alloca $ \descriptorOut -> alloca $ \lengthOut -> do
+  nodeCall path "nn_node_security" (c_nn_node_security handle descriptorOut lengthOut)
+  bracket (peek descriptorOut) (void . localFree) $ \descriptor -> do
+    size <- peek lengthOut
+    BS.packCStringLen (castPtr descriptor, fromIntegral size)
+
+-- | Give a node the DACL, protected, and the owner of a security
+-- descriptor.
+setNodeSecurity :: FilePath -> Node -> Ptr () -> IO ()
+setNodeSecurity path (Node handle) descriptor =
+  nodeCall path "nn_node_set_security" (c_nn_node_set_security handle descriptor)
+
+#else
+
+checkHandover _ _ = pure (Right (HandoverPlan 0 Set.empty))
+
+handStore _ _ _ = pure (Right 0)
+
+#endif
+
+-- ---------------------------------------------------------------------------
+-- The service's executable
+-- ---------------------------------------------------------------------------
+
+-- | The accounts that may own the service's executable and the directories
+-- on the way to it, and change them: SYSTEM, Administrators and
+-- TrustedInstaller, which owns Program Files and what Windows installs.
+binaryOwners :: [Sid]
+binaryOwners = [localSystemSid, administratorsSid, trustedInstallerSid]
+
+-- | The virtual account of the Windows Modules Installer service, which
+-- owns most of what Windows installs.
+trustedInstallerSid :: Sid
+trustedInstallerSid = serviceSid "TrustedInstaller"
+
+-- | Why a file or a directory on the way to it cannot be trusted to be
+-- the service's executable, or 'Nothing' when it can: it is owned by
+-- SYSTEM, Administrators or TrustedInstaller; it has a DACL; no account
+-- but those three is granted a right that changes it by an entry that
+-- applies to it (an inherit-only entry applies only to what it holds); and
+-- an entry that applies to it grants reading and running it to the
+-- service, or to a group its token holds (Users, Everyone, Authenticated
+-- Users or SERVICE).  An account that could change the executable, or a
+-- directory on its way, could replace the program that a service runs
+-- with the right to hand out the store.
+binaryDistrust :: DirSecurity -> Maybe Distrust
+binaryDistrust (DirSecurity owner dacl)
+  | not (maybe False (`elem` binaryOwners) owner) = Just (OwnedBy owner)
+  | otherwise = case dacl of
+      Nothing -> Just NoDacl
+      Just entries ->
+        listToMaybe (mapMaybe changing entries)
+          <|> (if any opening entries then Nothing else Just NotOpenToService)
+  where
+    changing entry = case entry of
+      UnknownEntry _ -> Just UnreadableEntry
+      _ -> do
+        (flags, rights, sid) <- allowOf entry
+        guard (appliesHere flags && rights .&. changeRights /= 0 && sid `notElem` binaryOwners)
+        Just (ChangeableBy sid (rights .&. changeRights))
+    opening entry = case allowOf entry of
+      Just (flags, rights, sid) ->
+        appliesHere flags && sid `elem` binaryReaders && mapGeneric rights .&. readAndRun == readAndRun
+      Nothing -> False
+    appliesHere flags = flags .&. inheritOnlyAce == 0
+
+-- | The accounts whose entry lets the service read and run its executable:
+-- the service itself, and the groups its token holds, which are Users,
+-- Everyone, Authenticated Users and SERVICE.
+binaryReaders :: [Sid]
+binaryReaders = [novaNixServiceSid, usersSid, everyoneSid, authenticatedUsersSid, serviceGroupSid]
+
+-- | The flags, rights and account of an allow entry of either kind.
+allowOf :: AclEntry -> Maybe (Word8, Word32, Sid)
+allowOf entry = case entry of
+  AllowEntry flags rights sid -> Just (flags, rights, sid)
+  SpecialAllowEntry _ flags rights sid -> Just (flags, rights, sid)
+  _ -> Nothing
+
+-- | @INHERIT_ONLY_ACE@ (winnt.h): the entry applies to what the node
+-- holds and not to the node.
+inheritOnlyAce :: Word8
+inheritOnlyAce = 0x8
+
+-- | @FILE_READ_DATA@ (listing a directory) and @FILE_EXECUTE@ (running a
+-- file, traversing a directory) (winnt.h): what the service needs of its
+-- executable and each directory on the way to it.
+readAndRun :: Word32
+readAndRun = 0x1 .|. 0x20
+
+-- | The rights a mask holds with its generic bits mapped to the file
+-- rights they stand for (winnt.h's @GENERIC_READ@, @GENERIC_EXECUTE@ and
+-- @GENERIC_ALL@, and their file mappings).
+mapGeneric :: Word32 -> Word32
+mapGeneric rights = foldl' (.|.) rights [mapped | (generic, mapped) <- genericMappings, rights .&. generic /= 0]
+  where
+    genericMappings = [(0x80000000, 0x120089), (0x20000000, 0x1200A0), (0x10000000, fileAllAccess)]
+
+-- | A final path as the system spells it, with the @\\\\?\\@ prefix, as an
+-- ordinary path; or why it is not one a program can be trusted from: it
+-- is on a network share.
+plainFinalPath :: FilePath -> Either String FilePath
+plainFinalPath path = case stripPrefix "\\\\?\\" path of
+  Nothing -> Right path
+  Just rest -> case stripPrefix "UNC\\" rest of
+    Just _ -> Left "is on a network share"
+    Nothing -> Right rest
+
+-- | Whether the executable at the path, and each directory on the way to
+-- it, can be trusted to be what the service runs ('binaryDistrust'): the
+-- path that was checked, or the refusal, in nova-nix's words, naming what
+-- cannot and why, and telling where to install nova-nix.  The path is
+-- resolved first to the file it names, every link on the way followed, and
+-- the final path is the one checked and the one answered, so a link
+-- cannot stand in for a trusted place and what is checked is what is run.
+-- The drive's root is not checked, as it is not for a store
+-- ('storeDirectories').  On POSIX there is no service, so nothing is
+-- refused.
+checkServiceBinary :: FilePath -> IO (Either String FilePath)
+
+#if defined(mingw32_HOST_OS)
+
+checkServiceBinary executable = do
+  final <- finalPath executable
+  case plainFinalPath final of
+    Left why -> pure (Left (binaryMessage final why installAdvice))
+    Right path -> do
+      untrusted <- firstJust distrustedBinary (map fst (storeDirectories path))
+      pure (maybe (Right path) (Left . binaryRefusal) untrusted)
+
+-- | The refusal of the executable, or a directory on the way to it, that
+-- cannot be trusted, given it and why.
+binaryRefusal :: (FilePath, Distrust) -> String
+binaryRefusal (node, reason) = binaryMessage node (distrustWhy binaryOwnerNames reason) advice
+  where
+    advice = case reason of
+      OwnedBy _ -> ownerAdvice
+      _ -> installAdvice
+
+-- | The accounts that may own the service's executable, and the
+-- directories on the way to it, as a refusal names them.
+binaryOwnerNames :: String
+binaryOwnerNames = "SYSTEM, Administrators or TrustedInstaller"
+
+-- | The refusal of the executable, or a directory on the way to it, at
+-- the path, for the reason given, and what to do about it.
+binaryMessage :: FilePath -> String -> String -> String
+binaryMessage path why advice =
+  path <> " " <> why <> ", so it cannot be trusted as the program the service runs; " <> advice
+
+-- | Where to install nova-nix to be the service's program.
+installAdvice :: String
+installAdvice = "install nova-nix where only administrators can change it, such as under Program Files, and run daemon install from there"
+
+-- | What to do about an owner that is none of the accounts that may own
+-- the service's program.  A folder an administrator makes can be owned by
+-- that administrator's own account, one under Program Files too.
+ownerAdvice :: String
+ownerAdvice = "a path the program is run from must be owned by Administrators or SYSTEM, since its owner can change who may write it, and a folder an elevated administrator makes, one under Program Files included, can be owned by that administrator's own account instead; make Administrators its owner, or install nova-nix in a folder they own, and run daemon install from there"
+
+-- | Why the file or directory at the path cannot be trusted to be the
+-- service's executable, or on the way to it, if it cannot.
+distrustedBinary :: FilePath -> IO (Maybe (FilePath, Distrust))
+distrustedBinary node = do
+  descriptor <- entrySecurity node
+  pure ((,) node <$> maybe (Just UnreadableDescriptor) (maybe (Just UnreadableDescriptor) binaryDistrust . parseSecurityDescriptor) descriptor)
+
+foreign import ccall unsafe "nn_winfs.h nn_final_path"
+  c_nn_final_path :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+-- | The final path of the file at the path, every link on the way and the
+-- last followed, with its drive and the @\\\\?\\@ prefix.
+finalPath :: FilePath -> IO FilePath
+finalPath path =
+  modifyIOError (`ioeSetFileName` path) $ do
+    target <- win32FilePath path
+    withCWString target $ \cTarget -> alloca $ \finalOut -> alloca $ \failedOut -> do
+      code <- c_nn_final_path cTarget finalOut failedOut
+      when (code /= 0) $ do
+        called <- maybePeek peekCString =<< peek failedOut
+        failWith (fromMaybe "nn_final_path" called) code
+      bracket (peek finalOut) (void . localFree) peekCWString
+
+#else
+
+checkServiceBinary = pure . Right
+
+#endif
 
 -- ---------------------------------------------------------------------------
 -- The Windows access control list
@@ -1254,6 +2261,19 @@ administratorsSid = Sid "S-1-5-32-544"
 -- | The local Users group, the installer's @BuiltinUsersSid@.
 usersSid :: Sid
 usersSid = Sid "S-1-5-32-545"
+
+-- | Everyone, which every token holds.
+everyoneSid :: Sid
+everyoneSid = Sid "S-1-1-0"
+
+-- | Authenticated Users, which every token of an account that signed in
+-- holds, a service's among them.
+authenticatedUsersSid :: Sid
+authenticatedUsersSid = Sid "S-1-5-11"
+
+-- | SERVICE, the group every service's token holds.
+serviceGroupSid :: Sid
+serviceGroupSid = Sid "S-1-5-6"
 
 -- | @OWNER RIGHTS@, the SID whose entry stands for an object's owner in
 -- place of the rights its owner otherwise holds.

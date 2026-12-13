@@ -227,6 +227,77 @@ unsigned long nn_account_groups(const wchar_t *sid, wchar_t **sids,
 unsigned long nn_account_name(const wchar_t *sid, wchar_t **name,
                               const char **failed);
 
+/* A filesystem node is opened once and everything a handover does to it is
+ * done through that handle, so what is read and what is written are one
+ * file even where a name changes between the two.  Each returns 0, or the
+ * Win32 error code of the call that failed, with *failed naming that call
+ * (a static string).  A node's handle is released with CloseHandle. */
+
+/* Open the node at path, a link not followed, to read its attributes and
+ * its owner and DACL, to write both, and to list it where it is a
+ * directory.  No right to its data or to delete it is asked for, so what
+ * another process holds open for those, as a running daemon holds a store's
+ * database, does not refuse the open. */
+unsigned long nn_node_open(const wchar_t *path, void **node,
+                           const char **failed);
+
+/* Open the entry of the directory whose handle is parent that has the file
+ * ID given, as listed by nn_node_children, a link not followed, with the
+ * rights nn_node_open asks for; the right to list is asked for only where
+ * directory is nonzero.  The entry is found by its ID in the volume the
+ * parent is on, and no name is looked up, so what is opened is the file
+ * that was listed, whatever the names have become.  An entry removed since
+ * it was listed answers ERROR_FILE_NOT_FOUND or ERROR_INVALID_PARAMETER. */
+unsigned long nn_node_open_child(void *parent, unsigned long long id,
+                                 int directory, void **node,
+                                 const char **failed);
+
+/* The attributes (winnt.h's FILE_ATTRIBUTE_*) of the node, the number of
+ * names it has, a directory's and a link's own being one, and its 64-bit
+ * file ID. */
+unsigned long nn_node_info(void *node, unsigned long *attributes,
+                           unsigned long *links, unsigned long long *id,
+                           const char **failed);
+
+/* The file IDs of the directories that hold a name of the file the node
+ * is, one for each name, as an array of *count 64-bit IDs written to
+ * *parents for the caller to release with LocalFree. */
+unsigned long nn_node_link_parents(void *node, unsigned long long **parents,
+                                   unsigned long *count, const char **failed);
+
+/* Which file system the volume the node is on has, to *kind: NTFS, whose
+ * 64-bit file IDs nn_node_open_child opens by, ReFS, whose IDs are 128
+ * bits and which a Dev Drive is, or another. */
+enum { NN_VOLUME_NTFS = 0, NN_VOLUME_REFS = 1, NN_VOLUME_OTHER = 2 };
+unsigned long nn_node_volume(void *node, int *kind, const char **failed);
+
+/* The entries of the directory, other than itself and its parent, as one
+ * block for the caller to release with LocalFree, *bytes long, or NULL
+ * where there are none.  Each entry is a 64-bit file ID, the attributes as
+ * 32 bits, the length of the name in wide characters as 32 bits, and the
+ * name, padded to a multiple of 8 bytes, in this machine's byte order. */
+unsigned long nn_node_children(void *directory, void **list,
+                               unsigned long *bytes, const char **failed);
+
+/* The owner and DACL of the node as nn_entry_security writes them, through
+ * the node's handle. */
+unsigned long nn_node_security(void *node, void **descriptor,
+                               unsigned long *length, const char **failed);
+
+/* Give the node, through its handle, the DACL, protected, of the security
+ * descriptor given, and its owner when it names one, as
+ * nn_entry_set_owner_dacl does by path, except that nothing is passed on to
+ * the node's children: the node alone changes. */
+unsigned long nn_node_set_security(void *node, void *descriptor,
+                                   const char **failed);
+
+/* The final name of the file or directory at path, every link on the way
+ * and the last followed, as the system spells it with its drive and the
+ * \\?\ prefix, written to *final for the caller to release with
+ * LocalFree. */
+unsigned long nn_final_path(const wchar_t *path, wchar_t **final,
+                            const char **failed);
+
 #endif
 
 #endif

@@ -39,8 +39,9 @@ typedef char join_timeout_is_error_timeout[SAME_TIMEOUT ? 1 : -1];
 /* The controls the running service accepts. */
 #define ACCEPTED_CONTROLS (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
 
-/* The one event id every message is written under: the event source has no
- * message file to give ids a text. */
+/* The one event id every message is written under: the message file the
+ * install registers for the event source renders it as the event's one
+ * string, so ids need no text of their own. */
 #define EVENT_ID 1
 
 /* Where the process stands as to the one call it may make to
