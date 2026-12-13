@@ -235,9 +235,9 @@ pipeTests user name =
           assertEqual "not held" (Right (Just Proto.NotTrusted)) outcome
         pure (bySid `andThen` byName `andThen` notHeld),
       -- Windows has no build users, so a build runs as the daemon's own
-      -- account, and only a client trusted-users names may have a program
-      -- run for one.  A build whose output is already valid runs none.
-      runTestM "a build asked over the pipe is refused to a client trusted-users does not name where it would run a program, in words that say the daemon runs builders as its own account, is served where its output is valid, and is made for one it names" $ do
+      -- account, and only a client trusted-users names may have its builders
+      -- run.  A build whose output is already valid runs none.
+      runTestM "a build asked over the pipe is refused to a client trusted-users does not name where it would run a builder, in words that say the daemon runs builders as its own account, is served where its output is valid, and is made for one it names" $ do
         shell <- findTestShell
         let recipe = mkTestBuildDrv shell builtPath "echo built > $out"
             building trustedUsers validBefore expectedBuild expectedValid =

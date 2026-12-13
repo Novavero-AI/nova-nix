@@ -1693,17 +1693,17 @@ servedTests =
                   `andThen` assertEqual "the build an activity of the logger, its builder's line the activity's" [LoggedStart building, LoggedActivityLine building "hi", LoggedStop building] activity
                   `andThen` rooted,
       -- A build runs as the daemon's own account where the daemon has no
-      -- build users, and only a client it trusts may then have a program run
-      -- for one.  A client it does not trust is refused where a build would
-      -- run one, and not where the output is already valid.
-      runTestM "a build through a daemon that lets only a client it trusts have a program run is served to a client it does not trust where the output is valid, stops with the daemon's refusal where a program would run, and is made for one it trusts" $ do
+      -- build users, and only a client it trusts may then have its builders
+      -- run.  A client it does not trust is refused where a build would run
+      -- one, and not where the output is already valid.
+      runTestM "a build through a daemon that lets only a client it trusts have its builders run is served to a client it does not trust where the output is valid, stops with the daemon's refusal where a program would run, and is made for one it trusts" $ do
         shell <- findTestShell
         case builtRecipe shell of
           Left failure -> pure (Fail failure)
           Right (built@(drvPath, _, _), builtOutput) -> do
             let refusal = Left (RealisationStopped (TE.encodeUtf8 (refusedBuildReport drvPath)) 1)
                 building trust validBefore expectedBuild expectedValid =
-                  withServedDaemonFor trust Ops.OnlyTrustedMayBuild unsandboxed $ \served ->
+                  withServedDaemonFor trust Ops.OnlyTrustedRunBuilders unsandboxed $ \served ->
                     withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
                       added <- soAddEvalObjects ops noObjects {eoDerivations = derivationMap [built]}
                       when validBefore (holdValid (stDB (servedStore served)) builtOutput)
@@ -1714,24 +1714,24 @@ servedTests =
             served <- building Proto.NotTrusted True (Right ()) True
             made <- building Proto.Trusted False (Right ()) True
             pure (refused `andThen` served `andThen` made),
-      runTestM "a check through a daemon that lets only a client it trusts have a program run stops with the daemon's refusal for a client it does not trust, whose output is valid, as the check builds it again" $ do
+      runTestM "a check through a daemon that lets only a client it trusts have its builders run stops with the daemon's refusal for a client it does not trust, whose output is valid, as the check builds it again" $ do
         shell <- findTestShell
         case builtRecipe shell of
           Left failure -> pure (Fail failure)
           Right (built@(drvPath, _, _), builtOutput) ->
-            withServedDaemonFor Proto.NotTrusted Ops.OnlyTrustedMayBuild unsandboxed $ \served ->
+            withServedDaemonFor Proto.NotTrusted Ops.OnlyTrustedRunBuilders unsandboxed $ \served ->
               withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
                 added <- soAddEvalObjects ops noObjects {eoDerivations = derivationMap [built]}
                 holdValid (stDB (servedStore served)) builtOutput
                 checked <- soCheck ops drvPath ("out" :| [])
                 pure (assertEqual "added" (Right ()) added `andThen` assertEqual "checked" (Left (RealisationStopped (TE.encodeUtf8 (refusedBuildReport drvPath)) 1)) checked),
-      -- A builtin fetch runs no program, and makes an output the hash its
-      -- derivation fixes holds it to, so a client the daemon does not let
-      -- have a program run is served it, as upstream's daemon serves a
-      -- builtin to every client it admits.
-      runTestM "a fetch through a daemon that lets only a client it trusts have a program run is made for a client it does not trust, as a builtin runs no program" $
+      -- A builtin fetch without unpacking decodes nothing the client
+      -- supplies, and makes an output held to the hash its derivation
+      -- fixes, so a client the daemon does not let have its builders run is
+      -- served it.
+      runTestM "a fetch that unpacks nothing through a daemon that lets only a client it trusts have its builders run is made for a client it does not trust" $
         let contents = "fetched for a client the daemon does not trust\n"
-         in withHttpServer (\_ _ -> Send (httpResponse "200 OK" contents)) $ \url _ _ -> withServedDaemonFor Proto.NotTrusted Ops.OnlyTrustedMayBuild unsandboxed $ \served ->
+         in withHttpServer (\_ _ -> Send (httpResponse "200 OK" contents)) $ \url _ _ -> withServedDaemonFor Proto.NotTrusted Ops.OnlyTrustedRunBuilders unsandboxed $ \served ->
               case fetchRecipe "fetched" (OtherPlatform "builtin") "builtin:fetchurl" url contents of
                 Right ((fetchedPath, fetchedDrv, fetchedAterm), fetchedOutput) -> do
                   let store = servedStore served

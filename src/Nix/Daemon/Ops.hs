@@ -584,36 +584,38 @@ absoluteLink link = Right (BS.cons slash (BS.intercalate (BS.singleton slash) (r
 -- Trust
 -- ---------------------------------------------------------------------------
 
--- | Which clients a daemon lets have a build run a program, which follows
--- from the account its builds run as.  A derivation's builder is a program
--- unless it is a builtin, which runs in the daemon's own process, so a
--- client the daemon does not let have a program run is still served every
--- output that is valid or that a cache holds, and every build that only
--- runs builtins; the daemon refuses it a build that would run a program
+-- | Which clients a daemon lets run builders for a build, which follows from
+-- the account its builds run as.  A client the daemon does not let run
+-- builders is still served every output that is valid or that a cache
+-- holds, and every build whose builder is a builtin that decodes nothing the
+-- client supplies; the daemon refuses it a build that would spawn a program
+-- or run a builtin that decodes data the client supplies
 -- ("Nix.Daemon.LocalStore"), once the outputs are found neither valid nor
--- substitutable.
+-- substitutable.  A builtin runs in the daemon's own process as its account,
+-- where upstream runs one in a sandboxed child as a build user, so one that
+-- decodes client data would run that decoding at the daemon's privilege.
 data BuilderAccount
-  = -- | Every client the daemon admits may have a program run, as upstream's
-    -- daemon builds for each whatever its builds run as: a build user where
-    -- the daemon is root on Linux or macOS, and its own account where it is
-    -- not.
-    AdmittedMayBuild
-  | -- | Only a client the daemon trusts may have a program run.  A build
+  = -- | Every client the daemon admits may have its builders run, as
+    -- upstream's daemon builds for each whatever its builds run as: a build
+    -- user where the daemon is root on Linux or macOS, and its own account
+    -- where it is not.
+    AdmittedRunBuilders
+  | -- | Only a client the daemon trusts may have its builders run.  A build
     -- runs as the account the daemon runs as, so a client that could ask
     -- for one could run any builder as that account and write the store
     -- paths other clients run.
-    OnlyTrustedMayBuild
+    OnlyTrustedRunBuilders
   deriving (Eq, Show)
 
 -- | The rule of a daemon on a host.  Windows has no build users yet, so a
 -- build there runs as the account the daemon runs as, and only a client
--- the daemon trusts may have a program run.  Windows takes
--- 'AdmittedMayBuild' once a build through the daemon runs as the account of
--- a build slot, one of the accounts the Windows sandbox makes for builds,
+-- the daemon trusts may have its builders run.  Windows takes
+-- 'AdmittedRunBuilders' once a build through the daemon runs as the account
+-- of a build slot, one of the accounts the Windows sandbox makes for builds,
 -- in place of the daemon's.
 builderAccountFor :: Host -> BuilderAccount
-builderAccountFor PosixHost = AdmittedMayBuild
-builderAccountFor WindowsHost = OnlyTrustedMayBuild
+builderAccountFor PosixHost = AdmittedRunBuilders
+builderAccountFor WindowsHost = OnlyTrustedRunBuilders
 
 -- | What becomes of a request.
 data Authorization
@@ -981,8 +983,8 @@ data Work m = Work
     workSettings :: !ConnectionSettings,
     -- | Whether the daemon trusts the client.
     workTrust :: !Trust,
-    -- | Which clients the daemon lets have a program run for a build, which
-    -- with 'workTrust' decides whether a build for this client may.
+    -- | Which clients the daemon lets have their builders run, which with
+    -- 'workTrust' decides whether a build for this client may.
     workBuilderAccount :: !BuilderAccount
   }
 

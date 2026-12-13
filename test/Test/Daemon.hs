@@ -1148,9 +1148,10 @@ daemonSubstituter, trustedSubstituter :: Text
 daemonSubstituter = "https://cache.example.org/"
 trustedSubstituter = "https://trusted.example.org/"
 
--- | What a daemon that lets only a client it trusts have a program run tells
--- one it does not trust whose build would run one: the derivation, then why
--- and what to do, as upstream's daemon words a build it will not run.
+-- | What a daemon that lets only a client it trusts have its builders run
+-- tells one it does not trust whose build would run one: the derivation,
+-- then why and what to do, laid out as upstream lays out its refusal of a
+-- build because local builds are disabled.
 refusedBuildReport :: StorePath -> Text
 refusedBuildReport drv =
   "Cannot build '"
@@ -1255,7 +1256,7 @@ scriptTest name check = runTest name (maybe (Fail "the fixtures do not build") c
 -- | The scripts' store: the valid paths and their infos, what it was
 -- asked in order, latest first, the NARs it imported, and the settings
 -- and the client its latest call ran under: whether the daemon trusts it,
--- and which clients the daemon lets have a program run.
+-- and which clients the daemon lets have their builders run.
 data Fake = Fake
   { fakeValid :: !(Map.Map StorePath Proto.UnkeyedValidPathInfo),
     fakeCalls :: ![Text],
@@ -1679,17 +1680,17 @@ testDaemonServer = do
       -- The store judges a build for a client by what each operation's work
       -- carries, so the daemon's rule and its trust in the client reach
       -- every operation as they are.
-      scriptTest "each operation's work says whether the daemon trusts the client and which clients the daemon lets have a program run" $ \fx ->
+      scriptTest "each operation's work says whether the daemon trusts the client and which clients the daemon lets have their builders run" $ \fx ->
         allFailures
           [ let (ended, _, after) = runScript serverConfig {Conn.scBuilderAccount = account} trust (startingStore fx) [clientHello 38, reqPath 1 fooPath]
              in assertEqual "end" Conn.ClientClosed ended `andThen` assertEqual "the client" (Just (trust, account)) (fakeClient after)
           | trust <- [Proto.Trusted, Proto.NotTrusted],
-            account <- [Ops.AdmittedMayBuild, Ops.OnlyTrustedMayBuild]
+            account <- [Ops.AdmittedRunBuilders, Ops.OnlyTrustedRunBuilders]
           ],
       -- Windows has no build users, so a build there runs as the daemon's
       -- own account.
-      runTest "a daemon lets every client it admits build on a POSIX host, as upstream's does, and only a client it trusts on Windows" $
-        assertEqual "accounts" [(PosixHost, Ops.AdmittedMayBuild), (WindowsHost, Ops.OnlyTrustedMayBuild)] [(host, Ops.builderAccountFor host) | host <- [minBound .. maxBound]],
+      runTest "a daemon lets every client it admits have its builders run on a POSIX host, as upstream's does, and only a client it trusts on Windows" $
+        assertEqual "accounts" [(PosixHost, Ops.AdmittedRunBuilders), (WindowsHost, Ops.OnlyTrustedRunBuilders)] [(host, Ops.builderAccountFor host) | host <- [minBound .. maxBound]],
       scriptTest "no client may have a collection ignore liveness, and the refusal leaves the connection open" $ \fx ->
         let ignoring = le64 20 <> le64 2 <> le64 1 <> le64 1 <> le64 0 <> le64 0 <> le64 0 <> le64 0
             refused trust =
@@ -2615,11 +2616,11 @@ testDaemonBuilds = do
           withBuildable shell $ \_ serve -> do
             (_, reply) <- serve [le64 9 <> wstrs [pathOnWire missingPath] <> le64 1]
             pure (assertEqual "refused" (msgError "repairing is not available in nova-nix") reply),
-        -- A client the daemon does not let have a program run is refused
+        -- A client the daemon does not let have its builders run is refused
         -- only where a build would run one, which is after its outputs are
         -- found neither valid nor substitutable.
-        runTestM "where only a client the daemon trusts may have a program run, one it does not trust is served an output that is valid already, named as a derivation, as a build and as a build with results, and no program is run" $
-          withBuildableFor Proto.NotTrusted Ops.OnlyTrustedMayBuild buildableConfig (mkTestBuildDrv shell builtPath "exit 1") $ \store serve -> do
+        runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is served an output that is valid already, named as a derivation, as a build and as a build with results, and no builder is run" $
+          withBuildableFor Proto.NotTrusted Ops.OnlyTrustedRunBuilders buildableConfig (mkTestBuildDrv shell builtPath "exit 1") $ \store serve -> do
             holdValid (stDB store) builtPath
             (builtEnd, built) <- serve [buildRequest 9 normalMode, reqPath 1 builtPath]
             (resultsEnd, withResults) <- serve [buildRequest 46 normalMode, reqPath 1 builtPath]
@@ -2628,7 +2629,7 @@ testDaemonBuilds = do
                 `andThen` assertEqual "built" (Right (1, True)) (builtAnswer built)
                 `andThen` assertEqual "results, ended" Conn.ClientClosed resultsEnd
                 `andThen` assertEqual "results" (Right ([keyedBuilt (Proto.Succeeded (Proto.Success Proto.AlreadyValid (outputAt builtPath)))], True)) (resultsAnswer withResults),
-        runTestM "where only a client the daemon trusts may have a program run, one it does not trust is served an output a cache holds, named as a derivation, as a build and as a build with results, and no program is run" $ do
+        runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is served an output a cache holds, named as a derivation, as a build and as a build with results, and no builder is run" $ do
           built <- withCachedDerivation shell id $ \store _ serve -> do
             (ended, reply) <- serve [buildRequest 9 normalMode, reqPath 1 cachedPath]
             valid <- isValid store cachedPath
@@ -2641,10 +2642,10 @@ testDaemonBuilds = do
         -- The refusal is of a build, so what the client is refused is the
         -- build upstream words as it words a build it will not run, and the
         -- connection goes on, as it does after any build that fails.
-        runTestM "where only a client the daemon trusts may have a program run, one it does not trust is refused a build, a build with results and a check that would run one, in upstream's words, and keeps its connection" $ do
+        runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is refused a build, a build with results and a check that would run one, laid out as upstream lays out a refusal of a build, and keeps its connection" $ do
           let report = TE.encodeUtf8 (refusedBuildReport builtDrvPath)
               refusing validBefore request answered =
-                withBuildableFor Proto.NotTrusted Ops.OnlyTrustedMayBuild buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \store serve -> do
+                withBuildableFor Proto.NotTrusted Ops.OnlyTrustedRunBuilders buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \store serve -> do
                   when validBefore (holdValid (stDB store) builtPath)
                   (ended, reply) <- serve [request, reqPath 1 builtPath]
                   valid <- isValid store builtPath
@@ -2659,7 +2660,7 @@ testDaemonBuilds = do
         -- A plan made before the build, which says a cache holds the
         -- output, is outrun by a substitute that fails and falls back to a
         -- build, so the refusal is made where the build would run.
-        runTestM "where only a client the daemon trusts may have a program run, one it does not trust is refused a build that a cache's failed substitute falls back to, as it is one no cache holds" $
+        runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is refused a build that a cache's failed substitute falls back to, as it is one no cache holds" $
           withCachedDerivation shell (\config -> config {ncFallback = True}) $ \store cache serve -> do
             Dir.removeFile (cache </> "nar" </> T.unpack (spName cachedPath) <> ".nar")
             (ended, reply) <- serve [buildRequest 9 normalMode, reqPath 1 cachedPath]
@@ -2671,32 +2672,101 @@ testDaemonBuilds = do
                   `andThen` assertEqual "then the build was refused, and the next request answered" refused (BS.drop (BS.length reply - BS.length refused) reply)
                   `andThen` assertEqual "valid" False valid
               ),
-        -- A builtin runs no program, so it is made for any client the
-        -- daemon admits, as upstream's daemon makes it; one the daemon has
-        -- none of fails as upstream's builder process fails it.
-        runTestM "where only a client the daemon trusts may have a program run, one it does not trust has a build whose builder is a builtin made, not refused, as no program runs" $
-          withBuildableFor Proto.NotTrusted Ops.OnlyTrustedMayBuild buildableConfig (mkTestBuildDrv shell builtPath "exit 0") {drvBuilder = "builtin:nonesuch"} $ \_ serve -> do
-            (_, reply) <- serve [buildRequest 46 normalMode]
-            pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
-              Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure status message _)) _ _ _ _ _)] ->
-                assertEqual "failed as a builder does" Proto.PermanentFailure status
-                  `andThen` assertEqual "not refused" False ("trusted-users" `BS.isInfixOf` message)
-                  `andThen` assertEqual "the builtin's own error is logged" True ("unsupported builtin builder" `BS.isInfixOf` reply)
-              other -> Fail ("expected a failed result, got " <> T.pack (show other)),
-        runTestM "a client the daemon trusts has a build made whichever clients may build, and one it does not trust has it made where every admitted client may" $ do
+        -- A builtin runs in the daemon's process as its account, where
+        -- upstream runs one in a sandboxed child as a build user, so a
+        -- client the daemon does not let have its builders run is refused a
+        -- builtin that decodes data it supplies as it is a program, and is
+        -- served one that decodes none.  The builder's name is compared in
+        -- exactly the case upstream compares it in.  A client the daemon
+        -- trusts has each builtin run, which fails in its own words here for
+        -- want of attributes.
+        runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is refused a builder that spawns a program or decodes data it supplies, and is served a builtin that decodes none, which a client the daemon trusts has run as well" $ do
+          let refusal = TE.encodeUtf8 (refusedBuildReport builtDrvPath)
+              builtinDrv builder attrs = (mkTestBuildDrv shell builtPath "exit 0") {drvBuilder = builder, drvArgs = [], drvPlatform = OtherPlatform "builtin", drvEnv = Map.fromList attrs}
+              failureOf reply = case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+                Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed failure) _ _ _ _ _)] -> Right failure
+                other -> Left ("expected a failed result, got " <> T.pack (show other))
+              -- A builtin that ran failed in its own words and as a builder
+              -- does, and the daemon's refusal is not what it said.
+              ranOwnWords words_ reply = case failureOf reply of
+                Right (Proto.Failure status message _) ->
+                  assertEqual "failed as a builder does" Proto.PermanentFailure status
+                    `andThen` assertEqual "not refused" False ("trusted-users" `BS.isInfixOf` message)
+                    `andThen` assertEqual "the builtin's own error is logged" True (words_ `BS.isInfixOf` reply)
+                Left failure -> Fail failure
+              refused reply = case failureOf reply of
+                Right failure -> assertEqual "refused" (Proto.Failure Proto.InputRejected refusal False) failure
+                Left failure -> Fail failure
+              serving trust builder attrs check = withBuildableFor trust Ops.OnlyTrustedRunBuilders buildableConfig (builtinDrv builder attrs) $ \store serve -> do
+                (_, reply) <- serve [buildRequest 46 normalMode]
+                valid <- isValid store builtPath
+                pure (check reply `andThen` assertEqual "nothing made" False valid)
+              -- Each builder, the attributes it is given, the words the
+              -- builtin fails in where it is run, if it is one, and whether
+              -- an untrusted client is refused it.
+              cases =
+                [ ("builtin:unpack", [], Just "builtin:unpack: derivation has no 'srcs'", True),
+                  ("builtin:fetchzip", [], Just "builtin:fetchzip: derivation has no 'url' or 'urls'", True),
+                  ("builtin:fetchurl", [("unpack", "1")], Just "builtin:fetchurl: derivation has no 'url' or 'urls'", True),
+                  ("builtin:fetchurl", [], Just "builtin:fetchurl: derivation has no 'url' or 'urls'", False),
+                  ("builtin:fetchurl", [("unpack", "0"), ("executable", "1")], Just "builtin:fetchurl: derivation has no 'url' or 'urls'", False),
+                  ("builtin:buildenv", [], Just "builtin:buildenv: attribute 'derivations' missing", False),
+                  ("builtin:nonesuch", [], Just "unsupported builtin builder", False),
+                  -- Another case is not the prefix, so it names a program.
+                  ("Builtin:fetchurl", [], Nothing, True),
+                  ("BUILTIN:unpack", [], Nothing, True)
+                ] ::
+                  [(BS.ByteString, [(Text, BS.ByteString)], Maybe BS.ByteString, Bool)]
+          untrusted <-
+            traverse
+              ( \(builder, attrs, ownWords, isRefused) ->
+                  serving Proto.NotTrusted builder attrs (if isRefused then refused else maybe (const (Fail "a builder that is not refused has no words of its own")) ranOwnWords ownWords)
+              )
+              cases
+          trusted <-
+            traverse
+              (\(builder, attrs, ownWords, _) -> maybe (pure Pass) (serving Proto.Trusted builder attrs . ranOwnWords) ownWords)
+              cases
+          pure (allFailures (untrusted <> trusted)),
+        -- What a client the daemon does not let have a program run is
+        -- refused must not be made through a builtin it is served: a
+        -- derivation of a builtin that is served, which takes the output of
+        -- a program's derivation as an input, is not built, as one whose
+        -- input failed is not, and the program's output is not made.
+        runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is refused a program that a builtin it is served takes as an input, and the builtin's derivation fails as one with a failed dependency does, with neither output made" $ do
+          let root = (mkTestBuildDrv shell builtPath "exit 0") {drvBuilder = "builtin:buildenv", drvArgs = [], drvPlatform = OtherPlatform "builtin", drvInputDrvs = Map.singleton failingDrvPath ["out"], drvEnv = Map.fromList [("derivations", ""), ("manifest", "")]}
+              program = mkTestBuildDrv shell failingPath "echo ran > $out"
+              -- Upstream's report of a derivation not built because an
+              -- input failed, over the derivation's output paths.
+              dependencyFailed = "Cannot build '" <> spelled builtDrvPath <> "'.\nReason: 1 dependency failed.\nOutput paths:\n  " <> spelled builtPath
+          withBuildableFor Proto.NotTrusted Ops.OnlyTrustedRunBuilders buildableConfig root $ \store serve -> do
+            holdDerivation (stDB store) (stDir store) failingDrvPath program
+            (ended, reply) <- serve [buildRequest 46 normalMode]
+            inputMade <- isValid store failingPath
+            rootMade <- isValid store builtPath
+            pure $ case decodeWhole (textsThenEnd (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+              Right (texts, Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure status message _)) _ _ _ _ _)]) ->
+                assertEqual "ended" Conn.ClientClosed ended
+                  `andThen` assertEqual "the input's refusal is what was sent" [TE.encodeUtf8 ("error: " <> T.replace "\n" "\n       " (refusedBuildReport failingDrvPath))] texts
+                  `andThen` assertEqual "the root's kind" Proto.DependencyFailed status
+                  `andThen` assertEqual "the root's report" dependencyFailed message
+                  `andThen` assertEqual "the input's output is made" False inputMade
+                  `andThen` assertEqual "the root's output is made" False rootMade
+              other -> Fail ("expected a result that a dependency failed, got " <> T.pack (show other)),
+        runTestM "a client the daemon trusts has a build made whichever clients may have their builders run, and one it does not trust has it made where every admitted client may" $ do
           let madeFor trust account =
                 withBuildableFor trust account buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \store serve -> do
                   (ended, _) <- serve [le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
                   valid <- isValid store builtPath
                   pure (assertEqual "ended" Conn.ClientClosed ended `andThen` assertEqual "valid" True valid)
-          trustedWhereOnlyTrusted <- madeFor Proto.Trusted Ops.OnlyTrustedMayBuild
-          trustedWhereAdmitted <- madeFor Proto.Trusted Ops.AdmittedMayBuild
-          untrustedWhereAdmitted <- madeFor Proto.NotTrusted Ops.AdmittedMayBuild
+          trustedWhereOnlyTrusted <- madeFor Proto.Trusted Ops.OnlyTrustedRunBuilders
+          trustedWhereAdmitted <- madeFor Proto.Trusted Ops.AdmittedRunBuilders
+          untrustedWhereAdmitted <- madeFor Proto.NotTrusted Ops.AdmittedRunBuilders
           pure (trustedWhereOnlyTrusted `andThen` trustedWhereAdmitted `andThen` untrustedWhereAdmitted),
         -- A store path as it is is substituted and never built, so a client
         -- the daemon does not trust has it as any other has.
-        runTestM "where only a client the daemon trusts may build, one it does not trust is still served a path as it is, ensured or realised, and is told no cache holds one none does, the connection going on" $
-          withBuildableFor Proto.NotTrusted Ops.OnlyTrustedMayBuild buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \_ serve -> do
+        runTestM "where only a client the daemon trusts may have its builders run, one it does not trust is still served a path as it is, ensured or realised, and is told no cache holds one none does, the connection going on" $
+          withBuildableFor Proto.NotTrusted Ops.OnlyTrustedRunBuilders buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \_ serve -> do
             let message = "path '" <> pathOnWire missingPath <> "' is required, but there is no substituter that can build it"
             (ensuredEnd, ensured) <- serve [reqPath 10 missingPath, reqPath 1 missingPath]
             (realisedEnd, realised) <- serve [le64 46 <> wstrs [pathOnWire missingPath] <> le64 0, reqPath 1 missingPath]
@@ -2943,7 +3013,7 @@ withBuildableFor trust account config drv body =
 -- file:// cache holds and whose builder would fail if it ran, the daemon's
 -- settings asking that cache, adjusted as given: the store, the cache's
 -- directory, and a way to serve a client the daemon does not trust, where
--- only a client it trusts may have a program run.
+-- only a client it trusts may have its builders run.
 withCachedDerivation :: Text -> (NixConfig -> NixConfig) -> (Store -> FilePath -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
 withCachedDerivation shell adjust body =
   withServedStore $ \root store served _ _ -> do
@@ -2955,7 +3025,7 @@ withCachedDerivation shell adjust body =
         let config = adjust buildableConfig {ncSubstituters = [directoryUrl cache], ncTrustedPublicKeys = [publicKey]}
             serve requests = do
               (transport, written) <- memoryTransport (clientHello 38 : requests)
-              ended <- serveLocal served (servedConfig config) {Conn.scBuilderAccount = Ops.OnlyTrustedMayBuild} Proto.NotTrusted transport
+              ended <- serveLocal served (servedConfig config) {Conn.scBuilderAccount = Ops.OnlyTrustedRunBuilders} Proto.NotTrusted transport
               (,) ended . BS.drop (BS.length (serverHello 38 Proto.NotTrusted)) <$> written
         body store cache serve
 

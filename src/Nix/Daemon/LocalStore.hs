@@ -20,9 +20,9 @@
 -- substitution goals start theirs ('storeActivity'), each line its
 -- builder writes a result of it.
 --
--- Where the daemon lets only a client it trusts have a program run, a
--- client it does not trust is refused a build or a check only where it
--- would run one: the configuration an operation builds under says so
+-- Where the daemon lets only a client it trusts have its builders run, a
+-- client it does not trust is refused a build or a check only where one
+-- would run: the configuration an operation builds under says so
 -- ('builderAdmission'), and "Nix.Builder" refuses at the point it would
 -- build, once the outputs are found neither valid nor substitutable.
 --
@@ -344,29 +344,34 @@ data Working = Working !BuildConfig !Store
 -- ('storeSettings'), which has no cache when the client said not to
 -- substitute, as upstream's worker has none then, and finds the openings
 -- the connection's other operations made.  A build for a client the daemon
--- does not let have a program run is refused where it would run one
+-- does not let have its builders run is refused where one would run
 -- ('builderAdmission').
 operationStore :: ServedStore -> NixConfig -> Store -> CacheOpenings -> Work IO -> Working
 operationStore served daemonConfig store openings w = Working config store {stLogger = tunnelLogger served (workReport w)}
   where
     config = (settingsBuildConfig (ssDefaults served) (OpeningsShared openings) (storeSettings daemonConfig (workSettings w)) (stDir store)) {bcBuilderAdmission = builderAdmission (workBuilderAccount w) (workTrust w)}
 
--- | Whether a build for a client may run a program: it may unless the
--- daemon lets only a client it trusts have one run and does not trust this
--- client.  The refusal is made where a build would run the program, once
--- the outputs are found neither valid nor substitutable, not by what a
--- request names, which would refuse an output that is already there or
--- that a cache holds, and not by a plan made first, which a substitute that
--- fails and falls back to a build would outrun.
+-- | Whether a build for a client may run its builders: it may unless the
+-- daemon lets only a client it trusts have them run and does not trust this
+-- client.  Builtins run in the daemon's own process as its account, where
+-- upstream runs one in a sandboxed child as a build user, so an untrusted
+-- client is refused a builtin that decodes data it supplies as it is a
+-- program, until builds run as build accounts ('Nix.Builder.builderActionOf').
+-- The refusal is made where a builder would run, once the outputs are found
+-- neither valid nor substitutable, not by what a request names, which would
+-- refuse an output that is already there or that a cache holds, and not by a
+-- plan made first, which a substitute that fails and falls back to a build
+-- would outrun.
 builderAdmission :: BuilderAccount -> Trust -> BuilderAdmission
 builderAdmission account trust = case (account, trust) of
-  (OnlyTrustedMayBuild, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
-  (OnlyTrustedMayBuild, Trusted) -> BuildersAdmitted
-  (AdmittedMayBuild, _) -> BuildersAdmitted
+  (OnlyTrustedRunBuilders, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
+  (OnlyTrustedRunBuilders, Trusted) -> BuildersAdmitted
+  (AdmittedRunBuilders, _) -> BuildersAdmitted
 
 -- | What a client the daemon does not trust is told where only a client it
--- trusts may have a program run.  Upstream's daemon has no such rule, so
--- the words are nova-nix's, under upstream's lines of a refused build.
+-- trusts may have its builders run.  Upstream's daemon has no such rule, so
+-- the words are nova-nix's, laid out as upstream lays out its refusal of a
+-- build because local builds are disabled.
 untrustedBuilderRefusal :: BuilderRefusal
 untrustedBuilderRefusal =
   BuilderRefusal
