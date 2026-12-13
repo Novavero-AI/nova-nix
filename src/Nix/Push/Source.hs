@@ -6,7 +6,8 @@
 --
 -- A source gives the records a push needs of a path in two ways, so that
 -- computing the closure asks only the references: 'psReferences', and
--- 'psPathInfo' for the NAR hash and deriver of a path that is sent.
+-- 'psPathInfo' for the NAR hash, the deriver, the signatures and the
+-- content address of a path that is sent.
 module Nix.Push.Source
   ( PushSource (..),
     PushedPath (..),
@@ -14,7 +15,9 @@ module Nix.Push.Source
   )
 where
 
+import Data.Set (Set)
 import Data.Text (Text)
+import Nix.Daemon.Protocol (ContentAddress, Signature)
 import Nix.Logger (Logger)
 import Nix.Store (Store (..), queryAllValidPaths, queryPathInfo, queryReferences, volumeCaseHack)
 import qualified Nix.Store.DB as DB
@@ -22,8 +25,10 @@ import Nix.Store.Path (StoreDir, StorePath, parseStorePath)
 import qualified NovaCache.NAR as NAR
 
 -- | What a source records of a path a push sends: the NAR hash it was
--- registered under, the paths it refers to and the derivation that built
--- it, if known.
+-- registered under, the paths it refers to, the derivation that built it,
+-- if known, the signatures it carries and the content address its name
+-- was made from, if it was.  These are what upstream's copy takes of a
+-- path's info into the narinfo it writes.
 data PushedPath = PushedPath
   { -- | The hash of the path's NAR serialisation, as a store's database
     -- spells it ('Hash.formatNixHash').
@@ -31,7 +36,11 @@ data PushedPath = PushedPath
     -- | The paths it refers to.
     ppReferences :: ![StorePath],
     -- | The derivation that built it.
-    ppDeriver :: !(Maybe StorePath)
+    ppDeriver :: !(Maybe StorePath),
+    -- | The signatures it carries.
+    ppSignatures :: !(Set Signature),
+    -- | The content address its name was made from, if it was.
+    ppContentAddress :: !(Maybe ContentAddress)
   }
   deriving (Eq, Show)
 
@@ -89,7 +98,16 @@ localPathInfo store sp = do
       refTexts <- queryReferences (stDB store) sp
       pure $ do
         refs <- traverse (parseReference store) refTexts
-        Right (Just PushedPath {ppNarHash = DB.piNarHash info, ppReferences = refs, ppDeriver = DB.piDeriver info >>= parseStorePath (stDir store)})
+        Right
+          ( Just
+              PushedPath
+                { ppNarHash = DB.piNarHash info,
+                  ppReferences = refs,
+                  ppDeriver = DB.piDeriver info >>= parseStorePath (stDir store),
+                  ppSignatures = DB.piSignatures info,
+                  ppContentAddress = DB.piContentAddress info
+                }
+          )
 
 -- | A reference as the database spells it, parsed under the store's
 -- directory.

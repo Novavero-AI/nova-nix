@@ -147,7 +147,7 @@ import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), 
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listing (..), Node (..), Package (..), ReadFailure (..), Tree, TreeReader (..), Warning (..), buildEnvFailureText, buildProfile, propagatedTokens, warningText)
-import Nix.Push (PushCompression (..), preparePath, storePathBasename)
+import Nix.Push (PushCompression (..), mkNarInfo, preparePath, storePathBasename)
 import Nix.Push.Source (localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), Store (..), acquirePathLock, addToStore, canonicalizeMetadata, closeStore, collectGarbage, createTreeDirectory, deleteStorePaths, freshCopyPath, gcRootsDir, isValid, openStore, pathLockFilePath, registrationFor, releasePathLock, replaceWithCopy, rewriteRegularFile, storeEntryName, tryAcquirePathLock, waitingForLockMessage, withNewTreeFile, writeDrv)
@@ -9084,12 +9084,13 @@ testBuilder = do
                 `andThen` assertRight
                   "push"
                   prepared
-                  ( \(_, narInfo) ->
-                      assertEqual "Deriver" (Just (storePathBasename testDrvPath)) (NarInfo.niDeriver narInfo)
-                        `andThen` assertEqual
-                          "rendered"
-                          True
-                          (("\nDeriver: " <> storePathBasename testDrvPath <> "\n") `T.isInfixOf` NarInfo.renderNarInfo narInfo)
+                  ( \(artifact, info) ->
+                      let narInfo = fst (mkNarInfo artifact outSP info)
+                       in assertEqual "Deriver" (Just (storePathBasename testDrvPath)) (NarInfo.niDeriver narInfo)
+                            `andThen` assertEqual
+                              "rendered"
+                              True
+                              (("\nDeriver: " <> storePathBasename testDrvPath <> "\n") `T.isInfixOf` NarInfo.renderNarInfo narInfo)
                   )
           BuildFailure msg code -> pure (Fail ("build failed (" <> T.pack (show code) <> "): " <> bytesText msg))
         closeStore store

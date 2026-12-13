@@ -20,11 +20,34 @@
 -- == Where a push reads
 --
 -- A t'PushSource' ("Nix.Push.Source") is what a push reads: each path's
--- references, NAR hash and deriver, which the source records, and its
+-- record, a t'PushedPath', which the source holds, and its
 -- files, which are read from the source's store directory.  A store opened
 -- directly gives its database's records, and a store reached through a
 -- daemon ("Nix.Daemon.ClientStore") asks the daemon for them and reads the
 -- files from the directory the daemon's store keeps them in.
+--
+-- == What a narinfo keeps of a path
+--
+-- A narinfo is made from the path's record ('mkNarInfo'), as upstream's
+-- binary cache store makes one from the path's info
+-- (@BinaryCacheStore::uploadData@ in binary-cache-store.cc at 2.36.0), so
+-- beside the references and the deriver it carries the signatures the
+-- path has in the store, as its @Sig@ lines ('signatureLines'), and the
+-- path's content address, as its @CA@ line.  A path a cache or another
+-- store signed stays signed by them in the cache it is pushed to, and a
+-- content-addressed path keeps the address a substituter accepts it by
+-- with no signature.
+--
+-- A narinfo here is text (nova-cache's @NarInfo@), so a signature whose
+-- key name is not UTF-8 has no @Sig@ line, where upstream writes the
+-- name's bytes: a push warns of each path it leaves one out for
+-- ('logLeftOut').
+--
+-- A nova-cache server keeps the @Sig@ and @CA@ lines of a narinfo it is
+-- sent as they are, and writes its own key's signature after them
+-- (@signNarInfo@ in nova-cache's @NovaCache.Server@), again when one of
+-- them is that signature already.  The round-trip check
+-- ('verifySignedRoundTrip') leans on exactly that.
 --
 -- == Path forms
 --
@@ -101,12 +124,14 @@ module Nix.Push
     -- * Progress lines
     logSkipped,
     logNar,
+    logLeftOut,
     logPushed,
 
     -- * Pure pieces (exported for tests)
     parsePushCompression,
     pushCompressionValues,
     mkNarInfo,
+    signatureLines,
     mkPushArtifact,
     PushArtifact (..),
     planMissing,
@@ -122,13 +147,14 @@ module Nix.Push
 where
 
 import Control.Exception (IOException, displayException, try)
-import Control.Monad (foldM, forM, forM_, unless, when)
+import Control.Monad (foldM, forM, unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.Char (isDigit)
-import Data.List (sort)
+import Data.Either (partitionEithers)
+import Data.List (sort, (\\))
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -137,9 +163,10 @@ import qualified Data.Text.Encoding as TE
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types as HTTP
 import Nix.Compression (compressionNameNone, compressionNameZstd)
+import Nix.Daemon.Protocol (Signature, renderContentAddress, renderSignature)
 import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
 import Nix.Http.Manager (transferManager)
-import Nix.Logger (Logger, logMessage)
+import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StorePath (spHash, spName), defaultStoreDir, storePathBasename, storePathToFilePath, storePathToText)
@@ -427,32 +454,54 @@ mkPushArtifact compression narHash narBytes = case compression of
             paNarSize = BS.length narBytes
           }
 
--- | Construct the narinfo describing a store path.  Every artifact
+-- | Construct the narinfo describing a store path, from the artifact a
+-- push sends for it and the record the source holds of it, and answer
+-- with it the signatures of the path it does not hold.  Every artifact
 -- and NAR field - file hash, file size, compression, object name, NAR
 -- hash, NAR size - comes from the one t'PushArtifact', so the narinfo
 -- is internally consistent by construction.  The @StorePath@ uses
 -- the canonical @\/nix\/store@ form; references and the deriver are
--- basenames, matching the wire format.
+-- basenames, matching the wire format.  The signatures the path carries
+-- are the narinfo's @Sig@ lines, but for those 'signatureLines' leaves
+-- out, and its content address, if it has one, the @CA@ line, as upstream
+-- renders one ('renderContentAddress').
 --
 -- The file hash and size are forced into their @Just@, as the other
 -- fields taken from the artifact are by their strictness, so a narinfo
 -- holds no thunk over the artifact, whose bytes are the whole NAR: a
 -- push that keeps its narinfos until every NAR is in place keeps no NAR.
-mkNarInfo :: PushArtifact -> StorePath -> [StorePath] -> Maybe StorePath -> NarInfo
-mkNarInfo artifact sp refs deriver =
-  NarInfo
-    { niStorePath = storePathToText defaultStoreDir sp,
-      niUrl = narDirSegment <> "/" <> paObjectName artifact,
-      niCompression = paCompressionText artifact,
-      niFileHash = Just $! paFileHash artifact,
-      niFileSize = Just $! fromIntegral (paFileSize artifact),
-      niNarHash = paNarHash artifact,
-      niNarSize = fromIntegral (paNarSize artifact),
-      niReferences = sort (map storePathBasename refs),
-      niDeriver = storePathBasename <$> deriver,
-      niSigs = [],
-      niCA = Nothing
-    }
+mkNarInfo :: PushArtifact -> StorePath -> PushedPath -> (NarInfo, [Signature])
+mkNarInfo artifact sp info =
+  ( NarInfo
+      { niStorePath = storePathToText defaultStoreDir sp,
+        niUrl = narDirSegment <> "/" <> paObjectName artifact,
+        niCompression = paCompressionText artifact,
+        niFileHash = Just $! paFileHash artifact,
+        niFileSize = Just $! fromIntegral (paFileSize artifact),
+        niNarHash = paNarHash artifact,
+        niNarSize = fromIntegral (paNarSize artifact),
+        niReferences = sort (map storePathBasename (ppReferences info)),
+        niDeriver = storePathBasename <$> ppDeriver info,
+        niSigs = spelled,
+        niCA = renderContentAddress <$> ppContentAddress info
+      },
+    leftOut
+  )
+  where
+    (leftOut, spelled) = signatureLines (ppSignatures info)
+
+-- | Signatures as a narinfo's @Sig@ lines, and before them the signatures
+-- that have no line.  The lines are in the order upstream writes the set
+-- it keeps them in: by the key's name, then by the signature's bytes
+-- (@std::set\<Signature\>@ in path-info.hh at 2.34.9 and 2.36.0; 2.24.9
+-- kept their spellings, and so ordered them as text).  Each is spelled as
+-- upstream spells it, its bytes in padded base64.  A signature whose key
+-- name is not UTF-8 has no line, since a narinfo here is text, where
+-- upstream writes the name's bytes as they are.
+signatureLines :: Set Signature -> ([Signature], [Text])
+signatureLines = partitionEithers . map spelled . Set.toAscList
+  where
+    spelled sig = first (const sig) (TE.decodeUtf8' (renderSignature sig))
 
 -- | A NAR's bytes as the parts of a multipart upload, in order: each
 -- holds the part size but the last, which holds the rest.  A part is a
@@ -508,14 +557,16 @@ pushPaths cfg source roots =
       -- confirmed is checked here, by its narinfo, and not in phase 1,
       -- since a narinfo accepted there would announce a path before its
       -- references.
-      forM_ uploaded $ \(sp, narInfo, upload) -> do
-        publishNarInfo logger manager cfg source sp narInfo upload
+      published <- forM uploaded $ \(sp, narInfo, upload) -> do
+        sent <- publishNarInfo logger manager cfg source sp narInfo upload
         logPushed logger sp
-      -- Round-trip: the first pushed narinfo must come back signed.
-      case uploaded of
-        ((sp, _, _) : _) -> verifySignedRoundTrip logger manager cfg sp
+        pure (sp, sent)
+      -- Round-trip: the first pushed narinfo must come back signed by the
+      -- cache.
+      case published of
+        ((sp, sent) : _) -> verifySignedRoundTrip logger manager cfg sp sent
         [] -> pure ()
-      pure PushSummary {psPushed = length uploaded, psSkipped = skipped}
+      pure PushSummary {psPushed = length published, psSkipped = skipped}
 
 -- | Fetch the set of narinfo hashes the cache already stores.  The
 -- endpoint is push-tool plumbing and the server requires the write key
@@ -533,33 +584,35 @@ fetchRemoteHashes manager cfg = do
 -- the cache confirmed the NAR.
 uploadNar :: Logger -> HTTP.Manager -> PushConfig -> PushSource -> Int -> StorePath -> ExceptT Text IO (NarInfo, NarUpload)
 uploadNar logger manager cfg source begun sp = do
-  (artifact, narInfo) <- preparePath (pcCompression cfg) source sp
+  (artifact, info) <- preparePath (pcCompression cfg) source sp
+  let (narInfo, leftOut) = mkNarInfo artifact sp info
   logNar logger sp artifact
+  logLeftOut logger sp leftOut
   upload <- sendNar logger manager cfg begun (niUrl narInfo) (paBytes artifact)
   pure (narInfo, upload)
 
--- | What a push uploads for one store path: its NAR, packaged as the
--- compression asks, and the narinfo that describes it.  The NAR is
+-- | What a push reads of one store path before it sends it: its NAR,
+-- packaged as the compression asks, and the record the source holds of
+-- the path, which its narinfo is made from ('mkNarInfo').  The NAR is
 -- serialized from the source's store directory and held to the NAR hash
--- the source records ('checkRecordedNarHash'); the references and the
--- deriver come from the same record, which is asked for once.
-preparePath :: PushCompression -> PushSource -> StorePath -> ExceptT Text IO (PushArtifact, NarInfo)
+-- the record states ('checkRecordedNarHash'); the record is asked for
+-- once.
+preparePath :: PushCompression -> PushSource -> StorePath -> ExceptT Text IO (PushArtifact, PushedPath)
 preparePath compression source sp = do
   narEntry <- liftIO (ExecBit.serialiseFromPath (psCaseHack source) (storePathToFilePath (psStoreDir source) sp))
   let narBytes = NAR.serialise narEntry
       narHash = Hash.formatNixHash (Hash.hashBytes narBytes)
   recorded <- ExceptT (psPathInfo source sp)
-  liftEither (checkRecordedNarHash recorded narHash sp)
-  let artifact = mkPushArtifact compression narHash narBytes
-  pure (artifact, mkNarInfo artifact sp (foldMap ppReferences recorded) (recorded >>= ppDeriver))
+  info <- liftEither (checkRecordedNarHash recorded narHash sp)
+  pure (mkPushArtifact compression narHash narBytes, info)
 
 -- | Pre-upload integrity gate.  The source recorded the path's NAR hash
 -- at registration; a mismatch now means the path changed on disk - refuse
 -- to publish corruption.  An on-disk path with NO registration (an
 -- interrupted build) is refused too: its references are unknown, so
 -- publishing would fabricate an empty-reference narinfo and serve a
--- closure with holes.
-checkRecordedNarHash :: Maybe PushedPath -> Text -> StorePath -> Either Text ()
+-- closure with holes.  A path that passes is answered with its record.
+checkRecordedNarHash :: Maybe PushedPath -> Text -> StorePath -> Either Text PushedPath
 checkRecordedNarHash recorded narHash sp = case recorded of
   Nothing ->
     Left
@@ -577,7 +630,7 @@ checkRecordedNarHash recorded narHash sp = case recorded of
               <> " but the DB recorded "
               <> ppNarHash info
           )
-    | otherwise -> Right ()
+    | otherwise -> Right info
 
 -- | Recorded and computed NAR hashes match when both parse as
 -- @sha256:@ and nix-base32 and their decoded digests agree.  A recorded
@@ -589,42 +642,56 @@ narHashMatches recorded computed =
     (Right a, Right b) -> a == b
     _ -> recorded == computed
 
--- | Upload a rendered narinfo (the server validates and signs it).  The
--- server checks a narinfo's FileSize and FileHash against the NAR it
--- holds and refuses one whose NAR it does not hold, or holds otherwise,
--- with 400.  After a NAR's upload was not confirmed, a 400 is that
--- refusal, so the NAR is uploaded again, while fewer than
--- 'maxNarUploads' uploads of it have been begun, and the narinfo is
--- sent after it.
-publishNarInfo :: Logger -> HTTP.Manager -> PushConfig -> PushSource -> StorePath -> NarInfo -> NarUpload -> ExceptT Text IO ()
+-- | Upload a rendered narinfo (the server validates and signs it), and
+-- answer the narinfo the server accepted.  The server checks a narinfo's
+-- FileSize and FileHash against the NAR it holds and refuses one whose
+-- NAR it does not hold, or holds otherwise, with 400.  After a NAR's
+-- upload was not confirmed, a 400 is that refusal, so the NAR is uploaded
+-- again, while fewer than 'maxNarUploads' uploads of it have been begun,
+-- and the narinfo made with it is sent after it.
+publishNarInfo :: Logger -> HTTP.Manager -> PushConfig -> PushSource -> StorePath -> NarInfo -> NarUpload -> ExceptT Text IO NarInfo
 publishNarInfo logger manager cfg source sp narInfo upload = do
   let body = TE.encodeUtf8 (renderNarInfo narInfo)
   response <- httpRequest manager "PUT" (cacheUrl cfg object) (authHeaders cfg) (Just body)
   let status = HTTP.responseStatus response
       refused = describeResponse label response
-  unless (status == HTTP.status200) $ case upload of
-    NarUnconfirmed begun completion
-      | status == HTTP.status400 && begun < maxNarUploads -> do
-          logLine logger (retryTag <> refused <> "; uploading the NAR again")
-          (resent, reupload) <- uploadNar logger manager cfg source begun sp
-          publishNarInfo logger manager cfg source sp resent reupload
-      | otherwise ->
-          throwError (refused <> "; the NAR's last completion: " <> completion <> " (" <> countedUploads begun <> " begun)")
-    NarStored -> throwError refused
+  if status == HTTP.status200
+    then pure narInfo
+    else case upload of
+      NarUnconfirmed begun completion
+        | status == HTTP.status400 && begun < maxNarUploads -> do
+            logLine logger (retryTag <> refused <> "; uploading the NAR again")
+            (resent, reupload) <- uploadNar logger manager cfg source begun sp
+            publishNarInfo logger manager cfg source sp resent reupload
+        | otherwise ->
+            throwError (refused <> "; the NAR's last completion: " <> completion <> " (" <> countedUploads begun <> " begun)")
+      NarStored -> throwError refused
   where
     object = narInfoFileName sp
     label = "PUT " <> object
 
--- | Fetch a just-pushed narinfo back and require a signature on it.
-verifySignedRoundTrip :: Logger -> HTTP.Manager -> PushConfig -> StorePath -> ExceptT Text IO ()
-verifySignedRoundTrip logger manager cfg sp = do
+-- | Fetch a just-pushed narinfo back and require the cache's signature on
+-- it, given the narinfo as it was sent: a @Sig@ line beyond those sent,
+-- which the path carried.  nova-cache writes its signature after the
+-- lines it was sent, again when one of them is that signature already,
+-- so what is left of the lines that come back, once each line sent is
+-- taken from them once, is what the cache signed.
+--
+-- The check is exact for a server that writes its signature so, and for
+-- no other: one that kept each signature once would answer, for a path
+-- that carries its signature already, the lines it was sent, and the
+-- check would fail a push that the server signed.  A push has no way to
+-- tell the cache's signature from one the path carried, since it does not
+-- know the cache's public key.
+verifySignedRoundTrip :: Logger -> HTTP.Manager -> PushConfig -> StorePath -> NarInfo -> ExceptT Text IO ()
+verifySignedRoundTrip logger manager cfg sp sent = do
   let object = narInfoFileName sp
       url = pcCacheUrl cfg <> "/" <> object
   response <- httpRequest manager "GET" url [] Nothing
   expectOk ("GET " <> object) response
   narInfo <- liftEither (either (Left . T.pack) Right (parseNarInfo (responseText response)))
-  when (null (niSigs narInfo)) $
-    throwError ("round-trip check failed: " <> object <> " came back unsigned")
+  when (null (niSigs narInfo \\ niSigs sent)) $
+    throwError ("round-trip check failed: " <> object <> " came back unsigned by the cache")
   logLine logger "[ok]    round-trip verified, signature present"
 
 -- ---------------------------------------------------------------------------
@@ -930,6 +997,16 @@ logSkipped logger skipped =
 -- | Report a path's NAR, packaged for the cache, with the NAR's size.
 logNar :: Logger -> StorePath -> PushArtifact -> ExceptT Text IO ()
 logNar logger sp artifact = logLine logger (narTag <> storePathBasename sp <> " (" <> T.pack (show (paNarSize artifact)) <> " bytes)")
+
+-- | Warn of the signatures a path's narinfo leaves out, if any: those
+-- whose key name is not UTF-8 ('signatureLines').
+logLeftOut :: Logger -> StorePath -> [Signature] -> ExceptT Text IO ()
+logLeftOut logger sp leftOut = case length leftOut of
+  0 -> pure ()
+  1 -> warn "a signature whose key name is not UTF-8"
+  several -> warn (T.pack (show several) <> " signatures whose key names are not UTF-8")
+  where
+    warn what = liftIO (logWarning logger ("the narinfo of " <> storePathBasename sp <> " leaves out " <> what))
 
 -- | Report a path whose narinfo the cache now holds.
 logPushed :: Logger -> StorePath -> ExceptT Text IO ()

@@ -94,7 +94,7 @@ import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), ed25519SeedBytes, pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
-import Nix.Store (GcRoot (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, isValid, openStore, queryReferences, storeEntryName)
+import Nix.Store (GcRoot (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, isValid, openStore, queryReferences, registerPath, registrationFor, storeEntryName)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -1202,9 +1202,10 @@ builtResult :: Proto.BuildOutcome -> Proto.BuildResult
 builtResult outcome = Proto.BuildResult outcome 0 0 0 Nothing Nothing
 
 -- | What a push reads of a path the daemon in memory holds with the NAR
--- hash given, as a store's database spells the hash.
+-- hash given, as a store's database spells the hash, and with no deriver,
+-- signature or content address.
 pushedWith :: Proto.NarHash -> [StorePath] -> PushedPath
-pushedWith narHash references = PushedPath (CHash.formatNixHash (CHash.NixHash (Proto.narHashDigest narHash))) references Nothing
+pushedWith narHash references = PushedPath (CHash.formatNixHash (CHash.NixHash (Proto.narHashDigest narHash))) references Nothing Set.empty Nothing
 
 -- | A store path, by the letter its hash repeats and its name.
 lettered :: Char -> Text -> StorePath
@@ -1215,8 +1216,12 @@ lettered letter = StorePath (T.replicate 32 (T.singleton letter))
 pushTrustTests :: Proto.NarHash -> IO [Bool]
 pushTrustTests narHash =
   sequence
-    [ runTestM "a push through the daemon roots each path before it asks its info, and reads the references, NAR hash and deriver the daemon gives" $ do
+    [ runTestM "a push through the daemon roots each path before it asks its info, and reads the references, NAR hash, deriver, signatures and content address the daemon gives" $ do
         daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.singleton barPath), (barPath, Set.empty)]
+        let signatures = Set.fromList (mapMaybe (uncurry Proto.signatureFromParts) [("cache.example.org-1", "\x01\x02"), ("other-1", "\x03")])
+            address = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (Proto.narHashDigest narHash)
+            carrying info = info {Proto.upiDeriver = Just barPath, Proto.upiSignatures = signatures, Proto.upiContentAddress = address}
+        modifyIORef' (fakeHeld daemon) (\held -> held {heldValid = Map.adjust carrying fooPath (heldValid held)})
         (found, absent, listed, referenced, unreferenced) <-
           withDaemonPushSource (storeConfig unusedDir) (fakeConnector daemon) $ \source ->
             (,,,,) <$> psPathInfo source fooPath <*> psPathInfo source missingPath <*> psAllValid source <*> psReferences source fooPath <*> psReferences source missingPath
@@ -1224,7 +1229,8 @@ pushTrustTests narHash =
         dials <- dialCounts (fakeDials daemon)
         let rootedThenAsked path = [TempRooted path, InfoQueried path]
         pure $
-          assertEqual "the record" (Right (Just (pushedWith narHash [barPath]))) found
+          assertEqual "the record" (Right (Just (pushedWith narHash [barPath]) {ppDeriver = Just barPath, ppSignatures = signatures, ppContentAddress = address})) found
+            `andThen` assertEqual "what the daemon was given to answer" (2, Just (Proto.FixedMethod NarIngestion)) (Set.size signatures, Proto.caMethod <$> address)
             `andThen` assertEqual "a path the daemon does not hold" (Right Nothing) absent
             `andThen` assertEqual "every valid path" (Right (sort [fooPath, barPath])) listed
             `andThen` assertEqual "the references of a held path" (Right [barPath]) referenced
@@ -1604,7 +1610,7 @@ servedTests =
                 `andThen` assertEqual "deleted" (Right ()) deleted
                 `andThen` assertEqual "out checked" (Right ()) checkedOut
                 `andThen` assertEqual "dev refused" (Left (RealisationStopped (TE.encodeUtf8 ("some outputs of '" <> storePathToText defaultStoreDir drvPath <> "' are not valid, so checking is not possible")) 1)) checkedDev,
-      runTestM "a push through the daemon writes to a cache byte for byte what a push of the store opened directly writes" $
+      runTestM "a push through the daemon writes to a cache byte for byte what a push of the store opened directly writes, the signatures and the content address the daemon answers in its narinfos" $
         withServedDaemon $ \served -> case throwawayKey (BS.replicate ed25519SeedBytes 5) >>= Signing.parseSecretKey . fst of
           Left failure -> pure (Fail (T.pack failure))
           Right secretKey -> pushedBothWays served secretKey,
@@ -1683,38 +1689,48 @@ fetchRecipe name platform builder url contents = do
   pure ((drvFilePath file, drvFileDerivation file, drvFileATerm file), output)
 
 -- | Paths added through the daemon, and one the store's own writer
--- registers with a deriver, pushed to a cache directory through the daemon
--- and, signed by the same key, from the store opened directly: the two
--- caches hold the same files.
+-- registers with a deriver and a signature, pushed to a cache directory
+-- through the daemon and, signed by the same key, from the store opened
+-- directly: the two caches hold the same files, and the narinfos pushed
+-- through the daemon carry the signature and the content address the
+-- daemon answers.
 pushedBothWays :: Served -> Signing.SecretKey -> IO TestResult
 pushedBothWays served secretKey = fmap (either Fail id) . runExceptT $ do
   let store = servedStore served
       derived = lettered 'd' "derived.drv"
       derivedOutput = lettered 'f' "derived"
       derivedSource = servedRoot served </> "derived-source"
+      deriver = Just (T.pack (storePathToFilePath (stDir store) derived))
       daemonCache = servedRoot served </> "cache-daemon"
       directCache = servedRoot served </> "cache-direct"
       pushTo cache = pushToDirectory (DirectoryPush cache secretKey PushNone)
       entry = NAR.NarDirectory [("link", NAR.NarSymlink "somewhere"), ("data", NAR.NarRegular False "data")]
+      address = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (sha256Digest (NAR.serialise entry))
   tree <- ExceptT . withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> runExceptT $ do
     dependency <- ExceptT (soAddSourceTree ops "dependency" Set.empty (NAR.NarRegular False "dependency"))
     ExceptT (soAddSourceTree ops "tree" (Set.singleton dependency) entry)
   -- The writer records a deriver, which a tree added through the daemon
-  -- has none of, so the narinfos carry that line too.
+  -- has none of, so the narinfos carry that line too, and a signature
+  -- another store gave the path.
   liftIO $ do
     Dir.createDirectoryIfMissing True derivedSource
     BS.writeFile (derivedSource </> "data") "built from a derivation"
-    addToStore store derivedSource derivedOutput (Just (T.pack (storePathToFilePath (stDir store) derived))) [tree]
+    addToStore store derivedSource derivedOutput deriver [tree]
+    registration <- registrationFor store derivedOutput deriver [tree]
+    registerPath (stDB store) registration {prSignatures = maybe Set.empty Set.singleton (Proto.signatureFromParts "another-store-1" "\x01\x02")}
   let roots = [derivedOutput, tree]
   (throughDaemon, direct, daemonFiles, directFiles) <- liftIO $ do
     throughDaemon <- withDaemonPushSource (servedConfig served) (servedConnector served) (\source -> pushTo daemonCache source roots)
     direct <- pushTo directCache (localPushSource store) roots
     (,,,) throughDaemon direct <$> cacheListing daemonCache <*> cacheListing directCache
+  let narInfoLines path = maybe [] BS8.lines (lookup (T.unpack (spHash path) <> ".narinfo") daemonFiles)
   pure $
     assertEqual "pushed through the daemon" (Right (PushSummary 3 0)) throughDaemon
       `andThen` assertEqual "pushed directly" (Right (PushSummary 3 0)) direct
       `andThen` assertEqual "the files of the two caches" directFiles daemonFiles
       `andThen` assertEqual "a narinfo and a NAR for each path, and the cache's own file" True (length daemonFiles > 6)
+      `andThen` assertEqual "the signature the store records of a path, in its narinfo" True ("Sig: another-store-1:AQI=" `elem` narInfoLines derivedOutput)
+      `andThen` assertEqual "the content address the daemon recorded of the tree added through it, in its narinfo" (maybe [] (\ca -> ["CA: " <> TE.encodeUtf8 (Proto.renderContentAddress ca)]) address) (filter (BS.isPrefixOf "CA: ") (narInfoLines tree))
 
 -- | A secret key from a seed, with the public key that verifies what it
 -- signs.

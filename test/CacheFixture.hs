@@ -2,13 +2,16 @@
 -- them, behind a proxy that refuses a request body over a limit with 413
 -- as Cloudflare does, served on loopback for the push tests.  Answers
 -- follow nova-cache's server: a narinfo is accepted only when the NAR it
--- names is stored with its FileSize and FileHash, a part only when the
--- parts before it are held, and a completion only when the declared part
--- count and size match what is held.  Faults injected per request stand
--- in for a lost response or a server that lost an upload's parts.
+-- names is stored with its FileSize and FileHash, and is stored with the
+-- @Sig@ lines it came with and the cache's own signature after them; a
+-- part is accepted only when the parts before it are held, and a
+-- completion only when the declared part count and size match what is
+-- held.  Faults injected per request stand in for a lost response or a
+-- server that lost an upload's parts.
 module CacheFixture
   ( CacheSetup (..),
     Multipart (..),
+    Signer (..),
     Fault (..),
     RequestKind (..),
     Logged (..),
@@ -17,6 +20,7 @@ module CacheFixture
     withModelCache,
     storedObject,
     requestLog,
+    fixtureSignature,
   )
 where
 
@@ -37,6 +41,10 @@ import Numeric (showHex)
 -- | Whether the cache offers the multipart upload: a nova-cache that does
 -- not answers each of its requests with 404, before any key is checked.
 data Multipart = WithMultipart | WithoutMultipart
+
+-- | Whether the cache has a signing key: a nova-cache with none stores a
+-- narinfo with the @Sig@ lines it came with and adds none.
+data Signer = WithSigner | WithoutSigner
 
 -- | What a request is, as the faults and the log name it.
 data RequestKind
@@ -66,6 +74,7 @@ data CacheSetup = CacheSetup
   { -- | The proxy's limit: a request body over it is refused with 413.
     csBodyLimit :: !Int,
     csMultipart :: !Multipart,
+    csSigner :: !Signer,
     -- | The write key every write and the hash list must carry.
     csApiKey :: !BS.ByteString,
     -- | The fault, if any, for a request of this kind that the cache has
@@ -73,13 +82,14 @@ data CacheSetup = CacheSetup
     csFault :: !(RequestKind -> Int -> Maybe Fault)
   }
 
--- | A cache with the multipart upload, the given proxy limit and write
--- key, and no faults.
+-- | A cache with the multipart upload and a signing key, the given proxy
+-- limit and write key, and no faults.
 cacheSetup :: Int -> BS.ByteString -> CacheSetup
 cacheSetup limit key =
   CacheSetup
     { csBodyLimit = limit,
       csMultipart = WithMultipart,
+      csSigner = WithSigner,
       csApiKey = key,
       csFault = \_ _ -> Nothing
     }
@@ -243,15 +253,19 @@ serve setup request route state
         | otherwise -> ((store (narPath file) joined) {stUploads = Map.delete uploadId (stUploads state)}, ok)
         where
           joined = BS.concat (Map.elems (upParts found))
-    -- The narinfo, signed, when the NAR it names is stored as it declares.
+    -- The narinfo, signed as nova-cache signs one, after the signatures
+    -- it came with, when the NAR it names is stored as it declares.
     checkNarInfo bytes = do
       narInfo <- either (const (Left "narinfo is not UTF-8")) Right (TE.decodeUtf8' bytes) >>= either (Left . BSC.pack) Right . parseNarInfo
       file <- maybe (Left "narinfo URL is not under nar/") Right (T.stripPrefix "nar/" (niUrl narInfo))
       let named = narPath (TE.encodeUtf8 file)
       nar <- maybe (Left ("NAR " <> named <> " is not stored; upload it before its narinfo")) Right (Map.lookup named (stObjects state))
       if niFileSize narInfo == Just (fromIntegral (BS.length nar)) && niFileHash narInfo == Just (Hash.formatNixHash (Hash.hashBytes nar))
-        then Right (TE.encodeUtf8 (renderNarInfo narInfo {niSigs = [fixtureSignature]}))
+        then Right (TE.encodeUtf8 (renderNarInfo narInfo {niSigs = niSigs narInfo ++ added}))
         else Left ("NAR " <> named <> " is not the file the narinfo declares")
+    added = case csSigner setup of
+      WithSigner -> [fixtureSignature]
+      WithoutSigner -> []
 
 -- | The body that completes an upload: a @Parts@ and a @FileSize@ line,
 -- in either order, each value in canonical decimal.
@@ -292,7 +306,8 @@ showBytes = BSC.pack . show
 narInfoSuffix :: BS.ByteString
 narInfoSuffix = ".narinfo"
 
--- | Stands in for the server's signature; push only checks one is there.
+-- | Stands in for the server's signature; push only checks that the
+-- cache added one.
 fixtureSignature :: Text
 fixtureSignature = "fixture-1:c2lnbmVk"
 

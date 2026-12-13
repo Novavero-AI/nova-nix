@@ -11,6 +11,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.Daemon.Protocol (renderSignature)
 import Nix.Key (ColonBase64Refusal (..), KeyRefusal (..), generateSecretKey, keyRefusalMessage, parseColonBase64, parseSecretKey, renderColonBase64, renderPublicKey, renderSecretKey)
 import Nix.Push.Directory (loadSecretKeyFile, signNarInfo)
 import qualified NovaCache.NarInfo as NarInfo
@@ -53,9 +54,9 @@ testKeys = do
           loaded <- loadSecretKeyFile keyFile
           pure $
             assertRight "loaded" loaded $ \pushKey ->
-              assertRight "signed" (signNarInfo pushKey narInfo) $ \signed ->
+              assertRight "signed" (signNarInfo pushKey narInfo) $ \signature ->
                 assertRight "public key" (Signing.parsePublicKey (TE.decodeLatin1 (renderPublicKey secretKey))) $ \publicKey ->
-                  assertEqual "verified" [True] (map (Signing.verify publicKey signed) (NarInfo.niSigs signed)),
+                  assertEqual "verified" True (Signing.verify publicKey narInfo (TE.decodeLatin1 (renderSignature signature))),
         holds "a key's spelling reads back as itself, its public key its name and its last 32 bytes" $
           QC.forAll ((,) <$> keyName <*> QC.vectorOf 64 QC.arbitrary) $ \(name, bytes) ->
             let spelled = renderColonBase64 name (BS.pack bytes)

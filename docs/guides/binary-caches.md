@@ -141,6 +141,13 @@ what the cache holds, reads a narinfo back to check that the server signed it,
 and ends by printing how many paths it pushed and how many the cache already
 held.
 
+A narinfo `push` sends carries the signatures the store holds of its path, and
+the path's content address, as the narinfo upstream's `nix copy` writes does.
+The server keeps them and adds its own signature after them. A signature whose
+key name is not UTF-8 is the exception: `push` leaves it out of the narinfo,
+whichever kind of cache it writes to, and warns of it by the path, where
+upstream writes the name's bytes.
+
 ## Push to a directory
 
 A `file://` URL in place of the server's makes `push` write a directory as a
@@ -161,10 +168,12 @@ nova-nix push --cache file:///D:/cache --secret-key-file cache-secret-key $out
 
 The URL names an absolute directory, which `push` creates when it is missing.
 The directory gets a `nix-cache-info` file, a narinfo for each path, signed
-with the secret key, and the NARs under `nar/`. nova-nix and upstream Nix
-substitute from it through its `file://` URL, and any static web server or file
-share can serve it. `push` refuses `--secret-key-file` with a server URL and
-`--key-file` with a `file://` URL.
+with the secret key, and the NARs under `nar/`. The key's signature joins the
+signatures the store holds of the path, and the narinfo carries the path's
+content address too, as the narinfo upstream's `nix copy` writes does. nova-nix
+and upstream Nix substitute from the directory through its `file://` URL, and
+any static web server or file share can serve it. `push` refuses
+`--secret-key-file` with a server URL and `--key-file` with a `file://` URL.
 
 ## Substitute from a directory
 
