@@ -33,6 +33,7 @@ module Nix.Develop.Environment
 
     -- * The rcfile
     Shell (..),
+    RcfileRemoval (..),
     ShellMode (..),
     Prompt (..),
     renderRcfile,
@@ -465,14 +466,26 @@ replaceAll from to = go []
 
 -- | The shell an rcfile is written for.
 data Shell = Shell
-  { -- | Where the rcfile is: it removes itself once it has set the
-    -- environment.
+  { -- | Where the rcfile is.
     shellRcfile :: !ByteString,
     -- | What the shell does once the environment is set.
     shellMode :: !ShellMode,
     -- | What @SHELL@ is set to: the shell the caller starts.
-    shellProgram :: !ByteString
+    shellProgram :: !ByteString,
+    -- | Who removes the rcfile.
+    shellRemoval :: !RcfileRemoval
   }
+  deriving (Eq, Show)
+
+-- | Who removes the rcfile once the shell has read it.
+data RcfileRemoval
+  = -- | The rcfile, with a line of its own once it has set the
+    -- environment, for a shell that replaces the process that wrote it and
+    -- leaves nothing to remove it afterwards.
+    RemovedByRcfile
+  | -- | The caller, once the shell has ended: the rcfile has no such line,
+    -- which would run a program the shell's @PATH@ need not hold.
+    RemovedByCaller
   deriving (Eq, Show)
 
 -- | What the shell does once the environment is set.
@@ -499,7 +512,8 @@ data Prompt = Prompt
 
 -- | The rcfile @develop@ starts bash with, as upstream's @CmdDevelop::run@
 -- writes it (develop.cc): the environment script, then a line
--- removing the rcfile, then by mode
+-- removing the rcfile when the rcfile removes itself ('RemovedByRcfile'),
+-- then by mode
 --
 -- * 'RunPhase': @foundMakefile=1@ and the phase run through @runPhase@
 --   when the environment defines it, otherwise through @runHook@;
@@ -511,7 +525,9 @@ data Prompt = Prompt
 --
 -- and last @SHELL@ set to the shell.  The rcfile path, phase and shell go
 -- in as they are, unescaped (the path between single quotes, the shell
--- between double quotes, the phase bare), as upstream writes them.
+-- between double quotes, the phase bare), as upstream writes them.  With
+-- 'RemovedByCaller' there is no removal line, and the rcfile is otherwise
+-- the same.
 --
 -- Upstream also writes @set -x@ at debug verbosity, and after @SHELL@ a
 -- @PATH@ line naming @nixpkgs#bashInteractive@'s directory when it finds
@@ -539,7 +555,10 @@ renderRcfile shell script = BL.toStrict . BB.toLazyByteString $ case shellMode s
       <> promptLine (bashPromptSuffix prompt) (\p -> "PS1+=" <> p <> ";\n")
       <> shellLine
   where
-    body = BB.byteString (scriptText script) <> "command rm -f '" <> BB.byteString (shellRcfile shell) <> "'\n"
+    body = BB.byteString (scriptText script) <> removal
+    removal = case shellRemoval shell of
+      RemovedByRcfile -> "command rm -f '" <> BB.byteString (shellRcfile shell) <> "'\n"
+      RemovedByCaller -> mempty
     shellLine = "SHELL=\"" <> BB.byteString (shellProgram shell) <> "\"\n"
     promptLine setting assignment
       | BS.null setting = mempty

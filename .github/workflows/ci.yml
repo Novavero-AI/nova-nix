@@ -1308,6 +1308,135 @@ jobs:
             }
           }
 
+      # On Windows develop starts the derivation's builder as its shell, as a
+      # child it waits for, and exits with the shell's status.  The builder
+      # here is Git for Windows' bash, which the runner has, over a stdenv
+      # whose setup defines a variable and a function.  print-dev-env must
+      # define both, develop must run a command and a phase in them and exit
+      # with the command's status, a builder that is not bash must be
+      # refused, and no temporary file of develop's own may be left behind in
+      # the folder GetTempPathW names, which TMP and TEMP point at a scratch
+      # directory the step reads.  The empty listing counts only because the
+      # rcfile is seen in that directory while the shell runs.  A script
+      # bash runs is written to a file and named, not passed inline, so that
+      # its quotes and dollar signs reach bash as written through the
+      # argument passing of PowerShell and of nova-nix.
+      - name: develop and print-dev-env run over Git for Windows' bash (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          NIX_CONFIG: substituters =
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'staged\bin\nova-nix.exe'
+          $bash = 'C:\Program Files\Git\bin\bash.exe'
+          if (-not [IO.File]::Exists($bash)) { throw "$bash is not installed" }
+          $work = Join-Path $env:RUNNER_TEMP 'develop-windows'
+          $scratch = Join-Path $work 'temp'
+          $store = Join-Path (Join-Path $env:SystemDrive 'nova-nix-develop') 'store'
+          [IO.Directory]::CreateDirectory((Join-Path $work 'stdenv')) | Out-Null
+          [IO.Directory]::CreateDirectory($scratch) | Out-Null
+
+          # Files bash reads end their lines with LF.
+          function Write-LfFile([string]$Path, [string[]]$Lines) {
+            [IO.File]::WriteAllText($Path, ($Lines -join "`n") + "`n")
+          }
+          Write-LfFile (Join-Path $work 'stdenv\setup') @(
+            'export CI_VARIABLE=from-the-setup',
+            'ciPhase() { echo "ran the phase with $CI_VARIABLE"; }',
+            'runPhase() { "$1"; }'
+          )
+          $drv = Join-Path $work 'develop.nix'
+          Write-LfFile $drv @(
+            'derivation {',
+            '  name = "develop-ci";',
+            '  system = builtins.currentSystem;',
+            '  builder = "C:\\Program Files\\Git\\bin\\bash.exe";',
+            '  args = [ "-c" "echo ok > $out" ];',
+            '  outputs = [ "out" ];',
+            '  stdenv = ./stdenv;',
+            '}'
+          )
+          $notBash = Join-Path $work 'not-bash.nix'
+          Write-LfFile $notBash @(
+            'derivation {',
+            '  name = "develop-ci-not-bash";',
+            '  system = builtins.currentSystem;',
+            '  builder = "cmd.exe";',
+            '  args = [ "/c" "echo ok >%out%" ];',
+            '}'
+          )
+          $during = Join-Path $work 'during.sh'
+          Write-LfFile $during @(
+            'for f in "$CI_SCRATCH"/nix-shell.*; do',
+            '  if [ -f "$f" ]; then echo "rcfile: $f"; fi',
+            'done'
+          )
+
+          $env:TMP = $scratch
+          $env:TEMP = $scratch
+          $env:CI_SCRATCH = $scratch
+
+          function Invoke-NovaNix([string[]]$Arguments) {
+            $err = Join-Path $work 'stderr.txt'
+            $out = @(& $exe --store $store @Arguments 2> $err)
+            $code = $LASTEXITCODE
+            # The runner ends the step with the last native command's exit
+            # status, and the refusals this step asks for end with 1.  Each
+            # run's status is checked where the run is made.
+            $global:LASTEXITCODE = 0
+            [pscustomobject]@{ Output = $out; Code = $code; Error = [string](Get-Content -Raw -LiteralPath $err) }
+          }
+          function Assert-Run([string]$Label, $Run, [int]$Code, $Output) {
+            $got = $Run.Output -join "`n"
+            if ($Run.Code -ne $Code -or ($null -ne $Output -and $got -cne $Output) -or $Run.Error.Contains('command not found')) {
+              Write-Output "::error::$Label exited $($Run.Code), printed '$got' and said '$($Run.Error)'; expected exit $Code, '$Output' and no missing command"
+              exit 1
+            }
+            Write-Output "ok    $Label"
+          }
+
+          $printed = Invoke-NovaNix @('print-dev-env', $drv)
+          Assert-Run 'print-dev-env' $printed 0 $null
+          foreach ($line in @("CI_VARIABLE='from-the-setup'", 'ciPhase ()')) {
+            if ($printed.Output -cnotcontains $line) {
+              Write-Output "::error::print-dev-env did not print the line '$line'"
+              Write-Output $printed.Output
+              exit 1
+            }
+          }
+          Write-Output 'ok    print-dev-env defines the variable and the function'
+
+          Assert-Run 'develop --command sees the variable' (Invoke-NovaNix @('develop', $drv, '--command', 'bash', '-c', 'echo $CI_VARIABLE')) 0 'from-the-setup'
+          Assert-Run 'develop --phase runs the function' (Invoke-NovaNix @('develop', $drv, '--phase', 'ci')) 0 'ran the phase with from-the-setup'
+          Assert-Run 'develop exits with the command''s status' (Invoke-NovaNix @('develop', $drv, '--command', 'bash', '-c', 'exit 7')) 7 $null
+          Assert-Run 'develop exits 0 with a command that succeeds' (Invoke-NovaNix @('develop', $drv, '--command', 'bash', '-c', 'exit 0')) 0 $null
+
+          $seen = Invoke-NovaNix @('develop', $drv, '--command', 'bash', $during)
+          Assert-Run 'develop runs a script file' $seen 0 $null
+          if (@($seen.Output | Where-Object { $_ -cmatch '^rcfile: .*nix-shell\.[A-Za-z0-9]{6}$' }).Count -ne 1) {
+            Write-Output "::error::the rcfile was not the one file nix-shell.XXXXXX in $scratch while the shell ran: $($seen.Output -join ' ')"
+            exit 1
+          }
+          Write-Output 'ok    the rcfile is in the temporary folder while the shell runs'
+
+          $left = @(Get-ChildItem -LiteralPath $scratch -Force | Where-Object {
+            $_.Name -like 'nix-develop-*' -or ($_.Name -like 'nix-shell.*' -and -not $_.PSIsContainer)
+          })
+          if ($left.Count -ne 0) {
+            Write-Output "::error::develop left $($left.Name -join ', ') in $scratch"
+            exit 1
+          }
+          Write-Output 'ok    no rcfile or directory of develop is left behind'
+
+          $refused = Invoke-NovaNix @('print-dev-env', $notBash)
+          if ($refused.Code -ne 1 -or -not $refused.Error.Contains("error: 'nix develop' only works on derivations that use 'bash' as their builder")) {
+            Write-Output "::error::a builder that is not bash exited $($refused.Code) and said '$($refused.Error)'"
+            exit 1
+          }
+          Write-Output 'ok    a builder that is not bash is refused'
+
       # The package set at the revision .github/nova-pkgs.json locks, tested
       # by the executable staged above, which has share/ beside bin/ as a
       # release archive does.  Linux and macOS fetch into a scratch store;

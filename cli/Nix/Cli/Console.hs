@@ -8,14 +8,18 @@
 -- character of its own: the empty-set sign profile history prints comes
 -- out as three other characters.  For as long as a run that writes to a
 -- console lasts, 'withUtf8Console' sets that console's output code page
--- to UTF-8, and sets the old one back when the run ends.  On other
--- systems a terminal takes the bytes as they are, and nothing changes.
+-- to UTF-8, and sets the old one back when the run ends.  A program the
+-- run starts, which writes in the code page it finds, runs under
+-- 'withStartingCodePage' for the old one.  On other systems a terminal
+-- takes the bytes as they are, and nothing changes.
 module Nix.Cli.Console
   ( CodePage (..),
     utf8CodePage,
     OutputTarget (..),
     codePageToRestore,
+    StartingConsole,
     withUtf8Console,
+    withStartingCodePage,
   )
 where
 
@@ -59,23 +63,47 @@ codePageToRestore ConsoleOutput current
   where
     noConsole = CodePage 0
 
+-- | The console's output code page as it was when the run started, for the
+-- run that set it to UTF-8 ('withUtf8Console'), and nothing for one that left
+-- it as it was.
+newtype StartingConsole = StartingConsole (Maybe CodePage)
+
 -- | Run an action with the console's output code page set to UTF-8, when
 -- stdout or stderr is a console whose code page is another, and set the
 -- old one back when the action ends, however it ends.  What is left in
 -- stdout's buffer is written first, while the console still shows UTF-8:
--- GHC flushes it only after @main@ returns.
-withUtf8Console :: IO a -> IO a
+-- GHC flushes it only after @main@ returns.  The action is given the
+-- console as it was found, for 'withStartingCodePage'.
+withUtf8Console :: (StartingConsole -> IO a) -> IO a
 #if defined(mingw32_HOST_OS)
 withUtf8Console action = do
   stdoutConsole <- hIsTerminalDevice stdout
   stderrConsole <- hIsTerminalDevice stderr
   current <- CodePage <$> getConsoleOutputCP
   let target = bool OtherOutput ConsoleOutput (stdoutConsole || stderrConsole)
-      setTo (CodePage page) = setConsoleOutputCP page
       flushConsole = when stdoutConsole (hFlush stdout)
   case codePageToRestore target current of
-    Nothing -> action
-    Just previous -> bracket_ (setTo utf8CodePage) (flushConsole `finally` setTo previous) action
+    Nothing -> action (StartingConsole Nothing)
+    Just previous -> bracket_ (setCodePage utf8CodePage) (flushConsole `finally` setCodePage previous) (action (StartingConsole (Just previous)))
 #else
-withUtf8Console = id
+withUtf8Console action = action (StartingConsole Nothing)
+#endif
+
+-- | Run an action, such as a program that writes to the console in the code
+-- page it finds, with the console's output code page as it was when the run
+-- started, and set UTF-8 again when the action ends, however it ends.  What
+-- is left in stdout's buffer is written first, while the console still
+-- shows UTF-8.  An action under a console that 'withUtf8Console' left as it
+-- was runs as it is.
+withStartingCodePage :: StartingConsole -> IO a -> IO a
+#if defined(mingw32_HOST_OS)
+withStartingCodePage (StartingConsole Nothing) action = action
+withStartingCodePage (StartingConsole (Just starting)) action =
+  bracket_ (hFlush stdout >> hFlush stderr >> setCodePage starting) (setCodePage utf8CodePage) action
+
+-- | Set the console's output code page.
+setCodePage :: CodePage -> IO ()
+setCodePage (CodePage page) = setConsoleOutputCP page
+#else
+withStartingCodePage _ action = action
 #endif

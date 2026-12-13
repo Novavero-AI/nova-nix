@@ -19,6 +19,7 @@ where
 import Control.Monad ((>=>))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.Char (toLower)
 import Data.Either (isLeft, isRight)
 import Data.List (find, sort)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -28,17 +29,19 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Nix.Builder (BuilderSpawn (..))
 import qualified Nix.Cli.Args as Cli
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), DrvFile, Machine (..), Platform (..), X86_64Level (..), currentPlatform, derivationType, drvFileATerm, drvFileDerivation, drvFilePath, extraPlatforms, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, plainMachine, platformToText, textToPlatform, toATerm, toATermForHash)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), decodeStructuredAttrs, encodeStructuredAttrs, renderAttrsShell, stringsAttr, withOutputPlaceholders)
 import Nix.Develop.Capture (CaptureFailure (..), OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptPath, noEnvironmentMessage)
-import Nix.Develop.Environment (AttrsFiles (..), BuildEnvironment (..), EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), ShellMode (..), Variable (..), buildEnvironmentJson, environmentScript, escapeShellArgAlways, ignoreVars, parseBuildEnvironment, renderRcfile)
-import Nix.Develop.Shell (EnvironmentBase (..), EnvironmentChanges (..), bashProgram, shellArguments, shellEnvironment, shellModeFor)
+import Nix.Develop.Environment (AttrsFiles (..), BuildEnvironment (..), EnvironmentScript (..), Prompt (..), RcfileRemoval (..), ScriptDirectories (..), ScriptFile (..), Shell (..), ShellMode (..), Variable (..), buildEnvironmentJson, environmentScript, escapeShellArgAlways, ignoreVars, parseBuildEnvironment, renderRcfile)
+import Nix.Develop.Shell (EnvironmentBase (..), EnvironmentChanges (..), NameMatching (..), ProcessEnvironment (..), UnreadableVariable (..), bashProgram, nameMatchingFor, rcfileRemovalFor, sameVariable, shellArguments, shellEnvironment, shellModeFor, shellProgramFor, windowsStart)
 import Nix.Eval (MonadEval (..), NixValue (..), evalParsed, mkStr, typeName)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (evalBaseEnv, runEvalIO)
 import Nix.Hash (hashPlaceholder, sha256Digest)
 import qualified Nix.Hash as Hash
+import Nix.Host (Host (..), currentHost)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJson, parseJsonBytesInto, parseJsonInto, renderJson)
 import Nix.Parser (parseNix)
 import Nix.Store (Store (..), closeStore, isValid, openStore, readRecordedDerivations, writeDrv, writeDrvClosure)
@@ -1130,11 +1133,13 @@ testDevelopCapture :: IO [Bool]
 testDevelopCapture = do
   putStrLn "develop/capture"
   scriptPath <- getEnvScriptPath <$> BS.readFile ("data" </> "develop" </> "get-env.sh")
-  let capture name target check = assertRight "script" scriptPath $ \script -> assertRight "capture" (captureDerivation script name [] target) (check script)
-      taken target = capture "hello" target (\_ _ -> Pass)
-      refused target failure = assertRight "script" scriptPath $ \script -> assertEqual "refusal" (Left failure) (drvFilePath <$> captureDerivation script "hello" [] target)
+  let capture name target check = assertRight "script" scriptPath $ \script -> assertRight "capture" (captureDerivation PosixHost script name [] target) (check script)
+      takenOn host target = assertRight "script" scriptPath $ \script -> assertRight "capture" (captureDerivation host script "hello" [] target) (const Pass)
+      taken = takenOn PosixHost
+      refusedOn host target failure = assertRight "script" scriptPath $ \script -> assertEqual "refusal" (Left failure) (drvFilePath <$> captureDerivation host script "hello" [] target)
+      refused = refusedOn PosixHost
       -- A fixture's capture, over input derivations with these modulo hashes.
-      captureOver hashes name target check = assertRight "script" scriptPath $ \script -> assertRight "capture" (captureDerivation script name hashes target) check
+      captureOver hashes name target check = assertRight "script" scriptPath $ \script -> assertRight "capture" (captureDerivation PosixHost script name hashes target) check
   sequence
     [ runTest "get-env.sh is at the store path upstream adds it at"
         $ assertRight "script" scriptPath
@@ -1187,7 +1192,7 @@ testDevelopCapture = do
       runTest "a script already among the input sources is there once" $
         assertRight "script" scriptPath $ \script ->
           let target = plain {drvInputSrcs = [script, source]}
-           in assertRight "capture" (captureDerivation script "hello" [] target) $
+           in assertRight "capture" (captureDerivation PosixHost script "hello" [] target) $
                 assertEqual "inputSrcs" [script, source] . drvInputSrcs . drvFileDerivation,
       runTest "the four checks on references are removed and every other variable kept" $
         capture "hello" plain $ \_ file ->
@@ -1209,8 +1214,18 @@ testDevelopCapture = do
       runTest "a builder whose base name is bash is taken, trailing slashes dropped" $
         foldr (andThen . (\builder -> taken plain {drvBuilder = builder})) Pass ["bash", "/bin/bash", "/nix/store/x-bash/bin/bash/", "/bin/bash//"],
       runTest "a builder of another base name is refused in upstream's words" $
-        foldr (andThen . (\builder -> refused plain {drvBuilder = builder} NotBashBuilder)) Pass ["/bin/sh", "/bin/bash5", "", "/", "///", "bash.exe", "/bin/bash/x"]
+        foldr (andThen . (\builder -> refused plain {drvBuilder = builder} NotBashBuilder)) Pass ["/bin/sh", "/bin/bash5", "", "/", "///", "bash.exe", "/bin/bash/x", "C:\\Program Files\\Git\\bin\\bash"]
           `andThen` assertEqual "message" "'nix develop' only works on derivations that use 'bash' as their builder" (captureFailureMessage NotBashBuilder),
+      runTest "on Windows a builder named bash or bash.exe in any case is taken, after either slash" $
+        foldr
+          (andThen . (\builder -> takenOn WindowsHost plain {drvBuilder = builder}))
+          Pass
+          ["bash", "bash.exe", "BASH.EXE", "Bash", "/bin/bash", "C:\\Program Files\\Git\\bin\\bash.exe", "C:/Program Files/Git/bin/bash.exe", "/nix/store/x-bash/bin/bash.exe", "C:\\nix\\store\\x-bash\\bin\\bash.exe\\", "bash.exe//"],
+      runTest "on Windows a builder of another base name is refused" $
+        foldr
+          (andThen . (\builder -> refusedOn WindowsHost plain {drvBuilder = builder} NotBashBuilder))
+          Pass
+          ["C:\\Windows\\System32\\cmd.exe", "/bin/sh", "bash5.exe", "xbash.exe", "bash.exee", "bash.exe.bat", "C:\\bin\\bash\\x.exe", "C:\\", "", "\\"],
       runTest "a floating content-addressed or impure output is refused" $
         refused plain {drvOutputs = [DerivationOutput "out" (StorePath "" "") "r:sha256" ""]} UncapturableOutputs
           `andThen` refused plain {drvOutputs = [DerivationOutput "out" (StorePath "" "") "r:sha256" "impure"]} UncapturableOutputs,
@@ -1225,7 +1240,7 @@ testDevelopCapture = do
               `andThen` capture "f" fixed {drvOutputs = renamed} (\_ file -> assertEqual "renamed" [("bin", "", "")] (addressing file)),
       runTest "structured attributes that are not an object are refused" $
         foldr
-          (andThen . (\json -> assertRight "script" scriptPath $ \script -> assertLeft json (drvFilePath <$> captureDerivation script "s" [] structured {drvEnv = Map.insert "__json" (TE.encodeUtf8 json) (drvEnv structured)})))
+          (andThen . (\json -> assertRight "script" scriptPath $ \script -> assertLeft json (drvFilePath <$> captureDerivation PosixHost script "s" [] structured {drvEnv = Map.insert "__json" (TE.encodeUtf8 json) (drvEnv structured)})))
           Pass
           ["null", "[1]", "{", "\"x\""],
       runTestM "the capture keeps the builder, input derivations, platform and every variable but the checks, name and the outputs" $
@@ -1355,7 +1370,7 @@ genCaptureCase = do
 -- the script its one argument and among its input sources once.
 capturedKeeps :: StorePath -> FillCase -> QC.Property
 capturedKeeps script (FillCase name inputHashes drv) =
-  case captureDerivation script name inputHashes drv of
+  case captureDerivation PosixHost script name inputHashes drv of
     Left failure -> QC.counterexample (show failure) False
     Right file ->
       let result = drvFileDerivation file
@@ -1402,6 +1417,7 @@ testDevelopEnvironment = do
   sequence $
     map dumpGolden developFixtures
       <> [rcfileGolden fixture mode | fixture <- developFixtures, mode <- developModes]
+      <> [rcfileRemoval fixture mode | fixture <- developFixtures, mode <- developModes]
       <> map (rcfileGolden "one-output") promptModes
       <> [ scriptGolden "rewrites" (ScriptDirectories "/w" "/t") [],
            scriptGolden "paths" (ScriptDirectories "/" "/t/") [ScriptFile "/t/.attrs.sh" "declare x=1", ScriptFile "/t/.attrs.json" "{\"x\":1}"],
@@ -1473,13 +1489,24 @@ testDevelopEnvironment = do
         withDevelopFixture fixture $ \env -> do
           expected <- BS.readFile (developData (fixture <> "." <> modeName <> ".rcfile"))
           pure . assertRight "script" (environmentScript goldenDirectories env) $
-            assertEqual "rcfile" expected . renderRcfile (Shell "/tmp/nix-shell.Xc9Tq2" mode "bash")
+            assertEqual "rcfile" expected . renderRcfile (Shell goldenRcfile mode "bash" RemovedByRcfile)
+    rcfileRemoval fixture (modeName, mode) =
+      runTestM (fixture <> ": the " <> modeName <> " rcfile its caller removes is the same without the line that removes it") $
+        withDevelopFixture fixture $ \env ->
+          pure . assertRight "script" (environmentScript goldenDirectories env) $ \script ->
+            let rcfile = renderRcfile . Shell goldenRcfile mode "bash"
+                removal = "command rm -f '" <> goldenRcfile <> "'"
+                withoutRemoval = BS8.unlines . filter (/= removal) . BS8.lines
+             in assertEqual "one removal line" 1 (length (filter (== removal) (BS8.lines (rcfile RemovedByRcfile script))))
+                  `andThen` assertEqual "none" 0 (length (filter (== removal) (BS8.lines (rcfile RemovedByCaller script))))
+                  `andThen` assertEqual "otherwise the same" (withoutRemoval (rcfile RemovedByRcfile script)) (rcfile RemovedByCaller script)
     scriptGolden fixture directories files =
       runTestM (fixture <> ": the script is upstream's") $
         withDevelopFixture fixture $ \env -> do
           expected <- BS.readFile (developData (fixture <> ".script"))
           pure . assertRight "script" (environmentScript directories env) $ \script ->
             assertEqual "script" expected (scriptText script) `andThen` assertEqual "files" files (scriptFiles script)
+    goldenRcfile = "/tmp/nix-shell.Xc9Tq2"
     goldenDirectories = ScriptDirectories "/home/user/project" goldenTemporary
     goldenTemporary = "/tmp/nix-develop-4242-0"
     developModes =
@@ -1609,25 +1636,112 @@ testDevelopShell = do
         assertEqual
           "environment"
           (Right (Map.fromList [("A", "set"), ("C", "c"), ("NIX_GCROOT", gcroot), ("SHELL", "bash")]))
-          (shellEnvironment (changes CallerEnvironment [] ["B", "NIX_GCROOT"] [("A", "set"), ("SHELL", "zsh")]) gcroot caller),
+          (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] ["B", "NIX_GCROOT"] [("A", "set"), ("SHELL", "zsh")]) gcroot caller),
+      runTest "SHELL names the program the shell is started as, whatever the flags set it to" $
+        assertEqual
+          "program"
+          (Right (Just "C:\\Program Files\\Git\\bin\\bash.exe"))
+          (Map.lookup "SHELL" <$> shellEnvironment MatchExactly "C:\\Program Files\\Git\\bin\\bash.exe" (changes CallerEnvironment [] [] [("SHELL", "zsh")]) gcroot (readable (Map.insert "SHELL" "sh" callerVariables))),
+      runTest "a POSIX host starts bash, and a Windows host the builder in the store's spelling" $
+        assertEqual "posix" (Right "bash") (shellProgramFor PosixHost SpawnNative windowsStore "/nix/store/abc-bash/bin/bash")
+          `andThen` assertEqual "windows, in the store" (Right "C:\\nix\\store/abc-bash/bin/bash.exe") (shellProgramFor WindowsHost SpawnNative windowsStore "/nix/store/abc-bash/bin/bash.exe")
+          `andThen` assertEqual "windows, off the store" (Right "C:\\Program Files\\Git\\bin\\bash.exe") (shellProgramFor WindowsHost SpawnNative windowsStore "C:\\Program Files\\Git\\bin\\bash.exe")
+          `andThen` assertEqual "windows, a store of the canonical spelling" (Right "/nix/store/abc-bash/bin/bash.exe") (shellProgramFor WindowsHost SpawnNative defaultStoreDir "/nix/store/abc-bash/bin/bash.exe")
+          `andThen` assertEqual "windows, a builder is cut at its first NUL as a build cuts it" (Right "C:\\nix\\store/abc-bash/bin/bash.exe") (shellProgramFor WindowsHost SpawnNative windowsStore "/nix/store/abc-bash/bin/bash.exe\0junk")
+          `andThen` assertEqual "windows, a builder that names no program" (Left "the derivation's builder is not valid UTF-8, so it names no Windows program") (shellProgramFor WindowsHost SpawnNative windowsStore "C:\\bash\\\xff.exe")
+          `andThen` assertEqual "posix, whatever the builder" (Right "bash") (shellProgramFor PosixHost SpawnNative windowsStore "C:\\bash\\\xff.exe"),
+      runTest "a Windows host does not start a builder the build would start through a launcher or not at all" $
+        assertEqual
+          "launcher"
+          (Left "the derivation's builder runs through the launcher /w/qemu in a build, and a shell on Windows starts it without one")
+          (shellProgramFor WindowsHost (SpawnThrough "/w/qemu") windowsStore "/nix/store/abc-bash/bin/bash.exe")
+          `andThen` assertEqual
+            "unsupported"
+            (Left "no way to run a aarch64-linux builder on this machine, so there is no shell to start")
+            (shellProgramFor WindowsHost (SpawnUnsupported "aarch64-linux") windowsStore "/nix/store/abc-bash/bin/bash.exe")
+          `andThen` assertEqual "a POSIX host starts bash whichever way the build spawns" (Right ["bash", "bash"]) (traverse (\spawn -> shellProgramFor PosixHost spawn windowsStore "/nix/store/abc-bash/bin/bash") [SpawnThrough "/w/qemu", SpawnUnsupported "aarch64-linux"]),
+      runTest "the rcfile removes itself where nova-nix is replaced by the shell, and its caller removes it where nova-nix waits" $
+        assertEqual "posix" RemovedByRcfile (rcfileRemovalFor PosixHost)
+          `andThen` assertEqual "windows" RemovedByCaller (rcfileRemovalFor WindowsHost),
+      runTest "a Windows process is started with the text of the program, the arguments and each variable" $
+        assertEqual
+          "start"
+          (Right ("C:\\bash.exe", ["--rcfile", "C:\\t\\rc"], [("A", "a"), ("B", "caf\233"), ("NIX_GCROOT", "/s/g")]))
+          (windowsStart "C:\\bash.exe" ["--rcfile", "C:\\t\\rc"] (Map.fromList [("A", "a"), ("B", "caf\195\169"), ("NIX_GCROOT", "/s/g")])),
+      runTest "a Windows process is not started with bytes that have no UTF-16 form, and the refusal names which" $
+        assertEqual "program" (Left "the shell's path is not valid UTF-8, so it has no UTF-16 form") (windowsStart "\xff" [] Map.empty)
+          `andThen` assertEqual "argument" (Left "an argument of the shell is not valid UTF-8, so it has no UTF-16 form") (windowsStart "bash" ["ok", "\xc3"] Map.empty)
+          `andThen` assertEqual "value" (Left "the value of the environment variable 'B' is not valid UTF-8, so it has no UTF-16 form") (windowsStart "bash" [] (Map.fromList [("A", "a"), ("B", "\xff")]))
+          `andThen` assertEqual "name" (Left "the name of the environment variable 'X\65533' is not valid UTF-8, so it has no UTF-16 form") (windowsStart "bash" [] (Map.fromList [("X\xff", "v")])),
       runTest "--ignore-env keeps only the variables --keep-env-var names, with those --set-env-var sets" $
         assertEqual
           "environment"
           (Right (Map.fromList [("B", "b"), ("D", "d"), ("NIX_GCROOT", gcroot), ("SHELL", "bash")]))
-          (shellEnvironment (changes EmptyEnvironment ["B", "missing"] [] [("D", "d")]) gcroot caller),
+          (shellEnvironment MatchExactly "bash" (changes EmptyEnvironment ["B", "missing"] [] [("D", "d")]) gcroot caller),
       runTest "--unset-env-var under --ignore-env, and --keep-env-var without it, are refused in upstream's words" $
-        assertEqual "unset" (Left "--unset-env-var does not make sense with --ignore-env") (shellEnvironment (changes EmptyEnvironment [] ["A"] []) gcroot caller)
-          `andThen` assertEqual "keep" (Left "--keep-env-var does not make sense without --ignore-env") (shellEnvironment (changes CallerEnvironment ["A"] [] []) gcroot caller),
+        assertEqual "unset" (Left "--unset-env-var does not make sense with --ignore-env") (shellEnvironment MatchExactly "bash" (changes EmptyEnvironment [] ["A"] []) gcroot caller)
+          `andThen` assertEqual "keep" (Left "--keep-env-var does not make sense without --ignore-env") (shellEnvironment MatchExactly "bash" (changes CallerEnvironment ["A"] [] []) gcroot caller),
       runTest "a name setenv refuses is left out, as upstream's replaceEnv goes on without it" $
         assertEqual
           "names"
           (Right ["A", "B", "C", "NIX_GCROOT", "SHELL", "x"])
-          (Map.keys <$> shellEnvironment (changes CallerEnvironment [] [] [("", "empty"), ("A=B", "eq"), ("x", "y")]) gcroot caller),
+          (Map.keys <$> shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] [] [("", "empty"), ("A=B", "eq"), ("x", "y")]) gcroot caller),
+      runTest "POSIX matches names by their bytes and Windows ignoring the case of ASCII letters" $
+        assertEqual "posix" MatchExactly (nameMatchingFor PosixHost)
+          `andThen` assertEqual "windows" MatchIgnoringAsciiCase (nameMatchingFor WindowsHost),
+      runTest "--ignore-env --keep-env-var keeps a variable the caller holds in another case, as the caller spells it" $
+        assertEqual
+          "windows"
+          (Right (Map.fromList [("Path", "C:\\bin"), ("NIX_GCROOT", gcroot), ("SHELL", "bash")]))
+          (shellEnvironment MatchIgnoringAsciiCase "bash" (changes EmptyEnvironment ["PATH"] [] []) gcroot (readable (Map.fromList [("Path", "C:\\bin"), ("Other", "o")])))
+          `andThen` assertEqual
+            "posix"
+            (Right (Map.fromList [("NIX_GCROOT", gcroot), ("SHELL", "bash")]))
+            (shellEnvironment MatchExactly "bash" (changes EmptyEnvironment ["PATH"] [] []) gcroot (readable (Map.fromList [("Path", "C:\\bin"), ("Other", "o")]))),
+      runTest "--unset-env-var removes a variable the caller holds in another case" $
+        assertEqual
+          "windows"
+          (Right (Map.fromList [("Other", "o"), ("NIX_GCROOT", gcroot), ("SHELL", "bash")]))
+          (shellEnvironment MatchIgnoringAsciiCase "bash" (changes CallerEnvironment [] ["PATH"] []) gcroot (readable (Map.fromList [("Path", "C:\\bin"), ("Other", "o")])))
+          `andThen` assertEqual
+            "posix"
+            (Right (Map.fromList [("Path", "C:\\bin"), ("Other", "o"), ("NIX_GCROOT", gcroot), ("SHELL", "bash")]))
+            (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] ["PATH"] []) gcroot (readable (Map.fromList [("Path", "C:\\bin"), ("Other", "o")]))),
+      runTest "--set-env-var replaces the caller's variable of any case, leaving one, spelled as the flag spells it" $
+        assertEqual
+          "windows"
+          (Right (Map.fromList [("PATH", "x"), ("Other", "o"), ("NIX_GCROOT", gcroot), ("SHELL", "bash")]))
+          (shellEnvironment MatchIgnoringAsciiCase "bash" (changes CallerEnvironment [] [] [("PATH", "x")]) gcroot (readable (Map.fromList [("Path", "C:\\bin"), ("Other", "o")])))
+          `andThen` assertEqual
+            "posix"
+            (Right (Map.fromList [("PATH", "x"), ("Path", "C:\\bin"), ("Other", "o"), ("NIX_GCROOT", gcroot), ("SHELL", "bash")]))
+            (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] [] [("PATH", "x")]) gcroot (readable (Map.fromList [("Path", "C:\\bin"), ("Other", "o")]))),
+      runTest "NIX_GCROOT and SHELL replace the caller's of any case, and only ASCII letters are matched" $
+        assertEqual
+          "windows"
+          (Right (Map.fromList [("NIX_GCROOT", gcroot), ("SHELL", "bash"), ("\xe0", "e")]))
+          (shellEnvironment MatchIgnoringAsciiCase "bash" (changes CallerEnvironment [] ["\xc0"] []) gcroot (readable (Map.fromList [("Shell", "sh"), ("nix_gcroot", "g"), ("\xe0", "e")]))),
+      runTest "a variable with no byte reading is refused only when it reaches the shell, and the refusal names it" $
+        assertEqual "kept in the caller's environment" (Left refusal) (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] [] []) gcroot unreadable)
+          `andThen` assertEqual "its name has none" (Left "the name of 'N'") (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] [] []) gcroot (ProcessEnvironment Map.empty [UnreadableVariable Nothing "the name of 'N'"]))
+          `andThen` assertEqual "left out by --ignore-env" (Right (Map.fromList [("NIX_GCROOT", gcroot), ("SHELL", "bash")])) (shellEnvironment MatchExactly "bash" (changes EmptyEnvironment [] [] []) gcroot unreadable)
+          `andThen` assertEqual "left out by --ignore-env, its name has none" (Right (Map.fromList [("NIX_GCROOT", gcroot), ("SHELL", "bash")])) (shellEnvironment MatchExactly "bash" (changes EmptyEnvironment ["N"] [] []) gcroot (ProcessEnvironment Map.empty [UnreadableVariable Nothing "the name of 'N'"]))
+          `andThen` assertEqual "kept by --keep-env-var" (Left refusal) (shellEnvironment MatchExactly "bash" (changes EmptyEnvironment ["BAD"] [] []) gcroot unreadable)
+          `andThen` assertEqual "removed by --unset-env-var" (Right (Map.fromList [("NIX_GCROOT", gcroot), ("SHELL", "bash")])) (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] ["BAD"] []) gcroot unreadable)
+          `andThen` assertEqual "replaced by --set-env-var" (Right (Map.fromList [("BAD", "ok"), ("NIX_GCROOT", gcroot), ("SHELL", "bash")])) (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] [] [("BAD", "ok")]) gcroot unreadable)
+          `andThen` assertEqual "removed by --unset-env-var in another case" (Right (Map.fromList [("NIX_GCROOT", gcroot), ("SHELL", "bash")])) (shellEnvironment MatchIgnoringAsciiCase "bash" (changes CallerEnvironment [] ["bad"] []) gcroot unreadable)
+          `andThen` assertEqual "not removed by --unset-env-var in another case on POSIX" (Left refusal) (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] ["bad"] []) gcroot unreadable)
+          `andThen` assertEqual "replaced when it is SHELL" (Right (Map.fromList [("NIX_GCROOT", gcroot), ("SHELL", "bash")])) (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] [] []) gcroot (ProcessEnvironment Map.empty [UnreadableVariable (Just "SHELL") refusal]))
+          `andThen` assertEqual "a name setenv refuses is no refusal" (Right (Map.fromList [("NIX_GCROOT", gcroot), ("SHELL", "bash")])) (shellEnvironment MatchExactly "bash" (changes CallerEnvironment [] [] []) gcroot (ProcessEnvironment Map.empty [UnreadableVariable (Just "") refusal])),
       runTestM "under --ignore-env the environment depends on the caller's only through the variables kept" $
         quickCheckPasses . QC.forAll ((,,) <$> genChanges <*> genCaller <*> genCaller) $ \(given, first, second) ->
           let kept = ecKeep given
               agreeing = Map.union (Map.restrictKeys first kept) (Map.withoutKeys second kept)
-           in shellEnvironment given gcroot first QC.=== shellEnvironment given gcroot agreeing,
+           in shellEnvironment MatchExactly "bash" given gcroot (readable first) QC.=== shellEnvironment MatchExactly "bash" given gcroot (readable agreeing),
+      runTestM "on Windows no variable is held twice under two ASCII cases, whatever the caller and the flags" $
+        quickCheckPasses . QC.forAll ((,) <$> genMixedChanges <*> genMixedCaller) $ \(given, held) ->
+          let folded = either (const []) (map (BS8.map toLower) . Map.keys) (shellEnvironment MatchIgnoringAsciiCase "bash" given gcroot (readable held))
+           in length folded QC.=== Set.size (Set.fromList folded),
       runTest "develop takes a target and build's target and store flags" $
         assertEqual
           "parsed"
@@ -1666,6 +1780,19 @@ testDevelopShell = do
           `andThen` assertEqual "set after unset" (Left "error: Cannot set environment variable 'X' that is unset with '--unset-env-var'") (Cli.optCommand <$> Cli.parseArgs ["develop", "--unset", "X", "--set-env-var", "X", "1", "--expr", "1"])
           `andThen` assertEqual "set twice" (Left "error: Duplicate definition of environment variable 'X' with '--set-env-var' is ambiguous") (Cli.optCommand <$> Cli.parseArgs ["develop", "-s", "X", "1", "-s", "X", "2", "--expr", "1"])
           `andThen` assertEqual "one value" (Left "-s requires a name and a value") (Cli.optCommand <$> Cli.parseArgs ["develop", "--expr", "1", "-s", "X"]),
+      runTest "on Windows a variable named in two cases is refused as one named twice, and on POSIX the cases are two variables" $
+        assertEqual "windows, unset after set" (Left "error: Cannot unset environment variable 'path' that is set with '--set-env-var'") (developedWith MatchIgnoringAsciiCase ["develop", "-s", "PATH", "x", "-u", "path", "--expr", "1"] Cli.daUnset)
+          `andThen` assertEqual "windows, set after unset" (Left "error: Cannot set environment variable 'PATH' that is unset with '--unset-env-var'") (developedWith MatchIgnoringAsciiCase ["develop", "-u", "path", "-s", "PATH", "x", "--expr", "1"] Cli.daSet)
+          `andThen` assertEqual "windows, set twice" (Left "error: Duplicate definition of environment variable 'path' with '--set-env-var' is ambiguous") (developedWith MatchIgnoringAsciiCase ["develop", "-s", "PATH", "a", "-s", "path", "b", "--expr", "1"] Cli.daSet)
+          `andThen` assertEqual "posix, unset after set" (Right (Set.singleton "path", Map.singleton "PATH" "x")) (developedWith MatchExactly ["develop", "-s", "PATH", "x", "-u", "path", "--expr", "1"] (\args -> (Cli.daUnset args, Cli.daSet args)))
+          `andThen` assertEqual "posix, set after unset" (Right (Set.singleton "path", Map.singleton "PATH" "x")) (developedWith MatchExactly ["develop", "-u", "path", "-s", "PATH", "x", "--expr", "1"] (\args -> (Cli.daUnset args, Cli.daSet args)))
+          `andThen` assertEqual "posix, set twice" (Right (Map.fromList [("PATH", "a"), ("path", "b")])) (developedWith MatchExactly ["develop", "-s", "PATH", "a", "-s", "path", "b", "--expr", "1"] Cli.daSet)
+          `andThen` assertEqual "windows, the same case is still refused" (Left "error: Duplicate definition of environment variable 'PATH' with '--set-env-var' is ambiguous") (developedWith MatchIgnoringAsciiCase ["develop", "-s", "PATH", "a", "-s", "PATH", "b", "--expr", "1"] Cli.daSet),
+      runTestM "the parser and the shell's environment agree on which names are one variable" $
+        quickCheckPasses . QC.forAll ((,,) <$> QC.elements [MatchExactly, MatchIgnoringAsciiCase] <*> genFlagName <*> genFlagName) $ \(matching, first, second) ->
+          let given = changes CallerEnvironment [] [] [(BS8.pack first, "1"), (BS8.pack second, "2")]
+              held = either (const 0) Map.size (shellEnvironment matching "bash" given gcroot (readable Map.empty))
+           in QC.property ((held == 3) == sameVariable matching first second),
       runTest "print-dev-env prints the script, or with --json the environment, and takes no develop flag" $
         assertEqual "script" (Right (Cli.CmdPrintDevEnv (Cli.TargetFile "f.nix") Nothing Cli.DevEnvScript Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "f.nix"])
           `andThen` assertEqual "json" (Right (Cli.CmdPrintDevEnv (Cli.TargetExpr "1") (Just "a") Cli.DevEnvJson Cli.IndentedOnTerminal)) (Cli.optCommand <$> Cli.parseArgs ["print-dev-env", "--json", "--expr", "1", "-A", "a"])
@@ -1678,14 +1805,30 @@ testDevelopShell = do
   where
     prompt = Prompt "p" "" ""
     gcroot = "/s/hash-x-env"
-    caller = Map.fromList [("A", "a"), ("B", "b"), ("C", "c")]
+    windowsStore = StoreDir "C:\\nix\\store"
+    callerVariables = Map.fromList [("A", "a"), ("B", "b"), ("C", "c")]
+    caller = readable callerVariables
+    readable variables = ProcessEnvironment variables []
+    refusal = "the value of 'BAD'"
+    unreadable = ProcessEnvironment Map.empty [UnreadableVariable (Just "BAD") refusal]
     changes base keep unset set = EnvironmentChanges base (Set.fromList keep) (Set.fromList unset) (Map.fromList set)
     developDefaults = Cli.DevelopArgs Nothing Nothing CallerEnvironment Set.empty Set.empty Map.empty
-    developed args field = case Cli.optCommand <$> Cli.parseArgs args of
+    developed = developedWith (nameMatchingFor currentHost)
+    developedWith matching args field = case Cli.optCommand <$> Cli.parseArgsMatching matching args of
       Right (Cli.CmdDevelop _ _ given) -> Right (field given)
       Right other -> Left (T.pack (show other))
       Left err -> Left (T.pack err)
+    genFlagName = QC.listOf1 (QC.elements ['a', 'A', 'b', 'B', '\xe0', '\xc0'])
     genName = QC.elements ["A", "B", "C", "D", "NIX_GCROOT", "SHELL", "", "E=F"]
     genNames = Set.fromList <$> QC.listOf genName
     genCaller = Map.fromList <$> QC.listOf ((,) <$> genName <*> QC.elements ["1", "2", ""])
+    genMixedName = QC.elements ["PATH", "Path", "path", "A", "a", "NIX_GCROOT", "Nix_Gcroot", "SHELL", "Shell", "", "E=F"]
+    genMixedNames = Set.fromList <$> QC.listOf genMixedName
+    genMixedSet = Map.fromList <$> QC.listOf ((,) <$> genMixedName <*> QC.elements ["s", ""])
+    genMixedChanges =
+      QC.oneof
+        [ EnvironmentChanges EmptyEnvironment <$> genMixedNames <*> pure Set.empty <*> genMixedSet,
+          EnvironmentChanges CallerEnvironment Set.empty <$> genMixedNames <*> genMixedSet
+        ]
+    genMixedCaller = Map.fromList <$> QC.listOf ((,) <$> genMixedName <*> QC.elements ["1", "2", ""])
     genChanges = EnvironmentChanges EmptyEnvironment <$> genNames <*> pure Set.empty <*> (Map.fromList <$> QC.listOf ((,) <$> genName <*> QC.elements ["s", ""]))

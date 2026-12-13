@@ -118,6 +118,7 @@ module Nix.Builder
     homeRefusal,
     homeDirectoryMessage,
     BuilderSpawn (..),
+    asExecString,
     buildPath,
     closureUnder,
     execWrapperConfig,
