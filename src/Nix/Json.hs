@@ -715,7 +715,7 @@ emptyInputMessage :: Text
 emptyInputMessage = "attempting to parse an empty input; check that your input string or stream contains the expected JSON"
 
 -- | The token string an error quotes, each control character written as
--- @<U+XXXX>@ (nlohmann's @get_token_string@).
+-- @\<U+XXXX\>@ (nlohmann's @get_token_string@).
 tokenString :: ByteString -> Cursor -> Text
 tokenString input cursor =
   TE.decodeUtf8With lenientDecode (BS.concatMap escaped (BS.take (cuRead cursor - cuQuoted cursor) (BS.drop (cuQuoted cursor) input)))

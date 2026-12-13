@@ -137,7 +137,7 @@ isShellVarName name = case T.uncons name of
 -- nothing.
 --
 -- Upstream tests a number for integrality as a C @float@ and prints it
--- after @static_cast<int>@, so an integer keeps its low 32 bits and a float
+-- after @static_cast\<int\>@, so an integer keeps its low 32 bits and a float
 -- that is integral at single precision truncates toward zero.  A float
 -- past @int@'s range is undefined behaviour in C++; the value here is what
 -- an aarch64 build of upstream writes for it (saturation, observed with
@@ -162,7 +162,7 @@ isIntegralAsFloat f
   | isInfinite f = True
   | otherwise = fromInteger (ceiling f) == f
 
--- | @static_cast<int>@ of a double as aarch64 performs it: toward zero,
+-- | @static_cast\<int\>@ of a double as aarch64 performs it: toward zero,
 -- saturating at the ends of the range, NaN to zero.
 truncateToInt32 :: Double -> Int32
 truncateToInt32 d

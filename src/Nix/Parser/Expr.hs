@@ -3,10 +3,21 @@
 -- Precedence levels, lowest (top) to highest (deepest), as upstream
 -- Nix's grammar declares them:
 --
--- @
--- lambda, let, with, assert, if / -> / || / && / == != / < > <= >= / //
--- ! / + - / * \\/ / ++ / ? / negate / application / selection
--- @
+-- > lambda, let, with, assert, if
+-- > ->
+-- > ||
+-- > &&
+-- > == !=
+-- > < > <= >=
+-- > //
+-- > !
+-- > + -
+-- > * /
+-- > ++
+-- > ?
+-- > negate
+-- > application
+-- > selection
 --
 -- The infix operators are read by precedence climbing ('parseBounded'),
 -- and a prefix operator's operand runs as far as the operators tighter
@@ -381,7 +392,7 @@ parseOperators = parseBounded (AtLeast LevelImplication)
 -- operand runs to the end of the tighter operators after it, so
 -- @!a + b@ is @!(a + b)@, @1 + !a + b@ is @1 + !(a + b)@ and @-a ? b@ is
 -- @(-a) ? b@.  Two operators of a level that groups neither way, such as
--- @a == b == c@ or @a < b > c@, are refused at the second.
+-- @a == b == c@ or @a \< b \> c@, are refused at the second.
 parseBounded :: Bound -> Parser Expr
 parseBounded bound = parseOperand >>= extend
   where

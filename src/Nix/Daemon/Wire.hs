@@ -131,11 +131,11 @@ fromGet = Decoder . ExceptT . fmap Right
 -- Numbers
 -- ---------------------------------------------------------------------------
 
--- | A 64-bit word, as upstream's @readNum<uint64_t>@ reads it.
+-- | A 64-bit word, as upstream's @readNum\<uint64_t\>@ reads it.
 getWord64 :: Decoder Word64
 getWord64 = fromGet Get.getWord64le
 
--- | A word read as upstream's @readNum<T>@ reads it for a type whose
+-- | A word read as upstream's @readNum\<T\>@ reads it for a type whose
 -- largest value is @bound@: a larger one is refused, and the message names
 -- the type as @typeid(T).name()@ does under the Itanium ABI on 64-bit
 -- Linux, which is what upstream prints there.

@@ -4251,7 +4251,7 @@ realiseSearchEntry path ctx =
     realiseContext ctx >>= either (throwRefusal (findFileRefusalMessage (bytesToTextLossy path))) pure
 
 -- | A lookup that matched no entry.  A CATCHABLE error (upstream raises
--- ThrownError here): nixpkgs' impure.nix wraps @<nixpkgs-overlays>@ in
+-- ThrownError here): nixpkgs' impure.nix wraps @\<nixpkgs-overlays\>@ in
 -- @tryEval@ and relies on catching the miss.  The wording is upstream's
 -- @findFile@: under @pure-eval@ the search path is empty by construction,
 -- and the message says so instead of pointing at @NIX_PATH@.
@@ -6653,7 +6653,7 @@ data XmlWalk m = XmlWalk !BB.Builder !XmlWritten !(Maybe (m Void))
 
 -- | What writing a document has gathered so far: the contexts of the
 -- strings written, and the drvPaths of the derivations written in full,
--- each of which a later occurrence writes as @<repeated />@ (upstream's
+-- each of which a later occurrence writes as @\<repeated /\>@ (upstream's
 -- @drvsSeen@).  That is also what ends the cycle every derivation's
 -- @all@ and output attributes close.
 data XmlWritten = XmlWritten !StringContext !(Set.Set BS.ByteString)
@@ -6668,7 +6668,7 @@ type XmlAttr = (BS.ByteString, BS.ByteString)
 -- taken for it, as upstream adds a level of call depth at every level it
 -- writes and then forces the value when it is to, so a set that holds
 -- itself, @builtins@ among them, fails as too deep.  A value never forced,
--- which only 'ReadForced' leaves, is written as @<unevaluated />@.  A
+-- which only 'ReadForced' leaves, is written as @\<unevaluated /\>@.  A
 -- failure of any of that ends the walk as the mode says ('XmlFailure'),
 -- with nothing of this value written, as upstream opens the element of a
 -- value only once it has forced it.

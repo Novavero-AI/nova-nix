@@ -525,7 +525,7 @@ hashSpelling s
 -- @
 --
 -- The @type@ string varies by caller: @\"text\"@ (+ references) for @.drv@
--- and @toFile@ paths, @\"output:<id>\"@ for derivation outputs, @\"source\"@
+-- and @toFile@ paths, @\"output:\<id\>\"@ for derivation outputs, @\"source\"@
 -- for recursive fixed-output paths.
 --
 -- 'Left' when the name breaks the store-path name rules
@@ -614,7 +614,7 @@ makeSourcePath name narDigest refs =
 
 -- | Construct an input-addressed output store path.  @moduloDigest@ is the raw
 -- bytes of the derivation's masked modulo hash.  The path name gets an
--- @-<output>@ suffix for non-@out@ outputs.  The composed name is what gets
+-- @-\<output\>@ suffix for non-@out@ outputs.  The composed name is what gets
 -- validated - a name and output each clean on their own can still compose
 -- past the length limit, so the check belongs here, after composition.
 -- 'Left' as 'makeStorePath'.

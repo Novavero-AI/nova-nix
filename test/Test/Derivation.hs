@@ -868,7 +868,7 @@ outPathBytes file = TE.encodeUtf8 (fromMaybe "" (lookup "out" (snd (drvFilePathT
 pendingOutput :: Text -> DerivationOutput
 pendingOutput name = DerivationOutput name (StorePath "" "") "" ""
 
--- | @derivation { name = <name>; system = "x"; builder = "/bin/sh"; }@
+-- | @derivation { name = \<name\>; system = "x"; builder = "\/bin\/sh"; }@
 -- with more variables, as derivationStrict hands it to 'inputAddressed':
 -- no inputs, and its @out@ pending.
 plainDerivation :: Text -> [(Text, BS.ByteString)] -> Derivation

@@ -39,9 +39,13 @@ for tool in nix-store nix; do
 done
 
 # A registered store path is read-only, so the cleanup makes the scratch
-# tree writable before removing it.
+# tree writable before removing it.  The scratch directory is spelled with
+# its symlinks resolved: upstream refuses a store with a symlink among its
+# ancestors (LocalStore's constructor in local-store.cc), and on macOS the
+# temporary directory is below the symlink /var.
 scratch=$(mktemp -d) || exit 1
 trap 'chmod -R u+w "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
+scratch=$(cd "$scratch" && pwd -P) || exit 1
 
 # Report a failed step with the log it left, and stop.
 fail() {
@@ -115,7 +119,7 @@ in derivation { name = "push-top"; system = builtins.currentSystem; builder = "/
 novaStore=$scratch/nova
 # No substituter is named, so nova-nix builds the derivations rather than
 # looking for their outputs in the cache it names by default.
-built=$(NIX_CONFIG='substituters =' "$novaBin" build --store "$novaStore" -I "nix=$repoRoot/data/nix" --expr "$expr" 2>"$scratch/build.log") ||
+built=$(NIX_CONFIG='substituters =' "$novaBin" build --store "$novaStore" --no-out-link -I "nix=$repoRoot/data/nix" --expr "$expr" 2>"$scratch/build.log") ||
   fail "nova-nix build" "$scratch/build.log"
 top=$(printf '%s\n' "$built" | tail -n1)
 top=${top##*/}
