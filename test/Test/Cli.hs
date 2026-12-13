@@ -2434,8 +2434,13 @@ testTargetArgsCLI = do
         -- builds . given no target (nix-instantiate.cc and nix-build.cc).
         noTargetEval <- runCLIIn (at "evaldir") ["eval"]
         noTargetBuild <- runCLIIn (at "pkg") ["build", "--store", root </> "store", "--no-out-link"]
+        noTargetInstantiate <- runCLIIn (at "pkg") ["instantiate", "--store", root </> "store"]
+        noTargetTrust <- runCLIIn (at "pkg") ["trust", "--store", root </> "store"]
         createDirectoryIfMissing True (at "empty")
         noDefault <- runCLIIn (at "empty") ["eval"]
+        noDefaultBuild <- runCLIIn (at "empty") ["build", "--store", root </> "store", "--no-out-link"]
+        instantiated <- runCLI ["instantiate", "--store", root </> "store", at "pkg"]
+        trusted <- runCLI ["trust", "--store", root </> "store", at "pkg"]
         defaulted <- build [at "pkg"]
         renamed <- build ["--argstr", "name", "renamed", at "pkg"]
         found <- build ["-I", "nixpkgs=" <> at "nixpkgs", "<nixpkgs>", "-A", "hello"]
@@ -2552,10 +2557,23 @@ testTargetArgsCLI = do
                 case (printed noTargetBuild, printed defaulted) of
                   (Just built, Just expected) | built == expected -> Pass
                   _ -> Fail ("no target: " <> outcome noTargetBuild <> "; the directory named: " <> outcome defaulted),
+              runTest "instantiate given no target writes the derivation ./default.nix holds, as nix-instantiate does" $
+                case (printed noTargetInstantiate, printed instantiated) of
+                  (Just written, Just expected) | written == expected, "-pkg.drv" `isSuffixOf` written -> Pass
+                  _ -> Fail ("no target: " <> outcome noTargetInstantiate <> "; the directory named: " <> outcome instantiated),
+              runTest "trust given no target reports on the working directory's default.nix" $
+                case (noTargetTrust, trusted) of
+                  ((ExitSuccess, report, _), (ExitSuccess, expected, _))
+                    | report == expected, "Builders outside the closure: 1" `elem` lines (filter (/= '\r') report) -> Pass
+                  _ -> Fail ("no target: " <> outcome noTargetTrust <> "; the directory named: " <> outcome trusted),
               runTest "eval given no target where no default.nix exists fails naming ./default.nix" $
                 case errorLines noDefault of
                   (ExitFailure 1, line : _) | "cannot read ./default.nix: " `isPrefixOf` line -> Pass
                   _ -> Fail (outcome noDefault),
+              runTest "build given no target where no default.nix exists fails naming ." $
+                case errorLines noDefaultBuild of
+                  (ExitFailure 1, line : _) | "cannot read .: " `isPrefixOf` line -> Pass
+                  _ -> Fail (outcome noDefaultBuild),
               runTest "build reads a directory's default.nix and calls its function with the defaults" $
                 case printed defaulted of
                   Just path | "-pkg" `isSuffixOf` path -> Pass
