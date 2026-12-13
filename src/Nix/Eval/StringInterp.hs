@@ -144,6 +144,22 @@ data PeelRoute
 -- The @__toString@ call is a call like any other, its frame ended before
 -- the result is looked at.  Under 'StringResult' a route through
 -- @__toString@ must end in a string or a path.
+--
+-- A failure gains a line of context for each set peeled, the outermost
+-- set's first, naming the attribute it was at, as upstream adds one where
+-- it catches an error there.  A failure of the @__toString@ call, the
+-- function's own evaluation included, gains
+-- @while calling the \`__toString\` attribute@, and a failure of anything
+-- after it @while using the result of the \`__toString\` attribute@.  A
+-- failure to force the @outPath@ gains
+-- @while evaluating the \`outPath\` attribute@, and a failure of anything
+-- after it @while using the \`outPath\` attribute@: upstream words that
+-- line by whether the attribute had evaluated when the error reached it
+-- (@WhileTryingToUse@ in eval.cc).  What comes after is the level of call
+-- depth, the rest of the peel and the continuation, so a line is outside
+-- any the continuation adds.  The releases before 2.36.0 add none of the
+-- four.  A set with neither attribute, and a value that is no set, pass
+-- under no line.
 peelToStringOutPath :: (MonadEval m) => ToStringResult -> Force m -> Apply m -> NixValue -> (PeelRoute -> NixValue -> m a) -> m a
 peelToStringOutPath result forceFn applyFn start done = peel WithoutToString start
   where
@@ -151,13 +167,13 @@ peelToStringOutPath result forceFn applyFn start done = peel WithoutToString sta
       VAttrs attrs ->
         attrSetLookup "__toString" attrs >>= \case
           Just toStringThunk -> do
-            given <- applyFn toStringThunk value
-            withCallFrame (peel ThroughToString given)
+            given <- addErrorTrace "while calling the `__toString` attribute" (applyFn toStringThunk value)
+            addErrorTrace "while using the result of the `__toString` attribute" (withCallFrame (peel ThroughToString given))
           Nothing ->
             attrSetLookup "outPath" attrs >>= \case
               Just outPathThunk -> do
-                outPath <- forceFn outPathThunk
-                withCallFrame (peel route outPath)
+                outPath <- addErrorTrace "while evaluating the `outPath` attribute" (forceFn outPathThunk)
+                addErrorTrace "while using the `outPath` attribute" (withCallFrame (peel route outPath))
               Nothing
                 | mustBeString route -> notAString "must" value
                 | otherwise -> done route value

@@ -285,6 +285,14 @@ messageLine() {
   printf '%s\n' "$1" | sed 's/^ *//' | grep '^error: ' | tail -n1
 }
 
+# The lines of the input that are an evaluator's lines of context, in order
+# and unindented: each starts with an ellipsis (printTrace in error.cc),
+# spelled here by the bytes of U+2026.
+ellipsis=$'\342\200\246'
+contextLines() {
+  sed 's/^ *//' | grep "^$ellipsis "
+}
+
 # An expression both evaluators must refuse, on the same final line.  What
 # comes before it is upstream's trace, which nova-nix reproduces only for
 # the lines that have no position: given a marker, the line ending in it
@@ -309,10 +317,32 @@ refusedAtPosition() {
 # show-trace upstream adds a line of context for each function call a
 # failure passes through, and nova-nix has no show-trace.
 refusedOn() {
+  if [ -n "${4-}" ]; then
+    refusedComparing "$1" "$2" "$3" endingIn " $4"
+  else
+    refusedComparing "$1" "$2" "$3"
+  fi
+}
+
+# An expression both evaluators must refuse with the same message, under
+# the same lines of context in the same order, of which there is at least
+# one.  For a failure whose every line upstream prints nova-nix prints too:
+# it passes through no builtin's call, whose line nova-nix does not print,
+# and has no more lines than upstream prints before it cuts a trace short.
+refusedUnderLines() {
+  refusedComparing messageLine "$1" "$2" contextLines
+}
+
+# The run and the comparison refusedOn and refusedUnderLines share.  Both
+# evaluators must refuse the expression and agree on the line the function
+# named first picks from an output.  What follows the expression is a
+# filter and its arguments: given one, the lines of an output it keeps must
+# be the same from both, and upstream's must have one.
+refusedComparing() {
   pick=$1
   label=$2
   expr=$3
-  marker=${4-}
+  shift 3
   checked=$((checked + 1))
   # shellcheck disable=SC2086
   upstream=$(cd "$fixture" && nix-instantiate --eval $evalFlags -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
@@ -324,12 +354,12 @@ refusedOn() {
   novaError=$("$pick" "$nova")
   upstreamContext=""
   novaContext=""
-  if [ -n "$marker" ]; then
-    upstreamContext=$(printf '%s\n' "$upstream" | endingIn " $marker")
-    novaContext=$(printf '%s\n' "$nova" | endingIn " $marker")
+  if [ $# -gt 0 ]; then
+    upstreamContext=$(printf '%s\n' "$upstream" | "$@")
+    novaContext=$(printf '%s\n' "$nova" | "$@")
   fi
   if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ] && [ -n "$upstreamError" ] && [ "$upstreamError" = "$novaError" ] &&
-    [ "$upstreamContext" = "$novaContext" ] && { [ -z "$marker" ] || [ -n "$upstreamContext" ]; }; then
+    [ "$upstreamContext" = "$novaContext" ] && { [ $# -eq 0 ] || [ -n "$upstreamContext" ]; }; then
     printf '  ok    %s\n' "$label"
   else
     failures=$((failures + 1))
@@ -337,7 +367,7 @@ refusedOn() {
     printf '          expression  %s\n' "$expr"
     printf '          upstream    (exit %s) %s\n' "$upstreamStatus" "$upstreamError"
     printf '          nova-nix    (exit %s) %s\n' "$novaStatus" "$novaError"
-    if [ -n "$marker" ]; then
+    if [ $# -gt 0 ]; then
       printf '          upstream    context %s\n' "$upstreamContext"
       printf '          nova-nix    context %s\n' "$novaContext"
     fi
@@ -632,6 +662,50 @@ if upstreamAtLeast 2.36.0; then
   refused "a failure in the argument of ?, under its line" '(throw "x") ? a' "in the argument of '?'"
   refused "a failure in an operand of <=, under the argument of !" '(throw "x") <= 1' "in the argument of '!'"
   refused "a refusal to compare with >=, under the argument of !" '1 >= "a"' "in the argument of '!'"
+fi
+echo
+
+echo "== the lines a coercion gains where it takes a set's outPath or calls its __toString =="
+# From 2.36.0 peelToStringOutPath (eval-inline.hh), which the coercions to
+# a string and to a path and the JSON writer share, adds a line naming the
+# attribute a failure reached it at: the outPath it was evaluating, or
+# using once that had evaluated, and the __toString it was calling, or
+# whose result it was using, each outside the lines gathered below it.
+# The releases before add none of them, and coerce what a __toString gives
+# under a line of their own in place of the caller's.  Without show-trace
+# upstream stops printing a failure's lines once their count passes three,
+# a line with a position counting twice, where nova-nix prints them all,
+# so a row whose lines upstream would cut short sets show-trace, which
+# nova-nix does not have.
+# The ${ is Nix's interpolation and the ` a line's, not the shell's.
+# shellcheck disable=SC2016
+if upstreamAtLeast 2.36.0; then
+  refusedUnderLines "an outPath that fails to evaluate" '"a" + { outPath = assert false; 1; }'
+  refusedUnderLines "an outPath no coercion takes, outside the path segment's line" '"a" + { outPath = 1; }'
+  refusedUnderLines "a __toString that fails" '"a" + { __toString = self: assert false; 1; }'
+  refusedUnderLines "a __toString that is no function" '"a" + { __toString = 1; }'
+  refusedUnderLines "a __toString result no coercion takes, outside the path segment's line" '"a" + { __toString = self: 1; }'
+  refusedUnderLines "an interpolated set's outPath" '"a${ { outPath = { }; } }"'
+  refusedUnderLines "a set added to a path" './a + { __toString = self: { }; }'
+  refusedUnderLines "an outPath that is a path that is not there, under its line alone" '"${ { outPath = ./missing; } }"'
+  withConfig "show-trace = true" refusedUnderLines "an outPath below an outPath" '"a" + { outPath = { outPath = 1; }; }'
+  withConfig "show-trace = true" refusedUnderLines "a __toString below an outPath" '"a" + { outPath = { __toString = self: 1; }; }'
+  withConfig "show-trace = true" refusedUnderLines "an outPath that fails below a __toString" '"a" + { __toString = self: { outPath = assert false; 1; }; }'
+  withConfig "show-trace = true" refusedUnderLines "a set in an operand of an outer +" '("a" + { outPath = 1; }) + "b"'
+  # A builtin's call has a line of its own upstream, which nova-nix does
+  # not print, so the rows from here compare the attribute's lines alone.
+  refused "toString of an element's outPath" 'toString [ { outPath = { }; } ]' 'the `outPath` attribute'
+  refused "toString of a __toString result" 'toString { __toString = self: { }; }' 'the `__toString` attribute'
+  withConfig "show-trace = true" refused "toString of an outPath below a __toString" 'toString { __toString = self: { outPath = { }; }; }' "attribute"
+  withConfig "show-trace = true" refused "a derivation attribute's outPath" '(derivation { name = "x"; system = "s"; builder = "b"; a = { outPath = { }; }; }).drvPath' 'the `outPath` attribute'
+  withConfig "show-trace = true" refusedAtPosition "a structured attribute's __toString result" '(derivation { name = "x"; system = "s"; builder = "b"; __structuredAttrs = true; a = { __toString = self: 1; }; }).drvPath' 'the `__toString` attribute'
+  refusedAtPosition "stringLength of a __toString that fails" 'builtins.stringLength { __toString = self: assert false; 1; }' 'the `__toString` attribute'
+  refused "a path builtin's outPath no coercion takes" 'builtins.pathExists { outPath = 1; }' 'the `outPath` attribute'
+  refused "a path builtin's __toString result that is no absolute path" 'import { __toString = self: "rel"; }' 'the `__toString` attribute'
+  refusedAtPosition "toJSON of an outPath that fails to evaluate" 'builtins.toJSON { outPath = assert false; 1; }' 'the `outPath` attribute'
+  refusedAtPosition "toJSON of a __toString result that is no string" 'builtins.toJSON { __toString = self: 1; }' 'the `__toString` attribute'
+  withFlags "--json" refusedAtPosition "--json of a __toString result that is no string" '{ __toString = self: 1; }' 'the `__toString` attribute'
+  withFlags "--raw" refused "--raw of an outPath no coercion takes" '{ outPath = 1; }' 'the `outPath` attribute'
 fi
 echo
 
@@ -1579,10 +1653,12 @@ echo "== the lines builtins.toString gives its failures =="
 # count passes three, a line with a position counting twice, where nova-nix
 # prints them all.  From 2.36.0 upstream gives a set's outPath a line with a
 # position, which pushes the argument's line past that count, so there the
-# outPath row compares the message alone.
+# outPath row compares the outPath's line.
 refused "toString of a set no coercion takes, under the argument's line" 'toString { }' "while evaluating the first argument passed to builtins.toString"
 if upstreamAtLeast 2.36.0; then
-  refused "toString of a set whose outPath no coercion takes" 'toString { outPath = { }; }'
+  # The ` is the line's, not the shell's.
+  # shellcheck disable=SC2016
+  refused "toString of a set whose outPath no coercion takes, under the outPath's line" 'toString { outPath = { }; }' 'the `outPath` attribute'
 else
   refused "toString of a set whose outPath no coercion takes, under the argument's line" 'toString { outPath = { }; }' "while evaluating the first argument passed to builtins.toString"
 fi
