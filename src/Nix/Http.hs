@@ -99,6 +99,7 @@ import Nix.Http.Manager (UnmarkedSocket, transferManager)
 import Nix.Http.Proxy (ProxyRefusal (..), proxyRefusalMessage)
 import Nix.Logger (Logger, logWarning)
 import Paths_nova_nix (version)
+import System.IO.Error (ioeGetErrorString, isUserError)
 import System.Random (randomRIO)
 
 -- ---------------------------------------------------------------------------
@@ -220,12 +221,19 @@ catchSync action handler = action `catch` classify
       | Just (SomeAsyncException _) <- fromException someErr = throwIO someErr
       | otherwise = handler someErr
 
--- | What a catch-all reports of the exception it caught: its
--- 'displayException', which an exception with a message of its own
--- gives in place of the record 'show' prints.  nova-cache's walk error
--- is one, naming the file and the access that failed.
+-- | What a catch-all reports of the exception it caught.  A 'userError'
+-- is a refusal raised in its own words (a row of the store's database
+-- that does not read back, a path the store refuses to register, an entry
+-- of a type a NAR cannot hold that the serialiser refuses), so it is its
+-- message alone, which 'displayException' would wrap in
+-- @user error (...)@.  Any other is its 'displayException', which an
+-- exception with a message of its own gives in place of the record 'show'
+-- prints.  nova-cache's walk error is one, naming the file and the access
+-- that failed.
 exceptionMessage :: SomeException -> Text
-exceptionMessage = T.pack . displayException
+exceptionMessage err = case fromException err of
+  Just ioErr | isUserError ioErr -> T.pack (ioeGetErrorString ioErr)
+  _ -> T.pack (displayException err)
 
 -- ---------------------------------------------------------------------------
 -- Download

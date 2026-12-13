@@ -24,8 +24,9 @@ command, on top of what is configured. `substitute = false`, or
 `--no-substitute` for one command, asks no cache whatever `substituters`
 holds, and `--substitute` turns substitution back on. A cache that cannot be
 opened is passed over with a warning and the build goes on locally; one that
-opened and then fails a query or a download stops the build, unless
-`fallback` is on.
+opened and then fails a query is reported and the caches after it are asked,
+and the failure of the last cache asked, or a download that no cache delivers,
+stops the build, unless `fallback` is on.
 
 On Windows, write nix.conf as UTF-8 without a byte-order mark: after one,
 nova-nix ignores the first setting, or refuses the file when its first line is

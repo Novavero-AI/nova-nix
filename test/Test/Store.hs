@@ -871,7 +871,7 @@ testCaseSensitiveVolumeBody base = do
         runTestM "streaming substitution materializes true names" $ do
           let sp = StorePath (T.replicate 32 "d") "case-stream"
           source <- chunkReader [rawNar]
-          result <- Subst.materializeNarFromSource store sp (narInfoFor sp) digest [] Nothing source
+          result <- Subst.materializeNarFromSource store sp (narInfoFor sp) digest [] Nothing Set.empty source
           case result of
             Right _ -> trueNames sp
             Left err -> pure (Fail ("streaming substitution failed: " <> Subst.attemptFailureMessage err)),
@@ -888,7 +888,7 @@ testCaseSensitiveVolumeBody base = do
         runTestM "a name carrying the case-hack suffix substitutes verbatim, streaming" $ do
           let sp = StorePath (T.replicate 32 "f") "suffix-stream"
           source <- chunkReader [suffixNar]
-          result <- Subst.materializeNarFromSource store sp (narInfoOf suffixNar sp) (CHash.hashBytes suffixNar) [] Nothing source
+          result <- Subst.materializeNarFromSource store sp (narInfoOf suffixNar sp) (CHash.hashBytes suffixNar) [] Nothing Set.empty source
           case result of
             Right _ -> suffixNames sp
             Left err -> pure (Fail ("streaming substitution failed: " <> Subst.attemptFailureMessage err)),

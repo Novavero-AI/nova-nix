@@ -279,9 +279,10 @@ jobs:
       # second one, pushed on from a store that substituted the first, from
       # which it must substitute by the signatures and the content address
       # the paths carried, after a secret key that does not read, which both
-      # must refuse alike; and a push from that store whose key files this
+      # must refuse alike; a push from that store whose key files this
       # row's upstream copy reads and signs with alike, the narinfos written
-      # held to upstream's byte for byte.  It reads nothing of the nixpkgs
+      # held to upstream's byte for byte; and what both refuse to substitute
+      # from the first, in upstream's words.  It reads nothing of the nixpkgs
       # tree, so it runs whatever the evaluator cases found.
       - name: Upstream substitutes from a cache nova-nix pushes
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

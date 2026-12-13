@@ -60,7 +60,7 @@ module Nix.Daemon.LocalStore
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, readMVar)
-import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, finally, mask_, uninterruptibleMask_)
+import Control.Exception (Handler (..), IOException, bracket, catch, catches, displayException, finally, mask_, toException, uninterruptibleMask_)
 import Control.Monad (filterM, join)
 import Data.Bifunctor (bimap, first)
 import Data.Bits (toIntegralSized)
@@ -72,7 +72,6 @@ import Data.IORef (IORef, atomicModifyIORef', newIORef)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -99,7 +98,8 @@ import Nix.Daemon.Protocol
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation, DerivationOutput (..), drvOutputs, readStoredDerivation)
 import Nix.HostPath (hostPathBytes)
-import Nix.Key (KeyRefusal (..), keyRefusalReason, parsePublicKey, trustedKeys, verifyingKey)
+import Nix.Http (exceptionMessage)
+import Nix.Key (RefusedKey (..), keyRefusalReason, refusedKeyTrace, trustedKeys)
 import Nix.Logger (BuildLogDisplay (..), Level (..), Logger (..), logWarning)
 import Nix.Realise (ClosureOutcome (..), EnsureFailure (..), MissingPaths (..), OutputSelection (..), PathEnsured (..), RequestOutcome (..), Wanted (..), ensureFailureMessage, realiseFailureMessage)
 import qualified Nix.Realise as Realise
@@ -639,11 +639,12 @@ protocolInfo store info references = do
 -- ---------------------------------------------------------------------------
 
 -- | Run a read of the store, its failure to read the disk or the
--- database an error the client is sent.
+-- database an error the client is sent, a refusal the store raised in
+-- its own words as those words alone ('exceptionMessage').
 reading :: IO a -> IO (Either DaemonError a)
 reading action =
   (Right <$> action)
-    `catches` [ Handler (\(err :: IOException) -> pure (Left (daemonError (T.pack (displayException err))))),
+    `catches` [ Handler (\(err :: IOException) -> pure (Left (daemonError (exceptionMessage (toException err))))),
                 Handler (\(err :: SQLError) -> pure (Left (daemonError (T.pack (displayException err)))))
               ]
 
@@ -668,31 +669,14 @@ signatureRequirement config = \case
   NoCheckSigs -> pure (Right SignaturesNotRequired)
   CheckSigs
     | not (ncRequireSigs config) -> pure (Right SignaturesNotRequired)
-    | otherwise -> case traverse trustedKey (ncTrustedPublicKeys config) of
-        Left err -> pure (Left err)
-        Right given -> bimap (keyRefusal SecretKeyFile) RequireSignature <$> trustedKeys (catMaybes given) (ncSecretKeyFiles config)
-  where
-    trustedKey spelled = bimap (keyRefusal (TrustedKeySpelled spelled)) verifyingKey (parsePublicKey (TE.encodeUtf8 spelled))
+    | otherwise -> bimap keyRefusal RequireSignature <$> trustedKeys (map TE.encodeUtf8 (ncTrustedPublicKeys config)) (ncSecretKeyFiles config)
 
--- | Where a key that does not read was found: spelled in
--- @trusted-public-keys@, or in a file @secret-key-files@ names.
-data KeySource = TrustedKeySpelled !Text | SecretKeyFile
-
--- | Upstream's refusal of a key that does not read: one that is not a
--- name, a colon and base64 with the trace upstream adds as it decodes a
--- key, which names the key it has not yet read, so the name is always
--- empty, and shows a public key's spelling but never a secret one's; and
--- one of the wrong size on its own.
-keyRefusal :: KeySource -> KeyRefusal -> DaemonError
-keyRefusal source refusal = refusalError $ case refusal of
-  KeyUnreadable _ -> refusedWhile ("while decoding key named ''" <> rawValue) unread
-  SecretKeyNotValid -> unread
-  PublicKeyNotValid -> unread
-  where
-    unread = untracedRefusal (keyRefusalReason refusal)
-    rawValue = case source of
-      TrustedKeySpelled spelled -> " with raw value '" <> spelled <> "'"
-      SecretKeyFile -> ""
+-- | Upstream's refusal of a key that does not read: its reason, under the
+-- trace upstream adds to a key it cannot decode ('refusedKeyTrace'), which
+-- reads as UTF-8 as the trusted key it may show is spelled.
+keyRefusal :: RefusedKey -> DaemonError
+keyRefusal refused@(RefusedKey _ refusal) =
+  refusalError (maybe id (refusedWhile . TE.decodeUtf8Lenient) (refusedKeyTrace refused) (untracedRefusal (keyRefusalReason refusal)))
 
 -- | A store's refusal as the error a client is sent: its message, with
 -- its lines of context as the error's traces, outermost first, as

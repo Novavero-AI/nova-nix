@@ -859,7 +859,9 @@ testPushDirectory = do
                 assertEqual "pushes" [Right (PushSummary 2 0), Right (PushSummary 1 1)] [initial, repeated]
                   `andThen` assertEqual "NAR" (Just "kept") kept
                   `andThen` assertEqual "narinfo" True rewritten,
-          runTestM "a push reads only the references of a path the cache holds, so a damaged row of it does not fail the push, and one that must be sent fails on it" $
+          -- The row is refused as upstream's store refuses it, in the words
+          -- of the content address alone.
+          runTestM "a push reads only the references of a path the cache holds, so a damaged row of it does not fail the push, and one that must be sent fails on it in upstream's words" $
             withSourceStore root "damaged-row" $ \store cache -> do
               initial <- pushTo cache PushNone store [top]
               conn <- SQL.open (unStoreDir (stDir store) </> metaDirName </> dbFileName)
@@ -869,7 +871,7 @@ testPushDirectory = do
               sent <- pushTo (root </> "damaged-row" </> "other-cache") PushNone store [top]
               pure $
                 assertEqual "pushes" [Right (PushSummary 2 0), Right (PushSummary 0 2)] [initial, repeated]
-                  `andThen` assertEqual "sending the damaged path fails on its row" True (either ("invalid-path entry" `T.isInfixOf`) (const False) sent),
+                  `andThen` assertEqual "sending the damaged path fails on its row" (Left "not a content address because it is not in the form '<prefix>:<rest>': not a content address") sent,
           -- Leaf comes first in the closure, so had its narinfo followed
           -- its NAR, the narinfo would be there when top's NAR failed.
           runTestM "a NAR that cannot be written fails the push before any narinfo is written, and leaves no partial file" $

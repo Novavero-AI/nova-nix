@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Check that upstream Nix substitutes what `nova-nix push` writes to a
 # file:// binary cache under the key that signed it, and refuses it under
-# another, and that a path pushed on from another store keeps the
-# signatures and the content address it carries there, and that a key
-# whose second half is not its seed's public key signs the narinfos
-# upstream's copy writes with it, while a key file upstream's copy refuses
-# is refused in its words.
+# another, that a path pushed on from another store keeps the
+# signatures and the content address it carries there, that a key whose
+# second half is not its seed's public key signs the narinfos upstream's
+# copy writes with it, while a key file upstream's copy refuses is refused
+# in its words, and that nova-nix refuses in upstream's words to substitute
+# from the cache under a trusted key that does not read, or from a copy
+# whose narinfo has a Sig line that does not read.
 #
 # nova-nix builds a derivation whose output references another's and pushes
 # the two-path closure to a directory, once uncompressed and once with zstd,
@@ -284,3 +286,88 @@ for path in "$dep" "$top"; do
     fail "the narinfo nova-nix wrote of $path with the spliced key differs from upstream's" "$scratch/narinfo.diff"
 done
 printf '  ok    spliced key: the narinfos upstream writes, byte for byte\n'
+
+# What upstream refuses to substitute from, nova-nix refuses in upstream's
+# words.  A trusted-public-keys entry that does not read fails the
+# substitution as the keys are read, before any signature is counted
+# (getDefaultPublicKeys in keys.cc), and names no cache: one of the wrong
+# size with the reason alone, and one that is not a name, a colon and
+# base64 with the trace upstream adds as it decodes it, its spelling shown
+# (Key::Key in local-keys.cc).  2.24.9 shows the spelling after the colon
+# and names the key, so that row is from 2.34.0.  A narinfo whose Sig line
+# does not read as a signature is refused by upstream's narinfo parser
+# from 2.34.0 (NarInfo::NarInfo in nar-info.cc), which fails the query of
+# its cache, so with that cache alone and no fallback the substitution
+# fails: upstream says the parser's words alone, and nova-nix names the
+# cache and the path before them, as it does for every query that fails.
+# With a cache after it that holds the path, both report the failure and
+# substitute from that cache, as upstream's substitution goal asks its
+# next substituter after a failed query (PathSubstitutionGoal::init in
+# build/substitution-goal.cc).  2.24.9 keeps a Sig line unread, and
+# substitutes from the first.
+upstreamVersion=$(nix-store --version 2>&1 | head -n1 | sed 's/.* //')
+upstreamAtLeast() {
+  [ "$(printf '%s\n%s\n' "$1" "$upstreamVersion" | sort -V | head -n1)" = "$1" ]
+}
+
+# nova-nix building the closure from the caches given, as the substituters
+# setting spells them, trusting the key given, into a store of its own,
+# its standard error in the log given.
+novaSubstitute() {
+  NIX_CONFIG=$(printf 'substituters = %s\ntrusted-public-keys = %s\n' "$1" "$2") \
+    "$novaBin" build --store "$3" --no-out-link -I "nix=$repoRoot/data/nix" --expr "$expr" >/dev/null 2>"$4"
+}
+
+# A trusted key that does not read, refused by both with the same error.
+refusedKey() {
+  label=$1
+  spelled=$2
+  printf '%s' "$spelled" >"$scratch/keys/$label-public"
+  if upstreamRealise "$scratch/upstream-$label" "$scratch/cache-none" "$scratch/keys/$label-public" "$top" >"$scratch/upstream-$label.log" 2>&1; then
+    fail "upstream substituted $top trusting the key '$spelled'" "$scratch/upstream-$label.log"
+  fi
+  if novaSubstitute "file://$scratch/cache-none" "$spelled" "$scratch/nova-$label" "$scratch/nova-$label.log"; then
+    fail "nova-nix substituted $top trusting the key '$spelled'" "$scratch/nova-$label.log"
+  fi
+  # Upstream's error follows the lines that say what it would fetch.
+  sed -n '/^error:/,$p' "$scratch/upstream-$label.log" >"$scratch/upstream-$label.error"
+  diff "$scratch/upstream-$label.error" "$scratch/nova-$label.log" >"$scratch/$label.diff" ||
+    fail "nova-nix refused the key '$spelled' otherwise than upstream (upstream's error <, nova-nix's >)" "$scratch/$label.diff"
+  printf "  ok    trusted key %s: refused by both in upstream's words\n" "$spelled"
+}
+
+refusedKey short "$keyName:AAAA"
+if upstreamAtLeast 2.34.0; then
+  refusedKey unreadable not-a-key
+
+  cache=$scratch/cache-unread-sig
+  cp -R "$scratch/cache-none" "$cache"
+  chmod -R u+w "$cache"
+  printf 'Sig: nosig\n' >>"$cache/${top%%-*}.narinfo"
+  chmod -R a-w "$cache"
+  if upstreamRealise "$scratch/upstream-unread-sig" "$cache" "$scratch/keys/signing-public" "$top" >"$scratch/upstream-unread-sig.log" 2>&1; then
+    fail "upstream substituted $top from a narinfo with a Sig line that does not read" "$scratch/upstream-unread-sig.log"
+  fi
+  [ "$(tail -n1 "$scratch/upstream-unread-sig.log")" = "error: signature is corrupt" ] ||
+    fail "upstream refused a narinfo with a Sig line that does not read for another reason" "$scratch/upstream-unread-sig.log"
+  if novaSubstitute "file://$cache" "$(cat "$scratch/keys/signing-public")" "$scratch/nova-unread-sig" "$scratch/nova-unread-sig.log"; then
+    fail "nova-nix substituted $top from a narinfo with a Sig line that does not read" "$scratch/nova-unread-sig.log"
+  fi
+  [ "$(cat "$scratch/nova-unread-sig.log")" = "error: file://$cache: push-top: signature is corrupt" ] ||
+    fail "nova-nix refused a narinfo with a Sig line that does not read otherwise than upstream" "$scratch/nova-unread-sig.log"
+  printf "  ok    a Sig line that does not read: the query of its cache fails for both, in upstream's words\n"
+
+  if ! nix-store --store "$scratch/upstream-unread-sig-then" \
+    --option substituters "file://$cache file://$scratch/cache-none" \
+    --option trusted-public-keys "$(cat "$scratch/keys/signing-public")" \
+    --option require-sigs true \
+    --realise "/nix/store/$top" >"$scratch/upstream-unread-sig-then.log" 2>&1; then
+    fail "upstream did not substitute $top from the cache after the one whose narinfo has a Sig line that does not read" "$scratch/upstream-unread-sig-then.log"
+  fi
+  novaSubstitute "file://$cache file://$scratch/cache-none" "$(cat "$scratch/keys/signing-public")" "$scratch/nova-unread-sig-then" "$scratch/nova-unread-sig-then.log" ||
+    fail "nova-nix did not realise $top from the cache after the one whose narinfo has a Sig line that does not read" "$scratch/nova-unread-sig-then.log"
+  if grep -q '\[build\]' "$scratch/nova-unread-sig-then.log"; then
+    fail "nova-nix built the closure rather than substitute it from the cache after the one whose narinfo has a Sig line that does not read" "$scratch/nova-unread-sig-then.log"
+  fi
+  printf "  ok    a Sig line that does not read, with a cache after it: both substitute from that cache\n"
+fi

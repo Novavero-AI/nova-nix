@@ -56,6 +56,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word32, Word64, Word8)
+import qualified Database.SQLite.Simple as SQL
 import Foreign.C.Types (CInt (..))
 import Nix.Builder (BuildConfig (..))
 import Nix.Builder.BuildUser (ProcessPrivilege (..))
@@ -83,7 +84,7 @@ import Nix.Push (storePathBasename)
 import qualified Nix.Realise as Realise
 import Nix.Store (Store (..), closeStore, fingerprintNarInfo, isValid, openStore)
 import Nix.Store.Access (Sid, novaNixServiceSid, serviceSid, sidFromText, sidText)
-import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), StoreDB, Ultimate (..), closeStoreDB, openStoreDB, queryPathInfo, queryReferences, registerPath)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), StoreDB, Ultimate (..), closeStoreDB, dbFileName, metaDirName, openStoreDB, queryPathInfo, queryReferences, registerPath)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathHashLen, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -2868,7 +2869,30 @@ testDaemonBuilds = do
               Right _ -> do
                 (_, reply) <- serveAdding served config Proto.Trusted [setOptionsAt 3 [("require-sigs", "true")], reqPath 10 cachedPath]
                 valid <- isValid store cachedPath
-                pure (assertEqual "valid" True valid `andThen` assertEqual "answered" (le64 1) (BS.takeEnd 8 reply))
+                pure (assertEqual "valid" True valid `andThen` assertEqual "answered" (le64 1) (BS.takeEnd 8 reply)),
+        -- Upstream's store refuses a row whose sigs or ca column does not
+        -- read back with the refusal of the signature or of the content
+        -- address alone, and reads an empty ca as none
+        -- (LocalStore::queryPathInfoInternal in local-store.cc at 2.36.0).
+        runTestM "a row whose signatures or content address do not read back refuses the path's info in upstream's words, and an empty content address is none" $
+          withServedStore $ \_ store served _ _ -> do
+            let setRow sigs ca =
+                  bracket (SQL.open (unStoreDir (stDir store) </> metaDirName </> dbFileName)) SQL.close $ \conn ->
+                    SQL.execute conn "UPDATE ValidPaths SET sigs = ?, ca = ? WHERE path = ?" (sigs :: Maybe Text, ca :: Maybe Text, T.pack (storePathToFilePath (stDir store) fooPath))
+                addressOf = Wire.getBool >>= \found -> if found then Just . Proto.upiContentAddress <$> Proto.getUnkeyedValidPathInfo defaultStoreDir builtVersion else pure Nothing
+                infoWith sigs ca = do
+                  setRow sigs ca
+                  decodeWhole (answerOf addressOf) . snd <$> serveAdding served defaultNixConfig Proto.Trusted [reqPath 26 fooPath]
+                refused message = Right (Left (Ops.daemonError message))
+            answers <- sequence [infoWith (Just "k:AAAA nosig") Nothing, infoWith Nothing (Just "bogus"), infoWith Nothing (Just "")]
+            pure $
+              assertEqual
+                "answers"
+                [ refused "signature is corrupt",
+                  refused "not a content address because it is not in the form '<prefix>:<rest>': bogus",
+                  Right (Right (Just Nothing))
+                ]
+                answers
       ]
   pure (basics ++ served)
   where
