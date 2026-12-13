@@ -12,10 +12,11 @@ name: Parity
 # refuses, that a build that fails exits with the status upstream's does,
 # that a profile nova-nix keeps goes through the generations
 # upstream's does, that `derivation show` prints the JSON upstream's does,
-# and, on the row of the Nix the package set holds itself to, that both
-# evaluators print the same derivation graph for the package set that
-# .github/nova-pkgs.json locks and find its fetchurl to have the identity of
-# upstream's <nix/fetchurl.nix>.
+# that `print-dev-env` and `develop` capture, print and enter the build
+# environment of a derivation as upstream's do, and, on the row of the Nix
+# the package set holds itself to, that both evaluators print the same
+# derivation graph for the package set that .github/nova-pkgs.json locks and
+# find its fetchurl to have the identity of upstream's <nix/fetchurl.nix>.
 #
 # Linux-only on purpose: it is the one place a real Nix exists to diff
 # against.  The "runs natively on Windows" claim is proven separately by the
@@ -69,6 +70,10 @@ jobs:
         # means nova-nix changed.  The derivation-show rows are the 2.34.9
         # and 2.36.0 ones, whose Nix prints the derivation JSON of format
         # version 4; the 2.24.9 row's prints the format before it.  The
+        # develop rows are those two too: from 2.34.9 upstream's get-env.sh
+        # is the file nova-nix ships, so a capture is the same derivation,
+        # and the script quotes every word, where 2.24.9's get-env.sh is
+        # another file and its script quotes a word only when it must.  The
         # package-set row is the 2.36.0 one: the package set holds its graph
         # and its fetchurl to that Nix.
         include:
@@ -76,16 +81,19 @@ jobs:
             nix: "2.24.9"
             rev: 50ab793786d9de88ee30ec4e4c24fb4236fc2674
             derivation-show: false
+            develop: false
             package-set: false
           - channel: "26.05"
             nix: "2.34.9"
             rev: 6f06d204d8f2d8761d9da78778745974a3216381
             derivation-show: true
+            develop: true
             package-set: false
           - channel: unstable
             nix: "2.36.0"
             rev: 619c39f6eac5d1ed6b8f073a9414baf7034b2356
             derivation-show: true
+            develop: true
             package-set: true
     # An evaluator that loops on one case would otherwise hold the runner
     # for GitHub's six-hour default.
@@ -282,6 +290,19 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/profile-cases.sh
+
+      # Two derivations over nixpkgs' stdenv, one with structured
+      # attributes, each captured by both builders and read three ways: the
+      # variables, arrays and functions bash held in the builder, the script
+      # that sets them again, and the environment of the shell `develop`
+      # starts.  Upstream downloads the stdenv's tools into /nix/store and
+      # nova-nix, in a mount namespace with a scratch directory over /nix,
+      # into that.  It runs whatever the evaluator cases found, on the rows
+      # whose Nix ships the get-env.sh nova-nix does.
+      - name: develop and print-dev-env vs upstream Nix
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.develop }}
+        run: |
+          NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/develop-cases.sh
 
   # The one context branch protection requires of this workflow, so that
   # bumping a matrix row leaves the required name unchanged.  A required

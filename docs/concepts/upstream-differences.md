@@ -58,7 +58,8 @@ whose nova-nix build succeeded, whether or not those cases passed. It runs
 smaller expressions through both programs, and a difference fails the
 pairing on its own and names the expression. Other steps compare the
 lines `instantiate` prints, the JSON `derivation show` prints, the derivation
-graph of the nova-pkgs package set, a profile's generations, and a cache that
+graph of the nova-pkgs package set, a profile's generations, the build
+environment `print-dev-env` captures and `develop` enters, and a cache that
 `push` writes, which upstream Nix must download from under the key that signed
 it and refuse under another.
 
