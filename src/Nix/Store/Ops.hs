@@ -68,7 +68,7 @@ import Data.Traversable (for)
 import Nix.Builder (BuildConfig (..), BuildStop (..), OutputRefusal (..), SubstitutionAccess (..), buildRequests, checkStored, ensurePath, realiseWithoutWriting, stopReported)
 import Nix.Logger (Logger)
 import Nix.Realise (ensureFailureMessage, ordinaryFailureStatus)
-import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
+import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeEvalClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Refusal (StoreRefusal, untracedRefusal)
@@ -118,13 +118,15 @@ data StoreOps m = StoreOps
     -- ("Nix.Store.Refusal").
     --
     -- The local store ('withLocalStore') adds the sources, then the trees
-    -- evaluation wrote, each passed over when it is valid, then every
-    -- derivation, written unless its file already holds those bytes and
-    -- registered again whether or not it was valid.  It says why it
-    -- refuses before anything is written, which includes a derivation
-    -- that does not read, as @error parsing derivation@ words it.  A
-    -- source whose tree cannot be read is answered with the words of the
-    -- access that failed, and what was added before it stays added.
+    -- evaluation wrote, each passed over when it is valid, together with
+    -- every derivation, written unless its file already holds those bytes
+    -- and registered again whether or not it was valid, since a tree's
+    -- text can name a derivation and a derivation can take a tree.  It
+    -- says why it refuses before anything is written, which includes a
+    -- derivation that does not read, as @error parsing derivation@ words
+    -- it.  A source whose tree cannot be read is answered with the words
+    -- of the access that failed, and what was added before it stays
+    -- added.
     --
     -- A store reached through a daemon ("Nix.Daemon.ClientStore") has the
     -- trees evaluation wrote already, having taken each as it was made
@@ -172,12 +174,12 @@ data EvalObjects = EvalObjects
     eoSources :: !(Map StorePath Text),
     -- | Each tree evaluation wrote, by its store path, with its
     -- references and the way its path was named
-    -- ('Nix.Store.materializeEvalStoreWrites').  Evaluation records the
+    -- ('Nix.Store.writeEvalClosure').  Evaluation records the
     -- ones an 'AddedAsMade' store took as they were made too, so they may
     -- be here, and such a store passes over them.
     eoStoreWrites :: !(Map Text ([StorePath], StoreWriteMode)),
     -- | Each derivation's ATerm, by its store path
-    -- ('Nix.Store.writeDrvClosure').
+    -- ('Nix.Store.writeEvalClosure').
     eoDerivations :: !(Map Text ByteString)
   }
 
@@ -252,10 +254,11 @@ madeAnotherPath made computed = "the store added '" <> storePathToText defaultSt
 -- a path whose tree is there is valid, and any other is refused for the
 -- store, since substituting it would register it there.  An add answers
 -- a source whose tree cannot be read with the words of the access that
--- failed, and its other failures are those of 'Nix.Store.materializeEvalSources',
--- 'Nix.Store.materializeEvalStoreWrites' and 'Nix.Store.writeDrvClosure',
+-- failed, and its other failures are those of
+-- 'Nix.Store.materializeEvalSources' and 'Nix.Store.writeEvalClosure',
 -- which throw.  A derivation that does not read is answered, before
--- anything is written, with the words of 'Nix.Store.readRecordedDerivations'.
+-- anything is written, with the words of
+-- 'Nix.Store.readRecordedDerivations'.
 withLocalStore :: Logger -> BuildConfig -> (StoreOps IO -> IO a) -> IO a
 withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir) closeStore (action . localOps)
   where
@@ -357,14 +360,16 @@ nothingToAdd objects = Map.null (eoSources objects) && Map.null (eoStoreWrites o
 unreadableRefused :: IO (Either Text ()) -> IO (Either Text ())
 unreadableRefused add = add `catch` (\err -> pure (Left (T.pack (displayException (err :: NAR.NarWalkError)))))
 
--- | Add an evaluation's objects to an open store, references first.  The
--- derivations are read before anything is written, and one that does not
--- read ('readRecordedDerivations') refuses the whole add.
+-- | Add an evaluation's objects to an open store, references first: the
+-- copies of path values, which reference nothing, then the trees and the
+-- derivations together, which can reference each other
+-- ('writeEvalClosure').  The derivations are read before anything is
+-- written, and one that does not read ('readRecordedDerivations') refuses
+-- the whole add.
 addEvalObjects :: Store -> EvalObjects -> IO (Either Text ())
 addEvalObjects store objects = for (readRecordedDerivations (eoDerivations objects)) $ \derivations -> do
   materializeEvalSources store (eoSources objects)
-  materializeEvalStoreWrites store (eoStoreWrites objects)
-  writeDrvClosure store derivations
+  writeEvalClosure store (eoStoreWrites objects) derivations
 
 -- ---------------------------------------------------------------------------
 -- Opening on first use

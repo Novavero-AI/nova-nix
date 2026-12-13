@@ -3063,6 +3063,17 @@ testInstantiateCLI = do
                 assertEqual "status" ExitSuccess code
                   `andThen` assertEqual "printed" 1 (length (baseNames out))
                   `andThen` assertEqual "the dependency and the derivation that names it" [Just True, Just True] valid,
+            -- The source's text names the dependency's .drv, which upstream
+            -- has written by the time it adds the source.
+            runTestM "a source whose text names a derivation is added with that derivation" $ do
+              work <- workIn "source-naming"
+              let noted = "let dep = " <> dependency <> "; note = builtins.toFile \"note\" (builtins.unsafeDiscardOutputDependency dep.drvPath); in " <> derivationOf "noted" "args = [ note ]; "
+              (code, out, err) <- instantiate work ["--expr", noted]
+              dependencyName <- evaluatedName work dependency
+              valid <- validIn (storeIn work) (dependencyName : baseNames out)
+              pure $
+                assertEqual "status and stderr" (ExitSuccess, warning) (code, err)
+                  `andThen` assertEqual "the dependency and the derivation whose source names it" [Just True, Just True] valid,
             runTestM "a set prints its derivations in name order, the warning once, and -A selects one" $ do
               work <- workIn "pair"
               (code, out, err) <- instantiate work ["--expr", pair]

@@ -12,6 +12,12 @@
 plain          derivation { name = "plain"; system = "x86_64-linux"; builder = "/bin/sh"; }
 dependent      let dep = derivation { name = "dep"; system = "x86_64-linux"; builder = "/bin/sh"; }; in derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ "-c" "echo ${dep}" ]; }
 
+# A source whose text names another derivation's .drv, its output
+# dependency discarded, so the line prints only once the source and the
+# derivation it names are written together.  The derivation it names is
+# one no case before it writes.
+source-text    let dep = derivation { name = "named"; system = "x86_64-linux"; builder = "/bin/sh"; }; note = builtins.toFile "note" (builtins.unsafeDiscardOutputDependency dep.drvPath); in derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ note ]; }
+
 # A set is searched in name order, not the order its members are written in,
 # and -A selects one member.
 set            let mk = n: derivation { name = n; system = "x86_64-linux"; builder = "/bin/sh"; }; in { b = mk "b"; a = mk "a"; }
