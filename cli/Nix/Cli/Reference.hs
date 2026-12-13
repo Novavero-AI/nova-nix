@@ -242,11 +242,12 @@ command name = case name of
       { commandForms =
           Form "PATH" "Evaluate a .nix file, or a directory's default.nix, print result"
             :| [ Form "'<NAME>'" "Evaluate the file the search path finds for NAME",
+                 Form "-" "Evaluate the expression read from standard input",
                  Form "--expr 'EXPR'" "Evaluate an inline expression",
                  Form "" "Evaluate ./default.nix, as nix-instantiate does given no file"
                ],
         commandDescription =
-          "Evaluates the expression in " <> targetSource <> ", and prints its value as `nix-instantiate --eval` prints it. With an argument from `--arg` or `--argstr`, the value is called first, as `nix-instantiate --eval` calls it: " <> callRule <> " Without one it is not called, and a function prints as `<LAMBDA>`; with `--aterm` it is called either way, as `nix-instantiate` calls it before it writes a derivation. A part of the value the evaluation never needed prints as `<CODE>`; with `--strict` the whole value is evaluated first. With `--raw` it prints the value coerced to a string, as string interpolation coerces one, with no quotes and no newline after it, and evaluates only what the coercion needs. With `--json` it prints the value as JSON, as `builtins.toJSON` writes it, then a newline, and with `--xml` the XML document `builtins.toXML` writes, in which each attribute and function has its `line` and `column`, and its file as `path` where it is in one, unless `--no-location` is given. Without `--strict` these two write the value as evaluation left it, evaluating only what they must look at to write a set: `--json` the `__toString` and `outPath` of a set that has one, and `--xml` the `type` of each set. A part nothing has evaluated, `--json` refuses with `cannot convert a thunk to JSON`, naming a function application or a black hole as such, and `--xml` writes it as `<unevaluated />`; with `--strict` each part is evaluated as it is written. If evaluating a part fails, `--xml` has written the document up to it, with its open elements closed, before the error. The last of `--aterm`, `--raw`, `--xml` and `--json` given decides the output. A relative path resolves against the file's directory, or for `--expr` and an `--arg` expression against the working directory. A `<name>` path, and a `<NAME>` argument, is looked up in the entries `-I` adds, then those of `nix-path`, then, unless `restrict-eval` is on, the default entries, then the `<nix/*>` expressions nova-nix ships with. The default entries are those the `nix-path` setting describes. An evaluation that writes to the store, as the fetchers do and, with `--read-write-mode`, `builtins.toFile` and `builtins.path` do, stops with an error at its first write to a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, when the store is opened directly; one that writes nothing is not refused, and a store reached through a daemon is not. With `NOVA_NIX_C_STATS` set to a file, an evaluation that succeeds writes to it a census of the memory its C data layer holds: the objects and bytes of each kind allocated, those its result, the root environment, the import cache and the search path still reach, and what finding them cost. With `NOVA_NIX_REGION_STATS` set to a file, it writes a census of regions: at the end of each force of a thunk, the bytes the force allocated and the bytes of them still reachable, and the most bytes collectors freeing at those points would have held.",
+          "Evaluates the expression in " <> targetSource <> ", and prints its value as `nix-instantiate --eval` prints it. With an argument from `--arg` or `--argstr`, the value is called first, as `nix-instantiate --eval` calls it: " <> callRule <> " Without one it is not called, and a function prints as `<LAMBDA>`; with `--aterm` it is called either way, as `nix-instantiate` calls it before it writes a derivation. A part of the value the evaluation never needed prints as `<CODE>`; with `--strict` the whole value is evaluated first. With `--raw` it prints the value coerced to a string, as string interpolation coerces one, with no quotes and no newline after it, and evaluates only what the coercion needs. With `--json` it prints the value as JSON, as `builtins.toJSON` writes it, then a newline, and with `--xml` the XML document `builtins.toXML` writes, in which each attribute and function has its `line` and `column`, and its file as `path` where it is in one, unless `--no-location` is given. Without `--strict` these two write the value as evaluation left it, evaluating only what they must look at to write a set: `--json` the `__toString` and `outPath` of a set that has one, and `--xml` the `type` of each set. A part nothing has evaluated, `--json` refuses with `cannot convert a thunk to JSON`, naming a function application or a black hole as such, and `--xml` writes it as `<unevaluated />`; with `--strict` each part is evaluated as it is written. If evaluating a part fails, `--xml` has written the document up to it, with its open elements closed, before the error. The last of `--aterm`, `--raw`, `--xml` and `--json` given decides the output. A relative path resolves against the file's directory, or for `-`, `--expr` and an `--arg` expression against the working directory. A `<name>` path, and a `<NAME>` argument, is looked up in the entries `-I` adds, then those of `nix-path`, then, unless `restrict-eval` is on, the default entries, then the `<nix/*>` expressions nova-nix ships with. The default entries are those the `nix-path` setting describes. An evaluation that writes to the store, as the fetchers do and, with `--read-write-mode`, `builtins.toFile` and `builtins.path` do, stops with an error at its first write to a store directory that upstream Nix's database also manages, such as `/nix/store` where upstream Nix is installed, when the store is opened directly; one that writes nothing is not refused, and a store reached through a daemon is not. With `NOVA_NIX_C_STATS` set to a file, an evaluation that succeeds writes to it a census of the memory its C data layer holds: the objects and bytes of each kind allocated, those its result, the root environment, the import cache and the search path still reach, and what finding them cost. With `NOVA_NIX_REGION_STATS` set to a file, it writes a census of regions: at the end of each force of a thunk, the bytes the force allocated and the bytes of them still reachable, and the most bytes collectors freeing at those points would have held.",
         commandExamples =
           Example "Evaluate an expression." ("eval" :| ["--expr", "1 + 2"]) ["3"]
             :| [ Example
@@ -300,6 +301,7 @@ command name = case name of
       { commandForms =
           Form "PATH" "Write the derivations in a .nix file, or a directory's default.nix, to the store and print their paths"
             :| [ Form "'<NAME>'" "Write the derivations in the file the search path finds for NAME to the store and print their paths",
+                 Form "-" "Write the derivations the expression read from standard input holds to the store and print their paths",
                  Form "--expr 'EXPR'" "Write the derivations an inline expression holds to the store and print their paths",
                  Form "" "Write the derivations in ./default.nix to the store and print their paths, as nix-instantiate does given no file"
                ],
@@ -329,6 +331,7 @@ command name = case name of
       { commandForms =
           Form "PATH" "Build a derivation from a .nix file, or a directory's default.nix"
             :| [ Form "'<NAME>'" "Build a derivation from the file the search path finds for NAME",
+                 Form "-" "Build a derivation from the expression read from standard input",
                  Form "--expr 'EXPR'" "Build a derivation from an inline expression",
                  Form "" "Build a derivation from the working directory's default.nix, as nix-build builds . given no target"
                ],
@@ -366,6 +369,7 @@ command name = case name of
       { commandForms =
           Form "PATH" "Start a shell with the build environment of a derivation in a .nix file, or a directory's default.nix"
             :| [ Form "'<NAME>'" "Start a shell with the build environment of a derivation in the file the search path finds for NAME",
+                 Form "-" "Start a shell with the build environment of a derivation the expression read from standard input gives",
                  Form "--expr 'EXPR'" "Start a shell with the build environment of an inline derivation"
                ],
         commandDescription =
@@ -390,6 +394,7 @@ command name = case name of
       { commandForms =
           Form "PATH" "Print the build environment of a derivation in a .nix file, or a directory's default.nix"
             :| [ Form "'<NAME>'" "Print the build environment of a derivation in the file the search path finds for NAME",
+                 Form "-" "Print the build environment of a derivation the expression read from standard input gives",
                  Form "--expr 'EXPR'" "Print the build environment of an inline derivation"
                ],
         commandDescription =
@@ -410,6 +415,7 @@ command name = case name of
       { commandForms =
           Form "PATH" "Report what the closure of a derivation in a .nix file, or a directory's default.nix, relies on"
             :| [ Form "'<NAME>'" "Report what the closure of a derivation in the file the search path finds for NAME relies on",
+                 Form "-" "Report what the closure of a derivation the expression read from standard input gives relies on",
                  Form "--expr 'EXPR'" "Report what an inline derivation's closure relies on",
                  Form "" "Report what the closure of a derivation in the working directory's default.nix relies on"
                ],
@@ -445,6 +451,7 @@ command name = case name of
       { commandForms =
           Form "PATH" "Print a derivation in a .nix file, a directory's default.nix, or a .drv in the store, as JSON"
             :| [ Form "'<NAME>'" "Print a derivation in the file the search path finds for NAME as JSON",
+                 Form "-" "Print a derivation the expression read from standard input gives as JSON",
                  Form "--expr 'EXPR'" "Print an inline derivation as JSON"
                ],
         commandDescription =
@@ -508,10 +515,11 @@ command name = case name of
       { commandForms =
           Form "PATH" "Add a derivation from a .nix file, or the store path a path leads to, to a profile"
             :| [ Form "'<NAME>'" "Add a derivation from the file the search path finds for NAME to a profile",
+                 Form "-" "Add a derivation from the expression read from standard input to a profile",
                  Form "--expr 'EXPR'" "Add a derivation from an inline expression to a profile"
                ],
         commandDescription =
-          "Adds a package to a profile and switches the profile to a new generation that holds it, as `nix profile add` does. A `PATH` that is in the store, or a link that leads into it, as the `./result` a build links does, adds the store path it is in, which must be valid. Any other `PATH`, a `<NAME>` or `--expr` is evaluated and read as upstream's installables read it, and all that it names is one package. "
+          "Adds a package to a profile and switches the profile to a new generation that holds it, as `nix profile add` does. A `PATH` that is in the store, or a link that leads into it, as the `./result` a build links does, adds the store path it is in, which must be valid. Any other `PATH`, a `<NAME>`, `-` or `--expr` is evaluated and read as upstream's installables read it, and all that it names is one package. "
             <> pathTargets
             <> " A path or a string that names a store path adds it, which must be valid, and one that names an output of a derivation builds that output. Any other value is searched for derivations as `build` searches, and each is built for the outputs it installs, those of a derivation found more than once together: the one the value selects when its `outputSpecified` is true, else those its `meta.outputsToInstall` names, else every output. A value that holds no derivation adds nothing. A value that is not a derivation, a set, a list, a path or a string, such as an integer, is refused with `expression does not evaluate to a derivation (or a set or list of those)`. "
             <> foundCalls
@@ -642,7 +650,7 @@ stylingRule = "Stdout takes colour when it is a terminal and `TERM` is set to so
 -- | What a command that takes a target evaluates, as its description
 -- names it.
 targetSource :: Text
-targetSource = "the file `PATH` names, or its `default.nix` when `PATH` is a directory, the file the search path finds for `<NAME>`, or the expression `--expr` gives"
+targetSource = "the file `PATH` names, or its `default.nix` when `PATH` is a directory, the file the search path finds for `<NAME>`, the expression read from standard input for `-`, or the expression `--expr` gives"
 
 -- | How @develop@ and @print-dev-env@ capture a build environment, as
 -- upstream's @nix develop@ does.

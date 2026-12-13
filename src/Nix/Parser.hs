@@ -178,8 +178,9 @@ renderSourceError (UndefinedVariable (UnboundVariable at name) source) =
 -- lexed as it is, so a string literal's bytes are its value's.  The origin
 -- names the source in error messages and decides what the positions
 -- recorded in it report: a 'SourceFile' position names the file, as
--- upstream's do for a file it parses, and a 'SourceText' one names none,
--- as upstream's do for an @--expr@ string.
+-- upstream's do for a file it parses, and a 'SourceText' or 'SourceStdin'
+-- one names none, as upstream's do for an @--expr@ string or standard
+-- input.
 --
 -- The base directory is what relative path literals resolve against, and it
 -- is an argument here rather than something the evaluator supplies later
@@ -188,8 +189,8 @@ renderSourceError (UndefinedVariable (UnboundVariable at name) source) =
 -- a different file, and a literal that resolved against that one would name
 -- a file its author never wrote.  Upstream resolves in its parser for the
 -- same reason.  Pass the directory holding the file; for source with no file
--- behind it (@--expr@) pass the working directory, which is what upstream
--- parses against.
+-- behind it (@--expr@, standard input) pass the working directory, which is
+-- what upstream parses against.
 parseNix :: FilePath -> SourceOrigin -> ByteString -> Parse
 parseNix = parseNixWithScope (startupNames unrestrictedPolicy) staticGlobalNames
 

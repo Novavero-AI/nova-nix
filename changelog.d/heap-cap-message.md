@@ -1,0 +1,1 @@
+- **A run that exhausts the heap cap `GHCRTS=-M<size>` sets names the cap and says that `GHCRTS=-M<size>` raises it.** The runtime's report advised relinking with `-rtsopts` and using `+RTS -M<size>`, which nova-nix does not take, since `+RTS` on its command line is an argument like any other. The run still exits with status 251.

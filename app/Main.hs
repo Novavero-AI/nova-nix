@@ -87,7 +87,7 @@ import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
-import Nix.Logger (Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, logTextAt, logWarning)
+import Nix.Logger (EscapeFilter (..), Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, logTextAt, logWarning)
 import Nix.Parser (Parse (..), ParsedSource, SourceError, SourceOrigin (..), parseNixWithScope, renderParseWarning, renderSourceError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readHome, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
 import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
@@ -559,7 +559,10 @@ unspellableArgument what = "error: " <> what <> " holds an unpaired UTF-16 surro
 -- is found and read as @import \<NAME\>@ finds and reads its file
 -- ('findInSearchPath', 'resolveImportTarget'), failing as that does, so
 -- a file in the store keeps its store path's spelling and a path literal
--- in it names a place in that store path.
+-- in it names a place in that store path.  Standard input is read to its
+-- end, every byte as it arrives, as upstream's @parseStdin@ drains it
+-- (eval.cc at 2.36.0), and relative paths in it resolve against the
+-- working directory.
 targetSource :: FilePath -> EvalState -> Target -> IO (FilePath, SourceOrigin, BS.ByteString)
 targetSource _ _ (TargetFile path) = fileSource path
 targetSource cwd st (TargetSearchPath name) = do
@@ -569,6 +572,9 @@ targetSource cwd st (TargetSearchPath name) = do
     (,) (importTargetName located) <$> readImportTarget located
   pure (takeDirectory target, SourceFile (T.pack target), source)
 targetSource cwd _ (TargetExpr source) = (,,) cwd exprOrigin <$> commandLineBytes "--expr" source
+targetSource cwd _ TargetStdin = do
+  hSetBinaryMode stdin True
+  (,,) cwd SourceStdin <$> BS.hGetContents stdin
 
 -- | A target file's directory, origin and bytes ('readSourceFile').
 fileSource :: FilePath -> IO (FilePath, SourceOrigin, BS.ByteString)
@@ -1971,12 +1977,30 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
               scConfig = config
             }
     listener <- openListener socketPath >>= either (refuse . listenRefusal) pure
-    (reportRunning host >> serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener) `finally` closeListener listener
+    (reportRunning host >> servingUntilInterrupted (serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener)) `finally` closeListener listener
   where
     socketPathBytes refuse arg = argumentBytes arg >>= maybe (refuse ("daemon: the socket path '" <> T.pack arg <> "' has no spelling as bytes")) pure
     listenRefusal = \case
       SocketFailure message -> "error: " <> message
       PipeFailure message -> "daemon: " <> message
+
+-- | Serve until an interrupt, which SIGINT, SIGTERM and SIGHUP each are
+-- ('interruptOnTermination'), and then return, as upstream's daemon
+-- returns from serving at an interrupt (@daemonLoop@ in daemon.cc at
+-- 2.36.0), so the command exits 0.  Before it returns it writes what
+-- upstream's @nix@ command writes on stderr as an interrupt arrives
+-- ('shuttingDownLine').
+servingUntilInterrupted :: IO () -> IO ()
+servingUntilInterrupted = handleJust userInterrupt (const (BS.hPut stderr shuttingDownLine))
+
+-- | What upstream's @nix@ command writes on stderr as an interrupt
+-- arrives, from 2.36.0, its progress bar's line: a carriage return,
+-- @shutting down@ and the escape that erases the rest of the line, with
+-- no line feed, written whatever stderr is and whatever the colour
+-- variables say (the interrupt callback in @ProgressBar@'s constructor,
+-- progress-bar.cc).
+shuttingDownLine :: BS.ByteString
+shuttingDownLine = "\rshutting down\ESC[K"
 
 -- | Refuse to run the daemon, as 'failWith' does in a console: the message
 -- on stderr and exit status 1.  A service has no stderr, so the message
@@ -2415,24 +2439,15 @@ profileWipeHistoryCommand config storeDir selection olderThan changes = do
 data Styling = Styled | Plain
 
 -- | Whether this run's stdout takes the escapes that style a line, as
--- upstream decides for its stdout: never while @NO_COLOR@ or @NOCOLOR@ is
--- set, always while @CLICOLOR_FORCE@ or @FORCE_COLOR@ is, and otherwise
--- when stdout is a terminal and @TERM@ is set to something other than
--- @dumb@.  A variable counts as set whatever its value, an empty one
--- included.
+-- upstream decides for its stdout, by the rule its logger decides by for
+-- stderr ('escapeFilterFor'): never while @NO_COLOR@ or @NOCOLOR@ is set,
+-- always while @CLICOLOR_FORCE@ or @FORCE_COLOR@ is, and otherwise when
+-- stdout is a terminal and @TERM@ is set to something other than @dumb@.
 stdoutStyling :: IO Styling
-stdoutStyling = do
-  uncoloured <- anySet ["NO_COLOR", "NOCOLOR"]
-  forced <- anySet ["CLICOLOR_FORCE", "FORCE_COLOR"]
-  terminal <- hIsTerminalDevice stdout
-  term <- lookupEnvBytes "TERM"
-  pure (if not uncoloured && (forced || terminal && rendersColour term) then Styled else Plain)
+stdoutStyling = styling <$> escapeFilterFor stdout
   where
-    anySet = fmap (any (/= EnvUnset)) . traverse lookupEnvBytes
-    rendersColour term = case term of
-      EnvUnset -> False
-      EnvValue value -> value /= "dumb"
-      EnvUnpairedSurrogate -> True
+    styling KeepColour = Styled
+    styling DropEscapes = Plain
 
 -- | An escape as a styled line holds it: itself when stdout takes them,
 -- and nothing otherwise, where upstream writes the line with every escape

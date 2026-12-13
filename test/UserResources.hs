@@ -4,8 +4,9 @@
 -- for from a build: a session of its own, which takes a process out of
 -- the builder's group; a pseudo-terminal, as a terminal the user types
 -- in; a Unix socket listening where the user's live ones are;
--- @SIGHUP@ ignored, as a program started under @nohup@ has it; and
--- @SIGCONT@, which continues a stopped process.  And what the tests of a
+-- @SIGHUP@ ignored, as a program started under @nohup@ has it;
+-- @SIGCONT@, which continues a stopped process; and the signals upstream
+-- takes as an interrupt, which the daemon's tests send it.  And what the tests of a
 -- builder's start read: a process's session, and a soft limit on core
 -- dumps a builder would inherit.  Windows has no sessions,
 -- pseudo-terminals, signals or such limits, so those answer that there is
@@ -18,6 +19,8 @@ module UserResources
     withUnixListener,
     withHangupIgnored,
     continueProcess,
+    InterruptSignal (..),
+    interruptProcess,
   )
 where
 
@@ -34,7 +37,7 @@ import Data.Foldable (traverse_)
 import System.Posix.IO (closeFd)
 import System.Posix.Process (createSession, getProcessID)
 import System.Posix.Resource (Resource (ResourceCoreFileSize), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
-import System.Posix.Signals (Handler (Ignore), installHandler, sigCONT, sigHUP, signalProcess)
+import System.Posix.Signals (Handler (Ignore), installHandler, sigCONT, sigHUP, sigINT, sigTERM, signalProcess)
 import System.Posix.Terminal (getSlaveTerminalName, openPseudoTerminal)
 import System.Posix.Types (CPid (..))
 #endif
@@ -121,4 +124,28 @@ continueProcess :: Proc.ProcessHandle -> IO ()
 continueProcess _ = pure ()
 #else
 continueProcess handle = Proc.getPid handle >>= traverse_ (signalProcess sigCONT)
+#endif
+
+-- | A signal upstream takes as an interrupt.
+data InterruptSignal
+  = -- | @SIGTERM@.
+    SigTerm
+  | -- | @SIGINT@.
+    SigInt
+  | -- | @SIGHUP@.
+    SigHup
+  deriving (Eq, Show)
+
+-- | Send a process one of the signals upstream takes as an interrupt.
+-- Windows has no signals, so there it does nothing.
+interruptProcess :: InterruptSignal -> Proc.ProcessHandle -> IO ()
+#if defined(mingw32_HOST_OS)
+interruptProcess _ _ = pure ()
+#else
+interruptProcess signal handle = Proc.getPid handle >>= traverse_ (signalProcess number)
+  where
+    number = case signal of
+      SigTerm -> sigTERM
+      SigInt -> sigINT
+      SigHup -> sigHUP
 #endif

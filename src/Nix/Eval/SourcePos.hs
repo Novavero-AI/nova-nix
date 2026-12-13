@@ -3,15 +3,16 @@
 -- written as upstream's messages write one.
 --
 -- A position is recorded when the construct it belongs to is compiled, as
--- three words in the bytecode data buffer: the file it is in, one past the
--- index of its path among the code's strings ('noFile' for text with no
--- file behind it), its line and its column.  The path is a string and not
--- a symbol, as upstream keeps a file in a position's origin and not in its
--- symbol table (@PosTable::Origin@ in pos-table.hh).  Its index is one
--- past the record's offset, so 0 is free to mean no position, the bias
--- upstream's @PosIdx@ carries for the same reason (@noPos@ in pos-idx.hh,
--- @PosTable::add@ in pos-table.hh, at 2.24.9).  The record lives as long
--- as the bytecode that refers to it, and is never written again.
+-- three words in the bytecode data buffer: the file it is in, two past the
+-- index of its path among the code's strings ('fileWordBias'; 'noFile'
+-- and 'stdinFile' for text with no file behind it), its line and its
+-- column.  The path is a string and not a symbol, as upstream keeps a file
+-- in a position's origin and not in its symbol table (@PosTable::Origin@
+-- in pos-table.hh).  Its index is one past the record's offset, so 0 is
+-- free to mean no position, the bias upstream's @PosIdx@ carries for the
+-- same reason (@noPos@ in pos-idx.hh, @PosTable::add@ in pos-table.hh, at
+-- 2.24.9).  The record lives as long as the bytecode that refers to it,
+-- and is never written again.
 module Nix.Eval.SourcePos
   ( -- * Indices
     PosIdx (..),
@@ -36,7 +37,7 @@ import Data.Word (Word32)
 import Nix.Eval.CBytecode (cbcData, cbcEmitData, cbcEmitText, cbcStringText)
 import Nix.Eval.CData (MonadCData)
 import Nix.Expr.Print (positionText, stringOrigin)
-import Nix.Expr.Types (SourceOrigin (..), SrcPos (..))
+import Nix.Expr.Types (SourceOrigin (..), SrcPos (..), stdinName)
 
 -- | Where something was defined: 'noPos', or the index of a recorded
 -- position.
@@ -48,10 +49,17 @@ newtype PosIdx = PosIdx {unPosIdx :: Word32}
 noPos :: PosIdx
 noPos = PosIdx 0
 
--- | The file word of a position in text with no file.  A file's word is
--- one past its path's string index, so it cannot be mistaken for one.
-noFile :: Word32
+-- | The file words of a position in text with no file behind it: an
+-- @--expr@ string's ('noFile') and standard input's ('stdinFile').  A
+-- file's word is 'fileWordBias' past its path's string index, so it
+-- cannot be mistaken for either.
+noFile, stdinFile :: Word32
 noFile = 0
+stdinFile = 1
+
+-- | How far a file's word is past its path's string index.
+fileWordBias :: Word32
+fileWordBias = 2
 
 -- | Records the positions of one compilation.  It remembers the last
 -- origin it recorded and that origin's file word, because the positions
@@ -87,8 +95,9 @@ recordPos (PosRecorder seen) (SrcPos origin line column) = case (toWord32 line, 
           word <- storedFile origin
           writeIORef seen (Just (SeenOrigin origin word))
           pure word
-    storedFile (SourceFile path) = (+ 1) <$> cbcEmitText path
+    storedFile (SourceFile path) = (+ fileWordBias) <$> cbcEmitText path
     storedFile (SourceText _) = pure noFile
+    storedFile SourceStdin = pure stdinFile
     toWord32 n
       | n >= 0 && toInteger n <= toInteger (maxBound :: Word32) = Just (fromIntegral n)
       | otherwise = Nothing
@@ -97,8 +106,11 @@ recordPos (PosRecorder seen) (SrcPos origin line column) = case (toWord32 line, 
 data RecordedPos
   = -- | A line and column in the file at this path.
     PosInFile !Text !Int !Int
-  | -- | A line and column in text with no file behind it.
+  | -- | A line and column in text with no file behind it, such as an
+    -- @--expr@ string.
     PosInText !Int !Int
+  | -- | A line and column in what was read from standard input.
+    PosInStdin !Int !Int
   deriving (Eq, Show)
 
 -- | Read a position back, or 'Nothing' for 'noPos'.
@@ -109,23 +121,28 @@ lookupPos (PosIdx idx) = do
   file <- cbcData offset
   line <- fromIntegral <$> cbcData (offset + 1)
   column <- fromIntegral <$> cbcData (offset + 2)
-  Just
-    <$> if file == noFile
-      then pure (PosInText line column)
-      else (\path -> PosInFile path line column) <$> cbcStringText (file - 1)
+  Just <$> recorded file line column
+  where
+    recorded file line column
+      | file == noFile = pure (PosInText line column)
+      | file == stdinFile = pure (PosInStdin line column)
+      | otherwise = (\path -> PosInFile path line column) <$> cbcStringText (file - fileWordBias)
 
 -- | A position as upstream's messages write one, @Pos::print@ with its
 -- origin (position.cc): its origin, then a colon and its line, then a
 -- colon and its column unless that is 0.  The origin of a position in a
 -- file is the file's path, as upstream shows a file it reads from the
--- filesystem, and of one in text with no file behind it, such as an
--- @--expr@ string, @string@ in guillemets, upstream's @Pos::String@.
--- 'noPos' is upstream's empty @Pos@, at line 0 of @none@ in guillemets.
+-- filesystem, of one in what was read from standard input 'stdinName',
+-- upstream's @Pos::Stdin@, and of one in other text with no file behind
+-- it, such as an @--expr@ string, @string@ in guillemets, upstream's
+-- @Pos::String@.  'noPos' is upstream's empty @Pos@, at line 0 of @none@
+-- in guillemets.
 printPos :: (MonadCData m) => PosIdx -> m Text
 printPos idx = written <$> lookupPos idx
   where
     written (Just (PosInFile path line column)) = positionText path line column
     written (Just (PosInText line column)) = positionText stringOrigin line column
+    written (Just (PosInStdin line column)) = positionText stdinName line column
     written Nothing = positionText noOrigin 0 0
 
 -- | The origin upstream writes for a position with none (@Pos::print@ in

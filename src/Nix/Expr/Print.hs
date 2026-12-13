@@ -28,7 +28,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
-import Nix.Expr.Types (SourceOrigin (..), SrcPos (..))
+import Nix.Expr.Types (SourceOrigin (..), SrcPos (..), stdinName)
 
 -- ---------------------------------------------------------------------------
 -- Names and string literals
@@ -178,12 +178,14 @@ decimalExponentOf r = correct (floor (logBase 10 (fromRational r :: Double)))
 -- ---------------------------------------------------------------------------
 
 -- | A parsed position as upstream's messages write one: a file by its
--- path, and text with no file behind it by 'stringOrigin'.
+-- path, standard input by 'stdinName', and other text with no file behind
+-- it by 'stringOrigin'.
 printSrcPos :: SrcPos -> Text
 printSrcPos (SrcPos origin line column) = positionText (originText origin) line column
   where
     originText (SourceFile path) = path
     originText (SourceText _) = stringOrigin
+    originText SourceStdin = stdinName
 
 -- | A position as upstream's messages write one, @Pos::print@ with its
 -- origin (position.cc): its origin, then a colon and its line, then a

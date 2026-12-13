@@ -115,6 +115,43 @@ check() {
   verdict
 }
 
+# check for an expression both evaluators read from standard input, given
+# `-` in place of a file: both must exit with the same status and print the
+# same, stderr included, so a refusal is compared whole.
+checkStdin() {
+  label=$1
+  expr=$2
+  checked=$((checked + 1))
+  upstream=$(cd "$fixture" && printf '%s' "$expr" | nix-instantiate --eval -I "nix=$repoRoot/data/nix" - 2>&1)
+  upstreamStatus=$?
+  nova=$(cd "$fixture" && printf '%s' "$expr" | "$novaBin" eval ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" - 2>&1)
+  novaStatus=$?
+  if [ "$novaStatus" -eq "$upstreamStatus" ] && [ "$upstream" = "$nova" ]; then
+    printf '  ok    %s\n' "$label"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s\n' "$label"
+    printf '          expression  %s\n' "$expr"
+    printf '          upstream    (exit %s) %s\n' "$upstreamStatus" "$upstream"
+    printf '          nova-nix    (exit %s) %s\n' "$novaStatus" "$nova"
+  fi
+}
+
+# check with none of the colour variables upstream's logger reads set but
+# those given, each as NAME=VALUE (shouldANSI in terminal.cc at 2.36.0).
+checkColoured() {
+  label=$1
+  settings=$2
+  expr=$3
+  # shellcheck disable=SC2086
+  upstream=$(cd "$fixture" && env -u NO_COLOR -u NOCOLOR -u CLICOLOR_FORCE -u FORCE_COLOR $settings nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" 2>&1)
+  upstreamStatus=$?
+  # shellcheck disable=SC2086
+  nova=$(cd "$fixture" && env -u NO_COLOR -u NOCOLOR -u CLICOLOR_FORCE -u FORCE_COLOR $settings "$novaBin" eval ${novaStore:+--store "$novaStore"} -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
+  novaStatus=$?
+  verdict
+}
+
 # An expression both evaluators must give the same value for, compared on
 # stdout alone, for a row about the value where upstream also reports its
 # own progress on stderr: a fetch that unpacks into its Git cache says so,
@@ -481,6 +518,23 @@ echo
 echo "== which sets print as repeated =="
 check "an update with an empty operand is the other operand" 'let a = { x = 1; }; l = [ a (a // { }) ({ } // a) ]; in builtins.deepSeq l l'
 check "a layered set printed twice and beside the set under it" 'let b = { x = 1; y = 2; }; l = b // { z = 3; }; v = [ l l b ]; in builtins.deepSeq v v'
+echo
+
+echo "== whether a message on stderr keeps its colour =="
+# stderr is a pipe here.  From 2.36.0 upstream's logger keeps colour on it
+# whatever it is while CLICOLOR_FORCE or FORCE_COLOR is set, whatever the
+# value, and never while NO_COLOR or NOCOLOR is (shouldANSI in
+# terminal.cc); before it no variable kept colour.  The escapes of a traced
+# message show which.  The JSON escapes are the evaluators', not the
+# shell's.
+colouredTrace='builtins.trace (builtins.fromJSON "\"\\u001b[1mx\\u001b[0m\"") null'
+checkColoured "a traced message's colour is dropped on a pipe" "" "$colouredTrace"
+checkColoured "NO_COLOR drops a traced message's colour whatever forces it" "FORCE_COLOR=1 NO_COLOR=" "$colouredTrace"
+checkColoured "NOCOLOR drops a traced message's colour whatever forces it" "CLICOLOR_FORCE=1 NOCOLOR=1" "$colouredTrace"
+if upstreamAtLeast 2.36.0; then
+  checkColoured "FORCE_COLOR keeps a traced message's colour on a pipe" "FORCE_COLOR=1" "$colouredTrace"
+  checkColoured "an empty CLICOLOR_FORCE keeps a traced message's colour on a pipe" "CLICOLOR_FORCE=" "$colouredTrace"
+fi
 echo
 
 echo "== what builtins.trace prints, and when it forces its message =="
@@ -1252,6 +1306,19 @@ withConfig "max-call-depth = 6" refusedAtPosition "a difference between two stri
 if upstreamAtLeast 2.34.0; then
   withConfig "max-call-depth = 6" refusedAtPosition "a difference between two integers six lists deep runs out of call depth" "assert $(sixOf 1) == $(sixOf 2); 1"
 fi
+echo
+
+echo "== what - reads from standard input =="
+# Given - in place of a file, upstream reads the expression from standard
+# input to its end, its relative paths against the working directory, and
+# names it stdin in guillemets in a position, which no file stands behind
+# (parseStdin in eval.cc, Pos::Stdin in position.cc).
+checkStdin "an expression read from standard input" '{ x = 1 + 2; }.x'
+checkStdin "a relative path read from standard input resolves against the working directory" './data.txt'
+checkStdin "__curPos in standard input names no file" '__curPos'
+checkStdin "an attribute's position in standard input names no file" 'builtins.unsafeGetAttrPos "a" { a = 1; }'
+checkStdin "a function's position in standard input, as a trace prints it" 'let f = x: x; in builtins.trace f null'
+checkStdin "an undefined variable in standard input, at its position above its line" 'let a = 1; in a + b'
 echo
 
 echo "== where an undefined variable is reported =="
