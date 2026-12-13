@@ -2493,6 +2493,11 @@ testTargetArgsCLI = do
           ("evaldir" </> "default.nix", "\"read from default.nix\""),
           ("pkg" </> "default.nix", "{ name ? \"pkg\" }: " <> derivationWriting "name" "pkg"),
           ("nixpkgs" </> "default.nix", "{ ... }: { hello = " <> derivationWriting "\"hello\"" "hello" <> "; }"),
+          ("syntax.nix", "{\n  a = 1;\n  b = ;\n  c = 3;\n}\n"),
+          ("syntax-crlf.nix", "{\r\n  a = 1;\r\n  b = ;\r\n}\r\n"),
+          ("syntax-empty.nix", ""),
+          ("imports-syntax.nix", "import ./syntax.nix\n"),
+          ("scoped-syntax.nix", "builtins.scopedImport { } ./syntax.nix\n"),
           ("ellipsis.nix", "{ x, ... }@given: given.z"),
           ("functor.nix", "{ k = 10; __functor = self: { x }: x + self.k; }"),
           ("undefined.nix", "{\n  a = 1;\n  b = y;\n}\n")
@@ -2507,6 +2512,15 @@ testTargetArgsCLI = do
         ExitSuccess -> lastLine out
         ExitFailure _ -> Nothing
       errorLines (code, _, err) = (code, lines (filter (/= '\r') err))
+      reportLines (code, _, err) = (code, BS8.lines (BS8.filter (/= '\r') err))
+      -- A syntax error of a file: its message, its position, which names
+      -- the file by a path of the test's root, and the lines under it.
+      syntaxReport place excerpt run = case reportLines run of
+        (ExitFailure 1, message : position : under)
+          | "       at " `BS.isPrefixOf` position,
+            place `BS.isSuffixOf` position ->
+              assertEqual "report" ("error: unexpected ';'" : excerpt) (message : under)
+        other -> Fail (T.pack (show other))
       outcome (code, out, err) = "exit " <> T.pack (show code) <> "; stdout=" <> T.pack out <> "; stderr=" <> T.pack err
       prints expected run = if printed run == Just expected then Pass else Fail (outcome run)
       missingLines name =
@@ -2552,6 +2566,15 @@ testTargetArgsCLI = do
         strictCalled <- runCLI ["eval", "--strict", "--arg", "x", "1", "--expr", "{ x }: { a = x + 1; }"]
         lazyCalled <- runCLI ["eval", "--arg", "x", "1", "--expr", "{ x }: { a = x + 1; }"]
         (mergedCode, _, mergedErr) <- runCLIBytes ["eval", "--arg", "x", "{ zz = 1; }", "--arg", "y", "{ a = { pp = 1; zz = 1; }; a = { pp = 2; zz = 2; }; }", "--expr", "{ x, y }: 1"]
+        syntaxExpr <- runCLIBytes ["eval", "--expr", "1 +"]
+        syntaxTabs <- runCLIBytes ["eval", "--expr", "{\ta = 1;\tb = ; }"]
+        syntaxFormal <- runCLIBytes ["eval", "--expr", "{ a, a }: 1"]
+        syntaxArg <- runCLIBytes ["eval", "--arg", "x", "1 +", "--expr", "{ x }: x"]
+        syntaxFile <- runCLIBytes ["eval", at "syntax.nix"]
+        syntaxCrlf <- runCLIBytes ["eval", at "syntax-crlf.nix"]
+        syntaxEmpty <- runCLIBytes ["eval", at "syntax-empty.nix"]
+        syntaxImported <- runCLIBytes ["eval", at "imports-syntax.nix"]
+        syntaxScoped <- runCLIBytes ["eval", at "scoped-syntax.nix"]
         (unboundCode, _, unboundErr) <- runCLIBytes ["eval", "--expr", "let a = 1; in a + b"]
         (unboundFileCode, _, unboundFileErr) <- runCLIBytes ["eval", at "undefined.nix"]
         aterm <- runCLI ["eval", "--aterm", at "pkg"]
@@ -2710,8 +2733,55 @@ testTargetArgsCLI = do
               runTest "an --arg expression is parsed after the names of the ones before it are interned" $
                 assertEqual
                   "merge"
-                  (ExitFailure 1, map TE.encodeUtf8 ["error: attribute 'a.zz' already defined at \x00ABstring\x00BB:1:17", "       at \x00ABstring\x00BB:1:42:"])
+                  ( ExitFailure 1,
+                    map
+                      TE.encodeUtf8
+                      [ "error: attribute 'a.zz' already defined at \x00ABstring\x00BB:1:17",
+                        "       at \x00ABstring\x00BB:1:42:",
+                        "            1| { a = { pp = 1; zz = 1; }; a = { pp = 2; zz = 2; }; }",
+                        "             |" <> T.replicate 42 " " <> "^"
+                      ]
+                  )
                   (mergedCode, BS8.lines (BS8.filter (/= '\r') mergedErr)),
+              -- Upstream follows a syntax error's position with the lines
+              -- of source around it and a caret under its column, as it
+              -- follows any position (printPosMaybe in error.cc).
+              runTest "a syntax error in an expression is reported at its position, above the line and a caret past its end" $
+                assertEqual
+                  "expression"
+                  (ExitFailure 1, map TE.encodeUtf8 ["error: unexpected end of input", "       at \x00ABstring\x00BB:1:4:", "            1| 1 +", "             |    ^"])
+                  (reportLines syntaxExpr),
+              runTest "a syntax error in an --arg expression is reported above its line" $
+                assertEqual
+                  "argument"
+                  (ExitFailure 1, map TE.encodeUtf8 ["error: unexpected end of input", "       at \x00ABstring\x00BB:1:4:", "            1| 1 +", "             |    ^"])
+                  (reportLines syntaxArg),
+              runTest "a duplicate formal is reported above its line" $
+                assertEqual
+                  "formal"
+                  (ExitFailure 1, map TE.encodeUtf8 ["error: duplicate formal function argument 'a'", "       at \x00ABstring\x00BB:1:6:", "            1| { a, a }: 1", "             |      ^"])
+                  (reportLines syntaxFormal),
+              -- The logger runs a tab to the next multiple of eight
+              -- columns, counted through the whole report from its lead
+              -- on, so the message above a line decides where its tabs
+              -- stop (filterANSIEscapes in terminal.cc).
+              runTest "a syntax error on a line with tabs is reported with each tab run to its stop in the report" $
+                assertEqual
+                  "tabs"
+                  (ExitFailure 1, map TE.encodeUtf8 ["error: unexpected ';'", "       at \x00ABstring\x00BB:1:14:", "            1| {   a = 1;  b = ; }", "             |" <> T.replicate 14 " " <> "^"])
+                  (reportLines syntaxTabs),
+              runTest "a syntax error in a file is reported above the lines before, at and after its position" $
+                syntaxReport "syntax.nix:3:7:" ["            2|   a = 1;", "            3|   b = ;", "             |       ^", "            4|   c = 3;"] syntaxFile,
+              runTest "a syntax error in a file whose lines end in CRLF is reported above lines without their endings" $
+                syntaxReport "syntax-crlf.nix:3:7:" ["            2|   a = 1;", "            3|   b = ;", "             |       ^", "            4| }"] syntaxCrlf,
+              runTest "a syntax error in an empty file is reported at its position alone" $
+                case reportLines syntaxEmpty of
+                  (ExitFailure 1, ["error: unexpected end of input", position]) | "syntax-empty.nix:1:1:" `BS.isSuffixOf` position -> Pass
+                  other -> Fail (T.pack (show other)),
+              runTest "a syntax error in an imported file is reported above the file's lines" $
+                syntaxReport "syntax.nix:3:7:" ["            2|   a = 1;", "            3|   b = ;", "             |       ^", "            4|   c = 3;"] syntaxImported,
+              runTest "a syntax error in a file imported in a scope is reported above the file's lines" $
+                syntaxReport "syntax.nix:3:7:" ["            2|   a = 1;", "            3|   b = ;", "             |       ^", "            4|   c = 3;"] syntaxScoped,
               -- Upstream follows the message with the position and the
               -- lines of source around it (printPosMaybe in error.cc).
               runTest "an undefined variable is reported at its position, above the lines around it" $

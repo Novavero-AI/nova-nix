@@ -66,10 +66,15 @@ tokenTypes = filter (/= TokEOF) . map locToken
 syntaxErrorOf :: Text -> Either Text ParseError
 syntaxErrorOf = syntaxErrorOfBytes . TE.encodeUtf8
 
+-- | A source's report where it fails to parse or bind, as
+-- 'renderSourceError' lays it out.
+reported :: BS.ByteString -> Either Text ()
+reported source = either (Left . renderSourceError) (const (Right ())) (parseResult (parseNix testBaseDir testOrigin source))
+
 -- | 'syntaxErrorOf' over source bytes, which need not be UTF-8.
 syntaxErrorOfBytes :: BS.ByteString -> Either Text ParseError
 syntaxErrorOfBytes source = case parseResult (parseNix testBaseDir testOrigin source) of
-  Left (SyntaxError err) -> Right err
+  Left (SyntaxError _ err _) -> Right err
   Left other -> Left ("expected a syntax error, got " <> T.pack (show other))
   Right _ -> Left "parsed unexpectedly"
 
@@ -1126,6 +1131,25 @@ testParserErrors = do
           "rendered"
           "expected ';' but got 'in'\nat /a/b.nix:1:11:"
           (renderParseError (ParseError "/a/b.nix" 1 11 "expected ';' but got 'in'")),
+      -- Upstream follows a syntax error's position with the lines of source
+      -- around it and a caret under its column, as it follows any position
+      -- (printPosMaybe in error.cc at 2.36.0).
+      runTest "a syntax error is reported with its position and the lines around it" $
+        assertEqual "a later line" (Left "unexpected ';'\nat <test>:3:7:\n     2|   a = 1;\n     3|   b = ;\n      |       ^\n     4|   c = 3;") (reported "{\n  a = 1;\n  b = ;\n  c = 3;\n}\n")
+          `andThen` assertEqual "the first line" (Left "unexpected ';'\nat <test>:1:7:\n     1| { a = ; }\n      |       ^") (reported "{ a = ; }")
+          `andThen` assertEqual "lines ending in CRLF" (Left "unexpected ';'\nat <test>:3:7:\n     2|   a = 1;\n     3|   b = ;\n      |       ^\n     4| }") (reported "{\r\n  a = 1;\r\n  b = ;\r\n}\r\n")
+          `andThen` assertEqual "a line with tabs" (Left "unexpected ';'\nat <test>:2:13:\n     1| {\n     2| \ta = 1;\tb = ;\n      |             ^\n     3| }") (reported "{\n\ta = 1;\tb = ;\n}\n"),
+      runTest "a syntax error at the end of input is reported past the last character" $
+        assertEqual "on the last line" (Left "unexpected end of input\nat <test>:1:4:\n     1| 1 +\n      |    ^") (reported "1 +")
+          `andThen` assertEqual "after a final line ending" (Left "unexpected end of input\nat <test>:2:1:\n     1| 1 +\n     2| \n      | ^") (reported "1 +\n")
+          `andThen` assertEqual "after blank lines" (Left "unexpected end of input\nat <test>:3:1:\n     2| \n     3| \n      | ^") (reported "\n\n")
+          `andThen` assertEqual "in an empty source, which has no line" (Left "unexpected end of input\nat <test>:1:1:") (reported ""),
+      runTest "a lexer's error is reported with the lines around it" $
+        assertEqual "report" (Left "unterminated string\nat <test>:2:7:\n     1| 1 +\n     2| \"hello\n      |       ^") (reported "1 +\n\"hello"),
+      -- Upstream refuses both while parsing, as errors with a position.
+      runTest "a duplicate attribute and a duplicate formal are reported with the lines around them" $
+        assertEqual "attribute" (Left "attribute 'a' already defined at \x00ABstring\x00BB:1:3\nat <test>:1:10:\n     1| { a = 1; a = 2; }\n      |          ^") (reported "{ a = 1; a = 2; }")
+          `andThen` assertEqual "formal" (Left "duplicate formal function argument 'a'\nat <test>:1:6:\n     1| { a, a }: 1\n      |      ^") (reported "{ a, a }: 1"),
       -- A failure deep in a lambda body is reported where it happened:
       -- a parsed lambda header commits, instead of backtracking into
       -- the attr-set reading and reporting its early stumble (which would
@@ -1344,7 +1368,7 @@ testParseWarnings = do
     called column = OrAsIdentifier (testPos 1 column)
     warningsOf = parseWarnings . parseNix testBaseDir testOrigin . TE.encodeUtf8
     warnedThenRefusedAt source = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
-      Parse warnings (Left (SyntaxError err)) -> (warnings, Right (peLine err, peCol err))
+      Parse warnings (Left (SyntaxError _ err _)) -> (warnings, Right (peLine err, peCol err))
       Parse warnings other -> (warnings, Left (T.pack (show other)))
 
 -- | What an import reports of its file's warnings.  Upstream's parser
@@ -1504,6 +1528,13 @@ testSourceBytes = do
         assertEqual "error" (Right (1, 2, "UTF-16 source with an odd number of bytes")) (errorAt <$> syntaxErrorOfBytes (utf16Be "1" <> BS.pack [0x41])),
       runTest "a UTF-16 source's error column counts the UTF-8 bytes before it" $
         assertEqual "error" (Right (1, 7, "unpaired UTF-16 surrogate")) (errorAt <$> syntaxErrorOfBytes (utf16Le "\"\233\" +" <> BS.pack [0x00, 0xD8])),
+      -- A position is in the source as the lexer read it: without a byte
+      -- order mark, and for UTF-16 that cannot be read, the UTF-8 of what
+      -- stands before the code unit refused.
+      runTest "a syntax error after a UTF-8 byte order mark is reported in the source without the mark" $
+        assertEqual "report" (Left "unexpected ';'\nat <test>:1:7:\n     1| { a = ; }\n      |       ^") (reported (BS.pack [0xEF, 0xBB, 0xBF] <> "{ a = ; }")),
+      runTest "a UTF-16 source that cannot be read is reported with the lines read before the code unit refused" $
+        assertEqual "report" (Left "unpaired UTF-16 surrogate\nat <test>:2:3:\n     1| 1\n     2|  +\n      |   ^") (reported (utf16Le "1\n +" <> BS.pack [0x00, 0xD8])),
       -- Upstream's column is one past a position's byte offset from the
       -- start of its line (PosTable::operator[], nixexpr.cc at 2.24.9).
       runTestM "a token's column is one past the bytes before it on its line" $
@@ -1842,7 +1873,7 @@ testStaticGlobalsSync = do
 assertUnbound :: Text -> Text -> Text -> TestResult
 assertUnbound label source name = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left (UndefinedVariable (UnboundVariable _ unbound) _) -> assertEqual label name unbound
-  Left (SyntaxError syntax) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
+  Left (SyntaxError _ syntax _) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
   Right parsed -> Fail (label <> ": bound, got " <> T.pack (show (parsedExpr parsed)))
 
 -- | Assert that binding rejects a source for the named variable at the
@@ -1850,7 +1881,7 @@ assertUnbound label source name = case parseResult (parseNix testBaseDir testOri
 assertUnboundAt :: Text -> Text -> SrcPos -> Text -> TestResult
 assertUnboundAt label source pos name = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left (UndefinedVariable (UnboundVariable at unbound) _) -> assertEqual label (Just pos, name) (at, unbound)
-  Left (SyntaxError syntax) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
+  Left (SyntaxError _ syntax _) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
   Right parsed -> Fail (label <> ": bound, got " <> T.pack (show (parsedExpr parsed)))
 
 -- | Assert that every variable in a source binds.
