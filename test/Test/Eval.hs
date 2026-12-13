@@ -114,6 +114,7 @@ module Test.Eval
     testPhase4,
     testPhase4IO,
     testToJSONPathIO,
+    testToJSONTraceIO,
     testStorePathLinksIO,
     testStoreLinkReadersIO,
     testDeepContextClosureIO,
@@ -5949,6 +5950,59 @@ testPeelTraceIO = do
       failsAt 6 "a set that is its own outPath, as a path" "let x = { outPath = x; }; in builtins.pathExists x" (replicate 7 usingOutPath),
       failsAt 6 "a set that is its own outPath, as JSON" "let x = { outPath = x; }; in builtins.toJSON x" (replicate 6 usingOutPath),
       failsAt 6 "a set that is its own outPath, given to toString" "let x = { outPath = x; }; in toString x" (replicate 6 usingOutPath)
+    ]
+
+-- | The lines of context a failure gathers where the JSON writer writes a
+-- list's element or a set's member, upstream's from @printValueAsJSON@
+-- (value-to-json.cc, the same at 2.24.9, 2.34.9 and 2.36.0): the element's
+-- index or the member's name, around the whole write of the part, outside
+-- the lines the failure gathered below it and inside those of what holds
+-- it.  A trace here has the lines of upstream's writer and of
+-- @peelToStringOutPath@, less those nova-nix does not add: a builtin's
+-- call and a derivation's.  Only the IO evaluator keeps them.
+testToJSONTraceIO :: IO [Bool]
+testToJSONTraceIO = do
+  putStrLn "eval/toJSON-trace"
+  tmpBase <- getTemporaryDirectory
+  let failure source = either Just (const Nothing) <$> evalNixIOTraced tmpBase source
+      fails label source expected = runTestM label (assertEqual label (Just expected) <$> failure source)
+      -- The message names a path, which each platform spells its own way.
+      failsUnder label source expected = runTestM label (assertEqual label (Just expected) . fmap failureTrace <$> failure source)
+      attributeLine name = "while evaluating attribute '" <> name <> "'"
+      elementLine index = "while evaluating list element at index " <> T.pack (show (index :: Int))
+      evaluatingOutPath = "while evaluating the `outPath` attribute"
+      usingOutPath = "while using the `outPath` attribute"
+      callingToString = "while calling the `__toString` attribute"
+      usingToString = "while using the result of the `__toString` attribute"
+      noFunction = "cannot convert a function to JSON"
+      notAString = "`__toString` should return a string, but got an integer: 1"
+      structured attrs = "(derivation { name = \"x\"; system = \"s\"; builder = \"b\"; __structuredAttrs = true; " <> attrs <> " }).drvPath"
+  sequence
+    [ -- A set's members and a list's elements.
+      fails "a member that fails to evaluate" "builtins.toJSON { a = throw \"a\"; }" (evalFailed [attributeLine "a"] "a"),
+      fails "a member the writer refuses" "builtins.toJSON { a = x: x; }" (evalFailed [attributeLine "a"] noFunction),
+      fails "of two failing members, the first by name" "builtins.toJSON { b = throw \"b\"; a = throw \"a\"; }" (evalFailed [attributeLine "a"] "a"),
+      fails "the first element is at index 0" "builtins.toJSON [ (throw \"e\") ]" (evalFailed [elementLine 0] "e"),
+      fails "an element that fails to evaluate, at its index" "builtins.toJSON [ 1 2 (throw \"e\") ]" (evalFailed [elementLine 2] "e"),
+      fails "an element the writer refuses" "builtins.toJSON [ 1 (x: x) ]" (evalFailed [elementLine 1] noFunction),
+      fails "an element of an element, under the line of each list" "builtins.toJSON [ [ 1 (throw \"e\") ] ]" (evalFailed [elementLine 0, elementLine 1] "e"),
+      fails "each part under the line of what holds it, the outermost first" "builtins.toJSON { a = [ 1 { b = throw \"e\"; } ]; }" (evalFailed [attributeLine "a", elementLine 1, attributeLine "b"] "e"),
+      failsUnder "a member's path that cannot be copied" "builtins.toJSON { a = /nova-nix-test-absent; }" [attributeLine "a"],
+      failsUnder "an element's path that cannot be copied" "builtins.toJSON [ /nova-nix-test-absent ]" [elementLine 0],
+      runTestIO "a throw under the lines is still caught by tryEval" tmpBase "(builtins.tryEval (builtins.toJSON { a = [ (throw \"x\") ]; })).success" (VBool False),
+      -- Nested with the lines a set peeled through its outPath or its
+      -- __toString gains, which are inside the line of the part holding the
+      -- set and outside those of the members of what an outPath gives.
+      fails "a member's outPath that fails to evaluate" "builtins.toJSON { a = { outPath = throw \"o\"; }; }" (evalFailed [attributeLine "a", evaluatingOutPath] "o"),
+      fails "a member's outPath the writer refuses" "builtins.toJSON { a = { outPath = x: x; }; }" (evalFailed [attributeLine "a", usingOutPath] noFunction),
+      fails "a member's __toString that fails" "builtins.toJSON { a = { __toString = self: throw \"t\"; }; }" (evalFailed [attributeLine "a", callingToString] "t"),
+      fails "an element's __toString result that is no string" "builtins.toJSON [ 1 { __toString = self: 1; } ]" (evalFailed [elementLine 1, usingToString] notAString),
+      fails "a member of the set an outPath gives" "builtins.toJSON { outPath = { a = throw \"o\"; }; }" (evalFailed [usingOutPath, attributeLine "a"] "o"),
+      fails "an element of the list an outPath gives" "builtins.toJSON { outPath = [ (throw \"o\") ]; }" (evalFailed [usingOutPath, elementLine 0] "o"),
+      -- A structured-attributes derivation's attributes are written by the
+      -- same writer, under the line of the derivation's attribute.
+      fails "a structured attribute's element" (structured "a = [ 1 (throw \"e\") ];") (evalFailed ["while evaluating attribute 'a' of derivation 'x'", elementLine 1] "e"),
+      fails "a structured attribute's member" (structured "a = { b = throw \"e\"; };") (evalFailed ["while evaluating attribute 'a' of derivation 'x'", attributeLine "b"] "e")
     ]
 
 -- | A builtin that reads a required attribute through upstream's

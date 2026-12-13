@@ -709,6 +709,43 @@ if upstreamAtLeast 2.36.0; then
 fi
 echo
 
+echo "== the lines the JSON writer is under for each list element and set member =="
+# The JSON writer, the same from 2.24 to 2.36.0, writes each element of a
+# list under "while evaluating list element at index N" and each member of a
+# set under "while evaluating attribute 'name'", around the part's force and
+# its write, so a failure gains the line outside whatever it gathered below
+# it and inside the lines of what holds the part.  Members are written by
+# name, so of two that fail the first is the failure.  --json --strict
+# writes a value as builtins.toJSON does, without a builtin's call, whose
+# line nova-nix does not print, so those rows compare every line; the rows
+# through builtins.toJSON and a structured-attributes derivation compare the
+# lines of the writer alone.  Without show-trace upstream stops printing a
+# failure's lines once their count passes three, a line with a position
+# counting twice, where nova-nix prints them all, so a row of three lines or
+# more sets show-trace, which nova-nix does not have.
+withFlags "--json --strict" refusedUnderLines "a member that fails to evaluate" '{ a = assert false; 1; }'
+withFlags "--json --strict" refusedUnderLines "of two members that fail, the first by name" '{ b = assert false; 1; a = assert false; 1; }'
+withFlags "--json --strict" refusedUnderLines "a member that is a function" '{ a = x: x; }'
+withFlags "--json --strict" refusedUnderLines "an element that fails to evaluate" '[ 1 (assert false; 1) ]'
+withConfig "show-trace = true" withFlags "--json --strict" refusedUnderLines "a member of an element of a member, each under its line" '{ a = [ 1 { b = assert false; 1; } ]; }'
+withFlags "--json" refusedUnderLines "a member nothing has forced" '{ a = builtins.add 1 1; }'
+withFlags "--json" refusedUnderLines "an element nothing has forced" '[ 1 (builtins.add 1 1) ]'
+withConfig "show-trace = true" refusedAtPosition "toJSON of a member" 'builtins.toJSON { a = [ 1 (assert false; 1) ]; }' "evaluating attribute 'a'"
+withConfig "show-trace = true" refusedAtPosition "toJSON of an element" 'builtins.toJSON { a = [ 1 (assert false; 1) ]; }' "evaluating list element at index 1"
+withConfig "show-trace = true" refusedAtPosition "a structured attribute's element" '(derivation { name = "x"; system = "s"; builder = "b"; __structuredAttrs = true; a = [ 1 (assert false; 1) ]; }).drvPath' "evaluating list element at index 1"
+# From 2.36.0 the writer peels a set to the string it stands for under the
+# lines of the previous section, so a part's line is outside them, and the
+# members of a set an outPath gives are inside the outPath's.  Before it a
+# set with an outPath is written as the outPath, under no line of its own.
+if upstreamAtLeast 2.36.0; then
+  withFlags "--json --strict" refusedUnderLines "a member's outPath that fails to evaluate" '{ a = { outPath = assert false; 1; }; }'
+  withFlags "--json --strict" refusedUnderLines "a member's __toString result that is no string" '{ a = { __toString = self: 1; }; }'
+  withFlags "--json --strict" refusedUnderLines "an element's outPath that is a function" '[ { outPath = x: x; } ]'
+  withFlags "--json --strict" refusedUnderLines "a member of the set an outPath gives" '{ outPath = { a = assert false; 1; }; }'
+  withConfig "show-trace = true" withFlags "--json --strict" refusedUnderLines "an outPath below a __toString that is no string, under a member's line" '{ a = { __toString = self: { outPath = 1; }; }; }'
+fi
+echo
+
 echo "== the line a refusal to coerce a piece of a concatenation is under =="
 # ExprConcatStrings::eval coerces each operand of a + whose sum is no
 # number, and each piece a string or path interpolates, under "while

@@ -3386,6 +3386,11 @@ builtinToJSON arg = do
 -- (value-to-json.cc at 2.36.0), for a list's elements and a set's members
 -- as for the value itself, so a value that holds itself runs out of
 -- frames.  A path is copied to the store.
+--
+-- A failure to write a list's element gains
+-- @while evaluating list element at index N@, and one to write a set's
+-- member @while evaluating attribute \'name\'@, outside the lines the
+-- failure gathered below it, here and in 'resultAsJson'.
 valueToJSON :: (MonadEval m) => m NixValue -> m (Json, StringContext)
 valueToJSON = jsonOf ForceValues JsonPathCopied
 
@@ -3430,14 +3435,16 @@ jsonOf forcing paths forced =
         decoded <- decodedText "builtins.toJSON" s
         pure (JsonString decoded, ctx)
       VList cl -> do
-        results <- listThunks cl >>= mapM (jsonOf forcing paths . jsonCell forcing)
+        results <- listThunks cl >>= mapM jsonElement . zip [0 :: Int ..]
         pure (JsonArray (map fst results), mconcat (map snd results))
       -- A set is peeled ('peelToStringOutPath'), a @__toString@ on the way
       -- having to end in a string or a path.  What is left that is no set
       -- is written as a value of its own, a path reached through a
       -- @__toString@ as its own text, upstream's historical quirk; a set
       -- left is an object, so an @outPath@ that is a set without either
-      -- attribute is written in the place of the set holding it.
+      -- attribute is written in the place of the set holding it.  The
+      -- members are written inside the peel, so their lines are inside the
+      -- lines of the sets peeled to reach them.
       value@(VAttrs _) ->
         peelToStringOutPath StringResult force applyCell value $ \route -> \case
           VAttrs members -> do
@@ -3454,8 +3461,12 @@ jsonOf forcing paths forced =
       function@(VLambda {}) -> throwEvalError ("cannot convert " <> typeName function <> " to JSON")
       function@(VBuiltin _ _) -> throwEvalError ("cannot convert " <> typeName function <> " to JSON")
   where
+    -- Each line wraps the whole write of its part, the part's call frame and
+    -- the force of its cell included, so a failure of any of them gains it.
+    jsonElement (index, thunk) =
+      addErrorTrace ("while evaluating list element at index " <> T.pack (show index)) (jsonOf forcing paths (jsonCell forcing thunk))
     jsonMember (key, thunk) = do
-      (json, ctx) <- jsonOf forcing paths (jsonCell forcing thunk)
+      (json, ctx) <- addErrorTrace ("while evaluating attribute '" <> key <> "'") (jsonOf forcing paths (jsonCell forcing thunk))
       pure (key, json, ctx)
 
 -- | The value in a cell as the JSON writer reaches it: forced, or as

@@ -190,6 +190,22 @@ testEvalOutput = do
           top <- json ReadForced "x: x"
           nested <- json ForceValues "{ a = x: x; }"
           pure (refusing "cannot convert a function to JSON" top `andThen` refusing "cannot convert a function to JSON" nested),
+        runTestM "--json names where in the value a failure is, the element or the attribute, outermost first, whether the part is refused as forced or as left unforced" $ do
+          viaMember <- json ForceValues "{ a = x: x; }"
+          viaElement <- json ForceValues "[ 1 (x: x) ]"
+          nested <- json ForceValues "{ a = [ 1 { b = x: x; } ]; }"
+          viaOutPath <- json ForceValues "{ a = { outPath = x: x; }; }"
+          unforcedMember <- json ReadForced ("{ a = " <> call <> "; }")
+          unforcedElement <- json ReadForced ("[ 1 (" <> call <> ") ]")
+          topLevel <- json ReadForced "x: x"
+          pure $
+            assertEqual "a member" (Just ["while evaluating attribute 'a'"]) (traceOf viaMember)
+              `andThen` assertEqual "an element" (Just ["while evaluating list element at index 1"]) (traceOf viaElement)
+              `andThen` assertEqual "nested" (Just ["while evaluating attribute 'a'", "while evaluating list element at index 1", "while evaluating attribute 'b'"]) (traceOf nested)
+              `andThen` assertEqual "an outPath" (Just ["while evaluating attribute 'a'", "while using the `outPath` attribute"]) (traceOf viaOutPath)
+              `andThen` assertEqual "a member not forced" (Just ["while evaluating attribute 'a'"]) (traceOf unforcedMember)
+              `andThen` assertEqual "an element not forced" (Just ["while evaluating list element at index 1"]) (traceOf unforcedElement)
+              `andThen` assertEqual "the value itself, under no line" (Just []) (traceOf topLevel),
         runTestM "--json copies a path to the store, and writes what an outPath and a __toString give" $ do
           written <- json ForceValues "[ ./data.txt { outPath = \"/o\"; } { __toString = self: \"s\"; } ]"
           pure $
