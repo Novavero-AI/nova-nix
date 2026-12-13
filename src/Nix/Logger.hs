@@ -45,7 +45,7 @@ module Nix.Logger
 where
 
 import Control.Exception (IOException, bracket, catch)
-import Data.Bits ((.&.))
+import Data.Bits (shiftL, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BS8
@@ -55,6 +55,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorPrefix)
+import Nix.Logger.CharacterWidth (codePointColumns)
 import Nix.Store.Path (StorePath)
 import System.IO (Handle, hIsTerminalDevice)
 
@@ -191,24 +192,22 @@ data EscapeFilter
   deriving (Eq, Show)
 
 -- | A build-log line, or a message of several lines, as upstream's default
--- logger writes it to standard error, at no width limit: an escape
+-- logger writes it to standard error (@filterANSIEscapes@ in terminal.cc
+-- at 2.36.0, at the unlimited width its logger passes): an escape
 -- sequence is dropped unless the filter keeps it, an operating system
 -- command, such as a terminal's hyperlink, with all it holds; a tab
 -- becomes spaces up to the next multiple of eight columns; a bell or
--- carriage return is dropped; and every other byte is kept.  A column is
--- one character: a UTF-8 lead byte with as many continuation bytes as it
--- announces and as follow it, or any other byte alone, except that a line
--- feed takes no column, so that the columns of a message count on through
--- its lines.  Every character takes one column, where a terminal gives a
--- wide one two and a combining mark or a control character none, which
--- moves where a tab after one stops.
+-- carriage return is dropped; and every other byte is kept.  The columns
+-- are those of the characters kept, each as many as upstream gives its
+-- code point ('codePointColumns'), counted on through the lines of a
+-- message, a line feed taking none as no control character does.
 filterLogLine :: EscapeFilter -> BS.ByteString -> BS.ByteString
 filterLogLine escapes = BL.toStrict . BB.toLazyByteString . go 0
   where
     go :: Int -> BS.ByteString -> BB.Builder
     go !column bytes =
-      let (plain, rest) = BS.span isPlainAscii bytes
-       in BB.byteString plain <> special (column + BS.length plain) rest
+      let (printable, rest) = BS.span (within printableAscii) bytes
+       in BB.byteString printable <> special (column + BS.length printable) rest
     special column bytes = case BS.uncons bytes of
       Nothing -> mempty
       Just (byte, rest)
@@ -220,20 +219,13 @@ filterLogLine escapes = BL.toStrict . BB.toLazyByteString . go 0
             let width = tabStop - column `mod` tabStop
              in BB.byteString (BS.replicate width spaceByte) <> go (column + width) rest
         | byte == bellByte || byte == carriageReturnByte -> go column rest
-        | byte == lineFeedByte -> BB.word8 byte <> go column rest
         | otherwise ->
-            let continued = BS.takeWhile isContinuation (BS.take (continuationCount byte) rest)
-             in BB.word8 byte <> BB.byteString continued <> go (column + 1) (BS.drop (BS.length continued) rest)
+            let character = characterAt byte rest
+                (taken, after) = BS.splitAt (characterBytes character) bytes
+             in BB.byteString taken <> go (column + characterColumns character) after
     kept escape escapeBytes
       | escapes == KeepColour && escape == ColourEscape = BB.byteString escapeBytes
       | otherwise = mempty
-    isPlainAscii byte =
-      byte < asciiLimit
-        && byte /= escapeByte
-        && byte /= tabByte
-        && byte /= bellByte
-        && byte /= carriageReturnByte
-        && byte /= lineFeedByte
 
 -- | What an escape sequence does, as far as the filter cares.
 data EscapeKind = ColourEscape | OtherEscape
@@ -269,13 +261,39 @@ escapeSequence bytes = case BS.uncons bytes of
         | otherwise -> after
       Nothing -> ended
 
--- | How many continuation bytes a UTF-8 lead byte announces.
-continuationCount :: Word8 -> Int
-continuationCount lead
-  | lead .&. 0xE0 == 0xC0 = 1
-  | lead .&. 0xF0 == 0xE0 = 2
-  | lead .&. 0xF8 == 0xF0 = 3
-  | otherwise = 0
+-- | A character at the start of some bytes.
+data Character = Character
+  { -- | How many of the bytes it takes.
+    characterBytes :: !Int,
+    -- | How many columns it takes.
+    characterColumns :: !Int
+  }
+
+-- | The character a byte starts, given the bytes after it, as upstream's
+-- filter reads one (@charWidthUTF8Helper@ in terminal.cc at 2.36.0).  A
+-- UTF-8 lead byte takes the continuation bytes it announces, and the
+-- columns of the code point they spell ('codePointColumns'), an overlong
+-- spelling included, or as many columns as bytes where they spell one
+-- past U+10FFFF.  A lead byte followed by fewer continuation bytes than
+-- it announces takes those it has, and as many columns as bytes.  Any
+-- other byte stands alone: an ASCII one takes its code point's columns,
+-- and one that starts no character takes one.
+characterAt :: Word8 -> BS.ByteString -> Character
+characterAt lead rest
+  | lead < asciiLimit = Character {characterBytes = 1, characterColumns = codePointColumns (fromIntegral lead)}
+  | lead .&. 0xE0 == 0xC0 = continued 1 (lead .&. 0x1F)
+  | lead .&. 0xF0 == 0xE0 = continued 2 (lead .&. 0x0F)
+  | lead .&. 0xF8 == 0xF0 = continued 3 (lead .&. 0x07)
+  | otherwise = Character {characterBytes = 1, characterColumns = 1}
+  where
+    continued announced leadBits =
+      let continuation = BS.takeWhile isContinuation (BS.take announced rest)
+          size = 1 + BS.length continuation
+          codePoint = BS.foldl' (\high byte -> high `shiftL` 6 .|. fromIntegral (byte .&. 0x3F)) (fromIntegral leadBits) continuation
+       in Character
+            { characterBytes = size,
+              characterColumns = if BS.length continuation == announced && codePoint <= lastCodePoint then codePointColumns codePoint else size
+            }
 
 -- | Whether a byte continues a UTF-8 character.
 isContinuation :: Word8 -> Bool
@@ -287,12 +305,11 @@ within (low, high) byte = low <= byte && byte <= high
 
 -- | The control bytes the filter treats specially, and the space a tab
 -- expands to.
-escapeByte, tabByte, bellByte, carriageReturnByte, lineFeedByte, spaceByte :: Word8
+escapeByte, tabByte, bellByte, carriageReturnByte, spaceByte :: Word8
 escapeByte = 0x1B
 tabByte = 0x09
 bellByte = 0x07
 carriageReturnByte = 0x0D
-lineFeedByte = 0x0A
 spaceByte = 0x20
 
 -- | The byte opening a control sequence after an ESC (@[@), the final
@@ -311,9 +328,17 @@ csiIntermediateBytes = (0x20, 0x2F)
 csiFinalBytes = (0x40, 0x7E)
 escapeFinalBytes = (0x40, 0x5F)
 
+-- | The ASCII bytes that print, each in one column.
+printableAscii :: (Word8, Word8)
+printableAscii = (0x20, 0x7E)
+
 -- | The first byte that is not ASCII.
 asciiLimit :: Word8
 asciiLimit = 0x80
+
+-- | The last code point there is.
+lastCodePoint :: Int
+lastCodePoint = 0x10FFFF
 
 -- | The columns between tab stops.
 tabStop :: Int

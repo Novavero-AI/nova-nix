@@ -19,6 +19,7 @@ import Test.Archive (testArchiveProperties, testFetchTarballIO, testTarReader, t
 import Test.BuildUser (buildUsersRootChild, buildUsersRootFlag, testBuildUsersPure, testBuildUsersUnprivilegedIO)
 import Test.Builder (builderJobChild, builderJobChildFlag, environmentChild, environmentChildFlag, sandboxBuildChild, sandboxBuildChildFlag, sandboxEscapeChild, sandboxEscapeChildFlag, sandboxFallbackChild, sandboxFallbackChildFlag, sandboxForkerChild, sandboxForkerChildFlag, sandboxThawChild, sandboxThawChildFlag, sessionChild, sessionChildFlag, testBuildCheckIO, testBuildCores, testBuildCoresIO, testBuildDirIO, testBuildEnvironment, testBuildEnvironmentIO, testBuildLogIO, testBuildOrchestrator, testBuildenvBuildIO, testBuildenvDerivations, testBuildenvInputs, testBuilder, testBuilderAdmissionIO, testBuilderJobIO, testBuilderLayout, testBuilderMessages, testBuilderMessagesIO, testBuilderStartIO, testBuiltinOutputs, testBuiltinRaisesIO, testBuiltinSandboxIO, testDarwinSandboxIO, testDependentBuildIO, testExecWrapper, testFetchFileUrl, testFetchMirrors, testFetchurlUnpack, testFlatOutputFormIO, testInputClosure, testLinuxSandboxIO, testOutputCycleBuildIO, testOutputOrderIO, testPassAsFile, testProfileGenerations, testProfileManifest, testProfileTree, testProfileUpdateIO, testReferenceClosureIO, testSandboxFallbackIO, testSandboxPure, testSandboxSpawnIO, testScrubbedBuildEnvIO, testSignedBuildIO, testSourceDateEpochIO, testSubstituteFromCaches, testTrivialBuildIO, testUnknownBuiltinIO, testUnpackBuildIO, testUnpackInputs, testWantedOutputsIO)
 import Test.CData (arenaGuardChild, arenaGuardChildFlag, testArenaGuard, testBytecodeCompile, testBytecodeCorrupt, testBytecodeCountSpill, testBytecodePerElement, testBytecodeTags, testCAttrSet, testCThunk, testLambdaShape, testSymbol, testUnknownTags, testValueCountWidths)
+import Test.CharacterWidth (testCharacterWidths, writeCharacterWidths, writeCharacterWidthsFlag)
 import Test.Ci (testCiGate, testWorkflowSpellings)
 import Test.Cli (cliJsonPath, testBuildCoresCLI, testBuildUmaskCLI, testCheckCLI, testCliReference, testClosedStdoutCLI, testConfigBytesCLI, testConsoleCodePage, testCorepkgsCLI, testDerivationShowCLI, testDevelopCLI, testDownloadCacheCLI, testE2E, testEnsurePathCLI, testEvalOutputCLI, testEvalPolicyCLI, testExecWrapperCLI, testFetchRetryCLI, testImportFromDerivationCLI, testInstantiateCLI, testKeyCLI, testNixConfig, testNixConfigHomeCLI, testOutLinkCLI, testProfileCLI, testResultPrinterCLI, testSandboxSessionsCLI, testSearchPathFetchCLI, testStoreChoiceCLI, testSubstituterListingsCLI, testTargetArgsCLI, testTerminationCLI, testTrustCLI, testUncaughtIOFailureCLI, writeCliJsonFlag)
 import Test.Daemon (testDaemonAdds, testDaemonAuth, testDaemonBuilds, testDaemonFixtures, testDaemonProtocol, testDaemonServer, testDaemonSocketIO, testDaemonWire)
@@ -73,6 +74,7 @@ main = do
     [flag, record] | flag == environmentChildFlag -> environmentChild record
     [flag] | flag == idleProgramFlag -> idleProgram
     [flag] | flag == writeCliJsonFlag -> BS.writeFile cliJsonPath Ref.referenceJson
+    [flag] | flag == writeCharacterWidthsFlag -> writeCharacterWidths
     flag : rest | flag == windowsSandboxInstallFlag -> windowsSandboxInstall rest
     flag : rest | flag == daemonPipeAccountsFlag -> daemonPipeAccounts rest
     flag : rest | flag == windowsSandboxServiceFlag -> windowsSandboxService rest
@@ -117,6 +119,7 @@ runSuite = do
           testBuildDirIO,
           testStoreAccessIO,
           testBuildLogIO,
+          testCharacterWidths,
           testBuilderMessagesIO,
           testSourceDateEpochIO,
           testBuildEnvironmentIO,

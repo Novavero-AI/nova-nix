@@ -206,6 +206,7 @@ library
     Nix.Json
     Nix.Key
     Nix.Logger
+    Nix.Logger.CharacterWidth
     Nix.Signals
 
   autogen-modules:  Paths_nova_nix
@@ -497,6 +498,7 @@ test-suite nova-nix-test
     Test.Builder
     Test.BuildUser
     Test.CData
+    Test.CharacterWidth
     Test.Ci
     Test.Cli
     Test.Daemon

@@ -13,3 +13,15 @@ data/develop/get-env.sh
   (https://github.com/NixOS/nix) at tag 2.35.4. Licensed under the GNU
   Lesser General Public License, version 2.1, whose text is
   data/develop/COPYING, copied from that tag's COPYING.
+
+test/data/widecharwidth/widechar_width.h
+  Copied unchanged from src/libutil/widecharwidth/widechar_width.h in Nix
+  (https://github.com/NixOS/nix) at tag 2.36.0: the header of
+  widecharwidth (https://github.com/ridiculousfish/widecharwidth),
+  generated for Unicode 16.0.0. Dedicated to the public domain under CC0
+  1.0 Universal, as test/data/widecharwidth/LICENSE, copied from that
+  tag's src/libutil/widecharwidth/LICENSE, states.
+
+src/Nix/Logger/CharacterWidth.hs
+  Its ranges of code points are generated from
+  test/data/widecharwidth/widechar_width.h.

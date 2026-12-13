@@ -598,7 +598,7 @@ if upstreamAtLeast 2.36.0; then
 fi
 echo
 
-echo "== what the logger drops from a message =="
+echo "== what the logger drops from a message, and where its tabs stop =="
 # The logger drops an escape sequence with all it holds, colour included off
 # a terminal, and a carriage return and a bell (filterANSIEscapes in
 # terminal.cc).  A sequence cut short goes as far as it is written.
@@ -629,6 +629,18 @@ if upstreamAtLeast 2.29.0; then
   check "the ESC that ends an operating system command takes a backslash after it and no other byte" "builtins.trace \"a${esc}]0;t${esc}[31mb\" 1"
   check "what an operating system command holds takes no column" "builtins.trace \"a${esc}]0;\\tt${bel}\\tb\" 1"
   refusedFileReport "the lines of source under a position lose the hyperlinks they hold" undefined-after-hyperlinks.nix
+fi
+# A tab stops at the next multiple of eight columns, and from 2.26.0 a
+# character takes the columns widecharwidth's tables give it
+# (charWidthUTF8Helper in terminal.cc): none for a control character or a
+# combining mark, two for a wide character.  Before, each took one.
+controlCharacter=$'\001'
+combiningAcute=$(printf '\314\201')
+wideCharacter=$(printf '\346\274\242')
+if upstreamAtLeast 2.26.0; then
+  check "a control character before a tab takes no column" "builtins.trace \"a${controlCharacter}\\tb\" 1"
+  check "a combining mark before a tab takes no column" "builtins.trace \"e${combiningAcute}\\tb\" 1"
+  check "a wide character before a tab takes two columns" "builtins.trace \"${wideCharacter}\\tb\" 1"
 fi
 echo
 
