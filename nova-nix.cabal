@@ -153,6 +153,7 @@ library
     Nix.Compression.Stream
     Nix.Config
     Nix.Daemon.Auth
+    Nix.Daemon.BuildAccounts
     Nix.Daemon.Client
     Nix.Daemon.ClientStore
     Nix.Daemon.Connection
@@ -302,7 +303,10 @@ library
   -- groups it computes for an account.  The same advapi32 holds the
   -- service control and event log calls cbits/nn_service.c makes, and the
   -- service registration and event source calls
-  -- cbits/nn_service_admin.c makes.
+  -- cbits/nn_service_admin.c makes.  cbits/nn_build_accounts.c makes the
+  -- account and group calls of netapi32, the random bytes of bcrypt, the
+  -- known folder calls of shell32 and ole32, and the policy calls of the
+  -- same advapi32.
   if os(windows)
     build-depends:
         Win32             >= 2.12 && < 2.15
@@ -313,6 +317,10 @@ library
     extra-libraries:
         advapi32
         authz
+        bcrypt
+        netapi32
+        ole32
+        shell32
   else
     build-depends:
         unix              >= 2.8.8 && < 2.9
@@ -350,6 +358,7 @@ library
     cbits/nn_bunzip.c
     cbits/nn_console.c
     cbits/nn_service_admin.c
+    cbits/nn_build_accounts.c
   include-dirs:     cbits
   -- -Werror deliberately NOT baked in: a future gcc/clang adding a new
   -- -Wall diagnostic must not retroactively break installing published
@@ -499,6 +508,7 @@ test-suite nova-nix-test
     HttpFixture
     NodeStatus
     Test.Archive
+    Test.BuildAccounts
     Test.Builder
     Test.BuildUser
     Test.CData

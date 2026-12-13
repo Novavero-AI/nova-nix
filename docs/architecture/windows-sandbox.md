@@ -22,10 +22,13 @@ the layout for build accounts
 ([The store's access lists](#the-stores-access-lists)). The daemon runs
 as a Windows service when the Service Control Manager starts it, and
 `nova-nix daemon install` registers it as one that runs as
-`NT SERVICE\nova-nix` and keeps the store
-([Windows](windows.md#the-daemon-and-the-service)); its pools of build
-accounts and the network rule are designed and not built, and a slot's
-build directory is not designed yet ([What is open](#what-is-open)).
+`NT SERVICE\nova-nix`, keeps the store
+([Windows](windows.md#the-daemon-and-the-service)), and makes the group
+`nixbld` and the build accounts in it ([The build accounts the install
+makes](#the-build-accounts-the-install-makes)); the daemon does not yet
+build as one of them, the second pool of accounts and the network rule
+are designed and not built, and a slot's build directory is not designed
+yet ([What is open](#what-is-open)).
 
 ## What a build may reach
 
@@ -48,16 +51,16 @@ What it may not reach, and what keeps it out:
 | open another build's window station | each logon having a station of its own ([The slot's logon](#the-slots-logon-and-its-window-station)) |
 | leave a process running once it ends | the job, and the sweep of the slot's processes, within its limit ([The sweep](#the-sweep)) |
 | reach the network, unless it is fixed-output | filters on the `nixbld` group (designed, [The network rule](#the-network-rule)) |
-| create directories at the system drive's root or in ProgramData, or files in Public or `Windows\Temp` | deny entries for the build accounts' groups (designed) |
+| create a file or a directory at the system drive's root, in ProgramData, in Public or in `Windows\Temp` | deny entries for `nixbld` ([The build accounts the install makes](#the-build-accounts-the-install-makes)) |
 
 The user is whoever asked for the build. The first five rows are pinned
 by the Windows account checks, which a builder runs as a slot account
 against the CI runner's own user ([How a build runs](#how-a-build-runs)
 says how CI runs them); the user's processes only at High integrity
-([What is open](#what-is-open)). Until the deny entries exist, a build
-account may do what the last row names: the design records a build
-account creating directories at the system drive's root and in
-ProgramData and files in Public and `Windows\Temp`.
+([What is open](#what-is-open)). The last row holds where `nova-nix daemon
+install` has added the entries, and in the four directories they name
+alone: a build account may create in any other directory whose list lets
+Users create there ([What is open](#what-is-open)).
 
 ## Why build accounts
 
@@ -102,8 +105,8 @@ MSYS2's bash, runs gcc when gcc has a console, writes the store through
 its group's entry, and is refused everything of the user's and of other
 builds' that the table names. It is a local account per build slot in
 the local group `nixbld`, as upstream's Linux builds run as `nixbld`
-users ([Build users](store-and-builds.md#build-users)); the design names
-the slots `nixbld1` to `nixbldN`. The service is to log a slot on with
+users ([Build users](store-and-builds.md#build-users)), named `nixbld1` to
+`nixbldN`. The service is to log a slot on with
 `LogonUserW`, as a batch logon with the slot's password, which takes the
 batch logon right on the slot's account. Starting the builder under the
 token that returns (`CreateProcessAsUserW`) takes
@@ -357,6 +360,126 @@ The check of a locked output passes when registration either takes it or
 fails naming a node of it; on Windows CI it fails, as the design
 records.
 
+## The build accounts the install makes
+
+`nova-nix daemon install` makes the group and the accounts of the slots,
+and `nova-nix daemon uninstall` removes what it made
+([`src/Nix/Daemon/BuildAccounts.hs`][build-accounts], whose header gives
+the steps in order). The daemon does not yet run a build as one of them
+([What is open](#what-is-open)). An install makes:
+
+- **The group `nixbld`**, with the comment `nova-nix build accounts`. A
+  machine with the group lays out a store directory nova-nix creates for
+  build accounts ([The store's access lists](#the-stores-access-lists)).
+- **The accounts `nixbld1` to `nixbldN`**, as many as
+  `--build-accounts` sets. Each is a member of
+  `nixbld`, has a password that never expires and that the account cannot
+  change, has the comment `nova-nix build account`, and is kept off the
+  sign-in screen by a value of 0 named for it under
+  `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList`.
+  They are made with the Network Management API, so that no command line
+  holds anything of them. Windows puts each account in Users too, and every
+  logon carries Users and Authenticated Users, so a slot's token holds
+  both: what keeps a slot out of a place is an entry that names `nixbld`,
+  which a slot cannot shed.
+- **A password for each account**: `Aa1!` and then 32 bytes from the
+  system's generator in base64url without padding, the four characters
+  being one of each kind of character a password policy that asks for
+  complexity counts. The passwords are in the file `build-account-passwords`
+  in the store's state directory, `.nova-nix`, one line for each account:
+  its name, a tab and its password. The file is created owned by
+  Administrators, with a protected access list that gives SYSTEM and
+  Administrators full control and `NT SERVICE\nova-nix` read access, and no
+  other account anything. The list is the file's from the call that creates
+  it, so no other list has been the file's; the owner is named because a
+  file with none is owned by its creator, whose account would keep the
+  owner's right to change the list. The service has full control of the
+  state directory, so a name in it may be a link the service's account made.
+  The store's root is opened by its path, a directory above it is not
+  looked behind, and each directory below it down to the state directory is
+  opened as an entry of the one before, as itself: one that is a link or is
+  no directory is refused, and so is a store not on NTFS. The files of the
+  state directory are opened as entries of it, so a link in the place of one
+  is deleted or refused and never followed. The new file is written under
+  the name `build-account-passwords.new` and told by its volume serial
+  number and file ID; the rename that puts it in the password file's place
+  is made through a handle on it found to have that identity, to be a
+  regular file and to have one name, and one that is not is refused. No
+  password is logged, put on a command line or written in a message.
+- **Four rights for the group**, set in the local security policy:
+  `SeBatchLogonRight`, which a build's logon is, and
+  `SeDenyInteractiveLogonRight`, `SeDenyNetworkLogonRight` and
+  `SeDenyRemoteInteractiveLogonRight`, so that a slot logs on as a batch
+  job and in no other way. A domain-joined machine can undo this: a Group
+  Policy that defines these user rights replaces the local setting at its
+  next refresh.
+- **Four entries that deny the group creating**, one in the access list of
+  each of the root of the system drive, ProgramData, `C:\Users\Public` and
+  `%SystemRoot%\Temp`: creating a file and creating a subdirectory, both.
+  An entry is first in its list, since one after an entry that allows the
+  group has no effect, applies to its directory alone and passes nothing
+  down; it is written through a handle to the directory, as the kernel's
+  call that changes the directory and nothing below it, and the list keeps
+  the protection and the inherited entries the directory's had. The entry
+  covers the directory itself: a subdirectory of ProgramData, of
+  `Windows\Temp` or of Public keeps the right to create that it inherited
+  for Users from that directory, which a slot holds through Users.
+
+Everything that refuses is found before the first change. An install is
+refused on a Windows build older than 17763, that of Windows 10 version
+1809 and Windows Server 2019, the first whose rename and deletion can
+replace and remove a read-only file with its attribute left as it is; on a
+domain controller, whose accounts are the domain's; when a group or an
+account named `nixbld` or `nixbld` and a number within the count exists
+that nova-nix did not make (the comment is what says who made one, and the
+refusal says so); when one of the four directories is missing or is a file
+or a link; when the state directory is missing or is a link; and when what
+is at the password file's place is a directory, a link, a file with more
+than one name, a file that cannot be opened to read and delete (another
+process holds it open without sharing delete access), or a file that is
+not a password file nova-nix wrote: one longer than a password file is,
+one that cannot be read, one that is not accounts and their passwords, or
+one that Administrators do not own, which is the owner the installer's own
+descriptor gives the file, so that a file another account made is refused
+and what it holds is not used. A password file with the read-only
+attribute is replaced. The SID of each group and account is checked just
+before each change, so a group or an account that appears after the
+install looked is not taken for nova-nix's: its step fails and leaves it
+as it is.
+
+The new password file is written under a temporary name first and replaces
+the old one, a read-only one too, as the install's last change to the
+accounts. After the first change, a step that fails undoes itself and each
+step before it, the last first, and the failure says what could not be
+undone. A password an install set again is given back where the file it
+replaced held the old one; where it did not, the new password is kept in
+the password file and the failure says so. An account removed above a
+smaller count is not made again. A service registered by the install is
+deleted when its Event Log source cannot be made, and a failure after the
+install stopped a running service says the service is left stopped. Where
+an undo that names the group fails, the group is not deleted, so that no
+entry or right is left on the SID of a group that is gone, and the failure
+says the group was left and why.
+
+An uninstall removes what an install that stopped left at the temporary
+name, a file, a link or a directory, each as itself, the password file,
+the entries, the rights, the accounts that are nova-nix's and the group,
+in that order, and leaves a group or an account of these names that
+nova-nix did not make. It checks each account's SID before it acts, and
+finds the group's entry in a directory's list wherever it is. It takes
+every right the group holds, those of other parties too, since the group
+is deleted next; an install that fails takes back only the rights it
+granted. It does not read the password file, so no password is in its
+memory. A file it deletes goes at once where every other process that has
+it open shares delete access, and a read-only one is deleted as it is,
+with no attribute written. A file or an entry it cannot remove is reported
+while the rest goes on. It stops at the first other action that fails, and
+running it again carries on, as what is gone already is no failure. With
+no service and no `--store` the store is not known, so the password file
+is left in the store's state directory and the uninstall says so. It
+removes the value that hides each account, and leaves the registry keys
+the value was in. It removes nothing on a domain controller.
+
 ## The network rule
 
 The rule is designed and not built. Upstream gives a build the
@@ -368,8 +491,10 @@ any local account does.
 The slots are to come in two pools: `nixbld1` to `nixbldN` in `nixbld`
 for builds that are not fixed-output, and `nixfod1` to `nixfodN` in
 `nixfod` for fixed-output ones, N being the `max-jobs` slots so neither
-kind waits on the other's pool. Both groups get the store's entries and
-the deny entries. The install adds persistent Windows Filtering Platform
+kind waits on the other's pool. The install makes the first pool
+([The build accounts the install makes](#the-build-accounts-the-install-makes))
+and not the second. Both groups get the store's entries and the deny
+entries. The install is to add persistent Windows Filtering Platform
 block filters keyed on `nixbld`'s SID, at the ALE connect and
 receive-accept layers for IPv4 and IPv6, leaving loopback alone, in a
 provider and sublayer of nova-nix's own, and the uninstall removes them.
@@ -405,17 +530,29 @@ Rejected:
 
 ## What is open
 
-Not built: the install's part in the slots, which is to make their groups
-and accounts and the network rule's filters, and the uninstall's, which is
-to remove them; a build through the daemon as a slot's account, until which
-the daemon runs no program, and no builtin that decodes data the client
-supplies, for a client it does not trust; the probe that the service and its
-slots are there; the pool a build's kind names; a Windows test that pins the
-fallback; a build of nova-pkgs in the sandbox; and the network rule.
+Not built: the `nixfod` group and its accounts, and the network rule's
+filters, which the install is to add and the uninstall to remove; a build
+through the daemon as a slot's account, until which the daemon runs no
+program, and no builtin that decodes data the client supplies, for a client
+it does not trust; the probe that the service and its slots are there; the
+pool a build's kind names; a Windows test that pins the fallback; a build of
+nova-pkgs in the sandbox; and the network rule.
 
 Not designed:
 
 - **A slot's build directory**: what makes it, and its access list.
+- **A group deleted by hand.** The uninstall finds the group by name, so if
+  an administrator deleted `nixbld` by hand, its deny entries and rights stay
+  on the unresolvable SID.
+- **A directory other than the four that grants Users the right to
+  create.** A slot's token carries Users, and the deny entries are in the
+  access lists of four directories and apply to each alone, so any
+  directory whose list lets Users create is open to a slot as it is to any
+  other account. The subdirectories of ProgramData, of `Windows\Temp` and of
+  Public keep the right to create that they inherited for Users from that
+  directory, and so do other directories that grant Users the right to
+  create, such as `Windows\Tasks`, `Windows\tracing` and
+  `Windows\System32\spool\drivers\color`: none is covered by an entry.
 - **An entry planted in the store directory.** The `nixbld` group's
   create-only right lets a build create an entry at the path another
   derivation's output will have, and lock it against the service. The
@@ -434,6 +571,7 @@ Not yet shown, among others:
   untried.
 
 [access]: ../../src/Nix/Store/Access.hs
+[build-accounts]: ../../src/Nix/Daemon/BuildAccounts.hs
 [builder]: ../../src/Nix/Builder.hs
 [checks]: ../../test/Test/WindowsSandbox.hs
 [ci]: ../../.github/workflows/ci.yml

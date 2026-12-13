@@ -593,6 +593,126 @@ done:
     return error;
 }
 
+/* The names of the file and of the directory a creation probe makes in
+ * each directory, and the room the path of one takes. */
+#define PROBE_FILE L"nova-nix-creation-file"
+#define PROBE_DIRECTORY L"nova-nix-creation-directory"
+#define PROBE_PATH_CHARS 1024
+
+/* What an entry of the errors a creation probe fills is until the probe has
+ * tried the creation it is for: no Win32 error has this value. */
+#define PROBE_UNTRIED 0xFFFFFFFFUL
+
+/* The SID of the Users group, which every logon's token carries. */
+#define USERS_SID L"S-1-5-32-545"
+
+/* The path of the entry LEAF in the directory DIRECTORY, in PATH of
+ * PROBE_PATH_CHARS wide characters: 0 where it fits. */
+static int probe_path(const wchar_t *directory, const wchar_t *leaf, wchar_t *path)
+{
+    size_t length = wcslen(directory);
+    int separator = length > 0 && directory[length - 1] != L'\\';
+    if (length + (size_t)separator + wcslen(leaf) + 1 > PROBE_PATH_CHARS)
+        return -1;
+    wcscpy(path, directory);
+    if (separator)
+        wcscat(path, L"\\");
+    wcscat(path, leaf);
+    return 0;
+}
+
+/* Log the account NAME on with PASSWORD as a batch job, which is how the
+ * service logs a build account on, act as the account, and try to create
+ * a file and a directory in each of the COUNT directories DIRECTORIES
+ * names: ERRORS[2 * i] is the Win32 error of the file's creation in
+ * directory i and ERRORS[2 * i + 1] that of the directory's, 0 where it
+ * was made.  What was made, and nothing else, is removed afterwards by this
+ * process itself, not as the account: an entry of a probe's name that was
+ * there is left, as its creation failed.  *IN_USERS is 1 where the
+ * account's token holds the Users group.  0 where the logon and the probes
+ * were made, whatever the probes answered, and the Win32 error of the call
+ * that failed otherwise, which for a thread that could not be returned to
+ * this process's own identity is the failure of that, with nothing
+ * removed. */
+unsigned long nova_test_batch_creation(const wchar_t *name, const wchar_t *password,
+                                       const wchar_t *const *directories, unsigned long count,
+                                       unsigned long *errors, int *in_users)
+{
+    HANDLE token = NULL;
+    HANDLE identification = NULL;
+    PSID users = NULL;
+    BOOL member = FALSE;
+    unsigned long error = 0;
+    unsigned long index;
+    wchar_t path[PROBE_PATH_CHARS];
+    *in_users = 0;
+    for (index = 0; index < 2 * count; index++)
+        errors[index] = PROBE_UNTRIED;
+    if (!LogonUserW(name, L".", password, LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, &token))
+        return GetLastError();
+    if (!ConvertStringSidToSidW(USERS_SID, &users)) {
+        error = GetLastError();
+        CloseHandle(token);
+        return error;
+    }
+    /* CheckTokenMembership reads an impersonation token.  Given none while
+     * the thread impersonates the account, it opens the thread's token as
+     * the account, which a token the runner was handed need not let it
+     * query; so the runner reads an identification copy before the thread
+     * impersonates. */
+    if (!DuplicateToken(token, SecurityIdentification, &identification)
+        || !CheckTokenMembership(identification, users, &member))
+        error = GetLastError();
+    if (identification != NULL)
+        CloseHandle(identification);
+    LocalFree(users);
+    if (error != 0) {
+        CloseHandle(token);
+        return error;
+    }
+    *in_users = member ? 1 : 0;
+    if (!ImpersonateLoggedOnUser(token)) {
+        error = GetLastError();
+        CloseHandle(token);
+        return error;
+    }
+    for (index = 0; error == 0 && index < count; index++) {
+        HANDLE file;
+        if (probe_path(directories[index], PROBE_FILE, path) != 0) {
+            error = ERROR_BUFFER_OVERFLOW;
+            break;
+        }
+        file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            errors[2 * index] = GetLastError();
+        } else {
+            errors[2 * index] = 0;
+            CloseHandle(file);
+        }
+        if (probe_path(directories[index], PROBE_DIRECTORY, path) != 0) {
+            error = ERROR_BUFFER_OVERFLOW;
+            break;
+        }
+        errors[2 * index + 1] = CreateDirectoryW(path, NULL) ? 0 : GetLastError();
+    }
+    if (!RevertToSelf()) {
+        /* The thread is still the account, and the removal below is the
+         * runner's to make: nothing is removed from here. */
+        if (error == 0)
+            error = GetLastError();
+        CloseHandle(token);
+        return error;
+    }
+    for (index = 0; index < count; index++) {
+        if (errors[2 * index] == 0 && probe_path(directories[index], PROBE_FILE, path) == 0)
+            DeleteFileW(path);
+        if (errors[2 * index + 1] == 0 && probe_path(directories[index], PROBE_DIRECTORY, path) == 0)
+            RemoveDirectoryW(path);
+    }
+    CloseHandle(token);
+    return error;
+}
+
 /* Give the file or directory PATH the DACL of the security descriptor
  * SDDL describes, protected from what its directory passes down. */
 unsigned long nova_test_set_sddl(const wchar_t *path, const wchar_t *sddl)
@@ -1247,6 +1367,19 @@ unsigned long nova_test_account_logon(const wchar_t *name, const wchar_t *passwo
     (void)password;
     *sid = NULL;
     *token = NULL;
+    return NOT_ON_WINDOWS;
+}
+
+unsigned long nova_test_batch_creation(const wchar_t *name, const wchar_t *password,
+                                       const wchar_t *const *directories, unsigned long count,
+                                       unsigned long *errors, int *in_users)
+{
+    (void)name;
+    (void)password;
+    (void)directories;
+    (void)count;
+    (void)errors;
+    *in_users = 0;
     return NOT_ON_WINDOWS;
 }
 

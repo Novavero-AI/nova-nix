@@ -63,6 +63,15 @@ DIR` installs it for the store `DIR`. `nova-nix daemon uninstall`, from an
 elevated terminal, removes the service and gives the store back to you, and
 with `--store DIR` gives back the store of a service that is already removed.
 
+The install also makes the local group `nixbld` and the accounts `nixbld1`,
+`nixbld2` and on in it, which builds are to run as; `--build-accounts` sets
+how many. Their passwords are in `.nova-nix\build-account-passwords` in the
+store directory, readable by Administrators, SYSTEM and the service alone. A
+domain controller, and a group or an account of those names that nova-nix did
+not make, are refused before anything changes, and `nova-nix daemon uninstall`
+leaves such a group or account alone. Builds do not yet run as these accounts
+([The Windows sandbox](../architecture/windows-sandbox.md#the-build-accounts-the-install-makes)).
+
 Expressions see store paths as `/nix/store/...` on Windows too, so a
 derivation has the same store path whichever platform evaluates it, except
 where it copies a source tree from outside the store that holds executable

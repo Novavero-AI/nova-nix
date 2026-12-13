@@ -271,7 +271,9 @@ under the source `nova-nix`. Started any other way, it runs in the
 console as whoever starts it. `nova-nix daemon install`, from an elevated
 session, registers it as the service `nova-nix`, which starts at boot
 and runs as the virtual account `NT SERVICE\nova-nix`, and
-`nova-nix daemon uninstall` removes it.
+`nova-nix daemon uninstall` removes it. The install also makes the local
+group `nixbld` and the build accounts in it, which the uninstall removes
+([The build accounts the install makes](windows-sandbox.md#the-build-accounts-the-install-makes)).
 
 The service keeps the store in place of the user who installed. The
 store's root is the directory that holds the store directory, `C:\nix` for
@@ -391,8 +393,9 @@ that a new store and its build directories are closed to other users and
 that a store under a directory another account could change is refused,
 runs the sandbox helper as build accounts under a test service, runs the
 daemon as a service that `sc start` and `sc stop` control, installs it as
-the service `daemon install` registers, has a standard user read and add
-to the store through it and uninstalls it, and with each
+the service `daemon install` registers and checks the build accounts it
+makes, has a standard user read and add to the store through it and
+uninstalls it, and with each
 change that lands builds the start of nova-pkgs' bootstrap chain,
 from its seed to `kaem`, on x64 and Arm, and GNU Hello on x64. A pull
 request that changes only light paths, such as documentation and the

@@ -252,6 +252,58 @@ unsigned long nn_node_open_child(void *parent, unsigned long long id,
                                  int directory, void **node,
                                  const char **failed);
 
+/* What nn_node_entry does with the entry: open one of either kind, open
+ * one that must be a directory, or make a file. */
+#define NN_ENTRY_OPEN 0
+#define NN_ENTRY_OPEN_DIRECTORY 1
+#define NN_ENTRY_CREATE 2
+
+/* Open the entry called name of the directory whose handle is parent, as
+ * mode says (NN_ENTRY_*), through the handle and by no path.  A link is
+ * never followed: an entry that is a link is opened as the link itself,
+ * and its attributes say so (nn_node_info), a link to a directory being a
+ * directory to NN_ENTRY_OPEN_DIRECTORY; an entry that is no directory is
+ * ERROR_DIRECTORY for it.  The handle is opened for exactly the access
+ * given (winnt.h's rights, ORed), with every share mode, so that the handle
+ * refuses no other open.  The open itself is refused, as any open is, by a
+ * process that holds the entry open without sharing the access asked for:
+ * an open that asks for DELETE needs every holder to share delete access.
+ * Reads and writes in order, which need the handle to keep a file position,
+ * are asked for by adding SYNCHRONIZE to the access; a handle without it is
+ * for attributes, a rename, a deletion or a directory to open entries of.
+ * name is one name of the directory: a name with a backslash, a slash or a
+ * colon in it (a colon names a stream) is ERROR_INVALID_NAME, as is an empty
+ * one.  A made entry has the security descriptor
+ * given, a self-relative one such as nn_descriptor_from_sddl makes, from
+ * its first moment, and a name that is taken is ERROR_ALREADY_EXISTS:
+ * nothing is opened or replaced in its place.  descriptor is ignored for
+ * the other modes.  An entry that is not there is ERROR_FILE_NOT_FOUND. */
+unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
+                            unsigned long access, void *descriptor,
+                            void **node, const char **failed);
+
+/* Rename the file whose handle is node, which was opened with DELETE, to
+ * the entry called name of the directory whose handle is directory,
+ * through the two handles and by no path, replacing an entry of that name
+ * in the one operation, a read-only one included, with POSIX semantics: the
+ * replaced name goes at once where every other process that holds that file
+ * open shares delete access, and a holder that does not refuses the rename.
+ * Replacing a read-only file needs the right to write its attributes, which
+ * the caller has where it owns the entry, and the operation is Windows 10
+ * version 1809's.  name is one name of the directory, under the rule of
+ * nn_node_entry: a path or a stream is ERROR_INVALID_NAME. */
+unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
+                             const char **failed);
+
+/* The identity of the file the node is: the serial number of its volume
+ * and its 128-bit file ID, as two 64-bit halves, which together tell it
+ * from every other file of the machine for as long as it exists.  An
+ * identity is for comparing, and no more is said of its parts. */
+unsigned long nn_node_identity(void *node, unsigned long long *volume,
+                               unsigned long long *id_low,
+                               unsigned long long *id_high,
+                               const char **failed);
+
 /* The attributes (winnt.h's FILE_ATTRIBUTE_*) of the node, the number of
  * names it has, a directory's and a link's own being one, and its 64-bit
  * file ID. */
