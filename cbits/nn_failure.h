@@ -58,8 +58,9 @@ typedef struct nn_failure_text {
  * allocator.
  *
  * `reentered` is the cell a force found forcing again while the cell's
- * own force ran, where the failure is that infinite recursion, which the
- * failure holds, and NULL for any other failure.  `work`, with its form
+ * own force ran, where the failure is that infinite recursion or one made
+ * of it raised again (nn_failure_set_reentered), which the failure holds,
+ * and NULL for any other failure.  `work`, with its form
  * and instruction, is what that cell ran, kept from the inner force that
  * left the cell FAILED until the force running it ends, which puts it
  * back in the cell if it puts the cell back to work, and NULL from then
@@ -98,6 +99,14 @@ int nn_failure_add_line(nn_failure_t *failure, const char *line, size_t len);
 /* The failure with a serial, or NULL once it is freed. */
 nn_failure_t *nn_failure_find(uint64_t serial);
 
+/* Name `cell`, not NULL, as the one a failure made of infinite recursion
+ * raised again was found forcing again, as the recursion it was made of
+ * names it, as upstream's copy of an error names the value the error
+ * named.  The failure holds the cell, older than the failure, so regions
+ * need no record of the store.  A failure that names a cell already
+ * aborts (NN_ASSERT). */
+void nn_failure_set_reentered(nn_failure_t *failure, struct nn_thunk *cell);
+
 /* Free every tracked failure.  Call once at evaluation end. */
 void nn_failure_free_all(void);
 
@@ -109,6 +118,10 @@ uint64_t nn_failure_serial(const nn_failure_t *failure);
 
 uint8_t nn_failure_kind(const nn_failure_t *failure);
 int32_t nn_failure_status(const nn_failure_t *failure);
+
+/* The cell the failure names as the one it was found forcing again, or
+ * NULL. */
+struct nn_thunk *nn_failure_reentered(const nn_failure_t *failure);
 
 /* The message's bytes, with their count in *len. */
 const char *nn_failure_message(const nn_failure_t *failure, uint32_t *len);

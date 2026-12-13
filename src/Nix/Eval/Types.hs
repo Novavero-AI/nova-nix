@@ -180,7 +180,7 @@ import Nix.Eval.CList (CList (..), clistFromThunks, clistLen, clistThunks, empty
 import Nix.Eval.CPrimop (CPrimopAppPtr, cprimopAppArg, cprimopAppForced, cprimopAppNew, cprimopAppPrimop, cprimopAppTaken)
 import Nix.Eval.CStatus (cInvariantViolated)
 import Nix.Eval.CStr (CStrPtr, cstrBytes, cstrFromText, cstrNew, cstrText)
-import Nix.Eval.CThunk (CThunkPtr, cthunkApplyCell, cthunkBool, cthunkEmptyList, cthunkGetBcIdx, cthunkGetBool, cthunkGetFloat, cthunkGetInt, cthunkGetPrimop, cthunkNewApply1, cthunkNewApply2, cthunkNewBc, cthunkNewComputedAttrs, cthunkNewComputedCtxStr, cthunkNewComputedFloat, cthunkNewComputedInt, cthunkNewComputedLambda, cthunkNewComputedList, cthunkNewComputedPath, cthunkNewComputedPrimop, cthunkNewComputedPrimopApp, cthunkNewComputedStr, cthunkNull, cthunkPayload, cthunkPendingForm, cthunkState, cthunkValueTag, noCode)
+import Nix.Eval.CThunk (CThunkPtr, cthunkApplyCell, cthunkBool, cthunkEmptyList, cthunkGetBcIdx, cthunkGetBool, cthunkGetFloat, cthunkGetInt, cthunkGetPrimop, cthunkNewApply1, cthunkNewApply2, cthunkNewBc, cthunkNewComputedAttrs, cthunkNewComputedCtxStr, cthunkNewComputedFloat, cthunkNewComputedInt, cthunkNewComputedLambda, cthunkNewComputedList, cthunkNewComputedPath, cthunkNewComputedPrimop, cthunkNewComputedPrimopApp, cthunkNewComputedStr, cthunkNull, cthunkPayload, cthunkPendingForm, cthunkReentered, cthunkState, cthunkValueTag, noCode)
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.Compile (BcCaptureInfo (..), BcCapturedSlots (..), compileExpr, compileParsed, decodeBcFormals, foldBcCapturedSlots, formalDefaultFromWords, formalDefaultWords)
@@ -1487,6 +1487,15 @@ class (MonadCData m) => MonadEval m where
   -- | Abort evaluation (uncatchable by tryEval, matching real Nix).
   abortEvaluation :: Text -> m a
 
+  -- | 'abortEvaluation' of infinite recursion that names the cell it was
+  -- found forcing again while the cell's own force ran, as a failure kept
+  -- of it is raised again ('raiseKeptFailure'), so an evaluator whose
+  -- force marks where such a recursion starts marks it at that cell's
+  -- force.  The default raises it as 'abortEvaluation' does, for an
+  -- evaluator whose forces mark nothing.
+  abortReentered :: CThunkPtr -> Text -> m a
+  abortReentered _ = abortEvaluation
+
   -- | tryEval semantics: recover from a 'throwCatchableError'
   -- (throw, assert, a search path miss); eval errors and aborts propagate.
   catchEvalError :: m a -> m (Either Text a)
@@ -1914,7 +1923,9 @@ storePathOrThrow = either (throwEvalError . badStorePathText) pure
 -- value's exception: the kept failure is read, and raised afresh through
 -- the evaluator's own methods, by its kind, under the lines of context it
 -- holds.  Lines a frame adds to what is raised go to it, and the kept
--- failure is left as it is.
+-- failure is left as it is.  Infinite recursion naming the cell it was
+-- found forcing again names it again ('abortReentered'), as upstream's
+-- copy of the error names the value the error named.
 raiseKeptFailure :: (MonadEval m) => CThunkPtr -> m a
 raiseKeptFailure ptr = do
   failure <- castPtr <$> cthunkPayload ptr
@@ -1923,7 +1934,7 @@ raiseKeptFailure ptr = do
     cfailureKind failure >>= \case
       FailureThrown -> pure (throwCatchableError message)
       FailureError -> (`throwEvalErrorWithStatus` message) <$> cfailureStatus failure
-      FailureAbort -> pure (abortEvaluation message)
+      FailureAbort -> (\named -> maybe abortEvaluation abortReentered named message) <$> cthunkReentered failure
   trace <- cfailureLines failure
   foldr addErrorTrace raise trace
 
