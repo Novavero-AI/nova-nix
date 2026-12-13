@@ -227,9 +227,16 @@ environment keeps busybox's `sh`, as
 explains.
 
 `develop` and `print-dev-env` replay the environment a bash builder sets
-up, captured through upstream's `get-env.sh`, and then start bash with
-it. No Windows standard environment builds with bash, so on Windows
-both commands refuse.
+up, captured through upstream's `get-env.sh`, and then start a shell with
+it. On Windows that shell is the derivation's builder, the program the
+capture ran when it built the environment, and the builder must be `bash`
+or `bash.exe`, so a derivation built with busybox's `sh`, as nova-pkgs'
+standard environment is, is refused. So is a derivation for a system this
+machine does not run itself, since the shell is started directly where a
+build would start its builder through a launcher. Windows has no exec, so
+`develop` starts the shell as a child, ignores Ctrl+C and Ctrl+Break while
+it runs, removes its temporary files when it ends, and exits with its
+status.
 
 ## The daemon and the service
 

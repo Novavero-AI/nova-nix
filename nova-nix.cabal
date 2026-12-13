@@ -279,12 +279,13 @@ library
   -- close-on-exec on POSIX (Nix.Builder.Log), creating a store or build
   -- directory with its mode on POSIX, and on Windows raising a failure to
   -- create one as the IOError base raises (Nix.Store.Access), a
-  -- registered path's modes, times and owner (Nix.Store.Metadata), on
-  -- POSIX a develop shell's temporary files, environment and exec
-  -- (Nix.Develop.Shell), a build user's lookup, lock file and files
-  -- (Nix.Builder.BuildUser), and on Windows the daemon's named pipe and
-  -- the accounts its clients are named by (Nix.Daemon.Pipe), and its run
-  -- as a service (Nix.Daemon.Service).
+  -- registered path's modes, times and owner (Nix.Store.Metadata), a
+  -- develop shell's temporary files, environment and exec on POSIX, and on
+  -- Windows its start as a child with Ctrl+C and Ctrl+Break held meanwhile
+  -- (Nix.Develop.Shell; cbits/nn_console.c), a build user's lookup, lock
+  -- file and files (Nix.Builder.BuildUser), and on Windows the daemon's
+  -- named pipe and the accounts its clients are named by
+  -- (Nix.Daemon.Pipe), and its run as a service (Nix.Daemon.Service).
   -- Win32 2.12 is the first whose setFileTime leaves a time it is not
   -- given as it is; unix 2.8 is the first whose openFd takes creat and
   -- cloexec in its flags, and 2.8.8 the first whose readdir gives each
@@ -337,6 +338,7 @@ library
     cbits/nn_service.c
     cbits/nn_peer.c
     cbits/nn_bunzip.c
+    cbits/nn_console.c
   include-dirs:     cbits
   -- -Werror deliberately NOT baked in: a future gcc/clang adding a new
   -- -Wall diagnostic must not retroactively break installing published

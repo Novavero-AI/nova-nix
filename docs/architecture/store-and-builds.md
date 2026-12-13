@@ -311,9 +311,9 @@ one manifest and lose what the earlier one added.
 as upstream does: they build a copy of the derivation whose builder runs
 upstream's `get-env.sh`, which sources the standard environment's setup
 and writes bash's variables and functions as JSON. `develop` then starts
-bash with that environment, and `print-dev-env` prints it.
-They need a derivation whose builder is bash, so they run on Linux and
-macOS ([Windows](windows.md#shells-and-bash) says why not there).
+a shell with that environment, and `print-dev-env` prints it.
+They need a derivation whose builder is bash. On Windows the shell is that
+builder ([Windows](windows.md#shells-and-bash) says more).
 
 ## Checked against upstream
 

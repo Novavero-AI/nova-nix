@@ -148,7 +148,6 @@ without building Hello when the cache lacks a rung a change altered.
 ### What nova-nix does not implement
 
 - Flakes, `nix-shell` and `nix-env`.
-- `develop` and `print-dev-env` on Windows.
 - A sandbox on Windows, and on macOS unless `sandbox = true`. On Linux a build
   is sandboxed as upstream's is, without upstream's seccomp filter.
 - Installing the daemon as a Windows service, and a multi-user install that

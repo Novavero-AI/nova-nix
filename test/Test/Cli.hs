@@ -1925,8 +1925,9 @@ testCheckCLI = do
 -- The same bash leads @PATH@, so that it is the shell too, which needs
 -- @declare -A@ under structured attributes.  Each command removes the
 -- fresh @NIX_BUILD_TOP@ the rcfile makes, which macOS's @mktemp -t@ puts
--- in the user's temporary directory whatever @TMPDIR@ says.  On Windows
--- both commands are refused.
+-- in the user's temporary directory whatever @TMPDIR@ says.  This test
+-- does not run on Windows, whose CI step starts the shell of a derivation
+-- built by Git for Windows' bash.
 testDevelopCLI :: IO [Bool]
 testDevelopCLI = do
   putStrLn "cli/develop"
@@ -1954,17 +1955,7 @@ testDevelopCLI = do
         ]
           <> filter ((`notElem` isolatedNames) . fst) ambient
   if SI.os == "mingw32"
-    then do
-      let refused args = runTestM ("nova-nix " <> T.pack (unwords args) <> " is refused on Windows") $ do
-            (code, _, err) <- Proc.readCreateProcessWithExitCode ((Proc.proc "cabal" (["run", "-v0", "exe:nova-nix", "--"] ++ args)) {Proc.env = Just (isolatedEnv "data")}) ""
-            pure $
-              if code == ExitFailure 1 && listToMaybe (reverse (lines (filter (/= '\r') err))) == Just "error: develop and print-dev-env do not run on Windows yet"
-                then Pass
-                else Fail ("exit " <> T.pack (show code) <> ": " <> T.pack err)
-      bracket_
-        (forceRemoveIfExists root >> createDirectoryIfMissing True root)
-        (forceRemoveIfExists root)
-        (sequence [refused ["develop", "--expr", "1"], refused ["print-dev-env", "--expr", "1"]])
+    then [True] <$ putStrLn "  SKIP  Windows runs develop in the CI step over Git for Windows' bash"
     else do
       builder <- declaringBash
       case builder of

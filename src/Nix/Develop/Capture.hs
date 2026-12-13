@@ -34,6 +34,7 @@ import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
+import Data.Char (toLower)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (listToMaybe)
@@ -44,6 +45,7 @@ import Data.Word (Word64)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, impureOutputHash, inputAddressed)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), encodeStructuredAttrs, structuredAttrsKey)
 import Nix.Hash (makeTextPath, sha256Digest)
+import Nix.Host (Host (..))
 import Nix.Json (Json (..), parseJson)
 import Nix.Store.Path (BadStorePath, StorePath)
 import qualified Nix.Store.Path as SP
@@ -74,7 +76,7 @@ getEnvScriptPath file = makeTextPath getEnvScriptName (sha256Digest file) []
 
 -- | Why a derivation has no capture.
 data CaptureFailure
-  = -- | Its builder's base name is not @bash@.
+  = -- | Its builder is not @bash@ ('captureDerivation').
     NotBashBuilder
   | -- | An output is floating content-addressed or impure, which upstream
     -- keeps in the capture and nova-nix builds for no derivation.
@@ -93,12 +95,14 @@ captureFailureMessage failure = case failure of
   UnreadableStructuredAttrs reason -> "cannot process " <> structuredAttrsKey <> " attribute: " <> reason
   BadCaptureName bad -> SP.badStorePathText bad
 
--- | The capture of the derivation whose @.drv@ is named @NAME.drv@, given
--- @get-env.sh@'s store path and the modulo hashes of its input
+-- | The capture of the derivation whose @.drv@ is named @NAME.drv@, on a
+-- host, given @get-env.sh@'s store path and the modulo hashes of its input
 -- derivations as 'inputAddressed' takes them.  Upstream's steps
 -- (@getDerivationEnvironment@ in develop.cc):
 --
--- * a builder whose base name is not @bash@ is refused;
+-- * a builder whose base name is not @bash@ is refused; on Windows a base
+--   name follows the last @\/@ or @\\@, and @bash@ and @bash.exe@ are bash
+--   in any case;
 -- * the script is the one argument, and an input source;
 -- * the checks on what the outputs refer to are removed: the four
 --   variables, or under structured attributes their @outputChecks@, with
@@ -111,9 +115,9 @@ captureFailureMessage failure = case failure of
 --
 -- Everything else is kept.  An output that is neither, which upstream
 -- would keep as it is, is refused.
-captureDerivation :: StorePath -> Text -> [(Text, [Text])] -> Derivation -> Either CaptureFailure DrvFile
-captureDerivation script name inputHashes drv
-  | builderBaseName (drvBuilder drv) /= bashBuilder = Left NotBashBuilder
+captureDerivation :: Host -> StorePath -> Text -> [(Text, [Text])] -> Derivation -> Either CaptureFailure DrvFile
+captureDerivation host script name inputHashes drv
+  | not (isBashBuilder host (drvBuilder drv)) = Left NotBashBuilder
   | not (capturable drv) = Left UncapturableOutputs
   | otherwise = do
       env <- withoutChecks (drvEnv drv)
@@ -133,16 +137,25 @@ captureDerivation script name inputHashes drv
 captureSuffix :: Text
 captureSuffix = "-env"
 
+-- | Whether a builder is bash on a host: a base name of exactly @bash@ on
+-- POSIX, and on Windows @bash@ or @bash.exe@ in any case, after either
+-- separator.
+isBashBuilder :: Host -> ByteString -> Bool
+isBashBuilder host builder = case host of
+  PosixHost -> builderBaseName (== '/') builder == bashBuilder
+  WindowsHost -> BC.map toLower (builderBaseName (`elem` ['/', '\\']) builder) `elem` [bashBuilder, bashBuilder <> ".exe"]
+
 -- | The base name a builder must have.
 bashBuilder :: ByteString
 bashBuilder = "bash"
 
--- | Upstream's @baseNameOf@ (file-system.cc): what follows the last @/@, once
--- trailing ones but the first byte are dropped.
-builderBaseName :: ByteString -> ByteString
-builderBaseName path = case BS.uncons path of
+-- | Upstream's @baseNameOf@ (file-system.cc): what follows the last
+-- separator, once trailing ones but the first byte are dropped.  The
+-- separators are the host's.
+builderBaseName :: (Char -> Bool) -> ByteString -> ByteString
+builderBaseName isSeparator path = case BS.uncons path of
   Nothing -> BS.empty
-  Just (start, rest) -> BC.takeWhileEnd (/= '/') (BS.cons start (BC.dropWhileEnd (== '/') rest))
+  Just (start, rest) -> BC.takeWhileEnd (not . isSeparator) (BS.cons start (BC.dropWhileEnd isSeparator rest))
 
 -- | Whether every output is one upstream defers in the capture: an
 -- input-addressed output, or a fixed one, beside others or under another

@@ -12,7 +12,7 @@
 module Main (main) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (AsyncException (UserInterrupt), bracket, bracketOnError, displayException, finally, handle, handleJust, try)
+import Control.Exception (AsyncException (UserInterrupt), bracket, displayException, finally, handle, handleJust, try)
 import Control.Monad (foldM_, forM_, mfilter, unless, void, when, (>=>))
 import Control.Monad.Except (ExceptT (..), runExceptT)
 import Data.Bifunctor (first)
@@ -37,14 +37,14 @@ import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, stopReported, substituteFromCaches)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), BuilderSpawn (..), SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, execWrapperFor, stopReported, substituteFromCaches)
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
 import Nix.Builder.Settings (configToCaches, machineDefaults, settingsBuildConfig, settingsFallback, settingsFetchRetry, settingsSubstitutes)
 import Nix.Builtins (parseSearchPathEntry, rootScopeNames)
 import Nix.Cli.Args (AutoArg (..), CliOpts (..), Command (..), DevEnvFormat (..), DevelopArgs (..), JsonLayout (..), ListFormat (..), OutLink, OutputKind (..), ProfileSelection (..), PurityFlag (..), PushArgs (..), RemoveMatcher (..), RemoveSelection (..), ShownDerivations (..), Target (..), TrustFormat (..), ValueOutput (..), evaluatesPurelyByDefault, numberedLink, outLinkFor, outputSelector, parseArgs, storeFlagOf)
-import Nix.Cli.Console (withUtf8Console)
+import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
 import Nix.Cli.Reference (SystemConfDirSource (..), helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
@@ -62,7 +62,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileA
 import Nix.Derivation.Json (derivationsJson)
 import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptName, getEnvScriptPath, noEnvironmentMessage)
 import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
-import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), bashProgram, developHost, shellArguments, shellEnvironment, shellModeFor)
+import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), developHost, nameMatchingFor, rcfileRemovalFor, shellArguments, shellEnvironment, shellModeFor, shellProgramFor)
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes, readOnce)
 import Nix.ErrorText (errorPrefix)
 import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), XmlOutput (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, derivationRead, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, resultAsJson, resultAsString, resultAsXml, sessionNames, typeName)
@@ -240,7 +240,7 @@ corepkgsDirBytes dataDir =
 -- ---------------------------------------------------------------------------
 
 main :: IO ()
-main = withUtf8Console $ do
+main = withUtf8Console $ \console -> do
   useStoreFileMask
   interruptOnTermination
   hSetBuffering stdout LineBuffering
@@ -278,7 +278,7 @@ main = withUtf8Console $ do
       OutputValue valueOutput -> chosenStore >>= \store -> evalCommand config opts valueOutput store openings dataDir target
     CmdInstantiate target attrPath addRoot -> attributePath attrPath >>= \path -> chosenStore >>= \store -> instantiateCommand config opts store openings dataDir target path addRoot
     CmdBuild target attrPath outLink -> attributePath attrPath >>= \path -> chosenStore >>= \store -> buildCommand config opts store openings dataDir target path outLink
-    CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand config opts store openings dataDir target path developArgs
+    CmdDevelop target attrPath developArgs -> attributePath attrPath >>= \path -> chosenStore >>= \store -> developCommand console config opts store openings dataDir target path developArgs
     CmdPrintDevEnv target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> printDevEnvCommand config opts store openings dataDir target path format layout
     CmdTrust target attrPath format layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> trustCommand config opts store openings dataDir target path format layout
     CmdDerivationShow target attrPath shown layout -> attributePath attrPath >>= \path -> chosenStore >>= \store -> derivationShowCommand config opts store openings dataDir target path shown layout
@@ -1597,41 +1597,67 @@ checkExecWrappers = Map.traverseWithKey check
 -- Develop commands
 -- ---------------------------------------------------------------------------
 
--- | Start @bash@ with the build environment of the target's derivation,
+-- | Start a shell with the build environment of the target's derivation,
 -- as @nix develop@ does (@CmdDevelop::run@ in develop.cc): capture the
 -- environment ('captureEnvironment'), make the script that sets it, refuse
 -- what upstream refuses only once it has, in its words and order, write the
--- structured attributes' files and the rcfile, and replace this process with
--- the shell ("Nix.Develop.Shell").  Upstream makes the rcfile, the files'
--- directory and the files before its three refusals (@CmdDevelop::run@, the
--- last two in @MixEnvironment::setEnviron@ in command.cc), and when one is
--- made leaves the rcfile behind, empty; here the directory is removed then,
--- and the rcfile and the files are written only once all three have passed.
--- The directory is removed too when there are no files to write, where
--- upstream leaves it empty.  The files it holds under structured attributes
--- outlive the shell, as upstream's do, since nothing is left after the exec
--- to remove them.
-developCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> DevelopArgs -> IO ()
-developCommand config opts store openings dataDir target attrPath args = do
-  host <- hostOrRefuse
+-- structured attributes' files and the rcfile, and start the shell
+-- ("Nix.Develop.Shell"), which on POSIX replaces this process and on Windows
+-- runs as its child, whose exit status this command then exits with.
+-- Upstream makes the rcfile, the files' directory and the files before its
+-- three refusals (@CmdDevelop::run@, the last two in
+-- @MixEnvironment::setEnviron@ in command.cc), and when one is made leaves
+-- the rcfile behind, empty; here the directory is removed then, and the
+-- rcfile and the files are written only once all three have passed.  The
+-- directory is removed too when there are no files to write, where upstream
+-- leaves it empty.  On POSIX nothing of nova-nix is left after the exec to
+-- remove anything, so the directory that holds the structured attributes'
+-- files outlives the shell, as upstream's does, and the rcfile removes
+-- itself; on Windows nova-nix removes the directory and the rcfile once the
+-- shell has ended, a removal that fails reported and not changing the
+-- shell's status.  A shell on Windows runs in the console's code page as it
+-- was when nova-nix started ('withStartingCodePage'), not in the UTF-8
+-- nova-nix writes in.
+developCommand :: StartingConsole -> NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> DevelopArgs -> IO ()
+developCommand console config opts store openings dataDir target attrPath args = do
   command <- traverse (traverse (commandLineBytes "--command")) (daCommand args)
   phase <- traverse (commandLineBytes "--phase") (daPhase args)
   changes <- environmentChanges args
-  (gcroot, environment) <- captureEnvironment "develop" config opts store openings dataDir target attrPath
+  (gcroot, environment, captured) <- captureEnvironment "develop" config opts store openings dataDir target attrPath
+  spawn <- shellSpawn currentHost config opts openings (commandStoreDir store) captured
+  program <- either failError pure (shellProgramFor currentHost spawn (commandStoreDir store) (drvBuilder captured))
   cwd <- getCurrentDirectory >>= filePathBytes
-  bracketOnError (makeTemporaryDirectory host developDirectoryPrefix) removeHostPath $ \attrsDir -> do
+  status <- bracket (makeTemporaryDirectory developHost developDirectoryPrefix) removeAfterShell $ \attrsDir -> do
     script <- either failError pure (environmentScript (ScriptDirectories cwd attrsDir) environment)
     mode <- either failError pure (shellModeFor command phase (promptFor config))
-    caller <- processEnvironment host
-    shellEnv <- either failError pure (shellEnvironment changes (TE.encodeUtf8 (storePathToText (commandStoreDir store) gcroot)) caller)
+    caller <- processEnvironment developHost
+    shellEnv <- either failError pure (shellEnvironment (nameMatchingFor currentHost) program changes (TE.encodeUtf8 (storePathToText (commandStoreDir store) gcroot)) caller)
     writeScriptFiles script
     when (null (scriptFiles script)) (removeHostPath attrsDir)
-    bracketOnError (createRcfile host (\path -> renderRcfile (Shell path mode bashProgram) script)) removeHostPath $ \rcfile -> do
-      started <- try (replaceProcess host (shellArguments mode rcfile) shellEnv)
-      either (failWith . execFailure) absurd started
+    bracket (createRcfile developHost (\path -> renderRcfile (Shell path mode program (rcfileRemovalFor currentHost)) script)) removeAfterShell $ \rcfile -> do
+      started <- withStartingCodePage console (try (runShell developHost program (shellArguments mode rcfile) shellEnv))
+      either (failWith . execFailure program) pure started
+  exitWith status
   where
-    execFailure :: IOException -> T.Text
-    execFailure failure = "error: unable to execute '" <> TE.decodeLatin1 bashProgram <> "': " <> T.pack (ioe_description failure)
+    execFailure :: BS.ByteString -> IOException -> T.Text
+    execFailure program failure = "error: unable to execute '" <> TE.decodeUtf8Lenient program <> "': " <> T.pack (ioe_description failure)
+
+-- | How the build would spawn the capture's builder ('execWrapperFor'),
+-- which a shell on Windows is started as and so is the answer
+-- 'shellProgramFor' needs there.  A POSIX shell is @bash@ found on its
+-- @PATH@, whatever the builder, so nothing is asked.
+shellSpawn :: Host -> NixConfig -> CliOpts -> OpeningScope -> StoreDir -> Derivation -> IO BuilderSpawn
+shellSpawn host config opts openings storeDir captured = case host of
+  PosixHost -> pure SpawnNative
+  WindowsHost -> (`execWrapperFor` captured) <$> buildConfigFor config opts openings storeDir
+
+-- | Remove a temporary file or directory once the shell has ended, as
+-- upstream's @AutoDelete@ removes it, reporting a failure to remove as
+-- upstream's destructor does (@error (ignored): @ and the failure) rather
+-- than letting it replace the shell's status.  A path already gone, as the
+-- files' directory is when it held none, is passed over.
+removeAfterShell :: BS.ByteString -> IO ()
+removeAfterShell path = handle (\failure -> printError ("error (ignored): " <> TE.encodeUtf8 (T.pack (ioFailureMessage failure)))) (removeHostPath path)
 
 -- | Print the script that sets the build environment of the target's
 -- derivation, or with @--json@ the environment, as @nix print-dev-env@
@@ -1642,13 +1668,12 @@ developCommand config opts store openings dataDir target attrPath args = do
 -- 'printJson' prints it.
 printDevEnvCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> DevEnvFormat -> JsonLayout -> IO ()
 printDevEnvCommand config opts store openings dataDir target attrPath format layout = do
-  host <- hostOrRefuse
-  (_, environment) <- captureEnvironment "print-dev-env" config opts store openings dataDir target attrPath
+  (_, environment, _) <- captureEnvironment "print-dev-env" config opts store openings dataDir target attrPath
   case format of
     DevEnvJson -> printJson layout (buildEnvironmentJson environment)
     DevEnvScript -> do
       cwd <- getCurrentDirectory >>= filePathBytes
-      bracket (makeTemporaryDirectory host printDirectoryPrefix) removeHostPath $ \attrsDir -> do
+      bracket (makeTemporaryDirectory developHost printDirectoryPrefix) removeHostPath $ \attrsDir -> do
         script <- either failError pure (environmentScript (ScriptDirectories cwd attrsDir) environment)
         writeScriptFiles script
         toStdout (BS.putStr (scriptText script <> "\n"))
@@ -1659,10 +1684,6 @@ printDevEnvCommand config opts store openings dataDir target attrPath format lay
 developDirectoryPrefix, printDirectoryPrefix :: BS.ByteString
 developDirectoryPrefix = "nix-develop"
 printDirectoryPrefix = "nix-dev-env"
-
--- | The t'DevelopHost' for this host, the command failing where it has none.
-hostOrRefuse :: IO DevelopHost
-hostOrRefuse = either failError pure developHost
 
 promptFor :: NixConfig -> Prompt
 promptFor config = Prompt (ncBashPrompt config) (ncBashPromptPrefix config) (ncBashPromptSuffix config)
@@ -1692,14 +1713,16 @@ bytesHostPath path = maybe (failWith ("error: '" <> TE.decodeUtf8Lenient path <>
 
 -- | The build environment of the target's derivation, captured as
 -- upstream's @nix develop@ captures it (@getDerivationEnvironment@ in
--- develop.cc), and the store path of the output it was read from.  The target
--- is evaluated in a read-write session as @build@ evaluates it; the capture
--- of its derivation is made in that session ('recordCapture'), and what the
--- session made is added and every output of the capture realised, as @build@
--- adds and realises, so its inputs are built or substituted, and a capture
--- already valid is not built again.  A failure stops the command as it stops
--- @build@.  The store has closed by the time this returns.
-captureEnvironment :: T.Text -> NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> IO (StorePath, BuildEnvironment)
+-- develop.cc), the store path of the output it was read from, and the
+-- capture's derivation, whose builder ran when the environment was built.
+-- The target is evaluated in a read-write session as @build@ evaluates it;
+-- the capture of its derivation is made in that session ('recordCapture'),
+-- and what the session made is added and every output of the capture
+-- realised, as @build@ adds and realises, so its inputs are built or
+-- substituted, and a capture already valid is not built again.  A failure
+-- stops the command as it stops @build@.  The store has closed by the time
+-- this returns.
+captureEnvironment :: T.Text -> NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> IO (StorePath, BuildEnvironment, Derivation)
 captureEnvironment commandName config opts store openings dataDir target attrPath = do
   refuseUpstreamManaged commandName store
   script <- readGetEnvScript dataDir
@@ -1717,7 +1740,8 @@ captureEnvironment commandName config opts store openings dataDir target attrPat
       ExceptT (first AddRefused <$> soAddEvalObjects ops evalObjects)
       ExceptT (first BuildStopped <$> soBuild ops [(drvFilePath capture, Set.fromList (map doName (drvOutputs captured)))])
     either reportStop pure outcome
-    readEnvironment storeDir captured
+    (root, environment) <- readEnvironment storeDir captured
+    pure (root, environment, captured)
   where
     storeDir = commandStoreDir store
     drvSuffix = ".drv"
@@ -1748,7 +1772,7 @@ singleDerivation attrPath drvPaths = case Set.toList drvPaths of
 recordCapture :: BS.ByteString -> StorePath -> T.Text -> Derivation -> EvalIO (Either CaptureFailure DrvFile)
 recordCapture script scriptPath name drv = do
   inputHashes <- inputModuloHashes (drvInputDrvs drv)
-  case captureDerivation scriptPath name inputHashes drv of
+  case captureDerivation currentHost scriptPath name inputHashes drv of
     Left failure -> pure (Left failure)
     Right capture -> do
       void (writeToStore getEnvScriptName script [])

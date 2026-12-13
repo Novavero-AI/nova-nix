@@ -33,6 +33,7 @@ module Nix.Cli.Args
     ListFormat (..),
     JsonLayout (..),
     parseArgs,
+    parseArgsMatching,
   )
 where
 
@@ -48,8 +49,9 @@ import qualified Data.Text as T
 import Nix.Builder.Sandbox (SandboxMode (..))
 import Nix.Daemon.Listen (TrustOverride (..))
 import Nix.Daemon.StoreChoice (StoreFlag (..))
-import Nix.Develop.Shell (EnvironmentBase (..))
+import Nix.Develop.Shell (EnvironmentBase (..), NameMatching, nameMatchingFor, sameVariable)
 import Nix.Eval.Print (XmlLocations (..))
+import Nix.Host (currentHost)
 import Nix.Profile.Generation (Changes (..))
 import Nix.SearchPath (NixPathFlag (..))
 
@@ -644,9 +646,19 @@ emptyPushArgs = PushArgs Nothing Nothing Nothing Nothing False []
 
 -- | Parse the command line.  A malformed invocation is an error, never a
 -- silent drop: an unknown or misspelled flag fails the parse, so nothing
--- after it (a requested @--substituter@, say) is quietly discarded.
+-- after it (a requested @--substituter@, say) is quietly discarded.  The
+-- environment flags of @develop@ name variables as this host's environment
+-- does ('parseArgsMatching').
 parseArgs :: [String] -> Either String CliOpts
-parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing Nothing [] CmdUsage)
+parseArgs = parseArgsMatching (nameMatchingFor currentHost)
+
+-- | 'parseArgs' with the matching of variable names given, so that both
+-- hosts' answers are computed on any system.  @develop@ refuses a variable
+-- both set and unset, and set twice, as it reads the flags, and two names
+-- are one variable as the matching says: the shell's environment holds one
+-- variable for each, so the refusals are made for the names it would join.
+parseArgsMatching :: NameMatching -> [String] -> Either String CliOpts
+parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLocations Nothing Nothing Nothing [] False PurityNotFlagged False False False False False False Nothing Nothing [] CmdUsage)
   where
     go opts [] = Right opts
     go opts (flag : _) | Just answer <- answered flag = Right opts {optCommand = answer}
@@ -703,6 +715,8 @@ parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLoc
     go _ (flag : _)
       | flag `elem` autoArgFlags = Left (flag ++ autoArgShortfall)
     go _ (arg : _) = Left ("unknown argument: " ++ arg ++ " (run nova-nix --help for usage)")
+    -- Whether a variable is one of those, as the matching reads names.
+    matchesAny name = any (sameVariable matching name)
     -- Each command by the word that names it.
     commands =
       [ ("eval", goEval),
@@ -856,15 +870,15 @@ parseArgs = go (CliOpts [] [] Map.empty False (OutputValue AsPrinted) XmlWithLoc
     goTarget DevelopsTarget opts targetArgs (flag : name : rest)
       | flag `elem` keepFlags = goTarget DevelopsTarget opts (developing targetArgs (\args -> args {daKeep = Set.insert name (daKeep args)})) rest
       | flag `elem` unsetFlags,
-        Map.member name (daSet (baDevelop targetArgs)) =
+        matchesAny name (Map.keys (daSet (baDevelop targetArgs))) =
           Left ("error: Cannot unset environment variable '" ++ name ++ "' that is set with '--set-env-var'")
       | flag `elem` unsetFlags = goTarget DevelopsTarget opts (developing targetArgs (\args -> args {daUnset = Set.insert name (daUnset args)})) rest
     goTarget DevelopsTarget opts targetArgs (flag : name : value : rest)
       | flag `elem` setFlags,
-        Set.member name (daUnset (baDevelop targetArgs)) =
+        matchesAny name (Set.toList (daUnset (baDevelop targetArgs))) =
           Left ("error: Cannot set environment variable '" ++ name ++ "' that is unset with '--unset-env-var'")
       | flag `elem` setFlags,
-        Map.member name (daSet (baDevelop targetArgs)) =
+        matchesAny name (Map.keys (daSet (baDevelop targetArgs))) =
           Left ("error: Duplicate definition of environment variable '" ++ name ++ "' with '--set-env-var' is ambiguous")
       | flag `elem` setFlags = goTarget DevelopsTarget opts (developing targetArgs (\args -> args {daSet = Map.insert name value (daSet args)})) rest
     goTarget DevelopsTarget _ _ [flag]
