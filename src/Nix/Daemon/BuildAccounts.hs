@@ -1,0 +1,1927 @@
+{-# LANGUAGE CPP #-}
+
+-- | The build accounts that @nova-nix daemon install@ makes on Windows and
+-- @nova-nix daemon uninstall@ removes: a local group, @nixbld@, and the
+-- accounts @nixbld1@ to @nixbldN@, each in the group.  Each account is the
+-- identity one build at a time is to run as: one that is not the service's,
+-- and that can change nothing of the store.
+--
+-- == What an install makes
+--
+-- * The group @nixbld@, with a comment that marks it as nova-nix's.
+--
+-- * The accounts, 32 by default and as many as @--build-accounts@ says.
+--   Each is in the group, has a password that never expires and that it
+--   cannot change, has a comment that marks it as nova-nix's, and is kept
+--   off the sign-in screen.  Windows puts each account in Users too, and
+--   every logon carries Users and Authenticated Users, so a slot's token
+--   holds them; the entries below name @nixbld@, which no slot can shed.
+--   The accounts are made through the Network Management API, and no
+--   command line holds anything of them.
+--
+-- * A random password for each account, from the system's generator,
+--   set when the account is made and kept in one file in the store's state
+--   directory ('passwordFilePath').  The file is created with a descriptor
+--   that makes Administrators its owner, gives SYSTEM and Administrators
+--   full control, the service read access and nobody else anything
+--   (@passwordFileSddl@ of "Nix.Store.Access"): the descriptor is the
+--   file's from the call that creates it, so no access list other than it
+--   has been the file's.  Where the file is is reached through handles
+--   ('stateWalk'): the root of the store's handover is opened by its path,
+--   and each directory below it down to the state directory is opened as an
+--   entry of the one before, as itself, and refused where it is a link or
+--   no directory or is not on an NTFS volume.  A directory above the root
+--   is not looked behind.  The files of the state directory are opened as
+--   entries of it and acted on as themselves, so that a link in the place
+--   of one is deleted or refused and is not followed.  The new file is
+--   written under a name of its own and is told by its identity, a
+--   t'FileIdentity' of the volume's serial number and the file's ID: the
+--   rename that puts it in the file's place is made through a handle on it
+--   that was found to have that identity and to be a regular file with one
+--   name.
+--   A file that is there already is trusted only where Administrators own
+--   it, the owner the descriptor above gives the file and one that neither
+--   the service nor an unelevated process can assign; a file with another
+--   owner is not one nova-nix wrote, and an install refuses it without
+--   using what it holds.  An uninstall does not read the file.
+--   No password is logged, put on a command line or written into a
+--   message.
+--
+-- * Four rights of the group: to log on as a batch job, which a build's
+--   logon is, and denials of interactive, network and remote interactive
+--   logon ('LogonRight').
+--
+-- * Entries in the access control lists of four directories that every
+--   account may create in, which deny the group creating a file or a
+--   subdirectory there ('DenyTarget', 'denyMask').  Each entry is first in
+--   its list, since one after an entry that allows the group has no
+--   effect, applies to its directory alone and is passed to nothing.  A
+--   subdirectory of ProgramData, of @Windows\\Temp@ or of Public keeps the
+--   right to create that it inherited for Users from that directory, which
+--   an account of the group holds through Users, so the entry covers the
+--   directory itself and nothing below it; another directory that grants
+--   Users the right to create is not covered either.
+--
+-- A group or an account of these names that nova-nix did not make is never
+-- touched: the comment is what says who made one, and an install that finds
+-- another's refuses, before it changes anything.  So is a domain controller,
+-- whose accounts are the domain's, and a Windows build older than
+-- 'minimumWindowsBuild'.  What a step changes it names by the
+-- SID of what it found or made: a group or an account made after the
+-- machine was looked at is never taken for nova-nix's, and a change or a
+-- deletion made later is refused for one whose SID is another's.
+--
+-- An install over its own accounts sets their passwords again, makes any
+-- that are missing and removes those above the count asked for.  It writes
+-- the new password file under a temporary name first and replaces the old
+-- one, a read-only one too, as its last change to the accounts.  A step
+-- that fails gives back the password an account had, where the old file
+-- held it, and where that cannot be done, or the old file did not hold it,
+-- keeps the account's new password in the password file, so that the file
+-- holds the password every account has.
+--
+-- == The password file
+--
+-- UTF-8 text with one line for each account: its name, a tab, its
+-- password, and a line feed.  A name is the group's, @nixbld@, and the
+-- account's number; a password is printable ASCII with no space.
+--
+-- > nixbld1<TAB>Aa1!...
+-- > nixbld2<TAB>Aa1!...
+--
+-- A password is @Aa1!@ and then 32 random bytes in base64url without
+-- padding: the four characters are one of each kind a password policy
+-- that asks for complexity counts, so that no policy refuses one.
+--
+-- == When it goes wrong
+--
+-- Everything that can refuse is found before the first change
+-- ('installPlan'), and each change is a step whose undo is known once it
+-- is taken ('stepUndo'), from what the step did ('Effect'): a step that
+-- failed has an undo for what it had done by then and no more, so the new
+-- password file is deleted only where it was written, and the old one is
+-- put back only where it was replaced.  A step that fails undoes itself and
+-- every step before it, the last first, and the failure says what could not
+-- be undone: a password that was set again and could not be given back, and
+-- an account that was removed.  An uninstall removes what an install that
+-- stopped left at the new password file's name, a file, a link or a
+-- directory, each as itself, then the file, the entries, the rights, the
+-- accounts and the group, in that order, each already gone being no
+-- failure, so that a run again carries on from where one stopped
+-- ('uninstallPlan'); only a file or a left entry that cannot be removed is
+-- reported and passed over.  The rights are all of the group's, those that
+-- others gave it too, since the group is deleted next; an install that is
+-- undone takes back only the rights it granted.
+module Nix.Daemon.BuildAccounts
+  ( -- * Names
+    groupName,
+    groupComment,
+    accountComment,
+    slotName,
+    slotNumber,
+    SlotCount,
+    slotCount,
+    parseSlotCount,
+    unSlotCount,
+    defaultSlotCount,
+    maxSlotCount,
+
+    -- * Passwords
+    Password,
+    passwordText,
+    passwordFromText,
+    passwordFromBytes,
+    passwordPrefix,
+    passwordRandomBytes,
+
+    -- * The password file
+    stateDirectory,
+    passwordFileName,
+    passwordFilePath,
+    stateWalk,
+    renderPasswordFile,
+    parsePasswordFile,
+    FileIdentity (..),
+
+    -- * Rights and denied directories
+    LogonRight (..),
+    allRights,
+    rightName,
+    DenyTarget (..),
+    allDenyTargets,
+    denyMask,
+    denyTargetName,
+    denyDirectory,
+
+    -- * What is there
+    Occupant (..),
+    DomainRole (..),
+    DirectoryFault (..),
+    DenyPlace (..),
+    FileFault (..),
+    FileState (..),
+    Reading (..),
+    fileStateOf,
+    StagedEntry (..),
+    stagedEntryOf,
+    Survey (..),
+
+    -- * What an install and an uninstall do
+    Plan (..),
+    Step (..),
+    Action (..),
+    Undo (..),
+    Effect (..),
+    Progress (..),
+    installPlan,
+    stepUndo,
+    uninstallPlan,
+    accountCount,
+
+    -- * Carrying a plan out
+    runSteps,
+    runActions,
+    unwind,
+    rolledBack,
+
+    -- * On the machine
+    minimumWindowsBuild,
+    windowsBuildRefusal,
+    passwordFileState,
+    Made,
+    madeAccounts,
+    checkBuildAccounts,
+    makeBuildAccounts,
+    undoMade,
+    AccountsRemoval (..),
+    planRemoval,
+    removeBuildAccounts,
+    failureText,
+  )
+where
+
+import Control.Exception (IOException, displayException)
+import Data.Bifunctor (first)
+import Data.Bits ((.|.))
+import Data.ByteString (ByteString)
+import Data.Char (isDigit, ord)
+import Data.List.NonEmpty (NonEmpty)
+import qualified Data.List.NonEmpty as NE
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isNothing, maybeToList)
+import Data.Set (Set)
+import qualified Data.Set as Set
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Word (Word32, Word64)
+import Nix.Store.Access (HandoverLayout (..), Sid, administratorsSid, buildersGroupName, fileAddFile, fileAddSubdirectory, handoverLayout, sidText)
+import Nix.Store.DB (metaDirName)
+import qualified NovaCache.Base64 as B64
+import System.FilePath (takeDirectory, (</>))
+import qualified System.FilePath.Windows as Windows
+import System.IO.Error (ioeGetErrorString, isUserError)
+#if defined(mingw32_HOST_OS)
+import Control.Exception (bracket, onException, try)
+import Control.Monad (forM, void, when)
+import Data.Bits ((.&.))
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Internal as BSI
+import Data.Maybe (fromMaybe, mapMaybe)
+import Data.List (intercalate)
+import Data.Word (Word8)
+import Foreign.C.String (CString, CWString, peekCString, peekCWString, peekCWStringLen, withCWString)
+import Foreign.C.Types (CInt (..), CULong (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Array (advancePtr, allocaArray, lengthArray0, peekArray, withArray)
+import Foreign.Marshal.Utils (maybePeek)
+import Foreign.Ptr (Ptr, castPtr, nullPtr)
+import Foreign.Storable (peek)
+import Nix.Store.Access (errorFileNotFound, errorPathNotFound, passwordFileSddl, sidFromText)
+import Nix.Store.Win32Path (win32FilePath)
+import System.FilePath (takeFileName)
+import System.Win32.Info (getFullPathName)
+import System.Win32.Types (ErrCode, failWith, localFree)
+#endif
+
+-- ---------------------------------------------------------------------------
+-- Names
+-- ---------------------------------------------------------------------------
+
+-- | The name of the accounts' local group, @nixbld@, as upstream names its
+-- Linux build users' group.
+groupName :: Text
+groupName = T.pack buildersGroupName
+
+-- | The comment a group made here has, which is how a later run tells it
+-- from a group of the same name that someone else made.
+groupComment :: Text
+groupComment = "nova-nix build accounts"
+
+-- | The comment an account made here has, which is how a later run tells it
+-- from an account of the same name that someone else made.
+accountComment :: Text
+accountComment = "nova-nix build account"
+
+-- | The name of the account of a number, the group's name and the number:
+-- @nixbld1@.
+slotName :: Int -> Text
+slotName number = groupName <> T.pack (show number)
+
+-- | The number a name of an account is of, or 'Nothing' for a name that is
+-- not one of a build account: the group's name, in any case, and a number
+-- from 1 on that has no leading zero.
+slotNumber :: Text -> Maybe Int
+slotNumber name = do
+  digits <- T.stripPrefix groupName (T.toLower name)
+  case T.uncons digits of
+    Just ('0', _) -> Nothing
+    _ -> decimalValue digits
+
+-- | How many decimal digits a number is read from at most, which keeps its
+-- value in an 'Int'.
+decimalDigitsLimit :: Int
+decimalDigitsLimit = 9
+
+-- | The base of the numbers a name and a count are written in.
+decimalBase :: Int
+decimalBase = 10
+
+-- | The value of a text of decimal digits and nothing else, of at most
+-- 'decimalDigitsLimit' of them.
+decimalValue :: Text -> Maybe Int
+decimalValue digits
+  | T.null digits || T.length digits > decimalDigitsLimit || not (T.all isDigit digits) = Nothing
+  | otherwise = Just (T.foldl' (\total digit -> total * decimalBase + (ord digit - ord '0')) 0 digits)
+
+-- | How many build accounts: at least 1 and at most 'maxSlotCount'.
+newtype SlotCount = SlotCount Int
+  deriving (Eq, Ord, Show)
+
+-- | A count of accounts, or 'Nothing' for a number out of the range.
+slotCount :: Int -> Maybe SlotCount
+slotCount wanted
+  | wanted >= 1 && wanted <= maxSlotCount = Just (SlotCount wanted)
+  | otherwise = Nothing
+
+-- | The count a text of digits names, as @--build-accounts@ gives it, or
+-- why it is not one.
+parseSlotCount :: Text -> Either Text SlotCount
+parseSlotCount text = maybe (Left refusal) Right (decimalValue text >>= slotCount)
+  where
+    refusal = "--build-accounts takes a whole number from 1 to " <> T.pack (show maxSlotCount) <> ", not '" <> text <> "'"
+
+-- | The count as a number of accounts, which 'slotCount' keeps from 1 to
+-- 'maxSlotCount'.
+unSlotCount :: SlotCount -> Int
+unSlotCount (SlotCount number) = number
+
+-- | The count an install makes where it is asked for no other.
+defaultSlotCount :: SlotCount
+defaultSlotCount = SlotCount defaultSlots
+
+-- | How many accounts an install makes where it is asked for no other
+-- count.
+defaultSlots :: Int
+defaultSlots = 32
+
+-- | The most accounts an install makes, so that a number mistyped does not
+-- make thousands of them.
+maxSlotCount :: Int
+maxSlotCount = 1024
+
+-- ---------------------------------------------------------------------------
+-- Passwords
+-- ---------------------------------------------------------------------------
+
+-- | An account's password.  It shows as nothing, so that a value that
+-- reaches a log or a message does not give it away.
+newtype Password = Password Text
+  deriving (Eq)
+
+instance Show Password where
+  show _ = "Password <hidden>"
+
+-- | The characters of a password, for the calls that set it on an account
+-- and for the password file: the one way out of a t'Password', which shows
+-- as nothing.
+passwordText :: Password -> Text
+passwordText (Password text) = text
+
+-- | The password a text is, or 'Nothing' for one the password file cannot
+-- hold: an empty text, or one with a space, a control character or a
+-- character that is not ASCII.
+passwordFromText :: Text -> Maybe Password
+passwordFromText text
+  | T.null text || not (T.all passwordCharacter text) = Nothing
+  | otherwise = Just (Password text)
+
+-- | Whether a character may be in a password: printable ASCII and not the
+-- space, which no field separator or line end can be mistaken for.
+passwordCharacter :: Char -> Bool
+passwordCharacter character = character > ' ' && character < '\DEL'
+
+-- | The password the random bytes make: 'passwordPrefix' and the bytes in
+-- base64url without padding.
+passwordFromBytes :: ByteString -> Password
+passwordFromBytes bytes = Password (passwordPrefix <> base64Url bytes)
+
+-- | An upper case letter, a lower case letter, a digit and a symbol, which
+-- start each password so that it holds the four kinds of character a
+-- password policy that asks for complexity counts, whatever the random
+-- bytes after them are.
+passwordPrefix :: Text
+passwordPrefix = "Aa1!"
+
+-- | How many random bytes a password is made of.
+passwordRandomBytes :: Int
+passwordRandomBytes = 32
+
+-- | Bytes as base64url text without padding, the alphabet in which @+@ and
+-- @\/@ are @-@ and @_@.
+base64Url :: ByteString -> Text
+base64Url = T.dropWhileEnd (== '=') . T.map urlSafe . B64.encode
+  where
+    urlSafe '+' = '-'
+    urlSafe '/' = '_'
+    urlSafe other = other
+
+-- ---------------------------------------------------------------------------
+-- The password file
+-- ---------------------------------------------------------------------------
+
+-- | The state directory of the store whose directory is given, which the
+-- password file is in and which a handover of the store names it by.
+stateDirectory :: FilePath -> FilePath
+stateDirectory store = store </> metaDirName
+
+-- | The name of the file that holds the accounts' passwords, in the state
+-- directory.
+passwordFileName :: FilePath
+passwordFileName = "build-account-passwords"
+
+-- | Where the password file of the store whose directory is given is.
+passwordFilePath :: FilePath -> FilePath
+passwordFilePath store = stateDirectory store </> passwordFileName
+
+-- | How the state directory of the store whose full directory is given is
+-- reached: the root of the store's handover, which is opened by its path,
+-- and the names of the directories from it to the state directory, each
+-- opened as an entry of the one before it.  The root is the store
+-- directory's parent, or the store directory itself where that parent is
+-- the drive's root, as 'handoverLayout' says, which follows Windows' path
+-- rules on every platform.  'Nothing' for a path with no directory below
+-- the drive's root.
+stateWalk :: FilePath -> Maybe (FilePath, [FilePath])
+stateWalk store = do
+  layout <- handoverLayout store
+  pure (hlRoot layout, [Windows.takeFileName (hlStore layout) | hlRoot layout /= hlStore layout] <> [metaDirName])
+
+-- | The identity of a file, which tells it from every other file of the
+-- machine for as long as it exists: the serial number of its volume and
+-- its 128-bit file ID as two halves.  It is for comparing, and no more is
+-- said of its parts.
+data FileIdentity = FileIdentity !Word64 !Word64 !Word64
+  deriving (Eq, Show)
+
+-- | The password file for the accounts given by number: for each, its
+-- name ('slotName'), a tab, its password and a line feed, in UTF-8.
+renderPasswordFile :: [(Int, Password)] -> ByteString
+renderPasswordFile = TE.encodeUtf8 . foldMap line
+  where
+    line (number, Password password) = slotName number <> "\t" <> password <> "\n"
+
+-- | The accounts a password file holds, by number, or why it is not one:
+-- text that is not UTF-8, a line that is not an account's name and its
+-- password, or an account named twice.  A message never holds a line's
+-- text, which has a password in it.
+parsePasswordFile :: ByteString -> Either Text [(Int, Password)]
+parsePasswordFile bytes = do
+  text <- first (const "the password file is not UTF-8 text") (TE.decodeUtf8' bytes)
+  entries <- traverse parseLine (zip [1 :: Int ..] (T.lines text))
+  if Set.size (Set.fromList (map fst entries)) == length entries
+    then Right entries
+    else Left "the password file names an account twice"
+
+-- | One line of a password file, given with its number in the file.
+parseLine :: (Int, Text) -> Either Text (Int, Password)
+parseLine (lineNumber, line) = case T.splitOn "\t" line of
+  [name, password]
+    | Just number <- slotNumber name,
+      Just secret <- passwordFromText password ->
+        Right (number, secret)
+  _ -> Left ("line " <> T.pack (show lineNumber) <> " of the password file is not an account's name and its password, separated by a tab")
+
+-- ---------------------------------------------------------------------------
+-- Rights and denied directories
+-- ---------------------------------------------------------------------------
+
+-- | A right the group is granted.
+data LogonRight
+  = -- | To log on as a batch job, which each build's logon is.
+    BatchLogon
+  | -- | Denial of a logon at the machine's own console.
+    DenyInteractiveLogon
+  | -- | Denial of a logon over the network.
+    DenyNetworkLogon
+  | -- | Denial of a logon through Remote Desktop.
+    DenyRemoteInteractiveLogon
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | Every right the group is granted, in the order an install grants them.
+allRights :: [LogonRight]
+allRights = [minBound .. maxBound]
+
+-- | The name Windows gives a right, as the Local Security Policy spells
+-- it.
+rightName :: LogonRight -> Text
+rightName BatchLogon = "SeBatchLogonRight"
+rightName DenyInteractiveLogon = "SeDenyInteractiveLogonRight"
+rightName DenyNetworkLogon = "SeDenyNetworkLogonRight"
+rightName DenyRemoteInteractiveLogon = "SeDenyRemoteInteractiveLogonRight"
+
+-- | A directory that every account may create in, and in which the group
+-- is denied creating.
+data DenyTarget
+  = -- | The root of the system drive.
+    DriveRoot
+  | -- | ProgramData, the folder of the data that programs share.
+    ProgramData
+  | -- | The public profile's folder, @C:\\Users\\Public@.
+    PublicFolder
+  | -- | The system's temporary directory, below the Windows directory.
+    WindowsTemp
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | Every directory the group is denied creating in, in the order an
+-- install does it.
+allDenyTargets :: [DenyTarget]
+allDenyTargets = [minBound .. maxBound]
+
+-- | The access every directory's entry denies the group: creating a file
+-- in it and creating a subdirectory in it.
+denyMask :: Word32
+denyMask = fileAddFile .|. fileAddSubdirectory
+
+-- | What a directory is called in a message.
+denyTargetName :: DenyTarget -> Text
+denyTargetName DriveRoot = "the root of the system drive"
+denyTargetName ProgramData = "the ProgramData folder"
+denyTargetName PublicFolder = "the public profile's folder"
+denyTargetName WindowsTemp = "the Windows temporary directory"
+
+-- ---------------------------------------------------------------------------
+-- What is there
+-- ---------------------------------------------------------------------------
+
+-- | Where in the access list of a directory the entry that denies the group
+-- is.
+data DenyPlace
+  = -- | First, where it has effect.
+    DenyFirst
+  | -- | After another entry, where an entry that allows the group what it
+    -- denies leaves it without effect.
+    DenyLater
+  deriving (Eq, Show)
+
+-- | What holds a local name: its SID, which is how a later step is sure it
+-- changes the same account or group, and its comment, which is how
+-- nova-nix's own are known.
+data Occupant
+  = -- | Nothing does.
+    Vacant
+  | -- | An account does.
+    Account !Sid !Text
+  | -- | A group does.
+    Group !Sid !Text
+  deriving (Eq, Show)
+
+-- | Whether the machine keeps its own accounts.
+data DomainRole
+  = -- | It is a domain controller, where a local account is a domain's.
+    DomainController
+  | -- | It is not.
+    NotDomainController
+  deriving (Eq, Show)
+
+-- | Why a directory cannot have the entry that denies the group.
+data DirectoryFault
+  = -- | There is no such directory.
+    DirectoryMissing
+  | -- | There is a file or a link where it should be, which is not opened
+    -- through.
+    NotADirectory
+  deriving (Eq, Show)
+
+-- | Why something at the place the password file goes is not a regular file
+-- with one name that the installer can open to read, and to delete as the
+-- replacement of it needs.
+data FileFault
+  = -- | A directory is there.
+    FileIsDirectory
+  | -- | A link is there, which is acted on and never followed.
+    FileIsLink
+  | -- | The file has more than one name.
+    FileHasSeveralNames
+  | -- | The file cannot be opened to read it and delete it, for this Win32
+    -- error: one that another process holds open without sharing its
+    -- deletion, or whose access list refuses the installer.
+    FileNotOpenable !Word32
+  deriving (Eq, Show)
+
+-- | What is at the place the password file goes.
+data FileState
+  = -- | The state directory it is in does not exist.
+    StateMissing
+  | -- | The state directory, or a directory on the way to it from the root
+    -- of the handover, is a file or a link, which is not opened through.
+    StateNotADirectory
+  | -- | The state directory exists and the file does not.
+    FileAbsent
+  | -- | The file exists and was read: the accounts and passwords it holds,
+    -- or why it is not a file nova-nix wrote.  Passwords are taken from a
+    -- file that Administrators own alone.
+    FilePresent !(Either Text [(Int, Password)])
+  | -- | A regular file with one name exists and was not read, as a survey
+    -- that needs to know only that it can be removed does not read it.  An
+    -- install never replaces one, since it does not know what is in it.
+    FileUnread
+  | -- | Something is there that is not a file to replace.
+    FileBlocked !FileFault
+  deriving (Eq, Show)
+
+-- | What an inspection of a regular file with one name read of it.
+data Reading
+  = -- | Nothing: it asked how the file stands and what its identity is, and
+    -- the file was not opened to be read.
+    Unread
+  | -- | The owner of the file, which a file can lack, and the bytes it
+    -- holds, both read through one handle.
+    Contents !(Maybe Sid) !ByteString
+  deriving (Eq, Show)
+
+-- | How the password file stands, given the status @nn_build_file_state@
+-- gave (@NN_BUILD_FILE_*@), the Windows error that says why a file cannot
+-- be opened or read, and what the inspection read of it; or an error for a
+-- status it does not have.  A file that was read is a password file only
+-- where Administrators own it, which is the owner of the file an install
+-- writes and which neither the service nor an unelevated process can assign;
+-- the bytes of a file another account owns are not looked at.
+fileStateOf :: Int -> Word32 -> Reading -> Either Text FileState
+fileStateOf status detail reading
+  | status == statusStateMissing = Right StateMissing
+  | status == statusStateNotDirectory = Right StateNotADirectory
+  | status == statusAbsent = Right FileAbsent
+  | status == statusPresent = Right (presentState reading)
+  | status == statusIsDirectory = Right (FileBlocked FileIsDirectory)
+  | status == statusIsLink = Right (FileBlocked FileIsLink)
+  | status == statusHasNames = Right (FileBlocked FileHasSeveralNames)
+  | status == statusNotOpenable = Right (FileBlocked (FileNotOpenable detail))
+  | status == statusUnreadable = Right (FilePresent (Left (unreadableReason detail)))
+  | otherwise = Left ("nn_build_file_state answered a status it does not have: " <> T.pack (show status))
+
+-- | A regular file with one name, given what was read of it.
+presentState :: Reading -> FileState
+presentState Unread = FileUnread
+presentState (Contents owner bytes) = FilePresent $ case owner of
+  Just sid | sid == administratorsSid -> parsePasswordFile bytes
+  _ -> Left (ownerReason owner)
+
+-- | Why a file that Administrators do not own is not a password file
+-- nova-nix wrote, given its owner where it has one.
+ownerReason :: Maybe Sid -> Text
+ownerReason (Just sid) = "it is owned by " <> sidText sid <> ", and Administrators own the file an install writes"
+ownerReason Nothing = "it has no owner, and Administrators own the file an install writes"
+
+-- | Why a file whose bytes could not be had is not a password file nova-nix
+-- wrote, given the Windows error.
+unreadableReason :: Word32 -> Text
+unreadableReason code
+  | code == errorFileTooLarge = "it is longer than a password file is"
+  | otherwise = "it could not be read (Windows error " <> T.pack (show code) <> ")"
+
+-- | @ERROR_FILE_TOO_LARGE@ (winerror.h), which @nn_build_file_state@ gives
+-- as the reason of a file longer than a password file is.
+errorFileTooLarge :: Word32
+errorFileTooLarge = 223
+
+-- | The statuses of @nn_build_file_state@ (@NN_BUILD_FILE_STATE_MISSING@ to
+-- @NN_BUILD_FILE_UNREADABLE@ of nn_build_accounts.h), in order.
+statusStateMissing, statusStateNotDirectory, statusAbsent, statusPresent, statusIsDirectory, statusIsLink, statusHasNames, statusNotOpenable, statusUnreadable :: Int
+statusStateMissing = 0
+statusStateNotDirectory = 1
+statusAbsent = 2
+statusPresent = 3
+statusIsDirectory = 4
+statusIsLink = 5
+statusHasNames = 6
+statusNotOpenable = 7
+statusUnreadable = 8
+
+-- | What is at the name the new password file is written under, which an
+-- install that stopped may have left.
+data StagedEntry
+  = -- | A regular file with one name, which has this identity: a file an
+    -- install wrote.
+    StagedFile !FileIdentity
+  | -- | A link or a directory, which nothing of nova-nix's is and which an
+    -- uninstall deletes as itself, never following a link.
+    StagedLinkOrDirectory
+  deriving (Eq, Show)
+
+-- | The entry at the name the new password file is written under, given how
+-- it stands ('fileStateOf') and its identity: a regular file with one name,
+-- read or not, or a link or a directory.  'Nothing' where nothing is there,
+-- and for what an uninstall leaves, a file with several names or one that
+-- cannot be opened.
+stagedEntryOf :: FileState -> FileIdentity -> Maybe StagedEntry
+stagedEntryOf state identity = case state of
+  FilePresent _ -> Just (StagedFile identity)
+  FileUnread -> Just (StagedFile identity)
+  FileBlocked FileIsLink -> Just StagedLinkOrDirectory
+  FileBlocked FileIsDirectory -> Just StagedLinkOrDirectory
+  _ -> Nothing
+
+-- | What an install or an uninstall looks at before it plans.
+data Survey = Survey
+  { -- | Whether the machine is a domain controller.
+    svDomain :: !DomainRole,
+    -- | What holds the group's name.
+    svGroup :: !Occupant,
+    -- | What holds the name of each account that is there and is named
+    -- like a build account, by number.
+    svAccounts :: !(Map Int Occupant),
+    -- | The rights the group holds.
+    svRights :: !(Set LogonRight),
+    -- | The directories whose lists have the entry that denies the group,
+    -- and where in the list it is.
+    svDenied :: !(Map DenyTarget DenyPlace),
+    -- | The directories that cannot have it.
+    svFaults :: !(Map DenyTarget DirectoryFault),
+    -- | What is at the place the password file goes.
+    svFile :: !FileState,
+    -- | What an install that stopped left at the name the new password file
+    -- is written under, where it left something an uninstall removes.
+    svStaged :: !(Maybe StagedEntry)
+  }
+  deriving (Eq, Show)
+
+-- | The SID of the group where it is one nova-nix made.
+ourGroup :: Occupant -> Maybe Sid
+ourGroup (Group sid comment) | comment == groupComment = Just sid
+ourGroup _ = Nothing
+
+-- | The SID of the account where it is one nova-nix made.
+ourAccount :: Occupant -> Maybe Sid
+ourAccount (Account sid comment) | comment == accountComment = Just sid
+ourAccount _ = Nothing
+
+-- ---------------------------------------------------------------------------
+-- What an install and an uninstall do
+-- ---------------------------------------------------------------------------
+
+-- | An install's steps and the SID of the group where it is there already,
+-- which the steps that act on the group are given before one makes it.
+data Plan = Plan
+  { -- | The SID of the group, where nova-nix's own is there.
+    planGroup :: !(Maybe Sid),
+    -- | The steps, in the order they are taken.
+    planSteps :: ![Step]
+  }
+  deriving (Eq, Show)
+
+-- | One change an install makes.
+data Step
+  = -- | Write the new password file, for these accounts, under a name of
+    -- its own beside the file at this path.
+    StagePasswordFile !FilePath ![(Int, Password)]
+  | -- | Make the group.
+    MakeGroup
+  | -- | Grant the group these rights.
+    GrantRights ![LogonRight]
+  | -- | Deny the group creating in a directory, where the directory's list
+    -- had the entry that does so at this place, or none.  An entry the list
+    -- had is put first and is not the install's to take away again.
+    AddDeny !DenyTarget !(Maybe DenyPlace)
+  | -- | Make the account of this number, with this password.
+    MakeAccount !Int !Password
+  | -- | Give the account of this number, whose SID is this and which is
+    -- nova-nix's, this password, where the password file at this path held
+    -- the one it has, if it did.
+    ResetAccount !FilePath !Int !Sid !Password !(Maybe Password)
+  | -- | Remove the account of this number, whose SID is this, which is
+    -- nova-nix's and is above the count.
+    DropAccount !Int !Sid
+  | -- | Replace the password file at this path, which held these accounts
+    -- if it was there, with the one staged beside it.
+    ReplacePasswordFile !FilePath !(Maybe [(Int, Password)])
+  deriving (Eq, Show)
+
+-- | One change an uninstall makes, or an install makes to undo a step.
+-- Each is no failure for what it removes being gone already.
+data Action
+  = -- | Delete the group, which has this SID.
+    DeleteGroup !Sid
+  | -- | Take these rights, and no others, from the group with this SID:
+    -- what an install granted, where the group stays.
+    RevokeRights !Sid ![LogonRight]
+  | -- | Take every right the group with this SID holds, those of others
+    -- too, which an uninstall does as the group is deleted next, so that no
+    -- right is left on the SID of a group that is gone.
+    RevokeAllRights !Sid
+  | -- | Take away the entry that denies the group with this SID creating
+    -- in a directory.
+    RemoveDeny !Sid !DenyTarget
+  | -- | Delete the account of this number, which has this SID.
+    DeleteAccount !Int !Sid
+  | -- | Give the account of this number, which has this SID, this
+    -- password.
+    RestorePassword !Int !Sid !Password
+  | -- | Put this password of the account of this number in the password
+    -- file at this path, which is made if it is not there.
+    KeepPassword !FilePath !Int !Password
+  | -- | Make the password file at this path hold these accounts.
+    WritePasswordFile !FilePath ![(Int, Password)]
+  | -- | Delete the file staged beside the password file at this path, which
+    -- has this identity, and no other file of its name.
+    DeleteStagedFile !FilePath !FileIdentity
+  | -- | Delete the link or the directory at the name the new password file
+    -- is staged under, beside the password file at this path, as itself.
+    DeleteStagedEntry !FilePath
+  | -- | Delete the password file at this path.
+    DeletePasswordFile !FilePath
+  deriving (Eq, Show)
+
+-- | What undoes a step.
+data Undo
+  = -- | An action does.
+    Reverse !Action
+  | -- | An action keeps what cannot be put back, and this says what it
+    -- kept.
+    Retain !Action !Text
+  | -- | An action does, and where it fails a second action keeps what is
+    -- left, which this says.
+    ReverseOrRetain !Action !Action !Text
+  | -- | Nothing does, for this reason.
+    Irreversible !Text
+  deriving (Eq, Show)
+
+-- | What a step did, as far as undoing it needs to know, which a failed
+-- step says of the part it had done.
+data Effect
+  = -- | Nothing that is undone.
+    Unchanged
+  | -- | A group or an account with this SID was made, or an account with
+    -- it was changed or removed.
+    Touched !Sid
+  | -- | The new password file was written, and has this identity.
+    Staged !FileIdentity
+  | -- | The entry that denies the group was put first in a directory's list:
+    -- written where there was none, or moved from where it was.
+    Denied
+  | -- | The staged file was put in the password file's place.
+    Replaced
+  deriving (Eq, Show)
+
+-- | What the steps taken so far leave for those after them.
+data Progress = Progress
+  { -- | The SID of the group, where it is known.
+    prGroup :: !(Maybe Sid),
+    -- | The identity of the new password file, once it is written.
+    prStaged :: !(Maybe FileIdentity)
+  }
+  deriving (Eq, Show)
+
+-- | The steps of an install, given the path of the password file, the
+-- passwords of the accounts it makes by their numbers, and what is there,
+-- or each reason it is refused.  The steps are in the order they are
+-- taken: the new password file, which can fail for want of room or of
+-- rights before anything of the machine has changed, the group, its
+-- rights, the entries, each account, the surplus accounts, and last the
+-- replacement of the old file.  The accounts are the ones the passwords
+-- are for.
+installPlan :: FilePath -> Map Int Password -> Survey -> Either (NonEmpty Text) [Step]
+installPlan file passwords survey = case NE.nonEmpty (installRefusals file passwords survey) of
+  Just refusals -> Left refusals
+  Nothing -> Right (installSteps file passwords survey)
+
+-- | Everything that stops an install: a machine whose accounts are a
+-- domain's, a group or an account that is not nova-nix's, a directory that
+-- cannot have its entry, and a place the password file cannot go.
+installRefusals :: FilePath -> Map Int Password -> Survey -> [Text]
+installRefusals file passwords survey =
+  [domainRefusal | svDomain survey == DomainController]
+    <> maybeToList (groupRefusal (svGroup survey))
+    <> [refusal | (number, occupant) <- Map.toAscList (svAccounts survey), Map.member number passwords, refusal <- maybeToList (accountRefusal number occupant)]
+    <> [directoryRefusal target fault | (target, fault) <- Map.toAscList (svFaults survey)]
+    <> fileRefusal file (svFile survey)
+
+-- | Why a domain controller is refused.
+domainRefusal :: Text
+domainRefusal = "this machine is a domain controller, where a local account is an account of the domain, so nova-nix does not make the build accounts here; use a machine that is not one"
+
+-- | Why the group's name is taken, or 'Nothing' where it is free or the
+-- group is nova-nix's.
+groupRefusal :: Occupant -> Maybe Text
+groupRefusal occupant = case occupant of
+  Account _ _ -> Just ("an account is named " <> groupName <> ", which the build accounts' group needs the name of; rename or remove it first")
+  Group _ comment
+    | comment /= groupComment -> Just ("a local group named " <> groupName <> " exists that nova-nix did not make: its comment is " <> quoted comment <> ", and the groups nova-nix makes have the comment " <> quoted groupComment <> "; rename or remove it first")
+  _ -> Nothing
+
+-- | Why the name of the account of a number is taken, or 'Nothing' where
+-- it is free or the account is nova-nix's.
+accountRefusal :: Int -> Occupant -> Maybe Text
+accountRefusal number occupant = case occupant of
+  Group _ _ -> Just ("a local group is named " <> name <> ", which the build account of that name needs; rename or remove it first")
+  Account _ comment
+    | comment /= accountComment -> Just ("a local account named " <> name <> " exists that nova-nix did not make: its comment is " <> quoted comment <> ", and the accounts nova-nix makes have the comment " <> quoted accountComment <> "; rename or remove it first")
+  _ -> Nothing
+  where
+    name = slotName number
+
+-- | A comment in a message.
+quoted :: Text -> Text
+quoted text = "\"" <> text <> "\""
+
+-- | Why a directory cannot have the entry, given what is wrong with it.
+directoryRefusal :: DenyTarget -> DirectoryFault -> Text
+directoryRefusal target fault = case fault of
+  DirectoryMissing -> denyTargetName target <> " does not exist, and the build accounts are denied creating in it"
+  NotADirectory -> denyTargetName target <> " is a file or a link and no directory, and the build accounts are denied creating in it"
+
+-- | Why the password file cannot go where it goes, given its path, or
+-- nothing where it can.
+fileRefusal :: FilePath -> FileState -> [Text]
+fileRefusal file state = case state of
+  StateMissing -> [directory <> " does not exist, and the build accounts' passwords are kept in it; use the store once with nova-nix, which makes it, and run install again"]
+  StateNotADirectory -> [directory <> " is a file or a link and no directory, or a directory above it in the store is a link, and the build accounts' passwords are kept in it; a link is not followed, so remove it and run install again"]
+  FileBlocked fault -> [blockedRefusal path fault]
+  FilePresent (Left problem) -> [path <> " is not a password file nova-nix wrote (" <> problem <> "), and an install replaces it; move it away first"]
+  FilePresent (Right _) -> []
+  FileUnread -> [path <> " was not read, and an install does not replace a file it has not read"]
+  FileAbsent -> []
+  where
+    directory = T.pack (takeDirectory file)
+    path = T.pack file
+
+-- | Why the thing at the password file's place is not one an install
+-- replaces, given the path and what is wrong with it.
+blockedRefusal :: Text -> FileFault -> Text
+blockedRefusal path fault = case fault of
+  FileIsDirectory -> "a directory is at " <> path <> ", where the file of the build accounts' passwords goes"
+  FileIsLink -> "a link is at " <> path <> ", where the file of the build accounts' passwords goes, and a link is not followed; remove it first"
+  FileHasSeveralNames -> "the file of the build accounts' passwords at " <> path <> " has more than one name, and an install replaces it; remove the other names first"
+  FileNotOpenable code -> "the file of the build accounts' passwords at " <> path <> " cannot be opened to read it and delete it (Windows error " <> T.pack (show code) <> "), and an install replaces it; close what has it open first"
+
+-- | The steps of an install that nothing refuses.
+installSteps :: FilePath -> Map Int Password -> Survey -> [Step]
+installSteps file passwords survey =
+  [StagePasswordFile file (Map.toAscList passwords)]
+    <> [MakeGroup | svGroup survey == Vacant]
+    <> [GrantRights missingRights | not (null missingRights)]
+    <> [AddDeny target before | target <- allDenyTargets, let before = Map.lookup target (svDenied survey), before /= Just DenyFirst]
+    <> [accountStep number password | (number, password) <- Map.toAscList passwords]
+    <> [DropAccount number sid | (number, occupant) <- Map.toAscList (svAccounts survey), number `Map.notMember` passwords, Just sid <- [ourAccount occupant]]
+    <> [ReplacePasswordFile file previous]
+  where
+    missingRights = [right | right <- allRights, right `Set.notMember` svRights survey]
+    previous = case svFile survey of
+      FilePresent (Right entries) -> Just entries
+      _ -> Nothing
+    held = maybe Map.empty Map.fromList previous
+    accountStep number password = case Map.lookup number (svAccounts survey) >>= ourAccount of
+      Just sid -> ResetAccount file number sid password (Map.lookup number held)
+      Nothing -> MakeAccount number password
+
+-- | What puts back what a step changed, given the SID of the group the
+-- step acted on, where there is one, and what the step did: the group or
+-- account it made, the account whose password it set again or the account
+-- it removed, once it had, the file it wrote, or the file it replaced.  A
+-- step that did nothing needs nothing undone, so a name that was taken, a
+-- file that was not written, one that was not replaced and an entry that
+-- was not written are not undone: an undo removes only what this run made
+-- or changed.  An entry that denies the group is removed only where this run
+-- wrote it, and not where the list had it already and the run only put it
+-- first.  The undo of the new password file names the file it wrote, so
+-- that no other file of that name is deleted.
+stepUndo :: Maybe Sid -> Effect -> Step -> [Undo]
+stepUndo group effect step = case step of
+  StagePasswordFile file _ -> [Reverse (DeleteStagedFile file identity) | Staged identity <- [effect]]
+  MakeGroup -> [Reverse (DeleteGroup sid) | Touched sid <- [effect]]
+  GrantRights rights -> [Reverse (RevokeRights sid rights) | sid <- maybeToList group]
+  AddDeny target before -> case (effect, before) of
+    (Denied, Nothing) -> [Reverse (RemoveDeny sid target) | sid <- maybeToList group]
+    _ -> []
+  MakeAccount number _ -> [Reverse (DeleteAccount number sid) | Touched sid <- [effect]]
+  ResetAccount file number sid password previous -> case (effect, previous) of
+    (Touched _, Just before) -> [ReverseOrRetain (RestorePassword number sid before) (KeepPassword file number password) (keptPassword file number)]
+    (Touched _, Nothing) -> [Retain (KeepPassword file number password) (keptPassword file number)]
+    _ -> []
+  DropAccount number _ -> [Irreversible ("the account " <> slotName number <> " was removed, and is not made again") | Touched _ <- [effect]]
+  ReplacePasswordFile file previous -> [Reverse (maybe (DeletePasswordFile file) (WritePasswordFile file) previous) | Replaced <- [effect]]
+
+-- | What is said of a password that stays the one the account has, in the
+-- password file at the path.
+keptPassword :: FilePath -> Int -> Text
+keptPassword file number = "the password of the account " <> slotName number <> " was set again, and the new one is in the password file " <> T.pack file
+
+-- | The actions of an uninstall, given the path of the password file where
+-- the store is known, and what is there: what an install that stopped left
+-- at the name of the new password file, the file, the entries, every right
+-- of the group, the accounts that are nova-nix's, and the group, if it is
+-- nova-nix's, each by the SID it has, and a staged file by the identity it
+-- was found to have.  The group's rights are all taken, those of others
+-- too, since the group is deleted next and a right left on its SID would
+-- have no group to name it.  The files go first, so that no handback of
+-- the store walks over them.  What is not nova-nix's is not touched, and
+-- on a domain controller, where nothing of nova-nix's was made, nothing
+-- is.
+uninstallPlan :: Maybe FilePath -> Survey -> [Action]
+uninstallPlan file survey
+  | svDomain survey == DomainController = []
+  | otherwise =
+      [stagedRemoval path staged | path <- maybeToList file, staged <- maybeToList (svStaged survey)]
+        <> [DeletePasswordFile path | removable (svFile survey), path <- maybeToList file]
+        <> [RemoveDeny sid target | sid <- groupSids, target <- allDenyTargets, target `Map.member` svDenied survey]
+        <> [RevokeAllRights sid | sid <- groupSids]
+        <> [DeleteAccount number sid | (number, occupant) <- Map.toAscList (svAccounts survey), sid <- maybeToList (ourAccount occupant)]
+        <> [DeleteGroup sid | sid <- groupSids]
+  where
+    stagedRemoval path (StagedFile identity) = DeleteStagedFile path identity
+    stagedRemoval path StagedLinkOrDirectory = DeleteStagedEntry path
+    groupSids = maybeToList (ourGroup (svGroup survey))
+    removable state = case state of
+      FilePresent _ -> True
+      FileUnread -> True
+      FileBlocked FileIsDirectory -> False
+      FileBlocked _ -> True
+      _ -> False
+
+-- | How many accounts the steps make or set the password of.
+accountCount :: [Step] -> Int
+accountCount steps = length [() | MakeAccount _ _ <- steps] + length [() | ResetAccount {} <- steps]
+
+-- | What a step is, in a message.
+describeStep :: Step -> Text
+describeStep (StagePasswordFile file _) = "writing the new password file beside " <> T.pack file
+describeStep MakeGroup = "making the group " <> groupName
+describeStep (GrantRights rights) = "granting the group " <> groupName <> " the rights " <> T.intercalate ", " (map rightName rights)
+describeStep (AddDeny target _) = "denying the group " <> groupName <> " creating in " <> denyTargetName target
+describeStep (MakeAccount number _) = "making the account " <> slotName number
+describeStep (ResetAccount _ number _ _ _) = "setting the password of the account " <> slotName number
+describeStep (DropAccount number _) = "removing the account " <> slotName number
+describeStep (ReplacePasswordFile file _) = "replacing the password file " <> T.pack file
+
+-- | What an action is, in a message.
+describeAction :: Action -> Text
+describeAction (DeleteGroup _) = "removing the group " <> groupName
+describeAction (RevokeRights _ rights) = "taking the rights " <> T.intercalate ", " (map rightName rights) <> " from the group " <> groupName
+describeAction (RevokeAllRights _) = "taking every right from the group " <> groupName
+describeAction (RemoveDeny _ target) = "removing the entry that denies the group " <> groupName <> " creating in " <> denyTargetName target
+describeAction (DeleteAccount number _) = "removing the account " <> slotName number
+describeAction (RestorePassword number _ _) = "giving the account " <> slotName number <> " the password it had"
+describeAction (KeepPassword file number _) = "keeping the password of the account " <> slotName number <> " in the password file " <> T.pack file
+describeAction (WritePasswordFile file _) = "putting back the password file " <> T.pack file
+describeAction (DeleteStagedFile file _) = "removing the new password file staged beside " <> T.pack file
+describeAction (DeleteStagedEntry file) = "removing the entry at the name of the new password file staged beside " <> T.pack file
+describeAction (DeletePasswordFile file) = "removing the password file " <> T.pack file
+
+-- | Whether a failure of an action leaves the uninstall to go on, as the
+-- failure to remove the password file or what is staged beside it does:
+-- nothing else of the uninstall needs them gone, and every other action
+-- removes what the next one needs found.
+passedOver :: Action -> Bool
+passedOver (DeletePasswordFile _) = True
+passedOver (DeleteStagedFile _ _) = True
+passedOver (DeleteStagedEntry _) = True
+passedOver _ = False
+
+-- ---------------------------------------------------------------------------
+-- Carrying a plan out
+-- ---------------------------------------------------------------------------
+
+-- | Take the steps in order with the function that performs one, given
+-- what the steps before it left, a t'Progress', and the step, which answers
+-- what the step did, as 'stepUndo' says, and how it ended.  The group is the
+-- one given until a step makes one, and the staged file is the one the
+-- step that wrote it did.  Where a step fails, undo it, as far as it had
+-- gone, and each step before it ('unwind'), and give the failure and what
+-- could not be undone ('rolledBack'); the undos of the steps taken, the
+-- last first, where none fails.  The function that performs an action is
+-- the one that undoes.
+runSteps :: (Monad m) => Maybe Sid -> (Progress -> Step -> m (Effect, Either Text ())) -> (Action -> m (Either Text ())) -> [Step] -> m (Either Text [Undo])
+runSteps initial perform act = go (Progress initial Nothing) []
+  where
+    go _ done [] = pure (Right (concat done))
+    go progress done (step : rest) = do
+      (effect, outcome) <- perform progress step
+      let known = Progress (knownGroup progress step effect) (knownStaged progress effect)
+          undos = stepUndo (prGroup known) effect step
+      case outcome of
+        Right () -> go known (undos : done) rest
+        Left cause -> do
+          leftovers <- unwind act (concat (undos : done))
+          pure (Left (rolledBack (describeStep step <> ": " <> cause) leftovers))
+    knownGroup progress step effect = case (step, effect) of
+      (MakeGroup, Touched sid) -> Just sid
+      _ -> prGroup progress
+    knownStaged progress effect = case effect of
+      Staged identity -> Just identity
+      _ -> prStaged progress
+
+-- | Undo, in the order given, with the function that performs an action,
+-- and say what could not be undone: an undo that cannot be, and an action
+-- that failed.  Every undo is taken whether an earlier one could be or
+-- not, except the deletion of a group after an undo that names the group's
+-- SID failed: an entry or a right left behind on the SID of a group that is
+-- gone would belong to no one, so the group is left in place, and is said to
+-- be, with its SID and the failure that is the reason.
+unwind :: (Monad m) => (Action -> m (Either Text ())) -> [Undo] -> m [Text]
+unwind act = go []
+  where
+    go _ [] = pure []
+    go stranded (undo : rest) = do
+      (said, remaining) <- undoOne act stranded undo
+      (said <>) <$> go remaining rest
+
+-- | The groups an undo that names their SID failed on, each with the
+-- failure, as it is said of the group that is left in place.
+type Stranded = [(Sid, Text)]
+
+-- | What is left of one undoing: what cannot be put back, what was kept in
+-- its place, and an action that failed, and the groups that are stranded
+-- after it.
+undoOne :: (Monad m) => (Action -> m (Either Text ())) -> Stranded -> Undo -> m ([Text], Stranded)
+undoOne _ stranded (Irreversible reason) = pure ([reason], stranded)
+undoOne act stranded (Reverse action) = do
+  (problem, remaining) <- undoAction act stranded action
+  pure (maybeToList problem, remaining)
+undoOne act stranded (Retain action kept) = do
+  (problem, remaining) <- undoAction act stranded action
+  pure (maybe [kept] pure problem, remaining)
+undoOne act stranded (ReverseOrRetain action fallback kept) = do
+  (problem, remaining) <- undoAction act stranded action
+  case problem of
+    Nothing -> pure ([], remaining)
+    Just said -> do
+      (fallenBack, afterFallback) <- undoOne act remaining (Retain fallback kept)
+      pure (said : fallenBack, afterFallback)
+
+-- | Take one action of an undo, and say what went wrong with it, if
+-- anything, and which groups are stranded after it.  A deletion of a
+-- stranded group is not taken.  An action that names a group's SID and
+-- fails strands the group, with the first failure that did.
+undoAction :: (Monad m) => (Action -> m (Either Text ())) -> Stranded -> Action -> m (Maybe Text, Stranded)
+undoAction act stranded action = case action of
+  DeleteGroup sid | Just reason <- lookup sid stranded -> pure (Just (leftInPlace sid reason), stranded)
+  _ -> do
+    outcome <- act action
+    pure $ case outcome of
+      Right () -> (Nothing, stranded)
+      Left cause -> (Just (describeAction action <> ": " <> cause), strand cause)
+  where
+    strand cause = case namedGroup action of
+      Just sid | isNothing (lookup sid stranded) -> (sid, describeAction action <> " failed: " <> cause) : stranded
+      _ -> stranded
+
+-- | The SID of the group an action names: the group itself, and what is
+-- kept in its name, its rights and the entries that deny it.
+namedGroup :: Action -> Maybe Sid
+namedGroup action = case action of
+  DeleteGroup sid -> Just sid
+  RevokeRights sid _ -> Just sid
+  RevokeAllRights sid -> Just sid
+  RemoveDeny sid _ -> Just sid
+  DeleteAccount _ _ -> Nothing
+  RestorePassword {} -> Nothing
+  KeepPassword {} -> Nothing
+  WritePasswordFile _ _ -> Nothing
+  DeleteStagedFile _ _ -> Nothing
+  DeleteStagedEntry _ -> Nothing
+  DeletePasswordFile _ -> Nothing
+
+-- | What is said of a group that is not deleted, given its SID and the
+-- failure that stands in the way.
+leftInPlace :: Sid -> Text -> Text
+leftInPlace sid reason = "the group " <> groupName <> " (" <> sidText sid <> ") was left in place, because " <> reason
+
+-- | Take the actions in order with the function that performs one.  A
+-- failure of an action stops the run, which is the failure, with what it
+-- was doing and what was passed over before it, and a run again takes the
+-- rest, each action being no failure for what it removes being gone.  A
+-- failure of an action that an uninstall passes over, the removal of the
+-- password file, does not stop it: the run goes
+-- on, and says it at the end, as what was left.
+runActions :: (Monad m) => (Action -> m (Either Text ())) -> [Action] -> m (Either Text [Text])
+runActions act = go []
+  where
+    go left [] = pure (Right (reverse left))
+    go left (action : rest) = do
+      outcome <- act action
+      case outcome of
+        Right () -> go left rest
+        Left cause
+          | passedOver action -> go (said cause : left) rest
+          | otherwise -> pure (Left (T.intercalate "; " (reverse (said cause : left))))
+      where
+        said cause = describeAction action <> ": " <> cause
+
+-- | A failure, as a message that says what the run undid of the changes it
+-- made to the build accounts, given what could not be undone.
+rolledBack :: Text -> [Text] -> Text
+rolledBack cause [] = cause <> "; the changes made to the build accounts were undone"
+rolledBack cause leftovers = cause <> "; the changes made to the build accounts were undone except that " <> T.intercalate "; " leftovers
+
+-- | A failure of a call to Windows as the message it is: a 'userError' is
+-- its text alone, which a plain show would wrap, and any other error names
+-- the call and what failed.
+failureText :: IOException -> Text
+failureText problem
+  | isUserError problem = T.pack (ioeGetErrorString problem)
+  | otherwise = T.pack (displayException problem)
+
+-- ---------------------------------------------------------------------------
+-- On the machine
+-- ---------------------------------------------------------------------------
+
+-- | What an install made of the build accounts, which a later failure
+-- undoes: how many accounts it made or set the password of, and the undo of
+-- each step it took, the last step's first.
+data Made = Made !Int ![Undo]
+
+-- | The number of accounts the install made or set the password of, which
+-- its report says.
+madeAccounts :: Made -> Int
+madeAccounts (Made count _) = count
+
+-- | What an uninstall of the build accounts did.
+data AccountsRemoval = AccountsRemoval
+  { -- | How many accounts it removed.
+    removedAccounts :: !Int,
+    -- | What it passed over, each as a message: a password file, or a file
+    -- staged beside it, that could not be removed.
+    passedOverAccounts :: ![Text]
+  }
+  deriving (Eq, Show)
+
+-- | The Windows build the build accounts need at the least: 17763, that of
+-- Windows 10 version 1809 and Windows Server 2019, the first whose rename
+-- and deletion take the flags that let the password file be replaced and
+-- removed with its read-only attribute left as it is.
+minimumWindowsBuild :: Word32
+minimumWindowsBuild = 17763
+
+-- | Why a Windows build is refused, given its number: it is older than
+-- 'minimumWindowsBuild'.  'Nothing' for a build that is not.
+windowsBuildRefusal :: Word32 -> Maybe Text
+windowsBuildRefusal build
+  | build >= minimumWindowsBuild = Nothing
+  | otherwise = Just ("the build accounts need Windows 10 version 1809 (build " <> T.pack (show minimumWindowsBuild) <> ") or Windows Server 2019 or a later one, and this is build " <> T.pack (show build))
+
+-- | What is at the place the password file at the path goes, through handles
+-- on the directories down to the state directory it is in ('stateWalk'), and
+-- what it holds where it is a file: read, with its owner, so that a file
+-- that Administrators do not own is told from one nova-nix wrote.  A failure
+-- of a call to Windows is thrown as the error it is.
+passwordFileState :: FilePath -> IO FileState
+
+-- | Look at the machine and plan an install of this many accounts for the
+-- store whose directory is given, or say why it is refused ('installPlan'):
+-- a Windows build older than 'minimumWindowsBuild' is, before the machine is
+-- looked at further.  Nothing is changed.  Each account is given a password
+-- of its own, which is made here and never leaves the steps.  A failure of a
+-- call to Windows is thrown as the error it is.
+checkBuildAccounts :: SlotCount -> FilePath -> IO (Either Text Plan)
+
+-- | Take the steps of an install.  A step that fails undoes itself and
+-- each before it, and the failure says what could not be undone.
+makeBuildAccounts :: Plan -> IO (Either Text Made)
+
+-- | Undo what an install made, after a change made after it failed, and
+-- give the failure as one message: the failure, what the caller could not
+-- put back, and what could not be undone of the build accounts.
+undoMade :: Made -> Text -> [Text] -> IO Text
+
+-- | Look at the machine and plan an uninstall, given the store's directory
+-- where it is known ('uninstallPlan').  Nothing is changed, and the password
+-- file is not read: the plan needs only that it can be removed, and the
+-- passwords stay out of the uninstall's memory.  A failure of a call to
+-- Windows is thrown as the error it is.
+planRemoval :: Maybe FilePath -> IO [Action]
+
+-- | Take the actions of an uninstall, and say how many accounts it removed
+-- and what it passed over, or what failed ('runActions').
+removeBuildAccounts :: [Action] -> IO (Either Text AccountsRemoval)
+
+-- | The path of a directory the group is denied creating in.
+denyDirectory :: DenyTarget -> IO FilePath
+
+#if defined(mingw32_HOST_OS)
+
+checkBuildAccounts count store = do
+  build <- windowsBuild
+  case windowsBuildRefusal build of
+    Just refusal -> pure (Left refusal)
+    Nothing -> do
+      passwords <- generatePasswords count
+      let file = passwordFilePath store
+      survey <- surveyMachine IdentityAndContents (Map.keys passwords) (Just file)
+      pure (first joinRefusals (Plan (ourGroup (svGroup survey)) <$> installPlan file passwords survey))
+
+makeBuildAccounts plan = do
+  outcome <- runSteps (planGroup plan) performStep performActionSafely (planSteps plan)
+  pure (Made (accountCount (planSteps plan)) <$> outcome)
+
+undoMade (Made _ undos) cause leftovers = do
+  more <- unwind performActionSafely undos
+  pure (rolledBack cause (leftovers <> more))
+
+planRemoval store = do
+  let file = passwordFilePath <$> store
+  survey <- surveyMachine IdentityOnly [] file
+  pure (uninstallPlan file survey)
+
+removeBuildAccounts actions = do
+  outcome <- runActions performActionSafely actions
+  pure (AccountsRemoval (length [() | DeleteAccount _ _ <- actions]) <$> outcome)
+
+denyDirectory target = alloca $ \pathOut -> alloca $ \failedOut -> do
+  code <- c_directory (directoryNumber target) pathOut failedOut
+  when (code /= 0) (failure failedOut code)
+  bracket (peek pathOut) (void . localFree) peekCWString
+
+joinRefusals :: NonEmpty Text -> Text
+joinRefusals = T.intercalate "; " . NE.toList
+
+-- | An I\/O action, with the I\/O error it throws as a value.
+attempt :: IO a -> IO (Either Text a)
+attempt action = either (Left . failureText) Right <$> try action
+
+performActionSafely :: Action -> IO (Either Text ())
+performActionSafely = attempt . performAction
+
+-- | Give each of the accounts of a count a password of its own, by number.
+generatePasswords :: SlotCount -> IO (Map Int Password)
+generatePasswords count = do
+  generated <- forM [1 .. unSlotCount count] $ \number ->
+    (,) number . passwordFromBytes <$> randomBytes passwordRandomBytes
+  pure (Map.fromList generated)
+
+-- | Random bytes from the system's generator.
+randomBytes :: Int -> IO ByteString
+randomBytes size = BSI.create size (\buffer -> checked (c_random buffer (fromIntegral size)))
+
+-- ---------------------------------------------------------------------------
+-- Looking at the machine
+-- ---------------------------------------------------------------------------
+
+-- | The number of the Windows build this machine runs, which the system
+-- answers whatever the manifest of this process names.
+windowsBuild :: IO Word32
+windowsBuild = alloca $ \buildOut -> do
+  checked (c_windows_build buildOut)
+  fromIntegral <$> peek buildOut
+
+-- | Look at what an install or an uninstall depends on: whether the machine
+-- is a domain controller, the group, the accounts of the numbers given and
+-- every other that is named like one, the group's rights, the directories,
+-- and the password file, read or not as the inspection says, and the file
+-- staged beside it, where the store is known.
+surveyMachine :: Inspection -> [Int] -> Maybe FilePath -> IO Survey
+surveyMachine inspection numbers file = do
+  domain <- domainRole
+  group <- occupantOf groupName
+  existing <- existingSlots
+  occupied <- forM (Set.toAscList (Set.fromList numbers <> Set.fromList existing)) $ \number ->
+    (,) number <$> occupantOf (slotName number)
+  held <- heldRights group
+  denied <- forM allDenyTargets $ \target -> (,) target <$> denyState (groupSid group) target
+  fileState <- maybe (pure StateMissing) (fileStateBy inspection) file
+  staged <- maybe (pure Nothing) stagedEntry file
+  pure
+    Survey
+      { svDomain = domain,
+        svGroup = group,
+        svAccounts = Map.fromList [(number, occupant) | (number, occupant) <- occupied, occupant /= Vacant],
+        svRights = held,
+        svDenied = Map.fromList [(target, place) | (target, Right (Just place)) <- denied],
+        svFaults = Map.fromList [(target, fault) | (target, Left fault) <- denied],
+        svFile = fileState,
+        svStaged = staged
+      }
+
+groupSid :: Occupant -> Maybe Sid
+groupSid (Group sid _) = Just sid
+groupSid _ = Nothing
+
+domainRole :: IO DomainRole
+domainRole = alloca $ \controllerOut -> do
+  checked (c_domain_controller controllerOut)
+  controller <- peek controllerOut
+  pure (if controller /= 0 then DomainController else NotDomainController)
+
+-- | What holds a local name.
+occupantOf :: Text -> IO Occupant
+occupantOf name =
+  withCWString (T.unpack name) $ \cName -> alloca $ \kindOut -> alloca $ \sidOut -> alloca $ \commentOut -> alloca $ \failedOut -> do
+    code <- c_name_info cName kindOut sidOut commentOut failedOut
+    when (code /= 0) (failure failedOut code)
+    kind <- peek kindOut
+    comment <- peek commentOut >>= takeText
+    sid <- peek sidOut >>= takeSid
+    occupantOfKind kind sid comment
+
+-- | The occupant of the kind @nn_build_name_info@ gives (@NN_BUILD_NAME_*@),
+-- its SID and its comment.
+occupantOfKind :: CInt -> Maybe Sid -> Text -> IO Occupant
+occupantOfKind kind sid comment
+  | kind == nameFree = pure Vacant
+  | kind == nameUser = maybe missingSid (\found -> pure (Account found comment)) sid
+  | kind == nameGroup = maybe missingSid (\found -> pure (Group found comment)) sid
+  | otherwise = ioError (userError ("nn_build_name_info answered a kind of name it does not have: " <> show kind))
+  where
+    missingSid = ioError (userError "nn_build_name_info did not answer the SID of a name that is taken")
+
+-- | The kinds of name @nn_build_name_info@ gives (@NN_BUILD_NAME_FREE@,
+-- @NN_BUILD_NAME_USER@ and @NN_BUILD_NAME_GROUP@).
+nameFree, nameUser, nameGroup :: CInt
+nameFree = 0
+nameUser = 1
+nameGroup = 2
+
+-- | The text a call gave, which is released, and is empty where it gave
+-- none.
+takeText :: CWString -> IO Text
+takeText pointer
+  | pointer == nullPtr = pure T.empty
+  | otherwise = bracket (pure pointer) (void . localFree) (fmap T.pack . peekCWString)
+
+-- | The SID a call gave in its string form, which is released, or
+-- 'Nothing' where it gave none.
+takeSid :: CWString -> IO (Maybe Sid)
+takeSid pointer
+  | pointer == nullPtr = pure Nothing
+  | otherwise = do
+      text <- takeText pointer
+      maybe (ioError (userError ("Windows gave a SID that is not one: " <> show text))) (pure . Just) (sidFromText text)
+
+withSid :: Sid -> (CWString -> IO a) -> IO a
+withSid = withCWString . T.unpack . sidText
+
+-- | The numbers of the accounts that are named like build accounts.
+existingSlots :: IO [Int]
+existingSlots =
+  withCWString (T.unpack groupName) $ \prefix -> alloca $ \namesOut -> alloca $ \failedOut -> do
+    code <- c_account_names prefix namesOut failedOut
+    when (code /= 0) (failure failedOut code)
+    bracket (peek namesOut) (void . localFree) (fmap (mapMaybe (slotNumber . T.pack)) . peekMultiString)
+
+-- | The strings of a multi-string: each ends with a NUL and the list with
+-- another.
+peekMultiString :: CWString -> IO [String]
+peekMultiString pointer = do
+  units <- lengthArray0 0 pointer
+  if units == 0
+    then pure []
+    else do
+      entry <- peekCWStringLen (pointer, units)
+      (entry :) <$> peekMultiString (advancePtr pointer (units + 1))
+
+-- | The rights the group holds, none where nothing holds the group's name.
+heldRights :: Occupant -> IO (Set LogonRight)
+heldRights occupant = case groupSid occupant of
+  Nothing -> pure Set.empty
+  Just sid -> withSid sid $ \cSid -> alloca $ \heldOut -> alloca $ \failedOut -> do
+    code <- c_rights_held cSid heldOut failedOut
+    when (code /= 0) (failure failedOut code)
+    mask <- peek heldOut
+    pure (Set.fromList [right | right <- allRights, mask .&. rightBit right /= 0])
+
+-- | The bit of a right in the masks the rights calls take
+-- (@NN_BUILD_RIGHT_*@).
+rightBit :: LogonRight -> CULong
+rightBit BatchLogon = 0x1
+rightBit DenyInteractiveLogon = 0x2
+rightBit DenyNetworkLogon = 0x4
+rightBit DenyRemoteInteractiveLogon = 0x8
+
+rightMask :: [LogonRight] -> CULong
+rightMask = foldr ((.|.) . rightBit) 0
+
+-- | The number of a directory in @nn_build_directory@
+-- (@NN_BUILD_DIR_*@).
+directoryNumber :: DenyTarget -> CInt
+directoryNumber DriveRoot = 0
+directoryNumber ProgramData = 1
+directoryNumber PublicFolder = 2
+directoryNumber WindowsTemp = 3
+
+-- | Run an action given the SID of a group that may not be there, as
+-- Windows takes one: a null pointer where there is none.
+withMaybeSid :: Maybe Sid -> (CWString -> IO a) -> IO a
+withMaybeSid = maybe ($ nullPtr) withSid
+
+-- | Where in a directory's list the entry that denies the group is, where
+-- it is there, or what is wrong with the directory.  A group that is not
+-- there is denied nothing.
+denyState :: Maybe Sid -> DenyTarget -> IO (Either DirectoryFault (Maybe DenyPlace))
+denyState group target = do
+  path <- denyDirectory target
+  withCWString path $ \cPath -> withMaybeSid group $ \cSid -> alloca $ \presentOut -> alloca $ \failedOut -> do
+    code <- c_deny_present cPath cSid (fromIntegral denyMask) presentOut failedOut
+    case code of
+      0 -> peek presentOut >>= either (ioError . userError . T.unpack) (pure . Right) . denyPlace
+      _
+        | code == errorFileNotFound || code == errorPathNotFound -> pure (Left DirectoryMissing)
+        | code == errorDirectory -> pure (Left NotADirectory)
+        | otherwise -> failure failedOut code
+
+-- | Where the entry is, given the answer of @nn_build_deny_present@
+-- (@NN_BUILD_DENY_NONE@, @NN_BUILD_DENY_FIRST@ and @NN_BUILD_DENY_LATER@),
+-- or an error for an answer it does not have.
+denyPlace :: CInt -> Either Text (Maybe DenyPlace)
+denyPlace answer
+  | answer == denyNone = Right Nothing
+  | answer == denyFirst = Right (Just DenyFirst)
+  | answer == denyLater = Right (Just DenyLater)
+  | otherwise = Left ("nn_build_deny_present answered a place it does not have: " <> T.pack (show answer))
+  where
+    denyNone = 0
+    denyFirst = 1
+    denyLater = 2
+
+-- | @ERROR_DIRECTORY@ (winerror.h): the path is no directory, or is a link,
+-- which is not opened through.
+errorDirectory :: ErrCode
+errorDirectory = 267
+
+-- | Run a call that takes the state directory of the password file at the
+-- path as the walk to it ('stateWalk'): the root of the handover as a path
+-- Windows opens, and the names below it joined by backslashes.
+withState :: FilePath -> (CWString -> CWString -> IO a) -> IO a
+withState file call = do
+  store <- getFullPathName (takeDirectory (takeDirectory file))
+  (root, below) <- maybe (ioError (userError (store <> " is a drive's root, which is no store directory"))) pure (stateWalk store)
+  rootPath <- win32FilePath root
+  withCWString rootPath $ \cRoot -> withCWString (intercalate "\\" below) (call cRoot)
+
+passwordFileState = fileStateBy IdentityAndContents
+
+-- | What is at the place the password file at the path goes, as much of it
+-- as the inspection asks for.
+fileStateBy :: Inspection -> FilePath -> IO FileState
+fileStateBy inspection file = fst <$> entryState file (takeFileName file) inspection
+
+-- | What an install that stopped left at the name the new password file is
+-- written under, beside the password file at the path.  A file is not read.
+stagedEntry :: FilePath -> IO (Maybe StagedEntry)
+stagedEntry file = uncurry stagedEntryOf <$> entryState file (stagedName (takeFileName file)) IdentityOnly
+
+-- | How an entry of the state directory of the password file at the path
+-- stands, and its identity, where it is a regular file with one name.  A
+-- status that is none of the ones there are is an error.
+entryState :: FilePath -> FilePath -> Inspection -> IO (FileState, FileIdentity)
+entryState file name inspection = do
+  (status, detail, content, identity) <- inspectFile file name inspection
+  state <- either (ioError . userError . T.unpack) pure (fileStateOf status detail content)
+  pure (state, identity)
+
+-- | How much of an entry of the state directory an inspection of it asks
+-- for.
+data Inspection
+  = -- | How it stands and, where it is a regular file with one name, its
+    -- identity: the file is not read.
+    IdentityOnly
+  | -- | Those and, for a regular file with one name, its owner and the bytes
+    -- it holds.
+    IdentityAndContents
+
+-- | How the entry of the state directory of the password file at the path
+-- stands, as @nn_build_file_state@ gives it: the status, the Windows error
+-- of an entry that cannot be opened or read, what was read of it where it is
+-- a regular file and the inspection asks for that, and its identity.
+inspectFile :: FilePath -> FilePath -> Inspection -> IO (Int, Word32, Reading, FileIdentity)
+inspectFile file name inspection =
+  withState file $ \root below -> withCWString name $ \entry ->
+    alloca $ \statusOut -> alloca $ \detailOut -> alloca $ \bytesOut -> alloca $ \lengthOut -> alloca $ \ownerOut -> alloca $ \failedOut -> allocaArray identityParts $ \identityOut -> do
+      code <- c_file_state root below entry (readFlag inspection) statusOut detailOut bytesOut lengthOut ownerOut identityOut failedOut
+      when (code /= 0) (failure failedOut code)
+      status <- peek statusOut
+      detail <- peek detailOut
+      content <- takeBytes bytesOut lengthOut
+      owner <- peek ownerOut >>= takeSid
+      identity <- identityFrom identityOut
+      pure (fromIntegral status, fromIntegral detail, readingOf inspection owner content, identity)
+
+-- | What an inspection read, given the owner and the bytes the call gave,
+-- which are none where it was not to read.
+readingOf :: Inspection -> Maybe Sid -> ByteString -> Reading
+readingOf IdentityOnly _ _ = Unread
+readingOf IdentityAndContents owner content = Contents owner content
+
+-- | The @read@ argument of @nn_build_file_state@ an inspection is.
+readFlag :: Inspection -> CInt
+readFlag IdentityOnly = 0
+readFlag IdentityAndContents = 1
+
+-- | How many 64-bit values an identity is in a call (@NN_BUILD_IDENTITY_PARTS@).
+identityParts :: Int
+identityParts = 3
+
+-- | The identity a call wrote.
+identityFrom :: Ptr Word64 -> IO FileIdentity
+identityFrom pointer = do
+  parts <- peekArray identityParts pointer
+  case parts of
+    [volume, low, high] -> pure (FileIdentity volume low high)
+    _ -> ioError (userError "an identity does not have three parts")
+
+-- | Run a call that gives the identity of a file, and give it.
+withIdentityOut :: (Ptr Word64 -> IO ()) -> IO FileIdentity
+withIdentityOut call = allocaArray identityParts $ \pointer -> call pointer >> identityFrom pointer
+
+-- | Run a call that takes the identity of a file it is to act on, or none.
+withIdentityIn :: Maybe FileIdentity -> (Ptr Word64 -> IO a) -> IO a
+withIdentityIn Nothing call = call nullPtr
+withIdentityIn (Just (FileIdentity volume low high)) call = withArray [volume, low, high] call
+
+-- | The bytes a call gave, which are released, or none where it gave none.
+takeBytes :: Ptr (Ptr Word8) -> Ptr CULong -> IO ByteString
+takeBytes bytesOut lengthOut = do
+  bytes <- peek bytesOut
+  size <- peek lengthOut
+  if bytes == nullPtr
+    then pure BS.empty
+    else bracket (pure bytes) (void . localFree) (\held -> BS.packCStringLen (castPtr held, fromIntegral size))
+
+-- ---------------------------------------------------------------------------
+-- Changing the machine
+-- ---------------------------------------------------------------------------
+
+-- | The name the new password file has in the state directory until it
+-- replaces the old one, given the old one's name.
+stagedName :: FilePath -> FilePath
+stagedName name = name <> ".new"
+
+-- | Take one step, given what the steps before it left: what it did, once
+-- it had, and how it ended.
+performStep :: Progress -> Step -> IO (Effect, Either Text ())
+performStep progress step = case step of
+  StagePasswordFile file entries -> do
+    staged <- attempt (stagePasswordFile file entries)
+    pure (either (const Unchanged) Staged staged, void staged)
+  MakeGroup -> do
+    made <- attempt makeGroup
+    pure (either (const Unchanged) Touched made, void made)
+  GrantRights rights -> acting $ \sid -> (,) Unchanged <$> attempt (grantRights sid rights)
+  AddDeny target _ -> acting $ \sid -> do
+    added <- attempt (editDeny c_deny_add sid target)
+    pure (either (const Unchanged) (const Denied) added, void added)
+  MakeAccount number password -> acting $ \sid -> do
+    made <- attempt (makeAccount number password)
+    case made of
+      Left cause -> pure (Unchanged, Left cause)
+      Right account -> (,) (Touched account) <$> attempt (configureAccount number account sid)
+  ResetAccount _ number account password _ -> acting $ \sid -> do
+    verified <- attempt (verifyAccount number account (Just accountComment))
+    set <- either (pure . Left) (const (attempt (setPassword number password))) verified
+    case set of
+      Left cause -> pure (Unchanged, Left cause)
+      Right () -> (,) (Touched account) <$> attempt (configureAccount number account sid)
+  DropAccount number account -> do
+    removed <- attempt (removeAccount number account)
+    pure (either (const Unchanged) (const (Touched account)) removed, removed)
+  ReplacePasswordFile file _ -> case prStaged progress of
+    Nothing -> pure (Unchanged, Left "the new password file was not written")
+    Just identity -> do
+      replaced <- attempt (replacePasswordFile file identity)
+      pure (either (const Unchanged) (const Replaced) replaced, replaced)
+  where
+    acting body = maybe (pure (Unchanged, Left ("the group " <> groupName <> " is not known"))) body (prGroup progress)
+
+performAction :: Action -> IO ()
+performAction action = case action of
+  DeleteGroup sid -> deleteGroup sid
+  RevokeRights sid rights -> revokeRights sid rights
+  RevokeAllRights sid -> revokeAllRights sid
+  RemoveDeny sid target -> editDeny c_deny_remove sid target
+  DeleteAccount number sid -> removeAccount number sid
+  RestorePassword number sid password -> verifyAccount number sid Nothing >> setPassword number password
+  KeepPassword file number password -> keepPassword file number password
+  WritePasswordFile file entries -> writePasswordFile file entries
+  DeleteStagedFile file identity -> removeStagedFile file identity
+  DeleteStagedEntry file -> removeFileEntry file (stagedName (takeFileName file)) Nothing
+  DeletePasswordFile file -> removeFileEntry file (takeFileName file) Nothing
+
+withGroup :: (CWString -> IO a) -> IO a
+withGroup = withCWString (T.unpack groupName)
+
+-- | The errors a call that makes a group or an account answers when the
+-- name is taken: @ERROR_ALIAS_EXISTS@ (winerror.h), and @NERR_GroupExists@
+-- and @NERR_UserExists@ (lmerr.h).
+errorAliasExists, errorGroupExists, errorUserExists :: ErrCode
+errorAliasExists = 1379
+errorGroupExists = 2223
+errorUserExists = 2224
+
+-- | Throw the failure of a call that makes a group or an account and
+-- answered the error code: for a name that is taken, that it appeared
+-- after nova-nix looked, and was left as it is.
+failureToMake :: Text -> Ptr CString -> ErrCode -> IO a
+failureToMake what failedOut code
+  | code `elem` [errorAliasExists, errorGroupExists, errorUserExists] =
+      ioError (userError (T.unpack what <> " appeared after nova-nix looked at the machine, so nothing was made or changed (Windows error " <> show code <> ")"))
+  | otherwise = failure failedOut code
+
+makeGroup :: IO Sid
+makeGroup =
+  withGroup $ \group -> withCWString (T.unpack groupComment) $ \comment -> alloca $ \sidOut -> alloca $ \failedOut -> do
+    code <- c_group_make group comment sidOut failedOut
+    when (code /= 0) (failureToMake ("a group or an account named " <> groupName) failedOut code)
+    peek sidOut >>= takeSid >>= maybe (ioError (userError "nn_build_group_make did not answer the SID of the group")) pure
+
+deleteGroup :: Sid -> IO ()
+deleteGroup sid = withGroup $ \group -> withSid sid $ \cSid -> checked (c_group_remove group cSid)
+
+grantRights :: Sid -> [LogonRight] -> IO ()
+grantRights sid rights = withGroup $ \group -> withSid sid $ \cSid -> checked (c_rights_add group cSid (rightMask rights))
+
+revokeRights :: Sid -> [LogonRight] -> IO ()
+revokeRights sid rights = withSid sid $ \cSid -> checked (c_rights_remove cSid (rightMask rights))
+
+-- | Take every right of the group with the SID, which an uninstall does
+-- as it deletes the group next.
+revokeAllRights :: Sid -> IO ()
+revokeAllRights sid = withSid sid $ \cSid -> checked (c_rights_remove_all cSid)
+
+-- | Change the entry that denies the group with the SID in a directory's
+-- list, with the call that puts it first or the one that takes it away.
+editDeny :: (CWString -> CWString -> CULong -> Ptr CString -> IO ErrCode) -> Sid -> DenyTarget -> IO ()
+editDeny call sid target = do
+  path <- denyDirectory target
+  withCWString path $ \cPath -> withSid sid $ \cSid ->
+    checked (call cPath cSid (fromIntegral denyMask))
+
+-- | Make the account of a number with a password, and its SID, in no group
+-- yet.
+makeAccount :: Int -> Password -> IO Sid
+makeAccount number password =
+  withCWString (T.unpack (slotName number)) $ \name ->
+    withCWString (T.unpack (passwordText password)) $ \secret ->
+      withCWString (T.unpack accountComment) $ \comment -> alloca $ \sidOut -> alloca $ \failedOut -> do
+        code <- c_account_make name secret comment sidOut failedOut
+        when (code /= 0) (failureToMake ("a local account or group named " <> slotName number) failedOut code)
+        peek sidOut >>= takeSid >>= maybe (ioError (userError "nn_build_account_make did not answer the SID of the account")) pure
+
+-- | Check that the account of a number has the SID, and the comment where
+-- one is given.
+verifyAccount :: Int -> Sid -> Maybe Text -> IO ()
+verifyAccount number sid comment =
+  withCWString (T.unpack (slotName number)) $ \name -> withSid sid $ \cSid ->
+    maybe ($ nullPtr) (withCWString . T.unpack) comment $ \cComment ->
+      checked (c_account_verify name cSid cComment)
+
+setPassword :: Int -> Password -> IO ()
+setPassword number password =
+  withCWString (T.unpack (slotName number)) $ \name ->
+    withCWString (T.unpack (passwordText password)) $ \secret ->
+      checked (c_account_password name secret)
+
+-- | Give the account of a number, which has the SID and is nova-nix's, what
+-- a build account is besides its password: membership of the group, which
+-- has the other SID, a password it cannot change, and a place off the
+-- sign-in screen.
+configureAccount :: Int -> Sid -> Sid -> IO ()
+configureAccount number account group =
+  withCWString (T.unpack (slotName number)) $ \name -> withSid account $ \cAccount -> withGroup $ \cGroup -> withSid group $ \cGroupSid ->
+    checked (c_account_configure name cAccount cGroup cGroupSid)
+
+removeAccount :: Int -> Sid -> IO ()
+removeAccount number sid =
+  withCWString (T.unpack (slotName number)) $ \name -> withSid sid $ \cSid -> checked (c_account_remove name cSid)
+
+-- | Write the new password file under its own name, beside the one at the
+-- path, created with the descriptor that keeps every account but the ones
+-- it names from it, and give its identity.
+stagePasswordFile :: FilePath -> [(Int, Password)] -> IO FileIdentity
+stagePasswordFile file entries =
+  withState file $ \root below -> withCWString (stagedName (takeFileName file)) $ \staged -> withCWString (T.unpack passwordFileSddl) $ \sddl ->
+    BS.useAsCStringLen (renderPasswordFile entries) $ \(bytes, size) ->
+      withIdentityOut $ \identity ->
+        checked (c_file_stage root below staged sddl (castPtr bytes) (fromIntegral size) identity)
+
+-- | Put the staged file, which must be the one with the identity, in the
+-- password file's place, replacing it, a read-only file included.
+replacePasswordFile :: FilePath -> FileIdentity -> IO ()
+replacePasswordFile file identity =
+  withState file $ \root below -> withCWString (stagedName (takeFileName file)) $ \staged -> withCWString (takeFileName file) $ \name ->
+    withIdentityIn (Just identity) $ \expected ->
+      checkedStaged (stagedPath file) (c_file_replace root below staged name expected)
+
+-- | Make the password file hold the accounts: stage them, and replace the
+-- file, the staged file removed where that fails.
+writePasswordFile :: FilePath -> [(Int, Password)] -> IO ()
+writePasswordFile file entries = do
+  identity <- stagePasswordFile file entries
+  replacePasswordFile file identity `onException` removeStagedFile file identity
+
+-- | Put the password of an account in the password file, which is made
+-- where it is not there, with the other accounts' passwords it holds.
+keepPassword :: FilePath -> Int -> Password -> IO ()
+keepPassword file number password = do
+  state <- passwordFileState file
+  held <- case state of
+    FileAbsent -> pure []
+    FilePresent (Right entries) -> pure entries
+    _ -> ioError (userError ("the password file " <> file <> " cannot be read, to keep a password in it"))
+  writePasswordFile file (Map.toAscList (Map.insert number password (Map.fromList held)))
+
+-- | Delete the entry of the password file's directory with the name, as
+-- itself, whatever it is and a read-only file too, where it is the file
+-- with the identity if one is given.
+removeFileEntry :: FilePath -> FilePath -> Maybe FileIdentity -> IO ()
+removeFileEntry file name expected =
+  withState file $ \root below -> withCWString name $ \entry ->
+    withIdentityIn expected $ \identity -> checkedStaged (takeDirectory file </> name) (c_file_remove root below entry identity)
+
+-- | Delete the file staged beside the password file at the path, where it
+-- is the file with the identity.
+removeStagedFile :: FilePath -> FileIdentity -> IO ()
+removeStagedFile file identity = removeFileEntry file (stagedName (takeFileName file)) (Just identity)
+
+-- | Where the file staged beside the password file at the path is.
+stagedPath :: FilePath -> FilePath
+stagedPath file = takeDirectory file </> stagedName (takeFileName file)
+
+-- | The error of the calls on a staged file that finds a file that is not the
+-- one that was written (@NN_BUILD_NOT_STAGED_FILE@), which is an error of
+-- the library's own.
+errorNotStaged :: ErrCode
+errorNotStaged = 0x20000001
+
+-- | Run a call on a file that may be a staged one, which answers
+-- 'errorNotStaged' where the file it found is not the one that was written,
+-- and leaves it alone, as the failure says.
+checkedStaged :: FilePath -> (Ptr CString -> IO ErrCode) -> IO ()
+checkedStaged path call = alloca $ \failedOut -> do
+  code <- call failedOut
+  when (code == errorNotStaged) (ioError (userError ("the file " <> path <> " is not the one nova-nix wrote, and is left as it is")))
+  when (code /= 0) (failure failedOut code)
+
+-- ---------------------------------------------------------------------------
+-- Foreign calls
+-- ---------------------------------------------------------------------------
+
+-- | Throw the failure of a call that answered the error code, naming the
+-- call it says failed and the code, which the system has no message for
+-- where the Network Management API made it.
+failure :: Ptr CString -> ErrCode -> IO a
+failure failedOut code = do
+  call <- maybePeek peekCString =<< peek failedOut
+  failWith (fromMaybe "nn_build_accounts" call <> " (error " <> show code <> ")") code
+
+-- | Run a call that answers an error code and names the call that failed,
+-- throwing its failure.
+checked :: (Ptr CString -> IO ErrCode) -> IO ()
+checked call = alloca $ \failedOut -> do
+  code <- call failedOut
+  when (code /= 0) (failure failedOut code)
+
+-- The calls that reach the account database, the security policy or the
+-- disk are safe, so they block only the thread that makes them.
+
+foreign import ccall unsafe "nn_build_accounts.h nn_build_random"
+  c_random :: Ptr Word8 -> CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_domain_controller"
+  c_domain_controller :: Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_windows_build"
+  c_windows_build :: Ptr CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_name_info"
+  c_name_info :: CWString -> Ptr CInt -> Ptr CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_account_names"
+  c_account_names :: CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_group_make"
+  c_group_make :: CWString -> CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_group_remove"
+  c_group_remove :: CWString -> CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_account_make"
+  c_account_make :: CWString -> CWString -> CWString -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_account_verify"
+  c_account_verify :: CWString -> CWString -> CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_account_password"
+  c_account_password :: CWString -> CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_account_configure"
+  c_account_configure :: CWString -> CWString -> CWString -> CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_account_remove"
+  c_account_remove :: CWString -> CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_rights_held"
+  c_rights_held :: CWString -> Ptr CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_rights_add"
+  c_rights_add :: CWString -> CWString -> CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_rights_remove"
+  c_rights_remove :: CWString -> CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_rights_remove_all"
+  c_rights_remove_all :: CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_directory"
+  c_directory :: CInt -> Ptr CWString -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_deny_present"
+  c_deny_present :: CWString -> CWString -> CULong -> Ptr CInt -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_deny_add"
+  c_deny_add :: CWString -> CWString -> CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_deny_remove"
+  c_deny_remove :: CWString -> CWString -> CULong -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_file_state"
+  c_file_state :: CWString -> CWString -> CWString -> CInt -> Ptr CInt -> Ptr CULong -> Ptr (Ptr Word8) -> Ptr CULong -> Ptr CWString -> Ptr Word64 -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_file_stage"
+  c_file_stage :: CWString -> CWString -> CWString -> CWString -> Ptr Word8 -> CULong -> Ptr Word64 -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_file_replace"
+  c_file_replace :: CWString -> CWString -> CWString -> CWString -> Ptr Word64 -> Ptr CString -> IO ErrCode
+
+foreign import ccall safe "nn_build_accounts.h nn_build_file_remove"
+  c_file_remove :: CWString -> CWString -> CWString -> Ptr Word64 -> Ptr CString -> IO ErrCode
+
+#else
+
+passwordFileState _ = ioError (userError (T.unpack notWindows))
+
+checkBuildAccounts _ _ = pure (Left notWindows)
+
+makeBuildAccounts _ = pure (Left notWindows)
+
+undoMade _ cause leftovers = pure (rolledBack cause leftovers)
+
+planRemoval _ = pure []
+
+removeBuildAccounts _ = pure (Left notWindows)
+
+denyDirectory _ = ioError (userError (T.unpack notWindows))
+
+-- | Why a system with no Windows accounts refuses.
+notWindows :: Text
+notWindows = "the build accounts are made on Windows only"
+
+#endif

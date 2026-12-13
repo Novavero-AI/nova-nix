@@ -244,8 +244,16 @@ module Nix.Store.Access
     validPathSddl,
     trustedFileSddl,
     trustedFileEntries,
+    passwordFileSddl,
+
+    -- * Win32 numbers
+    errorFileNotFound,
+    errorPathNotFound,
+    fileAddFile,
+    fileAddSubdirectory,
 
     -- * Well-known accounts
+    buildersGroupName,
     localSystemSid,
     administratorsSid,
     serviceSid,
@@ -585,11 +593,6 @@ foreign import ccall unsafe "nn_winfs.h nn_entry_set_owner_dacl"
 storeAccounts :: IO StoreAccounts
 storeAccounts = StoreAccounts <$> tokenUserSid <*> localGroupSid buildersGroupName
 
--- | The name of the build accounts' local group, as upstream names its
--- Linux build users' group.
-buildersGroupName :: String
-buildersGroupName = "nixbld"
-
 -- | The SID of the local group the name names on this machine, or
 -- 'Nothing' where it has no local group of that name: none at all, or an
 -- account of another kind.  A failure names the call that failed.
@@ -694,20 +697,17 @@ directoryChangeable dir = do
   target <- win32FilePath dir
   withCWString target $ \cTarget ->
     alloca $ \grantedOut -> alloca $ \failedOut -> do
-      code <- c_nn_dir_access cTarget (fileListDirectory .|. fileAddFile .|. fileAddSubdirectory) grantedOut failedOut
+      code <- c_nn_dir_access cTarget (fileListDirectory .|. fromIntegral (fileAddFile .|. fileAddSubdirectory)) grantedOut failedOut
       case code of
         0 -> (/= 0) <$> peek grantedOut
         _ -> do
           call <- maybePeek peekCString =<< peek failedOut
           failWith (fromMaybe "nn_dir_access" call) code
 
--- | @FILE_LIST_DIRECTORY@, @FILE_ADD_FILE@ and @FILE_ADD_SUBDIRECTORY@
--- (winnt.h), the rights a directory is opened for to list it and to add
--- files and subdirectories to it.
-fileListDirectory, fileAddFile, fileAddSubdirectory :: CULong
+-- | @FILE_LIST_DIRECTORY@ (winnt.h), the right a directory is opened for
+-- to list it.
+fileListDirectory :: CULong
 fileListDirectory = 0x1
-fileAddFile = 0x2
-fileAddSubdirectory = 0x4
 
 -- | Check a directory on the way to a store, given the machine's
 -- accounts and the store's directory, where it exists, and create it
@@ -751,13 +751,6 @@ entrySecurity path =
             | otherwise -> do
                 call <- maybePeek peekCString =<< peek failedOut
                 failWith (fromMaybe "nn_entry_security" call) code
-
--- | @ERROR_FILE_NOT_FOUND@ and @ERROR_PATH_NOT_FOUND@ (winerror.h), the
--- errors CreateFileW gives when nothing has the name, or a directory on
--- the way to it is missing.
-errorFileNotFound, errorPathNotFound :: ErrCode
-errorFileNotFound = 2
-errorPathNotFound = 3
 
 -- | The user this process runs as, its token's user.  A failure names
 -- the call that failed, which the shim reports beside its error.
@@ -2003,6 +1996,23 @@ checkServiceBinary = pure . Right
 #endif
 
 -- ---------------------------------------------------------------------------
+-- Win32 numbers
+-- ---------------------------------------------------------------------------
+
+-- | @ERROR_FILE_NOT_FOUND@ and @ERROR_PATH_NOT_FOUND@ (winerror.h), the
+-- errors CreateFileW gives when nothing has the name, or a directory on
+-- the way to it is missing.
+errorFileNotFound, errorPathNotFound :: Word32
+errorFileNotFound = 2
+errorPathNotFound = 3
+
+-- | @FILE_ADD_FILE@ and @FILE_ADD_SUBDIRECTORY@ (winnt.h), the rights to
+-- create a file in a directory and to create a directory in it.
+fileAddFile, fileAddSubdirectory :: Word32
+fileAddFile = 0x2
+fileAddSubdirectory = 0x4
+
+-- ---------------------------------------------------------------------------
 -- The Windows access control list
 -- ---------------------------------------------------------------------------
 
@@ -2137,6 +2147,27 @@ trustedFileGrants = map (Grant ItselfAlone fileAllAccess) . trustedSids
 trustedFileEntries :: Sid -> [AclEntry]
 trustedFileEntries = map grantEntry . trustedFileGrants
 
+-- | The security descriptor, in SDDL, that the file holding the build
+-- accounts' passwords is created with on Windows: owned by Administrators,
+-- with a protected DACL that grants full control to SYSTEM and
+-- Administrators, read access to the service ('novaNixServiceSid'), and
+-- nothing to any other account, with no inheritance flags, which Windows
+-- would not keep on a file.  The owner is named because a file with none
+-- is owned by its creator, whose own account would then keep the owner's
+-- implicit right to change the list; an elevated token holds
+-- Administrators as a group it may own objects as, so Windows accepts it.
+passwordFileSddl :: Text
+passwordFileSddl =
+  "O:"
+    <> sidText administratorsSid
+    <> protectedDacl
+    <> foldMap
+      grantSddl
+      [ Grant ItselfAlone fileAllAccess localSystemSid,
+        Grant ItselfAlone fileAllAccess administratorsSid,
+        Grant ItselfAlone fileGenericRead novaNixServiceSid
+      ]
+
 -- | One allow entry of a DACL nova-nix writes: whether it is passed to
 -- what a directory holds, the rights, and the account it grants them to.
 data Grant = Grant !Inheritance !Word32 !Sid
@@ -2211,6 +2242,12 @@ readControl = 0x20000
 fileAllAccess :: Word32
 fileAllAccess = 0x1F01FF
 
+-- | @FILE_GENERIC_READ@ (winnt.h): reading a file's data, attributes and
+-- security descriptor, which .NET calls @FileSystemRights.Read@ with the
+-- @Synchronize@ right it adds to every allow entry it writes.
+fileGenericRead :: Word32
+fileGenericRead = 0x120089
+
 -- | @FILE_GENERIC_READ | FILE_GENERIC_EXECUTE@ (winnt.h): .NET's
 -- @FileSystemRights.ReadAndExecute@ with the @Synchronize@ right .NET
 -- adds to every allow entry it writes.
@@ -2252,6 +2289,11 @@ subauthorityBytes = 4
 -- the daemon is to run as will run as.
 novaNixServiceSid :: Sid
 novaNixServiceSid = serviceSid "nova-nix"
+
+-- | The name of the build accounts' local group, as upstream names its
+-- Linux build users' group.
+buildersGroupName :: String
+buildersGroupName = "nixbld"
 
 -- | The local Administrators group, the installer's
 -- @BuiltinAdministratorsSid@.

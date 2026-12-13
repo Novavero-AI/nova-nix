@@ -160,8 +160,9 @@ without building Hello when the cache lacks a rung a change altered.
 - A sandbox on Windows, and on macOS unless `sandbox = true`. On Linux a build
   is sandboxed as upstream's is, without upstream's seccomp filter.
 - A multi-user install on Windows that builds as separate accounts: `nova-nix
-  daemon install` registers the daemon as a service that starts at boot and
-  keeps the store, but its builds do not yet run as build accounts.
+  daemon install` registers the daemon as a service that starts at boot, keeps
+  the store and makes the build accounts, but its builds do not yet run as
+  them.
 - A URL as a target. A target is a file, a directory or a `<NAME>` the search
   path finds.
 - Automatic garbage collection, and roots for the files a running program has

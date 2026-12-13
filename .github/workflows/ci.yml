@@ -896,14 +896,47 @@ jobs:
       # result the service owns, and is refused a build through it.  The
       # runner's administrator, a trusted user, builds through the pipe.
       # The service's event log entries show their messages, not a note
-      # that the source has no description.  The uninstall stops the running
-      # service, removes it and its source, and gives the store back to the
-      # runner's user, who then uses it directly again; a second uninstall
-      # finds nothing to do.  An install again, the service deleted and an
-      # uninstall that names the store hands the store back where no
-      # service is left to name it, and an uninstall that names another
-      # store than the service's is refused.  The account, its task, the
-      # service and the directories are removed however the step ends; the
+      # that the source has no description.  The install also makes the
+      # build accounts, which the step checks as Windows reports them: the
+      # group nixbld and the accounts nixbld1 to nixbld32 in it, hidden from
+      # the sign-in screen, with passwords that never expire and cannot be
+      # changed; the group's four rights in the local security policy; the
+      # entries that deny the group creating a file and a directory in four
+      # directories, each list protected as it was before the install, and
+      # the access lists below them as they were; and the
+      # password file, owned by Administrators, whose access list names
+      # SYSTEM, Administrators and the service alone, whose lines name each
+      # account with a password of its own, and none of which any command
+      # printed.  The suite logs each account on with its password as a
+      # batch job, acts as it, and checks that its token holds Users, that
+      # it is refused creating a file and a directory in each of the four
+      # directories, and that it is not refused in a directory that grants
+      # Users those rights.  Installs beside a group or an
+      # account of those names that nova-nix did not make, over a password
+      # file that the runner owns, whatever it holds, and of a count that is
+      # no number of accounts, are refused with nothing changed.  The
+      # suite also reads the password file of a tree whose store directory
+      # is a junction and of one whose state directory is, and checks that
+      # neither is opened through, and that the calls which open and rename
+      # an entry of a directory refuse a name with a separator or a colon in
+      # it.  An
+      # install over its own accounts with a smaller count removes the
+      # accounts above it and sets the passwords of those that stay again.
+      # The uninstall stops the running
+      # service, removes it and its source and the build accounts, and gives
+      # the store back to the runner's user, who then uses it directly
+      # again; a second uninstall finds nothing to do, and the access lists
+      # of the four directories are as they were.  An install again, the
+      # service deleted and an uninstall that names the store hands the
+      # store back where no service is left to name it, and an uninstall
+      # that names another store than the
+      # service's is refused; an uninstall that names no store, with the
+      # service gone, removes the accounts and says the password file is
+      # left, which the uninstall that names the store then removes, with a
+      # link, and in a later run a directory, left at the name the new
+      # password file is written under, each deleted as itself.  The
+      # account, its task, the service, the build
+      # accounts and the directories are removed however the step ends; the
       # step that removes leftovers below takes what a killed step left.
       # The service runs with no substituter named, so a build runs
       # rather than being looked for in a cache.  Windows PowerShell
@@ -944,6 +977,8 @@ jobs:
           $untrustedExecutableStatus = 3
           $exe = cabal list-bin exe:nova-nix
           if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
+          $suite = cabal list-bin test:nova-nix-test
+          if ($LASTEXITCODE -ne 0) { throw "cabal list-bin failed with $LASTEXITCODE" }
           $id = "nova-nix-install-$PID"
           $parent = Join-Path $env:SystemDrive $id
           $store = Join-Path $parent 'store'
@@ -952,6 +987,12 @@ jobs:
           $hardLink = Join-Path $store 'second-name'
           $junction = Join-Path $store 'link-out'
           $outside = Join-Path $env:SystemDrive "$id-outside"
+          $stateAside = Join-Path $env:SystemDrive "$id-state-aside"
+          $walkScratch = Join-Path $env:SystemDrive "$id-walk"
+          # Names that are no one name of a directory, which the walk offers to
+          # the call that opens an entry and to the one that renames a file:
+          # six names, each to both.
+          $walkInvalidNames = 12
           $work = Join-Path $env:SystemDrive "$id-user"
           $weak = Join-Path $env:SystemDrive "$id-weak"
           $loose = Join-Path $env:SystemDrive "$id-loose"
@@ -971,6 +1012,40 @@ jobs:
           $administrators = 'BUILTIN\Administrators'
           $system = 'NT AUTHORITY\SYSTEM'
           $users = 'BUILTIN\Users'
+          # The build accounts the install makes (src/Nix/Daemon/BuildAccounts.hs):
+          # the group, the comments that mark the group and each account as
+          # nova-nix's, how many accounts an install makes unless it is asked for
+          # others and how many the second install asks for, the key whose values
+          # name the accounts the sign-in screen does not list, the file that holds
+          # their passwords, the group's four rights, and the rights of the password
+          # file's entry for the service as Windows reports them: FILE_GENERIC_READ
+          # (SYSTEM and Administrators hold $fullControl).  A password is Aa1! and 43
+          # characters of base64url.  The group is denied FILE_ADD_FILE (2) and
+          # FILE_ADD_SUBDIRECTORY (4), 6 together, at the root of the system drive,
+          # in ProgramData, in Public and in Windows\Temp; a directory below some
+          # of them is read to show that no entry is passed down.
+          $groupName = 'nixbld'
+          $groupComment = 'nova-nix build accounts'
+          $accountComment = 'nova-nix build account'
+          $defaultAccounts = 32
+          $fewerAccounts = 3
+          $hiddenKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+          $passwordFile = Join-Path $state 'build-account-passwords'
+          $stagedFile = "$passwordFile.new"
+          $keptFile = Join-Path $outside 'kept.txt'
+          $groupRights = @('SeBatchLogonRight', 'SeDenyInteractiveLogonRight', 'SeDenyNetworkLogonRight', 'SeDenyRemoteInteractiveLogonRight')
+          $fileGenericRead = 1179785
+          $passwordPattern = '^Aa1![A-Za-z0-9_-]{43}$'
+          # FILE_ADD_FILE (2) and FILE_ADD_SUBDIRECTORY (4), the rights to create
+          # a file in a directory and a directory in it.
+          $createRights = 6
+          $denials = @(
+            [pscustomobject]@{ Path = [IO.Path]::GetPathRoot($env:SystemRoot); Right = $createRights },
+            [pscustomobject]@{ Path = $env:ProgramData; Right = $createRights },
+            [pscustomobject]@{ Path = $env:PUBLIC; Right = $createRights },
+            [pscustomobject]@{ Path = (Join-Path $env:SystemRoot 'Temp'); Right = $createRights }
+          )
+          $beneath = @($env:SystemRoot, (Join-Path $env:ProgramData 'Microsoft'), (Join-Path $env:PUBLIC 'Documents'))
 
           # A native program run with its streams kept apart, so that a
           # refusal on stderr is read and does not end the step.
@@ -1058,16 +1133,25 @@ jobs:
           function Get-Sddls([string[]]$Paths) {
             return (($Paths | ForEach-Object { (Get-Acl -LiteralPath $_).Sddl }) -join "`n")
           }
+          # The flags of a directory's access list in SDDL, as in D:PAI(...): P
+          # is a list that takes nothing from the parent's, AI one whose
+          # inherited entries are marked as such.
+          function Get-DaclFlags([string]$Path) {
+            $sddl = (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+            $list = [regex]::Match($sddl, '^D:(?<flags>[A-Z_]*)\(')
+            if (-not $list.Success) { throw "the access list of $Path is not an SDDL list with entries: $sddl" }
+            return $list.Groups['flags'].Value
+          }
           function Get-Outside {
             return Get-Sddls @($outside, (Join-Path $outside 'kept.txt'))
           }
           function Get-Snapshot {
-            return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside)
+            return (Get-Sddls @($parent, $store, $state, $seededPath)) + "`n" + (Get-Outside) + "`n" + (Get-BuildState)
           }
           function Assert-Unchanged([string]$Label, [string]$Snapshot) {
             if ((Get-Snapshot) -ne $Snapshot) { throw "$Label changed an access list" }
             if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) { throw "$Label registered the service" }
-            "ok    $Label changed no access list and registered no service"
+            "ok    $Label changed no access list, made no build account and registered no service"
           }
 
           function Get-StorePath([string]$Printed, [string]$Name) {
@@ -1075,6 +1159,188 @@ jobs:
               return Join-Path $store $Matches['base']
             }
             throw "nova-nix printed $Printed, which names no $Name in the store"
+          }
+          # Who holds each of the group's rights, as the local security policy
+          # exports them: a SID with a star before it, or a name.
+          function Get-RightHolders {
+            $export = Join-Path $env:RUNNER_TEMP 'user-rights.inf'
+            Remove-Item -LiteralPath $export -ErrorAction SilentlyContinue
+            secedit.exe /export /cfg $export /areas USER_RIGHTS | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "secedit failed with $LASTEXITCODE" }
+            $lines = @(Get-Content -LiteralPath $export)
+            $holders = @{}
+            foreach ($right in $groupRights) {
+              $line = @($lines | Where-Object { $_ -match "^$right\s*=" })
+              $holders[$right] = @()
+              if ($line.Count -ne 0) {
+                $holders[$right] = @(($line[0] -replace '^[^=]*=\s*', '') -split ',' | ForEach-Object { $_.Trim().TrimStart('*') } | Where-Object { $_ })
+              }
+            }
+            return $holders
+          }
+
+          # What the build accounts leave of the machine, as one text to compare:
+          # the group, the accounts named like them, the password file, who holds
+          # the group's rights, and the access lists of the four directories.
+          function Get-BuildState {
+            $group = Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue
+            $accounts = @(Get-LocalUser | Where-Object { $_.Name -like "$groupName*" } | ForEach-Object { $_.Name } | Sort-Object)
+            $holders = Get-RightHolders
+            $rights = @($groupRights | ForEach-Object { '{0}={1}' -f $_, (($holders[$_] | Sort-Object) -join ',') })
+            return @(
+              "group: $($group.Name) $($group.Description)",
+              "accounts: $($accounts -join ',')",
+              "password file: $(Test-Path -LiteralPath $passwordFile)",
+              ($rights -join "`n"),
+              (Get-Sddls @($denials | ForEach-Object { $_.Path }))
+            ) -join "`n"
+          }
+
+          # The group, and exactly the accounts nixbld1 to nixbldN in it: each
+          # enabled, with a password that never expires and that it cannot
+          # change, the comment that marks it, and an entry that hides it from
+          # the sign-in screen.
+          function Assert-BuildAccounts([string]$Label, [int]$Count) {
+            $group = Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue
+            if (-not $group) { throw "$Label made no group $groupName" }
+            if ($group.Description -ne $groupComment) { throw "$Label gave the group the comment '$($group.Description)', not '$groupComment'" }
+            $names = @(1..$Count | ForEach-Object { "$groupName$_" } | Sort-Object)
+            $users = @(Get-LocalUser | Where-Object { $_.Name -like "$groupName*" })
+            $found = @($users | ForEach-Object { $_.Name } | Sort-Object)
+            if (($found -join ',') -ne ($names -join ',')) { throw "$Label left the accounts $($found -join ', '), not $($names -join ', ')" }
+            $members = @(Get-LocalGroupMember -Group $groupName | ForEach-Object { $_.Name -replace '^[^\\]*\\', '' } | Sort-Object)
+            if (($members -join ',') -ne ($names -join ',')) { throw "$Label put $($members -join ', ') in $groupName, not $($names -join ', ')" }
+            $hidden = (Get-ItemProperty -LiteralPath $hiddenKey).PSObject.Properties
+            foreach ($user in $users) {
+              $name = $user.Name
+              if (-not $user.Enabled) { throw "$name is disabled" }
+              if ($user.Description -ne $accountComment) { throw "$name has the comment '$($user.Description)', not '$accountComment'" }
+              if ($null -ne $user.PasswordExpires) { throw "the password of $name expires on $($user.PasswordExpires)" }
+              if ($user.UserMayChangePassword) { throw "$name may change its password" }
+              $value = $hidden[$name]
+              if ($null -eq $value -or $value.Value -ne 0) { throw "$name is not hidden from the sign-in screen by $hiddenKey" }
+            }
+            "ok    $Label made the group $groupName and $Count accounts in it, hidden, with passwords that never expire and cannot be changed"
+          }
+
+          # The group holds each of its four rights.
+          function Assert-GroupRights([string]$Label) {
+            $holders = Get-RightHolders
+            foreach ($right in $groupRights) {
+              if ($holders[$right] -notcontains $buildGroupSid -and $holders[$right] -notcontains $groupName) { throw "$Label did not give $groupName the right $right" }
+            }
+            "ok    $Label gave $groupName $($groupRights -join ', ')"
+          }
+
+          # An entry that denies the group creating a file and a directory, in
+          # each of the four directories: the only one for the group there, the
+          # first of the list, and passed on to nothing.  Where none is wanted,
+          # none is there.
+          function Assert-Denials([string]$Label, [bool]$Present) {
+            foreach ($target in $denials) {
+              # By SID, so that an entry left on the SID of a group that is
+              # gone, which no name reads, is found too.
+              $access = @((Get-Acl -LiteralPath $target.Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+              $rules = @($access | Where-Object { $_.AccessControlType -eq 'Deny' -and $_.IdentityReference.Value -eq $buildGroupSid })
+              if (-not $Present) {
+                if ($rules.Count -ne 0) { throw "$Label left an entry that denies $groupName in $($target.Path)" }
+                continue
+              }
+              if ($rules.Count -ne 1) { throw "$Label put $($rules.Count) entries that deny $groupName in $($target.Path), not 1" }
+              $rule = $rules[0]
+              if ([int]$rule.FileSystemRights -ne $target.Right) { throw "the entry in $($target.Path) denies the rights $([int]$rule.FileSystemRights), not $($target.Right)" }
+              if ($rule.InheritanceFlags -ne 'None' -or $rule.PropagationFlags -ne 'None' -or $rule.IsInherited) { throw "the entry in $($target.Path) is passed on or inherited" }
+              if ($access[0].AccessControlType -ne 'Deny' -or $access[0].IdentityReference.Value -ne $buildGroupSid) { throw "the entry in $($target.Path) is not the first of its list" }
+            }
+            if ($Present) { "ok    $Label denied $groupName creating a file and a directory in the four directories, by one entry in each that is passed on to nothing" }
+          }
+
+          # Each of the four directories' access lists has the flags it had
+          # before the install, P where it was protected and AI where its
+          # entries were marked as inherited: the entry is written without the
+          # directory's inheritance changing.
+          function Assert-DenialProtection([string]$Label) {
+            for ($index = 0; $index -lt $denials.Count; $index++) {
+              $path = $denials[$index].Path
+              $flags = Get-DaclFlags $path
+              if ($flags -cne $daclFlagsBefore[$index]) { throw "$Label changed the flags of the access list of $path`: they were '$($daclFlagsBefore[$index])' and are '$flags'" }
+            }
+            "ok    $Label left each of the four directories' access lists protected and marked inherited as it was"
+          }
+
+          # The group, the accounts, the entries that hide them, the password
+          # file, the group's rights and its entries in the four directories are
+          # gone, and the access lists the directories had are the ones they have.
+          function Assert-NoBuildAccounts([string]$Label) {
+            if (Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue) { throw "$Label left the group $groupName" }
+            $left = @(Get-LocalUser | Where-Object { $_.Name -like "$groupName*" } | ForEach-Object { $_.Name })
+            if ($left.Count -ne 0) { throw "$Label left the accounts $($left -join ', ')" }
+            $hiddenLeft = @((Get-ItemProperty -LiteralPath $hiddenKey -ErrorAction SilentlyContinue).PSObject.Properties | Where-Object { $_.Name -like "$groupName*" } | ForEach-Object { $_.Name })
+            if ($hiddenLeft.Count -ne 0) { throw "$Label left the entries that hide $($hiddenLeft -join ', ')" }
+            if (Test-Path -LiteralPath $passwordFile) { throw "$Label left the password file" }
+            $holders = Get-RightHolders
+            foreach ($right in $groupRights) {
+              if ($holders[$right] -contains $buildGroupSid) { throw "$Label left $groupName the right $right" }
+            }
+            Assert-Denials $Label $false
+            $denialsAfter = Get-Sddls ($denials | ForEach-Object { $_.Path })
+            if ($denialsAfter -ne $denialsBefore) { throw "$Label left the access lists of the four directories changed; before:`n$denialsBefore`nafter:`n$denialsAfter" }
+            if ((Get-Sddls $beneath) -ne $beneathBefore) { throw "$Label left the access lists below the four directories changed" }
+            "ok    $Label removed the group, the accounts, the entries that hide them, the password file, the group's rights and its entries, and left the four access lists as they were"
+          }
+
+          # The password of each account from the file, in order, which holds a
+          # line for each with its name, a tab and a password of its own.
+          function Read-Passwords([string]$Label, [int]$Count) {
+            $lines = @([IO.File]::ReadAllLines($passwordFile))
+            if ($lines.Count -ne $Count) { throw "$Label wrote $($lines.Count) lines to the password file, not $Count" }
+            $passwords = @()
+            for ($index = 1; $index -le $Count; $index++) {
+              $fields = $lines[$index - 1] -split "`t"
+              if ($fields.Count -ne 2 -or $fields[0] -ne "$groupName$index" -or $fields[1] -notmatch $passwordPattern) {
+                throw "line $index of the password file is not $groupName$index, a tab and a password"
+              }
+              $passwords += $fields[1]
+            }
+            if (@($passwords | Sort-Object -Unique -CaseSensitive).Count -ne $Count) { throw "$Label gave two accounts one password" }
+            return $passwords
+          }
+
+          # The password file is open to SYSTEM and Administrators in full and to
+          # the service to read, to no one else, in a protected list, and
+          # Administrators own it.
+          function Assert-PasswordFile([string]$Label) {
+            Assert-Grants "the password file after $Label" $passwordFile @((New-Grant $administrators $fullControl), (New-Grant $system $fullControl), (New-Grant $account $fileGenericRead))
+            Assert-Owner "the password file after $Label" $passwordFile $administrators
+          }
+
+          # None of the passwords is in any of the texts.
+          function Assert-NoPasswords([string]$Label, [string[]]$Passwords, [string[]]$Texts) {
+            foreach ($password in $Passwords) {
+              foreach ($text in $Texts) {
+                if ($text.Contains($password)) { throw "$Label shows the password of a build account" }
+              }
+            }
+            "ok    $Label shows no password of a build account"
+          }
+
+          # The suite logs each account on as a batch job, as the service logs a
+          # slot on, with the password the file holds, acts as it, and says only
+          # how many did each thing: logged on, hold Users in their token, were
+          # refused creating a file and a directory in the four directories, and
+          # were not refused in a directory that grants Users those rights.  It
+          # first acts as an account of its own that is outside the group, which
+          # the entries do not name, and fails unless that account creates
+          # something in each of the four directories, so that a refusal of a
+          # build account there is the group's entry.
+          function Assert-Logons([string]$Label, [int]$Count, [string[]]$Passwords) {
+            $logons = Invoke-Native $suite @('--build-accounts-logon', $store, "$Count")
+            if ($logons.ExitCode -ne 0) { throw "the logon of the build accounts after $Label exited $($logons.ExitCode)" }
+            Assert-Match "the logon of the build accounts after $Label" $logons.Output 'nova-nix-baseline: logged on as a batch job outside the group'
+            foreach ($result in @('logged on', 'hold Users', 'refused creating a file and a directory in the four denied directories', 'created in the directory that grants Users the right')) {
+              Assert-Match "the logon of the build accounts after $Label" $logons.Output ("--build-accounts-logon: $Count/$Count " + [regex]::Escape($result))
+            }
+            Assert-NoPasswords "the logon of the build accounts after $Label" $Passwords @($logons.Output, $logons.Error)
           }
 
           try {
@@ -1109,6 +1375,9 @@ jobs:
             }
             $snapshot = Get-Snapshot
             $outsideBefore = Get-Outside
+            $denialsBefore = Get-Sddls @($denials | ForEach-Object { $_.Path })
+            $daclFlagsBefore = @($denials | ForEach-Object { Get-DaclFlags $_.Path })
+            $beneathBefore = Get-Sddls $beneath
 
             # Installs that are refused, each before anything changes.
             $refused = Invoke-Native (Join-Path $weak 'nova-nix.exe') @('daemon', 'install', '--store', $store)
@@ -1141,9 +1410,140 @@ jobs:
             Assert-Refused 'an install of a store the service would refuse' $refused 'the service refuses a store whose directories any other account can change'
             Assert-Unchanged 'the install of a store the service would refuse' $snapshot
 
+            # Installs refused for the build accounts: beside a group, and beside
+            # an account, of the names the install makes that nova-nix did not
+            # make, and for a count that is no number of accounts.
+            New-LocalGroup -Name $groupName -Description 'made by hand' | Out-Null
+            try {
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install beside a group of the build accounts name that nova-nix did not make' $refused 'a local group named nixbld exists that nova-nix did not make'
+              Assert-Match 'the refusal gives the comment of that group' $refused.Error 'made by hand'
+              Assert-Match 'the refusal gives the comment that marks a group as nova-nix' $refused.Error ([regex]::Escape($groupComment))
+              Assert-Unchanged 'the install beside a group nova-nix did not make' $snapshot
+            } finally {
+              Remove-LocalGroup -Name $groupName
+            }
+            $foreignAccount = "${groupName}2"
+            New-LocalUser -Name $foreignAccount -NoPassword -Description 'made by hand' | Out-Null
+            try {
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install beside an account of the build accounts names that nova-nix did not make' $refused "a local account named $foreignAccount exists that nova-nix did not make"
+              Assert-Match 'the refusal gives the comment of that account' $refused.Error 'made by hand'
+              Assert-Unchanged 'the install beside an account nova-nix did not make' $snapshot
+            } finally {
+              Remove-LocalUser -Name $foreignAccount
+            }
+            $snapshot = Get-Snapshot
+            foreach ($count in '0', '1025', 'many') {
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', $count)
+              Assert-Refused "an install of $count build accounts" $refused 'takes a whole number from 1 to 1024'
+              Assert-Unchanged "the install of $count build accounts" $snapshot
+            }
+
+            # Installs refused for what is at the place the password file goes,
+            # each before anything is made, and with what a link there leads to
+            # as it was: a junction in the place of the state directory, a
+            # symbolic link in the place of the file, and a second name for a
+            # file in its place.  The junction is refused by whichever check
+            # reaches it first, so no message is pinned; what is pinned is that
+            # the install fails, changes nothing and makes nothing through it.
+            Move-Item -LiteralPath $state -Destination $stateAside
+            try {
+              New-Item -ItemType Junction -Path $state -Value $outside | Out-Null
+              try {
+                $snapshot = Get-Snapshot
+                $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+                if ($refused.ExitCode -eq 0) { throw 'an install with a junction in the place of the state directory succeeded' }
+                Assert-Unchanged 'the install with a junction in the place of the state directory' $snapshot
+                if (@(Get-ChildItem -LiteralPath $outside -Force -Filter 'build-account-passwords*').Count -ne 0) { throw 'the refused install made a password file through the junction' }
+                'ok    an install with a junction in the place of the state directory is refused and makes nothing through it'
+              } finally {
+                [IO.Directory]::Delete($state)
+              }
+            } finally {
+              Move-Item -LiteralPath $stateAside -Destination $state
+            }
+            New-Item -ItemType SymbolicLink -Path $passwordFile -Value $keptFile | Out-Null
+            try {
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a symbolic link where the password file goes' $refused 'a link is at'
+              Assert-Match 'the refusal names the link' $refused.Error 'build-account-passwords'
+              Assert-Unchanged 'the install over a symbolic link where the password file goes' $snapshot
+              if ([IO.File]::ReadAllText($keptFile) -ne 'outside the store') { throw 'the refused install changed what the link leads to' }
+            } finally {
+              [IO.File]::Delete($passwordFile)
+            }
+            New-Item -ItemType HardLink -Path $passwordFile -Value $seededPath | Out-Null
+            try {
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a file with a second name where the password file goes' $refused 'has more than one name'
+              Assert-Match 'the refusal names the file' $refused.Error 'build-account-passwords'
+              Assert-Unchanged 'the install over a file with a second name where the password file goes' $snapshot
+            } finally {
+              Remove-Item -LiteralPath $passwordFile -Force
+            }
+
+            # A file in the password file's place that an account other than
+            # Administrators owns is no password file nova-nix wrote, whatever
+            # it holds, here the accounts and passwords in the form an install
+            # writes: the install refuses it, uses nothing in it and leaves it
+            # and its owner as they were.  An install that did not look at the
+            # owner would replace it, since no account of it exists yet.
+            $plantedSecret = 'Planted-Aa1-Password-For-Check'
+            $planted = "nixbld1`t$plantedSecret`n"
+            [IO.File]::WriteAllText($passwordFile, $planted)
+            try {
+              icacls $passwordFile /setowner $runner | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "icacls failed with $LASTEXITCODE" }
+              Assert-Owner 'the planted password file' $passwordFile $runner
+              $snapshot = Get-Snapshot
+              $refused = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+              Assert-Refused 'an install over a password file that the runner owns' $refused 'is not a password file nova-nix wrote'
+              Assert-Match 'the refusal names the owner' $refused.Error 'it is owned by S-1-5-'
+              Assert-NoPasswords 'the refusal of a password file that the runner owns' @($plantedSecret) @($refused.Output, $refused.Error)
+              Assert-Unchanged 'the install over a password file that the runner owns' $snapshot
+              if ([IO.File]::ReadAllText($passwordFile) -ne $planted) { throw 'the refused install changed the password file the runner owns' }
+              Assert-Owner 'the password file the runner owns after the refusal' $passwordFile $runner
+              if (Test-Path -LiteralPath $stagedFile) { throw 'the refused install staged a new password file' }
+            } finally {
+              Remove-Item -LiteralPath $passwordFile -Force
+            }
+
+            # The walk down to the state directory, read without the install's
+            # check of the handover in front of it, does not open through a
+            # junction in the place of the store directory or of the state
+            # directory, and the calls that open and rename an entry of a
+            # directory refuse each name that is a path or a stream.
+            $walk = Invoke-Native $suite @('--build-accounts-walk', $walkScratch)
+            if ($walk.ExitCode -ne 0) { throw "the walk of the build accounts exited $($walk.ExitCode)" }
+            $walkChecks = @(
+              'a tree of plain directories is walked and its password file found',
+              'a store directory that is a junction is not opened through',
+              'a state directory that is a junction is not opened through',
+              'a refused rename leaves the file where it was',
+              'renaming to a name of the directory is made',
+              'opening a name that is there opens it',
+              'opening a name that is not there is not found'
+            )
+            foreach ($result in $walkChecks) {
+              Assert-Match "the walk of the build accounts, $result" $walk.Output ('(?m)^--build-accounts-walk: ok ' + [regex]::Escape($result) + '\r?$')
+            }
+            $refusedNames = [regex]::Matches($walk.Output, '(?m)^--build-accounts-walk: ok (opening|renaming to) .* is an invalid name\r?$').Count
+            if ($refusedNames -ne $walkInvalidNames) { throw "the walk of the build accounts refused $refusedNames names, not $walkInvalidNames" }
+            if (Test-Path -LiteralPath $walkScratch) { throw 'the walk of the build accounts left its trees' }
+
+            # A symbolic link at the name the new password file is written
+            # under, as an install that stopped may have left, is deleted as
+            # itself, and what it leads to is never written.
+            New-Item -ItemType SymbolicLink -Path $stagedFile -Value $keptFile | Out-Null
             $first = Invoke-Native $installed @('daemon', 'install', '--store', $store)
             if ($first.ExitCode -ne 0) { throw "daemon install failed with $($first.ExitCode)" }
             Assert-Match 'the install registers the service' $first.Output '^Registered the service nova-nix'
+            Assert-Match 'the install says how many build accounts it set up and where their passwords are' $first.Output ("(?m)^Set up the build accounts nixbld1 to nixbld$defaultAccounts in the group nixbld; their passwords are in " + [regex]::Escape($passwordFile))
 
             # What the Service Control Manager holds for the service.
             $service = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'"
@@ -1188,16 +1588,62 @@ jobs:
             if ((Get-Outside) -ne $outsideBefore) { throw 'the install changed what a link in the store leads to' }
             'ok    the junction in the store is handed over as itself and what it leads to is as it was'
 
+            # The build accounts the install made.
+            $buildGroupSid = (Get-LocalGroup -Name $groupName).SID.Value
+            Assert-BuildAccounts 'the install' $defaultAccounts
+            Assert-GroupRights 'the install'
+            Assert-Denials 'the install' $true
+            Assert-DenialProtection 'the install'
+            if ((Get-Sddls $beneath) -ne $beneathBefore) { throw 'the install changed the access lists below the four directories' }
+            'ok    the access lists below the four directories are as they were'
+            $passwords = @(Read-Passwords 'the install' $defaultAccounts)
+            Assert-PasswordFile 'the install'
+            Assert-NoPasswords 'the install' $passwords @($first.Output, $first.Error)
+            Assert-Logons 'the install' $defaultAccounts $passwords
+            if (Test-Path -LiteralPath $stagedFile) { throw 'the install left a file at the name the new password file is written under' }
+            if ([IO.File]::ReadAllText($keptFile) -ne 'outside the store') { throw 'the install wrote through a link at the name the new password file is written under' }
+            'ok    a symbolic link at the name of the new password file was deleted as itself, and what it led to was not written'
             # A second install updates the service and has nothing to hand
             # over; an install for another store is refused and changes
             # nothing.
-            $again = Invoke-Native $installed @('daemon', 'install', '--store', $store)
+            $again = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts")
             if ($again.ExitCode -ne 0) { throw "the second daemon install failed with $($again.ExitCode)" }
             Assert-Match 'a second install updates the service' $again.Output '^Updated the service nova-nix'
             Assert-Match 'a second install has nothing to hand over' $again.Output '(?m)^0 entries of the store'
+            Assert-Match 'a second install says how many build accounts it set up' $again.Output "(?m)^Set up the build accounts nixbld1 to nixbld$fewerAccounts in the group nixbld"
+            Assert-BuildAccounts 'the second install' $fewerAccounts
+            Assert-GroupRights 'the second install'
+            Assert-Denials 'the second install' $true
+            Assert-DenialProtection 'the second install'
+            $reset = @(Read-Passwords 'the second install' $fewerAccounts)
+            for ($index = 0; $index -lt $fewerAccounts; $index++) {
+              if ($reset[$index] -ceq $passwords[$index]) { throw "the second install kept the password of nixbld$($index + 1)" }
+            }
+            'ok    the second install removed the accounts above the count and set the passwords of the rest again'
+            Assert-PasswordFile 'the second install'
+            Assert-NoPasswords 'the second install' ($passwords + $reset) @($again.Output, $again.Error)
+            Assert-Logons 'the second install' $fewerAccounts $reset
             $elsewhere = Invoke-Native $installed @('daemon', 'install', '--store', $other)
             Assert-Refused 'an install for another store' $elsewhere ('installed for the store ' + [regex]::Escape($store))
             if (Test-Path -LiteralPath $other) { throw "the refused install made $other" }
+
+            # An install over a read-only password file, and over a read-only
+            # file at the name the new one is written under: both are replaced.
+            Set-ItemProperty -LiteralPath $passwordFile -Name IsReadOnly -Value $true
+            [IO.File]::WriteAllText($stagedFile, 'left by an install that stopped')
+            Set-ItemProperty -LiteralPath $stagedFile -Name IsReadOnly -Value $true
+            $third = Invoke-Native $installed @('daemon', 'install', '--store', $store, '--build-accounts', "$fewerAccounts")
+            if ($third.ExitCode -ne 0) { throw "the install over a read-only password file failed with $($third.ExitCode): $($third.Error)" }
+            if ((Get-Item -LiteralPath $passwordFile).IsReadOnly) { throw 'the install over a read-only password file left it read-only' }
+            if (Test-Path -LiteralPath $stagedFile) { throw 'the install left a file at the name the new password file is written under' }
+            $replaced = @(Read-Passwords 'the install over a read-only password file' $fewerAccounts)
+            for ($index = 0; $index -lt $fewerAccounts; $index++) {
+              if ($replaced[$index] -ceq $reset[$index]) { throw "the install over a read-only password file kept the password of nixbld$($index + 1)" }
+            }
+            Assert-PasswordFile 'the install over a read-only password file'
+            Assert-NoPasswords 'the install over a read-only password file' ($reset + $replaced) @($third.Output, $third.Error)
+            Assert-Logons 'the install over a read-only password file' $fewerAccounts $replaced
+            'ok    a read-only password file and a read-only file at the name of the new one were replaced, with the descriptor of the new file'
 
             # The daemon's environment, which the service reads when it starts.
             Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$serviceName" -Name Environment -Type MultiString -Value @('NIX_CONFIG=substituters =')
@@ -1372,13 +1818,18 @@ jobs:
             if ($undescribed.Count -ne 0) { throw "$($undescribed.Count) entries of $serviceName show the note that their source has no description: $($undescribed[0].Message)" }
             "ok    the Application log shows $($events.Count) entries of $serviceName as written"
 
-            # The uninstall, of the service while it runs.
+            # The uninstall, of the service while it runs, with a file left at
+            # the name the new password file is written under.
+            [IO.File]::WriteAllText($stagedFile, 'left by an install that stopped')
             $removed = Invoke-Native $installed @('daemon', 'uninstall')
             if ($removed.ExitCode -ne 0) { throw "daemon uninstall failed with $($removed.ExitCode)" }
             Assert-Match 'the uninstall removes the service' $removed.Output '^Removed the service nova-nix'
             Wait-ServiceGone 'the uninstall'
             if (Test-Path -LiteralPath $sourceKey) { throw "the Event Log source is still registered at $sourceKey" }
             'ok    the service and its Event Log source are gone'
+            Assert-Match 'the uninstall says how many build accounts it removed' $removed.Output "(?m)^Removed $fewerAccounts build accounts\."
+            Assert-NoBuildAccounts 'the uninstall'
+            if (Test-Path -LiteralPath $stagedFile) { throw 'the uninstall left the file at the name the new password file is written under' }
             $handedBack = @((New-Grant $runner $fullControl), (New-Grant $administrators $fullControl), (New-Grant $system $fullControl))
             Assert-Grants 'the store' $store ($handedBack + @((New-Grant $users $readAndExecute)))
             Assert-Grants 'the parent made for the store' $parent $handedBack
@@ -1402,6 +1853,12 @@ jobs:
             if ($installedAgain.ExitCode -ne 0) { throw "the daemon install after the uninstall failed with $($installedAgain.ExitCode)" }
             Assert-Match 'the install after an uninstall registers the service' $installedAgain.Output '^Registered the service nova-nix'
             Assert-Match 'the install after an uninstall hands the store over again' $installedAgain.Output '(?m)^[1-9][0-9]* entries of the store'
+            Assert-Match 'the install after an uninstall says how many build accounts it set up' $installedAgain.Output "(?m)^Set up the build accounts nixbld1 to nixbld$defaultAccounts in the group nixbld"
+            $buildGroupSid = (Get-LocalGroup -Name $groupName).SID.Value
+            Assert-BuildAccounts 'the install after an uninstall' $defaultAccounts
+            Assert-GroupRights 'the install after an uninstall'
+            Assert-Denials 'the install after an uninstall' $true
+            Assert-DenialProtection 'the install after an uninstall'
             $elsewhere = Invoke-Native $installed @('daemon', 'uninstall', '--store', $other)
             Assert-Refused 'an uninstall for another store' $elsewhere ('installed for the store ' + [regex]::Escape($store))
 
@@ -1443,16 +1900,40 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "sc delete failed with $LASTEXITCODE" }
             Wait-ServiceGone 'sc delete'
             Assert-Grants 'the store whose service was deleted' $store ($trusted + @((New-Grant $users $readAndExecute)))
+            $unnamed = Invoke-Native $installed @('daemon', 'uninstall')
+            if ($unnamed.ExitCode -ne 0) { throw "daemon uninstall with no store failed with $($unnamed.ExitCode)" }
+            Assert-Match 'an uninstall that names no store, with the service gone, says so' $unnamed.Output 'is not installed'
+            Assert-Match 'an uninstall that names no store says how many build accounts it removed' $unnamed.Output "(?m)^Removed $defaultAccounts build accounts\."
+            if ($unnamed.Output -match 'handed back') { throw "an uninstall that names no store handed something back: $($unnamed.Output)" }
+            Assert-Match 'an uninstall that names no store says the password file is left' $unnamed.Error '(?s)warning: no store is named.*is left in place.*uninstall --store DIR removes it'
+            if (Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue) { throw 'the uninstall that names no store left the group' }
+            if (-not (Test-Path -LiteralPath $passwordFile)) { throw 'the uninstall that names no store removed the password file' }
+            'ok    an uninstall that names no store removed the accounts and said the password file is left'
+            # A symbolic link at the name the new password file is written
+            # under, which an install that stopped may have left, is deleted as
+            # itself, and what it leads to is not written.
+            New-Item -ItemType SymbolicLink -Path $stagedFile -Value $keptFile | Out-Null
             $orphan = Invoke-Native $installed @('daemon', 'uninstall', '--store', $store)
             if ($orphan.ExitCode -ne 0) { throw "daemon uninstall --store failed with $($orphan.ExitCode)" }
             Assert-Match 'an uninstall of a store whose service is gone says so' $orphan.Output 'is not installed'
             Assert-Match 'an uninstall of a store whose service is gone hands the store back' $orphan.Output '(?m)^[1-9][0-9]* entries of the store were handed back'
+            Assert-NoBuildAccounts 'the uninstall of a store whose service is gone'
+            if (Get-Item -LiteralPath $stagedFile -Force -ErrorAction SilentlyContinue) { throw 'the uninstall left a link at the name the new password file is written under' }
+            if ([IO.File]::ReadAllText($keptFile) -ne 'outside the store') { throw 'the uninstall changed what a link at the name the new password file is written under leads to' }
+            'ok    a symbolic link at the name of the new password file was deleted as itself, and what it led to was not written'
             if (Test-Path -LiteralPath $sourceKey) { throw "the Event Log source is still registered at $sourceKey" }
             Assert-Grants 'the store handed back without its service' $store ($handedBack + @((New-Grant $users $readAndExecute)))
             Assert-Grants 'the parent handed back without its service' $parent $handedBack
+            # A directory at that name is deleted too.
+            New-Item -ItemType Directory -Path $stagedFile | Out-Null
+            $directoryLeft = Invoke-Native $installed @('daemon', 'uninstall', '--store', $store)
+            if ($directoryLeft.ExitCode -ne 0) { throw "daemon uninstall over a directory at the name the new password file is written under failed with $($directoryLeft.ExitCode): $($directoryLeft.Error)" }
+            if (Get-Item -LiteralPath $stagedFile -Force -ErrorAction SilentlyContinue) { throw 'the uninstall left a directory at the name the new password file is written under' }
+            'ok    a directory at the name of the new password file was deleted'
             $nowhere = Invoke-Native $installed @('daemon', 'uninstall', '--store', $nowhereStore)
             if ($nowhere.ExitCode -ne 0) { throw "daemon uninstall of a store that does not exist failed with $($nowhere.ExitCode): $($nowhere.Error)" }
             if ($nowhere.Output -match 'handed back') { throw "daemon uninstall of a store that does not exist handed something back: $($nowhere.Output)" }
+            if ($nowhere.Output -match 'build accounts') { throw "daemon uninstall with no build accounts removed some: $($nowhere.Output)" }
             Assert-Match 'an uninstall of a store that does not exist has nothing to hand back' $nowhere.Output 'is not installed'
           } catch {
             # The service's state and what it logged, for a failure that
@@ -1478,11 +1959,20 @@ jobs:
               }
               sc.exe delete $serviceName | Out-Null
             }
+            # The build accounts are taken away by an uninstall where the checks
+            # ended before theirs did.
+            if ((Test-Path -LiteralPath $installed) -and (Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue)) {
+              try {
+                Invoke-Native $installed @('daemon', 'uninstall', '--store', $store) | Out-Null
+              } catch {
+                "removing the build accounts failed: $($_.Exception.Message)"
+              }
+            }
             Remove-Item -LiteralPath $sourceKey -ErrorAction SilentlyContinue
             # A junction is removed itself, so that removing the store does
             # not follow it.
             if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
-            Remove-Item -LiteralPath $parent, $outside, $work, $weak, $loose, $open, $crowded, $programFiles, $percent -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $parent, $outside, $stateAside, $walkScratch, $work, $weak, $loose, $open, $crowded, $programFiles, $percent -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       # The account checks remove the accounts, the group and the test
@@ -1494,10 +1984,12 @@ jobs:
       # installed service's own name and the Event Log source it
       # registers, nnuser for the standard user the install check runs a
       # task as, the directories under Program Files the service and
-      # install checks make, and
+      # install checks make, nixbld for the build accounts the install
+      # makes and the entries that hide them from the sign-in screen, and
       # the group's name.  A service that does not stop when
       # asked has its process ended, so that it can be deleted.  It leaves
-      # such an account's or service's rights on its SID, which the
+      # such an account's or service's rights on its SID, and the entries
+      # that deny the group creating in four directories, which the
       # discarded runner takes with it.  Windows PowerShell carries the
       # LocalAccounts module itself, where PowerShell 7 loads it through a
       # compatibility session, and sc.exe deletes a service, for which it
@@ -1529,9 +2021,11 @@ jobs:
             "removing the leftover task $($_.TaskName)"
             Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false
           }
-          @(Get-LocalUser | Where-Object { $_.Name -like 'nnslot*' -or $_.Name -like 'nnuser*' }) | ForEach-Object {
+          $hidden = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+          @(Get-LocalUser | Where-Object { $_.Name -like 'nnslot*' -or $_.Name -like 'nnuser*' -or $_.Name -like 'nixbld*' }) | ForEach-Object {
             "removing the leftover account $($_.Name)"
             Remove-LocalUser -SID $_.SID
+            Remove-ItemProperty -LiteralPath $hidden -Name $_.Name -ErrorAction SilentlyContinue
           }
           $source = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\nova-nix'
           if (Test-Path -LiteralPath $source) {

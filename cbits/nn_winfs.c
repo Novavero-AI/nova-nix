@@ -19,9 +19,17 @@
 #include <string.h>
 #include <winternl.h>
 
-/* FileCaseSensitiveInformation and its flag are absent from older SDK and
- * MinGW headers; both values are fixed ABI, defined locally. */
-enum { NN_FILE_CASE_SENSITIVE_INFORMATION = 71 };
+/* The file information classes that winternl.h does not list:
+ * FileCaseSensitiveInformation, which older SDK and MinGW headers lack with
+ * its flag, FileRenameInformationEx, which renames with flags, and
+ * FileIdInfo of GetFileInformationByHandleEx, whose enumeration the headers
+ * give only for newer Windows versions.  The values are fixed ABI, defined
+ * locally. */
+enum {
+  NN_FILE_CASE_SENSITIVE_INFORMATION = 71,
+  NN_FILE_RENAME_INFORMATION_EX = 65,
+  NN_FILE_ID_INFO = 18
+};
 
 #ifndef FILE_CS_FLAG_CASE_SENSITIVE_DIR
 #define FILE_CS_FLAG_CASE_SENSITIVE_DIR 0x00000001
@@ -1361,6 +1369,196 @@ unsigned long nn_node_open_child(void *parent, unsigned long long id,
     return GetLastError();
   }
   *node = opened;
+  return ERROR_SUCCESS;
+}
+
+/* The disposition and options of NtCreateFile, which only the DDK headers
+ * name: open what is there or make what is not (and fail where it is), a
+ * directory or a file and no directory, a link opened as itself, and reads
+ * and writes in order, which the handle needs SYNCHRONIZE for. */
+#define NN_FILE_OPEN 0x00000001UL
+#define NN_FILE_CREATE 0x00000002UL
+#define NN_FILE_DIRECTORY_FILE 0x00000001UL
+#define NN_FILE_NON_DIRECTORY_FILE 0x00000040UL
+#define NN_FILE_SYNCHRONOUS_IO_NONALERT 0x00000020UL
+#define NN_FILE_OPEN_REPARSE_POINT 0x00200000UL
+
+#ifndef OBJ_CASE_INSENSITIVE
+#define OBJ_CASE_INSENSITIVE 0x00000040L
+#endif
+
+/* The most characters a name is given to NtCreateFile with: its length in
+ * bytes is a 16-bit field. */
+#define ENTRY_NAME_MAX_CHARS (0xFFFF / sizeof(WCHAR))
+
+/* The characters no single entry name has: the two path separators, and the
+ * colon, which names a stream of an entry. */
+#define ENTRY_NAME_FORBIDDEN_CHARS L"\\/:"
+
+/* Whether the NAME of CHARS characters is the name of one entry of a
+ * directory: not empty, not longer than a name can be given, and with no
+ * separator or colon in it, so that it cannot name a path or a stream. */
+static int is_entry_name(const wchar_t *name, size_t chars) {
+  return chars != 0 && chars <= ENTRY_NAME_MAX_CHARS &&
+         wcscspn(name, ENTRY_NAME_FORBIDDEN_CHARS) == chars;
+}
+
+typedef NTSTATUS(NTAPI *nn_nt_create_file)(PHANDLE, ACCESS_MASK,
+                                           POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
+                                           PLARGE_INTEGER, ULONG, ULONG, ULONG,
+                                           ULONG, PVOID, ULONG);
+
+unsigned long nn_node_entry(void *parent, const wchar_t *name, int mode,
+                            unsigned long access, void *descriptor,
+                            void **node, const char **failed) {
+  nn_nt_create_file create_file =
+      (nn_nt_create_file)ntdll_export("NtCreateFile");
+  size_t chars = wcslen(name);
+  ULONG options = NN_FILE_OPEN_REPARSE_POINT;
+  UNICODE_STRING entry;
+  OBJECT_ATTRIBUTES attributes;
+  IO_STATUS_BLOCK iosb;
+  HANDLE opened = NULL;
+  NTSTATUS status;
+
+  *node = NULL;
+  *failed = NULL;
+  if (create_file == NULL) {
+    *failed = "NtCreateFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  if (!is_entry_name(name, chars)) {
+    *failed = "the entry's name";
+    return ERROR_INVALID_NAME;
+  }
+  if (mode == NN_ENTRY_CREATE) {
+    options |= NN_FILE_NON_DIRECTORY_FILE;
+  } else if (mode == NN_ENTRY_OPEN_DIRECTORY) {
+    options |= NN_FILE_DIRECTORY_FILE;
+  }
+  /* NtCreateFile refuses the flag that keeps a file position without the
+   * right to wait on the handle, and a handle that is not read or written
+   * in order has no use for either. */
+  if ((access & SYNCHRONIZE) != 0) {
+    options |= NN_FILE_SYNCHRONOUS_IO_NONALERT;
+  }
+  entry.Buffer = (PWSTR)name;
+  entry.Length = (USHORT)(chars * sizeof(WCHAR));
+  entry.MaximumLength = entry.Length;
+  memset(&attributes, 0, sizeof attributes);
+  attributes.Length = sizeof attributes;
+  attributes.RootDirectory = parent;
+  attributes.ObjectName = &entry;
+  attributes.Attributes = OBJ_CASE_INSENSITIVE;
+  attributes.SecurityDescriptor = mode == NN_ENTRY_CREATE ? descriptor : NULL;
+  memset(&iosb, 0, sizeof iosb);
+  status = create_file(&opened, (ACCESS_MASK)access, &attributes, &iosb, NULL,
+                       FILE_ATTRIBUTE_NORMAL, NODE_SHARE,
+                       mode == NN_ENTRY_CREATE ? NN_FILE_CREATE : NN_FILE_OPEN,
+                       options, NULL, 0);
+  if (status < 0) {
+    *failed = "NtCreateFile";
+    return dos_error(status);
+  }
+  *node = opened;
+  return ERROR_SUCCESS;
+}
+
+/* The flags of a rename that replaces: an entry of the new name is replaced,
+ * and one that is read-only is too, which needs the right to write its
+ * attributes, and with POSIX semantics, so that the replaced name goes at
+ * once where another process that holds that file open shares delete access
+ * (a holder that does not refuses the rename).  The values are those of the
+ * FILE_RENAME_* flags of the Windows SDK's ntifs.h, fixed ABI, which MinGW's
+ * headers lack. */
+#define NN_FILE_RENAME_REPLACE_IF_EXISTS 0x00000001UL
+#define NN_FILE_RENAME_POSIX_SEMANTICS 0x00000002UL
+#define NN_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE 0x00000040UL
+
+/* The argument NtSetInformationFile takes to rename with flags: the layout
+ * of FILE_RENAME_INFORMATION_EX of the Windows SDK's ntifs.h, whose flags
+ * are the first field, and which MinGW's headers lack.  The name is taken
+ * relative to root_directory. */
+typedef struct nn_file_rename_information_ex {
+  ULONG flags;
+  HANDLE root_directory;
+  ULONG file_name_length;
+  WCHAR file_name[1];
+} nn_file_rename_information_ex;
+
+unsigned long nn_node_rename(void *node, void *directory, const wchar_t *name,
+                             const char **failed) {
+  nn_nt_set_information_file set_information_file =
+      (nn_nt_set_information_file)ntdll_export("NtSetInformationFile");
+  size_t chars = wcslen(name);
+  /* The structure holds the first character of the name, so the buffer is
+   * its size and the bytes of the name, which is one character more than
+   * the name needs. */
+  size_t bytes = sizeof(nn_file_rename_information_ex) + chars * sizeof(WCHAR);
+  nn_file_rename_information_ex *information;
+  IO_STATUS_BLOCK iosb;
+  NTSTATUS status;
+
+  *failed = NULL;
+  if (set_information_file == NULL) {
+    *failed = "NtSetInformationFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  if (!is_entry_name(name, chars)) {
+    *failed = "the entry's name";
+    return ERROR_INVALID_NAME;
+  }
+  information = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, bytes);
+  if (information == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  information->flags = NN_FILE_RENAME_REPLACE_IF_EXISTS |
+                       NN_FILE_RENAME_POSIX_SEMANTICS |
+                       NN_FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
+  information->root_directory = directory;
+  information->file_name_length = (ULONG)(chars * sizeof(WCHAR));
+  wmemcpy(information->file_name, name, chars);
+  memset(&iosb, 0, sizeof iosb);
+  status = set_information_file(node, &iosb, information, (ULONG)bytes,
+                                 NN_FILE_RENAME_INFORMATION_EX);
+  LocalFree(information);
+  if (status < 0) {
+    *failed = "NtSetInformationFile(FileRenameInformationEx)";
+    return dos_error(status);
+  }
+  return ERROR_SUCCESS;
+}
+
+/* The answer to FileIdInfo, laid out as FILE_ID_INFO of the Windows SDK's
+ * winbase.h, whose FILE_ID_128 of winnt.h is the 16 bytes: MinGW's headers
+ * give both for newer Windows versions only. */
+typedef struct nn_file_id_info {
+  ULONGLONG volume_serial_number;
+  BYTE file_id[16];
+} nn_file_id_info;
+
+unsigned long nn_node_identity(void *node, unsigned long long *volume,
+                               unsigned long long *id_low,
+                               unsigned long long *id_high,
+                               const char **failed) {
+  nn_file_id_info information;
+
+  *volume = 0;
+  *id_low = 0;
+  *id_high = 0;
+  *failed = NULL;
+  memset(&information, 0, sizeof information);
+  if (!GetFileInformationByHandleEx(node, (FILE_INFO_BY_HANDLE_CLASS)NN_FILE_ID_INFO,
+                                    &information, sizeof information)) {
+    *failed = "GetFileInformationByHandleEx(FileIdInfo)";
+    return GetLastError();
+  }
+  /* The halves are only ever compared, so the byte order they are read in
+   * does not matter. */
+  memcpy(id_low, information.file_id, sizeof *id_low);
+  memcpy(id_high, information.file_id + sizeof *id_low, sizeof *id_high);
+  *volume = information.volume_serial_number;
   return ERROR_SUCCESS;
 }
 

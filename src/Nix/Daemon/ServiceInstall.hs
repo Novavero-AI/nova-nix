@@ -12,46 +12,64 @@
 -- account that runs the install, the executable and the directories on
 -- the way to it (@checkServiceBinary@ of "Nix.Store.Access", which gives
 -- the path it checked, and that is the path registered), a service
--- installed for another store, and every node of the store
--- (@checkHandover@).  A store that does not exist is refused, since
--- install makes none.  Then a service already there is stopped and the
--- store is handed to the service (@handStore@): in the store's root and
--- every node in it, the user who runs the install is replaced by the
--- service in the access list, and in the owner too where the user owns the
--- node, which then goes to Administrators; a node another account owns
--- keeps its owner.  The service is then the one account that writes the
--- store, and a user who cannot write it reads it and has paths added to it
--- through the daemon.  Last, the service is registered under
--- 'serviceName': a service with a process of its own that starts at boot,
--- runs @nova-nix daemon --store DIR@ as the virtual account, has its SID
--- in its token, and is started again when it fails.  Its token keeps
+-- installed for another store, every node of the store (@checkHandover@),
+-- and the build accounts' part (@checkBuildAccounts@ of
+-- "Nix.Daemon.BuildAccounts"): a domain controller, a group or an account
+-- of their names that nova-nix did not make, a directory that cannot have
+-- its entry and a place the password file cannot go.  A store that does not
+-- exist is refused, since install makes none.  Then a service already there is
+-- stopped and the store is handed to the service
+-- (@handStore@): in the store's root and every node in it, the user who
+-- runs the install is replaced by the service in the access list, and in
+-- the owner too where the user owns the node, which then goes to
+-- Administrators; a node another account owns keeps its owner.  The
+-- service is then the one account that writes the store, and a user who
+-- cannot write it reads it and has paths added to it through the daemon.
+--
+-- Then the build accounts are made ("Nix.Daemon.BuildAccounts"), which
+-- says what that is.  A failure after they are made undoes them as far as
+-- it can, and says what it could not.
+--
+-- Last, the service is registered under 'serviceName': a service with a
+-- process of its own that starts at boot, runs
+-- @nova-nix daemon --store DIR@ as the virtual account, has its SID in its
+-- token, and is started again when it fails.  Its token keeps
 -- SeChangeNotifyPrivilege and no other privilege.  Registering last
 -- means a failure before it leaves no service, and a run again carries on
 -- from the nodes already handed over.  An install over a service already
 -- there updates it, so that moving or upgrading nova-nix is one install
 -- and not an uninstall first, which would hand the whole store back and
--- forth; it refuses a service installed for another store, which an
--- uninstall hands back.  The Event Log source the service writes under is
--- registered with a message file that gives each message as it is
--- written, so that the event viewer shows it with no note that the source
--- has no description.  The service is not started.
+-- forth, and it sets the build accounts' passwords again; it refuses a
+-- service installed for another store, which an uninstall hands back.
+-- The Event Log source the service writes under is registered with a
+-- message file that gives each message as it is written, so that the
+-- event viewer shows it with no note that the source has no description.
+-- The registration and the source are two steps, and a failure of the
+-- second deletes a service the first made.  A failure after a service was
+-- stopped says the service is left stopped.  The service is not started.
 --
 -- == Uninstall
 --
--- The store the service was installed for, read from its command line, or
--- the one named where the service is gone, is checked first: a store that
--- cannot be handed back is refused before anything changes, and one that
--- does not exist has nothing to hand back.  Then the service is stopped,
--- waiting a bounded time for it to stop, and the store is handed back: in
--- the store's root and every node in it, the service is replaced by the
--- user who runs the uninstall in the access list, and in the owner too
--- where the service owns the node; a node another account owns keeps its
--- owner.  The store goes to the user who runs it, and not to whoever
--- installed the service, because nothing records who that was.  Last, the
--- service is deleted and the Event Log source is removed.  A run of
--- either command after one that stopped carries on from where it stopped:
--- a service already gone, a store already handed back and a source already
--- removed are not failures.
+-- The store the service was installed for, read from its command line, or the
+-- one named where the service is gone, is checked first: a store that cannot
+-- be handed back is refused before anything changes, and one that does not
+-- exist has nothing to hand back.  Then the service is stopped, waiting a
+-- bounded time for it to stop.  The build accounts are removed before the
+-- store is handed back, so that the password file is gone when the handback
+-- walks the store ("Nix.Daemon.BuildAccounts" says what is removed), each
+-- only where nova-nix made it.  A password file that cannot be removed is
+-- reported and the rest is removed; where no store is known the file is left,
+-- and that is said too.  Any other failure to remove the build accounts
+-- stops the uninstall, and says the service is left stopped.  The store is
+-- then handed back: in the store's root and every node in it, the service is
+-- replaced by the user who runs the uninstall in the access list, and in the
+-- owner too where the service owns the node; a node another account owns
+-- keeps its owner.  The store goes to the user who runs it, and not to
+-- whoever installed the service, because nothing records who that was.  Last,
+-- the service is deleted and the Event Log source is removed.  A run of
+-- either command after one that stopped carries on from where it stopped: a
+-- service already gone, a store already handed back, build accounts already
+-- removed and a source already removed are not failures.
 module Nix.Daemon.ServiceInstall
   ( -- * The service's registration
     serviceAccount,
@@ -78,14 +96,15 @@ module Nix.Daemon.ServiceInstall
 where
 
 import Data.Text (Text)
+import Nix.Daemon.BuildAccounts (SlotCount)
 import Nix.Daemon.Service (serviceName)
 import Nix.Store.Access (sameDirectory)
 #if defined(mingw32_HOST_OS)
-import Control.Exception (bracket)
+import Control.Exception (IOException, bracket, try)
 import Control.Monad (forM, forM_, unless, void, when)
 import Control.Monad.Except (ExceptT (..), runExceptT, throwError, withExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
 import Foreign.C.String (CString, CWString, peekCString, peekCWString, withCWString)
 import Foreign.C.Types (CInt, CULong (..))
@@ -93,9 +112,8 @@ import Foreign.Marshal.Alloc (alloca)
 import Foreign.Marshal.Utils (maybePeek)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
+import Nix.Daemon.BuildAccounts (AccountsRemoval (..), Made, checkBuildAccounts, failureText, madeAccounts, makeBuildAccounts, passwordFileName, planRemoval, removeBuildAccounts, stateDirectory, undoMade)
 import Nix.Store.Access (HandoverDirection (..), HandoverPlan, checkHandover, checkServiceBinary, handStore)
-import Nix.Store.DB (metaDirName)
-import System.FilePath ((</>))
 import System.Win32.Types (ErrCode, failWith, localFree)
 #endif
 
@@ -248,43 +266,55 @@ data Installation = Installation
     insRegistration :: !Registration,
     -- | How many nodes of the store it handed to the service: none for a
     -- store the service already keeps.
-    insNodes :: !Int
+    insNodes :: !Int,
+    -- | How many build accounts it made, or set the password of.
+    insAccounts :: !Int
   }
   deriving (Eq, Show)
 
--- | Install the service, given the path of the nova-nix executable it runs
--- and the directory of the store it serves (the module header says what
--- that does), or why it was refused: a system with no Windows services, a
--- process that is not elevated, an account the install is not made for,
--- an executable where an account other than administrators could change
--- it, a service installed for another store, or a store that does not
--- exist or cannot be handed to the service.  A failure of a call to Windows is thrown as the
--- error it is.
-installService :: FilePath -> FilePath -> IO (Either Text Installation)
+-- | Install the service, given the path of the nova-nix executable it runs,
+-- the directory of the store it serves and how many build accounts to make
+-- (the module header says what that does), or why it was refused: a system
+-- with no Windows services, a process that is not elevated, an account
+-- the install is not made for, an executable where an account other than
+-- administrators could change it, a service installed for another store,
+-- a store that does not exist or cannot be handed to the service, or a
+-- group, an account or a directory that the build accounts cannot be made
+-- beside.  A failure of a call to Windows is thrown as the error it is,
+-- except one after the service was stopped or the build accounts were made,
+-- which is a refusal, that says what it could not undo and that the
+-- service is left stopped.
+installService :: FilePath -> FilePath -> SlotCount -> IO (Either Text Installation)
 
 -- | What an uninstall did.
 data Removal
   = -- | There was no service.  It handed back this many nodes of the store
-    -- it was given, none where it was given none.
-    NotInstalled !Int
+    -- it was given, none where it was given none, and removed this many
+    -- build accounts, and it says what it left.
+    NotInstalled !Int !Int ![Text]
   | -- | It deleted the service, after handing back this many nodes of the
     -- store it served: none for one already handed back, or one the
-    -- service's command line does not name.
-    Removed !Int
+    -- service's command line does not name; and removing this many build
+    -- accounts, and it says what it left.
+    Removed !Int !Int ![Text]
   deriving (Eq, Show)
 
--- | Remove the service (the module header says what that does), handing
--- back the store given, or where none is the one the service is installed
--- for, or say why it did not: a system with no Windows services, a
--- process that is not elevated, an account the removal is not made for, a
--- store other than the one the service is installed for, a service that
--- did not stop in time, or a store that cannot be handed back.  A failure
--- of a call to Windows is thrown as the error it is.
+-- | Remove the service and the build accounts (the module header says what
+-- that does), handing back the store given, or where none is the one the
+-- service is installed for, or say why it did not: a system with no
+-- Windows services, a process that is not elevated, an account the removal
+-- is not made for, a store other than the one the service is installed
+-- for, a service that did not stop in time, a store that cannot be handed
+-- back, or a build account that could not be removed, which says the
+-- service is left stopped.  A password file that could not be removed, or
+-- that was not looked for for want of a store, does not stop it: what it
+-- left is in the result.  A failure of a call to Windows is thrown as the
+-- error it is.
 uninstallService :: Maybe FilePath -> IO (Either Text Removal)
 
 #if defined(mingw32_HOST_OS)
 
-installService executable store = runExceptT $ do
+installService executable store accounts = runExceptT $ do
   requireElevated
   verdict <- liftIO (checkServiceBinary executable)
   path <- either (throwError . T.pack) pure verdict
@@ -293,11 +323,13 @@ installService executable store = runExceptT $ do
   forM_ (existing >>= installedStore) $ \other ->
     unless (sameDirectory other store) (throwError (installedElsewhere other))
   plan <- handover (checkHandover ToService (stateDirectory store))
+  accountPlan <- ExceptT (checkBuildAccounts accounts store)
   when (isJust existing) (ExceptT stopService)
-  nodes <- handedNodes (handStore plan ToService (stateDirectory store))
-  registration <- liftIO (registerService (serviceCommandLine path store))
-  liftIO addEventSource
-  pure (Installation registration nodes)
+  leavingStopped (stopOf existing) $ do
+    nodes <- handedNodes (handStore plan ToService (stateDirectory store))
+    made <- ExceptT (makeBuildAccounts accountPlan)
+    registration <- ExceptT (registerAndSource made (serviceCommandLine path store))
+    pure (Installation registration nodes (madeAccounts made))
 
 uninstallService given = runExceptT $ do
   requireElevated
@@ -309,16 +341,14 @@ uninstallService given = runExceptT $ do
     (Just wanted, _) -> pure (Just wanted)
     (Nothing, _) -> pure registered
   planned <- forM target $ \store -> (,) store <$> handover (checkHandover FromService (stateDirectory store))
+  removals <- liftIO (planRemoval (fst <$> planned))
   when (isJust existing) (ExceptT stopService)
+  AccountsRemoval accounts passedOver <- leavingStopped (stopOf existing) (ExceptT (removeBuildAccounts removals))
   nodes <- maybe (pure 0) (\(store, plan) -> handedNodes (handStore plan FromService (stateDirectory store))) planned
   when (isJust existing) (liftIO deleteService)
   liftIO removeEventSource
-  pure (if isJust existing then Removed nodes else NotInstalled nodes)
-
--- | The state directory of the store whose directory is given, which a
--- handover names the store by.
-stateDirectory :: FilePath -> FilePath
-stateDirectory store = store </> metaDirName
+  let left = passedOver <> [passwordFileLeft | isNothing target, not (null removals)]
+  pure (if isJust existing then Removed nodes accounts left else NotInstalled nodes accounts left)
 
 -- | A check of a handover as a step of an install or an uninstall, its
 -- refusal as the text of one.
@@ -329,6 +359,69 @@ handover = withExceptT T.pack . ExceptT
 -- refusal as the text of one.
 handedNodes :: IO (Either String Int) -> ExceptT Text IO Int
 handedNodes = withExceptT T.pack . ExceptT
+
+-- | Whether a command stopped the service before the steps that follow.
+data ServiceStop
+  = -- | It did, for a service is registered: a failure of a step after it
+    -- leaves the service stopped.
+    ServiceStopped
+  | -- | There is no service, so nothing is stopped.
+    NoServiceToStop
+
+-- | Whether the command stopped the service, given the command line it is
+-- registered with, where it is.
+stopOf :: Maybe String -> ServiceStop
+stopOf (Just _) = ServiceStopped
+stopOf Nothing = NoServiceToStop
+
+-- | The rest of an install or an uninstall, which follows the stop of the
+-- service where it stopped one: a failure of it, a refusal or an error
+-- thrown, says the service is left stopped.
+leavingStopped :: ServiceStop -> ExceptT Text IO a -> ExceptT Text IO a
+leavingStopped ServiceStopped rest = withExceptT (<> serviceLeftStopped) (ExceptT (either (Left . failureText) id <$> tryIO (runExceptT rest)))
+leavingStopped NoServiceToStop rest = rest
+
+-- | An I\/O action, with the I\/O error it throws as a value.
+tryIO :: IO a -> IO (Either IOException a)
+tryIO = try
+
+-- | What a failure of an install after it stopped the service adds: the
+-- service is not running, and is not started again.
+serviceLeftStopped :: Text
+serviceLeftStopped = "; the service " <> serviceName <> " is left stopped, and starts with: sc start " <> serviceName
+
+-- | What an uninstall says where no store was named and none could be read
+-- from a service: the file of the build accounts' passwords is in the
+-- state directory of a store it does not know, and is left there.
+passwordFileLeft :: Text
+passwordFileLeft = "no store is named, so the file of the build accounts' passwords, " <> T.pack passwordFileName <> " in the store's state directory, is left in place if there is one; nova-nix daemon uninstall --store DIR removes it"
+
+-- | Register the service and then its Event Log source, as two steps: a
+-- failure of either undoes the build accounts made, and a failure of the
+-- source deletes a service the registration made, and says that one the
+-- registration changed was not put back.
+registerAndSource :: Made -> String -> IO (Either Text Registration)
+registerAndSource made command = do
+  registered <- tryIO (registerService command)
+  case registered of
+    Left problem -> abandon problem []
+    Right registration -> do
+      sourced <- tryIO addEventSource
+      case sourced of
+        Right () -> pure (Right registration)
+        Left problem -> undoRegistration registration >>= abandon problem
+  where
+    abandon :: IOException -> [Text] -> IO (Either Text a)
+    abandon problem leftovers = Left <$> undoMade made (failureText problem) leftovers
+
+-- | Undo a registration where the Event Log source could not be made, and
+-- say what could not be undone.  A service made by this install is
+-- deleted; one that existed is changed, and what it was is not kept.
+undoRegistration :: Registration -> IO [Text]
+undoRegistration Registered = do
+  deleted <- tryIO deleteService
+  pure (either (\problem -> ["deleting the service " <> serviceName <> ": " <> failureText problem]) (const []) deleted)
+undoRegistration Updated = pure ["the service " <> serviceName <> " was changed, and the registration it had is not kept"]
 
 -- | Fail unless the process is elevated.
 requireElevated :: ExceptT Text IO ()
@@ -485,7 +578,7 @@ foreign import ccall safe "nn_service_admin.h nn_event_source_remove"
 
 #else
 
-installService _ _ = pure (Left notWindows)
+installService _ _ _ = pure (Left notWindows)
 
 uninstallService _ = pure (Left notWindows)
 

@@ -1,0 +1,1505 @@
+{-# LANGUAGE CPP #-}
+
+-- | Tests of the build accounts ("Nix.Daemon.BuildAccounts"): their names
+-- and counts, the passwords and the file that holds them, the plan of an
+-- install and of an uninstall over a survey of the machine, the undoing of
+-- a step that fails, and the descriptor the password file is created with.
+-- All of it is pure, over a survey given in the test, and runs on every
+-- system.  What the plan does to a machine, the group, the accounts, the
+-- rights, the entries and the file, is checked by CI's step that installs
+-- the service, which also logs each account on with the password the file
+-- holds, acts as it, and tries to create in the denied directories
+-- ('buildAccountsLogon'), and which reads the password file down a walk
+-- that crosses a junction and offers the calls of that walk names that are
+-- no one name of a directory ('buildAccountsWalk').
+module Test.BuildAccounts
+  ( testBuildAccounts,
+    buildAccountsLogonFlag,
+    buildAccountsLogon,
+    buildAccountsWalkFlag,
+    buildAccountsWalk,
+  )
+where
+
+import Control.Monad.State.Strict (State, modify', runState)
+import qualified Data.ByteString as BS
+import Data.Either (fromLeft, fromRight, isLeft, isRight)
+import Data.List.NonEmpty (NonEmpty)
+import qualified Data.List.NonEmpty as NE
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe, isJust, isNothing)
+import qualified Data.Set as Set
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Word (Word8)
+import Nix.Daemon.BuildAccounts
+  ( Action (..),
+    DenyPlace (..),
+    DenyTarget (..),
+    DirectoryFault (..),
+    DomainRole (..),
+    Effect (..),
+    FileFault (..),
+    FileIdentity (..),
+    FileState (..),
+    LogonRight (..),
+    Occupant (..),
+    Password,
+    Plan (..),
+    Progress (..),
+    Reading (..),
+    StagedEntry (..),
+    Step (..),
+    Survey (..),
+    Undo (..),
+    accountComment,
+    accountCount,
+    allDenyTargets,
+    allRights,
+    checkBuildAccounts,
+    defaultSlotCount,
+    denyMask,
+    failureText,
+    fileStateOf,
+    groupComment,
+    groupName,
+    installPlan,
+    makeBuildAccounts,
+    maxSlotCount,
+    minimumWindowsBuild,
+    parsePasswordFile,
+    parseSlotCount,
+    passwordFromBytes,
+    passwordFromText,
+    passwordPrefix,
+    passwordRandomBytes,
+    passwordText,
+    removeBuildAccounts,
+    renderPasswordFile,
+    rightName,
+    rolledBack,
+    runActions,
+    runSteps,
+    slotName,
+    slotNumber,
+    stagedEntryOf,
+    stateWalk,
+    stepUndo,
+    unSlotCount,
+    uninstallPlan,
+    windowsBuildRefusal,
+  )
+import Nix.Store.Access
+  ( Sid,
+    administratorsSid,
+    fileAddFile,
+    fileAddSubdirectory,
+    localSystemSid,
+    novaNixServiceSid,
+    passwordFileSddl,
+    sidFromText,
+    sidText,
+  )
+import System.Exit (exitFailure)
+import System.IO.Error (doesNotExistErrorType, mkIOError)
+import qualified System.Info as Info
+import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import qualified Test.QuickCheck as QC
+#if defined(mingw32_HOST_OS)
+import Control.Exception (bracket_, finally)
+import Control.Monad (filterM, unless, void, when)
+import qualified Nix.Daemon.BuildAccounts as Accounts
+import Foreign.C.String (CString, CWString, withCWString)
+import Foreign.C.Types (CInt (..), CULong (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Marshal.Array (peekArray, withArray, withArrayLen)
+import Foreign.Marshal.Utils (withMany)
+import Foreign.Ptr (Ptr, nullPtr)
+import Foreign.Storable (peek)
+import System.Directory (createDirectoryIfMissing, doesFileExist, doesPathExist, removeDirectoryLink, removePathForcibly)
+import System.FilePath ((</>))
+import qualified System.Process as Proc
+import Text.Read (readMaybe)
+#endif
+
+-- | A QuickCheck property as a test result.
+property :: (QC.Testable prop) => prop -> IO TestResult
+property prop = do
+  result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop
+  pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
+
+-- | The tests, over no machine state.
+testBuildAccounts :: IO [Bool]
+testBuildAccounts = do
+  putStrLn "daemon/build-accounts"
+  sequence (nameTests <> passwordTests <> fileTests <> planTests <> runTests <> descriptorTests <> refusalTests)
+
+-- ---------------------------------------------------------------------------
+-- Fixtures
+-- ---------------------------------------------------------------------------
+
+-- | The password of the account of a number in these tests: bytes that
+-- are that number's, which no two numbers share.
+passwordOf :: Int -> Password
+passwordOf number = passwordFromBytes (BS.replicate passwordRandomBytes (fromIntegral number))
+
+-- | The password the account of a number had in the file an earlier
+-- install wrote, which differs from 'passwordOf'.
+oldPasswordOf :: Int -> Password
+oldPasswordOf number = passwordFromBytes (BS.replicate passwordRandomBytes (fromIntegral number + oldPasswordShift))
+
+-- | How far an old password's bytes are from a new one's.
+oldPasswordShift :: Word8
+oldPasswordShift = 100
+
+-- | The passwords of the accounts 1 to a count, by number.
+passwordsFor :: Int -> Map.Map Int Password
+passwordsFor count = Map.fromList [(number, passwordOf number) | number <- [1 .. count]]
+
+-- | The accounts 1 to a count with their new passwords, as the file is
+-- written.
+entriesOf :: Int -> [(Int, Password)]
+entriesOf count = [(number, passwordOf number) | number <- [1 .. count]]
+
+-- | The accounts of these numbers with the passwords an earlier install
+-- gave them.
+oldEntriesOf :: [Int] -> [(Int, Password)]
+oldEntriesOf numbers = [(number, oldPasswordOf number) | number <- numbers]
+
+-- | The text a SID in these tests has, for a number: a machine's own
+-- account, which no well-known SID is.
+sidTextOf :: Int -> Text
+sidTextOf number = "S-1-5-21-1-2-3-" <> T.pack (show number)
+
+-- | The SID of a number in these tests.
+sidOf :: Int -> Sid
+sidOf = fromMaybe localSystemSid . sidFromText . sidTextOf
+
+-- | The SID of the group in these tests.
+groupSid :: Sid
+groupSid = sidOf groupSidNumber
+
+-- | The number the group's SID is made from, which no account's is.
+groupSidNumber :: Int
+groupSidNumber = 999
+
+-- | The SID of the account of a number in these tests.
+accountSid :: Int -> Sid
+accountSid number = sidOf (accountSidBase + number)
+
+-- | What the accounts' SID numbers start from.
+accountSidBase :: Int
+accountSidBase = 1000
+
+-- | The SID of an account or group that someone else made.
+foreignSid :: Sid
+foreignSid = sidOf foreignSidNumber
+
+-- | The number the SID of what someone else made is made from.
+foreignSidNumber :: Int
+foreignSidNumber = 7
+
+-- | The group nova-nix made, as a survey finds it.
+ownGroup :: Occupant
+ownGroup = Group groupSid groupComment
+
+-- | The account of a number that nova-nix made, as a survey finds it.
+ownAccount :: Int -> Occupant
+ownAccount number = Account (accountSid number) accountComment
+
+-- | Whether an occupant is an account nova-nix made.
+isOwnAccount :: Occupant -> Bool
+isOwnAccount (Account _ comment) = comment == accountComment
+isOwnAccount _ = False
+
+-- | Where the password file goes in the plans.
+passwordFile :: FilePath
+passwordFile = "/state/build-account-passwords"
+
+-- | A machine with none of what an install makes, the state directory
+-- there and no file in it.
+emptySurvey :: Survey
+emptySurvey =
+  Survey
+    { svDomain = NotDomainController,
+      svGroup = Vacant,
+      svAccounts = Map.empty,
+      svRights = Set.empty,
+      svDenied = Map.empty,
+      svFaults = Map.empty,
+      svFile = FileAbsent,
+      svStaged = Nothing
+    }
+
+-- | A machine an install finished on, with accounts of these numbers and
+-- the passwords the file holds for them.
+installedSurvey :: [Int] -> Survey
+installedSurvey numbers =
+  Survey
+    { svDomain = NotDomainController,
+      svGroup = ownGroup,
+      svAccounts = Map.fromList [(number, ownAccount number) | number <- numbers],
+      svRights = Set.fromList allRights,
+      svDenied = Map.fromList [(target, DenyFirst) | target <- allDenyTargets],
+      svFaults = Map.empty,
+      svFile = FilePresent (Right (oldEntriesOf numbers)),
+      svStaged = Nothing
+    }
+
+-- | Whether the state is a file that is there and holds no password file.
+unreadableFile :: Either Text FileState -> Bool
+unreadableFile state = case state of
+  Right (FilePresent (Left _)) -> True
+  _ -> False
+
+-- | What a read of a file that Administrators own found: these bytes.
+ownedByAdministrators :: BS.ByteString -> Reading
+ownedByAdministrators = Contents (Just administratorsSid)
+
+-- | Why a state is a file that is no password file, or a word that says it
+-- is another state.
+stateReason :: FileState -> Text
+stateReason (FilePresent (Left reason)) = reason
+stateReason _ = "another state"
+
+-- | An owner of a file that is not Administrators: an account, a well-known
+-- group, or none.
+otherOwnerGen :: QC.Gen (Maybe Sid)
+otherOwnerGen =
+  QC.frequency
+    [ (3, Just . sidOf <$> QC.choose (1, accountRange)),
+      (1, pure (Just localSystemSid)),
+      (1, pure (Just novaNixServiceSid)),
+      (1, pure Nothing)
+    ]
+
+-- | The identity the new password file has in these tests.
+stagedIdentity :: FileIdentity
+stagedIdentity = FileIdentity 1 2 3
+
+-- | The steps of an install of this many accounts on 'emptySurvey'.
+freshSteps :: Int -> [Step]
+freshSteps count =
+  [stageStep count, MakeGroup, GrantRights allRights]
+    <> [AddDeny target Nothing | target <- allDenyTargets]
+    <> [MakeAccount number (passwordOf number) | number <- [1 .. count]]
+    <> [ReplacePasswordFile passwordFile Nothing]
+
+-- | The step that writes the new password file for the accounts 1 to a
+-- count.
+stageStep :: Int -> Step
+stageStep count = StagePasswordFile passwordFile (entriesOf count)
+
+-- | The step that sets the password of the account of a number again,
+-- where the file held the password it had.
+resetStep :: Int -> Step
+resetStep number = ResetAccount passwordFile number (accountSid number) (passwordOf number) (Just (oldPasswordOf number))
+
+-- | The step that replaces the file an install of 'installedSurvey' of
+-- these numbers found.
+replaceOver :: [Int] -> Step
+replaceOver numbers = ReplacePasswordFile passwordFile (Just (oldEntriesOf numbers))
+
+-- | The steps of an install of this many accounts over a machine that
+-- has the accounts 1 to the same many, its group, rights and entries too.
+resetSteps :: Int -> [Step]
+resetSteps count = [stageStep count] <> map resetStep [1 .. count] <> [replaceOver [1 .. count]]
+
+-- | The reasons an install is refused, none where it is not.
+refusalsOf :: Either (NonEmpty Text) [Step] -> [Text]
+refusalsOf = either NE.toList (const [])
+
+-- | Whether any of the texts has the text in it.
+mentions :: Text -> [Text] -> Bool
+mentions needle = any (T.isInfixOf needle)
+
+-- ---------------------------------------------------------------------------
+-- Names and counts
+-- ---------------------------------------------------------------------------
+
+nameTests :: [IO Bool]
+nameTests =
+  [ runTest "an account is named for the group and its number, and a name reads back as the number" $
+      assertEqual "the group" "nixbld" groupName
+        `andThen` assertEqual "an account" "nixbld7" (slotName 7)
+        `andThen` assertEqual "a number" (Just 7) (slotNumber "nixbld7")
+        `andThen` assertEqual "in any case, as Windows compares names" (Just 12) (slotNumber "NixBld12")
+        `andThen` assertEqual "the group's own name" Nothing (slotNumber "nixbld")
+        `andThen` assertEqual "no account 0" Nothing (slotNumber "nixbld0")
+        `andThen` assertEqual "a leading zero names another account" Nothing (slotNumber "nixbld07")
+        `andThen` assertEqual "something after the number" Nothing (slotNumber "nixbld7a")
+        `andThen` assertEqual "a sign" Nothing (slotNumber "nixbld-7")
+        `andThen` assertEqual "another name" Nothing (slotNumber "builder7")
+        `andThen` assertEqual "a number too long to be an account's" Nothing (slotNumber "nixbld1234567890"),
+    runTestM "an account's name reads back as its number, for every number that is one" $
+      property $
+        QC.forAll (QC.choose (1, 999999999)) $ \number ->
+          slotNumber (slotName number) QC.=== Just number,
+    runTest "a count is a whole number from 1 to the most there may be, as --build-accounts gives it" $
+      assertEqual "the default" 32 (unSlotCount defaultSlotCount)
+        `andThen` assertEqual "the most" 1024 maxSlotCount
+        `andThen` assertEqual "one" (Right 1) (unSlotCount <$> parseSlotCount "1")
+        `andThen` assertEqual "the default's own" (Right 32) (unSlotCount <$> parseSlotCount "32")
+        `andThen` assertEqual "the most" (Right 1024) (unSlotCount <$> parseSlotCount "1024")
+        `andThen` assertEqual "leading zeros are the number" (Right 7) (unSlotCount <$> parseSlotCount "007")
+        `andThen` assertEqual "none" True (isLeft (parseSlotCount "0"))
+        `andThen` assertEqual "one too many" True (isLeft (parseSlotCount "1025"))
+        `andThen` assertEqual "nothing" True (isLeft (parseSlotCount ""))
+        `andThen` assertEqual "a sign" True (isLeft (parseSlotCount "+3") && isLeft (parseSlotCount "-1"))
+        `andThen` assertEqual "a space" True (isLeft (parseSlotCount " 3"))
+        `andThen` assertEqual "letters" True (isLeft (parseSlotCount "3x"))
+        `andThen` assertEqual "a number that does not fit an Int" True (isLeft (parseSlotCount "99999999999999999999"))
+        `andThen` assertEqual "the message names the flag and what was given" (Left "--build-accounts takes a whole number from 1 to 1024, not 'many'") (parseSlotCount "many")
+  ]
+
+-- ---------------------------------------------------------------------------
+-- Passwords
+-- ---------------------------------------------------------------------------
+
+passwordTests :: [IO Bool]
+passwordTests =
+  [ runTest "a password is the complexity prefix and 32 bytes in base64url without padding" $
+      assertEqual "the prefix" "Aa1!" passwordPrefix
+        `andThen` assertEqual "bytes" 32 passwordRandomBytes
+        `andThen` assertEqual "zeros" (passwordFromText ("Aa1!" <> T.replicate 43 "A")) (Just (passwordFromBytes (BS.replicate 32 0)))
+        `andThen` assertEqual "the characters that differ from base64" (passwordFromText ("Aa1!" <> T.replicate 10 "-_v7" <> "-_s")) (Just (passwordFromBytes (BS.replicate 32 0xfb)))
+        `andThen` assertEqual "its length" (4 + 43) (T.length (passwordText (passwordOf 1))),
+    runTest "a password does not show itself" $
+      let text = passwordText (passwordOf 9)
+       in assertEqual "shown" False (T.isInfixOf text (T.pack (show (passwordOf 9))))
+            `andThen` assertEqual "in a step" False (T.isInfixOf text (T.pack (show (MakeAccount 9 (passwordOf 9)))))
+            `andThen` assertEqual "in a plan" False (T.isInfixOf text (T.pack (show (installPlan passwordFile (passwordsFor 9) emptySurvey)))),
+    runTestM "a password from bytes is one the password file holds, with the four kinds of character a complexity policy counts, and bytes that differ give passwords that do" $
+      property $
+        QC.forAll ((,) <$> bytesOf passwordRandomBytes <*> bytesOf passwordRandomBytes) $ \(first, second) ->
+          let password = passwordText (passwordFromBytes first)
+           in QC.conjoin
+                [ fmap passwordText (passwordFromText password) QC.=== Just password,
+                  QC.counterexample "no upper case letter" (T.any (`elem` ['A' .. 'Z']) password),
+                  QC.counterexample "no lower case letter" (T.any (`elem` ['a' .. 'z']) password),
+                  QC.counterexample "no digit" (T.any (`elem` ['0' .. '9']) password),
+                  QC.counterexample "no symbol" (T.any (`elem` ("!-_" :: String)) password),
+                  QC.counterexample "a separator" (not (T.any (`elem` (" \t\n\r=+/" :: String)) password)),
+                  (first == second) QC.=== (passwordFromBytes first == passwordFromBytes second)
+                ],
+    runTest "a text is a password only where the password file can hold it" $
+      assertEqual "plain" True (isJust (passwordFromText "Aa1!xyz"))
+        `andThen` assertEqual "empty" False (isJust (passwordFromText ""))
+        `andThen` assertEqual "a space" False (isJust (passwordFromText "a b"))
+        `andThen` assertEqual "a tab" False (isJust (passwordFromText "a\tb"))
+        `andThen` assertEqual "a line feed" False (isJust (passwordFromText "a\nb"))
+        `andThen` assertEqual "not ASCII" False (isJust (passwordFromText "caf\233"))
+  ]
+
+-- | Some bytes of a length.
+bytesOf :: Int -> QC.Gen BS.ByteString
+bytesOf size = BS.pack <$> QC.vectorOf size QC.arbitrary
+
+-- ---------------------------------------------------------------------------
+-- The password file
+-- ---------------------------------------------------------------------------
+
+fileTests :: [IO Bool]
+fileTests =
+  [ runTest "the password file's state directory is reached from the root of the handover, a directory at a time" $
+      assertEqual "the default store" (Just ("C:\\nix", ["store", ".nova-nix"])) (stateWalk "C:\\nix\\store")
+        `andThen` assertEqual "a trailing separator" (Just ("C:\\nix", ["store", ".nova-nix"])) (stateWalk "C:\\nix\\store\\")
+        `andThen` assertEqual "deeper" (Just ("D:\\a\\b", ["store", ".nova-nix"])) (stateWalk "D:\\a\\b\\store")
+        `andThen` assertEqual "a store in a drive's root is its own root" (Just ("D:\\store", [".nova-nix"])) (stateWalk "D:\\store")
+        `andThen` assertEqual "a drive's root is no store" Nothing (stateWalk "D:\\"),
+    runTest "each status of the password file is a state, and one the check does not have is an error" $
+      assertEqual "no state directory" (Right StateMissing) (fileStateOf 0 0 Unread)
+        `andThen` assertEqual "a link for it" (Right StateNotADirectory) (fileStateOf 1 0 Unread)
+        `andThen` assertEqual "no file" (Right FileAbsent) (fileStateOf 2 0 Unread)
+        `andThen` assertEqual "a file" (Right (FilePresent (Right [(1, passwordOf 1)]))) (fileStateOf 3 0 (ownedByAdministrators (renderPasswordFile [(1, passwordOf 1)])))
+        `andThen` assertEqual "a file that is not a password file" True (unreadableFile (fileStateOf 3 0 (ownedByAdministrators "not accounts")))
+        `andThen` assertEqual "a directory" (Right (FileBlocked FileIsDirectory)) (fileStateOf 4 0 Unread)
+        `andThen` assertEqual "a link" (Right (FileBlocked FileIsLink)) (fileStateOf 5 0 Unread)
+        `andThen` assertEqual "several names" (Right (FileBlocked FileHasSeveralNames)) (fileStateOf 6 0 Unread)
+        `andThen` assertEqual "a file that cannot be opened, with why" (Right (FileBlocked (FileNotOpenable 32))) (fileStateOf 7 32 Unread)
+        `andThen` assertEqual "a file whose bytes cannot be had is a file that is not a password file" True (unreadableFile (fileStateOf 8 223 Unread))
+        `andThen` assertEqual "a status that is none of them" (Left "nn_build_file_state answered a status it does not have: 9") (fileStateOf 9 0 Unread)
+        `andThen` assertEqual "a negative one" (Left "nn_build_file_state answered a status it does not have: -1") (fileStateOf (-1) 0 Unread),
+    runTestM "a status is a state exactly when it is one of the nine the check has" $
+      property $
+        QC.forAll (QC.choose (-4, 16)) $ \status ->
+          isRight (fileStateOf status 0 Unread) QC.=== (status >= 0 && status <= 8),
+    runTest "a file is a password file only where Administrators own it, the owner the file's descriptor gives it" $
+      let held = renderPasswordFile [(1, passwordOf 1)]
+          ownedBy owner = fileStateOf 3 0 (Contents owner held)
+          refusedFor owner = either (const "answered") stateReason (ownedBy owner)
+       in assertEqual "the owner an install gives the file" True (T.isPrefixOf ("O:" <> sidText administratorsSid) passwordFileSddl)
+            `andThen` assertEqual "Administrators" (Right (FilePresent (Right [(1, passwordOf 1)]))) (ownedBy (Just administratorsSid))
+            `andThen` assertEqual "an account of the machine, as the runner is" "it is owned by S-1-5-21-1-2-3-1001, and Administrators own the file an install writes" (refusedFor (Just (sidOf 1001)))
+            `andThen` assertEqual "the service, which can read the file and does not own it" True (T.isInfixOf "it is owned by S-1-5-80" (refusedFor (Just novaNixServiceSid)))
+            `andThen` assertEqual "SYSTEM" True (T.isInfixOf "it is owned by S-1-5-18" (refusedFor (Just localSystemSid)))
+            `andThen` assertEqual "Users" True (T.isInfixOf "it is owned by S-1-5-32-545" (refusedFor (sidFromText "S-1-5-32-545")))
+            `andThen` assertEqual "no owner" "it has no owner, and Administrators own the file an install writes" (refusedFor Nothing),
+    runTestM "a file another account owns is no password file, whatever it holds, and its passwords are not looked at" $
+      property $
+        QC.forAllShow ((,) <$> otherOwnerGen <*> entriesGen) (\(owner, entries) -> show (owner, map (fmap passwordText) entries)) $ \(owner, entries) ->
+          let state = fileStateOf 3 0 (Contents owner (renderPasswordFile entries))
+           in QC.conjoin
+                [ QC.counterexample "accepted" (unreadableFile state),
+                  QC.counterexample "the reason depends on what the file holds" (state QC.=== fileStateOf 3 0 (Contents owner ""))
+                ],
+    runTest "a file that was not read is a state of its own, which an install does not replace and an uninstall removes" $
+      let survey = emptySurvey {svGroup = ownGroup, svFile = FileUnread}
+       in assertEqual "from a status" (Right FileUnread) (fileStateOf 3 0 Unread)
+            `andThen` assertEqual "an install is refused" True (mentions "/state/build-account-passwords was not read" (refusalsOf (installPlan passwordFile (passwordsFor 1) survey)))
+            `andThen` assertEqual "an uninstall removes it" [DeletePasswordFile passwordFile, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) survey),
+    runTest "a file whose bytes cannot be had is a file that is not a password file, and says why" $
+      let reasonOf code = either (const "answered") stateReason (fileStateOf 8 code Unread)
+       in assertEqual "too long" "it is longer than a password file is" (reasonOf 223)
+            `andThen` assertEqual "a read that failed" "it could not be read (Windows error 33)" (reasonOf 33)
+            `andThen` assertEqual "an install is refused, naming it" True (mentions "is not a password file nova-nix wrote (it is longer than a password file is)" (refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svFile = fromRight StateMissing (fileStateOf 8 223 Unread)})))
+            `andThen` assertEqual "an uninstall removes it" [DeletePasswordFile passwordFile] (uninstallPlan (Just passwordFile) emptySurvey {svFile = fromRight StateMissing (fileStateOf 8 33 Unread)}),
+    runTest "an install is refused over a password file another account owns, and plans no step that would use or copy what it holds" $
+      let owned = fileStateOf 3 0 (Contents (Just (sidOf 1001)) (renderPasswordFile (oldEntriesOf [1, 2])))
+          survey = (installedSurvey [1, 2]) {svFile = fromRight StateMissing owned}
+          planned = installPlan passwordFile (passwordsFor 2) survey
+       in assertEqual "refused" True (mentions "is not a password file nova-nix wrote (it is owned by" (refusalsOf planned))
+            `andThen` assertEqual "no steps, so no password is restored and no file is written" True (isLeft planned),
+    runTest "a Windows build is refused below the first with the rename and deletion flags, and the refusal names the minimum and the build" $
+      let refusal = fromMaybe "accepted" (windowsBuildRefusal 17762)
+       in assertEqual "the first build" 17763 minimumWindowsBuild
+            `andThen` assertEqual "the first is accepted" Nothing (windowsBuildRefusal 17763)
+            `andThen` assertEqual "the one before it is refused" True (isJust (windowsBuildRefusal 17762))
+            `andThen` assertEqual "it names the minimum" True (T.isInfixOf "Windows 10 version 1809 (build 17763)" refusal)
+            `andThen` assertEqual "it names this build" True (T.isInfixOf "this is build 17762" refusal)
+            `andThen` assertEqual "a later build" Nothing (windowsBuildRefusal 26100),
+    runTestM "a Windows build is refused exactly when it is below the minimum" $
+      property $
+        QC.forAll (QC.oneof [QC.choose (0, 2 * minimumWindowsBuild), QC.elements [minimumWindowsBuild - 1, minimumWindowsBuild, minimumWindowsBuild + 1]]) $ \build ->
+          isJust (windowsBuildRefusal build) QC.=== (build < minimumWindowsBuild),
+    runTest "the password file has a line for each account, its name, a tab and its password" $
+      let one = passwordOf 1
+          two = passwordOf 2
+          rendered = TE.encodeUtf8 ("nixbld1\t" <> passwordText one <> "\nnixbld2\t" <> passwordText two <> "\n")
+       in assertEqual "two" rendered (renderPasswordFile [(1, one), (2, two)])
+            `andThen` assertEqual "none" "" (renderPasswordFile [])
+            `andThen` assertEqual "read back" (Right [(1, one), (2, two)]) (parsePasswordFile rendered)
+            `andThen` assertEqual "an empty file" (Right []) (parsePasswordFile "")
+            `andThen` assertEqual "no line feed at the end" (Right [(3, passwordOf 3)]) (parsePasswordFile (TE.encodeUtf8 ("nixbld3\t" <> passwordText (passwordOf 3)))),
+    runTestM "a password file reads back as the accounts it was written for" $
+      property $
+        QC.forAllShow entriesGen (show . map (fmap passwordText)) $ \entries ->
+          parsePasswordFile (renderPasswordFile entries) QC.=== Right entries,
+    runTest "a file that is not accounts and their passwords is refused, and the refusal does not say what was in it" $
+      let refused input = fromLeft "accepted" (parsePasswordFile input)
+          secretInputs =
+            [ "nixbld1 Secret!1\n",
+              "nixbld1\tSecret!1\n\nnixbld2\tSecret!2\n",
+              "nixbld1\tSecret!1\tmore\n",
+              "nixbld1\tSecret !1\n",
+              "other1\tSecret!1\n",
+              "nixbld1\tSecret!1\nnixbld1\tSecret!2\n"
+            ]
+       in assertEqual "each is refused" [] [input | input <- secretInputs, not (isLeft (parsePasswordFile input))]
+            `andThen` assertEqual "not UTF-8" True (isLeft (parsePasswordFile (BS.pack [0x6e, 0x09, 0xff, 0xfe])))
+            `andThen` assertEqual "nothing said of a password" [] [input | input <- secretInputs, T.isInfixOf "Secret" (refused input)]
+            `andThen` assertEqual "the line is named" "line 2 of the password file is not an account's name and its password, separated by a tab" (refused "nixbld1\tSecret!1\nbroken\n")
+            `andThen` assertEqual "an account twice is said" "the password file names an account twice" (refused "nixbld1\tSecret!1\nnixbld1\tSecret!2\n")
+  ]
+
+-- | Accounts by distinct numbers, each with a password of printable ASCII.
+entriesGen :: QC.Gen [(Int, Password)]
+entriesGen = do
+  numbers <- Set.toAscList . Set.fromList <$> QC.listOf (QC.choose (1, 999999999))
+  traverse (\number -> (,) number <$> passwordGen) numbers
+
+-- | A password of printable ASCII with no space.
+passwordGen :: QC.Gen Password
+passwordGen = QC.suchThatMap (T.pack <$> QC.listOf1 (QC.choose ('!', '~'))) passwordFromText
+
+-- ---------------------------------------------------------------------------
+-- The plans
+-- ---------------------------------------------------------------------------
+
+planTests :: [IO Bool]
+planTests =
+  [ runTest "the SIDs these tests use are SIDs" $
+      assertEqual "all of them" [] [number | number <- groupSidNumber : foreignSidNumber : [accountSidBase .. accountSidBase + accountRange + foreignRange], isNothing (sidFromText (sidTextOf number))],
+    runTest "an install on a machine with nothing stages the file, makes the group, grants its rights, denies it four directories, makes each account and last replaces the file" $
+      assertEqual "three accounts" (Right (freshSteps 3)) (installPlan passwordFile (passwordsFor 3) emptySurvey)
+        `andThen` assertEqual "the accounts made" 3 (accountCount (freshSteps 3))
+        `andThen` assertEqual "the rights" ["SeBatchLogonRight", "SeDenyInteractiveLogonRight", "SeDenyNetworkLogonRight", "SeDenyRemoteInteractiveLogonRight"] (map rightName allRights)
+        `andThen` assertEqual "the directories" [DriveRoot, ProgramData, PublicFolder, WindowsTemp] allDenyTargets,
+    runTest "every directory's entry denies creating a file and creating a subdirectory" $
+      assertEqual "a file" 0x2 fileAddFile
+        `andThen` assertEqual "a subdirectory" 0x4 fileAddSubdirectory
+        `andThen` assertEqual "both" 0x6 denyMask,
+    runTest "an install over its own accounts sets their passwords again, makes what is missing and removes what is above the count" $
+      assertEqual "the same count" (Right (resetSteps 3)) (installPlan passwordFile (passwordsFor 3) (installedSurvey [1 .. 3]))
+        `andThen` assertEqual "a smaller count" (Right [stageStep 1, resetStep 1, DropAccount 2 (accountSid 2), DropAccount 3 (accountSid 3), replaceOver [1 .. 3]]) (installPlan passwordFile (passwordsFor 1) (installedSurvey [1 .. 3]))
+        `andThen` assertEqual "a larger count" (Right [stageStep 3, resetStep 1, MakeAccount 2 (passwordOf 2), MakeAccount 3 (passwordOf 3), replaceOver [1]]) (installPlan passwordFile (passwordsFor 3) (installedSurvey [1]))
+        `andThen` assertEqual "a gap" (Right [stageStep 2, MakeAccount 1 (passwordOf 1), resetStep 2, replaceOver [2]]) (installPlan passwordFile (passwordsFor 2) (installedSurvey [2])),
+    runTest "an account the file did not hold the password of is reset with no previous password, and a file that is not there has no previous entries" $
+      let lacking = (installedSurvey [1]) {svFile = FilePresent (Right [])}
+          absent = (installedSurvey [1]) {svFile = FileAbsent}
+          unknown = ResetAccount passwordFile 1 (accountSid 1) (passwordOf 1) Nothing
+       in assertEqual "lacking" (Right [stageStep 1, unknown, ReplacePasswordFile passwordFile (Just [])]) (installPlan passwordFile (passwordsFor 1) lacking)
+            `andThen` assertEqual "absent" (Right [stageStep 1, unknown, ReplacePasswordFile passwordFile Nothing]) (installPlan passwordFile (passwordsFor 1) absent),
+    runTest "an install grants only the rights the group lacks, and denies only the directories that have no entry" $
+      let partial = (installedSurvey [1]) {svRights = Set.fromList [BatchLogon], svDenied = Map.fromList [(DriveRoot, DenyFirst), (WindowsTemp, DenyFirst)]}
+       in assertEqual "the rest" (Right [stageStep 1, GrantRights [DenyInteractiveLogon, DenyNetworkLogon, DenyRemoteInteractiveLogon], AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing, resetStep 1, replaceOver [1]]) (installPlan passwordFile (passwordsFor 1) partial),
+    runTest "a group that nova-nix did not make is refused, naming the comment that marks its own" $
+      let refusals = refusalsOf (installPlan passwordFile (passwordsFor 2) emptySurvey {svGroup = Group foreignSid "made by hand"})
+       in assertEqual "one" 1 (length refusals)
+            `andThen` assertEqual "the group" True (mentions "a local group named nixbld exists that nova-nix did not make" refusals)
+            `andThen` assertEqual "its comment" True (mentions "\"made by hand\"" refusals)
+            `andThen` assertEqual "the marker" True (mentions "\"nova-nix build accounts\"" refusals),
+    runTest "an account named as the group is refused" $
+      assertEqual "refused" True (mentions "an account is named nixbld" (refusalsOf (installPlan passwordFile (passwordsFor 2) emptySurvey {svGroup = Account foreignSid "someone's"}))),
+    runTest "an account that nova-nix did not make is refused where the install would make it, and left alone where it would not" $
+      let foreignTwo = emptySurvey {svAccounts = Map.fromList [(2, Account foreignSid "someone's")]}
+          refusals = refusalsOf (installPlan passwordFile (passwordsFor 3) foreignTwo)
+          group = refusalsOf (installPlan passwordFile (passwordsFor 3) emptySurvey {svAccounts = Map.fromList [(2, Group foreignSid "a group")]})
+       in assertEqual "in the count" True (mentions "a local account named nixbld2 exists that nova-nix did not make" refusals)
+            `andThen` assertEqual "its comment and the marker" True (mentions "\"someone's\"" refusals && mentions "\"nova-nix build account\"" refusals)
+            `andThen` assertEqual "a group of its name" True (mentions "a local group is named nixbld2" group)
+            `andThen` assertEqual "above the count it is not in the way" (Right (freshSteps 1)) (installPlan passwordFile (passwordsFor 1) foreignTwo)
+            `andThen` assertEqual "and is not removed" False (any isDrop (fromRight [] (installPlan passwordFile (passwordsFor 1) foreignTwo))),
+    runTest "a domain controller is refused before anything is planned, in nova-nix's words" $
+      let refusals = refusalsOf (installPlan passwordFile (passwordsFor 2) emptySurvey {svDomain = DomainController})
+       in assertEqual "one" 1 (length refusals)
+            `andThen` assertEqual "what it says" True (mentions "this machine is a domain controller" refusals)
+            `andThen` assertEqual "its own accounts too" True (isLeft (installPlan passwordFile (passwordsFor 2) (installedSurvey [1, 2]) {svDomain = DomainController})),
+    runTest "a directory that cannot have its entry is refused" $
+      let missing = emptySurvey {svFaults = Map.fromList [(ProgramData, DirectoryMissing)]}
+          link = emptySurvey {svFaults = Map.fromList [(WindowsTemp, NotADirectory)]}
+       in assertEqual "a missing directory" True (mentions "the ProgramData folder does not exist" (refusalsOf (installPlan passwordFile (passwordsFor 1) missing)))
+            `andThen` assertEqual "a link" True (mentions "the Windows temporary directory is a file or a link" (refusalsOf (installPlan passwordFile (passwordsFor 1) link))),
+    runTest "a state directory that is missing or is a link is refused, as is a place the password file cannot go" $
+      let refusalWith state = refusalsOf (installPlan passwordFile (passwordsFor 1) emptySurvey {svFile = state})
+       in assertEqual "no state directory" True (mentions "/state does not exist" (refusalWith StateMissing))
+            `andThen` assertEqual "a link for the state directory" True (mentions "/state is a file or a link" (refusalWith StateNotADirectory))
+            `andThen` assertEqual "a directory where the file goes" True (mentions "a directory is at /state/build-account-passwords" (refusalWith (FileBlocked FileIsDirectory)))
+            `andThen` assertEqual "a link where the file goes" True (mentions "a link is at /state/build-account-passwords" (refusalWith (FileBlocked FileIsLink)))
+            `andThen` assertEqual "a file with several names" True (mentions "has more than one name" (refusalWith (FileBlocked FileHasSeveralNames)))
+            `andThen` assertEqual "a file that cannot be opened" True (mentions "cannot be opened to read it and delete it (Windows error 5)" (refusalWith (FileBlocked (FileNotOpenable 5))))
+            `andThen` assertEqual "a file that is not a password file" True (mentions "is not a password file nova-nix wrote (not accounts)" (refusalWith (FilePresent (Left "not accounts"))))
+            `andThen` assertEqual "a password file is replaced" True (isRight (installPlan passwordFile (passwordsFor 1) emptySurvey {svFile = FilePresent (Right [])})),
+    runTest "every refusal is given at once, and nothing is planned" $
+      let everything = emptySurvey {svDomain = DomainController, svGroup = Group foreignSid "made by hand", svAccounts = Map.fromList [(1, Account foreignSid "someone's")], svFaults = Map.fromList [(DriveRoot, DirectoryMissing)], svFile = StateMissing}
+       in assertEqual "five" 5 (length (refusalsOf (installPlan passwordFile (passwordsFor 2) everything)))
+            `andThen` assertEqual "no steps" True (isLeft (installPlan passwordFile (passwordsFor 2) everything)),
+    runTestM "an install is refused exactly when an account it would make is another's" $
+      property $
+        QC.forAll ((,) <$> QC.choose (1, accountRange) <*> anySurveyGen) $ \(count, survey) ->
+          let blocked = or [not (isOwnAccount occupant) | (number, occupant) <- Map.toList (svAccounts survey), number <= count]
+           in isLeft (installPlan passwordFile (passwordsFor count) survey) QC.=== blocked,
+    runTestM "an install again changes nothing but the passwords, which it gives back from the file" $
+      property $
+        QC.forAll ((,) <$> QC.choose (1, accountRange) <*> installedGen) $ \(count, survey) ->
+          case installPlan passwordFile (passwordsFor count) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let after = applySteps steps survey
+                  again = [stageStep count] <> [ResetAccount passwordFile number (accountSid number) (passwordOf number) (Just (passwordOf number)) | number <- [1 .. count]] <> [ReplacePasswordFile passwordFile (Just (entriesOf count))]
+               in installPlan passwordFile (passwordsFor count) after QC.=== Right again,
+    runTestM "an install and then an uninstall leaves the machine as it was, but for the accounts that were nova-nix's, which are gone" $
+      property $
+        QC.forAll ((,) <$> QC.choose (1, accountRange) <*> installedGen) $ \(count, survey) ->
+          case installPlan passwordFile (passwordsFor count) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let installed = applySteps steps survey
+                  removed = foldl' (flip applyAction) installed (uninstallPlan (Just passwordFile) installed)
+               in removed
+                    QC.=== survey
+                      { svGroup = Vacant,
+                        svAccounts = Map.filter (not . isOwnAccount) (svAccounts survey),
+                        svRights = Set.empty,
+                        svDenied = Map.empty,
+                        svFile = FileAbsent,
+                        svStaged = Nothing
+                      },
+    runTestM "the undoing of an install on a machine with none of it leaves the machine as it was" $
+      property $
+        QC.forAll ((,) <$> QC.choose (1, accountRange) <*> foreignGen) $ \(count, survey) ->
+          case installPlan passwordFile (passwordsFor count) survey of
+            Left refusals -> QC.counterexample (show refusals) False
+            Right steps ->
+              let installed = applySteps steps survey
+                  undone = foldl' (flip applyUndo) installed (undosOf Nothing steps)
+               in undone QC.=== survey,
+    runTest "an uninstall removes the file, the entries, every right of the group, the accounts that are nova-nix's, and the group, each by the SID the survey found, in that order" $
+      assertEqual "all of it" ([DeletePasswordFile passwordFile] <> map (RemoveDeny groupSid) allDenyTargets <> [RevokeAllRights groupSid, DeleteAccount 1 (accountSid 1), DeleteAccount 2 (accountSid 2), DeleteGroup groupSid]) (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]))
+        `andThen` assertEqual "a machine with none of it" [] (uninstallPlan (Just passwordFile) emptySurvey)
+        `andThen` assertEqual "no store is known, so no file" (map (RemoveDeny groupSid) allDenyTargets <> [RevokeAllRights groupSid, DeleteAccount 1 (accountSid 1), DeleteGroup groupSid]) (uninstallPlan Nothing (installedSurvey [1]))
+        `andThen` assertEqual "a directory in the file's place is no file of ours" [RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup, svFile = FileBlocked FileIsDirectory})
+        `andThen` assertEqual "a link in its place is removed as itself" [DeletePasswordFile passwordFile, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup, svFile = FileBlocked FileIsLink})
+        `andThen` assertEqual "a file that cannot be opened is tried" [DeletePasswordFile passwordFile, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup, svFile = FileBlocked (FileNotOpenable 5)})
+        `andThen` assertEqual "the rights are all of the group's, whichever of ours it holds, since a right of another's would be left on a deleted SID" [RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup, svRights = Set.fromList [BatchLogon]})
+        `andThen` assertEqual "even where it holds none of ours" [RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) emptySurvey {svGroup = ownGroup}),
+    runTest "an uninstall removes the new password file an install that stopped left, by the identity it was found with, and only where the store is known" $
+      let stale = (installedSurvey [1]) {svStaged = Just (StagedFile stagedIdentity)}
+       in assertEqual "first" [DeleteStagedFile passwordFile stagedIdentity, DeletePasswordFile passwordFile] (take 2 (uninstallPlan (Just passwordFile) stale))
+            `andThen` assertEqual "with no file of the password's own" [DeleteStagedFile passwordFile stagedIdentity] (uninstallPlan (Just passwordFile) emptySurvey {svStaged = Just (StagedFile stagedIdentity)})
+            `andThen` assertEqual "no store is known, so none" False (any isStaged (uninstallPlan Nothing stale))
+            `andThen` assertEqual "none was found" False (any isStaged (uninstallPlan (Just passwordFile) (installedSurvey [1])))
+            `andThen` assertEqual "a domain controller's is not touched" [] (uninstallPlan (Just passwordFile) stale {svDomain = DomainController}),
+    runTest "an uninstall removes a link or a directory at the name the new password file is written under, as itself, in the store it knows" $
+      let blocked = (installedSurvey [1]) {svStaged = Just StagedLinkOrDirectory}
+       in assertEqual "the entry goes first" [DeleteStagedEntry passwordFile, DeletePasswordFile passwordFile] (take 2 (uninstallPlan (Just passwordFile) blocked))
+            `andThen` assertEqual "with no file of the password's own" [DeleteStagedEntry passwordFile] (uninstallPlan (Just passwordFile) emptySurvey {svStaged = Just StagedLinkOrDirectory})
+            `andThen` assertEqual "no store is known, so none" False (any isStagedEntry (uninstallPlan Nothing blocked))
+            `andThen` assertEqual "a domain controller's is not touched" [] (uninstallPlan (Just passwordFile) blocked {svDomain = DomainController})
+            `andThen` assertEqual "nothing was found" False (any isStagedEntry (uninstallPlan (Just passwordFile) (installedSurvey [1]))),
+    runTest "what is at the name the new password file is written under is told from how it stands: a regular file with its identity, or a link or a directory, and nothing else" $
+      let entryOf = (`stagedEntryOf` stagedIdentity)
+       in assertEqual "a regular file" (Just (StagedFile stagedIdentity)) (entryOf (FilePresent (Right [])))
+            `andThen` assertEqual "a file that is no password file is still a file" (Just (StagedFile stagedIdentity)) (entryOf (FilePresent (Left "not accounts")))
+            `andThen` assertEqual "a file that was not read is a file too" (Just (StagedFile stagedIdentity)) (entryOf FileUnread)
+            `andThen` assertEqual "a link" (Just StagedLinkOrDirectory) (entryOf (FileBlocked FileIsLink))
+            `andThen` assertEqual "a directory" (Just StagedLinkOrDirectory) (entryOf (FileBlocked FileIsDirectory))
+            `andThen` assertEqual "a file with several names is left" Nothing (entryOf (FileBlocked FileHasSeveralNames))
+            `andThen` assertEqual "a file that cannot be opened is left" Nothing (entryOf (FileBlocked (FileNotOpenable 32)))
+            `andThen` assertEqual "nothing there" Nothing (entryOf FileAbsent)
+            `andThen` assertEqual "no state directory" [Nothing, Nothing] [entryOf StateMissing, entryOf StateNotADirectory]
+            `andThen` assertEqual "from the statuses of the call, a link and a directory" (Right [Just StagedLinkOrDirectory, Just StagedLinkOrDirectory]) (traverse (\status -> entryOf <$> fileStateOf status 0 Unread) [5, 4]),
+    runTest "an uninstall removes the entry that denies the group wherever it is in a list, and an install puts it first" $
+      let behind = emptySurvey {svGroup = ownGroup, svDenied = Map.fromList [(DriveRoot, DenyLater), (WindowsTemp, DenyFirst)]}
+       in assertEqual "both removed" [RemoveDeny groupSid DriveRoot, RemoveDeny groupSid WindowsTemp, RevokeAllRights groupSid, DeleteGroup groupSid] (uninstallPlan (Just passwordFile) behind)
+            `andThen` assertEqual "the one that is not first is put first, and the plan says where the list had it" [AddDeny DriveRoot (Just DenyLater), AddDeny ProgramData Nothing, AddDeny PublicFolder Nothing] [step | step@(AddDeny _ _) <- fromRight [] (installPlan passwordFile (passwordsFor 1) behind)],
+    runTest "an uninstall leaves a group and accounts that nova-nix did not make, and what is denied them" $
+      let others = (installedSurvey []) {svGroup = Group foreignSid "made by hand", svAccounts = Map.fromList [(1, Account foreignSid "someone's"), (2, ownAccount 2), (3, Group foreignSid "a group")]}
+       in assertEqual "only its own account" [DeletePasswordFile passwordFile, DeleteAccount 2 (accountSid 2)] (uninstallPlan (Just passwordFile) others)
+            `andThen` assertEqual "nothing of the group" False (any touchesGroup (uninstallPlan (Just passwordFile) others)),
+    runTest "an uninstall on a domain controller removes nothing" $
+      assertEqual "nothing" [] (uninstallPlan (Just passwordFile) (installedSurvey [1, 2]) {svDomain = DomainController}),
+    runTest "each step knows what undoes it, from what it did" $
+      assertEqual "the group" [Reverse (DeleteGroup groupSid)] (stepUndo Nothing (Touched groupSid) MakeGroup)
+        `andThen` assertEqual "a group that was taken is not deleted" [] (stepUndo Nothing Unchanged MakeGroup)
+        `andThen` assertEqual "rights" [Reverse (RevokeRights groupSid [BatchLogon])] (stepUndo (Just groupSid) Unchanged (GrantRights [BatchLogon]))
+        `andThen` assertEqual "no group, no rights or entries to take away" [] (stepUndo Nothing Unchanged (GrantRights [BatchLogon]) <> stepUndo Nothing Denied (AddDeny ProgramData Nothing))
+        `andThen` assertEqual "an account" [Reverse (DeleteAccount 4 (accountSid 4))] (stepUndo (Just groupSid) (Touched (accountSid 4)) (MakeAccount 4 (passwordOf 4)))
+        `andThen` assertEqual "an account that was taken is not deleted" [] (stepUndo (Just groupSid) Unchanged (MakeAccount 4 (passwordOf 4)))
+        `andThen` assertEqual "the new file staged is deleted by the identity it was written with" [Reverse (DeleteStagedFile passwordFile stagedIdentity)] (stepUndo Nothing (Staged stagedIdentity) (stageStep 1))
+        `andThen` assertEqual "a file that was not written is not deleted" [] (stepUndo Nothing Unchanged (stageStep 1))
+        `andThen` assertEqual "a file that was not there" [Reverse (DeletePasswordFile passwordFile)] (stepUndo Nothing Replaced (ReplacePasswordFile passwordFile Nothing))
+        `andThen` assertEqual "a file that was" [Reverse (WritePasswordFile passwordFile (oldEntriesOf [1, 2]))] (stepUndo Nothing Replaced (replaceOver [1, 2]))
+        `andThen` assertEqual "a file that was not replaced is not put back, or deleted" [] (stepUndo Nothing Unchanged (replaceOver [1, 2]) <> stepUndo Nothing Unchanged (ReplacePasswordFile passwordFile Nothing)),
+    runTest "an entry that denies the group is removed by the undo only where this run wrote it" $
+      let undoOf before effect = stepUndo (Just groupSid) effect (AddDeny ProgramData before)
+       in assertEqual "written by this run" [Reverse (RemoveDeny groupSid ProgramData)] (undoOf Nothing Denied)
+            `andThen` assertEqual "the list had it, after another entry, and the run put it first" [] (undoOf (Just DenyLater) Denied)
+            `andThen` assertEqual "the list had it first" [] (undoOf (Just DenyFirst) Denied)
+            `andThen` assertEqual "the step failed, and wrote nothing" [] (undoOf Nothing Unchanged)
+            `andThen` assertEqual "the step failed over an entry the list had" [] (undoOf (Just DenyLater) Unchanged),
+    runTest "a password set again is given back where the file held it, and otherwise kept in the file, and kept there too where it cannot be given back" $
+      let known = resetStep 3
+          unknown = ResetAccount passwordFile 3 (accountSid 3) (passwordOf 3) Nothing
+          kept = "the password of the account nixbld3 was set again, and the new one is in the password file /state/build-account-passwords"
+       in assertEqual "given back, or kept where that fails" [ReverseOrRetain (RestorePassword 3 (accountSid 3) (oldPasswordOf 3)) (KeepPassword passwordFile 3 (passwordOf 3)) kept] (stepUndo (Just groupSid) (Touched (accountSid 3)) known)
+            `andThen` assertEqual "kept" [Retain (KeepPassword passwordFile 3 (passwordOf 3)) kept] (stepUndo (Just groupSid) (Touched (accountSid 3)) unknown)
+            `andThen` assertEqual "a password that was not set is not touched" [] (stepUndo (Just groupSid) Unchanged known <> stepUndo (Just groupSid) Unchanged unknown),
+    runTest "an account removed is not made again, and one that was not removed is said of nothing" $
+      assertEqual "removed" [Irreversible "the account nixbld5 was removed, and is not made again"] (stepUndo (Just groupSid) (Touched (accountSid 5)) (DropAccount 5 (accountSid 5)))
+        `andThen` assertEqual "not removed" [] (stepUndo (Just groupSid) Unchanged (DropAccount 5 (accountSid 5)))
+  ]
+  where
+    isDrop (DropAccount _ _) = True
+    isDrop _ = False
+    isStaged (DeleteStagedFile _ _) = True
+    isStaged _ = False
+    isStagedEntry (DeleteStagedEntry _) = True
+    isStagedEntry _ = False
+    touchesGroup action = case action of
+      DeleteGroup _ -> True
+      RevokeRights _ _ -> True
+      RevokeAllRights _ -> True
+      RemoveDeny _ _ -> True
+      _ -> False
+
+-- | The most accounts the properties make.
+accountRange :: Int
+accountRange = 12
+
+-- | How many accounts someone else's the properties put above them.
+foreignRange :: Int
+foreignRange = 8
+
+-- | A machine in which an install may have been finished, with nova-nix's
+-- group, rights and entries or none, some of its accounts, a file with the
+-- passwords of some accounts or none, and accounts and groups of other
+-- people's above any count the properties use.
+installedGen :: QC.Gen Survey
+installedGen = do
+  group <- QC.elements [Vacant, ownGroup]
+  let ours = group /= Vacant
+  rights <- if ours then QC.sublistOf allRights else pure []
+  denied <- if ours then traverse (\target -> (,) target <$> QC.elements [DenyFirst, DenyLater]) =<< QC.sublistOf allDenyTargets else pure []
+  mine <- QC.sublistOf [1 .. accountRange]
+  held <- QC.sublistOf [1 .. accountRange]
+  file <- QC.elements [FileAbsent, FilePresent (Right (oldEntriesOf held))]
+  staged <- QC.elements [Nothing, Just (StagedFile stagedIdentity), Just StagedLinkOrDirectory]
+  survey <- foreignGen
+  pure
+    survey
+      { svGroup = group,
+        svAccounts = svAccounts survey <> Map.fromList [(number, ownAccount number) | number <- mine],
+        svRights = Set.fromList rights,
+        svDenied = Map.fromList denied,
+        svFile = file,
+        svStaged = staged
+      }
+
+-- | A machine with accounts and groups that are other people's, all of
+-- them numbered above 'accountRange', and none of what an install makes.
+foreignGen :: QC.Gen Survey
+foreignGen = do
+  numbers <- QC.sublistOf [accountRange + 1 .. accountRange + foreignRange]
+  occupants <- traverse (\number -> (,) number <$> QC.elements [Account (accountSid number) "made by hand", Group (accountSid number) "made by hand"]) numbers
+  pure emptySurvey {svAccounts = Map.fromList occupants}
+
+-- | A machine with accounts, within the counts the properties use, that
+-- are nova-nix's, someone else's or groups.
+anySurveyGen :: QC.Gen Survey
+anySurveyGen = do
+  numbers <- QC.sublistOf [1 .. accountRange]
+  occupants <- traverse (\number -> (,) number <$> QC.elements [ownAccount number, Account (accountSid number) "made by hand", Group (accountSid number) "made by hand"]) numbers
+  pure emptySurvey {svAccounts = Map.fromList occupants}
+
+-- | What steps that all succeed do to a survey of the machine.
+applySteps :: [Step] -> Survey -> Survey
+applySteps steps survey = foldl' (flip (applyStep staged)) survey steps
+  where
+    staged = concat [entries | StagePasswordFile _ entries <- steps]
+
+-- | What a step does to a survey of the machine, given the entries the
+-- new password file holds.
+applyStep :: [(Int, Password)] -> Step -> Survey -> Survey
+applyStep staged step survey = case step of
+  StagePasswordFile _ _ -> survey {svStaged = Just (StagedFile stagedIdentity)}
+  MakeGroup -> survey {svGroup = ownGroup}
+  GrantRights rights -> survey {svRights = svRights survey <> Set.fromList rights}
+  AddDeny target _ -> survey {svDenied = Map.insert target DenyFirst (svDenied survey)}
+  MakeAccount number _ -> withAccount number
+  ResetAccount _ number _ _ _ -> withAccount number
+  DropAccount number _ -> survey {svAccounts = Map.delete number (svAccounts survey)}
+  ReplacePasswordFile _ _ -> survey {svFile = FilePresent (Right staged), svStaged = Nothing}
+  where
+    withAccount number = survey {svAccounts = Map.insert number (ownAccount number) (svAccounts survey)}
+
+-- | What an action does to a survey of the machine.  An action that names
+-- a SID changes only what has it.
+applyAction :: Action -> Survey -> Survey
+applyAction action survey = case action of
+  DeleteGroup sid -> survey {svGroup = if occupantSid (svGroup survey) == Just sid then Vacant else svGroup survey}
+  RevokeRights _ rights -> survey {svRights = svRights survey `Set.difference` Set.fromList rights}
+  RevokeAllRights _ -> survey {svRights = Set.empty}
+  RemoveDeny _ target -> survey {svDenied = Map.delete target (svDenied survey)}
+  DeleteAccount number sid -> survey {svAccounts = Map.update (\occupant -> if occupantSid occupant == Just sid then Nothing else Just occupant) number (svAccounts survey)}
+  RestorePassword {} -> survey
+  KeepPassword {} -> survey
+  WritePasswordFile _ entries -> survey {svFile = FilePresent (Right entries)}
+  DeleteStagedFile _ _ -> survey {svStaged = Nothing}
+  DeleteStagedEntry _ -> survey {svStaged = Nothing}
+  DeletePasswordFile _ -> survey {svFile = FileAbsent}
+
+-- | What an undo does to a survey of the machine.
+applyUndo :: Undo -> Survey -> Survey
+applyUndo (Reverse action) = applyAction action
+applyUndo (Retain action _) = applyAction action
+applyUndo (ReverseOrRetain action _ _) = applyAction action
+applyUndo (Irreversible _) = id
+
+-- | The SID of what holds a name, where something does.
+occupantSid :: Occupant -> Maybe Sid
+occupantSid Vacant = Nothing
+occupantSid (Account sid _) = Just sid
+occupantSid (Group sid _) = Just sid
+
+-- | What a step did, as the performer answers it where the step succeeds.
+effectOf :: Step -> Effect
+effectOf step = case step of
+  StagePasswordFile _ _ -> Staged stagedIdentity
+  MakeGroup -> Touched groupSid
+  MakeAccount number _ -> Touched (accountSid number)
+  ResetAccount _ _ sid _ _ -> Touched sid
+  DropAccount _ sid -> Touched sid
+  ReplacePasswordFile _ _ -> Replaced
+  GrantRights _ -> Unchanged
+  AddDeny _ _ -> Denied
+
+-- | The undos of steps that all succeed, the last step's first, given the
+-- SID of the group where there is one already.
+undosOf :: Maybe Sid -> [Step] -> [Undo]
+undosOf initial = concat . snd . foldl' go (initial, [])
+  where
+    go (group, done) step =
+      let effect = effectOf step
+          known = case (step, effect) of
+            (MakeGroup, Touched sid) -> Just sid
+            _ -> group
+       in (known, stepUndo known effect step : done)
+
+-- ---------------------------------------------------------------------------
+-- Carrying a plan out
+-- ---------------------------------------------------------------------------
+
+-- | What a run of the plan did, in order, and what it said.
+type Trace = [Text]
+
+-- | The trace line of a step taken.
+stepped :: Step -> Text
+stepped step = "step " <> T.pack (show step)
+
+-- | The trace line of an action taken.
+acted :: Action -> Text
+acted action = "action " <> T.pack (show action)
+
+-- | What a step does where it is not made to fail: it makes what the real
+-- step makes.
+succeeds :: Step -> (Effect, Either Text ())
+succeeds step = (effectOf step, Right ())
+
+-- | A performer that logs each step and answers as the behaviour says.  A
+-- step that acts on the group fails where the group is not known, and the
+-- one that replaces the password file fails where no file was staged, as
+-- the real ones do.
+performStep :: (Step -> (Effect, Either Text ())) -> Progress -> Step -> State Trace (Effect, Either Text ())
+performStep behaviour progress step = do
+  modify' (<> [stepped step])
+  pure (if needsGroup step && isNothing (prGroup progress) then (Unchanged, Left "the group is not known") else if needsStaged step && isNothing (prStaged progress) then (Unchanged, Left "the new password file was not written") else behaviour step)
+  where
+    needsGroup taken = case taken of
+      GrantRights _ -> True
+      AddDeny _ _ -> True
+      MakeAccount _ _ -> True
+      _ -> False
+    needsStaged taken = case taken of
+      ReplacePasswordFile _ _ -> True
+      _ -> False
+
+-- | A performer that logs each action and fails those the predicate names.
+performAction :: (Action -> Bool) -> Action -> State Trace (Either Text ())
+performAction failing action = do
+  modify' (<> [acted action])
+  pure (if failing action then Left "it broke" else Right ())
+
+-- | A run of steps from a group, with the steps and actions that fail as
+-- the arguments say, and what it did.
+runWith :: Maybe Sid -> (Step -> (Effect, Either Text ())) -> (Action -> Bool) -> [Step] -> (Either Text [Undo], Trace)
+runWith group behaviour failingAction steps = runState (runSteps group (performStep behaviour) (performAction failingAction) steps) []
+
+-- | A behaviour in which one step fails, having done what the effect says.
+failingAt :: Step -> Effect -> Step -> (Effect, Either Text ())
+failingAt wanted done step
+  | step == wanted = (done, Left "it broke")
+  | otherwise = succeeds step
+
+runTests :: [IO Bool]
+runTests =
+  [ runTest "steps that all succeed are taken in order and none undone, and their undos are kept for a later failure" $
+      let (result, trace) = runWith Nothing succeeds (const False) (freshSteps 2)
+       in assertEqual "the undos" (Right (undosOf Nothing (freshSteps 2))) result
+            `andThen` assertEqual "each taken" (map stepped (freshSteps 2)) trace
+            `andThen` assertEqual "the group made is the one the later steps undo by" True (Reverse (DeleteGroup groupSid) `elem` fromRight [] result),
+    runTest "the group a run starts with is the one its steps act on" $
+      let (result, trace) = runWith (Just groupSid) succeeds (const False) (resetSteps 1)
+       in assertEqual "the undos" (Right (undosOf (Just groupSid) (resetSteps 1))) result
+            `andThen` assertEqual "each taken" (map stepped (resetSteps 1)) trace,
+    runTest "a step that fails is undone, and each step before it, the last first, and an entry that was not written is not removed" $
+      let (result, trace) = runWith Nothing (failingAt (AddDeny ProgramData Nothing) Unchanged) (const False) (freshSteps 1)
+       in assertEqual "what it says" (Left "denying the group nixbld creating in the ProgramData folder: it broke; the changes made to the build accounts were undone") result
+            `andThen` assertEqual
+              "what it did"
+              [ stepped (stageStep 1),
+                stepped MakeGroup,
+                stepped (GrantRights allRights),
+                stepped (AddDeny DriveRoot Nothing),
+                stepped (AddDeny ProgramData Nothing),
+                acted (RemoveDeny groupSid DriveRoot),
+                acted (RevokeRights groupSid allRights),
+                acted (DeleteGroup groupSid),
+                acted (DeleteStagedFile passwordFile stagedIdentity)
+              ]
+              trace,
+    runTest "a group or an account that appeared after the survey is not undone, since the step that found its name taken made nothing" $
+      let (groupResult, groupTrace) = runWith Nothing (failingAt MakeGroup Unchanged) (const False) (freshSteps 1)
+          (accountResult, accountTrace) = runWith (Just groupSid) (failingAt (MakeAccount 2 (passwordOf 2)) Unchanged) (const False) [MakeAccount 1 (passwordOf 1), MakeAccount 2 (passwordOf 2)]
+       in assertEqual "the group" (Left "making the group nixbld: it broke; the changes made to the build accounts were undone") groupResult
+            `andThen` assertEqual "only the staged file is removed" [stepped (stageStep 1), stepped MakeGroup, acted (DeleteStagedFile passwordFile stagedIdentity)] groupTrace
+            `andThen` assertEqual "the account" (Left "making the account nixbld2: it broke; the changes made to the build accounts were undone") accountResult
+            `andThen` assertEqual "only the first account is removed" [stepped (MakeAccount 1 (passwordOf 1)), stepped (MakeAccount 2 (passwordOf 2)), acted (DeleteAccount 1 (accountSid 1))] accountTrace,
+    runTest "a password set again is given back where the file held it, and kept where it did not" $
+      let given = [resetStep 1, resetStep 2]
+          (givenResult, givenTrace) = runWith (Just groupSid) (failingAt (resetStep 2) (Touched (accountSid 2))) (const False) given
+          unknown number = ResetAccount passwordFile number (accountSid number) (passwordOf number) Nothing
+          (keptResult, keptTrace) = runWith (Just groupSid) (failingAt (unknown 2) (Touched (accountSid 2))) (const False) [unknown 1, unknown 2, unknown 3]
+          kept :: Int -> Text
+          kept number = "the password of the account nixbld" <> T.pack (show number) <> " was set again, and the new one is in the password file /state/build-account-passwords"
+       in assertEqual "given back" (Left "setting the password of the account nixbld2: it broke; the changes made to the build accounts were undone") givenResult
+            `andThen` assertEqual "in turn" (map stepped given <> [acted (RestorePassword 2 (accountSid 2) (oldPasswordOf 2)), acted (RestorePassword 1 (accountSid 1) (oldPasswordOf 1))]) givenTrace
+            `andThen` assertEqual "kept, and said" (Left ("setting the password of the account nixbld2: it broke; the changes made to the build accounts were undone except that " <> kept 2 <> "; " <> kept 1)) keptResult
+            `andThen` assertEqual "the third was not taken, and each kept" [stepped (unknown 1), stepped (unknown 2), acted (KeepPassword passwordFile 2 (passwordOf 2)), acted (KeepPassword passwordFile 1 (passwordOf 1))] keptTrace,
+    runTest "a password that was not set is not undone" $
+      let given = [resetStep 1, resetStep 2]
+          (result, trace) = runWith (Just groupSid) (failingAt (resetStep 2) Unchanged) (const False) given
+       in assertEqual "what it says" (Left "setting the password of the account nixbld2: it broke; the changes made to the build accounts were undone") result
+            `andThen` assertEqual "only the first is given back" (map stepped given <> [acted (RestorePassword 1 (accountSid 1) (oldPasswordOf 1))]) trace,
+    runTest "a password that cannot be given back is kept in the password file, so that the file holds the password the account has" $
+      let given = [resetStep 1, resetStep 2]
+          restoreTwo = RestorePassword 2 (accountSid 2) (oldPasswordOf 2)
+          keepTwo = KeepPassword passwordFile 2 (passwordOf 2)
+          kept = "the password of the account nixbld2 was set again, and the new one is in the password file /state/build-account-passwords"
+          start = "setting the password of the account nixbld2: it broke; the changes made to the build accounts were undone except that giving the account nixbld2 the password it had: it broke"
+          behaviour = failingAt (resetStep 2) (Touched (accountSid 2))
+          (result, trace) = runWith (Just groupSid) behaviour (== restoreTwo) given
+          (neither, neitherTrace) = runWith (Just groupSid) behaviour (`elem` [restoreTwo, keepTwo]) given
+       in assertEqual "what it says" (Left (start <> "; " <> kept)) result
+            `andThen` assertEqual "the new password is kept and the earlier account is given back all the same" (map stepped given <> [acted restoreTwo, acted keepTwo, acted (RestorePassword 1 (accountSid 1) (oldPasswordOf 1))]) trace
+            `andThen` assertEqual "where it cannot be kept either, both failures are said" (Left (start <> "; keeping the password of the account nixbld2 in the password file /state/build-account-passwords: it broke")) neither
+            `andThen` assertEqual "and the rest is undone" (map stepped given <> [acted restoreTwo, acted keepTwo, acted (RestorePassword 1 (accountSid 1) (oldPasswordOf 1))]) neitherTrace,
+    runTest "a step that fails undoes what it had done: a file not written is not deleted, and one not replaced does not put the old one back" $
+      let replaceStep = ReplacePasswordFile passwordFile Nothing
+          (stageFails, stageTrace) = runWith Nothing (failingAt (stageStep 1) Unchanged) (const False) (freshSteps 1)
+          (replaceFails, replaceTrace) = runWith Nothing (failingAt replaceStep Unchanged) (const False) (freshSteps 1)
+          (laterFails, laterTrace) = runWith (Just groupSid) (failingAt (MakeAccount 2 (passwordOf 2)) Unchanged) (const False) [stageStep 1, replaceStep, MakeAccount 2 (passwordOf 2)]
+       in assertEqual "a file that was not written is not deleted" (Left "writing the new password file beside /state/build-account-passwords: it broke; the changes made to the build accounts were undone", [stepped (stageStep 1)]) (stageFails, stageTrace)
+            `andThen` assertEqual "a file that was not replaced is not put back, and the staged one is deleted by its identity" (True, True, False) (isLeft replaceFails, acted (DeleteStagedFile passwordFile stagedIdentity) `elem` replaceTrace, acted (DeletePasswordFile passwordFile) `elem` replaceTrace)
+            `andThen` assertEqual "one that was replaced is put back before the staged one is looked for" ([stepped (stageStep 1), stepped replaceStep, stepped (MakeAccount 2 (passwordOf 2)), acted (DeletePasswordFile passwordFile), acted (DeleteStagedFile passwordFile stagedIdentity)], True) (laterTrace, isLeft laterFails),
+    runTest "the file that replaces the password file is the one that was written, whose identity the step that wrote it gave" $
+      let (result, trace) = runWith Nothing succeeds (const False) [ReplacePasswordFile passwordFile Nothing]
+       in assertEqual "no file was written, so none is replaced" (Left "replacing the password file /state/build-account-passwords: the new password file was not written; the changes made to the build accounts were undone", [stepped (ReplacePasswordFile passwordFile Nothing)]) (result, trace)
+            `andThen` assertEqual "one that was is" True (isRight (fst (runWith Nothing succeeds (const False) [stageStep 1, ReplacePasswordFile passwordFile Nothing]))),
+    runTest "a password that cannot be kept is said, with the action that failed" $
+      let unknown = ResetAccount passwordFile 1 (accountSid 1) (passwordOf 1) Nothing
+          (result, _) = runWith (Just groupSid) (failingAt (MakeAccount 2 (passwordOf 2)) Unchanged) (== KeepPassword passwordFile 1 (passwordOf 1)) [unknown, MakeAccount 2 (passwordOf 2)]
+       in assertEqual "what it says" (Left "making the account nixbld2: it broke; the changes made to the build accounts were undone except that keeping the password of the account nixbld1 in the password file /state/build-account-passwords: it broke") result,
+    runTest "an undoing that fails does not stop the rest, and is said" $
+      let steps = [MakeAccount number (passwordOf number) | number <- [1 .. 3]]
+          (result, trace) = runWith (Just groupSid) (failingAt (MakeAccount 3 (passwordOf 3)) (Touched (accountSid 3))) (== DeleteAccount 2 (accountSid 2)) steps
+       in assertEqual "what it says" (Left "making the account nixbld3: it broke; the changes made to the build accounts were undone except that removing the account nixbld2: it broke") result
+            `andThen` assertEqual "each undone" (map acted [DeleteAccount 3 (accountSid 3), DeleteAccount 2 (accountSid 2), DeleteAccount 1 (accountSid 1)]) (drop 3 trace),
+    runTest "an account removed is said where a later step fails" $
+      let steps = [DropAccount 2 (accountSid 2), MakeAccount 1 (passwordOf 1)]
+          (result, _) = runWith (Just groupSid) (failingAt (MakeAccount 1 (passwordOf 1)) Unchanged) (const False) steps
+       in assertEqual "what it says" (Left "making the account nixbld1: it broke; the changes made to the build accounts were undone except that the account nixbld2 was removed, and is not made again") result,
+    runTest "an entry the list had is not removed where a later step fails, and one this run wrote is" $
+      let steps = [MakeGroup, AddDeny DriveRoot (Just DenyLater), AddDeny ProgramData Nothing, MakeAccount 1 (passwordOf 1)]
+          (result, trace) = runWith Nothing (failingAt (MakeAccount 1 (passwordOf 1)) Unchanged) (const False) steps
+       in assertEqual "what it says" (Left "making the account nixbld1: it broke; the changes made to the build accounts were undone") result
+            `andThen` assertEqual "only the entry this run wrote is removed" (map stepped steps <> map acted [RemoveDeny groupSid ProgramData, DeleteGroup groupSid]) trace,
+    runTest "a group is not deleted after an undo that names its SID failed, and is said to be left in place with the SID and why" $
+      let steps = freshSteps 1
+          failing = MakeAccount 1 (passwordOf 1)
+          taken = map stepped (takeWhile (/= failing) steps <> [failing])
+          entry = RemoveDeny groupSid ProgramData
+          rights = RevokeRights groupSid allRights
+          undone = [RemoveDeny groupSid WindowsTemp, RemoveDeny groupSid PublicFolder, entry, RemoveDeny groupSid DriveRoot, rights, DeleteStagedFile passwordFile stagedIdentity]
+          entryReason = "removing the entry that denies the group nixbld creating in the ProgramData folder"
+          rightsReason = "taking the rights SeBatchLogonRight, SeDenyInteractiveLogonRight, SeDenyNetworkLogonRight, SeDenyRemoteInteractiveLogonRight from the group nixbld"
+          leftInPlace reason = "the group nixbld (S-1-5-21-1-2-3-999) was left in place, because " <> reason <> " failed: it broke"
+          (entryResult, entryTrace) = runWith Nothing (failingAt failing Unchanged) (== entry) steps
+          (rightsResult, rightsTrace) = runWith Nothing (failingAt failing Unchanged) (== rights) steps
+          (accountResult, accountTrace) = runWith Nothing (failingAt (MakeAccount 2 (passwordOf 2)) Unchanged) (== DeleteAccount 1 (accountSid 1)) [MakeGroup, MakeAccount 1 (passwordOf 1), MakeAccount 2 (passwordOf 2)]
+       in assertEqual
+            "an entry that could not be removed leaves the group, and says why"
+            (Left ("making the account nixbld1: it broke; the changes made to the build accounts were undone except that " <> entryReason <> ": it broke; " <> leftInPlace entryReason))
+            entryResult
+            `andThen` assertEqual "the group is not deleted and every other undo is taken" (taken <> map acted undone) entryTrace
+            `andThen` assertEqual
+              "rights that could not be taken leave it too"
+              (Left ("making the account nixbld1: it broke; the changes made to the build accounts were undone except that " <> rightsReason <> ": it broke; " <> leftInPlace rightsReason))
+              rightsResult
+            `andThen` assertEqual "and every other undo is taken" (taken <> map acted undone) rightsTrace
+            `andThen` assertEqual "an undo that names an account does not strand the group" (False, [stepped MakeGroup, stepped (MakeAccount 1 (passwordOf 1)), stepped (MakeAccount 2 (passwordOf 2)), acted (DeleteAccount 1 (accountSid 1)), acted (DeleteGroup groupSid)]) (T.isInfixOf "left in place" (fromLeft "" accountResult), accountTrace),
+    runTest "actions are taken in order up to the first that fails, which is said" $
+      let actions = [DeletePasswordFile passwordFile, RemoveDeny groupSid DriveRoot, DeleteGroup groupSid]
+          (result, trace) = runState (runActions (performAction (== RemoveDeny groupSid DriveRoot)) actions) []
+       in assertEqual "what it says" (Left "removing the entry that denies the group nixbld creating in the root of the system drive: it broke") result
+            `andThen` assertEqual "what it did" (map acted [DeletePasswordFile passwordFile, RemoveDeny groupSid DriveRoot]) trace
+            `andThen` assertEqual "all of them, where none fails" (Right [], map acted actions) (runState (runActions (performAction (const False)) actions) []),
+    runTest "a new password file that cannot be removed is said, and the rest is removed" $
+      let actions = [DeleteStagedFile passwordFile stagedIdentity, DeletePasswordFile passwordFile, DeleteGroup groupSid]
+          (result, trace) = runState (runActions (performAction (== DeleteStagedFile passwordFile stagedIdentity)) actions) []
+       in assertEqual "what it says" (Right ["removing the new password file staged beside /state/build-account-passwords: it broke"]) result
+            `andThen` assertEqual "all of them taken" (map acted actions) trace,
+    runTest "a link or a directory at the staged name that cannot be removed is said, and the rest is removed" $
+      let actions = [DeleteStagedEntry passwordFile, DeletePasswordFile passwordFile, DeleteGroup groupSid]
+          (result, trace) = runState (runActions (performAction (== DeleteStagedEntry passwordFile)) actions) []
+       in assertEqual "what it says" (Right ["removing the entry at the name of the new password file staged beside /state/build-account-passwords: it broke"]) result
+            `andThen` assertEqual "all of them taken" (map acted actions) trace,
+    runTest "a password file that cannot be removed is said, and the rest is removed" $
+      let actions = [DeletePasswordFile passwordFile, RemoveDeny groupSid DriveRoot, DeleteGroup groupSid]
+          (result, trace) = runState (runActions (performAction (== DeletePasswordFile passwordFile)) actions) []
+          (both, _) = runState (runActions (performAction (const True)) actions) []
+       in assertEqual "what it says" (Right ["removing the password file /state/build-account-passwords: it broke"]) result
+            `andThen` assertEqual "all of them taken" (map acted actions) trace
+            `andThen` assertEqual "a failure after it says both" (Left "removing the password file /state/build-account-passwords: it broke; removing the entry that denies the group nixbld creating in the root of the system drive: it broke") both,
+    runTest "a failure says what the run undid" $
+      assertEqual "all of it" "x; the changes made to the build accounts were undone" (rolledBack "x" [])
+        `andThen` assertEqual "some of it" "x; the changes made to the build accounts were undone except that a; b" (rolledBack "x" ["a", "b"]),
+    runTest "a failure of a call to Windows is the text of a message of ours, and names what failed for any other" $
+      let missing = mkIOError doesNotExistErrorType "CreateFileW" Nothing (Just "C:\\gone")
+       in assertEqual "a message of ours" "plain words" (failureText (userError "plain words"))
+            `andThen` assertEqual "the call" True (T.isInfixOf "CreateFileW" (failureText missing))
+            `andThen` assertEqual "the path" True (T.isInfixOf "C:\\gone" (failureText missing))
+  ]
+
+-- ---------------------------------------------------------------------------
+-- The password file's descriptor
+-- ---------------------------------------------------------------------------
+
+descriptorTests :: [IO Bool]
+descriptorTests =
+  [ runTest "the password file is created owned by Administrators, with a protected list that gives SYSTEM and Administrators full control, the service read access, and no one else anything" $
+      assertEqual "the descriptor" ("O:S-1-5-32-544D:P(A;;0x1f01ff;;;S-1-5-18)(A;;0x1f01ff;;;S-1-5-32-544)(A;;0x120089;;;" <> sidText novaNixServiceSid <> ")") passwordFileSddl
+        `andThen` assertEqual "the owner is named" True (T.isPrefixOf "O:S-1-5-32-544D:P" passwordFileSddl)
+        `andThen` assertEqual "Users have no entry" False (T.isInfixOf "S-1-5-32-545" passwordFileSddl)
+        `andThen` assertEqual "Everyone has no entry" False (T.isInfixOf "S-1-1-0" passwordFileSddl)
+        `andThen` assertEqual "no entry is passed to anything" False (T.isInfixOf "OICI" passwordFileSddl)
+  ]
+
+-- ---------------------------------------------------------------------------
+-- Where there are no Windows accounts
+-- ---------------------------------------------------------------------------
+
+-- | The refusal where there are no Windows accounts: the tests of what it
+-- says run on every system but Windows, where making accounts would change
+-- the machine.
+refusalTests :: [IO Bool]
+refusalTests =
+  [ runTestM "the build accounts are refused where there are no Windows accounts" $ do
+      checked <- checkBuildAccounts defaultSlotCount "/nix/store"
+      made <- makeBuildAccounts (Plan Nothing [])
+      removed <- removeBuildAccounts []
+      pure $
+        assertEqual "check" True (refusedForWindows checked)
+          `andThen` assertEqual "make" True (refusedForWindows made)
+          `andThen` assertEqual "remove" True (refusedForWindows removed)
+  | Info.os /= windowsOs
+  ]
+  where
+    refusedForWindows :: Either Text a -> Bool
+    refusedForWindows = either (T.isInfixOf "Windows") (const False)
+    windowsOs = "mingw32"
+
+-- ---------------------------------------------------------------------------
+-- Acting as each account
+-- ---------------------------------------------------------------------------
+
+-- | The flag CI's step runs the suite with, as an administrator, to run
+-- 'buildAccountsLogon'.
+buildAccountsLogonFlag :: String
+buildAccountsLogonFlag = "--build-accounts-logon"
+
+-- | Read the password file of the store whose directory is the first
+-- argument, check that it holds the accounts 1 to the number the second
+-- gives, each with a password of its own, and log each account on as a
+-- batch job with its password, as the service logs a build account on.
+-- Acting as each account, it tries to create a file and a directory in
+-- each of the four directories the group is denied creating in, and in a
+-- directory made for the purpose that grants Users those rights, and
+-- counts the accounts that were refused with access denied in the first
+-- four and not refused in the last.  It reads whether each account's
+-- token holds Users.
+--
+-- A refusal in the four directories comes from the group's entry only
+-- where an account outside the group is let create there, so the same
+-- tries are made first as such an account, a batch account made for the
+-- purpose that is in Users alone, which the entries do not name.  The run
+-- fails unless that account creates a file or a directory in each of the
+-- four.  A kind it is refused too, as a standard user is refused a file in
+-- the system drive's root, shows nothing of the entry, and is printed.
+--
+-- It prints each account's results and a count for each, never a
+-- password, and exits with status 0 only when the baseline held and every
+-- account did all of it.
+buildAccountsLogon :: [String] -> IO ()
+#if defined(mingw32_HOST_OS)
+buildAccountsLogon args = case args of
+  [store, expected] | Just count <- readMaybe expected -> do
+    bytes <- BS.readFile (Accounts.passwordFilePath store)
+    case parsePasswordFile bytes of
+      Left problem -> putStrLn (buildAccountsLogonFlag <> ": " <> T.unpack problem) >> exitFailure
+      Right entries -> do
+        denied <- traverse Accounts.denyDirectory allDenyTargets
+        public <- Accounts.denyDirectory PublicFolder
+        let control = public </> controlName
+            numbers = map fst entries
+            distinct = Set.size (Set.fromList (map (passwordText . snd) entries)) == length entries
+        baseline <- probeBaseline denied
+        outcomes <- withControl control (mapM (actAs (length denied) (denied <> [control])) entries)
+        let total = length entries
+            counted label selected = putStrLn (buildAccountsLogonFlag <> ": " <> show (length (filter selected outcomes)) <> "/" <> show total <> " " <> label)
+        counted "logged on" loggedOn
+        counted "hold Users" holdsUsers
+        unless (baselinePassed baseline) exitFailure
+        counted "refused creating a file and a directory in the four denied directories" refusedDenied
+        counted "created in the directory that grants Users the right" createdControl
+        unless (numbers == [1 .. count :: Int]) (putStrLn (buildAccountsLogonFlag <> ": the file does not hold the accounts 1 to " <> show count) >> exitFailure)
+        unless distinct (putStrLn (buildAccountsLogonFlag <> ": two accounts have one password") >> exitFailure)
+        unless (all passedAll outcomes) exitFailure
+  _ -> putStrLn (buildAccountsLogonFlag <> ": expected the store's directory and the number of accounts") >> exitFailure
+
+-- | What one account did when it acted.
+data Outcome = Outcome
+  { loggedOn :: !Bool,
+    holdsUsers :: !Bool,
+    refusedDenied :: !Bool,
+    createdControl :: !Bool
+  }
+
+-- | Whether an account did everything it should.
+passedAll :: Outcome -> Bool
+passedAll outcome = loggedOn outcome && holdsUsers outcome && refusedDenied outcome && createdControl outcome
+
+-- | The name of the directory that grants Users the right to create in
+-- it, made in the public profile's folder for the run.
+controlName :: FilePath
+controlName = "nova-nix-creation-control"
+
+-- | The descriptor of that directory: SYSTEM and Administrators full
+-- control, passed on to what is created in it, and Users the rights to
+-- create a file and a directory.  Without the passing on, what an account
+-- creates there takes the account's default access list, which does not
+-- name Administrators, and the run could not remove it before the next
+-- account tries the same names.
+controlSddl :: String
+controlSddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x6;;;BU)"
+
+-- | @ERROR_ACCESS_DENIED@ (winerror.h), the error a creation that an entry
+-- refuses answers.
+errorAccessDenied :: CULong
+errorAccessDenied = 5
+
+-- | Run an action with the directory that grants Users the right to create
+-- in it made at the path, and remove it afterwards.
+withControl :: FilePath -> IO a -> IO a
+withControl control = bracket_ make (removePathForcibly control)
+  where
+    make = do
+      removePathForcibly control
+      code <- withCWString control (withCWString controlSddl . c_directory_with_sddl)
+      when (code /= 0) (ioError (userError ("making " <> control <> " failed, error " <> show code)))
+
+-- | The name of the account the probes are made as first, outside the
+-- group of the build accounts.
+baselineName :: String
+baselineName = "nova-nix-baseline"
+
+-- | What the account outside the group did in the denied directories:
+-- whether it logged on, and for each directory whether it created a file
+-- and a directory there.
+data Baseline = Baseline
+  { baselineLoggedOn :: !Bool,
+    -- | Each denied directory with what the account created in it, a file
+    -- and a directory.
+    baselineCreated :: ![(FilePath, (Bool, Bool))]
+  }
+
+-- | Make the account that is outside the group, a batch account in Users
+-- alone, probe the denied directories as it, and remove it, which is also
+-- done first, for one an earlier run left.  Only CI's step runs it, on a
+-- runner that is thrown away.
+probeBaseline :: [FilePath] -> IO Baseline
+probeBaseline directories = withCWString baselineName $ \name ->
+  bracket_ (removeBaseline name) (removeBaseline name) $
+    alloca $ \passwordOut -> alloca $ \failedOut -> do
+      made <- c_account_make name passwordOut failedOut
+      when (made /= 0) (ioError (userError ("making " <> baselineName <> " failed, error " <> show made)))
+      secret <- peek passwordOut
+      (code, _, errors) <- probeAs name secret directories `finally` c_local_free secret
+      let created = [(directory, (file == 0, folder == 0)) | (directory, (file, folder)) <- zip directories (pairsOf errors)]
+          baseline = Baseline (code == 0) created
+      putStrLn (baselineName <> ": " <> (if code == 0 then "logged on as a batch job outside the group; created a file and a directory in " <> unwords [directory <> " " <> show (file, folder) | (directory, (file, folder)) <- created] else "logon or probe failed, error " <> show code))
+      pure baseline
+  where
+    pairsOf (file : folder : rest) = (file, folder) : pairsOf rest
+    pairsOf _ = []
+
+-- | Remove the baseline account, which is no failure where it is not there.
+removeBaseline :: CWString -> IO ()
+removeBaseline name = alloca $ \failedOut -> do
+  code <- c_account_remove name failedOut
+  when (code /= 0) (ioError (userError ("removing " <> baselineName <> " failed, error " <> show code)))
+
+-- | Whether the baseline shows what the run needs it to: the account logged
+-- on and created something in every denied directory, so that a refusal of
+-- a build account there is the group's entry.  Where it created only one
+-- of a file and a directory, the refusal of the other kind is not told
+-- from the directory's own.
+baselinePassed :: Baseline -> Bool
+baselinePassed baseline = baselineLoggedOn baseline && all anywhere (baselineCreated baseline)
+  where
+    anywhere (_, (file, folder)) = file || folder
+
+-- | Log the account at the name on with the password, act as it in the
+-- directories, and give the answer of the logon, whether its token holds
+-- Users, and for each directory the error of creating a file and a
+-- directory in it, which are 0 where it was made.
+probeAs :: CWString -> CWString -> [FilePath] -> IO (CULong, Bool, [CULong])
+probeAs name secret directories =
+  withMany withCWString directories $ \cDirectories ->
+    withArrayLen cDirectories $ \size array ->
+      withArray (replicate (2 * size) 0) $ \errorsOut -> alloca $ \memberOut -> do
+        answered <- c_batch_creation name secret array (fromIntegral size) errorsOut memberOut
+        codes <- peekArray (2 * size) errorsOut
+        inUsers <- peek memberOut
+        pure (answered, inUsers /= 0, codes)
+
+-- | Log the account on, act as it in the directories, the first of the
+-- given count being the ones that are denied, and print and give what it
+-- did.
+actAs :: Int -> [FilePath] -> (Int, Password) -> IO Outcome
+actAs deniedCount directories (number, password) = do
+  (code, member, errors) <-
+    withCWString (T.unpack (slotName number)) $ \name ->
+      withCWString (T.unpack (passwordText password)) $ \secret ->
+        probeAs name secret directories
+  let (deniedErrors, controlErrors) = splitAt (2 * deniedCount) errors
+      outcome =
+        Outcome
+          { loggedOn = code == 0,
+            holdsUsers = code == 0 && member,
+            refusedDenied = code == 0 && all (== errorAccessDenied) deniedErrors,
+            createdControl = code == 0 && all (== 0) controlErrors
+          }
+  putStrLn (T.unpack (slotName number) <> ": " <> (if code == 0 then "logged on as a batch job; token holds Users: " <> show member <> "; creating in the denied directories answered " <> show deniedErrors <> "; in the directory that grants Users the right " <> show controlErrors else "logon or probe failed, error " <> show code))
+  pure outcome
+
+-- A logon waits on the security authority, so it is a safe call.
+foreign import ccall safe "nova_test_batch_creation"
+  c_batch_creation :: CWString -> CWString -> Ptr CWString -> CULong -> Ptr CULong -> Ptr CInt -> IO CULong
+
+foreign import ccall safe "nova_test_directory_with_sddl"
+  c_directory_with_sddl :: CWString -> CWString -> IO CULong
+
+-- The account the probes are made as first.
+foreign import ccall safe "nova_test_account_make"
+  c_account_make :: CWString -> Ptr CWString -> Ptr CString -> IO CULong
+
+foreign import ccall safe "nova_test_account_remove"
+  c_account_remove :: CWString -> Ptr CString -> IO CULong
+
+-- Releases the password the call that makes the account allocated.
+foreign import ccall unsafe "nova_test_local_free"
+  c_local_free :: CWString -> IO ()
+#else
+buildAccountsLogon _ = exitFailure
+#endif
+
+-- ---------------------------------------------------------------------------
+-- The walk down to the state directory
+-- ---------------------------------------------------------------------------
+
+-- | The flag CI's step runs the suite with to run 'buildAccountsWalk'.
+buildAccountsWalkFlag :: String
+buildAccountsWalkFlag = "--build-accounts-walk"
+
+-- | Make three trees in the directory the argument names, which must not
+-- exist, and read the password file of each as 'Accounts.passwordFileState'
+-- does alone, so that what refuses is the walk down to the state directory
+-- and not a check of the handover before it:
+--
+--   * a tree of plain directories, whose file is found;
+--   * a tree whose store directory is a junction to a directory that holds
+--     the file, which is a link on the walk and is not opened through;
+--   * a tree whose state directory is a junction to a directory that holds
+--     the file, likewise.
+--
+-- It then asks the calls that open an entry of a directory and rename a
+-- file for names that are not one name of a directory, with a backslash, a
+-- slash or a colon in them or none at all, and for the names that are one,
+-- which are not refused for it.
+--
+-- It prints a line for each check, and exits with status 0 only when every
+-- one held.  The directory is removed afterwards, the junctions first, so
+-- that nothing is deleted through one.
+buildAccountsWalk :: [String] -> IO ()
+#if defined(mingw32_HOST_OS)
+buildAccountsWalk args = case args of
+  [scratch] -> do
+    existing <- doesPathExist scratch
+    when existing (putStrLn (buildAccountsWalkFlag <> ": " <> scratch <> " exists already") >> exitFailure)
+    checks <- ((<>) <$> walkChecks scratch <*> nameChecks scratch) `finally` removeWalkTrees scratch
+    mapM_ (\(label, held) -> putStrLn (buildAccountsWalkFlag <> ": " <> (if held then "ok " else "FAILED ") <> label)) checks
+    unless (all snd checks) exitFailure
+  _ -> putStrLn (buildAccountsWalkFlag <> ": expected the directory to make the trees in") >> exitFailure
+
+-- | The directory of the trees whose store directory is a junction, the
+-- one of those whose state directory is, and the plain one.
+storeLinkTree, stateLinkTree, plainTree :: FilePath -> FilePath
+storeLinkTree scratch = scratch </> "store-link"
+stateLinkTree scratch = scratch </> "state-link"
+plainTree scratch = scratch </> "plain"
+
+-- | The directories a junction of the trees leads to.
+storeTarget, stateTarget :: FilePath -> FilePath
+storeTarget scratch = scratch </> "store-target"
+stateTarget scratch = scratch </> "state-target"
+
+-- | The name the store directory has in each tree.
+walkStoreName :: FilePath
+walkStoreName = "store"
+
+-- | A password file as an install writes it, for a tree to hold.
+walkPasswordFile :: BS.ByteString
+walkPasswordFile = renderPasswordFile (entriesOf 1)
+
+-- | Make a directory and the password file in it.
+plantPasswordFile :: FilePath -> IO ()
+plantPasswordFile directory = do
+  createDirectoryIfMissing True directory
+  BS.writeFile (directory </> Accounts.passwordFileName) walkPasswordFile
+
+-- | Make a junction at the path that leads to the directory.  @mklink@ is
+-- built into cmd, so the command goes through 'Proc.callCommand', which
+-- hands cmd the line as it is written: 'Proc.callProcess' escapes an
+-- argument's quotes with backslashes, which cmd does not read.
+makeJunction :: FilePath -> FilePath -> IO ()
+makeJunction link target =
+  Proc.callCommand ("mklink /J \"" <> link <> "\" \"" <> target <> "\"")
+
+-- | The junctions of the trees, which are removed as themselves.
+junctionsOf :: FilePath -> [FilePath]
+junctionsOf scratch = [storeLinkTree scratch </> walkStoreName, Accounts.stateDirectory (stateLinkTree scratch </> walkStoreName)]
+
+-- | Remove the trees, each junction as itself first.
+removeWalkTrees :: FilePath -> IO ()
+removeWalkTrees scratch = do
+  existing <- filterM doesPathExist (junctionsOf scratch)
+  mapM_ removeDirectoryLink existing
+  removePathForcibly scratch
+
+-- | What reading the password file of each tree found, and whether it is
+-- what the walk is to find.
+walkChecks :: FilePath -> IO [(String, Bool)]
+walkChecks scratch = do
+  let plainStore = plainTree scratch </> walkStoreName
+      viaStore = storeLinkTree scratch </> walkStoreName
+      viaState = stateLinkTree scratch </> walkStoreName
+  plantPasswordFile (Accounts.stateDirectory plainStore)
+  plantPasswordFile (Accounts.stateDirectory (storeTarget scratch))
+  createDirectoryIfMissing True (storeLinkTree scratch)
+  makeJunction viaStore (storeTarget scratch)
+  plantPasswordFile (stateTarget scratch)
+  createDirectoryIfMissing True viaState
+  makeJunction (Accounts.stateDirectory viaState) (stateTarget scratch)
+  plain <- Accounts.passwordFileState (Accounts.passwordFilePath plainStore)
+  storeLinked <- Accounts.passwordFileState (Accounts.passwordFilePath viaStore)
+  stateLinked <- Accounts.passwordFileState (Accounts.passwordFilePath viaState)
+  pure
+    [ ("a tree of plain directories is walked and its password file found", isPresent plain),
+      ("a store directory that is a junction is not opened through", storeLinked == StateNotADirectory),
+      ("a state directory that is a junction is not opened through", stateLinked == StateNotADirectory)
+    ]
+  where
+    isPresent state = case state of
+      FilePresent _ -> True
+      _ -> False
+
+-- | @ERROR_FILE_NOT_FOUND@ and @ERROR_INVALID_NAME@ (winerror.h): what the
+-- call answers for a name that is not there and for one that is no name of
+-- a directory.
+errorFileNotFound, errorInvalidName :: CULong
+errorFileNotFound = 2
+errorInvalidName = 123
+
+-- | @FILE_READ_ATTRIBUTES@ and @DELETE@ (winnt.h), the rights an entry is
+-- opened with to be looked at and to be renamed.
+fileReadAttributes, deleteAccess :: CULong
+fileReadAttributes = 0x80
+deleteAccess = 0x10000
+
+-- | @NN_ENTRY_OPEN@ of nn_winfs.h: open an entry of either kind.
+entryOpen :: CInt
+entryOpen = 0
+
+-- | The name of the file the name checks open and rename, and the name it
+-- is renamed to where the name is fit.
+victimName, renamedName :: FilePath
+victimName = "victim"
+renamedName = "renamed"
+
+-- | The names that are no one name of a directory, with what each is.
+unfitNames :: [(String, String)]
+unfitNames =
+  [ ("a backslash", "a\\b"),
+    ("a slash", "a/b"),
+    ("a colon", "a:b"),
+    ("a stream's name", victimName <> ":stream"),
+    ("a parent's name and a separator", "..\\victim"),
+    ("no name", "")
+  ]
+
+-- | What opening and renaming an entry says of names: those that are none
+-- of a directory's are @ERROR_INVALID_NAME@ and change nothing, one that is
+-- a name and is not there is not found, and one that is a name and is there
+-- opens and is renamed.
+nameChecks :: FilePath -> IO [(String, Bool)]
+nameChecks scratch = do
+  let directory = scratch </> "names"
+  createDirectoryIfMissing True directory
+  BS.writeFile (directory </> victimName) ""
+  withNodeAt directory $ \parent -> do
+    opened <- traverse (\(what, name) -> (,) what <$> entryError parent fileReadAttributes name) unfitNames
+    missing <- entryError parent fileReadAttributes "missing"
+    present <- entryError parent fileReadAttributes victimName
+    withEntry parent deleteAccess victimName $ \victim -> do
+      renamed <- traverse (\(what, name) -> (,) what <$> renameError victim parent name) unfitNames
+      stayed <- doesFileExist (directory </> victimName)
+      fit <- renameError victim parent renamedName
+      moved <- doesFileExist (directory </> renamedName)
+      pure
+        ( [("opening " <> what <> " is an invalid name", code == errorInvalidName) | (what, code) <- opened]
+            <> [ ("opening a name that is not there is not found", missing == errorFileNotFound),
+                 ("opening a name that is there opens it", present == 0)
+               ]
+            <> [("renaming to " <> what <> " is an invalid name", code == errorInvalidName) | (what, code) <- renamed]
+            <> [ ("a refused rename leaves the file where it was", stayed),
+                 ("renaming to a name of the directory is made", fit == 0 && moved)
+               ]
+        )
+
+-- | Open the node at a path, run the action on its handle, and close it.
+withNodeAt :: FilePath -> (Ptr () -> IO a) -> IO a
+withNodeAt path action = withCWString path $ \wide -> alloca $ \nodeOut -> alloca $ \failedOut -> do
+  code <- c_node_open wide nodeOut failedOut
+  when (code /= 0) (ioError (userError ("opening " <> path <> " failed, error " <> show code)))
+  node <- peek nodeOut
+  action node `finally` c_close_handle node
+
+-- | Open the entry of a directory's handle by a name with the access, run
+-- the action on its handle, and close it.
+withEntry :: Ptr () -> CULong -> FilePath -> (Ptr () -> IO a) -> IO a
+withEntry parent access name action = withCWString name $ \wide -> alloca $ \nodeOut -> alloca $ \failedOut -> do
+  code <- c_node_entry parent wide entryOpen access nullPtr nodeOut failedOut
+  when (code /= 0) (ioError (userError ("opening " <> name <> " failed, error " <> show code)))
+  node <- peek nodeOut
+  action node `finally` c_close_handle node
+
+-- | The error of opening the entry of a directory's handle by a name to
+-- look at it, the handle closed where it was opened.
+entryError :: Ptr () -> CULong -> String -> IO CULong
+entryError parent access name = withCWString name $ \wide -> alloca $ \nodeOut -> alloca $ \failedOut -> do
+  code <- c_node_entry parent wide entryOpen access nullPtr nodeOut failedOut
+  when (code == 0) (peek nodeOut >>= void . c_close_handle)
+  pure code
+
+-- | The error of renaming the file whose handle is given to a name of the
+-- directory whose handle is given.
+renameError :: Ptr () -> Ptr () -> String -> IO CULong
+renameError node directory name = withCWString name $ \wide -> alloca $ \failedOut -> c_node_rename node directory wide failedOut
+
+foreign import ccall safe "nn_node_open"
+  c_node_open :: CWString -> Ptr (Ptr ()) -> Ptr CString -> IO CULong
+
+foreign import ccall safe "nn_node_entry"
+  c_node_entry :: Ptr () -> CWString -> CInt -> CULong -> Ptr () -> Ptr (Ptr ()) -> Ptr CString -> IO CULong
+
+foreign import ccall safe "nn_node_rename"
+  c_node_rename :: Ptr () -> Ptr () -> CWString -> Ptr CString -> IO CULong
+
+-- Releases a handle the calls above opened.
+foreign import ccall unsafe "CloseHandle"
+  c_close_handle :: Ptr () -> IO CInt
+#else
+buildAccountsWalk _ = exitFailure
+#endif

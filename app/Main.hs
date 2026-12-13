@@ -48,6 +48,7 @@ import Nix.Cli.Console (StartingConsole, withStartingCodePage, withUtf8Console)
 import Nix.Cli.Reference (SystemConfDirSource (..), helpLines, renderIndentedJson, systemConfDirSource)
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
+import Nix.Daemon.BuildAccounts (defaultSlotCount, groupName, parseSlotCount, passwordFilePath, slotName)
 import Nix.Daemon.ClientStore (DaemonAddress, DaemonStoreConfig (..), clientSettings, dialDaemon, withDaemonFixedOutputs, withDaemonPushSource, withDaemonStore)
 import Nix.Daemon.Connection (ServerConfig (..))
 import Nix.Daemon.Dial (addressPresence)
@@ -299,7 +300,7 @@ main = withUtf8Console $ \console -> do
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
     CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
-    CmdDaemonInstall -> daemonInstallCommand opts
+    CmdDaemonInstall accounts -> daemonInstallCommand accounts opts
     CmdDaemonUninstall -> daemonUninstallCommand opts
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
@@ -2068,29 +2069,35 @@ shuttingDownLine :: BS.ByteString
 shuttingDownLine = "\rshutting down\ESC[K"
 
 -- | Register the daemon as a Windows service for the store @--store@ names,
--- as 'daemonStoreDir' resolves it, and hand the store to the service.  A
--- store directory upstream Nix's database also manages is refused, as the
--- daemon would refuse it when the service starts.
-daemonInstallCommand :: CliOpts -> IO ()
-daemonInstallCommand opts = do
+-- as 'daemonStoreDir' resolves it, hand the store to the service, and make
+-- the build accounts, as many as @--build-accounts@ says.  A store
+-- directory upstream Nix's database also manages is refused, as the daemon
+-- would refuse it when the service starts.
+daemonInstallCommand :: Maybe String -> CliOpts -> IO ()
+daemonInstallCommand given opts = do
   storeDir <- daemonStoreDir "daemon install" failWith opts
+  accounts <- maybe (pure defaultSlotCount) (either (failWith . ("daemon install: " <>)) pure . parseSlotCount . T.pack) given
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon install: " <>))
   self <- getExecutablePath
-  installation <- serviceOutcome "daemon install" (installService self (unStoreDir storeDir))
+  installation <- serviceOutcome "daemon install" (installService self (unStoreDir storeDir) accounts)
   toStdout . mapM_ TIO.putStrLn $
     [ registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (unStoreDir storeDir) <> " as " <> serviceAccount <> ".",
       T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
+      "Set up the build accounts " <> accountRange (insAccounts installation) <> " in the group " <> groupName <> "; their passwords are in " <> T.pack (passwordFilePath (unStoreDir storeDir)) <> ".",
       "It starts at boot; start it now with: sc start " <> serviceName
     ]
   where
     registered = \case
       Registered -> "Registered"
       Updated -> "Updated"
+    accountRange count
+      | count <= 1 = slotName 1
+      | otherwise = slotName 1 <> " to " <> slotName count
 
--- | Remove the service 'daemonInstallCommand' registers, handing its store
--- back to the user who runs this.  The store is the one the service is
--- installed for, or the one @--store@ names, which is the only way to hand
--- back a store whose service is already gone.
+-- | Remove the service and the build accounts 'daemonInstallCommand' makes,
+-- handing its store back to the user who runs this.  The store is the one
+-- the service is installed for, or the one @--store@ names, which is the
+-- only way to hand back a store whose service is already gone.
 daemonUninstallCommand :: CliOpts -> IO ()
 daemonUninstallCommand opts = do
   given <- case optStore opts of
@@ -2098,12 +2105,16 @@ daemonUninstallCommand opts = do
     Just _ -> Just . unStoreDir <$> daemonStoreDir "daemon uninstall" failWith opts
   removal <- serviceOutcome "daemon uninstall" (uninstallService given)
   toStdout . mapM_ TIO.putStrLn $ case removal of
-    NotInstalled 0 -> [notInstalled]
-    NotInstalled nodes -> [notInstalled, handedBack nodes]
-    Removed nodes -> ["Removed the service " <> serviceName <> ".", handedBack nodes]
+    NotInstalled nodes accounts _ -> [notInstalled] <> [handedBack nodes | nodes /= 0] <> [accountsRemoved accounts | accounts /= 0]
+    Removed nodes accounts _ -> ["Removed the service " <> serviceName <> ".", handedBack nodes] <> [accountsRemoved accounts | accounts /= 0]
+  mapM_ (TIO.hPutStrLn stderr . ("warning: " <>)) (removalLeft removal)
   where
+    removalLeft = \case
+      NotInstalled _ _ left -> left
+      Removed _ _ left -> left
     notInstalled = "The service " <> serviceName <> " is not installed."
     handedBack nodes = T.pack (show nodes) <> " entries of the store were handed back to you."
+    accountsRemoved accounts = "Removed " <> T.pack (show accounts) <> " build accounts."
 
 -- | The result of a command that changes the machine's services, which
 -- refuses with a message or fails with an I\/O error: either is the

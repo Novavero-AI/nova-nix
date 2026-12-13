@@ -16,6 +16,7 @@ import System.FilePath ((</>))
 import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import Test.Archive (testArchiveProperties, testFetchTarballIO, testTarReader, testTarSink)
+import Test.BuildAccounts (buildAccountsLogon, buildAccountsLogonFlag, buildAccountsWalk, buildAccountsWalkFlag, testBuildAccounts)
 import Test.BuildUser (buildUsersRootChild, buildUsersRootFlag, testBuildUsersPure, testBuildUsersUnprivilegedIO)
 import Test.Builder (builderJobChild, builderJobChildFlag, environmentChild, environmentChildFlag, sandboxBuildChild, sandboxBuildChildFlag, sandboxEscapeChild, sandboxEscapeChildFlag, sandboxFallbackChild, sandboxFallbackChildFlag, sandboxForkerChild, sandboxForkerChildFlag, sandboxThawChild, sandboxThawChildFlag, sessionChild, sessionChildFlag, testBuildCheckIO, testBuildCores, testBuildCoresIO, testBuildDirIO, testBuildEnvironment, testBuildEnvironmentIO, testBuildLogIO, testBuildOrchestrator, testBuildenvBuildIO, testBuildenvDerivations, testBuildenvInputs, testBuilder, testBuilderAdmissionIO, testBuilderJobIO, testBuilderLayout, testBuilderMessages, testBuilderMessagesIO, testBuilderStartIO, testBuiltinOutputs, testBuiltinRaisesIO, testBuiltinSandboxIO, testDarwinSandboxIO, testDependentBuildIO, testExecWrapper, testFetchFileUrl, testFetchMirrors, testFetchurlUnpack, testFlatOutputFormIO, testInputClosure, testLinuxSandboxIO, testOutputCycleBuildIO, testOutputOrderIO, testPassAsFile, testProfileGenerations, testProfileManifest, testProfileTree, testProfileUpdateIO, testReferenceClosureIO, testSandboxFallbackIO, testSandboxPure, testSandboxSpawnIO, testScrubbedBuildEnvIO, testSignedBuildIO, testSourceDateEpochIO, testSubstituteFromCaches, testTrivialBuildIO, testUnknownBuiltinIO, testUnpackBuildIO, testUnpackInputs, testWantedOutputsIO)
 import Test.CData (arenaGuardChild, arenaGuardChildFlag, testArenaGuard, testBytecodeCompile, testBytecodeCorrupt, testBytecodeCountSpill, testBytecodePerElement, testBytecodeTags, testCAttrSet, testCThunk, testLambdaShape, testSymbol, testUnknownTags, testValueCountWidths)
@@ -77,6 +78,8 @@ main = do
     [flag] | flag == writeCliJsonFlag -> BS.writeFile cliJsonPath Ref.referenceJson
     [flag] | flag == writeCharacterWidthsFlag -> writeCharacterWidths
     flag : rest | flag == windowsSandboxInstallFlag -> windowsSandboxInstall rest
+    flag : rest | flag == buildAccountsLogonFlag -> buildAccountsLogon rest
+    flag : rest | flag == buildAccountsWalkFlag -> buildAccountsWalk rest
     flag : rest | flag == daemonPipeAccountsFlag -> daemonPipeAccounts rest
     flag : rest | flag == windowsSandboxServiceFlag -> windowsSandboxService rest
     flag : rest | flag == windowsSandboxAccountsFlag -> windowsSandboxAccounts rest
@@ -391,6 +394,7 @@ runSuite = do
           testDaemonService,
           testDaemonServiceIO,
           testDaemonServiceInstall,
+          testBuildAccounts,
           testDaemonBuilds,
           testDaemonAdds,
           testDaemonClient,
