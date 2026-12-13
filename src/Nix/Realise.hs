@@ -83,6 +83,7 @@ module Nix.Realise
     realiseFailureMessage,
     noOutputsMessage,
     cannotBuildMessage,
+    refusedBuildMessage,
     LogCommand (..),
     buildLogTailMessage,
     dependencyFailedMessage,
@@ -686,6 +687,9 @@ data BuildFault
   | -- | Upstream's @OutputRejected@: the builder ended well and what it made
     -- was refused for another reason, of which upstream records nothing.
     OutputRejectedFault
+  | -- | Upstream's @InputRejected@: the build was refused before a builder
+    -- was run, which upstream also counts a permanent failure.
+    InputRejectedFault
   deriving (Eq, Show)
 
 -- | The failure a failed build stops a realisation with.
@@ -786,6 +790,16 @@ cannotBuildMessage drvPath drv reason =
       [] -> ""
       paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
 
+-- | Upstream's report of a build it refuses to run, given the derivation, why
+-- it is refused and what to do about it: the derivation named under the
+-- logical store directory as 'cannotBuildMessage' names one, then a
+-- @Reason:@ line and a @Hint:@ line, as upstream words a build it refuses
+-- for local builds being disabled.  It lists no output paths and ends
+-- without a full stop.  The message is plain, as 'cannotBuildMessage' is.
+refusedBuildMessage :: StorePath -> Text -> Text -> Text
+refusedBuildMessage drvPath reason hint =
+  "Cannot build '" <> storePathToText defaultStoreDir drvPath <> "'.\nReason: " <> reason <> "\nHint: " <> hint
+
 -- | The command that shows a build's whole log: upstream's @nix log@ when
 -- its @nix-command@ experimental feature is enabled, and otherwise
 -- @nix-store -l@.
@@ -883,6 +897,7 @@ faultStatus = \case
   HashMismatchFault -> hashMismatchStatus
   TransientFault -> ordinaryFailureStatus
   OutputRejectedFault -> ordinaryFailureStatus
+  InputRejectedFault -> permanentFailureStatus
 
 -- | How one derivation came to be realised.
 data Realised

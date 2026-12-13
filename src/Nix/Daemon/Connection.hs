@@ -136,8 +136,8 @@ data ServerConfig = ServerConfig
     scVerbosity :: !Verbosity,
     -- | The daemon's settings, which each connection starts from.
     scConfig :: !NixConfig,
-    -- | Which clients the daemon lets have a build made, a client it does
-    -- not trust included or not ('authorize').
+    -- | Which clients the daemon lets have a program run for a build, a
+    -- client it does not trust included or not ('BuilderAccount').
     scBuilderAccount :: !BuilderAccount
   }
 
@@ -241,7 +241,7 @@ serveOperations env =
       Just decoder ->
         receiveValue (envTransport env) decoder >>= \case
           Left err -> refusedBeforeWork (daemonError (decodeErrorText err))
-          Right request -> case authorize (scBuilderAccount (envConfig env)) (envTrust env) request of
+          Right request -> case authorize (envTrust env) request of
             RefusedBeforeWork message -> refusedBeforeWork (daemonError message)
             RefusedInWork message -> sendError env (daemonError message) >> serveOperations env
             Permitted permitted ->
@@ -349,11 +349,12 @@ heard :: Verbosity -> Verbosity -> Bool
 heard (Verbosity level) (Verbosity verbosity) = level <= verbosity
 
 -- | The store's view of an operation's work: its report goes to the
--- client, and it runs under the connection's settings.
+-- client, it runs under the connection's settings, and it knows whether the
+-- daemon trusts the client and which clients may have a program run.
 work :: (Monad m) => Env m -> Conn m (Work m)
 work env = do
   settings <- gets sessSettings
-  pure (Work (report (envTransport env) (envVersion env) (connVerbosity settings)) settings)
+  pure (Work (report (envTransport env) (envVersion env) (connVerbosity settings)) settings (envTrust env) (scBuilderAccount (envConfig env)))
 
 -- | Send what the store reports to the client, as upstream's daemon
 -- forwards its logger's calls.

@@ -129,7 +129,7 @@ import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderInvocation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderAdmission (..), BuilderEnding (..), BuilderInvocation (..), BuilderRefusal (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderInvocation, builderKindOf, builderRefusalFor, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
@@ -8392,6 +8392,23 @@ testExecWrapper = do
           "duplicate"
           (Left "--exec-wrapper names x86_64-windows twice")
           (execWrapperConfig ["x86_64-windows=/usr/bin/wine", "x86_64-windows=/usr/bin/wine64"]),
+      -- A builtin runs in this process, so a build spawns a program only for
+      -- a builder that is not named as one.
+      runTest "a builder named with the builtin prefix is a builtin, which spawns no program, and any other is a program" $
+        assertEqual
+          "kinds"
+          [Sandbox.BuiltinBuilder, Sandbox.BuiltinBuilder, Sandbox.BuiltinBuilder, Sandbox.ProgramBuilder, Sandbox.ProgramBuilder, Sandbox.ProgramBuilder]
+          [builderKindOf (drvFor currentPlatform) {drvBuilder = builder} | builder <- ["builtin:fetchurl", "builtin:nonesuch", "builtin:", "/bin/sh", "builtinx", ""]],
+      runTest "builds are refused for a derivation whose builder is a program where the configuration refuses them, never for a builtin, and never where they are admitted" $
+        let refusal = BuilderRefusal "why" "what to do"
+            under admission = (defaultBuildConfig (StoreDir "/nix/store")) {bcBuilderAdmission = admission}
+            program = (drvFor currentPlatform) {drvBuilder = "/bin/sh"}
+            builtin = (drvFor currentPlatform) {drvBuilder = "builtin:fetchurl"}
+         in assertEqual
+              "refusals"
+              [Just refusal, Nothing, Nothing, Nothing]
+              [builderRefusalFor (under (BuildersRefused refusal)) program, builderRefusalFor (under (BuildersRefused refusal)) builtin, builderRefusalFor (under BuildersAdmitted) program, builderRefusalFor (under BuildersAdmitted) builtin]
+              `andThen` assertEqual "by default" Nothing (builderRefusalFor (defaultBuildConfig (StoreDir "/nix/store")) program),
       runTest "a launcher keyed on any other spelling does not match" $
         assertEqual
           "near-miss keys"

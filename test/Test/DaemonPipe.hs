@@ -4,9 +4,10 @@
 -- nova-nix's own client ("Nix.Daemon.Client"): the client served a
 -- handshake, a query and an add over the pipe; named by its account, and
 -- admitted and trusted as @allowed-users@ and @trusted-users@ name its
--- SID, its name and its groups; a build refused to a client the daemon
--- does not trust and made for one it does, as the daemon's builds run as
--- its own account; a client refused for the build users' group by its
+-- SID, its name and its groups; a build that would run a program refused
+-- to a client the daemon does not trust and made for one it does, as the
+-- daemon's builds run as its own account, and an output already valid
+-- served to either; a client refused for the build users' group by its
 -- account whatever groups its token shows, and one the daemon refuses
 -- closed without a byte read from it; a second daemon on the pipe
 -- refused; who may open, write and add to the pipe, as a process
@@ -67,7 +68,7 @@ import System.Exit (ExitCode (..), exitWith)
 import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Daemon (buildableConfig, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, socketTestMicros, untrustedBuildRefusal, withSocketDaemon)
+import Test.Daemon (buildableConfig, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
 import Test.Harness (TestResult (..), andThen, assertEqual, findTestShell, mkTestBuildDrv, runTest, runTestM)
 import Test.WindowsSandbox (SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withLogon)
 #else
@@ -234,19 +235,21 @@ pipeTests user name =
           assertEqual "not held" (Right (Just Proto.NotTrusted)) outcome
         pure (bySid `andThen` byName `andThen` notHeld),
       -- Windows has no build users, so a build runs as the daemon's own
-      -- account, and only a client trusted-users names may have one made.
-      runTestM "a build asked over the pipe is refused to a client trusted-users does not name, in words that say the daemon builds as its own account, and is made for one it names" $ do
+      -- account, and only a client trusted-users names may have a program
+      -- run for one.  A build whose output is already valid runs none.
+      runTestM "a build asked over the pipe is refused to a client trusted-users does not name where it would run a program, in words that say the daemon runs builders as its own account, is served where its output is valid, and is made for one it names" $ do
         shell <- findTestShell
         let recipe = mkTestBuildDrv shell builtPath "echo built > $out"
-            building trustedUsers expectedBuild expectedValid =
+            building trustedUsers validBefore expectedBuild expectedValid =
               withSocketDaemon Listen.DefaultTrust (const buildableConfig {ncTrustedUsers = trustedUsers, ncAllowedUsers = ["*"]}) $ \dir address _ -> do
-                bracket (openStoreDB dir) closeStoreDB (\db -> holdDerivation db dir builtDrvPath recipe)
+                bracket (openStoreDB dir) closeStoreDB (\db -> holdDerivation db dir builtDrvPath recipe *> when validBefore (holdValid db builtPath))
                 built <- withClient address (Client.buildPaths [Proto.DerivedBuilt builtDrvPath Proto.AllOutputs] Proto.BuildNormal)
                 valid <- withClient address (Client.isValidPath builtPath)
                 pure (assertEqual "built" expectedBuild built `andThen` assertEqual "valid" expectedValid valid)
-        refused <- building [] (Left (Client.DaemonFailed (daemonError untrustedBuildRefusal))) (Right False)
-        made <- building [TE.encodeUtf8 user] (Right ()) (Right True)
-        pure (refused `andThen` made),
+        refused <- building [] False (Left (Client.DaemonFailed (daemonError (refusedBuildReport builtDrvPath)))) (Right False)
+        served <- building [] True (Right ()) (Right True)
+        made <- building [TE.encodeUtf8 user] False (Right ()) (Right True)
+        pure (refused `andThen` served `andThen` made),
       runTestM "a second daemon on the pipe is refused while the first listens" $
         withSocketDaemon Listen.DefaultTrust id $ \_ address _ ->
           Listen.openListener address >>= \opened -> case opened of

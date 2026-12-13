@@ -115,7 +115,7 @@ import System.IO.Error (ioeGetErrorString, ioeSetErrorString, mkIOError, resourc
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import System.Timeout (timeout)
-import Test.Daemon (socketTestMicros, untrustedBuildRefusal, withSocketDaemon)
+import Test.Daemon (holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
 import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawayKey)
 import Test.Push (cacheListing)
@@ -1693,22 +1693,59 @@ servedTests =
                   `andThen` assertEqual "the build an activity of the logger, its builder's line the activity's" [LoggedStart building, LoggedActivityLine building "hi", LoggedStop building] activity
                   `andThen` rooted,
       -- A build runs as the daemon's own account where the daemon has no
-      -- build users, and only a client it trusts may then ask for one.
-      runTestM "a build through a daemon that lets only a client it trusts build stops with the daemon's refusal for a client it does not trust, and is made for one it trusts" $ do
+      -- build users, and only a client it trusts may then have a program run
+      -- for one.  A client it does not trust is refused where a build would
+      -- run one, and not where the output is already valid.
+      runTestM "a build through a daemon that lets only a client it trusts have a program run is served to a client it does not trust where the output is valid, stops with the daemon's refusal where a program would run, and is made for one it trusts" $ do
         shell <- findTestShell
         case builtRecipe shell of
           Left failure -> pure (Fail failure)
           Right (built@(drvPath, _, _), builtOutput) -> do
-            let building trust expectedBuild expectedValid =
+            let refusal = Left (RealisationStopped (TE.encodeUtf8 (refusedBuildReport drvPath)) 1)
+                building trust validBefore expectedBuild expectedValid =
                   withServedDaemonFor trust Ops.OnlyTrustedMayBuild unsandboxed $ \served ->
                     withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
                       added <- soAddEvalObjects ops noObjects {eoDerivations = derivationMap [built]}
+                      when validBefore (holdValid (stDB (servedStore served)) builtOutput)
                       realised <- soBuild ops [(drvPath, Set.singleton "out")]
                       valid <- isValid (servedStore served) builtOutput
                       pure (assertEqual "added" (Right ()) added `andThen` assertEqual "built" expectedBuild realised `andThen` assertEqual "valid" expectedValid valid)
-            refused <- building Proto.NotTrusted (Left (RealisationStopped (TE.encodeUtf8 untrustedBuildRefusal) 1)) False
-            made <- building Proto.Trusted (Right ()) True
-            pure (refused `andThen` made),
+            refused <- building Proto.NotTrusted False refusal False
+            served <- building Proto.NotTrusted True (Right ()) True
+            made <- building Proto.Trusted False (Right ()) True
+            pure (refused `andThen` served `andThen` made),
+      runTestM "a check through a daemon that lets only a client it trusts have a program run stops with the daemon's refusal for a client it does not trust, whose output is valid, as the check builds it again" $ do
+        shell <- findTestShell
+        case builtRecipe shell of
+          Left failure -> pure (Fail failure)
+          Right (built@(drvPath, _, _), builtOutput) ->
+            withServedDaemonFor Proto.NotTrusted Ops.OnlyTrustedMayBuild unsandboxed $ \served ->
+              withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
+                added <- soAddEvalObjects ops noObjects {eoDerivations = derivationMap [built]}
+                holdValid (stDB (servedStore served)) builtOutput
+                checked <- soCheck ops drvPath ("out" :| [])
+                pure (assertEqual "added" (Right ()) added `andThen` assertEqual "checked" (Left (RealisationStopped (TE.encodeUtf8 (refusedBuildReport drvPath)) 1)) checked),
+      -- A builtin fetch runs no program, and makes an output the hash its
+      -- derivation fixes holds it to, so a client the daemon does not let
+      -- have a program run is served it, as upstream's daemon serves a
+      -- builtin to every client it admits.
+      runTestM "a fetch through a daemon that lets only a client it trusts have a program run is made for a client it does not trust, as a builtin runs no program" $
+        let contents = "fetched for a client the daemon does not trust\n"
+         in withHttpServer (\_ _ -> Send (httpResponse "200 OK" contents)) $ \url _ _ -> withServedDaemonFor Proto.NotTrusted Ops.OnlyTrustedMayBuild unsandboxed $ \served ->
+              case fetchRecipe "fetched" (OtherPlatform "builtin") "builtin:fetchurl" url contents of
+                Right ((fetchedPath, fetchedDrv, fetchedAterm), fetchedOutput) -> do
+                  let store = servedStore served
+                      inputs = [(DepNode fetchedPath fetchedDrv Map.empty, fetchedOutput)]
+                      recordedAterm path = if path == fetchedPath then Just fetchedAterm else Nothing
+                  scanned <- withDaemonFixedOutputs (servedConfig served) (servedConnector served) recordedAterm (`fetchAndScan` inputs)
+                  held <- isValid store fetchedOutput
+                  fetched <- try (BS.readFile (storePathToFilePath (stDir store) fetchedOutput))
+                  expected <- scanFetched (storePathToFilePath (stDir store) fetchedOutput)
+                  pure $
+                    assertEqual "scanned" (Right (Map.singleton fetchedOutput expected)) scanned
+                      `andThen` assertEqual "held in the daemon's store" True held
+                      `andThen` assertEqual "contents" (Right contents) (first (\(err :: IOException) -> displayException err) fetched)
+                other -> pure (Fail ("expected a fixed-output recipe, got: " <> T.pack (show (snd <$> other)))),
       -- Upstream's daemon checks the outputs a client names, each of
       -- which alone has to be valid (DerivationGoal::checkPathValidity at
       -- 2.36.0).  dev is deleted from the daemon's store once both are

@@ -102,6 +102,8 @@ module Nix.Builder
     -- * Build configuration
     BuildConfig (..),
     SubstitutionAccess (..),
+    BuilderAdmission (..),
+    BuilderRefusal (..),
     defaultBuildConfig,
 
     -- * Pure pieces (exported for tests)
@@ -126,6 +128,8 @@ module Nix.Builder
     execWrapperConfig,
     execWrapperFor,
     spawnFor,
+    builderKindOf,
+    builderRefusalFor,
     ReferenceCycle (..),
     orderByReferences,
     rewriteEnv,
@@ -185,7 +189,7 @@ import Nix.Http (AttemptFailure (..), FetchRetryPolicy, RetryEffects, attemptFai
 import Nix.Key (signingKeys)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), Logger (logBuildDisplay), logError, logMessage, logWarning, withActivity)
 import Nix.Push (narHashMatches)
-import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
+import Nix.Realise (BuildFault (..), BuildMode (..), CheckVerdict (..), ClosureOutcome (..), DifferingRebuild (..), EnsureFailure (..), FailedBuild (..), Fallback (..), FetchOutcome (..), LogCommand (..), MissingEffects (..), MissingPaths, Offer (..), PathEnsured (..), RealiseEffects (..), RealiseFailure, RealiseSettings (..), Realised (..), RequestOutcome (..), SubstEffects (..), SubstitutesSetting (..), Undelivered (..), Wanted, buildLogTailMessage, cannotBuildMessage, checkedOutputPath, dependencyFailedMessage, faultStatus, noOutputsMessage, noWriteAccessMessage, ordinaryFailureStatus, planMissing, realise, realiseEach, realiseFailureMessage, realiseFailureStatus, realiseRequests, refusedBuildMessage, requestOutcomeLog, requestsFailureLog, requestsFailureMessage, requestsFailureStatus, substituteClosure)
 import Nix.Store (ArchiveEnd (..), CaseSensitivity, NarStreamFailure (..), PathInfo (..), PathRegistration (..), RegistrationTime (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, freshCopyPath, isValid, moveOutput, newNarUnpackSink, placeInStore, queryPathInfo, queryReferences, registerPaths, replaceWithCopy, rewriteBytes, rewriteStoreHashes, scanReferences, signRegistration, sinkNarStream, upstreamManagedRefusal, volumeCaseHack, withNewTreeFile, withPathLock)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
@@ -499,7 +503,32 @@ data BuildConfig = BuildConfig
     -- given the same cell, which a command, and a daemon connection, makes
     -- once and hands to each run it makes, as upstream opens its
     -- substituters once in a process ('OpeningScope').
-    bcCacheOpenings :: !OpeningScope
+    bcCacheOpenings :: !OpeningScope,
+    -- | Whether a derivation whose builder is a program may be built, or
+    -- checked, under this configuration, where "Nix.Realise" finds its
+    -- outputs neither valid nor substitutable ('builderRefusalFor').
+    bcBuilderAdmission :: !BuilderAdmission
+  }
+  deriving (Eq, Show)
+
+-- | Whether a build under a configuration may run a program, which is what
+-- the builder of a derivation is unless it is a builtin.  A builtin runs in
+-- this process and no program is run for it, so it is never refused.
+data BuilderAdmission
+  = -- | Every build is made, as upstream makes one for each client it
+    -- admits.
+    BuildersAdmitted
+  | -- | A build or a check of a derivation whose builder is a program is
+    -- refused, for this reason, before anything is made for it.
+    BuildersRefused !BuilderRefusal
+  deriving (Eq, Show)
+
+-- | Why a build is refused, and what to do about it, as the two lines that
+-- follow the derivation's name in the report of a refused build
+-- ('refusedBuildMessage').
+data BuilderRefusal = BuilderRefusal
+  { brReason :: !Text,
+    brHint :: !Text
   }
   deriving (Eq, Show)
 
@@ -557,7 +586,8 @@ defaultBuildConfig dir =
       bcFailedBuilds = RemoveFailed,
       bcLogLines = defaultLogLines,
       bcExperimentalFeatures = noFeatures,
-      bcCacheOpenings = OpeningsPerRun
+      bcCacheOpenings = OpeningsPerRun,
+      bcBuilderAdmission = BuildersAdmitted
     }
 
 -- | The cores 'defaultBuildConfig' tells a builder of: one, which is what
@@ -1064,19 +1094,32 @@ builderRunFor config context drv = case inProcessBuiltin config context drv of
         Left reason -> pure (Left reason)
         Right found -> maybe (Right (runs found)) Left <$> homeRefusal hostEnvironment homelessShelter found
 
+-- | The name a derivation's builder gives a builtin, which is what follows
+-- 'builtinPrefix', or nothing for a builder that is a program.  Every
+-- builder named with the prefix is a builtin that runs in this process
+-- ('inProcessBuiltin'), so this decides whether a build spawns a program
+-- ('builderKindOf').
+builtinNameOf :: Derivation -> Maybe BS.ByteString
+builtinNameOf = BS.stripPrefix builtinPrefix . drvBuilder
+
+-- | What a derivation's builder is: a builtin, which runs in this process, or
+-- a program, which a build spawns.
+builderKindOf :: Derivation -> BuilderKind
+builderKindOf = maybe ProgramBuilder (const BuiltinBuilder) . builtinNameOf
+
 -- | A derivation's builtin, which runs in this process: one nova-nix has,
 -- or the refusal of a name it has none of.
 inProcessBuiltin :: BuildConfig -> BuildContext -> Derivation -> Maybe (FilePath -> [(Text, FilePath)] -> IO (Either BuilderFailure ()))
 inProcessBuiltin config context drv =
-  builtinRun (buildLogger context) <$> case drvBuilder drv of
-    b
-      | b == builtinFetchurlBuilder -> Just (const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv))
-      | b == builtinFetchzipBuilder -> Just (runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv)
-      | b == builtinUnpackBuilder -> Just (withInputs unpackLabel (\inputs -> runBuiltinUnpack inputs (bcUnpackLimits config) drv))
-      | b == builtinBuildenvBuilder -> Just (withInputs buildenvLabel (\inputs -> runBuiltinBuildenv (buildLogger context) inputs drv))
-      | Just name <- BS.stripPrefix builtinPrefix b -> Just (\_ _ -> pure (Left (unsupportedBuiltin name)))
-    _ -> Nothing
+  builtinRun (buildLogger context) . runnerFor <$> builtinNameOf drv
   where
+    runnerFor name
+      | b == builtinFetchurlBuilder = const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv)
+      | b == builtinFetchzipBuilder = runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv
+      | b == builtinUnpackBuilder = withInputs unpackLabel (\inputs -> runBuiltinUnpack inputs (bcUnpackLimits config) drv)
+      | b == builtinBuildenvBuilder = withInputs buildenvLabel (\inputs -> runBuiltinBuildenv (buildLogger context) inputs drv)
+      | otherwise = \_ _ -> pure (Left (unsupportedBuiltin name))
+    b = drvBuilder drv
     -- A builtin of nova-nix's that fails with a message in its own words.
     thrown inProcess outputDirs = first (BuiltinThrew . TE.encodeUtf8) <$> inProcess outputDirs
     -- A builtin that reads the build's inputs, given its name as its
@@ -3716,12 +3759,33 @@ realiseEffects :: BuildConfig -> Store -> RealiseEffects Substitute Realising
 realiseEffects config store =
   RealiseEffects
     { reSubst = substEffects config store,
-      reBuild = \drv drvPath _ -> liftIO (asActivity (Building drvPath) (\reporting -> buildReporting config reporting drv drvPath)),
-      reCheck = \drv drvPath asked -> liftIO (asActivity (Checking drvPath) (\reporting -> checkDerivation config reporting drv drvPath asked)),
+      reBuild = \drv drvPath _ -> refusedOr drv drvPath (liftIO (asActivity (Building drvPath) (\reporting -> buildReporting config reporting drv drvPath))),
+      reCheck = \drv drvPath asked -> refusedOr drv drvPath (liftIO (asActivity (Checking drvPath) (\reporting -> checkDerivation config reporting drv drvPath asked))),
       reReport = \status drv -> liftIO (logRealised (stLogger store) status drv)
     }
   where
     asActivity start action = withActivity (stLogger store) start (\logger -> action store {stLogger = logger})
+    refusedOr drv drvPath run = maybe run (pure . Left . refusedBuild drvPath) (builderRefusalFor config drv)
+
+-- | The refusal of a build or a check under 'bcBuilderAdmission', or nothing
+-- where it is made.  "Nix.Realise" builds a derivation only once its outputs
+-- are found neither valid nor substitutable, and checks one on request, so a
+-- client is refused no output that is there or that a cache holds.  Only a
+-- derivation whose builder is a program is refused: a builtin runs no
+-- program of the client's choosing.  A fetching builtin makes an output
+-- held to the hash its derivation fixes, and the others read only the
+-- closure of their inputs and make what this program makes of it.  Nothing
+-- is locked, read or made for a refused build.
+builderRefusalFor :: BuildConfig -> Derivation -> Maybe BuilderRefusal
+builderRefusalFor config drv = case (bcBuilderAdmission config, builderKindOf drv) of
+  (BuildersRefused refusal, ProgramBuilder) -> Just refusal
+  (BuildersRefused _, BuiltinBuilder) -> Nothing
+  (BuildersAdmitted, _) -> Nothing
+
+-- | A build refused before any builder was run, as the failure of the
+-- build that "Nix.Realise" reports it as.
+refusedBuild :: StorePath -> BuilderRefusal -> FailedBuild
+refusedBuild drvPath refusal = BuilderStopped InputRejectedFault (TE.encodeUtf8 (refusedBuildMessage drvPath (brReason refusal) (brHint refusal)))
 
 -- | The store and caches a substitution uses: 'bcCaches' asked under
 -- 'bcFallback' and 'bcFetchRetry', and each path that arrives registered
