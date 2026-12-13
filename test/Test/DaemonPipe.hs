@@ -4,10 +4,12 @@
 -- nova-nix's own client ("Nix.Daemon.Client"): the client served a
 -- handshake, a query and an add over the pipe; named by its account, and
 -- admitted and trusted as @allowed-users@ and @trusted-users@ name its
--- SID, its name and its groups; a client refused for the build users'
--- group by its account whatever groups its token shows, and one the
--- daemon refuses closed without a byte read from it; a second daemon on
--- the pipe refused; who may open, write and add to the pipe, as a process
+-- SID, its name and its groups; a build refused to a client the daemon
+-- does not trust and made for one it does, as the daemon's builds run as
+-- its own account; a client refused for the build users' group by its
+-- account whatever groups its token shows, and one the daemon refuses
+-- closed without a byte read from it; a second daemon on the pipe
+-- refused; who may open, write and add to the pipe, as a process
 -- of the daemon's own account that is not elevated is held to it; the
 -- client's check of who made the pipe, which accepts a daemon of its own
 -- account and refuses a pipe another user owns or a process at Low
@@ -53,19 +55,20 @@ import Nix.Config (NixConfig (..))
 import Nix.Daemon.Auth (AccountDatabase (..), AccountKind (..))
 import qualified Nix.Daemon.Client as Client
 import qualified Nix.Daemon.Listen as Listen
-import Nix.Daemon.Ops (AddToStoreRequest (..), Repair (..))
+import Nix.Daemon.Ops (AddToStoreRequest (..), Repair (..), daemonError)
 import qualified Nix.Daemon.Pipe as Pipe
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Hash (makeTextPath, sha256Digest)
 import Nix.Store.Access (sidFromText, sidText)
+import Nix.Store.DB (closeStoreDB, openStoreDB)
 import Nix.Store.Path (defaultStoreDir)
 import GHC.Clock (getMonotonicTime)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Daemon (fooPath, helloOver, socketTestMicros, withSocketDaemon)
-import Test.Harness (TestResult (..), andThen, assertEqual, runTest, runTestM)
+import Test.Daemon (buildableConfig, buildsAsDaemonRefusal, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, socketTestMicros, withSocketDaemon)
+import Test.Harness (TestResult (..), andThen, assertEqual, findTestShell, mkTestBuildDrv, runTest, runTestM)
 import Test.WindowsSandbox (SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withLogon)
 #else
 import System.Exit (die)
@@ -230,6 +233,20 @@ pipeTests user name =
         notHeld <- trustedAs ["@" <> guestsSid] ["*"] $ \outcome _ ->
           assertEqual "not held" (Right (Just Proto.NotTrusted)) outcome
         pure (bySid `andThen` byName `andThen` notHeld),
+      -- Windows has no build users, so a build runs as the daemon's own
+      -- account, and only a client trusted-users names may have one made.
+      runTestM "a build asked over the pipe is refused to a client trusted-users does not name, in words that say the daemon builds as its own account, and is made for one it names" $ do
+        shell <- findTestShell
+        let recipe = mkTestBuildDrv shell builtPath "echo built > $out"
+            building trustedUsers expectedBuild expectedValid =
+              withSocketDaemon Listen.DefaultTrust (const buildableConfig {ncTrustedUsers = trustedUsers, ncAllowedUsers = ["*"]}) $ \dir address _ -> do
+                bracket (openStoreDB dir) closeStoreDB (\db -> holdDerivation db dir builtDrvPath recipe)
+                built <- withClient address (Client.buildPaths [Proto.DerivedBuilt builtDrvPath Proto.AllOutputs] Proto.BuildNormal)
+                valid <- withClient address (Client.isValidPath builtPath)
+                pure (assertEqual "built" expectedBuild built `andThen` assertEqual "valid" expectedValid valid)
+        refused <- building [] (Left (Client.DaemonFailed (daemonError buildsAsDaemonRefusal))) (Right False)
+        made <- building [TE.encodeUtf8 user] (Right ()) (Right True)
+        pure (refused `andThen` made),
       runTestM "a second daemon on the pipe is refused while the first listens" $
         withSocketDaemon Listen.DefaultTrust id $ \_ address _ ->
           Listen.openListener address >>= \opened -> case opened of

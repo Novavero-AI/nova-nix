@@ -274,6 +274,17 @@ place of the installing user, so that a user who cannot write the store
 builds into it through the service. The install that registers the
 service, and that account, are not built.
 
+A build through the daemon runs as the daemon's own account, since
+Windows has no build users yet. So a client the daemon does not trust may
+not have a derivation built or checked: the daemon refuses the request
+before any work, saying that only a user in `trusted-users` may build
+through it, and ends the connection. Such a client is still served
+queries, substitution, and the paths it adds. Upstream's daemon builds
+for every client it admits, because its builds run as build users. Once
+builds run as the build accounts of
+[the Windows sandbox](windows-sandbox.md), an untrusted client's build is
+served here too.
+
 ## How Windows is checked
 
 The parity checks run on Linux, where CI has upstream Nix to compare

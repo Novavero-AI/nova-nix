@@ -114,7 +114,7 @@ import System.IO.Error (ioeGetErrorString, ioeSetErrorString, mkIOError, resourc
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import System.Timeout (timeout)
-import Test.Daemon (socketTestMicros, withSocketDaemon)
+import Test.Daemon (buildsAsDaemonRefusal, socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
 import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawayKey)
 import Test.Push (cacheListing)
@@ -1691,6 +1691,23 @@ servedTests =
                   `andThen` assertEqual "contents" (Right "built\n") (first (\(err :: IOException) -> displayException err) contents)
                   `andThen` assertEqual "the build an activity of the logger, its builder's line the activity's" [LoggedStart building, LoggedActivityLine building "hi", LoggedStop building] activity
                   `andThen` rooted,
+      -- A build runs as the daemon's own account where the daemon has no
+      -- build users, which a client it does not trust may not ask for.
+      runTestM "a build through a daemon that builds as its own account stops with the daemon's refusal for a client it does not trust, and is made for one it trusts" $ do
+        shell <- findTestShell
+        case builtRecipe shell of
+          Left failure -> pure (Fail failure)
+          Right (built@(drvPath, _, _), builtOutput) -> do
+            let building trust expectedBuild expectedValid =
+                  withServedDaemonFor trust Ops.BuildsAsDaemon unsandboxed $ \served ->
+                    withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
+                      added <- soAddEvalObjects ops noObjects {eoDerivations = derivationMap [built]}
+                      realised <- soBuild ops [(drvPath, Set.singleton "out")]
+                      valid <- isValid (servedStore served) builtOutput
+                      pure (assertEqual "added" (Right ()) added `andThen` assertEqual "built" expectedBuild realised `andThen` assertEqual "valid" expectedValid valid)
+            refused <- building Proto.NotTrusted (Left (RealisationStopped (TE.encodeUtf8 buildsAsDaemonRefusal) 1)) False
+            made <- building Proto.Trusted (Right ()) True
+            pure (refused `andThen` made),
       -- Upstream's daemon checks the outputs a client names, each of
       -- which alone has to be valid (DerivationGoal::checkPathValidity at
       -- 2.36.0).  dev is deleted from the daemon's store once both are
@@ -1987,12 +2004,17 @@ withServedDaemon = withServedDaemonConfigured defaultNixConfig
 
 -- | 'withServedDaemon', the daemon's own settings given.
 withServedDaemonConfigured :: NixConfig -> (Served -> IO TestResult) -> IO TestResult
-withServedDaemonConfigured daemonConfig body = withScratch "nn-daemon-store" $ \root -> do
+withServedDaemonConfigured = withServedDaemonFor Proto.Trusted Ops.currentBuilderAccount
+
+-- | 'withServedDaemonConfigured' for a client the daemon trusts or not,
+-- served by a daemon whose builds run as the account given.
+withServedDaemonFor :: Proto.Trust -> Ops.BuilderAccount -> NixConfig -> (Served -> IO TestResult) -> IO TestResult
+withServedDaemonFor trust account daemonConfig body = withScratch "nn-daemon-store" $ \root -> do
   Dir.createDirectoryIfMissing True (root </> "store")
   bracket (openStore quietLogger (StoreDir (root </> "store"))) closeStore $ \store -> do
     served <- newServedStore servedDefaults store
     dials <- newDials
-    body (Served root store (memoryConnector dials (serveLocal served (serverConfigAt daemonVersion) {Conn.scConfig = daemonConfig} Proto.Trusted)))
+    body (Served root store (memoryConnector dials (serveLocal served (serverConfigAt daemonVersion) {Conn.scConfig = daemonConfig, Conn.scBuilderAccount = account} trust)))
 
 -- | Machine defaults a served store's builds fall back on, the same on
 -- every machine: one core, no extra platforms, no sandbox helper or
