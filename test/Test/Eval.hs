@@ -110,6 +110,7 @@ module Test.Eval
     testRealiseContext,
     testRealiseContextIO,
     testEnsureStorePathIO,
+    testAppendContextTraceIO,
     testTargetArgs,
     testPhase4,
     testPhase4IO,
@@ -4638,6 +4639,35 @@ testBatch1 = do
           "appendContext-ok"
           "if (builtins.appendContext \"x\" { \"/nix/store/00000000000000000000000000000000-y\" = { path = true; }; }) == \"x\" then \"ok\" else \"no\""
           (mkStr "ok"),
+      -- A key is named as upstream writes a symbol (printIdentifier): a
+      -- store path, or anything else that is no identifier, quoted.
+      runTest "appendContext names a key that is not a store path as upstream writes a symbol" $
+        assertEvalError "appendContext-key-quoted" "builtins.appendContext \"x\" { \"/tmp/x\" = { path = true; }; }" "context key '\"/tmp/x\"' is not a store path",
+      -- prim_appendContext reads a key's path and allOutputs with
+      -- forceBool, its outputs with forceList and each output name with
+      -- forceStringNoCtx (context.cc), refusing in their words.
+      runTest "appendContext refuses a path or allOutputs that is not a Boolean" $
+        assertEvalError "appendContext-path-int" (contextOf plainContextKey "path = 1;") "expected a Boolean but found an integer: 1"
+          `andThen` assertEvalError "appendContext-path-string" (contextOf plainContextKey "path = \"true\";") "expected a Boolean but found a string: \"true\""
+          `andThen` assertEvalError "appendContext-allOutputs-int" (contextOf drvContextKey "allOutputs = 1;") "expected a Boolean but found an integer: 1",
+      runTest "appendContext refuses an outputs that is not a list, and an output name that is not a string without context" $
+        assertEvalError "appendContext-outputs-string" (contextOf drvContextKey "outputs = \"out\";") "expected a list but found a string: \"out\""
+          `andThen` assertEvalError "appendContext-output-int" (contextOf drvContextKey "outputs = [ 1 ];") "expected a string but found an integer: 1"
+          `andThen` assertEvalError
+            "appendContext-output-context"
+            (contextOf drvContextKey ("outputs = [ (builtins.appendContext \"out\" { \"" <> plainContextKey <> "\" = { path = true; }; }) ];"))
+            ("the string 'out' is not allowed to refer to a store path (such as '" <> plainContextKey <> "')"),
+      -- Only a key that ends in .drv takes all-outputs or output context
+      -- (isDerivation).  Outputs that name nothing are not refused, and
+      -- any others are refused before a name among them is read.
+      runTest "appendContext refuses all-outputs and output context of a path that is not a derivation" $
+        assertEvalError "appendContext-allOutputs-plain" (contextOf plainContextKey "allOutputs = true;") (notADerivation "all-outputs")
+          `andThen` assertEvalError "appendContext-outputs-plain" (contextOf plainContextKey "outputs = [ \"out\" ];") (notADerivation "derivation output")
+          `andThen` assertEvalError "appendContext-outputs-plain-unread" (contextOf plainContextKey "outputs = [ 1 (throw \"e\") ];") (notADerivation "derivation output")
+          `andThen` assertEval "appendContext-plain-nothing" ("builtins.getContext (" <> contextOf plainContextKey "path = false; allOutputs = false; outputs = [ ];" <> ") == { }") (VBool True),
+      runTest "appendContext reads a key's path, then its allOutputs, then its outputs" $
+        assertEvalError "appendContext-path-first" (contextOf plainContextKey "outputs = \"o\"; allOutputs = 1; path = \"s\";") "expected a Boolean but found a string: \"s\""
+          `andThen` assertEvalError "appendContext-allOutputs-before-outputs" (contextOf plainContextKey "outputs = \"o\"; allOutputs = true;") (notADerivation "all-outputs"),
       -- storePath: the hash component is charset-validated like every
       -- other store-path parse boundary ('E' is outside nix-base32), and
       -- refused with upstream's StorePath constructor text (path.cc at
@@ -4701,6 +4731,14 @@ testBatch1 = do
       runTest "nixPath" $
         assertEval "nixPath" "builtins.nixPath" (VList emptyCList)
     ]
+  where
+    -- appendContext of a string with one key, given the attributes of the
+    -- key's value; a key naming no derivation and one naming one; and the
+    -- refusal of all-outputs or output context of the first.
+    contextOf key value = "builtins.appendContext \"x\" { \"" <> key <> "\" = { " <> value <> " }; }"
+    plainContextKey = "/nix/store/00000000000000000000000000000000-a"
+    drvContextKey = "/nix/store/00000000000000000000000000000000-a.drv"
+    notADerivation kind = "tried to add " <> kind <> " context of \"" <> plainContextKey <> "\", which is not a derivation, to a string"
 
 -- ---------------------------------------------------------------------------
 -- Tests: Batch 2 - Arithmetic + bitwise builtins
@@ -11463,6 +11501,61 @@ testEnsureStorePathIO = do
     stripContext = \case
       VStr bytes _ -> VStr bytes emptyContext
       other -> other
+
+-- | The lines of context a failure gathers in @builtins.appendContext@,
+-- upstream's from @prim_appendContext@ (context.cc at 2.36.0):
+-- forceAttrs's on a key's value and forceList's on its outputs, on their
+-- own refusals alone, and forceBool's on its path and allOutputs and
+-- forceStringNoCtx's on an output name, on any failure reading them.  The
+-- refusals of a key and of context a key that is not a derivation cannot
+-- take carry none.  forceAttrs's line on the second argument is on its
+-- own refusal alone too.  Only the IO evaluator keeps them; the session is
+-- read-only, so no key is made valid.  The call interns @allOutputs@
+-- before it reads a key, which a child process shows, whose symbol table
+-- does not hold the name; @path@, the other name it interns, is interned
+-- as the session starts, as upstream's is.
+testAppendContextTraceIO :: IO [Bool]
+testAppendContextTraceIO = do
+  putStrLn "eval/appendContext-trace"
+  storeDir <- evalNixIOStoreDir
+  let appendedFailure label argument expected = runTestM label $ do
+        st <- testReadOnlyEvalState storeDir testBaseDir
+        result <- evalTracedIn st testBaseDir ("builtins.appendContext \"x\" " <> argument)
+        pure $ case result of
+          Left failure -> assertEqual label expected failure
+          Right val -> Fail ("expected a failure, got " <> T.pack (show val))
+      appendFailure label key value = appendedFailure label ("{ \"" <> key <> "\" = " <> value <> "; }")
+      plainKey = "/nix/store/00000000000000000000000000000000-a"
+      drvKey = plainKey <> ".drv"
+      lineOf attr = "while evaluating the `" <> attr <> "` attribute of a string context"
+      outputNameLine = "while evaluating an output name within a string context"
+      notADerivation kind = "tried to add " <> kind <> " context of \"" <> plainKey <> "\", which is not a derivation, to a string"
+  sequence
+    [ appendedFailure "a second argument that is not a set, under its line" "1" (evalFailed ["while evaluating the second argument passed to builtins.appendContext"] "expected a set but found an integer: 1"),
+      appendedFailure "a second argument that fails to evaluate, under no line" "(throw \"s\")" (evalFailed [] "s"),
+      appendFailure "a key that is not a store path, under no line" "/tmp/x" "{ path = true; }" (evalFailed [] "context key '\"/tmp/x\"' is not a store path"),
+      appendFailure "a value that is not a set, under its line" plainKey "1" (evalFailed ["while evaluating the value of a string context"] "expected a set but found an integer: 1"),
+      appendFailure "a value that fails to evaluate, under no line" plainKey "throw \"v\"" (evalFailed [] "v"),
+      appendFailure "a path that is not a Boolean, under its line" plainKey "{ path = 1; }" (evalFailed [lineOf "path"] "expected a Boolean but found an integer: 1"),
+      appendFailure "a path that fails to evaluate, under its line" plainKey "{ path = throw \"p\"; }" (evalFailed [lineOf "path"] "p"),
+      appendFailure "an allOutputs that is not a Boolean, under its line" drvKey "{ allOutputs = 1; }" (evalFailed [lineOf "allOutputs"] "expected a Boolean but found an integer: 1"),
+      appendFailure "an allOutputs that fails to evaluate, under its line" drvKey "{ allOutputs = throw \"a\"; }" (evalFailed [lineOf "allOutputs"] "a"),
+      appendFailure "allOutputs of a path that is not a derivation, under no line" plainKey "{ allOutputs = true; }" (evalFailed [] (notADerivation "all-outputs")),
+      appendFailure "an outputs that is not a list, under its line" drvKey "{ outputs = \"out\"; }" (evalFailed [lineOf "outputs"] "expected a list but found a string: \"out\""),
+      appendFailure "an outputs that fails to evaluate, under no line" drvKey "{ outputs = throw \"o\"; }" (evalFailed [] "o"),
+      appendFailure "outputs of a path that is not a derivation, under no line" plainKey "{ outputs = [ \"out\" ]; }" (evalFailed [] (notADerivation "derivation output")),
+      appendFailure "an output name that is not a string, under its line" drvKey "{ outputs = [ 1 ]; }" (evalFailed [outputNameLine] "expected a string but found an integer: 1"),
+      appendFailure "an output name that fails to evaluate, under its line" drvKey "{ outputs = [ (throw \"e\") ]; }" (evalFailed [outputNameLine] "e"),
+      appendFailure
+        "an output name with context, under its line"
+        drvKey
+        ("{ outputs = [ (builtins.appendContext \"out\" { \"" <> plainKey <> "\" = { path = true; }; }) ]; }")
+        (evalFailed [outputNameLine] ("the string 'out' is not allowed to refer to a store path (such as '" <> plainKey <> "')")),
+      emits
+        "appendContext interns allOutputs before it reads a key"
+        "builtins.seq (builtins.appendContext \"x\" { }) (({ }: null) (builtins.listToAttrs [ { name = \"zz\"; value = 1; } { name = \"allOutputs\"; value = 1; } ]))"
+        ["error: function 'anonymous lambda' called with unexpected argument 'allOutputs'"]
+    ]
 
 -- | Upstream's @autoCallFunction@ (eval.cc at 2.24.9) over the pure
 -- evaluator, each case a set of @fun@, the value called, and @args@,

@@ -2831,64 +2831,66 @@ builtinAppendContext (VStr s ctx) contextArg =
     VAttrs contextAttrs -> do
       newCtx <- parseContextAttrs contextAttrs
       pure (VStr s (ctx <> newCtx))
-    other -> expectedFailure "a set" other
+    other -> addErrorTrace "while evaluating the second argument passed to builtins.appendContext" (expectedFailure "a set" other)
 builtinAppendContext other _ = expectedFailure "a string" other
 
--- | Parse a context attrset into a StringContext, walking it in symbol
--- order, as upstream's prim_appendContext walks its @Bindings@
--- (context.cc).  Each key is a store path; each value is an attrset with
--- optional @path@, @allOutputs@, and @outputs@ fields.
+-- | Parse a context attrset into a StringContext as upstream's
+-- prim_appendContext reads it (context.cc): the names @path@ and
+-- @allOutputs@ are interned first, and the keys are walked in symbol
+-- order, as its @Bindings@ are.  Each key is a store path, made valid
+-- unless the store is read-only, and its value a set whose @path@,
+-- @allOutputs@ and @outputs@ are read in that order, each checked and
+-- refused in upstream's words, under the line of context upstream gives
+-- the failure.  @outputs@ is one of the names the session interns as it
+-- starts, as upstream's is a static symbol, so naming it interns nothing.
 parseContextAttrs :: (MonadEval m) => AttrSet -> m StringContext
 parseContextAttrs attrs = do
-  elements <- mapM parseOneCtx =<< attrSetEntries attrs
+  pathName <- symbolIntern "path"
+  allOutputsName <- symbolIntern "allOutputs"
+  outputsName <- symbolIntern "outputs"
+  elements <- mapM (keyContext pathName allOutputsName outputsName) =<< attrSetEntries attrs
   pure (StringContext (Set.fromList (concat elements)))
   where
     -- The key must parse as a store path, checked before its value is
-    -- forced, as upstream's prim_appendContext checks it (context.cc); a
-    -- fabricated identity here would flow into derivation inputs.  The
-    -- path is then made valid unless the store is read-only, before the
-    -- value is forced, as upstream ensures it there.
-    parseOneCtx (name, entry) = do
-      let pathText = symbolText name
-      sp <- case parseStorePath defaultStoreDir pathText of
-        Just parsed -> pure parsed
-        Nothing -> throwEvalError ("context key '" <> pathText <> "' is not a store path")
+    -- forced; a fabricated identity here would flow into derivation
+    -- inputs.  The path is then made valid, before the value is forced.
+    -- The value, a set naming the context wanted of the path, gets
+    -- forceAttrs's line on its own refusal alone.
+    keyContext pathName allOutputsName outputsName (name, entry) = do
+      let key = symbolText name
+      sp <- maybe (throwEvalError ("context key '" <> printSymbol key <> "' is not a store path")) pure (parseStorePath defaultStoreDir key)
       ensureStorePath sp
-      val <- force (entryThunk entry)
-      case val of
-        VAttrs inner -> do
-          hasPath <- getBoolAttr "path" inner
-          hasAllOuts <- getBoolAttr "allOutputs" inner
-          outNames <- getOutputsList inner
-          let pathElems = [SCPlain sp | hasPath]
-              allOutElems = [SCAllOutputs sp | hasAllOuts]
-              outElems = [SCDrvOutput sp o | o <- outNames]
-          pure (pathElems ++ allOutElems ++ outElems)
-        other -> expectedFailure "a set" other
+      wanted <-
+        force (entryThunk entry) >>= \case
+          VAttrs set -> pure set
+          other -> addErrorTrace "while evaluating the value of a string context" (expectedFailure "a set" other)
+      plain <- attrSetLookupSymbol pathName wanted >>= flagOf "path"
+      allOutputs <- attrSetLookupSymbol allOutputsName wanted >>= flagOf "allOutputs"
+      when allOutputs (requireDerivation "all-outputs" key)
+      outputs <- attrSetLookupSymbol outputsName wanted >>= maybe (pure []) (outputNames key)
+      pure ([SCPlain sp | plain] ++ [SCAllOutputs sp | allOutputs] ++ map (SCDrvOutput sp) outputs)
 
-    getBoolAttr key attrs' =
-      attrSetLookup key attrs' >>= \case
-        Nothing -> pure False
-        Just thunk -> do
-          val <- force thunk
-          case val of
-            VBool b -> pure b
-            _ -> pure False
+    -- forceBool gives its line to any failure, the flag's evaluation as
+    -- well as its refusal.
+    flagOf attr = maybe (pure False) (addErrorTrace ("while evaluating the `" <> attr <> "` attribute of a string context") . forceBool)
 
-    getOutputsList attrs' =
-      attrSetLookup "outputs" attrs' >>= \case
-        Nothing -> pure []
-        Just thunk -> do
-          val <- force thunk
-          case val of
-            VList cl -> listThunks cl >>= mapM forceToOutputName
-            _ -> pure []
+    -- forceList gives its line to its own refusal alone, and
+    -- forceStringNoCtx gives an element's to any failure reading it.  A
+    -- key that is not a derivation is refused before any element is read,
+    -- and only when there is one.
+    outputNames key thunk = do
+      names <-
+        force thunk >>= \case
+          VList cl -> listThunks cl
+          other -> addErrorTrace "while evaluating the `outputs` attribute of a string context" (expectedFailure "a list" other)
+      unless (null names) (requireDerivation "derivation output" key)
+      mapM (addErrorTrace "while evaluating an output name within a string context" . forceStringNoCtx >=> decodedText "builtins.appendContext") names
 
-    forceToOutputName thunk = do
-      val <- force thunk
-      case val of
-        VStr s _ -> decodedText "builtins.appendContext" s
-        _ -> throwEvalError "builtins.appendContext: output name must be a string"
+    -- Whether the key names a derivation is read off the key as written,
+    -- as upstream's isDerivation reads it.
+    requireDerivation kind key =
+      unless (drvExtension `T.isSuffixOf` key) $
+        throwEvalError ("tried to add " <> kind <> " context of " <> printSymbol key <> ", which is not a derivation, to a string")
 
 -- | The operand is coerced to a string without a copy, as upstream's
 -- @prim_baseNameOf@ coerces it (primops.cc at 2.36.0), forced inside the
