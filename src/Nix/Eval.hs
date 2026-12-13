@@ -274,7 +274,7 @@ import Nix.Expr.Types
   )
 import Nix.Fetch.Archive (FetchFailure (..))
 import Nix.Fetch.Attrs (AttrValue (..), Attrs, maybeBoolAttr, maybeStrAttr, strAttr)
-import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isNullRev, matchesRefRegex)
+import Nix.Fetch.Input (Input (..), InputContext (..), TreeRequirement (..), inputFromAttrs, inputNarHash, inputRev, inputToUrlString, isNullRev, matchesRefRegex, tarballInputUrl, tarballUrl)
 import Nix.Fetch.Url (Checked, refuse, renderUrl, resolvePseudoUrl, runChecked)
 import qualified Nix.Fetch.Url as Url
 import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToString, parseFlakeRef)
@@ -4553,32 +4553,22 @@ fetchAndExtractTarball url pin name = do
 
 -- | The fetch of 'fetchAndExtractTarball', for a tarball the store does
 -- not hold already.  Upstream names the input by its URL, as its parser
--- reads and renders it with the pin as a parameter; a URL that parser
--- refuses, such as the @file:\/\/C:\/@ form a Windows path takes here,
--- is named as it was given.
+-- reads and writes it, with the pin as a parameter, before it fetches
+-- anything, so a URL the parser refuses is refused there, in the
+-- parser's words and under no line, the line that would name the input
+-- being written by the parser too ('tarballUrl').
 fetchTarballInput :: (MonadEval m) => Text -> Maybe BS.ByteString -> Text -> m NixValue
 fetchTarballInput url pin name = do
-  policy <- evalPolicy
-  let ctx = InputContext (epExperimentalFeatures policy) hostPathRules
-      (rendered, warnings) = runChecked (inputFromAttrs ctx attrs >>= inputToUrlString ctx [])
-      shown = either (const url) bytesToTextLossy rendered
+  parsed <- inputStep (const (tarballUrl url))
+  let shown = bytesToTextLossy (tarballInputUrl (TE.encodeUtf8 . sri <$> pin) parsed)
       inputLine = fetchingInput shown
       mismatch expected got =
         "NAR hash mismatch in input '" <> shown <> "', expected '" <> sri expected <> "' but got '" <> sri got <> "'"
-  mapM_ warnMessage warnings
-  fetched <- fetchArchiveToStore url name ((\expected -> (expected, mismatch expected)) <$> pin)
+  fetched <- fetchArchiveToStore parsed name ((\expected -> (expected, mismatch expected)) <$> pin)
   case fetched of
     Right storePath -> pure (storePathString storePath)
     Left (FetchFailure traces message) -> foldr addErrorTrace (throwEvalError message) (inputLine : traces)
   where
-    attrs =
-      Map.fromList
-        ( [ ("type", AttrString "tarball"),
-            ("url", AttrString (TE.encodeUtf8 url)),
-            ("name", AttrString (TE.encodeUtf8 name))
-          ]
-            ++ [("narHash", AttrString (TE.encodeUtf8 (sri digest))) | Just digest <- [pin]]
-        )
     sri digest = "sha256-" <> bytesToBase64 digest
 
 -- | Transports 'builtinFetchGit' accepts.  Also spelled into the

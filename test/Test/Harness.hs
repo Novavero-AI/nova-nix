@@ -51,6 +51,9 @@ module Test.Harness
     runTestIO,
     runTestIOReadOnly,
     nixQuotedPath,
+    urlPathOf,
+    fileUrlOf,
+    fileUrlAt,
     symlinksAvailable,
     inputClosureOf,
     inputClosureWith,
@@ -171,8 +174,10 @@ import Nix.Eval.CStats (EnvSiteFigures (..), SetSiteFigures (..), SiteCounts (..
 import Nix.Eval.Compile (BcBindings (..), decodeBcBindings, decodeBcFormals)
 import Nix.Eval.EvalFormals (EvalFormals (..))
 import Nix.Eval.IO (EvalState (..), SessionSettings (..), SessionStore (..), evalBaseEnv, newEvalStateWith, runEvalIO, sourceCopies, withEvalSession)
+import Nix.Eval.Policy (hostPathRules)
 import Nix.Expr.Resolve (UnboundVariable (..), staticGlobalNames, undefinedVariableMessage)
 import Nix.Expr.Types
+import Nix.Fetch.Url (encodeUrlPath, pathToUrlPath)
 import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
 import Nix.Json (Json (..))
@@ -611,6 +616,21 @@ runTestIOReadOnly label baseDir source expected = do
 -- | Quoted path literal for embedding absolute paths in Nix source.
 nixQuotedPath :: FilePath -> Text
 nixQuotedPath p = T.pack (show p)
+
+-- | A host path as a URL's path, as upstream's @pathToUrlPath@ writes one
+-- ('pathToUrlPath'): rooted, a drive the first segment below the root,
+-- each segment percent-encoded as a URL's path is written.
+urlPathOf :: FilePath -> Text
+urlPathOf path = bytesText (encodeUrlPath (pathToUrlPath hostPathRules (TE.encodeUtf8 (T.pack path))))
+
+-- | A host path as a @file:@ URL with an empty authority, as upstream
+-- writes a path's URL: @file:\/\/\/C:\/...@ on Windows.
+fileUrlOf :: FilePath -> Text
+fileUrlOf = fileUrlAt ""
+
+-- | A host path as a @file:@ URL whose authority is the one given.
+fileUrlAt :: Text -> FilePath -> Text
+fileUrlAt authority path = "file://" <> authority <> urlPathOf path
 
 -- | Whether this host can create symlinks (Windows needs Developer Mode
 -- or elevation).  The symlink-walk fixtures cannot be built without it,

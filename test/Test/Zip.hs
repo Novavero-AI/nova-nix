@@ -60,12 +60,11 @@ import Nix.Compression.Decoder (zstdOutputBytes)
 import Nix.Compression.Stream (Compression (Gzip), withDecompressed)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainZip, readZipArchive, sinkedTree, unpackArchive, unpackArchiveFile, unpackDirectory)
 import Nix.Fetch.Cover (coverAdd, emptyCover, spanOf)
-import Nix.Fetch.Download (DownloadSource (..), isZipDownload)
-import Nix.Fetch.FileUrl (FileRead (..), fileUrlRead)
+import Nix.Fetch.Input (tarballParsedUrl, tarballUrl)
 import Nix.Fetch.Tar (TarEntry (..))
 import Nix.Fetch.Tree (Blob (..), Tree (..), blobFile)
+import Nix.Fetch.Url (isZipUrl, runChecked)
 import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipStep (..), crc32, crc32In, retainEntry, seekableZip, startsZip, zipDecoders, zipReader)
-import Nix.Store.Path (windowsStoreDir)
 import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
@@ -1293,15 +1292,12 @@ testZipReader = do
           other -> Fail ("expected the oversize refusal, got " <> T.pack (show other)),
       runTest "an archive is told by its first signature" $
         assertEqual "bids" [True, True, True, False, False] (map startsZip ["PK\x03\x04x", "PK\x05\x06", "PK\x01\x02", "PK\x09\x09", "tar"]),
-      -- A Windows file URL may hold its drive where a host goes, which
-      -- the URL parser refuses, so the file it names is judged by name.
-      runTest "a download is a zip by its URL's last path segment, or by the name of the file a file URL names" $
-        let remote = isZipDownload . RemoteUrl
-            local path = isZipDownload (LocalFile (FileRead path path))
-            onWindows url = either (const False) (isZipDownload . LocalFile) <$> fileUrlRead windowsStoreDir url
-         in assertEqual "remote" [True, True, False, False] (map remote ["https://h/a/B.ZIP", "https://h/a.zip?x=1", "https://h/a.zip/", "https://h/a.tar.gz"])
-              `andThen` assertEqual "local" [True, False] (map local ["/d/Shout.ZIP", "/d/git"])
-              `andThen` assertEqual "drive" (Just True) (onWindows "file://C:/d/git.zip"),
+      -- Upstream's tarball fetcher reads it from the parsed URL
+      -- (downloadTarball_ in tarball.cc), a file URL's as any other's.
+      runTest "a download is a zip by its parsed URL's last path segment, in any case" $
+        let isZip = fmap (isZipUrl . tarballParsedUrl) . fst . runChecked . tarballUrl
+         in assertEqual "remote" (map Right [True, True, False, False]) (map isZip ["https://h/a/B.ZIP", "https://h/a.zip?x=1", "https://h/a.zip/", "https://h/a.tar.gz"])
+              `andThen` assertEqual "local" (map Right [True, False, True]) (map isZip ["file:///d/Shout.ZIP", "file:///d/git", "file:///C:/d/git.zip"]),
       runTest "the checksum is zip's and zlib's" $
         assertEqual "crc" (0xcbf43926, 0) (crc32 "123456789", crc32 BS.empty),
       runTestM "an unpacked zip's top-level directory is the root unless the tree is kept whole" $

@@ -23,6 +23,13 @@ module Nix.Fetch.Input
     inputToUrl,
     inputToUrlString,
 
+    -- * Tarball URLs
+    TarballUrl,
+    tarballUrl,
+    tarballUrlText,
+    tarballParsedUrl,
+    tarballInputUrl,
+
     -- * Attributes every input reads alike
     inputRev,
     isNullRev,
@@ -518,8 +525,7 @@ inputToUrl ctx (Input scheme attrs) = case scheme of
   where
     curlToUrl = do
       url <- strAttr "url" attrs >>= parseUrl Strict
-      narHash <- inputNarHash (icFeatures ctx) attrs
-      pure url {urlQuery = maybe id (Map.insert "narHash") narHash (urlQuery url)}
+      withNarHash url <$> inputNarHash (icFeatures ctx) attrs
     forgeToUrl forge = do
       owner <- strAttr "owner" attrs
       repo <- strAttr "repo" attrs
@@ -536,6 +542,11 @@ inputToUrlString :: InputContext -> [(ByteString, ByteString)] -> Input -> Check
 inputToUrlString ctx extra input = do
   url <- inputToUrl ctx input
   pure (renderUrl url {urlQuery = Map.union (urlQuery url) (Map.fromList extra)})
+
+-- | A file or tarball input's URL with its NAR hash, when it has one, as
+-- the @narHash@ parameter (@CurlInputScheme::toURL@ in tarball.cc).
+withNarHash :: ParsedUrl -> Maybe ByteString -> ParsedUrl
+withNarHash url narHash = url {urlQuery = maybe id (Map.insert "narHash") narHash (urlQuery url)}
 
 -- | The input's revision, as upstream reads it: a hash with its algorithm
 -- named, else a SHA-1, in any spelling of either.  Its algorithm and its
@@ -625,6 +636,39 @@ publicKeys attrs = do
       JsonString _ -> "string"
       JsonArray _ -> "array"
       JsonObject _ -> "object"
+
+-- ---------------------------------------------------------------------------
+-- Tarball URLs
+-- ---------------------------------------------------------------------------
+
+-- | The URL of a tarball input once its URL parser has taken it, as
+-- upstream's tarball fetcher parses it before it reads anything
+-- (@downloadTarball_@ in tarball.cc).  Only 'tarballUrl' makes one.
+data TarballUrl = TarballUrl !Text !ParsedUrl
+
+-- | A tarball input's URL, parsed as upstream parses it ('parseUrl'),
+-- with the parser's warnings: a URL the parser does not take is refused
+-- in its words, so a @file:@ URL whose authority names a host is,
+-- @localhost@ and @127.0.0.1@ among them, and one with a drive there
+-- (@file:\/\/C:\/...@), whose host is the drive's letter.
+tarballUrl :: Text -> Checked TarballUrl
+tarballUrl url = TarballUrl url <$> parseUrl Strict (TE.encodeUtf8 url)
+
+-- | The URL as it was given, which the transfer reads.
+tarballUrlText :: TarballUrl -> Text
+tarballUrlText (TarballUrl url _) = url
+
+-- | What the parser made of the URL, which the fetcher reads the rest
+-- of its decisions from, as whether the download is a zip
+-- ('Nix.Fetch.Url.isZipUrl').
+tarballParsedUrl :: TarballUrl -> ParsedUrl
+tarballParsedUrl (TarballUrl _ url) = url
+
+-- | The URL a tarball input of the URL is named by, with the NAR hash in
+-- SRI given as its @narHash@ parameter, as 'inputToUrlString' writes the
+-- input's: what upstream's parser made of the URL, written back.
+tarballInputUrl :: Maybe ByteString -> TarballUrl -> ByteString
+tarballInputUrl narHash (TarballUrl _ url) = renderUrl (withNarHash url narHash)
 
 -- ---------------------------------------------------------------------------
 -- Names

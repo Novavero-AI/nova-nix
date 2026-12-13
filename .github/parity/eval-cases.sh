@@ -3089,6 +3089,40 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== what fetchTarball refuses of its URL =="
+# The tarball fetcher parses its URL before it reads anything
+# (downloadTarball_ in tarball.cc), with the parser every input's URL is
+# read by (parseURL in url.cc), and what the parser refuses is refused
+# under no line naming the input; the rows compare the final line, since
+# upstream's report also holds the frame of the builtin's call, which
+# nova-nix does not print.  A file URL whose authority names a host is
+# refused, the names curl reads as this machine among them, though the
+# archive is there, and whatever application stands before the
+# transport.  fetchurl hands its URL to curl unparsed, so it reads the
+# file such a URL names (the localhost row among the fetcher rows
+# above).  A search path entry upstream downloads goes through the same
+# fetcher, so it is warned of as one that cannot be downloaded and then
+# looked for as a path.  2.24.9 names the authority as it is written; from
+# 2.34.0 it is named as it renders, its escapes decoded, so a drive where
+# the authority stands is named by its letter on every platform, and a URL
+# the grammar does not read is refused with Boost.URL's reason.
+refused "fetchTarball of a file URL with a host" 'builtins.fetchTarball "file://host/nonexistent-parity.tar"'
+refused "fetchTarball of a file URL naming localhost" "builtins.fetchTarball \"file://localhost$fixture/parity.tar.gz\""
+refused "fetchTarball of a file URL naming 127.0.0.1" "builtins.fetchTarball \"file://127.0.0.1$fixture/parity.tar.gz\""
+refused "fetchTarball of a file URL naming an IPv6 address" 'builtins.fetchTarball "file://[::1]/nonexistent-parity.tar"'
+refused "a user and a port are part of the authority named" 'builtins.fetchTarball "file://user@host:80/nonexistent-parity.tar"'
+refused "an application before the file transport" 'builtins.fetchTarball "tarball+file://host/nonexistent-parity.tar"'
+refused "a pinned fetchTarball of a file URL with a host" 'builtins.fetchTarball { url = "file://host/nonexistent-parity.tar"; sha256 = "0000000000000000000000000000000000000000000000000000"; }'
+NIX_PATH="t=file://localhost$fixture/parity.tar.gz" refused "a search path entry whose file URL names a host is not downloaded" '<t>' "ignoring"
+if upstreamAtLeast 2.34.0; then
+  refused "the authority is named with its escapes decoded" 'builtins.fetchTarball "file://h%6Fst/nonexistent-parity.tar"'
+  refused "fetchTarball of a file URL with a drive where its authority stands" 'builtins.fetchTarball "file://C:/nonexistent-parity.tar"'
+  refused "fetchTarball of a URL with no scheme" 'builtins.fetchTarball "nonexistent-parity"'
+  refused "fetchTarball of a URL the grammar stops short in" 'builtins.fetchTarball "file:///nonexistent parity.tar"'
+  refused "fetchTarball of a URL the grammar does not read" 'builtins.fetchTarball "http://[::1"'
+fi
+echo
+
 echo "== what fetchGit makes of its arguments =="
 # fetchTree collects each value in symbol order, the URL as fixGitURL makes
 # it, sets exportIgnore unless submodules are asked for, and reads the input

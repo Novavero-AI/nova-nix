@@ -54,7 +54,7 @@ import Numeric (showOct)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, evalNixIOStore, fetchedStorePath, forceRemoveIfExists, runTest, runTestM)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, evalNixIOStore, fetchedStorePath, fileUrlOf, forceRemoveIfExists, runTest, runTestM)
 import qualified Test.QuickCheck as QC
 import Test.Zip (deflated, directoryMember, gitArchive, stored, withMode, zipOf)
 
@@ -636,9 +636,7 @@ testFetchTarballIO = do
   let root = tmpBase </> "nova-nix-test-fetch-tarball"
       storeDir = StoreDir (root </> "store")
       pathText = canonPathValue . T.pack
-      fileUrl path = "file://" <> pathText path
-      fetchOf path = "builtins.fetchTarball \"" <> T.concatMap nixEscaped (fileUrl path) <> "\""
-      nixEscaped c = if c == '"' || c == '\\' then T.pack ['\\', c] else T.singleton c
+      fetchOf path = "builtins.fetchTarball \"" <> fileUrlOf path <> "\""
       write name = BL.writeFile (root </> name)
       unpackedWithin allowance name = do
         let scratch = root </> "allowance-scratch"

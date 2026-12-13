@@ -115,7 +115,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
 import Test.DaemonStore (withRefusingDaemon)
-import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
+import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, fileUrlAt, fileUrlOf, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe, urlPathOf)
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
 import Text.Read (readMaybe)
@@ -645,7 +645,7 @@ testE2E = do
                       "builder = \"" <> nixEscape shell <> "\"; ",
                       "args = [\"-c\" \"echo ok > $out\"]; ",
                       "srcs = [ " <> canonPathValue (T.pack srcDir) <> " ",
-                      "(builtins.fetchTarball \"file://" <> nixEscape (T.pack tarball) <> "\") ]; }"
+                      "(builtins.fetchTarball \"" <> fileUrlOf tarball <> "\") ]; }"
                     ]
                 -- bsdtar would otherwise add AppleDouble entries for
                 -- any extended attributes the files carry.
@@ -702,7 +702,6 @@ testE2E = do
                 stage = root </> "stage"
                 tarball = root </> "tree.tar.gz"
                 storeDir = StoreDir (root </> "store")
-                nixEscape = T.concatMap (\c -> if c == '\\' then "\\\\" else if c == '"' then "\\\"" else T.singleton c)
                 tarProcess =
                   (Proc.proc "tar" ["-czf", tarball, "-C", stage, "top"])
                     { Proc.env = Just (("COPYFILE_DISABLE", "1") : environment)
@@ -716,7 +715,7 @@ testE2E = do
             verdict <- case tarCode of
               ExitFailure n -> pure (Fail ("tar exited " <> T.pack (show n) <> ": " <> T.pack tarErr))
               ExitSuccess -> do
-                fetched <- evalNixIOStore storeDir root ("builtins.fetchTarball \"file://" <> nixEscape (T.pack tarball) <> "\"")
+                fetched <- evalNixIOStore storeDir root ("builtins.fetchTarball \"" <> fileUrlOf tarball <> "\"")
                 case fetched of
                   Right val | Just sp <- fetchedStorePath val -> do
                     let dest = storePathToFilePath storeDir sp
@@ -1412,7 +1411,6 @@ testImportFromDerivationCLI = do
       stage = root </> "stage"
       tarball = root </> "fetched.tar.gz"
       repo = root </> "repo"
-      fileUrl path = "file://" <> canonPathValue (T.pack path)
       tarProcess =
         (Proc.proc "tar" ["-czf", tarball, "-C", stage, "top"])
           { Proc.env = Just (("COPYFILE_DISABLE", "1") : ambient)
@@ -1500,7 +1498,7 @@ testImportFromDerivationCLI = do
         -- A pinned fetch, then the same fetch with its source gone.
         createDirectoryIfMissing True (root </> "fetch-source")
         BS.writeFile (root </> "fetch-source" </> "eval-pinned") "pinned\n"
-        let pinnedExpr = T.unpack ("builtins.fetchurl { url = " <> nixString (fileUrl (root </> "fetch-source" </> "eval-pinned")) <> "; sha256 = \"" <> Hash.bytesToHexText (sha256Digest "pinned\n") <> "\"; }")
+        let pinnedExpr = T.unpack ("builtins.fetchurl { url = " <> nixString (fileUrlOf (root </> "fetch-source" </> "eval-pinned")) <> "; sha256 = \"" <> Hash.bytesToHexText (sha256Digest "pinned\n") <> "\"; }")
         firstFetchRun@(_, firstFetchOut, _) <- evalAt "eval-fetching" pinnedExpr
         Dir.removeFile (root </> "fetch-source" </> "eval-pinned")
         secondFetchRun@(secondFetchCode, secondFetchOut, _) <- evalAt "eval-fetching" pinnedExpr
@@ -1520,7 +1518,7 @@ testImportFromDerivationCLI = do
               (tarCode, _, tarErr) <- Proc.readCreateProcessWithExitCode tarProcess ""
               case tarCode of
                 ExitFailure _ -> pure (Just (tarCode, "", tarErr))
-                ExitSuccess -> Just <$> evalAt "fetching" (T.unpack ("(import \"${builtins.fetchTarball " <> nixString (fileUrl tarball) <> "}/default.nix\").v"))
+                ExitSuccess -> Just <$> evalAt "fetching" (T.unpack ("(import \"${builtins.fetchTarball " <> nixString (fileUrlOf tarball) <> "}/default.nix\").v"))
         _ <- makeGitFixture repo [("VERSION", "1.2.3\n")]
         gitRun@(_, gitOut, _) <- evalAt "fetching" (T.unpack ("builtins.readFile \"${builtins.fetchGit { url = " <> nixString (T.pack repo) <> "; }}/VERSION\""))
         substitutedRun@(_, substitutedOut, _) <-
@@ -5303,7 +5301,7 @@ testEvalPolicyCLI = do
       -- File URLs naming no archive, so their downloads fail; the first
       -- is spelled in the root as the working directory reads it.
       absentRootUrl = "file:///nova-nix-test-absent/t.tar.gz"
-      absentUrl = "file://" ++ T.unpack (canonPathValue (T.pack (root </> "absent.tar.gz")))
+      absentUrl = T.unpack (fileUrlOf (root </> "absent.tar.gz"))
       absentRoot = root </> "absent-root"
       -- Relative to the working directory, the checkout, where nothing
       -- has this name.
@@ -5503,13 +5501,11 @@ testSearchPathFetchCLI = do
   ambient <- withEmptyHome root <$> isolatedStoreEnvironment root
   exe <- builtExecutable
   let pathValue = T.unpack . canonPathValue . T.pack
-      -- A host path as a URL's path, as upstream's pathToUrlPath spells
-      -- one: rooted, a drive the first segment below the root.
-      urlPath path = case pathValue path of
-        rooted@('/' : _) -> rooted
-        onDrive -> '/' : onDrive
-      fileUrl path = "file://" <> urlPath path
-      pathUrl path = "path:" <> urlPath path
+      fileUrl = T.unpack . fileUrlOf
+      -- A file URL whose authority names this machine, which curl reads
+      -- and upstream's URL parser refuses.
+      localhostUrl = T.unpack . fileUrlAt "localhost"
+      pathUrl path = "path:" <> T.unpack (urlPathOf path)
       fx = root </> "fx"
       fx2 = root </> "fx2"
       archive = root </> "t.tar.gz"
@@ -5600,6 +5596,7 @@ testSearchPathFetchCLI = do
           ( registry
               [ entry "probe" (pathTo fx),
                 entry "probe-tar" (tarballTo (fileUrl archive)),
+                entry "probe-host" (tarballTo (localhostUrl archive)),
                 entry "probe-gh" "{\"type\": \"github\", \"owner\": \"NixOS\", \"repo\": \"nixpkgs\"}",
                 entry "probe-named" ("{\"type\": \"tarball\", \"url\": " <> nixQuotedPath (fileUrl archive) <> ", \"name\": \"foo\"}")
               ]
@@ -5631,6 +5628,13 @@ testSearchPathFetchCLI = do
           expectRunWith "the global registry flake-registry names by a URL is downloaded" ("flake-registry = " <> fileUrl (root </> "global.json") <> "\n") [] (readThrough "gprobe" "sub/data.txt") (ExitSuccess, ["\"data\\n\""], []),
           expectRun "a flake ID no registry holds is refused in upstream's words" ["-I", "p=flake:nope", "--expr", "<p>"] (ExitFailure 1, [], ["error: cannot find flake 'flake:nope' in the flake registries"]),
           prints "a flake a registry maps to a tarball is downloaded and unpacked" (readThrough "probe-tar" "f") "\"tarball\\n\"",
+          -- The input is named by its URL before it is fetched, and the
+          -- URL parser refuses a file URL whose authority names a host
+          -- (parseURL in url.cc).
+          expectRun
+            "a tarball flake whose file URL names a host is refused as the URL parser refuses it"
+            (readThrough "probe-host" "f")
+            (ExitFailure 1, [], ["error: file:// URL '" <> localhostUrl archive <> "' has unexpected authority 'localhost'"]),
           expectRun "a flake nova-nix does not fetch is refused, naming the entry as written and the flake" ["-I", "p=flake:probe-gh", "--expr", "<p>"] (ExitFailure 1, [], ["error: search path entry 'flake:probe-gh' names the flake 'github:NixOS/nixpkgs', which nova-nix does not fetch"]),
           expectRun "a flake reference's branch is set on what the registry maps it to, as upstream sets it" ["-I", "p=flake:probe/main", "--expr", "<p>"] (ExitFailure 1, [], ["error: don't know how to set branch/tag name of input '" <> pathUrl fx <> "' to 'main'"]),
           expectRunWith
@@ -5647,6 +5651,34 @@ testSearchPathFetchCLI = do
           prints "under --restrict-eval a flake: root is resolved as evaluation starts and is readable" ("--restrict-eval" : readThrough "probe" "sub/data.txt") "\"data\\n\"",
           prints "under --restrict-eval a flake: root that resolves lets the evaluation start" ["--restrict-eval", "-I", "nixpkgs=flake:probe", "--expr", "1"] "1",
           prints "a URL entry is downloaded and unpacked" ["-I", "t=" <> fileUrl archive, "--expr", "builtins.readFile <t/f>"] "\"tarball\\n\"",
+          -- The fetcher's URL parser warns of a query parameter with no
+          -- value, which it drops, as upstream's does (parseURL in url.cc).
+          -- Upstream warns each time it writes the input's URL, so how
+          -- many times is not held to.
+          expectThat
+            "a URL entry's parse warns of a query parameter with no value, and the entry is downloaded"
+            "flake-registry =\n"
+            []
+            ["-I", "t=" <> fileUrl archive <> "?foo", "--expr", "builtins.readFile <t/f>"]
+            "the archive's file read, after the parser's warning"
+            ( \case
+                (ExitSuccess, ["\"tarball\\n\""], warnings@(_ : _)) -> all (== "warning: dubious URI query 'foo' is missing equal sign '=', ignoring") warnings
+                _ -> False
+            ),
+          -- The tarball fetcher parses the URL before it reads anything
+          -- (downloadTarball_ in tarball.cc), so the entry is not
+          -- downloaded, though the archive is there, and is then looked
+          -- for as a path.
+          expectRun
+            "a URL entry whose file URL names a host is not downloaded"
+            ["-I", "t=" <> localhostUrl archive, "--expr", "builtins.readFile <t/f>"]
+            ( ExitFailure 1,
+              [],
+              [ "warning: Nix search path entry '" <> localhostUrl archive <> "' cannot be downloaded, ignoring",
+                "warning: Nix search path entry '" <> localhostUrl archive <> "' does not exist, ignoring",
+                "error: file 't/f' was not found in the Nix search path (add it using $NIX_PATH or -I)"
+              ]
+            ),
           runTestM "CLI under --restrict-eval a downloaded root is not readable, as upstream does not allow it" $ do
             (code, out, err) <- runCLI "flake-registry =\n" [] ["--restrict-eval", "-I", "t=" <> fileUrl archive, "--expr", "builtins.readFile <t/f>"]
             pure $ case (code, lines out, lines err) of
