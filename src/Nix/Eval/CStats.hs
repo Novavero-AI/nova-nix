@@ -181,22 +181,25 @@ data PerKind a = PerKind
     -- its context's store paths and output names among them.
     kindStrings :: !a,
     -- | Interned names: attribute names, formals and variables.
-    kindSymbols :: !a
+    kindSymbols :: !a,
+    -- | The failures values whose force failed keep, with their messages
+    -- and lines of context.
+    kindFailures :: !a
   }
   deriving (Eq, Show, Functor, Foldable, Traversable)
 
 -- | Kind by kind: 'pure' is the same value for every kind, and '<*>'
 -- applies each kind's function to that kind's value.
 instance Applicative PerKind where
-  pure a = PerKind a a a a a a a a a a
-  PerKind f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 <*> PerKind a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 =
-    PerKind (f1 a1) (f2 a2) (f3 a3) (f4 a4) (f5 a5) (f6 a6) (f7 a7) (f8 a8) (f9 a9) (f10 a10)
+  pure a = PerKind a a a a a a a a a a a
+  PerKind f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 <*> PerKind a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 =
+    PerKind (f1 a1) (f2 a2) (f3 a3) (f4 a4) (f5 a5) (f6 a6) (f7 a7) (f8 a8) (f9 a9) (f10 a10) (f11 a11)
 
 -- | Each kind's index in the arrays @nn_stats_allocated@ and
 -- @nn_stats_reached@ fill: the @NN_STATS_*@ constants of
 -- @cbits\/nn_stats.h@, which this must match.
 kindIndices :: PerKind Int
-kindIndices = PerKind 0 1 2 3 4 5 6 7 8 9
+kindIndices = PerKind 0 1 2 3 4 5 6 7 8 9 10
 
 -- | @NN_STATS_KIND_COUNT@: the length of those arrays, one entry per kind.
 kindCount :: Int
@@ -208,7 +211,7 @@ uncounted = maxBound
 
 -- | Each kind's name in 'renderCensus'.
 kindNames :: PerKind BS.ByteString
-kindNames = PerKind "thunks" "envs" "attrsets" "lists" "lambdas" "primopapps" "apps" "ctxstrs" "strings" "symbols"
+kindNames = PerKind "thunks" "envs" "attrsets" "lists" "lambdas" "primopapps" "apps" "ctxstrs" "strings" "symbols" "failures"
 
 -- ---------------------------------------------------------------------------
 -- Figures
@@ -243,7 +246,7 @@ data Census = Census
     censusCodeBytes :: !Word64,
     -- | Objects the mark entered: thunks, envs, with-scope arrays, sets,
     -- list headers, items arrays, lambdas, partial applications,
-    -- deferred applications' cells and strings with context.
+    -- deferred applications' cells, strings with context and failures.
     -- Strings and symbols hold no pointer, and are marked and not entered.
     censusVisitedObjects :: !Word64,
     -- | The bytes those objects hold.

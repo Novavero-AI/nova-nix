@@ -12,7 +12,7 @@
 -- name) raises 'Nix.Eval.CStatus.ArenaNotInitialized' naming the C entry
 -- point that refused, rather than dereferencing state that does not
 -- exist.  The tracked objects (sets, list headers, lambdas, strings with
--- context, partial applications) are malloc'd, but their trackers take
+-- context, partial applications, failures) are malloc'd, but their trackers take
 -- one only while a session holds the arena (@cbits\/nn_tracker.h@), so
 -- the binding modules' own constructors for them raise it too.  Outside
 -- a session the one list there is to make is the empty one, which is a
@@ -56,6 +56,8 @@ foreign import ccall unsafe "nn_bytecode_destroy" c_nn_bytecode_destroy :: IO ()
 
 foreign import ccall unsafe "nn_roots_clear" c_nn_roots_clear :: IO ()
 
+foreign import ccall unsafe "nn_failure_free_all" c_nn_failure_free_all :: IO ()
+
 foreign import ccall unsafe "nn_ctxstr_free_all" c_nn_ctxstr_free_all :: IO ()
 
 foreign import ccall unsafe "nn_lambda_free_all" c_nn_lambda_free_all :: IO ()
@@ -86,8 +88,8 @@ arenaInit policy = do
   c_nn_bytecode_init
 
 -- | Destroy all C arenas: the registered roots, the tracked objects
--- (strings with context, lambdas, partial applications, lists, sets),
--- then the bytecode store
+-- (failures, strings with context, lambdas, partial applications, lists,
+-- sets), then the bytecode store
 -- with the code's strings, the env pages, the thunk blocks, the string
 -- arena and the symbol table.
 --
@@ -101,6 +103,7 @@ arenaInit policy = do
 arenaDestroy :: IO ()
 arenaDestroy = do
   c_nn_roots_clear
+  c_nn_failure_free_all
   c_nn_ctxstr_free_all
   c_nn_lambda_free_all
   c_nn_primop_app_free_all

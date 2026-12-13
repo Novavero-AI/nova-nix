@@ -16,6 +16,7 @@ module Nix.Eval.Types
     readThunkValueOrKind,
     readComputed,
     thunkUnderEvaluation,
+    raiseKeptFailure,
 
     -- * Attribute sets (C-backed sorted arrays)
     AttrSet (..),
@@ -112,6 +113,9 @@ module Nix.Eval.Types
     pattern ThunkPending,
     pattern ThunkComputed,
     pattern ThunkBlackhole,
+    pattern ThunkFailed,
+    pattern PendingApply1Form,
+    pattern PendingNoneForm,
     pattern ValueInt,
     pattern ValueFloat,
     pattern ValueBool,
@@ -169,6 +173,7 @@ import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcCountedPayload, cbcFlags, cbcOpc
 import Nix.Eval.CCtxStr (CCtxStrPtr, cctxstrCtxCount, cctxstrElemHash, cctxstrElemName, cctxstrElemOutput, cctxstrElemTag, cctxstrNew, cctxstrSetAllOutputs, cctxstrSetDrvOutput, cctxstrSetPlain, cctxstrText, pattern SceAllOutputs, pattern SceDrvOutput, pattern ScePlain)
 import Nix.Eval.CData (CData, MonadCData (..), cdataIO, runCDataPure)
 import Nix.Eval.CEnv (NnEnv, cenvEmpty, cenvLookupResolved, cenvNameTable, cenvNew, cenvNewScoped, cenvParent, cenvPushWith, cenvResolveWith, cenvSlotCount, cenvSlots, cenvWithCount, cenvWithOwner, cenvWithScopes)
+import Nix.Eval.CFailure (FailureKind (..), cfailureKind, cfailureLines, cfailureMessage, cfailureStatus)
 import Nix.Eval.CLambda (LambdaCode (..), clambdaAllowExtra, clambdaCode, clambdaEntryDefault, clambdaEntryHasDefault, clambdaEntryName, clambdaEnv, clambdaFormalCount, clambdaFormalsType, clambdaNameSym, clambdaNew, clambdaSetEntry, pattern FormalsName, pattern FormalsNamedSet, pattern FormalsSet)
 import Nix.Eval.CList (CList (..), clistFromThunks, clistLen, clistThunks, emptyCList)
 import Nix.Eval.CPrimop (CPrimopAppPtr, cprimopAppArg, cprimopAppForced, cprimopAppNew, cprimopAppPrimop, cprimopAppTaken)
@@ -241,7 +246,10 @@ bytesToTextLossy = TE.decodeUtf8With lenientDecode
 -- which detects infinite recursion (BLACKHOLE) and overwrites the
 -- pending work ('Pending') with the value, as upstream mutates a thunk in
 -- place.  A deferred application ('mkApplyThunk') goes from PENDING to
--- COMPUTED, never BLACKHOLE, as upstream's app value is never marked.
+-- COMPUTED, never BLACKHOLE, as upstream's app value is never marked.  A
+-- force that fails leaves the cell FAILED, the failure in place of the
+-- work, and a later force raises it again ('raiseKeptFailure'), as
+-- upstream from 2.34.0 makes a value whose force threw a failed one.
 --
 -- A pending cell holds its env as the C pointer, so the env exists before
 -- the cell does: 'mkThunkBc' takes a built t'Env', and 'tieFrame' builds a
@@ -267,10 +275,11 @@ newtype Thunk = Thunk {unThunk :: CThunkPtr}
 -- 'forceThunk' of each evaluator) and the value dispatch ('readComputed')
 -- share one source of truth instead of repeating literals.  These MUST stay
 -- in lockstep with @cbits\/nn_thunk.h@.
-pattern ThunkPending, ThunkComputed, ThunkBlackhole :: Word8
+pattern ThunkPending, ThunkComputed, ThunkBlackhole, ThunkFailed :: Word8
 pattern ThunkPending = 0
 pattern ThunkComputed = 1
 pattern ThunkBlackhole = 2
+pattern ThunkFailed = 3
 
 -- | The forms of a pending application, mirroring the
 -- @NN_PENDING_APPLY*@ macros in @cbits\/nn_thunk.h@: a function applied
@@ -279,6 +288,12 @@ pattern ThunkBlackhole = 2
 pattern PendingApply1Form, PendingApply2Form :: Word8
 pattern PendingApply1Form = 1
 pattern PendingApply2Form = 2
+
+-- | The form of a cell with nothing to run, made BLACKHOLE to be filled
+-- once its value exists, mirroring @NN_PENDING_NONE@ in
+-- @cbits\/nn_thunk.h@: no force runs it.
+pattern PendingNoneForm :: Word8
+pattern PendingNoneForm = 3
 
 -- | Value-kind tags for the C value layout, mirroring @cbits\/nn_thunk.h@.
 -- The tag selects which payload a COMPUTED thunk carries.
@@ -305,7 +320,7 @@ thunkUnderEvaluation :: (MonadCData m) => Thunk -> m Bool
 thunkUnderEvaluation (Thunk ptr) = (== ThunkBlackhole) <$> cthunkState ptr
 
 -- | Read a COMPUTED thunk's value without forcing.
--- Returns 'Nothing' for PENDING or BLACKHOLE thunks.
+-- Returns 'Nothing' for PENDING, BLACKHOLE or FAILED thunks.
 readThunkValue :: (MonadCData m) => Thunk -> m (Maybe NixValue)
 readThunkValue (Thunk ptr) = do
   state <- cthunkState ptr
@@ -316,17 +331,16 @@ readThunkValue (Thunk ptr) = do
 -- | 'readThunkValue' for a caller that must say what a cell without a value
 -- is: the value a COMPUTED cell holds, and otherwise the words upstream's
 -- @showType@ gives a value in the same state: "a black hole" for a cell
--- whose force is running, "a function application" for a pending
--- application, whose force may be running ('mkApplyThunk'), and "a
--- thunk" for any other pending code.  A cell whose
--- force failed holds its pending work again, as nova-nix restores it, so
--- it is named by that work; upstream from 2.34.0 marks such a value failed
--- and names it "an error", a state nova-nix's cells do not record.
+-- whose force is running, "an error" for one whose force failed (from
+-- 2.34.0), "a function application" for a pending application, whose
+-- force may be running ('mkApplyThunk'), and "a thunk" for any other
+-- pending code.
 readThunkValueOrKind :: (MonadCData m) => Thunk -> m (Either Text NixValue)
 readThunkValueOrKind (Thunk ptr) =
   cthunkState ptr >>= \case
     ThunkComputed -> Right <$> readComputed ptr
     ThunkBlackhole -> pure (Left "a black hole")
+    ThunkFailed -> pure (Left "an error")
     _ {- PENDING -} -> Left . pendingKind <$> readPending ptr
   where
     pendingKind = \case
@@ -1738,8 +1752,9 @@ class (MonadCData m) => MonadEval m where
   traceMessage :: Text -> m ()
 
   -- | Force a thunk to a value, with memoization.
-  -- IO evaluators store the value in the thunk's C cell; pure
-  -- evaluators re-evaluate each time.
+  -- IO evaluators store the value in the thunk's C cell, or the failure
+  -- its force ended in, which a later force raises again
+  -- ('raiseKeptFailure'); pure evaluators re-evaluate each time.
   -- The first argument runs what a pending thunk holds ('readPending'),
   -- given the thunk too, passed in to break the Eval.Types to Eval
   -- circular dependency.
@@ -1751,10 +1766,12 @@ class (MonadCData m) => MonadEval m where
   -- upstream's inner app value holds its value once forced (@prim_mapAttrs@
   -- and @prim_zipAttrsWith@ at 2.24.9 and 2.36.0): the thunk becomes the
   -- application of a cell holding the value to the second argument.  So a
-  -- force retried after that application fails, and one that re-enters
-  -- the thunk while it runs, apply the value and not the function again.
-  -- IO evaluators write the thunk's C cell, unless a force that re-entered
-  -- it has computed it; pure evaluators keep nothing a force computes.
+  -- force that re-enters the thunk while it runs, and one after the force
+  -- is interrupted, apply the value and not the function again.  IO
+  -- evaluators write the thunk's C cell, unless a force that re-entered it
+  -- has left it computed or failed, and keep the application of the value
+  -- as what the force puts back if it is interrupted; pure evaluators keep
+  -- nothing a force computes.
   keepInnerApplication :: Thunk -> NixValue -> m ()
 
   -- | Look up a cached derivation modulo-hash (hex) by its @.drv@ store
@@ -1871,6 +1888,24 @@ class (MonadCData m) => MonadEval m where
 -- before anything is written.
 storePathOrThrow :: (MonadEval m) => Either BadStorePath a -> m a
 storePathOrThrow = either (throwEvalError . badStorePathText) pure
+
+-- | Raise again the failure a FAILED cell keeps, as upstream's
+-- @handleEvalFailed@ (eval.cc from 2.34.0) throws a copy of a failed
+-- value's exception: the kept failure is read, and raised afresh through
+-- the evaluator's own methods, by its kind, under the lines of context it
+-- holds.  Lines a frame adds to what is raised go to it, and the kept
+-- failure is left as it is.
+raiseKeptFailure :: (MonadEval m) => CThunkPtr -> m a
+raiseKeptFailure ptr = do
+  failure <- castPtr <$> cthunkPayload ptr
+  message <- cfailureMessage failure
+  raise <-
+    cfailureKind failure >>= \case
+      FailureThrown -> pure (throwCatchableError message)
+      FailureError -> (`throwEvalErrorWithStatus` message) <$> cfailureStatus failure
+      FailureAbort -> pure (abortEvaluation message)
+  trace <- cfailureLines failure
+  foldr addErrorTrace raise trace
 
 -- | Whether the action fails, its failure dropped, as a C++
 -- @catch (Error &)@ that does not rethrow drops one.
@@ -2057,12 +2092,14 @@ instance MonadEval PureEval where
   resolvePathLiteral = pure . canonPathValue
 
   -- Reads the cell and never writes it: no memoization, and no
-  -- blackhole, so PureEval may force the same thunk again.
+  -- blackhole, so PureEval may force the same thunk again.  A cell an IO
+  -- evaluation left FAILED raises its failure again.
   forceThunk evalFn (Thunk ptr) =
     cthunkState ptr >>= \case
       ThunkComputed -> readComputed ptr
       -- Non-catchable: must escape tryEval like in C++ Nix
       ThunkBlackhole -> abortEvaluation "infinite recursion encountered"
+      ThunkFailed -> raiseKeptFailure ptr
       _ {- PENDING -} -> readPending ptr >>= evalFn (Thunk ptr)
 
   -- Writes no cell it did not allocate.

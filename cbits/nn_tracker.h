@@ -2,9 +2,10 @@
  * nn_tracker.h - The record of every object of one kind the C data layer
  * allocates on its own.
  *
- * Attribute sets, list headers, lambdas, builtins' partial applications
- * and strings with context are malloc'd one object at a time, a set, and
- * a lambda with formals, in more than one block.  Each kind keeps a tracker,
+ * Attribute sets, list headers, lambdas, builtins' partial applications,
+ * strings with context and the failures values keep are malloc'd one
+ * object at a time, a set, a lambda with formals and a failure in more
+ * than one block.  Each kind keeps a tracker,
  * adds every object to it as the object is made, and frees them all at once
  * at arena teardown through its own free function.  A census (nn_stats.h)
  * reads the objects back from it, and the region collector (nn_region.h)

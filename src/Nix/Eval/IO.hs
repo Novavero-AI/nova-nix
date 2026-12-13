@@ -75,7 +75,7 @@ import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.Either (fromRight, isRight, lefts)
 import Data.Foldable (for_, traverse_)
-import Data.IORef (IORef, modifyIORef', newIORef, readIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.List (find, inits, sortOn)
 import qualified Data.List.NonEmpty as NE
@@ -89,8 +89,8 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Void (Void, absurd)
-import Data.Word (Word32)
-import Foreign.Ptr (castPtr)
+import Data.Word (Word32, Word64, Word8)
+import Foreign.Ptr (Ptr, castPtr)
 import GHC.Exts (oneShot)
 import GHC.IO.Exception (IOErrorType (InappropriateType), ioe_errno, ioe_type)
 import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, searchPathRoots)
@@ -102,11 +102,12 @@ import Nix.Eval.Arena (arenaDestroy, arenaInit)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
 import Nix.Eval.CData (MonadCData (..), runCData)
+import Nix.Eval.CFailure (CFailurePtr, FailureKind (..), cfailureAddLine, cfailureFind, cfailureNew, cfailureSerial)
 import Nix.Eval.CList (CList (..))
 import Nix.Eval.CRegion (Regions (..), inRegion, regionsRunning, withRegions)
 import Nix.Eval.CRoots (crootsAddEnv, crootsAddThunk, crootsMark, crootsRelease)
 import Nix.Eval.CStatus (arenaLive, cInvariantViolated)
-import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkPending, cthunkReplaceComputed, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkSetInnerApplied, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkInnerAppliedCells, cthunkMarkBlackhole, cthunkMarkFailed, cthunkMarkPending, cthunkMarkReentered, cthunkPayload, cthunkPendingForm, cthunkReplaceComputed, cthunkReplaceFailed, cthunkRestoreApplication, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkSetInnerApplied, cthunkState)
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPathValue)
 import Nix.Eval.Context (contextRequest)
@@ -115,7 +116,7 @@ import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.SourceFile (readRegularFile)
-import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
+import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, raiseKeptFailure, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern PendingApply1Form, pattern PendingNoneForm, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkFailed, pattern ThunkPending)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
@@ -181,17 +182,43 @@ data EvalFailure = EvalFailure
 untracedFailure :: Text -> EvalFailure
 untracedFailure message = EvalFailure [] message ordinaryFailureStatus
 
--- | Evaluation error surfaced as an IO exception.
-data NixEvalError = NixEvalError !EvalErrorKind !EvalFailure
+-- | Evaluation error surfaced as an IO exception, and the failure values
+-- keep of it.
+data NixEvalError = NixEvalError !EvalErrorKind !EvalFailure !Kept
   deriving (Show)
 
 instance Exception NixEvalError
 
--- | Abort error - NOT catchable by tryEval (matches real Nix semantics).
-newtype NixAbortError = NixAbortError EvalFailure
+-- | Abort error - NOT catchable by tryEval (matches real Nix semantics) -
+-- and the failure values keep of it.
+data NixAbortError = NixAbortError !EvalFailure !Kept
   deriving (Show)
 
 instance Exception NixAbortError
+
+-- | The failure values keep of an evaluation failure in flight
+-- ("Nix.Eval.CFailure"): none until a force it unwinds out of keeps one
+-- ('forceFailed'), and from then that one, by serial.  It takes each line
+-- of context the exception gains as the exception gains it ('addLine'),
+-- as upstream's values hold the one exception object that every frame it
+-- unwinds through adds its line to.
+data Kept = NotKept | KeptAs !Word64
+  deriving (Show)
+
+-- | A failure in flight with a line of context added outside the lines it
+-- holds, and the line added as well to the failure values keep of it,
+-- while one lives.
+addLine :: Kept -> Text -> EvalFailure -> IO EvalFailure
+addLine kept line failure = do
+  case kept of
+    NotKept -> pure ()
+    KeptAs serial -> cfailureFind serial >>= traverse_ (`cfailureAddLine` line)
+  pure failure {failureTrace = line : failureTrace failure}
+
+-- | The kind a kept failure of an evaluation error has.
+keptKind :: EvalErrorKind -> FailureKind
+keptKind ErrorThrown = FailureThrown
+keptKind ErrorUncatchable = FailureError
 
 -- | A failure as upstream's @showErrorInfo@ prints it when no line has a
 -- position: its message under its lines of context ('errorReport').
@@ -324,6 +351,11 @@ data EvalState = EvalState
     -- force while any run ("Nix.Eval.CRegion").  Every session in the
     -- arena runs what the outermost one started.
     esRegions :: !Regions,
+    -- | The cell of the deferred application whose force runs the
+    -- evaluation, set around each such force, and the work that force
+    -- puts back if it is interrupted, which 'keepInnerApplication' brings
+    -- up to date ('forceThunk').
+    esApplicationForce :: !(Maybe (CThunkPtr, IORef ApplicationWork)),
     -- | The allowed path prefixes under a restricting policy: the search
     -- path roots the caller seeded with 'allowEvalPath', plus every store
     -- object this evaluation copies, fetches or writes (upstream's
@@ -340,6 +372,12 @@ data EvalState = EvalState
     -- | Where @builtins.trace@ and an evaluation warning go.
     esLogger :: !Logger
   }
+
+-- | What a deferred application runs, its form and its cells, as the
+-- force of it found it or as that force kept the value its function gave
+-- for the first of two arguments ('keepInnerApplication'): what the force
+-- puts back if it is interrupted ('cthunkRestoreApplication').
+data ApplicationWork = ApplicationWork !Word8 !(Ptr ())
 
 -- | What an evaluation session starts with: upstream's settings and
 -- lookup path, which its @EvalState@ takes as it is constructed.
@@ -511,6 +549,7 @@ newSessionState logger policy searchPaths corepkgs registries store storeDir bas
         esDownloadCache = pure Nothing,
         esPolicy = policy,
         esRegions = regions,
+        esApplicationForce = Nothing,
         esAllowedPaths = allowedPaths,
         esStore = store,
         esAdded = added,
@@ -938,10 +977,10 @@ instance MonadCData EvalIO where
   {-# INLINE liftCData #-}
 
 instance MonadEval EvalIO where
-  throwEvalError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (untracedFailure msg))))
-  throwEvalErrorWithStatus status msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (EvalFailure [] msg status))))
-  throwCatchableError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorThrown (untracedFailure msg))))
-  abortEvaluation msg = EvalIO (liftIO (throwIO (NixAbortError (untracedFailure msg))))
+  throwEvalError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (untracedFailure msg) NotKept)))
+  throwEvalErrorWithStatus status msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (EvalFailure [] msg status) NotKept)))
+  throwCatchableError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorThrown (untracedFailure msg) NotKept)))
+  abortEvaluation msg = EvalIO (liftIO (throwIO (NixAbortError (untracedFailure msg) NotKept)))
 
   -- tryEval semantics: recover from a throw/assert only; an uncatchable
   -- eval error is rethrown (aborts are a separate exception type and
@@ -950,8 +989,8 @@ instance MonadEval EvalIO where
     st <- ask
     result <- liftIO (try (runReaderT action st))
     case result of
-      Left (NixEvalError ErrorThrown failure) -> pure (Left (failureMessage failure))
-      Left err@(NixEvalError ErrorUncatchable _) -> liftIO (throwIO err)
+      Left (NixEvalError ErrorThrown failure _) -> pure (Left (failureMessage failure))
+      Left err@(NixEvalError ErrorUncatchable _ _) -> liftIO (throwIO err)
       Right val -> pure (Right val)
 
   -- Over IO exceptions, so eval errors, aborts, and IO failures
@@ -967,16 +1006,16 @@ instance MonadEval EvalIO where
     result <- liftIO (try (try (runReaderT action st)))
     case result of
       Right (Right val) -> pure val
-      Right (Left (NixAbortError failure)) -> retrace st (throwIO . NixAbortError) failure
-      Left (NixEvalError kind failure) -> retrace st (throwIO . NixEvalError kind) failure
+      Right (Left (NixAbortError failure kept)) -> retrace st kept failure (throwIO . (`NixAbortError` kept))
+      Left (NixEvalError kind failure kept) -> retrace st kept failure (\traced -> throwIO (NixEvalError kind traced kept))
     where
-      retrace st rethrow failure = do
+      retrace st kept failure rethrow = do
         made <- liftIO (try (try (runReaderT line st)))
         let !context = case made of
               Right (Right text) -> text
-              Right (Left (NixAbortError failed)) -> onFailedLine (failureMessage failed)
-              Left (NixEvalError _ failed) -> onFailedLine (failureMessage failed)
-        liftIO (rethrow failure {failureTrace = context : failureTrace failure})
+              Right (Left (NixAbortError failed _)) -> onFailedLine (failureMessage failed)
+              Left (NixEvalError _ failed _) -> onFailedLine (failureMessage failed)
+        liftIO (addLine kept context failure >>= rethrow)
 
   -- The handler runs after the failure is caught, not in a handler of
   -- the exception, for the reason the line above is made so, and raises
@@ -1009,13 +1048,16 @@ instance MonadEval EvalIO where
     where
       retrace :: ExceptionWithContext SomeException -> IO a
       retrace (ExceptionWithContext context raised)
-        | Just (NixEvalError kind failure) <- fromException raised = again (NixEvalError kind (traced failure))
-        | Just (NixAbortError failure) <- fromException raised = again (NixAbortError (traced failure))
+        | Just (NixEvalError kind failure kept) <- fromException raised = do
+            traced <- addLine kept line failure
+            again (NixEvalError kind traced kept)
+        | Just (NixAbortError failure kept) <- fromException raised = do
+            traced <- addLine kept line failure
+            again (NixAbortError traced kept)
         | otherwise = rethrowIO (ExceptionWithContext context raised)
         where
           again :: (Exception e) => e -> IO a
           again = rethrowIO . ExceptionWithContext context
-      traced failure = failure {failureTrace = line : failureTrace failure}
   {-# INLINE addErrorTrace #-}
 
   -- An abort is another exception type and never enters the 'try'.
@@ -1023,9 +1065,10 @@ instance MonadEval EvalIO where
     st <- ask
     liftIO (try (runReaderT action st)) >>= \case
       Right val -> pure val
-      Left (NixEvalError ErrorThrown failure) ->
-        liftIO (throwIO (NixEvalError ErrorThrown failure {failureTrace = line : failureTrace failure}))
-      Left uncatchable@(NixEvalError ErrorUncatchable _) -> liftIO (throwIO uncatchable)
+      Left (NixEvalError ErrorThrown failure kept) -> liftIO $ do
+        traced <- addLine kept line failure
+        throwIO (NixEvalError ErrorThrown traced kept)
+      Left uncatchable@(NixEvalError ErrorUncatchable _ _) -> liftIO (throwIO uncatchable)
 
   withCallFrame (EvalIO action) = EvalIO $ do
     depth <- asks esCallDepth
@@ -1512,25 +1555,42 @@ instance MonadEval EvalIO where
     pure (canonPathValue (T.pack absolute))
 
   -- A cell, the value's object and a pair of cells for each application
-  -- of two arguments forced.  A cell a re-entry has computed keeps its
-  -- value, which this force's own replaces ('storeApplication'), and has
-  -- nothing allocated for it.  An application is never BLACKHOLE, and a
-  -- PENDING one takes the kept value, so any other answer is an invariant
+  -- of two arguments forced.  The force of the application puts back the
+  -- application of the value if it is interrupted, as upstream's puts back
+  -- the app it saved, whose inner app value holds the value by then, so
+  -- the work that force holds ('esApplicationForce') becomes the new pair
+  -- too.  A cell a re-entry has left computed or failed keeps that, which
+  -- this force's own value or failure replaces ('storeApplication',
+  -- 'keepApplicationFailure'), and the pair is made for the force alone.
+  -- An application is never BLACKHOLE, so that state is an invariant
   -- violation.
-  keepInnerApplication (Thunk cell) inner =
+  keepInnerApplication (Thunk cell) inner = do
+    saved <- EvalIO (asks (ownForce . esApplicationForce))
+    let held work = for_ saved (\ref -> EvalIO (liftIO (writeIORef ref work)))
+        keptForForce = for_ saved $ \ref -> do
+          ApplicationWork form cells <- EvalIO (liftIO (readIORef ref))
+          innerCell <- evaluated inner
+          held . ApplicationWork PendingApply1Form =<< cthunkInnerAppliedCells form cells (unThunk innerCell)
     cthunkState cell >>= \case
       ThunkPending -> do
         innerCell <- evaluated inner
         kept <- cthunkSetInnerApplied cell (unThunk innerCell)
         unless kept $
           EvalIO (liftIO (cInvariantViolated "nn_thunk_set_inner_applied" "a PENDING application refused its inner value"))
-      ThunkComputed -> pure ()
+        held =<< ApplicationWork <$> cthunkPendingForm cell <*> cthunkPayload cell
+      ThunkComputed -> keptForForce
+      ThunkFailed -> keptForForce
       other ->
         EvalIO (liftIO (cInvariantViolated "nn_thunk_state" ("an application being forced has state " ++ show other)))
+    where
+      ownForce = \case
+        Just (forced, ref) | forced == cell -> Just ref
+        _ -> Nothing
 
   forceThunk evalFn (Thunk ptr) = do
     -- Force protocol: a code thunk goes PENDING to BLACKHOLE to COMPUTED,
-    -- a deferred application PENDING to COMPUTED, with memoization.
+    -- a deferred application PENDING to COMPUTED, with memoization, and
+    -- either goes to FAILED where its force fails.
     -- Scalar values (int/float/bool/null) are stored inline in the
     -- thunk payload, dispatched via val_tag.
     --
@@ -1545,9 +1605,13 @@ instance MonadEval EvalIO where
       ThunkComputed -> readComputed ptr
       ThunkBlackhole ->
         -- Infinite recursion is non-catchable (like abort), matching C++ Nix.
-        -- tryEval must NOT catch blackholes - using abortEvaluation ensures
-        -- the error propagates through tryEval/catchEvalError.
-        abortEvaluation "infinite recursion encountered"
+        -- tryEval must NOT catch blackholes - raised as an abort, the error
+        -- propagates through tryEval/catchEvalError ('reentered').
+        EvalIO (liftIO (reentered ptr))
+      -- A force that failed raises its failure again and evaluates
+      -- nothing, as upstream's forceValue does for a failed value
+      -- (handleEvalFailed in eval.cc from 2.34.0).
+      ThunkFailed -> raiseKeptFailure ptr
       ThunkPending ->
         readPending ptr >>= \case
           code@PendingCode {} -> do
@@ -1556,47 +1620,173 @@ instance MonadEval EvalIO where
             marked <- cthunkMarkBlackhole ptr
             unless marked $
               EvalIO (liftIO (cInvariantViolated "nn_thunk_mark_blackhole" "a code thunk read as PENDING was not marked"))
-            -- If the force throws (a builtins.throw caught by an upstream tryEval,
-            -- a type error, a failed import), restore the thunk to PENDING and
-            -- rethrow, so a later force of this shared thunk re-evaluates instead of
-            -- taking the BLACKHOLE branch above and aborting with a bogus "infinite
-            -- recursion".  Mirrors C++ Nix forceValue: catch (...) { restore; throw }.
-            -- A genuine self-recursion still rethrows its NixAbortError, which
-            -- escapes tryEval.  Storing the value is inside the restore too,
-            -- since copying or marshalling it can fail.  The
-            -- restore's own answer is not needed: it refuses only a thunk that is
-            -- no longer BLACKHOLE, which a later force already handles, and the
-            -- exception in flight is the one to report.
-            computed (`onException` cthunkMarkPending ptr) storeComputed code
+            -- If the force throws, the cell keeps the failure or goes back
+            -- to work ('forceFailed'), and the exception goes on.
+            computed id (`catchNoPropagate` forceFailed (keepFailure ptr) (void (cthunkMarkPending ptr))) storeComputed code
           -- A deferred application is not marked, as upstream's forceValue
           -- calls an app value's function without marking it (eval-inline.hh
           -- at 2.24.9 and 2.36.0): a force that re-enters the cell applies
-          -- the function again, and one that throws leaves the cell PENDING,
-          -- with nothing to restore.
-          application@PendingApply {} -> computed id storeApplication application
-          application@PendingApply2 {} -> computed id storeApplication application
+          -- the function again.
+          application@PendingApply {} -> forcedApplication application
+          application@PendingApply2 {} -> forcedApplication application
       other ->
         EvalIO (liftIO (cInvariantViolated "nn_thunk_state" ("no thunk has state " ++ show other)))
     where
+      -- The force of an application holds the application's work, its form
+      -- and cells, as upstream's holds the app value it saved, and puts it
+      -- back over whatever is in the cell when the force is interrupted
+      -- ('forceFailed', 'restoreApplication'), what a force that re-entered
+      -- the application left among it.  The evaluation sees the work
+      -- ('esApplicationForce'), which keeping the value the function gave
+      -- for the first of two arguments brings up to date
+      -- ('keepInnerApplication'), as upstream's saved app holds its inner
+      -- app value.  A failure or a value the force ends in goes over what a
+      -- re-entry left too ('keepApplicationFailure', 'storeApplication').
+      -- The cells were made before the cell, or as the force kept that
+      -- value, so before every region the force opens after them, and none
+      -- of those frees them while the cell holds something else.
+      forcedApplication application = do
+        saved <- EvalIO . liftIO . newIORef =<< ApplicationWork <$> cthunkPendingForm ptr <*> cthunkPayload ptr
+        computed
+          (\st -> st {esApplicationForce = Just (ptr, saved)})
+          (`catchNoPropagate` forceFailed (keepApplicationFailure ptr) (restoreApplication ptr saved))
+          storeApplication
+          application
+      -- Storing the value is inside the handler, since copying or
+      -- marshalling it can fail.  An action that succeeds costs the catch
+      -- frame and the two closures @catch#@ takes, the action and the
+      -- handler that holds the cell.
       -- While regions run the force is a region, closed once its value
       -- is stored or it throws, so the store, which can allocate, is
-      -- inside it.  Whatever in the C data layer the value handed back
-      -- points at, the cell reaches too, so a collecting close, which
-      -- frees only what nothing older reaches, leaves it.
-      computed :: (IO NixValue -> IO NixValue) -> (CThunkPtr -> NixValue -> IO ()) -> Pending -> EvalIO NixValue
-      computed guarded store pending = EvalIO $ do
+      -- inside it, and so is the failure the cell keeps.  Whatever in the
+      -- C data layer the value handed back points at, or the failure, the
+      -- cell reaches too, so a collecting close, which frees only what
+      -- nothing older reaches, leaves it.
+      computed :: (EvalState -> EvalState) -> (IO NixValue -> IO NixValue) -> (CThunkPtr -> NixValue -> IO ()) -> Pending -> EvalIO NixValue
+      computed running guarded store pending = EvalIO $ do
         st <- ask
         liftIO
           ( inRegion
               (esRegions st)
               ( guarded
                   ( do
-                      result <- runReaderT (unEvalIO (evalFn (Thunk ptr) pending)) st
+                      result <- runReaderT (unEvalIO (evalFn (Thunk ptr) pending)) (running st)
                       store ptr result
                       pure result
                   )
               )
           )
+
+-- | The end of a force that raised, as upstream's
+-- @handleEvalExceptionForThunk@ and @handleEvalExceptionForApp@ (eval.cc
+-- from 2.34.0) end one, given how the cell keeps a failure and how it goes
+-- back to work.  A failure of the evaluation, whatever it is (a throw, an
+-- abort, infinite recursion, any other error the evaluation reports, the
+-- call depth's ceiling among them), is kept by the cell, which a later
+-- force raises again ('raiseKeptFailure'): the failure values keep of the
+-- exception where there is one, so every value it unwinds through holds
+-- that one, and otherwise one made from what the exception holds, which
+-- the exception goes on naming.  Anything else puts the cell back to work
+-- and goes on as it was: an interrupt, which upstream keeps no value of,
+-- any other asynchronous exception (a timeout, a killed thread, the
+-- runtime's stack and heap overflows), and a defect raised from outside
+-- the evaluation.  Upstream also retries its recoverable error, which
+-- only a builtin added through its C API raises, so nova-nix has none.  A
+-- defect counts as one from outside the evaluation only where it reaches
+-- the force as raised: inside 'wrapIO', which turns whatever is not an
+-- asynchronous exception into an evaluation error, it is kept as that
+-- error.  Going back to work answers nothing: what it refuses is no cell
+-- being forced, and the exception in flight, an interrupt among them, is
+-- the one to report.  Where the failure cannot be made, the cell goes back
+-- to work and the allocator's failure is raised.
+forceFailed :: (CFailurePtr -> IO ()) -> IO () -> ExceptionWithContext SomeException -> IO a
+forceFailed keepIn backToWork (ExceptionWithContext context raised)
+  | Just (NixEvalError kind failure kept) <- fromException raised =
+      again . NixEvalError kind failure =<< keep (keptKind kind) failure kept
+  | Just (NixAbortError failure kept) <- fromException raised =
+      again . NixAbortError failure =<< keep FailureAbort failure kept
+  | otherwise = do
+      backToWork
+      rethrowIO (ExceptionWithContext context raised)
+  where
+    again :: (Exception e) => e -> IO a
+    again = rethrowIO . ExceptionWithContext context
+    keep kind failure kept = do
+      found <- case kept of
+        KeptAs serial -> cfailureFind serial
+        NotKept -> pure Nothing
+      cfailure <- maybe (made kind failure) pure found
+      keepIn cfailure
+      KeptAs <$> cfailureSerial cfailure
+    made kind failure =
+      cfailureNew kind (failureStatus failure) (failureMessage failure) (failureTrace failure)
+        `onException` backToWork
+
+-- | Put a deferred application back to work with what its force holds,
+-- its t'ApplicationWork', over whatever is in its cell then, a failure or
+-- a value a force that re-entered it left among it
+-- ('cthunkRestoreApplication').  Its answer is not needed, as
+-- 'forceFailed' says of going back to work: it refuses only a cell that is
+-- BLACKHOLE or static, which no application is.
+restoreApplication :: CThunkPtr -> IORef ApplicationWork -> IO ()
+restoreApplication ptr saved = do
+  ApplicationWork form cells <- readIORef saved
+  void (cthunkRestoreApplication ptr form cells)
+
+-- | Keep the failure a code thunk's force ended in, as upstream's
+-- @mkFailed@ writes over the value ('cthunkMarkFailed'): the cell is
+-- BLACKHOLE, or FAILED where a force found it forcing it again
+-- ('reentered'), whose failure this one replaces.  A deferred
+-- application's that no re-entry computed goes here too
+-- ('keepApplicationFailure').  Keeping the failure refuses only a cell
+-- that is COMPUTED or was made BLACKHOLE with nothing to run, which no
+-- such cell is, so a refusal is raised as the defect it is, as
+-- 'storeComputed' raises a setter's.
+keepFailure :: CThunkPtr -> CFailurePtr -> IO ()
+keepFailure ptr failure = do
+  marked <- cthunkMarkFailed ptr failure
+  unless marked (cInvariantViolated "nn_thunk_mark_failed" "a thunk being forced refused the failure its force ended in")
+
+-- | Keep the failure a deferred application's force ended in
+-- ('keepFailure'), or, when a force that re-entered the application while
+-- this one ran stored a value first, replace that value with the failure,
+-- as upstream's @handleEvalExceptionForApp@ (eval.cc from 2.34.0) makes
+-- the app value failed whatever it holds by then.  A re-entry's own
+-- failure, which something inside this force caught, is replaced as
+-- well.  An application is never BLACKHOLE, so its cell is PENDING,
+-- FAILED or COMPUTED.
+keepApplicationFailure :: CThunkPtr -> CFailurePtr -> IO ()
+keepApplicationFailure ptr failure =
+  cthunkState ptr >>= \case
+    ThunkComputed -> do
+      replaced <- cthunkReplaceFailed ptr failure
+      unless replaced (cInvariantViolated "nn_thunk_replace_failed" "an application a re-entry computed did not take its outer force's failure")
+    _ -> keepFailure ptr failure
+
+-- | Infinite recursion, found forcing again a cell whose force runs.  The
+-- cell keeps it ('cthunkMarkReentered'), as upstream's force of a black
+-- hole makes the value failed (@handleEvalExceptionForThunk@ with no env,
+-- in eval.cc from 2.34.0), and the exception names what the cell keeps,
+-- so the failure gains each line the exception does: once something
+-- inside the cell's own force has caught it, a later force of the cell
+-- raises it again with those lines ('raiseKeptFailure').  The cell's own
+-- force, as it ends, writes over the failure, with the one it ends in or
+-- its value, or puts the cell back to work.  A cell made BLACKHOLE with
+-- nothing to run, which no force runs, keeps nothing.
+reentered :: CThunkPtr -> IO a
+reentered ptr = do
+  form <- cthunkPendingForm ptr
+  kept <-
+    if form == PendingNoneForm
+      then pure NotKept
+      else do
+        cfailure <- cfailureNew FailureAbort (failureStatus failure) (failureMessage failure) []
+        marked <- cthunkMarkReentered ptr cfailure
+        unless marked (cInvariantViolated "nn_thunk_mark_reentered" "a thunk read as BLACKHOLE with work to run refused the recursion found forcing it again")
+        KeptAs <$> cfailureSerial cfailure
+  throwIO (NixAbortError failure kept)
+  where
+    failure = untracedFailure "infinite recursion encountered"
 
 -- | The references of a store path this session wrote: the ones recorded
 -- with a write, and none for a copy of a path value, which is stored with
@@ -1616,9 +1806,10 @@ sessionReferences st sp = do
 -- held in, or a copy), lists, sets, lambdas and partial applications as
 -- their C objects.  The cell is not COMPUTED: a code thunk's is BLACKHOLE
 -- while its force runs, which keeps every other path from computing it,
--- and an application's value goes through 'storeApplication', which
--- calls this only on a cell no re-entry has computed.  So a setter's
--- refusal is an invariant violation rather than a value to drop.
+-- or FAILED where a force found it forcing it again ('reentered'), and
+-- an application's value goes through 'storeApplication', which calls
+-- this only on a cell no re-entry has computed.  So a setter's refusal is
+-- an invariant violation rather than a value to drop.
 storeComputed :: CThunkPtr -> NixValue -> IO ()
 storeComputed ptr val = do
   stored <- case val of
@@ -1647,14 +1838,21 @@ storeComputed ptr val = do
 -- stored a value first, replace that value with this one, as upstream's
 -- @callFunction@ writes an app value's result over whatever the value
 -- holds by then (@forceValue@ in eval-inline.hh at 2.36.0).  A re-entry
--- finishes first only where evaluation is impure, as when the outer force
--- writes a store path the re-entry then finds, so the replacing value is
--- first made in a cell of its own ('evaluated').  An application is never
--- BLACKHOLE, so a cell in any other state is an invariant violation.
+-- runs what this force runs, so it finishes first only where evaluation
+-- is impure, as when the outer force writes a store path the re-entry
+-- then finds, or at the call depth's ceiling, where the deepest re-entry
+-- fails and 2.36.0's @builtins.addErrorContext@, keeping its value's
+-- error whatever its message raised, lets a @tryEval@ catch what
+-- follows.  The replacing value is first made in a cell of its own
+-- ('evaluated').  A re-entry's failure, which something inside this
+-- force caught, is written over as a pending cell is, as upstream writes
+-- the result over a failed value.  An application is never BLACKHOLE, so
+-- that state is an invariant violation.
 storeApplication :: CThunkPtr -> NixValue -> IO ()
 storeApplication ptr val =
   cthunkState ptr >>= \case
     ThunkPending -> storeComputed ptr val
+    ThunkFailed -> storeComputed ptr val
     ThunkComputed -> do
       made <- evaluated val
       replaced <- cthunkReplaceComputed ptr (unThunk made)
@@ -2476,7 +2674,7 @@ wrapIO action = EvalIO $ liftIO $ do
       | Just (_ :: SomeAsyncException) <- fromException err -> throwIO err
       | Just abortErr <- fromException err -> throwIO (abortErr :: NixAbortError)
       | Just nixErr <- fromException err -> throwIO (nixErr :: NixEvalError)
-      | otherwise -> throwIO (NixEvalError ErrorUncatchable (untracedFailure (exceptionText err)))
+      | otherwise -> throwIO (NixEvalError ErrorUncatchable (untracedFailure (exceptionText err)) NotKept)
 
 -- | An exception as the user reads it.  A 'userError' is a refusal the
 -- code raised in its own words (a tree the walk refuses to archive, a
@@ -2509,7 +2707,7 @@ sourceWalked access walked action = do
     reworded :: IOException -> IO b
     reworded err
       | isUserError err = throwIO err
-      | otherwise = throwIO (NixEvalError ErrorUncatchable (untracedFailure (sourceErrorMessage access (bytesToTextLossy walked) err)))
+      | otherwise = throwIO (NixEvalError ErrorUncatchable (untracedFailure (sourceErrorMessage access (bytesToTextLossy walked) err)) NotKept)
 
 -- | 'sourceIO' for a path, as its bytes, reached as the 'Reach' says,
 -- by an access no walk of the whole path has gone before: a tree's
@@ -2531,7 +2729,7 @@ sourceIOReached reach access reached action = do
       | otherwise = do
           stop <- if refusedSearch err then unsearchedPrefix reach storeDir reached else pure Nothing
           let message = maybe (sourceErrorMessage access shown err) (uncurry (unsearchedMessage hostTraversal reach shown)) stop
-          throwIO (NixEvalError ErrorUncatchable (untracedFailure message))
+          throwIO (NixEvalError ErrorUncatchable (untracedFailure message) NotKept)
 
 -- | Where upstream's access to a path stops on a directory it cannot
 -- search: the first prefix of the path whose lstat is refused
@@ -2773,8 +2971,8 @@ runEvalIOTraced st (EvalIO action) = do
     Right val -> pure (Right val)
     Left (err :: SomeException)
       | Just (_ :: SomeAsyncException) <- fromException err -> throwIO err
-      | Just (NixEvalError _ failure) <- fromException err -> pure (Left failure)
-      | Just (NixAbortError failure) <- fromException err -> pure (Left failure)
+      | Just (NixEvalError _ failure _) <- fromException err -> pure (Left failure)
+      | Just (NixAbortError failure _) <- fromException err -> pure (Left failure)
       | otherwise -> pure (Left (untracedFailure (exceptionText err)))
 
 -- ---------------------------------------------------------------------------

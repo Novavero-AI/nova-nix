@@ -89,7 +89,7 @@ on GHC's heap.
 
 A binding, an attribute, a list element and a function argument become
 thunks, and a thunk runs only when its value is needed, which is called
-forcing it. A thunk is a 16-byte cell in one of three states:
+forcing it. A thunk is a 16-byte cell in one of four states:
 
 - Pending, it holds code and an environment, or a deferred application
   of a function to an argument, which a builtin such as `map` makes for
@@ -99,11 +99,24 @@ forcing it. A thunk is a 16-byte cell in one of three states:
   `tryEval`, as upstream's does.
 - Computed, it holds its value: a number, a boolean or null inline, or
   a pointer to a C object.
+- Failed, it holds the failure its force ended in.
 
-A force that fails puts the cell back to pending before the failure
-travels on. So when `tryEval` catches the failure and something forces
-the same thunk again, it is evaluated again; left as a black hole, it
-would report infinite recursion where there is none.
+A force that fails leaves the cell failed, holding the failure, before
+the failure travels on, as upstream's does from 2.34.0. So when
+`tryEval` catches the failure and something forces the same thunk
+again, the failure is raised again and nothing is evaluated: what the
+thunk traced is traced once. Every cell a failure travels out of holds
+the one failure, which gains each line of context added to it until
+something catches it, so a later force reports the lines the first one
+gathered. The force that finds a black hole leaves the cell failed too,
+holding the infinite recursion, so a force while the first one still
+runs, once something has caught the recursion, raises it again; the
+first force writes over it as it ends. A deferred application is never
+a black hole, as upstream's is not, so a force while the first one runs
+applies the function again, and the first force writes its own failure
+or value over whatever that left as it ends. A force that is
+interrupted, or stopped by anything else that is no failure of the
+evaluation, puts the cell back to pending, to be evaluated again.
 
 An environment is a word followed by its slots. For a call and nearly
 every other frame, the word is the parent's address with the slot count

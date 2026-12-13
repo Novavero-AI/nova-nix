@@ -60,6 +60,7 @@ module Test.Eval
     testPeelTraceIO,
     testMissingAttrTraceIO,
     testBlackholeRecoveryIO,
+    testFailedValueKeptIO,
     testPathFilterIO,
     testInterpolatedSymlinkIO,
     testReaderLinkWalkIO,
@@ -166,7 +167,7 @@ where
 import qualified Codec.Archive.Tar as Tar
 import qualified Codec.Archive.Tar.Entry as TarEntry
 import qualified Codec.Compression.GZip as GZip
-import Control.Exception (IOException, bracket, bracket_, displayException, evaluate, finally, try)
+import Control.Exception (AsyncException (..), ErrorCall (..), IOException, bracket, bracket_, displayException, evaluate, finally, throwIO, try)
 import Control.Monad (filterM, foldM, forM, forM_, replicateM, replicateM_, unless, void, when, zipWithM)
 import DaemonLink (isolatedStoreEnvironment)
 import Data.Bits (shiftL, shiftR, (.|.))
@@ -218,13 +219,14 @@ import Nix.Eval.Builtin (builtinIndex, builtinName, builtinNamed)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CAttrSet (cattrsetFreeze, cattrsetInsert, cattrsetNew, cattrsetSize, cattrsetUnion, cattrsetUpdate)
 import Nix.Eval.CBytecode (cbcArg1, cbcArg2, cbcFlags, cbcString)
-import Nix.Eval.CData (CData, MonadCData (..), runCDataPure)
+import Nix.Eval.CData (CData, MonadCData (..), cdataIO, runCDataPure)
 import Nix.Eval.CEnv (cenvParent)
+import Nix.Eval.CFailure (FailureKind (..), cfailureNew)
 import Nix.Eval.CList (CList (..), clistDrop, clistFromThunks, clistIndex, clistLen, clistThunks, thunkListToCList)
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), Census (..), EnvSiteFigures (..), EnvSize (..), Figures (..), PerKind (..), SetSiteFigures (..), SiteCounts (..), countSites, envSitesCounted, renderCensus, setSitesCounted, takeCensus, valueRoots)
 import Nix.Eval.CStatus (CStatusError (..), checkCount)
-import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkReplaceComputed, cthunkSetInnerApplied, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkMarkBlackhole, cthunkMarkFailed, cthunkMarkReentered, cthunkNewBlackhole, cthunkNewComputedAttrs, cthunkNewComputedInt, cthunkNewComputedList, cthunkNull, cthunkPayload, cthunkPrimop, cthunkReplaceComputed, cthunkSetInnerApplied, cthunkState)
 import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPath, canonPathValue)
 import Nix.Eval.Compile (BcBindings (..), BcShares (..), SiblingVar (..), compileExpr, compileParsed, foldBcShares, siblingShares)
@@ -244,7 +246,7 @@ import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
 import Nix.Eval.Symbol (Symbol (..), symbolCount, symbolIntern, symbolText)
-import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
+import Nix.Eval.Types (AttrSet (..), Env (..), Pending (..), attrSetFromEntries, attrSetFromSymbolEntriesSizedFor, attrSetKeys, attrSetRemoveKeys, attrSetToMap, buildCaptureEnv, bytesToTextLossy, cheapThunkBc, emptyAttrSet, emptyCList, envLookupResolved, envWithScopesRaw, mkApply2Thunk, mkApplyThunk, mkThunkBc, newEnv, newScopeEnv, pushLazyWithScope, raiseKeptFailure, readComputed, readPending, readThunkValueOrKind, tieFrame, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkFailed, pattern ThunkPending)
 import qualified Nix.Eval.Types as EvalTypes
 import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Expr.Resolve (SymbolOrder (..), resolveVars, staticGlobalNames)
@@ -2532,12 +2534,50 @@ testCensus = do
         underForce <- compileExpr (ELit (NixInt 0)) >>= mkThunkBc env
         _ <- cthunkMarkBlackhole (unThunk underForce)
         madeBlackhole <- Thunk <$> cthunkNewBlackhole
-        named <- mapM readThunkValueOrKind [pendingCode, one, two, underForce, madeBlackhole, first]
+        failed <- mkApplyThunk fn first
+        _ <- cthunkMarkBlackhole (unThunk failed)
+        _ <- cfailureNew FailureThrown 1 "x" [] >>= cthunkMarkFailed (unThunk failed)
+        named <- mapM readThunkValueOrKind [pendingCode, one, two, underForce, madeBlackhole, failed, first]
         pure $
           assertEqual
             "what each is"
-            [Left "a thunk", Left "a function application", Left "a function application", Left "a black hole", Left "a black hole", Right (VInt 2)]
+            [Left "a thunk", Left "a function application", Left "a function application", Left "a black hole", Left "a black hole", Left "an error", Right (VInt 2)]
             named,
+      -- A failed cell holds its failure in place of what it ran, and a
+      -- failure that names no cell holds no pointer.
+      runTestM "a census follows a failed cell to its failure and no further" $ do
+        fn <- evaluated (VBuiltin Builtin.Add [])
+        first <- Thunk <$> cthunkNewComputedInt 2
+        failed <- mkApplyThunk fn first
+        _ <- cthunkMarkBlackhole (unThunk failed)
+        _ <- cfailureNew FailureError 1 "x" ["line"] >>= cthunkMarkFailed (unThunk failed)
+        withCensus [RootThunk failed] $ \census ->
+          assertEqual "thunks" (Figures (Just 1) censusCellBytes) (kindThunks (censusReached census))
+            `andThen` assertEqual "failures" (Just 1) (figuresCount (kindFailures (censusReached census)))
+            `andThen` assertEqual "applications" (Figures (Just 0) 0) (kindApps (censusReached census))
+            `andThen` assertEqual "unplaced" 0 (censusUnplaced census),
+      -- A failure found forcing a code thunk again names that cell, and
+      -- holds what the cell ran only while the cell's force runs, which no
+      -- walk follows: a census from another cell keeping the failure
+      -- reaches both cells and the failure, and not the code thunk's env
+      -- or the application's cells.
+      runTestM "a census follows a failure to the cell it was found forcing again, and not to what that cell ran" $ do
+        fn <- evaluated (VBuiltin Builtin.Add [])
+        first <- Thunk <$> cthunkNewComputedInt 2
+        env <- newEnv EnvClosure Nothing []
+        reentered <- compileExpr (ELit (NixInt 0)) >>= mkThunkBc env
+        holder <- mkApplyThunk fn first
+        blackholed <- cthunkMarkBlackhole (unThunk reentered)
+        failure <- cfailureNew FailureAbort 1 "infinite recursion encountered" []
+        marked <- cthunkMarkReentered (unThunk reentered) failure
+        kept <- cthunkMarkFailed (unThunk holder) failure
+        withCensus [RootThunk holder] $ \census ->
+          assertEqual "marked" (True, True, True) (blackholed, marked, kept)
+            `andThen` assertEqual "thunks" (Figures (Just 2) (2 * censusCellBytes)) (kindThunks (censusReached census))
+            `andThen` assertEqual "failures" (Just 1) (figuresCount (kindFailures (censusReached census)))
+            `andThen` assertEqual "envs" (Figures (Just 0) 0) (kindEnvs (censusReached census))
+            `andThen` assertEqual "applications" (Figures (Just 0) 0) (kindApps (censusReached census))
+            `andThen` assertEqual "unplaced" 0 (censusUnplaced census),
       runTestM "a list and its suffix count one items array, whichever is reached first" $ do
         cells <- mapM cthunkNewComputedInt [1, 2, 3, 4]
         whole <- CList <$> thunkListToCList cells
@@ -2691,7 +2731,7 @@ testCensus = do
         ( concat
             [ [name <> ".allocated.count 3" | name /= "envs"]
                 ++ [name <> ".allocated.bytes " <> (if name == "envs" then "96" else "48"), name <> ".reached.count 1", name <> ".reached.bytes 16"]
-            | name <- ["thunks", "envs", "attrsets", "lists", "lambdas", "primopapps", "apps", "ctxstrs", "strings", "symbols"]
+            | name <- ["thunks", "envs", "attrsets", "lists", "lambdas", "primopapps", "apps", "ctxstrs", "strings", "symbols", "failures"]
             ]
             ++ [ "overhead.bytes 5",
                  "code.bytes 6",
@@ -2789,9 +2829,34 @@ testRegionCollector = do
       takesNoMore "and so does a force whose region holds every one of them" nested,
       losesNoLine "a line that sibling forces share is freed once both have freed their part of it" id,
       losesNoLine "and so is one inside a force whose region holds every one of them" nested,
-      holdsFewerSpans "under one force around them all, the span table drops the spans that hold no line, so it holds fewer at once than the forces begin"
+      holdsFewerSpans "under one force around them all, the span table drops the spans that hold no line, so it holds fewer at once than the forces begin",
+      -- Each force's tryEval leaves its argument's cell failed, and the
+      -- cell and the failure it keeps are the force's alone.
+      runTestM "the collector frees the failure a cell keeps once nothing reaches the cell, so forcing more of them leaves no more behind" $ do
+        tmpBase <- getTemporaryDirectory
+        few <- failuresLeft tmpBase (keptDropped 20)
+        many <- failuresLeft tmpBase (keptDropped 200)
+        pure $ case (few, many) of
+          (Right (VInt answerFew, leftFew), Right (VInt answerMany, leftMany)) ->
+            assertEqual "each force read its thousand names and caught its failure" (20 * 1000, 200 * 1000) (answerFew, answerMany)
+              `andThen` assertEqual "as many left after 200 forces as after 20" leftFew leftMany
+          _ -> Fail ("no census or no count: " <> T.pack (show (fmap snd few, fmap snd many)))
     ]
   where
+    failuresLeft baseDir source = do
+      before <- censusOf []
+      answer <- evalNixIO baseDir source
+      after <- censusOf []
+      let count census = toInteger (fromMaybe 0 (figuresCount (kindFailures (censusAllocated census))))
+      pure ((,) <$> answer <*> ((-) <$> fmap count after <*> fmap count before))
+    keptDropped :: Int64 -> Text
+    keptDropped n =
+      "let mk = i: builtins.length (builtins.attrNames (builtins.listToAttrs "
+        <> "(builtins.genList (j: { name = \"a${toString j}\"; value = i; }) 1000))) "
+        <> "+ (if (builtins.tryEval (throw \"x${toString i}\")).success then 1 else 0); "
+        <> "in builtins.foldl' (a: b: a + b) 0 (map mk (builtins.genList (i: i) "
+        <> T.pack (show n)
+        <> "))"
     leavesNoMore name wrap = leavesNoMoreOf name (wrap . dropped) (* 1000)
     leavesNoMoreOf name sourceOf answerOf =
       runTestM name $ do
@@ -3028,7 +3093,7 @@ testRegionCensus = do
                 `andThen` assertEqual "r's region keeps the array's bytes" True (kept >= elements * 8)
                 `andThen` orderings found
             _ -> Fail "no size class",
-      runTestM "the census places every pointer, resurrects nothing, and its peaks keep their order, over sets, strings, with-scopes and an import" $ inRoot $ do
+      runTestM "the census places every pointer, resurrects nothing, and its peaks keep their order, over sets, strings, with-scopes, an import, a kept inner value and kept failures" $ inRoot $ do
         BS.writeFile (root </> "lib.nix") "{ n }: builtins.genList (x: { inherit x; name = \"x${toString x}\"; }) n\n"
         BS.writeFile (root </> "main.nix") "let lib = import ./lib.nix; in builtins.length (lib { n = 20; }) + (let ys = lib { n = 30; }; in builtins.length ys)\n"
         results <-
@@ -3038,6 +3103,7 @@ testRegionCensus = do
               ["--strict", "--expr", setsAndStrings],
               ["--expr", listAndTail],
               ["--expr", keptInner],
+              ["--expr", keptFailures],
               [root </> "main.nix"]
             ]
         pure (foldr andThen Pass results),
@@ -3118,6 +3184,14 @@ testRegionCensus = do
     -- reaches s.a's cell again through k's value.
     keptInner =
       "let s = builtins.mapAttrs (n: v: throw n) { a = 1; }; k = builtins.seq (builtins.tryEval s.a) s; in (builtins.tryEval k.a).success"
+    -- Each level's force allocates past the threshold and fails under the
+    -- level's line, so the failure the innermost force made gains each
+    -- line once the regions it was made in have closed, where a close
+    -- may have tenured it.
+    keptFailures =
+      "let f = n: if n == 0 then builtins.addErrorContext \"inner\" (throw \"boom\") "
+        <> "else let big = builtins.genList (x: x + n) 3000; in builtins.addErrorContext \"level ${toString n}\" (builtins.seq (builtins.length big) (f (n - 1))); "
+        <> "in builtins.length (builtins.filter (x: !x) (builtins.genList (i: (builtins.tryEval (f 10)).success) 20))"
     setsAndStrings =
       "let mk = i: { name = \"n${toString i}\"; value = builtins.genList (x: { inherit x; }) 10; }; "
         <> "s = builtins.listToAttrs (builtins.genList mk 100); "
@@ -6260,9 +6334,9 @@ testMissingAttrTraceIO = do
     ]
 
 -- | Regression: a thunk whose force throws a catchable error (builtins.throw,
--- a type error) must be restored to PENDING, not left BLACKHOLE - otherwise a
--- later force of the same shared thunk aborts with a bogus "infinite recursion"
--- that escapes tryEval.  Genuine self-recursion must still escape tryEval.
+-- a type error) must not be left BLACKHOLE - otherwise a later force of the
+-- same shared thunk aborts with a bogus "infinite recursion" that escapes
+-- tryEval.  Genuine self-recursion must still escape tryEval.
 -- EvalIO-only: PureEval never blackholes.
 testBlackholeRecoveryIO :: IO [Bool]
 testBlackholeRecoveryIO = do
@@ -6298,6 +6372,223 @@ testBlackholeRecoveryIO = do
         "let s = builtins.zipAttrsWith (n: builtins.trace \"inner ${n}\" (vs: s.a)) [ { a = 1; } ]; in s.a"
         ["trace: inner a", "error: stack overflow; max-call-depth exceeded"]
     ]
+
+-- | A value whose force failed keeps the failure, and a later force raises
+-- it again without evaluating, as upstream's value does from 2.34.0
+-- (handleEvalExceptionForThunk, handleEvalExceptionForApp and
+-- handleEvalFailed in eval.cc), so what it traces is traced once: a thunk
+-- and a builtin's application alike, whatever the failure.  The kept
+-- failure has the lines of context its first failure gathered until
+-- something caught it, and a later force's lines go to what that force
+-- raises, as nix-instantiate 2.34.9 and 2.36.0 report them.  Neither an
+-- interrupt nor an exception from outside the evaluation is kept.
+testFailedValueKeptIO :: IO [Bool]
+testFailedValueKeptIO = do
+  putStrLn "eval/failed-value-kept-io"
+  storeDir <- evalNixIOStoreDir
+  sequence
+    [ tracesOnce "a thunk forced twice through tryEval" "let x = builtins.trace \"t\" (throw \"x\"); in [ (builtins.tryEval x).success (builtins.tryEval x).success ]",
+      tracesOnce "an attribute forced twice through tryEval" "let s = { a = builtins.trace \"t\" (throw \"x\"); }; in [ (builtins.tryEval s.a).success (builtins.tryEval s.a).success ]",
+      tracesOnce "a call bound to a name forced twice" "let f = x: builtins.trace \"t\" (throw \"x\"); y = f 1; in [ (builtins.tryEval y).success (builtins.tryEval y).success ]",
+      tracesOnce "an element map applies forced twice" "let m = map (x: builtins.trace \"t\" (throw \"x\")) [ 1 ]; in [ (builtins.tryEval (builtins.head m)).success (builtins.tryEval (builtins.head m)).success ]",
+      tracesOnce "an element genList applies forced twice" "let m = builtins.genList (x: builtins.trace \"t\" (throw \"x\")) 1; in [ (builtins.tryEval (builtins.head m)).success (builtins.tryEval (builtins.head m)).success ]",
+      tracesOnce "an attribute mapAttrs applies forced twice" "let s = builtins.mapAttrs (n: v: builtins.trace \"t\" (throw \"x\")) { a = 1; }; in [ (builtins.tryEval s.a).success (builtins.tryEval s.a).success ]",
+      tracesOnce "an attribute a with supplies forced twice" "with { x = builtins.trace \"t\" (throw \"x\"); }; [ (builtins.tryEval x).success (builtins.tryEval x).success ]",
+      tracesOnce "a formal's default forced twice" "({ a ? builtins.trace \"t\" (throw \"x\") }: [ (builtins.tryEval a).success (builtins.tryEval a).success ]) { }",
+      tracesOnce "a failed assert forced twice" "let x = builtins.trace \"t\" (assert false; 1); in [ (builtins.tryEval x).success (builtins.tryEval x).success ]",
+      -- What tryEval does not catch is kept too: an error context's message
+      -- forces the value again once the value has failed.
+      emits "an abort is kept" "let x = builtins.trace \"t\" (abort \"a\"); in builtins.addErrorContext (builtins.seq x \"m\") x" ["trace: t", "error: evaluation aborted with the following error message: 'a'"],
+      emits "a type error is kept" "let x = builtins.trace \"t\" (1 + \"a\"); in builtins.addErrorContext (builtins.seq x \"m\") x" ["trace: t", "error: cannot add a string to an integer"],
+      emits "infinite recursion is kept" "let x = builtins.seq (builtins.trace \"t\" 1) x; in builtins.addErrorContext (builtins.seq x \"m\") x" ["trace: t", "error: infinite recursion encountered"],
+      emits "the call depth's ceiling is kept" "let f = n: f (n + 1); x = builtins.trace \"t\" (f 0); in builtins.addErrorContext (builtins.seq x \"m\") x" ["trace: t", "error: stack overflow; max-call-depth exceeded"],
+      kept
+        "a failure forced again carries the lines its first force gathered, under those of the second"
+        "let x = builtins.addErrorContext \"inner\" (throw \"boom\"); a = builtins.tryEval (builtins.addErrorContext \"first-ctx\" x); in builtins.seq a.success (builtins.addErrorContext \"second-ctx\" x)"
+        ["second-ctx", "first-ctx", "inner"],
+      kept
+        "a third force carries the first force's lines and not the second's"
+        "let x = builtins.addErrorContext \"inner\" (throw \"boom\"); a = builtins.tryEval (builtins.addErrorContext \"A\" x); b = builtins.tryEval (builtins.addErrorContext \"B\" x); in builtins.seq a.success (builtins.seq b.success (builtins.addErrorContext \"C\" x))"
+        ["C", "A", "inner"],
+      -- Every value a failure unwinds through keeps the one failure, so
+      -- the value inside gains the lines added outside the value around it.
+      kept
+        "a value a failure unwound through keeps the lines added outside it"
+        "let x = builtins.addErrorContext \"inner\" (throw \"boom\"); y = builtins.addErrorContext \"y-ctx\" x; a = builtins.tryEval (builtins.addErrorContext \"A\" y); in builtins.seq a.success (builtins.addErrorContext \"C\" x)"
+        ["C", "A", "y-ctx", "inner"],
+      kept
+        "a value forcing a failed value carries the failure's lines under its own"
+        "let x = builtins.addErrorContext \"inner\" (throw \"boom\"); y = builtins.addErrorContext \"y-ctx\" x; a = builtins.tryEval (builtins.addErrorContext \"A\" x); in builtins.seq a.success (builtins.addErrorContext \"C\" y)"
+        ["C", "y-ctx", "A", "inner"],
+      -- The force's own handler, given the evaluation the cell runs.
+      runTestM "a force an evaluation failure ends keeps the failure, with its status, and every later force raises it, the pure evaluator's too" $ do
+        st <- testEvalState storeDir "."
+        cell <- pendingCell
+        first <- runEvalIOTraced st (forceThunk (\_ _ -> throwEvalErrorWithStatus 100 "kept") cell)
+        state <- cthunkState (unThunk cell)
+        second <- runEvalIOTraced st (forceThunk (\_ _ -> pure (VInt 7)) cell)
+        reached <- censusOf [RootThunk cell]
+        let expected = Left (EvalFailure [] "kept" 100)
+        pure $
+          assertEqual "first" expected first
+            `andThen` assertEqual "state" ThunkFailed state
+            `andThen` assertEqual "second" expected second
+            `andThen` assertEqual "pure" (Left "kept") (runPureEval (force cell))
+            `andThen` assertEqual "failures the cell reaches" (Right (Just 1)) (figuresCount . kindFailures . censusReached <$> reached),
+      runTestM "a force an interrupt ends keeps nothing, so the next force evaluates the cell" $ do
+        st <- testEvalState storeDir "."
+        cell <- pendingCell
+        first <- try (runEvalIO st (forceThunk (\_ _ -> cdataIO (throwIO UserInterrupt)) cell))
+        state <- cthunkState (unThunk cell)
+        second <- runEvalIO st (forceThunk (\_ _ -> pure (VInt 7)) cell)
+        pure $
+          assertEqual "first" (Left UserInterrupt) (void first)
+            `andThen` assertEqual "state" ThunkPending state
+            `andThen` assertEqual "second" (Right (VInt 7)) second,
+      runTestM "a force an exception from outside the evaluation ends keeps nothing, so the next force evaluates the cell" $ do
+        st <- testEvalState storeDir "."
+        cell <- pendingCell
+        first <- runEvalIO st (forceThunk (\_ _ -> cdataIO (throwIO (ErrorCall "outside"))) cell)
+        state <- cthunkState (unThunk cell)
+        second <- runEvalIO st (forceThunk (\_ _ -> pure (VInt 7)) cell)
+        pure $
+          assertEqual "first" (Left "outside") first
+            `andThen` assertEqual "state" ThunkPending state
+            `andThen` assertEqual "second" (Right (VInt 7)) second,
+      -- The force that finds a cell forced again while the cell's own force
+      -- runs leaves it failed, keeping the recursion, as upstream's force of
+      -- a black hole does: once something inside the cell's force catches
+      -- the recursion, a later force raises it again with the lines it
+      -- gathered, and the cell's own force writes over it as it ends, with
+      -- its failure or its value, or puts the cell back to work.
+      runTestM "a value forced again while its force runs keeps the recursion, raised again inside that force with the lines it gathered" $
+        assertEqual "failure" (Left (evalFailed ["second", "inner"] "infinite recursion encountered"))
+          <$> evalNixIOTraced "." "let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.addErrorContext \"inner\" (builtins.seq x \"m\")) (throw \"v\")); in builtins.seq a.success (builtins.addErrorContext \"second\" x); in x",
+      runTestIO "a value forced again while its force runs has the value that force gives" "." "let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.seq x \"m\") (throw \"v\")); in builtins.seq a.success 1; in x + x" (VInt 2),
+      interruptedAfterReentry storeDir,
+      -- A deferred application is not marked while it is forced, so a
+      -- force that re-enters it applies the function again, and may leave
+      -- the cell failed or computed before the first force ends.  The first
+      -- force writes over what the re-entry left, with its failure or its
+      -- value, as upstream's handleEvalExceptionForApp and callFunction
+      -- write over the app value, or, interrupted, puts the application
+      -- back to work, as upstream's force makes the app it saved the
+      -- value's recovery.
+      reenteredApplication storeDir "failed" "the value" (throwCatchableError "inner") (pure (VInt 3)) (Right (VInt 3)),
+      reenteredApplication storeDir "computed" "the failure" (pure (VInt 1)) (throwCatchableError "outer") (Left "outer"),
+      reenteredApplication storeDir "failed" "the failure" (throwCatchableError "inner") (throwCatchableError "outer") (Left "outer"),
+      applicationInterruptedAfterReentry storeDir "failed" (throwCatchableError "inner") ThunkFailed,
+      applicationInterruptedAfterReentry storeDir "computed" (pure (VInt 1)) ThunkComputed,
+      -- At the call depth's ceiling the deepest force of an element map
+      -- makes fails and leaves the element failed; 2.36.0's error context,
+      -- keeping its value's error whatever its message raised, lets each
+      -- force above go on to a value, which goes over the failure and then
+      -- over the value the force below stored.
+      runTestM "an element a re-entry at the call depth's ceiling left failed has the value its force gives" $
+        assertEqual "value" (Right (VBool False))
+          <$> evalAtCeiling 10 "let xs = map (x: (builtins.tryEval (builtins.addErrorContext (builtins.seq (builtins.elemAt xs 0) \"m\") (throw \"v\"))).success) [ 0 ]; in builtins.elemAt xs 0",
+      -- The force of an application of two arguments that keeps the value
+      -- its function gave for the first puts back, when it is interrupted,
+      -- the application of that value, as upstream's puts back the app it
+      -- saved, whose inner app value holds it: over the cell that holds it
+      -- still, and over the failure a re-entry left there.
+      keptInnerInterrupted storeDir "holding that application" False,
+      keptInnerInterrupted storeDir "failed by a re-entry" True,
+      -- The same ceiling, reached while the function's value for the name is
+      -- made: the deepest force leaves the attribute failed, the force above
+      -- keeps its own value for the name and goes on to the attribute's
+      -- value, and so does each force above it.
+      runTestM "an attribute mapAttrs makes, which a re-entry at the call depth's ceiling left failed, has the value its force gives" $
+        assertEqual "value" (Right (VInt 1))
+          <$> evalAtCeiling 10 "let s = builtins.mapAttrs (n: builtins.seq (builtins.tryEval (builtins.addErrorContext (builtins.seq s.a \"m\") (throw \"v\"))) (v: v)) { a = 1; }; in s.a"
+    ]
+  where
+    interruptedAfterReentry storeDir = runTestM "a force of a code thunk interrupted after finding it forced again puts it back to its work, and the next force evaluates it" $ do
+      st <- testEvalState storeDir "."
+      cell <- pendingCell
+      work <- workOf cell
+      inside <- newIORef Nothing
+      let reenter _ _ = do
+            _ <- handleEvalFailure (\_ -> pure VNull) (forceThunk reenter cell)
+            cthunkState (unThunk cell) >>= cdataIO . writeIORef inside . Just
+            cdataIO (throwIO UserInterrupt)
+      first <- try (runEvalIO st (forceThunk reenter cell))
+      found <- readIORef inside
+      state <- cthunkState (unThunk cell)
+      restored <- workOf cell
+      second <- runEvalIO st (forceThunk (\_ _ -> pure (VInt 7)) cell)
+      pure $
+        assertEqual "first" (Left UserInterrupt) (void first)
+          `andThen` assertEqual "inside" (Just ThunkFailed) found
+          `andThen` assertEqual "state" ThunkPending state
+          `andThen` assertEqual "work" work restored
+          `andThen` assertEqual "second" (Right (VInt 7)) second
+    reenteredApplication storeDir left ending inner outer expected =
+      runTestM ("an application a re-entry left " <> left <> " holds " <> ending <> " its force ends in, which a later force gives without applying it") $ do
+        st <- testEvalState storeDir "."
+        cell <- pendingApplication
+        let outerFn _ _ = handleEvalFailure (\_ -> pure VNull) (forceThunk (\_ _ -> inner) cell) >> outer
+        first <- runEvalIO st (forceThunk outerFn cell)
+        later <- runEvalIO st (forceThunk (\_ _ -> pure (VInt 7)) cell)
+        pure $
+          assertEqual "first" expected first
+            `andThen` assertEqual "later" expected later
+    applicationInterruptedAfterReentry storeDir left inner leftState =
+      runTestM ("a force of an application interrupted after a re-entry left it " <> left <> " puts the application back to its work, and the next force applies it") $ do
+        st <- testEvalState storeDir "."
+        cell <- pendingApplication
+        work <- workOf cell
+        inside <- newIORef Nothing
+        let outerFn _ _ = do
+              _ <- handleEvalFailure (\_ -> pure VNull) (forceThunk (\_ _ -> inner) cell)
+              cthunkState (unThunk cell) >>= cdataIO . writeIORef inside . Just
+              cdataIO (throwIO UserInterrupt)
+        first <- try (runEvalIO st (forceThunk outerFn cell))
+        found <- readIORef inside
+        state <- cthunkState (unThunk cell)
+        restored <- workOf cell
+        second <- runEvalIO st (forceThunk (\_ _ -> pure (VInt 7)) cell)
+        pure $
+          assertEqual "first" (Left UserInterrupt) (void first)
+            `andThen` assertEqual "inside" (Just leftState) found
+            `andThen` assertEqual "state" ThunkPending state
+            `andThen` assertEqual "work" work restored
+            `andThen` assertEqual "second" (Right (VInt 7)) second
+    pendingApplication = do
+      fn <- pendingCell
+      arg <- pendingCell
+      mkApplyThunk fn arg
+    keptInnerInterrupted storeDir left reenters =
+      runTestM ("a force of an application of two arguments interrupted after it kept its function's value for the first, the cell " <> left <> ", puts back the application of that value") $ do
+        st <- testEvalState storeDir "."
+        fn <- pendingCell
+        firstArg <- pendingCell
+        second <- Thunk <$> cthunkNewComputedInt 3
+        cell <- mkApply2Thunk fn firstArg second
+        let outerFn _ _ = do
+              keepInnerApplication cell (VInt 4)
+              when reenters (void (handleEvalFailure (\_ -> pure VNull) (forceThunk (\_ _ -> throwCatchableError "inner") cell)))
+              cdataIO (throwIO UserInterrupt)
+        interrupted <- try (runEvalIO st (forceThunk outerFn cell))
+        state <- cthunkState (unThunk cell)
+        putBack <-
+          readPending (unThunk cell) >>= \case
+            PendingApply inner arg -> (\value -> Just (value, unThunk arg == unThunk second)) <$> readThunkValue inner
+            _ -> pure Nothing
+        pure $
+          assertEqual "first" (Left UserInterrupt) (void interrupted)
+            `andThen` assertEqual "state" ThunkPending state
+            `andThen` assertEqual "put back" (Just (Just (VInt 4), True)) putBack
+    workOf cell =
+      readPending (unThunk cell) <&> \case
+        PendingCode (Env env) idx -> Left (env, idx)
+        PendingApply fn arg -> Right (map unThunk [fn, arg])
+        PendingApply2 fn one two -> Right (map unThunk [fn, one, two])
+    tracesOnce label source = emits label ("builtins.deepSeq (" <> source <> ") null") ["trace: t"]
+    kept label source trace = runTestM label (assertEqual label (Left (evalFailed trace "boom")) <$> evalNixIOTraced "." source)
+    pendingCell = do
+      env <- newEnv EnvClosure Nothing []
+      compileExpr (ELit (NixInt 0)) >>= mkThunkBc env
 
 -- | builtins.path/filterSource with a filter: the tree is serialized with
 -- rejected entries removed (a rejected directory prunes its subtree),
@@ -13812,6 +14103,7 @@ instance MonadEval StubStoreEval where
     cthunkState ptr >>= \case
       ThunkComputed -> readComputed ptr
       ThunkBlackhole -> abortEvaluation "infinite recursion encountered"
+      ThunkFailed -> raiseKeptFailure ptr
       _ {- PENDING -} -> readPending ptr >>= evalFn (Thunk ptr)
   keepInnerApplication _ _ = pure ()
 

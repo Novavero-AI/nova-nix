@@ -7,6 +7,7 @@
 
 #include "nn_ctxstr.h"
 #include "nn_env.h"
+#include "nn_failure.h"
 #include "nn_lambda.h"
 #include "nn_list.h"
 #include "nn_primop.h"
@@ -33,8 +34,8 @@ static void array(const nn_graph_visitor_t *v, void *ctx, int kind, const void *
  * application's cells.  A blackholed code thunk keeps its form and
  * payload (nn_thunk_mark_pending puts it back to work), one made
  * BLACKHOLE to be filled holds nothing yet, and an application is never
- * BLACKHOLE (nn_thunk_mark_blackhole).  A computed one holds its value's
- * object, if the value is one. */
+ * BLACKHOLE (nn_thunk_mark_blackhole).  A failed one holds its failure.
+ * A computed one holds its value's object, if the value is one. */
 static void thunk_children(const nn_thunk_t *t, const nn_graph_visitor_t *v, void *ctx)
 {
     uint8_t state = nn_thunk_state(t);
@@ -62,6 +63,10 @@ static void thunk_children(const nn_thunk_t *t, const nn_graph_visitor_t *v, voi
             v->unknown(ctx);
             return;
         }
+    }
+    if (state == NN_THUNK_FAILED) {
+        object(v, ctx, NN_GRAPH_FAILURE, nn_thunk_payload(t));
+        return;
     }
     if (state != NN_THUNK_COMPUTED) {
         v->unknown(ctx);
@@ -176,6 +181,12 @@ void nn_graph_children(int kind, const void *p, const nn_graph_visitor_t *v, voi
         return;
     case NN_GRAPH_CTXSTR:
         ctxstr_children((const nn_ctxstr_t *)p, v, ctx);
+        return;
+    case NN_GRAPH_FAILURE:
+        /* Bytes of its own, and the cell it was found forcing again, if
+         * it is that infinite recursion; its work is not followed
+         * (nn_failure.h). */
+        object(v, ctx, NN_GRAPH_THUNK, ((const nn_failure_t *)p)->reentered);
         return;
     default:
         v->unknown(ctx);

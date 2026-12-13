@@ -19,6 +19,7 @@
 #include "nn_thunk.h"
 #include "nn_assert.h"
 #include "nn_env.h"
+#include "nn_failure.h"
 #include "nn_region.h"
 
 #include <stddef.h>
@@ -438,17 +439,105 @@ nn_thunk_mark_blackhole(nn_thunk_t *thunk)
     return 1;
 }
 
-/* Restore BLACKHOLE -> PENDING after a force threw and was caught upstream.
+/* The failure a FAILED thunk keeps when a re-entry left it there while
+ * the thunk's own force runs, holding what the thunk ran
+ * (nn_thunk_mark_reentered), or NULL. */
+static nn_failure_t *
+reentry_holding_work(const nn_thunk_t *thunk)
+{
+    nn_failure_t *failure;
+    if (thunk->state != NN_THUNK_FAILED) return NULL;
+    failure = (nn_failure_t *)thunk->payload;
+    return failure->reentered == thunk && failure->work ? failure : NULL;
+}
+
+/* Restore BLACKHOLE -> PENDING after a force was interrupted, or ended in
+ * what no value keeps.
  * mark_blackhole only flips the state byte, so payload + bc_idx are intact and
  * the thunk is fully re-forceable; a later force re-evaluates rather than
- * misreporting infinite recursion.  Returns 1 on success, 0 if not BLACKHOLE
- * or made BLACKHOLE with nothing to run, which no force put there. */
+ * misreporting infinite recursion.  A thunk a re-entry left FAILED takes
+ * them back from its failure, which they are older than, so regions need
+ * no record of the store.  Returns 1 on success, 0 if neither, or made
+ * BLACKHOLE with nothing to run, which no force put there. */
 int
 nn_thunk_mark_pending(nn_thunk_t *thunk)
 {
+    nn_failure_t *reentry = reentry_holding_work(thunk);
+    if (reentry) {
+        thunk->state = NN_THUNK_PENDING;
+        thunk->form = reentry->work_form;
+        thunk->bc_idx = reentry->work_bc_idx;
+        thunk->payload = reentry->work;
+        reentry->work = NULL;
+        return 1;
+    }
     if (thunk->state != NN_THUNK_BLACKHOLE || thunk->form == NN_PENDING_NONE) return 0;
     thunk->state = NN_THUNK_PENDING;
     return 1;
+}
+
+/* The thunk's work moves to the failure, which then names the thunk, and
+ * the failure to the thunk: a store into a cell older than the force that
+ * made the failure, which regions record as nn_thunk_mark_failed's. */
+int
+nn_thunk_mark_reentered(nn_thunk_t *thunk, void *failure_p)
+{
+    nn_failure_t *failure = (nn_failure_t *)failure_p;
+    NN_ASSERT(failure != NULL, "nn_thunk_mark_reentered: no failure to keep");
+    NN_ASSERT(failure->reentered == NULL, "nn_thunk_mark_reentered: the failure names a cell already");
+    if (thunk->state != NN_THUNK_BLACKHOLE || thunk->form == NN_PENDING_NONE) return 0;
+    failure->reentered = thunk;
+    failure->work_form = thunk->form;
+    failure->work_bc_idx = thunk->bc_idx;
+    failure->work = thunk->payload;
+    thunk->state = NN_THUNK_FAILED;
+    thunk->form = NN_PENDING_NONE;
+    thunk->payload = failure;
+    if (nn_region_mode) nn_region_record_cell(thunk);
+    return 1;
+}
+
+/* What the thunk ran, held by the failure a re-entry left it, is dropped
+ * once the force running the thunk ends in a failure or a value. */
+static void
+drop_reentry_work(const nn_thunk_t *thunk)
+{
+    nn_failure_t *reentry = reentry_holding_work(thunk);
+    if (reentry) reentry->work = NULL;
+}
+
+/* The form becomes NONE, so that nothing reads the failure as an env or
+ * as an application's cells.  The store is a write of a pointer into a
+ * cell older than the force that made the failure, which regions record
+ * as they do a value's (nn_region.h). */
+int
+nn_thunk_mark_failed(nn_thunk_t *thunk, void *failure)
+{
+    NN_ASSERT(failure != NULL, "nn_thunk_mark_failed: no failure to keep");
+    if (thunk->state == NN_THUNK_COMPUTED || (thunk->state == NN_THUNK_BLACKHOLE && thunk->form == NN_PENDING_NONE))
+        return 0;
+    drop_reentry_work(thunk);
+    thunk->state = NN_THUNK_FAILED;
+    thunk->form = NN_PENDING_NONE;
+    thunk->payload = failure;
+    if (nn_region_mode) nn_region_record_cell(thunk);
+    return 1;
+}
+
+void **
+nn_thunk_inner_applied_cells(uint8_t form, void *const *cells, nn_thunk_t *inner)
+{
+    void **held;
+    NN_ASSERT(form == NN_PENDING_APPLY1 || form == NN_PENDING_APPLY2,
+              "nn_thunk_inner_applied_cells: the form is no application's");
+    NN_ASSERT(cells != NULL, "nn_thunk_inner_applied_cells: no cells");
+    NN_ASSERT(inner != NULL, "nn_thunk_inner_applied_cells: inner is NULL");
+    held = nn_env_alloc_app_cells(2);
+    if (!held) return NULL;
+    held[0] = inner;
+    /* The last cell, one past the form's arguments: the second argument. */
+    held[1] = cells[form];
+    return held;
 }
 
 /* The second argument moves to a new array beside the inner value's cell:
@@ -462,11 +551,8 @@ nn_thunk_set_inner_applied(nn_thunk_t *thunk, nn_thunk_t *inner)
     NN_ASSERT(inner != NULL, "nn_thunk_set_inner_applied: inner is NULL");
     if (thunk->state != NN_THUNK_PENDING || (thunk->form != NN_PENDING_APPLY1 && thunk->form != NN_PENDING_APPLY2))
         return 0;
-    held = nn_env_alloc_app_cells(2);
+    held = nn_thunk_inner_applied_cells(thunk->form, (void *const *)thunk->payload, inner);
     if (!held) return -1;
-    held[0] = inner;
-    /* The last cell, one past the form's arguments: the second argument. */
-    held[1] = ((void *const *)thunk->payload)[thunk->form];
     thunk->form = NN_PENDING_APPLY1;
     thunk->payload = held;
     if (nn_region_mode) nn_region_record_cell(thunk);
@@ -497,6 +583,7 @@ static int
 set_computed(nn_thunk_t *thunk, uint8_t tag, void *payload)
 {
     if (thunk->state == NN_THUNK_COMPUTED) return 0;
+    drop_reentry_work(thunk);
     thunk->state = NN_THUNK_COMPUTED;
     thunk->val_tag = tag;
     thunk->payload = payload;
@@ -590,6 +677,40 @@ nn_thunk_replace_computed(nn_thunk_t *thunk, const nn_thunk_t *value)
     thunk->val_tag = value->val_tag;
     thunk->payload = value->payload;
     if (nn_region_mode && holds_object(value->val_tag)) nn_region_record_cell(thunk);
+    return 1;
+}
+
+/* The form becomes NONE, as nn_thunk_mark_failed makes it. */
+int
+nn_thunk_replace_failed(nn_thunk_t *thunk, void *failure)
+{
+    NN_ASSERT(failure != NULL, "nn_thunk_replace_failed: no failure to keep");
+    if (thunk->state != NN_THUNK_COMPUTED || nn_thunk_is_static(thunk)) return 0;
+    thunk->state = NN_THUNK_FAILED;
+    thunk->val_tag = 0;
+    thunk->form = NN_PENDING_NONE;
+    thunk->payload = failure;
+    if (nn_region_mode) nn_region_record_cell(thunk);
+    return 1;
+}
+
+/* The cell is left as nn_thunk_new_apply1 and nn_thunk_new_apply2 make
+ * one.  The cells may be a pair nn_thunk_inner_applied_cells made while
+ * the force ran, younger than the cell, so the store is recorded for
+ * regions, as nn_thunk_set_inner_applied's is. */
+int
+nn_thunk_restore_application(nn_thunk_t *thunk, uint8_t form, void *cells)
+{
+    NN_ASSERT(form == NN_PENDING_APPLY1 || form == NN_PENDING_APPLY2,
+              "nn_thunk_restore_application: the form is no application's");
+    NN_ASSERT(cells != NULL, "nn_thunk_restore_application: no cells");
+    if (thunk->state == NN_THUNK_BLACKHOLE || nn_thunk_is_static(thunk)) return 0;
+    thunk->state = NN_THUNK_PENDING;
+    thunk->val_tag = 0;
+    thunk->form = form;
+    thunk->bc_idx = 0;
+    thunk->payload = cells;
+    if (nn_region_mode) nn_region_record_cell(thunk);
     return 1;
 }
 

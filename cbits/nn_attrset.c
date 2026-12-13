@@ -102,7 +102,7 @@ static int grow(nn_attrset_t *set)
 
     uint64_t before = nn_attrset_bytes(set);
     set->capacity = new_cap;
-    if (nn_region_mode) nn_region_tracked_grew(nn_attrset_bytes(set) - before);
+    if (nn_region_mode) nn_region_tracked_grew(NN_REGION_SET, set, nn_attrset_bytes(set) - before);
     return 0;
 }
 

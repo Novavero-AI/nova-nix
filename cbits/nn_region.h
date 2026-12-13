@@ -11,7 +11,8 @@
  * wrote a pointer into (the forced cell, a cell an inner force memoized,
  * a with-scope entry resolved to a set) or through a root registered
  * during it (nn_roots.h).  Regions record every such write: each store
- * into a cell (nn_thunk.h) and each resolved with-scope entry
+ * into a cell, of a value or of the failure a force that failed leaves
+ * (nn_thunk.h), and each resolved with-scope entry
  * (nn_env_resolve_with).  At a region's close the census marks from the
  * records of objects older than the region and from the roots registered
  * since it opened, and stops at every object older than the region.  What
@@ -135,7 +136,8 @@ struct nn_thunk;
 #define NN_REGION_LAMBDA        2
 #define NN_REGION_PRIMOP_APP    3
 #define NN_REGION_CTXSTR        4
-#define NN_REGION_TRACKED_KINDS 5
+#define NN_REGION_FAILURE       5
+#define NN_REGION_TRACKED_KINDS 6
 
 /* What regions run for: nothing, a census, or the collector. */
 #define NN_REGION_OFF     0
@@ -177,9 +179,12 @@ int nn_region_refill(int kind, uint64_t cursor, uint64_t need, const char **data
                      uint64_t *limit);
 
 /* A tracked object of a tracked kind, at `position` in its tracker,
- * holding `bytes`; and bytes a tracked object took on as it grew. */
+ * holding `bytes`; and `bytes` a tracked object took on as it grew.  The
+ * innermost open region the object is younger than allocated them; an
+ * object older than every open region took them on outside all of
+ * them. */
 void nn_region_tracked(int kind, const void *object, uint32_t position, uint64_t bytes);
-void nn_region_tracked_grew(uint64_t bytes);
+void nn_region_tracked_grew(int kind, const void *object, uint64_t bytes);
 
 /* A list header at `position` in its tracker: a new list's, or one that
  * `of` dropped elements of (nn_list_drop), whose items are the tail of
