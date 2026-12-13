@@ -1204,6 +1204,7 @@ testAssertionText = do
         ("{ inherit (x) b; inherit (y) a; c = 1; inherit z; ${d} = 2; }", "{ inherit z; inherit (x) b; inherit (y) a; c = 1; \"${d}\" = 2; }"),
         ("{ inherit (x) b a; }", "{ inherit (x) a b; }"),
         ("rec { a = 1; }", "rec { a = 1; }"),
+        ("let { body = x; a = 1; }", "(rec { a = 1; body = x; }).body"),
         ("[ ]", "[ ]"),
         ("[ 1 x (f y) ]", "[ (1) (x) ((f y)) ]"),
         ("x: x", "(x: x)"),
@@ -1253,7 +1254,28 @@ testEvalLet = do
       runTest "multi let" $
         assertEval "multi" "let x = 1; y = 2; in x + y" (VInt 3),
       runTest "recursive let" $
-        assertEval "rec-let" "let x = 1; y = x + 1; in y" (VInt 2)
+        assertEval "rec-let" "let x = 1; y = x + 1; in y" (VInt 2),
+      -- The legacy let, which upstream's parser reads as the select of
+      -- body from the recursive set of its bindings (the LET '{' binds '}'
+      -- rule of expr_simple in parser.y).
+      runTest "a legacy let evaluates to its body, its bindings recursive" $
+        assertEval "legacy" "let { body = x + 1; x = 2; }" (VInt 3),
+      runTest "a legacy let is a simple expression: applied, an argument, selected from, an operand and a list element" $
+        assertEval
+          "simple"
+          "[ (let { body = f; f = x: x; } 1) ((x: x) let { body = 2; }) let { body = { a = 3; }; }.a (let { body = 0; }.a or 4) (4 + let { body = 1; }) ] == [ 1 2 3 4 5 ] && builtins.length [ let { body = 1; } let { body = 2; } ] == 2"
+          (VBool True),
+      runTest "a legacy let inherits, nests and takes __overrides as a recursive set does" $
+        assertEval
+          "set"
+          "let x = 1; in [ let { inherit x; body = x; } let { inherit (builtins) add; body = add 1 1; } let { body = let { body = 3; }; } let { __overrides = { body = 4; }; body = 0; } ] == [ 1 2 3 4 ]"
+          (VBool True),
+      -- Upstream refuses a dynamic attribute in a let ... in alone.
+      runTest "a legacy let takes a dynamic attribute, one that evaluates to body among them" $
+        assertEval "dynamic" "[ let { ${\"a\" + \"b\"} = 0; body = 1; } let { ${\"bo\" + \"dy\"} = 2; } ] == [ 1 2 ]" (VBool True),
+      runTest "a legacy let without a body fails as a select of a missing attribute does" $
+        assertEvalError "no body" "let { x = 1; }" "attribute 'body' missing"
+          `andThen` assertEvalError "empty" "let { }" "attribute 'body' missing"
     ]
 
 -- ---------------------------------------------------------------------------
@@ -12272,6 +12294,7 @@ testParseOrderInterningIO = do
       internsInOrder "a dynamic key's expression in place, and a key of a plain string as a name (string_attr in parser.y's attrpath)" "with { }; { ${zk} = 1; ${\"zm\"} = 2; \"zn\" = 3; zl = 4; }" ["zk", "zm", "zn", "zl"],
       internsInOrder "a key of a URI as a name where it is written (parser.y's expr_simple and attrpath)" "{ ${zu:v} = 1; zl = 2; }" ["zu:v", "zl"],
       internsInOrder "__curPos is no name (parser.y's expr_simple)" "{ za = __curPos; zb = 1; }" ["za", "zb"],
+      internsInOrder "a legacy let's names as its set's (parser.y's expr_simple and binds)" "let { zb = 1; body = za; za = 2; }" ["zb", "za"],
       -- An evaluation shows the order: the argument an unexpected-argument
       -- error names is the first in symbol order, here as under upstream
       -- (callFunction in eval.cc).

@@ -3,8 +3,9 @@
 -- Every Nix source file parses into an 'Expr'. The AST follows the
 -- language grammar, with the desugarings upstream's parser makes: a dotted
 -- binding is nested into sets and the sets of one attribute merged
--- ('NamedBinding'), and a search path @\<name\>@ becomes a call of
--- @__findFile@.
+-- ('NamedBinding'), a search path @\<name\>@ becomes a call of
+-- @__findFile@, and a legacy @let { ... }@ becomes the select of @body@
+-- from a recursive set.
 -- The evaluator ("Nix.Eval") reduces expressions to values.
 module Nix.Expr.Types
   ( -- * Expressions
