@@ -57,6 +57,7 @@ module Test.Eval
     testErrorContextIO,
     testListToAttrsTraceIO,
     testToStringTraceIO,
+    testPeelTraceIO,
     testMissingAttrTraceIO,
     testBlackholeRecoveryIO,
     testPathFilterIO,
@@ -5602,7 +5603,7 @@ testDerivationTraceIO = do
       runTestM
         "a missing attribute is refused without a line naming it"
         (derivationFailure "name = \"x\";" (evalFailed [] "required attribute 'system' missing")),
-      runTestM "a failure in a dependency is traced through each derivation, outermost first" $ do
+      runTestM "a failure in a dependency is traced through each derivation, outermost first, and between them the outPath the outer one was evaluating" $ do
         tmpBase <- getTemporaryDirectory
         result <-
           evalNixIOTraced tmpBase $
@@ -5612,7 +5613,7 @@ testDerivationTraceIO = do
           Left failure ->
             assertEqual
               "nested-trace"
-              ["while evaluating attribute 'dep' of derivation 'outer'", "while evaluating attribute 'bad' of derivation 'inner'"]
+              ["while evaluating attribute 'dep' of derivation 'outer'", "while evaluating the `outPath` attribute", "while evaluating attribute 'bad' of derivation 'inner'"]
               (failureTrace failure)
           Right val -> Fail ("expected a failure, got " <> T.pack (show val)),
       runTestM "a throw in a derivation attribute stays catchable" $ do
@@ -5777,11 +5778,102 @@ testToStringTraceIO = do
   sequence
     [ toStringFailure "a set no coercion takes" "{ }" (evalFailed [argumentLine] "cannot coerce a set to a string: { }"),
       toStringFailure "a function" "(x: x)" (evalFailed [argumentLine] "cannot coerce a function to a string: \x00ABlambda @ \x00ABstring\x00BB:1:20\x00BB"),
-      toStringFailure "a set whose outPath no coercion takes" "{ outPath = { }; }" (evalFailed [argumentLine] "cannot coerce a set to a string: { }"),
+      toStringFailure "a set whose outPath no coercion takes, under the argument's line and outside it the attribute's" "{ outPath = { }; }" (evalFailed ["while using the `outPath` attribute", argumentLine] "cannot coerce a set to a string: { }"),
       toStringFailure "an element no coercion takes, under its own line and the argument's" "[ { } ]" (evalFailed [argumentLine, elementLine] "cannot coerce a set to a string: { }"),
       toStringFailure "an element of an element, under the line of each list" "[ [ { } ] ]" (evalFailed [argumentLine, elementLine, elementLine] "cannot coerce a set to a string: { }"),
       toStringFailure "an element that fails to evaluate, under the argument's line" "[ (throw \"e\") ]" (evalFailed [argumentLine] "e"),
       toStringFailure "an argument that fails to evaluate, under no line" "(throw \"a\")" (evalFailed [] "a")
+    ]
+
+-- | The lines of context a failure gathers where a coercion takes a set's
+-- @outPath@ or calls its @__toString@, upstream's from
+-- @peelToStringOutPath@ (eval-inline.hh at 2.36.0), which its coercions to
+-- a string and to a path and its JSON writer share: the @outPath@ it was
+-- evaluating, or using once that had evaluated, and the @__toString@ it
+-- was calling, or whose result it was using.  A line is outside what the
+-- failure gathered below the attribute, the coercion's own line for its
+-- refusal included, and inside the lines of what holds the set.  Every
+-- trace here was read off nix-instantiate 2.36.0 under @--show-trace@,
+-- less the lines nova-nix does not add: those of a builtin's call, of a
+-- function's call, of the derivation itself and of a path argument.
+-- 2.24.9 and 2.34.9 add none of the four, and coerce what a @__toString@
+-- gives under a line of their own in place of the caller's.  Only the IO
+-- evaluator keeps them.
+testPeelTraceIO :: IO [Bool]
+testPeelTraceIO = do
+  putStrLn "eval/peel-trace"
+  tmpBase <- getTemporaryDirectory
+  let failure source = either Just (const Nothing) <$> evalNixIOTraced tmpBase source
+      fails label source expected = runTestM label (assertEqual label (Just expected) <$> failure source)
+      -- The message names a path, which each platform spells its own way.
+      failsUnder label source expected = runTestM label (assertEqual label (Just expected) . fmap failureTrace <$> failure source)
+      failsAt limit label source expected =
+        runTestM label (assertEqual label (Left (evalFailed expected maxCallDepthMessage)) . void <$> evalTracedAtCeiling limit source)
+      evaluatingOutPath = "while evaluating the `outPath` attribute"
+      usingOutPath = "while using the `outPath` attribute"
+      callingToString = "while calling the `__toString` attribute"
+      usingToString = "while using the result of the `__toString` attribute"
+      segmentLine = "while evaluating a path segment"
+      argumentLine = "while evaluating the first argument passed to builtins.toString"
+      elementLine = "while evaluating one element of the list"
+      attributeLine = "while evaluating attribute 'a' of derivation 'x'"
+      notCoerced = "cannot coerce an integer to a string: 1"
+      noSet = "cannot coerce a set to a string: { }"
+      notAString = "`__toString` should return a string, but got an integer: 1"
+      derivationWith attrs = "(derivation { name = \"x\"; system = \"s\"; builder = \"b\"; " <> attrs <> " }).drvPath"
+  sequence
+    [ -- An operand of + and an interpolated piece.
+      fails "an outPath that fails to evaluate is named as evaluated" "\"a\" + { outPath = throw \"o\"; }" (evalFailed [evaluatingOutPath] "o"),
+      fails "an outPath no coercion takes is named as used, outside the coercion's line" "\"a\" + { outPath = 1; }" (evalFailed [usingOutPath, segmentLine] notCoerced),
+      fails "a __toString that fails is named as called" "\"a\" + { __toString = self: throw \"t\"; }" (evalFailed [callingToString] "t"),
+      fails "a __toString that is no function is named as called" "\"a\" + { __toString = 1; }" (evalFailed [callingToString] "attempt to call something which is not a function but an integer: 1"),
+      fails "a __toString result no coercion takes is named as used, outside the coercion's line" "\"a\" + { __toString = self: 1; }" (evalFailed [usingToString, segmentLine] notCoerced),
+      fails "an interpolated set's outPath is named" "\"a${ { outPath = { }; } }\"" (evalFailed [usingOutPath, segmentLine] noSet),
+      fails "a set added to a path has its __toString result named" "./a + { __toString = self: { }; }" (evalFailed [usingToString, segmentLine] noSet),
+      fails "the operand's line is outside the attribute's" "(\"a\" + { outPath = 1; }) + \"b\"" (evalFailed ["in an operand of '+'", usingOutPath, segmentLine] notCoerced),
+      failsUnder "a path an outPath holds that cannot be copied is under the attribute's line alone" "\"${ { outPath = /nova-nix-test-absent; } }\"" [usingOutPath],
+      runTestIO "a throw under an attribute's line is still caught by tryEval" tmpBase "(builtins.tryEval \"${ { outPath = throw \"o\"; } }\").success" (VBool False),
+      -- Each set peeled adds its line, the outermost set's first.
+      fails "an outPath below an outPath" "\"a\" + { outPath = { outPath = 1; }; }" (evalFailed [usingOutPath, usingOutPath, segmentLine] notCoerced),
+      fails "a __toString below an outPath" "\"a\" + { outPath = { __toString = self: 1; }; }" (evalFailed [usingOutPath, usingToString, segmentLine] notCoerced),
+      fails "an outPath that fails below a __toString" "\"a\" + { __toString = self: { outPath = throw \"o\"; }; }" (evalFailed [usingToString, evaluatingOutPath] "o"),
+      fails "a __toString that fails below an outPath" "\"a\" + { outPath = { __toString = self: throw \"t\"; }; }" (evalFailed [usingOutPath, callingToString] "t"),
+      -- builtins.toString, whose list coerces each element under lines of
+      -- its own.
+      fails "toString of an outPath below a __toString" "toString { __toString = self: { outPath = { }; }; }" (evalFailed [usingToString, usingOutPath, argumentLine] noSet),
+      fails "toString of an element's outPath, between the argument's line and the element's" "toString [ { outPath = { }; } ]" (evalFailed [argumentLine, usingOutPath, elementLine] noSet),
+      fails "toString of an outPath that is a list holding a set with one" "toString { outPath = [ { outPath = { }; } ]; }" (evalFailed [usingOutPath, argumentLine, usingOutPath, elementLine] noSet),
+      fails "toString of an element's outPath that fails to evaluate" "toString [ { outPath = throw \"o\"; } ]" (evalFailed [argumentLine, evaluatingOutPath] "o"),
+      -- A derivation's attributes, coerced or written as JSON.
+      fails "a derivation attribute's outPath" (derivationWith "a = { outPath = { }; };") (evalFailed [attributeLine, usingOutPath] noSet),
+      fails "a derivation attribute's __toString result in a list" (derivationWith "a = [ { __toString = self: { }; } ];") (evalFailed [attributeLine, usingToString, elementLine] noSet),
+      fails "a derivation argument's outPath that fails to evaluate" (derivationWith "args = [ { outPath = throw \"o\"; } ];") (evalFailed ["while evaluating attribute 'args' of derivation 'x'", evaluatingOutPath] "o"),
+      fails "a structured attribute's __toString result" (derivationWith "__structuredAttrs = true; a = { __toString = self: 1; };") (evalFailed [attributeLine, usingToString] notAString),
+      -- The other builtins that coerce to a string.
+      fails "stringLength of an outPath that fails to evaluate" "builtins.stringLength { outPath = throw \"o\"; }" (evalFailed [evaluatingOutPath] "o"),
+      fails "substring of a __toString that fails" "builtins.substring 0 1 { __toString = self: throw \"t\"; }" (evalFailed [callingToString] "t"),
+      fails "baseNameOf of an outPath that fails to evaluate" "baseNameOf { outPath = throw \"o\"; }" (evalFailed [evaluatingOutPath] "o"),
+      -- The coercion to a path, which refuses a string that is no absolute
+      -- path where the peel has left it.
+      fails "a path builtin's outPath that fails to evaluate" "builtins.readFile { outPath = throw \"o\"; }" (evalFailed [evaluatingOutPath] "o"),
+      fails "a path builtin's outPath no coercion takes" "builtins.pathExists { outPath = 1; }" (evalFailed [usingOutPath] notCoerced),
+      fails "a path builtin's __toString result that is no absolute path" "import { __toString = self: \"rel\"; }" (evalFailed [usingToString] "string 'rel' doesn't represent an absolute path"),
+      -- The JSON writer, which refuses a __toString result that is no
+      -- string where the peel reaches it, and writes what is left inside
+      -- the lines.
+      fails "toJSON of an outPath that fails to evaluate" "builtins.toJSON { outPath = throw \"o\"; }" (evalFailed [evaluatingOutPath] "o"),
+      fails "toJSON of a __toString result that is no string" "builtins.toJSON { __toString = self: 1; }" (evalFailed [usingToString] notAString),
+      fails "toJSON of a __toString result whose outPath is no string" "builtins.toJSON { __toString = self: { outPath = 1; }; }" (evalFailed [usingToString, usingOutPath] notAString),
+      fails "toJSON of an outPath it cannot write" "builtins.toJSON { outPath = x: x; }" (evalFailed [usingOutPath] "cannot convert a function to JSON"),
+      -- The level of call depth a peeled value is looked at in is taken
+      -- inside the line naming what was peeled, so a set that peels to
+      -- itself is refused under one line for each level it had: these
+      -- counts are upstream's under max-call-depth = 6.
+      failsAt 6 "a set that is its own outPath, interpolated" "let x = { outPath = x; }; in \"${x}\"" (replicate 7 usingOutPath),
+      failsAt 6 "a set whose __toString gives it back, interpolated" "let x = { __toString = s: x; }; in \"${x}\"" (replicate 6 usingToString <> [callingToString]),
+      failsAt 6 "a set that is its own outPath, as a path" "let x = { outPath = x; }; in builtins.pathExists x" (replicate 7 usingOutPath),
+      failsAt 6 "a set that is its own outPath, as JSON" "let x = { outPath = x; }; in builtins.toJSON x" (replicate 6 usingOutPath),
+      failsAt 6 "a set that is its own outPath, given to toString" "let x = { outPath = x; }; in toString x" (replicate 6 usingOutPath)
     ]
 
 -- | A builtin that reads a required attribute through upstream's
@@ -7670,13 +7762,17 @@ expectMaxCallDepth label result = case result of
 
 -- | IO evaluation under an explicit call-depth ceiling.
 evalAtCeiling :: Word32 -> Text -> IO (Either Text NixValue)
-evalAtCeiling limit source = case parseNix "." testOrigin (TE.encodeUtf8 source) of
-  Left err -> pure (Left (T.pack (show err)))
+evalAtCeiling limit source = either (Left . failureMessage) Right <$> evalTracedAtCeiling limit source
+
+-- | 'evalAtCeiling' keeping a failure whole, its lines of context included.
+evalTracedAtCeiling :: Word32 -> Text -> IO (Either EvalFailure NixValue)
+evalTracedAtCeiling limit source = case parseNix "." testOrigin (TE.encodeUtf8 source) of
+  Left err -> pure (Left (evalFailed [] (T.pack (show err))))
   Right parsed -> do
     storeDir <- evalNixIOStoreDir
     st0 <- testEvalState storeDir "."
     let st = st0 {esCallDepth = topLevelCallDepth limit}
-    runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
+    runEvalIOTraced st (evalParsed (pure (evalBaseEnv st)) parsed)
 
 -- | The function-call nesting ceiling, upstream's max-call-depth (10000).
 -- Every boundary here was read off nix-instantiate 2.36.0 and its source:

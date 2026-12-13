@@ -307,6 +307,13 @@ testEvalOutput = do
           pure $
             assertEqual "messages" [Just "cannot coerce an integer to a string: 1", Just "cannot coerce a list to a string: [ \"a\" ]", Just "cannot coerce a set to a string: { a = 1; }"] (map failureOf refused)
               `andThen` assertEqual "context" (replicate 3 (Just ["while generating the nix-instantiate output"])) (map traceOf refused),
+        runTestM "--raw names the attribute whose value it refuses, outside what it was generating" $ do
+          viaOutPath <- raw "{ outPath = 1; }"
+          viaToString <- raw "{ __toString = self: 1; }"
+          pure $
+            assertEqual "messages" (replicate 2 (Just "cannot coerce an integer to a string: 1")) (map failureOf [viaOutPath, viaToString])
+              `andThen` assertEqual "an outPath" (Just ["while using the `outPath` attribute", "while generating the nix-instantiate output"]) (traceOf viaOutPath)
+              `andThen` assertEqual "a __toString" (Just ["while using the result of the `__toString` attribute", "while generating the nix-instantiate output"]) (traceOf viaToString),
         runTestM "a list coerced under a caller's context line adds it to the failure of an element, whether a refusal, which has the element's own, or an evaluation" $ do
           joined <- coercedList "[ \"a\" 1 ]"
           refused <- coercedList "[ \"a\" { a = 1; } ]"
