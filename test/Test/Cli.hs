@@ -92,9 +92,9 @@ import qualified Nix.Hash as Hash
 import Nix.Host (Host (..))
 import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
+import Nix.Key (ed25519SeedBytes)
 import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
-import Nix.Push.Directory (ed25519SeedBytes)
 import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, isValid, openStore)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (executablePermissions, readOnlyPermissions)
@@ -1069,7 +1069,9 @@ testClosedStdoutCLI = do
 -- | @key generate-secret@ and @key convert-secret-to-public@ through the
 -- binary: the bytes each writes, with no line feed after them, the
 -- generated key's public key as nova-cache derives it from the seed,
--- upstream's documented pair, and the refusals with their status.
+-- upstream's documented pair, and the refusals with their status; and the
+-- secret key file a push to a directory signs with, read as upstream reads
+-- one.
 testKeyCLI :: IO [Bool]
 testKeyCLI = do
   putStrLn "cli/key"
@@ -1094,6 +1096,23 @@ testKeyCLI = do
     outside <- run ["key", "convert-secret-to-public"] (BS.takeWhile (/= 0x3d) upstreamSecret <> "@==")
     short <- run ["key", "convert-secret-to-public"] "k:AAAA"
     nameless <- run ["key", "generate-secret"] ""
+    -- A push to a directory, of no path, signed with the key in each file:
+    -- its status, stdout and stderr, and whether it made the cache.  Its
+    -- summary goes to stdout as text, whose line feeds Windows writes as
+    -- CRLF.
+    createDirectoryIfMissing True root
+    let pushSigned name contents = do
+          let keyFile = root </> name
+              cache = root </> ("cache-" <> name)
+          traverse_ (BS.writeFile keyFile) contents
+          (code, out, err) <- run ["push", "--store", root </> "store", "--cache", T.unpack (directoryUrl cache), "--secret-key-file", keyFile, "--all"] ""
+          (,) (code, BS8.filter (/= '\r') out, err) <$> doesDirectoryExist cache
+    -- The seed of a key upstream generated and another key's public key.
+    mismatchedKey <- pushSigned "mismatched-key" (Just "cache-2:iUOq1HGNZhNK5HlPZyfiEl6y3FCfDJ5USmPXr57s7D7tWaHd+zXrHhRfC+tEhZe79yaWdH6s+S/oqA91Ydm0lw==")
+    missingKey <- pushSigned "missing-key" Nothing
+    emptyKey <- pushSigned "empty-key" (Just "")
+    shortKey <- pushSigned "short-key" (Just "k:AAAA")
+    missingReason <- either (TE.encodeUtf8 . T.pack . ioe_description) (const "read") <$> try (BS.readFile (root </> "missing-key"))
     let derived = either (const Nothing) (Just . TE.encodeUtf8 . Signing.renderPublicKey) (Signing.parseSecretKey (TE.decodeLatin1 secret) >>= Signing.toPublicKey)
     sequence
       [ runTest "generate-secret prints the name, a colon and 88 characters of base64, with no line feed" $
@@ -1114,7 +1133,20 @@ testKeyCLI = do
             ]
             [corrupt, outside, short],
         runTest "generate-secret without --key-name is refused in upstream's words" $
-          assertEqual "status and stderr" (ExitFailure 1, "key generate-secret: required argument '--key-name' is missing\n") (fst3 nameless, BS8.filter (/= '\r') (thd3 nameless))
+          assertEqual "status and stderr" (ExitFailure 1, "key generate-secret: required argument '--key-name' is missing\n") (fst3 nameless, BS8.filter (/= '\r') (thd3 nameless)),
+        -- Upstream's binary cache store reads its secret-key file as a
+        -- store reads secret-key-files, when it is opened, and signs with
+        -- a key of the right size whatever its second half holds.
+        runTest "push takes a secret key file whose second half is not its seed's public key, as upstream's copy does" $
+          assertEqual "status, stdout, stderr, and the cache made" ((ExitSuccess, "pushed 0 path(s), 0 already cached\n", ""), True) mismatchedKey,
+        runTest "push refuses a secret key file that cannot be read or holds no key with status 1 and upstream's report, before it makes the cache" $
+          assertEqual
+            "status, stdout, stderr, and the cache made"
+            [ ((ExitFailure 1, "", "error: opening file \"" <> TE.encodeUtf8 (T.pack (root </> "missing-key")) <> "\": " <> missingReason <> "\n"), False),
+              ((ExitFailure 1, "", "error:\n       " <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named ''\n\n       error: key is corrupt\n"), False),
+              ((ExitFailure 1, "", "error: secret key is not valid\n"), False)
+            ]
+            [missingKey, emptyKey, shortKey]
       ]
   where
     fst3 (code, _, _) = code

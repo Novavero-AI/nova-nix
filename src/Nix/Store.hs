@@ -159,7 +159,7 @@ import Nix.Derivation (Derivation (..), readStoredDerivation, toATerm)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeStorePath, makeTextPath, sha256Digest)
 import Nix.HostPath (asciiPath)
-import Nix.Key (SecretKey, signDetached)
+import Nix.Key (SecretKey, addSignatures)
 import Nix.Logger (Level (..), Logger, logTextAt)
 import Nix.Store.CaseSensitive (CaseSensitivity (..), pathCaseHack, trySetCaseSensitiveDir, volumeCaseHack)
 import Nix.Store.DB
@@ -331,7 +331,7 @@ registrationFor store sp deriver refs = do
 -- path-info.cc at 2.36.0).
 signRegistration :: [SecretKey] -> PathRegistration -> PathRegistration
 signRegistration keys reg =
-  reg {prSignatures = foldr (Set.insert . (`signDetached` fingerprint)) (prSignatures reg) keys}
+  reg {prSignatures = addSignatures keys fingerprint (prSignatures reg)}
   where
     fingerprint = TE.encodeUtf8 (Signing.fingerprint (fingerprintNarInfo (prPath reg) (prNarHash reg) (prNarSize reg) (prReferences reg)))
 

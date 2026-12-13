@@ -92,11 +92,12 @@ import Nix.Eval (NixValue (..), unrestrictedPolicy)
 import Nix.Eval.IO (EvalState (..), SessionStore (..), newEvalStateWith, sourceCopies)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import Nix.Host (currentHost)
+import Nix.Key (SecretKey, ed25519SeedBytes)
 import Nix.Logger (ActivityStart (..), Logger, plainLogger)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Push (PushCompression (..), PushSummary (..))
-import Nix.Push.Directory (DirectoryPush (..), ed25519SeedBytes, pushToDirectory)
+import Nix.Push.Directory (DirectoryPush (..), pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import Nix.Realise (ClosureOutcome (..))
 import Nix.Store (GcRoot (..), PathRegistration (..), Store (..), addToStore, closeStore, deleteStorePaths, drvReferences, findRoots, isValid, openStore, queryReferences, registerPath, registrationFor, storeEntryName)
@@ -118,7 +119,7 @@ import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Daemon (holdValid, refusedBuildReport, socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
-import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawayKey)
+import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawaySecretKey)
 import Test.Push (cacheListing)
 import qualified Test.QuickCheck as QC
 
@@ -1857,9 +1858,9 @@ servedTests =
                 `andThen` assertEqual "deleted" (Right ()) deleted
                 `andThen` assertEqual "dev not valid" (Left (cannotCheckMessage drvPath), []) devNotValid,
       runTestM "a push through the daemon writes to a cache byte for byte what a push of the store opened directly writes, the signatures and the content address the daemon answers in its narinfos" $
-        withServedDaemon $ \served -> case throwawayKey (BS.replicate ed25519SeedBytes 5) >>= Signing.parseSecretKey . fst of
+        withServedDaemon $ \served -> case throwawaySecretKey (BS.replicate ed25519SeedBytes 5) of
           Left failure -> pure (Fail (T.pack failure))
-          Right secretKey -> pushedBothWays served secretKey,
+          Right (secretKey, _) -> pushedBothWays served secretKey,
       runTestM "a fetch through the daemon makes a builtin fetch's output valid in the daemon's store, and the scan reads it, while an input no substituter offers is left unread" $
         let contents = "fetched through the daemon\n"
          in withHttpServer (\_ _ -> Send (httpResponse "200 OK" contents)) $ \url _ _ -> withServedDaemonConfigured unsandboxed $ \served ->
@@ -1878,7 +1879,7 @@ servedTests =
                       `andThen` assertEqual "contents" (Right contents) (first (\(err :: IOException) -> displayException err) fetched)
                 (fetch, other) -> pure (Fail ("expected two fixed-output recipes, got: " <> T.pack (show (snd <$> fetch, snd <$> other)))),
       runTestM "a substitution through the daemon takes a path from a file:// cache that does not declare mass queries, and a path the cache lacks is unavailable" $
-        withScratch "nn-daemon-store-cache" $ \cacheRoot -> case signingKeys (BS.replicate ed25519SeedBytes 6) of
+        withScratch "nn-daemon-store-cache" $ \cacheRoot -> case throwawaySecretKey (BS.replicate ed25519SeedBytes 6) of
           Left failure -> pure (Fail (T.pack failure))
           Right (secretKey, publicKey) -> do
             let cache = cacheRoot </> "cache"
@@ -1940,7 +1941,7 @@ fetchRecipe name platform builder url contents = do
 -- directly: the two caches hold the same files, and the narinfos pushed
 -- through the daemon carry the signature and the content address the
 -- daemon answers.
-pushedBothWays :: Served -> Signing.SecretKey -> IO TestResult
+pushedBothWays :: Served -> SecretKey -> IO TestResult
 pushedBothWays served secretKey = fmap (either Fail id) . runExceptT $ do
   let store = servedStore served
       derived = lettered 'd' "derived.drv"
@@ -1949,7 +1950,7 @@ pushedBothWays served secretKey = fmap (either Fail id) . runExceptT $ do
       deriver = Just (T.pack (storePathToFilePath (stDir store) derived))
       daemonCache = servedRoot served </> "cache-daemon"
       directCache = servedRoot served </> "cache-direct"
-      pushTo cache = pushToDirectory (DirectoryPush cache secretKey PushNone)
+      pushTo cache = pushToDirectory (DirectoryPush cache [secretKey] PushNone)
       entry = NAR.NarDirectory [("link", NAR.NarSymlink "somewhere"), ("data", NAR.NarRegular False "data")]
       address = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (sha256Digest (NAR.serialise entry))
   tree <- ExceptT . withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> runExceptT . withExceptT srMessage $ do
@@ -1978,21 +1979,13 @@ pushedBothWays served secretKey = fmap (either Fail id) . runExceptT $ do
       `andThen` assertEqual "the signature the store records of a path, in its narinfo" True ("Sig: another-store-1:AQI=" `elem` narInfoLines derivedOutput)
       `andThen` assertEqual "the content address the daemon recorded of the tree added through it, in its narinfo" (maybe [] (\ca -> ["CA: " <> TE.encodeUtf8 (Proto.renderContentAddress ca)]) address) (filter (BS.isPrefixOf "CA: ") (narInfoLines tree))
 
--- | A secret key from a seed, with the public key that verifies what it
--- signs.
-signingKeys :: BS.ByteString -> Either String (Signing.SecretKey, Signing.PublicKey)
-signingKeys seed = do
-  (keyText, publicKey) <- throwawayKey seed
-  secretKey <- Signing.parseSecretKey keyText
-  pure (secretKey, publicKey)
-
 -- | What the tree of a path holds in its file @data@.
 treeContents :: StorePath -> BS.ByteString
 treeContents path = TE.encodeUtf8 (spName path) <> "\n"
 
 -- | A store of its own under a directory, holding a path with a tree, which
 -- is pushed to a @file://@ cache directory as 'pushToDirectory' writes one.
-pushedToCache :: FilePath -> FilePath -> Signing.SecretKey -> StorePath -> IO (Either Text PushSummary)
+pushedToCache :: FilePath -> FilePath -> SecretKey -> StorePath -> IO (Either Text PushSummary)
 pushedToCache sourceDir cache secretKey path = do
   let tree = sourceDir </> "tree"
       storeDir = sourceDir </> "store"
@@ -2000,7 +1993,7 @@ pushedToCache sourceDir cache secretKey path = do
   BS.writeFile (tree </> "data") (treeContents path)
   bracket (openStore quietLogger (StoreDir storeDir)) closeStore $ \store -> do
     addToStore store tree path Nothing []
-    pushToDirectory (DirectoryPush cache secretKey PushNone) (localPushSource store) [path]
+    pushToDirectory (DirectoryPush cache [secretKey] PushNone) (localPushSource store) [path]
 
 -- | The daemon's own settings for a build: unsandboxed, with no cache to
 -- ask.

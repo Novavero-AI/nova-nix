@@ -322,10 +322,11 @@ data PushSummary = PushSummary
 -- Key loading
 -- ---------------------------------------------------------------------------
 
--- | Read a key from a file, a cache's API key or a secret signing key's
--- text, dropping byte-order marks and surrounding whitespace.  Key files
--- written by Windows tooling are a known source of BOM contamination;
--- 'normalizeKeyText' makes the transfer byte-clean.
+-- | Read a nova-cache server's API key from a file, dropping byte-order
+-- marks and surrounding whitespace.  Key files written by Windows tooling
+-- are a known source of BOM contamination; 'normalizeKeyText' makes the
+-- transfer byte-clean.  A secret key that signs is read whole, as
+-- upstream reads one ("Nix.Key").
 --
 -- The bytes are decoded as UTF-8 EXPLICITLY: locale text IO decodes by
 -- console code page, which turns the BOM bytes into codepage characters

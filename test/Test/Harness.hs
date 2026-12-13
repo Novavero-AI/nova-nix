@@ -66,6 +66,7 @@ module Test.Harness
     removeIfExists,
     quotedAsCxx,
     throwawayKey,
+    throwawaySecretKey,
     withTempStore,
     deleteNamed,
     forceRemoveIfExists,
@@ -174,10 +175,10 @@ import Nix.Expr.Types
 import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
 import Nix.Json (Json (..))
+import qualified Nix.Key as Key
 import Nix.Logger (EscapeFilter (..), Level, Logger (..), handleLogger, plainLogger)
 import Nix.Parser (Parse (..), SourceError (..), parseNix, parseNixInScope, parseNixWithScope, parsedExpr, startupNames)
 import Nix.Push (storePathBasename)
-import Nix.Push.Directory (ed25519SeedBytes)
 import qualified Nix.Realise as Realise
 import Nix.Store (DeleteOutcome (..), PathRegistration, Store (..), closeStore, deleteStorePathRaw, materializeEvalSources, materializeEvalStoreWrites, openStore, storeEntryName)
 import Nix.Store.EntryName (NameRules, hostNameRules)
@@ -764,10 +765,18 @@ quotedAsCxx path = "\"" <> T.replace "\"" "\\\"" (T.replace "\\" "\\\\" (T.pack 
 -- and its public half), with the public key.
 throwawayKey :: BS.ByteString -> Either String (Text, Signing.PublicKey)
 throwawayKey seed = do
-  publicKey <- Signing.parseSecretKey (keyText (seed <> BS.replicate ed25519SeedBytes 0)) >>= Signing.toPublicKey
+  publicKey <- Signing.parseSecretKey (keyText (seed <> BS.replicate Key.ed25519SeedBytes 0)) >>= Signing.toPublicKey
   pure (keyText (seed <> Signing.pkBytes publicKey), publicKey)
   where
     keyText bytes = "test-cache-1:" <> B64.encode bytes
+
+-- | The key 'throwawayKey' spells, read as a key file holding it is read
+-- ("Nix.Key"), with the public key.
+throwawaySecretKey :: BS.ByteString -> Either String (Key.SecretKey, Signing.PublicKey)
+throwawaySecretKey seed = do
+  (keyText, publicKey) <- throwawayKey seed
+  secretKey <- either (Left . show) Right (Key.parseSecretKey (TE.encodeUtf8 keyText))
+  pure (secretKey, publicKey)
 
 -- | Helper: create a fresh temp store for IO tests.
 withTempStore :: (Store -> IO [Bool]) -> IO [Bool]
@@ -1417,7 +1426,7 @@ sigTestSecretKeyFile :: Either String BS.ByteString
 sigTestSecretKeyFile = do
   secretKey <- Signing.parseSecretKey sigTestKeyText
   publicKey <- Signing.toPublicKey secretKey
-  pure (TE.encodeUtf8 (Signing.skName secretKey <> ":" <> B64.encode (BS.take ed25519SeedBytes (Signing.skBytes secretKey) <> Signing.pkBytes publicKey)) <> "\n")
+  pure (TE.encodeUtf8 (Signing.skName secretKey <> ":" <> B64.encode (BS.take Key.ed25519SeedBytes (Signing.skBytes secretKey) <> Signing.pkBytes publicKey)) <> "\n")
 
 -- | The narinfo of a path whose NAR is these bytes, served uncompressed
 -- at this URL and naming these references, signed by 'sigTestKeyText',
