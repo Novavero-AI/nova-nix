@@ -167,7 +167,7 @@ import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValu
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodeName, lambdaCodePos, nameLambdaCode, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
 import Nix.Eval.EvalFormals (FormalDefault (..), hasDefault, lambdaNameText)
-import Nix.Eval.Operator (addToFloat, addToInteger, assertEqual, evalBinary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual, updateLeftLine, updateOperand, updateRightLine)
+import Nix.Eval.Operator (ValueOp (..), addToFloat, addToInteger, assertEqual, evalBinary, evalUpdateChain, expectInt, expectedFailure, nixCompare, primAdd, primDiv, primMul, primSub, thunkPairEqual, updateLeftLine, updateOperand, updateRightLine)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (Forcing (..), PrintOptions (..), XmlLocations (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
@@ -503,26 +503,26 @@ evalBcBinary env bcIdx0 = do
   rightIdx <- cbcArg2 bcIdx0
   case decodeBinaryOp flags_ of
     Just op ->
-      let operate = do
+      let operate valueOp = do
             leftVal <- evalBytecode env leftIdx
             rightVal <- evalBytecode env rightIdx
-            evalBinary force op leftVal rightVal
+            evalBinary force valueOp leftVal rightVal
           -- Each operand under the line naming it, which a failure while
           -- the operand is evaluated gains, as upstream's @Expr::eval@ with
           -- an error context adds it (eval.cc at 2.36.0).
-          operateNamed leftLine rightLine = do
+          operateNamed valueOp leftLine rightLine = do
             leftVal <- addErrorTrace leftLine (evalBytecode env leftIdx)
             rightVal <- addErrorTrace rightLine (evalBytecode env rightIdx)
-            evalBinary force op leftVal rightVal
+            evalBinary force valueOp leftVal rightVal
           updateOperandAt (line, idx) = updateOperand line (evalBytecode env idx)
        in case op of
             OpAnd -> evalShortCircuitAnd env leftIdx rightIdx
             OpOr -> evalShortCircuitOr env leftIdx rightIdx
             OpImpl -> evalShortCircuitImpl env leftIdx rightIdx
             OpAdd -> evalAddition (concatOperand env leftIdx) (concatOperand env rightIdx)
-            OpEq -> operateNamed "in the left operand of '=='" "in the right operand of '=='"
-            OpNeq -> operateNamed "in the left operand of '!='" "in the right operand of '!='"
-            OpConcat -> operateNamed "in the left operand of '++'" "in the right operand of '++'"
+            OpEq -> operateNamed ValueEq "in the left operand of '=='" "in the right operand of '=='"
+            OpNeq -> operateNamed ValueNeq "in the left operand of '!='" "in the right operand of '!='"
+            OpConcat -> operateNamed ValueConcat "in the left operand of '++'" "in the right operand of '++'"
             -- Not through 'operate', which forces both operands before either
             -- is looked at: each operand of a chain is checked before the
             -- next is evaluated.
@@ -530,9 +530,9 @@ evalBcBinary env bcIdx0 = do
             -- Upstream's parser makes these a call of a builtin (@__sub@,
             -- @__mul@ or @__div@; parser.y at 2.24.9), which costs a call
             -- frame while its operands are forced.
-            OpSub -> withCallFrame operate
-            OpMul -> withCallFrame operate
-            OpDiv -> withCallFrame operate
+            OpSub -> withCallFrame (operate ValueSub)
+            OpMul -> withCallFrame (operate ValueMul)
+            OpDiv -> withCallFrame (operate ValueDiv)
             -- The comparisons are a call of @__lessThan@ ('lessThanCall'),
             -- and @<=@ and @>=@ the negation of one, an @ExprOpNot@ whose
             -- argument a failure in the call is under.  The negation is

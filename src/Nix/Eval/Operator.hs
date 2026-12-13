@@ -2,14 +2,29 @@
 
 -- | Binary operator evaluation for Nix.
 --
--- Short-circuiting operators ('OpAnd', 'OpOr', 'OpImpl') are handled in
--- "Nix.Eval" because they must not evaluate both operands, and so is @+@
--- ('OpAdd'), which coerces strings and paths through the evaluator and
--- comes here for its numeric cases ('addToInteger', 'addToFloat'), and so
--- are the unary operators, @!@ an operand that must be a Boolean and
--- negation a subtraction from 0 ('primSub').  Everything else lives here.
+-- 'evalBinary' evaluates @-@, @*@, @\/@, @==@, @!=@ and @++@ ('ValueOp'),
+-- each on the values of its two operands, which "Nix.Eval" evaluates, the
+-- left first.
+--
+-- The others are evaluated in "Nix.Eval": the short-circuit operators
+-- (@&&@, @||@, @->@), which must not evaluate both operands, and @!@,
+-- whose operand must be a Boolean, wholly, and the rest with a part from
+-- here:
+--
+-- * @+@ coerces strings and paths through the evaluator, and comes here
+--   for its numeric cases ('addToInteger', 'addToFloat').
+-- * The comparisons (@\<@, @\<=@, @\>@, @\>=@) are each a call of
+--   upstream's @__lessThan@, three of the four with its operands swapped
+--   or its answer negated, so the four are evaluated in one place: their
+--   operands in the order the call takes them, and the two values compared
+--   here ('nixCompare').
+-- * @//@ gathers the operands of the chain of updates it is part of, which
+--   are evaluated to sets and merged here ('updateOperand',
+--   'evalUpdateChain').
+-- * Negation is a subtraction from 0 ('primSub').
 module Nix.Eval.Operator
-  ( evalBinary,
+  ( ValueOp (..),
+    evalBinary,
     evalUpdate,
     evalUpdateChain,
     updateOperand,
@@ -57,41 +72,41 @@ import Nix.Eval.Types
     typeName,
     typeOfValue,
   )
-import Nix.Expr.Types (BinaryOp (..))
 
 -- | Force function passed by the caller to break the import cycle.
 -- Needed for deep equality on lists and attribute sets.
 type Force m = Thunk -> m NixValue
 
--- | Evaluate a binary operator on two forced values.
---
--- The caller must handle 'OpAdd', the short-circuit operators ('OpAnd',
--- 'OpOr', 'OpImpl') and the comparisons ('OpLt', 'OpLte', 'OpGt',
--- 'OpGte') before calling this, as each evaluates its operands in an order
--- of its own: @+@ and the short-circuit operators look at the left operand
--- before the right is evaluated, and @+@ coerces through the evaluator; a
--- comparison evaluates them in the order upstream's parser passes them to
--- @__lessThan@, and compares them with 'nixCompare'.  The @Force@ function
--- is used only to force the elements of compound values: for deep
--- structural equality.
-evalBinary :: (MonadEval m) => Force m -> BinaryOp -> NixValue -> NixValue -> m NixValue
+-- | The operators 'evalBinary' evaluates, each on its two operands' values
+-- in the order written.  @\<@ has that shape too and is not one of them:
+-- "Nix.Eval" evaluates it with the other comparisons, each the same call
+-- of @__lessThan@ with its operands swapped, its answer negated or both.
+data ValueOp
+  = -- | Subtraction, @-@.
+    ValueSub
+  | -- | Multiplication, @*@.
+    ValueMul
+  | -- | Division, @\/@.
+    ValueDiv
+  | -- | Equality, @==@.
+    ValueEq
+  | -- | Inequality, @!=@.
+    ValueNeq
+  | -- | List concatenation, @++@.
+    ValueConcat
+  deriving (Bounded, Enum, Eq, Show)
+
+-- | Evaluate an operator on its two operands' values, which the caller has
+-- evaluated.  The @Force@ function is used only to force the elements of
+-- compound values: for deep structural equality.
+evalBinary :: (MonadEval m) => Force m -> ValueOp -> NixValue -> NixValue -> m NixValue
 evalBinary forceFn op left right = case op of
-  OpSub -> primSub left right
-  OpMul -> primMul left right
-  OpDiv -> primDiv left right
-  OpEq -> VBool <$> nixEqual forceFn left right
-  OpNeq -> VBool . not <$> nixEqual forceFn left right
-  OpConcat -> evalConcat left right
-  OpUpdate -> evalUpdate (pure left) (pure right)
-  -- Ops whose operands the caller evaluates in an order of their own
-  OpAdd -> throwEvalError "internal error: OpAdd should be handled by eval"
-  OpAnd -> throwEvalError "internal error: OpAnd should be handled by eval"
-  OpOr -> throwEvalError "internal error: OpOr should be handled by eval"
-  OpImpl -> throwEvalError "internal error: OpImpl should be handled by eval"
-  OpLt -> throwEvalError "internal error: OpLt should be handled by eval"
-  OpLte -> throwEvalError "internal error: OpLte should be handled by eval"
-  OpGt -> throwEvalError "internal error: OpGt should be handled by eval"
-  OpGte -> throwEvalError "internal error: OpGte should be handled by eval"
+  ValueSub -> primSub left right
+  ValueMul -> primMul left right
+  ValueDiv -> primDiv left right
+  ValueEq -> VBool <$> nixEqual forceFn left right
+  ValueNeq -> VBool . not <$> nixEqual forceFn left right
+  ValueConcat -> evalConcat left right
 
 -- | @+@ once its left operand is an integer, given the right: upstream's
 -- @ExprConcatStrings::eval@ (eval.cc at 2.24.9) adds a number and refuses

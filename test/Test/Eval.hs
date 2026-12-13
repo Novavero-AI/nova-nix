@@ -226,7 +226,7 @@ import Nix.Eval.Context (contextRequest)
 import qualified Nix.Eval.Context as Context
 import Nix.Eval.EvalFormals (EvalFormal (..), EvalFormals (..), FormalDefault (..))
 import Nix.Eval.IO (EvalFailure (..), EvalState (..), SessionStore (..), allowEvalPath, evalBaseEnv, newEvalStateWith, nixPathSearchPath, renderEvalFailure, resolveSearchPathRoots, runEvalIO, runEvalIOTraced, sourceCopies)
-import Nix.Eval.Operator (evalUpdate)
+import Nix.Eval.Operator (ValueOp (..), evalBinary, evalUpdate)
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (ExprPath (..), ImportFromDerivation (..), LinkRead (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, symlinkedAncestor, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
@@ -480,6 +480,19 @@ testEvalComparison = do
         assertEval "gte" "3 >= 3" (VBool True),
       runTest "string compare" $
         assertEval "str-lt" "\"abc\" < \"def\"" (VBool True),
+      -- Every operator evalBinary takes, on 7 and 2; ++ refuses the left
+      -- operand first.
+      runTest "evalBinary evaluates each operator it takes" $
+        assertEqual
+          "on 7 and 2"
+          [ (ValueSub, Right (VInt 5)),
+            (ValueMul, Right (VInt 14)),
+            (ValueDiv, Right (VInt 3)),
+            (ValueEq, Right (VBool False)),
+            (ValueNeq, Right (VBool True)),
+            (ValueConcat, Left "expected a list but found an integer: 7")
+          ]
+          [(op, runPureEval (evalBinary force op (VInt 7) (VInt 2))) | op <- [minBound .. maxBound]],
       -- <= and >= are negated swapped <, so NaN compares as upstream:
       -- nan <= x and nan >= x are true while nan < x and nan == nan are
       -- false ((1.0e308 * 10) * 0.0 is inf * 0.0, i.e. nan).
