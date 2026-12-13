@@ -95,7 +95,7 @@ import Data.Word (Word32)
 import qualified Network.HTTP.Client as HTTP
 import Network.HTTP.Types.Header (Header, hETag, hIfNoneMatch, hRetryAfter, hUserAgent)
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Http.Manager (transferManager)
+import Nix.Http.Manager (UnmarkedSocket, transferManager)
 import Nix.Http.Proxy (ProxyRefusal (..), proxyRefusalMessage)
 import Nix.Logger (Logger, logWarning)
 import Paths_nova_nix (version)
@@ -720,13 +720,14 @@ responseFailure url response = case responseError status (erBody response) of
 -- 'HTTP.TlsNotSupported' when the manager has no TLS.  A redirect loop
 -- (@CURLE_TOO_MANY_REDIRECTS@) and a body whose content encoding cannot
 -- be decoded (@CURLE_BAD_CONTENT_ENCODING@) complete the set, beside a
--- refused proxy upstream does not retry ('proxyRefusalFailure').  Every
--- other transport failure is transient, name resolution and TLS included.
--- A timeout is too, where 2.36.0 retries none (@CURLE_OPERATION_TIMEDOUT@),
--- until nova-nix models upstream's @connect-timeout@ and
--- @stalled-download-timeout@: until then the client's one timeout is its
--- own 30 seconds for a response to begin, and one that fails is not yet
--- the transfer upstream gives up on.  The
+-- refused proxy upstream does not retry ('proxyRefusalFailure') and a
+-- socket that could not be marked close-on-exec (t'UnmarkedSocket').
+-- Every other transport failure is transient, name resolution and TLS
+-- included.  A timeout is too, where 2.36.0 retries none
+-- (@CURLE_OPERATION_TIMEDOUT@), until nova-nix models upstream's
+-- @connect-timeout@ and @stalled-download-timeout@: until then the
+-- client's one timeout is its own 30 seconds for a response to begin,
+-- and one that fails is not yet the transfer upstream gives up on.  The
 -- message names the URL and the failure only: the client's own rendering
 -- prints the whole request record over a dozen lines, and a retry would
 -- repeat it.
@@ -746,6 +747,8 @@ exceptionFailure describe err = case err of
     HTTP.HttpZlibException _ -> FatalFailure (describe (show content))
     HTTP.InternalException inner
       | Just refusal <- fromException inner -> proxyRefusalFailure describe refusal
+    HTTP.ConnectionFailure inner
+      | Just unmarked <- fromException inner -> FatalFailure (describe (displayException (unmarked :: UnmarkedSocket)))
     _ -> TransientFailure noRetryHint (describe (show content))
 
 -- | A refused proxy as an attempt's failure, as upstream classifies the

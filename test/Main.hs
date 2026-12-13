@@ -38,7 +38,7 @@ import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, test
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Key (testKeys)
 import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParseWarnings, testParseWarningsIO, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testShownExpr, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
-import Test.Proxy (testProxyRoutingIO, testProxyRules)
+import Test.Proxy (idleProgram, idleProgramFlag, testInheritedSocketsIO, testProxyRoutingIO, testProxyRules)
 import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure, testPushServer, testPushSource)
 import Test.Realise (testDepGraph, testRealise)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
@@ -71,6 +71,7 @@ main = do
     [flag] | flag == builderJobChildFlag -> builderJobChild
     [flag] | flag == sessionChildFlag -> sessionChild
     [flag, record] | flag == environmentChildFlag -> environmentChild record
+    [flag] | flag == idleProgramFlag -> idleProgram
     [flag] | flag == writeCliJsonFlag -> BS.writeFile cliJsonPath Ref.referenceJson
     flag : rest | flag == windowsSandboxInstallFlag -> windowsSandboxInstall rest
     flag : rest | flag == daemonPipeAccountsFlag -> daemonPipeAccounts rest
@@ -334,6 +335,7 @@ runSuite = do
           testBuildCores,
           testProxyRules,
           testProxyRoutingIO,
+          testInheritedSocketsIO,
           testPushPure,
           testPushClosureIO,
           testPushSource,

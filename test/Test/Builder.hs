@@ -118,7 +118,7 @@ import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import Data.Traversable (for)
 import Data.Tuple (swap)
 import Data.Word (Word32, Word64, Word8)
-import Foreign.C.Error (Errno (..), eACCES, eAGAIN, eINVAL, eIO, eLOOP, eMFILE, eNOENT, eNOTDIR, errnoToIOError, getErrno)
+import Foreign.C.Error (Errno (..), eACCES, eAGAIN, eBADF, eINVAL, eIO, eLOOP, eMFILE, eNOENT, eNOTDIR, errnoToIOError, getErrno)
 import Foreign.C.String (withCString)
 import Foreign.C.Types (CChar, CInt (..), CLong (..), CSize (..), CULong (..))
 import Foreign.Marshal.Alloc (alloca, free)
@@ -152,6 +152,7 @@ import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath,
 import qualified Nix.Hash as Hash
 import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
 import Nix.Http (FetchRetryPolicy (..), Jitter (..), RateLimit (..), RetryAfter (..), RetryEffects (..), RetryHint (..), TransferError (..), defaultFetchRetryPolicy, errorResponse, fetchExceptionFailure, ioRetryEffects, noRetryHint, responseError, responseFailure, retryAfterHeader, retryAfterMs, retryDelayBounds, retryTransient, s3ErrorCode, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
+import Nix.Http.Manager (UnmarkedSocket (..))
 import Nix.Key (generateSecretKey, renderPublicKey, renderSecretKey, renderSignature, sigKeyName)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logError, logMessage, logWarning, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
@@ -8663,13 +8664,14 @@ testFetchMirrors = do
             request = HTTP.defaultRequest
          in assertEqual
               "classes"
-              (replicate 4 True, replicate 4 False)
+              (replicate 5 True, replicate 4 False)
               ( map
                   transient
                   [ HTTP.HttpExceptionRequest request HTTP.ConnectionTimeout,
                     HTTP.HttpExceptionRequest request (HTTP.ResponseBodyTooShort 100 5),
                     HTTP.HttpExceptionRequest request HTTP.ResponseTimeout,
-                    HTTP.HttpExceptionRequest request (HTTP.InternalException (toException connectionReset))
+                    HTTP.HttpExceptionRequest request (HTTP.InternalException (toException connectionReset)),
+                    HTTP.HttpExceptionRequest request (HTTP.ConnectionFailure (toException connectionReset))
                   ],
                 map
                   transient
@@ -8678,6 +8680,18 @@ testFetchMirrors = do
                     HTTP.HttpExceptionRequest request HTTP.TlsNotSupported,
                     HTTP.HttpExceptionRequest request (HTTP.TooManyRedirects [])
                   ]
+              ),
+      -- Upstream fails a transfer whose socket its callback could not
+      -- mark with the callback's failure, and never retries it.
+      runTest "a socket that cannot be marked close-on-exec fails the transfer in upstream's words" $
+        let unmarked = UnmarkedSocket (errnoToIOError "setCloseOnExec" eBADF Nothing Nothing)
+            marking = if SI.os == "mingw32" then "changing handle inheritability" else "setting close-on-exec flag"
+         in assertEqual
+              "failure"
+              (Just ("download error fetching u: " <> marking <> ": Bad file descriptor"))
+              ( case fetchExceptionFailure "u" (HTTP.HttpExceptionRequest HTTP.defaultRequest (HTTP.ConnectionFailure (toException unmarked))) of
+                  Subst.FatalFailure message -> Just message
+                  Subst.TransientFailure _ _ -> Nothing
               ),
       -- The attempt boundary: an IOException there is a failure writing
       -- the output, and an asynchronous exception is never caught.
