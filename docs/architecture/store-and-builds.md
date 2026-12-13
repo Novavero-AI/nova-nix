@@ -283,7 +283,8 @@ It speaks upstream's worker protocol, over a Unix socket at upstream's
 path on Linux and macOS and over a named pipe on Windows, and a nova-nix
 command can go through upstream's daemon as well as its own. On the wire
 every path is named under `/nix/store`, wherever the store's files are. On
-Windows the daemon builds only for a client `trusted-users` names, as
+Windows the daemon refuses a client `trusted-users` does not name every
+request to build a derivation, as
 [Windows](windows.md#the-daemon-and-the-service) says.
 
 A command does not hold an open store. It runs over a record of what it

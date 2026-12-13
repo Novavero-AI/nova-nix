@@ -135,9 +135,10 @@ everywhere else, with one exception noted below.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
 - A builder runs as you, in a Win32 job object, with no sandbox.
-- The daemon builds only for a client `trusted-users` names, because a build
-  through it runs as the daemon's own account; upstream's daemon builds for
-  every client it admits.
+- The daemon refuses a client `trusted-users` does not name every request to
+  build a derivation, outputs already valid or substitutable included, because
+  a build through it runs as the daemon's own account; upstream's daemon builds
+  for every client it admits, whatever its builds run as.
 
 The evaluator and the hashing of store paths are the same code on every
 platform, so the Linux checks cover what they compute. The exception is a

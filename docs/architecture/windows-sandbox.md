@@ -404,10 +404,11 @@ Rejected:
 ## What is open
 
 Not built: the service's install and account; a build through the daemon
-as a slot's account, until which the daemon refuses a build to a client it
-does not trust; the probe that the service and its slots are there; the
-pool a build's kind names; a Windows test that pins the fallback; a build
-of nova-pkgs in the sandbox; and the network rule.
+as a slot's account, until which the daemon refuses every request to build
+a derivation from a client it does not trust; the probe that the service
+and its slots are there; the pool a build's kind names; a Windows test
+that pins the fallback; a build of nova-pkgs in the sandbox; and the
+network rule.
 
 Not designed:
 

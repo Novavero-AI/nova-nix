@@ -270,17 +270,19 @@ machine shuts down, and writes what it says to the Application event log
 under the source `nova-nix`. Started any other way, it runs in the
 console as whoever starts it. It is designed to run as a service under
 the virtual account `NT SERVICE\nova-nix`, which would keep the store in
-place of the installing user, so that a user who cannot write the store
-builds into it through the service. The install that registers the
-service, and that account, are not built.
+place of the installing user, so that a user who cannot write the store,
+and whom `trusted-users` names, builds into it through the service. The
+install that registers the service, and that account, are not built.
 
 A build through the daemon runs as the daemon's own account, since
-Windows has no build users yet. So a client the daemon does not trust may
-not have a derivation built or checked: the daemon refuses the request
-before any work, saying that only a user in `trusted-users` may build
-through it, and ends the connection. Such a client is still served
-queries, substitution, and the paths it adds. Upstream's daemon builds
-for every client it admits, because its builds run as build users. Once
+Windows has no build users yet. So a client `trusted-users` does not name
+is refused every request to build a derivation, whether a build, a check
+or a build with results, and whether or not the outputs are already valid
+or a cache holds them: the daemon refuses the request before any work,
+saying that only a user in `trusted-users` may build through it, and ends
+the connection. Such a client is still served queries, the paths it adds,
+and a store path named as a path, which is substituted. Upstream's daemon
+builds for every client it admits, whatever its builds run as. Once
 builds run as the build accounts of
 [the Windows sandbox](windows-sandbox.md), an untrusted client's build is
 served here too.
