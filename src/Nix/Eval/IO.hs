@@ -291,13 +291,12 @@ import Nix.Fetch.Download
     downloadBytes,
     downloadBytesConditional,
     downloadFileConditional,
-    isZipDownload,
     withUrlBodyConditional,
   )
 import Nix.Fetch.FileUrl (fileUrlRead, fileUrlRefusalDetail)
-import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..))
+import Nix.Fetch.Input (Input (..), InputContext (..), Scheme (..), TarballUrl, tarballParsedUrl, tarballUrl, tarballUrlText)
 import Nix.Fetch.Tree (Blob, Tree, treeNarBytes, treeNarHash, withTreeNarSource)
-import Nix.Fetch.Url (resolvePseudoUrl, runChecked)
+import Nix.Fetch.Url (isZipUrl, resolvePseudoUrl, runChecked)
 import Nix.Flake.Ref (FlakeRef (..))
 import Nix.Flake.Registry
   ( RegistryEntry,
@@ -938,14 +937,20 @@ throughText rewritten bytes = either (const bytes) (TE.encodeUtf8 . rewritten) (
 -- | The store path of what an entry upstream downloads names, downloaded
 -- from its URL ('resolvePseudoUrl') and unpacked as upstream's
 -- @downloadTarball@ does it, as @source@; or, when that fails, nothing,
--- with upstream's warning.  An entry with no UTF-8 reading cannot be
--- downloaded here.  Like upstream's, the download is not held to
--- @allowed-uris@.
+-- with upstream's warning.  The URL is parsed first, as upstream's
+-- tarball fetcher parses it, the parser's warnings given, and one the
+-- parser refuses is not downloaded ('tarballUrl').  An entry with no
+-- UTF-8 reading cannot be downloaded here.  Like upstream's, the
+-- download is not held to @allowed-uris@.
 downloadEntry :: BS.ByteString -> EvalIO (Maybe BS.ByteString)
 downloadEntry entry = case TE.decodeUtf8' entry of
   Left _ -> failed
-  Right path -> fetchArchive (resolvePseudoUrl path) "source" Nothing >>= either (const failed) (pure . Just . TE.encodeUtf8)
+  Right path -> do
+    let (parsed, warnings) = runChecked (tarballUrl (resolvePseudoUrl path))
+    mapM_ warnMessage warnings
+    either (const failed) download parsed
   where
+    download url = fetchArchive url "source" Nothing >>= either (const failed) (pure . Just . TE.encodeUtf8)
     failed = Nothing <$ warnMessage ("Nix search path entry '" <> bytesToTextLossy entry <> "' cannot be downloaded, ignoring")
 
 -- | Allow a root as upstream's constructor allows one: the root, and the
@@ -1062,9 +1067,13 @@ fetchFlakeInput entry input = do
       stated <- either throwEvalError pure (fst (runChecked (maybeStrAttr "narHash" (inputAttrs input))))
       traverse_ (either (throwEvalError . refusalText (icFeatures ctx)) pure . parseNarHash . bytesToTextLossy) stated
       copySource HostSource Fetched path "source" Set.empty Nothing
-    (Just SchemeTarball, _, Just (Right url)) -> fetching $ do
-      pin <- traverse narHashPin (textAttr "narHash")
-      fetchArchiveToStore url name pin >>= either fetchFailure pure
+    (Just SchemeTarball, _, Just (Right url)) -> do
+      -- Parsed as the input's name parsed it, and outside the line, as
+      -- upstream reports what its URL parser refuses under none.
+      parsed <- either throwEvalError pure (fst (runChecked (tarballUrl url)))
+      fetching $ do
+        pin <- traverse narHashPin (textAttr "narHash")
+        fetchArchiveToStore parsed name pin >>= either fetchFailure pure
     (Just SchemeFile, _, Just (Right url)) -> fetching $ do
       pin <- traverse narHashPin (textAttr "narHash")
       bytes <- fetchUrlBytes url >>= either throwEvalError pure
@@ -3410,8 +3419,8 @@ addedWithReferences name refs entry = do
 -- upstream downloads is not ('downloadEntry').  A download the session's
 -- cache holds a fresh result of is not made again, and one it holds an
 -- expired result of is asked about first ('cachedFetch').
-fetchArchive :: Text -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either FetchFailure Text)
-fetchArchive url name pin = do
+fetchArchive :: TarballUrl -> Text -> Maybe (BS.ByteString, BS.ByteString -> Text) -> EvalIO (Either FetchFailure Text)
+fetchArchive parsed name pin = do
   st <- EvalIO ask
   refusal <- wrapIO (localArchiveRefusal (esStoreDir st) url)
   case refusal of
@@ -3424,21 +3433,25 @@ fetchArchive url name pin = do
           url
           name
           pin
-          (downloadArchive st scratch url source)
+          (downloadArchive st scratch parsed source)
           (storeUnpacked scratch)
   where
+    url = tarballUrlText parsed
     storeUnpacked scratch (warnings, unpacked) = do
       mapM_ warnMessage warnings
       either (pure . Left) (storeArchive scratch name pin) unpacked
 
 -- | An archive's download, unpacked in the scratch directory.  A URL for a
--- zip is downloaded to a file first, so the archive is read through its
--- central directory, as upstream reads it.
-downloadArchive :: EvalState -> FilePath -> Text -> DownloadSource -> Maybe (ETag, Entry) -> IO (Either Text (Delivery Entry ([Text], Either FetchFailure (Tree Blob))))
-downloadArchive st scratch url source held
-  | isZipDownload source = downloadFileConditional (esLogger st) (esFetchRetry st) held url source archive >>= traverse (traverse (const (unpackArchiveFile scratch archive)))
+-- zip, one whose parsed path's last segment ends in @.zip@ in any case
+-- ('isZipUrl', as @downloadTarball_@ in tarball.cc decides), is
+-- downloaded to a file first, so the archive is read through its central
+-- directory, as upstream reads it.
+downloadArchive :: EvalState -> FilePath -> TarballUrl -> DownloadSource -> Maybe (ETag, Entry) -> IO (Either Text (Delivery Entry ([Text], Either FetchFailure (Tree Blob))))
+downloadArchive st scratch parsed source held
+  | isZipUrl (tarballParsedUrl parsed) = downloadFileConditional (esLogger st) (esFetchRetry st) held url source archive >>= traverse (traverse (const (unpackArchiveFile scratch archive)))
   | otherwise = withUrlBodyConditional (esLogger st) (esFetchRetry st) held url source (unpackArchive scratch)
   where
+    url = tarballUrlText parsed
     archive = scratch </> zipDownloadName
 
 -- | A file's download, added to the store under the name at the path its

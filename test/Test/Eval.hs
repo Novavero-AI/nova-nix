@@ -479,6 +479,7 @@ import Nix.Fetch.FileUrl
     fileUrlRead,
     fileUrlRefusalDetail,
   )
+import qualified Nix.Fetch.Input as Input
 import Nix.Fetch.Url
   ( percentEncode,
     resolvePseudoUrl,
@@ -594,6 +595,8 @@ import Test.Harness
     evalNixInFile,
     evalNixWith,
     fetchedStorePath,
+    fileUrlAt,
+    fileUrlOf,
     findTestShell,
     fixtureGit,
     forceRemoveIfExists,
@@ -8621,7 +8624,7 @@ testSearchPathEntriesIO = do
       -- has this name.
       relativeAbsent = "nova-nix-test-absent-entry"
       -- A file URL naming no archive, so its download fails here.
-      absentArchive = "file://" <> canonPathValue (T.pack (dir </> "absent.tar.gz"))
+      absentArchive = fileUrlOf (dir </> "absent.tar.gz")
       flakeEntry = "[ { path = \"flake:nova-probe-nonexistent\"; } { prefix = \"foo\"; path = " <> nixQuotedPath found <> "; } ]"
       withFlakes = evalPolicyIO unrestrictedPolicy {epExperimentalFeatures = parseFeatures "flakes"} [] [] dir
       refusedWith label expected outcome = runTestM label (assertEqual label (Left expected) <$> outcome)
@@ -12023,7 +12026,6 @@ testRealiseContextIO = do
       storeDir = StoreDir (root </> "store")
       twoOutputs = "(derivation { name = \"two\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputs = [ \"out\" \"dev\" ]; })"
       outOfTwo = "\"${" <> twoOutputs <> "}\""
-      fileUrl path = "file://" <> canonPathValue (T.pack path)
       nixString text = "\"" <> T.replace "\"" "\\\"" (T.replace "\\" "\\\\" text) <> "\""
       evalWith = evalUnder unrestrictedPolicy
       evalUnder policy store source = do
@@ -12415,7 +12417,7 @@ testRealiseContextIO = do
           -- Input::fetchToStore in fetchers.cc at 2.24.9), so a read-only
           -- evaluation reads it through its context.
           runTestM "a read-only session imports a fetchTarball result through its context" $
-            readsAs "from a tarball" ("(import \"${builtins.fetchTarball " <> nixString (fileUrl tarball) <> "}/default.nix\").v"),
+            readsAs "from a tarball" ("(import \"${builtins.fetchTarball " <> nixString (fileUrlOf tarball) <> "}/default.nix\").v"),
           -- nix-instantiate --eval computes these paths without writing
           -- them (prim_toFile and addPath in primops.cc).
           runTestM "a read-only session computes the path of a toFile result and writes nothing" $
@@ -12487,7 +12489,7 @@ testRealiseContextIO = do
             let dir = root </> "fetching-made-store"
             forceRemoveIfExists dir
             (ops, calls) <- fakeMakingStore (const False)
-            answer <- evalAt dir (readOnlyOver ops) ("builtins.fetchurl " <> nixString (fileUrl fetchedFile))
+            answer <- evalAt dir (readOnlyOver ops) ("builtins.fetchurl " <> nixString (fileUrlOf fetchedFile))
             asked <- calls
             made <- Dir.doesPathExist dir
             pure $ case answer of
@@ -12500,7 +12502,7 @@ testRealiseContextIO = do
                 tarballNar = NAR.serialise (NAR.NarDirectory [("default.nix", NAR.NarRegular False "{ v = \"from a tarball\"; }\n")])
             forceRemoveIfExists dir
             (ops, calls) <- fakeMakingStore (const False)
-            answer <- evalAt dir (readOnlyOver ops) ("builtins.fetchTarball " <> nixString (fileUrl tarball))
+            answer <- evalAt dir (readOnlyOver ops) ("builtins.fetchTarball " <> nixString (fileUrlOf tarball))
             asked <- calls
             made <- Dir.doesPathExist dir
             pure $ case answer of
@@ -12536,7 +12538,7 @@ testRealiseContextIO = do
           runTestM "a read-only session writes what a fetcher fetches" $ do
             let dir = root </> "fetching-store"
             (ops, _) <- fakeRealiseStore (const False) Nothing
-            answer <- evalAt dir (readOnlyOver ops) ("builtins.fetchurl " <> nixString (fileUrl fetchedFile))
+            answer <- evalAt dir (readOnlyOver ops) ("builtins.fetchurl " <> nixString (fileUrlOf fetchedFile))
             case answer of
               Right val | Just sp <- fetchedStorePath val -> do
                 there <- Dir.doesPathExist (storePathToFilePath (StoreDir dir) sp)
@@ -12548,7 +12550,7 @@ testRealiseContextIO = do
             let pin = sha256Digest "pinned\n"
             held <- either (fail . show) pure (makeFixedOutputPath "held-file" "sha256" FlatIngestion pin)
             (ops, _) <- fakeRealiseStore (== held) Nothing
-            answer <- evalWith (readOnlyOver ops) ("builtins.fetchurl { url = " <> nixString (fileUrl (root </> "absent" </> "held-file")) <> "; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }")
+            answer <- evalWith (readOnlyOver ops) ("builtins.fetchurl { url = " <> nixString (fileUrlOf (root </> "absent" </> "held-file")) <> "; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }")
             pure (assertEqual "answer" (Right (storePathStringValue held)) (either (Left . failureMessage) Right answer)),
           -- builtins.path with a sha256 has the same early exit (addPath in
           -- primops.cc): the source, absent here, is never read.
@@ -12579,10 +12581,10 @@ testRealiseContextIO = do
             renamed <- heldUnder "renamed"
             queried <- heldUnder "held-file?x=y"
             slashed <- heldUnder "held-file"
-            fromName <- answerFor renamed (pinnedAt (fileUrl (root </> "absent" </> "held-file")) " name = \"renamed\";")
-            fromQuery <- answerFor queried (pinnedAt (fileUrl (root </> "absent" </> "held-file") <> "?x=y") "")
-            fromEmptyName <- answerFor queried (pinnedAt (fileUrl (root </> "absent" </> "held-file") <> "?x=y") " name = \"\";")
-            fromSlash <- answerFor slashed (pinnedAt (fileUrl (root </> "absent" </> "held-file") <> "//") "")
+            fromName <- answerFor renamed (pinnedAt (fileUrlOf (root </> "absent" </> "held-file")) " name = \"renamed\";")
+            fromQuery <- answerFor queried (pinnedAt (fileUrlOf (root </> "absent" </> "held-file") <> "?x=y") "")
+            fromEmptyName <- answerFor queried (pinnedAt (fileUrlOf (root </> "absent" </> "held-file") <> "?x=y") " name = \"\";")
+            fromSlash <- answerFor slashed (pinnedAt (fileUrlOf (root </> "absent" </> "held-file") <> "//") "")
             pure $
               assertEqual "name" (Right (storePathStringValue renamed)) fromName
                 `andThen` assertEqual "query" (Right (storePathStringValue queried)) fromQuery
@@ -12592,7 +12594,7 @@ testRealiseContextIO = do
             let pin = sha256Digest "a tree's NAR"
             held <- either (fail . show) pure (makeFixedOutputPath "source" "sha256" NarIngestion pin)
             (ops, _) <- fakeRealiseStore (== held) Nothing
-            answer <- evalWith (readOnlyOver ops) ("builtins.fetchTarball { url = " <> nixString (fileUrl (root </> "absent" </> "held.tar.gz")) <> "; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }")
+            answer <- evalWith (readOnlyOver ops) ("builtins.fetchTarball { url = " <> nixString (fileUrlOf (root </> "absent" </> "held.tar.gz")) <> "; sha256 = \"" <> Hash.bytesToHexText pin <> "\"; }")
             pure (assertEqual "answer" (Right (storePathStringValue held)) (either (Left . failureMessage) Right answer)),
           -- A flat builtins.path copy of the same bytes under the fetch's
           -- name lands at the path the pin names, computed and unwritten
@@ -12602,7 +12604,7 @@ testRealiseContextIO = do
             let pin = sha256Digest "child\n"
                 source =
                   "let copied = builtins.path { path = ./filtered/child; name = \"held-copy\"; recursive = false; }; in builtins.seq copied (builtins.fetchurl { url = "
-                    <> nixString (fileUrl (root </> "absent" </> "held-copy"))
+                    <> nixString (fileUrlOf (root </> "absent" </> "held-copy"))
                     <> "; sha256 = \""
                     <> Hash.bytesToHexText pin
                     <> "\"; })"
@@ -12615,7 +12617,7 @@ testRealiseContextIO = do
               (Left _, Right val) | fetchedStorePath val == Just expected -> Pass
               other -> Fail ("expected a download in the read-only session and the computed copy in the read-write one, got: " <> T.pack (show other)),
           runTestM "a read-only session reads a fetchurl result through its context" $
-            readsAs "fetched bytes\n" ("builtins.readFile \"${builtins.fetchurl " <> nixString (fileUrl fetchedFile) <> "}\""),
+            readsAs "fetched bytes\n" ("builtins.readFile \"${builtins.fetchurl " <> nixString (fileUrlOf fetchedFile) <> "}\""),
           runTestM "a read-only session reads a fetchGit result through its context" $
             readsAs "1.2.3\n" ("builtins.readFile \"${" <> gitFetch Nothing <> "}/VERSION\""),
           -- The first session records the pinned fetch, and the second
@@ -12632,7 +12634,7 @@ testRealiseContextIO = do
           -- read-only session does not ask.
           runTestM "a read-only session adds what a fetcher fetched as it lands, and asks the store nothing about it" $ do
             (ops, calls) <- fakeRealiseStore (const False) Nothing
-            answer <- evalWith (readOnlyOver ops) ("builtins.readFile \"${builtins.fetchurl " <> nixString (fileUrl fetchedFile) <> "}\"")
+            answer <- evalWith (readOnlyOver ops) ("builtins.readFile \"${builtins.fetchurl " <> nixString (fileUrlOf fetchedFile) <> "}\"")
             asked <- calls
             pure (assertEqual "answer and calls" (Right (mkStr "fetched bytes\n"), [FakeAdded]) (answer, asked)),
           runTestM "a read-only session over a store that does not exist refuses, and makes no directory, metadata, database or lock" $ do
@@ -14454,7 +14456,6 @@ testEmptyHashIO = do
       payload = "payload\n"
       tarballData = "data\n"
       pathText = canonPathValue . T.pack
-      fileUrl p = "file://" <> pathText p
       warning algo zero = "warning: found empty hash, assuming '" <> algo <> "-" <> zero <> "'"
       sha256Warning = warning "sha256" (T.replicate 43 "A" <> "=")
       drvPath fields = "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; " <> fields <> " }).drvPath"
@@ -14464,15 +14465,12 @@ testEmptyHashIO = do
           "  got:       sha256:" <> Nix32.encode got
         ]
       pathMismatch = "error: store path mismatch in (possibly filtered) path added from '" <> pathText tree <> "'"
-      tarballUrl = fileUrl (root </> "tree.tar.gz")
+      tarballUrl = fileUrlOf (root </> "tree.tar.gz")
       tarballOf topDir topData = GZip.compress (Tar.write [TarEntry.directoryEntry topDir, TarEntry.fileEntry topData (BL.fromStrict tarballData)])
       zeroSri = "sha256-" <> T.replicate 43 "A" <> "="
       -- Upstream names the input by its URL with the pin as a parameter,
-      -- the parameter's "=" percent-encoded; a Windows path's URL, which
-      -- its parser refuses, is named as it was given.
-      tarballInput
-        | SI.os == "mingw32" = tarballUrl
-        | otherwise = tarballUrl <> "?narHash=sha256-" <> T.replicate 43 "A" <> "%3D"
+      -- the parameter's "=" percent-encoded.
+      tarballInput = tarballUrl <> "?narHash=sha256-" <> T.replicate 43 "A" <> "%3D"
       tarballCase =
         emits
           "an empty fetchTarball pin warns, then the unpacked tree's hash is reported in 2.36.0's words"
@@ -14496,8 +14494,8 @@ testEmptyHashIO = do
         emits "an empty outputHash with no algorithm is refused without a warning" (drvPath "outputHash = \"\";") ["error: empty hash requires explicit hash algorithm"],
         emits
           "an empty fetchurl pin warns, then the file's hash is reported"
-          ("builtins.fetchurl { url = \"" <> fileUrl file <> "\"; sha256 = \"\"; }")
-          (sha256Warning : fetchMismatch (fileUrl file) (sha256Digest payload)),
+          ("builtins.fetchurl { url = \"" <> fileUrlOf file <> "\"; sha256 = \"\"; }")
+          (sha256Warning : fetchMismatch (fileUrlOf file) (sha256Digest payload)),
         tarballCase,
         emits
           "an empty builtins.path pin warns, then the copy is refused"
@@ -15903,6 +15901,42 @@ testEvalPolicyRules = do
           `andThen` assertEqual "fragment" "URL using bad/illegal format or missing URL (3) URL rejected: Bad fragment" (fileUrlRefusalDetail BadFragment)
           `andThen` assertEqual "nul" "URL using bad/illegal format or missing URL (3) " (fileUrlRefusalDetail NulInPath)
           `andThen` assertEqual "open" "Could not read a file:// file (37) Could not open file /d/%C3%A9/" (fileOpenDetail (FileRead "/d/\195\169/" "/d/%C3%A9/")),
+      -- Upstream's tarball fetcher parses its URL before it reads
+      -- anything (downloadTarball_ in tarball.cc at 2.36.0), so what its
+      -- URL parser refuses the fetch refuses, in the parser's words: a
+      -- file URL whose authority names a host, the names curl reads as
+      -- this machine among them, a drive there, which is a host's name to
+      -- the parser on every platform, and a URL the grammar does not read.
+      -- An authority with an empty host is none to the parser.  The
+      -- parser's warnings are given, and the input is named by the URL
+      -- it wrote back, with the NAR hash as a parameter.
+      runTest "a tarball's URL is refused, warned of and named as upstream's URL parser reads it" $
+        let parsed = Url.runChecked . Input.tarballUrl
+            at = either Just (const Nothing) . fst . parsed
+            hostIn url host = Just ("file:// URL '" <> url <> "' has unexpected authority '" <> host <> "'")
+            named narHash = fmap (Input.tarballInputUrl narHash) . fst . parsed
+         in assertEqual "host" (hostIn "file://host/x.tar" "host") (at "file://host/x.tar")
+              `andThen` assertEqual "localhost" (hostIn "file://localhost/x.tar" "localhost") (at "file://localhost/x.tar")
+              `andThen` assertEqual "loopback" (hostIn "file://127.0.0.1/x.tar" "127.0.0.1") (at "file://127.0.0.1/x.tar")
+              `andThen` assertEqual "ipv6" (hostIn "file://[::1]/x.tar" "[::1]") (at "file://[::1]/x.tar")
+              `andThen` assertEqual "user-and-port" (hostIn "file://u@h:80/x.tar" "u@h:80") (at "file://u@h:80/x.tar")
+              `andThen` assertEqual "decoded" (hostIn "file://h%41/x.tar" "hA") (at "file://h%41/x.tar")
+              `andThen` assertEqual "application" (hostIn "tarball+file://host/x.tar" "host") (at "tarball+file://host/x.tar")
+              `andThen` assertEqual "drive" (hostIn "file://C:/x.tar" "C") (at "file://C:/x.tar")
+              `andThen` assertEqual "localhost-before-drive" (hostIn "file://localhost/C:/x.tar" "localhost") (at "file://localhost/C:/x.tar")
+              `andThen` assertEqual "rooted-drive" Nothing (at "file:///C:/x.tar")
+              `andThen` assertEqual "empty" Nothing (at "file:///x.tar")
+              `andThen` assertEqual "no-authority" Nothing (at "file:/x.tar")
+              `andThen` assertEqual "port-alone" Nothing (at "file://:80/x.tar")
+              `andThen` assertEqual "user-alone" Nothing (at "file://u@/x.tar")
+              `andThen` assertEqual "remote" Nothing (at "https://host/x.tar")
+              `andThen` assertEqual "no-scheme" (Just "'x.tar' doesn't have a scheme") (at "x.tar")
+              `andThen` assertEqual "space" (Just "'file:///a b.tar' is not a valid URL: leftover") (at "file:///a b.tar")
+              `andThen` assertEqual "bracket" (Just "'http://[::1' is not a valid URL: mismatch") (at "http://[::1")
+              `andThen` assertEqual "warned" ["dubious URI query 'foo' is missing equal sign '=', ignoring"] (snd (parsed "file:///x.tar?foo"))
+              `andThen` assertEqual "named" (Right "file:///x.tar") (named Nothing "file:///x.tar?foo")
+              `andThen` assertEqual "named-pinned" (Right "file:///x.tar?narHash=sha256-AAAA%3D") (named (Just "sha256-AAAA=") "file:///x.tar?foo")
+              `andThen` assertEqual "url-as-given" (Right "file:///x.tar?foo") (Input.tarballUrlText <$> fst (parsed "file:///x.tar?foo")),
       runTest "the path refusal names pure mode when it is on" $
         assertEqual "pure" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy "/etc")
           `andThen` assertEqual "both" "access to absolute path '/etc' is forbidden in pure evaluation mode (use '--impure' to override)" (forbiddenPathMessage purePolicy {epRestrictEval = True} "/etc"),
@@ -16255,7 +16289,23 @@ testEvalPolicyIO = do
             -- off the path before it looks, so the file is found there.
             if SI.os == "mingw32"
               then runTest "a tarball's file is asked for as its URL's path, dot segments and all (skipped: Windows takes a .. off a path before it looks)" Pass
-              else expectLeftEnding "a tarball's file is asked for as its URL's path, dot segments and all" ("tarball \"" <> pathText allowed <> "/none/../data.txt\" does not exist.") (unrestricted ("builtins.fetchTarball \"" <> encodedFileUrl allowed <> "/none/../data.txt\"")),
+              else expectLeftEnding "a tarball's file is asked for as its URL's path, dot segments and all" ("tarball \"" <> pathText allowed <> "/none/../data.txt\" does not exist.") (unrestricted ("builtins.fetchTarball \"" <> fileUrlOf (allowed </> "none" </> ".." </> "data.txt") <> "\"")),
+            -- The tarball fetcher parses its URL before anything else, so
+            -- a file URL naming this machine is refused as the URL parser
+            -- refuses it, though the file is there, and under no line
+            -- naming the input, which its URL would name; and so is a URL
+            -- with no scheme.
+            runTestM "fetchTarball refuses a URL its parser refuses, under no line" $ do
+              let localhostUrl = fileUrlAt "localhost" (allowed </> "data.txt")
+                  refusedAs message outcome = case outcome of
+                    Left failure -> assertEqual message (EvalFailure [] message ordinaryFailureStatus) failure
+                    Right val -> Fail ("expected a refusal, got " <> T.pack (show val))
+              host <- evalNixIOTraced "." ("builtins.fetchTarball \"" <> localhostUrl <> "\"")
+              schemeless <- evalNixIOTraced "." "builtins.fetchTarball \"nova-nix-test-no-scheme\""
+              pure
+                ( refusedAs ("file:// URL '" <> localhostUrl <> "' has unexpected authority 'localhost'") host
+                    `andThen` refusedAs "'nova-nix-test-no-scheme' doesn't have a scheme" schemeless
+                ),
             expectRightWith "a file URL under the root fetches" (\val -> maybe (Fail (T.pack (show val))) (const Pass) (fetchedStorePath val)) (restricted ("builtins.fetchurl { url = \"file://" <> pathText (allowed </> "data.txt") <> "\"; sha256 = \"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\"; }")),
             expectLeft "fetchTarball of an unlisted URI is refused" "access to URI 'https://example.invalid/x.tar.gz' is forbidden in restricted mode" (restricted "builtins.fetchTarball \"https://example.invalid/x.tar.gz\""),
             expectLeft "fetchTarball checks the URL a channel resolves to" "access to URI 'https://channels.nixos.org/parity/nixexprs.tar.xz' is forbidden in restricted mode" (restricted "builtins.fetchTarball \"channel:parity\""),

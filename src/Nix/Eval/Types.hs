@@ -191,6 +191,7 @@ import Nix.Eval.SourcePos (PosIdx, noPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolIntern, symbolText)
 import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
 import Nix.Fetch.Archive (FetchFailure)
+import Nix.Fetch.Input (TarballUrl)
 import Nix.Logger (Level (..))
 import Nix.Parser (ParsedSource)
 import Nix.Store.Path (BadStorePath, StorePath, badStorePathText, defaultStoreDir, storePathToText)
@@ -1759,12 +1760,16 @@ class (MonadCData m) => MonadEval m where
   -- retried as the session's policy says, or why it could not be read.
   fetchUrlBytes :: Text -> m (Either Text ByteString)
 
-  -- | The archive a URL serves, unpacked as upstream's tarball fetcher
-  -- unpacks one and added to the store under the name, as its store
-  -- path.  The tree's NAR is held to the pin, when there is one, before
+  -- | The archive a tarball's URL serves, unpacked as upstream's tarball
+  -- fetcher unpacks one and added to the store under the name, as its
+  -- store path.  The URL is one the fetcher's URL parser has taken
+  -- ('Nix.Fetch.Input.tarballUrl'), whose refusal is the caller's to
+  -- report, under no line of context, as upstream reports it; a failure
+  -- given back is one upstream reports under the line naming the input.
+  -- The tree's NAR is held to the pin, when there is one, before
   -- anything is written; one that differs fails with the message the
   -- given function makes of the digest it has.
-  fetchArchiveToStore :: Text -> Text -> Maybe (ByteString, ByteString -> Text) -> m (Either FetchFailure Text)
+  fetchArchiveToStore :: TarballUrl -> Text -> Maybe (ByteString, ByteString -> Text) -> m (Either FetchFailure Text)
 
   -- | The file a URL serves, added to the store under the name as its
   -- store path, as upstream's @fetchurl@ adds one.  The file's hash is

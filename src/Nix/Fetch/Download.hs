@@ -14,7 +14,6 @@ module Nix.Fetch.Download
     withUrlBodyConditional,
     downloadBytesConditional,
     downloadFileConditional,
-    isZipDownload,
   )
 where
 
@@ -23,19 +22,15 @@ import Control.Monad (unless)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import qualified Data.ByteString.Char8 as BS8
 import Data.Foldable (traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
 import qualified Network.HTTP.Client as HTTP
 import Nix.Fetch.FileUrl (FileRead (..), fileOpenDetail)
-import Nix.Fetch.Url (Leniency (..), isZipName, isZipUrl, parseUrl, runChecked)
 import Nix.HostPath (hostPathFromBytes)
 import Nix.Http (AttemptFailure, Delivery (..), ETag, FetchRetryPolicy, Provenance (..), attemptFailureMessage, downloadUrlConditional, downloadUrlWith, fetchWriteFailure, fileUrlFailure, ioRetryEffects, retryTransient)
 import Nix.Logger (Logger)
-import System.FilePath (isPathSeparator)
 import System.IO (Handle, IOMode (ReadMode, WriteMode), hClose, openBinaryFile, withBinaryFile)
 import System.OsPath (OsPath)
 import qualified System.OsPath as OP
@@ -137,18 +132,3 @@ copyBody :: IO ByteString -> Handle -> IO ()
 copyBody pull handle = do
   chunk <- pull
   unless (BS.null chunk) (BS.hPut handle chunk >> copyBody pull handle)
-
--- | Whether a tarball's download is a zip, which the fetch writes to a
--- file and reads through its central directory: one whose URL's last path
--- segment ends in @.zip@, in any case, as upstream's tarball fetcher
--- decides.  A local file is judged by the name of the file its URL names,
--- so a drive in a Windows file URL's authority (@file://C:/...@), which
--- upstream's URL parser refuses as a host, is judged as the file read.  A
--- remote URL that does not parse is not a zip: the fetch has refused it
--- already.
-isZipDownload :: DownloadSource -> Bool
-isZipDownload source = case source of
-  LocalFile file -> isZipName (BS8.takeWhileEnd (not . isPathSeparator) (frPath file))
-  RemoteUrl url -> case runChecked (parseUrl Strict (TE.encodeUtf8 url)) of
-    (Right parsed, _) -> isZipUrl parsed
-    (Left _, _) -> False
