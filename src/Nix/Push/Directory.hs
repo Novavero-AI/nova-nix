@@ -26,7 +26,9 @@
 -- fingerprint accepts cache.nixos.org's signatures, and Ed25519 signing is
 -- deterministic, so with a key whose second half is the public key of its
 -- seed, the only keys 'loadSecretKeyFile' accepts, a signature here is the
--- one upstream's signer makes.
+-- one upstream's signer makes.  It is added to the signatures the path
+-- carries in the store, which the narinfo keeps with the path's content
+-- address ("Nix.Push"), as the narinfo upstream's copy writes keeps both.
 --
 -- == Writes
 --
@@ -65,9 +67,10 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.CacheDirectory (cacheOpenFailureMessage, directoryUrl, fileUrlDirectory, openCacheDirectory, realisationsDirName, writeCacheFile)
+import Nix.Daemon.Protocol (Signature, parseSignature)
 import Nix.Http (catchSync)
-import Nix.Push (PushArtifact (..), PushCompression, PushSummary (..), computeClosure, loadKeyFile, logNar, logPushed, logSkipped, narInfoFileName, preparePath)
-import Nix.Push.Source (PushSource (..))
+import Nix.Push (PushArtifact (..), PushCompression, PushSummary (..), computeClosure, loadKeyFile, logLeftOut, logNar, logPushed, logSkipped, mkNarInfo, narInfoFileName, preparePath)
+import Nix.Push.Source (PushSource (..), PushedPath (..))
 import Nix.Store.Path (StorePath)
 import NovaCache.NarInfo (NarInfo (..), renderNarInfo)
 import NovaCache.Signing (SecretKey)
@@ -155,10 +158,19 @@ pushToDirectory cfg source roots =
       -- rendered as its NAR is written, and only the rendered bytes are
       -- kept, forced, so what the second phase holds reaches no NAR.
       written <- forM missing $ \sp -> do
-        (artifact, narInfo) <- preparePath (dpCompression cfg) source sp
+        (artifact, info) <- preparePath (dpCompression cfg) source sp
+        let (recorded, _) = mkNarInfo artifact sp info
         logNar (psLogger source) sp artifact
-        liftIO (writeUnlessPresent (inCache (niUrl narInfo)) (paBytes artifact))
-        signed <- liftEither (signNarInfo (dpSecretKey cfg) narInfo)
+        liftIO (writeUnlessPresent (inCache (niUrl recorded)) (paBytes artifact))
+        -- The key signs the narinfo of the path as recorded, and its
+        -- signature joins those the path carries, as upstream's signer
+        -- inserts one into the set a path's info keeps
+        -- (@ValidPathInfo::sign@ in path-info.cc): a key that signed the
+        -- path already adds no line.  A key's name is text, so the
+        -- narinfo of that set leaves out what the first left out.
+        made <- liftEither (signNarInfo (dpSecretKey cfg) recorded)
+        let (signed, leftOut) = mkNarInfo artifact sp info {ppSignatures = Set.insert made (ppSignatures info)}
+        logLeftOut (psLogger source) sp leftOut
         let !rendered = TE.encodeUtf8 (renderNarInfo signed)
         pure (sp, rendered)
       -- Then the narinfos, in the closure's deps-first order.
@@ -191,12 +203,14 @@ loadSecretKeyFile path = (>>= parse) <$> loadKeyFile path
 ed25519SeedBytes :: Int
 ed25519SeedBytes = 32
 
--- | The narinfo with the key's signature added to those it carries, which
--- upstream keeps as a sorted set (@ValidPathInfo::sign@ in path-info.cc).
-signNarInfo :: SecretKey -> NarInfo -> Either Text NarInfo
-signNarInfo key narInfo = do
-  sig <- first (\err -> "cannot sign the narinfo of " <> niStorePath narInfo <> ": " <> T.pack err) (Signing.sign key narInfo)
-  pure narInfo {niSigs = Set.toAscList (Set.insert sig (Set.fromList (niSigs narInfo)))}
+-- | The key's signature of a narinfo: of upstream's fingerprint of the
+-- path, which the store path, the NAR hash and size and the references
+-- make, and none of the signatures the narinfo holds.  nova-cache's
+-- signer spells the signature, and it is read as one a store holds is.
+signNarInfo :: SecretKey -> NarInfo -> Either Text Signature
+signNarInfo key narInfo = first refused (first T.pack (Signing.sign key narInfo) >>= parseSignature . TE.encodeUtf8)
+  where
+    refused err = "cannot sign the narinfo of " <> niStorePath narInfo <> ": " <> err
 
 -- ---------------------------------------------------------------------------
 -- Writing files

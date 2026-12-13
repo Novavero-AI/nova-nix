@@ -6,12 +6,13 @@ module Test.Push
     testPushClosureIO,
     testPushSource,
     testPushMultipart,
+    testPushServer,
     testPushDirectory,
     cacheListing,
   )
 where
 
-import CacheFixture (CacheSetup (..), Fault (..), Logged (..), Multipart (..), RequestKind (..), cacheSetup, requestLog, storedObject, withModelCache)
+import CacheFixture (CacheSetup (..), Fault (..), Logged (..), Multipart (..), RequestKind (..), Signer (..), cacheSetup, fixtureSignature, requestLog, storedObject, withModelCache)
 import Control.Exception (IOException, bracket, bracket_, try)
 import Control.Monad (filterM, forM_, guard, (>=>))
 import Control.Monad.Except (runExceptT)
@@ -21,7 +22,7 @@ import Data.Char (isDigit)
 import Data.Either (isLeft)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int32)
-import Data.List (intercalate, nub, sort)
+import Data.List (intercalate, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (listToMaybe, mapMaybe)
 import qualified Data.Set as Set
@@ -34,15 +35,18 @@ import HttpFixture (withDirectoryServer)
 import Nix.Builder (BuildConfig (..), BuildResult (..), buildWithDeps, defaultBuildConfig)
 import Nix.CacheDirectory (CacheInfo (..), CacheOpenFailure (..), MassQuery (..), cacheFilePath, cacheInfoFileName, cacheInfoText, directoryUrl, fileUrlDirectory, parsePriority, readCacheInfo)
 import qualified Nix.Cli.Args as Cli
+import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy)
-import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushSummary (..), checkRecordedNarHash, computeClosure, defaultPartSize, isDerivationPath, loadKeyFile, mkNarInfo, mkPartSize, mkPushArtifact, narFileName, narHashMatches, outputPathsOnly, parsePushCompression, partSizeBytes, planMissing, preparePath, pushPaths, splitParts, storePathBasename, stripHashPrefix)
+import Nix.Logger (Level (..), Logger)
+import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushSummary (..), checkRecordedNarHash, computeClosure, defaultPartSize, isDerivationPath, loadKeyFile, logLeftOut, mkNarInfo, mkPartSize, mkPushArtifact, narFileName, narHashMatches, outputPathsOnly, parsePushCompression, partSizeBytes, planMissing, preparePath, pushPaths, signatureLines, splitParts, storePathBasename, stripHashPrefix)
 import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), ed25519SeedBytes, loadSecretKeyFile, pushTarget, pushToDirectory, signNarInfo)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import qualified Nix.Realise as Realise
-import Nix.Store (Store (..), addToStore, closeStore, openStore, writeDrv)
-import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..), dbFileName, metaDirName, queryReferences, registerPaths)
+import Nix.Store (SignatureRequirement (..), Store (..), addToStore, closeStore, openStore, writeDrv)
+import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..), Ultimate (..), dbFileName, metaDirName, queryPathInfo, queryReferences, registerPaths)
+import Nix.Store.Import (importNar)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Substituter as Subst
@@ -56,7 +60,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTempor
 import qualified System.Directory as Dir
 import System.FilePath (equalFilePath, (</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, findTestShell, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, chunkReader, findTestShell, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, withTempStore)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -75,8 +79,11 @@ testPushPure = do
       artifactNone = mkPushArtifact PushNone narHash narBytes
       artifactZstd = mkPushArtifact PushZstd narHash narBytes
       -- References deliberately unsorted; deriver present.
-      ni = mkNarInfo artifactNone spA [spB, spA] (Just spB)
-      niZstd = mkNarInfo artifactZstd spA [spB, spA] (Just spB)
+      referring = (pathInfoFor narHash) {ppReferences = [spB, spA], ppDeriver = Just spB}
+      ni = fst (mkNarInfo artifactNone spA referring)
+      niZstd = fst (mkNarInfo artifactZstd spA referring)
+      carrying sigs address = mkNarInfo artifactNone spA (pathInfoFor narHash) {ppSignatures = sigs, ppContentAddress = address}
+      unspellable = mapMaybe (`Proto.signatureFromParts` "\x01") ["\xfe", "\xff"]
   sequence
     [ runTest "narinfo StorePath is canonical /nix/store" $
         assertEqual "StorePath" ("/nix/store/" <> hashA <> "-hello-1.0") (NarInfo.niStorePath ni),
@@ -144,8 +151,45 @@ testPushPure = do
           (NarInfo.niReferences ni),
       runTest "deriver renders as a basename" $
         assertEqual "Deriver" (Just (hashB <> "-dep-2.0")) (NarInfo.niDeriver ni),
-      runTest "no client-side signatures" $
-        assertEqual "Sigs" ([] :: [Text]) (NarInfo.niSigs ni),
+      runTest "a path that carries no signature and no content address has no Sig line and no CA line" $
+        assertEqual "Sig, CA" ([], Nothing) (NarInfo.niSigs ni, NarInfo.niCA ni),
+      -- Upstream 2.34.9 and 2.36.0 keep a path's signatures as a set of
+      -- key names and bytes: the key a comes before a-1, whose line comes
+      -- first as text, and two signatures of one key name go by their
+      -- bytes, not by their base64.  2.24.9 kept the spellings.
+      runTest "the signatures a path carries are its narinfo's Sig lines, by key name and then by signature bytes, as upstream 2.36.0 writes them" $
+        assertRight "signatures" (signaturesOf (cpSignatures copiedFile)) $ \sigs ->
+          assertEqual "Sig, left out" (cpSignatures copiedFile, []) (narInfoSignatures (carrying sigs Nothing))
+            `andThen` assertEqual "as text they sort otherwise" False (cpSignatures copiedFile == sort (cpSignatures copiedFile)),
+      -- nova-cache's narinfo is text, so it cannot hold the name, which
+      -- upstream writes as its bytes.
+      runTest "a signature whose key name is not UTF-8 has no Sig line, and is answered with the lines, and with the narinfo, as left out" $
+        let carried = Set.fromList (unspellable ++ mapMaybe (`Proto.signatureFromParts` "\x01") ["k"])
+         in assertEqual "signatures" 3 (Set.size carried)
+              `andThen` assertEqual "left out, lines" (unspellable, ["k:AQ=="]) (signatureLines carried)
+              `andThen` assertEqual "Sig, left out" (["k:AQ=="], unspellable) (narInfoSignatures (carrying carried Nothing)),
+      runTestM "a push warns of the signatures a narinfo leaves out, by the path and their number, and says nothing when there is none" $ do
+        (logger, said) <- recordingLogger
+        logged <- runExceptT (mapM_ (logLeftOut logger spA) [[], take 1 unspellable, unspellable])
+        messages <- said
+        pure $
+          assertEqual "logged" (Right ()) logged
+            `andThen` assertEqual
+              "messages"
+              [ (LevelWarn, "warning: the narinfo of " <> hashA <> "-hello-1.0 leaves out a signature whose key name is not UTF-8"),
+                (LevelWarn, "warning: the narinfo of " <> hashA <> "-hello-1.0 leaves out 2 signatures whose key names are not UTF-8")
+              ]
+              messages,
+      -- The addresses upstream 2.36.0 records for builtins.toFile "note"
+      -- "text\n", and for the paths of 'copiedFile' and 'copiedTree'.
+      runTest "a path's content address is its narinfo's CA line, as upstream spells a text's, a flat file's and a NAR's" $
+        assertEqual
+          "CA"
+          [ Just "text:sha256:0cz729xf10lrw014jj2hlbxalgdpahxbg61gdg51jnryx8dqxrmr",
+            Just "fixed:sha256:00xyyr3fi8l6hb839bv3f7yb86yjv7xi1cgh1xnhipym4asvb4aq",
+            Just "fixed:r:sha256:0yg95l2li9nc4m80vcahdgvmclzfxgj5bk8rczcd0717pnn14mzd"
+          ]
+          (map (NarInfo.niCA . fst . carrying Set.empty) [Proto.contentAddressFromParts Proto.TextMethod "sha256" (Hash.sha256Digest "text\n"), cpAddress copiedFile, cpAddress copiedTree]),
       -- The first main run of the cache job pushed a store's first valid
       -- path alphabetically, a .drv, and the cache refused its narinfo:
       -- a store registers recipes as valid paths, a cache serves outputs.
@@ -170,23 +214,23 @@ testPushPure = do
       runTest "narFileName appends .nar" $
         assertEqual "file" "0123abcdef.nar" (narFileName narHash),
       -- checkRecordedNarHash: the pre-upload integrity gate
-      runTest "push gate accepts a registered matching path" $
+      runTest "push gate accepts a registered matching path, and answers its record" $
         assertEqual
           "gate ok"
-          (Right ())
-          (checkRecordedNarHash (Just (pathInfoFor narHash)) narHash spA),
+          (Right referring)
+          (checkRecordedNarHash (Just referring) narHash spA),
       runTest "push gate refuses an unregistered path" $
         case checkRecordedNarHash Nothing narHash spA of
           Left err
             | "not registered" `T.isInfixOf` err -> Pass
             | otherwise -> Fail ("wrong error: " <> err)
-          Right () -> Fail "unregistered path must not be publishable",
+          Right _ -> Fail "unregistered path must not be publishable",
       runTest "push gate refuses a changed-on-disk path" $
         case checkRecordedNarHash (Just (pathInfoFor "sha256:other")) narHash spA of
           Left err
             | "DB recorded" `T.isInfixOf` err -> Pass
             | otherwise -> Fail ("wrong error: " <> err)
-          Right () -> Fail "hash mismatch must not be publishable",
+          Right _ -> Fail "hash mismatch must not be publishable",
       -- narHashMatches decodes both spellings before comparing.
       -- parseNixHash reads only the sha256:nix-base32 spelling, so a
       -- base16-recorded digest (both literals spell the empty-string
@@ -207,7 +251,7 @@ testPushPure = do
           else Pass
     ]
   where
-    pathInfoFor recordedHash = PushedPath {ppNarHash = recordedHash, ppReferences = [], ppDeriver = Nothing}
+    pathInfoFor recordedHash = PushedPath {ppNarHash = recordedHash, ppReferences = [], ppDeriver = Nothing, ppSignatures = Set.empty, ppContentAddress = Nothing}
 
 -- | Closure computation against a real (temp) store database.
 testPushClosureIO :: IO [Bool]
@@ -293,7 +337,7 @@ testPushSource = do
     narHashOf sp = CHash.formatNixHash (CHash.hashBytes (NAR.serialise (NAR.NarDirectory [("data", NAR.NarRegular False (contentsOf sp))])))
     -- The files are under a store directory that holds no database.
     storeDirIn root = StoreDir (root </> "store")
-    record sp references deriver = PushedPath {ppNarHash = narHashOf sp, ppReferences = references, ppDeriver = deriver}
+    record sp references deriver = PushedPath {ppNarHash = narHashOf sp, ppReferences = references, ppDeriver = deriver, ppSignatures = Set.empty, ppContentAddress = Nothing}
     sourceWith root records =
       PushSource
         { psStoreDir = storeDirIn root,
@@ -381,7 +425,7 @@ testPushMultipart = do
     forceRemoveIfExists (storePathToFilePath (stDir store) spGone)
     prepared <- runExceptT (preparePath PushNone (localPushSource store) sp)
     case (prepared, mkPartSize testPartBytes) of
-      (Right (artifact, narInfo), Just partSize) -> multipartCases store sp spTop spGone partSize (paBytes artifact) (TE.encodeUtf8 (NarInfo.niUrl narInfo))
+      (Right (artifact, info), Just partSize) -> multipartCases store sp spTop spGone partSize (paBytes artifact) (TE.encodeUtf8 (NarInfo.niUrl (fst (mkNarInfo artifact sp info))))
       (Left err, _) -> sequence [runTest "push/multipart setup" (Fail err)]
       (Right _, Nothing) -> sequence [runTest "push/multipart setup" (Fail "the test part size is not one")]
   forceRemoveIfExists source
@@ -542,6 +586,79 @@ testPushMultipart = do
     -- Cloudflare's 100 MB, read as the smaller 10^8 bytes.
     cloudflareBodyLimit = 100 * 1000 * 1000
 
+-- | What a nova-cache server is sent of the signatures and the content
+-- address a path carries, and the round trip that checks the server
+-- signed it.  Each case pushes one path of a store to a fresh
+-- 'withModelCache', which keeps the @Sig@ lines of a narinfo it is sent
+-- and writes its own after them, as nova-cache does.
+testPushServer :: IO [Bool]
+testPushServer = do
+  putStrLn "push/server"
+  withTempStore $ \store -> do
+    imported <-
+      sequence
+        [ importCopied store copiedFile,
+          importTree store plain (NAR.NarRegular False "plain") Set.empty Nothing,
+          importSpelled store cacheSigned (NAR.NarRegular False "signed by the cache") [fixtureSignature] Nothing,
+          importTree store unspellablySigned (NAR.NarRegular False "signed under a name that is not text") unspellablyNamed Nothing
+        ]
+    let pushFrom source setup sp = withModelCache setup (\base -> pushPaths (config base) source [sp])
+        pushTo = pushFrom (localPushSource store)
+        stored sp = fmap (NarInfo.parseNarInfo . TE.decodeUtf8Lenient) . storedObject (TE.encodeUtf8 (spHash sp) <> ".narinfo")
+        kept sp state = fmap (\narInfo -> (NarInfo.niSigs narInfo, NarInfo.niCA narInfo)) <$> stored sp state
+        unsignedBy sp = Left ("round-trip check failed: " <> spHash sp <> ".narinfo came back unsigned by the cache")
+    sequence
+      [ runTest "the paths are in the store with what they carry" $
+          assertEqual "imported" (replicate 4 (Right ())) imported,
+        runTestM "a narinfo sent to a server carries the path's signatures, in upstream's order, and its content address, and the server keeps them and writes its own signature after them" $ do
+          (result, state) <- pushTo signing (cpPath copiedFile)
+          pure $
+            assertEqual "push" (Right (PushSummary 1 0)) result
+              `andThen` assertEqual
+                "Sig, CA"
+                (Just (Right (cpSignatures copiedFile ++ [fixtureSignature], Just "fixed:sha256:00xyyr3fi8l6hb839bv3f7yb86yjv7xi1cgh1xnhipym4asvb4aq")))
+                (kept (cpPath copiedFile) state),
+        -- The path's own signatures come back from a server that signs
+        -- nothing, and they are not the server's.
+        runTestM "a server that signs nothing fails the round trip, whether the path carries signatures or none" $ do
+          (carrying, carryingState) <- pushTo (signing {csSigner = WithoutSigner}) (cpPath copiedFile)
+          (bare, _) <- pushTo (signing {csSigner = WithoutSigner}) plain
+          pure $
+            assertEqual "a path with signatures" (unsignedBy (cpPath copiedFile)) carrying
+              `andThen` assertEqual "its signatures, kept" (Just (Right (cpSignatures copiedFile))) (fmap (fmap fst) (kept (cpPath copiedFile) carryingState))
+              `andThen` assertEqual "a path with none" (unsignedBy plain) bare,
+        -- nova-cache writes its signature after the lines it is sent
+        -- without looking for it among them, and the round trip leans on
+        -- that: from a server that kept each signature once, the lines
+        -- sent would come back and this push would fail.
+        runTestM "a path that carries the server's own signature passes the round trip, the server having written it again" $ do
+          (result, state) <- pushTo signing cacheSigned
+          pure $
+            assertEqual "push" (Right (PushSummary 1 0)) result
+              `andThen` assertEqual "Sig, CA" (Just (Right ([fixtureSignature, fixtureSignature], Nothing))) (kept cacheSigned state),
+        runTestM "a signature whose key name is not UTF-8 is left out of the narinfo a server is sent, and the push warns of it once, by the path" $ do
+          (logger, said) <- recordingLogger
+          (result, state) <- pushFrom ((localPushSource store) {psLogger = logger}) signing unspellablySigned
+          warnings <- filter ((== LevelWarn) . fst) <$> said
+          pure $
+            assertEqual "push" (Right (PushSummary 1 0)) result
+              `andThen` assertEqual "Sig, CA" (Just (Right (["k:AQ==", fixtureSignature], Nothing))) (kept unspellablySigned state)
+              `andThen` assertEqual "warnings" [(LevelWarn, leftOutWarning unspellablySigned)] warnings
+      ]
+  where
+    plain = StorePath (T.replicate 32 "s") "plain"
+    cacheSigned = StorePath (T.replicate 32 "v") "cache-signed"
+    apiKey = "test-write-key"
+    signing = cacheSetup maxBound (TE.encodeUtf8 apiKey)
+    config base =
+      PushConfig
+        { pcCacheUrl = base,
+          pcApiKey = Just apiKey,
+          pcCompression = PushNone,
+          pcPartSize = defaultPartSize,
+          pcRetry = defaultFetchRetryPolicy
+        }
+
 -- | push to a directory: the binary cache it writes, read back file by
 -- file and substituted from by nova-nix's own substituter, as a static web
 -- server serves it and through its @file:\/\/@ URL; what a second push
@@ -596,31 +713,50 @@ testPushDirectory = do
     -- HTTP, or through its file:// URL.
     overHttp = withDirectoryServer
     directly cache use = use (directoryUrl cache)
-    -- Build a derivation whose one output is top, with a builder that
-    -- fails, in a fresh store whose one cache is the directory, served as
-    -- given: the result, what leaf and top hold, and top's references
-    -- there.
-    substituteFrom serving root label cache publicKey = serving cache $ \base -> do
+    -- Build a derivation whose one output is the path given, with a
+    -- builder that fails, in a fresh store whose one cache is the
+    -- directory, served as given, and whose one trusted key is the key
+    -- given: the result, and what the action reads of the store.
+    substituting serving root label cache publicKey output inspect = serving cache $ \base -> do
       shell <- findTestShell
       let dest = StoreDir (root </> label </> "dest")
-          drvSP = StorePath (T.replicate 32 "r") "top.drv"
+          drvSP = StorePath (T.replicate 32 "r") (spName output <> ".drv")
           drv =
             Derivation
-              { drvOutputs = [DerivationOutput "out" top "" ""],
+              { drvOutputs = [DerivationOutput "out" output "" ""],
                 drvInputDrvs = Map.empty,
                 drvInputSrcs = [],
                 drvPlatform = currentPlatform,
                 drvBuilder = TE.encodeUtf8 shell,
                 drvArgs = ["-c", "exit 1"],
-                drvEnv = Map.singleton "name" "top"
+                drvEnv = Map.singleton "name" (TE.encodeUtf8 (spName output))
               }
           config = (defaultBuildConfig dest) {bcCaches = [Subst.CacheConfig base [Signing.renderPublicKey publicKey] [] Subst.RequireSigs]}
       bracket (openStore testLogger dest) closeStore $ \store -> do
         writeDrv store drv drvSP
         result <- buildWithDeps config store drv drvSP
+        (result,) <$> inspect store
+    -- 'substituting' top: the result, what leaf and top hold, and top's
+    -- references there.
+    substituteFrom serving root label cache publicKey = do
+      (result, (held, references)) <- substituting serving root label cache publicKey top $ \store -> do
         held <- mapM (\sp -> readMaybeFile (storePathToFilePath (stDir store) sp </> "data")) [leaf, top]
         references <- map (parseStorePath (stDir store)) <$> queryReferences (stDB store) top
-        pure (result, held, references)
+        pure (held, references)
+      pure (result, held, references)
+    -- Push a path upstream copied, from a store that holds it as
+    -- upstream's did, to a directory signed by the key upstream's cache
+    -- signed with: the narinfo written, held to the one upstream wrote.
+    writesUpstreamNarInfo root label copied = case Signing.parseSecretKey (cpCacheKey copied) of
+      Left err -> pure (Fail (T.pack err))
+      Right cacheKey -> withSourceStore root label $ \store cache -> do
+        imported <- importCopied store copied
+        pushed <- pushToDirectory (DirectoryPush cache cacheKey PushNone) (localPushSource store) [cpPath copied]
+        written <- readMaybeFile (narInfoFile cache (cpPath copied))
+        pure $
+          assertEqual "imported" (Right ()) imported
+            `andThen` assertEqual "push" (Right (PushSummary 1 0)) pushed
+            `andThen` assertEqual "narinfo" (Just (cpNarInfo copied)) written
     directoryCases root secretKey publicKey = do
       let pushTo cache compression = pushToDirectory (DirectoryPush cache secretKey compression) . localPushSource
           nar = narOf top
@@ -756,7 +892,40 @@ testPushDirectory = do
                 assertEqual "push" (Left ("binary cache '" <> directoryUrl cache <> "' is for Nix stores with prefix '/gnu/store', not '/nix/store'")) refused
                   `andThen` assertEqual "entries" (sort (cacheInfoFileName : openedCacheDirectories)) entries
                   `andThen` assertEqual "files" [(cacheInfoFileName, "StoreDir: /gnu/store\n")] listing,
-          runTestM "signing a narinfo adds the key's signature to the sorted set of those it carries, so signing again changes nothing" $ do
+          runTestM "the narinfo of a path that carries signatures and a content address is, byte for byte, the one upstream 2.36.0's copy writes with the same key: the path's signatures and the key's, by key name and then by signature bytes, and then the content address" $
+            writesUpstreamNarInfo root "copied-file" copiedFile,
+          runTestM "a key that signed the path already adds no Sig line, as upstream's set of signatures holds each once, and a NAR's content address is the CA line upstream writes" $
+            writesUpstreamNarInfo root "copied-tree" copiedTree,
+          -- The store that substitutes trusts a key that signed nothing
+          -- here, so only the address can admit the path.
+          runTestM "a content-addressed path is substituted from the directory by a store that trusts none of its signatures, by the content address its narinfo keeps, and is registered there with that address" $
+            withSourceStore root "copied-substituted" $ \store cache ->
+              case snd <$> throwawayKey (BS.replicate ed25519SeedBytes 7) of
+                Left err -> pure (Fail (T.pack err))
+                Right otherKey -> do
+                  let sp = cpPath copiedFile
+                  imported <- importCopied store copiedFile
+                  copiedPushed <- pushTo cache PushNone store [sp]
+                  copiedSubstituted <- substituting directly root "copied-substituted" cache otherKey sp $ \dest ->
+                    (,) <$> readMaybeFile (storePathToFilePath (stDir dest) sp) <*> (fmap piContentAddress <$> queryPathInfo (stDB dest) sp)
+                  pure $
+                    assertEqual "imported" (Right ()) imported
+                      `andThen` assertEqual "push" (Right (PushSummary 1 0)) copiedPushed
+                      `andThen` assertEqual "substitution" (BuildSuccess sp, (Just "hello\n", Just (cpAddress copiedFile))) copiedSubstituted,
+          runTestM "a signature whose key name is not UTF-8 is left out of the narinfo a directory gets, beside the key's and the others, and the push warns of it once, by the path" $
+            withSourceStore root "unspellable" $ \store cache -> do
+              (logger, said) <- recordingLogger
+              imported <- importTree store unspellablySigned (NAR.NarRegular False "signed under a name that is not text") unspellablyNamed Nothing
+              unspellablePushed <- pushToDirectory (DirectoryPush cache secretKey PushNone) ((localPushSource store) {psLogger = logger}) [unspellablySigned]
+              written <- readMaybeFile (narInfoFile cache unspellablySigned)
+              warnings <- filter ((== LevelWarn) . fst) <$> said
+              let signers = maybe [] (mapMaybe (fmap (BS8.takeWhile (/= ':')) . BS.stripPrefix "Sig: ") . BS8.lines) written
+              pure $
+                assertEqual "imported" (Right ()) imported
+                  `andThen` assertEqual "push" (Right (PushSummary 1 0)) unspellablePushed
+                  `andThen` assertEqual "the keys of the Sig lines" ["k", TE.encodeUtf8 (Signing.skName secretKey)] signers
+                  `andThen` assertEqual "warnings" [(LevelWarn, leftOutWarning unspellablySigned)] warnings,
+          runTestM "the key's signature of a narinfo is the same whatever signatures the narinfo holds, and the public key verifies it" $ do
             let unsigned =
                   NarInfo.NarInfo
                     { NarInfo.niStorePath = "/nix/store/" <> storePathBasename top,
@@ -773,11 +942,11 @@ testPushDirectory = do
                     }
             result <-
               QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-                QC.forAll (QC.shuffle =<< QC.sublistOf ["a-1:sig", "test-cache-1:other", "z-1:sig"]) $ \existing ->
+                QC.forAll (QC.shuffle =<< QC.sublistOf (cpSignatures copiedFile)) $ \existing ->
                   case (signNarInfo secretKey unsigned, signNarInfo secretKey unsigned {NarInfo.niSigs = existing}) of
-                    (Right alone, Right signed) ->
-                      NarInfo.niSigs signed QC.=== sort (nub (NarInfo.niSigs alone <> existing))
-                        QC..&&. signNarInfo secretKey signed QC.=== Right signed
+                    (Right alone, Right among) ->
+                      alone QC.=== among
+                        QC..&&. Signing.verify publicKey unsigned (TE.decodeUtf8Lenient (Proto.renderSignature alone))
                     other -> QC.counterexample (show other) False
             pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
           -- Upstream's signer takes a key's second half as its public key,
@@ -1098,6 +1267,143 @@ testPushDirectory = do
               Right (Cli.CmdPush args) -> assertEqual "secret key file" (Just "secret") (Cli.paSecretKeyFile args)
               other -> Fail ("unexpected parse: " <> T.pack (show other))
         ]
+
+-- | A path as upstream 2.36.0 made, signed and copied it, for a push to
+-- write the narinfo upstream wrote.  2.34.9 writes the same narinfo, and
+-- 2.24.9 the same but for the order of the @Sig@ lines, which it sorts as
+-- text.
+data Copied = Copied
+  { -- | The path upstream made of the tree.
+    cpPath :: !StorePath,
+    -- | The tree the path holds.
+    cpTree :: !NAR.NarEntry,
+    -- | The content address upstream recorded for the path.
+    cpAddress :: !(Maybe Proto.ContentAddress),
+    -- | The signatures @nix store sign@ added to the path, in the order
+    -- upstream writes them.
+    cpSignatures :: ![Text],
+    -- | The secret key, made for this, of the cache the path was copied
+    -- to with @nix copy --to file:\/\/DIR?compression=none&secret-key=FILE@.
+    cpCacheKey :: !Text,
+    -- | The narinfo the copy wrote.
+    cpNarInfo :: !BS.ByteString
+  }
+
+-- | What @nix store add-file@ made of a file @hello.txt@ holding
+-- @hello\\n@, signed by keys named @z-1@, @a@ and @a-1@ and by two named
+-- @dup@, and copied to a cache whose key is @cache-1@.
+copiedFile :: Copied
+copiedFile =
+  Copied
+    { cpPath = StorePath "gy454w1cxaq731grqwylhzf4pp9r5izh" "hello.txt",
+      cpTree = NAR.NarRegular False contents,
+      cpAddress = Proto.contentAddressFromParts (Proto.FixedMethod Hash.FlatIngestion) "sha256" (Hash.sha256Digest contents),
+      cpSignatures =
+        [ "a:WJxYkwNVfpNRl+jbcasVyWQsg901ZgAQP85CAt0F+3m9mhlYqn5e/x4oVv1R/noz+qTz9aAXCYZVag3GR3MLAg==",
+          "a-1:O7+GLRwYKTYMLpKIrRtwOt38LfZI/ph6mZnp60z65QmpFePt6mBrKLmS1asVeKsSicttpr4BZAF6/+llz2AoDA==",
+          "dup:y+zknCunht2udx2NH+mCYV9Qh4ObkL/tOsharcGyqds5tfldqesHrt6uGKTqdFpWWAler5QDPOYlvEBn1HGRAw==",
+          "dup:3f1mzilClrqBAWIO2iP/bORRwzrYIZadw86nb0E2y+tbGSBb4gTsmi9zJtThGWExO8AnZxLrMnuguvFvfjfjCg==",
+          "z-1:t/I2jhTjLnsn6VkOjm6u+gMCtcf0tBTPStAz4IR1HdQr8qyXP0GfWv/NJgGjgSIqSYkyazY2ZSWdTRWqu7jfCA=="
+        ],
+      cpCacheKey = "cache-1:PWlmYGN0VnbKdgoJWJOwauRqnNIkHK9gm/JEZ3cfe3Go/YGknADyI0u/B1T65NQcfIDrf9ibRpnUEypI8w0QNw==",
+      cpNarInfo =
+        BS8.unlines
+          [ "StorePath: /nix/store/gy454w1cxaq731grqwylhzf4pp9r5izh-hello.txt",
+            "URL: nar/04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw.nar",
+            "Compression: none",
+            "FileHash: sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw",
+            "FileSize: 120",
+            "NarHash: sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw",
+            "NarSize: 120",
+            "References: ",
+            "Sig: a:WJxYkwNVfpNRl+jbcasVyWQsg901ZgAQP85CAt0F+3m9mhlYqn5e/x4oVv1R/noz+qTz9aAXCYZVag3GR3MLAg==",
+            "Sig: a-1:O7+GLRwYKTYMLpKIrRtwOt38LfZI/ph6mZnp60z65QmpFePt6mBrKLmS1asVeKsSicttpr4BZAF6/+llz2AoDA==",
+            "Sig: cache-1:g7snAWo+N8Ifs/n17R+N9zaUUv03Dj6SO7Q32ufxMtYqCADJRlchgV9gIsueC9Q8+sMG4y8JqQXqzi9/PqkjAg==",
+            "Sig: dup:y+zknCunht2udx2NH+mCYV9Qh4ObkL/tOsharcGyqds5tfldqesHrt6uGKTqdFpWWAler5QDPOYlvEBn1HGRAw==",
+            "Sig: dup:3f1mzilClrqBAWIO2iP/bORRwzrYIZadw86nb0E2y+tbGSBb4gTsmi9zJtThGWExO8AnZxLrMnuguvFvfjfjCg==",
+            "Sig: z-1:t/I2jhTjLnsn6VkOjm6u+gMCtcf0tBTPStAz4IR1HdQr8qyXP0GfWv/NJgGjgSIqSYkyazY2ZSWdTRWqu7jfCA==",
+            "CA: fixed:sha256:00xyyr3fi8l6hb839bv3f7yb86yjv7xi1cgh1xnhipym4asvb4aq"
+          ]
+    }
+  where
+    contents = "hello\n"
+
+-- | What @nix-store --add@ made of a directory @tree@ holding a file
+-- @data@ of @data\\n@, signed by the key named @a@, and copied to a cache
+-- whose key is that key.
+copiedTree :: Copied
+copiedTree =
+  Copied
+    { cpPath = StorePath "f8ihlh7103zhhd51g6pi754h1c9cl8bl" "tree",
+      cpTree = tree,
+      cpAddress = Proto.contentAddressFromParts (Proto.FixedMethod Hash.NarIngestion) "sha256" (Hash.sha256Digest (NAR.serialise tree)),
+      cpSignatures = ["a:Rp3MGGAPAxPag+XAXFzec69G0mrVq3lWTqmdDaCS6Xe1wljWjGVr97HaviynW5DGY9L74RNDu6E62AMh0zZdDQ=="],
+      cpCacheKey = "a:LdD8OmeKfc9kt/m93WsJPaJI3s208iiPoKny6UfolugS/AIcy/ubaggN4Q/sIXRSTPrjAstIk+wf4VB667mLDw==",
+      cpNarInfo =
+        BS8.unlines
+          [ "StorePath: /nix/store/f8ihlh7103zhhd51g6pi754h1c9cl8bl-tree",
+            "URL: nar/0yg95l2li9nc4m80vcahdgvmclzfxgj5bk8rczcd0717pnn14mzd.nar",
+            "Compression: none",
+            "FileHash: sha256:0yg95l2li9nc4m80vcahdgvmclzfxgj5bk8rczcd0717pnn14mzd",
+            "FileSize: 288",
+            "NarHash: sha256:0yg95l2li9nc4m80vcahdgvmclzfxgj5bk8rczcd0717pnn14mzd",
+            "NarSize: 288",
+            "References: ",
+            "Sig: a:Rp3MGGAPAxPag+XAXFzec69G0mrVq3lWTqmdDaCS6Xe1wljWjGVr97HaviynW5DGY9L74RNDu6E62AMh0zZdDQ==",
+            "CA: fixed:r:sha256:0yg95l2li9nc4m80vcahdgvmclzfxgj5bk8rczcd0717pnn14mzd"
+          ]
+    }
+  where
+    tree = NAR.NarDirectory [("data", NAR.NarRegular False "data\n")]
+
+-- | The signatures the spellings name.
+signaturesOf :: [Text] -> Either Text (Set.Set Proto.Signature)
+signaturesOf = fmap Set.fromList . traverse (Proto.parseSignature . TE.encodeUtf8)
+
+-- | Import a tree into the store as the path given, with the signatures
+-- and the content address given, as a path reaches a store with what
+-- another store or a cache recorded of it.
+importTree :: Store -> StorePath -> NAR.NarEntry -> Set.Set Proto.Signature -> Maybe Proto.ContentAddress -> IO (Either Text ())
+importTree store sp tree signatures address = do
+  source <- chunkReader [nar]
+  importNar store SignaturesNotRequired (PathRegistration sp (CHash.formatNixHash (CHash.hashBytes nar)) (BS.length nar) Nothing [] NotUltimate signatures address RegisteredNow) source
+  where
+    nar = NAR.serialise tree
+
+-- | 'importTree' with the signatures spelled.
+importSpelled :: Store -> StorePath -> NAR.NarEntry -> [Text] -> Maybe Proto.ContentAddress -> IO (Either Text ())
+importSpelled store sp tree spelled address = either (pure . Left) (\signatures -> importTree store sp tree signatures address) (signaturesOf spelled)
+
+-- | Import a path upstream copied, with the signatures and the content
+-- address it had there.
+importCopied :: Store -> Copied -> IO (Either Text ())
+importCopied store copied = importSpelled store (cpPath copied) (cpTree copied) (cpSignatures copied) (cpAddress copied)
+
+-- | A path for a tree signed by a key named @k@ and by one whose name is
+-- a byte that is not UTF-8, which a narinfo here cannot hold.
+unspellablySigned :: StorePath
+unspellablySigned = StorePath (T.replicate 32 "w") "unspellably-signed"
+
+-- | The signatures of 'unspellablySigned'.
+unspellablyNamed :: Set.Set Proto.Signature
+unspellablyNamed = Set.fromList (mapMaybe (`Proto.signatureFromParts` "\x01") ["k", "\xff"])
+
+-- | What a push warns of a path one of whose signatures its narinfo
+-- leaves out.
+leftOutWarning :: StorePath -> Text
+leftOutWarning sp = "warning: the narinfo of " <> storePathBasename sp <> " leaves out a signature whose key name is not UTF-8"
+
+-- | The @Sig@ lines of a narinfo 'mkNarInfo' made, and the signatures it
+-- left out.
+narInfoSignatures :: (NarInfo.NarInfo, [Proto.Signature]) -> ([Text], [Proto.Signature])
+narInfoSignatures (narInfo, leftOut) = (NarInfo.niSigs narInfo, leftOut)
+
+-- | A logger that records each message with its level, and the messages
+-- recorded so far, in order.
+recordingLogger :: IO (Logger, IO [(Level, Text)])
+recordingLogger = do
+  said <- newIORef []
+  pure (textLogger (\level message -> modifyIORef' said (++ [(level, message)])) (const (pure ())), readIORef said)
 
 -- | Every file in a cache directory and in its @nar@ directory, by its
 -- path below the cache, with its bytes, in order.

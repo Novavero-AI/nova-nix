@@ -39,7 +39,7 @@ import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder
 import Test.Key (testKeys)
 import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testShownExpr, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
 import Test.Proxy (testProxyRoutingIO, testProxyRules)
-import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure, testPushSource)
+import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure, testPushServer, testPushSource)
 import Test.Realise (testDepGraph, testRealise)
 import Test.SearchPath (testSearchPath, testSearchPathCLI, testSearchPathIO)
 import Test.Store (testCaseSensitiveVolumeIO, testExecBit, testFoldingVolumeIO, testGcPure, testHashHelpers, testLinkOrdering, testNarKnownAnswer, testNarNameSafety, testParseStorePath, testPathInfo, testPathLocks, testSerialiseIfReadableIO, testStoreAccessIO, testStoreDB, testStoreDelete, testStoreGC, testStoreGCUpstreamManaged, testStoreImports, testStoreMetadata, testStoreMoved, testStoreNameSinks, testStoreNameSinksIO, testStoreOps, testStoreOpsIO, testStorePaths, testStoreWritesUpstreamManaged, testSymlinkWalksIO)
@@ -335,6 +335,7 @@ runSuite = do
           testPushClosureIO,
           testPushSource,
           testPushMultipart,
+          testPushServer,
           testPushDirectory,
           testKeys,
           testBuildOrchestrator,

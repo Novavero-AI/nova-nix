@@ -62,7 +62,7 @@
 -- == Push and trust
 --
 -- A push ('withDaemonPushSource') asks the daemon what it records of each
--- path, its references, NAR hash and deriver, and reads the path's files
+-- path, what a t'PushedPath' holds of it, and reads the path's files
 -- from 'dscFileDir', as upstream's client of a daemon on the same machine
 -- reads them: the daemon is asked what it records of the path, never for
 -- its NAR.  Trust ('withDaemonFixedOutputs') has the daemon fetch each
@@ -508,7 +508,7 @@ withStoreSession config connector action = do
 
 -- | Run an action with what a push reads, a t'PushSource', through a
 -- daemon, over a session that connects when it first asks the daemon
--- something.  Each path's references, NAR hash and deriver are asked of
+-- something.  What a t'PushedPath' holds of each path is asked of
 -- the daemon, and the files of the path are read from 'dscFileDir', as
 -- upstream's client of a daemon on the same machine reads them.  Each
 -- path whose record is asked, which a push then reads the files of, is
@@ -547,7 +547,9 @@ pushedPath info =
   PushedPath
     { ppNarHash = formatNixHash (NixHash (narHashDigest (upiNarHash info))),
       ppReferences = Set.toAscList (upiReferences info),
-      ppDeriver = upiDeriver info
+      ppDeriver = upiDeriver info,
+      ppSignatures = upiSignatures info,
+      ppContentAddress = upiContentAddress info
     }
 
 -- | Run an action with what trust asks of a store, a t'FixedOutputStore',

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Check that upstream Nix substitutes what `nova-nix push` writes to a
 # file:// binary cache under the key that signed it, and refuses it under
-# another.
+# another, and that a path pushed on from another store keeps the
+# signatures and the content address it carries there.
 #
 # nova-nix builds a derivation whose output references another's and pushes
 # the two-path closure to a directory, once uncompressed and once with zstd,
@@ -133,3 +134,51 @@ for compression in none zstd; do
     fail "upstream registered $top from the $compression cache with references '$references', not /nix/store/$dep"
   printf '  ok    %s: refused under another key, substituted under the signing key\n' "$compression"
 done
+
+# What a pushed narinfo keeps of its path, as upstream's copy keeps it
+# (make_ref<NarInfo>(info) in binary-cache-store.cc, in
+# BinaryCacheStore::addToStoreCommon at 2.24.9 and in uploadData at
+# 2.36.0): the signatures the path carries and its content address.
+# nova-nix substitutes the closure from the uncompressed cache into a
+# second store, trusting the signing key, so the two paths carry that key's
+# signatures there, writes a text beside them with builtins.toFile, which
+# is content-addressed and carries no signature, and pushes all three to a
+# cache signed with the other key.  Upstream, trusting the signing key
+# alone, must substitute all three from it: the two by the signature they
+# came with, which their narinfos keep beside the one the push adds, and
+# the text by the content address its narinfo states
+# (ValidPathInfo::checkSignatures in path-info.cc), the one key that signed
+# that narinfo not being trusted.
+secondStore=$scratch/nova-second
+substituting=$(printf 'substituters = file://%s\ntrusted-public-keys = %s\n' \
+  "$scratch/cache-none" "$(cat "$scratch/keys/signing-public")")
+NIX_CONFIG=$substituting "$novaBin" build --store "$secondStore" --no-out-link -I "nix=$repoRoot/data/nix" --expr "$expr" \
+  >"$scratch/second.out" 2>"$scratch/second.log" ||
+  fail "nova-nix substituting $top into a second store" "$scratch/second.log"
+noteExpr='derivation { name = "push-note-user"; system = builtins.currentSystem; builder = "/bin/sh"; note = builtins.toFile "push-note" "note\n"; }'
+NIX_CONFIG='substituters =' "$novaBin" instantiate --store "$secondStore" -I "nix=$repoRoot/data/nix" --expr "$noteExpr" \
+  >"$scratch/note.out" 2>"$scratch/note.log" ||
+  fail "nova-nix writing the text to the second store" "$scratch/note.log"
+set -- "$secondStore"/*-push-note
+[ "$#" -eq 1 ] && [ -e "$1" ] || fail "nova-nix's second store holds no single push-note: $*"
+note=${1##*/}
+
+cache=$scratch/cache-carried
+"$novaBin" push --store "$secondStore" --cache "file://$cache" \
+  --secret-key-file "$scratch/keys/other-secret" "$top" "$note" \
+  >"$scratch/push.out" 2>"$scratch/push.log" ||
+  fail "nova-nix push from the second store" "$scratch/push.log"
+grep -qx 'pushed 3 path(s), 0 already cached' "$scratch/push.out" ||
+  fail "nova-nix push from the second store pushed other than the three paths" "$scratch/push.out"
+chmod -R a-w "$cache"
+
+root=$scratch/upstream-carried
+upstreamRealise "$root" "$cache" "$scratch/keys/signing-public" "$top" >"$scratch/realise.log" 2>&1 ||
+  fail "upstream substituting $top by the signature it was pushed with, from a cache another key signed" "$scratch/realise.log"
+upstreamRealise "$root" "$cache" "$scratch/keys/signing-public" "$note" >"$scratch/realise.log" 2>&1 ||
+  fail "upstream substituting $note by its content address, from a cache no trusted key signed" "$scratch/realise.log"
+for path in "$dep" "$top" "$note"; do
+  cmp -s "$secondStore/$path" "$root/nix/store/$path" ||
+    fail "$path substituted from the cache pushed on differs from what nova-nix pushed"
+done
+printf '  ok    pushed on: substituted by the signatures and the content address the paths carried\n'
