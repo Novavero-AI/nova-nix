@@ -1185,8 +1185,19 @@ testParserErrors = do
       -- question mark after it is no equals sign.
       runTest "or is no formal" $
         assertEqual "alone" (Right (1, 6)) (placeRefused "{ or }: 1")
-          `andThen` assertEqual "with a default" (Right (1, 6)) (placeRefused "{ or ? 1 }: 1")
-          `andThen` assertLeft "after the set" (parseResult (parseNix testBaseDir testOrigin "{ }@or: 1")),
+          `andThen` assertEqual "with a default" (Right (1, 6)) (placeRefused "{ or ? 1 }: 1"),
+      -- Only a lambda's header has an @, so once it is read the header is
+      -- committed to: what follows it is refused where it stands, not at
+      -- the @ as a set or an identifier read on its own.  The name after a
+      -- set pattern, and a formal of one after a name, are identifiers.
+      runTest "what is no identifier beside an @ is refused where it stands" $
+        let sources =
+              [ ("{ }@or: 1", (1, 5)),
+                ("x@{ or }: 1", (1, 5)),
+                ("{ }@1: 1", (1, 5)),
+                ("x@{ 1 }: 1", (1, 5))
+              ]
+         in assertEqual "positions" [(source, Right at) | (source, at) <- sources] [(source, placeRefused source) | (source, _) <- sources],
       runTest "a keyword written as a string is an attribute name" $
         assertEval "quoted" "let s = { \"if\" = 1; inherit ({ \"rec\" = 2; }) \"rec\"; }; in s.\"if\" + s.\"rec\"" (VInt 3),
       -- true, false and null are names upstream's base environment binds,
@@ -1279,9 +1290,10 @@ testParseWarnings = do
 
 -- | What an import reports of its file's warnings.  Upstream's parser
 -- prints them as it reads a file, so @import@, which keeps a file's
--- value, warns of a file once however often it is imported, and
--- @scopedImport@, which keeps none, each time; and a file that fails to
--- bind has warned first.
+-- parse, warns of a file once however often it is imported, whether the
+-- evaluation of the file fails or not, and @scopedImport@, which keeps
+-- none, each time; and a file that fails to bind has warned first, and
+-- does not warn again when it is imported again.
 testParseWarningsIO :: IO [Bool]
 testParseWarningsIO = do
   putStrLn "parser/warnings-io"
@@ -1289,15 +1301,22 @@ testParseWarningsIO = do
   let testDir = tmpBase </> "nova-nix-test-parse-warnings"
       calledFile = nixQuotedPath (testDir </> "called.nix")
       unboundFile = nixQuotedPath (testDir </> "unbound.nix")
-      -- An evaluation's result and the messages its session's logger was
-      -- given, in order.
-      logging source = do
+      failingFile = nixQuotedPath (testDir </> "failing.nix")
+      -- What an action over a session returns and the messages the
+      -- session's logger was given, in order.
+      logged action = do
         messages <- newIORef []
         storeDir <- evalNixIOStoreDir
         st <- newEvalStateWith (textLogger (\_ message -> modifyIORef' messages (message :)) (const (pure ()))) unrestrictedPolicy [] (testSessionStore storeDir) storeDir testDir
-        result <- evalNixIOIn st testDir source
+        result <- action st
         said <- readIORef messages
         pure (result, reverse said)
+      -- An evaluation's result and the messages its session's logger was
+      -- given, in order.
+      logging source = logged (\st -> evalNixIOIn st testDir source)
+      -- The results of the same evaluation run twice in one session, and
+      -- the messages its logger was given.
+      loggingTwice source = logged (\st -> (,) <$> evalNixIOIn st testDir source <*> evalNixIOIn st testDir source)
       -- Whether a message is the warning of a call with or in a file.  Its
       -- position names the file by the path the import read, so it is
       -- checked by the file's name.
@@ -1311,12 +1330,26 @@ testParseWarningsIO = do
             `andThen` if length said == length expected && and (zipWith ($) expected said)
               then Pass
               else Fail (label <> ": logged " <> T.pack (show said))
+      expectLoggedTwice label source checkResult expected = do
+        ((once, again), said) <- loggingTwice source
+        runTest label $
+          checkResult once
+            `andThen` checkResult again
+            `andThen` if length said == length expected && and (zipWith ($) expected said)
+              then Pass
+              else Fail (label <> ": logged " <> T.pack (show said))
       twice call = "builtins.length (" <> call <> ") + builtins.length (" <> call <> ")"
+      -- Whether an import of the file fails where a tryEval catches it.
+      caughtTwice call = "(builtins.tryEval (" <> call <> ")).success || (builtins.tryEval (" <> call <> ")).success"
+      refusedAsUnbound = \case
+        Left err | "undefined variable 'g'" `T.isPrefixOf` err -> Pass
+        other -> Fail ("expected an undefined variable, got " <> T.pack (show other))
   bracket_
     ( do
         createDirectoryIfMissing True testDir
         TIO.writeFile (testDir </> "called.nix") "let or = 1; in [ 1 or ]\n"
         TIO.writeFile (testDir </> "unbound.nix") "[ g or ]\n"
+        TIO.writeFile (testDir </> "failing.nix") "let or = 1; in builtins.seq [ 1 or ] (throw \"x\")\n"
     )
     ( do
         exists <- doesDirectoryExist testDir
@@ -1336,10 +1369,17 @@ testParseWarningsIO = do
         expectLogged
           "an import whose file fails to bind has warned of the file first"
           ("import " <> unboundFile)
-          ( \case
-              Left err | "undefined variable 'g'" `T.isPrefixOf` err -> Pass
-              other -> Fail ("expected an undefined variable, got " <> T.pack (show other))
-          )
+          refusedAsUnbound
+          [warnsOf "unbound.nix" 3 "g or"],
+        expectLogged
+          "an import warns of its file once when the evaluation of the file fails and is caught"
+          (caughtTwice ("import " <> failingFile))
+          (assertEqual "value" (Right (VBool False)))
+          [warnsOf "failing.nix" 31 "1 or"],
+        expectLoggedTwice
+          "an import whose file failed to bind fails again without warning again"
+          ("import " <> unboundFile)
+          refusedAsUnbound
           [warnsOf "unbound.nix" 3 "g or"]
       ]
 

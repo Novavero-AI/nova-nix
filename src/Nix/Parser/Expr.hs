@@ -86,11 +86,13 @@ parseExpr = do
 -- ---------------------------------------------------------------------------
 
 -- | Identifier at start: could be @x: body@ or @name\@{...}: body@ or just expr.
--- A lambda header (@ident :@, or @ident \@ { formals } :@) is
--- grammatically unambiguous, so once one parses we are committed and a
--- failure in the body propagates from where it happened; it must not
--- backtrack into the expression reading, whose partial success would
--- otherwise leave the outer parser complaining at the stray colon.
+-- A lambda header (@ident :@, or @ident \@@) is grammatically
+-- unambiguous: an identifier expression is never followed by @\@@, so
+-- once the colon or the @\@@ is read we are committed, and a failure in
+-- what follows (the rest of the header, or the body) propagates from where
+-- it happened; it must not backtrack into the expression reading, whose
+-- partial success would otherwise leave the outer parser complaining at the
+-- stray colon or @\@@.
 -- When no reading parses, the deepest failure is the one reported.
 parseLambdaOrIdent :: Parser Expr
 parseLambdaOrIdent = do
@@ -118,26 +120,24 @@ trySimpleLambdaHeader = do
   expect TokColon
   pure ((\body -> ELambda lambdaPos (FormalName name) body NoCaptureInfo) <$> parseExpr <* recordName name)
 
--- | The header of @name\@{ formals }: body@; on success, returns the
--- committed body parse ('namedSetLambda').
+-- | The start of @name\@{ formals }: body@, up to and including the @\@@;
+-- on success, returns the committed rest ('namedBeforeSet').
 tryNamedSetLambdaHeader :: Parser (Parser Expr)
 tryNamedSetLambdaHeader = do
   lambdaPos <- currentPos
   name <- expectIdent
   expect TokAt
-  expect TokLBrace
-  (formals, hasEllipsis) <- parseFormalsBody
-  expect TokColon
-  pure (namedSetLambda lambdaPos name formals hasEllipsis)
+  pure (namedBeforeSet lambdaPos name)
 
 -- | Brace at start: could be @{ formals }: body@, @{ formals }\@name: body@, or attr set.
 -- Same commitment rule as 'parseLambdaOrIdent': @... } :@ and
--- @... } \@ name :@ never follow an attr set, so a parsed lambda
--- header commits, and a body failure is reported from its own
--- position (so a real error at line 410 of a formals-lambda file is not
--- reported as an attr-set complaint at line 2).  When both readings
--- fail, the deeper failure wins, so a malformed formal beats the
--- attr-set branch's earlier stumble over the first comma.
+-- @... } \@@ never follow an attr set, so once the colon or the @\@@
+-- after the formals is read the lambda is committed to, and a failure
+-- after it is reported from its own position (so a real error at line 410
+-- of a formals-lambda file is not reported as an attr-set complaint at
+-- line 2).  When both readings fail, the deeper failure wins, so a
+-- malformed formal beats the attr-set branch's earlier stumble over the
+-- first comma.
 parseLambdaOrAttrSet :: Parser Expr
 parseLambdaOrAttrSet = do
   headed <- tryParserKeepError trySetLambdaHeader
@@ -149,9 +149,9 @@ parseLambdaOrAttrSet = do
         Right e -> pure e
         Left attrErr -> failAs (deeperError lambdaErr attrErr)
 
--- | The header of @{ a, b ? default, ... }: body@ or
--- @{ a, b }\@name: body@; on success, returns the committed body parse
--- ('setLambda', 'namedSetLambda').
+-- | The start of @{ a, b ? default, ... }: body@ or
+-- @{ a, b }\@name: body@, up to and including the colon or the @\@@; on
+-- success, returns the committed rest ('setLambda', 'namedAfterSet').
 trySetLambdaHeader :: Parser (Parser Expr)
 trySetLambdaHeader = do
   lambdaPos <- currentPos
@@ -165,9 +165,7 @@ trySetLambdaHeader = do
       pure (setLambda lambdaPos formals hasEllipsis)
     TokAt -> do
       _ <- advance
-      name <- expectIdent
-      expect TokColon
-      pure (namedSetLambda lambdaPos name formals hasEllipsis)
+      pure (namedAfterSet lambdaPos formals hasEllipsis)
     _ -> parseError ("expected ':' or '@' after formals, got " <> showToken tok)
 
 -- | The function @{ formals }: body@ written at the position given, which
@@ -178,6 +176,23 @@ setLambda lambdaPos formals hasEllipsis = do
   body <- parseExpr
   validateFormals formals Nothing
   pure (ELambda lambdaPos (FormalSet formals hasEllipsis) body NoCaptureInfo)
+
+-- | What follows the @\@@ of @{ formals }\@name: body@: the name, the
+-- colon and the body.
+namedAfterSet :: SrcPos -> [Formal] -> Bool -> Parser Expr
+namedAfterSet lambdaPos formals hasEllipsis = do
+  name <- expectIdent
+  expect TokColon
+  namedSetLambda lambdaPos name formals hasEllipsis
+
+-- | What follows the @\@@ of @name\@{ formals }: body@: the formals, the
+-- colon and the body.
+namedBeforeSet :: SrcPos -> Text -> Parser Expr
+namedBeforeSet lambdaPos name = do
+  expect TokLBrace
+  (formals, hasEllipsis) <- parseFormalsBody
+  expect TokColon
+  namedSetLambda lambdaPos name formals hasEllipsis
 
 -- | The function @{ formals }\@name: body@ or @name\@{ formals }: body@
 -- written at the position given, which is that of its first token: its
@@ -457,14 +472,21 @@ parseSelect = do
     Just TokDot -> do
       _ <- advance
       path <- parseAttrPath
-      defaulted <- match TokOrKw
-      Selected . ESelect subject path <$> if defaulted then Just <$> parseSelectWarned else pure Nothing
+      Selected . ESelect subject path <$> parseDefault
     Just TokOrKw -> do
       SrcPos origin line column <- currentPos
       _ <- advance
       let end = SrcPos origin line (column + T.length orName)
       pure (CalledWithOr start end (EApp subject (EVar (Just start) orName)))
     _ -> pure (Selected subject)
+
+-- | The default of a select, if an @or@ follows its attribute path.
+parseDefault :: Parser (Maybe Expr)
+parseDefault = do
+  next <- peekMaybe
+  case next of
+    Just TokOrKw -> advance *> (Just <$> parseSelectWarned)
+    _ -> pure Nothing
 
 -- | An @expr_select@ where upstream's grammar warns of a call with @or@
 -- ('OrAsIdentifier'): an argument (the @expr_app@ rule), an element of a
@@ -478,13 +500,6 @@ parseSelectWarned = do
     CalledWithOr start end call -> do
       written <- sourceBetween start end
       call <$ warn (OrAsIdentifier start written)
-
--- | The name upstream's @OR_KW@ spells where its grammar reads the token
--- as one: an attribute's (the @attr@ rule of parser.y), and that of the
--- variable a simple expression before it is called with
--- (@expr_select@).
-orName :: Text
-orName = "or"
 
 -- ---------------------------------------------------------------------------
 -- Atoms
