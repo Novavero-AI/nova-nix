@@ -46,7 +46,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.Expr.ParsedString (plainStringBytes)
 import Nix.Expr.Print (printSrcPos, printSymbol)
-import Nix.Expr.Show (assertion)
+import Nix.Expr.Show (assertion, selection)
 import Nix.Expr.Types
 import Nix.Parser.Internal
 import Nix.Parser.Lexer (Token (..))
@@ -486,7 +486,7 @@ parseSelect = do
     Just TokDot -> do
       _ <- advance
       path <- parseAttrPath
-      Selected . ESelect subject path <$> parseDefault
+      Selected . selection subject path <$> parseDefault
     Just TokOrKw -> do
       SrcPos origin line column <- currentPos
       _ <- advance
@@ -1011,7 +1011,7 @@ parseLet = do
 -- it interns as its evaluator starts ("Nix.Eval.StartupSymbols"), so the
 -- name is not noted for the interning order.
 legacyLet :: Parser Expr
-legacyLet = (\set -> ESelect set [StaticKey legacyLetBody] Nothing) <$> parseAttrSet True
+legacyLet = (\set -> selection set [StaticKey legacyLetBody] Nothing) <$> parseAttrSet True
 
 -- | The attribute a legacy let evaluates to: upstream's @body@ symbol.
 legacyLetBody :: Text

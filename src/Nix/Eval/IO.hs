@@ -977,14 +977,24 @@ instance MonadEval EvalIO where
         liftIO (rethrow failure {failureTrace = context : failureTrace failure})
 
   -- The handler runs after the failure is caught, not in a handler of
-  -- the exception, for the reason the line above is made so.
+  -- the exception, for the reason the line above is made so, and raises
+  -- the failure again with the context it was raised with ('rethrowIO').
+  -- An action that succeeds costs a catch frame, the closure @catch#@
+  -- takes for the action and the @Right@ around its answer: the handler
+  -- of the exception holds nothing, and the handler given, inlined, is
+  -- code after the catch, which finds what it reads on the caller's stack.
   handleEvalFailure handler (EvalIO action) = EvalIO $ do
     st <- ask
-    result <- liftIO (try (try (runReaderT action st)))
-    case result of
-      Right (Right val) -> pure val
-      Right (Left abort) -> unEvalIO (handler (EvalIO (liftIO (throwIO (abort :: NixAbortError)))))
-      Left failure -> unEvalIO (handler (EvalIO (liftIO (throwIO (failure :: NixEvalError)))))
+    liftIO ((Right <$> runReaderT action st) `catchNoPropagate` caught) >>= \case
+      Right val -> pure val
+      Left failure -> unEvalIO (handler (EvalIO (liftIO (rethrowIO failure))))
+    where
+      caught :: ExceptionWithContext SomeException -> IO (Either (ExceptionWithContext SomeException) a)
+      caught failure@(ExceptionWithContext _ raised)
+        | isJust (fromException raised :: Maybe NixEvalError) = pure (Left failure)
+        | isJust (fromException raised :: Maybe NixAbortError) = pure (Left failure)
+        | otherwise = rethrowIO failure
+  {-# INLINE handleEvalFailure #-}
 
   -- The line is made already, so it is added in the handler, which raises
   -- the failure again with the context it was raised with ('rethrowIO'),

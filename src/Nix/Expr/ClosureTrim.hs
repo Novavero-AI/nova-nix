@@ -66,7 +66,7 @@ trimExpr expr = case expr of
   ESelect target path defExpr ->
     ESelect
       (trimExpr target)
-      (map trimKey path)
+      (map trimSegment path)
       (fmap trimExpr defExpr)
   EHasAttr target path ->
     EHasAttr (trimExpr target) (map trimKey path)
@@ -121,6 +121,10 @@ trimPart (StrInterp e) = StrInterp (trimExpr e)
 trimKey :: AttrKey -> AttrKey
 trimKey k@(StaticKey _) = k
 trimKey (DynamicKey e) = DynamicKey (trimExpr e)
+
+trimSegment :: SelectSegment -> SelectSegment
+trimSegment segment@(StaticSegment _) = segment
+trimSegment (DynamicSegment shown e) = DynamicSegment shown (trimExpr e)
 
 trimBinding :: Binding -> Binding
 trimBinding (NamedBinding pos key bodyExpr) =
@@ -211,7 +215,7 @@ collectFreeVars depth expr = case expr of
   EList elems -> foldExprs depth elems
   ESelect target path defExpr ->
     let (vs1, h1, w1) = collectFreeVars depth target
-        (vs2, h2, w2) = foldKeys depth path
+        (vs2, h2, w2) = foldExprs depth [e | DynamicSegment _ e <- path]
         (vs3, h3, w3) = case defExpr of
           Nothing -> (Set.empty, False, False)
           Just e -> collectFreeVars depth e
@@ -356,7 +360,7 @@ rewriteBody depth captureMap expr = case expr of
   ESelect target path defExpr ->
     ESelect
       (rewriteBody depth captureMap target)
-      (map (rewriteKey depth captureMap) path)
+      (map (rewriteSegment depth captureMap) path)
       (fmap (rewriteBody depth captureMap) defExpr)
   EHasAttr target path ->
     EHasAttr
@@ -399,6 +403,11 @@ rewriteKey :: Int -> Map (Int, Int) Int -> AttrKey -> AttrKey
 rewriteKey _ _ k@(StaticKey _) = k
 rewriteKey depth captureMap (DynamicKey e) =
   DynamicKey (rewriteBody depth captureMap e)
+
+rewriteSegment :: Int -> Map (Int, Int) Int -> SelectSegment -> SelectSegment
+rewriteSegment _ _ segment@(StaticSegment _) = segment
+rewriteSegment depth captureMap (DynamicSegment shown e) =
+  DynamicSegment shown (rewriteBody depth captureMap e)
 
 -- | Rewrite a binding's references, at the depths 'foldBindings' reads
 -- them at; an inherited variable outside the analysis is left as it is.
