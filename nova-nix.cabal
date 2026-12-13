@@ -68,6 +68,7 @@ library
     Nix.Parser.Internal
     Nix.Parser.Lexer
     Nix.Parser.ParseError
+    Nix.Parser.ParseWarning
     Nix.Eval
     Nix.Eval.CallDepth
     Nix.Eval.CanonPath

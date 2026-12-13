@@ -59,7 +59,7 @@ import Nix.Eval.CStatus (cInvariantViolated)
 import Nix.Eval.CThunk (cthunkNewBlackhole, cthunkPrimop, cthunkSetComputedAttrs)
 import Nix.Eval.Types (AttrSet (..), EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
 import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
-import Nix.Parser (SourceOrigin (..), parseNixWithScope, parsedExpr)
+import Nix.Parser (Parse (..), SourceOrigin (..), parseNixWithScope, parsedExpr)
 import Nix.Store.Path (defaultStoreDirText)
 
 -- | The initial environment: every name upstream's base environment binds
@@ -292,15 +292,15 @@ derivationWrapperScope = do
 -- | The @derivation@ constant: the wrapper lambda closed over
 -- 'derivationWrapperScope'.  One value bound in both the root scope and
 -- @builtins@ of the base environment it is made for, as upstream's
--- @addConstant@ binds it.  The source is a constant, so a parse failure
--- is a defect in this module, raised as one while the environment is
--- assembled.
+-- @addConstant@ binds it.  The source is a constant, so it warns of
+-- nothing and a parse failure is a defect in this module, raised as one
+-- while the environment is assembled.
 derivationWrapper :: (MonadCData m) => m Thunk
 derivationWrapper = do
   scope <- derivationWrapperScope
   env <- attrSetFromMap SetRoot scope >>= newScopeEnv EnvRoot Nothing
   interned <- sessionNames
-  case parseNixWithScope interned (Map.keysSet scope) "/" derivationWrapperOrigin derivationWrapperSource of
+  case parseResult (parseNixWithScope interned (Map.keysSet scope) "/" derivationWrapperOrigin derivationWrapperSource) of
     Right parsed -> cheapThunk env (parsedExpr parsed)
     Left err -> cdataIO (cInvariantViolated "derivationWrapper" ("the derivation wrapper does not parse: " ++ show err))
 
@@ -351,14 +351,14 @@ importedDrvOrigin = SourceFile "/imported-drv-to-derivation.nix"
 -- names it reads.  Made at each import of a store derivation, where
 -- upstream evaluates its file at the first and keeps the function, which
 -- nothing an evaluation does can tell apart.  The source is a constant, so
--- a parse failure is a defect in this module, raised as one when the
--- function is made.
+-- it warns of nothing and a parse failure is a defect in this module,
+-- raised as one when the function is made.
 importedDrvToDerivation :: (MonadCData m) => m Thunk
 importedDrvToDerivation = do
   scope <- derivationWrapperScope
   env <- attrSetFromMap SetRoot scope >>= newScopeEnv EnvRoot Nothing
   interned <- sessionNames
-  case parseNixWithScope interned (Map.keysSet scope) "/" importedDrvOrigin importedDrvSource of
+  case parseResult (parseNixWithScope interned (Map.keysSet scope) "/" importedDrvOrigin importedDrvSource) of
     Right parsed -> cheapThunk env (parsedExpr parsed)
     Left err -> cdataIO (cInvariantViolated "importedDrvToDerivation" ("imported-drv-to-derivation.nix does not parse: " ++ show err))
 

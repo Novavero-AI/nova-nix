@@ -171,7 +171,7 @@ import Nix.Hash (FileIngestionMethod (..), hashAlgoBytes)
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..))
 import Nix.Json (Json (..))
 import Nix.Logger (EscapeFilter (..), Level, Logger (..), handleLogger, plainLogger)
-import Nix.Parser (SourceError (..), parseNix, parseNixInScope, parseNixWithScope, parsedExpr, startupNames)
+import Nix.Parser (Parse (..), SourceError (..), parseNix, parseNixInScope, parseNixWithScope, parsedExpr, startupNames)
 import Nix.Push (storePathBasename)
 import Nix.Push.Directory (ed25519SeedBytes)
 import qualified Nix.Realise as Realise
@@ -313,7 +313,7 @@ assertParse = assertParseIn []
 -- name-based 'EVar'.
 assertParseIn :: [Text] -> Text -> Text -> Expr -> TestResult
 assertParseIn names label source expected =
-  assertRight label (parsedExpr <$> parseNixInScope (startupNames unrestrictedPolicy) (Set.fromList names) staticGlobalNames testBaseDir testOrigin (TE.encodeUtf8 source)) $ \actual ->
+  assertRight label (parsedExpr <$> parseResult (parseNixInScope (startupNames unrestrictedPolicy) (Set.fromList names) staticGlobalNames testBaseDir testOrigin (TE.encodeUtf8 source))) $ \actual ->
     assertEqual label expected actual
 
 -- | The root environment's names with more bound around them.
@@ -327,7 +327,7 @@ evalNix = evalNixBytes . TE.encodeUtf8
 
 -- | 'evalNix' over source bytes, which need not be UTF-8.
 evalNixBytes :: BS.ByteString -> Either Text NixValue
-evalNixBytes source = case parseNix testBaseDir testOrigin source of
+evalNixBytes source = case parseResult (parseNix testBaseDir testOrigin source) of
   Left err -> Left (sourceFailure err)
   Right parsed -> runPureEval (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed)
 
@@ -575,7 +575,7 @@ evalDerivationIO baseDir source = do
 
 -- | 'evalDerivationIO' against an explicit store directory.
 evalDerivationIOStore :: StoreDir -> FilePath -> Text -> IO (Either Text Derivation)
-evalDerivationIOStore storeDir baseDir source = case parseNix baseDir testOrigin (TE.encodeUtf8 ("(" <> source <> ").drvPath")) of
+evalDerivationIOStore storeDir baseDir source = case parseResult (parseNix baseDir testOrigin (TE.encodeUtf8 ("(" <> source <> ").drvPath"))) of
   Left err -> pure (Left (T.pack (show err)))
   Right parsed -> do
     st <- testEvalState storeDir baseDir
@@ -649,7 +649,7 @@ positionsFile = "/nova-nix-test/positions.nix"
 -- | 'evalNix' for source parsed as the file 'positionsFile', so the
 -- positions recorded in it name that file, as upstream's do for a file.
 evalNixInFile :: Text -> Either Text NixValue
-evalNixInFile source = case parseNix testBaseDir (SourceFile positionsFile) (TE.encodeUtf8 source) of
+evalNixInFile source = case parseResult (parseNix testBaseDir (SourceFile positionsFile) (TE.encodeUtf8 source)) of
   Left err -> Left (sourceFailure err)
   Right parsed -> runPureEval (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed)
 
@@ -1051,7 +1051,7 @@ evalNixIOStoreReadOnly storeDir baseDir source = do
 evalNixIOIn :: EvalState -> FilePath -> Text -> IO (Either Text NixValue)
 evalNixIOIn st baseDir source = do
   interned <- sessionNames
-  case parseNixWithScope interned staticGlobalNames baseDir testOrigin (TE.encodeUtf8 source) of
+  case parseResult (parseNixWithScope interned staticGlobalNames baseDir testOrigin (TE.encodeUtf8 source)) of
     Left err -> pure (Left (T.pack (show err)))
     Right parsed -> runEvalIO st (evalParsed (pure (evalBaseEnv st)) parsed)
 
@@ -1206,7 +1206,7 @@ hostToolsAttrs = Map.foldrWithKey (\name value rest -> name <> " = \"" <> TE.dec
 -- | End-to-end: eval .nix source, extract derivation, build, verify output.
 evalAndBuild :: StoreDir -> Text -> IO (Either Text (BuildResult, Store))
 evalAndBuild storeDir source = do
-  case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+  case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
     Left err -> pure (Left ("parse error: " <> T.pack (show err)))
     Right parsed -> do
       -- The SAME store the build below is given.  Evaluating against the
@@ -1562,7 +1562,7 @@ purePolicy = unrestrictedPolicy {epPureEval = True}
 -- | Parse and evaluate in 'PureEval' with the given policy's builtins
 -- table, for the constants the table itself decides.
 evalNixWith :: EvalPolicy -> Text -> Either Text NixValue
-evalNixWith policy source = case parseNixWithScope (startupNames policy) (rootScopeNames policy) testBaseDir testOrigin (TE.encodeUtf8 source) of
+evalNixWith policy source = case parseResult (parseNixWithScope (startupNames policy) (rootScopeNames policy) testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> Left (sourceFailure err)
   Right parsed -> runPureEval (evalParsed (builtinEnv policy 0 []) parsed)
 

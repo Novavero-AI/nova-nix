@@ -131,7 +131,7 @@ import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, 
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
 import Nix.Http (Delivery (..), ETag, FetchRetryPolicy, Provenance (..), attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
 import Nix.Logger (Logger, logMessage)
-import Nix.Parser (ParsedSource, SourceError, SourceOrigin (..), parseNixInScope, parseNixWithScope, renderSourceError)
+import Nix.Parser (Parse (..), ParsedSource, SourceOrigin (..), parseNixInScope, parseNixWithScope, renderParseWarning, renderSourceError)
 import Nix.Realise (ordinaryFailureStatus)
 import Nix.Refusal (refusalText)
 import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), abortNarUnpack, canonicalizeMetadata, finishNarUnpack, newNarUnpackSink, sinkNarStream, unpackNarEntry, upstreamManagedRefusal)
@@ -2278,14 +2278,20 @@ evalStoreTextPath txt = EvalIO (asks ((`SP.storeTextToFilePath` txt) . esStoreDi
 canonicalStorePathText :: SP.StorePath -> Text
 canonicalStorePathText = SP.storePathToText SP.defaultStoreDir
 
--- | Fail an import whose file does not parse or bind.  Both are uncatchable,
--- as upstream's ParseError and UndefinedVarError are to @builtins.tryEval@.
--- Each is laid out as 'renderSourceError' lays it out, its position naming
--- the file.  The position, and an undefined variable's lines of source
--- under it, are part of the message, since an evaluation's failure carries
--- no position of its own.
-rejectSource :: SourceError -> EvalIO a
-rejectSource = throwEvalError . renderSourceError
+-- | The source an import's file parsed to.  What the parse warned of is
+-- reported first, whether or not the file parsed and bound, as upstream's
+-- parser prints a warning as it reads.
+--
+-- A file that does not parse or bind fails the import.  Both are
+-- uncatchable, as upstream's ParseError and UndefinedVarError are to
+-- @builtins.tryEval@.  Each is laid out as 'renderSourceError' lays it out,
+-- its position naming the file.  The position, and an undefined variable's
+-- lines of source under it, are part of the message, since an evaluation's
+-- failure carries no position of its own.
+importParsed :: Parse -> EvalIO ParsedSource
+importParsed (Parse warnings result) = do
+  mapM_ (warnMessage . renderParseWarning) warnings
+  either (throwEvalError . renderSourceError) pure result
 
 -- | The file an import reads ('resolveImportTarget').
 data ImportTarget = ImportTarget
@@ -2615,25 +2621,23 @@ importSource rawPath = do
       source <- readImportTarget target
       interned <- sessionNames
       let fileDir = takeDirectory (importTargetName target)
-      case parseNixWithScope interned (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source of
-        Left err -> rejectSource err
-        Right parsed -> do
-          -- local sets new base dir for nested imports - pure, exception-safe
-          let nested =
-                EvalIO
-                  ( local
-                      (\s -> s {esBaseDir = fileDir})
-                      (unEvalIO (evalParsed (pure baseEnv) parsed))
-                  )
-          result <- nested
-          -- Every file's value is cached, kept in a cell registered as
-          -- a root, as upstream's fileEvalCache keeps every file it
-          -- evaluates (evalFile in eval.cc): a later import of the
-          -- file is the same value.
-          cell <- evaluated result
-          crootsAddThunk (unThunk cell)
-          wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) cell))
-          pure result
+      parsed <- importParsed (parseNixWithScope interned (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source)
+      -- local sets new base dir for nested imports - pure, exception-safe
+      let nested =
+            EvalIO
+              ( local
+                  (\s -> s {esBaseDir = fileDir})
+                  (unEvalIO (evalParsed (pure baseEnv) parsed))
+              )
+      result <- nested
+      -- Every file's value is cached, kept in a cell registered as
+      -- a root, as upstream's fileEvalCache keeps every file it
+      -- evaluates (evalFile in eval.cc): a later import of the
+      -- file is the same value.
+      cell <- evaluated result
+      crootsAddThunk (unThunk cell)
+      wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) cell))
+      pure result
 
 -- | @scopedImport@ of a source file: read, parsed with the scope's names
 -- over the base environment's, and evaluated, uncached.
@@ -2647,15 +2651,13 @@ scopedImportSource scope rawPath = do
   scopeNames <- attrSetKeys scope
   interned <- sessionNames
   let fileDir = takeDirectory (importTargetName target)
-  case parseNixInScope interned (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source of
-    Left err -> rejectSource err
-    Right parsed -> do
-      -- No import cache for scoped imports (different scopes = different results)
-      EvalIO
-        ( local
-            (\s -> s {esBaseDir = fileDir})
-            (unEvalIO (evalParsed (builtinEnvWithScope baseEnv scope) parsed))
-        )
+  parsed <- importParsed (parseNixInScope interned (Set.fromList scopeNames) (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source)
+  -- No import cache for scoped imports (different scopes = different results)
+  EvalIO
+    ( local
+        (\s -> s {esBaseDir = fileDir})
+        (unEvalIO (evalParsed (builtinEnvWithScope baseEnv scope) parsed))
+    )
 
 -- | Run an IO evaluation, returning @Left@ with the failure's message on
 -- error.

@@ -81,11 +81,14 @@ import Nix.Derivation (Platform (..), currentPlatform, platformToText)
 import Nix.Develop.Environment (BuildEnvironment (..), Variable (..), parseBuildEnvironment)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.Print (XmlLocations (..))
+import Nix.Expr.Print (stringOrigin)
+import Nix.Expr.Types (SourceOrigin (..), SrcPos (..))
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Host (Host (..))
 import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Json (Json (..), parseJson)
+import Nix.Parser (ParseWarning (..), renderParseWarning)
 import qualified Nix.Profile.Generation as Gen
 import Nix.Push.Directory (ed25519SeedBytes)
 import Nix.Store (Store (..), addToStore, canonicalStoreDir, canonicalizeMetadata, closeStore, isValid, openStore)
@@ -1130,7 +1133,8 @@ runWithBytes exe environment args input =
 -- output, a command that is not @eval@ takes none), and what reaches
 -- stdout and stderr, which is bytes: a string that is no UTF-8 reads back
 -- as it was written, @--raw@ ends in no newline, and a refusal prints a
--- message and leaves stdout empty.
+-- message and leaves stdout empty.  What the parser warns of is on
+-- stderr, ahead of the failure of a source that then fails.
 testEvalOutputCLI :: IO [Bool]
 testEvalOutputCLI = do
   putStrLn "cli/eval-output"
@@ -1194,6 +1198,8 @@ testEvalOutputCLI = do
               assertEqual "status and stdout" (ExitFailure 1, "") (code, out)
                 `andThen` (if message `BS.isInfixOf` err then Pass else Fail ("stderr " <> bytesText err <> " lacks " <> bytesText message))
             attrDocument inner = "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"a\">\n      " <> inner <> "\n    </attr>\n  </attrs>\n</expr>\n"
+            -- What a call with or in the expression is warned of with.
+            calledWarning column called = TE.encodeUtf8 ("warning: " <> renderParseWarning (OrAsIdentifier (SrcPos (SourceText stringOrigin) 1 column) called) <> "\n")
         -- A file is read by the path it canonicalizes to, which a
         -- temporary directory behind a symbolic link spells differently.
         fileText <- TE.encodeUtf8 . T.pack <$> canonicalizePath (at "located.nix")
@@ -1213,6 +1219,9 @@ testEvalOutputCLI = do
         rawBytes <- evalExpr ["--raw"] ("builtins.readFile " <> nixQuotedPath (at "latin1.bin"))
         rawOutPath <- evalExpr ["--raw", "--strict"] "{ outPath = \"/o\"; }"
         rawInteger <- evalExpr ["--raw"] "1"
+        warned <- evalExpr [] "let or = 1; in [ 1 or ]"
+        warnedUnbound <- evalExpr [] "[ g or ]"
+        warnedArgument <- evalExpr ["--arg", "a", "let or = 1; in [ 1 or ]"] "{ a }: let or = 2; in builtins.length a + builtins.length [ 2 or ]"
         sequence
           [ runTest "--json writes the value's JSON and a newline" $ wrote "{\"a\":1,\"b\":\"x\"}\n" jsonLiteral,
             runTest "--json refuses a value nothing forced, with status 1 and nothing on stdout, and --strict writes it" $
@@ -1247,7 +1256,15 @@ testEvalOutputCLI = do
                 `andThen` wrote "/o" rawOutPath,
             runTest "--raw refuses a value no string interpolation takes, naming what it was generating" $
               refusedWith "while generating the nix-instantiate output" rawInteger
-                `andThen` refusedWith "cannot coerce an integer to a string: 1" rawInteger
+                `andThen` refusedWith "cannot coerce an integer to a string: 1" rawInteger,
+            -- Upstream's parser prints a warning as it reads the source, so
+            -- one is on stderr whether the source goes on to give a value
+            -- or to fail, and ahead of the failure.  An --arg is read
+            -- before the expression it is passed to.
+            runTest "a parse warning is written to stderr, ahead of the failure of a source that does not bind" $
+              assertEqual "with the value" (ExitSuccess, "[ <CODE> ]\n", calledWarning 18 "1 or") warned
+                `andThen` refusedWith (calledWarning 3 "g or" <> "error: undefined variable 'g'\n") warnedUnbound
+                `andThen` assertEqual "of an --arg, then of the expression" (ExitSuccess, "2\n", calledWarning 18 "1 or" <> calledWarning 61 "2 or") warnedArgument
           ]
   -- A path literal is a POSIX spelling, which a Windows file's is not.
   pathRuns <-

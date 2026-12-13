@@ -40,7 +40,7 @@ import Nix.Eval.IO (evalBaseEnv, runEvalIO)
 import Nix.Hash (hashPlaceholder, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJson, parseJsonBytesInto, parseJsonInto, renderJson)
-import Nix.Parser (parseNix)
+import Nix.Parser (Parse (..), parseNix)
 import Nix.Store (Store (..), closeStore, isValid, openStore, readRecordedDerivations, writeDrv, writeDrvClosure)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..), queryReferences, registerPath)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathToFilePath, storePathToText)
@@ -979,7 +979,7 @@ genStrictCase = do
 -- cached for the recorded inputs, gives back the recorded derivation, at
 -- the drvPath and output paths derivationStrict returned.
 strictCaseAgrees :: StoreDir -> StrictCase -> IO QC.Property
-strictCaseAgrees storeDir (StrictCase name source) = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+strictCaseAgrees storeDir (StrictCase name source) = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> pure (QC.counterexample (show err) False)
   Right parsed -> do
     st <- testEvalState storeDir testBaseDir

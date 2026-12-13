@@ -1360,6 +1360,59 @@ unparsed "an @-name after the set that is also a formal, at the lambda" 'x: { a 
 unparsed "an @-name before the set that is also a formal, at the lambda" 'x: a@{ a }: a'
 echo
 
+echo "== what or reads as =="
+# or is a token of its own (OR_KW in lexer.l) that upstream's grammar reads
+# in three places: as an attribute name, before the default of a select,
+# and after a simple expression, which it calls with the variable or at the
+# expression's position (the expr_simple OR_KW rule of expr_select in
+# parser.y).  It is no expression and no name of an argument or a formal.
+check "an attribute name: bound, selected, asked for and inherited" 'let s = { or = 1; a.or = 2; }; in builtins.toJSON [ s.or s.a.or (s ? or) (s.a ? or) { inherit (s) or; }.or (let or = 3; in { inherit or; }.or) (s.b or 4) ]'
+check "after a function, which is called with the variable or" 'let or = 1; f = x: x + 1; in f or'
+check "after a function, before its other arguments" 'let or = 1; f = x: y: x + y; in f or 10'
+check "a variable a with binds" 'with { or = 3; }; (x: x) or'
+refusedAtPosition "a failed assert prints the call" 'let or = false; f = x: x; in assert f or; 1'
+refusedReport "an or nothing binds, at the expression it follows" 'let f = x: x; in f or'
+unparsed "or alone" 'or'
+unparsed "or as an operand" '1 + or'
+unparsed "or as an element of a list" '[ or ]'
+unparsed "or in parentheses" 'f: f (or)'
+unparsed "or as a binding's value" '{ a = or; }'
+unparsed "or as an argument's name" 'or: 1'
+unparsed "or as a formal" '{ or }: 1'
+unparsed "or as a formal with a default" '{ or ? 1 }: 1'
+unparsed "or as the name before a set pattern" 'or@{ }: 1'
+unparsed "or as a formal's default" '{ a ? or }: 1'
+unparsed "or selected from" 'or.x'
+unparsed "or as the default of a select" '{ }.a or or'
+unparsed "a second or after a call with or" 'f: f or or'
+unparsed "a select from a call with or" 'f: f or.x'
+unparsed "or after a has-attribute path" 's: s ? a or 1'
+# The rule takes the one simple expression before the or, so after an
+# argument, an element of a list or the default of a select the or calls
+# that expression: f g or is f (g or).  Every release gives that value.
+# From 2.25.0 upstream also warns that a later release will read the or as
+# an identifier, (f g) or (ExprCall::warnIfCursedOr in nixexpr.cc), each
+# warning as its rule is read, and nova-nix warns as 2.36.0 does, so
+# stderr is compared from there.
+orCalls() {
+  if upstreamAtLeast 2.25.0; then check "$@"; else checkValue "$@"; fi
+}
+printf 'let or = 1; in [ (x:\r\n  x) or (y:\ry) or ]\n' >"$fixture/or-lines.nix"
+printf 'let or = 1; in [ 1 or ]\n' >"$fixture/or-called.nix"
+orCalls "after an argument, which is the one called" 'let or = 10; f = x: y: y; g = x: x; in builtins.isFunction (f g or)'
+orCalls "after an argument, before the next" 'let or = 1; f = x: y: x + y; g = x: x + 1; in f g or 10'
+orCalls "after an element of a list, which it is no element of" 'let or = 1; g = x: x + 1; in builtins.toJSON [ g or 5 ]'
+orCalls "after the default of a select, not the select" 'let or = 1; g = x: x + 1; in builtins.isFunction ({ a = x: 5; }.a or g or)'
+orCalls "after a parenthesis, a set and a string, each quoted whole" 'let or = 1; f = x: y: z: 0; in f (x: x) or { a = 1; } or "s" or'
+orCalls "a call inside a call, warned of first" 'let or = 1; in builtins.length [ [ (x: x) or ] or ]'
+orCalls "in a file whose lines end three ways, quoted with line feeds" 'builtins.length (import ./or-lines.nix)'
+orCalls "import warns of a file once and scopedImport each time" 'builtins.length (import ./or-called.nix) + builtins.length (import ./or-called.nix) + builtins.length (builtins.scopedImport { } ./or-called.nix) + builtins.length (builtins.scopedImport { } ./or-called.nix)'
+if upstreamAtLeast 2.25.0; then
+  refusedReport "the warning, then a variable that fails to bind" '[ g or ]'
+  refusedReport "each warning, then an or nothing binds" 'f: [ f or f or ]'
+fi
+echo
+
 echo "== how tightly operators bind =="
 # Inside a let, since an expression that starts with a dash reads as a flag
 # on the command line.
