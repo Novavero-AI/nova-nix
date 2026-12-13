@@ -4,7 +4,7 @@
 -- Nix's grammar declares them:
 --
 -- @
--- lambda / -> / || / && / == != / < > <= >= / //
+-- lambda, let, with, assert, if / -> / || / && / == != / < > <= >= / //
 -- ! / + - / * \\/ / ++ / ? / negate / application / selection
 -- @
 --
@@ -72,13 +72,27 @@ parseTopLevel = do
 -- Expression (entry point for precedence climbing)
 -- ---------------------------------------------------------------------------
 
--- | Parse a full expression. Tries lambda first, falls back to implication.
+-- | Parse a whole expression, upstream's @expr@: a function, a
+-- @let ... in@, a @with@, an @assert@ or an @if@ (@expr_function@ and
+-- @expr_if@ in parser.y), or an operator expression.  Only here are those
+-- four read, so none of them is an operand, an argument or an element of a
+-- list, and what follows the body of one, an @or@ among it, is read by
+-- what encloses it.  A brace after @let@ opens the legacy @let { ... }@,
+-- a simple expression ('parseAtom') that operators may follow.
 parseExpr :: Parser Expr
 parseExpr = do
   tok <- peek
   case tok of
     TokLBrace -> parseLambdaOrAttrSet
     TokIdent _ -> parseLambdaOrIdent
+    TokLet -> do
+      next <- peekSecond
+      case next of
+        Just TokLBrace -> parseOperators
+        _ -> parseLet
+    TokIf -> parseIf
+    TokWith -> parseWith
+    TokAssert -> parseAssert
     _ -> parseOperators
 
 -- ---------------------------------------------------------------------------
@@ -505,6 +519,11 @@ parseSelectWarned = do
 -- Atoms
 -- ---------------------------------------------------------------------------
 
+-- | A simple expression, upstream's @expr_simple@ (parser.y).  The only
+-- one that starts with @let@ is the legacy @let { ... }@, so a
+-- @let ... in@ here is refused at the token after the keyword, where
+-- upstream's grammar refuses it, and an @if@, a @with@ or an @assert@
+-- where it stands: 'parseExpr' reads those four.
 parseAtom :: Parser Expr
 parseAtom = do
   tok <- peek
@@ -531,10 +550,10 @@ parseAtom = do
       _ <- advance
       expect TokLBrace
       parseAttrSet True
-    TokLet -> parseLet
-    TokIf -> parseIf
-    TokWith -> parseWith
-    TokAssert -> parseAssert
+    TokLet -> do
+      _ <- advance
+      expect TokLBrace
+      legacyLet
     _ -> parseError ("unexpected " <> showToken tok)
 
 -- | The identifier upstream's parser reads as the position it is written
@@ -961,9 +980,8 @@ failAt (SrcPos origin line col) message =
         peMessage = message
       }
 
--- | A @let@.  A brace after the keyword, which no binding starts with,
--- opens the legacy form ('legacyLet'); anything else is the bindings of
--- @let ... in body@.
+-- | A @let ... in body@, which 'parseExpr' reads where no brace follows
+-- the keyword: no binding starts with one.
 --
 -- A dynamic key at the top of a @let ... in@ is refused at the let once
 -- the body has parsed, as upstream's rule refuses it (parser.y), so a
@@ -973,18 +991,12 @@ parseLet :: Parser Expr
 parseLet = do
   letPos <- currentPos
   expect TokLet
-  tok <- peek
-  case tok of
-    TokLBrace -> do
-      _ <- advance
-      legacyLet
-    _ -> do
-      bindings <- parseLetBindings
-      expect TokIn
-      body <- parseExpr
-      when (any isDynamic bindings) $
-        failAt letPos "dynamic attributes not allowed in let"
-      pure (ELet bindings body NoCaptureInfo)
+  bindings <- parseLetBindings
+  expect TokIn
+  body <- parseExpr
+  when (any isDynamic bindings) $
+    failAt letPos "dynamic attributes not allowed in let"
+  pure (ELet bindings body NoCaptureInfo)
   where
     isDynamic (NamedBinding _ (DynamicKey _) _) = True
     isDynamic _ = False
@@ -1042,7 +1054,9 @@ parseAssert = do
 -- Helpers
 -- ---------------------------------------------------------------------------
 
--- | Can this token start an atomic expression (for application parsing)?
+-- | Whether a token can start a simple expression ('parseAtom'), as an
+-- argument and an element of a list do.  @let@ can, as the legacy
+-- @let { ... }@; @if@, @with@ and @assert@ cannot.
 canStartAtom :: Token -> Bool
 canStartAtom (TokIdent _) = True
 canStartAtom (TokInt _) = True
@@ -1058,7 +1072,4 @@ canStartAtom TokLBrace = True
 canStartAtom TokLBracket = True
 canStartAtom TokRec = True
 canStartAtom TokLet = True
-canStartAtom TokIf = True
-canStartAtom TokWith = True
-canStartAtom TokAssert = True
 canStartAtom _ = False

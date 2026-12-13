@@ -14,6 +14,7 @@ module Nix.Parser.Internal
     -- * Combinators
     peek,
     peekMaybe,
+    peekSecond,
     advance,
     expect,
     match,
@@ -149,6 +150,13 @@ peekMaybe :: Parser (Maybe Token)
 peekMaybe = Parser $ \st -> case psTokens st of
   (Located _ _ tok : _) -> Right (Just tok, st)
   [] -> Right (Nothing, st)
+
+-- | Peek at the token after the next one without consuming either,
+-- returning 'Nothing' when there is none.
+peekSecond :: Parser (Maybe Token)
+peekSecond = Parser $ \st -> case psTokens st of
+  (_ : Located _ _ tok : _) -> Right (Just tok, st)
+  _ -> Right (Nothing, st)
 
 -- | Consume the current token and return it.
 advance :: Parser Token

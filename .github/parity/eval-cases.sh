@@ -1362,6 +1362,57 @@ unparsed "an @-name after the set that is also a formal, at the lambda" 'x: { a 
 unparsed "an @-name before the set that is also a formal, at the lambda" 'x: a@{ a }: a'
 echo
 
+echo "== where let, if, with and assert are read =="
+# Upstream's grammar reads let ... in, with and assert as expr_function and
+# if as expr_if (parser.y), above its operators, calls and lists, so each is
+# a whole expression: what the top, a parenthesis, an interpolation, a
+# binding's value, a formal's default, a function's body and each part of
+# the four read.  As an operand, an argument, an element of a list or the
+# default of a select each is a syntax error: an if, a with or an assert
+# where it stands, and a let at the token after it, where only the brace of
+# the legacy let, a simple expression, goes.  Inside a let where the
+# expression would start with a dash, which reads as a flag on the command
+# line.
+check "an if in parentheses, as an operand" '1 + (if true then 1 else 2)'
+check "a let in parentheses, as an argument" '(x: x) (let x = 1; in x)'
+check "a with in parentheses, as an element of a list" 'builtins.toJSON [ (with { x = 1; }; x) ]'
+check "an assert in parentheses, after a negation" 'let y = -(assert true; 1); in y'
+check "an if in parentheses, selected from" '(if true then { a = 1; } else { }).a'
+# Each ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+check "each interpolated" '"${if true then "a" else "b"}${let x = "c"; in x}${with { x = "d"; }; x}${assert true; "e"}"'
+check "each a binding's value" 'builtins.toJSON { a = if true then 1 else 2; b = let x = 3; in x; c = with { x = 4; }; x; d = assert true; 5; }'
+check "an if as a formal's default" '({ a ? if true then 1 else 2 }: a) { }'
+check "each in the parts of the others" 'if let a = true; in a then with with { }; { x = assert assert true; true; 1; }; x else 2'
+check "the body of each runs over an operator after it" 'builtins.toJSON [ (if false then 1 else 2 + 1) (let x = 1; in x * 3) (with { x = 2; }; x - 1) (assert true; [ 1 ] ++ [ 2 ]) ]'
+check "a legacy let starts an operator expression" 'let { body = 1; } + 1'
+check "a legacy let after a negation and as the default of a select" 'builtins.toJSON [ (!let { body = false; }) ({ }.a or let { body = 2; }) ]'
+unparsed "an if as an operand" '1 + if true then 1 else 2'
+unparsed "a with as the right operand of ->" 'true -> with { }; true'
+unparsed "an assert as an operand of ++" '[ ] ++ assert true; [ ]'
+unparsed "a let as an operand, at the token after it" '2 * let x = 1; in x'
+unparsed "an if as an argument" '(x: x) if true then 1 else 2'
+unparsed "a let as an argument" '(x: x) let x = 1; in x'
+unparsed "a with as an argument" '(x: x) with { }; 1'
+unparsed "an assert as an argument" '(x: x) assert true; 1'
+unparsed "an if as an element of a list" '[ if true then 1 else 2 ]'
+unparsed "a let as an element of a list" '[ let x = 1; in x ]'
+unparsed "a with as an element of a list" '[ with { }; 1 ]'
+unparsed "an assert as an element of a list" '[ assert true; 1 ]'
+unparsed "an if after !" '!if true then true else false'
+unparsed "a let after a negation" 'let y = -let x = 1; in x; in y'
+unparsed "a with as the default of a select" '{ }.a or with { }; 1'
+unparsed "a let with no brace and no binding, as an element of a list" '[ let ]'
+unparsed "an if inside a branch, as an operand" 'if true then 1 + if true then 1 else 2 else 3'
+# Each runs to the end of the expression it is, so what follows its body is
+# read by what encloses it, an or among it.
+check "a call with or ends the branch of an if" 'let or = 1; f = x: x; in if true then f or else 2'
+unparsed "a select from a call with or that ends the body of a let" 'let f = x: x; or = 2; in f or.x'
+unparsed "a second or after a call with or that ends a branch of an if" 'let f = x: x; or = 1; in if true then f else f or or'
+unparsed "a second or after a call with or that ends the body of a with" 'f: with { }; f or or'
+unparsed "a select from a call with or that ends the body of an assert" 'f: assert true; f or.x'
+echo
+
 echo "== what or reads as =="
 # or is a token of its own (OR_KW in lexer.l) that upstream's grammar reads
 # in three places: as an attribute name, before the default of a select,
