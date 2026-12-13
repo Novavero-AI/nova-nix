@@ -2139,6 +2139,39 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== where an infinite recursion starts =="
+# From 2.36.0 the force running a value whose black hole is forced again
+# adds a line with no position, entering the infinite recursion, printed
+# without --show-trace too (handleEvalExceptionForThunk in eval.cc), so the
+# trace parts the cycle, the lines under it, from the code that led into
+# it.  A force the error only passes through adds none, and a value that
+# keeps the error raises it again with the one line.  A copy of the error
+# thrown again names the value as the error did, so inside the force of
+# that value, once something there has caught the recursion, the copy
+# gets the line.  A row whose other lines have a position or name a
+# builtin's call, which nova-nix does not print, compares the line alone.
+printf 'let t = builtins.tryEval (builtins.addErrorContext (builtins.seq (import ./kept-b.nix) "m") (throw "v")); in builtins.seq t.success (import ./kept-b.nix)\n' >"$fixture/kept-a.nix"
+printf 'builtins.addErrorContext "in-kb" (import ./kept-a.nix)\n' >"$fixture/kept-b.nix"
+if upstreamAtLeast 2.36.0; then
+  refusedUnderLines "a binding that is itself" 'let x = x; in x'
+  refusedUnderLines "a binding that is its own operand, the line above the operand's" 'let x = x + 1; in x'
+  refusedAtPosition "an attribute that selects itself" 'let s = { a = s.a; }; in s.a' "the infinite recursion"
+  refusedAtPosition "a recursive set's attribute that is itself" 'rec { a = a; }.a' "the infinite recursion"
+  refusedUnderLines "a cycle through two bindings, entered at the one forced first" 'let a = builtins.addErrorContext "in-a" b; b = builtins.addErrorContext "in-b" a; in builtins.addErrorContext "outer" a'
+  refusedAtPosition "infinite recursion inside tryEval" 'builtins.tryEval (let x = x; in x)' "the infinite recursion"
+  refusedAtPosition "a genericClosure element that is the closure's own, entered at the closure" 'let s = builtins.genericClosure { startSet = [ (builtins.head s) ]; operator = x: [ ]; }; in s' "the infinite recursion"
+  refusedUnderLines "a kept infinite recursion forced again for an error context's message" 'let x = x; in builtins.addErrorContext (builtins.seq x "m") x'
+  refusedAtPosition "a cycle whose error context's message forces again a value the failure left failed, entered once" 'let x = builtins.addErrorContext (builtins.seq y "m") y; y = x; in x' "the infinite recursion"
+  refusedAtPosition "a kept infinite recursion forced again past tryEval, with its one line" 'let x = x; a = builtins.tryEval (builtins.addErrorContext (builtins.seq x "m") (throw "v")); in builtins.seq a.success (builtins.addErrorContext "second" x)' "the infinite recursion"
+  refusedAtPosition "a file that imports itself, entered at its first import" 'import ./self-import.nix' "the infinite recursion"
+  refusedAtPosition "a file imported back while its evaluation runs, entered at its first import" 'import ./cycle-a.nix' "the infinite recursion"
+  refusedAtPosition "a value forced again inside its own force, the recursion caught, entered once" 'let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.addErrorContext "inner" (builtins.seq x "m")) (throw "v")); in builtins.seq a.success (builtins.addErrorContext "second" x); in x' "the infinite recursion"
+  refusedAtPosition "a kept recursion thrown again inside the force of the value it names, by a value keeping it" 'let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.seq y "m") (throw "v")); in builtins.seq a.success y; y = builtins.addErrorContext "in-y" x; in x' "the infinite recursion"
+  refusedAtPosition "a kept recursion thrown again by a value keeping what another threw again" 'let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.seq y "m") (throw "v")); b = builtins.tryEval (builtins.addErrorContext (builtins.seq z "m") (throw "w")); in builtins.seq a.success (builtins.seq b.success z); y = builtins.addErrorContext "in-y" x; z = builtins.addErrorContext "in-z" y; in x' "the infinite recursion"
+  refusedAtPosition "a file whose recursion is thrown again inside its first import" 'import ./kept-a.nix' "the infinite recursion"
+fi
+echo
+
 echo "== when builtins.addErrorContext forces its message =="
 check "not when its value evaluates" 'builtins.addErrorContext (throw "a") 1'
 check "a throw inside it stays catchable" '(builtins.tryEval (builtins.addErrorContext "c" (throw "x"))).success'

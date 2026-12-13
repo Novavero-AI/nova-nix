@@ -121,6 +121,14 @@ nn_failure_find(uint64_t serial)
 }
 
 void
+nn_failure_set_reentered(nn_failure_t *failure, struct nn_thunk *cell)
+{
+    NN_ASSERT(cell != NULL, "nn_failure_set_reentered: no cell to name");
+    NN_ASSERT(failure->reentered == NULL, "nn_failure_set_reentered: the failure names a cell already");
+    failure->reentered = cell;
+}
+
+void
 nn_failure_free_all(void)
 {
     nn_tracker_free_all(&g_tracked, failure_free);
@@ -150,6 +158,12 @@ int32_t
 nn_failure_status(const nn_failure_t *failure)
 {
     return failure->status;
+}
+
+struct nn_thunk *
+nn_failure_reentered(const nn_failure_t *failure)
+{
+    return failure->reentered;
 }
 
 const char *

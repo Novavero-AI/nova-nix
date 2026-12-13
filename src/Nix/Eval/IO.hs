@@ -107,7 +107,7 @@ import Nix.Eval.CList (CList (..))
 import Nix.Eval.CRegion (Regions (..), inRegion, regionsRunning, withRegions)
 import Nix.Eval.CRoots (crootsAddEnv, crootsAddThunk, crootsMark, crootsRelease)
 import Nix.Eval.CStatus (arenaLive, cInvariantViolated)
-import Nix.Eval.CThunk (CThunkPtr, cthunkInnerAppliedCells, cthunkMarkBlackhole, cthunkMarkFailed, cthunkMarkPending, cthunkMarkReentered, cthunkPayload, cthunkPendingForm, cthunkReplaceComputed, cthunkReplaceFailed, cthunkRestoreApplication, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkSetInnerApplied, cthunkState)
+import Nix.Eval.CThunk (CThunkPtr, cthunkInnerAppliedCells, cthunkMarkBlackhole, cthunkMarkFailed, cthunkMarkPending, cthunkMarkReentered, cthunkPayload, cthunkPendingForm, cthunkReplaceComputed, cthunkReplaceFailed, cthunkRestoreApplication, cthunkSetComputedAttrs, cthunkSetComputedBool, cthunkSetComputedCtxStr, cthunkSetComputedFloat, cthunkSetComputedInt, cthunkSetComputedLambda, cthunkSetComputedList, cthunkSetComputedNull, cthunkSetComputedPath, cthunkSetComputedPrimop, cthunkSetComputedPrimopApp, cthunkSetComputedStr, cthunkSetInnerApplied, cthunkSetReentered, cthunkState)
 import Nix.Eval.CallDepth (CallDepth, defaultMaxCallDepth, enterCallFrame, topLevelCallDepth)
 import Nix.Eval.CanonPath (canonBaseName, canonPathValue)
 import Nix.Eval.Context (contextRequest)
@@ -190,8 +190,12 @@ data NixEvalError = NixEvalError !EvalErrorKind !EvalFailure !Kept
 instance Exception NixEvalError
 
 -- | Abort error - NOT catchable by tryEval (matches real Nix semantics) -
--- and the failure values keep of it.
-data NixAbortError = NixAbortError !EvalFailure !Kept
+-- and the failure values keep of it.  Infinite recursion names the cell
+-- found forced again while the cell's own force ran, as upstream's
+-- InfiniteRecursionError names the value it found a black hole
+-- (eval-error.hh from 2.36.0).  So does a failure kept of it raised
+-- again, as upstream's copy of the error names that value too.
+data NixAbortError = NixAbortError !EvalFailure !(Maybe CThunkPtr) !Kept
   deriving (Show)
 
 instance Exception NixAbortError
@@ -987,7 +991,8 @@ instance MonadEval EvalIO where
   throwEvalError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (untracedFailure msg) NotKept)))
   throwEvalErrorWithStatus status msg = EvalIO (liftIO (throwIO (NixEvalError ErrorUncatchable (EvalFailure [] msg status) NotKept)))
   throwCatchableError msg = EvalIO (liftIO (throwIO (NixEvalError ErrorThrown (untracedFailure msg) NotKept)))
-  abortEvaluation msg = EvalIO (liftIO (throwIO (NixAbortError (untracedFailure msg) NotKept)))
+  abortEvaluation msg = EvalIO (liftIO (throwIO (NixAbortError (untracedFailure msg) Nothing NotKept)))
+  abortReentered cell msg = EvalIO (liftIO (throwIO (NixAbortError (untracedFailure msg) (Just cell) NotKept)))
 
   -- tryEval semantics: recover from a throw/assert only; an uncatchable
   -- eval error is rethrown (aborts are a separate exception type and
@@ -1013,14 +1018,14 @@ instance MonadEval EvalIO where
     result <- liftIO (try (try (runReaderT action st)))
     case result of
       Right (Right val) -> pure val
-      Right (Left (NixAbortError failure kept)) -> retrace st kept failure (throwIO . (`NixAbortError` kept))
+      Right (Left (NixAbortError failure named kept)) -> retrace st kept failure (\traced -> throwIO (NixAbortError traced named kept))
       Left (NixEvalError kind failure kept) -> retrace st kept failure (\traced -> throwIO (NixEvalError kind traced kept))
     where
       retrace st kept failure rethrow = do
         made <- liftIO (try (try (runReaderT line st)))
         let !context = case made of
               Right (Right text) -> text
-              Right (Left (NixAbortError failed _)) -> onFailedLine (failureMessage failed)
+              Right (Left (NixAbortError failed _ _)) -> onFailedLine (failureMessage failed)
               Left (NixEvalError _ failed _) -> onFailedLine (failureMessage failed)
         liftIO (addLine kept context failure >>= rethrow)
 
@@ -1058,9 +1063,9 @@ instance MonadEval EvalIO where
         | Just (NixEvalError kind failure kept) <- fromException raised = do
             traced <- addLine kept line failure
             again (NixEvalError kind traced kept)
-        | Just (NixAbortError failure kept) <- fromException raised = do
+        | Just (NixAbortError failure named kept) <- fromException raised = do
             traced <- addLine kept line failure
-            again (NixAbortError traced kept)
+            again (NixAbortError traced named kept)
         | otherwise = rethrowIO (ExceptionWithContext context raised)
         where
           again :: (Exception e) => e -> IO a
@@ -1605,7 +1610,10 @@ instance MonadEval EvalIO where
       ThunkBlackhole ->
         -- Infinite recursion is non-catchable (like abort), matching C++ Nix.
         -- tryEval must NOT catch blackholes - raised as an abort, the error
-        -- propagates through tryEval/catchEvalError ('reentered').
+        -- propagates through tryEval/catchEvalError.  It names the cell, so
+        -- the force running it marks where the cycle starts ('forceFailed'),
+        -- and this force adds nothing, as upstream's force of a black hole
+        -- adds no line ('reentered').
         EvalIO (liftIO (reentered ptr))
       -- A force that failed raises its failure again and evaluates
       -- nothing, as upstream's forceValue does for a failed value
@@ -1621,7 +1629,7 @@ instance MonadEval EvalIO where
               EvalIO (liftIO (cInvariantViolated "nn_thunk_mark_blackhole" "a code thunk read as PENDING was not marked"))
             -- If the force throws, the cell keeps the failure or goes back
             -- to work ('forceFailed'), and the exception goes on.
-            computed id (`catchNoPropagate` forceFailed (keepFailure ptr) (void (cthunkMarkPending ptr))) storeComputed code
+            computed id (`catchNoPropagate` forceFailed ptr (keepFailure ptr) (void (cthunkMarkPending ptr))) storeComputed code
           -- A deferred application is not marked, as upstream's forceValue
           -- calls an app value's function without marking it (eval-inline.hh
           -- at 2.24.9 and 2.36.0): a force that re-enters the cell applies
@@ -1648,7 +1656,7 @@ instance MonadEval EvalIO where
         saved <- EvalIO . liftIO . newIORef =<< ApplicationWork <$> cthunkPendingForm ptr <*> cthunkPayload ptr
         computed
           (\st -> st {esApplicationForce = Just (ptr, saved)})
-          (`catchNoPropagate` forceFailed (keepApplicationFailure ptr) (restoreApplication ptr saved))
+          (`catchNoPropagate` forceFailed ptr (keepApplicationFailure ptr) (restoreApplication ptr saved))
           storeApplication
           application
       -- Storing the value is inside the handler, since copying or
@@ -1698,27 +1706,50 @@ instance MonadEval EvalIO where
 -- being forced, and the exception in flight, an interrupt among them, is
 -- the one to report.  Where the failure cannot be made, the cell goes back
 -- to work and the allocator's failure is raised.
-forceFailed :: (CFailurePtr -> IO ()) -> IO () -> ExceptionWithContext SomeException -> IO a
-forceFailed keepIn backToWork (ExceptionWithContext context raised)
+--
+-- Infinite recursion naming this cell gains a line with no position,
+-- @entering the infinite recursion@, before the cell keeps it, as
+-- upstream's @handleEvalExceptionForThunk@ (eval.cc from 2.36.0) adds one
+-- where the force running a value catches an error naming that value:
+-- the line parts the cycle, the lines under it, from the code that led
+-- into it, and every value keeping the failure already gains it too.  The
+-- error names the cell whether it is the recursion first raised
+-- ('reentered') or a failure kept of it raised again
+-- ('raiseKeptFailure'), as upstream throws a copy of a kept error, which
+-- names the value the error named: so inside the cell's own force, once
+-- something there has caught the recursion, a later force of a value
+-- keeping it raises it again, and the line goes on that.  A failure made
+-- here of an error naming a cell names the cell too.  Infinite recursion
+-- naming another cell passes as it is.
+forceFailed :: CThunkPtr -> (CFailurePtr -> IO ()) -> IO () -> ExceptionWithContext SomeException -> IO a
+forceFailed ptr keepIn backToWork (ExceptionWithContext context raised)
   | Just (NixEvalError kind failure kept) <- fromException raised =
-      again . NixEvalError kind failure =<< keep (keptKind kind) failure kept
-  | Just (NixAbortError failure kept) <- fromException raised =
-      again . NixAbortError failure =<< keep FailureAbort failure kept
+      again . NixEvalError kind failure =<< keep (keptKind kind) failure Nothing kept
+  | Just (NixAbortError failure named kept) <- fromException raised = do
+      entered <-
+        if named == Just ptr
+          then addLine kept "entering the infinite recursion" failure
+          else pure failure
+      again . NixAbortError entered named =<< keep FailureAbort entered named kept
   | otherwise = do
       backToWork
       rethrowIO (ExceptionWithContext context raised)
   where
     again :: (Exception e) => e -> IO a
     again = rethrowIO . ExceptionWithContext context
-    keep kind failure kept = do
+    keep kind failure named kept = do
       found <- case kept of
         KeptAs serial -> cfailureFind serial
         NotKept -> pure Nothing
-      cfailure <- maybe (made kind failure) pure found
+      cfailure <- maybe (made kind failure named) pure found
       keepIn cfailure
       KeptAs <$> cfailureSerial cfailure
-    made kind failure =
-      cfailureNew kind (failureStatus failure) (failureMessage failure) (failureTrace failure)
+    made kind failure named =
+      ( do
+          cfailure <- cfailureNew kind (failureStatus failure) (failureMessage failure) (failureTrace failure)
+          traverse_ (cthunkSetReentered cfailure) named
+          pure cfailure
+      )
         `onException` backToWork
 
 -- | Put a deferred application back to work with what its force holds,
@@ -1783,7 +1814,7 @@ reentered ptr = do
         marked <- cthunkMarkReentered ptr cfailure
         unless marked (cInvariantViolated "nn_thunk_mark_reentered" "a thunk read as BLACKHOLE with work to run refused the recursion found forcing it again")
         KeptAs <$> cfailureSerial cfailure
-  throwIO (NixAbortError failure kept)
+  throwIO (NixAbortError failure (Just ptr) kept)
   where
     failure = untracedFailure "infinite recursion encountered"
 
@@ -2976,7 +3007,7 @@ runEvalIOTraced st (EvalIO action) = do
     Left (err :: SomeException)
       | Just (_ :: SomeAsyncException) <- fromException err -> throwIO err
       | Just (NixEvalError _ failure _) <- fromException err -> pure (Left failure)
-      | Just (NixAbortError failure _) <- fromException err -> pure (Left failure)
+      | Just (NixAbortError failure _ _) <- fromException err -> pure (Left failure)
       | otherwise -> pure (Left (untracedFailure (exceptionText err)))
 
 -- ---------------------------------------------------------------------------

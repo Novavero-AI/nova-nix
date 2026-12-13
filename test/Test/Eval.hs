@@ -62,6 +62,7 @@ module Test.Eval
     testMissingAttrTraceIO,
     testBlackholeRecoveryIO,
     testFailedValueKeptIO,
+    testInfiniteRecursionTraceIO,
     testPathFilterIO,
     testInterpolatedSymlinkIO,
     testReaderLinkWalkIO,
@@ -5433,7 +5434,7 @@ testBatch7 = do
       -- An element that fails to evaluate comes under a line printing it,
       -- as a thunk, having no value; its key's failure under none.
       failsInChild "a genericClosure element that fails comes under its line, printed as a thunk" (closureOf "(throw \"x\")") (EvalFailure ["in genericClosure element " <> thunkMarker] "x" ordinaryFailureStatus),
-      failsInChild "a genericClosure element that is the closure's own comes under its line" "let s = builtins.genericClosure { startSet = [ (builtins.head s) ]; operator = x: [ ]; }; in s" (EvalFailure ["in genericClosure element " <> thunkMarker] "infinite recursion encountered" ordinaryFailureStatus),
+      failsInChild "a genericClosure element that is the closure's own comes under its line, the closure's force entering the recursion" "let s = builtins.genericClosure { startSet = [ (builtins.head s) ]; operator = x: [ ]; }; in s" (EvalFailure [enteringRecursion, "in genericClosure element " <> thunkMarker] "infinite recursion encountered" ordinaryFailureStatus),
       failsInChild "a genericClosure key that fails gives no line" (closureOf "{ key = throw \"k\"; }") (EvalFailure [] "k" ordinaryFailureStatus),
       -- The operator's call, its result's check as a list and the force
       -- of each element it returns come under a line printing the element
@@ -6574,7 +6575,7 @@ testFailedValueKeptIO = do
       -- gathered, and the cell's own force writes over it as it ends, with
       -- its failure or its value, or puts the cell back to work.
       runTestM "a value forced again while its force runs keeps the recursion, raised again inside that force with the lines it gathered" $
-        assertEqual "failure" (Left (evalFailed ["second", "inner"] "infinite recursion encountered"))
+        assertEqual "failure" (Left (evalFailed [enteringRecursion, "second", "inner"] "infinite recursion encountered"))
           <$> evalNixIOTraced "." "let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.addErrorContext \"inner\" (builtins.seq x \"m\")) (throw \"v\")); in builtins.seq a.success (builtins.addErrorContext \"second\" x); in x",
       runTestIO "a value forced again while its force runs has the value that force gives" "." "let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.seq x \"m\") (throw \"v\")); in builtins.seq a.success 1; in x + x" (VInt 2),
       interruptedAfterReentry storeDir,
@@ -6701,6 +6702,63 @@ testFailedValueKeptIO = do
     pendingCell = do
       env <- newEnv EnvClosure Nothing []
       compileExpr (ELit (NixInt 0)) >>= mkThunkBc env
+
+-- | Infinite recursion gains a line with no position, @entering the
+-- infinite recursion@, where the force running the cell found forced
+-- again catches it, as 2.36.0's @handleEvalExceptionForThunk@ (eval.cc)
+-- adds it: above the lines the cycle gathered and below those of the code
+-- that led into it, once however many forces the failure unwinds
+-- through, and once in what a value keeping the failure raises again.  A
+-- failure kept of it and raised again inside the force of the cell it
+-- names gets the line there, as upstream's copy of the error names the
+-- value too.
+testInfiniteRecursionTraceIO :: IO [Bool]
+testInfiniteRecursionTraceIO = do
+  putStrLn "eval/infinite-recursion-trace-io"
+  sequence
+    [ enters "a binding that is itself" "let x = x; in x" [enteringRecursion],
+      enters "a binding that is its own operand, the line above the operand's" "let x = x + 1; in x" [enteringRecursion, "in an operand of '+'"],
+      -- A select's lines wrap the force of the value it selects, so the
+      -- select that is forced first comes above the line, and the one the
+      -- attribute's own value runs below it, as 2.36.0 prints them under
+      -- --show-trace.
+      enters "an attribute that selects itself, under the lines of the select on each side" "let s = { a = s.a; }; in s.a" (selected ++ [enteringRecursion] ++ selected),
+      enters "a recursive set's attribute that is itself, under the select's lines" "rec { a = a; }.a" (selected ++ [enteringRecursion]),
+      enters
+        "a cycle through two bindings, entered at the one forced first"
+        "let a = builtins.addErrorContext \"in-a\" b; b = builtins.addErrorContext \"in-b\" a; in builtins.addErrorContext \"outer\" a"
+        ["outer", enteringRecursion, "in-a", "in-b"],
+      enters "infinite recursion inside tryEval" "builtins.tryEval (let x = x; in x)" [enteringRecursion],
+      enters
+        "a kept infinite recursion forced again for an error context's message"
+        "let x = x; in builtins.addErrorContext (builtins.seq x \"m\") x"
+        [messageFailed, enteringRecursion],
+      enters
+        "a kept infinite recursion forced again past tryEval, with its one line"
+        "let x = x; a = builtins.tryEval (builtins.addErrorContext (builtins.seq x \"m\") (throw \"v\")); in builtins.seq a.success (builtins.addErrorContext \"second\" x)"
+        ["second", enteringRecursion],
+      enters
+        "a cycle whose error context's message forces again a value the failure left failed, entered once"
+        "let x = builtins.addErrorContext (builtins.seq y \"m\") y; y = x; in x"
+        [enteringRecursion, messageFailed],
+      -- A failure kept of the recursion, raised again inside the force of
+      -- the cell it names once something there has caught it, names the
+      -- cell as the recursion did, as upstream's copy of the error does,
+      -- and so does a failure another value keeps of what was raised
+      -- again: the cell's force marks it.
+      enters
+        "a kept recursion raised again inside the force of the cell it names, by a value keeping it"
+        "let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.seq y \"m\") (throw \"v\")); in builtins.seq a.success y; y = builtins.addErrorContext \"in-y\" x; in x"
+        [enteringRecursion, "in-y"],
+      enters
+        "a kept recursion raised again by a value keeping what another raised again"
+        "let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.seq y \"m\") (throw \"v\")); b = builtins.tryEval (builtins.addErrorContext (builtins.seq z \"m\") (throw \"w\")); in builtins.seq a.success (builtins.seq b.success z); y = builtins.addErrorContext \"in-y\" x; z = builtins.addErrorContext \"in-z\" y; in x"
+        [enteringRecursion, "in-z", "in-y"]
+    ]
+  where
+    enters label source trace = runTestM label (assertEqual label (Left (evalFailed trace "infinite recursion encountered")) <$> evalNixIOTraced "." source)
+    messageFailed = "while evaluating the error message passed to builtins.addErrorContext, another error occurred: infinite recursion encountered"
+    selected = ["while evaluating the attribute 'a'", "from the definition of 'a'"]
 
 -- | builtins.path/filterSource with a filter: the tree is serialized with
 -- rejected entries removed (a rejected directory prunes its subtree),
@@ -7902,6 +7960,8 @@ testImportIO = do
         TIO.writeFile (testDir </> "self-import.nix") "import ./self-import.nix"
         TIO.writeFile (testDir </> "cycle-a.nix") "import ./cycle-b.nix"
         TIO.writeFile (testDir </> "cycle-b.nix") "1 + import ./cycle-a.nix"
+        TIO.writeFile (testDir </> "kept-a.nix") "let t = builtins.tryEval (builtins.addErrorContext (builtins.seq (import ./kept-b.nix) \"m\") (throw \"v\")); in builtins.seq t.success (import ./kept-b.nix)"
+        TIO.writeFile (testDir </> "kept-b.nix") "builtins.addErrorContext \"in-kb\" (import ./kept-a.nix)"
         TIO.writeFile (testDir </> "lazy-a.nix") "{ a = 1; b = import ./lazy-b.nix; }"
         TIO.writeFile (testDir </> "lazy-b.nix") "(import ./lazy-a.nix).a"
       cleanup = do
@@ -7975,6 +8035,17 @@ testImportIO = do
           assertEqual "failure" (Left "infinite recursion encountered") <$> evalNixIO testDir "import ./self-import.nix",
         runTestM "a file imported back while its evaluation runs is infinite recursion" $
           assertEqual "failure" (Left "infinite recursion encountered") <$> evalNixIO testDir "import ./cycle-a.nix",
+        -- The force of the file's cell that runs its evaluation marks
+        -- where the recursion starts, as 2.36.0's force of the file's
+        -- thunk does (handleEvalExceptionForThunk in eval.cc), and the
+        -- force of the other file's does not.  The lines upstream gives an
+        -- import and a file's evaluation are not compared.
+        entersRecursionOnce "a file that imports itself has the line where the recursion starts once" testDir "import ./self-import.nix",
+        entersRecursionOnce "a file imported back while its evaluation runs has the line where the recursion starts once" testDir "import ./cycle-a.nix",
+        -- A file whose import inside the first import's evaluation is
+        -- raised again, by a second import of the other file, which keeps
+        -- it, has the line too.
+        entersRecursionOnce "a file's recursion raised again inside its first import has the line where the recursion starts once" testDir "import ./kept-a.nix",
         runTestIO "a file imported back once its evaluation has a value is that value" testDir "(import ./lazy-a.nix).b" (VInt 1),
         -- pathExists
         runTestIO
@@ -13439,6 +13510,21 @@ failsInChild label source expected = runTestM label $ do
 -- with the status of a failure that is not a build's.
 evalFailed :: [Text] -> Text -> EvalFailure
 evalFailed trace message = EvalFailure trace message ordinaryFailureStatus
+
+-- | The line upstream 2.36.0 adds to infinite recursion where the force
+-- of the value found forced again catches it
+-- (@handleEvalExceptionForThunk@ in eval.cc).
+enteringRecursion :: Text
+enteringRecursion = "entering the infinite recursion"
+
+-- | A test that the source fails with infinite recursion whose lines of
+-- context have 'enteringRecursion' once, whatever else they have.
+entersRecursionOnce :: Text -> FilePath -> Text -> IO Bool
+entersRecursionOnce label baseDir source = runTestM label $ do
+  result <- evalNixIOTraced baseDir source
+  pure $ case result of
+    Left failure -> assertEqual label ("infinite recursion encountered", 1) (failureMessage failure, length (filter (== enteringRecursion) (failureTrace failure)))
+    Right val -> Fail ("expected a failure, got " <> T.pack (show val))
 
 -- | The failure of a call to a set pattern, with the line of context
 -- upstream adds for the call (@callFunction@ in eval.cc).

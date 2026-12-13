@@ -69,6 +69,8 @@ module Nix.Eval.CThunk
     cthunkMarkPending,
     cthunkMarkFailed,
     cthunkMarkReentered,
+    cthunkReentered,
+    cthunkSetReentered,
     cthunkSetInnerApplied,
     cthunkInnerAppliedCells,
     cthunkSetComputedInt,
@@ -216,6 +218,12 @@ foreign import ccall unsafe "nn_thunk_mark_failed"
 
 foreign import ccall unsafe "nn_thunk_mark_reentered"
   c_nn_thunk_mark_reentered :: CThunkPtr -> CFailurePtr -> IO CInt
+
+foreign import ccall unsafe "nn_failure_reentered"
+  c_nn_failure_reentered :: CFailurePtr -> IO CThunkPtr
+
+foreign import ccall unsafe "nn_failure_set_reentered"
+  c_nn_failure_set_reentered :: CFailurePtr -> CThunkPtr -> IO ()
 
 foreign import ccall unsafe "nn_thunk_set_computed_int"
   c_nn_thunk_set_computed_int :: CThunkPtr -> Int64 -> IO CInt
@@ -480,6 +488,23 @@ cthunkMarkFailed ptr failure = cdataIO (accepted <$> c_nn_thunk_mark_failed ptr 
 -- failure, or one that names a cell already, aborts in C.
 cthunkMarkReentered :: (MonadCData m) => CThunkPtr -> CFailurePtr -> m Bool
 cthunkMarkReentered ptr failure = cdataIO (accepted <$> c_nn_thunk_mark_reentered ptr failure)
+
+-- | The cell a failure names as the one it was found forcing again: the
+-- thunk 'cthunkMarkReentered' left FAILED with it, or the cell
+-- 'cthunkSetReentered' named, and 'Nothing' for a failure that is no
+-- infinite recursion.  The failure holds the cell, so the cell lives as
+-- long as the failure does.
+cthunkReentered :: (MonadCData m) => CFailurePtr -> m (Maybe CThunkPtr)
+cthunkReentered failure = cdataIO $ do
+  cell <- c_nn_failure_reentered failure
+  pure (if cell == nullPtr then Nothing else Just cell)
+
+-- | Name the cell a failure made of infinite recursion raised again was
+-- found forcing again, as the recursion names it, as upstream's copy of an
+-- error names the value the error named.  The failure holds the cell.  A
+-- failure that names a cell already aborts in C.
+cthunkSetReentered :: (MonadCData m) => CFailurePtr -> CThunkPtr -> m ()
+cthunkSetReentered failure cell = cdataIO (c_nn_failure_set_reentered failure cell)
 
 -- | Make a PENDING application of a function to two arguments in turn
 -- apply the cell holding the value the function gave for the first to the
