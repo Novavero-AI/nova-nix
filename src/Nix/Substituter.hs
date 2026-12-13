@@ -108,9 +108,10 @@
 --   nothing is said or disabled: a cache that cannot be opened is passed
 --   over for the scope, and one that opened and then fails a request is
 --   asked again by the next query.
--- * A failed fetch is told in nova-nix's words, which name the URL and
---   the failure, where upstream says it was unable to download the URL
---   with the transfer layer's own text.
+-- * A failed fetch is told in upstream's words, as being unable to
+--   download the URL, with the HTTP status and the body upstream shows
+--   ('responseFailure'); a failure with no status names the
+--   HTTP client's failure where upstream names curl's.
 -- * Upstream uploads a @nix-cache-info@ a cache lacks, which a substituter
 --   here never does, so a cache that would accept the upload is passed
 --   over where upstream opens it.

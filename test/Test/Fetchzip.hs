@@ -332,7 +332,7 @@ testFetchzipBuild = do
       runTestM "a file URL reads no archive, whatever tree the file holds" $
         withLocalArchive $ \archivePath -> do
           outcome <- buildFetchzipFrom (const ["file://" <> BC.pack archivePath]) defaultUnpackLimits "file-url" [] strip recursive packageTree
-          pure (either (Fail . ("setup: " <>)) (threwWith "download error fetching file://") outcome)
+          pure (either (Fail . ("setup: " <>)) (threwWith "unable to download 'file://") outcome)
     ]
   where
     strip = [("stripRoot", "1")]

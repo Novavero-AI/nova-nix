@@ -2994,6 +2994,17 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== what a download that fails says =="
+# The file transfer's words (filetransfer.cc): unable to download the URL,
+# then curl's text, number and words for what failed, for none of which a
+# file URL is tried again.  2.24.14 gives no words of curl's after the
+# number, which 2.25.0 adds.
+if upstreamAtLeast 2.25.0; then
+  refused "fetchurl of a file that is not there" 'builtins.fetchurl "file:///nonexistent-parity/x"'
+  refused "fetchurl of a file URL naming another host" 'builtins.fetchurl "file://parity.invalid/x"'
+fi
+echo
+
 echo "== what a fetcher returns =="
 # A fetched store path is a string carrying itself as context
 # (allowAndSetStorePathString in fetchTree.cc's fetch), and so is fetchGit's

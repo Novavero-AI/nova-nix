@@ -2007,7 +2007,7 @@ testSubstituterRetry = do
                   pure
                     ( assertEqual
                         "stopped"
-                        (failedText (base <> ": retry: HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo") 1, False, False, replicate 5 narInfoPath)
+                        (failedText (base <> ": retry: unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error 503") 1, False, False, replicate 5 narInfoPath)
                         (result, substituted, built, seen)
                     ),
               runTestM "under fallback a narinfo that fails builds from source instead" $
@@ -2037,7 +2037,7 @@ testSubstituterRetry = do
                 pure
                   ( assertEqual
                       "substituted after one retry"
-                      (Right payload, [narInfoPath, narInfoPath, narPath], [5000], ["HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo; retrying in 5000 ms (attempt 1/5)"])
+                      (Right payload, [narInfoPath, narInfoPath, narPath], [5000], ["unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error 503; retrying in 5000 ms (attempt 1/5)"])
                       (outcome, seen, sleeps, warnings)
                   ),
               -- A 503 asks for a slower pace, so each wait is drawn up to the
@@ -2052,7 +2052,7 @@ testSubstituterRetry = do
                   substitute "nar-501" (const narInfoOk) (const (Send (httpResponse "501 Not Implemented" "")))
                 pure $ case outcome of
                   Left (Subst.SubstError err)
-                    | (base <> ": ") `T.isPrefixOf` err && "HTTP 501" `T.isInfixOf` err -> assertEqual "one request" ([narInfoPath, narPath], []) (seen, sleeps)
+                    | (base <> ": ") `T.isPrefixOf` err && "HTTP error 501" `T.isInfixOf` err -> assertEqual "one request" ([narInfoPath, narPath], []) (seen, sleeps)
                   other -> Fail ("expected an HTTP 501 substitution error, got: " <> T.pack (show other)),
               -- A failed answer's headers and body reach the retry: a 503's
               -- Retry-After is the floor of a wait drawn up to it and the
@@ -2064,7 +2064,7 @@ testSubstituterRetry = do
                 pure
                   ( assertEqual
                       "substituted after one retry"
-                      (Right payload, [narInfoPath, narInfoPath, narPath], [12000], ["HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo; retrying in 12000 ms (attempt 1/5)"])
+                      (Right payload, [narInfoPath, narInfoPath, narPath], [12000], ["unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error 503; retrying in 12000 ms (attempt 1/5)"])
                       (outcome, seen, sleeps, warnings)
                   ),
               runTestM "a narinfo that answers 400 with an S3 SlowDown document is retried" $ do
@@ -2108,7 +2108,7 @@ testSubstituterRetry = do
                 pure
                   ( assertEqual
                       "substituted after one retry"
-                      (Right payload, [narInfoPath, narInfoPath, narPath], [100], ["HTTP 400 fetching " <> base <> "/" <> hash <> ".narinfo; retrying in 100 ms (attempt 1/5)"])
+                      (Right payload, [narInfoPath, narInfoPath, narPath], [100], ["unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error 400\n\nresponse body:\n\n" <> TE.decodeUtf8 slowDown <> "; retrying in 100 ms (attempt 1/5)"])
                       (outcome, seen, sleeps, warnings)
                   ),
               -- Upstream refuses a body whose content encoding cannot be
@@ -2133,7 +2133,7 @@ testSubstituterRetry = do
                 (base, outcome, seen, sleeps, warnings) <-
                   substitute "nar-torn" (const narInfoOk) (\earlier -> if earlier == 0 then Send torn else narOk)
                 let warnedTorn = case warnings of
-                      [warning] -> ("download error fetching " <> base <> "/nar/retry.nar: ResponseBodyTooShort") `T.isPrefixOf` warning
+                      [warning] -> ("unable to download '" <> base <> "/nar/retry.nar': ResponseBodyTooShort") `T.isPrefixOf` warning
                       _ -> False
                 pure $
                   if warnedTorn
@@ -2192,7 +2192,7 @@ testSubstituterRetry = do
                      pure
                        ( assertEqual
                            "failure"
-                           (Left (Subst.SubstError (base <> ": retry: HTTP " <> T.take 3 status <> " fetching " <> base <> "/" <> hash <> ".narinfo")), [narInfoPath], [])
+                           (Left (Subst.SubstError (base <> ": retry: unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error " <> T.take 3 status)), [narInfoPath], [])
                            (outcome, seen, sleeps)
                        )
                  | status <- unauthorized
@@ -2203,7 +2203,7 @@ testSubstituterRetry = do
                      pure
                        ( assertEqual
                            "failure"
-                           (Left (Subst.SubstError (base <> ": HTTP " <> T.take 3 status <> " fetching " <> base <> "/nar/retry.nar")), [narInfoPath, narPath], [])
+                           (Left (Subst.SubstError (base <> ": unable to download '" <> base <> "/nar/retry.nar': HTTP error " <> T.take 3 status)), [narInfoPath, narPath], [])
                            (outcome, seen, sleeps)
                        )
                  | status <- unauthorized
@@ -2254,7 +2254,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers, warnings, delays and requests"
-                             ([Realise.NotOffered, Realise.NotOffered], [(LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info")], [5000, 10000, 20000, 40000], replicate 5 cacheInfoRequest)
+                             ([Realise.NotOffered, Realise.NotOffered], [(LevelWarn, "warning: unable to download '" <> base <> "/nix-cache-info': HTTP error 503")], [5000, 10000, 20000, 40000], replicate 5 cacheInfoRequest)
                              (offers, warnings, sleeps, seen)
                          ),
                    -- Nothing answers at the port, so each attempt is refused.
@@ -2262,7 +2262,7 @@ testSubstituterRetry = do
                      withRefusingPort $ \base -> do
                        results <- traverse (\fallback -> queriedLogging fallback [trustingCache base] [sp, anotherPath]) [Realise.NoFallback, Realise.BuildFromSource]
                        let warnedOnce warnings = case warnings of
-                             [(LevelWarn, message)] -> ("warning: download error fetching " <> base <> "/nix-cache-info: ") `T.isPrefixOf` message
+                             [(LevelWarn, message)] -> ("warning: unable to download '" <> base <> "/nix-cache-info': ") `T.isPrefixOf` message
                              _ -> False
                        pure
                          ( assertEqual
@@ -2286,7 +2286,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers, warnings, delays and requests"
-                             (replicate 3 Realise.NotOffered, [(LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info")], [5000, 10000, 20000, 40000], replicate 5 cacheInfoRequest)
+                             (replicate 3 Realise.NotOffered, [(LevelWarn, "warning: unable to download '" <> base <> "/nix-cache-info': HTTP error 503")], [5000, 10000, 20000, 40000], replicate 5 cacheInfoRequest)
                              (offers, warnings, sleeps, seen)
                          ),
                    runTestM "runs that each open the caches themselves spend a cache's attempts and warn of it in each" $
@@ -2296,7 +2296,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers, warnings, delays and requests"
-                             (replicate 3 Realise.NotOffered, replicate 3 (LevelWarn, "warning: HTTP 503 fetching " <> base <> "/nix-cache-info"), concat (replicate 3 [5000, 10000, 20000, 40000]), replicate 15 cacheInfoRequest)
+                             (replicate 3 Realise.NotOffered, replicate 3 (LevelWarn, "warning: unable to download '" <> base <> "/nix-cache-info': HTTP error 503"), concat (replicate 3 [5000, 10000, 20000, 40000]), replicate 15 cacheInfoRequest)
                              (offers, warnings, sleeps, seen)
                          ),
                    runTestM "a cache opened in a scope is found by the later runs, which ask it without fetching its nix-cache-info again" $
@@ -2407,7 +2407,7 @@ testSubstituterRetry = do
                      let url = "https://cache.example.org"
                       in assertEqual "read" (Right (CacheInfo (Just 40) WantsMassQuery)) (Subst.readHttpCacheInfo url (Right (Just (cacheInfoStating 40))))
                            `andThen` assertEqual "absent" (Left (CacheUnopenable "'https://cache.example.org' does not appear to be a binary cache")) (Subst.readHttpCacheInfo url (Right Nothing))
-                           `andThen` assertEqual "failed" (Left (CacheUnopenable "HTTP 503 fetching https://cache.example.org/nix-cache-info")) (Subst.readHttpCacheInfo url (Left (TransientFailure noRetryHint "HTTP 503 fetching https://cache.example.org/nix-cache-info")))
+                           `andThen` assertEqual "failed" (Left (CacheUnopenable "unable to download 'https://cache.example.org/nix-cache-info': HTTP error 503")) (Subst.readHttpCacheInfo url (Left (TransientFailure noRetryHint "unable to download 'https://cache.example.org/nix-cache-info': HTTP error 503")))
                  ]
               -- Upstream's HTTP store reads a nix-cache-info that is not there
               -- as 404 or 410 alone, and fails on a refusal, which it does
@@ -2431,7 +2431,7 @@ testSubstituterRetry = do
                        pure
                          ( assertEqual
                              "offers, warnings, delays and requests"
-                             ([Realise.NotOffered], [(LevelWarn, "warning: HTTP " <> T.take 3 status <> " fetching " <> base <> "/nix-cache-info")], [], [cacheInfoRequest])
+                             ([Realise.NotOffered], [(LevelWarn, "warning: unable to download '" <> base <> "/nix-cache-info': HTTP error " <> T.take 3 status)], [], [cacheInfoRequest])
                              (offers, warnings, sleeps, seen)
                          )
                  | status <- ["401 Unauthorized", "403 Forbidden", "407 Proxy Authentication Required"]
@@ -2445,7 +2445,7 @@ testSubstituterRetry = do
     queryOffer fallback caches path =
       offerCache <$> Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry fallback caches path)
     -- What a narinfo query to a cache that keeps answering 503 fails with.
-    unavailableFailure base = "HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo"
+    unavailableFailure base = "unable to download '" <> base <> "/" <> hash <> ".narinfo': HTTP error 503"
     hash = T.replicate 32 "b"
     sp = StorePath hash "retry"
     anotherPath = StorePath (T.replicate 32 "c") "retry"
