@@ -908,10 +908,12 @@ parseLet :: Parser Expr
 parseLet = do
   letPos <- currentPos
   expect TokLet
-  legacy <- match TokLBrace
-  if legacy
-    then legacyLet
-    else do
+  tok <- peek
+  case tok of
+    TokLBrace -> do
+      _ <- advance
+      legacyLet
+    _ -> do
       bindings <- parseLetBindings
       expect TokIn
       body <- parseExpr
