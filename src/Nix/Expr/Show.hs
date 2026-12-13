@@ -10,7 +10,8 @@
 -- operator the parser has no node for prints as the call it makes of it,
 -- @a - b@ as @(__sub a b)@.  'Expr' keeps a few forms upstream's parser
 -- rewrites, and they print as what upstream makes of them: the arithmetic
--- and ordering operators, an application of an application, and a string
+-- and ordering operators, an application of an application (but for a
+-- call with the variable @or@, which is a call of its own), and a string
 -- ("Nix.Expr.ParsedString").
 --
 -- The tree upstream prints is the one its parser built, so the parser
@@ -169,8 +170,15 @@ lessThan left right = ("__lessThan", [printed right, printed left])
 -- comparisons are calls of the primops they name, and a negation
 -- subtracts from 0.  Any other expression is called with no argument
 -- yet.
+--
+-- A call with the variable @or@ ('orName') is the exception: upstream
+-- builds a new call around the expression before the @or@, whatever that
+-- is, so @(f a) or@ is a call of a call, @((f a) or)@, and an argument
+-- after the @or@ joins that outer call, @(f a) or b@ being @((f a) or b)@.
 called :: Expr -> Call
 called = \case
+  EApp function argument@(EVar _ name)
+    | name == orName -> (printed function, [printed argument])
   EApp function argument -> (printed argument :) <$> called function
   EUnary OpNegate operand -> ("__sub", [printed operand, "0"])
   EBinary OpSub left right -> ("__sub", [printed right, printed left])

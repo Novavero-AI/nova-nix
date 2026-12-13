@@ -45,6 +45,9 @@ module Nix.Expr.Types
 
     -- * Printed expressions
     ShownPart (..),
+
+    -- * The keyword @or@
+    orName,
   )
 where
 
@@ -263,6 +266,19 @@ data Expr
   | -- | Has attribute: @expr ? attrpath@.
     EHasAttr !Expr !AttrPath
   | -- | Function application: @f x@.
+    --
+    -- A simple expression followed by @or@ is called with the variable
+    -- 'orName', and that call stands apart: where upstream's parser adds an
+    -- argument to the call in function position, however it was written, it
+    -- builds a new call around an @or@, so @(f a) or@ is a call of a call
+    -- and the arguments after the @or@ join the outer one, as a failed
+    -- assert's message shows ('Nix.Expr.Show.shownExpr').  The parser makes
+    -- the variable @or@ as an argument nowhere else, as @or@ is no
+    -- identifier (an @inherit@ makes one only as a binding's value), so an
+    -- application of it is such a call, and the tree keeps the boundary in
+    -- that argument.  A node of its own would make resolution, closure
+    -- trimming and the compiler each carry a case that does what an
+    -- application does.
     EApp !Expr !Expr
   | -- | Lambda: @formals: body@, written at the position of its first
     -- token.
@@ -332,3 +348,9 @@ bindsOverrides = any bindsName
 -- @overrides@ in eval.hh at 2.36.0).
 overridesName :: Text
 overridesName = "__overrides"
+
+-- | The name @or@ spells: that of the attribute an @or@ in an attribute
+-- path or an @inherit@ names, and that of the variable a simple expression
+-- followed by @or@ is called with ('EApp').
+orName :: Text
+orName = "or"

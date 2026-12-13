@@ -1218,6 +1218,15 @@ testAssertionText = do
         ("f (g x)", "(f (g x))"),
         ("f or", "(f or)"),
         ("f a or b", "(f (a or) b)"),
+        -- A call with or is a call of its own around the expression before
+        -- the or, whatever that is, and what follows the or joins it.
+        ("(f a) or", "((f a) or)"),
+        ("(f a) or b", "((f a) or b)"),
+        ("(f or) a", "(f or a)"),
+        ("(f or) or", "((f or) or)"),
+        ("<p> or", "((__findFile __nixPath \"p\") or)"),
+        ("(x - y) or", "((__sub x y) or)"),
+        ("(-x) or", "((__sub 0 x) or)"),
         ("let b = 1; a = 2; in a", "(let a = 2; b = 1; in a)"),
         ("let inherit (x) a; in a", "(let inherit (x) a; in a)"),
         ("with x; y", "(with x; y)"),

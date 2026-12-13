@@ -1371,6 +1371,11 @@ check "after a function, which is called with the variable or" 'let or = 1; f = 
 check "after a function, before its other arguments" 'let or = 1; f = x: y: x + y; in f or 10'
 check "a variable a with binds" 'with { or = 3; }; (x: x) or'
 refusedAtPosition "a failed assert prints the call" 'let or = false; f = x: x; in assert f or; 1'
+# A call with or is a call of its own around what stands before the or, so a
+# call there is a call of a call and what follows the or joins the outer one.
+refusedAtPosition "a failed assert prints a call of a call as two calls" 'let or = false; f = x: y: y; in assert (f 1) or; 1'
+refusedAtPosition "a failed assert prints what follows the or in the outer call" 'let or = false; f = x: y: z: z; in assert (f 1) or false; 1'
+refusedAtPosition "an expression that is a call, an operator or a search path, called with or" 'with { }; assert false && [ ((f a) or) ((f or) or) ((a - b) or) (<nix/fetchurl.nix> or) ]; 1'
 refusedReport "an or nothing binds, at the expression it follows" 'let f = x: x; in f or'
 unparsed "or alone" 'or'
 unparsed "or as an operand" '1 + or'
@@ -1381,6 +1386,8 @@ unparsed "or as an argument's name" 'or: 1'
 unparsed "or as a formal" '{ or }: 1'
 unparsed "or as a formal with a default" '{ or ? 1 }: 1'
 unparsed "or as the name before a set pattern" 'or@{ }: 1'
+unparsed "or as the name after a set pattern" '{ }@or: 1'
+unparsed "or as a formal of a set pattern after a name" 'x@{ or }: 1'
 unparsed "or as a formal's default" '{ a ? or }: 1'
 unparsed "or selected from" 'or.x'
 unparsed "or as the default of a select" '{ }.a or or'
@@ -1397,7 +1404,7 @@ unparsed "or after a has-attribute path" 's: s ? a or 1'
 orCalls() {
   if upstreamAtLeast 2.25.0; then check "$@"; else checkValue "$@"; fi
 }
-printf 'let or = 1; in [ (x:\r\n  x) or (y:\ry) or ]\n' >"$fixture/or-lines.nix"
+printf 'let or = 1; in [ (x:\r\n\tx) or (y:\ry) or ]\n' >"$fixture/or-lines.nix"
 printf 'let or = 1; in [ 1 or ]\n' >"$fixture/or-called.nix"
 orCalls "after an argument, which is the one called" 'let or = 10; f = x: y: y; g = x: x; in builtins.isFunction (f g or)'
 orCalls "after an argument, before the next" 'let or = 1; f = x: y: x + y; g = x: x + 1; in f g or 10'
@@ -1405,7 +1412,7 @@ orCalls "after an element of a list, which it is no element of" 'let or = 1; g =
 orCalls "after the default of a select, not the select" 'let or = 1; g = x: x + 1; in builtins.isFunction ({ a = x: 5; }.a or g or)'
 orCalls "after a parenthesis, a set and a string, each quoted whole" 'let or = 1; f = x: y: z: 0; in f (x: x) or { a = 1; } or "s" or'
 orCalls "a call inside a call, warned of first" 'let or = 1; in builtins.length [ [ (x: x) or ] or ]'
-orCalls "in a file whose lines end three ways, quoted with line feeds" 'builtins.length (import ./or-lines.nix)'
+orCalls "in a file whose lines end three ways and hold a tab, quoted with line feeds and the tab as spaces" 'builtins.length (import ./or-lines.nix)'
 orCalls "import warns of a file once and scopedImport each time" 'builtins.length (import ./or-called.nix) + builtins.length (import ./or-called.nix) + builtins.length (builtins.scopedImport { } ./or-called.nix) + builtins.length (builtins.scopedImport { } ./or-called.nix)'
 if upstreamAtLeast 2.25.0; then
   refusedReport "the warning, then a variable that fails to bind" '[ g or ]'
