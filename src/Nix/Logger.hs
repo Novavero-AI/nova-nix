@@ -302,20 +302,25 @@ asciiLimit = 0x80
 tabStop :: Int
 tabStop = 8
 
--- | The filter upstream's default logger applies: colour survives only
--- on a terminal, with @TERM@ set to something other than @dumb@, and
--- neither @NO_COLOR@ nor @NOCOLOR@ set.  Upstream asks about its
--- standard error; this asks about the handle given.
+-- | The filter upstream's default logger applies to what it writes on a
+-- stream, as @shouldANSI@ decides it (terminal.cc at 2.36.0): colour
+-- never survives while @NO_COLOR@ or @NOCOLOR@ is set, always while
+-- @CLICOLOR_FORCE@ or @FORCE_COLOR@ is, and otherwise on a terminal with
+-- @TERM@ set to something other than @dumb@.  A variable counts as set
+-- whatever its value, an empty one included.  Upstream's logger asks
+-- about its standard error; this asks about the handle given.
 escapeFilterFor :: Handle -> IO EscapeFilter
 escapeFilterFor handle = do
+  noColour <- anySet noColourVars
+  forced <- anySet forceColourVars
   terminal <- hIsTerminalDevice handle
   term <- lookupEnvBytes termVar
-  noColour <- traverse lookupEnvBytes noColourVars
   pure $
-    if terminal && rendersColour term && all (== EnvUnset) noColour
+    if not noColour && (forced || terminal && rendersColour term)
       then KeepColour
       else DropEscapes
   where
+    anySet = fmap (any (/= EnvUnset)) . traverse lookupEnvBytes
     rendersColour term = case term of
       EnvUnset -> False
       EnvValue value -> value /= dumbTerm
@@ -330,6 +335,11 @@ dumbTerm = "dumb"
 -- | The variables whose presence, whatever their value, turns colour off.
 noColourVars :: [BS.ByteString]
 noColourVars = ["NO_COLOR", "NOCOLOR"]
+
+-- | The variables whose presence, whatever their value, keeps colour
+-- where the stream is no terminal, unless one of 'noColourVars' is set.
+forceColourVars :: [BS.ByteString]
+forceColourVars = ["CLICOLOR_FORCE", "FORCE_COLOR"]
 
 -- ---------------------------------------------------------------------------
 -- Colours

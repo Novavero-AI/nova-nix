@@ -21,6 +21,7 @@ module Nix.Expr.Types
     -- * Source positions
     SourceOrigin (..),
     sourceName,
+    stdinName,
     SrcPos (..),
 
     -- * Bindings
@@ -119,12 +120,23 @@ data SourceOrigin
   | -- | Text with no file behind it (an @--expr@ argument), by the name
     -- its parse errors give it.
     SourceText !Text
+  | -- | Standard input, read for a @-@ argument: text with no file behind
+    -- it that its positions and parse errors name 'stdinName', as
+    -- upstream's @Pos::Stdin@ is named.
+    SourceStdin
   deriving (Eq, Show)
 
 -- | The name a parse error in the source gives it.
 sourceName :: SourceOrigin -> Text
 sourceName (SourceFile path) = path
 sourceName (SourceText name) = name
+sourceName SourceStdin = stdinName
+
+-- | The name upstream gives standard input in a position (@Pos::print@ in
+-- position.cc): @stdin@ in guillemets (U+00AB, U+00BB), written as
+-- escapes to keep the source ASCII.
+stdinName :: Text
+stdinName = "\x00ABstdin\x00BB"
 
 -- | A point in parsed source: where the source came from, and the 1-based
 -- line and column (in bytes) the lexer gives the token there.

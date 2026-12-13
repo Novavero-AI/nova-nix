@@ -1,5 +1,6 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 
 -- | Tests of the command line and the configuration it reads.
 module Test.Cli
@@ -118,6 +119,7 @@ import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertL
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
 import Text.Read (readMaybe)
+import UserResources (InterruptSignal (..), interruptProcess)
 
 -- ---------------------------------------------------------------------------
 -- Tests: profiles
@@ -2558,6 +2560,18 @@ testTargetArgsCLI = do
             storeEntry = "st=/nix/store/" <> storeBase
         storeTarget <- runCLI ["eval", "--store", root </> "store", "-I", storeEntry, "<st>"]
         storeImport <- runCLI ["eval", "--store", root </> "store", "-I", storeEntry, "--expr", "import <st>"]
+        -- `-` reads the expression from standard input, which the binary,
+        -- run by its path, is given whole; a relative path in it resolves
+        -- against the working directory, the project's.
+        exe <- builtExecutable
+        let fromStdin args input = (\(code, out, err) -> (code, BS8.lines (BS8.filter (/= '\r') out), BS8.lines (BS8.filter (/= '\r') err))) <$> runWithBytes exe isolatedEnv args input
+            pkgSource = maybe "" TE.encodeUtf8 (lookup ("pkg" </> "default.nix") files)
+        stdinValue <- fromStdin ["eval", "-"] "{ x = 1 + 2; }.x"
+        stdinRelative <- fromStdin ["eval", "-"] "./."
+        stdinPositions <- fromStdin ["eval", "--strict", "-"] "[ __curPos (builtins.unsafeGetAttrPos \"a\" { a = 1; }) ]"
+        stdinUnbound <- fromStdin ["eval", "-"] "let a = 1; in a + b"
+        stdinLambda <- fromStdin ["eval", "-"] "let f = x: x; in \"${f}\""
+        stdinInstantiated <- fromStdin ["instantiate", "--store", root </> "store", "-"] pkgSource
         bytes <-
           if SI.os == "mingw32"
             then [True] <$ putStrLn "  SKIP  a command-line value keeps a byte with no UTF-8 reading: a Windows command line cannot hold one"
@@ -2569,7 +2583,6 @@ testTargetArgsCLI = do
               -- its path, the binary takes an environment whose home holds
               -- no channels, which a lookup path that is printed must not
               -- find.
-              exe <- builtExecutable
               let emptyHomeEnv = withEmptyHome root isolatedEnv
                   withFf script =
                     Proc.readCreateProcessWithExitCode
@@ -2726,7 +2739,26 @@ testTargetArgsCLI = do
                 case (printed storeTarget, printed storeImport) of
                   (Just fromTarget, Just fromImport)
                     | not (null storeBase), fromTarget == fromImport, fromTarget == "/nix/store/" <> storeBase <> "/data" -> Pass
-                  _ -> Fail (outcome storeOutput <> "; the target: " <> outcome storeTarget <> "; the import: " <> outcome storeImport)
+                  _ -> Fail (outcome storeOutput <> "; the target: " <> outcome storeTarget <> "; the import: " <> outcome storeImport),
+              runTest "- evaluates the expression read from standard input, its relative paths against the working directory" $
+                assertEqual "value" (ExitSuccess, ["3"], []) stdinValue
+                  `andThen` assertEqual "relative path" (ExitSuccess, [TE.encodeUtf8 (canonPathValue (T.pack projectDir))], []) stdinRelative,
+              -- Upstream names standard input in a position, which no
+              -- file stands behind (Pos::Stdin in position.cc).
+              runTest "a position in what - reads names standard input in a message, and no file in a value" $
+                assertEqual "positions" (ExitSuccess, ["[ null null ]"], []) stdinPositions
+                  `andThen` assertEqual
+                    "undefined variable"
+                    (ExitFailure 1, [], map TE.encodeUtf8 ["error: undefined variable 'b'", "       at \x00ABstdin\x00BB:1:19:", "            1| let a = 1; in a + b", "             |                   ^"])
+                    stdinUnbound
+                  `andThen` assertEqual
+                    "a function's position"
+                    (ExitFailure 1, Just (TE.encodeUtf8 "       error: cannot coerce a function to a string: \x00ABlambda f @ \x00ABstdin\x00BB:1:9\x00BB"))
+                    (case stdinLambda of (code, _, err) -> (code, listToMaybe (reverse err))),
+              runTest "instantiate - writes the derivation the expression read from standard input holds, as the file holding it gives" $
+                case (stdinInstantiated, printed instantiated) of
+                  ((ExitSuccess, written, _), Just expected) | listToMaybe (reverse written) == Just (BS8.pack expected) -> Pass
+                  _ -> Fail (T.pack (show stdinInstantiated) <> "; the directory named: " <> outcome instantiated)
             ]
     )
 
@@ -2962,7 +2994,7 @@ testInstantiateCLI = do
           assertEqual "a file" (Right (Cli.CmdInstantiate (Cli.TargetFile "f.nix") (Just "a.b") Nothing)) (parsed ["instantiate", "f.nix", "-A", "a.b"])
             `andThen` assertEqual "a search path name" (Right (Cli.CmdInstantiate (Cli.TargetSearchPath "nixpkgs") (Just "hello") Nothing)) (parsed ["instantiate", "<nixpkgs>", "--attr", "hello"])
             `andThen` assertEqual "no target" (Right (Cli.CmdInstantiate (Cli.TargetFile "./default.nix") Nothing Nothing)) (parsed ["instantiate"])
-            `andThen` assertEqual "two targets" (Left "instantiate takes one PATH, <NAME> or --expr, not two") (parsed ["instantiate", "a.nix", "b.nix"]),
+            `andThen` assertEqual "two targets" (Left "instantiate takes one PATH, <NAME>, - or --expr, not two") (parsed ["instantiate", "a.nix", "b.nix"]),
         -- nix-instantiate reads ./default.nix given no file and nix-build
         -- builds . given no target; a bare nova-nix is still a usage error.
         runTest "eval and instantiate given no target read nix-instantiate's default, build and trust nix-build's, and the rest still ask for one" $
@@ -2971,9 +3003,28 @@ testInstantiateCLI = do
             `andThen` assertEqual "build" (Right (Cli.CmdBuild (Cli.TargetFile ".") (Just "hello") (Cli.OutLinkAt "result"))) (parsed ["build", "-A", "hello"])
             `andThen` assertEqual "trust" (Right (Cli.CmdTrust (Cli.TargetFile ".") Nothing Cli.TrustLines Cli.IndentedOnTerminal)) (parsed ["trust"])
             `andThen` assertEqual "no command" (Right Cli.CmdUsage) (parsed [])
-            `andThen` assertEqual "develop" (Left "develop requires a PATH, <NAME> or --expr EXPR") (parsed ["develop"])
-            `andThen` assertEqual "print-dev-env" (Left "print-dev-env requires a PATH, <NAME> or --expr EXPR") (parsed ["print-dev-env"])
-            `andThen` assertEqual "profile add" (Left "profile add requires a PATH, <NAME> or --expr EXPR") (parsed ["profile", "add"]),
+            `andThen` assertEqual "develop" (Left "develop requires a PATH, <NAME>, - or --expr EXPR") (parsed ["develop"])
+            `andThen` assertEqual "print-dev-env" (Left "print-dev-env requires a PATH, <NAME>, - or --expr EXPR") (parsed ["print-dev-env"])
+            `andThen` assertEqual "profile add" (Left "profile add requires a PATH, <NAME>, - or --expr EXPR") (parsed ["profile", "add"]),
+        -- `-` stands for the file each command reads, as upstream's `-`
+        -- (nix-instantiate, nix-build) and `--file -` (the nix commands).
+        runTest "- names standard input as the target of every command that takes one, and is one target" $
+          let targetOf = \case
+                Cli.CmdEval target -> Just target
+                Cli.CmdInstantiate target _ _ -> Just target
+                Cli.CmdBuild target _ _ -> Just target
+                Cli.CmdDevelop target _ _ -> Just target
+                Cli.CmdPrintDevEnv target _ _ _ -> Just target
+                Cli.CmdTrust target _ _ _ -> Just target
+                Cli.CmdDerivationShow target _ _ _ -> Just target
+                Cli.CmdProfileAdd target _ _ _ -> Just target
+                _ -> Nothing
+              targetCommands = [["eval"], ["instantiate"], ["build"], ["develop"], ["print-dev-env"], ["trust"], ["derivation", "show"], ["profile", "add"]]
+           in assertEqual "each command" (map (const (Right (Just Cli.TargetStdin))) targetCommands) [targetOf <$> parsed (command ++ ["-"]) | command <- targetCommands]
+                `andThen` assertEqual "among flags" (Right (Cli.CmdInstantiate Cli.TargetStdin (Just "a") (Just "root"))) (parsed ["instantiate", "--add-root", "root", "-", "-A", "a"])
+                `andThen` assertEqual "eval's flags after it" (Right (Cli.CmdEval Cli.TargetStdin)) (parsed ["eval", "-", "--strict"])
+                `andThen` assertEqual "a second target" (Left "build takes one PATH, <NAME>, - or --expr, not two") (parsed ["build", "-", "f.nix"])
+                `andThen` assertEqual "a file named -" (Right (Cli.CmdEval (Cli.TargetFile "./-"))) (parsed ["eval", "./-"]),
         runTest "a command's name after eval's target is an argument eval does not take, not a second command" $
           assertEqual "eval" (Left "unknown argument: eval (run nova-nix --help for usage)") (parsed ["eval", "f.nix", "eval"])
             `andThen` assertEqual "build with a target" (Left "unknown argument: build (run nova-nix --help for usage)") (parsed ["eval", "f.nix", "build", "g.nix"]),
@@ -5645,7 +5696,30 @@ testResultPrinterCLI = do
         printsCapped
           "CLI eval --strict prints a derivation, its outputs in all and out as repeated"
           ["eval", "--strict", "--expr", T.unpack selfHoldingDerivation]
-          (TE.encodeUtf8 selfHoldingPrintedStrict <> "\n")
+          (TE.encodeUtf8 selfHoldingPrintedStrict <> "\n"),
+        -- A cap the evaluation needs many times over ends the binary, run
+        -- by its path, in the runtime's report, whose advice is the
+        -- variable nova-nix's runtime reads its options from.
+        runTestM "CLI a run that exhausts the heap cap GHCRTS sets says which cap it hit and that GHCRTS=-M<size> raises it" $ do
+          let exhausting = (Proc.proc exe ["eval", "--expr", "builtins.length (builtins.genList (x: toString x) 2000000)"]) {Proc.env = Just (("GHCRTS", "-M16m") : filter ((/= "GHCRTS") . fst) isolated)}
+          (code, _, err) <- Proc.readCreateProcessWithExitCode exhausting ""
+          -- Each line after the program's name, which on Windows ends in
+          -- .exe.
+          let said = map (dropWhile (== ' ') . drop 1 . dropWhile (/= ':')) (lines (filter (/= '\r') err))
+          pure (assertEqual "status and report" (ExitFailure 251, ["Heap exhausted;", "Current maximum heap size is 16777216 bytes (16 MB).", "Use `GHCRTS=-M<size>' to increase it."]) (code, said)),
+        -- stderr is a pipe here, so whether a message keeps its colour is
+        -- the variables' to say, as upstream's logger reads them
+        -- (shouldANSI in terminal.cc at 2.36.0).
+        runTestM "CLI stderr keeps a message's colour where CLICOLOR_FORCE or FORCE_COLOR is set, whatever its value, and never while NO_COLOR or NOCOLOR is" $ do
+          let colourVariables = ["NO_COLOR", "NOCOLOR", "CLICOLOR_FORCE", "FORCE_COLOR"]
+              traced set = do
+                let tracing = (Proc.proc exe ["eval", "--expr", "builtins.trace (builtins.fromJSON \"\\\"\\\\u001b[1mx\\\\u001b[0m\\\"\") null"]) {Proc.env = Just (set ++ filter ((`notElem` colourVariables) . fst) isolated)}
+                (_, _, err) <- Proc.readCreateProcessWithExitCode tracing ""
+                pure (lines (filter (/= '\r') err))
+              coloured = ["trace: \ESC[1mx\ESC[0m"]
+              plain = ["trace: x"]
+          outcomes <- traverse traced [[], [("FORCE_COLOR", "1")], [("CLICOLOR_FORCE", "")], [("FORCE_COLOR", "1"), ("NO_COLOR", "")], [("CLICOLOR_FORCE", "1"), ("NOCOLOR", "1")]]
+          pure (assertEqual "stderr" [plain, coloured, coloured, plain, plain] outcomes)
       ]
 
 -- | The user's @nix.conf@ in @NIX_CONFIG_HOME@, as upstream 2.36.0 reads
@@ -5834,7 +5908,25 @@ testConfigBytesCLI = do
 -- daemon listens at; a daemon that does not listen is a failure, with
 -- what it said.
 withDaemonProcess :: FilePath -> [(String, String)] -> FilePath -> String -> (String -> IO a) -> IO (Either Text a)
-withDaemonProcess exe environment dir trustFlag test = do
+withDaemonProcess exe environment dir trustFlag test =
+  withListeningDaemon exe environment dir trustFlag $ \address daemon -> do
+    result <- test address
+    Proc.terminateProcess daemon
+    _ <- Proc.waitForProcess daemon
+    pure result
+
+-- | Where a daemon 'withListeningDaemon' runs in a directory writes what
+-- it says, on stdout and stderr both.
+daemonLog :: FilePath -> FilePath
+daemonLog dir = dir </> "daemon.log"
+
+-- | A daemon the suite's binary runs, as 'withDaemonProcess' runs one,
+-- given to the action with the address it listens at once it listens.
+-- The action stops it; one it leaves running is ended as the action
+-- returns.  A daemon that does not listen is a failure, with what it
+-- said ('daemonLog').
+withListeningDaemon :: FilePath -> [(String, String)] -> FilePath -> String -> (String -> Proc.ProcessHandle -> IO a) -> IO (Either Text a)
+withListeningDaemon exe environment dir trustFlag action = do
   createDirectoryIfMissing True dir
   address <- daemonAddress dir
   case address of
@@ -5845,16 +5937,12 @@ withDaemonProcess exe environment dir trustFlag test = do
           _ <- waitUntilWithin startWaitMicros (settled daemon bytes)
           listening <- (== AddressPresent) <$> addressPresence bytes
           if listening
-            then do
-              result <- test (BS8.unpack bytes)
-              Proc.terminateProcess daemon
-              _ <- Proc.waitForProcess daemon
-              pure (Right result)
+            then Right <$> action (BS8.unpack bytes) daemon
             else do
               said <- BS.readFile logFile
               pure (Left ("the daemon did not listen: " <> TE.decodeUtf8Lenient said))
   where
-    logFile = dir </> "daemon.log"
+    logFile = daemonLog dir
     daemonProcess address logHandle =
       (Proc.proc exe ["daemon", "--store", dir </> "store", "--socket-path", address, trustFlag])
         { Proc.env = Just environment,
@@ -5963,6 +6051,20 @@ testStoreChoiceCLI = do
                 pure $
                   assertEqual "status, stdout and stderr" (Just (ExitFailure 1, "", "error: cannot bind to socket at \"" <> occupied <> "\": Address already in use\n")) failed
                     `andThen` assertEqual "kept" True kept,
+              -- Upstream's nix command writes the line as the interrupt
+              -- arrives (its progress bar's interrupt callback), and its
+              -- daemon then returns from serving (daemonLoop in daemon.cc,
+              -- at 2.36.0).
+              runTestM "an interrupt stops the daemon, which writes upstream's shutting down line on stderr and exits 0, at SIGTERM, SIGINT and SIGHUP alike" $ do
+                let stoppedBy signal = do
+                      let dir = root </> ("stop-" <> show signal)
+                      stopped <- withListeningDaemon exe (environment noCachesConfig []) dir "--force-untrusted" $ \_ daemon -> do
+                        interruptProcess signal daemon
+                        timeout startWaitMicros (Proc.waitForProcess daemon)
+                      said <- BS.readFile (daemonLog dir)
+                      pure (fmap (fmap (,said)) stopped)
+                stops <- traverse stoppedBy [SigTerm, SigInt, SigHup]
+                pure (assertEqual "status and stderr" (replicate 3 (Right (Just (ExitSuccess, "\rshutting down\ESC[K")))) stops),
               runTestM "a daemon that is not there fails in upstream's words, whether --store or NIX_REMOTE names it" $ do
                 named <- run quiet [] ["build", "--no-out-link", "--store", "unix://" <> noSuchSocket, "--expr", buildExpression]
                 environmental <- run quiet [("NIX_REMOTE", "daemon"), ("NIX_DAEMON_SOCKET_PATH", noSuchSocket)] ["build", "--no-out-link", "--expr", buildExpression]

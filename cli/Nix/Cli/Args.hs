@@ -267,6 +267,13 @@ data Target
   | -- | An inline expression.  Relative paths inside it resolve against the
     -- working directory, since there is no file to sit beside.
     TargetExpr !String
+  | -- | @-@: the expression read from standard input, to its end, as
+    -- upstream reads one given @-@ (@main_nix_instantiate@ in
+    -- nix-instantiate.cc, @main_nix_build@ in nix-build.cc, and
+    -- @SourceExprCommand::parseInstallables@ in installables.cc for
+    -- @--file -@, at 2.36.0).  Relative paths inside it resolve against
+    -- the working directory, as for an inline expression.
+    TargetStdin
   deriving (Eq, Show)
 
 -- | The file @nix-instantiate@ reads given no file and no @--expr@
@@ -317,9 +324,9 @@ data PurityFlag
 
 -- | Whether a command evaluates purely when neither the command line nor
 -- the @pure-eval@ setting asks.  @derivation show@ of an expression does,
--- as upstream's @nix@ commands do, and its @PATH@ and @<NAME>@ targets do
--- not, as they stand for the file upstream's @--file@ names, which turns
--- pure evaluation off.  The other commands evaluate as @nix-instantiate@
+-- as upstream's @nix@ commands do, and its @PATH@, @-@ and @<NAME>@
+-- targets do not, as they stand for the file upstream's @--file@ names,
+-- which turns pure evaluation off.  The other commands evaluate as @nix-instantiate@
 -- and @nix-build@ do, which do not either.
 evaluatesPurelyByDefault :: Command -> Bool
 evaluatesPurelyByDefault (CmdDerivationShow (TargetExpr _) _ _ _) = True
@@ -776,6 +783,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       | Just substitutes <- substituteFlag flag = goEval (opts {optSubstitute = Just substitutes}) rest
     goEval opts ("--expr" : expr : rest) =
       go (opts {optCommand = CmdEval (TargetExpr expr)}) rest
+    goEval opts ("-" : rest) =
+      go (opts {optCommand = CmdEval TargetStdin}) rest
     goEval _ [flag]
       | flag `elem` valueFlags = Left (flag ++ " requires a value")
     goEval _ (flag : _)
@@ -830,6 +839,8 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
       | Just substitutes <- substituteFlag flag = goTarget kind (opts {optSubstitute = Just substitutes}) targetArgs rest
     goTarget kind opts targetArgs ("--expr" : expr : rest) =
       withTarget kind opts targetArgs (TargetExpr expr) rest
+    goTarget kind opts targetArgs ("-" : rest) =
+      withTarget kind opts targetArgs TargetStdin rest
     goTarget kind opts targetArgs (flag : path : rest)
       | flag `elem` attrFlags = case baAttrPath targetArgs of
           Just _ -> Left (targetWord kind ++ " accepts one attribute path")
@@ -909,10 +920,10 @@ parseArgsMatching matching = go (CliOpts [] [] Map.empty False (OutputValue AsPr
     -- A target command evaluates one expression, so a second target is a
     -- mistake worth naming rather than a silent last-one-wins.
     withTarget kind opts targetArgs target rest = case baTarget targetArgs of
-      Just _ -> Left (targetWord kind ++ " takes one PATH, <NAME> or --expr, not two")
+      Just _ -> Left (targetWord kind ++ " takes one PATH, <NAME>, - or --expr, not two")
       Nothing -> goTarget kind opts (targetArgs {baTarget = Just target}) rest
     finishTarget kind opts targetArgs = case (baTarget targetArgs <|> defaultTarget kind, kind) of
-      (Nothing, _) -> Left (targetWord kind ++ " requires a PATH, <NAME> or --expr EXPR")
+      (Nothing, _) -> Left (targetWord kind ++ " requires a PATH, <NAME>, - or --expr EXPR")
       (Just target, BuildsTarget) -> Right opts {optCommand = CmdBuild target (baAttrPath targetArgs) (baOutLink targetArgs)}
       (Just target, InstantiatesTarget) -> Right opts {optCommand = CmdInstantiate target (baAttrPath targetArgs) (baAddRoot targetArgs)}
       (Just target, DevelopsTarget) -> Right opts {optCommand = CmdDevelop target (baAttrPath targetArgs) (baDevelop targetArgs)}

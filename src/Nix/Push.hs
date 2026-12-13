@@ -113,6 +113,7 @@ module Nix.Push
 
     -- * Pushing
     pushPaths,
+    runPush,
     computeClosure,
     preparePath,
     loadKeyFile,
@@ -146,7 +147,7 @@ module Nix.Push
   )
 where
 
-import Control.Exception (IOException, displayException, try)
+import Control.Exception (IOException, displayException, fromException, try)
 import Control.Monad (foldM, forM, unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
@@ -175,6 +176,7 @@ import qualified NovaCache.NAR as NAR
 import NovaCache.NarInfo (NarInfo (..), parseNarInfo, renderNarInfo)
 import NovaCache.Signing (normalizeKeyText)
 import qualified NovaCache.Zstd as Zstd
+import System.IO.Error (ioeGetErrorString, isUserError)
 
 -- ---------------------------------------------------------------------------
 -- Named constants
@@ -530,10 +532,8 @@ pushPaths :: PushConfig -> PushSource -> [StorePath] -> IO (Either Text PushSumm
 pushPaths cfg source roots =
   -- Every synchronous exception: the push raises sqlite-simple's from the
   -- database, walk failures and IO errors from the serialiser, and IO
-  -- errors from the logger, and each is a failed push, reported as its
-  -- exception says, as every other failure here is, for the command to
-  -- word.
-  runExceptT run `catchSync` \e -> pure (Left (T.pack (displayException e)))
+  -- errors from the logger, and each is a failed push.
+  runPush run
   where
     logger = psLogger source
     run :: ExceptT Text IO PushSummary
@@ -570,6 +570,21 @@ pushPaths cfg source roots =
         ((sp, sent) : _) -> verifySignedRoundTrip logger manager cfg sp sent
         [] -> pure ()
       pure PushSummary {psPushed = length published, psSkipped = skipped}
+
+-- | Run a push, any synchronous exception it raises failing it, for the
+-- command to word as it words every failure the push reports.  The
+-- failure is the exception's own message: a 'userError' is a refusal
+-- raised in its own words, as the store's database refuses a row or the
+-- serialiser an entry of a type a NAR cannot hold, so it is its message
+-- alone, which 'displayException' would wrap in @user error (...)@; any
+-- other exception is its 'displayException'.  An asynchronous exception
+-- propagates ('catchSync').
+runPush :: ExceptT Text IO a -> IO (Either Text a)
+runPush push = runExceptT push `catchSync` (pure . Left . failureMessage)
+  where
+    failureMessage failure = case fromException failure of
+      Just ioFailure | isUserError ioFailure -> T.pack (ioeGetErrorString ioFailure)
+      _ -> T.pack (displayException failure)
 
 -- | Fetch the set of narinfo hashes the cache already stores.  The
 -- endpoint is push-tool plumbing and the server requires the write key

@@ -421,6 +421,11 @@ executable nova-nix
   -- any other, as every word is upstream's; the runtime reads its options
   -- from GHCRTS alone.
   ghc-options:      -Wall -Wcompat -threaded -rtsopts=ignore
+  -- The runtime's heap-overflow hook, which says the cap is raised through
+  -- GHCRTS.  No -std or -pedantic: it includes the RTS headers, which are
+  -- not strict C99.
+  c-sources:        app/out-of-heap.c
+  cc-options:       -Wall -Wextra
 
   -- file-io reads a config file, and on Linux /proc/mounts,
   -- /proc/self/cgroup and a cgroup's cpu.max, by the bytes of its path.  0.1.1 is the first whose read does not create a

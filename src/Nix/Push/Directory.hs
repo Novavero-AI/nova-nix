@@ -55,9 +55,8 @@ module Nix.Push.Directory
   )
 where
 
-import Control.Exception (displayException)
 import Control.Monad (filterM, forM, forM_, unless)
-import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, withExceptT)
+import Control.Monad.Except (ExceptT (..), liftEither, withExceptT)
 import Control.Monad.IO.Class (liftIO)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
@@ -68,8 +67,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.CacheDirectory (cacheOpenFailureMessage, directoryUrl, fileUrlDirectory, openCacheDirectory, realisationsDirName, writeCacheFile)
 import Nix.Daemon.Protocol (Signature, parseSignature)
-import Nix.Http (catchSync)
-import Nix.Push (PushArtifact (..), PushCompression, PushSummary (..), computeClosure, loadKeyFile, logLeftOut, logNar, logPushed, logSkipped, mkNarInfo, narInfoFileName, preparePath)
+import Nix.Push (PushArtifact (..), PushCompression, PushSummary (..), computeClosure, loadKeyFile, logLeftOut, logNar, logPushed, logSkipped, mkNarInfo, narInfoFileName, preparePath, runPush)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import Nix.Store.Path (StorePath)
 import NovaCache.NarInfo (NarInfo (..), renderNarInfo)
@@ -144,7 +142,7 @@ pushToDirectory :: DirectoryPush -> PushSource -> [StorePath] -> IO (Either Text
 pushToDirectory cfg source roots =
   -- Every synchronous exception, as for a server: the database's, the
   -- serialiser's, and the directory's IO errors are each a failed push.
-  runExceptT run `catchSync` \e -> pure (Left (T.pack (displayException e)))
+  runPush run
   where
     inCache relative = dpDirectory cfg </> T.unpack relative
     run = do

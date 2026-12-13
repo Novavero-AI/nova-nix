@@ -1747,7 +1747,7 @@ testDevelopShell = do
           "parsed"
           (Right (Cli.CmdDevelop (Cli.TargetExpr "1") (Just "a.b") developDefaults))
           (Cli.optCommand <$> Cli.parseArgs ["develop", "--expr", "1", "-A", "a.b", "--store", "/s", "--no-sandbox", "--substituter", "u", "--arg", "x", "1"])
-          `andThen` assertEqual "requires a target" (Left "develop requires a PATH, <NAME> or --expr EXPR") (Cli.optCommand <$> Cli.parseArgs ["develop"])
+          `andThen` assertEqual "requires a target" (Left "develop requires a PATH, <NAME>, - or --expr EXPR") (Cli.optCommand <$> Cli.parseArgs ["develop"])
           `andThen` assertEqual "exec-wrapper" (Left "unknown develop flag: --exec-wrapper") (Cli.optCommand <$> Cli.parseArgs ["develop", "--exec-wrapper", "s=p", "--expr", "1"])
           `andThen` assertEqual "out-link" (Left "unknown develop flag: --no-out-link") (Cli.optCommand <$> Cli.parseArgs ["develop", "--no-out-link", "--expr", "1"]),
       runTest "--command takes every argument after it, flags and --help included, and needs one" $

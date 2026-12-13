@@ -390,7 +390,13 @@ testPushSource = do
                 pure (assertEqual "refused" (Left "the daemon cannot be asked") refused),
               runTestM "a source that cannot give a path's record fails the push with its words" $ do
                 refused <- pushWith root secretKey "no-record" source {psPathInfo = const (pure (Left "the daemon cannot be asked"))} [top]
-                pure (assertEqual "refused" (Left "the daemon cannot be asked") refused)
+                pure (assertEqual "refused" (Left "the daemon cannot be asked") refused),
+              -- A refusal raised as a user error, as the store's database
+              -- raises one of a row it cannot read, is its words alone,
+              -- without GHC's wrapping of a user error.
+              runTestM "a source that raises a refusal in its own words fails the push with those words" $ do
+                refused <- pushWith root secretKey "raised" source {psReferences = const (ioError (userError "the row cannot be read"))} [top]
+                pure (assertEqual "refused" (Left "the row cannot be read") refused)
             ]
 
 -- | push sends a NAR over its part size through nova-cache's multipart
@@ -635,6 +641,9 @@ testPushServer = do
                 "Sig, CA"
                 (Just (Right (cpSignatures copiedFile ++ [fixtureSignature], Just "fixed:sha256:00xyyr3fi8l6hb839bv3f7yb86yjv7xi1cgh1xnhipym4asvb4aq")))
                 (kept (cpPath copiedFile) state),
+        runTestM "a refusal a source raises in its own words fails a push to a server with those words" $ do
+          (result, _) <- pushFrom ((localPushSource store) {psPathInfo = const (ioError (userError "the row cannot be read"))}) signing plain
+          pure (assertEqual "refused" (Left "the row cannot be read") result),
         -- The path's own signatures come back from a server that signs
         -- nothing, and they are not the server's.
         runTestM "a server that signs nothing fails the round trip, whether the path carries signatures or none" $ do

@@ -2156,6 +2156,7 @@ positionValue idx =
       fileCell <- evaluated (mkStr file)
       VAttrs <$> attrSetFromMap SetPosition (Map.fromList [("column", column), ("file", fileCell), ("line", line)])
     Just (PosInText _ _) -> pure VNull
+    Just (PosInStdin _ _) -> pure VNull
     Nothing -> pure VNull
 
 -- | The part of a position an accessor reads.
@@ -2175,8 +2176,10 @@ builtinPositionPart part indexValue = case indexValue of
     partOf recorded = case (part, recorded) of
       (PositionLine, PosInFile _ line _) -> line
       (PositionLine, PosInText line _) -> line
+      (PositionLine, PosInStdin line _) -> line
       (PositionColumn, PosInFile _ _ column) -> column
       (PositionColumn, PosInText _ column) -> column
+      (PositionColumn, PosInStdin _ column) -> column
 
 -- | The set, checked before the list is forced, then each name read as an
 -- attribute name, first to last, as upstream Nix reads them.
@@ -6572,6 +6575,7 @@ xmlPosition pos =
   lookupPos pos >>= \case
     Just (PosInFile path line column) -> pure (("path", TE.encodeUtf8 path) : lineAndColumn line column)
     Just (PosInText line column) -> pure (lineAndColumn line column)
+    Just (PosInStdin line column) -> pure (lineAndColumn line column)
     Nothing -> pure (lineAndColumn 0 0)
   where
     lineAndColumn :: Int -> Int -> [XmlAttr]

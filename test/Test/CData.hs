@@ -1892,17 +1892,19 @@ testBytecodeCompile = do
             (Right (map Just [PosInFile "/positions/set.nix" 2 3, PosInFile "/positions/set.nix" 3 11, PosInFile "/positions/set.nix" 4 22]))
             readBack,
       -- Recording a position and reading it back keeps its file, line and
-      -- column, text with no file reads back as such, and a line or
-      -- column past 32 bits is unrecordable, as it is in upstream's table.
-      -- One recorder sees every case, so the origin it remembers changes
-      -- under it as a compilation's never does.
+      -- column, text with no file, an expression's or standard input's,
+      -- reads back as such, and a line or column past 32 bits is
+      -- unrecordable, as it is in upstream's table.  One recorder sees
+      -- every case, so the origin it remembers changes under it as a
+      -- compilation's never does.
       runTestM "a recorded position reads back as it was recorded" $ do
         recorder <- newPosRecorder
         let wordCeiling = fromIntegral (maxBound :: Word32)
             genOrigin =
               QC.oneof
                 [ SourceFile <$> QC.elements ["/a.nix", "/nix/store/00000000000000000000000000000000-s/default.nix", "C:\\work\\f.nix", "/caf\233.nix"],
-                  pure testOrigin
+                  pure testOrigin,
+                  pure SourceStdin
                 ]
             genCoordinate = QC.oneof [QC.chooseInt (1, 4096), QC.chooseInt (1, wordCeiling), QC.chooseInt (wordCeiling + 1, maxBound)]
             expected (SrcPos origin line column)
@@ -1910,23 +1912,25 @@ testBytecodeCompile = do
               | otherwise = Just $ case origin of
                   SourceFile path -> PosInFile path line column
                   SourceText _ -> PosInText line column
+                  SourceStdin -> PosInStdin line column
             property =
               QC.forAll (SrcPos <$> genOrigin <*> genCoordinate <*> genCoordinate) $ \pos ->
                 QC.ioProperty (recordPos recorder pos >>= lookupPos <&> (QC.=== expected pos))
         result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       -- Upstream's Pos::print with its origin (position.cc) writes a file
-      -- by its path and text with no file as string in guillemets, then
-      -- the line and the column; noPos is its empty Pos (nixexpr.cc's
-      -- PosTable::operator[] at 2.24.9, pos-table.cc at 2.36.0), line 0
-      -- and column 0, in none in guillemets, and a column of 0 is left
-      -- out.
+      -- by its path, standard input as stdin in guillemets and other text
+      -- with no file as string in guillemets, then the line and the
+      -- column; noPos is its empty Pos (nixexpr.cc's PosTable::operator[]
+      -- at 2.24.9, pos-table.cc at 2.36.0), line 0 and column 0, in none
+      -- in guillemets, and a column of 0 is left out.
       runTestM "a position prints as upstream's messages write it" $ do
         recorder <- newPosRecorder
         inFile <- recordPos recorder (SrcPos (SourceFile "/positions/set.nix") 2 3)
         inText <- recordPos recorder (testPos 12 345)
-        printed <- mapM printPos [inFile, inText, noPos]
-        pure (assertEqual "printed" ["/positions/set.nix:2:3", "\x00ABstring\x00BB:12:345", "\x00ABnone\x00BB:0"] printed),
+        inStdin <- recordPos recorder (SrcPos SourceStdin 4 5)
+        printed <- mapM printPos [inFile, inText, inStdin, noPos]
+        pure (assertEqual "printed" ["/positions/set.nix:2:3", "\x00ABstring\x00BB:12:345", "\x00ABstdin\x00BB:4:5", "\x00ABnone\x00BB:0"] printed),
       runTestM "compile ELambda (FormalSet)" $ do
         idx <-
           compileExpr

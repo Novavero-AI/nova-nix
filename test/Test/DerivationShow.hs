@@ -759,7 +759,7 @@ testDerivationShowArgs = do
       runTest "derivation names its subcommand, and answers --help" $
         assertEqual "none" (Left "derivation: expected a subcommand (show)") (parsed ["derivation"])
           `andThen` assertEqual "unknown" (Left "unknown derivation subcommand: list (expected: show)") (parsed ["derivation", "list"])
-          `andThen` assertEqual "target" (Left "derivation show requires a PATH, <NAME> or --expr EXPR") (parsed ["derivation", "show"])
+          `andThen` assertEqual "target" (Left "derivation show requires a PATH, <NAME>, - or --expr EXPR") (parsed ["derivation", "show"])
           `andThen` assertEqual "help" (Right Cli.CmdHelp) (parsed ["derivation", "--help"])
     ]
   where
