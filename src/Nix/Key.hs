@@ -61,7 +61,6 @@ import Data.Bifunctor (bimap, first)
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Char (chr)
 import Data.Maybe (mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -113,12 +112,16 @@ parseColonBase64 spelled = case BS.break (== colonByte) spelled of
   _ -> Left ColonBase64Corrupt
 
 -- | What upstream says of a refused spelling of the named kind (@key@ or
--- @signature@).  A byte that is not ASCII is shown as the character of its
--- value, where upstream writes the byte itself.
+-- @signature@), as its logger writes it.  A byte outside base64 is not
+-- shown between the quotes, whatever it is: upstream formats it with @%c@
+-- (@base64::decode@ in base-n.cc at 2.36.0) as an argument its error
+-- colours, that conversion keeps only the first character of the coloured
+-- argument, the escape, and the logger drops an escape that starts no
+-- colour, on a terminal and off one.
 colonBase64Message :: Text -> ColonBase64Refusal -> Text
 colonBase64Message kind refusal = case refusal of
   ColonBase64Corrupt -> kind <> " is corrupt"
-  ColonBase64BadCharacter byte -> "invalid character in Base64 string: '" <> T.singleton (chr (fromIntegral byte)) <> "'"
+  ColonBase64BadCharacter _ -> "invalid character in Base64 string: ''"
 
 -- | A name and bytes spelled as upstream spells a key or a signature: the
 -- name, a colon and the padded base64 of the bytes.
@@ -196,14 +199,11 @@ keyRefusalMessage = indentedUnder (TE.encodeUtf8 errorPrefix) . keyRefusalReport
 -- alone.
 keyRefusalReport :: KeyRefusal -> ByteString
 keyRefusalReport refusal = case refusal of
-  KeyUnreadable unreadable ->
-    "\n" <> TE.encodeUtf8 traceMarker <> "while decoding key named ''\n\n" <> TE.encodeUtf8 errorPrefix <> unreadableReason unreadable
-  SecretKeyNotValid -> TE.encodeUtf8 (keyRefusalReason refusal)
-  PublicKeyNotValid -> TE.encodeUtf8 (keyRefusalReason refusal)
+  KeyUnreadable _ -> "\n" <> TE.encodeUtf8 traceMarker <> "while decoding key named ''\n\n" <> TE.encodeUtf8 errorPrefix <> reason
+  SecretKeyNotValid -> reason
+  PublicKeyNotValid -> reason
   where
-    unreadableReason unreadable = case unreadable of
-      ColonBase64Corrupt -> "key is corrupt"
-      ColonBase64BadCharacter byte -> "invalid character in Base64 string: '" <> BS.singleton byte <> "'"
+    reason = TE.encodeUtf8 (keyRefusalReason refusal)
 
 -- | A secret key from its spelling, all of it as given, as upstream reads
 -- one: 'parseColonBase64', then 64 bytes, a seed and a public key of 32

@@ -16,7 +16,7 @@ import GHC.IO.Exception (IOException (..))
 import Nix.Daemon.Protocol (renderSignature)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (hexToBytes)
-import Nix.Key (ColonBase64Refusal (..), KeyRefusal (..), generateSecretKey, keyRefusalMessage, parseColonBase64, parseSecretKey, renderColonBase64, renderPublicKey, renderSecretKey, sigBytes, sigKeyName, signDetached, signingKeys)
+import Nix.Key (ColonBase64Refusal (..), KeyRefusal (..), generateSecretKey, keyRefusalMessage, parseColonBase64, parseSecretKey, parseSignature, renderColonBase64, renderPublicKey, renderSecretKey, sigBytes, sigKeyName, signDetached, signingKeys)
 import Nix.Push.Directory (loadSecretKeyFile, signNarInfo)
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
@@ -77,7 +77,7 @@ testKeys = do
                     renderSecretKey secretKey QC.=== spelled
                       QC..&&. renderPublicKey secretKey QC.=== renderColonBase64 name (BS.pack (drop 32 bytes))
                   Left refusal -> QC.counterexample (show refusal) False,
-        runTest "a spelling with no colon, no name or no bytes is corrupt, and a byte outside base64 is named" $
+        runTest "a spelling with no colon, no name or no bytes is corrupt, and one with a byte outside base64 is refused for that byte" $
           assertEqual
             "read"
             [ Left ColonBase64Corrupt,
@@ -95,8 +95,6 @@ testKeys = do
             "messages"
             [ traced "key is corrupt",
               traced "key is corrupt",
-              traced "invalid character in Base64 string: '\r'",
-              traced "invalid character in Base64 string: ' '",
               "error: secret key is not valid",
               "error: secret key is not valid",
               "error: secret key is not valid"
@@ -105,13 +103,36 @@ testKeys = do
                 (either keyRefusalMessage (const "read") . parseSecretKey)
                 [ "no-colon",
                   ":" <> upstreamBase64,
-                  "k:" <> BS.take 86 upstreamBase64 <> "\r\n",
-                  "k:" <> BS.take 40 upstreamBase64 <> " " <> BS.drop 40 upstreamBase64,
                   "k:AAAA",
                   renderColonBase64 "k" (BS.replicate 63 0),
                   renderColonBase64 "k" (BS.replicate 65 0)
                 ]
             ),
+        -- nix key convert-secret-to-public of 2.24.14, 2.34.9 and 2.36.0
+        -- ends its report with this reason for each of these keys, off a
+        -- terminal and on one.
+        runTest "a key with a byte outside base64 is refused in upstream's words, which show no character whatever the byte" $
+          assertEqual
+            "messages"
+            (replicate 6 (traced "invalid character in Base64 string: ''"))
+            ( map
+                (either keyRefusalMessage (const "read") . parseSecretKey)
+                [ "k:" <> BS.take 86 upstreamBase64 <> "\r\n",
+                  outsideBase64 " ",
+                  outsideBase64 "@",
+                  outsideBase64 "'",
+                  outsideBase64 "\xff",
+                  outsideBase64 "\xc3\xa9"
+                ]
+            ),
+        -- What nix path-info of 2.34.9 and 2.36.0 says of a narinfo whose
+        -- Sig is each; 2.24.9 keeps a signature as text until it checks
+        -- one.
+        runTest "a signature that does not read is refused in upstream's words, which show no character for a byte outside base64" $
+          assertEqual
+            "messages"
+            (replicate 3 (Left "signature is corrupt") <> replicate 3 (Left "invalid character in Base64 string: ''"))
+            (map (void . parseSignature) ["nocolon", ":AAAA", "k:", "k:AA@A", "k:AA A", "k:AA\xff\&A"]),
         runTest "what follows a padded key's base64 is not read, so a carriage return or a space after it is let be" $
           assertEqual
             "public keys"
@@ -186,6 +207,7 @@ testKeys = do
     rfcSignature = "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704"
     upstreamBase64 = "E7lAO+MsPwTFfPXsdPtW8GKui/5ho4KQHVcAGnX+Tti1V4dUxoVoqLyWJ4YESuZJwQ67GVIksDt47og+tPVUZw=="
     upstreamSecret = "cache.example.org-0:" <> upstreamBase64
+    outsideBase64 bytes = "k:" <> BS.take 40 upstreamBase64 <> bytes <> BS.drop 40 upstreamBase64
     traced message = "error:\n       " <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named ''\n\n       error: " <> message
     traceReport message = "\n" <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named ''\n\nerror: " <> message
     keyName = BS8.pack <$> QC.listOf1 (QC.elements (['a' .. 'z'] <> ['0' .. '9'] <> ".-"))
