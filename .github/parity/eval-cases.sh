@@ -2052,6 +2052,58 @@ echo "== what a deprecated hash format name warns of =="
 check "base32, which is warned of as a deprecated alias of nix32" 'builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base32"; }'
 echo
 
+echo "== what appendContext refuses of its context set =="
+# prim_appendContext (context.cc) reads the set with forceAttrs, interns
+# path and allOutputs, of which only allOutputs is not interned as the
+# evaluator starts, then walks the keys in symbol order.  It refuses a key
+# that is not a store path, naming it as a symbol prints, then reads the
+# key's value with forceAttrs, its path and allOutputs with forceBool, its
+# outputs with forceList and each output name with forceStringNoCtx, in
+# that order whatever order they are written in, and refuses all-outputs
+# context, or any output context, of a key that does not end in .drv,
+# before it reads an output name.  forceBool and forceStringNoCtx give
+# their line of context to any failure, forceAttrs and forceList to their
+# own refusal alone.  The refusal of a key, of a flag or an output name
+# that is of the wrong type and of a key that is not a derivation is
+# reported at a position.  The same at every release, but for the context
+# an output name may not have, which 2.24.9 names by its encoding.
+contextOf() { printf 'builtins.appendContext "x" { "%s" = { %s }; }' "$1" "$2"; }
+plainKey="/nix/store/00000000000000000000000000000000-parity-context"
+drvKey="/nix/store/00000000000000000000000000000000-parity-context.drv"
+refused "a second argument that is not a set" 'builtins.appendContext "x" 1' "builtins.appendContext"
+refused "a second argument that fails to evaluate" 'builtins.appendContext "x" (throw "s")'
+refusedAtPosition "a key that is not a store path, named as a symbol prints" 'builtins.appendContext "x" { "/tmp/x" = { path = true; }; }'
+refused "a value that is not a set" "builtins.appendContext \"x\" { \"$plainKey\" = 1; }" "string context"
+refused "a value that fails to evaluate" "builtins.appendContext \"x\" { \"$plainKey\" = throw \"v\"; }"
+refusedAtPosition "a path that is not a Boolean" "$(contextOf "$plainKey" 'path = 1;')" "string context"
+refusedAtPosition "a path that is a string" "$(contextOf "$plainKey" 'path = "true";')" "string context"
+refused "a path that fails to evaluate" "$(contextOf "$plainKey" 'path = throw "p";')" "string context"
+refusedAtPosition "an allOutputs that is not a Boolean" "$(contextOf "$drvKey" 'allOutputs = 1;')" "string context"
+refused "an allOutputs that fails to evaluate" "$(contextOf "$drvKey" 'allOutputs = throw "a";')" "string context"
+refusedAtPosition "allOutputs of a path that is not a derivation" "$(contextOf "$plainKey" 'allOutputs = true;')"
+check "allOutputs of a derivation" "builtins.getContext ($(contextOf "$drvKey" 'allOutputs = true;'))"
+refused "an outputs that is not a list" "$(contextOf "$drvKey" 'outputs = "out";')" "string context"
+refused "an outputs that fails to evaluate" "$(contextOf "$drvKey" 'outputs = throw "o";')"
+refusedAtPosition "outputs of a path that is not a derivation" "$(contextOf "$plainKey" 'outputs = [ "out" ];')"
+refusedAtPosition "outputs of a path that is not a derivation, before an output name is read" "$(contextOf "$plainKey" 'outputs = [ 1 (throw "e") ];')"
+refusedAtPosition "an output name that is not a string" "$(contextOf "$drvKey" 'outputs = [ 1 ];')" "string context"
+refused "an output name that fails to evaluate" "$(contextOf "$drvKey" 'outputs = [ (throw "e") ];')" "string context"
+if upstreamAtLeast 2.34.0; then
+  refused "an output name with context" "$(contextOf "$drvKey" "outputs = [ (builtins.appendContext \"out\" { \"$plainKey\" = { path = true; }; }) ];")" "string context"
+fi
+check "false flags and no outputs of a path that is not a derivation" "builtins.getContext ($(contextOf "$plainKey" 'path = false; allOutputs = false; outputs = [ ];'))"
+check "the output names of a derivation, each once" "builtins.getContext ($(contextOf "$drvKey" 'outputs = [ "out" "dev" "out" ];'))"
+refusedAtPosition "path is read before allOutputs and outputs" "$(contextOf "$plainKey" 'outputs = "o"; allOutputs = 1; path = "s";')" "string context"
+refusedAtPosition "allOutputs is read before outputs" "$(contextOf "$plainKey" 'outputs = "o"; allOutputs = true;')"
+refusedAtPosition "of two keys refused, the first in symbol order" "builtins.appendContext \"x\" { \"$drvKey\" = { path = 1; }; \"$plainKey\" = { path = \"s\"; }; }" "string context"
+refusedAtPosition "allOutputs is interned before a key is read" 'builtins.seq (builtins.appendContext "x" { }) (({ }: null) (builtins.listToAttrs [ { name = "zz"; value = 1; } { name = "allOutputs"; value = 1; } ]))'
+check "tryEval catches a path that throws" "builtins.tryEval ($(contextOf "$plainKey" 'path = throw "p";'))"
+refusedAtPosition "tryEval does not catch the refusal of a path" "builtins.tryEval ($(contextOf "$plainKey" 'path = 1;'))"
+if upstreamAtLeast 2.34.0; then
+  withConfig "substituters =" withFlags --read-write-mode refusedAtPosition "a key is made valid before its path is read, under --read-write-mode" "$(contextOf "$plainKey" 'path = 1;')"
+fi
+echo
+
 echo "== what storePath and appendContext make valid =="
 # Unless the store is read-only, each makes the path it names valid,
 # substituting it, and fails when no substituter has it (ensurePath in
