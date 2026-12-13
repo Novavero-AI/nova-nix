@@ -29,7 +29,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Nix.Cli.Args as Cli
-import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), DrvFile, Machine (..), Platform (..), X86_64Level (..), currentPlatform, derivationType, drvFileATerm, drvFileDerivation, drvFilePath, extraPlatforms, fixedOutput, fromATerm, inputAddressed, plainMachine, platformToText, textToPlatform, toATerm, toATermForHash)
+import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), DrvFile, Machine (..), Platform (..), X86_64Level (..), currentPlatform, derivationType, drvFileATerm, drvFileDerivation, drvFilePath, extraPlatforms, fixedOutput, fixedOutputModulo, fromATerm, inputAddressed, plainMachine, platformToText, textToPlatform, toATerm, toATermForHash)
 import Nix.Derivation.StructuredAttrs (StructuredAttrs (..), decodeStructuredAttrs, encodeStructuredAttrs, renderAttrsShell, stringsAttr, withOutputPlaceholders)
 import Nix.Develop.Capture (CaptureFailure (..), OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptPath, noEnvironmentMessage)
 import Nix.Develop.Environment (AttrsFiles (..), BuildEnvironment (..), EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), ShellMode (..), Variable (..), buildEnvironmentJson, environmentScript, escapeShellArgAlways, ignoreVars, parseBuildEnvironment, renderRcfile)
@@ -1029,6 +1029,32 @@ testDerivationType = do
           "refusals"
           [(label, Left expected) | (label, _, expected) <- refusals]
           [(label, derivationType (withOutputs outputs)) | (label, outputs, _) <- refusals],
+      -- The kind of a set of outputs is a fact of the set, so each of its
+      -- orders agrees on it, and on the refusal where it has none.
+      runTestM "the kind is the same however the outputs are listed" $
+        quickCheckPasses $
+          QC.forAll genKindedDerivation $ \drv ->
+            QC.forAll (QC.shuffle (drvOutputs drv)) $ \listed ->
+              derivationType drv QC.=== derivationType drv {drvOutputs = listed},
+      runTest "an input-addressed derivation alone has no hash before it is built, a fixed-output one has its own, and the rest are refused" $
+        assertEqual "input-addressed" (Right Nothing) (fixedOutputModulo (withOutputs [addressed "dev", addressed "out"]))
+          `andThen` assertEqual "fixed-output" (Right (Just "a63402752770e8fa82940885390e19a126c128e79027faeacd4da8c23747cfcc")) (fmap (fmap Hash.bytesToHexText) (fixedOutputModulo (withOutputs [fixed "out"])))
+          `andThen` assertEqual "untyped" (Left mixed) (fixedOutputModulo (withOutputs [addressed "dev", fixed "out"]))
+          `andThen` assertEqual "no output" (Left "must have at least one output") (fixedOutputModulo (withOutputs []))
+          `andThen` assertEqual "floating" (Right FloatingContentAddressed, True) (derivationType (withOutputs [floatingOut]), isLeft (fixedOutputModulo (withOutputs [floatingOut])))
+          `andThen` assertEqual "impure" (Right Impure, True) (derivationType (withOutputs [impureOut]), isLeft (fixedOutputModulo (withOutputs [impureOut]))),
+      -- 'fixedOutputModulo' answers for the kind 'derivationType' gives,
+      -- and refuses where that refuses, in its words.
+      runTestM "the hash before a build is the kind's: refused with the kind's refusal, or for a kind that has none until it is built" $
+        quickCheckPasses $
+          QC.forAll genKindedDerivation $ \drv ->
+            let hashed = fixedOutputModulo drv
+             in case derivationType drv of
+                  Left refusal -> hashed QC.=== Left refusal
+                  Right InputAddressed -> hashed QC.=== Right Nothing
+                  Right (FixedOutput out) -> hashed QC.=== Right (Just (fixedModuloOf out))
+                  Right FloatingContentAddressed -> QC.counterexample "a floating output has a hash" (isLeft hashed)
+                  Right Impure -> QC.counterexample "an impure output has a hash" (isLeft hashed),
       runTestM "a derivation has a fixed output exactly when its one output is a fixed one named out" $
         quickCheckPasses $
           QC.forAll genKindedDerivation $ \drv ->
@@ -1044,6 +1070,11 @@ testDerivationType = do
     onlyOne = "only one fixed output is allowed for now"
     namedOut = "single fixed output must be named \"out\""
     floating algo name = (kindOutput FloatingKind name) {doHashAlgo = algo}
+    floatingOut = kindOutput FloatingKind "out"
+    impureOut = kindOutput ImpureKind "out"
+    -- What upstream hashes of a fixed output in place of the derivation:
+    -- its method and algorithm, its hash in base 16 and its path.
+    fixedModuloOf out = sha256Digest (TE.encodeUtf8 ("fixed:out:" <> doHashAlgo out <> ":" <> doHash out <> ":" <> storePathToText defaultStoreDir (doPath out)))
     refusals :: [(Text, [DerivationOutput], Text)]
     refusals =
       [ ("no output", [], "must have at least one output"),

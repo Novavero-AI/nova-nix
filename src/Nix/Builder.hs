@@ -2389,24 +2389,19 @@ runBuiltinFetchurl logger policy sensitivity drvPath drv outputDirs =
     prefixFailure = prefixAttemptFailure fetchurlLabel
 
 -- | What a fetching builtin needs of its derivation: the URLs to try, the
--- path its output is written at, and the output's fixed-output hash, or
--- why the derivation lacks one, in the builtin's words.
+-- path its output is written at, and its fixed output ('fixedOutput'), whose
+-- fields (doHashAlgo, doHash) hold the expected hash rather than the
+-- environment.  A derivation that lacks any of these is refused with a
+-- message that names the builtin, and a derivation whose outputs are of
+-- another kind, impure included, has no fixed output.
 fetcherPlan :: Text -> Derivation -> [(Text, FilePath)] -> Either Text (NonEmpty Text, FilePath, DerivationOutput)
 fetcherPlan label drv outputDirs = do
   urls <- first prefixed (fetchUrlsFromEnv (drvEnv drv))
   outPath <- maybe (Left (prefixed "derivation defines no 'out' output")) Right (lookup envOut outputDirs)
-  out <- maybe (Left (prefixed "'out' output has no fixed-output hash")) Right (fixedOutputOf drv)
+  out <- maybe (Left (prefixed "'out' output has no fixed-output hash")) Right (fixedOutput drv)
   pure (urls, outPath, out)
   where
     prefixed message = label <> ": " <> message
-
--- | The output a fetching builtin makes.  The builtin's derivations are
--- always fixed-output: the expected hash lives in the canonical output
--- spec (doHashAlgo + doHash), not the environment.
-fixedOutputOf :: Derivation -> Maybe DerivationOutput
-fixedOutputOf drv = case drvOutputs drv of
-  (out : _) | not (T.null (doHashAlgo out)) -> Just out
-  _ -> Nothing
 
 -- | A failure of a fetching builtin's attempt with the builtin's name at
 -- the front of its message.

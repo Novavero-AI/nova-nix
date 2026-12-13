@@ -5092,7 +5092,9 @@ resolveInputModulo (sp, outs) = do
 -- are the same two rules 'builtinDerivationStrict' applies when it first
 -- computes a derivation's hash, so a store-read input yields the value it had
 -- in-session.  A derivation whose outputs make no kind of derivation is
--- refused in upstream's words ('Nix.Derivation.fixedOutputModulo').
+-- refused in upstream's words, and one whose outputs are floating
+-- content-addressed or impure is refused too, as it has no hash until it is
+-- built ('Nix.Derivation.fixedOutputModulo').
 derivationModuloHex :: (MonadEval m) => Derivation -> m Text
 derivationModuloHex drv =
   either throwEvalError pure (fixedOutputModulo drv) >>= \case

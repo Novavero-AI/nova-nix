@@ -111,7 +111,7 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Nix.Derivation.StructuredAttrs (readStructuredAttrs, structuredAttrsKey)
 import Nix.ExperimentalFeature (FeatureSet, caDerivationsFeature, dynamicDerivationsFeature, gitHashingFeature, impureDerivationsFeature, noFeatures)
-import Nix.Hash (FileIngestionMethod (NarIngestion), digestByLength, fileIngestionPrefix, makeOutputPath, makeTextPath, parseHashAlgo, sha256Digest)
+import Nix.Hash (FileIngestionMethod (FlatIngestion, NarIngestion), bytesToHexText, digestByLength, fileIngestionPrefix, makeFixedOutputPath, makeOutputPath, makeTextPath, outputPathName, parseHashAlgo, sha256Digest)
 import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store.Path (StorePath)
 import qualified Nix.Store.Path as SP
@@ -250,7 +250,9 @@ data DerivationOutput = DerivationOutput
     doHashAlgo :: !Text,
     -- | The hash that fixes the output: empty for an input-addressed or
     -- a floating content-addressed output, and upstream's @impure@
-    -- marker for an impure one.
+    -- marker for an impure one.  A fixed output read from text holds its
+    -- hash in lowercase base 16, whichever spelling the text used
+    -- ('outputOf').
     doHash :: !Text
   }
   deriving (Eq, Show)
@@ -323,15 +325,15 @@ derivationType drv = foldM decide (Nothing, Nothing) (sortOn doName (drvOutputs 
   where
     -- The kind of the outputs so far, and the algorithm of the first
     -- floating one.
-    decide (before, floatingAlgo) out = do
-      let kind = outputType out
+    decide (!before, !floatingAlgo) out = do
+      let !kind = outputType out
       for_ before $ \known -> case (known, kind) of
         (FixedOutput _, FixedOutput _) -> Left "only one fixed output is allowed for now"
         _ -> when (known /= kind) (Left "can't mix derivation output types")
       case kind of
         FixedOutput _ | doName out /= fixedOutputName -> Left "single fixed output must be named \"out\""
         _ -> pure ()
-      algo <- case kind of
+      !algo <- case kind of
         FloatingContentAddressed -> Just <$> sameAlgorithm floatingAlgo (outputHashAlgo (doHashAlgo out))
         _ -> pure floatingAlgo
       pure (Just kind, algo)
@@ -598,20 +600,31 @@ drvExtension = ".drv"
 -- for what depends on it: the SHA-256 of
 -- @fixed:out:\<algo\>:\<hash\>:\<path\>@, which leaves the rest of the
 -- derivation out, so what depends on a fixed output does not change when
--- the way it is fetched does.  'Nothing' for an input-addressed
--- derivation, which its inputs hash ('inputAddressedModulo').  A
--- derivation whose outputs make no kind of derivation is refused
--- ('derivationType'), as upstream refuses one it is asked to hash.  A
--- floating or an impure one, whose hash upstream defers until it is
--- built, cannot arise: such outputs are neither read ('outputOf') nor
--- made here.
+-- the way it is fetched does.  The hash and the path are the output's own,
+-- which a derivation read from a store path holds as upstream hashes them:
+-- the hash in base 16 and the path the content address makes
+-- ('readStoredDerivation').  'Nothing' for an input-addressed derivation,
+-- which its inputs hash ('inputAddressedModulo'), and only for that kind.
+-- A derivation whose outputs make no kind of derivation is refused
+-- ('derivationType'), as upstream refuses one it is asked to hash, and so
+-- is one whose outputs are floating content-addressed or impure, whose
+-- hash upstream defers until the derivation is built, which nova-nix does
+-- not work out.
 fixedOutputModulo :: Derivation -> Either Text (Maybe ByteString)
-fixedOutputModulo drv = ofKind <$> derivationType drv
+fixedOutputModulo drv = derivationType drv >>= hashed
   where
-    ofKind (FixedOutput out) = Just (fixedModulo out)
-    ofKind _ = Nothing
-    fixedModulo (DerivationOutput _ outPath algoField hashHex) =
-      sha256Digest (TE.encodeUtf8 ("fixed:out:" <> algoField <> ":" <> hashHex <> ":" <> SP.storePathToText SP.defaultStoreDir outPath))
+    hashed (FixedOutput out) = Right (Just (fixedHash out))
+    hashed InputAddressed = Right Nothing
+    hashed FloatingContentAddressed = Left unhashedKindRefusal
+    hashed Impure = Left unhashedKindRefusal
+    fixedHash out =
+      sha256Digest (TE.encodeUtf8 ("fixed:out:" <> doHashAlgo out <> ":" <> doHash out <> ":" <> SP.storePathToText SP.defaultStoreDir (doPath out)))
+
+-- | Why a derivation whose outputs are floating content-addressed or
+-- impure has no modulo hash: it is not known until the derivation is
+-- built.
+unhashedKindRefusal :: Text
+unhashedKindRefusal = "the hash of a derivation whose outputs are content-addressed with no hash fixed beforehand, or impure, is not known until it is built, which nova-nix does not work out"
 
 -- | The modulo hash of any other derivation, as upstream hashes it, given
 -- the modulo hash (hex) of each input
@@ -865,9 +878,9 @@ checkAscending describe previous key = case (`compare` key) <$> previous of
 -- boundary: it later becomes a filesystem component under the build
 -- dir and an environment variable name, and a @.drv@ from disk is input,
 -- not trusted state.  The rest of the tuple is read as upstream reads an
--- output ('outputOf').
-pOutput :: Text -> Parser DerivationOutput
-pOutput name = do
+-- output ('outputOf'), given the derivation's name when it is known.
+pOutput :: Maybe Text -> Text -> Parser DerivationOutput
+pOutput derivationName name = do
   pathStr <- pStorePathText
   pChar ','
   hashAlgo <- pQuotedText
@@ -875,9 +888,10 @@ pOutput name = do
   hashVal <- pQuotedText
   case SP.checkStorePathName name of
     Left err -> parserFail ("invalid output name: " <> SP.storePathNameErrorText err)
-    Right () -> either parserFailWith pure (outputOf name pathStr hashAlgo hashVal)
+    Right () -> either parserFailWith pure (outputOf derivationName name pathStr hashAlgo hashVal)
 
--- | An output from its four fields, with upstream's checks in upstream's
+-- | An output from the name of the derivation it is read from, when that
+-- is known, and its four fields, with upstream's checks in upstream's
 -- order.  An algorithm field names a method by a prefix, @r:@ for a NAR
 -- hash, and @git:@ and @text:@ for methods that need an experimental
 -- feature; a name that is no algorithm is refused.  With an algorithm, a
@@ -885,17 +899,17 @@ pOutput name = do
 -- content-addressed one, which need features too, and any other hash
 -- fixes the output: its path must be a store path and its hash a digest of
 -- the algorithm's size in one of the spellings a hash takes without a
--- prefix, each refused in the words upstream refuses it with.  With no
--- algorithm, a hash is a format error, and the output is input-addressed.
+-- prefix, each refused in the words upstream refuses it with.  The output
+-- holds the digest in base 16, as upstream hashes and writes it.  When the
+-- derivation's name is known, its path must also be the one its content
+-- address makes, or the output fails the format.  With no algorithm, a hash
+-- is a format error, and the output is input-addressed.
 -- nova-nix implements none of these features, so each is refused as
 -- upstream refuses it with the feature off, and as not implemented when it
--- is on.  Two things upstream reads are not: an output with no path, which
--- is one whose path is yet to be known, is refused as such, and a fixed
--- output's path is not compared with the path its content address makes,
--- which upstream refuses a derivation for when they differ, since the name
--- that path is made with is not known to a parse of the file alone.
-outputOf :: Text -> Text -> Text -> Text -> Either ParseFailure DerivationOutput
-outputOf name pathStr algoField hashVal
+-- is on.  One thing upstream reads is not: an output with no path, which
+-- is one whose path is yet to be known, is refused as such.
+outputOf :: Maybe Text -> Text -> Text -> Text -> Text -> Either ParseFailure DerivationOutput
+outputOf derivationName name pathStr algoField hashVal
   | T.null algoField = case (hashVal, T.null pathStr) of
       ("", True) -> Left (Refused (Stated ("output '" <> name <> "' is deferred, which is to say it has no path until it is built, and nova-nix does not read a derivation with one")))
       ("", False) -> (\sp -> DerivationOutput name sp "" "") <$> storePath
@@ -907,11 +921,23 @@ outputOf name pathStr algoField hashVal
   | T.null hashVal = Left (Refused (NeedsFeature caDerivationsFeature Nothing))
   | otherwise = do
       sp <- storePath
-      _ <- Bifunctor.first Refused (digestByLength algo hashVal)
-      pure (DerivationOutput name sp algoField hashVal)
+      digest <- Bifunctor.first Refused (digestByLength algo hashVal)
+      for_ derivationName (agreesWithContentAddress sp digest)
+      pure (DerivationOutput name sp algoField (bytesToHexText digest))
   where
     algo = outputHashAlgo algoField
     storePath = Bifunctor.first (Refused . Stated) (canonicalStorePath pathStr)
+    agreesWithContentAddress sp digest drvName = do
+      made <- Bifunctor.first (Refused . Stated . SP.badStorePathText) (makeFixedOutputPath (outputPathName drvName name) algo (ingestionMethod algoField) digest)
+      when (made /= sp) (Left (FormatFailure ("derivation output '" <> name <> "' has path '" <> pathStr <> "', which does not match its content address")))
+
+-- | The method an algorithm field names: @r:@ for a NAR hash, and a flat
+-- file otherwise.  A field naming another method is refused before this
+-- is asked.
+ingestionMethod :: Text -> FileIngestionMethod
+ingestionMethod algoField
+  | fileIngestionPrefix NarIngestion `T.isPrefixOf` algoField = NarIngestion
+  | otherwise = FlatIngestion
 
 -- | The prefixes of the algorithm field that name the Git and the text
 -- methods of hashing an output.
@@ -957,7 +983,9 @@ pInputDrvPath = do
 -- Total function: returns @Left@ on any malformed input.  What needs an
 -- experimental feature is refused as with every feature off, which is what
 -- a reader that holds no configuration says ('readStoredDerivation' reads
--- under one).
+-- under one).  A fixed output's path is not compared with the one its
+-- content address makes, since that path is made with the derivation's
+-- name, which the bytes do not give.
 fromATerm :: ByteString -> Either Text Derivation
 fromATerm = Bifunctor.first (failureText noFeatures) . parseATerm Nothing
 
@@ -965,7 +993,8 @@ fromATerm = Bifunctor.first (failureText noFeatures) . parseATerm Nothing
 -- failure of the ATerm's format is reported with the path before it, an
 -- empty file as that and a hint at the disk, and a derivation refused for
 -- any other reason in the words it is refused with, as 'fromATerm' reports
--- it.
+-- it.  The name of the derivation is the path's, and a fixed output must be
+-- at the path its content address makes for that name ('outputOf').
 readStoredDerivation :: FeatureSet -> StorePath -> ByteString -> Either Text Derivation
 readStoredDerivation features sp bytes
   | BS.null bytes = Left (atPath "file is empty (possible filesystem corruption)")
@@ -1023,7 +1052,7 @@ pATermStart derivationName = do
 pDerivation :: Maybe Text -> Parser Derivation
 pDerivation derivationName = do
   pATermStart derivationName
-  outputs <- pOrderedMap (\name -> "output name '" <> name <> "'") pUnquotedText pOutput
+  outputs <- pOrderedMap (\name -> "output name '" <> name <> "'") pUnquotedText (pOutput derivationName)
   pChar ','
   inputDrvs <- pOrderedMap (\sp -> "input derivation '" <> printed sp <> "'") pInputDrvPath pInputDrvOutputs
   pChar ','

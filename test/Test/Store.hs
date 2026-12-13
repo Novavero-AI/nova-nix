@@ -1667,19 +1667,34 @@ testStoreImports = do
         pure (drvFileDerivation made, drvFileATerm made, drvFilePath made)
       textClaim sp contents refs =
         (claimFor sp (narOf contents)) {prReferences = refs, prContentAddress = Proto.contentAddressFromParts Proto.TextMethod "sha256" (sha256Digest contents)}
-      -- The .drv of a derivation named so, with the outputs given, each
-      -- named in its environment: its path and its ATerm.
-      shapeFile name outputs = do
+      -- The .drv of a derivation named so, with the outputs given and the
+      -- environment the function makes of them: its path and its ATerm.
+      shapeFileWith environment name outputs = do
         made <- either (Left . T.pack . show) Right (traverse ($ name) outputs)
-        let aterm = toATerm (Derivation made Map.empty [] X86_64_Linux "/bin/sh" [] (Map.fromList [(doName out, TE.encodeUtf8 (storePathToText defaultStoreDir (doPath out))) | out <- made]))
+        let aterm = toATerm (Derivation made Map.empty [] X86_64_Linux "/bin/sh" [] (environment made))
         sp <- either (Left . T.pack . show) Right (makeTextPath (name <> ".drv") (sha256Digest aterm) [])
         pure (sp, aterm)
+      -- 'shapeFileWith' with each output named in the environment.
+      shapeFile = shapeFileWith (\made -> Map.fromList [(doName out, TE.encodeUtf8 (storePathToText defaultStoreDir (doPath out))) | out <- made])
+      -- What importing a .drv's file and adding its text answer, and
+      -- whether its path is valid after, given the file 'shapeFile' made
+      -- of the derivation named so.
+      registrationOutcome store name file = case file of
+        Left err -> pure (Left err, Left "", True)
+        Right (sp, aterm) -> do
+          imported <- importWith store SignaturesNotRequired (textClaim sp aterm []) (narOf aterm)
+          added <- addTextToStore store (name <> ".drv") aterm []
+          valid <- isValid store sp
+          pure (imported, void added, valid)
       -- An input-addressed output of a name, and a fixed one at the path
       -- its flat SHA-256, all zeros, makes, given the derivation's name.
-      addressedOutput output name = Right (DerivationOutput output (at "0" (outputPathName name output)) "" "")
+      addressedOutput output name = Right (DerivationOutput output (at "0" (Hash.outputPathName name output)) "" "")
       fixedShapeOutput output name =
-        (\path -> DerivationOutput output path "sha256" (T.replicate 64 "0")) <$> makeFixedOutputPath (outputPathName name output) "sha256" FlatIngestion (BS.replicate 32 0)
-      outputPathName name output = if output == "out" then name else name <> "-" <> output
+        (\path -> DerivationOutput output path "sha256" (T.replicate 64 "0")) <$> makeFixedOutputPath (Hash.outputPathName name output) "sha256" FlatIngestion (BS.replicate 32 0)
+      -- A fixed output of the name that holds its hash in the spelling
+      -- given, and one that is not at the path its hash makes.
+      spelledFixed spelling name = (\out -> out {doHash = spelling}) <$> fixedShapeOutput "out" name
+      misplacedFixed name = (\out -> out {doPath = at "0" name}) <$> fixedShapeOutput "out" name
       -- Outputs that make no kind of derivation, each with upstream's
       -- refusal: a fixed output beside an input-addressed one, beside
       -- another fixed one, and named other than out, and no output.
@@ -1826,15 +1841,38 @@ testStoreImports = do
       -- the fixed outputs' variables.
       runTestM "a .drv whose outputs make no kind of derivation is refused, imported or added, in upstream's words" $
         inStore $ \store -> do
-          outcomes <- forM untyped $ \(name, outputs, _) ->
-            case shapeFile name outputs of
-              Left err -> pure (Left err, Left "", True)
+          outcomes <- forM untyped $ \(name, outputs, _) -> registrationOutcome store name (shapeFile name outputs)
+          pure (assertEqual "imported, added, valid" [(Left refusal, Left refusal, False) | (_, _, refusal) <- untyped] outcomes),
+      -- 2.34.9 checks a fixed output's variable before it works out the
+      -- kind, and the kind is refused first by 2.36.0 and 2.24: no output
+      -- is named in the environment here.
+      runTestM "a .drv whose outputs make no kind of derivation is refused for its kind before the variable of any output is looked at" $
+        inStore $ \store -> do
+          outcome <- registrationOutcome store "unnamed" (shapeFileWith (const Map.empty) "unnamed" [fixedShapeOutput "out", fixedShapeOutput "z"])
+          let refusal = Left "only one fixed output is allowed for now"
+          pure (assertEqual "imported, added, valid" (refusal, refusal, False) outcome),
+      -- 2.36.0's reader refuses a fixed output at another path than its
+      -- content address makes, as it reads the file, in the words of a
+      -- file that breaks the format.
+      runTestM "a .drv whose fixed output is not at the path its content address makes is refused as it is read, imported or added" $
+        inStore $ \store ->
+          case shapeFile "misplaced" [misplacedFixed] of
+            Left err -> pure (Fail err)
+            Right file@(sp, _) -> do
+              outcome <- registrationOutcome store "misplaced" (Right file)
+              let refusal = Left ("error parsing derivation '" <> storePathToText defaultStoreDir sp <> "': derivation output 'out' has path '" <> storePathToText defaultStoreDir (at "0" "misplaced") <> "', which does not match its content address")
+              pure (assertEqual "imported, added, valid" (refusal, refusal, False) outcome),
+      -- A hash is read in each spelling a hash takes, and hashed as base 16.
+      runTestM "a .drv whose fixed output's hash is spelled in nix32 or base64 is taken" $
+        inStore $ \store -> do
+          outcomes <- forM [("nix32", T.replicate 52 "0"), ("base64", T.replicate 43 "A" <> "=")] $ \(name, spelling) ->
+            case shapeFile name [spelledFixed spelling] of
+              Left err -> pure (Left err, Left "", False)
               Right (sp, aterm) -> do
-                imported <- importWith store SignaturesNotRequired (textClaim sp aterm []) (narOf aterm)
                 added <- addTextToStore store (name <> ".drv") aterm []
                 valid <- isValid store sp
-                pure (imported, void added, valid)
-          pure (assertEqual "imported, added, valid" [(Left refusal, Left refusal, False) | (_, _, refusal) <- untyped] outcomes),
+                pure (added, Right sp, valid)
+          pure (assertEqual "added, expected, valid" [(expected, expected, True) | (_, expected, _) <- outcomes] outcomes),
       -- Upstream reads an input it hashes from its file, valid or not
       -- (readInvalidDerivation), and types it first (hashInput in
       -- derivation/masked.cc at 2.36.0).
@@ -1847,6 +1885,18 @@ testStoreImports = do
               let outer = Derivation [DerivationOutput "out" (at "0" "outer") "" ""] (Map.singleton inputPath ["out"]) [] X86_64_Linux "/bin/sh" [] Map.empty
               added <- addTextToStore store "outer.drv" (toATerm outer) []
               pure (assertEqual "added" (Left "can't mix derivation output types") added),
+      -- Upstream hashes a fixed-output derivation from its output alone,
+      -- before it reads any input.
+      runTestM "a fixed-output .drv is taken whatever the outputs of its input make" $
+        inStore $ \store ->
+          case (shapeFile "input" [addressedOutput "dev", fixedShapeOutput "out"], fixedShapeOutput "out" "outer") of
+            (Right (inputPath, inputAterm), Right out) -> do
+              BS.writeFile (storePathToFilePath dir inputPath) inputAterm
+              let outer = Derivation [out] (Map.singleton inputPath ["out"]) [] X86_64_Linux "/bin/sh" [] (Map.singleton "out" (TE.encodeUtf8 (storePathToText defaultStoreDir (doPath out))))
+              added <- addTextToStore store "outer.drv" (toATerm outer) []
+              pure (assertEqual "added" (Right ()) (void added))
+            (Left err, _) -> pure (Fail err)
+            (_, Left err) -> pure (Fail (T.pack (show err))),
       -- The store hashes the input as the evaluator did, so a derivation
       -- the evaluator made is taken by its outputs.
       runTestM "a .drv the evaluator made, with an input derivation, is taken once its input is" $ do
