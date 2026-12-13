@@ -147,7 +147,7 @@ module Nix.Push
   )
 where
 
-import Control.Exception (IOException, displayException, fromException, try)
+import Control.Exception (IOException, try)
 import Control.Monad (foldM, forM, unless, when)
 import Control.Monad.Except (ExceptT (..), liftEither, runExceptT, throwError)
 import Control.Monad.IO.Class (liftIO)
@@ -165,7 +165,7 @@ import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types as HTTP
 import Nix.Compression (compressionNameNone, compressionNameZstd)
 import Nix.Daemon.Protocol (Signature, renderContentAddress, renderSignature)
-import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
+import Nix.Http (AttemptFailure (..), FetchRetryPolicy, TransferError (..), attemptFailureMessage, catchSync, errorResponse, exceptionFailure, exceptionMessage, ioRetryEffects, responseError, responseRetryHint, retryTransient, withTransfer, withUserAgent)
 import Nix.Http.Manager (transferManager)
 import Nix.Logger (Logger, logMessage, logWarning)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
@@ -176,7 +176,6 @@ import qualified NovaCache.NAR as NAR
 import NovaCache.NarInfo (NarInfo (..), parseNarInfo, renderNarInfo)
 import NovaCache.Signing (normalizeKeyText)
 import qualified NovaCache.Zstd as Zstd
-import System.IO.Error (ioeGetErrorString, isUserError)
 
 -- ---------------------------------------------------------------------------
 -- Named constants
@@ -572,20 +571,13 @@ pushPaths cfg source roots =
         [] -> pure ()
       pure PushSummary {psPushed = length published, psSkipped = skipped}
 
--- | Run a push, any synchronous exception it raises failing it, for the
--- command to word as it words every failure the push reports.  The
--- failure is the exception's own message: a 'userError' is a refusal
--- raised in its own words, as the store's database refuses a row or the
--- serialiser an entry of a type a NAR cannot hold, so it is its message
--- alone, which 'displayException' would wrap in @user error (...)@; any
--- other exception is its 'displayException'.  An asynchronous exception
--- propagates ('catchSync').
+-- | Run a push, any synchronous exception it raises failing it with the
+-- exception's own message ('exceptionMessage'), so a refusal raised in its
+-- own words is those words alone, for the command to word as it words
+-- every failure the push reports.  An asynchronous exception propagates
+-- ('catchSync').
 runPush :: ExceptT Text IO a -> IO (Either Text a)
-runPush push = runExceptT push `catchSync` (pure . Left . failureMessage)
-  where
-    failureMessage failure = case fromException failure of
-      Just ioFailure | isUserError ioFailure -> T.pack (ioeGetErrorString ioFailure)
-      _ -> T.pack (displayException failure)
+runPush push = runExceptT push `catchSync` (pure . Left . exceptionMessage)
 
 -- | Fetch the set of narinfo hashes the cache already stores.  The
 -- endpoint is push-tool plumbing and the server requires the write key

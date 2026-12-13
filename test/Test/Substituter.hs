@@ -94,6 +94,10 @@ testSubstituter = do
           "message"
           "C:\\nix\\store\\x-applets\\bin\\bzcat.exe: reading file: invalid argument (Invalid argument)"
           (exceptionMessage (toException (NAR.NarWalkError NAR.WalkReadFile "C:\\nix\\store\\x-applets\\bin\\bzcat.exe" invalidArgument))),
+      -- A refusal raised in its own words, as the store's database raises
+      -- one for a row that does not read back.
+      runTest "a user error caught by a catch-all reads as its message alone" $
+        assertEqual "message" "signature is corrupt" (exceptionMessage (toException (userError "signature is corrupt"))),
       -- readBodyCapped: the client-side body cap (mirror of the server's
       -- readBodyLimited).  A body reader is just IO ByteString yielding
       -- chunks then empty.
@@ -583,7 +587,7 @@ testSubstituter = do
         let sp = StorePath sampleHash "stream"
             destPath = storePathToFilePath (StoreDir tmpStore) sp
         source <- chunkReader (streamChunks 7 streamTestNar)
-        result <- Subst.materializeNarFromSource store sp (streamTestNarInfo streamTestNar) streamTestDigest [] Nothing source
+        result <- Subst.materializeNarFromSource store sp (streamTestNarInfo streamTestNar) streamTestDigest [] Nothing Set.empty source
         survived <- doesDirectoryExist destPath
         closeStore store
         forceRemoveIfExists tmpStore
@@ -598,24 +602,25 @@ testSubstituter = do
       -- the content address its tree was held to, as upstream registers
       -- the path info it copies; a Sig line that does not parse is left
       -- out.
-      runTestM "materialize registers the narinfo's signatures and the content address it checked" $ do
+      runTestM "materialize registers the signatures read from the narinfo and the content address it checked" $ do
         tmpBase <- getTemporaryDirectory
         let tmpStore = tmpBase </> "nova-nix-test-materialize-trust"
             (address, made) = case streamTestDigest of
               CHash.NixHash digest -> ("fixed:r:sha256:" <> Nix32.encode digest, makeSourcePath "stream" digest Set.empty)
             signature = "cache.example.org-1:AQI="
-            narInfo = (streamTestNarInfo streamTestNar) {NarInfo.niSigs = [signature, "not a signature"], NarInfo.niCA = Just address}
-        case made of
-          Left err -> pure (Fail ("the address makes no path: " <> T.pack (show err)))
-          Right sp -> do
+            narInfo = (streamTestNarInfo streamTestNar) {NarInfo.niSigs = [signature], NarInfo.niCA = Just address}
+        case (made, parseSignature (TE.encodeUtf8 signature)) of
+          (Left err, _) -> pure (Fail ("the address makes no path: " <> T.pack (show err)))
+          (_, Left err) -> pure (Fail ("the signature does not read: " <> err))
+          (Right sp, Right parsed) -> do
             forceRemoveIfExists tmpStore
             createDirectoryIfMissing True tmpStore
             store <- openStore testLogger (StoreDir tmpStore)
             source <- chunkReader (streamChunks 7 streamTestNar)
-            result <- Subst.materializeNarFromSource store sp narInfo streamTestDigest [] Nothing source
+            result <- Subst.materializeNarFromSource store sp narInfo streamTestDigest [] Nothing (Set.singleton parsed) source
             closeStore store
             forceRemoveIfExists tmpStore
-            let expected = (NotUltimate, either (const Set.empty) Set.singleton (parseSignature (TE.encodeUtf8 signature)), either (const Nothing) Just (parseContentAddress address))
+            let expected = (NotUltimate, Set.singleton parsed, either (const Nothing) Just (parseContentAddress address))
             pure $ case result of
               Left err -> Fail ("materialize failed: " <> Subst.attemptFailureMessage err)
               Right reg -> assertEqual "trust" expected (prUltimate reg, prSignatures reg, prContentAddress reg),
@@ -628,7 +633,7 @@ testSubstituter = do
         let sp = StorePath sampleHash "stream"
             destPath = storePathToFilePath (StoreDir tmpStore) sp
         source <- chunkReader (streamChunks 7 streamTestNar)
-        result <- Subst.materializeNarFromSource store sp (streamTestNarInfo streamTestNar) (CHash.hashBytes "not the nar") [] Nothing source
+        result <- Subst.materializeNarFromSource store sp (streamTestNarInfo streamTestNar) (CHash.hashBytes "not the nar") [] Nothing Set.empty source
         survived <- doesDirectoryExist destPath
         closeStore store
         forceRemoveIfExists tmpStore
@@ -648,7 +653,7 @@ testSubstituter = do
         let sp = StorePath sampleHash "stream"
             destPath = storePathToFilePath (StoreDir tmpStore) sp
         source <- chunkReader (streamChunks 7 (BS.take (BS.length streamTestNar - 10) streamTestNar))
-        result <- Subst.materializeNarFromSource store sp (streamTestNarInfo streamTestNar) streamTestDigest [] Nothing source
+        result <- Subst.materializeNarFromSource store sp (streamTestNarInfo streamTestNar) streamTestDigest [] Nothing Set.empty source
         survived <- doesDirectoryExist destPath
         closeStore store
         forceRemoveIfExists tmpStore
@@ -1709,6 +1714,8 @@ testSubstituterRetry = do
           narOk = Send (httpResponse "200 OK" nar)
           unavailable = Send (httpResponse "503 Service Unavailable" "")
           unsignedNarInfo = Send (httpResponse "200 OK" (TE.encodeUtf8 (NarInfo.renderNarInfo unsigned)))
+          -- The signed narinfo with a Sig line that does not read.
+          unreadableSigNarInfo = Send (httpResponse "200 OK" (TE.encodeUtf8 narInfoText <> "Sig: nosig\n"))
           trustingCache base = Subst.CacheConfig base [publicKey] [] Subst.RequireSigs
           -- A cache whose settings take a narinfo unsigned.
           lenientCache base = (trustingCache base) {Subst.ccRequireSigs = Subst.AcceptUnsigned}
@@ -1866,13 +1873,14 @@ testSubstituterRetry = do
                             result,
               -- Upstream decides trust outside the try that makes a failed
               -- narinfo query its cache's, so these end the query under
-              -- every fallback, and the caches after are not asked.
+              -- every fallback, in their own words, which name no cache, and
+              -- the caches after are not asked.
               runTestM "a narinfo whose content address makes no path ends a reference query whatever the fallback" $
                 withBinaryCache (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \failing _ ->
                   withBinaryCache (route (const narInfoOk) (const narOk)) $ \working workingRequests -> do
                     offers <- traverse (\fallback -> queryOffer fallback [trustingCache failing, trustingCache working] sp) [Realise.NoFallback, Realise.BuildFromSource]
                     seen <- workingRequests
-                    pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (failing <> ": retry: " <> fixedRefusal)), []) (offers, seen)),
+                    pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed fixedRefusal), []) (offers, seen)),
               runTestM "a secret key file that holds no key ends a reference query whatever the fallback" $ do
                 tmpBase <- getTemporaryDirectory
                 let root = tmpBase </> "nova-nix-test-subst-corrupt-key"
@@ -1885,28 +1893,51 @@ testSubstituterRetry = do
                         withBinaryCache (route (const narInfoOk) (const narOk)) $ \working workingRequests -> do
                           offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing) {Subst.ccSecretKeyFiles = [file]}, trustingCache working] sp) [Realise.NoFallback, Realise.BuildFromSource]
                           seen <- workingRequests
-                          pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (failing <> ": retry: key is corrupt")), []) (offers, seen)),
+                          pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (keyTraceReport "" "key is corrupt")), []) (offers, seen)),
               runTestM "a trusted public key that does not read ends a reference query whatever the fallback" $
                 withBinaryCache (route (const narInfoOk) (const narOk)) $ \failing _ ->
                   withBinaryCache (route (const narInfoOk) (const narOk)) $ \working workingRequests -> do
                     offers <- traverse (\fallback -> queryOffer fallback [(trustingCache failing) {Subst.ccPublicKeys = ["not-a-key"]}, trustingCache working] sp) [Realise.NoFallback, Realise.BuildFromSource]
                     seen <- workingRequests
-                    pure $ case offers of
-                      [Realise.QueryFailed noFallback, Realise.QueryFailed fallback]
-                        | all (T.isPrefixOf (failing <> ": retry: invalid public key")) [noFallback, fallback] && null seen -> Pass
-                      _ -> Fail ("expected both queries to fail on the key, with no later cache asked, got: " <> T.pack (show (offers, seen))),
+                    pure (assertEqual "stopped" (replicate 2 (Realise.QueryFailed (keyTraceReport " with raw value 'not-a-key'" "key is corrupt")), []) (offers, seen)),
+              -- Upstream's narinfo parser refuses a Sig line that does not
+              -- read as a signature (NarInfo::NarInfo in nar-info.cc at
+              -- 2.36.0), which fails the query of that cache, as any failed
+              -- query does.
+              runTestM "a narinfo with a Sig line that does not read is a failed query: the next cache is asked, and alone it ends the query" $
+                withBinaryCache (route (const unreadableSigNarInfo) (const narOk)) $ \failing _ ->
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \working _ -> do
+                    offers <- traverse (\fallback -> queryOffer fallback [trustingCache failing, trustingCache working] sp) [Realise.NoFallback, Realise.BuildFromSource]
+                    alone <- queryOffer Realise.NoFallback [trustingCache failing] sp
+                    pure $
+                      assertEqual "offered by the next" (replicate 2 (Realise.Offered working [])) offers
+                        `andThen` assertEqual "alone" (Realise.QueryFailed (failing <> ": retry: signature is corrupt")) alone,
               runTestM "under fallback a narinfo whose content address makes no path stops the build instead of building" $
                 withBinaryCache (route (const (Send (httpResponse "200 OK" (renderedNarInfo (referencing (statingAddress (narAddressIn "sha1"))))))) (const narOk)) $ \base _ -> do
                   (result, substituted, built) <- realiseFrom "no-path-fallback" [trustingCache base] (\config -> config {bcFallback = Realise.BuildFromSource})
-                  pure (assertEqual "stopped" (failedText (base <> ": retry: " <> fixedRefusal) 1, False, False) (result, substituted, built)),
-              -- Upstream rethrows a failed narinfo query unless fallback is
-              -- set, so a later cache holding the path is never asked.
-              runTestM "a reference query stops at a failing cache" $
+                  pure (assertEqual "stopped" (failedText fixedRefusal 1, False, False) (result, substituted, built)),
+              -- Upstream logs a failed narinfo query as it asks its next
+              -- substituter, and throws only the failure of the last one it
+              -- asks, unless fallback is set (PathSubstitutionGoal::init in
+              -- build/substitution-goal.cc at 2.34.9 and 2.36.0).
+              runTestM "with fallback off a reference query reports a failing cache and asks the next, which offers the path" $
                 withBinaryCache (route (const unavailable) (const narOk)) $ \failing _ ->
-                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \working workingRequests -> do
-                    offer <- queryOffer Realise.NoFallback [trustingCache failing, trustingCache working] sp
-                    seen <- workingRequests
-                    pure (assertEqual "stopped" (Realise.QueryFailed (failing <> ": retry: HTTP 503 fetching " <> failing <> "/" <> hash <> ".narinfo"), []) (offer, seen)),
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \working _ -> do
+                    logged <- newIORef []
+                    let recording = textLogger (\level message -> atomicModifyIORef' logged (\seen -> (seen ++ [(level, message)], ()))) (const (pure ()))
+                    offer <- Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith recording defaultFetchRetryPolicy quietRetry Realise.NoFallback [trustingCache failing, trustingCache working] sp)
+                    said <- readIORef logged
+                    pure $
+                      assertEqual "offered by the next" (Realise.Offered working []) (offerCache offer)
+                        `andThen` assertEqual "reported" [(LevelInfo, "  [subst] " <> failing <> ": retry: " <> unavailableFailure failing)] said,
+              runTestM "with fallback off the failure of the last cache asked ends a reference query, and one before a cache that lacks the path does not" $
+                withBinaryCache (route (const unavailable) (const narOk)) $ \failing _ ->
+                  withBinaryCache (\_ _ -> Send (httpResponse "404 Not Found" "")) $ \lacking _ -> do
+                    failingLast <- queryOffer Realise.NoFallback [trustingCache lacking, trustingCache failing] sp
+                    failingFirst <- queryOffer Realise.NoFallback [trustingCache failing, trustingCache lacking] sp
+                    pure $
+                      assertEqual "last" (Realise.QueryFailed (failing <> ": retry: " <> unavailableFailure failing)) failingLast
+                        `andThen` assertEqual "first" Realise.NotOffered failingFirst,
               runTestM "a reference query stops at the first cache that offers the path" $
                 withBinaryCache (route (const narInfoOk) (const narOk)) $ \first _ ->
                   withBinaryCache (route (const narInfoOk) (const narOk)) $ \later laterRequests -> do
@@ -1925,8 +1956,9 @@ testSubstituterRetry = do
                     assertEqual "references" (Realise.Offered working [])
                       <$> queryOffer Realise.BuildFromSource [trustingCache failing, trustingCache working] sp,
               -- The whole realisation, against upstream's outcomes: a cache
-              -- that fails stops the build unless fallback is on, and one
-              -- that lacks the path or offers an untrusted narinfo does not.
+              -- that fails, with none after it, stops the build unless
+              -- fallback is on, and one that lacks the path or offers an
+              -- untrusted narinfo does not.
               -- The .drv is named under the logical store directory, as
               -- upstream's printStorePath names it, though the store's files
               -- are kept elsewhere.
@@ -1987,6 +2019,12 @@ testSubstituterRetry = do
                   withBinaryCache (route (const narInfoOk) (const narOk)) $ \trusted _ -> do
                     (result, substituted, built) <- realiseFrom "unsigned-then-signed" [trustingCache untrusted, trustingCache trusted] id
                     seen <- untrustedRequests
+                    pure (assertEqual "substituted" (BuildSuccess sp, True, False, False) (result, substituted, built, narPath `elem` seen)),
+              runTestM "a narinfo with a Sig line that does not read in the first cache is passed over, and the path substitutes from the second" $
+                withBinaryCache (route (const unreadableSigNarInfo) (const narOk)) $ \unreadable unreadableRequests ->
+                  withBinaryCache (route (const narInfoOk) (const narOk)) $ \trusted _ -> do
+                    (result, substituted, built) <- realiseFrom "unreadable-sig-then-signed" [trustingCache unreadable, trustingCache trusted] id
+                    seen <- unreadableRequests
                     pure (assertEqual "substituted" (BuildSuccess sp, True, False, False) (result, substituted, built, narPath `elem` seen)),
               runTestM "an unsigned narinfo alone builds, with no flag" $
                 withBinaryCache (route (const unsignedNarInfo) (const narOk)) $ \base requests -> do
@@ -2406,6 +2444,8 @@ testSubstituterRetry = do
     quietRetry = RetryEffects {reSleepMs = const (pure ()), reDraw = pure . fst, reNow = getCurrentTime, reWarn = const (pure ())}
     queryOffer fallback caches path =
       offerCache <$> Subst.runQueries Subst.OpeningsPerRun (Subst.queryReferencesWith testLogger defaultFetchRetryPolicy quietRetry fallback caches path)
+    -- What a narinfo query to a cache that keeps answering 503 fails with.
+    unavailableFailure base = "HTTP 503 fetching " <> base <> "/" <> hash <> ".narinfo"
     hash = T.replicate 32 "b"
     sp = StorePath hash "retry"
     anotherPath = StorePath (T.replicate 32 "c") "retry"
@@ -2548,6 +2588,11 @@ signedUnder keys narInfo = case keys of
     | Subst.verifySigs parsed narInfo -> Right ()
     | otherwise -> Left "no trusted key signed the narinfo"
 
+-- | Upstream's report of a key it cannot decode, below its @error:@ lead:
+-- the trace it adds, with what it shows of the key, then the reason.
+keyTraceReport :: Text -> Text -> Text
+keyTraceReport shown reason = "\n" <> T.singleton '\x2026' <> " while decoding key named ''" <> shown <> "\n\nerror: " <> reason
+
 -- | The keys a cache's settings have its narinfos judged under, read as
 -- the substituter reads them, or why they do not read.
 keysOf :: Subst.CacheConfig -> IO (Either Text [Signing.PublicKey])
@@ -2625,7 +2670,7 @@ testVerifySigs = do
             runTestM "a secret key file that holds no secret key refuses the keys in upstream's words" $ do
               corrupt <- spelled corruptFile >>= \file -> keysOf noKeys {Subst.ccSecretKeyFiles = [file]}
               short <- spelled shortFile >>= \file -> keysOf noKeys {Subst.ccSecretKeyFiles = [file]}
-              pure (assertEqual "corrupt, short" (Left "key is corrupt", Left "secret key is not valid") (corrupt, short)),
+              pure (assertEqual "corrupt, short" (Left (keyTraceReport "" "key is corrupt"), Left "secret key is not valid") (corrupt, short)),
             -- Upstream keeps one key a name, the first, so a secret key
             -- named as a trusted key is not trusted.
             runTestM "of keys that share a name, only the first is trusted" $ do
@@ -2660,6 +2705,17 @@ testNarInfoValidation = do
         assertLeft "bad narhash" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niNarHash = "sha256:nope"}),
       runTest "negative NarSize rejected" $
         assertLeft "negative narsize" (Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niNarSize = -1}),
+      -- Upstream's parser reads each Sig line as a signature and refuses
+      -- the narinfo on the first that does not read, whatever the others
+      -- (NarInfo::NarInfo in nar-info.cc at 2.36.0).
+      runTestM "a Sig line that does not read as a signature refuses the narinfo in upstream's words, a signed one beside it or not" $
+        withJudge $ \judge _ validSig ->
+          pure $
+            assertEqual
+              "refusals"
+              (replicate 3 (Left "signature is corrupt"))
+              (map (\sigs -> Subst.validateNarInfoFields sigTestNarInfo {NarInfo.niSigs = sigs}) [["nosig"], [validSig, "k:"], ["k:=AAAA"]])
+              `andThen` assertEqual "judged" ([], Subst.NarInfoFailed "signature is corrupt") (judge sigTestPath sigTestNarInfo {NarInfo.niSigs = [validSig, ":AAAA"]}),
       runTestM "field validation reports ahead of signature verification" $
         withJudge $ \judge _ validSig ->
           pure $ case judge sigTestPath sigTestNarInfo {NarInfo.niStorePath = "/nix/store/zzz", NarInfo.niSigs = [validSig]} of
@@ -2675,8 +2731,8 @@ testNarInfoValidation = do
           malformed <- Subst.cacheRequirement (sigTestCache "not-a-key")
           let signed = sigTestNarInfo {NarInfo.niSigs = [validSig]}
               malformedKey = case Subst.judgeNarInfo malformed sigTestPath signed of
-                ([], Subst.NarInfoTrustFailed err) | "invalid public key" `T.isPrefixOf` err -> Pass
-                other -> Fail ("expected a failed query, got: " <> T.pack (show other))
+                ([], Subst.NarInfoTrustFailed err) | err == keyTraceReport " with raw value 'not-a-key'" "key is corrupt" -> Pass
+                other -> Fail ("expected a failed trust check, got: " <> T.pack (show other))
           pure $
             assertEqual "usable" ([], Subst.NarInfoUsable signed) (judge sigTestPath signed)
               `andThen` assertEqual "unsigned" ([], Subst.NarInfoUnsigned) (judge sigTestPath sigTestNarInfo)

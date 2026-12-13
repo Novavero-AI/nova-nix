@@ -79,9 +79,11 @@ closure of every path at every step. A derivation is built only once its
 inputs are realised.
 
 A cache that lacks a path is told apart from one that fails, as
-upstream tells them apart. What no cache holds is built, but a cache
-that opened and then fails a query stops the build, and so does a path
-the caches offer and none of them delivers, unless `fallback` is on. A
+upstream tells them apart. What no cache holds is built. A cache that
+opened and then fails a query is reported and the caches after it are
+asked, and the failure stops the build when it is the last cache's, as
+does a path the caches offer and none of them delivers, unless
+`fallback` is on. A
 derivation that sets `allowSubstitutes = false` is built even when a
 cache holds it, unless `always-allow-substitutes` is on, and with
 `substitute` off every derivation is, with no cache asked.

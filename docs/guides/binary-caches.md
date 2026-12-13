@@ -55,9 +55,11 @@ nova-nix build --substituter https://cache.example.org --trusted-key cache.examp
 Both flags go to `build` and the other commands that evaluate. `NIX_CONFIG` in
 the environment takes the same lines as `nix.conf` and applies over the files.
 
-A cache that fails a query or a download after it opened stops the build. With
-`--fallback`, or `fallback = true` in `nix.conf`, nova-nix builds from source
-instead.
+A cache that fails a query after it opened is reported, and the caches after it
+are asked; the failure stops the build when no cache comes after it. A download
+that fails goes to the caches after it, and stops the build when none of them
+delivers the path. With `--fallback`, or `fallback = true` in `nix.conf`,
+nova-nix builds from source instead.
 
 ## Replace the defaults
 

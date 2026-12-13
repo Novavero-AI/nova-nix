@@ -16,7 +16,7 @@ import GHC.IO.Exception (IOException (..))
 import Nix.Daemon.Protocol (renderSignature)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (hexToBytes)
-import Nix.Key (ColonBase64Refusal (..), KeyRefusal (..), generateSecretKey, keyRefusalMessage, parseColonBase64, parseSecretKey, parseSignature, renderColonBase64, renderPublicKey, renderSecretKey, sigBytes, sigKeyName, signDetached, signingKeys)
+import Nix.Key (ColonBase64Refusal (..), KeyRefusal (..), generateSecretKey, keyRefusalMessage, parseColonBase64, parseSecretKey, parseSignature, refusedKeyReport, renderColonBase64, renderPublicKey, renderSecretKey, sigBytes, sigKeyName, signDetached, signingKeys, trustedKeys)
 import Nix.Push.Directory (narInfoFingerprint)
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
@@ -149,6 +149,24 @@ testKeys = do
                 let signature = signDetached secretKey message
                  in assertEqual "name" "test" (sigKeyName signature) `andThen` assertEqual "bytes" expected (sigBytes signature)
             _ -> Fail "the test vector is not hex",
+        -- Upstream reads every trusted public key before it reads
+        -- secret-key-files, and its trace shows a public key's spelling
+        -- but never a secret key's (getDefaultPublicKeys in keys.cc and
+        -- Key::Key in local-keys.cc at 2.36.0).
+        runTestM "a trusted public key that does not read refuses the keys before any file is read, in upstream's words, its trace showing the key" $ do
+          corrupt <- keyFileWith "corrupt-trusted" "not a key\n"
+          refusals <- traverse (fmap (either refusedKeyReport (const "read")) . uncurry trustedKeys) [(["nocolon"], [corrupt]), (["k:"], []), (["k:AAAA"], []), ([], [corrupt])]
+          pure $
+            assertEqual
+              "reports"
+              [ publicTraceReport "nocolon" "key is corrupt",
+                publicTraceReport "k:" "key is corrupt",
+                "public key is not valid",
+                traceReport "key is corrupt"
+              ]
+              refusals,
+        runTestM "a trusted public key that reads is trusted under its name and bytes" $
+          assertEqual "keys" (Right [upstreamPublic]) . fmap (map Signing.renderPublicKey) <$> trustedKeys [TE.encodeUtf8 upstreamPublic] [],
         runTestM "a build signs with the key in each file secret-key-files names, in order, and with none when it names none" $ do
           keys <- traverse generateSecretKey ["cache.example.org-1", "cache.example.org-2"]
           files <- traverse (\(number, key) -> keyFileWith ("key-" <> show number) (renderSecretKey key)) (zip [1 :: Int ..] keys)
@@ -210,6 +228,8 @@ testKeys = do
     outsideBase64 bytes = "k:" <> BS.take 40 upstreamBase64 <> bytes <> BS.drop 40 upstreamBase64
     traced message = "error:\n       " <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named ''\n\n       error: " <> message
     traceReport message = "\n" <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named ''\n\nerror: " <> message
+    publicTraceReport spelled message = "\n" <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named '' with raw value '" <> spelled <> "'\n\nerror: " <> message
+    upstreamPublic = "cache.example.org-0:tVeHVMaFaKi8lieGBErmScEOuxlSJLA7eO6IPrT1VGc="
     keyName = BS8.pack <$> QC.listOf1 (QC.elements (['a' .. 'z'] <> ['0' .. '9'] <> ".-"))
     holds label prop = runTestM label $ do
       result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} prop

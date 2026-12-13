@@ -30,6 +30,10 @@ module Nix.Key
     KeyRefusal (..),
     keyRefusalReason,
     keyRefusalMessage,
+    KeySpelling (..),
+    RefusedKey (..),
+    refusedKeyTrace,
+    refusedKeyReport,
     parseSecretKey,
     parsePublicKey,
     generateSecretKey,
@@ -63,7 +67,7 @@ import Data.Bifunctor (bimap, first)
 import qualified Data.ByteArray as BA
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Maybe (mapMaybe)
+import Data.Maybe (catMaybes, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -187,21 +191,52 @@ keyRefusalReason PublicKeyNotValid = "public key is not valid"
 
 -- | A refused secret key as upstream's command reports it on standard
 -- error where that is not a terminal, without the final line feed: its
--- report ('keyRefusalReport') under an @error:@ lead, each line after the
+-- report ('refusedKeyReport') under an @error:@ lead, each line after the
 -- first indented by that lead's width ('indentedUnder').
 keyRefusalMessage :: KeyRefusal -> ByteString
-keyRefusalMessage = indentedUnder (TE.encodeUtf8 errorPrefix) . keyRefusalReport
+keyRefusalMessage = indentedUnder (TE.encodeUtf8 errorPrefix) . refusedKeyReport . RefusedKey SpellingHidden
+
+-- | What upstream's trace shows of a key it cannot decode (@Key::Key@ in
+-- local-keys.cc at 2.36.0).
+data KeySpelling
+  = -- | Nothing: the key is a secret one.
+    SpellingHidden
+  | -- | The spelling of a public key, as given.
+    SpellingShown !ByteString
+  deriving (Eq, Show)
+
+-- | A key that does not read: what upstream's trace shows of it, and why
+-- it does not read.
+data RefusedKey = RefusedKey !KeySpelling !KeyRefusal
+  deriving (Eq, Show)
+
+-- | The line of context upstream adds to a key that is not a name, a
+-- colon and base64 ('decodingTrace').  A key of the wrong size has none.
+refusedKeyTrace :: RefusedKey -> Maybe ByteString
+refusedKeyTrace (RefusedKey spelling refusal) = case refusal of
+  KeyUnreadable _ -> Just (decodingTrace spelling)
+  SecretKeyNotValid -> Nothing
+  PublicKeyNotValid -> Nothing
+
+-- | The line of context upstream adds to a key it cannot decode, as it
+-- decodes one: it names the key it has not yet read, so the name is
+-- always empty, and then shows the key's spelling when it is a public
+-- key's.
+decodingTrace :: KeySpelling -> ByteString
+decodingTrace spelling = "while decoding key named ''" <> shown
+  where
+    shown = case spelling of
+      SpellingHidden -> ""
+      SpellingShown spelled -> " with raw value '" <> spelled <> "'"
 
 -- | Why upstream refuses a key, as the bytes of its error below the
 -- @error:@ lead.  A key that is not a name, a colon and base64 fails with
--- the trace upstream adds as it decodes one, which names the key it has
--- not yet read, so the name is always empty: the trace on a line of its
--- own after an ellipsis, then a blank line and the reason after an
--- @error:@ of its own.  A key of the wrong size fails with the reason
--- alone.
-keyRefusalReport :: KeyRefusal -> ByteString
-keyRefusalReport refusal = case refusal of
-  KeyUnreadable _ -> "\n" <> TE.encodeUtf8 traceMarker <> "while decoding key named ''\n\n" <> TE.encodeUtf8 errorPrefix <> reason
+-- its trace ('refusedKeyTrace') on a line of its own after an ellipsis,
+-- then a blank line and the reason after an @error:@ of its own.  A key of
+-- the wrong size fails with the reason alone.
+refusedKeyReport :: RefusedKey -> ByteString
+refusedKeyReport (RefusedKey spelling refusal) = case refusal of
+  KeyUnreadable _ -> "\n" <> TE.encodeUtf8 traceMarker <> decodingTrace spelling <> "\n\n" <> TE.encodeUtf8 errorPrefix <> reason
   SecretKeyNotValid -> reason
   PublicKeyNotValid -> reason
   where
@@ -313,17 +348,23 @@ addSignatures keys message signatures = foldr (Set.insert . (`signDetached` mess
 -- ---------------------------------------------------------------------------
 
 -- | The keys a store trusts a path's signatures to be made with, as
--- upstream gathers them: the trusted public keys given, then the public
--- key of the secret key in each file named (upstream's
--- @secret-key-files@).  A file that cannot be read is passed over, as
--- upstream passes one over, since in a multi-user installation only the
--- store's owner can read its key files; one that does not hold a secret
--- key refuses them all.  Of keys that share a name only
--- the first is kept, as upstream keeps one key a name and checks a
--- signature with the key its name names.  A secret key whose name is not
--- UTF-8 is left out ('verifyingKey').
-trustedKeys :: [Signing.PublicKey] -> [ByteString] -> IO (Either KeyRefusal [Signing.PublicKey])
-trustedKeys given files = fmap (firstOfEachName . (given ++) . mapMaybe (>>= verifyingKey)) . sequence <$> traverse secretKeyFileHalf files
+-- upstream gathers them (@getDefaultPublicKeys@ in keys.cc at 2.36.0):
+-- each public key spelled (upstream's @trusted-public-keys@), read as
+-- 'parsePublicKey' reads one, then the public key of the secret key in
+-- each file named (upstream's @secret-key-files@).  The first spelling
+-- that does not read refuses them all, before any file is read.  A file
+-- that cannot be read is passed over, as upstream passes one over, since
+-- in a multi-user installation only the store's owner can read its key
+-- files; one that does not hold a secret key refuses them all.  Of keys
+-- that share a name only the first is kept, as upstream keeps one key a
+-- name and checks a signature with the key its name names.  A key whose
+-- name is not UTF-8 is left out ('verifyingKey').
+trustedKeys :: [ByteString] -> [ByteString] -> IO (Either RefusedKey [Signing.PublicKey])
+trustedKeys spelled files = case traverse publicKey spelled of
+  Left refused -> pure (Left refused)
+  Right given -> fmap (firstOfEachName . (catMaybes given ++) . mapMaybe (>>= verifyingKey)) . first (RefusedKey SpellingHidden) . sequence <$> traverse secretKeyFileHalf files
+  where
+    publicKey key = bimap (RefusedKey (SpellingShown key)) verifyingKey (parsePublicKey key)
 
 -- | The public key of the secret key in a file named by the bytes given,
 -- or nothing for a file that cannot be read.
@@ -359,11 +400,11 @@ firstOfEachName = go Set.empty
 -- one key ('parseSecretKey').  Where 'trustedKeys' passes over a file it
 -- cannot read, here the first file that cannot be read, or that holds no
 -- key, refuses them all, with upstream's error as the bytes below its
--- @error:@ lead ('keyRefusalReport').  On Windows a file whose name is not
+-- @error:@ lead ('refusedKeyReport').  On Windows a file whose name is not
 -- UTF-8 names no file, and is refused in nova-nix's own words
 -- ('readKeyFile').
 signingKeys :: [ByteString] -> IO (Either ByteString [SecretKey])
-signingKeys = runExceptT . traverse (\spelled -> ExceptT ((>>= first keyRefusalReport . parseSecretKey) <$> readKeyFile spelled))
+signingKeys = runExceptT . traverse (\spelled -> ExceptT ((>>= first (refusedKeyReport . RefusedKey SpellingHidden) . parseSecretKey) <$> readKeyFile spelled))
 
 -- | The bytes of the file named by the bytes given, read whole, or why
 -- not in upstream's words (@readFile@ in file-system.cc and

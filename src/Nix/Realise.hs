@@ -19,11 +19,12 @@
 -- offers and fails to deliver passes the path to the caches after it, and
 -- when none of them delivers it the build stops, unless 'BuildFromSource'
 -- (upstream's @fallback@) says to build instead.  A cache that cannot be
--- asked stops the build at once ('QueryFailed'); under 'BuildFromSource' the
--- caller asks the next cache instead, so that failure arrives here only as
--- a refusal to substitute at all ('noWriteAccessMessage'), or as a trust
--- check that cannot be made, such as a trusted key that does not read, and
--- each stops the build too.
+-- asked is reported and the next one asked, and the failure of the last
+-- one asked stops the build ('QueryFailed'), unless 'BuildFromSource' has
+-- the caller pass it over too, so that it arrives here only as a refusal
+-- to substitute at all ('noWriteAccessMessage'), or as a trust check that
+-- cannot be made, such as a trusted key that does not read, and each stops
+-- the build too.
 --
 -- A derivation whose @allowSubstitutes@ attribute is false builds here even
 -- when a cache holds its outputs, unless @always-allow-substitutes@ is set,
@@ -176,11 +177,11 @@ data Offer s
     Offered !s ![StorePath]
   | -- | No cache serves it.
     NotOffered
-  | -- | A cache could not be asked, and why.  Upstream rethrows a failed
-    -- narinfo query unless @fallback@ is set, which ends the whole build
-    -- (@PathSubstitutionGoal::init@ at 2.24.9), and a refusal to substitute
-    -- or a trust check that cannot be made ends it whatever @fallback@
-    -- says.
+  | -- | A cache could not be asked, and why.  Upstream throws the failed
+    -- narinfo query of the last substituter it asks unless @fallback@ is
+    -- set, which ends the whole build (@PathSubstitutionGoal::init@ at
+    -- 2.36.0), and a refusal to substitute or a trust check that cannot be
+    -- made ends it whatever @fallback@ says.
     QueryFailed !Text
   deriving (Eq, Show)
 

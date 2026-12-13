@@ -91,7 +91,7 @@ module Nix.Store.DB
 where
 
 import Control.Exception (IOException, bracketOnError, throwIO, try)
-import Control.Monad (filterM, guard, unless, when)
+import Control.Monad (filterM, guard, mfilter, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Foldable (for_, traverse_)
@@ -808,10 +808,13 @@ unregisterPathRows db paths = withTransaction conn $ do
   where
     conn = sdbConn db
 
--- | Query full path info for a registered store path.  A trust column a
--- row holds that does not read back, which only an edit outside nova-nix
--- can leave, fails the query, as upstream's fails on a hash it cannot
--- read, @invalid-path entry for ...@.
+-- | Query full path info for a registered store path.  A @sigs@ or @ca@
+-- column that does not read back, which only an edit outside nova-nix can
+-- leave, fails the query with a user error in upstream's words, the
+-- refusal of the signature or the content address alone, as upstream's
+-- query fails on one (@LocalStore::queryPathInfoInternal@ in
+-- local-store.cc at 2.36.0).  An empty @ca@ is no content address, as
+-- upstream reads one (@ContentAddress::parseOpt@).
 queryPathInfo :: StoreDB -> StorePath -> IO (Maybe PathInfo)
 queryPathInfo db sp = do
   let pathText = T.pack (storePathToFilePath (sdbDir db) sp)
@@ -823,9 +826,9 @@ queryPathInfo db sp = do
       IO [(Text, Text, Int, Maybe Text, Int, Maybe Int, SQLData, Maybe Text)]
   case rows of
     ((pth, hsh, sz, drv, regTime, ultimate, sigs, ca) : _) ->
-      either (throwIO . userError . T.unpack . invalidEntry) (pure . Just) $ do
+      either (throwIO . userError . T.unpack) (pure . Just) $ do
         signatures <- signaturesFromField sigs
-        address <- traverse parseContentAddress ca
+        address <- traverse parseContentAddress (mfilter (not . T.null) ca)
         pure
           PathInfo
             { piPath = pth,
@@ -838,8 +841,6 @@ queryPathInfo db sp = do
               piContentAddress = address
             }
     [] -> pure Nothing
-  where
-    invalidEntry reason = "invalid-path entry for '" <> storePathToText defaultStoreDir sp <> "': " <> reason
 
 -- | The signatures a @sigs@ column holds, separated by spaces, as
 -- upstream reads them: none for NULL, the column's bytes whether SQLite
