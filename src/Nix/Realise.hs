@@ -81,6 +81,7 @@ module Nix.Realise
     FailedBuild (..),
     BuildFault (..),
     realiseFailureMessage,
+    noOutputsMessage,
     cannotBuildMessage,
     LogCommand (..),
     buildLogTailMessage,
@@ -702,6 +703,20 @@ buildFailure = \case
 -- the graph does not hold as upstream reports a derivation it cannot
 -- load, and an output asked of a derivation that does not have it.
 --
+-- Of several outputs asked that a derivation does not have the message
+-- names the first alone, in the order of the outputs' names: upstream
+-- has a goal for each output asked, and the first of them ends the call
+-- (@DerivationGoal::checkPathValidity@ in derivation-goal.cc at 2.36.0;
+-- 2.34.9's goal refuses the name as it is made, saying @does not have
+-- output@, and 2.24.9 has one goal, which names them all).
+--
+-- A check that cannot start is followed by the two lines of upstream's
+-- hint, each a line of the message as upstream's format string has them
+-- (@DerivationGoal::haveDerivation@ in derivation-goal.cc at 2.34.9 and
+-- 2.36.0; 2.24.9 gives the first line alone), the second indented under
+-- the first's text.  Whatever prints the message lays its lines out
+-- under its lead ("Nix.Logger"), and a daemon sends it as it is.
+--
 -- A @.drv@ is named under the logical store directory, wherever the
 -- store's files live, as upstream names one: a store kept elsewhere
 -- still has @/nix/store@ as its store directory, and only the directory
@@ -721,7 +736,12 @@ realiseFailureMessage realDir failure = case failure of
         <> logical drvPath
         <> "' failed (usually happens due to networking issues); try '--fallback' to build derivation from source"
   OutputsNotValid drvPath ->
-    TE.encodeUtf8 ("some outputs of '" <> logical drvPath <> "' are not valid, so checking is not possible")
+    TE.encodeUtf8 $
+      "some outputs of '"
+        <> logical drvPath
+        <> "' are not valid, so checking is not possible\n"
+        <> "Hint: --rebuild and --check error if the derivation was not previously built and cannot be substituted.\n"
+        <> "      Remove it to perform a fresh build, or use --repair to rewrite missing or corrupted builds in the store."
   NotDeterministic drvPath output rebuild ->
     TE.encodeUtf8 $
       "derivation '"
@@ -735,10 +755,15 @@ realiseFailureMessage realDir failure = case failure of
   MissingDerivation drvPath ->
     TE.encodeUtf8 ("cannot build missing derivation '" <> logical drvPath <> "'")
   MissingOutputs drvPath names ->
-    TE.encodeUtf8 ("derivation '" <> logical drvPath <> "' does not have wanted outputs " <> T.intercalate ", " ["'" <> name <> "'" | name <- NE.toList names])
+    TE.encodeUtf8 ("derivation '" <> logical drvPath <> "' does not have wanted outputs '" <> NE.head names <> "'")
   where
     logical = storePathToText defaultStoreDir
     quotedPath path = "\"" <> T.pack path <> "\""
+
+-- | The failure for a derivation that defines no output, which a build of
+-- it ends in, and a check asked for every output of it, which is none.
+noOutputsMessage :: Text
+noOutputsMessage = "no outputs defined"
 
 -- | Upstream's report that a derivation cannot be built, for the reason
 -- given, which has no full stop of its own: the derivation named under the
@@ -916,10 +941,11 @@ data RealiseEffects s m = RealiseEffects
     reBuild :: !(Derivation -> StorePath -> Set Text -> m (Either FailedBuild ())),
     -- | Build one derivation, whose inputs are realised, again beside its
     -- valid outputs, given its @.drv@ path and the outputs asked of it,
-    -- which are valid, and compare each valid output with what the store
-    -- holds.  It registers nothing, and keeps nothing it built but a
-    -- rebuild that differs, where the verdict says it was kept.
-    reCheck :: !(Derivation -> StorePath -> Set Text -> m (Either FailedBuild CheckVerdict)),
+    -- at least one, each of them valid, and compare each valid output
+    -- with what the store holds.  It registers nothing, and keeps nothing
+    -- it built but a rebuild that differs, where the verdict says it was
+    -- kept.
+    reCheck :: !(Derivation -> StorePath -> NonEmpty DerivationOutput -> m (Either FailedBuild CheckVerdict)),
     -- | Report how a derivation was realised.
     reReport :: !(Realised -> Derivation -> m ())
   }
@@ -997,13 +1023,13 @@ allValid effects = fmap and . traverse (seValid (reSubst effects))
 -- @DerivationGoal@ under @bmCheck@ (derivation-goal.cc at 2.24.9 and
 -- 2.36.0), which @nix-build --check@ asks for the output it selected.
 --
--- Asking for an output the derivation does not have fails the check
--- ('MissingOutputs'), as upstream's @checkPathValidity@ refuses it.  An
--- output asked for that is not valid is substituted first, each on its
--- own, as under any mode (@haveDerivation@ starts the substitution goals
--- before it looks at the mode again), and a derivation still short of one
--- cannot be checked (@outputsSubstitutionTried@ at 2.24.9), though the
--- outputs that arrived stay valid.  That error comes before any
+-- Asking for an output the derivation does not have fails the check, and
+-- so does asking for none ('askedOutputs').  An output asked for that is
+-- not valid is substituted first, each on its own, as under any mode
+-- (@haveDerivation@ starts the substitution goals before it looks at the
+-- mode again), and a derivation still short of one cannot be checked
+-- (@outputsSubstitutionTried@ at 2.24.9), though the outputs that arrived
+-- stay valid.  That error comes before any
 -- input is looked at, so a substitute with a hole in its closure is not
 -- retried here as 'realiseNode' retries it.  An output nothing asks for
 -- need not be valid, and no cache is asked for it.
@@ -1030,31 +1056,47 @@ checkRoot settings effects graph (root, wanted) = case Map.lookup root (unDepGra
   Nothing -> pure (rootFailed (MissingDerivation root))
   Just depNode ->
     let drv = dnDerivation depNode
-     in either (pure . rootFailed) (checkAllowed depNode) $ do
+     in either (pure . rootFailed) (uncurry (checkAllowed depNode)) $ do
           allowed <- first InvalidDerivation (goalAttrs root drv >>= substitutesAllowed (rsSubstitutes settings) root)
-          maybe (Right allowed) (Left . MissingOutputs root) (NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)))
+          (,) allowed <$> askedOutputs root drv wanted
   where
     rootFailed failure = Left (Stopped root failure nothingRealised [])
-    checkAllowed depNode allowed = do
+    checkAllowed depNode allowed asked = do
       let drv = dnDerivation depNode
-          outputs = namedOutputPaths wanted drv
+          outputs = map doPath (NE.toList asked)
       valid <- allValid effects outputs
       if valid
-        then rebuild depNode
+        then rebuild depNode asked
         else do
           substituted <- outputsFromCaches effects allowed outputs
           case (substituted, substitutionStop (rsFallback settings) root substituted) of
-            (ClosureComplete, _) -> reReport effects Substituted drv *> rebuild depNode
+            (ClosureComplete, _) -> reReport effects Substituted drv *> rebuild depNode asked
             (_, Just failure) -> pure (rootFailed failure)
             (_, Nothing) -> pure (rootFailed (OutputsNotValid root))
-    rebuild depNode = do
+    rebuild depNode asked = do
       let drv = dnDerivation depNode
       inputs <- realiseAll settings effects graph (withOutputs root (outputNames drv) nothingRealised) (Map.toList (dnDeps depNode))
       case inputs of
         Left stopped -> pure (Left (waitingOn depNode stopped))
-        Right _ -> reCheck effects drv root wanted >>= either (pure . rootFailed . buildFailure) (checked drv)
+        Right _ -> reCheck effects drv root asked >>= either (pure . rootFailed . buildFailure) (checked drv)
     checked drv OutputsMatch = Right () <$ reReport effects Checked drv
     checked _ (OutputDiffers output differing) = pure (rootFailed (NotDeterministic root output differing))
+
+-- | The outputs of a derivation that a check is asked for by name, as
+-- 'reCheck' takes them: the derivation's own, and at least one.  A name
+-- the derivation has no output of fails the check ('MissingOutputs'), as
+-- upstream's @checkPathValidity@ refuses it, so nothing past here is
+-- asked for one.  So does asking for none, as a build that makes no
+-- output fails ('noOutputsMessage'): a check that compared nothing has not
+-- passed, and upstream's goal for a derivation takes at least one output
+-- asked of it as given (@DerivationTrampolineGoal::haveDerivation@ in
+-- derivation-trampoline-goal.cc at 2.36.0).  Only a caller of
+-- 'realiseEach' can ask for none: a client names at least one output, and
+-- a derivation with no outputs is refused before this ('goalAttrs').
+askedOutputs :: StorePath -> Derivation -> Set Text -> Either RealiseFailure (NonEmpty DerivationOutput)
+askedOutputs root drv wanted = case NE.nonEmpty (Set.toAscList (wanted `Set.difference` outputNames drv)) of
+  Just absent -> Left (MissingOutputs root absent)
+  Nothing -> maybe (Left (BuildErrored (TE.encodeUtf8 noOutputsMessage))) Right (NE.nonEmpty [output | output <- drvOutputs drv, doName output `Set.member` wanted])
 
 -- | Substitute outputs of a derivation, each on its own
 -- ('substituteClosure'), if it may be substituted.  One that must build

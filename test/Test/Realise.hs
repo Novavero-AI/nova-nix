@@ -28,7 +28,7 @@ import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathToFil
 import Nix.Store.Path.Internal (StorePath (..))
 import System.Exit (ExitCode (..))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, genJson, pureDepGraph, runTest, runTestM, walkWatchdogMicros)
+import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, genJson, pureDepGraph, runTest, runTestM, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -70,7 +70,7 @@ data FakeWorld = FakeWorld
     fwBuiltFor :: ![(Text, Set.Set Text)],
     -- | Each check's event name and the outputs asked of it, newest
     -- first.
-    fwCheckedFor :: ![(Text, Set.Set Text)]
+    fwCheckedFor :: ![(Text, NonEmpty Text)]
   }
 
 -- | Which of the fake's caches offered a path.
@@ -148,10 +148,10 @@ fakeRealiseEffects failing =
             fakeEvent (EvBuilt name)
             modify' (\world -> world {fwValid = fwValid world <> Set.fromList (map doPath (drvOutputs drv)), fwBuiltFor = (name, wanted) : fwBuiltFor world})
             pure (Right ()),
-      Realise.reCheck = \drv _ wanted -> do
+      Realise.reCheck = \drv _ asked -> do
         let name = fakeDrvName drv
         fakeEvent (EvChecked name)
-        modify' (\world -> world {fwCheckedFor = (name, wanted) : fwCheckedFor world})
+        modify' (\world -> world {fwCheckedFor = (name, fmap doName asked) : fwCheckedFor world})
         world <- get
         -- Only a valid output is compared.
         let differs path = Set.member path (fwUnstable world) && Set.member path (fwValid world)
@@ -1029,9 +1029,10 @@ testRealise = do
               (Right (), [EvFetched (fakePath "lib-dev"), EvBuilt "lib-out", EvBuilt "mid-out", EvBuilt "app-out"])
               (result, realiseWork events),
       -- checkPathValidity refuses an output name the derivation does not
-      -- have (derivation-goal.cc at 2.24.9), before anything is
-      -- substituted for it.
-      runTest "an output a derivation does not have fails the request, naming each in order" $
+      -- have before anything is substituted for it, and upstream has a
+      -- goal for each output asked, so the first of them is the one named
+      -- (derivation-goal.cc at 2.36.0; 2.24.9 names them all).
+      runTest "an output a derivation does not have fails the request, which names the first of them in the order of their names" $
         let (result, events, _) =
               runRealise
                 Set.empty
@@ -1041,7 +1042,7 @@ testRealise = do
                 "app"
          in assertEqual
               "realise"
-              (Left ("derivation '/nix/store/" <> T.replicate 32 "l" <> "-lib.drv' does not have wanted outputs 'lib-bin', 'lib-man'"), [])
+              (Left ("derivation '/nix/store/" <> T.replicate 32 "l" <> "-lib.drv' does not have wanted outputs 'lib-bin'"), [])
               (messageOf result, realiseWork events),
       -- Upstream starts no goal for an input that names no output
       -- (DerivationGoal::gaveUpOnSubstitution in derivation-goal.cc at
@@ -1382,7 +1383,24 @@ testRealise = do
          in assertEqual "checked" (Right (Map.singleton pkgDrv (Realise.RequestRealised Realise.Checked))) checked
               `andThen` assertEqual "work" [EvChecked "pkg-bin"] (realiseWork (reverse (fwEvents ended)))
               `andThen` assertEqual "asked about the other" False (EvQueried (fakePath "pkg-lib") `elem` fwEvents ended)
-              `andThen` assertEqual "handed" [("pkg-bin", Set.singleton "pkg-bin")] (fwCheckedFor ended),
+              `andThen` assertEqual "handed" [("pkg-bin", "pkg-bin" :| [])] (fwCheckedFor ended),
+      -- Upstream's worker keeps one goal to build a derivation whichever
+      -- of its outputs are asked, so requests for one derivation are one
+      -- check of it.
+      runTest "requests for two outputs of one derivation are one check of it, handed both" $
+        let (checked, ended) = checkingEach (fakeWorld [] ["pkg-bin", "pkg-lib"]) [(pkgDrv, Set.singleton "pkg-lib"), (pkgDrv, Set.singleton "pkg-bin")]
+         in assertEqual "checked" (Right (Map.singleton pkgDrv (Realise.RequestRealised Realise.Checked))) checked
+              `andThen` assertEqual "handed" [("pkg-bin", "pkg-bin" :| ["pkg-lib"])] (fwCheckedFor ended),
+      runTest "requests for two outputs of one derivation, one of them not valid, leave nothing to check" $
+        let (checked, ended) = checkingEach (fakeWorld [] ["pkg-bin"]) [(pkgDrv, Set.singleton "pkg-bin"), (pkgDrv, Set.singleton "pkg-lib")]
+         in assertEqual "checked" (Left (Realise.OutputsNotValid pkgDrv), []) (checked, realiseWork (fwEvents ended)),
+      -- Upstream's goal for a derivation takes it that some output is
+      -- asked of it (DerivationTrampolineGoal::haveDerivation in
+      -- derivation-trampoline-goal.cc at 2.36.0), and a request names at
+      -- least one there.  A caller of realiseEach can ask for none.
+      runTest "a check request that asks for no output fails as a build that makes none does, before anything is done" $
+        let (checked, ended) = checkingEach (fakeWorld [] ["pkg-bin", "pkg-lib"]) [(pkgDrv, Set.empty)]
+         in assertEqual "checked" (Left (Realise.BuildErrored "no outputs defined"), []) (checked, fwEvents ended),
       runTest "a check of the one output of two that is not valid, and that no cache holds, leaves nothing to check" $
         let (checked, ended) = checkingEach (fakeWorld [] ["pkg-bin"]) [(pkgDrv, Set.singleton "pkg-lib")]
          in assertEqual "checked" (Left (Realise.OutputsNotValid pkgDrv), []) (checked, realiseWork (fwEvents ended)),
@@ -1393,6 +1411,16 @@ testRealise = do
                 "message"
                 (Left ("derivation '/nix/store/" <> T.replicate 32 "p" <> "-pkg.drv' does not have wanted outputs 'pkg-dev'"))
                 (messageOf checked),
+      -- Upstream has a goal for each output asked, and the first of
+      -- them, in the order of the outputs' names, is the one whose
+      -- failure ends the call (DerivationGoal::checkPathValidity at
+      -- 2.36.0).
+      runTest "a check of two outputs the derivation does not have names the first of them in the order of their names" $
+        let (checked, _) = checkingEach (fakeWorld [] ["pkg-bin", "pkg-lib"]) [(pkgDrv, Set.fromList ["pkg-bin", "pkg-zed", "pkg-dev"])]
+         in assertEqual
+              "message"
+              (Left ("derivation '/nix/store/" <> T.replicate 32 "p" <> "-pkg.drv' does not have wanted outputs 'pkg-dev'"))
+              (messageOf checked),
       runTest "a root that forbids substitutes is not fetched to be checked" $
         let (result, events, _) =
               runCheck Set.empty [fakeNodeWith forbidding "hello" ["hello-out"] []] [("hello-out", [])] [] "hello"
@@ -1845,7 +1873,7 @@ testRealise = do
         fakeNode "lib" ["lib-out", "lib-dev"] []
       ]
     helloDrvText = "/nix/store/" <> helloDrvName
-    notValid = "some outputs of '" <> helloDrvText <> "' are not valid, so checking is not possible"
+    notValid = cannotCheckMessage helloDrv
     messageOf = either (Left . failureText defaultStoreDir) Right
     -- Where a store's files are when they are not under its logical
     -- directory.

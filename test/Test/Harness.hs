@@ -99,7 +99,9 @@ module Test.Harness
     exitedMessage,
     exitedReason,
     hashMismatchMessage,
+    cannotCheckMessage,
     mkTestBuildDrv,
+    checkNamed,
     hostToolsEnv,
     hostToolsAttrs,
     evalAndBuild,
@@ -141,6 +143,8 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
+import Data.List (find)
+import Data.List.NonEmpty (NonEmpty)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
@@ -153,7 +157,7 @@ import Data.Word (Word32, Word64, Word8)
 import qualified GHC.Foreign as GHCForeign
 import GHC.IO.Encoding (getFileSystemEncoding)
 import HttpFixture (Reply (..), httpResponse)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, defaultBuildConfig, exitText, hostStatusReading)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), buildDerivation, checkDerivation, defaultBuildConfig, exitText, hostStatusReading)
 import Nix.Builtins (builtinEnv, rootScopeNames)
 import qualified Nix.Daemon.Protocol as Proto
 import qualified Nix.DependencyGraph as DepGraph
@@ -1156,6 +1160,18 @@ hashMismatchMessage drvPath algo specified got =
   where
     sri digest = algo <> "-" <> B64.encode digest
 
+-- | What a check reports when an output asked of the derivation given is
+-- not valid and no cache holds it, in upstream's words: the line and the
+-- hint that follows it, as its format string has them
+-- (@DerivationGoal::haveDerivation@ in derivation-goal.cc at 2.36.0).
+cannotCheckMessage :: StorePath -> Text
+cannotCheckMessage drvPath =
+  "some outputs of '"
+    <> storePathToText defaultStoreDir drvPath
+    <> "' are not valid, so checking is not possible\n"
+    <> "Hint: --rebuild and --check error if the derivation was not previously built and cannot be substituted.\n"
+    <> "      Remove it to perform a fresh build, or use --repair to rewrite missing or corrupted builds in the store."
+
 -- | Create a minimal Derivation for builder tests.
 -- The shell path is discovered once via 'findTestShell' and threaded through.
 -- All scripts are POSIX shell - bash is used on every platform - and may
@@ -1179,6 +1195,15 @@ mkTestBuildDrv shell outSP script =
         drvArgs = ["-c", TE.encodeUtf8 script],
         drvEnv = Map.fromList [("name", "test-build"), ("system", TE.encodeUtf8 (platformToText currentPlatform))]
       }
+
+-- | 'checkDerivation' asked for the outputs of the derivation that have
+-- these names.  A name the derivation has no output of is the test's own
+-- mistake, which fails it before anything is checked.
+checkNamed :: BuildConfig -> Store -> Derivation -> StorePath -> NonEmpty Text -> IO (Either Realise.FailedBuild Realise.CheckVerdict)
+checkNamed config store drv drvPath names =
+  maybe (ioError (userError ("the derivation has no output of each of " <> show names))) (checkDerivation config store drv drvPath) (traverse named names)
+  where
+    named name = find ((== name) . doName) (drvOutputs drv)
 
 -- | What a test derivation that runs the host's own tools sets so that it
 -- finds them, as any derivation must name the programs it runs: on Unix

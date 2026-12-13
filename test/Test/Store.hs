@@ -57,7 +57,7 @@ import qualified Database.SQLite.Simple as SQL
 import DirDacl (Dacl (..), DaclEntry (..), entryDacl, entryOwner, processUserSid)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (Reply (..), httpResponse, withBinaryCache)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, checkDerivation, defaultBuildConfig)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), SubstitutionAccess (..), buildDerivation, buildWithDeps, defaultBuildConfig)
 import Nix.Builder.BuildDir (createBuildDir)
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), currentPlatform, drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
@@ -103,7 +103,7 @@ import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, bytesText, canonicalAs, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, textLogger, walkWatchdogMicros, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEvalErrorIO, bytesText, cannotCheckMessage, canonicalAs, checkNamed, chunkReader, deleteNamed, evalAndBuild, evalDerivationIOStore, evalNix, evalNixIOIn, evalNixIOStore, exitedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genDrvName, genFixturePath, genSignatures, mkTestBuildDrv, narInfoRequest, narSpecFileVector, narSpecVector, offeredThenFetched, parseErrorTag, posixOnlyEntries, quotedAsCxx, removeIfExists, runTest, runTestM, servedPaths, sigTestKeyText, simpleTestDrv, symlinksAvailable, testDrvPath, testEvalState, testLogger, textLogger, walkWatchdogMicros, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 
@@ -3262,8 +3262,29 @@ testStoreOpsIO = do
             assertEqual "added" (Right ()) added
               `andThen` assertEqual "built" (Right ()) built
               `andThen` assertEqual "out checked" (Right ()) checkedOut
-              `andThen` assertEqual "dev refused" (Left (RealisationStopped (TE.encodeUtf8 ("some outputs of '" <> storePathToText defaultStoreDir pairDrv <> "' are not valid, so checking is not possible")) 1)) checkedDev
+              `andThen` assertEqual "dev refused" (Left (RealisationStopped (TE.encodeUtf8 (cannotCheckMessage pairDrv)) 1)) checkedDev
               `andThen` assertEqual "dev valid" False devValid,
+        -- The names asked are held to the derivation before anything is
+        -- looked at, and upstream has a goal for each output asked, so
+        -- the first of the names in their order is the one refused
+        -- (DerivationGoal::checkPathValidity at 2.36.0).
+        runTestM "a check through the store's operations of outputs the derivation does not have is refused as upstream refuses the first of them" $ do
+          fresh
+          let outSP = StorePath (T.replicate 32 "s") "ops-lacked"
+              drvPath = StorePath (T.replicate 32 "v") "ops-lacked.drv"
+              recipes = noObjects {eoDerivations = Map.singleton (storePathToText defaultStoreDir drvPath) (toATerm (mkTestBuildDrv shell outSP "echo built > $out"))}
+          (added, built, checked) <- withLocalStore testLogger config $ \ops ->
+            (,,)
+              <$> soAddEvalObjects ops recipes
+              <*> soBuild ops [(drvPath, Set.singleton "out")]
+              <*> soCheck ops drvPath ("out" :| ["zz", "bogus"])
+          pure $
+            assertEqual "added" (Right ()) added
+              `andThen` assertEqual "built" (Right ()) built
+              `andThen` assertEqual
+                "checked"
+                (Left (RealisationStopped (TE.encodeUtf8 ("derivation '" <> storePathToText defaultStoreDir drvPath <> "' does not have wanted outputs 'bogus'")) 1))
+                checked,
         -- The lines are the builder's own bytes, which the result holds as
         -- written.
         runTestM "a build that fails reports a line of its builder's log that is not UTF-8 as the byte the builder wrote" $ do
@@ -4451,7 +4472,7 @@ testStoreWritesUpstreamManaged = do
               withBinaryCache route $ \base requests ->
                 withPlantedStore "store" $ \store config -> do
                   built <- buildDerivation config store buildDrv testDrvPath
-                  checked <- checkDerivation config store buildDrv testDrvPath (Set.singleton "out")
+                  checked <- checkNamed config store buildDrv testDrvPath ("out" :| [])
                   realised <- buildWithDeps config {bcCaches = [cache base]} store buildDrv testDrvPath
                   seen <- requests
                   treeKept <- kept store builtPath
