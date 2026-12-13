@@ -75,6 +75,7 @@ module Nix.Store
     writeDrv,
     writeDrvAterm,
     writeDrvClosure,
+    writeEvalClosure,
     readRecordedDerivations,
     drvReferences,
 
@@ -675,16 +676,35 @@ readRecordedDerivations = traverse readRecorded . Map.toAscList
 -- | Write every derivation 'readRecordedDerivations' read to the store and
 -- register the whole closure in one batch: rows all land before edges
 -- ('registerPaths'), so references between the closure's own @.drv@ files
--- resolve regardless of order.  Input SOURCES must already be registered -
--- the build driver runs 'materializeEvalSources' first.
+-- resolve regardless of order.  Input SOURCES must already be registered;
+-- 'writeEvalClosure' registers the trees evaluation wrote in the same
+-- batch.
 writeDrvClosure :: Store -> [(StorePath, Derivation, BS.ByteString)] -> IO ()
-writeDrvClosure store derivations = do
-  regs <- traverse writeOne derivations
-  registerPaths (stDB store) regs
+writeDrvClosure store derivations = drvClosureRegistrations store derivations >>= registerPaths (stDB store)
+
+-- | Write each derivation to the store and give its registration, with
+-- the text address its path is made from.
+drvClosureRegistrations :: Store -> [(StorePath, Derivation, BS.ByteString)] -> IO [PathRegistration]
+drvClosureRegistrations store = traverse writeOne
   where
     writeOne (sp, drv, aterm) = do
       writeDrvAterm store sp aterm
       (\reg -> reg {prContentAddress = textAddress aterm}) <$> registrationFor store sp Nothing (drvReferences drv)
+
+-- | Register the trees evaluation wrote ('materializeEvalStoreWrites') and
+-- write and register the derivations it recorded ('writeDrvClosure') in
+-- one batch, so a reference between any two of them resolves whatever
+-- their order.  Neither kind can go first: a derivation takes a tree as
+-- an input source, and a tree's text can name a @.drv@, which a @drvPath@
+-- whose output dependency was discarded puts in its context, as
+-- upstream's evaluation, which writes each object as it makes it, has
+-- written by then.  The copies of path values reference nothing, and
+-- 'materializeEvalSources' registers them before this runs.
+writeEvalClosure :: Store -> Map Text ([StorePath], StoreWriteMode) -> [(StorePath, Derivation, BS.ByteString)] -> IO ()
+writeEvalClosure store storeWrites derivations = do
+  writes <- evalStoreWriteRegistrations store storeWrites
+  drvs <- drvClosureRegistrations store derivations
+  registerPaths (stDB store) (writes <> drvs)
 
 -- ---------------------------------------------------------------------------
 -- Exclusive creation
@@ -1553,8 +1573,15 @@ sourceAddress sp (Hash.NixHash digest)
 -- an unregistered write reaches @drvInputSrcs@ and fails the build.
 materializeEvalStoreWrites :: Store -> Map Text ([StorePath], StoreWriteMode) -> IO ()
 materializeEvalStoreWrites store storeWrites = do
-  regs <- catMaybes <$> mapM prepare (Map.toList storeWrites)
+  regs <- evalStoreWriteRegistrations store storeWrites
   unless (null regs) (registerPaths (stDB store) regs)
+
+-- | The registration of each store object evaluation wrote that the store
+-- does not hold yet and whose tree is still there, its metadata made
+-- canonical, for 'materializeEvalStoreWrites' and 'writeEvalClosure' to
+-- register.  A tree that does not reproduce its path is refused.
+evalStoreWriteRegistrations :: Store -> Map Text ([StorePath], StoreWriteMode) -> IO [PathRegistration]
+evalStoreWriteRegistrations store storeWrites = catMaybes <$> mapM prepare (Map.toList storeWrites)
   where
     -- Checked and sealed under the path's lock, validity re-checked
     -- once held, so a peer mid-producing the same path is waited out

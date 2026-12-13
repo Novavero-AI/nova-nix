@@ -39,14 +39,14 @@ import Nix.Develop.Shell (EnvironmentBase (..), EnvironmentChanges (..), NameMat
 import Nix.Eval (MonadEval (..), NixValue (..), evalParsed, mkStr, typeName)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.IO (evalBaseEnv, runEvalIO)
-import Nix.Hash (hashPlaceholder, sha256Digest)
+import Nix.Hash (hashPlaceholder, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Host (Host (..), currentHost)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJson, parseJsonBytesInto, parseJsonInto, renderJson)
 import Nix.Parser (Parse (..), parseNix)
-import Nix.Store (Store (..), closeStore, isValid, openStore, readRecordedDerivations, writeDrv, writeDrvClosure)
+import Nix.Store (Store (..), closeStore, isValid, openStore, readRecordedDerivations, writeDrv, writeDrvClosure, writeEvalClosure)
 import Nix.Store.DB (PathRegistration (..), RegistrationTime (..), Ultimate (..), queryReferences, registerPath)
-import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, storePathToFilePath, storePathToText)
+import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), defaultStoreDir, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, removeDirectoryRecursive)
 import System.Exit (ExitCode (..))
@@ -694,6 +694,39 @@ testFromATerm = do
               if not validB
                 then Fail "root .drv not registered"
                 else assertEqual "drv references" expectedRefs (sort refsB),
+      -- A text evaluation wrote that names a recipe, as a drvPath whose
+      -- output dependency was discarded does, and a recipe that takes the
+      -- text as a source: neither registers before the other, so both go
+      -- in one batch.
+      runTestM "writeEvalClosure registers a written text naming a recipe with that recipe and with one that takes the text" $ do
+        tmpBase <- getTemporaryDirectory
+        let tmpStore = tmpBase </> "nova-nix-test-eval-closure"
+            sd = StoreDir tmpStore
+            depSp = StorePath "cccccccccccccccccccccccccccccccc" "dep.drv"
+            topSp = StorePath "dddddddddddddddddddddddddddddddd" "top.drv"
+            noteBytes = TE.encodeUtf8 (storePathToText defaultStoreDir depSp)
+        forceRemoveIfExists tmpStore
+        case makeTextPath "note" (sha256Digest noteBytes) [depSp] of
+          Left err -> pure (Fail ("the note's path: " <> T.pack (show err)))
+          Right noteSp -> do
+            store <- openStore testLogger sd
+            BS.writeFile (storePathToFilePath sd noteSp) noteBytes
+            derivations <-
+              either (ioError . userError . T.unpack) pure . readRecordedDerivations $
+                Map.fromList
+                  [ (storePathToText defaultStoreDir depSp, toATerm simpleTestDrv),
+                    (storePathToText defaultStoreDir topSp, toATerm simpleTestDrv {drvInputSrcs = [noteSp]})
+                  ]
+            writeEvalClosure store (Map.singleton (storePathToText defaultStoreDir noteSp) ([depSp], WriteText)) derivations
+            valid <- traverse (isValid store) [depSp, noteSp, topSp]
+            noteRefs <- queryReferences (stDB store) noteSp
+            topRefs <- queryReferences (stDB store) topSp
+            closeStore store
+            forceRemoveIfExists tmpStore
+            pure $
+              assertEqual "valid" [True, True, True] valid
+                `andThen` assertEqual "the text's references" [T.pack (storePathToFilePath sd depSp)] noteRefs
+                `andThen` assertEqual "the recipe's references" [T.pack (storePathToFilePath sd noteSp)] topRefs,
       -- The recorded derivation populates drvOutputs.  These three read the
       -- Derivation the session records, which only the IO evaluator keeps.
       runTestM "derivationStrict populates drvOutputs" $ do

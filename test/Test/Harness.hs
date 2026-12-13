@@ -1234,10 +1234,13 @@ evalAndBuild storeDir source = do
         Right (Just drv) -> do
           store <- openStore testLogger storeDir
           let config = defaultBuildConfig storeDir
-          -- What the CLI driver does before building, in the same
-          -- order: eval has no store DB handle, so anything it wrote
-          -- is registered here or not at all.  Skipping it made this
-          -- harness unable to see a whole class of driver bug.
+          -- What evaluation wrote, registered as the CLI driver
+          -- registers it before building, but for the derivations, which
+          -- the driver registers in one batch with the trees and which
+          -- this build is handed as a recipe: eval has no store DB
+          -- handle, so anything it wrote is registered here or not at
+          -- all.  Skipping it made this harness unable to see a whole
+          -- class of driver bug.
           sourceCache <- readIORef (esSourcePathCache st)
           storeWrites <- readIORef (esStoreWriteCache st)
           materializeEvalSources store (sourceCopies sourceCache)
