@@ -1019,6 +1019,42 @@ if upstreamAtLeast 2.26.0; then
 fi
 echo
 
+echo "== what is read of a source that is no regular file =="
+# readFileType gives a device, a FIFO and a socket as unknown
+# (fileTypeToString in primops.cc), readDir gives them as their listing
+# types them, and so does the type a path filter is handed, at every
+# release.  A tree walk refuses one as its dump does (dumpPath in
+# archive.cc).  From 2.35.0 a read opens the file and refuses it when what
+# opened is no regular file (PosixDirectorySourceAccessor::readFile in
+# posix-source-accessor.cc), where 2.34.9 and 2.24.9 read it.  A FIFO is not read here: the open
+# waits for a writer, in both evaluators.  The socket is bound by Python,
+# which the runners have.
+mkdir -p "$fixture/nonregular" "$fixture/lone"
+printf 'f\n' >"$fixture/nonregular/f"
+mkfifo "$fixture/nonregular/pipe" "$fixture/lone/pipe"
+python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$fixture/nonregular/sock"
+check "readFileType of a device" 'builtins.readFileType /dev/null'
+check "readFileType of a FIFO" 'builtins.readFileType ./nonregular/pipe'
+check "readFileType of a socket" 'builtins.readFileType ./nonregular/sock'
+check "readDir of a directory holding a FIFO and a socket" 'builtins.readDir ./nonregular'
+# shellcheck disable=SC2016
+check "a path filter is handed a FIFO and a socket as unknown" 'builtins.path { path = ./nonregular; filter = p: t: if t != { f = "regular"; pipe = "unknown"; sock = "unknown"; }.${baseNameOf p} then throw "${baseNameOf p} is typed ${t}" else t == "regular"; }'
+refused "filterSource of a device" 'builtins.filterSource (p: t: true) /dev/null' "while adding path '/dev/null'"
+refused "filterSource of a FIFO" 'builtins.filterSource (p: t: true) ./nonregular/pipe'
+refused "a filtered copy of a directory holding a FIFO" 'builtins.path { path = ./lone; filter = p: t: true; }'
+if upstreamAtLeast 2.35.0; then
+  refused "readFile of a device" 'builtins.readFile /dev/null'
+  refused "hashFile of a device" 'builtins.hashFile "sha256" /dev/null'
+  refused "import of a device" 'import /dev/null'
+  refused "scopedImport of a device" 'builtins.scopedImport { } /dev/null'
+  refused "readFile of a device with no end, before a byte is read" 'builtins.readFile /dev/zero'
+  refused "a flat copy of a device" 'builtins.path { path = /dev/null; recursive = false; }' "while adding path '/dev/null'"
+  NIX_PATH="x=/dev/null" refused "a lookup that finds a device" 'import <x>'
+  refusedFileReport "a FILE that is a device" '/dev/null'
+fi
+rm -rf "$fixture/nonregular" "$fixture/lone"
+echo
+
 echo "== how a read of a source path fails =="
 # PosixDirectorySourceAccessor's words (posix-source-accessor.cc): an absent
 # path from 2.34.0, the rest from 2.35.0.

@@ -2647,7 +2647,27 @@ testTargetArgsCLI = do
                       (ExitSuccess, Just ("[ " <> defaultFile <> " " <> defaultFile <> " ]"), ["warning: Nix search path entry '/nova-nix-test-nonexistent/missing-\xfffd' does not exist, ignoring"])
                       (case unreadableRoot of (code, out, err) -> (code, lastLine out, lines (filter (/= '\r') err)))
                 ]
-        (++ bytes)
+        -- A FILE that is no regular file is refused as an import's read
+        -- refuses it: a device, and a FIFO, a pipe as a shell's <(...)
+        -- gives one, once a writer opens it.
+        nonRegular <-
+          if SI.os == "mingw32"
+            then [True] <$ putStrLn "  SKIP  a FILE that is a device or a FIFO: Windows has neither"
+            else do
+              deviceFile <- runCLI ["eval", "/dev/null"]
+              Proc.callProcess "mkfifo" [at "pipe"]
+              let writing = Proc.spawnProcess "/bin/sh" ["-c", "printf 1 > \"$0\"", at "pipe"]
+                  ended writer = Proc.terminateProcess writer >> void (Proc.waitForProcess writer)
+              pipeFile <- bracket writing ended (const (timeout startWaitMicros (runCLI ["eval", at "pipe"])))
+              pipeShown <- T.unpack . canonPathValue . T.pack <$> Dir.canonicalizePath (at "pipe")
+              sequence
+                [ runTest "a FILE that is a device is refused as no regular file" $
+                    assertEqual "device" (ExitFailure 1, ["error: file '/dev/null' is not a regular file"]) (errorLines deviceFile),
+                  runTest "a FILE that is a FIFO is refused as no regular file once a writer opens it" $ case pipeFile of
+                    Nothing -> Fail "the read did not return once a writer opened the FIFO"
+                    Just run -> assertEqual "FIFO" (ExitFailure 1, ["error: file '" <> pipeShown <> "' is not a regular file"]) (errorLines run)
+                ]
+        (++ bytes ++ nonRegular)
           <$> sequence
             [ runTest "eval prints a function given no argument, as nix-instantiate --eval does" $
                 prints "<LAMBDA>" uncalled,

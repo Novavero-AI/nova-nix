@@ -37,12 +37,11 @@ module Nix.Eval.SourceError
   )
 where
 
-import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Foreign.C.Error (Errno (..), eACCES, eISDIR, eLOOP, eNOTDIR, ePERM)
+import Foreign.C.Error (Errno (..), eACCES, eLOOP, eNOTDIR, ePERM)
 import Foreign.C.Types (CInt (..))
-import GHC.IO.Exception (IOErrorType (InappropriateType), IOException (..))
+import GHC.IO.Exception (IOException (..))
 import Nix.Eval.Policy (joinComponents, pathComponents)
 import System.IO.Error (isDoesNotExistError)
 import qualified System.Info
@@ -56,9 +55,10 @@ data SourceAccess
     StatPath
   | -- | Opening a file and reading it: an absent path is
     -- @path '%s' does not exist@, as @UnionSourceAccessor@'s lstat finds it
-    -- (from 2.32.0), a directory @file '%s' is not a regular file@, and
-    -- anything else @opening '%s'@
-    -- (@PosixDirectorySourceAccessor::readFile@, from 2.35.0).
+    -- (from 2.32.0), and anything else @opening '%s'@
+    -- (@PosixDirectorySourceAccessor::readFile@, from 2.35.0).  What opens
+    -- and is no regular file is no failure of the open but refused by the
+    -- reader that states it ('notRegularFileMessage').
     ReadFile
   | -- | Listing a directory: an absent path is @path '%s' does not exist@,
     -- as the lstat before it finds it (from 2.34.0), one that is no
@@ -76,7 +76,6 @@ sourceErrorMessage access path err = case access of
     | otherwise -> "getting status of '" <> path <> "': " <> reason
   ReadFile
     | absentPath err -> "path '" <> path <> "' does not exist"
-    | isDirectory -> notRegularFileMessage path
     | otherwise -> "opening '" <> path <> "': " <> reason
   ReadDirectory
     | isDoesNotExistError err -> "path '" <> path <> "' does not exist"
@@ -85,15 +84,10 @@ sourceErrorMessage access path err = case access of
   where
     errnoIs code = errnoOf err == Just code
     reason = failureReason err
-    -- A read of a directory fails with EISDIR, or GHC's openFile refuses
-    -- the directory itself, with no errno and its own lower-case wording.
-    isDirectory =
-      errnoIs eISDIR || (ioe_type err == InappropriateType && isNothing (ioe_errno err) && ioe_description err == ghcIsDirectory)
-    ghcIsDirectory = "is a directory"
 
--- | A read refused because what is there is no regular file, a directory
--- or a device (@PosixDirectorySourceAccessor::readFile@, from 2.35.0),
--- which a caller that checks the type before it reads gives itself.
+-- | A read refused because what opens is no regular file, a directory, a
+-- device, a pipe or a socket, as the accessor states the file it opened
+-- (@PosixDirectorySourceAccessor::readFile@, from 2.35.0).
 notRegularFileMessage :: Text -> Text
 notRegularFileMessage path = "file '" <> path <> "' is not a regular file"
 

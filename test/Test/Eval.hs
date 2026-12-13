@@ -66,6 +66,8 @@ module Test.Eval
     testImportLinksIO,
     testSourceErrorMessage,
     testSourceReadErrorsIO,
+    testReadRegularFileIO,
+    testNonRegularSourcesIO,
     testReadDirEntryTypesIO,
     testReadDirUntypedEntries,
     testUnsearchableSourceIO,
@@ -195,11 +197,12 @@ import qualified Data.Time.Clock as Clock
 import Data.Void (Void, absurd)
 import Data.Word (Word32, Word64, Word8)
 import qualified Database.SQLite.Simple as SQL
-import Foreign.C.Error (Errno (..), eACCES, eISDIR, eLOOP, eNAMETOOLONG, eNOENT, eNOTDIR)
+import Foreign.C.Error (Errno (..), eACCES, eLOOP, eNAMETOOLONG, eNOENT, eNOTDIR)
 import Foreign.Ptr (Ptr, WordPtr, castPtr, nullPtr, ptrToWordPtr)
 import Foreign.Storable (peekElemOff)
 import GHC.IO.Exception (IOErrorType (..), IOException (..))
 import HttpFixture (FixtureRequest (..), Reply (..), httpResponse, httpResponseWith, withHttpServer, withRefusingPort, withRequestServer)
+import qualified Network.Socket as Socket
 import Nix.Builder (BuildResult (..), BuildStop (..), BuilderEnding (..))
 import Nix.Builtins (builtinEnv, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, splitNixPath)
 import qualified Nix.Cli.Args as Cli
@@ -236,6 +239,7 @@ import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, contextRefusalTraces, findFileRefusalMessage, planRealisation, referenceClosure)
 import Nix.Eval.SourceError (AncestorOpen (..), Reach (..), SourceAccess (..), Traversal (..), absentPath, ancestorOpen, hostTraversal, openingFileMessage, prefixStatMessage, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
+import Nix.Eval.SourceFile (readRegularFile)
 import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Eval.StringInterp (joinCoercedList)
@@ -279,10 +283,12 @@ import qualified System.Directory.OsPath as OsDir
 import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (dropDrive, makeRelative, takeDirectory, takeFileName, (</>))
+import System.IO.Error (isDoesNotExistError)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
+import Test.Builder (startWaitMicros)
 import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOReadOnly, evalNixIOStore, evalNixIOStoreDir, evalNixIOStoreReadOnly, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestIOReadOnly, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testReadOnlyEvalState, testSessionStore, testVar, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
 import qualified Test.QuickCheck as QC
 
@@ -6655,11 +6661,8 @@ testSourceErrorMessage = do
       absent = errnoFailure NoSuchThing eNOENT "No such file or directory"
       notDirectory = errnoFailure InappropriateType eNOTDIR "Not a directory"
       denied = errnoFailure PermissionDenied eACCES "Permission denied"
-      isDirectory = errnoFailure InappropriateType eISDIR "Is a directory"
       loop = errnoFailure OtherError eLOOP "Too many levels of symbolic links"
       tooLong = errnoFailure InvalidArgument eNAMETOOLONG "File name too long"
-      -- GHC's openFile refuses a directory itself, with no errno.
-      ghcDirectory = IOError Nothing InappropriateType "openFile" "is a directory" Nothing (Just "/d/dir")
       stops label traversal reach path expected =
         runTest label (assertEqual label expected (unsearchedMessage traversal reach path "/d/x" denied))
       says label access path err expected =
@@ -6675,8 +6678,6 @@ testSourceErrorMessage = do
       says "a stat refused otherwise names the stat" StatPath "/d/x" denied "getting status of '/d/x': Permission denied",
       says "opening an absent file" ReadFile "/d/nope" absent "path '/d/nope' does not exist",
       says "opening a file refused" ReadFile "/d/x" denied "opening '/d/x': Permission denied",
-      says "reading a directory as a file" ReadFile "/d/dir" isDirectory "file '/d/dir' is not a regular file",
-      says "GHC's own directory refusal reads as upstream's" ReadFile "/d/dir" ghcDirectory "file '/d/dir' is not a regular file",
       says "listing an absent directory" ReadDirectory "/d/nope" absent "path '/d/nope' does not exist",
       says "listing a file" ReadDirectory "/d/file" notDirectory "'/d/file' is not a directory",
       says "listing a directory refused" ReadDirectory "/d/x" denied "opening directory '/d/x': Permission denied",
@@ -6882,6 +6883,133 @@ testSourceReadErrorsBody = do
            ]
   Dir.removePathForcibly dir
   Dir.removePathForcibly kept
+  pure results
+
+-- | The reader every source read goes through
+-- ('Nix.Eval.SourceFile.readRegularFile'), on every host: a regular file
+-- is read whole, an empty one and one larger than a read buffer among
+-- them; a directory opens and is answered as no regular file, as
+-- upstream's accessor answers one on Unix and on Windows, where GHC's own
+-- open cannot open one; and an absent file fails the open as absent.
+testReadRegularFileIO :: IO [Bool]
+testReadRegularFileIO = do
+  putStrLn "eval/read-regular-file-io"
+  tmpBase <- getTemporaryDirectory
+  let dir = tmpBase </> "nova-nix-test-read-regular-file"
+      large = BS.concat (replicate 4096 "0123456789abcdef0123456789abcdef")
+      readsWhole label name expected = runTestM label $ do
+        got <- readRegularFile (dir </> name)
+        pure (assertEqual label (Just expected) got)
+  Dir.removePathForcibly dir
+  createDirectoryIfMissing True (dir </> "sub")
+  BS.writeFile (dir </> "small") "small\n"
+  BS.writeFile (dir </> "empty") ""
+  BS.writeFile (dir </> "large") large
+  results <-
+    sequence
+      [ readsWhole "a regular file is read whole" "small" "small\n",
+        readsWhole "an empty regular file is read as empty" "empty" "",
+        readsWhole "a regular file larger than a read buffer is read whole" "large" large,
+        runTestM "a directory is answered as no regular file" $ do
+          got <- readRegularFile (dir </> "sub")
+          pure (assertEqual "directory" Nothing got),
+        runTestM "an absent file fails the open as absent, naming it" $ do
+          got <- try (readRegularFile (dir </> "nope"))
+          pure $ case got of
+            Left (err :: IOException) | isDoesNotExistError err && ioe_filename err == Just (dir </> "nope") -> Pass
+            other -> Fail ("expected the open to fail as absent, got: " <> T.pack (show other))
+      ]
+  Dir.removePathForcibly dir
+  pure results
+
+-- | What is no regular file, a device, a FIFO or a Unix socket, read as
+-- upstream 2.36.0 reads a source: the accessor opens the file, blocking,
+-- and refuses it when what opened is no regular file
+-- (@PosixDirectorySourceAccessor::readFile@ in posix-source-accessor.cc),
+-- a tree walk refuses it in the words of its dump (@dumpPath@ in
+-- archive.cc), and readFileType, readDir and a path filter give it as
+-- @"unknown"@ (@fileTypeToString@ in primops.cc).  POSIX only: Windows
+-- has no @/dev@, no FIFO and no socket a path names.
+testNonRegularSourcesIO :: IO [Bool]
+testNonRegularSourcesIO = do
+  putStrLn "eval/non-regular-sources-io"
+  if SI.os == "mingw32"
+    then do
+      putStrLn "  SKIP  devices, FIFOs and Unix sockets are POSIX's"
+      pure []
+    else testNonRegularSourcesBody
+
+testNonRegularSourcesBody :: IO [Bool]
+testNonRegularSourcesBody = do
+  -- The temporary directory's own symlinks resolved, so a message names
+  -- the path as the read reaches it.
+  rawTmp <- getTemporaryDirectory
+  tmpBase <- Dir.canonicalizePath rawTmp
+  let dir = tmpBase </> "nova-nix-test-non-regular-sources"
+      at name = "/. + " <> nixQuotedPath (dir </> name)
+      named name = T.pack (dir </> name)
+      notRegular path = "file '" <> path <> "' is not a regular file"
+      unsupported path = "file '" <> path <> "' has an unsupported type"
+      fails label source expected = runTestM label (assertEvalErrorIO dir label source expected)
+      gives label source expected = runTestIO label dir source (mkStr expected)
+      -- A socket is bound under a short name, which its address has room
+      -- for, and moved into place.  A socket a run that stopped early left
+      -- there would refuse the bind.
+      placeSocket path = do
+        let bound = rawTmp </> "nn-sock"
+        Dir.removePathForcibly bound
+        bracket (Socket.socket Socket.AF_UNIX Socket.Stream Socket.defaultProtocol) Socket.close (`Socket.bind` Socket.SockAddrUnix bound)
+        Dir.renamePath bound path
+      -- A writer opening the FIFO, which lets an open of it for reading
+      -- return; ended once the read is done, whether it wrote or not.  A
+      -- read that has not returned once the writer has had time to start
+      -- fails the case rather than hang the suite.
+      withWriter = bracket (Proc.spawnProcess "/bin/sh" ["-c", "printf x > \"$0\"", dir </> "pipe"]) (\writer -> Proc.terminateProcess writer >> void (Proc.waitForProcess writer)) . const
+      refusedWithWriter label source = runTestM label . withWriter $ do
+        refused <- timeout startWaitMicros (assertEvalErrorIO dir label source (notRegular (named "pipe")))
+        pure (fromMaybe (Fail "the read did not return once a writer opened the FIFO") refused)
+      -- The filter refuses a type other than the one upstream hands it,
+      -- and keeps the regular file alone.
+      typedFilter = "p: t: if t != { f = \"regular\"; pipe = \"unknown\"; sock = \"unknown\"; }.${baseNameOf p} then throw \"${baseNameOf p} is typed ${t}\" else t == \"regular\""
+  Dir.removePathForcibly dir
+  createDirectoryIfMissing True (dir </> "odd")
+  createDirectoryIfMissing True (dir </> "lone")
+  BS.writeFile (dir </> "odd" </> "f") "f"
+  Proc.callProcess "mkfifo" [dir </> "pipe", dir </> "odd" </> "pipe", dir </> "lone" </> "pipe"]
+  mapM_ placeSocket [dir </> "sock", dir </> "odd" </> "sock"]
+  Dir.createFileLink "/dev/null" (dir </> "null-link")
+  results <-
+    sequence
+      [ fails "readFile of a device refuses it as no regular file" "builtins.readFile /dev/null" (notRegular "/dev/null"),
+        fails "hashFile of a device refuses it" "builtins.hashFile \"sha256\" /dev/null" (notRegular "/dev/null"),
+        fails "import of a device refuses it" "import /dev/null" (notRegular "/dev/null"),
+        fails "scopedImport of a device refuses it" "builtins.scopedImport { } /dev/null" (notRegular "/dev/null"),
+        fails "readFile of a device with no end refuses it before a byte is read" "builtins.readFile /dev/zero" (notRegular "/dev/zero"),
+        fails "readFile through a link to a device names the device" ("builtins.readFile (" <> at "null-link" <> ")") (notRegular "/dev/null"),
+        fails "a flat copy of a device refuses it as its read does" "builtins.path { path = /dev/null; recursive = false; }" (notRegular "/dev/null"),
+        -- Upstream's open of a FIFO for reading blocks until a writer
+        -- opens it, and the descriptor it gives is refused.
+        refusedWithWriter "readFile of a FIFO refuses it once a writer opens it" ("builtins.readFile (" <> at "pipe" <> ")"),
+        refusedWithWriter "import of a FIFO refuses it once a writer opens it" ("import (" <> at "pipe" <> ")"),
+        runTestM "a read of a FIFO with no writer waits for one, until the wait is interrupted" $ do
+          waited <- timeout 200000 (readRegularFile (dir </> "pipe"))
+          pure $ case waited of
+            Nothing -> Pass
+            Just other -> Fail ("expected the open to wait for a writer, got: " <> T.pack (show other)),
+        gives "readFileType of a device is unknown" "builtins.readFileType /dev/null" "unknown",
+        gives "readFileType of a FIFO is unknown" ("builtins.readFileType (" <> at "pipe" <> ")") "unknown",
+        gives "readFileType of a socket is unknown" ("builtins.readFileType (" <> at "sock" <> ")") "unknown",
+        gives "readDir types a FIFO and a socket as unknown" ("builtins.toJSON (builtins.readDir (" <> at "odd" <> "))") "{\"f\":\"regular\",\"pipe\":\"unknown\",\"sock\":\"unknown\"}",
+        runTestM "a path filter is handed a FIFO and a socket as unknown" $ do
+          copied <- evalNixIO dir ("builtins.path { path = " <> at "odd" <> "; filter = " <> typedFilter <> "; }")
+          pure $ case copied of
+            Right (VStr _ _) -> Pass
+            other -> Fail ("expected the copy's store path, got: " <> T.pack (show other)),
+        fails "a filtered copy of a tree holding a FIFO refuses it as upstream's dump does" ("builtins.path { path = " <> at "lone" <> "; filter = p: t: true; }") (unsupported (named "lone/pipe")),
+        fails "filterSource of a FIFO refuses it as upstream's dump does" ("builtins.filterSource (p: t: true) (" <> at "pipe" <> ")") (unsupported (named "pipe")),
+        fails "filterSource of a device refuses it as upstream's dump does" "builtins.filterSource (p: t: true) /dev/null" (unsupported "/dev/null")
+      ]
+  Dir.removePathForcibly dir
   pure results
 
 -- | How upstream 2.36.0 opens the directory above a path on this host,

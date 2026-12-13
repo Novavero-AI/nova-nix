@@ -32,6 +32,7 @@ import System.FilePath ((</>))
 #if !defined(mingw32_HOST_OS)
 import System.Posix.Directory (closeDirStream, openDirStream)
 import System.Posix.Directory.Internals (DirType, dirEntName, dirEntType, isBlockDeviceType, isCharacterDeviceType, isDirectoryType, isNamedPipeType, isRegularFileType, isSocketType, isSymbolicLinkType, readDirStreamWith)
+import System.Posix.Files (getSymbolicLinkStatus, isDirectory, isRegularFile, isSymbolicLink)
 import System.Posix.Internals (peekFilePath)
 #endif
 
@@ -87,9 +88,16 @@ statedEntries keep dir = Dir.listDirectory dir >>= mapM typed . filter keep
     typed name = (,) name <$> catchJust refused (Just <$> classifyPath (dir </> name)) (\() -> pure Nothing)
     refused err = if refusedSearch err then Just () else Nothing
 
--- | Classify a filesystem path as @"regular"@, @"directory"@, @"symlink"@,
--- or @"unknown"@, as @builtins.readFileType@ does.
+-- | The type of the node at a path, by an lstat of it, as
+-- @builtins.readFileType@ gives it: @"regular"@, @"directory"@ or
+-- @"symlink"@, and @"unknown"@ for anything else, a device, a pipe or a
+-- socket (@sourceAccessorStatFromPosixStat@ in posix-source-accessor.cc
+-- and @fileTypeToString@ in primops.cc, at 2.36.0).  A node that is not
+-- there fails with the 'Control.Exception.IOException' the lstat raised.
+-- On Windows the directory package tells only a symlink and a directory
+-- from a file, so any other node is @"regular"@.
 classifyPath :: FilePath -> IO Text
+#if defined(mingw32_HOST_OS)
 classifyPath fp =
   firstMatch
     "unknown"
@@ -105,3 +113,12 @@ firstMatch def ((test, label) : rest) =
   test >>= \case
     True -> pure label
     False -> firstMatch def rest
+#else
+classifyPath fp = nodeType <$> getSymbolicLinkStatus fp
+  where
+    nodeType status
+      | isRegularFile status = "regular"
+      | isDirectory status = "directory"
+      | isSymbolicLink status = "symlink"
+      | otherwise = "unknown"
+#endif

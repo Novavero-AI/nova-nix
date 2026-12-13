@@ -82,6 +82,7 @@ library
     Nix.Eval.OrderedKeys
     Nix.Eval.Print
     Nix.Eval.SourceError
+    Nix.Eval.SourceFile
     Nix.Eval.SourcePos
     Nix.Eval.StartupSymbols
     Nix.Eval.StringInterp

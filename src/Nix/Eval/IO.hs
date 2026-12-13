@@ -114,6 +114,7 @@ import Nix.Eval.DirEntry (classifyPath, listedEntries, statedEntries)
 import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (..), SymlinkResolution (..), WalkStop (..), allowPathIn, bytesComponents, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAbsolutePath, isAllowedPath, isAllowedPrefix, isWithinAllowedPath, joinUnder, noAllowedPaths, pathsRestricted, readTarget, symlinkedAncestor, uriAccess, walkPath)
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
+import Nix.Eval.SourceFile (readRegularFile)
 import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkPending)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Types (Expr)
@@ -138,7 +139,6 @@ import Nix.Store (ArchiveEnd (..), NarStreamFailure (..), UpstreamHazard (..), a
 import Nix.Store.Access (createStoreDirectory)
 import Nix.Store.CaseSensitive (pathCaseHack, probeCaseSensitivity, volumeCaseHack)
 import qualified Nix.Store.ExecBit as ExecBit
-import Nix.Store.Metadata (isRegularNode)
 import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, nothingToAdd, stopReported)
 import qualified Nix.Store.Path as SP
 import Nix.Store.Refusal (StoreRefusal)
@@ -838,17 +838,19 @@ flakeRegistries = do
       maybe (pure []) (wrapIO . OP.decodeFS >=> entriesIn ctx path) found
     registryEntries ctx (RegistryUrl url) =
       fetchUrlBytes url >>= either throwEvalError (withWarnings . readRegistry ctx url)
+    -- Upstream's pathExists, an lstat, then its read of a source file
+    -- ('readRegularFile').
     entriesIn ctx path file = do
       let cannotRead reason = [] <$ warnMessage ("cannot read flake registry '" <> path <> "': error: " <> reason)
-      wrapIO (try (isRegularNode file)) >>= \case
+      wrapIO (try (statSource file)) >>= \case
         Left failure
           | absentPath failure -> pure []
           | otherwise -> throwEvalError (sourceErrorMessage StatPath path failure)
-        Right False -> cannotRead (notRegularFileMessage path)
-        Right True ->
-          wrapIO (try (BS.readFile file)) >>= \case
+        Right () ->
+          wrapIO (try (readRegularFile file)) >>= \case
             Left failure -> cannotRead (sourceErrorMessage ReadFile path failure)
-            Right bytes -> withWarnings (readRegistry ctx path bytes)
+            Right Nothing -> cannotRead (notRegularFileMessage path)
+            Right (Just bytes) -> withWarnings (readRegistry ctx path bytes)
     withWarnings (entries, warnings) = entries <$ mapM_ warnMessage warnings
 
 -- ---------------------------------------------------------------------------
@@ -1284,8 +1286,7 @@ instance MonadEval EvalIO where
 
   readFileBytes path = do
     accessPath path
-    walked <- walkedPath ResolveFull path
-    sourceWalked ReadFile walked BS.readFile
+    walkedPath ResolveFull path >>= readWalkedFile
 
   -- An lstat of the path itself, no symlink walk: upstream's readFileType
   -- realises its argument without resolution, the allow list checks the
@@ -2427,9 +2428,18 @@ importTargetPath target
 -- read where the link leads.  A failure names the file reached, as a
 -- path value spells it, with @/@ on every host.
 readImportTarget :: ImportTarget -> EvalIO BS.ByteString
-readImportTarget target = do
-  walked <- either absurd id <$> walkLinks ResolveFull neverRefused (importTargetBytes target)
-  sourceWalked ReadFile walked BS.readFile
+readImportTarget target =
+  walkLinks ResolveFull neverRefused (importTargetBytes target) >>= readWalkedFile . either absurd id
+
+-- | The bytes of the file a reader's walk came to ('walkedPath',
+-- 'walkLinks'), the file opened and typed as upstream's accessor opens
+-- and types a file ('readRegularFile'): what opens there and is no
+-- regular file is refused in upstream's words ('notRegularFileMessage'),
+-- and a failure is worded as 'sourceWalked' words it.
+readWalkedFile :: BS.ByteString -> EvalIO BS.ByteString
+readWalkedFile walked =
+  sourceWalked ReadFile walked readRegularFile
+    >>= maybe (throwEvalError (notRegularFileMessage (bytesToTextLossy walked))) pure
 
 -- | A directory's entries, typed as the listing given types them
 -- ('listedEntries' or 'statedEntries'), the entries restricted evaluation
@@ -2643,9 +2653,10 @@ allowedEntry dir = do
 -- give it ('importedDerivationValue'), as upstream's @import@ does before
 -- it reads any file: a path that is itself a store path ending in @.drv@
 -- and valid.  'Nothing' for any other path, which is read as a source.  The
--- file is read as any store derivation is ('readStoredDerivation') under
--- the session's experimental features, so a failure of its format has the
--- path before it and a refusal has not.
+-- file is read as the store's accessor reads one, refusing what is no
+-- regular file ('readRegularFile'), and parsed as any store derivation is
+-- ('readStoredDerivation') under the session's experimental features, so
+-- a failure of its format has the path before it and a refusal has not.
 importedDerivation :: Text -> EvalIO (Maybe NixValue)
 importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
   Just sp | ".drv" `T.isSuffixOf` path -> do
@@ -2655,7 +2666,7 @@ importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
       then pure Nothing
       else do
         file <- evalStoreTextPath path
-        bytes <- sourceIO ReadFile path (BS.readFile file)
+        bytes <- sourceIO ReadFile path (readRegularFile file) >>= maybe (throwEvalError (notRegularFileMessage path)) pure
         drv <- either throwEvalError pure (readStoredDerivation (epExperimentalFeatures (esPolicy st)) sp bytes)
         toDerivation <- importedDrvToDerivation
         Just <$> importedDerivationValue toDerivation path sp drv
