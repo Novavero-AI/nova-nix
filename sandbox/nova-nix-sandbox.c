@@ -8,7 +8,8 @@
  *
  *   nova-nix-sandbox run PROGRAM [ARG...]
  *     Reads the plan from standard input, sets the sandbox up and runs
- *     PROGRAM there with ARGs and the environment the plan holds.
+ *     PROGRAM there with ARGs and the environment the plan holds.  On
+ *     Linux and macOS PROGRAM's own first argument is its base name.
  *     Standard output is the status channel and standard error the build
  *     log.  On Linux and Windows the builder writes its standard output
  *     and standard error to the log itself; on macOS it writes both to a

@@ -140,6 +140,16 @@ int posix_relay(int wait_status)
     return EXIT_FAILURE;
 }
 
+void posix_exec(char **argv, char *const *environment)
+{
+    char *program = argv[0];
+    char *slash = strrchr(program, '/');
+
+    if (slash != NULL)
+        argv[0] = slash + 1;
+    execve(program, argv, environment);
+}
+
 void posix_close_descriptors(const char *listing, int keep)
 {
     DIR *dir = opendir(listing);

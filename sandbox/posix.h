@@ -40,6 +40,12 @@ int posix_reap(pid_t child, int *wait_status);
  * signal should raising it return, or EXIT_FAILURE for any other end. */
 int posix_relay(int wait_status);
 
+/* Execute the program ARGV[0] names with the environment ENVIRONMENT and
+ * the arguments ARGV, but for the first, which is the program's base name,
+ * what follows the last slash of its path, as upstream passes it.  Returns
+ * only when the exec fails, with errno as execve set it. */
+void posix_exec(char **argv, char *const *environment);
+
 /* Close every descriptor from 3 up but KEEP, as upstream's child closes
  * them before it executes the builder.  LISTING is a directory naming each
  * open descriptor; where it cannot be read, every descriptor below the

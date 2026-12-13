@@ -139,6 +139,7 @@ library
     Nix.Builder.Cores
     Nix.Builder.Fetchzip
     Nix.Builder.Log
+    Nix.Builder.LogMessage
     Nix.Builder.Sandbox
     Nix.Builder.Sandbox.Spawn
     Nix.Builder.Settings

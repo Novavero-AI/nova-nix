@@ -104,6 +104,8 @@ data Level
     LevelError
   | -- | Upstream's @lvlWarn@.
     LevelWarn
+  | -- | Upstream's @lvlNotice@, which its command line shows by default.
+    LevelNotice
   | -- | Upstream's @lvlInfo@, which its command line shows by default.
     LevelInfo
   deriving (Eq, Show)

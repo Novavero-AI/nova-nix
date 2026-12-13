@@ -82,7 +82,6 @@ module Nix.Builder.Sandbox
     -- * The plan
     sandboxUid,
     sandboxGid,
-    sandboxHome,
     rootRefusal,
     BuilderIds (..),
     PlanInputs (..),
@@ -489,12 +488,6 @@ darwinOptions drvPath drv = do
 sandboxUid, sandboxGid :: Word32
 sandboxUid = 1000
 sandboxGid = 100
-
--- | The @HOME@ a sandboxed build is told of, upstream's, which does not
--- exist, so a program looking for its settings there finds none
--- (@homeDir@ and @initEnv@ in LDG).
-sandboxHome :: FilePath
-sandboxHome = "/homeless-shelter"
 
 -- | Why a sandboxed build is refused when nova-nix runs as root with no
 -- build users ("Nix.Builder.BuildUser"): its builder would map to root on

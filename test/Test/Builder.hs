@@ -8,6 +8,7 @@ module Test.Builder
   ( testBuildOrchestrator,
     testPassAsFile,
     testBuilderLayout,
+    testBuildEnvironment,
     testSandboxPure,
     testSandboxSpawnIO,
     sandboxBuildChildFlag,
@@ -32,7 +33,12 @@ module Test.Builder
     sessionChild,
     testBuildDirIO,
     testBuildLogIO,
+    testBuilderMessages,
+    testBuilderMessagesIO,
     testSourceDateEpochIO,
+    environmentChildFlag,
+    environmentChild,
+    testBuildEnvironmentIO,
     testBuildCoresIO,
     testBuildCores,
     testScrubbedBuildEnvIO,
@@ -122,12 +128,13 @@ import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
 import qualified Nix.Builder.Cores as Cores
 import Nix.Builder.Log (emptyPendingLine, endBuildLog, errorOutput, feedBuildLog, keepLast, withLogTail)
+import Nix.Builder.LogMessage (BuilderLine (..), classifyBuilderLine)
 import qualified Nix.Builder.Sandbox as Sandbox
 import qualified Nix.Builder.Sandbox.Spawn as Spawn
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, entryComponents, envOmit, envSrcs, resolveLinkTarget, runBuiltinUnpack)
@@ -170,7 +177,7 @@ import qualified NovaCache.NarInfo as NarInfo
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getPermissions, getTemporaryDirectory)
 import qualified System.Directory as Dir
 import qualified System.Directory.OsPath as OsDir
-import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
+import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..), exitFailure)
 import System.FilePath (addTrailingPathSeparator, takeDirectory, takeFileName, (</>))
 import System.IO (Handle, IOMode (..), hClose, hFlush, hGetLine, hPutStrLn, openTempFile, stderr, stdout, withBinaryFile)
@@ -229,13 +236,10 @@ testBuildOrchestrator = do
       -- On Unix the build's PATH is upstream's, naming no directory
       -- whatever the builder is.
       runTest "a Unix build's PATH is upstream's /path-not-set" $
-        if SI.os == "mingw32"
-          then Pass
-          else
-            foldr
-              andThen
-              Pass
-              [assertEqual (T.pack builder) "/path-not-set" (buildPath builder) | builder <- ["bash", "./bash", "./tools/bash", "/store/aaa-bootstrap/bin/bash"]],
+        foldr
+          andThen
+          Pass
+          [assertEqual (T.pack builder) "/path-not-set" (buildPath UnixEnvironment builder) | builder <- ["bash", "./bash", "./tools/bash", "/store/aaa-bootstrap/bin/bash"]],
       -- A Windows build's PATH must never name the build working
       -- directory: a builder whose directory depends on it, a bare name or
       -- a relative path, adds none.
@@ -243,13 +247,11 @@ testBuildOrchestrator = do
         foldr
           andThen
           Pass
-          [ assertEqual (T.pack builder) False (any (\e -> e == "." || "./" `T.isPrefixOf` e || ".\\" `T.isPrefixOf` e || "tools" `T.isPrefixOf` e) (T.splitOn ";" (buildPath builder)))
+          [ assertEqual (T.pack builder) False (any (\e -> e == "." || "./" `T.isPrefixOf` e || ".\\" `T.isPrefixOf` e || "tools" `T.isPrefixOf` e) (T.splitOn ";" (buildPath WindowsEnvironment builder)))
           | builder <- ["bash", "./bash", "./tools/bash", "tools/bash"]
           ],
       runTest "an absolute builder opens a Windows build's PATH with its own directory" $
-        if SI.os == "mingw32"
-          then assertEqual "builder-dir-first" (Just "/store/aaa-bootstrap/bin") (listToMaybe (T.splitOn ";" (buildPath ("/store/aaa-bootstrap/bin" </> "bash"))))
-          else Pass,
+        assertEqual "builder-dir-first" (Just "/store/aaa-bootstrap/bin") (listToMaybe (T.splitOn ";" (buildPath WindowsEnvironment ("/store/aaa-bootstrap/bin" </> "bash")))),
       -- unionEnvs: earlier maps win; on Windows displacement is
       -- case-insensitive and keeps the winner's spelling.
       runTest "unionEnvs left map wins" $
@@ -613,8 +615,8 @@ testBuilderLayout = do
     seenOut = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-p"
     seenDev = "/nix/store/cccccccccccccccccccccccccccccccc-p-dev"
     onDiskAt seen = BuildPlace seen (T.unpack diskRoot <> seen)
-    layout = BuildLayout (BuildPlace seenTop diskTop) [("out", onDiskAt seenOut), ("dev", onDiskAt seenDev)] seenTop
-    topVars = ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", if SI.os == "mingw32" then "USERPROFILE" else "HOME"]
+    layout = BuildLayout (BuildPlace seenTop diskTop) [("out", onDiskAt seenOut), ("dev", onDiskAt seenDev)]
+    topVars = ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", if SI.os == "mingw32" then "USERPROFILE" else "PWD"]
     encoded = TE.encodeUtf8 . T.pack
     invoke :: [(Text, Text)] -> [Text] -> Either Text BuilderInvocation
     invoke env args =
@@ -633,6 +635,139 @@ testBuilderLayout = do
       passed <- QC.sublistOf names
       args <- QC.listOf genValue
       pure (("passAsFile", T.unwords passed) : zip names values, args)
+
+-- | The environment a builder is given, which "Nix.Builder" lays out in
+-- layers whose order decides which variable wins: on Linux and macOS
+-- upstream's, and on Windows nova-nix's own, which stays as it is.  A
+-- home directory that exists refuses a build, checked here against
+-- directories of the test's own, since the one upstream names cannot be
+-- made without privilege.
+testBuildEnvironment :: IO [Bool]
+testBuildEnvironment = do
+  putStrLn "builder/environment"
+  tmpBase <- getTemporaryDirectory
+  let scratch = tmpBase </> "nova-nix-test-build-environment"
+      directory = scratch </> "directory"
+      regularFile = scratch </> "file"
+      danglingLink = scratch </> "link"
+      absent = scratch </> "absent"
+      windows = SI.os == "mingw32"
+      -- A symlink needs a privilege on Windows that a test does not have.
+      existing = [directory, regularFile] <> [danglingLink | not windows]
+      withHomes =
+        bracket_
+          ( do
+              forceRemoveIfExists scratch
+              createDirectoryIfMissing True directory
+              BS.writeFile regularFile ""
+              unless windows (Dir.createFileLink (scratch </> "nowhere") danglingLink)
+          )
+          (forceRemoveIfExists scratch)
+      inDarwinSandbox = PlacedInDarwinSandbox "helper" Sandbox.PrivateNetwork
+      inLinuxSandbox = PlacedInLinuxSandbox "helper" Sandbox.PrivateNetwork
+  sequence
+    [ runTest "a Linux or macOS builder is given upstream's variables and no others" $
+        assertEqual "environment" unixVariables (environmentOf UnixEnvironment OrdinaryDerivation Map.empty),
+      runTest "a fixed-output build is also told its output is checked, and an ordinary one is not" $
+        let fixed = environmentOf UnixEnvironment FixedOutputDerivation Map.empty
+         in assertEqual "NIX_OUTPUT_CHECKED" (Just "1") (Map.lookup "NIX_OUTPUT_CHECKED" fixed)
+              `andThen` assertEqual "the rest" unixVariables (Map.delete "NIX_OUTPUT_CHECKED" fixed)
+              `andThen` assertEqual "an ordinary build's" Nothing (Map.lookup "NIX_OUTPUT_CHECKED" (environmentOf UnixEnvironment OrdinaryDerivation Map.empty)),
+      -- Upstream copies the derivation's variables over its own defaults,
+      -- sets the build directory's after them, and the log descriptor and
+      -- the terminal last.
+      runTest "on Linux and macOS a derivation's variable wins over the builder's defaults and loses to the build directory's, the log descriptor and the terminal" $
+        assertEqual
+          "ordinary"
+          (sourcesOf [("derivation", "NIX_OUTPUT_CHECKED" : derivationWins), ("builder", builderWins)])
+          (sourcesIn UnixEnvironment OrdinaryDerivation)
+          `andThen` assertEqual
+            "fixed-output"
+            (sourcesOf [("derivation", derivationWins), ("builder", "NIX_OUTPUT_CHECKED" : builderWins)])
+            (sourcesIn UnixEnvironment FixedOutputDerivation),
+      runTest "a Windows builder's environment is nova-nix's own, which a derivation's variables win over throughout" $
+        assertEqual "ordinary" windowsVariables (environmentOf WindowsEnvironment OrdinaryDerivation Map.empty)
+          `andThen` assertEqual "fixed-output" windowsVariables (environmentOf WindowsEnvironment FixedOutputDerivation Map.empty)
+          `andThen` assertEqual "ordinary, the derivation's own" (sourcesOf [("derivation", derivationWins <> builderWins <> ["NIX_OUTPUT_CHECKED"])]) (sourcesIn WindowsEnvironment OrdinaryDerivation)
+          `andThen` assertEqual "fixed-output, the derivation's own" (sourcesOf [("derivation", derivationWins <> builderWins <> ["NIX_OUTPUT_CHECKED"])]) (sourcesIn WindowsEnvironment FixedOutputDerivation),
+      runTest "the environment follows the host's shape" $
+        assertEqual "shape" (if windows then WindowsEnvironment else UnixEnvironment) hostEnvironment,
+      -- Upstream writes the log descriptor and the terminal after the
+      -- impure variables, so naming them there changes nothing.
+      runTest "a fixed-output build's impureEnvVars leave out those a Linux or macOS environment sets last" $
+        assertRight "invocation" invocation $ \built ->
+          assertEqual "passed" (if windows then ["HTTP_PROXY", "NIX_LOG_FD", "TERM"] else ["HTTP_PROXY"]) (sort (invImpureVars built)),
+      runTestM "a home directory that exists refuses a build that runs on the host's filesystem, a directory, a file or a link to nothing alike" $
+        withHomes $ do
+          unsandboxed <- traverse (\home -> homeRefusal UnixEnvironment home PlacedUnsandboxed) existing
+          macOS <- homeRefusal UnixEnvironment directory inDarwinSandbox
+          pure $
+            assertEqual "unsandboxed" (map (Just . homeDirectoryMessage) existing) unsandboxed
+              `andThen` assertEqual "under macOS's sandbox, which leaves the host's filesystem" (Just (homeDirectoryMessage directory)) macOS,
+      runTestM "a home directory that exists refuses no build in a Linux chroot, which does not see it, and no Windows build, which is told none" $
+        withHomes $ do
+          chroot <- homeRefusal UnixEnvironment directory inLinuxSandbox
+          windowsRefusals <- traverse (homeRefusal WindowsEnvironment directory) [PlacedUnsandboxed, inDarwinSandbox, inLinuxSandbox]
+          pure $
+            assertEqual "a Linux chroot" Nothing chroot
+              `andThen` assertEqual "Windows" [Nothing, Nothing, Nothing] windowsRefusals,
+      runTestM "a home directory that does not exist refuses no build" $
+        withHomes $ do
+          refusals <- traverse (homeRefusal UnixEnvironment absent) [PlacedUnsandboxed, inDarwinSandbox, inLinuxSandbox]
+          pure (assertEqual "refusals" [Nothing, Nothing, Nothing] refusals),
+      runTest "the refusal is upstream's words, for upstream's home directory" $
+        assertEqual "home" "/homeless-shelter" homelessShelter
+          `andThen` assertEqual
+            "message"
+            "home directory \"/homeless-shelter\" exists; please remove it to assure purity of builds without sandboxing"
+            (homeDirectoryMessage homelessShelter)
+    ]
+  where
+    config = defaultBuildConfig defaultStoreDir
+    builderPath = "/store/aaa-bash/bin/bash"
+    storeText = T.pack (unStoreDir defaultStoreDir)
+    coresText = T.pack (show (bcCores config))
+    environmentOf shape kind variables = buildEnvironment shape config kind variables builderPath "/build"
+    buildDirectoryVariables = [(name, "/build") | name <- ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP"]] :: [(Text, Text)]
+    -- Spelled out rather than taken from the constants, so the test pins
+    -- the values instead of echoing them.
+    unixVariables =
+      Map.fromList $
+        buildDirectoryVariables
+          <> [ ("PWD", "/build"),
+               ("HOME", "/homeless-shelter"),
+               ("NIX_STORE", storeText),
+               ("NIX_BUILD_CORES", coresText),
+               ("PATH", "/path-not-set"),
+               ("NIX_LOG_FD", "2"),
+               ("TERM", "xterm-256color")
+             ]
+    windowsVariables =
+      Map.fromList $
+        buildDirectoryVariables
+          <> [ ("USERPROFILE", "/build"),
+               ("SOURCE_DATE_EPOCH", "315532800"),
+               ("NIX_STORE", storeText),
+               ("NIX_BUILD_CORES", coresText),
+               ("PATH", buildPath WindowsEnvironment builderPath)
+             ]
+    -- A derivation that sets every variable the builder knows of, each to
+    -- a value no builder sets, so a result names who set it.
+    fromDerivation = "from-derivation"
+    derivationWins = ["HOME", "PATH", "NIX_STORE", "NIX_BUILD_CORES", "SOURCE_DATE_EPOCH", "USERPROFILE"]
+    builderWins = ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD", "NIX_LOG_FD", "TERM"]
+    derivationEnv = Map.fromList [(name, fromDerivation) | name <- derivationWins <> builderWins <> ["NIX_OUTPUT_CHECKED"]] :: Map.Map Text Text
+    sourcesIn shape kind =
+      Map.map (\value -> if value == fromDerivation then "derivation" else "builder") (Map.intersection (environmentOf shape kind derivationEnv) derivationEnv)
+    sourcesOf groups = Map.fromList [(name, source) | (source, names) <- groups, name <- names] :: Map.Map Text Text
+    outSP = StorePath "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "p"
+    invocation =
+      builderInvocation
+        config
+        (mkFixedOutputDrv "sh" outSP "" "sha256" (T.replicate 64 "0"))
+          { drvEnv = Map.fromList [("impureEnvVars", "TERM NIX_LOG_FD HTTP_PROXY")]
+          }
+        (BuildLayout (BuildPlace "/build" "/disk/build") [("out", BuildPlace "/nix/store/out" "/disk/nix/store/out")])
 
 -- | The sandbox's settings, decision, plan, chroot, macOS profile and
 -- reports, which "Nix.Builder.Sandbox" works out without IO, held to
@@ -917,9 +1052,8 @@ testSandboxPure = do
               `andThen` assertEqual "relative" (refusal "etc") (planWith (entry "etc"))
               `andThen` assertEqual "the build directory" (refusal "/build/..") (Sandbox.sandboxPlan sandboxPlanInputs {Sandbox.piBuildDirSeen = "/build/.."})
               `andThen` assertRight "a name that starts with two dots" (planWith (entry "/a/..b/c")) (const Pass),
-      runTest "a sandboxed build is told upstream's HOME, and as root is refused for want of build users" $
-        assertEqual "home" "/homeless-shelter" Sandbox.sandboxHome
-          `andThen` assertEqual "root" "a sandboxed build as root needs build users: set 'build-users-group' to a group of build users, run nova-nix as a user other than root, or pass '--no-sandbox' to build without the sandbox" Sandbox.rootRefusal,
+      runTest "a sandboxed build as root is refused for want of build users" $
+        assertEqual "root" "a sandboxed build as root needs build users: set 'build-users-group' to a group of build users, run nova-nix as a user other than root, or pass '--no-sandbox' to build without the sandbox" Sandbox.rootRefusal,
       runTest "allowed-impure-host-deps keeps its default under extra- and replaces it otherwise, and darwin-log-sandbox-violations is a Boolean that defaults off" $
         assertEqual "plain" (Right (Config.StringSetValue Config.ReplacesDefault (Set.fromList ["/a", "/b"]))) (ncAllowedImpureHostDeps <$> Config.resolveConfig [Config.ConfigAssignment "allowed-impure-host-deps" "/b /a"])
           `andThen` assertEqual "extra" (Right (Config.StringSetValue Config.KeepsDefault (Set.fromList ["/c"]))) (ncAllowedImpureHostDeps <$> Config.resolveConfig [Config.ConfigAssignment "extra-allowed-impure-host-deps" "/c"])
@@ -2165,6 +2299,14 @@ testDarwinSandboxBody helper = do
             case result of
               BuildSuccess _ -> assertEqual "seen" "/homeless-shelter\nwritten\n" <$> readOutput store '1'
               BuildFailure msg _ -> pure (Fail (bytesText msg)),
+        -- A shell run with a script and no operand names itself, in $0,
+        -- by the first argument it was started with.
+        runTestM "a sandboxed builder's first argument is its program's base name" $
+          withSandboxStore $ \store -> do
+            result <- buildDerivation (configFor store) store (drvFor '9' "echo \"$0\" > $out") testDrvPath
+            case result of
+              BuildSuccess _ -> assertEqual "its first argument" "sh\n" <$> readOutput store '9'
+              BuildFailure msg _ -> pure (Fail (bytesText msg)),
         runTestM "a sandboxed build cannot read a host path outside its inputs, which an unsandboxed one can" $
           withSandboxStore $ \store -> do
             let script = "/bin/cat " <> T.pack (outside </> "secret") <> " > $out 2>/dev/null || echo refused > $out"
@@ -2529,9 +2671,10 @@ testDarwinSandboxBody helper = do
             let goFile = "\"$NIX_BUILD_TOP/go\""
                 script = startedScript <> awaitPathScript goFile <> "; [ -e " <> goFile <> " ] || exit 3; echo ran > $out"
                 buildDir = buildDirFor (stDir store) (outputAt 'l')
-                -- The builder's own shell, which the helper's command line,
-                -- holding the same script, is not.
-                builderRunning = any (\command -> "/bin/sh -c " `BS.isPrefixOf` command && "NIX_BUILD_TOP/go" `BS.isInfixOf` command) <$> runningCommands
+                -- The builder's own shell, which runs as sh, the base name
+                -- it is given, where the helper's command line, holding the
+                -- same script, starts with the helper's path.
+                builderRunning = any (\command -> "sh -c " `BS.isPrefixOf` command && "NIX_BUILD_TOP/go" `BS.isInfixOf` command) <$> runningCommands
             withAsync (buildDerivation (configFor store) store (drvFor 'l' script) testDrvPath) $ \build -> do
               started <- awaitStart buildDir (isJust <$> poll build)
               helpers <- helperProcesses
@@ -2598,6 +2741,14 @@ testLinuxSandboxBody helper busybox = do
               result <- buildDerivation (configFor store) store (drvFor '1' "echo \"$(/bin/busybox id -u) $(/bin/busybox id -g) $(/bin/busybox hostname) $$ $(/bin/busybox pwd) $NIX_BUILD_TOP $TMPDIR $HOME\" > $out") testDrvPath
               case result of
                 BuildSuccess _ -> assertEqual "seen" "1000 100 localhost 1 /build /build /build /homeless-shelter\n" <$> BS.readFile (outputFile store '1')
+                BuildFailure msg _ -> pure (Fail (bytesText msg)),
+          -- A shell run with a script and no operand names itself, in $0,
+          -- by the first argument it was started with.
+          runTestM "a sandboxed builder's first argument is its program's base name" $
+            withSandboxStore $ \store -> do
+              result <- buildDerivation (configFor store) store (drvFor 'y' "echo \"$0\" > $out") testDrvPath
+              case result of
+                BuildSuccess _ -> assertEqual "its first argument" "sh\n" <$> BS.readFile (outputFile store 'y')
                 BuildFailure msg _ -> pure (Fail (bytesText msg)),
           runTestM "a sandboxed build cannot read a host path outside its inputs, which an unsandboxed one can" $
             withSandboxStore $ \store -> do
@@ -3906,6 +4057,212 @@ decodeErrorOutput output = do
 trimmed :: BS.ByteString -> BS.ByteString
 trimmed = BS.dropWhileEnd (`BS.elem` " \n\r\t")
 
+-- | A line a builder writes is read as upstream's build log reads it: one
+-- that begins as a JSON log message and upstream takes is no output of
+-- the build, and the log shows what upstream's logger shows of it.
+testBuilderMessages :: IO [Bool]
+testBuilderMessages = do
+  putStrLn "builder/messages"
+  let shown level text = HandledMessage (Just (level, text))
+      ignored = HandledMessage Nothing
+      refused reason = RefusedMessage LevelWarn ("warning: unable to handle a JSON message from the derivation builder: " <> reason)
+      notJson reason = RefusedMessage LevelError ("bad JSON log message from the derivation builder: [json.exception.parse_error.101] parse error at " <> reason)
+      msgAt level = classifyBuilderLine ("@nix {\"action\":\"msg\",\"level\":" <> level <> ",\"msg\":\"m\"}")
+      fileTransfer level text = classifyBuilderLine ("@nix {\"action\":\"start\",\"type\":101,\"level\":" <> level <> ",\"id\":7,\"text\":\"" <> text <> "\"}")
+      withFields fields = classifyBuilderLine ("@nix {\"action\":\"start\",\"type\":101,\"level\":3,\"id\":7,\"fields\":" <> fields <> ",\"text\":\"t\"}")
+      unsupported number = refused ("unsupported JSON type " <> number)
+  sequence
+    [ runTest "a line that does not begin with the prefix is output of the build" $
+        assertEqual
+          "kinds"
+          (replicate 6 OutputLine)
+          ( map
+              classifyBuilderLine
+              ["", "plain output", "@nix", "@nix{\"action\":\"stop\",\"id\":1}", " @nix {\"action\":\"stop\",\"id\":1}", "x @nix {\"action\":\"stop\",\"id\":1}"]
+          ),
+      runTestM "only a line that begins with the prefix is a message" $ do
+        result <-
+          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+            QC.forAll (BS.pack <$> QC.listOf QC.arbitrary) $ \body ->
+              QC.counterexample (show body) $
+                classifyBuilderLine ("@nix " <> body) /= OutputLine
+                  && ("@nix " `BS.isPrefixOf` body || classifyBuilderLine body == OutputLine)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTest "a msg is shown at its level up to info, and not above it" $
+        assertEqual
+          "levels"
+          [shown LevelError "m", shown LevelWarn "m", shown LevelNotice "m", shown LevelInfo "m", ignored, ignored, ignored, ignored]
+          (map msgAt ["0", "1", "2", "3", "4", "5", "7", "18446744073709551615"]),
+      runTest "a msg is shown as its JSON string reads, UTF-8 and escapes decoded" $
+        assertEqual
+          "message"
+          (shown LevelInfo "caf\xc3\xa9 \"q\"\n")
+          (classifyBuilderLine "@nix {\"action\":\"msg\",\"level\":3,\"msg\":\"caf\\u00e9 \\\"q\\\"\\n\"}"),
+      runTest "an empty msg is shown as an empty message, and extra members change nothing" $
+        assertEqual
+          "message"
+          (shown LevelWarn "")
+          (classifyBuilderLine "@nix {\"action\":\"msg\",\"extra\":[1,{}],\"level\":1,\"msg\":\"\"}"),
+      runTest "the other actions are read and ignored, and a start of any type but a file transfer reads nothing more" $
+        assertEqual
+          "ignored"
+          (replicate 8 ignored)
+          ( map
+              classifyBuilderLine
+              [ "@nix {\"action\":\"setPhase\",\"phase\":\"buildPhase\"}",
+                "@nix {\"action\":\"stop\",\"id\":1}",
+                "@nix {\"action\":\"result\",\"id\":1,\"type\":101,\"fields\":[\"text\",2]}",
+                "@nix {\"action\":\"result\",\"id\":1,\"type\":104}",
+                "@nix {\"action\":\"start\",\"type\":105}",
+                "@nix {\"action\":\"start\",\"type\":0}",
+                "@nix {\"action\":\"future\",\"anything\":[1,2]}",
+                "@nix {\"action\":\"\"}"
+              ]
+          ),
+      runTest "the start of a file transfer shows its text and an ellipsis at its level, and one with no text or a level above info shows nothing" $
+        assertEqual
+          "starts"
+          [shown LevelInfo "fetching...", shown LevelNotice "fetching...", ignored, ignored]
+          [fileTransfer "3" "fetching", fileTransfer "2" "fetching", fileTransfer "3" "", fileTransfer "4" "fetching"],
+      runTest "a message upstream's accessors refuse is reported in their words" $
+        assertEqual
+          "refusals"
+          [ refused "Expected JSON value to be of type 'object' but it is of type 'array': [1]",
+            refused "Expected JSON object to contain key 'action' but it doesn't: {}",
+            refused "Expected JSON value to be of type 'string' but it is of type 'number': 1",
+            refused "Expected JSON object to contain key 'id' but it doesn't: {\"action\":\"stop\"}",
+            refused "Expected JSON value to be an unsigned integral number but it is of type 'signed integral number': -1",
+            refused "Expected JSON value to be an unsigned integral number but it is of type 'floating point number': 1.5",
+            refused "Expected JSON value to be an unsigned integral number but it is of type 'string': \"3\"",
+            refused "Expected JSON object to contain key 'level' but it doesn't: {\"action\":\"msg\",\"msg\":\"m\"}",
+            refused "Expected JSON value to be of type 'string' but it is of type 'null': null",
+            refused "Expected JSON object to contain key 'phase' but it doesn't: {\"action\":\"setPhase\"}"
+          ]
+          ( map
+              classifyBuilderLine
+              [ "@nix [1]",
+                "@nix {}",
+                "@nix {\"action\":1}",
+                "@nix {\"action\":\"stop\"}",
+                "@nix {\"action\":\"stop\",\"id\":-1}",
+                "@nix {\"action\":\"stop\",\"id\":1.5}",
+                "@nix {\"action\":\"msg\",\"level\":\"3\",\"msg\":\"m\"}",
+                "@nix {\"action\":\"msg\",\"msg\":\"m\"}",
+                "@nix {\"action\":\"msg\",\"level\":3,\"msg\":null}",
+                "@nix {\"action\":\"setPhase\"}"
+              ]
+          ),
+      runTest "a start or a result of a type upstream has not is refused, and a field it cannot hold" $
+        assertEqual
+          "refusals"
+          [ refused "unknown activity type 99",
+            refused "unknown activity type 114",
+            refused "unknown result type 99",
+            refused "unknown result type 110",
+            unsupported "0",
+            unsupported "1",
+            unsupported "2",
+            unsupported "4",
+            unsupported "5",
+            unsupported "7",
+            refused "Expected JSON value to be of type 'array' but it is of type 'object': {}"
+          ]
+          [ classifyBuilderLine "@nix {\"action\":\"start\",\"type\":99}",
+            classifyBuilderLine "@nix {\"action\":\"start\",\"type\":114}",
+            classifyBuilderLine "@nix {\"action\":\"result\",\"id\":1,\"type\":99}",
+            classifyBuilderLine "@nix {\"action\":\"result\",\"id\":1,\"type\":110}",
+            withFields "[null]",
+            withFields "[{}]",
+            withFields "[[]]",
+            withFields "[true]",
+            withFields "[-1]",
+            withFields "[1.5]",
+            withFields "{}"
+          ],
+      runTest "a start of a file transfer reads its members in upstream's order, so the first one wrong is the one reported" $
+        assertEqual
+          "refusals"
+          [ refused "Expected JSON object to contain key 'type' but it doesn't: {\"action\":\"start\"}",
+            refused "Expected JSON object to contain key 'level' but it doesn't: {\"action\":\"start\",\"type\":101}",
+            refused "Expected JSON object to contain key 'id' but it doesn't: {\"action\":\"start\",\"level\":3,\"type\":101}",
+            refused "Expected JSON object to contain key 'text' but it doesn't: {\"action\":\"start\",\"id\":1,\"level\":3,\"type\":101}"
+          ]
+          ( map
+              classifyBuilderLine
+              [ "@nix {\"action\":\"start\"}",
+                "@nix {\"action\":\"start\",\"type\":101}",
+                "@nix {\"action\":\"start\",\"type\":101,\"level\":3}",
+                "@nix {\"action\":\"start\",\"type\":101,\"level\":3,\"id\":1}"
+              ]
+          ),
+      runTest "a line that begins as a message and is not JSON is reported as upstream reports it" $
+        assertEqual
+          "reports"
+          [ notJson "line 1, column 1: syntax error while parsing value - invalid literal; last read: 'g'",
+            notJson "line 1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON",
+            notJson "line 1, column 5: syntax error while parsing value - invalid string: missing closing quote; last read: '\"abc'"
+          ]
+          (map classifyBuilderLine ["@nix garbage", "@nix ", "@nix \"abc"])
+    ]
+
+-- | A builder that writes JSON log messages of each kind among its output
+-- shows the logger what upstream's shows, and its build log and the tail
+-- of a failed build's hold the lines upstream's do: the output and the
+-- lines that begin as a message and are none upstream takes, not the
+-- messages it takes.
+testBuilderMessagesIO :: IO [Bool]
+testBuilderMessagesIO = do
+  putStrLn "builder/messages-io"
+  shell <- findTestShell
+  tmpBase <- getTemporaryDirectory
+  let outPath = StorePath (T.replicate 31 "0" <> "2") "builder-messages"
+      tmpStore = tmpBase </> "nova-nix-test-builder-messages-store"
+      notJson, badLevel :: Text
+      notJson = "@nix garbage"
+      badLevel = "@nix {\"action\":\"msg\",\"level\":\"high\",\"msg\":\"m\"}"
+      written =
+        [ "before",
+          "@nix {\"action\":\"setPhase\",\"phase\":\"buildPhase\"}",
+          "@nix {\"action\":\"msg\",\"level\":3,\"msg\":\"shown\"}",
+          "@nix {\"action\":\"msg\",\"level\":4,\"msg\":\"hidden\"}",
+          "@nix {\"action\":\"start\",\"type\":101,\"level\":3,\"id\":7,\"text\":\"fetching\"}",
+          "@nix {\"action\":\"stop\",\"id\":7}",
+          "@nix {\"action\":\"future\"}",
+          notJson,
+          badLevel,
+          "after"
+        ]
+      quoted line = "'" <> line <> "'"
+      failing = mkTestBuildDrv shell outPath ("printf '%s\\n' " <> T.unwords (map quoted written) <> "; exit 3")
+      tailOf count lines_ = "\nLast " <> count <> " log lines:\n" <> lines_ <> "For full logs, run:\n  nix-store -l " <> storePathToText defaultStoreDir testDrvPath
+  sequence
+    [ runTestM "a builder's JSON log messages are shown as upstream shows them and are no lines of its build log or of a failed build's tail" $ do
+        forceRemoveIfExists tmpStore
+        events <- newIORef []
+        let record event = atomicModifyIORef' events (\earlier -> (event : earlier, ()))
+            logger = (textLogger (\level message -> record (Left (level, message))) (record . Right)) {logBuildDisplay = OmitsBuildLog}
+            build store = buildDerivation (defaultBuildConfig (stDir store)) store {stLogger = logger} failing testDrvPath
+        result <- bracket (openStore testLogger (StoreDir tmpStore)) closeStore build `finally` forceRemoveIfExists tmpStore
+        recorded <- reverse <$> readIORef events
+        pure $
+          assertEqual
+            "what the logger was given"
+            [ Right "before",
+              Left (LevelInfo, "shown"),
+              Left (LevelInfo, "fetching..."),
+              Left (LevelError, "bad JSON log message from the derivation builder: [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: 'g'"),
+              Right (TE.encodeUtf8 notJson),
+              Left (LevelWarn, "warning: unable to handle a JSON message from the derivation builder: Expected JSON value to be an unsigned integral number but it is of type 'string': \"high\""),
+              Right (TE.encodeUtf8 badLevel),
+              Right "after"
+            ]
+            recorded
+            `andThen` assertEqual
+              "the failure"
+              (failedText (exitedMessage testDrvPath 3 [outPath] <> tailOf "4" ("> before\n> " <> notJson <> "\n> " <> badLevel <> "\n> after\n")) 3)
+              result
+    ]
+
 -- | The store, its builds writing their lines to a handle, as a build log
 -- with every escape dropped, and its other reports going where they went.
 buildLogTo :: Handle -> Store -> Store
@@ -4006,10 +4363,12 @@ logBell = 0x07
 logCsi = 0x5B
 logSgrFinal = 0x6D
 
--- | The builder hands every build a fixed SOURCE_DATE_EPOCH (1980-01-01),
--- the reproducible-builds.org convention that determinism-aware tools
--- (ld's PE timestamp, gcc's __DATE__) honor.  Proven behaviorally: a build
--- that echoes the variable into $out must see the pinned value.
+-- | The builder hands a Windows build a fixed SOURCE_DATE_EPOCH
+-- (1980-01-01), the reproducible-builds.org convention that
+-- determinism-aware tools (ld's PE timestamp, gcc's __DATE__) honor, and a
+-- Linux or macOS build none, as upstream's builder sets none.  Proven
+-- behaviorally: a build that echoes the variable into $out must see the
+-- pinned value on Windows and find the variable unset elsewhere.
 testSourceDateEpochIO :: IO [Bool]
 testSourceDateEpochIO = do
   putStrLn "builder/source-date-epoch"
@@ -4018,7 +4377,7 @@ testSourceDateEpochIO = do
         outPath = StorePath (T.replicate 31 "0" <> "5") "sde-probe"
         (builder, args)
           | SI.os == "mingw32" = ("cmd.exe", ["/c", "echo %SOURCE_DATE_EPOCH%>%out%"])
-          | otherwise = ("/bin/sh", ["-c", "echo $SOURCE_DATE_EPOCH > $out"])
+          | otherwise = ("/bin/sh", ["-c", "echo \"${SOURCE_DATE_EPOCH-unset}\" > $out"])
         drv =
           Derivation
             { drvOutputs =
@@ -4047,10 +4406,134 @@ testSourceDateEpochIO = do
       BuildSuccess sp -> do
         content <- TIO.readFile (storePathToFilePath storeDir sp)
         sequence
-          [ runTest "builder pins SOURCE_DATE_EPOCH to 1980-01-01" $
-              if "315532800" `T.isInfixOf` content
-                then Pass
-                else Fail ("unexpected content: " <> T.pack (show content))
+          [ runTest "builder pins SOURCE_DATE_EPOCH to 1980-01-01 on Windows and sets none elsewhere" $
+              if SI.os == "mingw32"
+                then
+                  if "315532800" `T.isInfixOf` content
+                    then Pass
+                    else Fail ("unexpected content: " <> T.pack (show content))
+                else assertEqual "SOURCE_DATE_EPOCH" "unset" (T.strip content)
+          ]
+
+-- | The flag that makes the test binary a builder that writes the
+-- environment it is started with, and its payload to @$out@.
+environmentChildFlag :: String
+environmentChildFlag = "--environment-child"
+
+-- | What 'environmentChild' writes to @$out@, which a fixed-output build is
+-- held to the hash of.
+environmentPayload :: BS.ByteString
+environmentPayload = "environment payload\n"
+
+-- | Write the environment, a @name=value@ line to each variable, by name,
+-- to the file named, and 'environmentPayload' to @$out@.  A program that is
+-- no shell adds no variable of its own, as a shell adds @PWD@ and
+-- @SHLVL@ among others, so what it reads is what the builder was given.
+environmentChild :: FilePath -> IO ()
+environmentChild record = do
+  out <- lookupEnv "out"
+  environment <- getEnvironment
+  case out of
+    Just path -> do
+      BS.writeFile path environmentPayload
+      BS8.writeFile record (BS8.unlines [BS8.pack (name <> "=" <> value) | (name, value) <- sort environment])
+    Nothing -> exitFailure
+
+-- | The environment a Linux or macOS build is given, as a builder that is
+-- no shell reads it: upstream's variables, the derivation's own placed as
+-- upstream places them, and nothing else, and a shell's first argument.
+testBuildEnvironmentIO :: IO [Bool]
+testBuildEnvironmentIO = do
+  putStrLn "builder/environment-build"
+  if SI.os == "mingw32"
+    then do
+      putStrLn "  SKIP  POSIX only"
+      pure []
+    else withTempStore $ \store -> do
+      shell <- findTestShell
+      self <- getExecutablePath >>= Spawn.filePathBytes
+      tmpBase <- getTemporaryDirectory
+      let recordDir = tmpBase </> "nova-nix-test-build-environment-record"
+          record = recordDir </> "environment"
+          config = defaultBuildConfig (stDir store)
+          outAt letter = StorePath (T.replicate 31 "n" <> T.singleton letter) "environment"
+          ordinaryFields = ("", "")
+          fixedFields = ("sha256", maybe "" Hash.bytesToHexText (Hash.rawHashWithAlgo "sha256" environmentPayload))
+          childDrv letter (algorithm, hash) variables =
+            Derivation
+              { drvOutputs = [DerivationOutput {doName = "out", doPath = outAt letter, doHashAlgo = algorithm, doHash = hash}],
+                drvInputDrvs = Map.empty,
+                drvInputSrcs = [],
+                drvPlatform = currentPlatform,
+                drvBuilder = self,
+                drvArgs = [BS8.pack environmentChildFlag, BS8.pack record],
+                drvEnv = Map.fromList [(name, BS8.pack value) | (name, value) <- variables]
+              }
+          -- What a build of this output is told, as upstream tells it, with
+          -- these variables in place of what they are otherwise.
+          told letter changes =
+            let dir = buildDirFor (stDir store) (outAt letter)
+             in Map.union (Map.fromList changes) . Map.fromList $
+                  [(name, dir) | name <- ["NIX_BUILD_TOP", "PWD", "TEMP", "TEMPDIR", "TMP", "TMPDIR"]]
+                    <> [ ("HOME", "/homeless-shelter"),
+                         ("NIX_BUILD_CORES", show (bcCores config)),
+                         ("NIX_LOG_FD", "2"),
+                         ("NIX_STORE", unStoreDir (stDir store)),
+                         ("PATH", "/path-not-set"),
+                         ("TERM", "xterm-256color")
+                       ]
+          readRecord bytes = Map.fromList [(name, drop 1 value) | line <- lines (BS8.unpack bytes), let (name, value) = break (== '=') line]
+          -- What the child's own runtime adds to its environment as it
+          -- starts, which the builder is not given: macOS's CoreFoundation
+          -- sets its text encoding in any process that loads it, as this
+          -- test executable, the builder here, does.
+          startupAdded = ["__CF_USER_TEXT_ENCODING" | SI.os == "darwin"]
+          -- The environment the builder read, but for the output it was
+          -- given, which is where it wrote, and is named in the store.
+          check label drv expected = runTestM label $ do
+            result <- buildDerivation config store drv testDrvPath
+            case result of
+              BuildFailure msg code -> pure (Fail ("build failed (exit " <> T.pack (show code) <> "): " <> bytesText msg))
+              BuildSuccess _ -> do
+                environment <- readRecord <$> BS.readFile record
+                pure (assertEqual "the environment" expected (foldr Map.delete environment ("out" : startupAdded)) `andThen` assertEqual "an output to write" True (Map.member "out" environment))
+          derived =
+            [ ("HOME", "/derivation/home"),
+              ("PATH", "/derivation/path"),
+              ("NIX_STORE", "/derivation/store"),
+              ("NIX_BUILD_CORES", "99"),
+              ("SOURCE_DATE_EPOCH", "1"),
+              ("TMPDIR", "/derivation/tmp"),
+              ("NIX_BUILD_TOP", "/derivation/top"),
+              ("PWD", "/derivation/pwd"),
+              ("TERM", "dumb"),
+              ("NIX_LOG_FD", "7")
+            ]
+          ambient = "NOVA_NIX_TEST_ENVIRONMENT"
+      bracket_ (forceRemoveIfExists recordDir *> createDirectoryIfMissing True recordDir) (forceRemoveIfExists recordDir) $
+        sequence
+          [ check "an ordinary build is given upstream's variables and no other, the working directory among them" (childDrv '1' ordinaryFields []) (told '1' []),
+            check "a fixed-output build is also told its output is checked" (childDrv '2' fixedFields []) (told '2' [("NIX_OUTPUT_CHECKED", "1")]),
+            check
+              "a derivation's variables win over the builder's defaults, and lose to the build directory's, the log descriptor and the terminal"
+              (childDrv '3' ordinaryFields derived)
+              (told '3' [("HOME", "/derivation/home"), ("PATH", "/derivation/path"), ("NIX_STORE", "/derivation/store"), ("NIX_BUILD_CORES", "99"), ("SOURCE_DATE_EPOCH", "1")]),
+            -- The terminal is set after the impure variables, so the
+            -- ambient one is not passed, and another variable named is.
+            withEnvVar "TERM" "dumb" . withEnvVar ambient "ambient" $
+              check
+                "an impure variable of a fixed-output build is passed, but for those the environment sets last"
+                (childDrv '4' fixedFields [("impureEnvVars", "TERM " <> ambient)])
+                (told '4' [("NIX_OUTPUT_CHECKED", "1"), ("impureEnvVars", "TERM " <> ambient), (ambient, "ambient")]),
+            -- A shell run with a script and no operand names itself, in $0,
+            -- by the first argument it was started with.
+            runTestM "a shell builder reads its own name as its program's base name" $ do
+              result <- buildDerivation config store (mkTestBuildDrv shell (outAt '5') "echo \"$0\" > $out") testDrvPath
+              case result of
+                BuildSuccess sp -> do
+                  written <- BS.readFile (storePathToFilePath (stDir store) sp)
+                  pure (assertEqual "$0" (Just (BS8.pack (takeFileName (T.unpack shell)))) (listToMaybe (BS8.words written)))
+                BuildFailure msg code -> pure (Fail ("build failed (exit " <> T.pack (show code) <> "): " <> bytesText msg))
           ]
 
 -- | A builder is told the configured cores in NIX_BUILD_CORES, and a

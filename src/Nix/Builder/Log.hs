@@ -11,7 +11,9 @@
 -- what upstream's builder process would write when it throws is made
 -- here ('errorOutput') and handed to the logger the same way
 -- ('logOutput'), as is what a program's process writes when it cannot be
--- executed ('execFailureOutput').
+-- executed ('execFailureOutput').  A line that is a JSON log message
+-- ("Nix.Builder.LogMessage") is not one of the build log: the logger is
+-- given what it shows, and the line goes no further.
 module Nix.Builder.Log
   ( -- * Line discipline
     PendingLine,
@@ -45,6 +47,7 @@ import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
+import Nix.Builder.LogMessage (BuilderLine (..), classifyBuilderLine)
 import Nix.Builder.Sandbox (errnoDescription)
 import Nix.Logger (Logger (..), ansiMagenta, ansiNormal, ansiRed, indentedUnder)
 import qualified System.Process as Proc
@@ -216,14 +219,9 @@ openLogPipe = do
 
 #endif
 
--- | Hand a builder's output to the logger ('logBuildLine') a line at a
--- time as each line completes, until every holder of the pipe's write
--- end has closed it, then the line left pending, if it holds any bytes.
---
--- Upstream first reads a line beginning @\@nix @ as a JSON log message
--- from the builder and does not log one that parses; here every line is
--- logged.  Upstream points @NIX_LOG_FD@ at standard error so stdenv
--- writes such lines, and nova-nix sets no @NIX_LOG_FD@.
+-- | Hand a builder's output to the logger a line at a time as each line
+-- completes ('deliverLine'), until every holder of the pipe's write end
+-- has closed it, then the line left pending, if it holds any bytes.
 --
 -- The output is read to its end, so the builder never blocks on a full
 -- pipe.
@@ -233,10 +231,10 @@ streamBuildLog fromBuilder logger = go emptyPendingLine
     go pending = do
       chunk <- BS.hGetSome fromBuilder readSize
       if BS.null chunk
-        then for_ (endBuildLog pending) (logBuildLine logger)
+        then for_ (endBuildLog pending) (deliverLine logger)
         else do
           let (complete, rest) = feedBuildLog pending chunk
-          for_ complete (logBuildLine logger)
+          for_ complete (deliverLine logger)
           go rest
 
 -- | How much builder output one read takes at most.  The lines written
@@ -250,8 +248,19 @@ readSize = 65536
 logOutput :: Logger -> BS.ByteString -> IO ()
 logOutput logger output = do
   let (complete, pending) = feedBuildLog emptyPendingLine output
-  for_ complete (logBuildLine logger)
-  for_ (endBuildLog pending) (logBuildLine logger)
+  for_ complete (deliverLine logger)
+  for_ (endBuildLog pending) (deliverLine logger)
+
+-- | Hand the logger a line a builder wrote as upstream's build log takes
+-- it: a line of the build log ('logBuildLine'), unless it is a JSON log
+-- message upstream takes, which the logger is given the message of, if it
+-- shows one.  A line that begins as a message and is not one upstream takes
+-- is reported first and is then a line of the build log.
+deliverLine :: Logger -> BS.ByteString -> IO ()
+deliverLine logger line = case classifyBuilderLine line of
+  OutputLine -> logBuildLine logger line
+  RefusedMessage level report -> logAt logger level report *> logBuildLine logger line
+  HandledMessage shown -> for_ shown (uncurry (logAt logger))
 
 -- ---------------------------------------------------------------------------
 -- The tail of a build log

@@ -1123,6 +1123,36 @@ jobs:
           cat root.txt
           grep -qF "a sandboxed build as root needs build users: set 'build-users-group' to a group of build users" root.txt
 
+      # A build that shares the host's filesystem is refused, as upstream
+      # refuses it, while /homeless-shelter exists, since a program that
+      # reads its settings from HOME would find the host's.  The step makes
+      # the directory, which needs root, and removes it however it ends; a
+      # build once the directory is gone shows the refusal was the cause.
+      - name: A build without a sandbox is refused while /homeless-shelter exists (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=$(cabal list-bin exe:nova-nix)
+          remove_home() {
+            if [ -e /homeless-shelter ]; then
+              sudo rmdir /homeless-shelter
+            fi
+          }
+          trap remove_home EXIT
+          # $out is the builder's, so the expression is quoted whole.
+          # shellcheck disable=SC2016
+          expr='derivation { name = "home"; system = builtins.currentSystem; builder = "/bin/sh"; args = [ "-c" "echo ok > $out" ]; }'
+          sudo mkdir /homeless-shelter
+          status=0
+          NIX_CONFIG='substituters =' "$exe" --store "$(mktemp -d)" build --no-sandbox --no-out-link --expr "$expr" 2>home.txt || status=$?
+          cat home.txt
+          [ "$status" -eq 1 ] || { echo "::error::expected exit 1 from the refused build, got $status"; exit 1; }
+          grep -qF 'home directory "/homeless-shelter" exists; please remove it to assure purity of builds without sandboxing' home.txt
+          remove_home
+          out=$(NIX_CONFIG='substituters =' "$exe" --store "$(mktemp -d)" build --no-sandbox --no-out-link --expr "$expr" | tail -n 1)
+          [ "$(cat "$out")" = ok ]
+
       # As root a build runs as a member of build-users-group, as
       # upstream's does.  The step makes the group, nixbld, and two members
       # with no home and no login shell, as upstream's installer makes
