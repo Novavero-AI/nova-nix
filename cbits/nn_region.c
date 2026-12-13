@@ -36,6 +36,7 @@
 #include "nn_assert.h"
 #include "nn_attrset.h"
 #include "nn_ctxstr.h"
+#include "nn_failure.h"
 #include "nn_env.h"
 #include "nn_figures.h"
 #include "nn_graph.h"
@@ -610,7 +611,8 @@ static uint32_t tracker_count(int kind)
     case NN_REGION_LIST:       return nn_list_tracked()->count;
     case NN_REGION_LAMBDA:     return nn_lambda_tracked()->count;
     case NN_REGION_PRIMOP_APP: return nn_primop_app_tracked()->count;
-    default:                   return nn_ctxstr_tracked()->count;
+    case NN_REGION_CTXSTR:     return nn_ctxstr_tracked()->count;
+    default:                   return nn_failure_tracked()->count;
     }
 }
 
@@ -621,7 +623,8 @@ static uint64_t tracked_bytes(int kind, const void *object)
     case NN_REGION_LIST:       return sizeof(nn_list_t);
     case NN_REGION_LAMBDA:     return nn_lambda_bytes((const nn_lambda_t *)object);
     case NN_REGION_PRIMOP_APP: return nn_primop_app_bytes((const nn_primop_app_t *)object);
-    default:                   return nn_ctxstr_bytes((const nn_ctxstr_t *)object);
+    case NN_REGION_CTXSTR:     return nn_ctxstr_bytes((const nn_ctxstr_t *)object);
+    default:                   return nn_failure_bytes((const nn_failure_t *)object);
     }
 }
 
@@ -1234,9 +1237,33 @@ void nn_region_list(const void *list, uint32_t position, const void *of)
     track(NN_REGION_LIST, list, position, sizeof(nn_list_t), first);
 }
 
-void nn_region_tracked_grew(uint64_t bytes)
+/* A region the object is older than did not allocate the bytes, so what
+ * it opened at moves past them.  Where a close inside the region that did
+ * allocate them tenured the object, a tenure collector holds the bytes
+ * as it holds the object: tenured, and reached by no mark of the whole. */
+void nn_region_tracked_grew(int kind, const void *object, uint64_t bytes)
 {
+    const object_slot_t *slot;
+    frame_t *f;
+    uint32_t i;
+    int v;
     c.tracked_bytes += bytes;
+    if (c.failed || c.frame_count == 0) return;
+    slot = object_slot(c.objects, c.object_cap, (uintptr_t)object);
+    NN_ASSERT(slot->object == (uintptr_t)object && slot->kind == kind,
+              "nn_region_tracked_grew: the object has no place");
+    for (i = c.frame_count; i > 0 && slot->position < c.frames[i - 1].tracked[kind]; i--) {
+        c.frames[i - 1].tracked_bytes += bytes;
+        c.frames[i - 1].allocated += bytes;
+    }
+    if (i == 0) return;
+    f = &c.frames[i - 1];
+    for (v = 0; v < NN_REGION_TENURE_VARIANTS; v++) {
+        if (!active(v) || !bit_get(c.places[kind].tenure[v].tenured, slot->position)) continue;
+        f->t[v].tenured += bytes;
+        f->t[v].tenured_tracked += bytes;
+        f->t[v].unchecked += bytes;
+    }
 }
 
 static void record(uintptr_t r)
@@ -1558,7 +1585,8 @@ static int tracked_kind(int kind)
     case NN_GRAPH_LIST:       return NN_REGION_LIST;
     case NN_GRAPH_LAMBDA:     return NN_REGION_LAMBDA;
     case NN_GRAPH_PRIMOP_APP: return NN_REGION_PRIMOP_APP;
-    default:                  return NN_REGION_CTXSTR;
+    case NN_GRAPH_CTXSTR:     return NN_REGION_CTXSTR;
+    default:                  return NN_REGION_FAILURE;
     }
 }
 
@@ -2031,7 +2059,8 @@ static void sweep(int kind, uint32_t from, uint32_t end)
     case NN_REGION_LIST:       nn_list_sweep(from, sweep_keep, bits); break;
     case NN_REGION_LAMBDA:     nn_lambda_sweep(from, sweep_keep, bits); break;
     case NN_REGION_PRIMOP_APP: nn_primop_app_sweep(from, sweep_keep, bits); break;
-    default:                   nn_ctxstr_sweep(from, sweep_keep, bits); break;
+    case NN_REGION_CTXSTR:     nn_ctxstr_sweep(from, sweep_keep, bits); break;
+    default:                   nn_failure_sweep(from, sweep_keep, bits); break;
     }
     kept = tracker_count(kind);
     bits_set(bits->tenured, from, kept);

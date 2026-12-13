@@ -8,11 +8,11 @@
 -- value is stored or it throws ('inRegion').  Under 'RegionsCollect' the
 -- collector marks at the close of a force that allocated at least the
 -- tenure threshold (@NN_REGION_TENURE_THRESHOLD@), and frees the attribute
--- sets, list headers, lambdas, builtins' partial applications and strings
--- with context that the force allocated, that no close inside it tenured,
--- and that nothing reaches, and the lines of thunk blocks, env pages and
--- string blocks that hold nothing it reached, which the allocators then
--- bump from again.  What closes inside it tenured is marked too where a
+-- sets, list headers, lambdas, builtins' partial applications, strings
+-- with context and kept failures that the force allocated, that no close
+-- inside it tenured, and that nothing reaches, and the lines of thunk
+-- blocks, env pages and string blocks that hold nothing it reached, which
+-- the allocators then bump from again.  What closes inside it tenured is marked too where a
 -- close marks its region whole: at an outermost close, and where the
 -- region holds 1 MiB tenured since its last whole mark.  Under 'RegionsCensus'
 -- each close marks, among what the force allocated, what its writes into

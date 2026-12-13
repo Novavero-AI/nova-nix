@@ -7,7 +7,8 @@
  * object holds to a visitor, which decides what reaching it means.
  *
  * Objects are thunk cells, envs, attribute sets, list headers, lambdas,
- * builtins' partial applications and strings with context.  Three arrays
+ * builtins' partial applications, strings with context and the failures
+ * values keep.  Three arrays
  * live in the env pages and are reached through an object, not on their
  * own: an env's with-scopes, a list's items, and a deferred application's
  * cells.  A visitor is handed each array with the object that holds it,
@@ -42,6 +43,7 @@
 #define NN_GRAPH_LAMBDA     4
 #define NN_GRAPH_PRIMOP_APP 5
 #define NN_GRAPH_CTXSTR     6
+#define NN_GRAPH_FAILURE    7
 
 /* Arrays of the env pages, each reached through the object that holds
  * it: entries tagged NN_ENV_LAZY_WITH or sets; cells; cells. */

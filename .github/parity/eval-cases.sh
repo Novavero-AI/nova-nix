@@ -2064,6 +2064,50 @@ refusedAtPosition "catAttrs its name, given an empty list too" '({ }: null) (bui
 refused "a set comparison over two sets listToAttrs built" 'builtins.listToAttrs [ { name = "zb"; value = throw "b"; } { name = "za"; value = 1; } ] == builtins.listToAttrs [ { name = "zb"; value = 1; } { name = "za"; value = throw "a"; } ]'
 echo
 
+echo "== a value whose force failed fails again without evaluating again =="
+# From 2.34.0 a value whose force threw keeps what it threw, a thunk and an
+# application a builtin made alike, and a later force throws that again
+# without evaluating (handleEvalExceptionForThunk, handleEvalExceptionForApp
+# and handleEvalFailed in eval.cc), so what the value traces is traced once,
+# where 2.24.9 evaluates it again.  The kept error has the lines of context
+# its first failure gathered until something caught it.
+if upstreamAtLeast 2.34.0; then
+  check "a thunk forced twice through tryEval" 'let x = builtins.trace "t" (throw "x"); l = [ (builtins.tryEval x).success (builtins.tryEval x).success ]; in builtins.deepSeq l l'
+  check "an attribute forced twice through tryEval" 'let s = { a = builtins.trace "t" (throw "x"); }; l = [ (builtins.tryEval s.a).success (builtins.tryEval s.a).success ]; in builtins.deepSeq l l'
+  check "a call bound to a name forced twice" 'let f = x: builtins.trace "t" (throw "x"); y = f 1; l = [ (builtins.tryEval y).success (builtins.tryEval y).success ]; in builtins.deepSeq l l'
+  check "an element map applies forced twice" 'let m = map (x: builtins.trace "t" (throw "x")) [ 1 ]; l = [ (builtins.tryEval (builtins.head m)).success (builtins.tryEval (builtins.head m)).success ]; in builtins.deepSeq l l'
+  check "an attribute mapAttrs applies forced twice" 'let s = builtins.mapAttrs (n: v: builtins.trace "t" (throw "x")) { a = 1; }; l = [ (builtins.tryEval s.a).success (builtins.tryEval s.a).success ]; in builtins.deepSeq l l'
+  check "an attribute a with supplies forced twice" 'with { x = builtins.trace "t" (throw "x"); }; let l = [ (builtins.tryEval x).success (builtins.tryEval x).success ]; in builtins.deepSeq l l'
+  check "a formal's default forced twice" '({ a ? builtins.trace "t" (throw "x") }: let l = [ (builtins.tryEval a).success (builtins.tryEval a).success ]; in builtins.deepSeq l l) { }'
+  check "a failed assert forced twice" 'let x = builtins.trace "t" (assert false; 1); l = [ (builtins.tryEval x).success (builtins.tryEval x).success ]; in builtins.deepSeq l l'
+  refused "an abort forced again for the message of an error context" 'let x = builtins.trace "traced-once" (abort "a"); in builtins.addErrorContext (builtins.seq x "m") x' traced-once
+  refused "infinite recursion forced again for the message of an error context" 'let x = builtins.seq (builtins.trace "traced-once" 1) x; in builtins.addErrorContext (builtins.seq x "m") x' traced-once
+  refusedAtPosition "the call depth's ceiling forced again for the message of an error context" 'let f = n: f (n + 1); x = builtins.trace "traced-once" (f 0); in builtins.addErrorContext (builtins.seq x "m") x' traced-once
+  refused "a failure forced again carries the lines its first force gathered" 'let x = builtins.addErrorContext "inner" (throw "boom"); a = builtins.tryEval (builtins.addErrorContext "first-ctx" x); in builtins.seq a.success (builtins.addErrorContext "second-ctx" x)' first-ctx
+  withFlags "--json" refusedAtPosition "--json names a value whose force failed an error" 'let s = { b = throw "a"; }; in builtins.seq (builtins.tryEval s.b).success s'
+  # The force that finds a value forced again while the value's own force
+  # runs makes it failed too, so once something inside that force has
+  # caught the recursion, a later force throws it again with the lines it
+  # gathered, and the value's own force writes over it as it ends.  Only
+  # 2.36.0's builtins.addErrorContext, keeping the value's error whatever
+  # its message does, lets the force go on past the recursion.
+  if upstreamAtLeast 2.36.0; then
+    refused "a value forced again while its force runs, the recursion caught, throws it again with its lines" 'let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.addErrorContext "inner" (builtins.seq x "m")) (throw "v")); in builtins.seq a.success (builtins.addErrorContext "second" x); in x' inner
+    check "a value forced again while its force runs, the recursion caught, has the value its force gives" 'let x = let a = builtins.tryEval (builtins.addErrorContext (builtins.seq x "m") (throw "v")); in builtins.seq a.success 1; in x + x'
+    # An element map makes is not marked while it is forced, so a force
+    # that re-enters it applies the function again.  At the call depth's
+    # ceiling the deepest of those fails and leaves the element failed,
+    # which the error context's message drops, and each force above writes
+    # its value over what the force below left.
+    withConfig "max-call-depth = 10" check "an element a re-entry at the call depth's ceiling left failed has the value its force gives" 'let xs = map (x: (builtins.tryEval (builtins.addErrorContext (builtins.seq (builtins.elemAt xs 0) "m") (throw "v"))).success) [ 0 ]; in builtins.elemAt xs 0'
+    # The same, reached while a mapAttrs value's function is applied to the
+    # name: each force above the deepest keeps its own value for the name
+    # though the attribute is failed, and goes on to the attribute's value.
+    withConfig "max-call-depth = 10" check "an attribute mapAttrs makes, which a re-entry at the call depth's ceiling left failed, has the value its force gives" 'let s = builtins.mapAttrs (n: builtins.seq (builtins.tryEval (builtins.addErrorContext (builtins.seq s.a "m") (throw "v"))) (v: v)) { a = 1; }; in s.a'
+  fi
+fi
+echo
+
 echo "== when builtins.addErrorContext forces its message =="
 check "not when its value evaluates" 'builtins.addErrorContext (throw "a") 1'
 check "a throw inside it stays catchable" '(builtins.tryEval (builtins.addErrorContext "c" (throw "x"))).success'

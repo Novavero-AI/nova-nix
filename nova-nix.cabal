@@ -98,6 +98,7 @@ library
     Nix.Eval.CRoots
     Nix.Eval.CList
     Nix.Eval.CCtxStr
+    Nix.Eval.CFailure
     Nix.Eval.CStr
     Nix.Eval.CBytecode
     Nix.Eval.CStats
@@ -328,6 +329,7 @@ library
     cbits/nn_env.c
     cbits/nn_list.c
     cbits/nn_ctxstr.c
+    cbits/nn_failure.c
     cbits/nn_arena.c
     cbits/nn_bytecode.c
     cbits/nn_lambda.c

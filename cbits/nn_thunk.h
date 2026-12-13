@@ -6,7 +6,9 @@
  * runs in, or a deferred application's cells) and transitions to COMPUTED
  * (holding the result value) on first force.  A BLACKHOLE state detects
  * infinite recursion; a cell for a value that holds it starts there, with
- * nothing to run, until a setter fills it (nn_thunk_new_blackhole).
+ * nothing to run, until a setter fills it (nn_thunk_new_blackhole).  A
+ * thunk whose force failed is FAILED, holding the failure, which every
+ * later force raises again (nn_failure.h).
  *
  * Each thunk is a 16-byte C struct in an arena, invisible to GHC's GC.
  *
@@ -43,6 +45,7 @@
 #define NN_THUNK_PENDING   0
 #define NN_THUNK_COMPUTED  1
 #define NN_THUNK_BLACKHOLE 2
+#define NN_THUNK_FAILED    3
 
 /* --- Pending forms (valid when state is PENDING or BLACKHOLE) --- */
 
@@ -56,7 +59,8 @@
 #define NN_PENDING_APPLY2 2
 /* Nothing to run: a cell made BLACKHOLE for a value that holds it, which
  * a setter fills once the value exists (nn_thunk_new_blackhole).  The
- * payload is NULL, and the cell is never PENDING. */
+ * payload is NULL, and the cell is never PENDING.  A FAILED cell has the
+ * form too, and its failure for a payload. */
 #define NN_PENDING_NONE   3
 
 /* --- Value tags (valid when state == COMPUTED) --- */
@@ -97,7 +101,15 @@
  *            puts the thunk back to work; or NONE, with no payload, for a
  *            cell made BLACKHOLE (nn_thunk_new_blackhole), which has no
  *            work to go back to.  An application is never BLACKHOLE, as
- *            upstream marks no app value (nn_thunk_mark_blackhole). */
+ *            upstream marks no app value (nn_thunk_mark_blackhole).
+ * FAILED:    payload = the nn_failure_t * the thunk keeps, and form is
+ *            NONE: what it ran is gone, as upstream's failed value holds
+ *            its exception where the thunk's env and expression were;
+ *            a code thunk an inner force left FAILED while its own force
+ *            runs has its work in the failure until that force ends
+ *            (nn_thunk_mark_reentered), and an application's force
+ *            holds the application's work until it ends
+ *            (nn_thunk_restore_application) */
 typedef struct nn_thunk {
     uint8_t   state;
     uint8_t   val_tag;
@@ -229,13 +241,14 @@ int nn_thunk_is_static(const nn_thunk_t *thunk);
 
 /* --- State queries --- */
 
-/* Read the current state (NN_THUNK_PENDING/COMPUTED/BLACKHOLE). */
+/* Read the current state (NN_THUNK_PENDING/COMPUTED/BLACKHOLE/FAILED). */
 uint8_t nn_thunk_state(const nn_thunk_t *thunk);
 
 /* Read the payload pointer.  For a COMPUTED thunk of a C object (val_tag
  * 4-9 and 11) it is that object, for the reader to cast to the type its
  * tag names; for a PENDING or BLACKHOLE one, its env or its application's
- * cells, or NULL for a cell with nothing to run (NN_PENDING_NONE). */
+ * cells, or NULL for a cell with nothing to run (NN_PENDING_NONE); for a
+ * FAILED one, its failure (nn_failure_t *). */
 void *nn_thunk_payload(const nn_thunk_t *thunk);
 
 /* Read the value tag (valid when state == COMPUTED). */
@@ -257,12 +270,49 @@ uint32_t nn_thunk_get_primop(const nn_thunk_t *thunk);
  * Returns 1 on success, 0 if the thunk is not PENDING or not code. */
 int nn_thunk_mark_blackhole(nn_thunk_t *thunk);
 
-/* Transition BLACKHOLE -> PENDING (a force threw and was caught upstream).
- * Form, payload and bc_idx are preserved, so the thunk is re-forceable; matches C++
- * Nix restoring a thunk after a caught exception during force.
- * Returns 1 on success, 0 if thunk is not BLACKHOLE or has nothing to run
+/* Transition BLACKHOLE -> PENDING (a force was interrupted, or ended in
+ * what is no failure of the evaluation, which no value keeps).
+ * Form, payload and bc_idx are preserved, so the thunk is re-forceable,
+ * as upstream puts a thunk back when its force is interrupted
+ * (handleEvalExceptionForThunk in eval.cc from 2.34.0).  A thunk an inner
+ * force left FAILED while this force ran (nn_thunk_mark_reentered) goes
+ * back to PENDING too, taking back its form, payload and bc_idx from the
+ * failure, as upstream's force puts back a thunk of the env and
+ * expression it saved, over the failed value.
+ * Returns 1 on success, 0 if thunk is neither, or has nothing to run
  * (NN_PENDING_NONE), as no force made it BLACKHOLE. */
 int nn_thunk_mark_pending(nn_thunk_t *thunk);
+
+/* Transition a BLACKHOLE thunk a force found forcing again while the
+ * thunk's own force runs to FAILED, keeping `failure`, the infinite
+ * recursion that force raises, an nn_failure_t * that is not NULL and
+ * names no cell yet (asserted), as upstream's force of a black hole
+ * makes the value failed (handleEvalExceptionForThunk with no env, in
+ * eval.cc from 2.34.0): a later force while the thunk's own force runs
+ * raises the failure again.  The failure takes the thunk as the cell it
+ * was found forcing again, and what the thunk ran, its form, bc_idx and
+ * payload, until the thunk's own force ends: back in the thunk if that
+ * force puts it back to work (nn_thunk_mark_pending), dropped if it
+ * fails or stores a value (nn_thunk_mark_failed, nn_thunk_set_computed_*).
+ * Returns 1 on success, 0 with neither changed if the thunk is not
+ * BLACKHOLE or has nothing to run (NN_PENDING_NONE), as no force made it
+ * BLACKHOLE. */
+int nn_thunk_mark_reentered(nn_thunk_t *thunk, void *failure);
+
+/* Transition a thunk whose force failed to FAILED, keeping `failure`, an
+ * nn_failure_t * that is not NULL (asserted), as upstream's forceValue
+ * makes a value whose force threw a failed one, a thunk and an app value
+ * alike (handleEvalExceptionForThunk and handleEvalExceptionForApp in
+ * eval.cc from 2.34.0).  The thunk is BLACKHOLE, as its force made it; or
+ * PENDING, as a force that marks nothing leaves it; or FAILED already, as
+ * a force that re-entered it left it, whose failure this one replaces, as
+ * upstream's mkFailed writes over the value.  What the thunk ran is
+ * dropped, from the thunk or from the failure a re-entry left it
+ * (nn_thunk_mark_reentered): the env pages own it, so there is nothing to
+ * hand back or free.  Returns 1 on success, 0 with the thunk unchanged if
+ * it is COMPUTED, or BLACKHOLE with nothing to run (NN_PENDING_NONE), as
+ * no force made it so. */
+int nn_thunk_mark_failed(nn_thunk_t *thunk, void *failure);
 
 /* Make a PENDING application of a function to two arguments in turn
  * apply `inner`, the cell holding the value the function gave for the
@@ -279,13 +329,24 @@ int nn_thunk_mark_pending(nn_thunk_t *thunk);
  * the array cannot be allocated.  `inner` is not NULL (asserted). */
 int nn_thunk_set_inner_applied(nn_thunk_t *thunk, nn_thunk_t *inner);
 
+/* A new array of two in the env pages, `inner` and the last of `cells`,
+ * the cells of an application of form `form` (NN_PENDING_APPLY1 or
+ * NN_PENDING_APPLY2): the cells of the application of the value the
+ * function gave for the first argument to the second, as
+ * nn_thunk_set_inner_applied makes them.  NULL when the array cannot be
+ * allocated.  The form, `cells` and `inner` are asserted. */
+void **nn_thunk_inner_applied_cells(uint8_t form, void *const *cells, nn_thunk_t *inner);
+
 /* Set a non-COMPUTED thunk to COMPUTED, the setter naming the value
  * kind: an inline scalar, a builtin's index, or a C object.  Accepts PENDING or BLACKHOLE state (skips
  * blackhole for direct memoization, and fills a cell made BLACKHOLE by
- * nn_thunk_new_blackhole).  The pending payload is overwritten:
- * it is an env or an application's cells, which the env pages own, so
- * there is nothing to hand back or free.  Returns 1, or 0 with the thunk
- * unchanged if it is already COMPUTED. */
+ * nn_thunk_new_blackhole), and FAILED, as upstream writes a value over
+ * whatever the value was.  The payload is overwritten: it is an env or an
+ * application's cells, which the env pages own, or a failure, which its
+ * tracker owns, so there is nothing to hand back or free; a failure a
+ * re-entry left the thunk drops what the thunk ran
+ * (nn_thunk_mark_reentered).  Returns 1, or 0 with the thunk unchanged if
+ * it is already COMPUTED. */
 int nn_thunk_set_computed_int(nn_thunk_t *thunk, int64_t value);
 int nn_thunk_set_computed_float(nn_thunk_t *thunk, double value);
 int nn_thunk_set_computed_bool(nn_thunk_t *thunk, uint8_t value);
@@ -308,6 +369,32 @@ int nn_thunk_set_computed_primop_app(nn_thunk_t *thunk, void *app);
  * unchanged if it is not COMPUTED, is a static cell, or `value` is not
  * COMPUTED. */
 int nn_thunk_replace_computed(nn_thunk_t *thunk, const nn_thunk_t *value);
+
+/* Replace the value of a COMPUTED cell with `failure`, an nn_failure_t *
+ * that is not NULL (asserted), leaving the cell FAILED: an application's
+ * force that fails after a force that re-entered the application stored
+ * a value first, as upstream's handleEvalExceptionForApp makes the app
+ * value failed whatever it holds by then (eval.cc from 2.34.0).  The
+ * store is recorded for regions, as nn_thunk_mark_failed's is.  Returns
+ * 1, or 0 with the cell unchanged if it is not COMPUTED or is a static
+ * cell. */
+int nn_thunk_replace_failed(nn_thunk_t *thunk, void *failure);
+
+/* Put an application back to work: PENDING with `form`, NN_PENDING_APPLY1
+ * or NN_PENDING_APPLY2, and `cells`, the application's cells (both
+ * asserted).  The force of an application holds that work until it ends,
+ * as it found it or as it has kept the value its function gave for the
+ * first of two arguments (nn_thunk_inner_applied_cells), and puts it back
+ * when it is interrupted, or ends in what is no failure of the
+ * evaluation, which no value keeps, over whatever is in the cell then:
+ * the failure or the value a force that re-entered the application left,
+ * or the work such a force kept, as upstream's force of an app value
+ * makes the app it saved the value's recovery, its inner app value as
+ * that force left it (handleEvalExceptionForApp in eval.cc from 2.34.0).
+ * The store is recorded for regions, as nn_thunk_set_inner_applied's is.
+ * Returns 1, or 0 with the cell unchanged if it is BLACKHOLE, which no
+ * application is, or a static cell. */
+int nn_thunk_restore_application(nn_thunk_t *thunk, uint8_t form, void *cells);
 
 /* --- Census (nn_stats.h) --- */
 

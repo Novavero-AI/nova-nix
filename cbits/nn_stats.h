@@ -4,8 +4,8 @@
  *
  * The census reads what the allocators keep (the thunk blocks, the env
  * pages and the count and bytes of deferred applications' cells in them,
- * the tracked sets, list headers, lambdas, builtins' partial applications
- * and strings with context, the string arena's blocks and count of
+ * the tracked sets, list headers, lambdas, builtins' partial applications,
+ * strings with context and failures, the string arena's blocks and count of
  * strings, the symbol table).  Of those, only the count and bytes of
  * applications' cells and the count of strings are kept for the census
  * alone, so a process that never takes one pays for it those counters and
@@ -52,7 +52,8 @@
 #define NN_STATS_CTXSTRS    7  /* strings with context */
 #define NN_STATS_STRINGS    8  /* string and path bytes in the value arena (nn_str.h) */
 #define NN_STATS_SYMBOLS    9  /* interned names */
-#define NN_STATS_KIND_COUNT 10
+#define NN_STATS_FAILURES   10 /* the failures values keep (nn_failure.h) */
+#define NN_STATS_KIND_COUNT 11
 
 /* A count no allocator keeps: the env pages hold envs and with-scope
  * arrays side by side with no record of which is which, so without
@@ -176,8 +177,9 @@ uint32_t nn_stats_reached(uint64_t *counts, uint64_t *bytes, uint32_t max);
 
 /* The mark's own work: the objects it has entered (thunks, envs,
  * with-scope arrays, sets, list headers, items arrays, lambdas, partial
- * applications, deferred applications' cells, strings with context;
- * strings and symbols hold no pointer, and are marked and not entered)
+ * applications, deferred applications' cells, strings with context,
+ * failures; strings and symbols hold no pointer, and are marked and not
+ * entered)
  * and their bytes, and the pointers it could not place. */
 void nn_stats_visited(uint64_t *objects, uint64_t *bytes, uint64_t *unplaced);
 

@@ -8,8 +8,8 @@
  * per NN_ENV_ALIGNMENT bytes of page or per NN_STR_ALIGNMENT bytes of
  * strings, so a pointer finds its bit by a binary search over regions;
  * the code's strings are indexed only to be placed, as code is not
- * marked.  Sets, list headers, lambdas, builtins' partial applications
- * and strings with context are each their own allocation: an object
+ * marked.  Sets, list headers, lambdas, builtins' partial applications,
+ * strings with context and failures are each their own allocation: an object
  * index sorts a copy of the module's tracker (nn_tracker.h) and gives
  * each object a bit, found by a binary search for its address.
  * Addresses are compared as uintptr_t, since C orders pointers only
@@ -34,6 +34,7 @@
 #include "nn_bytecode.h"
 #include "nn_ctxstr.h"
 #include "nn_env.h"
+#include "nn_failure.h"
 #include "nn_figures.h"
 #include "nn_graph.h"
 #include "nn_lambda.h"
@@ -107,6 +108,7 @@ static struct {
     nn_object_index_t lambdas;
     nn_object_index_t primop_apps;
     nn_object_index_t ctxstrs;
+    nn_object_index_t failures;
     nn_region_index_t strings;
     nn_region_index_t code_strings;
 
@@ -503,6 +505,16 @@ static int index_ctxstrs(void)
     return object_build(&g.ctxstrs, tracked);
 }
 
+static int index_failures(void)
+{
+    const nn_tracker_t *tracked = nn_failure_tracked();
+    uint32_t i;
+    g.allocated_count[NN_STATS_FAILURES] = tracked->count;
+    for (i = 0; i < tracked->count; i++)
+        g.allocated_bytes[NN_STATS_FAILURES] += nn_failure_bytes((const nn_failure_t *)tracked->objects[i]);
+    return object_build(&g.failures, tracked);
+}
+
 /* Index an arena's strings, a bit per NN_STR_ALIGNMENT bytes its blocks
  * have handed out, and add those bytes to *used unless it is NULL.
  * Returns 0 or -1. */
@@ -553,7 +565,7 @@ int nn_stats_begin(void)
 
     if (index_thunks() != 0 || index_pages() != 0 || index_sets() != 0
         || index_lists() != 0 || index_lambdas() != 0 || index_primop_apps() != 0
-        || index_ctxstrs() != 0
+        || index_ctxstrs() != 0 || index_failures() != 0
         || index_strings() != 0) {
         nn_stats_end();
         return -1;
@@ -593,6 +605,7 @@ void nn_stats_end(void)
     object_free(&g.lambdas);
     object_free(&g.primop_apps);
     object_free(&g.ctxstrs);
+    object_free(&g.failures);
     region_free(&g.strings);
     region_free(&g.code_strings);
     free(g.items);
@@ -698,6 +711,13 @@ static void reach(int kind, const void *object)
         if (!object_find(&g.ctxstrs, p, &pos)) break;
         if (bit_set(g.ctxstrs.bits, pos)) {
             count_reached(NN_STATS_CTXSTRS, nn_ctxstr_bytes((const nn_ctxstr_t *)object));
+            work_push((uint8_t)kind, object);
+        }
+        return;
+    case NN_GRAPH_FAILURE:
+        if (!object_find(&g.failures, p, &pos)) break;
+        if (bit_set(g.failures.bits, pos)) {
+            count_reached(NN_STATS_FAILURES, nn_failure_bytes((const nn_failure_t *)object));
             work_push((uint8_t)kind, object);
         }
         return;

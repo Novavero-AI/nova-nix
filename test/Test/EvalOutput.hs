@@ -140,6 +140,18 @@ testEvalOutput = do
           pure $
             refusing "cannot convert a function application to JSON" applied
               `andThen` expecting "[1]\n" forced,
+        -- From 2.34.0 a value whose force failed is a failed value, which
+        -- the JSON writer names an error (showType in eval.cc) and the
+        -- printer and the XML writer write as a thunk.
+        runTestM "--json names a part whose force failed an error, and the printer and --xml write it unevaluated" $ do
+          let failedPart = "let s = { a = throw \"x\"; }; in builtins.seq (builtins.tryEval s.a).success s"
+          refused <- json ReadForced failedPart
+          printed <- printedInFile failedPart
+          written <- xml ReadForced XmlWithoutLocations failedPart
+          pure $
+            refusing "cannot convert an error to JSON" refused
+              `andThen` expecting "{ a = <CODE>; }" printed
+              `andThen` expecting (document "  <attrs>\n    <attr name=\"a\">\n      <unevaluated />\n    </attr>\n  </attrs>\n") written,
         -- Upstream defers a position's line and column as applications of
         -- primops that no name reaches, so a writer that forces nothing
         -- meets an application, and one that forces writes the integers.

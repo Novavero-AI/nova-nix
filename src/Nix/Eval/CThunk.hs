@@ -11,7 +11,9 @@
 -- is detected (matching C++ Nix behavior).  A deferred application is
 -- not marked, as upstream's app value is not.  A cell for a value that holds
 -- it is made BLACKHOLE with nothing to run until a setter fills it
--- ('cthunkNewBlackhole').
+-- ('cthunkNewBlackhole').  A thunk whose force failed is FAILED, keeping
+-- the failure ("Nix.Eval.CFailure"), which every later force raises
+-- again ('cthunkMarkFailed').
 --
 -- In an evaluation session ('Nix.Eval.IO.withEvalSession'):
 --
@@ -65,7 +67,10 @@ module Nix.Eval.CThunk
     -- * State transitions
     cthunkMarkBlackhole,
     cthunkMarkPending,
+    cthunkMarkFailed,
+    cthunkMarkReentered,
     cthunkSetInnerApplied,
+    cthunkInnerAppliedCells,
     cthunkSetComputedInt,
     cthunkSetComputedFloat,
     cthunkSetComputedBool,
@@ -79,6 +84,8 @@ module Nix.Eval.CThunk
     cthunkSetComputedPrimop,
     cthunkSetComputedPrimopApp,
     cthunkReplaceComputed,
+    cthunkReplaceFailed,
+    cthunkRestoreApplication,
   )
 where
 
@@ -87,6 +94,7 @@ import Data.Word (Word32, Word8)
 import Foreign.C.Types (CDouble (..), CInt (..))
 import Foreign.Ptr (Ptr, nullPtr)
 import Nix.Eval.CData (MonadCData, cdataIO)
+import Nix.Eval.CFailure (CFailurePtr)
 import Nix.Eval.CStatus (cInvariantViolated, cStatusFailure, checkedCPtr)
 import Nix.Eval.CStr (CStrPtr)
 
@@ -194,11 +202,20 @@ foreign import ccall unsafe "nn_thunk_get_primop"
 foreign import ccall unsafe "nn_thunk_set_inner_applied"
   c_nn_thunk_set_inner_applied :: CThunkPtr -> CThunkPtr -> IO CInt
 
+foreign import ccall unsafe "nn_thunk_inner_applied_cells"
+  c_nn_thunk_inner_applied_cells :: Word8 -> Ptr () -> CThunkPtr -> IO (Ptr ())
+
 foreign import ccall unsafe "nn_thunk_mark_blackhole"
   c_nn_thunk_mark_blackhole :: CThunkPtr -> IO CInt
 
 foreign import ccall unsafe "nn_thunk_mark_pending"
   c_nn_thunk_mark_pending :: CThunkPtr -> IO CInt
+
+foreign import ccall unsafe "nn_thunk_mark_failed"
+  c_nn_thunk_mark_failed :: CThunkPtr -> CFailurePtr -> IO CInt
+
+foreign import ccall unsafe "nn_thunk_mark_reentered"
+  c_nn_thunk_mark_reentered :: CThunkPtr -> CFailurePtr -> IO CInt
 
 foreign import ccall unsafe "nn_thunk_set_computed_int"
   c_nn_thunk_set_computed_int :: CThunkPtr -> Int64 -> IO CInt
@@ -238,6 +255,12 @@ foreign import ccall unsafe "nn_thunk_set_computed_primop_app"
 
 foreign import ccall unsafe "nn_thunk_replace_computed"
   c_nn_thunk_replace_computed :: CThunkPtr -> CThunkPtr -> IO CInt
+
+foreign import ccall unsafe "nn_thunk_replace_failed"
+  c_nn_thunk_replace_failed :: CThunkPtr -> CFailurePtr -> IO CInt
+
+foreign import ccall unsafe "nn_thunk_restore_application"
+  c_nn_thunk_restore_application :: CThunkPtr -> Word8 -> Ptr () -> IO CInt
 
 -- ---------------------------------------------------------------------------
 -- Allocation
@@ -373,7 +396,8 @@ cthunkPrimop primop = cdataIO $ do
 -- State queries
 -- ---------------------------------------------------------------------------
 
--- | Read the current state: 0 = PENDING, 1 = COMPUTED, 2 = BLACKHOLE.
+-- | Read the current state: 0 = PENDING, 1 = COMPUTED, 2 = BLACKHOLE,
+-- 3 = FAILED.
 cthunkState :: (MonadCData m) => CThunkPtr -> m Word8
 cthunkState = cdataIO . c_nn_thunk_state
 
@@ -382,7 +406,8 @@ cthunkState = cdataIO . c_nn_thunk_state
 -- tag names (a t'CStrPtr' for a string or a path); for a PENDING or
 -- BLACKHOLE one, its env or its application's cells, or
 -- 'Foreign.Ptr.nullPtr' for a cell with nothing to run
--- ('cthunkNewBlackhole').
+-- ('cthunkNewBlackhole'); for a FAILED one, its failure (a
+-- t'CFailurePtr').
 cthunkPayload :: (MonadCData m) => CThunkPtr -> m (Ptr ())
 cthunkPayload = cdataIO . c_nn_thunk_payload
 
@@ -419,12 +444,42 @@ cthunkGetPrimop = cdataIO . c_nn_thunk_get_primop
 cthunkMarkBlackhole :: (MonadCData m) => CThunkPtr -> m Bool
 cthunkMarkBlackhole ptr = cdataIO (accepted <$> c_nn_thunk_mark_blackhole ptr)
 
--- | Restore a BLACKHOLE thunk to PENDING after a caught throw during its force,
--- so a later force re-evaluates instead of misreporting infinite recursion.
--- Returns 'True' on success, 'False' if the thunk was not BLACKHOLE or was
+-- | Restore a BLACKHOLE thunk to PENDING after its force was interrupted,
+-- or ended in what is no failure of the evaluation, so a later force
+-- re-evaluates instead of misreporting infinite recursion, as upstream
+-- puts a thunk back when its force is interrupted
+-- (@handleEvalExceptionForThunk@ in eval.cc from 2.34.0).  A thunk a
+-- re-entry left FAILED while its force ran ('cthunkMarkReentered') takes
+-- back what it ran from its failure.
+-- Returns 'True' on success, 'False' if the thunk was neither, or was
 -- made BLACKHOLE with nothing to run ('cthunkNewBlackhole').
 cthunkMarkPending :: (MonadCData m) => CThunkPtr -> m Bool
 cthunkMarkPending ptr = cdataIO (accepted <$> c_nn_thunk_mark_pending ptr)
+
+-- | Mark a thunk FAILED after its force failed, keeping the failure,
+-- which every later force raises again, as upstream's failed value holds
+-- its exception (@Value::mkFailed@ in value.hh from 2.34.0): a BLACKHOLE
+-- thunk, as its force made it, a PENDING one, as a force that marks
+-- nothing leaves it, or a FAILED one, whose failure this replaces.  What
+-- the thunk ran is dropped.  Returns 'True' on success, 'False' if the
+-- thunk is COMPUTED or was made BLACKHOLE with nothing to run
+-- ('cthunkNewBlackhole').  A null failure aborts in C.
+cthunkMarkFailed :: (MonadCData m) => CThunkPtr -> CFailurePtr -> m Bool
+cthunkMarkFailed ptr failure = cdataIO (accepted <$> c_nn_thunk_mark_failed ptr failure)
+
+-- | Mark FAILED a BLACKHOLE thunk a force found forcing again while the
+-- thunk's own force runs, keeping the failure, the infinite recursion
+-- that force raises, as upstream's force of a black hole makes the value
+-- failed (@handleEvalExceptionForThunk@ with no env, in eval.cc from
+-- 2.34.0): a later force while the thunk's own force runs raises the
+-- failure again.  The failure names the thunk and holds what it ran until
+-- the thunk's own force ends, which takes it back ('cthunkMarkPending')
+-- or drops it ('cthunkMarkFailed', the setters).  Returns 'True' on
+-- success, 'False' with neither changed if the thunk is not BLACKHOLE or
+-- was made BLACKHOLE with nothing to run ('cthunkNewBlackhole').  A null
+-- failure, or one that names a cell already, aborts in C.
+cthunkMarkReentered :: (MonadCData m) => CThunkPtr -> CFailurePtr -> m Bool
+cthunkMarkReentered ptr failure = cdataIO (accepted <$> c_nn_thunk_mark_reentered ptr failure)
 
 -- | Make a PENDING application of a function to two arguments in turn
 -- apply the cell holding the value the function gave for the first to the
@@ -441,11 +496,28 @@ cthunkSetInnerApplied ptr inner = cdataIO $ do
     then cStatusFailure "nn_thunk_set_inner_applied" "the cells of the application could not be allocated"
     else pure (accepted status)
 
+-- | The cells of the application of the cell holding the value the
+-- function gave for the first argument to the second, a new pair in the
+-- env pages, given the form and cells of an application of two arguments
+-- in turn ('cthunkPendingForm', 'cthunkPayload'), as
+-- 'cthunkSetInnerApplied' makes them: what the force of the application
+-- puts back when it is interrupted after a force that re-entered it left
+-- its cell failed or computed ('cthunkRestoreApplication').  Raises
+-- 'Nix.Eval.CStatus.CAllocationFailed' when the pair cannot be allocated.
+-- A form that is no application's, or null cells, abort in C.
+cthunkInnerAppliedCells :: (MonadCData m) => Word8 -> Ptr () -> CThunkPtr -> m (Ptr ())
+cthunkInnerAppliedCells form cells inner = cdataIO $ do
+  held <- c_nn_thunk_inner_applied_cells form cells inner
+  if held == nullPtr
+    then cStatusFailure "nn_thunk_inner_applied_cells" "the cells of the application could not be allocated"
+    else pure held
+
 -- The setters below store a value in a thunk that is not yet COMPUTED, a
 -- cell made BLACKHOLE to be filled among them, and answer 'True', or
 -- leave a COMPUTED thunk as it was and answer 'False'.
--- The pending payload they overwrite is an env or an application's
--- cells, which the env pages own, so nothing is handed back.
+-- The payload they overwrite is an env or an application's cells, which
+-- the env pages own, or a failure, which its tracker owns, so nothing is
+-- handed back.
 
 -- | Store an inline int64.
 cthunkSetComputedInt :: (MonadCData m) => CThunkPtr -> Int64 -> m Bool
@@ -503,6 +575,29 @@ cthunkSetComputedPrimopApp ptr app = cdataIO (accepted <$> c_nn_thunk_set_comput
 -- not COMPUTED.
 cthunkReplaceComputed :: (MonadCData m) => CThunkPtr -> CThunkPtr -> m Bool
 cthunkReplaceComputed ptr value = cdataIO (accepted <$> c_nn_thunk_replace_computed ptr value)
+
+-- | Replace the value of a COMPUTED cell with a failure, leaving it
+-- FAILED: a deferred application's failure over the value a force that
+-- re-entered it stored first, as upstream's @handleEvalExceptionForApp@
+-- (eval.cc from 2.34.0) makes the app value failed whatever it holds by
+-- then.  'False', with the cell unchanged, if it is not COMPUTED or is a
+-- static cell.  A null failure aborts in C.
+cthunkReplaceFailed :: (MonadCData m) => CThunkPtr -> CFailurePtr -> m Bool
+cthunkReplaceFailed ptr failure = cdataIO (accepted <$> c_nn_thunk_replace_failed ptr failure)
+
+-- | Put a deferred application back to work, PENDING with a form and
+-- cells: those its force found it holding ('cthunkPendingForm',
+-- 'cthunkPayload'), or the pair it made as it kept the value its function
+-- gave for the first of two arguments ('cthunkInnerAppliedCells'), over
+-- whatever is in the cell, what a force that re-entered it left among
+-- them: the force of an application that is interrupted, or ends in what
+-- is no failure of the evaluation, as upstream's force of an app value
+-- makes the app it saved the value's recovery (@handleEvalExceptionForApp@
+-- in eval.cc from 2.34.0).  'False', with the cell unchanged, if it is
+-- BLACKHOLE, which no application is, or a static cell.  A form that is no
+-- application's, or null cells, abort in C.
+cthunkRestoreApplication :: (MonadCData m) => CThunkPtr -> Word8 -> Ptr () -> m Bool
+cthunkRestoreApplication ptr form cells = cdataIO (accepted <$> c_nn_thunk_restore_application ptr form cells)
 
 -- | A transition's C answer: 1 when it ran, 0 when the thunk's state
 -- refused it.

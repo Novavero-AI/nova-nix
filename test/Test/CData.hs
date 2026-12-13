@@ -49,6 +49,7 @@ import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CAttrSet (CAttrSetStep (..), cattrsetFind, cattrsetFreeze, cattrsetFromNames, cattrsetIndex, cattrsetInsert, cattrsetLookup, cattrsetMember, cattrsetNew, cattrsetRemoveKeys, cattrsetSetValue, cattrsetSize, cattrsetUnion, cattrsetUpdate, cattrsetWalk, cattrsetWalkNext, flatCAttrSet)
 import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringBytes, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, shownpartPath, shownpartText, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CCtxStr (cctxstrNew)
+import Nix.Eval.CFailure (FailureKind (..), cfailureNew)
 import Nix.Eval.CLambda (LambdaCode (..), clambdaAllowExtra, clambdaFormalCount, clambdaFormalsType, clambdaNew, clambdaShape, clambdaShapeAllowExtra, clambdaShapeFormalCount, clambdaShapeFormalsType)
 import Nix.Eval.CList (CList (..), clistFromThunks)
 import Nix.Eval.CPrimop (cprimopAppNew)
@@ -110,7 +111,7 @@ servedLine = "served without an exception"
 
 -- | The paths a library user reaches the C layer by.  The first C call
 -- of each of the first five lands in a different sub-arena, and of each
--- of the next four in a different tracker of the objects the arena's
+-- of the next five in a different tracker of the objects the arena's
 -- teardown frees one by one (cbits/nn_tracker.h), where an object made
 -- outside every session would be freed by the next session's end under
 -- whoever held it.  One runs a whole session first, so both ends of the
@@ -138,13 +139,14 @@ arenaGuardPaths =
     noArena "symbol" "nn_symbol_intern" (void (symbolIntern "a")),
     noArena "env" "nn_env_new" (void (evaluated VNull >>= \nullCell -> newEnv EnvClosure Nothing [nullCell])),
     -- A plain lambda (formals type 0) with no env, builtin 0 applied to
-    -- the shared null cell, and a context string with no text: each
-    -- allocator stores what it is given without reading it, so the
-    -- tracker's refusal is what stops it.
+    -- the shared null cell, a context string with no text, and a failure
+    -- with a line: each allocator stores what it is given without
+    -- reading it, so the tracker's refusal is what stops it.
     noArena "set" "nn_attrset_new" (void (cattrsetNew SetLiteral 1)),
     noArena "lambda" "nn_lambda_new" (void (clambdaNew nullPtr (LambdaCode 0) 0 0 0 0)),
     noArena "partial-application" "nn_primop_app_new" (void (cprimopAppNew 0 0 [cthunkNull])),
     noArena "context-string" "nn_ctxstr_new" (void (cctxstrNew nullPtr 0)),
+    noArena "failure" "nn_failure_new" (void (cfailureNew FailureThrown 1 "a" ["b"])),
     noArena "after-session" "nn_bc_emit" (inTestSession (pure ()) >> evalNamelessProgram),
     noArena "symbol-read" "nn_symbol_text" (void (evaluate (symbolText (Symbol 1)))),
     noArena "symbol-lookup" "nn_symbol_find" (void symbolsInterned),

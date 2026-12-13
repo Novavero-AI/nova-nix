@@ -3,8 +3,9 @@
 -- | The evaluator's boundary with the C data layer.
 --
 -- Thunks, environments, attribute sets, lists, lambdas, the bytes of
--- strings and paths, strings with context, interned names and the
--- bytecode the evaluator runs all live in C (@cbits/@), reached through
+-- strings and paths, strings with context, the failures values keep,
+-- interned names and the bytecode the evaluator runs all live in C
+-- (@cbits/@), reached through
 -- the bindings in the @Nix.Eval.C*@ modules, "Nix.Eval.Symbol" and
 -- "Nix.Eval.SourcePos".  Every read of,
 -- write to and allocation in that memory the evaluator makes is a
