@@ -70,12 +70,13 @@ jobs:
         # means nova-nix changed.  The derivation-show rows are the 2.34.9
         # and 2.36.0 ones, whose Nix prints the derivation JSON of format
         # version 4; the 2.24.9 row's prints the format before it.  The
-        # develop rows are those two too: from 2.34.9 upstream's get-env.sh
-        # is the file nova-nix ships, so a capture is the same derivation,
-        # and the script quotes every word, where 2.24.9's get-env.sh is
-        # another file and its script quotes a word only when it must.  The
-        # package-set row is the 2.36.0 one: the package set holds its graph
-        # and its fetchurl to that Nix.
+        # develop row is the 2.36.0 one: its Nix stores get-env.sh as the
+        # file's own bytes, as nova-nix does.  2.34.9 stores the same file
+        # after a newline, so its capture is another derivation, at other
+        # output paths, and bash numbers the script's lines one higher;
+        # 2.24.9's get-env.sh is another file.  The package-set row is the
+        # 2.36.0 one too: the package set holds its graph and its fetchurl
+        # to that Nix.
         include:
           - channel: "24.11"
             nix: "2.24.9"
@@ -87,7 +88,7 @@ jobs:
             nix: "2.34.9"
             rev: 6f06d204d8f2d8761d9da78778745974a3216381
             derivation-show: true
-            develop: true
+            develop: false
             package-set: false
           - channel: unstable
             nix: "2.36.0"
@@ -297,8 +298,8 @@ jobs:
       # that sets them again, and the environment of the shell `develop`
       # starts.  Upstream downloads the stdenv's tools into /nix/store and
       # nova-nix, in a mount namespace with a scratch directory over /nix,
-      # into that.  It runs whatever the evaluator cases found, on the rows
-      # whose Nix ships the get-env.sh nova-nix does.
+      # into that.  It runs whatever the evaluator cases found, on the row
+      # whose Nix stores get-env.sh as nova-nix does.
       - name: develop and print-dev-env vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.develop }}
         run: |

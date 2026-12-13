@@ -1125,7 +1125,7 @@ genKindedDerivation = do
 -- | The derivation develop builds to capture a target's environment
 -- ("Nix.Develop.Capture"), over fixtures and over generated derivations.
 -- The script is data/develop/get-env.sh, and its store path is the one
--- upstream 2.34.9 and 2.35.4 add the same bytes at.
+-- upstream 2.36.0 adds it at, the file's own bytes under that path.
 testDevelopCapture :: IO [Bool]
 testDevelopCapture = do
   putStrLn "develop/capture"
@@ -1133,10 +1133,12 @@ testDevelopCapture = do
   let capture name target check = assertRight "script" scriptPath $ \script -> assertRight "capture" (captureDerivation script name [] target) (check script)
       taken target = capture "hello" target (\_ _ -> Pass)
       refused target failure = assertRight "script" scriptPath $ \script -> assertEqual "refusal" (Left failure) (drvFilePath <$> captureDerivation script "hello" [] target)
+      -- A fixture's capture, over input derivations with these modulo hashes.
+      captureOver hashes name target check = assertRight "script" scriptPath $ \script -> assertRight "capture" (captureDerivation script name hashes target) check
   sequence
     [ runTest "get-env.sh is at the store path upstream adds it at"
         $ assertRight "script" scriptPath
-        $ assertEqual "path" "/nix/store/hyhh9rhzxhzmfspllmpf75xzkzns109r-get-env.sh" . storePathToText defaultStoreDir,
+        $ assertEqual "path" "/nix/store/kwl2469wkl5cc59zfmyapqx8qss0006n-get-env.sh" . storePathToText defaultStoreDir,
       runTest "the script is the builder's one argument and an input source, and the capture is named NAME-env" $
         capture "hello" plain $ \script file ->
           let result = drvFileDerivation file
@@ -1144,6 +1146,44 @@ testDevelopCapture = do
                 `andThen` assertEqual "inputSrcs" [source, script] (drvInputSrcs result)
                 `andThen` assertEqual "name" (Just "hello-env") (Map.lookup "name" (drvEnv result))
                 `andThen` assertEqual "file" "hello-env.drv" (spName (drvFilePath file)),
+      -- The three tests below pin each capture to what upstream's steps
+      -- give its target.  Every expected path and byte was worked out apart
+      -- from nova-nix, by a separate model of upstream's hashing, which
+      -- reproduces each upstream path testInputAddressed pins.
+      runTest "a capture is upstream's derivation byte for byte: the script is the builder's one argument and an input source, the input derivation is kept, and the outputs are filled in under NAME-env" $
+        captureOver [(dependencyHash, ["out"])] "hello" pinnedPlain $ \file ->
+          assertEqual
+            "ATerm"
+            ( mconcat
+                [ "Derive([(\"dev\",\"/nix/store/1j1rdgqrl057il91033x9a42m3dpv8jn-hello-env-dev\",\"\",\"\"),(\"out\",\"/nix/store/p88kda00yhj1266njjxjv85wc9gmyy50-hello-env\",\"\",\"\")],",
+                  "[(\"/nix/store/33333333333333333333333333333333-dep.drv\",[\"out\"])],",
+                  "[\"/nix/store/11111111111111111111111111111111-builder.sh\",\"/nix/store/kwl2469wkl5cc59zfmyapqx8qss0006n-get-env.sh\"],",
+                  "\"x86_64-linux\",\"/nix/store/00000000000000000000000000000000-bash/bin/bash\",[\"/nix/store/kwl2469wkl5cc59zfmyapqx8qss0006n-get-env.sh\"],",
+                  "[(\"awkward\",\"a\\\"b\\\\c\\nd\"),(\"builder\",\"/nix/store/00000000000000000000000000000000-bash/bin/bash\"),(\"dev\",\"/nix/store/1j1rdgqrl057il91033x9a42m3dpv8jn-hello-env-dev\"),(\"name\",\"hello-env\"),(\"out\",\"/nix/store/p88kda00yhj1266njjxjv85wc9gmyy50-hello-env\"),(\"outputs\",\"out dev\"),(\"stdenv\",\"/nix/store/66666666666666666666666666666666-stdenv\"),(\"system\",\"x86_64-linux\")])"
+                ]
+            )
+            (drvFileATerm file)
+            `andThen` assertEqual
+              "paths"
+              ( "/nix/store/yvas3gsdnwyjnx5kyynr61xw44g7zxg5-hello-env.drv",
+                [("dev", "/nix/store/1j1rdgqrl057il91033x9a42m3dpv8jn-hello-env-dev"), ("out", "/nix/store/p88kda00yhj1266njjxjv85wc9gmyy50-hello-env")]
+              )
+              (drvFilePathTexts file),
+      runTest "a structured target's capture is upstream's derivation: outputChecks gone, __json written again sorted, and name a variable" $
+        captureOver [] "s" pinnedStructured $ \file ->
+          assertEqual
+            "paths"
+            ( "/nix/store/afjmwc0jwaxg4vj83iahriiyv07an7wg-s-env.drv",
+              [("lib", "/nix/store/4909gh3a4djv9kzqz9p2flajjpn16rw1-s-env-lib"), ("out", "/nix/store/92mbv40aavv2i3jcrykcjli26497ad5a-s-env")]
+            )
+            (drvFilePathTexts file)
+            `andThen` assertEqual "__json" (Just "{\"a\":[1,\"x\"],\"name\":\"s\",\"outputs\":[\"out\",\"lib\"],\"z\":1}") (Map.lookup "__json" (drvEnv (drvFileDerivation file))),
+      runTest "a fixed-output target's capture is upstream's derivation: its hash variables kept, its output input-addressed under NAME-env" $
+        captureOver [] "f" pinnedFixed $ \file ->
+          assertEqual
+            "paths"
+            ("/nix/store/sxi0cf2k4nk5nvvrs56wwpmy9imh1960-f-env.drv", [("out", "/nix/store/jr6119nmh8s1dj5z1063b22bsrimf0jf-f-env")])
+            (drvFilePathTexts file),
       runTest "a script already among the input sources is there once" $
         assertRight "script" scriptPath $ \script ->
           let target = plain {drvInputSrcs = [script, source]}
@@ -1206,6 +1246,70 @@ testDevelopCapture = do
       (plainDerivation "hello" [("allowedReferences", "a"), ("allowedRequisites", "b"), ("disallowedReferences", "c"), ("disallowedRequisites", "d"), ("kept", "k")])
         { drvBuilder = bash,
           drvInputSrcs = [source]
+        }
+    -- The targets the pinned captures are made of, as upstream reads them
+    -- from the store: filled in, with the checks and the structured
+    -- attributes' outputChecks still there.
+    dependencyHash = "8ce3e71ef8635d2bf27913bb680d7f88ad0238ea42c779c4b30f4e587d07da8e" :: Text
+    pinnedPlain =
+      Derivation
+        { drvOutputs = [DerivationOutput "dev" (StorePath "44444444444444444444444444444444" "hello-dev") "" "", DerivationOutput "out" (StorePath "55555555555555555555555555555555" "hello") "" ""],
+          drvInputDrvs = Map.singleton (StorePath "33333333333333333333333333333333" "dep.drv") ["out"],
+          drvInputSrcs = [source],
+          drvPlatform = X86_64_Linux,
+          drvBuilder = bash,
+          drvArgs = ["-e", pathBytes source],
+          drvEnv =
+            Map.fromList
+              [ ("allowedReferences", "x"),
+                ("allowedRequisites", "y"),
+                ("awkward", "a\"b\\c\nd"),
+                ("builder", bash),
+                ("dev", "/nix/store/44444444444444444444444444444444-hello-dev"),
+                ("disallowedReferences", "z"),
+                ("disallowedRequisites", "w"),
+                ("name", "hello"),
+                ("out", "/nix/store/55555555555555555555555555555555-hello"),
+                ("outputs", "out dev"),
+                ("stdenv", "/nix/store/66666666666666666666666666666666-stdenv"),
+                ("system", "x86_64-linux")
+              ]
+        }
+    pinnedStructured =
+      Derivation
+        { drvOutputs = [DerivationOutput "lib" (StorePath "44444444444444444444444444444444" "s-lib") "" "", DerivationOutput "out" (StorePath "55555555555555555555555555555555" "s") "" ""],
+          drvInputDrvs = Map.empty,
+          drvInputSrcs = [],
+          drvPlatform = X86_64_Linux,
+          drvBuilder = bash,
+          drvArgs = ["-e", pathBytes source],
+          drvEnv =
+            Map.fromList
+              [ ("__json", "{ \"z\": 1, \"outputChecks\": { \"out\": { \"allowedReferences\": [] } }, \"a\": [1, \"x\"], \"name\": \"s\", \"outputs\": [\"out\", \"lib\"] }"),
+                ("allowedReferences", "kept"),
+                ("lib", "/nix/store/44444444444444444444444444444444-s-lib"),
+                ("name", "s"),
+                ("out", "/nix/store/55555555555555555555555555555555-s")
+              ]
+        }
+    pinnedFixed =
+      Derivation
+        { drvOutputs = [DerivationOutput "out" (StorePath "77777777777777777777777777777777" "f") "r:sha256" fixedHash],
+          drvInputDrvs = Map.empty,
+          drvInputSrcs = [],
+          drvPlatform = X86_64_Linux,
+          drvBuilder = bash,
+          drvArgs = [],
+          drvEnv =
+            Map.fromList
+              [ ("builder", bash),
+                ("name", "f"),
+                ("out", "/nix/store/77777777777777777777777777777777-f"),
+                ("outputHash", TE.encodeUtf8 fixedHash),
+                ("outputHashAlgo", "sha256"),
+                ("outputHashMode", "recursive"),
+                ("system", "x86_64-linux")
+              ]
         }
     -- Upstream reads a structured derivation's name from __json; the
     -- variable it adds is the capture's alone.

@@ -1,5 +1,5 @@
 -- | The derivation @nix develop@ builds to capture a target's build
--- environment, as upstream Nix 2.35.4 makes it
+-- environment, as upstream Nix 2.36.0 makes it
 -- (@getDerivationEnvironment@ in @src\/nix\/develop.cc@).
 --
 -- The capture is the target's derivation with upstream's @get-env.sh@ as
@@ -16,7 +16,6 @@
 module Nix.Develop.Capture
   ( -- * The script
     getEnvScriptName,
-    getEnvScriptContents,
     getEnvScriptPath,
 
     -- * The capture
@@ -57,20 +56,17 @@ import qualified Nix.Store.Path as SP
 getEnvScriptName :: Text
 getEnvScriptName = "get-env.sh"
 
--- | What upstream stores for @get-env.sh@, given the file's bytes: a
--- newline, then the file.  Upstream's build embeds the file in a raw
--- string literal its generator opens with @R"__NIX_STR(@ and a newline (the
--- @gen_header@ generator in
--- @nix-meson-build-support\/generate-header\/meson.build@, from 2.34.9), so
--- the string, and the store object made from it, starts with that newline.
-getEnvScriptContents :: ByteString -> ByteString
-getEnvScriptContents = BC.cons '\n'
-
 -- | The store path of @get-env.sh@, given the file's bytes: a text object
 -- with no references, as upstream adds it (@getDerivationEnvironment@ in
--- develop.cc).
+-- develop.cc), and holding the file's bytes as they are, which the caller
+-- writes under this path.  Bash then numbers the script's lines as the file
+-- does: @LINENO@ in the captured environment is a line of the file.
+--
+-- Upstream 2.34.9 and 2.35.4 store a newline before the file, left by the
+-- raw string literal their build wraps it in, and 2.36.0 embeds the file
+-- with @#embed@, which adds nothing.  nova-nix follows the newest release.
 getEnvScriptPath :: ByteString -> Either BadStorePath StorePath
-getEnvScriptPath file = makeTextPath getEnvScriptName (sha256Digest (getEnvScriptContents file)) []
+getEnvScriptPath file = makeTextPath getEnvScriptName (sha256Digest file) []
 
 -- ---------------------------------------------------------------------------
 -- The capture

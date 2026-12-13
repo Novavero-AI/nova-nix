@@ -42,7 +42,8 @@
 #     builder sets each of those whether or not it is sandboxed.
 #   - The directory of the structured attributes' files, which both sides
 #     name after a process id and a counter: nix-dev-env-PID-N for
-#     print-dev-env and nix-develop-PID-N for develop.
+#     print-dev-env and nix-develop-PID-N for develop.  Both make it under
+#     their TMPDIR, which is the same directory for both sides.
 #   - The directory the script makes with `mktemp -d -t nix-shell.XXXXXX`,
 #     whose last six characters are random.
 #
@@ -125,16 +126,18 @@ scratch=$(mktemp -d) || exit 1
 trap 'chmod -R u+w "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
 work=$scratch/work
 mkdir "$work" "$scratch/upstream" "$scratch/nova" "$scratch/nova-root" \
-  "$scratch/upstream-home" "$scratch/nova-home" "$scratch/nova-conf"
+  "$scratch/upstream-home" "$scratch/nova-home" "$scratch/nova-conf" "$scratch/tmp"
 
 echo "upstream: $("$nixBin" --version 2>&1 | head -n1)"
 echo "nova-nix: $("$novaBin" --version 2>&1 | head -n1)"
 echo "nixpkgs:  $nixpkgs"
 echo
 
-# Upstream's side, as the user the job runs as, through its daemon.
+# Upstream's side, as the user the job runs as, through its daemon.  Each
+# side is given the same TMPDIR, since upstream's keeps the runner's and
+# nova-nix's starts with none.
 upstream=(env PATH="$shellPath" HOME="$scratch/upstream-home" XDG_CACHE_HOME="$scratch/upstream-home/cache"
-  "$nixBin" --extra-experimental-features nix-command)
+  TMPDIR="$scratch/tmp" "$nixBin" --extra-experimental-features nix-command)
 for attr in "${attrs[@]}"; do
   target=(-I "nixpkgs=$nixpkgs" -f "$repoRoot/.github/parity/develop.nix" "$attr")
   runTo "$scratch/upstream" "$attr.json" "${upstream[@]}" print-dev-env "${target[@]}" --json
@@ -150,7 +153,7 @@ done
 sudo -n unshare --mount --propagation private -- \
   sh -c 'root=$1; uid=$2; gid=$3; shift 3; mount --bind "$root" /nix && exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"' \
   sh "$scratch/nova-root" "$(id -u)" "$(id -g)" \
-  env -i PATH="$shellPath" HOME="$scratch/nova-home" XDG_CACHE_HOME="$scratch/nova-home/cache" \
+  env -i PATH="$shellPath" HOME="$scratch/nova-home" XDG_CACHE_HOME="$scratch/nova-home/cache" TMPDIR="$scratch/tmp" \
   NIX_STATE_HOME="$scratch/nova-home/state" NIX_CONF_DIR="$scratch/nova-conf" \
   XDG_CONFIG_HOME="$scratch/nova-home/config" XDG_CONFIG_DIRS="$scratch/nova-conf" \
   NIX_DATA_DIR="$repoRoot/data" \

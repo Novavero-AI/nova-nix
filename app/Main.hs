@@ -60,7 +60,7 @@ import Nix.Daemon.StoreChoice (StoreChoice (..), StoreProbe (..), StoreTarget (.
 import Nix.DependencyGraph (DepNode (..), buildDepGraphFrom)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileATerm, drvFileDerivation, drvFilePath, toATerm)
 import Nix.Derivation.Json (derivationsJson)
-import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptContents, getEnvScriptName, getEnvScriptPath, noEnvironmentMessage)
+import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation, captureFailureMessage, environmentOutput, getEnvScriptName, getEnvScriptPath, noEnvironmentMessage)
 import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
 import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), bashProgram, developHost, shellArguments, shellEnvironment, shellModeFor)
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes, readOnce)
@@ -1744,7 +1744,7 @@ recordCapture script scriptPath name drv = do
   case captureDerivation scriptPath name inputHashes drv of
     Left failure -> pure (Left failure)
     Right capture -> do
-      void (writeToStore getEnvScriptName (getEnvScriptContents script) [])
+      void (writeToStore getEnvScriptName script [])
       recordDrvAterm (storePathToText defaultStoreDir (drvFilePath capture)) (drvFileATerm capture)
       pure (Right capture)
 

@@ -2066,6 +2066,9 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
     _ -> pure (Left ())
   refusedStore <- Dir.doesDirectoryExist (root </> "refused-store")
   refusedScripts <- if refusedStore then filter ("-get-env.sh" `isSuffixOf`) <$> Dir.listDirectory (root </> "refused-store") else pure []
+  storedScriptNames <- filter ("-get-env.sh" `isSuffixOf`) <$> Dir.listDirectory store
+  storedScripts <- traverse (BS.readFile . (store </>)) storedScriptNames
+  scriptFile <- BS.readFile ("data" </> "develop" </> "get-env.sh")
   runs <- BS8.lines <$> BS.readFile marker
   leftBehind <- Dir.listDirectory shellTemp
   sequence
@@ -2116,6 +2119,10 @@ runDevelopCLI bash binary fixture ambientEnv root store marker shellTemp = do
       runTest "a builder that is not bash is refused in upstream's words, and get-env.sh is not written" $
         refusedWith "error: 'nix develop' only works on derivations that use 'bash' as their builder" notBash
           `andThen` assertEqual "written" [] refusedScripts,
+      -- The line bash reports for a command is a line of the stored script,
+      -- so a line put before the file moves every LINENO it captures.
+      runTest "get-env.sh is stored as the file's own bytes, with no line before it" $
+        assertEqual "stored" [scriptFile] storedScripts,
       runTest "after a substitution over HTTP, the command starts with the descriptors a process started directly has" $
         assertRight "substituted" descriptors $ \listing ->
           assertEqual "descriptors" (snd3 direct) listing,
