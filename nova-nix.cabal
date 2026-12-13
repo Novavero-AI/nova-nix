@@ -262,13 +262,13 @@ library
     , tar                 >= 0.7.1 && < 0.8
     , text                >= 2.0 && < 2.2
     , time                >= 1.9 && < 1.17
+    -- liblzma's binding, whose decoder gives back the bytes after an xz
+    -- stream, as a zip entry that xz compresses needs (Nix.Fetch.Zip).
+    , xz                  >= 5.6.3 && < 5.7
     -- 0.7 is the first whose Codec.Compression.GZip exports the
     -- DecompressError a corrupt stream throws, which builtin:unpack catches.
     , zlib                >= 0.7 && < 0.8
     , zstd                >= 0.1 && < 0.2
-    -- liblzma's binding, whose decoder gives back the bytes after an xz
-    -- stream, as a zip entry that xz compresses needs (Nix.Fetch.Zip).
-    , xz                  >= 5.6.3 && < 5.7
 
   -- Platform calls base cannot express: the exclusive create behind NAR
   -- unpacking (Nix.Store.Exclusive), reading the environment as bytes on
@@ -556,9 +556,9 @@ test-suite nova-nix-test
     , tar                 >= 0.7.1 && < 0.8
     , text                >= 2.0 && < 2.2
     , time                >= 1.9 && < 1.17
+    , xz                  >= 5.6.3 && < 5.7
     , zlib                >= 0.7 && < 0.8
     , zstd                >= 0.1 && < 0.2
-    , xz                  >= 5.6.3 && < 5.7
 
   -- On Windows the store access tests read a directory's DACL back
   -- through advapi32 (DirDacl), the daemon's pipe tests make tokens and

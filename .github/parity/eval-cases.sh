@@ -2246,8 +2246,9 @@ fi
 # libarchive reads an entry bzip2, xz or zstd compresses whose sizes follow
 # its data from 3.8.9: the 2.36.0 release links 3.8.10.  Before, it cuts
 # the decoder's input to the compressed size the header gives, which for
-# such an entry is nothing, and refuses the entry as truncated, as the
-# 3.8.4 that the 2.34.9 release links does.
+# such an entry is nothing, and refuses the entry, as truncated for bzip2
+# and zstd and with an xz error for xz, as the 3.8.4 that the 2.34.9
+# release links does.
 if upstreamAtLeast 2.36.0; then
   withNovaStore checkValue "entries bzip2 and xz compress, whose sizes follow their data" "$(zipOf trailing.zip.gz)"
   withNovaStore checkValue "an entry zstd compresses, whose sizes follow its data" "$(zipOf trailing-zstd.zip.gz)"

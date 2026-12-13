@@ -23,6 +23,7 @@ module Nix.Compression.Decoder
 where
 
 import qualified Codec.Compression.Zstd.FFI as Zstd
+import Control.Exception (mask_)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Internal as BSI
@@ -117,13 +118,16 @@ bzStreamEnd = 4
 
 -- | A decoder of a bzip2 stream, started as libarchive's zip reader
 -- starts one, or libbz2's status for why it cannot be.  A call that fails
--- gives libbz2's status.
+-- gives libbz2's status.  The stream is given to its finalizer before an
+-- asynchronous exception can arrive, so none leaks it.
 bzip2Decoder :: IO (Either Int (Decoder IO Int))
 bzip2Decoder = alloca $ \statusAt -> do
-  stream <- c_bunzipNew statusAt
-  if stream == nullPtr
-    then Left . fromIntegral <$> peek statusAt
-    else newForeignPtr c_bunzipFree stream >>= \held -> Right <$> heldDecoder "bzip2" bzip2OutputBytes held bzip2Call
+  started <- mask_ $ do
+    stream <- c_bunzipNew statusAt
+    if stream == nullPtr
+      then Left . fromIntegral <$> peek statusAt
+      else Right <$> newForeignPtr c_bunzipFree stream
+  traverse (\held -> heldDecoder "bzip2" bzip2OutputBytes held bzip2Call) started
 
 -- | One call of libbz2's decoder over as much of the input as a call
 -- takes, into the output buffer given: the bytes it wrote and took, and
@@ -155,12 +159,13 @@ zstdOutputBytes = fromIntegral Zstd.dstreamOutSize
 -- why it cannot be started.  'Ended' says a frame has ended with all of
 -- its output given, and the next call starts the next frame.  A call that
 -- fails gives libzstd's name for the error.  Memory the decoder cannot be
--- given is an 'IOError', as any allocation that fails is.
+-- given is an 'IOError', as any allocation that fails is.  The stream is
+-- given to its finalizer before an asynchronous exception can arrive, so
+-- none leaks it.
 zstdDecoder :: IO (Either Text (Decoder IO Text))
 zstdDecoder = do
-  stream <- Zstd.checkAlloc "ZSTD_createDStream" Zstd.createDStream
-  held <- newForeignPtr Zstd.p_freeDStream stream
-  started <- Zstd.initDStream stream
+  held <- mask_ (Zstd.checkAlloc "ZSTD_createDStream" Zstd.createDStream >>= newForeignPtr Zstd.p_freeDStream)
+  started <- withForeignPtr held Zstd.initDStream
   if Zstd.isError started
     then finalizeForeignPtr held >> pure (Left (T.pack (Zstd.getErrorName started)))
     else Right <$> heldDecoder "zstd" zstdOutputBytes held zstdCall

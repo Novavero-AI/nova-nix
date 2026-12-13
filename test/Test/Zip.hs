@@ -57,11 +57,12 @@ import Foreign.Ptr (Ptr, castPtr, minusPtr, nullPtr, plusPtr)
 import Foreign.Storable (peek, poke)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats, getRTSStatsEnabled)
 import Nix.Compression.Decoder (zstdOutputBytes)
+import Nix.Compression.Stream (Compression (Gzip), withDecompressed)
 import Nix.Fetch.Archive (Allowance (..), FetchFailure (..), Finish, Opening (..), Unpacking (..), drainZip, readZipArchive, sinkedTree, unpackArchive, unpackArchiveFile, unpackDirectory)
 import Nix.Fetch.Cover (coverAdd, emptyCover, spanOf)
 import Nix.Fetch.Download (DownloadSource (..), isZipDownload)
 import Nix.Fetch.FileUrl (FileRead (..), fileUrlRead)
-import Nix.Fetch.Tar (TarEntry)
+import Nix.Fetch.Tar (TarEntry (..))
 import Nix.Fetch.Tree (Blob (..), Tree (..), blobFile)
 import Nix.Fetch.Zip (Random (..), Reading (..), ZipBody (..), ZipStep (..), crc32, crc32In, retainEntry, seekableZip, startsZip, zipDecoders, zipReader)
 import Nix.Store.Path (windowsStoreDir)
@@ -324,9 +325,13 @@ localEntry m =
       | otherwise = littleEndian32 . fromIntegral
     descriptor = case memberTrailer m of
       InHeader -> BS.empty
-      DescriptorSigned -> "PK\x07\x08" <> descriptorFields
+      DescriptorSigned -> descriptorSignature <> descriptorFields
       DescriptorBare -> descriptorFields
     descriptorFields = littleEndian32 crc <> wide (BS.length payload) <> wide (BS.length (memberBody m))
+
+-- | What opens a data descriptor that has a signature.
+descriptorSignature :: ByteString
+descriptorSignature = "PK\x07\x08"
 
 -- | A date, the first of January 1980, that every member is stamped with.
 dosDate :: Word16
@@ -537,7 +542,7 @@ heapRiseStreaming archive = do
       ZipChunk chunk next -> do
         let size = total + BS.length chunk
         sampled <- if size `div` heapSampleBytes > total `div` heapSampleBytes then Just <$> liveHeapBytes else pure Nothing
-        next >>= go baseline size (maybe peak (\live -> max peak (if live > baseline then live - baseline else 0)) sampled)
+        next >>= go baseline size (maybe peak (max peak . risenAbove baseline) sampled)
       ZipEnd _ -> pure (Right (peak, total))
       ZipBodyFail failure -> pure (Left (T.pack (show failure)))
 
@@ -590,7 +595,7 @@ heapRiseInDirectory limit (archive, directoryAt) = do
               count <- atomicModifyIORef' pulls (\seen -> (seen + 1, seen + 1))
               when (count == directorySampleChunk) $ do
                 live <- liveHeapBytes
-                writeIORef risen (Just (if live > baseline then live - baseline else 0))
+                writeIORef risen (Just (risenAbove baseline live))
               source
             else source
   started <- seekableZip ReadLikeLibarchive limit zipDecoders (Random (fromIntegral (BS.length archive)) open)
@@ -645,6 +650,55 @@ heapCase label size makeMember = measuringHeap $ do
     Left failure -> Fail (label <> ": " <> failure)
     Right (rise, total) -> assertEqual (label <> ": the heap rose by " <> T.pack (show rise) <> " bytes") (size, True) (total, rise <= heapRiseLimit)
 
+-- | How far the live heap is above a baseline, or none when it is below.
+risenAbove :: Word64 -> Word64 -> Word64
+risenAbove baseline live
+  | live > baseline = live - baseline
+  | otherwise = 0
+
+-- | The bytes of zeros 'passedArchive' passes over.
+passedBytes :: Int
+passedBytes = 64 * mebibyte
+
+-- | A zip whose first entry is a stored directory with its sizes after its
+-- data, 'passedBytes' of zeros that hold no descriptor signature, then the
+-- descriptor, and a file named @f@.  The zeros are one chunk repeated, so
+-- the archive is never held at its size.
+passedArchive :: BL.ByteString
+passedArchive = BL.fromChunks (opening : replicate (passedBytes `div` heapStreamPiece) (BS.replicate heapStreamPiece 0) ++ [closing, localEntry (stored "f" "x")])
+  where
+    (opening, closing) = BS.breakSubstring descriptorSignature (localEntry ((directoryMember "d") {memberTrailer = DescriptorSigned}))
+
+-- | The most the live heap rose above its size at the start while the
+-- streaming reader passed over the directory of 'passedArchive' read from
+-- the gzip stream given, sampled each time 'heapSampleBytes' more of the
+-- decompressed bytes had been read, and the path of the entry after the
+-- directory, or why there is none.
+heapRiseSkipping :: ByteString -> IO (Word64, Either Text ByteString)
+heapRiseSkipping gzipped = do
+  baseline <- liveHeapBytes
+  source <- chunkSource [gzipped]
+  pulled <- newIORef 0
+  peak <- newIORef 0
+  let sampled pull = do
+        chunk <- pull
+        before <- readIORef pulled
+        let total = before + BS.length chunk
+        writeIORef pulled total
+        when (total `div` heapSampleBytes > before `div` heapSampleBytes) $ do
+          live <- liveHeapBytes
+          modifyIORef' peak (max (risenAbove baseline live))
+        pure chunk
+  outcome <- withDecompressed Gzip source $ \pull ->
+    zipReader zipDecoders (sampled pull) >>= \case
+      ZipOther _ _ next ->
+        next >>= \case
+          ZipFile entry _ -> pure (Right (tarPath entry))
+          _ -> pure (Left "the entry after the directory is not a file")
+      _ -> pure (Left "the archive's first entry is not a directory")
+  rise <- readIORef peak
+  pure (rise, outcome)
+
 -- | The tree an archive's entries make, or why they are refused.
 treeOf :: ByteString -> IO (Either Text (Tree ByteString))
 treeOf bytes = either (Left . fetchMessage) Right . snd <$> readChunks sinkedTree [bytes]
@@ -695,6 +749,22 @@ zstdRleBlock = 1
 -- repeated.
 repeated :: Int -> ByteString
 repeated count = BS.take count (BS.concat (replicate (count `div` 8 + 1) "abcdefgh"))
+
+-- | The start of an xz stream whose one block asks for an LZMA2 dictionary of
+-- 2 GiB, more memory than an xz entry's decoder may take: the stream header,
+-- for a CRC-32 check, and the block header of one filter, which a decoder
+-- refuses on reading it, before it allocates the dictionary.
+xzNeedingMemory :: ByteString
+xzNeedingMemory = streamHeader <> blockHeader
+  where
+    streamFlags = BS.pack [0x00, 0x01]
+    streamHeader = BS.pack [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] <> streamFlags <> littleEndian32 (crc32 streamFlags)
+    -- The block header's size in fours less one (12 bytes with its CRC-32),
+    -- its flags (one filter, no sizes), the LZMA2 filter's id, the size of
+    -- its properties, its property, a dictionary size code whose size is
+    -- 2 << 30 bytes, and the padding to a multiple of four.
+    blockFields = BS.pack [0x02, 0x00, 0x21, 0x01, 0x26, 0x00, 0x00, 0x00]
+    blockHeader = blockFields <> littleEndian32 (crc32 blockFields)
 
 -- | A directory of entries.
 dir :: [(ByteString, Tree blob)] -> Tree blob
@@ -807,7 +877,7 @@ testZipReader = do
       truncatedHeader = "cannot get archive member name: Truncated ZIP file header"
       body = "twelve bytes"
       -- A descriptor's signature, and fields that are no entry's checksum and sizes.
-      falseDescriptor = "PK\x07\x08" <> BS.replicate 20 0x2a
+      falseDescriptor = descriptorSignature <> BS.replicate 20 0x2a
       deflatedBody = BL.toStrict (Raw.compress (BL.fromStrict body))
       mixed =
         zipOf
@@ -1023,6 +1093,9 @@ testZipReader = do
               `andThen` assertEqual "cut" (Left "cannot read file from tarball: xz unknown error (10)") cut
               `andThen` assertEqual "not xz" (Left "cannot read file from tarball: xz unknown error (7)") notXz
           ),
+      runTestM "an xz entry that needs more decoder memory than an xz download's bound is refused in nova-nix's words, which libarchive, with no bound, never gives" $
+        assertEqual "refusal" (Left "cannot read file from tarball: xz stream needs more than 1073741824 bytes of decoder memory")
+          <$> treeOfMembers [(compressedWith 95 "f" body) {memberPayload = Just xzNeedingMemory}],
       runTestM "a zstd entry goes on to another frame after one that ends before its bytes, and is refused in libarchive's words when they end inside one or hold no frame" $ do
         let full = compressedAs 93 body
             entry payload = [(compressedWith 93 "f" (body <> body)) {memberPayload = Just payload}]
@@ -1365,6 +1438,18 @@ testZipReader = do
         heapCase "deflated" (96 * mebibyte) deflated,
       runTestM "a stored file whose sizes follow its data is streamed with none of its contents held" $
         heapCase "stored" (64 * mebibyte) stored,
+      runTestM "a zstd file whose sizes follow its data is streamed with none of its contents held" $
+        heapCase "zstd" (64 * mebibyte) (compressedWith 93),
+      runTestM "a bzip2 file whose sizes follow its data is streamed with none of its contents held" $
+        heapCase "bzip2" (64 * mebibyte) (compressedWith 12),
+      runTestM "an xz file whose sizes follow its data is streamed with none of its contents held" $
+        heapCase "xz" (64 * mebibyte) (compressedWith 95),
+      runTestM "a directory whose sizes follow its data is passed over, inside gzip, with none of the bytes it passes held" $
+        measuringHeap $ do
+          gzipped <- evaluate (BL.toStrict (GZip.compress passedArchive))
+          heapRiseSkipping gzipped >>= \case
+            (_, Left failure) -> pure (Fail failure)
+            (rise, Right next) -> pure (assertEqual ("the heap rose by " <> T.pack (show rise) <> " bytes") ("f", True) (next, rise <= heapRiseLimit)),
       runTestM "a seeking reader limited to the entries its consumer allows reads what an unlimited one does" $ do
         let archive = zipEnding Reversed [stored (BS.singleton letter) "x" | letter <- [0x61 .. 0x65]]
             allowance = Allowed maxBound 2

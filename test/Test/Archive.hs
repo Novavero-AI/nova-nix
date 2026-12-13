@@ -38,6 +38,7 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Foreign.Ptr (minusPtr)
+import Nix.Compression.Stream (Compression (Bzip2, Uncompressed), compressionOf)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Fetch.Archive (Allowance (..), ArchiveEntry (..), ArchiveNode (..), ArchiveSink, FetchFailure (..), Opening (..), Unpacking (..), drainFile, emptySink, finishSink, limitedSink, readArchive, sinkEntry, sinkRemainingBytes, unpackArchive, unpackDirectory)
 import Nix.Fetch.Tar (TarFailure (..), TarStep (..), tarReader)
@@ -715,6 +716,32 @@ testFetchTarballIO = do
           (_, unpacked) <- unpackArchive scratch source
           contents <- traverse (readBlobs scratch) unpacked
           pure (assertEqual "tree" (Right (dir [("PK\x03\x04name", TreeFile False "x")])) (either (Left . fetchMessage) Right contents)),
+        runTestM "a compressed tar whose first name begins as a bzip2 stream does is read as tar, as libarchive's bzip2 bid also asks for a block or end-of-stream magic" $ do
+          let scratch = root </> "bzip2-bid-scratch"
+          forceRemoveIfExists scratch
+          createDirectoryIfMissing True scratch
+          source <- chunkSource (BL.toChunks (GZip.compress (archiveOf [file "BZh9name" "x"])))
+          (_, unpacked) <- unpackArchive scratch source
+          contents <- traverse (readBlobs scratch) unpacked
+          pure (assertEqual "tree" (Right (dir [("BZh9name", TreeFile False "x")])) (either (Left . fetchMessage) Right contents)),
+        runTest "a bzip2 stream is told by a block size digit and then a block or end-of-stream magic, in the 14 bytes of the smallest stream" $
+          let stream :: ByteString -> ByteString -> ByteString
+              stream size magic = "BZh" <> size <> magic <> BS.replicate 4 0
+              blockMagic = BS.pack [0x31, 0x41, 0x59, 0x26, 0x53, 0x59]
+              endMagic = BS.pack [0x17, 0x72, 0x45, 0x38, 0x50, 0x90]
+           in assertEqual
+                "compressions"
+                [Bzip2, Bzip2, Uncompressed, Uncompressed, Uncompressed, Uncompressed]
+                ( map
+                    compressionOf
+                    [ stream "9" blockMagic,
+                      stream "1" endMagic,
+                      stream "0" blockMagic,
+                      stream "9" "name\0\0",
+                      BS.take 13 (stream "9" blockMagic),
+                      "BZh9name"
+                    ]
+                ),
         runTestM "a zstd tarball unpacks to the same tree as a plain one" $
           andThen <$> fetchedAs folded "folded.tar" <*> fetchedAs folded "folded.tar.zst",
         runTestM "a pair of names the store's volume folds keeps both names" $ do

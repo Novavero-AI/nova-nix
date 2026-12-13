@@ -130,6 +130,7 @@ import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.C.Types (CUInt (..), CULong (..))
 import Foreign.Ptr (Ptr, castPtr)
 import Nix.Compression.Decoder (Call (..), Decoder (..), Status (..), bzip2Decoder, zstdDecoder, zstdOutputBytes)
+import qualified Nix.Compression.Stream as Stream
 import Nix.Fetch.Cover (Cover, Span, coverAdd, emptyCover, spanOf)
 import Nix.Fetch.Tar (TarEntry (..), TarNode (..), cString, truncatedInput)
 import qualified NovaCache.Xz as Xz
@@ -229,7 +230,7 @@ zipDecoders =
         Lzma.decompressIO
           Lzma.defaultDecompressParams
             { Lzma.decompressConcatenated = False,
-              Lzma.decompressMemLimit = Xz.defaultXzDecoderMemoryBytes
+              Lzma.decompressMemLimit = xzDecoderMemoryBytes
             },
       decodeZstd = zstdDecoder
     }
@@ -872,8 +873,9 @@ inflateThrough env start = decodeDeflate (envDecoders env) >>= \stream -> go (in
 passDescriptor :: (Monad m) => Env m -> Layout -> ByteString -> m (ZipStep m)
 passDescriptor env layout = go 0
   where
-    -- The bytes passed before what is held.
-    go passed held = case BS.breakSubstring descriptorMarker held of
+    -- The bytes passed before what is held, counted as each chunk goes by so
+    -- that no turn holds the chunk it passed.
+    go !passed held = case BS.breakSubstring descriptorMarker held of
       (before, found)
         | BS.null found ->
             envPull env >>= \chunk ->
@@ -1027,15 +1029,25 @@ unxzing = \case
       Lzma.DecompressStreamEnd leftover -> DecodingEnd leftover
       Lzma.DecompressStreamError failure -> DecodingFailed (xzReason (lzmaCode failure))
 
--- | libarchive's words for a failure of liblzma's decoder: its code.
+-- | libarchive's words for a failure of liblzma's decoder: its code.  A
+-- stream that needs more memory than 'xzDecoderMemoryBytes' fails in no
+-- words of libarchive's, which sets no bound, so it is refused in the words
+-- an xz download that needs too much memory is.
 xzReason :: Int -> Text
 xzReason code
   | code == lzmaDataError = "xz data error (" <> T.pack (show code) <> ")"
+  | code == lzmaMemlimitError = Stream.xzReason (Xz.XzMemoryOverBound xzDecoderMemoryBytes)
   | otherwise = "xz unknown error (" <> T.pack (show code) <> ")"
 
--- | liblzma's codes for a stream that is damaged and for one that can
--- make no progress.
-lzmaDataError, lzmaBufferError :: Int
+-- | The most memory an xz entry's decoder may take: what an xz download's
+-- decoder may.
+xzDecoderMemoryBytes :: Word64
+xzDecoderMemoryBytes = Xz.defaultXzDecoderMemoryBytes
+
+-- | liblzma's codes for a stream that needs more memory than its decoder
+-- may take, one that is damaged and one that can make no progress.
+lzmaMemlimitError, lzmaDataError, lzmaBufferError :: Int
+lzmaMemlimitError = 6
 lzmaDataError = 9
 lzmaBufferError = 10
 
@@ -1047,7 +1059,7 @@ lzmaCode failure = case failure of
   Lzma.LzmaRetUnsupportedCheck -> 3
   Lzma.LzmaRetGetCheck -> 4
   Lzma.LzmaRetMemError -> 5
-  Lzma.LzmaRetMemlimitError -> 6
+  Lzma.LzmaRetMemlimitError -> lzmaMemlimitError
   Lzma.LzmaRetFormatError -> 7
   Lzma.LzmaRetOptionsError -> 8
   Lzma.LzmaRetDataError -> lzmaDataError
@@ -1080,12 +1092,14 @@ lzmaCode failure = case failure of
 unzstding :: (Monad m) => Maybe Word64 -> Decoder m Text -> Decoding m
 unzstding counted decoder = DecodingInput (call 0 0)
   where
-    -- The compressed bytes taken, and the output of the frame so far.
-    call taken framed window = do
+    -- The compressed bytes taken, and the output of the frame so far.  Both
+    -- are counted as each call returns, so that a frame of many calls holds
+    -- no call's output.
+    call !taken !framed window = do
       Call output used status <- decoderCall decoder window
       let rest = BS.drop used window
-          took = taken + fromIntegral used
-          made = framed + byteCount output
+          !took = taken + fromIntegral used
+          !made = framed + byteCount output
           onward framedNext
             | BS.null rest = pure (DecodingInput (call took framedNext))
             | otherwise = call took framedNext rest
