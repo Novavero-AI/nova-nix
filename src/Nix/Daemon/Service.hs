@@ -320,6 +320,7 @@ writeEvent level message = withCWString (T.unpack (takeUtf16 eventStringLimit me
 eventLevel :: Level -> CInt
 eventLevel LevelError = eventError
 eventLevel LevelWarn = eventWarning
+eventLevel LevelNotice = eventInformation
 eventLevel LevelInfo = eventInformation
 
 -- | The levels @cbits\/nn_service.h@ writes a message at, as the event

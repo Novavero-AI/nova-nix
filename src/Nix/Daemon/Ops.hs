@@ -891,6 +891,7 @@ logVerbosity :: Level -> Verbosity
 logVerbosity = \case
   LevelError -> errorVerbosity
   LevelWarn -> Verbosity 1
+  LevelNotice -> Verbosity 2
   LevelInfo -> Verbosity 3
 
 -- | The activity upstream's daemon sends its client for one of the

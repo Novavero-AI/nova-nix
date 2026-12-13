@@ -145,10 +145,38 @@ build variables, and nothing of nova-nix's own environment but the
 variables a fixed-output derivation lists in `impureEnvVars`, and on
 Windows the few the system needs, so a build does not depend on the
 shell that started it. Its store paths are rewritten to the store's real
-directory, and on Linux and macOS its `PATH` is upstream's
-`/path-not-set`. A derivation runs directly when its system is nova-nix's
+directory. A derivation runs directly when its system is nova-nix's
 own or one `extra-platforms` names; for any other system it is refused
 unless `--exec-wrapper` names a launcher for it.
+
+On Linux and macOS the environment is upstream's, sandboxed or not.
+`PATH` is `/path-not-set`, `HOME` is `/homeless-shelter`, and
+`NIX_STORE` and `NIX_BUILD_CORES` are set, each unless the derivation
+sets it. The build directory's variables (`NIX_BUILD_TOP`, `TMPDIR`,
+`TEMPDIR`, `TMP`, `TEMP` and `PWD`) are set over the derivation's own,
+as is `NIX_OUTPUT_CHECKED`, which a fixed-output derivation is given as
+`1`. A fixed-output derivation's `impureEnvVars` come next, and
+`NIX_LOG_FD`, which is `2`, and `TERM`, which is `xterm-256color`, are
+set last, over those too. No `SOURCE_DATE_EPOCH` is set. A builder's
+first argument is the base name of its program. A build that shares the
+host's filesystem, which is every build but a Linux sandbox's, is refused
+before it starts while `/homeless-shelter` exists, with `home directory
+"/homeless-shelter" exists; please remove it to assure purity of builds
+without sandboxing`, as the build would otherwise see the host's home
+directory settings.
+
+On Windows the derivation's variables win over every standard one,
+`USERPROFILE` is the build directory, and `SOURCE_DATE_EPOCH` is
+`315532800`.
+
+A builder's standard output and standard error reach the build log
+together, a line at a time. A line that begins with `@nix ` and is a JSON
+object is a message for the logger, as it is to upstream, and is no line
+of the build log or of the tail a failed build reports: a `msg` is shown
+at its level up to info, the text of a file transfer's `start` is shown,
+and the other actions are read and ignored. A line that begins with
+`@nix ` and is not a message upstream can read is reported, and is a line
+of the build log as well.
 
 When the builder exits, each output is scanned for references by the
 32-character hash of each path it may refer to, which finds a reference

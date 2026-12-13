@@ -17,7 +17,7 @@ import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import Test.Archive (testArchiveProperties, testFetchTarballIO, testTarReader, testTarSink)
 import Test.BuildUser (buildUsersRootChild, buildUsersRootFlag, testBuildUsersPure, testBuildUsersUnprivilegedIO)
-import Test.Builder (builderJobChild, builderJobChildFlag, sandboxBuildChild, sandboxBuildChildFlag, sandboxEscapeChild, sandboxEscapeChildFlag, sandboxFallbackChild, sandboxFallbackChildFlag, sandboxForkerChild, sandboxForkerChildFlag, sandboxThawChild, sandboxThawChildFlag, sessionChild, sessionChildFlag, testBuildCheckIO, testBuildCores, testBuildCoresIO, testBuildDirIO, testBuildLogIO, testBuildOrchestrator, testBuildenvBuildIO, testBuildenvDerivations, testBuildenvInputs, testBuilder, testBuilderJobIO, testBuilderLayout, testBuilderStartIO, testBuiltinOutputs, testBuiltinRaisesIO, testBuiltinSandboxIO, testDarwinSandboxIO, testDependentBuildIO, testExecWrapper, testFetchFileUrl, testFetchMirrors, testFetchurlUnpack, testFlatOutputFormIO, testInputClosure, testLinuxSandboxIO, testOutputCycleBuildIO, testOutputOrderIO, testPassAsFile, testProfileGenerations, testProfileManifest, testProfileTree, testProfileUpdateIO, testReferenceClosureIO, testSandboxFallbackIO, testSandboxPure, testSandboxSpawnIO, testScrubbedBuildEnvIO, testSourceDateEpochIO, testSubstituteFromCaches, testTrivialBuildIO, testUnknownBuiltinIO, testUnpackBuildIO, testUnpackInputs, testWantedOutputsIO)
+import Test.Builder (builderJobChild, builderJobChildFlag, environmentChild, environmentChildFlag, sandboxBuildChild, sandboxBuildChildFlag, sandboxEscapeChild, sandboxEscapeChildFlag, sandboxFallbackChild, sandboxFallbackChildFlag, sandboxForkerChild, sandboxForkerChildFlag, sandboxThawChild, sandboxThawChildFlag, sessionChild, sessionChildFlag, testBuildCheckIO, testBuildCores, testBuildCoresIO, testBuildDirIO, testBuildEnvironment, testBuildEnvironmentIO, testBuildLogIO, testBuildOrchestrator, testBuildenvBuildIO, testBuildenvDerivations, testBuildenvInputs, testBuilder, testBuilderJobIO, testBuilderLayout, testBuilderMessages, testBuilderMessagesIO, testBuilderStartIO, testBuiltinOutputs, testBuiltinRaisesIO, testBuiltinSandboxIO, testDarwinSandboxIO, testDependentBuildIO, testExecWrapper, testFetchFileUrl, testFetchMirrors, testFetchurlUnpack, testFlatOutputFormIO, testInputClosure, testLinuxSandboxIO, testOutputCycleBuildIO, testOutputOrderIO, testPassAsFile, testProfileGenerations, testProfileManifest, testProfileTree, testProfileUpdateIO, testReferenceClosureIO, testSandboxFallbackIO, testSandboxPure, testSandboxSpawnIO, testScrubbedBuildEnvIO, testSourceDateEpochIO, testSubstituteFromCaches, testTrivialBuildIO, testUnknownBuiltinIO, testUnpackBuildIO, testUnpackInputs, testWantedOutputsIO)
 import Test.CData (arenaGuardChild, arenaGuardChildFlag, testArenaGuard, testBytecodeCompile, testBytecodeCorrupt, testBytecodeCountSpill, testBytecodePerElement, testBytecodeTags, testCAttrSet, testCThunk, testLambdaShape, testSymbol, testUnknownTags, testValueCountWidths)
 import Test.Ci (testCiGate, testWorkflowSpellings)
 import Test.Cli (cliJsonPath, testBuildCoresCLI, testBuildUmaskCLI, testCheckCLI, testCliReference, testClosedStdoutCLI, testConfigBytesCLI, testConsoleCodePage, testCorepkgsCLI, testDerivationShowCLI, testDevelopCLI, testDownloadCacheCLI, testE2E, testEnsurePathCLI, testEvalOutputCLI, testEvalPolicyCLI, testExecWrapperCLI, testFetchRetryCLI, testImportFromDerivationCLI, testInstantiateCLI, testKeyCLI, testNixConfig, testNixConfigHomeCLI, testOutLinkCLI, testProfileCLI, testResultPrinterCLI, testSandboxSessionsCLI, testSearchPathFetchCLI, testStoreChoiceCLI, testSubstituterListingsCLI, testTargetArgsCLI, testTerminationCLI, testTrustCLI, testUncaughtIOFailureCLI, writeCliJsonFlag)
@@ -70,6 +70,7 @@ main = do
     [flag] | flag == arenaCycleChildFlag -> arenaCycleChild
     [flag] | flag == builderJobChildFlag -> builderJobChild
     [flag] | flag == sessionChildFlag -> sessionChild
+    [flag, record] | flag == environmentChildFlag -> environmentChild record
     [flag] | flag == writeCliJsonFlag -> BS.writeFile cliJsonPath Ref.referenceJson
     flag : rest | flag == windowsSandboxInstallFlag -> windowsSandboxInstall rest
     flag : rest | flag == daemonPipeAccountsFlag -> daemonPipeAccounts rest
@@ -115,7 +116,9 @@ runSuite = do
           testBuildDirIO,
           testStoreAccessIO,
           testBuildLogIO,
+          testBuilderMessagesIO,
           testSourceDateEpochIO,
+          testBuildEnvironmentIO,
           testBuildCoresIO,
           testScrubbedBuildEnvIO,
           testUnpackBuildIO,
@@ -335,6 +338,8 @@ runSuite = do
           testBuildOrchestrator,
           testPassAsFile,
           testBuilderLayout,
+          testBuilderMessages,
+          testBuildEnvironment,
           testSandboxPure,
           testBuildUsersPure,
           testBuildUsersUnprivilegedIO,

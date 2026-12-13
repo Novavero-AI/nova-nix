@@ -492,7 +492,7 @@ static void child_main(const struct plan *plan, const char *const *parameters, i
     apply_profile(plan, parameters);
 
     sigprocmask(SIG_SETMASK, original_mask, NULL);
-    execve(argv[0], argv, plan->environment);
+    posix_exec(argv, plan->environment);
     status_fail("exec", errno, NO_INDEX);
 }
 

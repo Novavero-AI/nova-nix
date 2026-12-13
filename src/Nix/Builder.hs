@@ -9,10 +9,12 @@
 --
 -- 1. Creates a directory for the build under the store's state directory
 --    ("Nix.Builder.BuildDir")
--- 2. Sets up the environment: the derivation's variables over the
---    standard ones, with a PATH of the builder's directory, its sibling
---    @usr\/bin@ and the system directories ('buildPath').  A sandboxed
---    build ("Nix.Builder.Sandbox") reaches, of the store, only its input
+-- 2. Sets up the environment ('buildEnvironment'): on Linux and macOS
+--    the one upstream gives a builder, and on Windows the derivation's
+--    variables over nova-nix's standard ones, with a PATH of the
+--    builder's directory, its sibling @usr\/bin@ and the system
+--    directories ('buildPath').  A sandboxed build
+--    ("Nix.Builder.Sandbox") reaches, of the store, only its input
 --    closure, the closure of its @sandbox-paths@, its outputs and its
 --    build directory, and the host's network only when it is fixed-output
 --    (a macOS one may also ask for local networking); an unsandboxed one
@@ -107,6 +109,14 @@ module Nix.Builder
     BuildLayout (..),
     BuilderInvocation (..),
     builderInvocation,
+    EnvironmentShape (..),
+    hostEnvironment,
+    DerivationKind (..),
+    buildEnvironment,
+    homelessShelter,
+    Placement (..),
+    homeRefusal,
+    homeDirectoryMessage,
     BuilderSpawn (..),
     buildPath,
     closureUnder,
@@ -156,7 +166,7 @@ import Nix.Builder.Buildenv (buildenvLabel, builtinBuildenvBuilder, runBuiltinBu
 import Nix.Builder.Fetchzip (attrIsTrue, builtinFetchzipBuilder, rootFor, rootedTree, unpackFailure)
 import Nix.Builder.Job (dieOnUnhandledException)
 import Nix.Builder.Log (childErrorStatus, defaultLogLines, errorOutput, execFailureOutput, logOutput, messageArgument, openLogPipe, streamBuildLog, withLogTail)
-import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxHome, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
+import Nix.Builder.Sandbox (BuilderIds (..), BuilderKind (..), DarwinOptions (..), DarwinPathInputs (..), DarwinPaths (..), DarwinPlan (..), DarwinProfile (..), DarwinStage (..), HelperOutcome (..), Network, PathPresence (..), PlanInputs (..), SandboxBackend (..), SandboxConfig (..), SandboxFallback (..), SandboxPath (..), SandboxUse (..), SetupStage (..), backendFallback, chrootSkeleton, darwinOptions, darwinParameters, darwinPathsInSandbox, darwinProfile, darwinSetupFailureMessage, darwinStageName, defaultSandboxConfig, helperOutcome, hostSandboxBackend, renderDarwinPlan, renderPlan, rootRefusal, sandboxPlan, sandboxUse, setupFailureMessage, setupStageName, stopsBuilder, unavailableMessage)
 import Nix.Builder.Sandbox.Spawn (HelperRun (..), bytesFilePath, filePathBytes, processIsRoot, profileFilters, resolvedPath, runHelper, sandboxAvailability, sealChroot, warnFallback, withChroot)
 import Nix.Builder.Unpack (UnpackLimits (..), builtinUnpackBuilder, defaultUnpackLimits, runBuiltinUnpack, unpackLabel)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts)
@@ -221,6 +231,52 @@ envNixStore = "NIX_STORE"
 -- | Environment variable for the cores a builder may use ('bcCores').
 envNixBuildCores :: Text
 envNixBuildCores = "NIX_BUILD_CORES"
+
+-- | The variable naming the directory a program looks in for its own
+-- settings, and the one that does so on Windows.
+envHome, envUserProfile :: Text
+envHome = "HOME"
+envUserProfile = "USERPROFILE"
+
+-- | The home directory a Linux or macOS build is told of.  It names no
+-- directory there is, so a program that reads its settings from @HOME@, as
+-- @wget@ reads @.wgetrc@, finds none, where with @HOME@ unset it would ask
+-- the system's user database for a home directory and read the settings of
+-- whoever runs the build.  A build that sees the host's own filesystem is
+-- refused while the path exists ('homeRefusal').
+homelessShelter :: FilePath
+homelessShelter = "/homeless-shelter"
+
+-- | The variable naming a Linux or macOS builder's working directory, as
+-- it sees it, which is told to it so that a program in a chroot, one built
+-- with dietlibc for instance, need not find the directory by looking for
+-- its inode in @..@, which lists the inode of the mount point instead.
+envPwd :: Text
+envPwd = "PWD"
+
+-- | What a fixed-output build is told, in this variable, so that a fetcher
+-- may skip checking the output: the hash is checked once the build ends.
+envNixOutputChecked, nixOutputCheckedValue :: Text
+envNixOutputChecked = "NIX_OUTPUT_CHECKED"
+nixOutputCheckedValue = "1"
+
+-- | The descriptor a Linux or macOS builder is told to write structured
+-- log messages to, which is its standard error, and the variable that
+-- says so.
+envNixLogFd, nixLogFdValue :: Text
+envNixLogFd = "NIX_LOG_FD"
+nixLogFdValue = "2"
+
+-- | The terminal type a Linux or macOS builder is told, which makes tools
+-- colour their output, and the variable that says so.
+envTerm, termValue :: Text
+envTerm = "TERM"
+termValue = "xterm-256color"
+
+-- | The variables a Linux or macOS build's environment ends with, which
+-- neither the derivation's own variables nor its @impureEnvVars@ change.
+closingVariables :: [(Text, Text)]
+closingVariables = [(envNixLogFd, nixLogFdValue), (envTerm, termValue)]
 
 -- | Ambient variables a Windows builder may inherit, by uppercase-folded
 -- name.  SystemRoot is a hard execution requirement - the CLR's crypto
@@ -340,12 +396,14 @@ passedFilePrefix = ".attr-"
 tokenSeparators :: BS.ByteString
 tokenSeparators = " \t\n\r"
 
--- | The fixed build timestamp handed to every builder: 1980-01-01 UTC.
+-- | The fixed build timestamp a Windows builder is given: 1980-01-01 UTC.
 -- Determinism-aware tools (binutils @ld@ writes it into the PE header
 -- instead of the wall clock; gcc uses it for @__DATE__@\/@__TIME__@)
 -- produce identical output across builds.  1980 rather than 0 because
 -- zip timestamps cannot represent dates before 1980 - the same value
--- nixpkgs' stdenv uses.  A derivation env may override it.
+-- nixpkgs' stdenv uses.  A derivation env may override it.  A Linux or
+-- macOS builder is given none, as upstream gives none: the stdenv of a
+-- build there sets its own.
 sourceDateEpochValue :: Text
 sourceDateEpochValue = "315532800"
 
@@ -927,24 +985,35 @@ data Placement
 -- | Decide how a derivation's builder runs.  Whatever the builder, the
 -- sandbox is decided first ('placementFor'), as upstream decides it before
 -- it starts any builder, so its refusals, and its warning when it falls
--- back, are a builtin's too, and 'Left' is the refusal.  A builtin
--- nova-nix has runs in this process, and so does any other builder named
--- with 'builtinPrefix', as a builtin that fails as upstream's builder
--- process fails it ('unsupportedBuiltin'), spawning nothing; neither runs
--- in the sandbox, as the invoking user, so neither meets the refusal of a
--- spawned builder that would run as root ('rootRefusalFor').  Every other
--- builder is spawned where 'placementFor' puts it.  @builtin:fetchurl@
--- restores a NAR's names, and @builtin:fetchzip@ an unpacked tree's,
--- under the store volume's case sensitivity.  @builtin:unpack@ and
--- @builtin:buildenv@ read only the closure of the build's inputs
--- ("Nix.Store.Inputs"), in every sandbox mode, and every builtin creates
--- its output exclusively.
+-- back, are a builtin's too, and 'Left' is the refusal.  So is the refusal
+-- of a home directory that exists ('homeRefusal'), which comes once the
+-- build is placed, before a build user is taken or any directory made.
+-- Upstream raises it after it has done those and prepared the builder's
+-- environment and sandbox, so a build that meets this refusal and another
+-- of theirs is refused for this one here and for the other there.  A
+-- builtin nova-nix has runs in this process, and so does any other
+-- builder named with 'builtinPrefix', as a builtin that fails as
+-- upstream's builder process fails it ('unsupportedBuiltin'), spawning
+-- nothing; neither runs in the sandbox, as the invoking user, so neither
+-- meets the refusal of a spawned builder that would run as root
+-- ('rootRefusalFor').  Every other builder is spawned where
+-- 'placementFor' puts it.  @builtin:fetchurl@ restores a NAR's names, and
+-- @builtin:fetchzip@ an unpacked tree's, under the store volume's case
+-- sensitivity.  @builtin:unpack@ and @builtin:buildenv@ read only the
+-- closure of the build's inputs ("Nix.Store.Inputs"), in every sandbox
+-- mode, and every builtin creates its output exclusively.
 builderRunFor :: BuildConfig -> BuildContext -> Derivation -> IO (Either Text BuilderRun)
 builderRunFor config context drv = case inProcessBuiltin config context drv of
-  Just builtin -> fmap (const (RunsBuiltin builtin)) <$> placementFor BuiltinBuilder config context drv
+  Just builtin -> placed BuiltinBuilder (const (RunsBuiltin builtin))
   Nothing -> do
     refusal <- rootRefusalFor config context drv
-    maybe (fmap RunsSpawned <$> placementFor ProgramBuilder config context drv) (pure . Left) refusal
+    maybe (placed ProgramBuilder RunsSpawned) (pure . Left) refusal
+  where
+    placed kind runs = do
+      placement <- placementFor kind config context drv
+      case placement of
+        Left reason -> pure (Left reason)
+        Right found -> maybe (Right (runs found)) Left <$> homeRefusal hostEnvironment homelessShelter found
 
 -- | A derivation's builtin, which runs in this process: one nova-nix has,
 -- or the refusal of a name it has none of.
@@ -1283,6 +1352,36 @@ placementFor kind config context drv =
   where
     sandbox = bcSandbox config
 
+-- | Whether a build's builder runs in a chroot of its own, as only a Linux
+-- sandbox makes one.  The other placements, macOS's sandbox among them,
+-- leave it the host's own filesystem.
+runsInChroot :: Placement -> Bool
+runsInChroot placement = case placement of
+  PlacedInLinuxSandbox _ _ -> True
+  PlacedInDarwinSandbox _ _ -> False
+  PlacedUnsandboxed -> False
+
+-- | Why a build is refused for the home directory it is told of, given the
+-- shape of the environment, that directory and where the builder runs:
+-- the directory exists, in a filesystem the builder shares with the host,
+-- as upstream refuses it before the builder starts.  A program that
+-- reads its settings from @HOME@ would find the host's there, which makes
+-- the build impure.  A Windows build is told no such directory, and a
+-- builder in a chroot does not see the host's.
+homeRefusal :: EnvironmentShape -> FilePath -> Placement -> IO (Maybe Text)
+homeRefusal shape home placement = case shape of
+  WindowsEnvironment -> pure Nothing
+  UnixEnvironment
+    | runsInChroot placement -> pure Nothing
+    | otherwise -> do
+        absent <- nothingAt home
+        pure (homeDirectoryMessage home <$ guard (not absent))
+
+-- | The refusal of a build for its home directory that exists, in upstream's
+-- words.
+homeDirectoryMessage :: FilePath -> Text
+homeDirectoryMessage home = "home directory \"" <> T.pack home <> "\" exists; please remove it to assure purity of builds without sandboxing"
+
 -- | nova-nix's refusal of a spawned builder in a sandbox that would run as
 -- root, which upstream has none of: a sandboxed build as root with no
 -- build users ('rootRefusal').  It comes before 'placementFor' looks for
@@ -1308,7 +1407,7 @@ runSpawnedBuilder config context drv identity placement buildDir plans continue 
   where
     -- The builder runs where its directory and outputs are, so it is told
     -- of each where it is on disk.
-    layout = BuildLayout (inPlace buildDir) [(opName p, inPlace (scratchPathOf config p)) | p <- plans] buildDir
+    layout = BuildLayout (inPlace buildDir) [(opName p, inPlace (scratchPathOf config p)) | p <- plans]
     unsandboxed = case builderInvocation config drv layout of
       Left reason -> pure (Left (BuilderRefused reason))
       Right invocation -> do
@@ -1394,7 +1493,7 @@ runSandboxedBuild config context drv identity outerBuildDir plans helper network
       builderIds <- builderIdsOf identity
       chrooted <- withChroot (buildLogger context) outerBuildDir (buGid <$> buildUserOf identity) (chrootSkeleton storeBytes (scBuildDir sandbox) network paths) $ \root -> do
         rootBytes <- filePathBytes root
-        let seenLayout = BuildLayout (BuildPlace seenBuildDir buildDir) [(opName p, BuildPlace (scratchPathOf config p) (root <> scratchPathOf config p)) | p <- plans] sandboxHome
+        let seenLayout = BuildLayout (BuildPlace seenBuildDir buildDir) [(opName p, BuildPlace (scratchPathOf config p) (root <> scratchPathOf config p)) | p <- plans]
             planInputs environment =
               PlanInputs
                 { piRoot = rootBytes,
@@ -1471,7 +1570,7 @@ temporaryDirIn found = case found of
 -- sandbox has no chroot: the builder sees its build directory and its
 -- outputs where they are on disk, as an unsandboxed one does and as
 -- upstream's does (@tmpDirInSandbox@ in unix-derivation-builder-impl.hh
--- at 2.36.0), and is told upstream's @HOME@.  The profile
+-- at 2.36.0).  The profile
 -- ('darwinProfile') names the store directory and the build directory
 -- with their links resolved here, since macOS's sandbox matches a file by
 -- its resolved path.  A derivation's impure host paths, and the refusals
@@ -1507,7 +1606,7 @@ runDarwinSandboxedBuild config context drv identity buildDir plans helper networ
             dpiInputs = inputBytes
           }
   filters <- ExceptT (first BuilderSandboxFailed <$> profileFilters (dpPaths darwinPaths))
-  let layout = BuildLayout (inPlace buildDir) [(opName p, inPlace (scratchPathOf config p)) | p <- plans] sandboxHome
+  let layout = BuildLayout (inPlace buildDir) [(opName p, inPlace (scratchPathOf config p)) | p <- plans]
       profile =
         darwinProfile
           DarwinProfile
@@ -1802,11 +1901,7 @@ data BuildLayout = BuildLayout
     -- @tmpDirInSandbox@ in chroot-derivation-builder.cc at 2.36.0).
     layoutBuildDir :: !BuildPlace,
     -- | Each output by name, at the path the builder writes it to.
-    layoutOutputs :: ![(Text, BuildPlace)],
-    -- | The @HOME@ the builder is told of: its build directory when it
-    -- runs unsandboxed, and upstream's @\/homeless-shelter@ in the
-    -- sandbox ('Nix.Builder.Sandbox.sandboxHome').
-    layoutHome :: !FilePath
+    layoutOutputs :: ![(Text, BuildPlace)]
   }
   deriving (Eq, Show)
 
@@ -1820,7 +1915,8 @@ data BuilderInvocation = BuilderInvocation
     -- may inherit ('scrubAmbient').
     invEnv :: !(Map Text Text),
     -- | The ambient variables copied into it, the @impureEnvVars@
-    -- carve-out.
+    -- carve-out, without those the environment sets after them
+    -- ('setAfterImpureVars').
     invImpureVars :: ![Text],
     -- | The files written before it starts, at their paths on disk.
     invFiles :: ![(FilePath, BS.ByteString)],
@@ -1868,23 +1964,24 @@ builderInvocation config drv layout = case (execWrapperFor config drv, decodeBui
         -- derivation::type there at 2.36.0), which takes the
         -- impure-derivations experimental feature nova-nix does
         -- not implement.
-        impureVars delivery = case fixedOutput drv of
-          Just _ -> adImpureEnvVars delivery
-          Nothing -> Right []
+        impureVars delivery = case kind of
+          FixedOutputDerivation -> adImpureEnvVars delivery
+          OrdinaryDerivation -> Right []
     delivery <- attrsDelivery config drv (placeSeen buildDir) seenOutputs
     passed <- impureVars delivery
     Right
       BuilderInvocation
         { invProgram = spawnPath,
           invArgs = spawnArgs,
-          invEnv = buildEnvironment config (adEnv delivery) builderPath (placeSeen buildDir) (layoutHome layout),
-          invImpureVars = passed,
+          invEnv = buildEnvironment hostEnvironment config kind (adEnv delivery) builderPath (placeSeen buildDir),
+          invImpureVars = filter (`notElem` setAfterImpureVars hostEnvironment) passed,
           invFiles = [(placeOnDisk buildDir </> name, bytes) | (name, bytes) <- adFiles delivery],
           invWorkDir = placeOnDisk buildDir
         }
   where
     buildDir = layoutBuildDir layout
     seenOutputs = [(name, placeSeen place) | (name, place) <- layoutOutputs layout]
+    kind = derivationKind drv
 
 -- | Replace each output's @builtins.placeholder@ sentinel with its
 -- build-time path (the same value @$out@ carries).  The args, the
@@ -2031,34 +2128,97 @@ attrTokens = filter (not . BS.null) . BS.splitWith (`BS.elem` tokenSeparators)
 passedFileName :: Text -> FilePath
 passedFileName name = T.unpack (passedFilePrefix <> Nix32.encode (sha256Digest (TE.encodeUtf8 name)))
 
--- | Build the process environment from the derivation's contribution
--- ('adEnv') + standard vars, naming the build directory as the builder
--- sees it and its home.  Its PATH is the builder's 'buildPath', which a
--- PATH the derivation sets displaces.
+-- | Which platform's environment a builder is given.
+data EnvironmentShape
+  = -- | Linux and macOS: the environment upstream gives a builder, in the
+    -- layers 'buildEnvironment' describes.
+    UnixEnvironment
+  | -- | Windows: nova-nix's own, in which the derivation's variables win
+    -- over every standard one, @USERPROFILE@ is the build directory and
+    -- @SOURCE_DATE_EPOCH@ is fixed, and none of the variables upstream
+    -- sets for a builder after the derivation's is set.
+    WindowsEnvironment
+  deriving (Eq, Show)
+
+-- | The environment this platform gives a builder.
+hostEnvironment :: EnvironmentShape
+hostEnvironment
+  | isWindows = WindowsEnvironment
+  | otherwise = UnixEnvironment
+
+-- | Whether a derivation's output is fixed in advance by the hash its
+-- derivation declares, which a Linux or macOS builder is told of
+-- ('buildEnvironment').
+data DerivationKind
+  = -- | Its output is fixed by a hash its derivation declares.
+    FixedOutputDerivation
+  | -- | Its output is not.
+    OrdinaryDerivation
+  deriving (Eq, Show)
+
+-- | The kind of a derivation.
+derivationKind :: Derivation -> DerivationKind
+derivationKind drv = maybe OrdinaryDerivation (const FixedOutputDerivation) (fixedOutput drv)
+
+-- | The process environment of a builder, given the shape the platform
+-- gives it, the configuration, the kind of derivation, the derivation's
+-- contribution ('adEnv'), the builder's path and the build directory as
+-- the builder sees it.
+--
+-- On Linux and macOS it is upstream's, which sets its variables in an
+-- order that decides which wins.  @PATH@ ('pathNotSet'), @HOME@
+-- ('homelessShelter'), @NIX_STORE@ and @NIX_BUILD_CORES@ come first, so the
+-- derivation's own variables win over them.  Then come the derivation's,
+-- and after them the build directory's, which are @NIX_BUILD_TOP@, the four
+-- temporary directories and @PWD@, and @NIX_OUTPUT_CHECKED@ for a
+-- fixed-output derivation, which win over them.  A fixed-output build's
+-- @impureEnvVars@ come next, as 'builderEnvironment' adds them, and win
+-- over those; and last come 'closingVariables', which no other wins over
+-- ('setAfterImpureVars').  A Unix builder is given no @SOURCE_DATE_EPOCH@.
+--
+-- On Windows the derivation's variables win over every standard one, which
+-- are the build directory's, @USERPROFILE@ as the build directory, the
+-- store, the cores, 'buildPath' and 'sourceDateEpochValue'.
 buildEnvironment ::
+  EnvironmentShape ->
   BuildConfig ->
+  DerivationKind ->
   Map Text Text ->
   FilePath ->
   FilePath ->
-  FilePath ->
   Map Text Text
-buildEnvironment config derivationEnv builderPath buildDir home =
-  let -- Standard build variables
-      standardEnv =
-        Map.fromList
-          [ (envNixBuildTop, T.pack buildDir),
-            (envTmpDir, T.pack buildDir),
-            (envTempDir, T.pack buildDir),
-            (envTmp, T.pack buildDir),
-            (envTemp, T.pack buildDir),
-            (homeEnvVar, T.pack home),
-            (envNixStore, T.pack (unStoreDir (bcStoreDir config))),
-            (envNixBuildCores, T.pack (show (bcCores config))),
-            (envPath, buildPath builderPath),
-            (envSourceDateEpoch, sourceDateEpochValue)
-          ]
-   in -- Priority: derivation env (output paths first) > standard env
-      unionEnvs [derivationEnv, standardEnv]
+buildEnvironment shape config kind derivationEnv builderPath buildDir = case shape of
+  UnixEnvironment ->
+    unionEnvs
+      [ Map.fromList (buildDirectoryVariables <> [(envPwd, dir)] <> outputChecked <> closingVariables),
+        derivationEnv,
+        Map.fromList ((envHome, T.pack homelessShelter) : sharedVariables)
+      ]
+  WindowsEnvironment ->
+    unionEnvs
+      [ derivationEnv,
+        Map.fromList (buildDirectoryVariables <> [(envUserProfile, dir), (envSourceDateEpoch, sourceDateEpochValue)] <> sharedVariables)
+      ]
+  where
+    dir = T.pack buildDir
+    buildDirectoryVariables = [(name, dir) | name <- [envNixBuildTop, envTmpDir, envTempDir, envTmp, envTemp]]
+    sharedVariables =
+      [ (envNixStore, T.pack (unStoreDir (bcStoreDir config))),
+        (envNixBuildCores, T.pack (show (bcCores config))),
+        (envPath, buildPath shape builderPath)
+      ]
+    outputChecked = case kind of
+      FixedOutputDerivation -> [(envNixOutputChecked, nixOutputCheckedValue)]
+      OrdinaryDerivation -> []
+
+-- | The variables a build's environment sets after its @impureEnvVars@, so
+-- that one of them naming such a variable changes nothing: on Linux and
+-- macOS 'closingVariables', and on Windows none, where an
+-- @impureEnvVars@ variable wins over everything.
+setAfterImpureVars :: EnvironmentShape -> [Text]
+setAfterImpureVars shape = case shape of
+  UnixEnvironment -> map fst closingVariables
+  WindowsEnvironment -> []
 
 -- | Union environment maps left to right (an earlier map's variable wins).
 -- On Windows environment names are one case-insensitive namespace, so
@@ -2084,7 +2244,7 @@ unionEnvs envs
 -- initEnv begins with @env.clear()@ and the child is exec'd with
 -- exactly that block), so an undeclared ambient variable reaching a
 -- build embeds machine-specific data in its output - undermining the
--- reproducibility SOURCE_DATE_EPOCH exists to pin.
+-- reproducibility a build is meant to have.
 --
 -- On Unix the allowance is empty.  A Windows process block cannot be:
 -- 'windowsAmbientAllowlist' names what passes through, COMSPEC is
@@ -2107,20 +2267,21 @@ scrubAmbient ambient
                   ]
        in unionEnvs [allowed, synthesized]
 
--- | Construct the build PATH from the builder's location.  On Unix it is
--- 'pathNotSet', as upstream Nix's is.  On Windows it includes the
--- builder's directory, its sibling @usr\/bin@ (for MSYS2 coreutils
--- bundled with Git for Windows), and 'windowsSystemDirs', which follow it
--- even when the builder's directory is a store path.
+-- | Construct the build PATH from the shape of the environment and the
+-- builder's location.  On Linux and macOS it is 'pathNotSet', as upstream
+-- Nix's is.  On Windows it includes the builder's directory, its sibling
+-- @usr\/bin@ (for MSYS2 coreutils bundled with Git for Windows), and
+-- 'windowsSystemDirs', which follow it even when the builder's directory
+-- is a store path.
 --
 -- A builder whose directory depends on the working directory, a bare
 -- name or a relative path such as @./tools/bash@, adds no directory: the
 -- working directory is the build directory, so a file dropped there
 -- would resolve ahead of every tool.
-buildPath :: FilePath -> Text
-buildPath builderPath
-  | isWindows = T.intercalate ";" (map T.pack (builderDirs ++ windowsSystemDirs))
-  | otherwise = pathNotSet
+buildPath :: EnvironmentShape -> FilePath -> Text
+buildPath shape builderPath = case shape of
+  WindowsEnvironment -> T.intercalate ";" (map T.pack (builderDirs ++ windowsSystemDirs))
+  UnixEnvironment -> pathNotSet
   where
     builderDir = takeDirectory builderPath
     builderDirs
@@ -2131,13 +2292,6 @@ buildPath builderPath
 -- absolute, or, on Windows, rooted on the working directory's drive.
 independentOfWorkDir :: FilePath -> Bool
 independentOfWorkDir dir = isAbsolute dir || maybe False (isPathSeparator . fst) (uncons dir)
-
--- | The home directory environment variable name (platform-dependent).
-homeEnvVar :: Text
-homeEnvVar =
-  if System.Info.os == "mingw32"
-    then "USERPROFILE"
-    else "HOME"
 
 -- ---------------------------------------------------------------------------
 -- Process execution
@@ -2162,8 +2316,10 @@ homeEnvVar =
 -- fixed-output derivation listed (empty otherwise), each copied from
 -- the ambient environment - the EMPTY STRING when
 -- absent, not omitted, matching upstream's @getEnv(i).value_or("")@.
--- Upstream writes these last in initEnv, so they win even over the
--- derivation's own values.  Names match exactly, as upstream's do.
+-- Upstream writes these after the derivation's own values, so they win
+-- over them, and on Linux and macOS before 'closingVariables', which
+-- 'builderInvocation' therefore leaves them out of.  Names match exactly,
+-- as upstream's do.
 runBuilder :: Logger -> BuilderInvocation -> IO (Either BuilderFailure ())
 runBuilder logger invocation = do
   envList <- builderProcessEnv invocation
