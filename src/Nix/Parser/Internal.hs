@@ -212,8 +212,8 @@ tryParserKeepError (Parser p) = Parser $ \st -> case p st of
 -- the true site, and reporting the deeper branch is the closest a
 -- backtracking parser comes to that.  End-of-input errors carry the
 -- position of the lexer's closing 'TokEOF', just past the source's last
--- byte, so they rank past every error before it: end of input is the
--- furthest a branch can get.  An error raised with no token left carries
+-- byte or the NUL that ends it, so they rank past every error before it:
+-- end of input is the furthest a branch can get.  An error raised with no token left carries
 -- (0,0) and ranks past every positioned error.  Ties keep the second
 -- failure.
 deeperError :: Failure -> Failure -> Failure

@@ -155,7 +155,7 @@ import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromByt
 import Nix.Http (FetchRetryPolicy (..), Jitter (..), RateLimit (..), RetryAfter (..), RetryEffects (..), RetryHint (..), TransferError (..), defaultFetchRetryPolicy, errorResponse, fetchExceptionFailure, ioRetryEffects, noRetryHint, responseError, responseFailure, retryAfterHeader, retryAfterMs, retryDelayBounds, retryTransient, s3ErrorCode, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
 import Nix.Http.Manager (UnmarkedSocket (..))
 import Nix.Key (generateSecretKey, renderPublicKey, renderSecretKey, renderSignature, sigKeyName)
-import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logError, logMessage, logWarning, plainLogger, withActivity)
+import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logError, logMessage, logWarning, logWarningBytes, plainLogger, withActivity)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Profile.Tree (BuildEnvFailure (..), Built (..), EntryKind (..), Listing (..), Node (..), Package (..), ReadFailure (..), Tree, TreeReader (..), Warning (..), buildEnvFailureText, buildProfile, propagatedTokens, warningText)
@@ -4043,6 +4043,15 @@ testBuildLogIO = do
       -- The layout is of bytes as they are, so those beyond ASCII come out
       -- as they went in, a line of whitespace alone is empty, and the lines
       -- after the first stand under the lead's width.
+      -- The command line's warnings and an evaluator's are one level,
+      -- upstream's lvlWarn (Logger::warn in logging.cc).
+      runTestM "a warning is reported at upstream's warning level after its prefix, whatever bytes it holds" $ do
+        said <- newIORef []
+        let logger = plainLogger (\level message -> atomicModifyIORef' said (\earlier -> ((level, message) : earlier, ()))) (const (pure ()))
+        logWarning logger "careful"
+        logWarningBytes logger "caf\233 \255"
+        reported <- reverse <$> readIORef said
+        pure (assertEqual "reported" [(LevelWarn, "warning: careful"), (LevelWarn, "warning: caf\233 \255")] reported),
       runTestM "an error's message is laid out under upstream's lead as it is, whatever bytes it holds" $ do
         said <- newIORef []
         let logger = plainLogger (\level message -> atomicModifyIORef' said (\earlier -> ((level, message) : earlier, ()))) (const (pure ()))

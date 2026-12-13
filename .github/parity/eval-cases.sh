@@ -429,8 +429,41 @@ unparsed() {
   upstreamStatus=$?
   nova=$(cd "$fixture" && "$novaBin" eval -I "nix=$repoRoot/data/nix" --expr "$expr" 2>&1)
   novaStatus=$?
-  upstreamAt=$(printf '%s\n' "$upstream" | sed -n 's/^ *at [^ ]*:\([0-9][0-9]*\):\([0-9][0-9]*\):$/\1:\2/p' | head -n1)
-  novaAt=$(printf '%s\n' "$nova" | sed -n 's/^ *at [^ ]*:\([0-9][0-9]*\):\([0-9][0-9]*\):$/\1:\2/p' | head -n1)
+  placeVerdict
+}
+
+# unparsed for a file in the fixture, for source no command line can hold:
+# a NUL byte.
+unparsedFile() {
+  label=$1
+  expr=$2
+  checked=$((checked + 1))
+  refusingFile "$expr"
+  placeVerdict
+}
+
+# Run both evaluators on a file in the fixture, keeping each one's exit and
+# output without the NUL bytes its lines of source may hold, which a
+# command substitution would drop with a warning.
+refusingFile() {
+  upstream=$(cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" "$1" 2>&1 | tr -d '\000')
+  upstreamStatus=$?
+  nova=$(cd "$fixture" && "$novaBin" eval -I "nix=$repoRoot/data/nix" "$1" 2>&1 | tr -d '\000')
+  novaStatus=$?
+}
+
+# The line and column of an evaluator's output that its failure is at,
+# which both print as "at <origin>:LINE:COLUMN:" under the message
+# (error.cc).
+placeIn() {
+  printf '%s\n' "$1" | sed -n 's/^ *at [^ ]*:\([0-9][0-9]*\):\([0-9][0-9]*\):$/\1:\2/p' | head -n1
+}
+
+# Count a row of unparsed and print its verdict: both evaluators must fail
+# at the same place.
+placeVerdict() {
+  upstreamAt=$(placeIn "$upstream")
+  novaAt=$(placeIn "$nova")
   if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ] && [ -n "$upstreamAt" ] && [ "$upstreamAt" = "$novaAt" ]; then
     printf '  ok    %s\n' "$label"
   else
@@ -501,6 +534,27 @@ linesVerdict() {
   fi
 }
 
+# A file in the fixture both evaluators must refuse with the same message
+# at the same place, for a failure worded as upstream words it whose source
+# no command line can hold.
+refusedFileAtPosition() {
+  label=$1
+  expr=$2
+  checked=$((checked + 1))
+  refusingFile "$expr"
+  upstreamError="$(messageLine "$upstream") at $(placeIn "$upstream")"
+  novaError="$(messageLine "$nova") at $(placeIn "$nova")"
+  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -ne 0 ] && [ -n "$(messageLine "$upstream")" ] && [ "$upstreamError" = "$novaError" ]; then
+    printf '  ok    %s\n' "$label"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s\n' "$label"
+    printf '          file        %s\n' "$expr"
+    printf '          upstream    (exit %s) %s\n' "$upstreamStatus" "$upstreamError"
+    printf '          nova-nix    (exit %s) %s\n' "$novaStatus" "$novaError"
+  fi
+}
+
 # A setting added to whatever NIX_CONFIG already holds, for one call.
 newline=$'\n'
 withConfig() {
@@ -554,6 +608,49 @@ refusedAtPosition "a slash ending a path after an interpolation" './sub/${"x"}/a
 # shellcheck disable=SC2016
 unparsed "a slash ending the input after an interpolation, at the last token" './sub/${"x"}/a/'
 unparsed "a slash ending the input, at the path" './sub/'
+echo
+
+echo "== what a NUL byte in the source reads as =="
+# Outside a string or a comment upstream's scanner returns a NUL as the
+# token it is, zero, which bison reads as end of file (lexer.l), and it
+# places an unexpected end of file past the NUL.  From 2.26.0 a string
+# that holds one is refused at the token of its text that holds it, its
+# text quoted with each NUL as U+2400 (unescapeStr and the IND_STR rule);
+# a NUL a backslash escapes is kept, and 2.24 cut a string at its first.
+printf 'let\n  a = \000 1;\nin a\n' >"$fixture/nul-in-let.nix"
+printf '1\000garbage "\n' >"$fixture/nul-after-value.nix"
+printf '# \000\n/* \000 */ 2\n' >"$fixture/nul-in-comments.nix"
+# Each ${ is Nix's.
+# shellcheck disable=SC2016
+printf './sub/${"data.txt"}\000' >"$fixture/nul-after-path.nix"
+# shellcheck disable=SC2016
+printf '"a${"c"}b\000d"\n' >"$fixture/nul-in-string.nix"
+printf "''\n  a\000b''\n" >"$fixture/nul-in-indented.nix"
+printf '"a\000b' >"$fixture/nul-in-unclosed-string.nix"
+printf '"a\\\000b"\n' >"$fixture/nul-escaped.nix"
+unparsedFile "a NUL where the parse needs more ends the input, past the NUL" nul-in-let.nix
+checkFileBytes "a NUL after a value ends the input, whatever follows" nul-after-value.nix
+checkFileBytes "a NUL in a comment is the comment's" nul-in-comments.nix
+checkFileBytes "a NUL after a path's interpolation ends the path and the input" nul-after-path.nix
+if upstreamAtLeast 2.26.0; then
+  refusedFileAtPosition "a NUL in a string, at the text after an interpolation" nul-in-string.nix
+  refusedFileAtPosition "a NUL in an indented string, at its text" nul-in-indented.nix
+  refusedFileAtPosition "a NUL in a string the input ends in, before the end" nul-in-unclosed-string.nix
+  checkFileBytes "a NUL a backslash escapes is the string's" nul-escaped.nix
+fi
+echo
+
+echo "== what a block comment that is never closed reads as =="
+# Upstream's comment rules match only a closed comment (lexer.l), so at an
+# opener no close follows its scanner reads the slash as the token it is
+# and the star as the next, and the parse fails at whichever of the two
+# the grammar refuses, before anything after them is read.
+unparsed "after an operand, at the star" '1 /* a'
+unparsed "at the start, at the slash" '/* a'
+unparsed "in a list, at the slash" '[ 1 /* ]'
+unparsed "after a closed one, at the star" '1 /* a */ /* b'
+unparsed "a quote after it that starts no token, at the star" "1 /* 'a"
+unparsed "a string after it that is never closed, at the star" '1 /* "a'
 echo
 
 echo "== what baseNameOf makes of a trailing slash =="
@@ -1105,6 +1202,11 @@ check "a traced set pattern" 'builtins.trace ({ a }: a) null'
 check "traced @-patterns, at their first token" 'let l = [ (a@{ b }: a) ({ b }@a: a) ]; in builtins.deepSeq l (builtins.trace l null)'
 check "a traced lambda after a comment" 'builtins.trace ( /* c */ x: x) null'
 check "a traced lambda in a set a let binds" 'let s = { f = x: x; }; in builtins.seq s.f (builtins.trace s null)'
+# printFunction filters the position for the terminal before it writes
+# it (filterANSIEscapes), so a tab in a file's name stops at a multiple
+# of eight columns of the position's text, not of the line's.
+printf 'x: x\n' >"$fixture/lambda"$'\t'"tab"$'\e'"[2Kcleared.nix"
+check "a traced lambda in a file whose name holds a tab and an escape" $'builtins.trace (import (./. + "/lambda\\ttab\e[2Kcleared.nix")) null'
 refused "toString of a lambda" 'builtins.toString (x: x)'
 refused "a lambda in a file, after a character past ASCII" 'builtins.toString (import ./lambda-after-e-acute.nix)'
 refused "a lambda a let binds" 'let f = x: x; in builtins.toString f'
@@ -1819,6 +1921,7 @@ orCalls() {
 }
 printf 'let or = 1; in [ (x:\r\n\tx) or (y:\ry) or ]\n' >"$fixture/or-lines.nix"
 printf 'let or = 1; in [ 1 or ]\n' >"$fixture/or-called.nix"
+printf 'let or = 1; in [ "\377" or ]\n' >"$fixture/or-byte.nix"
 orCalls "after an argument, which is the one called" 'let or = 10; f = x: y: y; g = x: x; in builtins.isFunction (f g or)'
 orCalls "after an argument, before the next" 'let or = 1; f = x: y: x + y; g = x: x + 1; in f g or 10'
 orCalls "after an element of a list, which it is no element of" 'let or = 1; g = x: x + 1; in builtins.toJSON [ g or 5 ]'
@@ -1826,6 +1929,8 @@ orCalls "after the default of a select, not the select" 'let or = 1; g = x: x + 
 orCalls "after a parenthesis, a set and a string, each quoted whole" 'let or = 1; f = x: y: z: 0; in f (x: x) or { a = 1; } or "s" or'
 orCalls "a call inside a call, warned of first" 'let or = 1; in builtins.length [ [ (x: x) or ] or ]'
 orCalls "in a file whose lines end three ways and hold a tab, quoted with line feeds and the tab as spaces" 'builtins.length (import ./or-lines.nix)'
+orCalls "a byte that is not UTF-8, quoted as it is" $'let or = 1; f = x: 2; in f "\377" or'
+orCalls "a byte that is not UTF-8 in an imported file, quoted as it is" 'builtins.length (import ./or-byte.nix)'
 orCalls "import warns of a file once and scopedImport each time" 'builtins.length (import ./or-called.nix) + builtins.length (import ./or-called.nix) + builtins.length (builtins.scopedImport { } ./or-called.nix) + builtins.length (builtins.scopedImport { } ./or-called.nix)'
 if upstreamAtLeast 2.25.0; then
   refusedReport "the warning, then a variable that fails to bind" '[ g or ]'

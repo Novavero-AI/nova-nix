@@ -12,7 +12,6 @@ module Nix.Parser.ParseWarning
 where
 
 import Data.ByteString (ByteString)
-import Data.Text (Text)
 import qualified Data.Text.Encoding as TE
 import Nix.Expr.Print (printSrcPos)
 import Nix.Expr.Types (SrcPos)
@@ -31,15 +30,15 @@ data ParseWarning
   deriving (Eq, Show)
 
 -- | A warning as upstream words it, after the @warning: @ a logger leads
--- it with.  A byte of the source with no UTF-8 reading prints as U+FFFD,
--- where upstream writes the byte.
-renderParseWarning :: ParseWarning -> Text
+-- it with: bytes, since the source it quotes is written as it is, a byte
+-- with no UTF-8 reading included, as upstream writes it.
+renderParseWarning :: ParseWarning -> ByteString
 renderParseWarning (OrAsIdentifier at expression) =
   "at "
-    <> printSrcPos at
+    <> TE.encodeUtf8 (printSrcPos at)
     <> ": This expression uses `or` as an identifier in a way that will change in a future Nix release.\n\
        \Wrap this entire expression in parentheses to preserve its current meaning:\n\
        \    ("
-    <> TE.decodeUtf8Lenient expression
+    <> expression
     <> ")\n\
        \Give feedback at https://github.com/NixOS/nix/pull/11121"

@@ -57,6 +57,7 @@ module Test.Harness
     walkWatchdogMicros,
     positionsFile,
     evalNixInFile,
+    evalNixAsFile,
     jsonInFile,
     positionJson,
     envSpelling,
@@ -655,7 +656,12 @@ positionsFile = "/nova-nix-test/positions.nix"
 -- | 'evalNix' for source parsed as the file 'positionsFile', so the
 -- positions recorded in it name that file, as upstream's do for a file.
 evalNixInFile :: Text -> Either Text NixValue
-evalNixInFile source = case parseResult (parseNix testBaseDir (SourceFile positionsFile) (TE.encodeUtf8 source)) of
+evalNixInFile = evalNixAsFile positionsFile
+
+-- | 'evalNix' for source parsed as the file named, so the positions
+-- recorded in it name that file.
+evalNixAsFile :: Text -> Text -> Either Text NixValue
+evalNixAsFile file source = case parseResult (parseNix testBaseDir (SourceFile file) (TE.encodeUtf8 source)) of
   Left err -> Left (sourceFailure err)
   Right parsed -> runPureEval (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed)
 

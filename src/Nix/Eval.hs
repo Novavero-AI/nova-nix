@@ -281,6 +281,7 @@ import Nix.Flake.Ref (FlakeRef, flakeRefAttrs, flakeRefFromAttrs, flakeRefToStri
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, fixedOutputReferences, hashAlgoRefusal, hashPlaceholder, makeFixedOutputPath, makeFixedOutputPathWithReferences, parseAnyHash, parseHashAlgo, parseHashAlgoOpt, sha256Digest)
 import Nix.HostPath (hostNarTargets, narLinkTarget)
 import Nix.Json (IntegerRange (..), Json (..), JsonBuilder (..), JsonRefusal (..), parseJsonBytesInto, renderJson)
+import Nix.Logger (Level (..))
 import Nix.Parser (InternedNames (..), ParsedSource)
 import Nix.Refusal (Refusal (..), refusalText)
 import Nix.Store.Path (StorePath (spHash, spName), StorePathNameError (..), checkStorePathName, defaultStoreDir, defaultStoreDirText, isNixBase32Char, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, storePathFromBaseName, storePathHashLen, storePathNameReasonText, storePathNameUpstreamText, storePathToText)
@@ -3786,7 +3787,7 @@ deepForceCell entered thunk =
 builtinSeq :: (MonadEval m) => NixValue -> NixValue -> m NixValue
 builtinSeq !_first = pure
 
--- | @builtins.trace msg val@ - report @msg@ ('traceMessage'), then force
+-- | @builtins.trace msg val@ - report @msg@ ('emitTrace'), then force
 -- and return @val@.
 builtinTrace :: (MonadEval m) => BuiltinArg -> BuiltinArg -> m NixValue
 builtinTrace msgArg result = emitTrace msgArg >> argValue result
@@ -3802,21 +3803,22 @@ builtinTraceVerbose msgArg result = do
   when (epTraceVerbose policy) (emitTrace msgArg)
   argValue result
 
--- | Force the message and report it.  A message that is not a string is
--- printed from the cell it was read from, as upstream's @prim_trace@
--- prints its argument's @Value@, so a list that holds itself is marked
--- repeated at the first element that is the list.
+-- | Force the message and report it at upstream's error level, as
+-- @prim_trace@ reports it (@printError@).  A message that is not a
+-- string is printed from the cell it was read from, as upstream's
+-- @prim_trace@ prints its argument's @Value@, so a list that holds itself
+-- is marked repeated at the first element that is the list.
 emitTrace :: (MonadEval m) => BuiltinArg -> m ()
 emitTrace msgArg = do
   msgVal <- argValue msgArg
-  traceMessage . ("trace: " <>) =<< case msgVal of
+  logMessageAt LevelError . TE.encodeUtf8 . ("trace: " <>) =<< case msgVal of
     VStr s _ -> pure (bytesToTextLossy s)
     other -> printValueFrom PrintInFull (argCell msgArg) other
   where
     argCell (ArgDeferred thunk) = Just thunk
     argCell (ArgForced _) = Nothing
 
--- | @builtins.warn msg val@ - report a warning ('traceMessage'), then
+-- | @builtins.warn msg val@ - report a warning ('emitWarning'), then
 -- force and return @val@.
 --
 -- The message must be a string: upstream's @prim_warn@ forces it with
@@ -3826,10 +3828,11 @@ builtinWarn :: (MonadEval m) => NixValue -> BuiltinArg -> m NixValue
 builtinWarn msgVal result = emitWarning msgVal >> argValue result
 
 -- | Upstream logs the message as a warning from an expression, which its
--- logger prefixes @evaluation warning:@.
+-- logger prefixes @evaluation warning:@, at its warning level, as it logs
+-- its own ('warnMessage').
 emitWarning :: (MonadEval m) => NixValue -> m ()
 emitWarning msgVal = case msgVal of
-  VStr s _ -> traceMessage ("evaluation warning: " <> bytesToTextLossy s)
+  VStr s _ -> logMessageAt LevelWarn (TE.encodeUtf8 ("evaluation warning: " <> bytesToTextLossy s))
   other ->
     expectedFailure "a string" other
 

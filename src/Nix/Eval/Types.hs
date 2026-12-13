@@ -139,6 +139,7 @@ module Nix.Eval.Types
     MonadEval (..),
     evalFails,
     warnMessage,
+    warnMessageBytes,
     PathExistence (..),
     EvalPolicy (..),
     unrestrictedPolicy,
@@ -190,6 +191,7 @@ import Nix.Eval.SourcePos (PosIdx, noPos)
 import Nix.Eval.Symbol (Symbol (..), invalidSymbolId, symbolIntern, symbolText)
 import Nix.Expr.Types (CaptureInfo (..), Expr (..), NixAtom (..))
 import Nix.Fetch.Archive (FetchFailure)
+import Nix.Logger (Level (..))
 import Nix.Parser (ParsedSource)
 import Nix.Store.Path (BadStorePath, StorePath, badStorePathText, defaultStoreDir, storePathToText)
 import Nix.Store.Path.Internal (StorePath (StorePath))
@@ -1436,9 +1438,14 @@ typeOfValue val = case val of
 -- ---------------------------------------------------------------------------
 
 -- | Upstream's @warn@ from its own code rather than an expression, which
--- its logger prefixes @warning:@ (@Logger::warn@ in logging.cc).
+-- its logger prefixes @warning:@ and logs at its warning level
+-- (@Logger::warn@ in logging.cc).
 warnMessage :: (MonadEval m) => Text -> m ()
-warnMessage = traceMessage . ("warning: " <>)
+warnMessage = warnMessageBytes . TE.encodeUtf8
+
+-- | 'warnMessage' of a message that is bytes, as one quoting source is.
+warnMessageBytes :: (MonadEval m) => ByteString -> m ()
+warnMessageBytes = logMessageAt LevelWarn . ("warning: " <>)
 
 -- | What @builtins.pathExists@ asks of a path, decided from the
 -- argument's spelling as upstream's @prim_pathExists@ decides it
@@ -1758,10 +1765,11 @@ class (MonadCData m) => MonadEval m where
   -- answers for a download it holds a result of.
   fetchFileToStore :: Text -> Text -> Maybe (ByteString, ByteString -> Text) -> m (Either Text Text)
 
-  -- | Report a trace/warning message.
-  -- IO evaluators tell their session's logger; pure evaluators silently
-  -- discard.
-  traceMessage :: Text -> m ()
+  -- | Report a message at a level, as upstream's evaluator logs one: a
+  -- trace at its error level (@printError@ in @prim_trace@), a warning at
+  -- its warning level ('warnMessage').  IO evaluators tell their
+  -- session's logger; pure evaluators silently discard.
+  logMessageAt :: Level -> ByteString -> m ()
 
   -- | Force a thunk to a value, with memoization.
   -- IO evaluators store the value in the thunk's C cell, or the failure
@@ -2069,7 +2077,7 @@ instance MonadEval PureEval where
   fetchUrlBytes _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in pure evaluation"
   fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in pure evaluation"
-  traceMessage _ = pure ()
+  logMessageAt _ _ = pure ()
   lookupDrvHash _ = pure Nothing
   cacheDrvHash _ _ = pure ()
   recordDrvAterm _ _ = pure ()

@@ -45,6 +45,7 @@ import Nix.Eval.Types (AttrSet (..), Env (..), attrSetKeys)
 import Nix.Expr.Resolve (SymbolOrder (..), UnboundVariable (..), impureOnlyGlobalNames, resolveVars, staticGlobalNames)
 import Nix.Expr.Show (assertion, shownExpr)
 import Nix.Expr.Types
+import Nix.Logger (Level (..), plainLogger)
 import Nix.Parser (Parse (..), ParseError (..), ParseWarning (..), SourceError (..), parseNix, parsedExpr, parsedNames, renderParseWarning, renderSourceError)
 import Nix.Parser.Lexer (Located (..), Token (..), tokenize)
 import Nix.Parser.ParseError (renderParseError)
@@ -345,6 +346,28 @@ testLexer = do
       runTest "block comment" $
         assertRight "lex block comment" (tokenize "<test>" "/* comment */ 42") $ \toks ->
           assertEqual "tokens" [TokInt 42] (tokenTypes toks),
+      -- Upstream's comment rules match only a closed comment (lexer.l), so
+      -- at an opener no close follows its catch-all reads the slash, and
+      -- then the star.  No expression starts with a star, so the parse
+      -- fails at whichever of the two its grammar refuses, as upstream's
+      -- does, and nothing after them is read: a byte there that starts no
+      -- token, or a string that is never closed, is not what is refused.
+      runTest "a block comment that is never closed is a slash and a star, and nothing after" $
+        assertRight "lex unclosed" (tokenize "<test>" "1 /* a 'b \"c") $ \toks ->
+          assertEqual "tokens" [TokInt 1, TokSlash, TokStar] (tokenTypes toks),
+      runTest "a block comment that is never closed is refused at its slash or its star" $
+        let sources =
+              [ ("1 /* a", (1, 4)),
+                ("/* a", (1, 1)),
+                ("[ 1 /* ]", (1, 5)),
+                ("1 /* a */ /* b", (1, 12)),
+                ("1 /*\n a", (1, 4)),
+                ("1 /* 'a", (1, 4)),
+                ("1 /* \"a", (1, 4)),
+                ("1 /* see `f`", (1, 4)),
+                ("\"${1 /* }\"", (1, 7))
+              ]
+         in assertEqual "positions" [(source, Right at) | (source, at) <- sources] [(source, (\err -> (peLine err, peCol err)) <$> syntaxErrorOf source) | (source, _) <- sources],
       runTest "ellipsis" $
         assertRight "lex ellipsis" (tokenize "<test>" "...") $ \toks ->
           assertEqual "tokens" [TokEllipsis] (tokenTypes toks),
@@ -1367,8 +1390,14 @@ testParseWarnings = do
       runTest "a warning is worded as upstream's" $
         assertEqual
           "rendered"
-          "at \x00ABstring\x00BB:1:3: This expression uses `or` as an identifier in a way that will change in a future Nix release.\nWrap this entire expression in parentheses to preserve its current meaning:\n    (a or)\nGive feedback at https://github.com/NixOS/nix/pull/11121"
-          (renderParseWarning (called 3 "a or"))
+          (TE.encodeUtf8 "at \x00ABstring\x00BB:1:3: This expression uses `or` as an identifier in a way that will change in a future Nix release.\nWrap this entire expression in parentheses to preserve its current meaning:\n    (a or)\nGive feedback at https://github.com/NixOS/nix/pull/11121")
+          (renderParseWarning (called 3 "a or")),
+      -- Upstream writes the source's bytes into the warning as they are
+      -- (ExprCall::warnIfCursedOr in nixexpr.cc).
+      runTest "a warning quotes a byte that is not UTF-8 as it is" $
+        let warnings = parseWarnings (parseNix testBaseDir testOrigin "f \"\xFF\" or")
+         in assertEqual "warned" [called 3 "\"\xFF\" or"] warnings
+              `andThen` assertEqual "rendered" [True] (map (("\n    (\"\xFF\" or)\n" `BS.isInfixOf`) . renderParseWarning) warnings)
     ]
   where
     called column = OrAsIdentifier (testPos 1 column)
@@ -1382,7 +1411,8 @@ testParseWarnings = do
 -- parse, warns of a file once however often it is imported, whether the
 -- evaluation of the file fails or not, and @scopedImport@, which keeps
 -- none, each time; and a file that fails to bind has warned first, and
--- does not warn again when it is imported again.
+-- does not warn again when it is imported again.  Each is a warning at
+-- upstream's warning level, quoting the file's bytes as they are.
 testParseWarningsIO :: IO [Bool]
 testParseWarningsIO = do
   putStrLn "parser/warnings-io"
@@ -1391,6 +1421,7 @@ testParseWarningsIO = do
       calledFile = nixQuotedPath (testDir </> "called.nix")
       unboundFile = nixQuotedPath (testDir </> "unbound.nix")
       failingFile = nixQuotedPath (testDir </> "failing.nix")
+      byteFile = nixQuotedPath (testDir </> "byte.nix")
       -- What an action over a session returns and the messages the
       -- session's logger was given, in order.
       logged action = do
@@ -1398,6 +1429,15 @@ testParseWarningsIO = do
         storeDir <- evalNixIOStoreDir
         st <- newEvalStateWith (textLogger (\_ message -> modifyIORef' messages (message :)) (const (pure ()))) unrestrictedPolicy [] (testSessionStore storeDir) storeDir testDir
         result <- action st
+        said <- readIORef messages
+        pure (result, reverse said)
+      -- An evaluation's result and each message its session's logger was
+      -- given, with its level, as the bytes it is, in order.
+      leveled source = do
+        messages <- newIORef []
+        storeDir <- evalNixIOStoreDir
+        st <- newEvalStateWith (plainLogger (\level message -> modifyIORef' messages ((level, message) :)) (const (pure ()))) unrestrictedPolicy [] (testSessionStore storeDir) storeDir testDir
+        result <- evalNixIOIn st testDir source
         said <- readIORef messages
         pure (result, reverse said)
       -- An evaluation's result and the messages its session's logger was
@@ -1411,7 +1451,7 @@ testParseWarningsIO = do
       -- checked by the file's name.
       warnsOf file column expression message =
         "warning: at " `T.isPrefixOf` message
-          && T.drop (T.length "at ") (renderParseWarning (OrAsIdentifier (SrcPos (SourceFile file) 1 column) expression)) `T.isSuffixOf` message
+          && T.drop (T.length "at ") (TE.decodeUtf8Lenient (renderParseWarning (OrAsIdentifier (SrcPos (SourceFile file) 1 column) expression))) `T.isSuffixOf` message
       expectLogged label source checkResult expected = do
         (result, said) <- logging source
         runTest label $
@@ -1439,6 +1479,7 @@ testParseWarningsIO = do
         TIO.writeFile (testDir </> "called.nix") "let or = 1; in [ 1 or ]\n"
         TIO.writeFile (testDir </> "unbound.nix") "[ g or ]\n"
         TIO.writeFile (testDir </> "failing.nix") "let or = 1; in builtins.seq [ 1 or ] (throw \"x\")\n"
+        BS.writeFile (testDir </> "byte.nix") "let or = 1; in [ \"\xFF\" or ]\n"
     )
     ( do
         exists <- doesDirectoryExist testDir
@@ -1469,7 +1510,21 @@ testParseWarningsIO = do
           "an import whose file failed to bind fails again without warning again"
           ("import " <> unboundFile)
           refusedAsUnbound
-          [warnsOf "unbound.nix" 3 "g or"]
+          [warnsOf "unbound.nix" 3 "g or"],
+        -- Upstream's evaluator warns of its own at its warning level
+        -- (Logger::warn in logging.cc), builtins.warn too (prim_warn), and
+        -- traces at its error level (prim_trace).
+        do
+          (result, said) <- leveled ("let h = builtins.convertHash { hash = \"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"; toHashFormat = \"base32\"; }; in builtins.seq h (builtins.trace \"t\" (builtins.warn \"w\" (builtins.length (import " <> byteFile <> "))))")
+          runTest "an evaluation warns at upstream's warning level, whatever warns, and traces at its error level" $
+            assertEqual "value" (Right (VInt 1)) result
+              `andThen` assertEqual
+                "the messages before the import's"
+                [(LevelWarn, "warning: \"base32\" is a deprecated alias for hash format \"nix32\"."), (LevelError, "trace: t"), (LevelWarn, "evaluation warning: w")]
+                (take 3 said)
+              `andThen` case drop 3 said of
+                [(LevelWarn, message)] | "\n    (\"\xFF\" or)\n" `BS.isInfixOf` message -> Pass
+                other -> Fail ("the import's warning, quoting the byte as it is: " <> T.pack (show other))
       ]
 
 -- ---------------------------------------------------------------------------
@@ -1486,15 +1541,18 @@ testSourceBytes = do
   let quickCheckPasses property = do
         result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-      -- NUL is left out: upstream's unescapeStr stops at one (lexer.l), so
-      -- a literal holding it is no round trip there.
+      -- NUL is left out: upstream refuses a literal that holds one
+      -- (unescapeStr, lexer.l at 2.36.0).
       literalBytes = BS.pack <$> QC.listOf (QC.choose (1, maxBound :: Word8))
       literalText = T.pack <$> QC.listOf (QC.arbitrary `QC.suchThat` (/= '\NUL'))
-      -- An LF would end the line; 'stringLiteralText' escapes a CR.
-      lineText = T.pack <$> QC.listOf (QC.arbitrary `QC.suchThat` (/= '\n'))
+      -- An LF would end the line, and a NUL is refused as literalText's
+      -- is; 'stringLiteralText' escapes a CR.
+      lineText = T.pack <$> QC.listOf (QC.arbitrary `QC.suchThat` (`notElem` ['\n', '\NUL']))
       utf16Le = (BS.pack [0xFF, 0xFE] <>) . TE.encodeUtf16LE
       utf16Be = (BS.pack [0xFE, 0xFF] <>) . TE.encodeUtf16BE
       errorAt err = (peLine err, peCol err, peMessage err)
+      placeOf err = (peLine err, peCol err)
+      refusedNul text = "input string '" <> text <> "' cannot be represented as Nix string because it contains null bytes"
   sequence
     [ runTestM "a string literal's bytes are its value's" $
         quickCheckPasses $
@@ -1510,6 +1568,32 @@ testSourceBytes = do
         assertEqual "value" (Right (VStr (BS.pack [0x61, 0xFF, 0x62]) emptyContext)) (evalNixBytes ("''" <> BS.pack [0x61, 0xFF, 0x62] <> "''")),
       runTest "a comment may hold bytes that are not UTF-8" $
         assertEqual "value" (Right (VInt 1)) (evalNixBytes ("# " <> BS.pack [0xFF] <> "\n/* " <> BS.pack [0xC3, 0x28] <> " */ 1")),
+      -- From 2.26.0 upstream refuses a string token that holds a NUL
+      -- (unescapeStr and the IND_STR rule, lexer.l at 2.36.0), once it has
+      -- read the token, whatever follows: at the token's start, quoting
+      -- its text, escapes resolved, with each NUL as U+2400.
+      runTest "a string that holds a NUL is refused at the token that holds it" $
+        assertEqual "after an interpolation" (Right (1, 9, refusedNul "b\x2400\nd")) (errorAt <$> syntaxErrorOfBytes "\"a${\"c\"}b\0\r\nd\"")
+          `andThen` assertEqual "indented" (Right (2, 1, refusedNul "  a\x2400\&b")) (errorAt <$> syntaxErrorOfBytes "''\n  a\0b''")
+          `andThen` assertEqual "indented, a dollar before it" (Right (1, 3, refusedNul "$\x2400")) (errorAt <$> syntaxErrorOfBytes "''$\0''")
+          `andThen` assertEqual "where the input ends" (Right (1, 2, refusedNul "a\x2400\&b")) (errorAt <$> syntaxErrorOfBytes "\"a\0b")
+          `andThen` assertEqual "where the input ends in an escape" (Right (1, 2, refusedNul "x\x2400")) (errorAt <$> syntaxErrorOfBytes "\"x\0\\")
+          `andThen` assertEqual "indented, where the input ends" (Right (1, 3, refusedNul "a\x2400")) (errorAt <$> syntaxErrorOfBytes "''a\0")
+          `andThen` assertEqual "beside an escaped NUL" (Right (1, 2, refusedNul "\x2400\x2400")) (errorAt <$> syntaxErrorOfBytes "\"\\\0\0\""),
+      -- unescapeStr looks for a NUL only among the bytes no backslash
+      -- escapes.
+      runTest "a NUL a backslash escapes is kept" $
+        assertEqual "double-quoted" (Right (VStr "a\0b" emptyContext)) (evalNixBytes "\"a\\\0b\"")
+          `andThen` assertEqual "indented" (Right (VStr "a\0b" emptyContext)) (evalNixBytes "''a''\\\0b''"),
+      -- Elsewhere upstream's scanner returns a NUL as the token it is,
+      -- zero, which bison reads as end of file (lexer.l), and places an
+      -- unexpected end of file past it (error in parser.cc at 2.36.0).
+      runTest "a NUL outside a string or a comment ends the input" $
+        assertEqual "after an expression" (Right (VInt 1)) (evalNixBytes "1\0garbage \"")
+          `andThen` assertEqual "in comments" (Right (VInt 2)) (evalNixBytes "# \0\n/* \0 */ 2")
+          `andThen` assertEqual "after a path's interpolation" (Right (VPath "/a/b")) (evalNixBytes "/a/${\"b\"}\0")
+          `andThen` assertEqual "where more is needed" (Right (2, 8)) (placeOf <$> syntaxErrorOfBytes "let\n  a = \0 1;\nin a")
+          `andThen` assertEqual "alone" (Right (1, 2)) (placeOf <$> syntaxErrorOfBytes "\0"),
       -- Upstream's PATH_CHAR is ASCII (lexer.l): the byte ends the path
       -- and starts no token of its own.
       runTest "a byte outside ASCII ends a path" $

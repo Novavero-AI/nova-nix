@@ -1243,7 +1243,7 @@ testEvalOutputCLI = do
                 `andThen` (if message `BS.isInfixOf` err then Pass else Fail ("stderr " <> bytesText err <> " lacks " <> bytesText message))
             attrDocument inner = "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"a\">\n      " <> inner <> "\n    </attr>\n  </attrs>\n</expr>\n"
             -- What a call with or in the expression is warned of with.
-            calledWarning column called = TE.encodeUtf8 ("warning: " <> renderParseWarning (OrAsIdentifier (SrcPos (SourceText stringOrigin) 1 column) called) <> "\n")
+            calledWarning column called = "warning: " <> renderParseWarning (OrAsIdentifier (SrcPos (SourceText stringOrigin) 1 column) called) <> "\n"
         -- A file is read by the path it canonicalizes to, which a
         -- temporary directory behind a symbolic link spells differently.
         fileText <- TE.encodeUtf8 . T.pack <$> canonicalizePath (at "located.nix")

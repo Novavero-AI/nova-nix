@@ -19,6 +19,7 @@ module Nix.Logger
     logTextAt,
     logMessage,
     logWarning,
+    logWarningBytes,
     logError,
     plainLogger,
     handleLogger,
@@ -120,9 +121,14 @@ logTextAt logger level = logAt logger level . TE.encodeUtf8
 logMessage :: Logger -> Text -> IO ()
 logMessage logger = logTextAt logger LevelInfo
 
--- | Report a warning: the message after upstream's @warning: @ prefix.
+-- | Report a warning: the message after upstream's @warning: @ prefix, at
+-- its warning level.
 logWarning :: Logger -> Text -> IO ()
-logWarning logger = logTextAt logger LevelWarn . ("warning: " <>)
+logWarning logger = logWarningBytes logger . TE.encodeUtf8
+
+-- | 'logWarning' of a message that is bytes, as one quoting source is.
+logWarningBytes :: Logger -> BS.ByteString -> IO ()
+logWarningBytes logger = logAt logger LevelWarn . ("warning: " <>)
 
 -- | Report an error: the message laid out under upstream's @error: @ lead,
 -- as its logger prints one ('indentedUnder').

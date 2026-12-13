@@ -292,7 +292,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixIO, evalNixIOIn, evalNixIOReadOnly, evalNixIOStore, evalNixIOStoreDir, evalNixIOStoreReadOnly, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestIOReadOnly, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testReadOnlyEvalState, testSessionStore, testVar, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalErrorIO, assertEvalFail, assertLeft, assertParse, assertParseFail, assertRight, bytesText, canonicalAs, censusStoreHash, compiledBindings, decodeFormals, emits, envSpelling, evalAndBuild, evalDerivationIO, evalDerivationIOStore, evalNix, evalNixAsFile, evalNixIO, evalNixIOIn, evalNixIOReadOnly, evalNixIOStore, evalNixIOStoreDir, evalNixIOStoreReadOnly, evalNixInFile, evalNixWith, fetchedStorePath, findTestShell, fixtureGit, forceRemoveIfExists, hostToolsAttrs, inTestSession, jsonInFile, makeGitFixture, nixQuotedPath, positionJson, positionsFile, purePolicy, removeIfExists, repeatedMarker, restrictedPolicy, runTest, runTestIO, runTestIOReadOnly, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, setLayerRhsMax, setMaxLayers, sitesAdded, storePathStringValue, symlinksAvailable, testBaseDir, testEvalState, testLogger, testOrigin, testPos, testReadOnlyEvalState, testSessionStore, testVar, textLogger, unexpectedOps, upstreamBaseEnvNames, walkWatchdogMicros, withEnvVar, withGlobals)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -1774,6 +1774,16 @@ testValuePrinter = do
       lambdaPrints "a lambda under an assert is anonymous" "let f = assert true; x: x; in builtins.toString f" "lambda @ \x00ABstring\x00BB:1:22",
       lambdaPrints "a lambda a formal defaults to is anonymous" "builtins.toString (({ f ? x: x }: f) { })" "lambda @ \x00ABstring\x00BB:1:27",
       lambdaPrints "a lambda passed as an argument is anonymous" "builtins.toString ((g: g) (x: x))" "lambda @ \x00ABstring\x00BB:1:28",
+      -- printFunction filters the position for the terminal, colour kept
+      -- (filterANSIEscapes in print.cc at 2.36.0), whatever its file is
+      -- named: a tab becomes spaces up to a multiple of eight columns of
+      -- the position's text, and an escape other than a colour one, a
+      -- carriage return and a bell are dropped.
+      runTest "a lambda's position prints filtered for the terminal, colour kept" $
+        assertEqual
+          "printed"
+          (Left ("cannot coerce a function to a string: " <> marker "lambda @ /a      b\ESC[1mcd.nix:1:20"))
+          (evalNixAsFile "/a\tb\ESC[1mc\ESC[2Kd\r\a.nix" "builtins.toString (x: x)"),
       lambdaPrints "a lambda's name prints as a symbol does" "let s = { \"a b\" = x: x; }; in builtins.toString s.\"a b\"" "lambda \"a b\" @ \x00ABstring\x00BB:1:19",
       lambdaPrints "a lambda a dynamic attribute binds prints the name it evaluates to" "let n = \"q\"; s = { ${n} = x: x; }; in builtins.toString s.q" "lambda q @ \x00ABstring\x00BB:1:27",
       -- ExprAttrs::eval names the ExprLambda each time it evaluates the
@@ -14223,7 +14233,7 @@ instance MonadEval StubStoreEval where
   fetchArchiveToStore _ _ _ = throwEvalError "builtins.fetchTarball: not available in the stub evaluator"
   fetchFileToStore _ _ _ = throwEvalError "builtins.fetchurl: not available in the stub evaluator"
   pinnedFetchHeld _ = pure False
-  traceMessage _ = pure ()
+  logMessageAt _ _ = pure ()
   lookupDrvHash _ = pure Nothing
   cacheDrvHash _ _ = pure ()
   recordDrvAterm _ _ = pure ()

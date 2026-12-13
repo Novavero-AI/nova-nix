@@ -141,7 +141,11 @@ data Token
   | TokRBrace
   | TokLBracket
   | TokRBracket
-  | -- End of input
+  | -- | End of input: the end of the source, or a NUL byte outside a
+    -- string or a comment, which upstream's scanner returns as the token
+    -- it is, zero, that bison reads as end of file (lexer.l), so nothing
+    -- after the NUL is read.  It also follows the slash and the star of a
+    -- block comment that is never closed, past which no parse reads.
     TokEOF
   deriving (Eq, Show)
 
@@ -248,11 +252,35 @@ lexNormalModeAt :: LexState -> LexState -> Bool -> Char -> ByteString -> [Locate
 lexNormalModeAt st flooredSt startsPath c rest acc = case c of
   _ | isNixSpace c -> lexNormalMode (skipWhitespace st) acc
   '#' -> lexNormalMode (skipLineComment st) acc
+  -- A NUL is the end of input ('TokEOF').  Upstream's location of the
+  -- NUL's token spans the byte, and bison places an unexpected end of
+  -- file at the end of the location it read last (@error@ in parser.cc
+  -- at 2.36.0), so the end stands past the NUL, as the end of the source
+  -- stands past its last byte.
+  '\0' ->
+    let past = consume 1 st
+     in Right (reverse (Located (lsLine past) (lsCol past) TokEOF : acc))
   '/'
     | Just '*' <- safeHead rest ->
-        case skipBlockComment (consume 2 st) of
-          Left err -> Left err
-          Right newSt -> lexNormalMode newSt acc
+        case skipBlockComment st of
+          Just afterComment -> lexNormalMode afterComment acc
+          -- No comment starts at an opener no close follows: upstream's
+          -- comment rules match nothing there, so its scanner reads the
+          -- slash and then the star as tokens of their own.  No
+          -- expression starts with a star, so the parse fails at one of
+          -- the two and upstream's parser asks for no token after them:
+          -- the stream ends there, and nothing after the opener is read.
+          Nothing ->
+            let star = consume 1 st
+                past = consume 1 star
+             in Right
+                  ( reverse
+                      ( Located (lsLine past) (lsCol past) TokEOF
+                          : Located (lsLine star) (lsCol star) TokStar
+                          : Located (lsLine st) (lsCol st) TokSlash
+                          : acc
+                      )
+                  )
   '"' ->
     let tok = Located (lsLine st) (lsCol st) TokStringOpen
         newSt = consume 1 st {lsModes = ModeString : lsModes st}
@@ -512,16 +540,27 @@ lexIndStringMode st acc
 -- string grammar gives no meaning is taken whole, and the pieces are
 -- joined once when the chunk ends, so a chunk that is one such run is a
 -- slice of the source.
+--
+-- The chunk is upstream's STR token (lexer.l), which it reads whole
+-- before the string's end is looked for, so one with a NUL in a run is
+-- refused ('nullByteError') wherever the chunk ends, at the string's
+-- close or interpolation, or at the end of the input.  A NUL an escape
+-- takes is kept: upstream's unescapeStr looks for one only among the
+-- bytes no backslash escapes.
 lexStringLiteral :: LexState -> [Located] -> Either ParseError [Located]
-lexStringLiteral st0 acc = go st0 []
+lexStringLiteral st0 acc = go st0 [] False
   where
-    go st pieces =
+    go st pieces nulled =
       let (run, afterRun) = BC.break endsStringRun (lsInput st)
           runSt = consume (BS.length run) st
           withRun = run : pieces
+          withNul = nulled || holdsNul run
+          unlessNulled err
+            | withNul = Left (nullByteError st0 (chunkOf withRun))
+            | otherwise = Left err
        in case BC.uncons afterRun of
             Nothing ->
-              Left
+              unlessNulled
                 ParseError
                   { peFile = lsFile runSt,
                     peLine = lsLine runSt,
@@ -529,17 +568,17 @@ lexStringLiteral st0 acc = go st0 []
                     peMessage = "unterminated string"
                   }
             Just (c, rest) -> case c of
-              '"' -> finishChunk runSt withRun
+              '"' -> finishChunk runSt withRun withNul
               -- \$$ is two literal dollars (maximal munch): the second $ cannot begin an
               -- interpolation, so $${ does not interpolate (documented Nix behavior).
               '$'
-                | Just '$' <- safeHead rest -> go (consume 2 runSt) ("$$" : withRun)
-                | Just '{' <- safeHead rest -> finishChunk runSt withRun
-                | otherwise -> go (consume 1 runSt) ("$" : withRun)
+                | Just '$' <- safeHead rest -> go (consume 2 runSt) ("$$" : withRun) withNul
+                | Just '{' <- safeHead rest -> finishChunk runSt withRun withNul
+                | otherwise -> go (consume 1 runSt) ("$" : withRun) withNul
               '\\' -> case BC.uncons rest of
-                Just (escaped, _) -> go (consume 2 runSt) (escapedBytes escaped : withRun)
+                Just (escaped, _) -> go (consume 2 runSt) (escapedBytes escaped : withRun) withNul
                 Nothing ->
-                  Left
+                  unlessNulled
                     ParseError
                       { peFile = lsFile runSt,
                         peLine = lsLine runSt,
@@ -554,14 +593,16 @@ lexStringLiteral st0 acc = go st0 []
               -- literal via the escape branch above, also matching upstream.
               _ ->
                 let ending = if "\r\n" `BS.isPrefixOf` afterRun then 2 else 1
-                 in go (consume ending runSt) ("\n" : withRun)
-    finishChunk st pieces
+                 in go (consume ending runSt) ("\n" : withRun) withNul
+    finishChunk st pieces nulled
+      | nulled = Left (nullByteError st0 chunk)
       | BS.null chunk = lexStringMode st acc
       | otherwise =
           let tok = Located (lsLine st0) (lsCol st0) (TokStringLit chunk)
            in lexStringMode st (tok : acc)
       where
-        chunk = BS.concat (reverse pieces)
+        chunk = chunkOf pieces
+    chunkOf = BS.concat . reverse
 
 -- | The bytes that end a plain run in a double-quoted string, each of
 -- which means something there.
@@ -595,6 +636,10 @@ escapedBytes other = BC.singleton other
 -- string chunks bypass unescapeStr (lexer.l), and stripIndentation treats
 -- CR as ordinary content, so only double-quoted strings normalize line
 -- endings.
+--
+-- The segment is upstream's IND_STR token, which it reads whole and
+-- refuses if it holds a NUL ('nullByteError'), before the string's end
+-- is looked for.
 lexIndStringLiteral :: LexState -> [Located] -> Either ParseError [Located]
 lexIndStringLiteral st0 acc = go st0
   where
@@ -603,14 +648,16 @@ lexIndStringLiteral st0 acc = go st0
       let (run, afterRun) = BC.break endsIndStringRun (lsInput st)
           runSt = consume (BS.length run) st
        in case BC.uncons afterRun of
-            Nothing ->
-              Left
-                ParseError
-                  { peFile = lsFile runSt,
-                    peLine = lsLine runSt,
-                    peCol = lsCol runSt,
-                    peMessage = "unterminated indented string"
-                  }
+            Nothing
+              | let chunk = chunkTo runSt, holdsNul chunk -> Left (nullByteError st0 chunk)
+              | otherwise ->
+                  Left
+                    ParseError
+                      { peFile = lsFile runSt,
+                        peLine = lsLine runSt,
+                        peCol = lsCol runSt,
+                        peMessage = "unterminated indented string"
+                      }
             Just ('$', rest)
               -- \$$ is two literal dollars; the second cannot begin an
               -- interpolation (matches lexStringLiteral and Nix).
@@ -625,14 +672,37 @@ lexIndStringLiteral st0 acc = go st0
               | otherwise -> go (consume 1 runSt)
     -- The mode reads what a run cannot begin with, so a run holds at
     -- least the byte it was called on.
-    finishChunk st =
-      let chunk = BS.take (BS.length startInput - BS.length (lsInput st)) startInput
-          tok = Located (lsLine st0) (lsCol st0) (TokStringLit chunk)
-       in lexIndStringMode st (tok : acc)
+    finishChunk st
+      | holdsNul chunk = Left (nullByteError st0 chunk)
+      | otherwise = lexIndStringMode st (Located (lsLine st0) (lsCol st0) (TokStringLit chunk) : acc)
+      where
+        chunk = chunkTo st
+    chunkTo st = BS.take (BS.length startInput - BS.length (lsInput st)) startInput
 
 -- | The bytes that end a plain run in an indented string.
 endsIndStringRun :: Char -> Bool
 endsIndStringRun c = c == '\'' || c == '$'
+
+-- | Whether bytes hold a NUL.
+holdsNul :: ByteString -> Bool
+holdsNul = BS.elem 0
+
+-- | Upstream's refusal of a string token that holds a NUL
+-- (@throwNullByteError@ in eval.cc at 2.36.0, from 2.26.0): the token's
+-- text, its escapes resolved, each NUL in it written as U+2400, at the
+-- token's start.  The message is text, as a parse error's is, so a byte
+-- of the text with no UTF-8 reading prints as U+FFFD, where upstream
+-- writes the byte.
+nullByteError :: LexState -> ByteString -> ParseError
+nullByteError at text =
+  ParseError
+    { peFile = lsFile at,
+      peLine = lsLine at,
+      peCol = lsCol at,
+      peMessage = "input string '" <> shown <> "' cannot be represented as Nix string because it contains null bytes"
+    }
+  where
+    shown = T.replace "\0" "\x2400" (TE.decodeUtf8Lenient text)
 
 -- ---------------------------------------------------------------------------
 -- Numbers
@@ -1026,23 +1096,17 @@ skipWhitespace st = consume (BS.length (BC.takeWhile isNixSpace (lsInput st))) s
 skipLineComment :: LexState -> LexState
 skipLineComment st = consume (BS.length (BC.takeWhile (not . isLineEndingByte) (lsInput st))) st
 
--- | Skip a block comment's body and its @*\/@, the opening @\/*@ already
--- consumed.  The comment ends at the first @*\/@, as upstream's rule
--- (lexer.l) ends it.
-skipBlockComment :: LexState -> Either ParseError LexState
-skipBlockComment st =
-  let (body, after) = BS.breakSubstring "*/" (lsInput st)
-      bodySt = consume (BS.length body) st
-   in if BS.null after
-        then
-          Left
-            ParseError
-              { peFile = lsFile bodySt,
-                peLine = lsLine bodySt,
-                peCol = lsCol bodySt,
-                peMessage = "unterminated block comment"
-              }
-        else Right (consume 2 bodySt)
+-- | The state after a block comment the input starts with, at its
+-- @\/*@: past the first @*\/@ after the opener, where upstream's rules
+-- (lexer.l) end one.  Nothing where no @*\/@ follows, since those rules
+-- match only a closed comment.
+skipBlockComment :: LexState -> Maybe LexState
+skipBlockComment st
+  | BS.null closed = Nothing
+  | otherwise = Just (consume (BS.length body + 2) opened)
+  where
+    opened = consume 2 st
+    (body, closed) = BS.breakSubstring "*/" (lsInput opened)
 
 -- ---------------------------------------------------------------------------
 -- Character predicates
