@@ -9,6 +9,8 @@ module Test.Parser
     testLineEndings,
     testParserExprs,
     testParserErrors,
+    testParseWarnings,
+    testParseWarningsIO,
     testSourceBytes,
     testStringAttrKeys,
     testParserIntegration,
@@ -24,6 +26,7 @@ import Control.Exception (bracket_, evaluate)
 import Control.Monad (when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (find, unfoldr)
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
@@ -37,17 +40,18 @@ import Nix.Builtins (builtinEnv, rootScopeNames)
 import Nix.ErrorText (codeLines, lineNumberWidth)
 import Nix.Eval (NixValue (..), currentSystemStr, emptyContext, unrestrictedPolicy)
 import Nix.Eval.CEnv (cenvNameTable)
+import Nix.Eval.IO (newEvalStateWith)
 import Nix.Eval.Types (AttrSet (..), Env (..), attrSetKeys)
 import Nix.Expr.Resolve (SymbolOrder (..), UnboundVariable (..), impureOnlyGlobalNames, resolveVars, staticGlobalNames)
 import Nix.Expr.Show (assertion, shownExpr)
 import Nix.Expr.Types
-import Nix.Parser (ParseError (..), SourceError (..), parseNix, parsedExpr, parsedNames, renderSourceError)
+import Nix.Parser (Parse (..), ParseError (..), ParseWarning (..), SourceError (..), parseNix, parsedExpr, parsedNames, renderParseWarning, renderSourceError)
 import Nix.Parser.Lexer (Located (..), Token (..), tokenize)
 import Nix.Parser.ParseError (renderParseError)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTemporaryDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertParse, assertParseFail, assertParseIn, assertRight, emits, evalNix, evalNixBytes, evalNixIO, evalNixWith, jsonInFile, nixQuotedPath, positionJson, positionsFile, purePolicy, runTest, runTestIO, runTestM, testBaseDir, testOrigin, testPos, testVar, upstreamBaseEnvNames, walkWatchdogMicros)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertEval, assertEvalError, assertEvalFail, assertLeft, assertParse, assertParseFail, assertParseIn, assertRight, emits, evalNix, evalNixBytes, evalNixIO, evalNixIOIn, evalNixIOStoreDir, evalNixWith, jsonInFile, nixQuotedPath, positionJson, positionsFile, purePolicy, runTest, runTestIO, runTestM, testBaseDir, testOrigin, testPos, testSessionStore, testVar, textLogger, upstreamBaseEnvNames, walkWatchdogMicros)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -64,7 +68,7 @@ syntaxErrorOf = syntaxErrorOfBytes . TE.encodeUtf8
 
 -- | 'syntaxErrorOf' over source bytes, which need not be UTF-8.
 syntaxErrorOfBytes :: BS.ByteString -> Either Text ParseError
-syntaxErrorOfBytes source = case parseNix testBaseDir testOrigin source of
+syntaxErrorOfBytes source = case parseResult (parseNix testBaseDir testOrigin source) of
   Left (SyntaxError err) -> Right err
   Left other -> Left ("expected a syntax error, got " <> T.pack (show other))
   Right _ -> Left "parsed unexpectedly"
@@ -357,9 +361,11 @@ testLexer = do
             "tokens"
             [TokIf, TokThen, TokElse, TokLet, TokIn, TokWith, TokAssert, TokRec, TokInherit]
             (tokenTypes toks),
-      runTest "or is identifier" $
-        assertRight "lex or" (tokenize "<test>" "or") $ \toks ->
-          assertEqual "tokens" [TokIdent "or"] (tokenTypes toks),
+      -- Upstream's lexer has a rule for or as it has for if (OR_KW in
+      -- lexer.l), which the longer match of an identifier beats.
+      runTest "or is a keyword of its own" $
+        assertRight "lex or" (tokenize "<test>" "or or' or_ nor") $ \toks ->
+          assertEqual "tokens" [TokOrKw, TokIdent "or'", TokIdent "or_", TokIdent "nor"] (tokenTypes toks),
       runTest "string escape sequences" $
         assertRight "lex escapes" (tokenize "<test>" "\"\\n\\t\\\\\\\"\"") $ \toks ->
           assertEqual
@@ -674,7 +680,7 @@ testShownExpr = do
       resolved "a variable left to a with prints by its name" "s: with s; a" "(s: (with (0, 0); a))",
       resolved "the constants print as their names" "[ true false null ]" "[ (true) (false) (null) ]",
       runTest "an assert holds the paths of its condition as written, a relative one joined to the base directory" $
-        assertRight "parse" (parsedExpr <$> parseNix testBaseDir testOrigin "assert ./a/${\"b\"} == ~/c; 1") $ \case
+        assertRight "parse" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "assert ./a/${\"b\"} == ~/c; 1")) $ \case
           EAssert parts _ _ ->
             assertEqual
               "parts"
@@ -687,7 +693,7 @@ testShownExpr = do
     shown label expr expected = runTest label (assertEqual "parts" expected (shownExpr expr))
     resolved label source expected =
       runTest label $
-        assertRight "parse" (parsedExpr <$> parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) $ \expr ->
+        assertRight "parse" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source))) $ \expr ->
           assertEqual "parts" [ShownText expected] (shownExpr expr)
 
 -- ---------------------------------------------------------------------------
@@ -981,9 +987,27 @@ testParserExprs = do
       -- Parens
       runTest "parse parens" $
         assertParse "parens" "(42)" (ELit (NixInt 42)),
-      -- 'or' as identifier
-      runTest "or as identifier" $
-        assertParseIn ["or"] "or ident" "or" (EVar (Just (testPos 1 1)) "or"),
+      -- or after a simple expression calls it with the variable or, which
+      -- is at the expression's position (the expr_simple OR_KW rule of
+      -- expr_select in parser.y).  The rule takes the one simple
+      -- expression before the or, so in an application that is the
+      -- argument, not the application.
+      runTest "or after a simple expression calls it with the variable or" $
+        assertParseIn ["f", "or"] "call" "f or" (EApp (varAt 1 "f") (varAt 1 "or")),
+      runTest "or after an argument calls the argument" $
+        assertParseIn ["f", "a", "or"] "last" "f a or" (EApp (varAt 1 "f") (EApp (varAt 3 "a") (varAt 3 "or")))
+          `andThen` assertParseIn ["f", "a", "b", "or"] "between" "f a or b" (EApp (EApp (varAt 1 "f") (EApp (varAt 3 "a") (varAt 3 "or"))) (varAt 8 "b")),
+      runTest "or after the function calls the function, and the call takes the arguments" $
+        assertParseIn ["f", "a", "or"] "function" "f or a" (EApp (EApp (varAt 1 "f") (varAt 1 "or")) (varAt 6 "a")),
+      runTest "or after an element of a list calls the element" $
+        assertParseIn ["f", "or"] "element" "[ f or 1 ]" (EList [EApp (varAt 3 "f") (varAt 3 "or"), ELit (NixInt 1)]),
+      runTest "or after a parenthesis calls what it holds, at the parenthesis" $
+        assertParseIn ["f", "a", "or"] "parenthesis" "(f a) or" (EApp (EApp (varAt 2 "f") (varAt 4 "a")) (varAt 1 "or")),
+      -- The default of a select is an expr_select itself: a select with
+      -- its own default, or a simple expression called with or.
+      runTest "the default of a select is a select or a call with or" $
+        assertParseIn ["s", "t"] "select" "s.a or t.b or 1" (ESelect (varAt 1 "s") [StaticKey "a"] (Just (ESelect (varAt 8 "t") [StaticKey "b"] (Just (ELit (NixInt 1))))))
+          `andThen` assertParseIn ["s", "f", "or"] "call" "s.a or f or" (ESelect (varAt 1 "s") [StaticKey "a"] (Just (EApp (varAt 8 "f") (varAt 8 "or")))),
       -- 'or' as attr key
       runTest "or as attr key" $
         assertParse
@@ -991,6 +1015,8 @@ testParserExprs = do
           "{ or = 1; }"
           (EAttrs False [NamedBinding (testPos 1 3) (StaticKey "or") (ELit (NixInt 1))] NoCaptureInfo)
     ]
+  where
+    varAt column = EVar (Just (testPos 1 column))
 
 -- ---------------------------------------------------------------------------
 -- Tests: Parser errors
@@ -1001,7 +1027,7 @@ testParserErrors = do
   putStrLn "parser/errors"
   sequence
     [ runTest "empty input" $
-        assertLeft "empty" (parseNix testBaseDir testOrigin ""),
+        assertLeft "empty" (parseResult (parseNix testBaseDir testOrigin "")),
       -- A duplicate is refused at its second definition, naming the
       -- attribute's whole path and its first definition, as upstream's
       -- dupAttr (parser-state.hh).
@@ -1067,17 +1093,17 @@ testParserErrors = do
           `andThen` assertEqual "before the set" (Right (1, 4, duplicateFormal "a")) (errorAt <$> syntaxErrorOf "x: a@{ a }: a")
           `andThen` assertEqual "after a duplicate formal" (Right (1, 9, duplicateFormal "b")) (errorAt <$> syntaxErrorOf "{ a, b, b }@a: 1"),
       runTest "unclosed paren" $
-        assertLeft "unclosed paren" (parseNix testBaseDir testOrigin "(1"),
+        assertLeft "unclosed paren" (parseResult (parseNix testBaseDir testOrigin "(1")),
       runTest "unclosed string" $
-        assertLeft "unclosed string" (parseNix testBaseDir testOrigin "\"hello"),
+        assertLeft "unclosed string" (parseResult (parseNix testBaseDir testOrigin "\"hello")),
       runTest "unclosed brace" $
-        assertLeft "unclosed brace" (parseNix testBaseDir testOrigin "{ a = 1;"),
+        assertLeft "unclosed brace" (parseResult (parseNix testBaseDir testOrigin "{ a = 1;")),
       runTest "missing semicolon" $
-        assertLeft "missing semi" (parseNix testBaseDir testOrigin "{ a = 1 }"),
+        assertLeft "missing semi" (parseResult (parseNix testBaseDir testOrigin "{ a = 1 }")),
       runTest "unclosed bracket" $
-        assertLeft "unclosed bracket" (parseNix testBaseDir testOrigin "[ 1 2"),
+        assertLeft "unclosed bracket" (parseResult (parseNix testBaseDir testOrigin "[ 1 2")),
       runTest "unexpected token" $
-        assertLeft "unexpected" (parseNix testBaseDir testOrigin ")"),
+        assertLeft "unexpected" (parseResult (parseNix testBaseDir testOrigin ")")),
       -- Upstream's error printer puts the position on a line of its own
       -- under the message (error.cc).
       runTest "a syntax error renders as its message, then its position" $
@@ -1130,6 +1156,37 @@ testParserErrors = do
         assertEval "names" "let s = { or = 1; true = 2; false = 3; null = 4; }; in s.or + s.true + s.false + s.null" (VInt 10),
       runTest "or, true, false and null are inherited names" $
         assertEval "inherited" "let s = { inherit ({ or = 1; true = 2; false = 3; null = 4; }) or true false null; }; in s.or + s.true + s.false + s.null" (VInt 10),
+      -- or is no identifier (OR_KW in lexer.l), and upstream's grammar
+      -- reads it as an attribute name, before the default of a select and
+      -- after a simple expression, nowhere else: it is no expression, no
+      -- argument's or formal's name, and nothing follows a call with or
+      -- but what follows any expr_select.
+      runTest "or is refused where upstream's grammar has no place for it, where it stands" $
+        let sources =
+              [ ("or", (1, 1)),
+                ("1 + or", (1, 5)),
+                ("[ or ]", (1, 3)),
+                ("(or)", (1, 2)),
+                ("{ a = or; }", (1, 7)),
+                ("f: f (or)", (1, 7)),
+                ("or: 1", (1, 1)),
+                ("or@{ }: 1", (1, 1)),
+                ("{ a ? or }: 1", (1, 7)),
+                ("or.x", (1, 1)),
+                ("{ }.a or or", (1, 10)),
+                ("f: f or or", (1, 9)),
+                ("f: f or.x", (1, 8)),
+                ("f: [ f or or ]", (1, 11)),
+                ("s: s ? a or 1", (1, 10))
+              ]
+         in assertEqual "positions" [(source, Right at) | (source, at) <- sources] [(source, placeRefused source) | (source, _) <- sources],
+      -- A formal is an identifier, so the set reading of the braces gets
+      -- further: or is an attribute's name there, and the brace or the
+      -- question mark after it is no equals sign.
+      runTest "or is no formal" $
+        assertEqual "alone" (Right (1, 6)) (placeRefused "{ or }: 1")
+          `andThen` assertEqual "with a default" (Right (1, 6)) (placeRefused "{ or ? 1 }: 1")
+          `andThen` assertLeft "after the set" (parseResult (parseNix testBaseDir testOrigin "{ }@or: 1")),
       runTest "a keyword written as a string is an attribute name" $
         assertEval "quoted" "let s = { \"if\" = 1; inherit ({ \"rec\" = 2; }) \"rec\"; }; in s.\"if\" + s.\"rec\"" (VInt 3),
       -- true, false and null are names upstream's base environment binds,
@@ -1142,6 +1199,7 @@ testParserErrors = do
     ]
   where
     errorAt err = (peLine err, peCol err, peMessage err)
+    placeRefused source = (\err -> (peLine err, peCol err)) <$> syntaxErrorOf source
     definedAt lineColumn = "already defined at \x00ABstring\x00BB:" <> lineColumn
     duplicateFormal name = "duplicate formal function argument '" <> name <> "'"
 
@@ -1150,6 +1208,140 @@ testParserErrors = do
 -- an attribute name.
 refusedAttrKeywords :: [Text]
 refusedAttrKeywords = ["if", "then", "else", "assert", "with", "let", "in", "rec", "inherit"]
+
+-- ---------------------------------------------------------------------------
+-- Tests: Parser warnings
+-- ---------------------------------------------------------------------------
+
+-- | What the parser warns of, where upstream's does: a simple expression
+-- called with @or@ where a later release will read the @or@ another way
+-- (@ExprCall::warnIfCursedOr@ in nixexpr.cc, which the @expr_app@,
+-- @expr_select@ and @list@ rules of parser.y call).  Each expectation is
+-- nix-instantiate 2.36.0's.
+testParseWarnings :: IO [Bool]
+testParseWarnings = do
+  putStrLn "parser/warnings"
+  sequence
+    [ runTest "a call with or warns as an argument, an element of a list and the default of a select" $
+        assertEqual "argument" [called 3 "a or"] (warningsOf "f a or")
+          `andThen` assertEqual "argument before another" [called 3 "a or"] (warningsOf "f a or b")
+          `andThen` assertEqual "element" [called 3 "f or"] (warningsOf "[ f or ]")
+          `andThen` assertEqual "default" [called 8 "f or"] (warningsOf "s.a or f or"),
+      -- There the call is the application either reading of or makes.
+      runTest "a call with or that is the function of an application, or a whole expression, warns of nothing" $
+        assertEqual "alone" [] (warningsOf "f or")
+          `andThen` assertEqual "applied" [] (warningsOf "f or a b")
+          `andThen` assertEqual "operands" [] (warningsOf "f or + g or")
+          `andThen` assertEqual "in parentheses" [] (warningsOf "[ (f or) ] ++ g (f or)"),
+      runTest "or as an attribute's name and before a default warns of nothing" $
+        assertEqual "names" [] (warningsOf "{ or = s.or or 1; inherit (s) or; } ? or"),
+      runTest "the warning quotes the source from the simple expression to the end of its or" $
+        assertEqual "parenthesis" [called 3 "(g a) or"] (warningsOf "f (g a) or")
+          `andThen` assertEqual "set" [called 3 "{ a = 1; }  or"] (warningsOf "[ { a = 1; }  or ]")
+          -- A column counts bytes, as upstream's does.
+          `andThen` assertEqual "after a two-byte character" [called 8 "g or"] (warningsOf "[ \"\233\" g or ]"),
+      -- A line of the source ends at a line feed, a carriage return and
+      -- line feed or a carriage return alone, and the quotation has a line
+      -- feed for each (Pos::getSnippetUpTo in position.cc).
+      runTest "the lines of a quoted expression are joined by line feeds" $
+        assertEqual
+          "lines"
+          [OrAsIdentifier (testPos 1 3) "(x:\n\tx) or", OrAsIdentifier (testPos 2 8) "(y:\ny) or"]
+          (warningsOf "[ (x:\r\n\tx) or (y:\ry) or ]"),
+      -- A rule's action warns once the rule is read, so a call inside
+      -- another warns first.
+      runTest "warnings come in the order upstream's rules are read" $
+        assertEqual "nested" [called 5 "1 or", called 3 "[ 1 or ] or"] (warningsOf "[ [ 1 or ] or ]")
+          `andThen` assertEqual "in turn" [called 3 "1 or", called 8 "2 or"] (warningsOf "[ 1 or 2 or ]"),
+      -- Upstream has printed a warning by the time a later token fails the
+      -- parse or a variable fails to bind.
+      runTest "a source that fails after a warning has warned" $
+        assertEqual "syntax error" ([called 3 "1 or"], Right (1, 10)) (warnedThenRefusedAt "[ 1 or ] )")
+          `andThen` assertEqual "in the list" ([called 3 "1 or"], Right (1, 8)) (warnedThenRefusedAt "[ 1 or )")
+          `andThen` assertEqual "undefined variable" [called 3 "g or"] (warningsOf "[ g or ]")
+          `andThen` assertUnbound "undefined variable" "[ g or ]" "g",
+      -- The formals reading fails at the plus, past where the set reading
+      -- fails, so its failure is the one reported, with what it warned of.
+      runTest "the reading whose failure is reported is the one whose warnings are" $
+        assertEqual "formals" ([called 9 "1 or"], Right (1, 18)) (warnedThenRefusedAt "{ a ? [ 1 or ] } + 1"),
+      runTest "a warning is worded as upstream's" $
+        assertEqual
+          "rendered"
+          "at \x00ABstring\x00BB:1:3: This expression uses `or` as an identifier in a way that will change in a future Nix release.\nWrap this entire expression in parentheses to preserve its current meaning:\n    (a or)\nGive feedback at https://github.com/NixOS/nix/pull/11121"
+          (renderParseWarning (called 3 "a or"))
+    ]
+  where
+    called column = OrAsIdentifier (testPos 1 column)
+    warningsOf = parseWarnings . parseNix testBaseDir testOrigin . TE.encodeUtf8
+    warnedThenRefusedAt source = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+      Parse warnings (Left (SyntaxError err)) -> (warnings, Right (peLine err, peCol err))
+      Parse warnings other -> (warnings, Left (T.pack (show other)))
+
+-- | What an import reports of its file's warnings.  Upstream's parser
+-- prints them as it reads a file, so @import@, which keeps a file's
+-- value, warns of a file once however often it is imported, and
+-- @scopedImport@, which keeps none, each time; and a file that fails to
+-- bind has warned first.
+testParseWarningsIO :: IO [Bool]
+testParseWarningsIO = do
+  putStrLn "parser/warnings-io"
+  tmpBase <- getTemporaryDirectory
+  let testDir = tmpBase </> "nova-nix-test-parse-warnings"
+      calledFile = nixQuotedPath (testDir </> "called.nix")
+      unboundFile = nixQuotedPath (testDir </> "unbound.nix")
+      -- An evaluation's result and the messages its session's logger was
+      -- given, in order.
+      logging source = do
+        messages <- newIORef []
+        storeDir <- evalNixIOStoreDir
+        st <- newEvalStateWith (textLogger (\_ message -> modifyIORef' messages (message :)) (const (pure ()))) unrestrictedPolicy [] (testSessionStore storeDir) storeDir testDir
+        result <- evalNixIOIn st testDir source
+        said <- readIORef messages
+        pure (result, reverse said)
+      -- Whether a message is the warning of a call with or in a file.  Its
+      -- position names the file by the path the import read, so it is
+      -- checked by the file's name.
+      warnsOf file column expression message =
+        "warning: at " `T.isPrefixOf` message
+          && T.drop (T.length "at ") (renderParseWarning (OrAsIdentifier (SrcPos (SourceFile file) 1 column) expression)) `T.isSuffixOf` message
+      expectLogged label source checkResult expected = do
+        (result, said) <- logging source
+        runTest label $
+          checkResult result
+            `andThen` if length said == length expected && and (zipWith ($) expected said)
+              then Pass
+              else Fail (label <> ": logged " <> T.pack (show said))
+      twice call = "builtins.length (" <> call <> ") + builtins.length (" <> call <> ")"
+  bracket_
+    ( do
+        createDirectoryIfMissing True testDir
+        TIO.writeFile (testDir </> "called.nix") "let or = 1; in [ 1 or ]\n"
+        TIO.writeFile (testDir </> "unbound.nix") "[ g or ]\n"
+    )
+    ( do
+        exists <- doesDirectoryExist testDir
+        when exists (removeDirectoryRecursive testDir)
+    )
+    $ sequence
+      [ expectLogged
+          "an import warns of its file once, however often the file is imported"
+          (twice ("import " <> calledFile))
+          (assertEqual "value" (Right (VInt 2)))
+          [warnsOf "called.nix" 18 "1 or"],
+        expectLogged
+          "a scopedImport warns of its file each time it reads it"
+          (twice ("builtins.scopedImport { } " <> calledFile))
+          (assertEqual "value" (Right (VInt 2)))
+          [warnsOf "called.nix" 18 "1 or", warnsOf "called.nix" 18 "1 or"],
+        expectLogged
+          "an import whose file fails to bind has warned of the file first"
+          ("import " <> unboundFile)
+          ( \case
+              Left err | "undefined variable 'g'" `T.isPrefixOf` err -> Pass
+              other -> Fail ("expected an undefined variable, got " <> T.pack (show other))
+          )
+          [warnsOf "unbound.nix" 3 "g or"]
+      ]
 
 -- ---------------------------------------------------------------------------
 -- Tests: Source bytes
@@ -1259,7 +1451,7 @@ testStringAttrKeys = do
   let quickCheckPasses property = do
         result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} property
         pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result)))
-      parsedAs source = (\parsed -> (parsedNames parsed, parsedExpr parsed)) <$> parseNix testBaseDir testOrigin (TE.encodeUtf8 source)
+      parsedAs source = (\parsed -> (parsedNames parsed, parsedExpr parsed)) <$> parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source))
       keyText = T.pack <$> QC.listOf (QC.arbitrary `QC.suchThat` (/= '\NUL'))
       errorAt err = (peLine err, peCol err, peMessage err)
       boundAt name = EAttrs False [NamedBinding (testPos 1 3) (StaticKey name) (ELit (NixInt 1))] NoCaptureInfo
@@ -1359,7 +1551,7 @@ testParserIntegration = do
   putStrLn "parser/integration"
   sequence
     [ runTest "shell.nix pattern" $
-        assertRight "shell.nix" (parsedExpr <$> parseNix testBaseDir testOrigin "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ pkgs.ghc ]; }") $ \case
+        assertRight "shell.nix" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "{ pkgs ? import <nixpkgs> {} }: pkgs.mkShell { buildInputs = [ pkgs.ghc ]; }")) $ \case
           ELambda {} -> Pass
           other -> Fail ("expected ELambda, got: " <> T.pack (show other)),
       runTest "let with multiple bindings" $
@@ -1399,16 +1591,16 @@ testParserIntegration = do
               NoCaptureInfo
           ),
       runTest "indented string" $
-        assertRight "ind string" (parsedExpr <$> parseNix testBaseDir testOrigin "''hello''") $ \case
+        assertRight "ind string" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "''hello''")) $ \case
           EIndStr _ -> Pass
           other -> Fail ("expected EIndStr, got: " <> T.pack (show other)),
       runTest "indented string escape is its own part" $
-        assertRight "ind string esc" (parsedExpr <$> parseNix testBaseDir testOrigin "''a'''b''") $ \case
+        assertRight "ind string esc" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "''a'''b''")) $ \case
           EIndStr [StrLit "a", StrEsc "''", StrLit "b"] -> Pass
           other -> Fail ("expected literal, escape, literal, got: " <> T.pack (show other)),
       -- Positional let/rec resolution tests
       runTest "let inherit from outer lambda" $
-        assertRight "let-inherit-lambda" (parsedExpr <$> parseNix testBaseDir testOrigin "x: let inherit x; in x") $ \case
+        assertRight "let-inherit-lambda" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "x: let inherit x; in x")) $ \case
           -- x: let inherit x; in x
           -- The lambda formal x is at level 0, index 0.
           -- The let scope is level 0 (for the let body).
@@ -1549,7 +1741,7 @@ testStaticGlobalsSync = do
 -- | Assert that binding rejects a source for the named variable, before
 -- anything is evaluated.
 assertUnbound :: Text -> Text -> Text -> TestResult
-assertUnbound label source name = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+assertUnbound label source name = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left (UndefinedVariable (UnboundVariable _ unbound) _) -> assertEqual label name unbound
   Left (SyntaxError syntax) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
   Right parsed -> Fail (label <> ": bound, got " <> T.pack (show (parsedExpr parsed)))
@@ -1557,14 +1749,14 @@ assertUnbound label source name = case parseNix testBaseDir testOrigin (TE.encod
 -- | Assert that binding rejects a source for the named variable at the
 -- position given.
 assertUnboundAt :: Text -> Text -> SrcPos -> Text -> TestResult
-assertUnboundAt label source pos name = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+assertUnboundAt label source pos name = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left (UndefinedVariable (UnboundVariable at unbound) _) -> assertEqual label (Just pos, name) (at, unbound)
   Left (SyntaxError syntax) -> Fail (label <> ": did not parse: " <> T.pack (show syntax))
   Right parsed -> Fail (label <> ": bound, got " <> T.pack (show (parsedExpr parsed)))
 
 -- | Assert that every variable in a source binds.
 assertBinds :: Text -> Text -> TestResult
-assertBinds label source = assertRight label (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) (const Pass)
+assertBinds label source = assertRight label (parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source))) (const Pass)
 
 -- | Upstream rejects a variable no scope binds and no @with@ could supply
 -- while binding (nixexpr.cc, ExprVar::bindVars), wherever it sits; only a
@@ -1588,7 +1780,11 @@ testUndefinedVariables = do
         assertUnboundAt "expression" "let a = 1; in a + b" (testPos 1 19) "b"
           `andThen` assertUnboundAt "lines" "{\n  a = 1;\n  b = y;\n}\n" (testPos 3 7) "y"
           `andThen` assertUnboundAt "inherited" "{ a = 1; inherit x; }" (testPos 1 18) "x"
-          `andThen` assertUnboundAt "dynamic name" "{ ${x} = 1; }" (testPos 1 5) "x",
+          `andThen` assertUnboundAt "dynamic name" "{ ${x} = 1; }" (testPos 1 5) "x"
+          -- The or a simple expression is called with is at the expression
+          -- (CUR_POS of the expr_simple OR_KW rule in parser.y).
+          `andThen` assertUnboundAt "or after a simple expression" "f: f or" (testPos 1 4) "or"
+          `andThen` assertUnboundAt "or after an argument" "f: a: f (a) or" (testPos 1 9) "or",
       -- A variable the parser makes has no position, which upstream's
       -- printer passes over, so the report is the message alone: a search
       -- path's variables and the name of the builtin an operator calls.
@@ -1614,7 +1810,7 @@ testUndefinedVariables = do
         assertEqual
           "report"
           (Left "undefined variable 'y'\nat \x00ABstring\x00BB:3:7:\n     2|   a = 1;\n     3|   b = y;\n      |       ^\n     4| }")
-          (either (Left . renderSourceError) (const (Right ())) (parseNix testBaseDir testOrigin "{\n  a = 1;\n  b = y;\n}")),
+          (either (Left . renderSourceError) (const (Right ())) (parseResult (parseNix testBaseDir testOrigin "{\n  a = 1;\n  b = y;\n}"))),
       -- Upstream binds a set's and a let's bindings by their names'
       -- symbols, the sources of inherit (...) first and dynamic names last,
       -- and a set pattern's defaults by their formals' symbols.  name is

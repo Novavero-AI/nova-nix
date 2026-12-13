@@ -70,6 +70,11 @@ data Token
   | TokAssert
   | TokRec
   | TokInherit
+  | -- | @or@, a token of its own as upstream's @OR_KW@ is (lexer.l) and no
+    -- identifier: the grammar reads it as an attribute name, before a
+    -- select's default and after a simple expression, and nowhere else
+    -- ("Nix.Parser.Expr").
+    TokOrKw
   | -- Identifiers and literals
     TokIdent !Text
   | TokInt !Int64
@@ -870,6 +875,7 @@ identToToken "with" = TokWith
 identToToken "assert" = TokAssert
 identToToken "rec" = TokRec
 identToToken "inherit" = TokInherit
+identToToken "or" = TokOrKw
 identToToken name = TokIdent (asciiText name)
 
 -- ---------------------------------------------------------------------------

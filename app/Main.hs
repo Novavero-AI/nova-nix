@@ -88,7 +88,7 @@ import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
 import Nix.Logger (Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logTextAt, logWarning)
-import Nix.Parser (ParsedSource, SourceError, SourceOrigin (..), parseNixWithScope, renderSourceError)
+import Nix.Parser (Parse (..), ParsedSource, SourceError, SourceOrigin (..), parseNixWithScope, renderParseWarning, renderSourceError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readHome, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
 import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
 import Nix.Profile.Tree (buildEnvFailureText)
@@ -475,11 +475,16 @@ withCliSession opts config storeDir store dataDir baseDir regions action = do
 
 -- | Parse source into the session's symbol table as it stands
 -- ('sessionNames') and bind it against the names the root environment
--- 'withCliSession' builds will bind, which depend on the policy.
+-- 'withCliSession' builds will bind, which depend on the policy.  What
+-- the parse warns of is reported ('cliLogger') whether or not the source
+-- parsed and bound, as upstream's parser prints a warning as it reads.
 parseForEval :: CliOpts -> NixConfig -> FilePath -> SourceOrigin -> BS.ByteString -> IO (Either SourceError ParsedSource)
 parseForEval opts config baseDir origin source = do
   interned <- sessionNames
-  pure (parseNixWithScope interned (rootScopeNames (evalPolicyFor opts config)) baseDir origin source)
+  let Parse warnings result = parseNixWithScope interned (rootScopeNames (evalPolicyFor opts config)) baseDir origin source
+  logger <- cliLogger
+  mapM_ (logWarning logger . renderParseWarning) warnings
+  pure result
 
 -- | Run an action on a target in the evaluation session of one command,
 -- in the order upstream's commands take them (@main_nix_instantiate@ in

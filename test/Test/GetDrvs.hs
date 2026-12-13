@@ -22,7 +22,7 @@ import Nix.Eval (MonadEval (..), PureEval, evalParsed, evaluated, mkStr, runPure
 import Nix.Eval.DerivedPath (DerivedTarget (..), singleDerivedTarget)
 import Nix.Eval.GetDrvs (PackageInfo, getDerivations, queryDrvPath, queryOutputName, requireDrvPath)
 import Nix.Eval.IO (EvalFailure (..), evalBaseEnv, runEvalIOTraced, untracedFailure)
-import Nix.Parser (parseNix)
+import Nix.Parser (Parse (..), parseNix)
 import Nix.Store.Path (StorePath (..), defaultStoreDir, parseStorePath, storePathBasename)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
@@ -45,7 +45,7 @@ nameOf = T.dropEnd (T.length ".drv") . T.drop (T.length "00000000000000000000000
 -- | What an action over the derivations a source's value holds gives, the
 -- function arguments given by name as strings.
 overFound :: [(Text, Text)] -> Text -> ([PackageInfo] -> PureEval a) -> Either Text a
-overFound args source act = case parseNix testBaseDir testOrigin (TE.encodeUtf8 (withDerivations source)) of
+overFound args source act = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 (withDerivations source))) of
   Left err -> Left (T.pack (show err))
   Right parsed -> runPureEval $ do
     root <- evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed
@@ -134,7 +134,7 @@ testGetDrvsIO = do
   putStrLn "get-drvs-io"
   storeDir <- evalNixIOStoreDir
   let tracedBy (EvalFailure trace message _) = (trace, message)
-      searched act source = case parseNix testBaseDir testOrigin (TE.encodeUtf8 (withDerivations source)) of
+      searched act source = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 (withDerivations source))) of
         Left err -> pure (Left (untracedFailure (T.pack (show err))))
         Right parsed -> do
           st <- testEvalState storeDir testBaseDir
@@ -182,7 +182,7 @@ spellingOf name = "/nix/store/00000000000000000000000000000000-" <> name
 
 -- | What a source's value names as a target in the pure evaluator.
 targetOf :: Text -> Either Text (Maybe DerivedTarget)
-targetOf source = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+targetOf source = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> Left (T.pack (show err))
   Right parsed -> runPureEval (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed >>= singleDerivedTarget Nothing)
 
@@ -226,7 +226,7 @@ testDerivedTargetsIO = do
   storeDir <- evalNixIOStoreDir
   let derivation = "let d = derivation { name = \"a\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputs = [ \"out\" \"dev\" ]; }; in "
       targetIn = targetFrom testBaseDir
-      targetFrom baseDir attrPath source = case parseNix baseDir testOrigin (TE.encodeUtf8 (derivation <> source)) of
+      targetFrom baseDir attrPath source = case parseResult (parseNix baseDir testOrigin (TE.encodeUtf8 (derivation <> source))) of
         Left err -> pure (Left (untracedFailure (T.pack (show err))))
         Right parsed -> do
           st <- testEvalState storeDir baseDir

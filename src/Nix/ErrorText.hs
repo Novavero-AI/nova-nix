@@ -3,7 +3,8 @@
 -- An error prints after an @error: @ prefix.  A failure that carries lines
 -- of context prints each of them after an ellipsis and a space, above its
 -- message.  A position prints under the message it is the position of,
--- with the lines of source around it.
+-- with the lines of source around it, and a message that quotes an
+-- expression quotes the source between two positions.
 module Nix.ErrorText
   ( -- * The error line
     errorPrefix,
@@ -14,6 +15,7 @@ module Nix.ErrorText
     -- * Positions
     codeLines,
     lineNumberWidth,
+    sourceBetweenPositions,
   )
 where
 
@@ -64,6 +66,24 @@ codeLines (SrcPos _ line column) source =
 -- position ('codeLines'): upstream's @%5d@ (@printCodeLines@).
 lineNumberWidth :: Int
 lineNumberWidth = 5
+
+-- | The source from one position up to another, as upstream quotes an
+-- expression in a message (@Pos::getSnippetUpTo@ in position.cc at
+-- 2.36.0): the first position's line from its column on, each line
+-- between them whole, and the last position's line before its column,
+-- with a line feed between two lines, whichever line break the source
+-- has there ('codeLines').
+sourceBetweenPositions :: SrcPos -> SrcPos -> ByteString -> ByteString
+sourceBetweenPositions (SrcPos _ line column) (SrcPos _ lastLine lastColumn) source =
+  BS.intercalate "\n" (zipWith part [line .. lastLine] (drop (line - 1) (sourceLines source)))
+  where
+    part n = fromColumn n . beforeLastColumn n
+    fromColumn n
+      | n == line = BS.drop (column - 1)
+      | otherwise = id
+    beforeLastColumn n
+      | n == lastLine = BS.take (lastColumn - 1)
+      | otherwise = id
 
 -- | The lines of a source, each without the line break that ends it
 -- ('codeLines').

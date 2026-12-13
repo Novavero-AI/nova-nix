@@ -23,6 +23,9 @@
 -- once one reading survives (glr.c in bison 3.8), so a split never
 -- changes the order.  A reading this parser backtracks out of drops its
 -- names with it.
+--
+-- It raises a warning ('warn') where the action of upstream's rule
+-- prints one, so the warnings of a source come in upstream's order too.
 module Nix.Parser.Expr
   ( -- * Entry point
     parseTopLevel,
@@ -48,6 +51,7 @@ import Nix.Expr.Types
 import Nix.Parser.Internal
 import Nix.Parser.Lexer (Token (..))
 import Nix.Parser.ParseError (ParseError (..))
+import Nix.Parser.ParseWarning (ParseWarning (..))
 
 -- ---------------------------------------------------------------------------
 -- Top level
@@ -102,7 +106,7 @@ parseLambdaOrIdent = do
           case plain of
             Right e -> pure e
             Left plainErr ->
-              failWithError (deeperError simpleErr (deeperError namedErr plainErr))
+              failAs (deeperError simpleErr (deeperError namedErr plainErr))
 
 -- | The header of @x: body@; on success, returns the committed body parse.
 -- The argument's name is noted after the body's names, as upstream's
@@ -143,7 +147,7 @@ parseLambdaOrAttrSet = do
       alt <- tryParserKeepError parseOperators
       case alt of
         Right e -> pure e
-        Left attrErr -> failWithError (deeperError lambdaErr attrErr)
+        Left attrErr -> failAs (deeperError lambdaErr attrErr)
 
 -- | The header of @{ a, b ? default, ... }: body@ or
 -- @{ a, b }\@name: body@; on success, returns the committed body parse
@@ -397,47 +401,90 @@ parseOperand = do
     TokMinus -> advance *> (EUnary OpNegate <$> parseBounded (Tighter LevelNegate))
     _ -> parseApp
 
--- | Function application (juxtaposition, left-associative).
+-- | Function application (juxtaposition, left-associative): upstream's
+-- @expr_app@.  A call with @or@ in function position is the application
+-- either reading of @or@ makes, @f or x@ being @(f or) x@ both ways, so
+-- it warns of nothing; one that is an argument warns
+-- ('parseSelectWarned').
 parseApp :: Parser Expr
 parseApp = do
-  func <- parseSelect
+  func <- selectedExpr <$> parseSelect
   loopApp func
   where
     loopApp func = do
       tok <- peekMaybe
       case tok of
         Just t | canStartAtom t -> do
-          arg <- parseSelect
+          arg <- parseSelectWarned
           loopApp (EApp func arg)
         _ -> pure func
 
--- | Attribute selection (@e.a@, @e.a or default@).
-parseSelect :: Parser Expr
-parseSelect = do
-  expr <- parseAtom
-  selectLoop expr
+-- | What upstream's @expr_select@ reads (parser.y at 2.36.0).
+data Selected
+  = -- | A simple expression, or a select from one.
+    Selected !Expr
+  | -- | A simple expression called with the variable @or@ (the
+    -- @expr_simple OR_KW@ rule): where the expression starts, where its
+    -- @or@ ends, and the call.
+    CalledWithOr !SrcPos !SrcPos !Expr
 
-selectLoop :: Expr -> Parser Expr
-selectLoop expr = do
-  tok <- peekMaybe
-  case tok of
+-- | The expression an @expr_select@ is, whichever rule read it.
+selectedExpr :: Selected -> Expr
+selectedExpr (Selected expr) = expr
+selectedExpr (CalledWithOr _ _ call) = call
+
+-- | Upstream's @expr_select@: a simple expression alone, one an attribute
+-- path is selected from (@e.a@, @e.a or default@), or one called with the
+-- variable @or@ (@e or@).  The rule reads one of the three and no more:
+-- nothing selects from a select or from a call with @or@, and no @or@
+-- follows either but the one before a default.
+--
+-- An @or@ after an attribute path commits to a default, as upstream's LR
+-- grammar does, so a default that fails to parse reports its own error.
+-- The default is an @expr_select@ itself.
+--
+-- The variable of a call with @or@ is at the position the simple
+-- expression starts, the rule's own (@CUR_POS@), which is where an
+-- undefined @or@ is reported.  Its name is a symbol upstream interns as
+-- its evaluator starts ("Nix.Eval.StartupSymbols"), so it is not noted
+-- for the interning order.
+parseSelect :: Parser Selected
+parseSelect = do
+  start <- currentPos
+  subject <- parseAtom
+  next <- peekMaybe
+  case next of
     Just TokDot -> do
       _ <- advance
       path <- parseAttrPath
-      -- Check for 'or' default
-      orDefault <- tryParser parseOrDefault
-      selectLoop (ESelect expr path orDefault)
-    _ -> pure expr
-
--- | Parse the @or default@ part after @e.path@.
-parseOrDefault :: Parser Expr
-parseOrDefault = do
-  tok <- peek
-  case tok of
-    TokIdent "or" -> do
+      defaulted <- match TokOrKw
+      Selected . ESelect subject path <$> if defaulted then Just <$> parseSelectWarned else pure Nothing
+    Just TokOrKw -> do
+      SrcPos origin line column <- currentPos
       _ <- advance
-      parseSelect
-    _ -> parseError "expected 'or'"
+      let end = SrcPos origin line (column + T.length orName)
+      pure (CalledWithOr start end (EApp subject (EVar (Just start) orName)))
+    _ -> pure (Selected subject)
+
+-- | An @expr_select@ where upstream's grammar warns of a call with @or@
+-- ('OrAsIdentifier'): an argument (the @expr_app@ rule), an element of a
+-- list (@list@) or the default of a select (@expr_select@).  The rule's
+-- action warns, so the warning comes after any raised inside the call.
+parseSelectWarned :: Parser Expr
+parseSelectWarned = do
+  selected <- parseSelect
+  case selected of
+    Selected expr -> pure expr
+    CalledWithOr start end call -> do
+      written <- sourceBetween start end
+      call <$ warn (OrAsIdentifier start written)
+
+-- | The name upstream's @OR_KW@ spells where its grammar reads the token
+-- as one: an attribute's (the @attr@ rule of parser.y), and that of the
+-- variable a simple expression before it is called with
+-- (@expr_select@).
+orName :: Text
+orName = "or"
 
 -- ---------------------------------------------------------------------------
 -- Atoms
@@ -592,7 +639,7 @@ parseListElems = go []
           _ <- advance
           pure (reverse acc)
         _ | canStartAtom tok -> do
-          elem_ <- parseSelect
+          elem_ <- parseSelectWarned
           go (elem_ : acc)
         _ -> parseError ("unexpected " <> showToken tok <> " in list")
 
@@ -797,6 +844,7 @@ parseInheritNames = go []
       let inherited name = recordName name >> go (InheritedName pos name : acc)
       case tok of
         TokIdent name -> advance >> inherited name
+        TokOrKw -> advance >> inherited orName
         _
           | startsStringAttr tok -> do
               key <- parseStringAttr
@@ -829,13 +877,15 @@ dottedKeys = go []
           go (key : acc)
         else pure (reverse acc)
 
--- | One key of an attribute path, a static one's name noted as upstream's
--- parser interns it (the @attrpath@ rule of parser.y).
+-- | One key of an attribute path: an identifier or @or@ (upstream's
+-- @attr@), or a string ('parseStringAttr').  A static one's name is noted
+-- as upstream's parser interns it (the @attrpath@ rule of parser.y).
 parseAttrKey :: Parser AttrKey
 parseAttrKey = do
   tok <- peek
   key <- case tok of
     TokIdent name -> StaticKey name <$ advance
+    TokOrKw -> StaticKey orName <$ advance
     _ -> parseStringAttr
   key <$ noteStatic key
   where

@@ -58,6 +58,11 @@ module Nix.Parser
     InternedNames (..),
     startupNames,
 
+    -- * Parses
+    Parse (..),
+    ParseWarning (..),
+    renderParseWarning,
+
     -- * Parsed source
     ParsedSource,
     parsedExpr,
@@ -97,6 +102,24 @@ import Nix.Parser.Expr (parseTopLevel)
 import Nix.Parser.Internal (InternedNames (..), ParseState (..), runParser, statePlace)
 import Nix.Parser.Lexer (positionAfter, tokenize)
 import Nix.Parser.ParseError (ParseError (..), renderParseError)
+import Nix.Parser.ParseWarning (ParseWarning (..), renderParseWarning)
+
+-- | What parsing a source gives: the warnings upstream's parser prints
+-- as it reads the source, in its order, and the parsed source or why
+-- there is none.  The warnings stand apart from the outcome because
+-- upstream has printed each by the time a source fails: one that stops
+-- at a syntax error or an undefined variable has warned of what was read
+-- before it, and a caller reports them whichever the outcome is.  A
+-- source the lexer refuses warns of nothing: the lexer here reads the
+-- whole source before the parser starts, where upstream's reads a token
+-- as its parser asks for one.
+data Parse = Parse
+  { -- | What the source warns of, in the order upstream prints it.
+    parseWarnings :: ![ParseWarning],
+    -- | The parsed source, or why there is none.
+    parseResult :: !(Either SourceError ParsedSource)
+  }
+  deriving (Show)
 
 -- | Source the parser has read: its expression, and the names in it in
 -- the order upstream's parser interns them (its @symbols.create@ calls,
@@ -167,7 +190,7 @@ renderSourceError (UndefinedVariable (UnboundVariable at name) source) =
 -- same reason.  Pass the directory holding the file; for source with no file
 -- behind it (@--expr@) pass the working directory, which is what upstream
 -- parses against.
-parseNix :: FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parseNix :: FilePath -> SourceOrigin -> ByteString -> Parse
 parseNix = parseNixWithScope (startupNames unrestrictedPolicy) staticGlobalNames
 
 -- | 'parseNix' into the symbol table the evaluator holds as the parse
@@ -180,26 +203,33 @@ parseNix = parseNixWithScope (startupNames unrestrictedPolicy) staticGlobalNames
 -- before.  The names are the root environment's under the policy in force
 -- ('Nix.Builtins.rootScopeNames').  Every one binds like a global, so a
 -- @with@ in the source cannot shadow it.
-parseNixWithScope :: InternedNames -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parseNixWithScope :: InternedNames -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Parse
 parseNixWithScope interned globals = parsedWith interned (`resolveVars` globals)
 
 -- | 'parseNixWithScope' with a @scopedImport@ scope's attributes over the
 -- root environment's names, which upstream binds in a static environment
 -- of their own over the base one ('resolveVarsIn').
-parseNixInScope :: InternedNames -> Set Text -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
+parseNixInScope :: InternedNames -> Set Text -> Set Text -> FilePath -> SourceOrigin -> ByteString -> Parse
 parseNixInScope interned scope globals = parsedWith interned (\order -> resolveVarsIn order scope globals)
 
 -- | Parse source bytes into the symbol table given and bind its variables
 -- with @resolve@, given the order of the names' symbols in that table once
 -- the parse has interned its own.
-parsedWith :: InternedNames -> (SymbolOrder -> Expr -> Either UnboundVariable Expr) -> FilePath -> SourceOrigin -> ByteString -> Either SourceError ParsedSource
-parsedWith interned resolve baseDir origin source = do
-  utf8 <- first SyntaxError (sourceUtf8 (sourceName origin) source)
-  tokens <- first SyntaxError (tokenize (sourceName origin) utf8)
-  let st = ParseState {psTokens = tokens, psOrigin = origin, psInterned = interned, psNames = [], psFirstNoted = Map.empty}
-  (expr, final) <- first SyntaxError (runParser parseTopLevel st)
-  resolved <- first (`UndefinedVariable` utf8) (resolve (SymbolOrder (compare `on` statePlace final)) expr)
-  pure (ParsedSource (reverse (psNames final)) (resolveRelativePaths baseDir (trimClosures resolved)))
+parsedWith :: InternedNames -> (SymbolOrder -> Expr -> Either UnboundVariable Expr) -> FilePath -> SourceOrigin -> ByteString -> Parse
+parsedWith interned resolve baseDir origin source = case lexed of
+  Left err -> Parse [] (Left (SyntaxError err))
+  Right (utf8, tokens) ->
+    let st = ParseState {psTokens = tokens, psOrigin = origin, psSource = utf8, psInterned = interned, psNames = [], psWarnings = [], psFirstNoted = Map.empty}
+        (warnings, parsed) = runParser parseTopLevel st
+     in Parse warnings $ do
+          (expr, final) <- first SyntaxError parsed
+          resolved <- first (`UndefinedVariable` utf8) (resolve (SymbolOrder (compare `on` statePlace final)) expr)
+          pure (ParsedSource (reverse (psNames final)) (resolveRelativePaths baseDir (trimClosures resolved)))
+  where
+    lexed = do
+      utf8 <- sourceUtf8 (sourceName origin) source
+      tokens <- tokenize (sourceName origin) utf8
+      pure (utf8, tokens)
 
 -- | The names a new evaluator's symbol table holds under a policy before
 -- it parses anything ('startupSymbols'), as an evaluation session's table

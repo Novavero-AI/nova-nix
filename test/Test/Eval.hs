@@ -255,7 +255,7 @@ import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (asciiPath, hostPathFromBytes)
 import Nix.Http (FetchRetryPolicy (..), defaultFetchRetryPolicy)
-import Nix.Parser (parseNix, parseNixWithScope, parsedExpr, startupNames)
+import Nix.Parser (Parse (..), parseNix, parseNixWithScope, parsedExpr, startupNames)
 import qualified Nix.Profile.Manifest as Manifest
 import Nix.Realise (BuildFault (..), ordinaryFailureStatus)
 import qualified Nix.Realise as Realise
@@ -1084,7 +1084,7 @@ testAssertionText = do
     walksAgree label operands = runTestM ("an assert on == explains every pair == finds unequal, over pairs " <> label) $ do
       storeDir <- evalNixIOStoreDir
       st <- testEvalState storeDir "."
-      let outcome source = case parseNix "." testOrigin (TE.encodeUtf8 source) of
+      let outcome source = case parseResult (parseNix "." testOrigin (TE.encodeUtf8 source)) of
             Left err -> pure (Left (EvalFailure [] (T.pack (show err)) ordinaryFailureStatus))
             Right parsed -> runEvalIOTraced st (evalParsed (pure (evalBaseEnv st)) parsed)
       outcomes <-
@@ -1159,7 +1159,7 @@ testAssertionText = do
     caught label source = do
       result <- evalNixIO "." ("(builtins.tryEval (" <> source <> ")).success")
       runTest label $ assertRight label result $ assertEqual label (VBool False)
-    failsAt limit label source expected = runTestM label $ case parseNix "." testOrigin (TE.encodeUtf8 source) of
+    failsAt limit label source expected = runTestM label $ case parseResult (parseNix "." testOrigin (TE.encodeUtf8 source)) of
       Left err -> pure (Fail (label <> ": " <> T.pack (show err)))
       Right parsed -> do
         storeDir <- evalNixIOStoreDir
@@ -1216,6 +1216,8 @@ testAssertionText = do
         ("f x y", "(f x y)"),
         ("(f x) y", "(f x y)"),
         ("f (g x)", "(f (g x))"),
+        ("f or", "(f or)"),
+        ("f a or b", "(f (a or) b)"),
         ("let b = 1; a = 2; in a", "(let a = 2; b = 1; in a)"),
         ("let inherit (x) a; in a", "(let inherit (x) a; in a)"),
         ("with x; y", "(with x; y)"),
@@ -3859,7 +3861,24 @@ testEvalLambda = do
       runTest "ellipsis-only formals forced twice" $
         assertEval "ellipsis-only" "let f = { ... }: 1; in f {} + f {}" (VInt 2),
       runTest "named empty formals forced twice" $
-        assertEval "named-empty" "let f = args@{ ... }: 1; in f {} + f {}" (VInt 2)
+        assertEval "named-empty" "let f = args@{ ... }: 1; in f {} + f {}" (VInt 2),
+      -- or after a simple expression calls it with the variable or (the
+      -- expr_simple OR_KW rule of expr_select in parser.y).  The rule takes
+      -- the one simple expression before the or, so in f g or it is g
+      -- that is called, where reading or as an identifier calls f g.
+      runTest "or after a function calls it with the variable or" $
+        assertEval "let" "let or = 1; f = x: x + 1; in f or" (VInt 2)
+          `andThen` assertEval "with" "with { or = 3; }; (x: x) or" (VInt 3),
+      runTest "or after an argument calls the argument, not the application" $
+        assertEval "last" "let or = 10; f = x: y: y; g = x: x; in builtins.isFunction (f g or)" (VBool True)
+          `andThen` assertEval "between" "let or = 1; f = x: y: x + y; g = x: x + 1; in f g or 10" (VInt 12),
+      runTest "or after an element of a list calls the element, and is no element" $
+        assertEval "element" "let or = 1; g = x: x + 1; in [ g or ] == [ 2 ]" (VBool True),
+      runTest "or after the default of a select calls the default, not the select" $
+        assertEval "default" "let or = 1; g = x: x + 1; in builtins.isFunction ({ a = x: 5; }.a or g or)" (VBool True)
+          `andThen` assertEval "taken" "let or = 1; g = x: x + 1; in { }.a or g or" (VInt 2),
+      runTest "an or nothing binds is an undefined variable" $
+        assertEvalError "undefined" "let f = x: x; in f or" "undefined variable 'or'"
     ]
 
 -- ---------------------------------------------------------------------------
@@ -3958,17 +3977,17 @@ testEvalWith = do
             "undefined variable 'zzz'",
       -- AST test: parse "with a; b" produces EWithVar
       runTest "parse with produces EWithVar" $
-        assertRight "with-ast" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "with a; b") $ \case
+        assertRight "with-ast" (parsedExpr <$> parseResult (parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "with a; b")) $ \case
           EWith (EVar _ "a") (EWithVar "b") -> Pass
           other -> Fail ("expected EWith (EVar a) (EWithVar b), got: " <> T.pack (show other)),
       -- AST test: formal wins over with
       runTest "parse lambda formal wins over with" $
-        assertRight "formal-wins" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "x: with a; x") $ \case
+        assertRight "formal-wins" (parsedExpr <$> parseResult (parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "x: with a; x")) $ \case
           ELambda _ _ (EWith _ (EResolvedVar 0 0)) _ -> Pass
           other -> Fail ("expected formal to win, got: " <> T.pack (show other)),
       -- Trimming test: lambda inside with gets CapturesWithScopes
       runTest "with lambda trimmed with CapturesWithScopes" $
-        assertRight "with-trim" (parsedExpr <$> parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "with a; x: b + x") $ \case
+        assertRight "with-trim" (parsedExpr <$> parseResult (parseNixWithScope (startupNames unrestrictedPolicy) (withGlobals ["a"]) testBaseDir testOrigin "with a; x: b + x")) $ \case
           EWith _ (ELambda _ _ _ (CapturesWithScopes _)) -> Pass
           other -> Fail ("expected CapturesWithScopes, got: " <> T.pack (show other))
     ]
@@ -5268,7 +5287,7 @@ evalNixIOWithNixPath baseDir source = do
 
 -- | 'evalNixIO' keeping a failure whole, its lines of context included.
 evalNixIOTraced :: FilePath -> Text -> IO (Either EvalFailure NixValue)
-evalNixIOTraced baseDir source = case parseNix baseDir testOrigin (TE.encodeUtf8 source) of
+evalNixIOTraced baseDir source = case parseResult (parseNix baseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> pure (Left (evalFailed [] (T.pack (show err))))
   Right parsed -> do
     storeDir <- evalNixIOStoreDir
@@ -5278,7 +5297,7 @@ evalNixIOTraced baseDir source = case parseNix baseDir testOrigin (TE.encodeUtf8
 -- | 'evalNixIO' as @nova-nix eval --strict@ evaluates: the result, once
 -- everything inside it is forced in place.
 evalStrictIO :: FilePath -> Text -> IO (Either Text NixValue)
-evalStrictIO baseDir source = case parseNix baseDir testOrigin (TE.encodeUtf8 source) of
+evalStrictIO baseDir source = case parseResult (parseNix baseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> pure (Left (T.pack (show err)))
   Right parsed -> do
     storeDir <- evalNixIOStoreDir
@@ -7895,7 +7914,7 @@ evalAtCeiling limit source = either (Left . failureMessage) Right <$> evalTraced
 
 -- | 'evalAtCeiling' keeping a failure whole, its lines of context included.
 evalTracedAtCeiling :: Word32 -> Text -> IO (Either EvalFailure NixValue)
-evalTracedAtCeiling limit source = case parseNix "." testOrigin (TE.encodeUtf8 source) of
+evalTracedAtCeiling limit source = case parseResult (parseNix "." testOrigin (TE.encodeUtf8 source)) of
   Left err -> pure (Left (evalFailed [] (T.pack (show err))))
   Right parsed -> do
     storeDir <- evalNixIOStoreDir
@@ -10547,7 +10566,7 @@ readOnlyOver ops = ReadOnlySession (soQueries ops) ops
 -- | Evaluate source in a state, keeping the whole failure, its lines of
 -- context included.
 evalTracedIn :: EvalState -> FilePath -> Text -> IO (Either EvalFailure NixValue)
-evalTracedIn st baseDir source = case parseNix baseDir testOrigin (TE.encodeUtf8 source) of
+evalTracedIn st baseDir source = case parseResult (parseNix baseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> pure (Left (evalFailed [] (T.pack (show err))))
   Right parsed -> runEvalIOTraced st (evalParsed (pure (evalBaseEnv st)) parsed)
 
@@ -11920,7 +11939,7 @@ internOrderChildFlag :: String
 internOrderChildFlag = "--intern-order-child"
 
 internOrderChild :: String -> IO ()
-internOrderChild source = case parseNix testBaseDir testOrigin (TE.encodeUtf8 (T.pack source)) of
+internOrderChild source = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 (T.pack source))) of
   Left err -> putStrLn ("error: " <> show err)
   Right parsed -> do
     before <- symbolCount
@@ -11977,7 +11996,7 @@ namesOnlyFile :: Text
 namesOnlyFile = "/nova-nix-test/znames-only.nix"
 
 namesOnlyChild :: String -> IO ()
-namesOnlyChild source = case parseNix testBaseDir (SourceFile namesOnlyFile) (TE.encodeUtf8 (T.pack source)) of
+namesOnlyChild source = case parseResult (parseNix testBaseDir (SourceFile namesOnlyFile) (TE.encodeUtf8 (T.pack source))) of
   Left err -> putStrLn ("error: " <> show err)
   Right parsed -> do
     storeDir <- evalNixIOStoreDir
@@ -13310,7 +13329,7 @@ evalNixStub = evalNixStubWith . stubEnv
 
 -- | 'evalNixStub' with the whole stub store spelled out.
 evalNixStubWith :: StubEnv -> Text -> Either Text NixValue
-evalNixStubWith env source = case parseNix testBaseDir testOrigin (TE.encodeUtf8 source) of
+evalNixStubWith env source = case parseResult (parseNix testBaseDir testOrigin (TE.encodeUtf8 source)) of
   Left err -> Left (T.pack (show err))
   Right parsed -> runStubStoreEvalWith env (evalParsed (builtinEnv unrestrictedPolicy 0 []) parsed)
 
@@ -14569,7 +14588,7 @@ evalPolicyIO :: EvalPolicy -> [Text] -> [Thunk] -> FilePath -> Text -> IO (Eithe
 evalPolicyIO policy roots searchPaths baseDir source = do
   storeDir <- evalNixIOStoreDir
   interned <- sessionNames
-  case parseNixWithScope interned (rootScopeNames policy) baseDir testOrigin (TE.encodeUtf8 source) of
+  case parseResult (parseNixWithScope interned (rootScopeNames policy) baseDir testOrigin (TE.encodeUtf8 source)) of
     Left err -> pure (Left (T.pack (show err)))
     Right parsed -> do
       st <- newEvalStateWith testLogger policy searchPaths (testSessionStore storeDir) storeDir baseDir

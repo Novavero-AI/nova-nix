@@ -24,7 +24,7 @@ import Nix.Eval (MonadEval (..), NixValue (..), XmlOutput (..), evalParsed, forc
 import Nix.Eval.IO (EvalFailure (..), EvalIO, evalBaseEnv, runEvalIOTraced)
 import Nix.Eval.Print (Forcing (..), XmlLocations (..), printAmbiguous)
 import Nix.Eval.StringInterp (Coercion (..), coerceToStringIn)
-import Nix.Parser (SourceOrigin (..), parseNix)
+import Nix.Parser (Parse (..), SourceOrigin (..), parseNix)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
 import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIO, evalNixIOStoreDir, forceRemoveIfExists, positionsFile, runTestM, testEvalState, testOrigin)
@@ -38,7 +38,7 @@ writtenBy = writtenFrom testOrigin
 -- | 'writtenBy' for source parsed as the given origin: a file, which is
 -- what gives a position something to name.
 writtenFrom :: SourceOrigin -> FilePath -> (NixValue -> EvalIO a) -> Text -> IO (Either EvalFailure a)
-writtenFrom origin baseDir write source = case parseNix baseDir origin (TE.encodeUtf8 source) of
+writtenFrom origin baseDir write source = case parseResult (parseNix baseDir origin (TE.encodeUtf8 source)) of
   Left err -> pure (Left (EvalFailure [] (T.pack (show err)) 1))
   Right parsed -> do
     storeDir <- evalNixIOStoreDir

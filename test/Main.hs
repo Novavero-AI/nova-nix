@@ -37,7 +37,7 @@ import Test.Fetchzip (testFetchzipBuild, testFetchzipRoot)
 import Test.GetDrvs (testDerivedTargets, testDerivedTargetsIO, testGetDrvs, testGetDrvsIO)
 import Test.Harness (evalChild, evalChildFlag, inTestSession, inTestSessionUnder, purePolicy)
 import Test.Key (testKeys)
-import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testShownExpr, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
+import Test.Parser (testCurPos, testExprTypes, testLexer, testLineEndings, testParseWarnings, testParseWarningsIO, testParserErrors, testParserExprs, testParserIntegration, testPathTokens, testShownExpr, testSourceBytes, testSourceBytesIO, testStaticGlobalsSync, testStringAttrKeys, testUndefinedVariables, testUndefinedVariablesIO)
 import Test.Proxy (testProxyRoutingIO, testProxyRules)
 import Test.Push (testPushClosureIO, testPushDirectory, testPushMultipart, testPushPure, testPushServer, testPushSource)
 import Test.Realise (testDepGraph, testRealise)
@@ -204,6 +204,8 @@ runSuite = do
           testLineEndings,
           testParserExprs,
           testParserErrors,
+          testParseWarnings,
+          testParseWarningsIO,
           testSourceBytes,
           testParserIntegration,
           testStringAttrKeys,
