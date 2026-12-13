@@ -11,7 +11,7 @@
 -- closes the connection, the error going out twice, as upstream's
 -- connection loop sends it once for the operation and again as it gives
 -- up.  Once the work has begun, what the store reports goes to the client
--- as it happens (t'LogEvent'), and a failure is sent once and the
+-- as it happens (each a t'LogEvent'), and a failure is sent once and the
 -- connection goes on with the next operation.  The end of the work is
 -- @STDERR_LAST@, then the reply.
 --

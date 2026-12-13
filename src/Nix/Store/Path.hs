@@ -364,7 +364,7 @@ checkStorePathName name
 validStorePathName :: Text -> Bool
 validStorePathName = either (const False) (const True) . checkStorePathName
 
--- | Render a rejection as @invalid store path name '<name>': <rule>@.
+-- | Render a rejection as @invalid store path name '\<name\>': \<rule\>@.
 storePathNameErrorText :: StorePathNameError -> Text
 storePathNameErrorText (StorePathNameError name reason) =
   "invalid store path name '" <> name <> "': " <> storePathNameReasonText reason

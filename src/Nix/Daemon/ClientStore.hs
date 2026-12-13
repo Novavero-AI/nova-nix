@@ -361,7 +361,7 @@ withDaemonSession connector address settings report action =
 -- operation or before it, fails the operation with the reason, as does
 -- an 'IOException' of the transport or of a chunk source the steps read
 -- from, and a failed access of the walk of a local tree
--- (t'NAR.NarWalkError', which a file that cannot be read raises): the
+-- (a t'NAR.NarWalkError', which a file that cannot be read raises): the
 -- connection is closed, since a framed upload is cut short, and the next
 -- operation opens another.  An exception of any other kind, and an
 -- interrupt, closes the connection and goes on up.

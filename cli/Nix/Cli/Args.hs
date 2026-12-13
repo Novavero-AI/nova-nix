@@ -332,10 +332,10 @@ data PurityFlag
 
 -- | Whether a command evaluates purely when neither the command line nor
 -- the @pure-eval@ setting asks.  @derivation show@ of an expression does,
--- as upstream's @nix@ commands do, and its @PATH@, @-@ and @<NAME>@
+-- as upstream's @nix@ commands do, and its @PATH@, @-@ and @\<NAME\>@
 -- targets do not, as they stand for the file upstream's @--file@ names,
--- which turns pure evaluation off.  The other commands evaluate as @nix-instantiate@
--- and @nix-build@ do, which do not either.
+-- which turns pure evaluation off.  The other commands evaluate as
+-- @nix-instantiate@ and @nix-build@ do, which do not either.
 evaluatesPurelyByDefault :: Command -> Bool
 evaluatesPurelyByDefault (CmdDerivationShow (TargetExpr _) _ _ _) = True
 evaluatesPurelyByDefault _ = False

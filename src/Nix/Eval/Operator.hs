@@ -226,7 +226,8 @@ divisionByZeroMessage = "division by zero"
 -- Comparison and equality
 -- ---------------------------------------------------------------------------
 
--- | Ordering comparison for < (reused for >, <=, >= via argument swap).
+-- | Ordering comparison for @\<@ (reused for @\>@, @\<=@ and @\>=@ via
+-- argument swap).
 nixCompare :: (MonadEval m) => Force m -> NixValue -> NixValue -> m Bool
 nixCompare _ (VInt a) (VInt b) = pure (a < b)
 nixCompare _ (VInt a) (VFloat b) = pure (fromIntegral a < b)
