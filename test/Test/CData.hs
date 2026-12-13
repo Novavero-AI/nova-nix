@@ -47,7 +47,7 @@ import Nix.Eval.AllocSite (EnvSite (..), SetSite (..))
 import Nix.Eval.Builtin (Builtin, builtinIndex, builtinName)
 import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CAttrSet (CAttrSetStep (..), cattrsetFind, cattrsetFreeze, cattrsetFromNames, cattrsetIndex, cattrsetInsert, cattrsetLookup, cattrsetMember, cattrsetNew, cattrsetRemoveKeys, cattrsetSetValue, cattrsetSize, cattrsetUnion, cattrsetUpdate, cattrsetWalk, cattrsetWalkNext, flatCAttrSet)
-import Nix.Eval.CBytecode (attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringBytes, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, shownpartPath, shownpartText, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
+import Nix.Eval.CBytecode (attrkeyDynamic, attrkeyStatic, attrsRec, binaryAdd, bindNamed, captureNone, captureSlots, captureWithScopes, cbcArg1, cbcArg2, cbcArg3, cbcCountedPayload, cbcData, cbcDataCount, cbcEmit, cbcEmitData, cbcEmitString, cbcFlags, cbcOpCount, cbcOpcode, cbcShortArg, cbcStringBytes, cbcStringText, formalName, formalNamedSet, formalSet, formalSharedDefault, shownpartPath, shownpartText, strpartInterp, strpartLit, unaryNegate, pattern OpApp, pattern OpAssert, pattern OpAttrs, pattern OpBinary, pattern OpHasAttr, pattern OpIf, pattern OpLambda, pattern OpLet, pattern OpList, pattern OpLitBool, pattern OpLitFloat, pattern OpLitInt, pattern OpLitNull, pattern OpLitPath, pattern OpLitStr, pattern OpPathStr, pattern OpResolvedVar, pattern OpSelect, pattern OpStr, pattern OpUnary, pattern OpVar, pattern OpWith, pattern OpWithVar)
 import Nix.Eval.CCtxStr (cctxstrNew)
 import Nix.Eval.CLambda (LambdaCode (..), clambdaAllowExtra, clambdaFormalCount, clambdaFormalsType, clambdaNew, clambdaShape, clambdaShapeAllowExtra, clambdaShapeFormalCount, clambdaShapeFormalsType)
 import Nix.Eval.CList (CList (..), clistFromThunks)
@@ -1364,12 +1364,19 @@ testBytecodeCorrupt = do
       runTestM "an unknown path part tag is a corrupt-bytecode error" $ do
         partsOff <- dataWords unknownTag [0]
         cbcEmit OpPathStr 0 1 partsOff 0 0 >>= assertCorruptBytecode "string part tag",
+      -- A computed name that is null, refused, so that the select reads
+      -- what it prints of the name for the line naming its path.
+      runTestM "an unknown tag in a select's printed name is a corrupt-bytecode error" $ do
+        target <- literalOne
+        nullName <- cbcEmit OpLitNull 0 0 0 0 0
+        pathOff <- dataWords attrkeyDynamic [nullName, 1, unknownTag, 0]
+        cbcEmit OpSelect 0 1 target pathOff 0 >>= assertCorruptBytecode "printed part tag",
       -- A false condition, so that the assert reads what it prints.
       runTestM "an unknown tag in an assert's printed condition is a corrupt-bytecode error" $ do
         condition <- cbcEmit OpLitBool 0 0 0 0 0
         body <- literalOne
         partsOff <- dataWords unknownTag [0]
-        cbcEmit OpAssert 0 1 condition body partsOff >>= assertCorruptBytecode "printed condition part tag",
+        cbcEmit OpAssert 0 1 condition body partsOff >>= assertCorruptBytecode "printed part tag",
       -- A let of one slot, which no binding fills, with one share.
       runTestM "a share naming a slot past its frame is a corrupt-bytecode error" $ do
         let sharing slot target = do
@@ -1760,7 +1767,7 @@ testBytecodeCompile = do
       runTestM "compile ESelect" $ do
         idx <-
           compileExpr
-            (ESelect (testVar "x") [StaticKey "a"] Nothing)
+            (ESelect (testVar "x") [StaticSegment "a"] Nothing)
         op <- cbcOpcode idx
         fl <- cbcFlags idx
         pure
@@ -1771,7 +1778,7 @@ testBytecodeCompile = do
       runTestM "compile ESelect with default" $ do
         idx <-
           compileExpr
-            (ESelect (testVar "x") [StaticKey "a"] (Just (ELit NixNull)))
+            (ESelect (testVar "x") [StaticSegment "a"] (Just (ELit NixNull)))
         op <- cbcOpcode idx
         fl <- cbcFlags idx
         defIdx <- cbcArg3 idx

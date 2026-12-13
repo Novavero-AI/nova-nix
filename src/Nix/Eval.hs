@@ -1,5 +1,6 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE TupleSections #-}
 
 -- | Nix expression evaluator.
@@ -165,7 +166,7 @@ import Nix.Eval.CData (MonadCData)
 import Nix.Eval.CLambda (LambdaCode (..))
 import Nix.Eval.CList (CList, clistDrop, clistIndex)
 import Nix.Eval.CStr (cstrText)
-import Nix.Eval.CThunk (CThunkPtr)
+import Nix.Eval.CThunk (CThunkPtr, cthunkState)
 import Nix.Eval.CanonPath (canonBaseName, canonDirName, canonPath, canonPathValue)
 import Nix.Eval.Compile (BcBinding (..), BcBindingCounts (..), BcBindings (..), BcCaptureInfo (..), BcInheritedName (..), BcShares (..), decodeBcBindings, decodeBcCaptureInfo, decodeBcFormals, decodeBinaryOp, decodeUnaryOp, foldBcBindings, foldBcInheritedNames, foldBcShares, lambdaCodeBody, lambdaCodeFormalPositions, lambdaCodeName, lambdaCodePos, nameLambdaCode, reassembleDouble, reassembleInt64)
 import Nix.Eval.Context (contextIsEmpty, encodedElement, extractAllOutputRefs, extractInputDrvs, extractInputSrcs, firstContextDisplayed, inUpstreamOrder, plainContext)
@@ -175,7 +176,7 @@ import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (Forcing (..), PrintOptions (..), XmlLocations (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
 import Nix.Eval.RealiseContext (ContextRefusal (..), PendingOrigin (..), contextRefusalMessage, contextRefusalTraces, findFileRefusalMessage)
-import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, noPos, printPos)
+import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), inDerivationWrapper, lookupPos, noPos, printPos)
 import Nix.Eval.StringInterp (CoercePath, Coercion (..), PeelRoute (..), ToStringResult (..), coerceToString, coerceToStringIn, peelToStringOutPath)
 import Nix.Eval.Symbol (Symbol (..), symbolIntern, symbolText, symbolsInterned)
 import Nix.Eval.Types
@@ -247,6 +248,7 @@ import Nix.Eval.Types
     newEnv,
     newScopeEnv,
     pushLazyWithScope,
+    readComputed,
     readThunkValue,
     readThunkValueOrKind,
     resolveWithScopeAt,
@@ -259,6 +261,7 @@ import Nix.Eval.Types
     unrestrictedPolicy,
     warnMessage,
     withScopeAt,
+    pattern ThunkComputed,
   )
 import Nix.ExperimentalFeature (ExperimentalFeature, FeatureSet, caDerivationsFeature, dynamicDerivationsFeature, flakesFeature, gitHashingFeature, impureDerivationsFeature, requireFeature, verifiedFetchesFeature)
 import Nix.Expr.Print (builderText)
@@ -376,10 +379,7 @@ evalBytecode env bcIdx =
     OpPathStr -> evalBcPathStr env bcIdx
     OpVar -> cbcArg1 bcIdx >>= evalVar env . Symbol
     OpWithVar -> cbcArg1 bcIdx >>= evalWithVar env . Symbol
-    OpResolvedVar -> do
-      level <- cbcArg1 bcIdx
-      idx <- cbcArg2 bcIdx
-      envLookupResolved level idx env >>= force
+    OpResolvedVar -> resolvedVarCell env bcIdx >>= force
     OpAttrs -> evalBcAttrs env bcIdx
     OpList -> evalBcList env bcIdx
     OpSelect -> evalBcSelect env bcIdx
@@ -387,15 +387,13 @@ evalBytecode env bcIdx =
     OpApp -> evalBcApp env bcIdx
     OpLambda -> evalBcLambda env bcIdx
     OpLet -> evalBcLet env bcIdx
+    -- The condition through evalBool, as upstream's ExprIf::eval
+    -- evaluates it (eval.cc at 2.36.0), under the line it gives it.
     OpIf -> do
       condIdx <- cbcArg1 bcIdx
-      condVal <- evalBytecode env condIdx
-      case condVal of
-        VBool True -> cbcArg2 bcIdx >>= evalBytecode env
-        VBool False -> cbcArg3 bcIdx >>= evalBytecode env
-        -- Refused as upstream's evalBool refuses it, under the line
-        -- ExprIf::eval gives it (eval.cc).
-        _ -> addErrorTrace "while evaluating a branch condition" (expectedFailure "a Boolean" condVal)
+      evalBool "while evaluating a branch condition" env condIdx >>= \case
+        True -> cbcArg2 bcIdx >>= evalBytecode env
+        False -> cbcArg3 bcIdx >>= evalBytecode env
     OpWith -> do
       scopeIdx <- cbcArg1 bcIdx
       bodyIdx <- cbcArg2 bcIdx
@@ -406,15 +404,15 @@ evalBytecode env bcIdx =
       scopeThunk <- cheapThunkBc env scopeIdx
       withEnv <- pushLazyWithScope scopeThunk env
       evalBytecode withEnv bodyIdx
+    -- The condition through evalBool, as upstream's ExprAssert::eval
+    -- evaluates it (eval.cc at 2.36.0), under the line it gives it.
     OpAssert -> do
       condIdx <- cbcArg1 bcIdx
-      condVal <- evalBytecode env condIdx
-      case condVal of
-        VBool True -> cbcArg2 bcIdx >>= evalBytecode env
+      evalBool "in the condition of the assert statement" env condIdx >>= \case
+        True -> cbcArg2 bcIdx >>= evalBytecode env
         -- A failed assert is catchable by tryEval (upstream
-        -- AssertionError); a non-bool condition is a type error.
-        VBool False -> failedAssertion env bcIdx condIdx
-        _ -> addErrorTrace "in the condition of the assert statement" (expectedFailure "a Boolean" condVal)
+        -- AssertionError).
+        False -> failedAssertion env bcIdx condIdx
     OpUnary -> do
       flags_ <- cbcFlags bcIdx
       operandIdx <- cbcArg1 bcIdx
@@ -433,6 +431,56 @@ evalBytecode env bcIdx =
     OpBinary -> evalBcBinary env bcIdx
     OpPos -> cbcArg1 bcIdx >>= positionValue . PosIdx
     opcode -> corruptBytecode "opcode" opcode
+
+-- | The cell of a variable the resolver bound to a slot
+-- ('OpResolvedVar'): its level and index are the instruction's.
+{-# INLINE resolvedVarCell #-}
+resolvedVarCell :: (MonadEval m) => Env -> Word32 -> m Thunk
+resolvedVarCell env bcIdx = do
+  level <- cbcArg1 bcIdx
+  idx <- cbcArg2 bcIdx
+  envLookupResolved level idx env
+
+-- | Force a cell inside what a construct does with a failure of the
+-- force, the line of context it adds, say.  A cell that holds its value
+-- already is read as it is: nothing in the read can fail, so nothing is
+-- set up to catch a failure.
+{-# INLINE forceUnder #-}
+forceUnder :: (MonadEval m) => (m NixValue -> m NixValue) -> Thunk -> m NixValue
+forceUnder context cell@(Thunk ptr) = do
+  state <- cthunkState ptr
+  if state == ThunkComputed then readComputed ptr else context (force cell)
+
+-- | Evaluate an instruction inside what a construct does with a failure
+-- of the evaluation, as upstream's @Expr::eval@ with an error context
+-- evaluates the expression inside a @try@ (eval.cc at 2.36.0).  Upstream's
+-- @try@ costs nothing until something fails, and what is set up here
+-- costs something, so an instruction that cannot fail is evaluated with
+-- nothing around it ('evaluatesNothing'), and a variable bound to a slot
+-- is the force of its cell ('forceUnder'), which cannot fail once the
+-- cell holds its value.
+{-# INLINE evalBytecodeUnder #-}
+evalBytecodeUnder :: (MonadEval m) => (m NixValue -> m NixValue) -> Env -> Word32 -> m NixValue
+evalBytecodeUnder context env bcIdx =
+  cbcOpcode bcIdx >>= \case
+    OpResolvedVar -> resolvedVarCell env bcIdx >>= forceUnder context
+    opcode
+      | evaluatesNothing opcode -> evalBytecode env bcIdx
+      | otherwise -> context (evalBytecode env bcIdx)
+
+-- | Whether the evaluation of an instruction with this opcode evaluates
+-- nothing else, and so cannot fail: a literal other than a path, which
+-- the policy can refuse, a list, which leaves its elements unevaluated,
+-- and a function.
+evaluatesNothing :: Word8 -> Bool
+evaluatesNothing opcode =
+  opcode == OpLitInt
+    || opcode == OpLitFloat
+    || opcode == OpLitBool
+    || opcode == OpLitNull
+    || opcode == OpLitStr
+    || opcode == OpList
+    || opcode == OpLambda
 
 -- | The failure of an assert whose condition is false, upstream's
 -- @ExprAssert::eval@ (eval.cc at 2.36.0): it names the condition as
@@ -457,13 +505,18 @@ failedAssertion env bcIdx condIdx = do
   throwCatchableError ("assertion '" <> shown <> "' failed")
 
 -- | The condition of the assert at an instruction as upstream's
--- @Expr::show@ prints it: the parts the parser printed
--- ('Nix.Expr.Show.shownExpr'), a path literal among them as the path its
--- value holds ('resolvePathLiteral').
+-- @Expr::show@ prints it ('shownPartsText').
 assertionText :: (MonadEval m) => Word32 -> m Text
 assertionText bcIdx = do
   (count, dataOff) <- cbcCountedPayload bcIdx =<< cbcArg3 bcIdx
-  builderText . mconcat <$> traverse part (take count (iterate (+ 2) dataOff))
+  shownPartsText count dataOff
+
+-- | An expression as upstream's @Expr::show@ prints it, from the given
+-- number of parts at a data offset: the parts the parser printed
+-- ('Nix.Expr.Show.shownExpr'), a path literal among them as the path its
+-- value holds ('resolvePathLiteral').
+shownPartsText :: (MonadEval m) => Int -> Word32 -> m Text
+shownPartsText count dataOff = builderText . mconcat <$> traverse part (take count (iterate (+ 2) dataOff))
   where
     part off = do
       tag <- cbcData off
@@ -472,7 +525,7 @@ assertionText bcIdx = do
     shownPart tag index
       | tag == shownpartText = BB.byteString <$> cbcStringBytes index
       | tag == shownpartPath = TE.encodeUtf8Builder <$> (cbcStringText index >>= resolvePathLiteral)
-      | otherwise = corruptBytecode "printed condition part tag" tag
+      | otherwise = corruptBytecode "printed part tag" tag
 
 -- | The two 32-bit words of an integer or float literal, low word first.
 literalWords :: (MonadCData m) => Word32 -> m (Word32, Word32)
@@ -659,10 +712,9 @@ evalAddition evalLeft evalRight =
 -- refusal of a value that is not a Boolean, gain the line naming it.
 evalBool :: (MonadEval m) => Text -> Env -> Word32 -> m Bool
 evalBool line env idx =
-  addErrorTrace line $
-    evalBytecode env idx >>= \case
-      VBool b -> pure b
-      other -> expectedFailure "a Boolean" other
+  evalBytecodeUnder (addErrorTrace line) env idx >>= \case
+    VBool b -> pure b
+    other -> addErrorTrace line (expectedFailure "a Boolean" other)
 
 -- | Bytecode short-circuit &&, each operand through 'evalBool', here and
 -- in @||@ and @->@.
@@ -850,24 +902,143 @@ evalBcLambda env bcIdx0 = do
         pure (VLambda closureEnv formals (LambdaCode bcIdx0))
     Nothing -> corruptBytecode "formals type" flags_
 
--- | Evaluate a select expression from bytecode, as upstream's
--- @ExprSelect::eval@ in eval.cc does: with no default, a value the path goes
--- into fails as one that is not a set, and a set that lacks the next name
--- fails naming it as a symbol prints ('missingAttrMessage').
+-- | Evaluate a select from bytecode, as upstream's @ExprSelect::eval@
+-- does (eval.cc at 2.36.0).  The value selected from is evaluated first,
+-- a failure there under 'selectingLine'.  Then each segment of the path
+-- reads its name, forces the value it selects from and looks the name
+-- up: with no default, a value that is not a set is refused under the
+-- same line, and a set that lacks the name fails naming it as a symbol
+-- prints ('missingAttrMessage'); with one, either evaluates the default
+-- in the select's place ('selectRefused').  The value found at the end
+-- is forced.  A failure of any of that gains the lines
+-- 'selectionFailure' adds.
+--
+-- Upstream's @try@ costs nothing until something fails, where a catch
+-- frame costs something here, so one is set up only around what can
+-- fail: a name the path computes, the force of a cell that holds no
+-- value yet, the default, and the failures the select raises itself.  A
+-- static name, and a cell that holds its value, are read with nothing
+-- around them.  Where the walk got, a 'SelectProgress', is made for the
+-- ways that can fail from each segment after the first, once, whether or
+-- not one fails: GHC builds the one value they share.
 evalBcSelect :: (MonadEval m) => Env -> Word32 -> m NixValue
-evalBcSelect env bcIdx0 = do
-  targetIdx <- cbcArg1 bcIdx0
-  (pathLen, pathOff) <- cbcCountedPayload bcIdx0 =<< cbcArg2 bcIdx0
-  targetVal <- evalBytecode env targetIdx
-  result <- walkBcAttrPath env pathLen pathOff (pure targetVal)
-  case result of
-    PathFound val -> pure val
-    PathMissing name -> orDefault (throwEvalError (missingAttrMessage (symbolText name)))
-    PathNotASet val -> orDefault (addErrorTrace "while selecting an attribute" (expectedFailure "a set" val))
+evalBcSelect env bcIdx = do
+  targetIdx <- cbcArg1 bcIdx
+  (pathLen, pathOff) <- cbcCountedPayload bcIdx =<< cbcArg2 bcIdx
+  targetVal <- evalBytecodeUnder (addErrorTrace selectingLine) env targetIdx
+  let -- The @n@th segment, at @off@, its name read, selecting from the
+      -- value given, where the walk got as the progress says.
+      {-# INLINE selectFrom #-}
+      selectFrom progress n off name val = case val of
+        VAttrs attrs ->
+          attrSetLookupSymbol name attrs >>= \case
+            Just cell -> found n (off + 2) attrs name cell
+            Nothing -> selectRefused env bcIdx pathLen pathOff progress (missingSegment name)
+        _ -> selectRefused env bcIdx pathLen pathOff progress (notASetSegment val)
+      -- The @n@th name found, in the set given, its value in the cell,
+      -- and the segment after it at @off@.  Strict, so that what it is
+      -- given is passed unboxed, though only a failure reads the set.
+      found !n !off !attrs !name !cell
+        | n == pathLen = forced n attrs name cell
+        | otherwise = do
+            keyTag <- cbcData off
+            next <-
+              if keyTag == attrkeyStatic
+                then Symbol <$> cbcData (off + 1)
+                else underSelection env pathLen pathOff (FoundIn n attrs name) (resolveBcAttrKey env off)
+            forced n attrs name cell >>= selectFrom (FoundIn n attrs name) (n + 1) off next
+      -- The value in the cell of the @n@th name found, forced under the
+      -- lines from there ('forceUnder').
+      {-# INLINE forced #-}
+      forced n attrs name = forceUnder (underSelection env pathLen pathOff (FoundIn n attrs name))
+  first <- resolveBcAttrKeyUnder (underSelection env pathLen pathOff NothingFound) env pathOff
+  selectFrom NothingFound 1 pathOff first targetVal
+
+-- | What a select does where a segment's name is missing or the value it
+-- selects from is not a set, under its lines from where the walk got:
+-- with a default, evaluate the default in its place, and otherwise fail
+-- as given.
+selectRefused :: (MonadEval m) => Env -> Word32 -> Int -> Word32 -> SelectProgress -> m NixValue -> m NixValue
+selectRefused env bcIdx pathLen pathOff progress failure = do
+  hasDef <- (/= 0) <$> cbcFlags bcIdx
+  if hasDef
+    then cbcArg3 bcIdx >>= evalBytecodeUnder (underSelection env pathLen pathOff progress) env
+    else underSelection env pathLen pathOff progress failure
+
+-- | A select's failure where a set its path goes into lacks the name.
+missingSegment :: (MonadEval m) => Symbol -> m a
+missingSegment name = throwEvalError (missingAttrMessage (symbolText name))
+
+-- | A select's refusal of a value its path goes into that is not a set,
+-- under 'selectingLine', as upstream's @forceAttrs@ refuses it.
+notASetSegment :: (MonadEval m) => NixValue -> m a
+notASetSegment val = addErrorTrace selectingLine (expectedFailure "a set" val)
+
+-- | The line upstream puts a failure under while a select evaluates the
+-- value it selects from, and its refusal of a value it selects from that
+-- is not a set (@ExprSelect::eval@, eval.cc at 2.36.0).
+selectingLine :: Text
+selectingLine = "while selecting an attribute"
+
+-- | How far a select's walk down its path got: no name found yet, or
+-- this many found, the last in this set under this name.
+data SelectProgress
+  = NothingFound
+  | FoundIn !Int !AttrSet !Symbol
+
+-- | An action of a select's walk inside what a failure of it gains, from
+-- where the walk is ('selectionFailure').  The select's path has this
+-- many segments, at this offset ('evalBcSelect').
+underSelection :: (MonadEval m) => Env -> Int -> Word32 -> SelectProgress -> m a -> m a
+underSelection env pathLen pathOff progress = handleEvalFailure (selectionFailure env pathLen pathOff progress)
+{-# INLINE underSelection #-}
+
+-- | The failure of a select's walk, raised again by the action given,
+-- under the lines the @catch@ of upstream's @ExprSelect::eval@ adds
+-- (eval.cc at 2.36.0): the line naming the whole path and, inside it,
+-- once a name is found that a position outside the source of
+-- @derivation@ defines, the line naming the path up to that name.  The
+-- paths print as 'selectionText' prints them, the shorter first, as
+-- upstream prints them.
+selectionFailure :: (MonadEval m) => Env -> Int -> Word32 -> SelectProgress -> (forall b. m b) -> m a
+selectionFailure env pathLen pathOff progress raise = do
+  definition <- case progress of
+    NothingFound -> pure Nothing
+    FoundIn count attrs name -> do
+      definedAt <- attrSetLookupSymbolEntry name attrs >>= maybe (pure Nothing) (lookupPos . entryPos)
+      case definedAt of
+        Just pos | not (inDerivationWrapper pos) -> Just <$> selectionText env pathLen pathOff count
+        _ -> pure Nothing
+  path <- selectionText env pathLen pathOff pathLen
+  addErrorTrace ("while evaluating the attribute '" <> path <> "'") $
+    maybe id (\upTo -> addErrorTrace ("from the definition of '" <> upTo <> "'")) definition raise
+
+-- | The first @count@ segments of a select's path as upstream's
+-- @showAttrSelectionPath@ prints them (eval.cc at 2.36.0), joined by
+-- dots, each name as a symbol prints ('printSymbol').  A name the path
+-- computes is evaluated again to print it, as upstream evaluates it, and
+-- one that fails to evaluate prints as written, in an interpolation in
+-- quotes: the parts the compiler put after the path's segments, one run
+-- of them for each name the path computes.
+selectionText :: (MonadEval m) => Env -> Int -> Word32 -> Int -> m Text
+selectionText env pathLen pathOff count =
+  T.intercalate "." <$> segments count pathOff (pathOff + 2 * fromIntegral pathLen)
   where
-    orDefault failure = do
-      hasDef <- (/= 0) <$> cbcFlags bcIdx0
-      if hasDef then cbcArg3 bcIdx0 >>= evalBytecode env else failure
+    segments :: (MonadEval m) => Int -> Word32 -> Word32 -> m [Text]
+    segments 0 _ _ = pure []
+    segments n off namesOff = do
+      tag <- cbcData off
+      (shown, nextNamesOff) <- segment tag off namesOff
+      (shown :) <$> segments (n - 1) (off + 2) nextNamesOff
+    segment tag off namesOff
+      | tag == attrkeyStatic = (\sym -> (printSymbol (symbolText (Symbol sym)), namesOff)) <$> cbcData (off + 1)
+      | tag == attrkeyDynamic = do
+          partCount <- fromIntegral <$> cbcData namesOff
+          let partsOff = namesOff + 1
+              written = (\name -> "\"${" <> name <> "}\"") <$> shownPartsText partCount partsOff
+          shown <- handleEvalFailure (const written) (printSymbol . symbolText <$> resolveBcAttrKey env off)
+          pure (shown, partsOff + 2 * fromIntegral partCount)
+      | otherwise = corruptBytecode "attribute key tag" tag
 
 -- | Evaluate a hasAttr expression from bytecode.  A failure while the
 -- value asked is evaluated gains the line naming it, as upstream's
@@ -883,47 +1054,36 @@ evalBcHasAttr env bcIdx0 = do
 -- | Resolve one attr-path element (two words at @off@) to the name it
 -- selects.  A static name is the symbol the bytecode holds.  A computed
 -- one is read and interned as upstream's select and has-attr read and
--- intern one (@getName@ in eval.cc), null refused with the rest
--- ('internComputedName').
+-- intern one ('computedAttrName').
 resolveBcAttrKey :: (MonadEval m) => Env -> Word32 -> m Symbol
-resolveBcAttrKey env off = do
+resolveBcAttrKey = resolveBcAttrKeyUnder id
+{-# INLINE resolveBcAttrKey #-}
+
+-- | 'resolveBcAttrKey' with a computed name read inside what a construct
+-- does with a failure of the reading, the lines a select adds, say.  A
+-- static name cannot fail, so nothing is set up around it.
+resolveBcAttrKeyUnder :: (MonadEval m) => (m Symbol -> m Symbol) -> Env -> Word32 -> m Symbol
+resolveBcAttrKeyUnder context env off = do
   keyTag <- cbcData off
   keyVal <- cbcData (off + 1)
   resolved keyTag keyVal
   where
     resolved keyTag keyVal
       | keyTag == attrkeyStatic = pure (Symbol keyVal)
-      | keyTag == attrkeyDynamic = evalBytecode env keyVal >>= internComputedName
+      | keyTag == attrkeyDynamic = context (evalBytecode env keyVal >>= computedAttrName)
       | otherwise = corruptBytecode "attribute key tag" keyTag
+{-# INLINE resolveBcAttrKeyUnder #-}
 
--- | Where a select's walk down its attribute path ended.
-data PathWalk
-  = -- | Every name found: the value at the end, forced.
-    PathFound !NixValue
-  | -- | A set the path goes into lacks this name.
-    PathMissing !Symbol
-  | -- | A value the path goes into is not a set.
-    PathNotASet !NixValue
-
--- | Walk an attribute path stored in the bytecode data buffer.
--- Each element is two words: (key tag, symbol or bc_idx).  Each step reads
--- its name, interning one it computes, then forces the value it selects
--- from, then looks the name up, and the value found is forced at the
--- next step or at the end, the order upstream's @ExprSelect::eval@ keeps
--- (eval.cc), so a name that fails to evaluate fails before the value it
--- selects from, and a computed name takes its symbol before any name that
--- forcing the value interns.
-walkBcAttrPath :: (MonadEval m) => Env -> Int -> Word32 -> m NixValue -> m PathWalk
-walkBcAttrPath _ 0 _ current = PathFound <$> current
-walkBcAttrPath env n off current = do
-  key <- resolveBcAttrKey env off
-  val <- current
-  case val of
-    VAttrs attrs ->
-      attrSetLookupSymbol key attrs >>= \case
-        Just thunk -> walkBcAttrPath env (n - 1) (off + 2) (force thunk)
-        Nothing -> pure (PathMissing key)
-    _ -> pure (PathNotASet val)
+-- | A name a select's or a @?@'s path computes, read and interned as
+-- upstream's @getName@ reads and interns one (eval.cc): its refusal of a
+-- value that is not a string without context, null among them
+-- ('internComputedName'), is under the line @forceStringNoCtx@ is given
+-- there.  A string without context is not refused, so nothing is set up
+-- around reading it.
+computedAttrName :: (MonadEval m) => NixValue -> m Symbol
+computedAttrName name = case name of
+  VStr _ context | contextIsEmpty context -> internComputedName name
+  _ -> addErrorTrace "while evaluating an attribute name" (internComputedName name)
 
 -- | Presence walk for has-attr: intermediates force (the walk must reach
 -- a set), but the terminal element is a membership check only - upstream

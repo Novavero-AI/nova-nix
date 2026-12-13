@@ -163,6 +163,7 @@ import Nix.Expr.Types
     Formals (..),
     InheritedName (..),
     NixAtom (..),
+    SelectSegment (..),
     ShownPart (..),
     SrcPos,
     UnaryOp (..),
@@ -312,8 +313,8 @@ compileWith recorder = go
       idx <- go expr
       pure (strpartInterp, idx)
 
-    -- \| A part of an assert's printed condition: the index of a string
-    -- of the code's, under the tag of its kind.
+    -- \| A part of an assert's printed condition or of a select's printed
+    -- name: the index of a string of the code's, under the tag of its kind.
     compileShownPart :: ShownPart -> IO (Word32, Word32)
     compileShownPart (ShownText bytes) = do
       index <- cbcEmitString bytes
@@ -350,15 +351,30 @@ compileWith recorder = go
     -- Select / HasAttr
     -- -----------------------------------------------------------------
 
-    compileSelect :: Expr -> [AttrKey] -> Maybe Expr -> IO Word32
+    -- \| A select's path is its segments' words, then for each name it
+    -- computes, in order, that name as a failed select prints it: the
+    -- count of its parts, then the parts.
+    compileSelect :: Expr -> [SelectSegment] -> Maybe Expr -> IO Word32
     compileSelect target path defExpr = do
       targetIdx <- go target
       defIdx <- case defExpr of
         Nothing -> pure 0
         Just d -> go d
-      (pathOff, pathLen) <- compileAttrPath path
+      segments <- mapM compileSegment path
+      names <- mapM compileShownName [shown | DynamicSegment shown _ <- path]
+      (pathLen, pathOff) <- emitCounted "attribute path with segments" (length path) (pairWords segments ++ concat names)
       let hasDef = case defExpr of Nothing -> 0; Just _ -> 1
       cbcEmit OpSelect hasDef pathLen targetIdx pathOff defIdx
+
+    compileSegment :: SelectSegment -> IO (Word32, Word32)
+    compileSegment (StaticSegment name) = compileAttrKey (StaticKey name)
+    compileSegment (DynamicSegment _ expr) = compileAttrKey (DynamicKey expr)
+
+    compileShownName :: [ShownPart] -> IO [Word32]
+    compileShownName parts = do
+      compiled <- mapM compileShownPart parts
+      count <- countArg "printed name with parts" (length parts)
+      pure (count : pairWords compiled)
 
     compileHasAttr :: Expr -> [AttrKey] -> IO Word32
     compileHasAttr target path = do
@@ -510,7 +526,7 @@ compileWith recorder = go
     compileInheritedName :: InheritedName -> IO [Word32]
     compileInheritedName (InheritedName pos name) = do
       sym <- internName name
-      selectIdx <- go (ESelect (EResolvedVar 0 0) [StaticKey name] Nothing)
+      selectIdx <- go (ESelect (EResolvedVar 0 0) [StaticSegment name] Nothing)
       posWord <- positionWord pos
       pure [sym, selectIdx, posWord]
 

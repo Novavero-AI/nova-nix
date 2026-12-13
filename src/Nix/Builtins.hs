@@ -57,6 +57,7 @@ import qualified Nix.Eval.Builtin as Builtin
 import Nix.Eval.CData (MonadCData, cdataIO)
 import Nix.Eval.CStatus (cInvariantViolated)
 import Nix.Eval.CThunk (cthunkNewBlackhole, cthunkPrimop, cthunkSetComputedAttrs)
+import Nix.Eval.SourcePos (derivationWrapperOrigin)
 import Nix.Eval.Types (AttrSet (..), EvalPolicy (..), cheapThunk, clistFromThunks, mkStr, mkStrBytes, newScopeEnv)
 import Nix.Expr.Resolve (impureOnlyGlobalNames, staticGlobalNames)
 import Nix.Parser (Parse (..), SourceOrigin (..), parseNixWithScope, parsedExpr)
@@ -264,13 +265,6 @@ derivationWrapperSource =
       "in",
       "(builtins.head outputsList).value"
     ]
-
--- | Where the wrapper's source is: upstream evaluates its wrapper as the
--- file @derivation-internal.nix@ of an in-memory accessor
--- (@derivationInternal@, eval.cc at 2.24.9), and a position in this one
--- reports the same file, as its path there.
-derivationWrapperOrigin :: SourceOrigin
-derivationWrapperOrigin = SourceFile "/derivation-internal.nix"
 
 -- | The bindings the free variables of the wrapper and of
 -- 'importedDrvToDerivation' resolve to.  Upstream evaluates both in its base

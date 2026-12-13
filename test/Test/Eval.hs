@@ -862,6 +862,23 @@ testEvalIfAssert = do
       -- tryEval does not catch it.
       failsInChild "an if condition that is not a Boolean" "if 1 then 1 else 2" (evalFailed ["while evaluating a branch condition"] "expected a Boolean but found an integer: 1"),
       failsInChild "an assert condition that is not a Boolean" "assert \"a\"; 1" (evalFailed ["in the condition of the assert statement"] "expected a Boolean but found a string: \"a\""),
+      failsInChild "a variable condition that holds a value is refused under its line" "let c = 1; in builtins.seq c (if c then 1 else 2)" (evalFailed ["while evaluating a branch condition"] "expected a Boolean but found an integer: 1"),
+      -- So is any failure while the condition is evaluated, as upstream's
+      -- evalBool evaluates it (ExprIf::eval and ExprAssert::eval in
+      -- eval.cc), in every pinned release.
+      failsInChild "a failure in an if condition is under its line" "if throw \"x\" then 1 else 2" (evalFailed ["while evaluating a branch condition"] "x"),
+      failsInChild "a failure forcing a variable condition is under its line" "let c = throw \"x\"; in if c then 1 else 2" (evalFailed ["while evaluating a branch condition"] "x"),
+      failsInChild "an if condition in an if condition is under the line of each" "if (if throw \"x\" then true else false) then 1 else 2" (evalFailed ["while evaluating a branch condition", "while evaluating a branch condition"] "x"),
+      failsInChild "an operand of an if condition is under the condition's line and its own" "if (throw \"x\") && true then 1 else 2" (evalFailed ["while evaluating a branch condition", "in the left operand of '&&'"] "x"),
+      failsInChild "a failed assert in an if condition is under its line" "if (assert false; true) then 1 else 2" (evalFailed ["while evaluating a branch condition"] "assertion 'false' failed"),
+      failsInChild "an abort in an if condition is under its line" "if abort \"x\" then 1 else 2" (evalFailed ["while evaluating a branch condition"] "evaluation aborted with the following error message: 'x'"),
+      failsInChild "a failure in a branch is under no line" "if true then throw \"x\" else 2" (evalFailed [] "x"),
+      failsInChild "a failure in an assert condition is under its line" "assert throw \"x\"; 1" (evalFailed ["in the condition of the assert statement"] "x"),
+      failsInChild "a failed assert in an assert condition is under its line" "assert (assert false; true); 1" (evalFailed ["in the condition of the assert statement"] "assertion 'false' failed"),
+      runTest "tryEval catches a throw in an if condition" $
+        assertEval "if-throw-tryeval" "(builtins.tryEval (if throw \"x\" then 1 else 2)).success" (VBool False),
+      runTest "tryEval catches a throw in an assert condition" $
+        assertEval "assert-throw-tryeval" "(builtins.tryEval (assert throw \"x\"; 1)).success" (VBool False),
       runTest "tryEval does not catch an if condition that is not a Boolean" $
         assertEvalError "if-int-tryeval" "builtins.tryEval (if null then 1 else 2)" "expected a Boolean but found null: null"
     ]
@@ -1300,6 +1317,9 @@ testEvalLet = do
 testEvalAttrs :: IO [Bool]
 testEvalAttrs = do
   putStrLn "eval/attrs"
+  let selectingLine = "while selecting an attribute"
+      attributeLine path = "while evaluating the attribute '" <> path <> "'"
+      definitionLine path = "from the definition of '" <> path <> "'"
   sequence
     [ runTest "simple select" $
         assertEval "select" "{ a = 1; }.a" (VInt 1),
@@ -1312,8 +1332,49 @@ testEvalAttrs = do
       failsInChild "an operand of a // operand on the left is under the line it has in its own update" "({ } // (throw \"x\")) // { }" (evalFailed ["in the right operand of '//'"] "x"),
       failsInChild "a // operand that is not a set is refused under its line" "{ } // 1" (evalFailed ["in the right operand of '//'"] "expected a set but found an integer: 1"),
       -- A failure while the value a ? asks is evaluated gains the line
-      -- naming it (ExprOpHasAttr::eval in eval.cc at 2.36.0).
+      -- naming it (ExprOpHasAttr::eval in eval.cc at 2.36.0), and a name
+      -- it computes that is not a string the line getName gives it; no
+      -- other failure in the walk gains one.
       failsInChild "a failure in the argument of ? is under its line" "(throw \"x\") ? a" (evalFailed ["in the argument of '?'"] "x"),
+      failsInChild "a name ? computes that is not a string is refused under its line" "{ a = 1; } ? ${null}" (evalFailed ["while evaluating an attribute name"] "expected a string but found null: null"),
+      failsInChild "a failure in a value ? walks through is under no line" "{ a = throw \"x\"; } ? a.b" (evalFailed [] "x"),
+      -- The lines of a select, upstream's ExprSelect::eval at 2.36.0: the
+      -- value it selects from under its line, then any failure under the
+      -- line naming the path and, inside it, once a name is found where
+      -- source outside the wrapper of derivation defines it, the line
+      -- naming the path up to that name.
+      failsInChild "a failure in the value a select reads is under its line" "(throw \"x\").a" (evalFailed [selectingLine] "x"),
+      failsInChild "a failure forcing the variable a select reads is under its line" "let s = throw \"x\"; in s.a" (evalFailed [selectingLine] "x"),
+      failsInChild "a failure in the value a select with a default reads is under its line alone" "(throw \"x\").a.b or 1" (evalFailed [selectingLine] "x"),
+      failsInChild "a failure in an attribute's value is under the path and its definition" "{ a = throw \"x\"; }.a" (evalFailed [attributeLine "a", definitionLine "a"] "x"),
+      failsInChild "a failure in a value the path goes into is under the path and the definition of the name found last" "{ a = throw \"x\"; }.a.b" (evalFailed [attributeLine "a.b", definitionLine "a"] "x"),
+      failsInChild "a failure deeper in a path is under the path up to the name found last" "{ a = { b = throw \"x\"; }; }.a.b.c" (evalFailed [attributeLine "a.b.c", definitionLine "a.b"] "x"),
+      failsInChild "a missing attribute is under the path" "{ }.a" (evalFailed [attributeLine "a"] "attribute 'a' missing"),
+      failsInChild "a missing attribute deeper in a path is under the path and the definition of the name before it" "{ a = { }; }.a.b" (evalFailed [attributeLine "a.b", definitionLine "a"] "attribute 'b' missing"),
+      failsInChild "a value deeper in a path that is not a set is refused under the select's lines" "{ a = 1; }.a.b" (evalFailed [attributeLine "a.b", definitionLine "a", selectingLine] "expected a set but found an integer: 1"),
+      failsInChild "a failure in a default is under the path" "{ }.a or (throw \"d\")" (evalFailed [attributeLine "a"] "d"),
+      failsInChild "a failure in a default deeper in a path is under the path and the definition of the name before it" "{ a = { b = 1; }; }.a.c or (throw \"d\")" (evalFailed [attributeLine "a.c", definitionLine "a"] "d"),
+      failsInChild "a failure in a value found under a default is the value's" "{ a = throw \"x\"; }.a or (throw \"d\")" (evalFailed [attributeLine "a", definitionLine "a"] "x"),
+      failsInChild "a name that is no identifier prints in quotes" "{ \"a b\" = throw \"x\"; }.\"a b\"" (evalFailed [attributeLine "\"a b\"", definitionLine "\"a b\""] "x"),
+      failsInChild "a computed name prints as it evaluates" "let n = \"a\"; in { a = throw \"x\"; }.${n}" (evalFailed [attributeLine "a", definitionLine "a"] "x"),
+      failsInChild "a computed name that fails prints as written" "{ a = { }; }.a.${throw \"n\"}" (evalFailed [attributeLine "a.\"${(throw \"n\")}\"", definitionLine "a"] "n"),
+      failsInChild "a computed name that fails to coerce prints as written, outside the path segment line" "{ }.\"a${ { } }\"" (evalFailed [attributeLine "\"${(\"a\" + { })}\"", "while evaluating a path segment"] "cannot coerce a set to a string: { }"),
+      failsInChild "a computed name that is not a string is refused under its line" "{ }.${null}" (evalFailed [attributeLine "\"${null}\"", "while evaluating an attribute name"] "expected a string but found null: null"),
+      failsInChild "an attribute derivation defines is under the path alone" "(derivation { name = \"x\"; system = \"s\"; builder = throw \"b\"; }).drvPath" (evalFailed [attributeLine "drvPath", selectingLine, "while evaluating attribute 'builder' of derivation 'x'"] "b"),
+      failsInChild "an attribute a derivation takes from its argument is under the path and its definition" "(derivation { name = \"x\"; system = \"s\"; builder = \"b\"; foo = throw \"f\"; }).foo" (evalFailed [attributeLine "foo", definitionLine "foo"] "f"),
+      failsInChild "an attribute a builtin made without a position is under the path alone" "(builtins.mapAttrs (n: v: throw \"x\") { a = 1; }).a" (evalFailed [attributeLine "a"] "x"),
+      failsInChild "an inherited attribute is under the line of the select it is" "{ inherit (throw \"x\") a; }.a" (evalFailed [attributeLine "a", definitionLine "a", selectingLine] "x"),
+      failsInChild "an inherited variable is under the line of the select it is" "let inherit (throw \"x\") a; in a" (evalFailed [selectingLine] "x"),
+      failsInChild "a select in an attribute's value is under its own lines inside the outer select's" "let s = { a = s.b; b = throw \"x\"; }; in s.a" (evalFailed [attributeLine "a", definitionLine "a", attributeLine "b", definitionLine "b"] "x"),
+      runTest "tryEval catches a throw in an attribute's value" $
+        assertEval "select-throw-tryeval" "(builtins.tryEval { a = throw \"x\"; }.a).success" (VBool False),
+      -- A computed name is evaluated again for each line that prints the
+      -- path, as upstream's showAttrSelectionPath evaluates it: here once
+      -- in the walk, once for the definition's line and once for the
+      -- path's, and a name that fails once in the walk and once more for
+      -- the path's line.
+      emits "a computed name is evaluated again for each line naming the path" "{ a = { }; }.${builtins.trace \"A\" \"a\"}.b" ["trace: A", "trace: A", "trace: A", "error: attribute 'b' missing"],
+      emits "a computed name that fails is evaluated again for the line naming the path" "{ }.${builtins.trace \"B\" (throw \"n\")}" ["trace: B", "trace: B", "error: n"],
       runTest "nested select" $
         assertEval "nested" "{ a = { b = 2; }; }.a.b" (VInt 2),
       runTest "select or default" $
@@ -2077,9 +2138,10 @@ testEvalRecAttrs = do
         assertEvalError "overrides-throw" "(rec { __overrides = throw \"o\"; a = 1; }).a" "o"
           `andThen` assertEvalError "overrides-not-set" "(rec { __overrides = 1; a = 1; }).a" "expected a set but found an integer: 1",
       -- The line naming __overrides is on its refusal as a set alone, as
-      -- forceAttrs adds it.
-      failsInChild "a throwing __overrides carries no line of its own" "(rec { __overrides = throw \"o\"; a = 1; }).a" (evalFailed [] "o"),
-      failsInChild "an __overrides that is not a set is refused under its line" "(rec { __overrides = 1; a = 1; }).a" (evalFailed ["while evaluating the `__overrides` attribute"] "expected a set but found an integer: 1"),
+      -- forceAttrs adds it, inside the line of the select whose value
+      -- the set is.
+      failsInChild "a throwing __overrides carries no line of its own" "(rec { __overrides = throw \"o\"; a = 1; }).a" (evalFailed ["while selecting an attribute"] "o"),
+      failsInChild "an __overrides that is not a set is refused under its line" "(rec { __overrides = 1; a = 1; }).a" (evalFailed ["while selecting an attribute", "while evaluating the `__overrides` attribute"] "expected a set but found an integer: 1"),
       runTest "a plain set's and a let's __overrides is an ordinary name" $
         assertEval "overrides-plain" "{ __overrides = { a = 2; }; a = 1; }.a + (let __overrides = { a = 2; }; a = 1; in a)" (VInt 2),
       -- A plain inherit inside a fallback (nested-path) rec/let must reference
@@ -5763,12 +5825,16 @@ testPathMethodIO = do
 testDerivationTraceIO :: IO [Bool]
 testDerivationTraceIO = do
   putStrLn "eval/derivation-trace"
-  let derivationFailure attrs expected = do
+  let derivationFailure attrs (EvalFailure contextLines message status) = do
         tmpBase <- getTemporaryDirectory
         result <- evalNixIOTraced tmpBase ("(derivation { builder = \"b\"; " <> attrs <> " }).drvPath")
         pure $ case result of
-          Left failure -> assertEqual "derivation-failure" expected failure
+          Left failure -> assertEqual "derivation-failure" (EvalFailure (drvPathLines <> contextLines) message status) failure
           Right val -> Fail ("expected a failure, got " <> T.pack (show val))
+      -- derivationStrict runs where the wrapper of derivation selects
+      -- strict.drvPath, which fails at the value it selects from, inside
+      -- the select of drvPath the source makes.
+      drvPathLines = ["while evaluating the attribute 'drvPath'", "while selecting an attribute"]
   sequence
     [ -- A failure processing one attribute carries upstream's line naming
       -- it and its derivation (derivationStrictInternal, primops.cc at
@@ -5834,7 +5900,7 @@ testDerivationTraceIO = do
           Left failure ->
             assertEqual
               "nested-trace"
-              ["while evaluating attribute 'dep' of derivation 'outer'", "while evaluating the `outPath` attribute", "while evaluating attribute 'bad' of derivation 'inner'"]
+              (drvPathLines <> ["while evaluating attribute 'dep' of derivation 'outer'", "while evaluating the `outPath` attribute", "while selecting an attribute", "while evaluating attribute 'bad' of derivation 'inner'"])
               (failureTrace failure)
           Right val -> Fail ("expected a failure, got " <> T.pack (show val)),
       runTestM "a throw in a derivation attribute stays catchable" $ do
@@ -5911,7 +5977,7 @@ testErrorContextIO = do
       failsWith
         "a context is outside the lines its value's failure gathered"
         "builtins.addErrorContext \"c\" (derivation { name = \"x\"; system = \"s\"; builder = \"b\"; foo = { }; }).drvPath"
-        (evalFailed ["c", "while evaluating attribute 'foo' of derivation 'x'"] "cannot coerce a set to a string: { }"),
+        (evalFailed ["c", "while evaluating the attribute 'drvPath'", "while selecting an attribute", "while evaluating attribute 'foo' of derivation 'x'"] "cannot coerce a set to a string: { }"),
       failsWith
         "a context is outside the line listToAttrs gives an element that is not a set"
         "builtins.addErrorContext \"c\" (builtins.listToAttrs [ 1 ])"
@@ -6042,6 +6108,9 @@ testPeelTraceIO = do
       noSet = "cannot coerce a set to a string: { }"
       notAString = "`__toString` should return a string, but got an integer: 1"
       derivationWith attrs = "(derivation { name = \"x\"; system = \"s\"; builder = \"b\"; " <> attrs <> " }).drvPath"
+      -- derivationStrict runs where the wrapper of derivation selects
+      -- strict.drvPath, inside the select of drvPath the source makes.
+      drvPathLines = ["while evaluating the attribute 'drvPath'", "while selecting an attribute"]
   sequence
     [ -- An operand of + and an interpolated piece.
       fails "an outPath that fails to evaluate is named as evaluated" "\"a\" + { outPath = throw \"o\"; }" (evalFailed [evaluatingOutPath] "o"),
@@ -6066,10 +6135,10 @@ testPeelTraceIO = do
       fails "toString of an outPath that is a list holding a set with one" "toString { outPath = [ { outPath = { }; } ]; }" (evalFailed [usingOutPath, argumentLine, usingOutPath, elementLine] noSet),
       fails "toString of an element's outPath that fails to evaluate" "toString [ { outPath = throw \"o\"; } ]" (evalFailed [argumentLine, evaluatingOutPath] "o"),
       -- A derivation's attributes, coerced or written as JSON.
-      fails "a derivation attribute's outPath" (derivationWith "a = { outPath = { }; };") (evalFailed [attributeLine, usingOutPath] noSet),
-      fails "a derivation attribute's __toString result in a list" (derivationWith "a = [ { __toString = self: { }; } ];") (evalFailed [attributeLine, usingToString, elementLine] noSet),
-      fails "a derivation argument's outPath that fails to evaluate" (derivationWith "args = [ { outPath = throw \"o\"; } ];") (evalFailed ["while evaluating attribute 'args' of derivation 'x'", evaluatingOutPath] "o"),
-      fails "a structured attribute's __toString result" (derivationWith "__structuredAttrs = true; a = { __toString = self: 1; };") (evalFailed [attributeLine, usingToString] notAString),
+      fails "a derivation attribute's outPath" (derivationWith "a = { outPath = { }; };") (evalFailed (drvPathLines <> [attributeLine, usingOutPath]) noSet),
+      fails "a derivation attribute's __toString result in a list" (derivationWith "a = [ { __toString = self: { }; } ];") (evalFailed (drvPathLines <> [attributeLine, usingToString, elementLine]) noSet),
+      fails "a derivation argument's outPath that fails to evaluate" (derivationWith "args = [ { outPath = throw \"o\"; } ];") (evalFailed (drvPathLines <> ["while evaluating attribute 'args' of derivation 'x'", evaluatingOutPath]) "o"),
+      fails "a structured attribute's __toString result" (derivationWith "__structuredAttrs = true; a = { __toString = self: 1; };") (evalFailed (drvPathLines <> [attributeLine, usingToString]) notAString),
       -- The other builtins that coerce to a string.
       fails "stringLength of an outPath that fails to evaluate" "builtins.stringLength { outPath = throw \"o\"; }" (evalFailed [evaluatingOutPath] "o"),
       fails "substring of a __toString that fails" "builtins.substring 0 1 { __toString = self: throw \"t\"; }" (evalFailed [callingToString] "t"),
@@ -6122,6 +6191,9 @@ testToJSONTraceIO = do
       noFunction = "cannot convert a function to JSON"
       notAString = "`__toString` should return a string, but got an integer: 1"
       structured attrs = "(derivation { name = \"x\"; system = \"s\"; builder = \"b\"; __structuredAttrs = true; " <> attrs <> " }).drvPath"
+      -- derivationStrict runs where the wrapper of derivation selects
+      -- strict.drvPath, inside the select of drvPath the source makes.
+      drvPathLines = ["while evaluating the attribute 'drvPath'", "while selecting an attribute"]
   sequence
     [ -- A set's members and a list's elements.
       fails "a member that fails to evaluate" "builtins.toJSON { a = throw \"a\"; }" (evalFailed [attributeLine "a"] "a"),
@@ -6146,8 +6218,8 @@ testToJSONTraceIO = do
       fails "an element of the list an outPath gives" "builtins.toJSON { outPath = [ (throw \"o\") ]; }" (evalFailed [usingOutPath, elementLine 0] "o"),
       -- A structured-attributes derivation's attributes are written by the
       -- same writer, under the line of the derivation's attribute.
-      fails "a structured attribute's element" (structured "a = [ 1 (throw \"e\") ];") (evalFailed ["while evaluating attribute 'a' of derivation 'x'", elementLine 1] "e"),
-      fails "a structured attribute's member" (structured "a = { b = throw \"e\"; };") (evalFailed ["while evaluating attribute 'a' of derivation 'x'", attributeLine "b"] "e")
+      fails "a structured attribute's element" (structured "a = [ 1 (throw \"e\") ];") (evalFailed (drvPathLines <> ["while evaluating attribute 'a' of derivation 'x'", elementLine 1]) "e"),
+      fails "a structured attribute's member" (structured "a = { b = throw \"e\"; };") (evalFailed (drvPathLines <> ["while evaluating attribute 'a' of derivation 'x'", attributeLine "b"]) "e")
     ]
 
 -- | A builtin that reads a required attribute through upstream's
@@ -13180,7 +13252,7 @@ testCallErrorsIO = do
   sequence
     [ fails "an argument missing beside an unexpected one is named first" "({ a }: a) { b = 1; }" (missing "anonymous lambda" "a"),
       fails "a missing argument names the function" "({ a }: a) { }" (missing "anonymous lambda" "a"),
-      fails "a select names the name its set lacks" "{ a = 1; }.b" (evalFailed [] "attribute 'b' missing"),
+      fails "a select names the name its set lacks" "{ a = 1; }.b" (evalFailed ["while evaluating the attribute 'b'"] "attribute 'b' missing"),
       fails "abort words the message it was given" "abort \"boom\"" (evalFailed [] "evaluation aborted with the following error message: 'boom'"),
       runTestM "a call's failure is reported after its line of context" $ do
         result <- evalNixIOTraced tmpBase "({ a }: a) { }"
@@ -13203,9 +13275,9 @@ testCallErrorsIO = do
         "an argument that is not a set"
         "({ a }: a) 1"
         (evalFailed ["from call site", "while evaluating the value passed for the lambda argument"] "expected a set but found an integer: 1"),
-      fails "a select into a value that is not a set" "let v = 1; in v.a" (evalFailed ["while selecting an attribute"] "expected a set but found an integer: 1"),
-      fails "a select names the name a set deeper in its path lacks" "{ a = { b = 1; }; }.a.c" (evalFailed [] "attribute 'c' missing"),
-      fails "a select reads a name before forcing the value it selects from" "{ a = throw \"x\"; }.a.${throw \"y\"}" (evalFailed [] "y"),
+      fails "a select into a value that is not a set" "let v = 1; in v.a" (evalFailed ["while evaluating the attribute 'a'", "while selecting an attribute"] "expected a set but found an integer: 1"),
+      fails "a select names the name a set deeper in its path lacks" "{ a = { b = 1; }; }.a.c" (evalFailed ["while evaluating the attribute 'a.c'", "from the definition of 'a'"] "attribute 'c' missing"),
+      fails "a select reads a name before forcing the value it selects from" "{ a = throw \"x\"; }.a.${throw \"y\"}" (evalFailed ["while evaluating the attribute 'a.\"${(throw \"y\")}\"'", "from the definition of 'a'"] "y"),
       fails "a function is named by its binding as written" "{ \"a b\" = { a }: a; }.\"a b\" { }" (missing "a b" "a"),
       fails "a function bound to the empty name is named by it" "{ \"\" = { a }: a; }.\"\" { }" (missing "" "a"),
       -- ExprAttrs::eval names the ExprLambda a dynamic attribute binds
@@ -13232,10 +13304,10 @@ testCallErrorsIO = do
         "an unexpected argument prints with its quote and interpolation escaped"
         "({ }: null) { \"a\\\"b\\${c\\n\" = 1; }"
         (unexpected "\"a\\\"b\\${c\\n\""),
-      fails "a select names a missing attribute that is not an identifier as a string" "{ a = 1; }.\"b c\"" (evalFailed [] "attribute '\"b c\"' missing"),
-      fails "a select names a missing keyword attribute as a string" "{ a = 1; }.\"if\"" (evalFailed [] "attribute '\"if\"' missing"),
-      fails "a select names the missing empty attribute as a string" "{ a = 1; }.\"\"" (evalFailed [] "attribute '\"\"' missing"),
-      fails "a select names a missing dynamic attribute as a string" "{ a = 1; }.${\"1x\"}" (evalFailed [] "attribute '\"1x\"' missing"),
+      fails "a select names a missing attribute that is not an identifier as a string" "{ a = 1; }.\"b c\"" (evalFailed ["while evaluating the attribute '\"b c\"'"] "attribute '\"b c\"' missing"),
+      fails "a select names a missing keyword attribute as a string" "{ a = 1; }.\"if\"" (evalFailed ["while evaluating the attribute '\"if\"'"] "attribute '\"if\"' missing"),
+      fails "a select names the missing empty attribute as a string" "{ a = 1; }.\"\"" (evalFailed ["while evaluating the attribute '\"\"'"] "attribute '\"\"' missing"),
+      fails "a select names a missing dynamic attribute as a string" "{ a = 1; }.${\"1x\"}" (evalFailed ["while evaluating the attribute '\"1x\"'"] "attribute '\"1x\"' missing"),
       runTestIO "a select into a value that is not a set takes its default" tmpBase "{ a = 1; }.a.b or 2" (VInt 2),
       runTestM "a set pattern's call fails at the first missing argument, else at the first unexpected one, in symbol order" . quickCheckPasses $
         QC.forAll genCall $ \(formals, ellipsis, args) -> QC.ioProperty $ do

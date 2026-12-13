@@ -159,7 +159,7 @@ resolve order stack expr = case expr of
     (\resolvedTarget resolvedDefault resolvedPath -> ESelect resolvedTarget resolvedPath resolvedDefault)
       <$> resolve order stack target
       <*> traverse (resolve order stack) defExpr
-      <*> traverse (resolveKey order stack) path
+      <*> traverse (resolveSegment order stack) path
   EHasAttr target path ->
     EHasAttr <$> resolve order stack target <*> traverse (resolveKey order stack) path
   EApp f x -> EApp <$> resolve order stack f <*> resolve order stack x
@@ -554,6 +554,12 @@ resolveKey :: SymbolOrder -> [ScopeEntry] -> AttrKey -> Either UnboundVariable A
 resolveKey _ _ k@(StaticKey _) = Right k
 resolveKey order stack (DynamicKey e) = DynamicKey <$> resolve order stack e
 
+-- | Resolve variables inside a select's segment; the name a computed one
+-- prints as stays the parser's.
+resolveSegment :: SymbolOrder -> [ScopeEntry] -> SelectSegment -> Either UnboundVariable SelectSegment
+resolveSegment _ _ segment@(StaticSegment _) = Right segment
+resolveSegment order stack (DynamicSegment shown e) = DynamicSegment shown <$> resolve order stack e
+
 -- | Resolve variables inside a non-recursive set's binding.  The set adds
 -- no env level, so an inherited variable resolves where the set stands,
 -- like every other value.
@@ -708,8 +714,9 @@ resolveRelativePaths dir = goExpr
       EPos _ -> expr
       EAttrs isRec bindings captureInfo -> EAttrs isRec (map goBinding bindings) captureInfo
       EList elems -> EList (map goExpr elems)
-      ESelect target path mDef ->
-        ESelect (goExpr target) (map goKey path) (fmap goExpr mDef)
+      -- A path literal in a printed name is the literal as written, as
+      -- one in an assert's printed condition is.
+      ESelect target path mDef -> ESelect (goExpr target) (map goSegment path) (fmap goExpr mDef)
       EHasAttr target path -> EHasAttr (goExpr target) (map goKey path)
       EApp f x -> EApp (goExpr f) (goExpr x)
       ELambda pos formals body captures -> ELambda pos (goFormals formals) (goExpr body) captures
@@ -735,6 +742,10 @@ resolveRelativePaths dir = goExpr
     goKey key = case key of
       StaticKey _ -> key
       DynamicKey e -> DynamicKey (goExpr e)
+
+    goSegment segment = case segment of
+      StaticSegment _ -> segment
+      DynamicSegment shown e -> DynamicSegment (map goShown shown) (goExpr e)
 
     goFormals formals = case formals of
       FormalName _ -> formals

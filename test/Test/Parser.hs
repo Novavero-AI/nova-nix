@@ -686,7 +686,13 @@ testShownExpr = do
               "parts"
               [ShownText "((", ShownPath (T.pack (testBaseDir </> "./a/")), ShownText "/ + \"b\") == ", ShownPath "~/c", ShownText ")"]
               parts
-          other -> Fail ("expected an assert, got " <> T.pack (show other))
+          other -> Fail ("expected an assert, got " <> T.pack (show other)),
+      -- Each name a select's path computes, as the parser read it, which
+      -- the resolver rewrites.
+      runTest "a select holds each name its path computes as it prints, in the path's order" $
+        assertRight "parse" (parsedExpr <$> parseResult (parseNix testBaseDir testOrigin "x: { }.${x}.b.\"c${x}\".${\"d\"}")) $ \case
+          ELambda _ _ (ESelect _ path _) _ -> assertEqual "names" [[ShownText "x"], [ShownText "(\"c\" + x)"]] [parts | DynamicSegment parts _ <- path]
+          other -> Fail ("expected a function of a select, got " <> T.pack (show other))
     ]
   where
     interpolation = [StrInterp (testVar "x")]
@@ -903,19 +909,19 @@ testParserExprs = do
           (EApp (EVar (Just (testPos 1 1)) "f") (EBinary OpAdd (ELit (NixInt 1)) (ELit (NixInt 2)))),
       -- Select
       runTest "parse select" $
-        assertParseIn ["a"] "select" "a.b" (ESelect (EVar (Just (testPos 1 1)) "a") [StaticKey "b"] Nothing),
+        assertParseIn ["a"] "select" "a.b" (ESelect (EVar (Just (testPos 1 1)) "a") [StaticSegment "b"] Nothing),
       runTest "parse nested select" $
         assertParseIn
           ["a"]
           "nested select"
           "a.b.c"
-          (ESelect (EVar (Just (testPos 1 1)) "a") [StaticKey "b", StaticKey "c"] Nothing),
+          (ESelect (EVar (Just (testPos 1 1)) "a") [StaticSegment "b", StaticSegment "c"] Nothing),
       runTest "parse select or default" $
         assertParseIn
           ["a"]
           "select or"
           "a.b or 1"
-          (ESelect (EVar (Just (testPos 1 1)) "a") [StaticKey "b"] (Just (ELit (NixInt 1)))),
+          (ESelect (EVar (Just (testPos 1 1)) "a") [StaticSegment "b"] (Just (ELit (NixInt 1)))),
       runTest "parse has-attr" $
         assertParseIn ["a"] "has-attr" "a ? b" (EHasAttr (EVar (Just (testPos 1 1)) "a") [StaticKey "b"]),
       -- Attr sets
@@ -959,7 +965,7 @@ testParserExprs = do
         assertParse
           "legacy let"
           "let { body = x; x = 1; }"
-          (ESelect (EAttrs True [NamedBinding (testPos 1 7) (StaticKey "body") (EResolvedVar 0 1), NamedBinding (testPos 1 17) (StaticKey "x") (ELit (NixInt 1))] NoCaptureInfo) [StaticKey "body"] Nothing),
+          (ESelect (EAttrs True [NamedBinding (testPos 1 7) (StaticKey "body") (EResolvedVar 0 1), NamedBinding (testPos 1 17) (StaticKey "x") (ELit (NixInt 1))] NoCaptureInfo) [StaticSegment "body"] Nothing),
       runTest "parse if-then-else" $
         assertParse
           "if"
@@ -1021,8 +1027,8 @@ testParserExprs = do
       -- The default of a select is an expr_select itself: a select with
       -- its own default, or a simple expression called with or.
       runTest "the default of a select is a select or a call with or" $
-        assertParseIn ["s", "t"] "select" "s.a or t.b or 1" (ESelect (varAt 1 "s") [StaticKey "a"] (Just (ESelect (varAt 8 "t") [StaticKey "b"] (Just (ELit (NixInt 1))))))
-          `andThen` assertParseIn ["s", "f", "or"] "call" "s.a or f or" (ESelect (varAt 1 "s") [StaticKey "a"] (Just (EApp (varAt 8 "f") (varAt 8 "or")))),
+        assertParseIn ["s", "t"] "select" "s.a or t.b or 1" (ESelect (varAt 1 "s") [StaticSegment "a"] (Just (ESelect (varAt 8 "t") [StaticSegment "b"] (Just (ELit (NixInt 1))))))
+          `andThen` assertParseIn ["s", "f", "or"] "call" "s.a or f or" (ESelect (varAt 1 "s") [StaticSegment "a"] (Just (EApp (varAt 8 "f") (varAt 8 "or")))),
       -- 'or' as attr key
       runTest "or as attr key" $
         assertParse

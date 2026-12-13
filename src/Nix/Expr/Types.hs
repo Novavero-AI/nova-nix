@@ -17,6 +17,7 @@ module Nix.Expr.Types
     -- * Attribute paths
     AttrPath,
     AttrKey (..),
+    SelectSegment (..),
 
     -- * Source positions
     SourceOrigin (..),
@@ -110,6 +111,19 @@ data AttrKey
 
 -- | Attribute path: @a.b.c@ is @[StaticKey "a", StaticKey "b", StaticKey "c"]@.
 type AttrPath = [AttrKey]
+
+-- | A segment of a select's attribute path: a name, or an expression that
+-- computes one, held with that expression as the lines of a failed select
+-- print it ('Nix.Expr.Show.selection').
+data SelectSegment
+  = -- | A name: @s.a@ or @s."a"@.
+    StaticSegment !Text
+  | -- | A computed name, @s.${e}@ or @s."a${e}"@: the expression as the
+    -- parser printed it as it read it, so that a variable is printed by
+    -- the name 'Nix.Expr.Resolve.resolveVars' replaces, and the
+    -- expression.
+    DynamicSegment ![ShownPart] !Expr
+  deriving (Eq, Show)
 
 -- | Where parsed source came from, which decides what a position in it
 -- reports: upstream's positions make the same split (@Pos::Origin@,
@@ -274,7 +288,7 @@ data Expr
   | -- | List: @[ e1 e2 e3 ]@.
     EList ![Expr]
   | -- | Attribute selection: @expr.attrpath@ or @expr.attrpath or default@.
-    ESelect !Expr !AttrPath !(Maybe Expr)
+    ESelect !Expr ![SelectSegment] !(Maybe Expr)
   | -- | Has attribute: @expr ? attrpath@.
     EHasAttr !Expr !AttrPath
   | -- | Function application: @f x@.

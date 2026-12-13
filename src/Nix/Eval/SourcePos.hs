@@ -28,6 +28,10 @@ module Nix.Eval.SourcePos
     lookupPos,
     printPos,
     stringOrigin,
+
+    -- * The source of derivation
+    derivationWrapperOrigin,
+    inDerivationWrapper,
   )
 where
 
@@ -149,3 +153,17 @@ printPos idx = written <$> lookupPos idx
 -- position.cc), escaped as 'stringOrigin' is.
 noOrigin :: Text
 noOrigin = "\x00ABnone\x00BB"
+
+-- | Where the source of @derivation@ is ("Nix.Builtins"): upstream
+-- evaluates its wrapper as the file @derivation-internal.nix@ of an
+-- in-memory accessor (@derivationInternal@, eval.cc at 2.24.9), and a
+-- position in this one reports the same file, as its path there.
+derivationWrapperOrigin :: SourceOrigin
+derivationWrapperOrigin = SourceFile "/derivation-internal.nix"
+
+-- | Whether a position is in the source of @derivation@, as upstream asks
+-- whether a position's origin is its @derivationInternal@.
+inDerivationWrapper :: RecordedPos -> Bool
+inDerivationWrapper (PosInFile path _ _) = SourceFile path == derivationWrapperOrigin
+inDerivationWrapper (PosInText _ _) = False
+inDerivationWrapper (PosInStdin _ _) = False

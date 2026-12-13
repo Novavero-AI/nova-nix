@@ -2,7 +2,7 @@
 
 -- | An expression as upstream prints one: @Expr::show@ (nixexpr.cc at
 -- 2.36.0), which the message of a failed @assert@ names its condition
--- with.
+-- with, and the line of a failed select a name its path computes.
 --
 -- Upstream prints the tree its parser built, not the source, so what is
 -- printed shows that tree's shape: every compound expression is in
@@ -15,8 +15,9 @@
 -- ("Nix.Expr.ParsedString").
 --
 -- The tree upstream prints is the one its parser built, so the parser
--- here prints a condition as it reads it ('assertion'), before
--- 'Nix.Expr.Resolve.resolveVars' rewrites the tree.  A tree the resolver
+-- here prints a condition and a computed name as it reads them
+-- ('assertion', 'selection'), before 'Nix.Expr.Resolve.resolveVars'
+-- rewrites the tree.  A tree the resolver
 -- has rewritten prints as near to that as it allows: a constant made of
 -- @true@, @false@ or @null@ prints as that name, and a variable left to
 -- a @with@ ('EWithVar') by its name.  A variable bound to a slot
@@ -26,6 +27,7 @@
 module Nix.Expr.Show
   ( shownExpr,
     assertion,
+    selection,
   )
 where
 
@@ -78,6 +80,16 @@ stored = foldMap $ \case
 assertion :: Expr -> Expr -> Expr
 assertion condition = EAssert (shownExpr condition) condition
 
+-- | The select of an attribute path from a subject, @s.path@ or @s.path
+-- or d@, each name the path computes held with the name as it prints
+-- ('shownExpr').  The parser makes every select with it, of the names as
+-- it read them.
+selection :: Expr -> AttrPath -> Maybe Expr -> Expr
+selection subject path = ESelect subject (map segment path)
+  where
+    segment (StaticKey name) = StaticSegment name
+    segment (DynamicKey name) = DynamicSegment (shownExpr name) name
+
 -- | An expression as upstream's @Expr::show@ prints it.  A path literal
 -- prints as the path its value holds, which depends on where the
 -- expression is evaluated, so one is handed back as written
@@ -112,7 +124,7 @@ printed expr = case expr of
   EAttrs recursive bindings _ -> (if recursive then "rec " else mempty) <> "{ " <> bindingsOf bindings <> "}"
   EList elements -> "[ " <> foldMap (\element -> "(" <> printed element <> ") ") elements <> "]"
   ESelect subject path fallback ->
-    "(" <> printed subject <> ")." <> attrPathOf path <> foldMap (\value -> " or (" <> printed value <> ")") fallback
+    "(" <> printed subject <> ")." <> selectionPathOf path <> foldMap (\value -> " or (" <> printed value <> ")") fallback
   EHasAttr subject path -> "((" <> printed subject <> ") ? " <> attrPathOf path <> ")"
   EApp {} -> call
   ELambda _ formals body _ -> "(" <> formalsOf formals <> ": " <> printed body <> ")"
@@ -229,6 +241,14 @@ attrPathOf = mconcat . intersperse "." . map key
   where
     key (StaticKey name) = identifier name
     key (DynamicKey name) = dynamicName name
+
+-- | A select's path as 'attrPathOf' prints a path, a computed name by its
+-- expression.
+selectionPathOf :: [SelectSegment] -> Printed
+selectionPathOf = mconcat . intersperse "." . map segment
+  where
+    segment (StaticSegment name) = identifier name
+    segment (DynamicSegment _ name) = dynamicName name
 
 dynamicName :: Expr -> Printed
 dynamicName name = "\"${" <> printed name <> "}\""

@@ -716,6 +716,69 @@ refusedAtPosition "of two names a with lacks in a >, the right" 'with { }; x > y
 refusedAtPosition "of two names a with lacks in a <=, the right" 'with { }; x <= y'
 echo
 
+echo "== the lines a failure in a condition or a select is under =="
+# The condition of an if and of an assert is evaluated through evalBool
+# (eval.cc), so any failure in it gains the line naming it, and a name a
+# select or a ? computes that is not a string is refused under the line
+# getName gives it, in every pinned release.  From 2.36.0 ExprSelect::eval
+# evaluates the value it selects from under "while selecting an
+# attribute", and gives any failure after that the line naming the path,
+# each name it computes printed as it evaluates or, failing that, as
+# written, and inside it, once a name is found where source outside the
+# wrapper of derivation defines it, the line naming the path up to that
+# name.  Before 2.36.0 the path's line comes only once a name is found and
+# the definition's not at all, so those are compared from 2.36.0.  A
+# marker that is a path in quotes compares every line ending in it, in
+# order: the path's line and the definition's where both name the same
+# path, and the path's alone where the definition has none.  show-trace,
+# which nova-nix does not have, keeps upstream from cutting a deeper line
+# off.
+refused "a failure in an if condition" 'if throw "x" then 1 else 2' "while evaluating a branch condition"
+refusedAtPosition "a failed assert in an if condition" 'if (assert false; true) then 1 else 2' "while evaluating a branch condition"
+refused "an if condition in an if condition, under the line of each" 'if (if throw "x" then true else false) then 1 else 2' "while evaluating a branch condition"
+refused "a failure in an assert condition" 'assert throw "x"; 1' "in the condition of the assert statement"
+refusedAtPosition "a failed assert in an assert condition" 'assert (assert false; true); 1' "in the condition of the assert statement"
+refusedAtPosition "a missing attribute in an if condition" 'if { }.a then 1 else 2' "while evaluating a branch condition"
+refused "a failure in the value a select reads" '(throw "x").a'
+refused "a failure in an attribute's value" '{ a = throw "x"; }.a'
+refused "a failure in the default of a select" '{ }.a or (throw "d")'
+# The ${ is Nix's interpolation, not the shell's.
+# shellcheck disable=SC2016
+refused "a failure in a name a select computes" '{ a = { }; }.a.${throw "n"}'
+# shellcheck disable=SC2016
+refusedAtPosition "a name a select computes that is not a string" '{ }.${null}' "while evaluating an attribute name"
+# shellcheck disable=SC2016
+refusedAtPosition "a name a ? computes that is not a string" '{ a = 1; } ? ${null}' "while evaluating an attribute name"
+if upstreamAtLeast 2.36.0; then
+  refused "a failure in the value a select reads, under its line" '(throw "x").a' "while selecting an attribute"
+  refused "a failure in the value a select with a default reads, under its line" '(throw "x").a.b or 1' "while selecting an attribute"
+  refused "a failure in an attribute's value, under the path and its definition" '{ a = throw "x"; }.a' "'a'"
+  refused "a failure deeper in a path, under the path" '{ a = { b = throw "x"; }; }.a.b.c' "'a.b.c'"
+  refused "a failure deeper in a path, under the definition of the name found last" '{ a = { b = throw "x"; }; }.a.b.c' "'a.b'"
+  refusedAtPosition "a missing attribute, under the path" '{ }.a' "'a'"
+  refusedAtPosition "a missing attribute deeper in a path, under the path" '{ a = { }; }.a.b' "'a.b'"
+  refusedAtPosition "a missing attribute deeper in a path, under the definition of the name before it" '{ a = { }; }.a.b' "of 'a'"
+  withConfig "show-trace = true" refused "a value deeper in a path that is not a set, under the select's line" '{ a = 1; }.a.b' "while selecting an attribute"
+  refused "a failure in the default of a select, under the path" '{ }.a or (throw "d")' "'a'"
+  refused "a failure in the default of a select deeper in a path, under the definition of the name before it" '{ a = { b = 1; }; }.a.c or (throw "d")' "of 'a'"
+  refused "a name that is no identifier, in quotes" '{ "a b" = throw "x"; }."a b"' "'\"a b\"'"
+  # shellcheck disable=SC2016
+  refused "a computed name, as it evaluates" 'let n = "a"; in { a = throw "x"; }.${n}' "'a'"
+  # shellcheck disable=SC2016
+  refused "a computed name that fails, as written" '{ a = { }; }.a.${throw "n"}' "while evaluating the attribute 'a.\"\${(throw \"n\")}\"'"
+  # shellcheck disable=SC2016
+  refused "a computed name that fails to coerce, as written" '{ }."a${ { } }"' "while evaluating the attribute '\"\${(\"a\" + { })}\"'"
+  # shellcheck disable=SC2016
+  refusedAtPosition "a computed name that is not a string, as written" '{ }.${null}' "while evaluating the attribute '\"\${null}\"'"
+  refused "an attribute derivation defines, under the path alone" '(derivation { name = "x"; system = "s"; builder = throw "b"; }).drvPath' "'drvPath'"
+  refused "an attribute a derivation takes from its argument, under the path and its definition" '(derivation { name = "x"; system = "s"; builder = "b"; foo = throw "f"; }).foo' "'foo'"
+  refused "an attribute a builtin makes without a position, under the path alone" '(builtins.mapAttrs (n: v: throw "x") { a = 1; }).a' "'a'"
+  withConfig "show-trace = true" refused "an inherited attribute, under the line of the select it is" '{ inherit (throw "x") a; }.a' "while selecting an attribute"
+  refused "an inherited variable, under the line of the select it is" 'let inherit (throw "x") a; in a' "while selecting an attribute"
+  withConfig "show-trace = true" refused "a select in the value of another, under its own lines" 'let s = { a = s.b; b = throw "x"; }; in s.a' "'b'"
+fi
+echo
+
 echo "== the line naming an operand that fails =="
 # A failure while an operand is evaluated gains the line naming the operand
 # (evalBool, evalAttrs and Expr::eval with an error context, eval.cc).
