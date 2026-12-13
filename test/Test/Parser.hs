@@ -925,6 +925,15 @@ testParserExprs = do
           "let"
           "let x = 1; in x"
           (ELet [NamedBinding (testPos 1 5) (StaticKey "x") (ELit (NixInt 1))] (EResolvedVar 0 0) NoCaptureInfo),
+      -- The legacy let is the select of body from the recursive set of its
+      -- bindings (the LET '{' binds '}' rule of expr_simple in parser.y),
+      -- so it parses to the tree that select parses to, a binding reading
+      -- its sibling as a recursive set's does.
+      runTest "parse a legacy let" $
+        assertParse
+          "legacy let"
+          "let { body = x; x = 1; }"
+          (ESelect (EAttrs True [NamedBinding (testPos 1 7) (StaticKey "body") (EResolvedVar 0 1), NamedBinding (testPos 1 17) (StaticKey "x") (ELit (NixInt 1))] NoCaptureInfo) [StaticKey "body"] Nothing),
       runTest "parse if-then-else" $
         assertParse
           "if"
@@ -988,6 +997,8 @@ testParserErrors = do
         assertEqual "error" (Right (1, 14, "attribute 'b' " <> definedAt "1:11")) (errorAt <$> syntaxErrorOf "{ inherit b; b = 2; }"),
       runTest "a let binding defined twice is refused at its second definition" $
         assertEqual "error" (Right (1, 12, "attribute 'b' " <> definedAt "1:5")) (errorAt <$> syntaxErrorOf "let b = 1; b = 2; in b"),
+      runTest "a legacy let's binding defined twice is refused at its second definition" $
+        assertEqual "error" (Right (1, 17, "attribute 'body' " <> definedAt "1:7")) (errorAt <$> syntaxErrorOf "let { body = 1; body = 2; }"),
       runTest "a duplicate name that is not an identifier is quoted" $
         assertEqual "error" (Right (1, 16, "attribute '\"a b\".c' " <> definedAt "1:3")) (errorAt <$> syntaxErrorOf "{ \"a b\".c = 1; \"a b\".c = 2; }"),
       -- Each binding is checked as it is read, as upstream's rule adds it,

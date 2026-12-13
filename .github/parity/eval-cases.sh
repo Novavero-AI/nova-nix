@@ -637,6 +637,31 @@ if upstreamAtLeast 2.36.0; then
 fi
 echo
 
+echo "== what the legacy let reads as =="
+# let { ...; body = e; } is the select of body from the recursive set of
+# its bindings (the LET '{' binds '}' rule of expr_simple in parser.y): a
+# simple expression, which is applied, selected from and an element of a
+# list as one.
+check "its body, its bindings recursive" 'let { body = x + 1; x = 2; }'
+check "applied" 'let { body = f; f = x: x; } 1'
+check "an argument" '(x: x) let { body = 2; }'
+check "selected from" 'let { body = { a = 3; }; }.a'
+check "selected from with a default" 'let { body = 0; }.a or 4'
+check "an operand" '4 + let { body = 1; }'
+check "an element of a list" 'builtins.length [ let { body = 1; } let { body = 2; } ]'
+check "nested, with an inherit" 'let x = 1; in let { inherit x; body = let { inherit (builtins) add; body = add x 1; }; }'
+check "__overrides replaces its body" 'let { __overrides = { body = 4; }; body = 0; }'
+# Upstream refuses a dynamic attribute in a let ... in alone.  Each ${ is
+# Nix's.
+# shellcheck disable=SC2016
+check "a dynamic attribute" 'let { ${"a" + "b"} = 0; body = 1; }'
+# shellcheck disable=SC2016
+check "a dynamic attribute that evaluates to body" 'let { ${"bo" + "dy"} = 2; }'
+refused "without a body, as a select of a missing attribute" 'let { x = 1; }'
+refusedAtPosition "a failed assert prints it as the select" 'assert let { body = false; a = 1; }; 1'
+unparsed "a binding defined twice" 'let { body = 1; body = 2; }'
+echo
+
 echo "== what a recursive set's __overrides does =="
 # Forced as the set is evaluated, each of its attributes replaces the one
 # the set binds, for the set and its siblings, or is added; then the

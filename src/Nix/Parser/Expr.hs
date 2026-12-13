@@ -896,23 +896,47 @@ failAt (SrcPos origin line col) message =
         peMessage = message
       }
 
--- | A dynamic key at the top of a let is refused at the let once the body
--- has parsed, as upstream's rule refuses it (parser.y), so a syntax error
--- in the body is the one reported.  A dynamic key below the top,
--- @let a.${k} = 1;@, makes a nested set and is fine.
+-- | A @let@.  A brace after the keyword, which no binding starts with,
+-- opens the legacy form ('legacyLet'); anything else is the bindings of
+-- @let ... in body@.
+--
+-- A dynamic key at the top of a @let ... in@ is refused at the let once
+-- the body has parsed, as upstream's rule refuses it (parser.y), so a
+-- syntax error in the body is the one reported.  A dynamic key below the
+-- top, @let a.${k} = 1;@, makes a nested set and is fine.
 parseLet :: Parser Expr
 parseLet = do
   letPos <- currentPos
   expect TokLet
-  bindings <- parseLetBindings
-  expect TokIn
-  body <- parseExpr
-  when (any isDynamic bindings) $
-    failAt letPos "dynamic attributes not allowed in let"
-  pure (ELet bindings body NoCaptureInfo)
+  legacy <- match TokLBrace
+  if legacy
+    then legacyLet
+    else do
+      bindings <- parseLetBindings
+      expect TokIn
+      body <- parseExpr
+      when (any isDynamic bindings) $
+        failAt letPos "dynamic attributes not allowed in let"
+      pure (ELet bindings body NoCaptureInfo)
   where
     isDynamic (NamedBinding _ (DynamicKey _) _) = True
     isDynamic _ = False
+
+-- | The legacy @let { ...; body = e; }@, after its opening brace: the
+-- select of 'legacyLetBody' from the recursive set of its bindings, as
+-- upstream's parser makes it (the @LET '{' binds '}'@ rule of
+-- @expr_simple@, parser.y at 2.36.0).  It is nothing more than that
+-- select: the set takes a dynamic key as any set does, a key that
+-- evaluates to @body@ among them, and one without the attribute fails
+-- as a select of a missing attribute does.  Upstream selects by a symbol
+-- it interns as its evaluator starts ("Nix.Eval.StartupSymbols"), so the
+-- name is not noted for the interning order.
+legacyLet :: Parser Expr
+legacyLet = (\set -> ESelect set [StaticKey legacyLetBody] Nothing) <$> parseAttrSet True
+
+-- | The attribute a legacy let evaluates to: upstream's @body@ symbol.
+legacyLetBody :: Text
+legacyLetBody = "body"
 
 parseLetBindings :: Parser [Binding]
 parseLetBindings = go noneDefined
