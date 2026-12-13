@@ -7785,9 +7785,26 @@ testImportIO = do
         TIO.writeFile (testDir </> "positions.nix") "{\n  a = 1;\n}\n"
         TIO.writeFile (testDir </> "curpos.nix") "\n  __curPos\n"
         TIO.writeFile (subDir </> "from-sub.nix") "7"
+        TIO.writeFile (testDir </> "traced-throw.nix") "builtins.trace \"t\" (throw \"x\")"
+        TIO.writeFile (testDir </> "context-throw.nix") "builtins.addErrorContext \"inner\" (throw \"boom\")"
+        TIO.writeFile (testDir </> "self-import.nix") "import ./self-import.nix"
+        TIO.writeFile (testDir </> "cycle-a.nix") "import ./cycle-b.nix"
+        TIO.writeFile (testDir </> "cycle-b.nix") "1 + import ./cycle-a.nix"
+        TIO.writeFile (testDir </> "lazy-a.nix") "{ a = 1; b = import ./lazy-b.nix; }"
+        TIO.writeFile (testDir </> "lazy-b.nix") "(import ./lazy-a.nix).a"
       cleanup = do
         exists <- doesDirectoryExist testDir
         when exists (removeDirectoryRecursive testDir)
+      -- What an evaluation in the fixture's directory answers, and what it
+      -- traced.
+      tracedImport source = do
+        storeDir <- evalNixIOStoreDir
+        told <- newIORef []
+        let logger = textLogger (\_ message -> modifyIORef' told (message :)) (const (pure ()))
+        st <- newEvalStateWith logger unrestrictedPolicy [] (testSessionStore storeDir) storeDir testDir
+        answer <- evalNixIOIn st testDir source
+        traces <- reverse <$> readIORef told
+        pure (answer, traces)
   -- bracket_: cleanup runs even if tests throw
   bracket_ setup cleanup $
     sequence
@@ -7832,6 +7849,21 @@ testImportIO = do
         -- A string is coerced to a path only when it spells an absolute
         -- one; upstream refuses a relative string outright.
         runTestIOFail "import refuses a relative string" testDir "import \"./literal.nix\"",
+        -- A file is evaluated once, as upstream's fileEvalCache holds one
+        -- thunk for it from 2.34.0: a failure is raised again at the next
+        -- import, with the lines its first import gathered, and an import
+        -- while the file's evaluation runs is infinite recursion.
+        runTestM "a file whose evaluation failed is not evaluated again by a later import" $ do
+          (answer, traces) <- tracedImport "(builtins.tryEval (import ./traced-throw.nix)).success || (builtins.tryEval (import ./traced-throw.nix)).success"
+          pure (assertEqual "answer" (Right (VBool False)) answer `andThen` assertEqual "traces" ["trace: t"] traces),
+        runTestM "a failed file imported again carries the lines its first import gathered" $
+          assertEqual "failure" (Left (evalFailed ["C", "A", "inner"] "boom"))
+            <$> evalNixIOTraced testDir "let a = builtins.tryEval (builtins.addErrorContext \"A\" (import ./context-throw.nix)); in builtins.seq a.success (builtins.addErrorContext \"C\" (import ./context-throw.nix))",
+        runTestM "a file that imports itself is infinite recursion" $
+          assertEqual "failure" (Left "infinite recursion encountered") <$> evalNixIO testDir "import ./self-import.nix",
+        runTestM "a file imported back while its evaluation runs is infinite recursion" $
+          assertEqual "failure" (Left "infinite recursion encountered") <$> evalNixIO testDir "import ./cycle-a.nix",
+        runTestIO "a file imported back once its evaluation has a value is that value" testDir "(import ./lazy-a.nix).b" (VInt 1),
         -- pathExists
         runTestIO
           "pathExists true"

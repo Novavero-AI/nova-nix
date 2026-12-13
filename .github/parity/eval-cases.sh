@@ -2108,6 +2108,25 @@ if upstreamAtLeast 2.34.0; then
 fi
 echo
 
+echo "== an imported file is evaluated once, whatever its evaluation does =="
+# From 2.34.0 every import of a file forces the one thunk fileEvalCache
+# holds for it (evalFile in eval.cc), so a file whose evaluation failed
+# throws that failure again without evaluating, and one imported while its
+# evaluation runs is infinite recursion, where 2.24.9 evaluates the file
+# again at each import and recurses until the call depth's ceiling.
+printf 'builtins.trace "t" (throw "x")\n' >"$fixture/traced-throw.nix"
+printf 'builtins.addErrorContext "inner" (throw "boom")\n' >"$fixture/context-throw.nix"
+printf 'import ./self-import.nix\n' >"$fixture/self-import.nix"
+printf 'import ./cycle-b.nix\n' >"$fixture/cycle-a.nix"
+printf '1 + import ./cycle-a.nix\n' >"$fixture/cycle-b.nix"
+if upstreamAtLeast 2.34.0; then
+  check "a file whose evaluation failed, imported twice through tryEval" '(builtins.tryEval (import ./traced-throw.nix)).success || (builtins.tryEval (import ./traced-throw.nix)).success'
+  refused "a failed file imported again carries the lines its first import gathered" 'let a = builtins.tryEval (builtins.addErrorContext "first-ctx" (import ./context-throw.nix)); in builtins.seq a.success (builtins.addErrorContext "second-ctx" (import ./context-throw.nix))' first-ctx
+  refusedAtPosition "a file that imports itself" 'import ./self-import.nix'
+  refusedAtPosition "a file imported back while its evaluation runs" 'import ./cycle-a.nix'
+fi
+echo
+
 echo "== when builtins.addErrorContext forces its message =="
 check "not when its value evaluates" 'builtins.addErrorContext (throw "a") 1'
 check "a throw inside it stays catchable" '(builtins.tryEval (builtins.addErrorContext "c" (throw "x"))).success'

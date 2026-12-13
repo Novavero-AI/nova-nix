@@ -167,7 +167,7 @@ not exist.
 
 A pointer Haskell keeps past one evaluation step is a root, registered
 as it is made: the session's base environment, each imported file's
-value in the import cache, and each value `--arg` gives.
+cell in the import cache, and each value `--arg` gives.
 
 ### Regions
 

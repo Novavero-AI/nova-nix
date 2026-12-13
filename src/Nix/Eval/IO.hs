@@ -97,7 +97,7 @@ import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, i
 import Nix.Derivation (Derivation (..), DerivationOutput (..), readStoredDerivation)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
 import Nix.ErrorText (errorReport)
-import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue, parseFlakeEntry, sessionNames, throwRefusal)
+import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, force, importedDerivationValue, parseFlakeEntry, sessionNames, throwRefusal)
 import Nix.Eval.Arena (arenaDestroy, arenaInit)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
@@ -116,7 +116,7 @@ import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.SourceFile (readRegularFile)
-import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, evaluated, marshalLambda, pathCell, primopCell, raiseKeptFailure, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern PendingApply1Form, pattern PendingNoneForm, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkFailed, pattern ThunkPending)
+import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, compileSource, evaluated, marshalLambda, mkThunkBc, pathCell, primopCell, raiseKeptFailure, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern PendingApply1Form, pattern PendingNoneForm, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkFailed, pattern ThunkPending)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
@@ -244,17 +244,22 @@ data SourceCopy = SourceCopy
 sourceCopies :: Map (Text, Text) SourceCopy -> Map SP.StorePath Text
 sourceCopies copies = Map.fromList [(scStorePath copy, scSource copy) | copy <- Map.elems copies]
 
--- | What the session has of a file an import named, by the file's bytes.
+-- | What the session has of a file an import named, by the file's bytes,
+-- as upstream's fileEvalCache holds a thunk for each file it evaluates
+-- (evalFile in eval.cc from 2.34.0).
 data ImportedFile
-  = -- | The file's parse, or why there is none, from its first import.  It
-    -- is kept until an evaluation of the file succeeds, so a file whose
-    -- evaluation fails and is caught is read, parsed and warned of once, as
-    -- upstream's is.  Its evaluation runs again at the next import, where
-    -- upstream keeps the failure and throws it again.
+  = -- | The file's parse, or why there is none, cached as the first import
+    -- parses it, so the file is read, parsed and warned of once.  A
+    -- refusal stays, raised again by every import; a parse stays until an
+    -- import has made the file's cell of it.
     ImportParsed !(Either SourceError ParsedSource)
-  | -- | The file's value, which replaces its parse once the evaluation
-    -- has succeeded: a later import is the same value.
-    ImportEvaluated !Thunk
+  | -- | The cell of the file's evaluation, registered as a root
+    -- ("Nix.Eval.CRoots"), which every import forces: the file is
+    -- evaluated once, so an import while its evaluation runs is infinite
+    -- recursion, one after its evaluation failed raises that failure again
+    -- ('Nix.Eval.Types.raiseKeptFailure'), and one after it succeeded is
+    -- the same value.
+    ImportCell !Thunk
 
 -- | Shared state for IO evaluation: an evaluation session.
 --
@@ -266,7 +271,7 @@ data ImportedFile
 --
 -- 'esImportCache' is a shared mutable cache (global across all frames),
 -- holding what each imported file has come to ('ImportedFile'): its
--- parse, then its value in a cell registered as a root
+-- parse, then the cell of its evaluation, registered as a root
 -- ("Nix.Eval.CRoots").  Single-threaded only - switch to @MVar@ or
 -- @TVar@ if concurrent evaluation is ever added.
 --
@@ -2880,13 +2885,12 @@ importedDerivation path = case SP.parseStorePath SP.defaultStoreDir path of
         Just <$> importedDerivationValue toDerivation path sp drv
   _ -> pure Nothing
 
--- | @import@ of a source file: resolved, read, parsed and evaluated, its
--- parse cached by file from the first import, and its value once an
--- evaluation succeeds.
+-- | @import@ of a source file: resolved, then read, parsed and evaluated
+-- once, what it comes to cached by file ('ImportedFile'): its parse from
+-- the first import, then the cell of its evaluation.
 importSource :: Text -> EvalIO NixValue
 importSource rawPath = do
   baseDir <- EvalIO (asks esBaseDir)
-  baseEnv <- EvalIO (asks esBaseEnv)
   policy <- EvalIO (asks esPolicy)
   -- Resolved, and so checked, before the cache is consulted, as
   -- upstream resolves the file before its fileEvalCache lookup: a
@@ -2896,42 +2900,43 @@ importSource rawPath = do
   cacheRef <- EvalIO (asks esImportCache)
   cache <- EvalIO (liftIO (readIORef cacheRef))
   case Map.lookup (importTargetBytes target) cache of
-    Just (ImportEvaluated (Thunk cell)) -> readComputed cell
-    -- A file parses, and warns of its parse, once however its evaluation
-    -- ends, as upstream's does: an evaluation that failed and was caught
-    -- leaves its parse here, and this import evaluates it again.
-    Just (ImportParsed outcome) -> parsedOrRefused outcome >>= evaluateImport target baseEnv
+    Just (ImportCell cell) -> forcedImport target cell
+    -- A file parses, and warns of its parse, once: a refusal is raised
+    -- again, and a parse an earlier import made no cell of is made one.
+    Just (ImportParsed outcome) -> parsedOrRefused outcome >>= evaluatedImport target
     Nothing -> do
       source <- readImportTarget target
       interned <- sessionNames
-      let fileDir = takeDirectory (importTargetName target)
-          parse = parseNixWithScope interned (rootScopeNames policy) fileDir (SourceFile (T.pack (importTargetName target))) source
+      let parse = parseNixWithScope interned (rootScopeNames policy) (importDirectory target) (SourceFile (T.pack (importTargetName target))) source
       wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) (ImportParsed (parseResult parse))))
-      importParsed parse >>= evaluateImport target baseEnv
+      importParsed parse >>= evaluatedImport target
 
--- | Evaluate what an import's file parsed to in the base environment, with
--- the file's directory as the base of the imports it makes, and keep the
--- value as the file's.
-evaluateImport :: ImportTarget -> Env -> ParsedSource -> EvalIO NixValue
-evaluateImport target baseEnv parsed = do
+-- | The directory of an import's file, the base of the imports its
+-- evaluation makes.
+importDirectory :: ImportTarget -> FilePath
+importDirectory = takeDirectory . importTargetName
+
+-- | Make a parsed file's cell, of its evaluation in the base environment,
+-- register it as a root so the file's value lives as long as the session,
+-- as upstream's fileEvalCache keeps every file it evaluates, and force
+-- it.  The cell is cached in place of the parse before it is forced, as
+-- upstream caches a file's thunk before forcing it, so an import the
+-- evaluation makes of the file finds it running.
+evaluatedImport :: ImportTarget -> ParsedSource -> EvalIO NixValue
+evaluatedImport target parsed = do
+  baseEnv <- EvalIO (asks esBaseEnv)
   cacheRef <- EvalIO (asks esImportCache)
-  let fileDir = takeDirectory (importTargetName target)
-      -- local sets new base dir for nested imports - pure, exception-safe
-      nested =
-        EvalIO
-          ( local
-              (\s -> s {esBaseDir = fileDir})
-              (unEvalIO (evalParsed (pure baseEnv) parsed))
-          )
-  result <- nested
-  -- Every file's value is cached, kept in a cell registered as
-  -- a root, as upstream's fileEvalCache keeps every file it
-  -- evaluates (evalFile in eval.cc): a later import of the
-  -- file is the same value.
-  cell <- evaluated result
+  cell <- compileSource parsed >>= mkThunkBc baseEnv
   crootsAddThunk (unThunk cell)
-  wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) (ImportEvaluated cell)))
-  pure result
+  wrapIO (modifyIORef' cacheRef (Map.insert (importTargetBytes target) (ImportCell cell)))
+  forcedImport target cell
+
+-- | An import of a file that has its cell: the cell forced, with the
+-- file's directory as the base of the imports its evaluation makes.
+forcedImport :: ImportTarget -> Thunk -> EvalIO NixValue
+forcedImport target cell =
+  -- local sets new base dir for nested imports - pure, exception-safe
+  EvalIO (local (\s -> s {esBaseDir = importDirectory target}) (unEvalIO (force cell)))
 
 -- | @scopedImport@ of a source file: read, parsed with the scope's names
 -- over the base environment's, and evaluated, uncached.
