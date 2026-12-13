@@ -1089,6 +1089,7 @@ testKeyCLI = do
     converted <- run ["key", "convert-secret-to-public"] secret
     upstream <- run ["key", "convert-secret-to-public"] (upstreamSecret <> "\n")
     corrupt <- run ["key", "convert-secret-to-public"] "no-colon"
+    outside <- run ["key", "convert-secret-to-public"] (BS.takeWhile (/= 0x3d) upstreamSecret <> "@==")
     short <- run ["key", "convert-secret-to-public"] "k:AAAA"
     nameless <- run ["key", "generate-secret"] ""
     let derived = either (const Nothing) (Just . TE.encodeUtf8 . Signing.renderPublicKey) (Signing.parseSecretKey (TE.decodeLatin1 secret) >>= Signing.toPublicKey)
@@ -1099,13 +1100,17 @@ testKeyCLI = do
           assertEqual "status, stdout, stderr" (ExitSuccess, derived, "") (fst3 converted, Just (snd3 converted), thd3 converted),
         runTest "convert-secret-to-public prints for upstream's example key, echoed, the public key upstream's documentation prints" $
           assertEqual "status and stdout" (ExitSuccess, "cache.example.org-0:tVeHVMaFaKi8lieGBErmScEOuxlSJLA7eO6IPrT1VGc=") (fst3 upstream, snd3 upstream),
-        runTest "a key that does not read fails with status 1 and upstream's report, and one of the wrong size with upstream's line" $
+        -- What nix key convert-secret-to-public of 2.34.9 and 2.36.0
+        -- writes for each, byte for byte; 2.24.9 names the key in the
+        -- second one's trace.
+        runTest "a key that does not read fails with status 1 and upstream's report, which shows no character for one outside base64, and one of the wrong size with upstream's line" $
           assertEqual
             "status, stdout, stderr"
-            [ (ExitFailure 1, "", "error:\n       " <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named ''\n\n       error: key is corrupt\n"),
+            [ (ExitFailure 1, "", traced "key is corrupt"),
+              (ExitFailure 1, "", traced "invalid character in Base64 string: ''"),
               (ExitFailure 1, "", "error: secret key is not valid\n")
             ]
-            [corrupt, short],
+            [corrupt, outside, short],
         runTest "generate-secret without --key-name is refused in upstream's words" $
           assertEqual "status and stderr" (ExitFailure 1, "key generate-secret: required argument '--key-name' is missing\n") (fst3 nameless, BS8.filter (/= '\r') (thd3 nameless))
       ]
@@ -1113,6 +1118,7 @@ testKeyCLI = do
     fst3 (code, _, _) = code
     snd3 (_, out, _) = out
     thd3 (_, _, err) = err
+    traced reason = "error:\n       " <> TE.encodeUtf8 (T.singleton '\x2026') <> " while decoding key named ''\n\n       error: " <> reason <> "\n"
 
 -- | Run a program with bytes on its stdin: its status and the bytes it
 -- wrote to stdout and stderr.

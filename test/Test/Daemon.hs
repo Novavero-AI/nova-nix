@@ -645,7 +645,7 @@ testDaemonProtocol = do
          in assertEqual "no colon" (wireRefusal "signature is corrupt") (readSignatures "key")
               `andThen` assertEqual "no name" (wireRefusal "signature is corrupt") (readSignatures ":AAAA")
               `andThen` assertEqual "no bytes" (wireRefusal "signature is corrupt") (readSignatures "key:")
-              `andThen` assertEqual "not base64" (wireRefusal "invalid character in Base64 string: '@'") (readSignatures "key:AA@A"),
+              `andThen` assertEqual "not base64" (wireRefusal "invalid character in Base64 string: ''") (readSignatures "key:AA@A"),
       runTest "a content address is refused in upstream's words" $
         let readCa spelled = decodeWhole Proto.getContentAddress (builtBytes (Wire.putBytes spelled))
          in assertEqual "no prefix" (wireRefusal "not a content address because it is not in the form '<prefix>:<rest>': sha256") (readCa "sha256")
