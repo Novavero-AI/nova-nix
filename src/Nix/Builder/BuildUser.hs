@@ -1,3 +1,4 @@
+{-# LANGUAGE CApiFFI #-}
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -95,7 +96,7 @@ import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, bracket, displayException, finally, mask, onException, try, uninterruptibleMask_)
 import Control.Monad (unless, void)
 import Data.Bits (complement, (.&.))
-import Data.List (dropWhileEnd)
+import Data.List (dropWhileEnd, find)
 import Foreign.C.Error (Errno (..), eINVAL, ePERM)
 import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt (..), CUInt (..))
@@ -608,30 +609,64 @@ spawnWith spawn program arguments environment workDir (Fd input) (Fd output) = d
                   failure <- spawn cProgram argv envp cWorkDir input output pidPtr stepPtr
                   if failure == 0
                     then Right . fromIntegral <$> peek pidPtr
-                    else Left . startFailure programBytes failure <$> peek stepPtr
+                    else Left . startFailure programBytes failure <$> (peek stepPtr >>= spawnStepOf)
   where
-    startFailure programBytes failure step
-      | step == execStep = ExecFailed programBytes (fromIntegral failure)
-      | otherwise = SetupFailed (setupContext <> stepText step <> errnoSuffix (fromIntegral failure))
-    -- NN_SPAWN_EXEC in nn_buildusers.h.
-    execStep = 10
+    -- A step of the setup in upstream's words for it, and the exec as
+    -- what 'runStarted' writes to the build log.
+    startFailure programBytes failure step = case step of
+      SpawnPipe -> setup "creating pipe"
+      SpawnFork -> setup "unable to fork"
+      SpawnSession -> setup "creating a new session"
+      SpawnInput -> setup "cannot dup null device into stdin"
+      SpawnOutput -> setup "cannot dup output pipe into stdout"
+      SpawnChdir -> setup ("changing into \"" <> T.pack workDir <> "\"")
+      SpawnGroups -> setup "cannot set supplementary groups of build user"
+      SpawnGid -> setup "setgid failed"
+      SpawnUid -> setup "setuid failed"
+      SpawnExec -> ExecFailed programBytes (fromIntegral failure)
+      where
+        setup doing = SetupFailed (setupContext <> doing <> errnoSuffix (fromIntegral failure))
     -- The base name upstream takes of a path: what follows its last slash,
     -- trailing slashes aside.
     baseName path = case break (== '/') (reverse (dropWhileEnd (== '/') path)) of
       (name, _) -> reverse name
-    -- The values of nn_spawn_step in nn_buildusers.h.
-    stepText :: CInt -> Text
-    stepText step = case step of
-      1 -> "creating pipe"
-      2 -> "unable to fork"
-      3 -> "creating a new session"
-      4 -> "cannot dup null device into stdin"
-      5 -> "cannot dup output pipe into stdout"
-      6 -> "changing into \"" <> T.pack workDir <> "\""
-      7 -> "cannot set supplementary groups of build user"
-      8 -> "setgid failed"
-      9 -> "setuid failed"
-      _ -> "executing '" <> T.pack program <> "'"
+
+-- | The step of a start that failed, one for each name of
+-- @enum nn_spawn_step@ in @cbits\/nn_buildusers.h@, which alone gives each
+-- its value.
+data SpawnStep
+  = SpawnPipe
+  | SpawnFork
+  | SpawnSession
+  | SpawnInput
+  | SpawnOutput
+  | SpawnChdir
+  | SpawnGroups
+  | SpawnGid
+  | SpawnUid
+  | SpawnExec
+  deriving (Bounded, Enum)
+
+-- | The value the header gives a step's name.
+spawnStepValue :: SpawnStep -> CInt
+spawnStepValue step = case step of
+  SpawnPipe -> c_NN_SPAWN_PIPE
+  SpawnFork -> c_NN_SPAWN_FORK
+  SpawnSession -> c_NN_SPAWN_SESSION
+  SpawnInput -> c_NN_SPAWN_INPUT
+  SpawnOutput -> c_NN_SPAWN_OUTPUT
+  SpawnChdir -> c_NN_SPAWN_CHDIR
+  SpawnGroups -> c_NN_SPAWN_GROUPS
+  SpawnGid -> c_NN_SPAWN_GID
+  SpawnUid -> c_NN_SPAWN_UID
+  SpawnExec -> c_NN_SPAWN_EXEC
+
+-- | The step that has a value the shim answered.  A value none has is a
+-- fault of the shim, raised as an 'IOError' that shows it.
+spawnStepOf :: CInt -> IO SpawnStep
+spawnStepOf answered = maybe unnamed pure (find ((== answered) . spawnStepValue) [minBound .. maxBound])
+  where
+    unnamed = ioError (userError ("the builder's start failed at step " <> show answered <> ", which is not an nn_spawn_step"))
 
 -- | Every group a user is in, given its name and primary group, as the
 -- system's @getgrouplist@ answers on Linux, where upstream keeps a build
@@ -669,5 +704,36 @@ foreign import ccall safe "nn_buildusers.h nn_spawn_as_user"
 
 foreign import ccall safe "nn_buildusers.h nn_spawn_as_invoker"
   c_nn_spawn_as_invoker :: CString -> Ptr CString -> Ptr CString -> CString -> CInt -> CInt -> Ptr CInt -> Ptr CInt -> IO CInt
+
+-- The values of enum nn_spawn_step, read from the header.
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_PIPE"
+  c_NN_SPAWN_PIPE :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_FORK"
+  c_NN_SPAWN_FORK :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_SESSION"
+  c_NN_SPAWN_SESSION :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_INPUT"
+  c_NN_SPAWN_INPUT :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_OUTPUT"
+  c_NN_SPAWN_OUTPUT :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_CHDIR"
+  c_NN_SPAWN_CHDIR :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_GROUPS"
+  c_NN_SPAWN_GROUPS :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_GID"
+  c_NN_SPAWN_GID :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_UID"
+  c_NN_SPAWN_UID :: CInt
+
+foreign import capi unsafe "nn_buildusers.h value NN_SPAWN_EXEC"
+  c_NN_SPAWN_EXEC :: CInt
 
 #endif

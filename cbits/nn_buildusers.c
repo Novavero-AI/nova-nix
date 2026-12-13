@@ -206,6 +206,12 @@ static int spawn_builder(const char *program, char *const argv[], char *const en
   if (child == 0) {
     close(report[0]);
     child_run(program, argv, envp, cwd, input_fd, output_fd, ids, report[1], top);
+    /* Not reached: child_run executes the program or ends the child
+     * through child_fail.  Were it to return, the child would run the
+     * parent's code below, wait for a child it does not have, and return
+     * into the runtime as a second nova-nix; it ends instead, with the
+     * status child_fail gives. */
+    _exit(127);
   }
   pthread_sigmask(SIG_SETMASK, &original, NULL);
   if (child < 0) {

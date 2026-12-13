@@ -131,7 +131,7 @@ import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
 import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
-import Nix.Builder.BuildUser (signalDescription)
+import Nix.Builder.BuildUser (runAsInvoker, signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
 import qualified Nix.Builder.Cores as Cores
 import Nix.Builder.Log (emptyPendingLine, endBuildLog, errorOutput, feedBuildLog, keepLast, withLogTail)
@@ -3336,8 +3336,9 @@ descendantDelaySeconds = 2
 -- | How an unsandboxed POSIX builder starts and ends, as upstream's child
 -- does: with no core dumps where its hard limit allows none to be kept,
 -- its base name as its first argument, in a session of its own, with a
--- program that cannot be executed reported in the build log, and with
--- what it started ended once its log ends or an interrupt comes.
+-- program that cannot be executed reported in the build log, a step of
+-- its setup that failed said in upstream's words, and with what it
+-- started ended once its log ends or an interrupt comes.
 testBuilderStartIO :: IO [Bool]
 testBuilderStartIO = do
   putStrLn "builder/start"
@@ -3426,6 +3427,13 @@ testBuilderStartIO = do
                       ["\ESC[31;1merror:\ESC[0m executing '\ESC[35;1m" <> BS8.pack missing <> "\ESC[0m': \ESC[35;1mNo such file or directory\ESC[0m"]
                       recorded
                 BuildSuccess _ -> Fail "a builder that does not exist built",
+          -- The shim answers with the step that failed, here the change
+          -- into the builder's directory, which is made before the exec.
+          runTestM "a builder whose directory is not there does not start, the step that failed said in upstream's words" $
+            inMarkerDir $ do
+              let absent = markerDir </> "no-such-directory"
+              started <- runAsInvoker testLogger (T.unpack shell) [] [] absent
+              pure (assertEqual "the start" (Left ("while setting up the build environment: changing into \"" <> T.pack absent <> "\": No such file or directory")) started),
           runTestM "a build whose builder leaves a process running succeeds, and the process is ended" $
             inMarkerDir $ do
               result <- build (mkTestBuildDrv shell (outAt '6') (leaving <> "echo built > $out"))
