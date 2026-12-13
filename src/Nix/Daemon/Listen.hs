@@ -54,10 +54,14 @@ import Nix.StateDir (readSystemStateDirectoryBytes)
 import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId, throwTo)
 import Control.Exception (Exception (..), IOException, asyncExceptionFromException, asyncExceptionToException, bracket, catch, displayException, finally, mask, mask_, onException, try)
 import Control.Monad (forever, when)
+import Data.Bits ((.&.))
 import Foreign.C.Types (CInt (..))
+import Foreign.Marshal.Alloc (alloca)
+import Foreign.Ptr (Ptr)
+import Foreign.Storable (peek)
 import Data.Word (Word32)
 import GHC.IO.Exception (ioe_description)
-import Network.Socket (Socket, accept, close, getPeerCredential, listen, withFdSocket)
+import Network.Socket (Socket, accept, close, listen, withFdSocket)
 import Nix.Daemon.Socket (bindSocket, quoted, socketTransport, withReason)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import qualified System.Directory.OsPath as OsDir
@@ -74,9 +78,7 @@ import qualified Nix.Daemon.Pipe as Pipe
 #endif
 #if defined(darwin_HOST_OS)
 import Foreign.C.Types (CUInt (..))
-import Foreign.Marshal.Alloc (alloca, allocaBytes)
-import Foreign.Ptr (Ptr)
-import Foreign.Storable (peek)
+import Foreign.Marshal.Alloc (allocaBytes)
 import Data.Word (Word8)
 #endif
 
@@ -379,11 +381,28 @@ hungUp = 1
 
 foreign import ccall safe "nn_hangup.h nn_wait_hangup" c_wait_hangup :: CInt -> CInt -> IO CInt
 
--- | What the socket says of its peer.
+-- | What the socket says of its peer, read as upstream's daemon reads it
+-- ("nn_peer.h"): its process, its user and its group, each where the
+-- system gives it, as Linux and macOS give all three.  What the system
+-- does not give, or fails to read, is not known, which is no failure.
 peerOf :: Socket -> IO Auth.Peer
-peerOf conn = do
-  (pid, uid, gid) <- getPeerCredential conn
-  pure (Auth.Peer (fromIntegral <$> pid) (fromIntegral <$> uid) (fromIntegral <$> gid))
+peerOf conn =
+  withFdSocket conn $ \fd ->
+    alloca $ \process ->
+      alloca $ \user ->
+        alloca $ \group -> do
+          known <- c_peer_info fd process user group
+          let whereKnown bit value = if known .&. bit /= 0 then Just <$> peek value else pure Nothing
+          Auth.Peer <$> whereKnown processKnown process <*> whereKnown userKnown user <*> whereKnown groupKnown group
+
+-- | The bits 'c_peer_info' answers with, one for each of a peer's
+-- process, user and group it read: @enum nn_peer_known@ in "nn_peer.h".
+processKnown, userKnown, groupKnown :: CInt
+processKnown = 1
+userKnown = 2
+groupKnown = 4
+
+foreign import ccall unsafe "nn_peer.h nn_peer_info" c_peer_info :: CInt -> Ptr Word32 -> Ptr Word32 -> Ptr Word32 -> IO CInt
 
 -- | The system's users and groups, an entry that is not there and one
 -- that cannot be read alike missing.

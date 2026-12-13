@@ -91,6 +91,7 @@ import System.Environment (lookupEnv)
 import System.FilePath ((</>))
 import System.IO.Error (mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
+import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, exitedMessage, findTestShell, forceRemoveIfExists, genContentAddress, genFixturePath, genSignatures, hashMismatchMessage, mkTestBuildDrv, runTest, runTestM, servedNar, sigTestKeyText, sigTestSecretKeyFile, signedTestNarInfo, symlinksAvailable, textLogger)
 import qualified Test.QuickCheck as QC
@@ -2202,6 +2203,16 @@ testDaemonSocketIO = do
                   (Right (Just (fromIntegral (BS.length (narOf fooPath)), False, Proto.narHashFromDigest (sha256Digest (narOf fooPath)))))
                   (fmap (\i -> (Proto.upiNarSize i, Proto.upiUltimate i, Just (Proto.upiNarHash i))) <$> decodeWhole pathInfoReply info)
                 `andThen` assertEqual "logged" [True] (map (\message -> "accepted connection from pid " `T.isPrefixOf` message && " (trusted)" `T.isSuffixOf` message) messages),
+      -- The client is this process, which connects to the socket itself.
+      runTestM "a client on a socket is logged with its pid on Linux and macOS, where upstream's daemon reads one" $
+        if SI.os `notElem` ["linux", "darwin"]
+          then Pass <$ putStrLn "  SKIP  the pid of a socket's peer is pinned on Linux and macOS"
+          else withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"]}) $ \_ address logged ->
+            bracket (connectDaemon address) linkClose $ \link -> do
+              hello <- helloOver link Proto.Trusted
+              messages <- logged
+              own <- T.pack . show <$> Proc.getCurrentPid
+              pure (hello `andThen` assertEqual "logged" [Just own] (map (fmap (T.takeWhile (/= ',')) . T.stripPrefix "accepted connection from pid ") messages)),
       runTestM "two clients are served at once, one shown the temporary root the other holds" $
         withSocketDaemon Listen.DefaultTrust (\config -> config {ncTrustedUsers = ["*"]}) $ \_ address _ ->
           bracket (connectDaemon address) linkClose $ \first -> do
