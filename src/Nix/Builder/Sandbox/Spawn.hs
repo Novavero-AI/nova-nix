@@ -46,6 +46,7 @@ module Nix.Builder.Sandbox.Spawn
     -- * Running the helper
     HelperRun (..),
     runHelper,
+    closesInheritedDescriptors,
 
     -- * The chroot
     chrootDirFor,
@@ -138,10 +139,11 @@ sandboxAvailability helper = case (hostSandboxBackend, helper) of
         answer <- probe path
         pure (state {psAnswers = Map.insert path answer (psAnswers state)}, answer)
 
--- | Run the helper's probe.
+-- | Run the helper's probe, with no descriptor of this process past its
+-- standard ones, as a run of it starts ('closesInheritedDescriptors').
 probe :: FilePath -> IO (Either Unavailability FilePath)
 probe helper = do
-  ran <- try (Proc.readCreateProcessWithExitCode ((Proc.proc helper [helperProbeVerb]) {Proc.env = Just []}) "")
+  ran <- try (Proc.readCreateProcessWithExitCode ((Proc.proc helper [helperProbeVerb]) {Proc.env = Just [], Proc.close_fds = closesInheritedDescriptors}) "")
   pure $ case ran of
     Left (failure :: IOException) -> Left (HelperUnrunnable (T.pack (show failure)))
     Right (ExitSuccess, "", _) -> Right helper
@@ -255,15 +257,17 @@ runHelper logger helper plan workDir command =
     -- is over either way.
     hCloseQuietly handle = hClose handle `E.catch` \(_ :: IOException) -> pure ()
 
--- | Whether the helper closes every descriptor past its standard ones as
--- it starts.  The builder it runs closes them before its exec, as
--- upstream's child does, but the helper itself runs for the whole build,
--- and a descriptor it held would keep what it names open: a daemon
--- client's socket, which its client would then not see closed when the
--- daemon closes its end, or another build's log, which would not end
--- when that build's builder does.  On Windows the process library
--- closes them only when the standard handles are inherited, which the
--- helper's are not.
+-- | Whether a program nova-nix starts closes every descriptor past its
+-- standard ones as it starts: the helper, for a run and for its probe, and
+-- each program the evaluator runs, as upstream 2.36.0 starts each program
+-- it runs (@spawnProgram@ in processes.cc).  The builder it runs
+-- closes them before its exec, as upstream's child does, but the helper
+-- itself runs for the whole build, and a descriptor it held would keep
+-- what it names open: a daemon client's socket, which its client would
+-- then not see closed when the daemon closes its end, or another build's
+-- log, which would not end when that build's builder does.  On Windows
+-- the process library closes them only when the standard handles are
+-- inherited, which the helper's are not.
 closesInheritedDescriptors :: Bool
 #if defined(mingw32_HOST_OS)
 closesInheritedDescriptors = False

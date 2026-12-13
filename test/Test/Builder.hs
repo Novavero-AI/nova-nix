@@ -152,7 +152,7 @@ import Nix.ExperimentalFeature (parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), hashPlaceholder, makeFixedOutputPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.HostPath (NarTargets (..), asciiPath, hostNarTargets, hostPathFromBytes, hostPathText, narLinkTarget)
-import Nix.Http (FetchRetryPolicy (..), Jitter (..), RateLimit (..), RetryAfter (..), RetryEffects (..), RetryHint (..), TransferError (..), defaultFetchRetryPolicy, errorResponse, fetchExceptionFailure, ioRetryEffects, noRetryHint, responseError, responseFailure, retryAfterHeader, retryAfterMs, retryDelayBounds, retryTransient, s3ErrorCode, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
+import Nix.Http (FetchRetryPolicy (..), Jitter (..), RateLimit (..), RetryAfter (..), RetryEffects (..), RetryHint (..), TransferError (..), attemptFailureMessage, defaultFetchRetryPolicy, errorResponse, fetchExceptionFailure, ioRetryEffects, noRetryHint, responseError, responseFailure, retryAfterHeader, retryAfterMs, retryDelayBounds, retryTransient, s3ErrorCode, transferBodyReader, transferFailureHandlers, userAgent, withUserAgent)
 import Nix.Http.Manager (UnmarkedSocket (..))
 import Nix.Key (generateSecretKey, renderPublicKey, renderSecretKey, renderSignature, sigKeyName)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), filterLogLine, handleLogger, logError, logMessage, logWarning, logWarningBytes, plainLogger, withActivity)
@@ -1954,7 +1954,22 @@ testSandboxSpawnIO = do
                     up <- waitForFile started
                     cancel running
                     ended <- Dir.doesPathExist stopped
-                    pure (assertEqual "started" True up `andThen` assertEqual "stopped before the run returned" True ended)
+                    pure (assertEqual "started" True up `andThen` assertEqual "stopped before the run returned" True ended),
+                -- The helper's listing and the ones beside it run the same
+                -- script, so the shell's own descriptor for it is alike.
+                runTestM "the helper's probe starts with no descriptor of this process past its standard ones" $ do
+                  writeHelper "probing" "[ \"$1\" = probe ] || exit 64\nexec /bin/ls /dev/fd/ > \"$(dirname \"$0\")/probe-descriptors\"\n"
+                  writeHelper "listing" "exec /bin/ls /dev/fd/\n"
+                  bracket Proc.createPipe (\(readEnd, writeEnd) -> hClose readEnd *> hClose writeEnd) $ \_ -> do
+                    let listing = Proc.proc (helperAt "listing") []
+                    (_, inherited, _) <- Proc.readCreateProcessWithExitCode listing ""
+                    (_, closed, _) <- Proc.readCreateProcessWithExitCode listing {Proc.close_fds = True} ""
+                    available <- Spawn.sandboxAvailability (Just (helperAt "probing"))
+                    probed <- BS.readFile (root </> "probe-descriptors")
+                    pure $
+                      assertEqual "a process started without closing them inherits the pipe" True (inherited /= closed)
+                        `andThen` assertRight "probe" available (const Pass)
+                        `andThen` assertEqual "listing" (BS8.pack closed) probed
               ]
         )
   where
@@ -8772,8 +8787,8 @@ testFetchMirrors = do
             attempt = do
               n <- atomicModifyIORef' calls (\c -> (c + 1, c + 1))
               pure $ case n of
-                1 -> Left (Subst.TransientFailure throttled "HTTP 503 fetching u")
-                2 -> Left (Subst.TransientFailure noRetryHint "HTTP 500 fetching u")
+                1 -> Left (Subst.TransientFailure throttled "unable to download 'u': HTTP error 503")
+                2 -> Left (Subst.TransientFailure noRetryHint "unable to download 'u': HTTP error 500")
                 _ -> Right ("verified" :: Text)
         result <- retryTransient defaultFetchRetryPolicy effects attempt
         seenSleeps <- readIORef sleeps
@@ -8781,7 +8796,7 @@ testFetchMirrors = do
         pure
           ( assertEqual
               "two retries"
-              (Right "verified", [7000, 200], ["HTTP 503 fetching u; retrying in 7000 ms (attempt 1/5)", "HTTP 500 fetching u; retrying in 200 ms (attempt 2/5)"])
+              (Right "verified", [7000, 200], ["unable to download 'u': HTTP error 503; retrying in 7000 ms (attempt 1/5)", "unable to download 'u': HTTP error 500; retrying in 200 ms (attempt 2/5)"])
               (result, seenSleeps, seenWarnings)
           ),
       runTestM "retry policy gives up after five attempts" $ do
@@ -8877,6 +8892,33 @@ testFetchMirrors = do
                 hint HTTP.status500 [("Retry-After", "5")],
                 hint HTTP.status404 [("Retry-After", "5")]
               ],
+      -- What 2.24.9, 2.34.9 and 2.36.0 print for each body, observed: a
+      -- body under 1024 bytes or holding <html> is shown, its trailing
+      -- whitespace cut, and no other is.
+      runTest "a failed response is told in upstream's words, with its body as upstream shows one" $
+        let told status body = attemptFailureMessage (responseFailure "http://h/x" (errorResponse status [] body))
+            unable = "unable to download 'http://h/x': HTTP error "
+            page = "<html>" <> BS8.replicate 2000 'y' <> "</html>\n\n"
+         in assertEqual
+              "messages"
+              [ unable <> "404",
+                unable <> "503\n\nresponse body:\n\nbusy",
+                unable <> "404\n\nresponse body:\n\n" <> T.replicate 1023 "z",
+                unable <> "404",
+                unable <> "404",
+                unable <> "404\n\nresponse body:\n\n<html>" <> T.replicate 2000 "y" <> "</html>",
+                unable <> "404\n\nresponse body:\n\n",
+                unable <> "404\n\nresponse body:\n\n\n lead"
+              ]
+              [ told HTTP.status404 "",
+                told HTTP.status503 "busy\r\n",
+                told HTTP.status404 (BS8.replicate 1023 'z'),
+                told HTTP.status404 (BS8.replicate 1024 'z'),
+                told HTTP.status404 (BS8.replicate 2000 'x'),
+                told HTTP.status404 page,
+                told HTTP.status404 "  \n\t",
+                told HTTP.status404 "\n lead \n"
+              ],
       runTest "exception classification retries transport failures only" $
         let transient err = case fetchExceptionFailure "u" err of
               Subst.TransientFailure _ _ -> True
@@ -8908,7 +8950,7 @@ testFetchMirrors = do
             marking = if SI.os == "mingw32" then "changing handle inheritability" else "setting close-on-exec flag"
          in assertEqual
               "failure"
-              (Just ("download error fetching u: " <> marking <> ": Bad file descriptor"))
+              (Just ("unable to download 'u': " <> marking <> ": Bad file descriptor"))
               ( case fetchExceptionFailure "u" (HTTP.HttpExceptionRequest HTTP.defaultRequest (HTTP.ConnectionFailure (toException unmarked))) of
                   Subst.FatalFailure message -> Just message
                   Subst.TransientFailure _ _ -> Nothing
@@ -9123,7 +9165,7 @@ testFetchFileUrl = do
           present <- Dir.doesPathExist (storePathToFilePath dir sp)
           sequence
             [ runTestM "a file URL reads no file, whatever hash the file's bytes have" $ do
-                threw <- threwInLog store sp "download error fetching file://" outcome
+                threw <- threwInLog store sp "unable to download 'file://" outcome
                 pure (threw `andThen` assertEqual "output present" False present)
             ]
 

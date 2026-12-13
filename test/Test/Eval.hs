@@ -112,6 +112,7 @@ module Test.Eval
     testPathInterp,
     testOutPathCoercion,
     testScratchDirs,
+    testRunProcessDescriptors,
     testRealiseContext,
     testRealiseContextIO,
     testEnsureStorePathIO,
@@ -287,6 +288,7 @@ import qualified System.Directory.OsPath as OsDir
 import System.Environment (getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (dropDrive, makeRelative, takeDirectory, takeFileName, (</>))
+import System.IO (hClose)
 import System.IO.Error (isDoesNotExistError)
 import qualified System.Info as SI
 import qualified System.OsPath as OP
@@ -11407,6 +11409,29 @@ testScratchDirs = do
                 | otherwise -> Fail ("prefix missing from: " <> dir)
     ]
 
+-- | A program the evaluator runs ('runProcess'), as fetchGit runs git,
+-- starts with the descriptors a process started with none of this
+-- process's has, while this process holds a pipe whose ends a process
+-- started otherwise inherits.  POSIX only: a Windows process lists no
+-- descriptors.
+testRunProcessDescriptors :: IO [Bool]
+testRunProcessDescriptors = do
+  putStrLn "eval/run-process-descriptors"
+  if SI.os == "mingw32"
+    then [] <$ putStrLn "  SKIP  POSIX only"
+    else do
+      st <- testEvalState platformStoreDir "."
+      let listing = Proc.proc "/bin/sh" ["-c", "ls /dev/fd/"]
+      bracket Proc.createPipe (\(readEnd, writeEnd) -> hClose readEnd *> hClose writeEnd) $ \_ -> do
+        (_, inherited, _) <- Proc.readCreateProcessWithExitCode listing ""
+        (_, closed, _) <- Proc.readCreateProcessWithExitCode listing {Proc.close_fds = True} ""
+        ran <- runEvalIO st (runProcess "/bin/sh" ["-c", "ls /dev/fd/"] "")
+        sequence
+          [ runTest "a program the evaluator runs starts with no descriptor of the evaluator's past its standard ones" $
+              assertEqual "a process started without closing them inherits the pipe" True (inherited /= closed)
+                `andThen` assertRight "ran" ran (\(code, out, _) -> assertEqual "listing" (0, T.pack closed) (code, out))
+          ]
+
 -- ---------------------------------------------------------------------------
 -- Tests: realising a string's context
 -- ---------------------------------------------------------------------------
@@ -16094,11 +16119,11 @@ testFetchRetryIO = do
           runTestM "a transient failure on every attempt spends the attempts and fails as the last one did" $
             withHttpServer (route tarBytes) $ \base requests _ -> do
               (answer, seen) <- answeredWith (quickRetry 3) (\b -> fetchurlOf (b <> "/down")) base requests
-              pure (assertEqual "spent" (Left ("HTTP 503 fetching " <> base <> "/down"), replicate 3 "/down") (answer, seen)),
+              pure (assertEqual "spent" (Left ("unable to download '" <> base <> "/down': HTTP error 503\n\nresponse body:\n\nbusy"), replicate 3 "/down") (answer, seen)),
           runTestM "a 404 is not tried again" $
             withHttpServer (route tarBytes) $ \base requests _ -> do
               (answer, seen) <- answeredWith (quickRetry 5) (\b -> fetchurlOf (b <> "/missing")) base requests
-              pure (assertEqual "once" (Left ("HTTP 404 fetching " <> base <> "/missing"), ["/missing"]) (answer, seen)),
+              pure (assertEqual "once" (Left ("unable to download '" <> base <> "/missing': HTTP error 404\n\nresponse body:\n\nmissing"), ["/missing"]) (answer, seen)),
           runTestM "a URL with no scheme is refused in upstream's words, whatever the attempts" $
             assertEqual "refused" (Left "URL 'nonexistent-parity' doesn't have a scheme")
               <$> fetchWith (quickRetry 5) (fetchurlOf "nonexistent-parity"),
@@ -16275,13 +16300,13 @@ testDownloadCacheIO = do
             (_, _) <- fetchWith (cacheIn "flaky" 0) collected (fetchurlOf url)
             (second, warnings) <- fetchWith (cacheIn "flaky" 0) (held flakyPath) (fetchurlOf url)
             requests <- asked
-            pure (assertEqual "fallback" (Just flakyPath, ["warning: HTTP 404 fetching " <> url <> "; using cached version"], 2) (pathOf second, warnings, length requests)),
+            pure (assertEqual "fallback" (Just flakyPath, ["warning: unable to download '" <> url <> "': HTTP error 404\n\nresponse body:\n\ngone; using cached version"], 2) (pathOf second, warnings, length requests)),
         runTestM "a download that fails with no copy held is the failure" $
           serving (route tars) $ \base _ -> do
             let url = base <> "/flaky"
             (_, _) <- fetchWith (cacheIn "flaky-none" 0) collected (fetchurlOf url)
             (second, warnings) <- fetchWith (cacheIn "flaky-none" 0) collected (fetchurlOf url)
-            pure (assertEqual "failure" (Left ("HTTP 404 fetching " <> url), []) (second, warnings)),
+            pure (assertEqual "failure" (Left ("unable to download '" <> url <> "': HTTP error 404\n\nresponse body:\n\ngone"), []) (second, warnings)),
         runTestM "a tarball is reused within the ttl" $
           serving (route tars) $ \base asked -> do
             let url = base <> "/kept.tar.gz"
@@ -16295,7 +16320,7 @@ testDownloadCacheIO = do
             (first, _) <- fetchWith (cacheIn "tarball-flaky" 0) collected (tarballOf url)
             (second, warnings) <- fetchWith (cacheIn "tarball-flaky" 0) (maybe collected held (pathOf first)) (tarballOf url)
             pure $ case (pathOf first, second) of
-              (Just _, Left message) | ("HTTP 404 fetching " <> url) `T.isInfixOf` message, null warnings -> Pass
+              (Just _, Left message) | ("unable to download '" <> url <> "': HTTP error 404") `T.isInfixOf` message, null warnings -> Pass
               unexpected -> Fail ("expected the failure of the second download, got: " <> T.pack (show (unexpected, warnings))),
         runTestM "a lookup path URL entry is kept as a fetch of it is" $
           serving (route tars) $ \base asked -> do
@@ -16377,7 +16402,7 @@ testDownloadCacheIO = do
             let url = "https" <> T.drop (T.length "http") http <> "/refused"
             (answer, warnings) <- fetchAttempting 3 Nothing collected (fetchurlOf url)
             pure $ case answer of
-              Left message | ("download error fetching " <> url <> ": ") `T.isPrefixOf` message, length (filter ("; retrying in " `T.isInfixOf`) warnings) == 2 -> Pass
+              Left message | ("unable to download '" <> url <> "': ") `T.isPrefixOf` message, length (filter ("; retrying in " `T.isInfixOf`) warnings) == 2 -> Pass
               unexpected -> Fail ("expected the download error after two retries, got: " <> T.pack (show (unexpected, warnings))),
         runTestM "an https URL to a port that refuses connections is an expired copy held, with a warning" $
           withRefusingPort $ \http -> do
@@ -16386,7 +16411,7 @@ testDownloadCacheIO = do
             recorded <- recordEntry cache (FileKey url "refused") (Entry 0 Nothing (sha256Digest oldBody))
             (answer, warnings) <- fetchAttempting 2 (Just cache) (held refusedPath) (fetchurlOf url)
             pure $ case (recorded, pathOf answer, reverse warnings) of
-              (Right (), Just _, final : _) | ("warning: download error fetching " <> url <> ": ") `T.isPrefixOf` final, "; using cached version" `T.isSuffixOf` final -> assertEqual "copy" (Just refusedPath) (pathOf answer)
+              (Right (), Just _, final : _) | ("warning: unable to download '" <> url <> "': ") `T.isPrefixOf` final, "; using cached version" `T.isSuffixOf` final -> assertEqual "copy" (Just refusedPath) (pathOf answer)
               unexpected -> Fail ("expected the expired copy and its warning, got: " <> T.pack (show (unexpected, warnings))),
         runTestM "a connection reset while the response's headers are read is tried again" $
           serving (route tars) $ \base asked -> do

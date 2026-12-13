@@ -86,6 +86,7 @@ import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
 import Data.Time.Clock (UTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import Data.Time.Format (defaultTimeLocale, parseTimeM)
@@ -706,7 +707,10 @@ responseRetryHint response = RetryHint rateLimit (erRetryAfter response)
 
 -- | A failed response as an attempt's failure, by 'responseError': only a
 -- 'Transient' one is retried, a 429 or a 503 at the rate-limited delay
--- and no sooner than its @Retry-After@.
+-- and no sooner than its @Retry-After@.  The message is upstream's for a
+-- response with an HTTP status, @unable to %s '%s': HTTP error %d@ in
+-- filetransfer.cc, with the body after it as upstream shows one
+-- ('shownResponseBody').
 responseFailure :: Text -> ErrorResponse -> AttemptFailure
 responseFailure url response = case responseError status (erBody response) of
   Transient -> TransientFailure (responseRetryHint response) message
@@ -716,7 +720,35 @@ responseFailure url response = case responseError status (erBody response) of
   Misc -> FatalFailure message
   where
     status = erStatus response
-    message = "HTTP " <> T.pack (show (HTTP.statusCode status)) <> " fetching " <> url
+    message = unableToDownload url ("HTTP error " <> T.pack (show (HTTP.statusCode status))) <> shownResponseBody (erBody response)
+
+-- | The part of a failed response's message that shows its body, as
+-- @FileTransferError@'s constructor in filetransfer.cc adds it at 2.24.9,
+-- 2.34.9 and 2.36.0: a body of fewer than 'shownBodyLimit' bytes, or one
+-- holding 'htmlMarker', under a heading, with the whitespace at its end
+-- cut (upstream's @chomp@), and nothing for any other body.  An empty body
+-- shows nothing, since upstream keeps a failed response's body only once
+-- some of it arrives.  The body is what 'readErrorResponse' read, so one
+-- longer than 'maxErrorBody' shows nothing, where upstream shows the
+-- whole of one that holds @\<html\>@.
+shownResponseBody :: ByteString -> Text
+shownResponseBody body
+  | BS.null body = T.empty
+  | BS.length body < shownBodyLimit || htmlMarker `BS.isInfixOf` body =
+      "\n\nresponse body:\n\n" <> TE.decodeUtf8With lenientDecode (BS8.dropWhileEnd (`elem` [' ', '\n', '\r', '\t']) body)
+  | otherwise = T.empty
+
+-- | The size below which a failed response's body is shown whatever it
+-- holds, upstream's @response.size() < 1024@ in @FileTransferError@'s
+-- constructor (filetransfer.cc).
+shownBodyLimit :: Int
+shownBodyLimit = 1024
+
+-- | The text that has a failed response's body shown whatever its size,
+-- upstream's @response.find("\<html\>")@ in the same constructor: an
+-- HTML error page is shown whole.
+htmlMarker :: ByteString
+htmlMarker = "<html>"
 
 -- | Classify a failure of the HTTP client: one no retry can change is
 -- fatal, and every other is transient.  A URL the client cannot parse
@@ -792,5 +824,15 @@ fetchWriteFailure url err = FatalFailure (describeFailure url (displayException 
 fileUrlFailure :: Text -> String -> AttemptFailure
 fileUrlFailure url detail = FatalFailure (describeFailure url detail)
 
+-- | A transfer's failure with no HTTP status, by its detail, as upstream
+-- words one: @unable to %s '%s': %s (%d) %s@ in filetransfer.cc, curl's
+-- text, number and words for the failure after the URL, where the detail
+-- here is the HTTP client's own, or for a @file:@ URL curl's
+-- ("Nix.Fetch.FileUrl").
 describeFailure :: Text -> String -> Text
-describeFailure url detail = "download error fetching " <> url <> ": " <> T.pack detail
+describeFailure url detail = unableToDownload url (T.pack detail)
+
+-- | Upstream's message for a failed download, the URL and then what
+-- failed.
+unableToDownload :: Text -> Text -> Text
+unableToDownload url failure = "unable to download '" <> url <> "': " <> failure

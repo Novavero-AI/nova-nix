@@ -5134,7 +5134,7 @@ testFetchRetryCLI = do
       sequence
         [ runTest "download-attempts = 1 makes one attempt, and its failure is the fetch's" $
             case onceCode of
-              ExitFailure _ | ("HTTP 503 fetching " <> T.unpack base <> "/once") `isInfixOf` onceErr, length (filter (== "/once") seen) == 1 -> Pass
+              ExitFailure _ | ("unable to download '" <> T.unpack base <> "/once': HTTP error 503") `isInfixOf` onceErr, length (filter (== "/once") seen) == 1 -> Pass
               _ -> Fail ("expected one failed attempt, got: " <> T.pack (show (onceCode, onceErr, seen))),
           runTest "with no setting a failed first attempt is tried again" $
             case twiceCode of
