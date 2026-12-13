@@ -219,10 +219,12 @@ jobs:
         run: |
           NOVA_NIX_BIN=$(cabal list-bin exe:nova-nix) .github/parity/instantiate-cases.sh
 
-      # The JSON of each case's derivation alone and with its closure, from
-      # `nix derivation show` and `nova-nix derivation show`, compared byte
-      # for byte, over small expressions that reach each shape of output and
-      # input and over GNU Hello.  It runs whatever the evaluator cases
+      # The JSON of each case's derivation alone and with its closure, and
+      # with its closure read back from the store the evaluation wrote it
+      # to, from `nix derivation show` and `nova-nix derivation show`,
+      # compared byte for byte, over small expressions that reach each shape
+      # of output and input and over GNU Hello, and the refusals of
+      # expressions both refuse.  It runs whatever the evaluator cases
       # found, on the rows whose Nix prints the format nova-nix does.
       - name: derivation show vs upstream Nix
         if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.derivation-show }}

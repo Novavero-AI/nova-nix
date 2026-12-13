@@ -3193,11 +3193,15 @@ testInstantiateCLI = do
 -- | @derivation show@ end to end: a derivation that takes two outputs of
 -- another, printed alone and with @--recursive@, on one line when stdout
 -- is a pipe and over several under @--pretty@; a derivation that reaches
--- another only through the text of a source it writes; a @.drv@ in the
--- store named as the target; and the targets it refuses, a store path
--- that is not a derivation or not valid among them.  The store directory
--- decides every hash, so the checks read the JSON for what it names and
--- not for its bytes; the encoder's tests hold the bytes.
+-- another only through the text of a source it writes, which the
+-- read-write evaluation adds to the store with its derivations; a @.drv@
+-- in the store named as the target; a @builtins.storePath@ no cache has;
+-- a text with no deriver as the target, added before the deriver is
+-- looked up; a store upstream Nix's database manages and one a daemon
+-- serves; and the targets it refuses, a store path that is not a
+-- derivation or not valid among them.  The store directory decides every
+-- hash, so the checks read the JSON for what it names and not for its
+-- bytes; the encoder's tests hold the bytes.
 testDerivationShowCLI :: IO [Bool]
 testDerivationShowCLI = do
   putStrLn "cli/derivation-show"
@@ -3211,10 +3215,11 @@ testDerivationShowCLI = do
           : filter (\(key, _) -> key `notElem` ["NIX_CONFIG", "NIX_CONFIG_HOME", "XDG_CONFIG_HOME", "NIX_PATH"]) ambient
       -- cabal finds the project from the directory it runs in, so a run in
       -- another directory names the project.
-      runShowIn dir target flags =
+      runShowAt store dir target flags =
         Proc.readCreateProcessWithExitCode
-          ((Proc.proc "cabal" (["run", "-v0", "--project-dir", projectDir, "exe:nova-nix", "--", "derivation", "show", "--store", root </> "store"] ++ flags ++ target)) {Proc.env = Just isolatedEnv, Proc.cwd = Just dir})
+          ((Proc.proc "cabal" (["run", "-v0", "--project-dir", projectDir, "exe:nova-nix", "--", "derivation", "show", "--store", store] ++ flags ++ target)) {Proc.env = Just isolatedEnv, Proc.cwd = Just dir})
           ""
+      runShowIn = runShowAt (root </> "store")
       runShowOf = runShowIn projectDir
       runShow = runShowOf ["--expr", expression]
       storeDir = StoreDir (root </> "store")
@@ -3263,6 +3268,12 @@ testDerivationShowCLI = do
       expression =
         "let dep = derivation { name = \"dep\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"true\" ]; outputs = [ \"out\" \"dev\" ]; }; "
           <> "in derivation { name = \"top\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"-c\" \"echo ${dep.dev} ${dep.out}\" ]; }"
+      -- A store path no cache holds, which a derivation takes as its source.
+      unheldPath = "/nix/store/00000000000000000000000000000000-unheld"
+      unheldExpression = "derivation { name = \"top\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; src = builtins.storePath \"" <> unheldPath <> "\"; }"
+      -- A store directory upstream Nix's database also manages.
+      upstreamStore = root </> "upstream" </> "nix" </> "store"
+      upstreamDb = root </> "upstream" </> "nix" </> "var" </> "nix" </> "db" </> "db.sqlite"
       document (code, out, _) = case code of
         ExitSuccess -> either (const Nothing) Just (parseJson (T.pack out))
         ExitFailure _ -> Nothing
@@ -3334,6 +3345,20 @@ testDerivationShowCLI = do
         shownFromFile <- runShowOf [currentSystemFile] ["--no-pretty"]
         searchPathPurely <- runShowOf ["--expr", "<nixpkgs>"] []
         throughSource <- runShowOf ["--expr", sourceExpression] ["-r", "--no-pretty"]
+        -- The derivation that run made, read back from the store by its path,
+        -- with its closure.
+        storedSource <- traverse (\name -> runShowOf [root </> "store" </> T.unpack name] ["-r", "--no-pretty"]) (listToMaybe [name | Just json <- [document throughSource], (name, _) <- derivations json, topName name])
+        unheld <- runShowOf ["--expr", unheldExpression] ["--impure"]
+        -- A text no derivation made: the lookup of its deriver fails, once
+        -- the text is added.
+        textTarget <- runShowOf ["--expr", "builtins.toFile \"tf\" \"x\""] []
+        textValid <- case makeTextPath "tf" (sha256Digest "x") [] of
+          Left _ -> pure Nothing
+          Right textPath -> do
+            textStore <- openStore testLogger storeDir
+            valid <- isValid textStore textPath
+            closeStore textStore
+            pure (Just valid)
         stored <- runShowOf [storedDrv] ["--no-pretty"]
         storedClosure <- runShowOf [storedDrv] ["-r"]
         notValid <- runShowOf [unregistered] []
@@ -3367,6 +3392,22 @@ testDerivationShowCLI = do
         inList <- runShowOf ["--expr", listExpression] ["--no-pretty"]
         inNested <- runShowOf ["--expr", nestedExpression] ["--no-pretty"]
         inNestedAttr <- runShowOf ["--expr", nestedExpression] ["--no-pretty", "-A", "skipped"]
+        createDirectoryIfMissing True upstreamStore
+        createDirectoryIfMissing True (takeDirectory upstreamDb)
+        BS.writeFile upstreamDb ""
+        BS.readFile (dataFile "simple-derivation.drv") >>= BS.writeFile (upstreamStore </> storedName)
+        upstreamEvaluated <- runShowAt upstreamStore projectDir ["--expr", expression] []
+        upstreamStored <- runShowAt upstreamStore projectDir [upstreamStore </> storedName] ["--no-pretty"]
+        upstreamHeld <- Dir.listDirectory upstreamStore
+        exe <- builtExecutable
+        throughDaemon <- withDaemonProcess exe isolatedEnv (root </> "d") "--force-trusted" $ \address -> runShowAt ("unix://" <> address) projectDir ["--expr", expression] ["-r", "--no-pretty"]
+        daemonValid <- case throughDaemon of
+          Right shown | Just json <- document shown -> do
+            daemonStore <- openStore testLogger (StoreDir (root </> "d" </> "store"))
+            valid <- traverse (traverse (isValid daemonStore) . parseStorePathBaseName . fst) (derivations json)
+            closeStore daemonStore
+            pure valid
+          _ -> pure []
         sequence
           [ runTest "derivation show prints the version and the derivation, with the outputs it takes of its input, on one line" $
               case (alone, document alone) of
@@ -3427,6 +3468,38 @@ testDerivationShowCLI = do
                       assertEqual "top has no input derivation" [] (inputDrvs top)
                         `andThen` assertEqual "dep name" (Just (JsonString "dep")) (member "name" dep)
                 _ -> Fail (outcome throughSource),
+            -- Read back by its path, the closure is the store's own, so the
+            -- derivation the source names is reached through the references
+            -- the source was registered with.
+            runTest "what evaluation made is added to the store, each .drv and the source naming one, so the derivation is read back by its path with the same closure" $
+              case (document throughSource, storedSource >>= document) of
+                (Just evaluated, Just readBack) -> assertEqual "the same document" evaluated readBack
+                _ -> Fail ("evaluated: " <> outcome throughSource <> "; read back: " <> maybe "not run" outcome storedSource),
+            runTest "evaluation is read-write: a store path builtins.storePath names that no cache has fails the command, in upstream's words" $
+              case unheld of
+                (ExitFailure 1, "", err) | ("path '" <> unheldPath <> "' is required, but there is no substituter that can build it") `isInfixOf` err -> Pass
+                _ -> Fail (outcome unheld),
+            -- Upstream's evaluation has written the text by the time it
+            -- looks the deriver up (toDerivations in installables.cc).
+            runTest "what evaluation made is added before the deriver of a store path the target names is looked up, so a text with none is refused and left valid" $
+              case textTarget of
+                (ExitFailure 1, "", err) | "error: '' does not have a known deriver" `isInfixOf` err -> assertEqual "valid" (Just True) textValid
+                _ -> Fail (outcome textTarget),
+            runTest "in a store upstream Nix's database also manages, an expression is refused before it is evaluated, and a .drv there is read by its path" $
+              case (upstreamEvaluated, document upstreamStored) of
+                ((ExitFailure 1, "", err), Just json)
+                  | "derivation show: upstream Nix's database '" `isPrefixOf` err ->
+                      assertEqual "shown" [T.pack storedName] (map fst (derivations json))
+                        `andThen` assertEqual "nothing written" [storedName] upstreamHeld
+                _ -> Fail ("evaluated: " <> outcome upstreamEvaluated <> "; stored: " <> outcome upstreamStored),
+            runTest "through a daemon the derivations evaluation made are added to the daemon's store" $
+              case throughDaemon of
+                Right shown
+                  | Just json <- document shown ->
+                      assertEqual "shown" ["dep", "top"] (shownNames json)
+                        `andThen` assertEqual "valid in the daemon's store" [Just True, Just True] daemonValid
+                  | otherwise -> Fail (outcome shown)
+                Left problem -> Fail problem,
             runTest "a target that is a .drv in the store is read from it and shown" $
               case document stored of
                 Just json

@@ -255,9 +255,11 @@ database what is valid, names the paths evaluation makes without writing
 them, and writes only what a fetcher downloads (`builtins.fetchGit` runs
 `git` from `PATH`) and what it builds for an import from derivation: an
 output whose derivation sets `allowSubstitutes = false`. It substitutes
-nothing. `build`, and the other commands that add what they evaluate to
-the store, use a read-write one, and once evaluation ends they add
-everything it made, references first, before anything is realised.
+nothing. `build`, `derivation show` and the other commands that add what
+they evaluate to the store use a read-write one, as `nix-build` and
+`nix derivation show` evaluate read-write, and once evaluation ends they
+add everything it made, references first, before anything is realised or
+printed.
 
 In a read-write session `builtins.storePath` and `builtins.appendContext`
 make the store path they name valid as they run, as upstream's do unless
