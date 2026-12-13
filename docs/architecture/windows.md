@@ -276,16 +276,19 @@ install that registers the service, and that account, are not built.
 
 A build through the daemon runs as the daemon's own account, since
 Windows has no build users yet. So a client `trusted-users` does not name
-is refused every request to build a derivation, whether a build, a check
-or a build with results, and whether or not the outputs are already valid
-or a cache holds them: the daemon refuses the request before any work,
-saying that only a user in `trusted-users` may build through it, and ends
-the connection. Such a client is still served queries, the paths it adds,
-and a store path named as a path, which is substituted. Upstream's daemon
-builds for every client it admits, whatever its builds run as. Once
-builds run as the build accounts of
-[the Windows sandbox](windows-sandbox.md), an untrusted client's build is
-served here too.
+has no builder run for it. The daemon refuses it a build, a check or a
+build with results of a derivation at the point the build would run its
+builder, once the outputs are found neither valid nor substitutable, as
+upstream refuses a build it will not run: the build fails with `Cannot
+build` and the derivation, a reason that only a user in `trusted-users` may
+have the daemon run a builder, and a hint, and the connection goes on. A
+check builds again, so it is refused. Such a client is served every output
+that is valid already or that a cache holds, a build whose builder is a
+builtin, which runs no program, the queries, the paths it adds, and a store
+path named as a path, which is substituted. Upstream's daemon builds for
+every client it admits, whatever its builds run as. Once builds run as the
+build accounts of [the Windows sandbox](windows-sandbox.md), an untrusted
+client's build is served here too.
 
 ## How Windows is checked
 
