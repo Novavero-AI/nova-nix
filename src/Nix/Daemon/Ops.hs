@@ -45,6 +45,8 @@ module Nix.Daemon.Ops
     buildResultsSince,
 
     -- * Trust
+    BuilderAccount (..),
+    currentBuilderAccount,
     Authorization (..),
     authorize,
     rootCensoring,
@@ -96,7 +98,7 @@ import Nix.Daemon.Protocol
     BuildMode (..),
     ContentAddressMethod,
     DaemonError (..),
-    DerivedPath,
+    DerivedPath (..),
     Field (..),
     GCAction (..),
     GCPaths (..),
@@ -581,6 +583,33 @@ absoluteLink link = Right (BS.cons slash (BS.intercalate (BS.singleton slash) (r
 -- Trust
 -- ---------------------------------------------------------------------------
 
+-- | What a daemon's builds run as, which decides whether a client the
+-- daemon does not trust may ask for one.
+data BuilderAccount
+  = -- | A build runs as upstream's daemon runs it, as a build user where
+    -- the daemon runs as root, and upstream's rule holds: a client the
+    -- daemon does not trust may build.
+    BuildsAsBuildUsers
+  | -- | A build runs as the account the daemon runs as.  A client that
+    -- could ask for one could run any builder as that account and write
+    -- the store paths other clients run, so only a client the daemon
+    -- trusts may build.
+    BuildsAsDaemon
+  deriving (Eq, Show)
+
+-- | What the builds of a daemon on this system run as.  Windows has no
+-- build users yet, so a build there runs as the account the daemon runs
+-- as, and a client the daemon does not trust may not build.  Windows
+-- becomes 'BuildsAsBuildUsers' once a build through the daemon runs as the
+-- account of a build slot, one of the accounts the Windows sandbox makes
+-- for builds, in place of the daemon's.
+currentBuilderAccount :: BuilderAccount
+#if defined(mingw32_HOST_OS)
+currentBuilderAccount = BuildsAsDaemon
+#else
+currentBuilderAccount = BuildsAsBuildUsers
+#endif
+
 -- | What becomes of a request.
 data Authorization
   = -- | The request, as the daemon performs it for this client.
@@ -593,15 +622,23 @@ data Authorization
     RefusedInWork !Text
   deriving (Eq, Show)
 
--- | Upstream's rules for what a client may ask.  A client the daemon
--- does not trust may not repair (an import's or a build's repair is not
--- atomic), its imports are always held to the signatures the store
+-- | What a client may ask, given what the daemon's builds run as and how
+-- far the daemon trusts the client.  Upstream's rules: a client the
+-- daemon does not trust may not repair (an import's or a build's repair is
+-- not atomic), its imports are always held to the signatures the store
 -- trusts and are never ultimate, and the roots it is shown are censored
 -- ('rootCensoring').  No client may have a collection ignore liveness.
 -- A refusal before work and one in work differ only in that the second
 -- leaves the connection open, which is where upstream checks each.
-authorize :: Trust -> Request -> Authorization
-authorize trust request = case request of
+--
+-- Upstream lets a client the daemon does not trust build, since its
+-- builds run as build users.  Where they run as the daemon's account
+-- ('BuildsAsDaemon') such a client may not realise a derivation's outputs,
+-- a build or a check of them, whichever operation asks.  It may still ask
+-- for a store path as it is, which is substituted and never built, and
+-- every other request is judged as it is where builds are upstream's.
+authorize :: BuilderAccount -> Trust -> Request -> Authorization
+authorize account trust request = case request of
   AddToStore upload
     | untrusted && atsRepair upload == Repair -> RefusedBeforeWork repairPathsRefusal
   AddToStoreNar (ValidPathInfo path info) repair _
@@ -614,12 +651,25 @@ authorize trust request = case request of
     | untrusted -> RefusedBeforeWork repairBuildRefusal
   BuildPathsWithResults _ BuildRepair
     | untrusted -> RefusedBeforeWork repairBuildRefusal
+  BuildPaths targets _
+    | refusedBuild targets -> RefusedBeforeWork buildsAsDaemonRefusal
+  BuildPathsWithResults targets _
+    | refusedBuild targets -> RefusedBeforeWork buildsAsDaemonRefusal
   VerifyStore _ Repair
     | untrusted -> RefusedInWork repairPathsRefusal
   CollectGarbage _ IgnoreLiveness -> RefusedInWork "you are not allowed to ignore liveness"
   _ -> Permitted request
   where
     untrusted = trust == NotTrusted
+    refusedBuild targets = untrusted && account == BuildsAsDaemon && any runsBuilder targets
+
+-- | Whether realising a derived path may run a builder: the outputs of a
+-- derivation are built, or checked, and a store path as it is is
+-- substituted.
+runsBuilder :: DerivedPath -> Bool
+runsBuilder = \case
+  DerivedOpaque _ -> False
+  DerivedBuilt _ _ -> True
 
 -- | Upstream's refusals of a repair to a client it does not trust, each
 -- worded as the operations that raise it word it.
@@ -627,6 +677,12 @@ repairPathsRefusal, repairStorePathsRefusal, repairBuildRefusal :: Text
 repairPathsRefusal = "you are not privileged to repair paths"
 repairStorePathsRefusal = "you are not privileged to repair store paths"
 repairBuildRefusal = "repairing is not allowed because you are not in 'trusted-users'"
+
+-- | The refusal of a build to a client the daemon does not trust, where
+-- its builds run as the daemon's own account ('BuildsAsDaemon'), which
+-- nova-nix words itself, as upstream's daemon has no such rule.
+buildsAsDaemonRefusal :: Text
+buildsAsDaemonRefusal = "this daemon runs builds as its own account, so only a user in 'trusted-users' may build through it; ask the daemon's administrator to add you"
 
 -- | Whether a client is shown what holds each root.
 rootCensoring :: Trust -> RootCensoring

@@ -50,6 +50,7 @@ import Nix.Config (NixConfig)
 import Nix.Daemon.Ops
   ( AddToStoreRequest (..),
     Authorization (..),
+    BuilderAccount,
     CheckSigs,
     ConnectionSettings (..),
     DaemonStore (..),
@@ -134,7 +135,10 @@ data ServerConfig = ServerConfig
     -- | How much a client is told until it sets its own verbosity.
     scVerbosity :: !Verbosity,
     -- | The daemon's settings, which each connection starts from.
-    scConfig :: !NixConfig
+    scConfig :: !NixConfig,
+    -- | What the daemon's builds run as, which decides whether a client it
+    -- does not trust may build ('authorize').
+    scBuilderAccount :: !BuilderAccount
   }
 
 -- | Why a connection ended.
@@ -237,7 +241,7 @@ serveOperations env =
       Just decoder ->
         receiveValue (envTransport env) decoder >>= \case
           Left err -> refusedBeforeWork (daemonError (decodeErrorText err))
-          Right request -> case authorize (envTrust env) request of
+          Right request -> case authorize (scBuilderAccount (envConfig env)) (envTrust env) request of
             RefusedBeforeWork message -> refusedBeforeWork (daemonError message)
             RefusedInWork message -> sendError env (daemonError message) >> serveOperations env
             Permitted permitted ->

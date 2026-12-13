@@ -405,7 +405,8 @@ serverConfigAt version =
       Conn.scVersion = version,
       Conn.scNixVersion = nixVersion,
       Conn.scVerbosity = Proto.Verbosity 3,
-      Conn.scConfig = defaultNixConfig
+      Conn.scConfig = defaultNixConfig,
+      Conn.scBuilderAccount = Ops.currentBuilderAccount
     }
 
 -- | One side of a connection in memory: it reads what the other side
