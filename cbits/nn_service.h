@@ -92,10 +92,12 @@ enum nn_service_log_level {
 
 /* Write MESSAGE to the Application event log as the event source
  * nn_service_start was given, at LEVEL, as event 1 with the message its
- * one string.  No message file is registered for the source, so the event
- * viewer shows the message after a note that the source has no
- * description.  A message the log does not take is dropped, as a logger
- * drops one it cannot deliver. */
+ * one string.  The message file the service's install registers for the
+ * source renders that id as its one string, so the event viewer shows the
+ * message as written; a source nothing registered, as one a service run by
+ * hand has, shows it after a note that the source has no description.  A
+ * message the log does not take is dropped, as a logger drops one it
+ * cannot deliver. */
 void nn_service_log(int level, const wchar_t *message);
 
 #endif

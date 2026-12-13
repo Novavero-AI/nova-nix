@@ -25,6 +25,7 @@ import Test.Daemon (testDaemonAdds, testDaemonAuth, testDaemonBuilds, testDaemon
 import Test.DaemonClient (testDaemonClient, testDaemonClientIO)
 import Test.DaemonPipe (daemonPipeAccounts, daemonPipeAccountsFlag, testDaemonPipe, testDaemonPipeIO)
 import Test.DaemonService (testDaemonService, testDaemonServiceIO)
+import Test.DaemonServiceInstall (testDaemonServiceInstall)
 import Test.DaemonStore (testDaemonStore, testDaemonStoreIO)
 import Test.Derivation (testBatchG, testDerivation, testDerivationType, testDerivationWrapper, testDevelopCapture, testDevelopEnvironment, testDevelopShell, testFromATerm, testInputAddressed, testStructuredAttrs)
 import Test.DerivationShow (testDerivationFormat, testDerivationGoldens, testDerivationJson, testDerivationRefusals, testDerivationShowArgs)
@@ -383,6 +384,7 @@ runSuite = do
           testDaemonPipeIO,
           testDaemonService,
           testDaemonServiceIO,
+          testDaemonServiceInstall,
           testDaemonBuilds,
           testDaemonAdds,
           testDaemonClient,

@@ -41,9 +41,11 @@
 --
 -- A service has no console, so 'hostLogger' gives it a logger that writes
 -- each message to the Application event log under the source
--- 'serviceName', at the level the message has.  No message file is
--- registered for the source, so the event viewer shows each message after
--- a note that the source has none.
+-- 'serviceName', at the level the message has.  The install of the service
+-- ("Nix.Daemon.ServiceInstall") registers a message file for the source
+-- that renders each event as the message, so the event viewer shows it as
+-- written; a source nothing registered shows each message after a note
+-- that the source has no description.
 module Nix.Daemon.Service
   ( -- * The host
     ServiceHost (InConsole, AsService),

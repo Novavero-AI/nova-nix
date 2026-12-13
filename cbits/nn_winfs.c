@@ -1,3 +1,12 @@
+#ifdef _WIN32
+/* Opening a file by its ID, listing a directory by ID and reading a volume
+ * through a handle are Windows Vista's, so a toolchain whose default is
+ * older is told the version before any header names it. */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#endif
+
 #include "nn_winfs.h"
 
 #ifdef _WIN32
@@ -148,10 +157,30 @@ unsigned long nn_file_create_sddl(const wchar_t *path, const wchar_t *sddl,
   return error;
 }
 
+/* The owner and DACL of the open node, as the self-relative descriptor
+ * GetSecurityInfo returns, in *descriptor for the caller to LocalFree, and
+ * its length in *length.  The handle holds READ_CONTROL. */
+static unsigned long read_owner_dacl(HANDLE node, void **descriptor,
+                                     unsigned long *length,
+                                     const char **failed) {
+  PSECURITY_DESCRIPTOR read = NULL;
+  DWORD error =
+      GetSecurityInfo(node, SE_FILE_OBJECT,
+                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                      NULL, NULL, NULL, NULL, &read);
+
+  if (error != ERROR_SUCCESS) {
+    *failed = "GetSecurityInfo";
+    return error;
+  }
+  *descriptor = read;
+  *length = GetSecurityDescriptorLength(read);
+  return ERROR_SUCCESS;
+}
+
 unsigned long nn_entry_security(const wchar_t *path, void **descriptor,
                                 unsigned long *length, const char **failed) {
   HANDLE entry;
-  PSECURITY_DESCRIPTOR read = NULL;
   DWORD error;
 
   *descriptor = NULL;
@@ -170,18 +199,9 @@ unsigned long nn_entry_security(const wchar_t *path, void **descriptor,
     *failed = "CreateFileW";
     return GetLastError();
   }
-  error =
-      GetSecurityInfo(entry, SE_FILE_OBJECT,
-                      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                      NULL, NULL, NULL, NULL, &read);
+  error = read_owner_dacl(entry, descriptor, length, failed);
   CloseHandle(entry);
-  if (error != ERROR_SUCCESS) {
-    *failed = "GetSecurityInfo";
-    return error;
-  }
-  *descriptor = read;
-  *length = GetSecurityDescriptorLength(read);
-  return ERROR_SUCCESS;
+  return error;
 }
 
 /* Whether this process's token is granted access by the owner and DACL of
@@ -342,23 +362,53 @@ unsigned long nn_descriptor_from_sddl(const wchar_t *sddl, void **descriptor) {
   return ERROR_SUCCESS;
 }
 
+/* The owner, NULL where the descriptor names none, and the DACL of a
+ * security descriptor. */
+static unsigned long descriptor_parts(void *descriptor, PSID *owner, PACL *dacl,
+                                      const char **failed) {
+  BOOL present = FALSE;
+  BOOL defaulted = FALSE;
+
+  *owner = NULL;
+  *dacl = NULL;
+  if (!GetSecurityDescriptorOwner(descriptor, owner, &defaulted)) {
+    *failed = "GetSecurityDescriptorOwner";
+    return GetLastError();
+  }
+  if (!GetSecurityDescriptorDacl(descriptor, &present, dacl, &defaulted)) {
+    *failed = "GetSecurityDescriptorDacl";
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+/* Give the open node the DACL, protected, and the owner where there is one.
+ * The handle holds WRITE_DAC, and WRITE_OWNER where an owner is given. */
+static unsigned long write_owner_dacl(HANDLE node, PSID owner, PACL dacl,
+                                      const char **failed) {
+  DWORD error = SetSecurityInfo(node, SE_FILE_OBJECT,
+                                (owner ? OWNER_SECURITY_INFORMATION : 0) |
+                                    DACL_SECURITY_INFORMATION |
+                                    PROTECTED_DACL_SECURITY_INFORMATION,
+                                owner, NULL, dacl, NULL);
+
+  if (error != ERROR_SUCCESS) {
+    *failed = "SetSecurityInfo";
+  }
+  return error;
+}
+
 unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
                                       const char **failed) {
   PSID owner = NULL;
   PACL dacl = NULL;
-  BOOL present = FALSE;
-  BOOL defaulted = FALSE;
   HANDLE entry;
   DWORD error;
 
   *failed = NULL;
-  if (!GetSecurityDescriptorOwner(descriptor, &owner, &defaulted)) {
-    *failed = "GetSecurityDescriptorOwner";
-    return GetLastError();
-  }
-  if (!GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted)) {
-    *failed = "GetSecurityDescriptorDacl";
-    return GetLastError();
+  error = descriptor_parts(descriptor, &owner, &dacl, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
   }
   /* WRITE_DAC is the right the DACL's write takes, and WRITE_OWNER the
    * owner's, asked for only when there is an owner to write: an owner
@@ -374,15 +424,8 @@ unsigned long nn_entry_set_owner_dacl(const wchar_t *path, void *descriptor,
     *failed = "CreateFileW";
     return GetLastError();
   }
-  error = SetSecurityInfo(entry, SE_FILE_OBJECT,
-                          (owner ? OWNER_SECURITY_INFORMATION : 0) |
-                              DACL_SECURITY_INFORMATION |
-                              PROTECTED_DACL_SECURITY_INFORMATION,
-                          owner, NULL, dacl, NULL);
+  error = write_owner_dacl(entry, owner, dacl, failed);
   CloseHandle(entry);
-  if (error != ERROR_SUCCESS) {
-    *failed = "SetSecurityInfo";
-  }
   return error;
 }
 
@@ -1208,6 +1251,460 @@ unsigned long nn_account_name(const wchar_t *sid, wchar_t **name,
   wmemcpy(joined + prefix, account, accountLength + 1);
   *name = joined;
   return ERROR_SUCCESS;
+}
+
+/* The rights a node is opened with, once, for the whole of what a handover
+ * does to it: reading its attributes, its owner and DACL, and writing both,
+ * and for a directory listing it.  They are named and no more, and none is a
+ * right to its data or to delete it, which another opener's share mode
+ * would refuse to a handle opened beside it: a store file the daemon holds
+ * open, a database among them, is opened like any other.  A node that
+ * refuses one of them is refused to the handover. */
+#define NODE_ACCESS                                                            \
+  (READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES)
+#define NODE_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+
+/* Opening a directory takes backup semantics, and a link is opened as
+ * itself, never followed. */
+#define NODE_FLAGS (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+
+/* The size of the buffer a directory's listing is read through. */
+#define CHILD_LIST_BUFFER_BYTES 65536
+
+/* One entry of the listing nn_node_children returns is padded to a
+ * multiple of this many bytes, so each starts aligned for its 64-bit ID. */
+#define CHILD_RECORD_ALIGN 8
+
+/* How many bytes of an entry come before its name: the 64-bit ID, the
+ * attributes, 32 bits, and the name's length, 32 bits. */
+#define CHILD_RECORD_HEADER_BYTES 16
+
+/* The information class of NtQueryInformationFile that lists the names of
+ * a file's hard links (FileHardLinkInformation), and where its parts are:
+ * a FILE_LINKS_INFORMATION is the bytes needed and the entries returned,
+ * 32 bits each, then the entries; a FILE_LINK_ENTRY_INFORMATION is the
+ * offset of the next entry, 32 bits, the file ID of the directory the name
+ * is in, 64 bits and aligned to 8, the name's length in bytes, 32 bits, and
+ * the name.  The layout is the kernel's, which no header gives. */
+enum { NN_FILE_HARD_LINK_INFORMATION = 46 };
+#define LINKS_ENTRY_COUNT_OFFSET 4
+#define LINKS_FIRST_ENTRY_OFFSET 8
+#define LINK_NEXT_OFFSET 0
+#define LINK_PARENT_OFFSET 8
+#define LINK_MINIMUM_BYTES 20
+
+/* The first size, and the most, the answer for a file's links is asked for:
+ * a name is at most 32767 wide characters and a file at most 1023 names,
+ * so the most is well past what a file can hold. */
+#define LINKS_INITIAL_BYTES 4096
+#define LINKS_MAXIMUM_BYTES (16 * 1024 * 1024)
+
+/* NTSTATUS values, which only the DDK headers name: the answers that say
+ * the buffer given was too small. */
+#define NN_STATUS_BUFFER_OVERFLOW ((NTSTATUS)0x80000005L)
+#define NN_STATUS_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004L)
+#define NN_STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023L)
+
+typedef NTSTATUS(NTAPI *nn_nt_query_information_file)(HANDLE, PIO_STATUS_BLOCK,
+                                                      PVOID, ULONG, ULONG);
+typedef ULONG(NTAPI *nn_rtl_nt_status_to_dos_error)(NTSTATUS);
+
+/* The export of ntdll, which is always loaded but not on the link line,
+ * called NAME, or NULL. */
+static FARPROC ntdll_export(const char *name) {
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+
+  return ntdll == NULL ? NULL : GetProcAddress(ntdll, name);
+}
+
+/* The Win32 error an NTSTATUS stands for. */
+static unsigned long dos_error(NTSTATUS status) {
+  nn_rtl_nt_status_to_dos_error convert =
+      (nn_rtl_nt_status_to_dos_error)ntdll_export("RtlNtStatusToDosError");
+
+  return convert == NULL ? ERROR_GEN_FAILURE : convert(status);
+}
+
+unsigned long nn_node_open(const wchar_t *path, void **node,
+                           const char **failed) {
+  HANDLE opened;
+
+  *node = NULL;
+  *failed = NULL;
+  opened = CreateFileW(path, NODE_ACCESS | FILE_LIST_DIRECTORY, NODE_SHARE,
+                       NULL, OPEN_EXISTING, NODE_FLAGS, NULL);
+  if (opened == INVALID_HANDLE_VALUE) {
+    *failed = "CreateFileW";
+    return GetLastError();
+  }
+  *node = opened;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_open_child(void *parent, unsigned long long id,
+                                 int directory, void **node,
+                                 const char **failed) {
+  FILE_ID_DESCRIPTOR descriptor;
+  HANDLE opened;
+  DWORD access = directory ? NODE_ACCESS | FILE_LIST_DIRECTORY : NODE_ACCESS;
+
+  *node = NULL;
+  *failed = NULL;
+  memset(&descriptor, 0, sizeof descriptor);
+  descriptor.dwSize = sizeof descriptor;
+  descriptor.Type = FileIdType;
+  descriptor.FileId.QuadPart = (LONGLONG)id;
+  opened = OpenFileById(parent, &descriptor, access, NODE_SHARE, NULL,
+                        NODE_FLAGS);
+  if (opened == INVALID_HANDLE_VALUE) {
+    *failed = "OpenFileById";
+    return GetLastError();
+  }
+  *node = opened;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_info(void *node, unsigned long *attributes,
+                           unsigned long *links, unsigned long long *id,
+                           const char **failed) {
+  BY_HANDLE_FILE_INFORMATION information;
+
+  *attributes = 0;
+  *links = 0;
+  *id = 0;
+  *failed = NULL;
+  if (!GetFileInformationByHandle(node, &information)) {
+    *failed = "GetFileInformationByHandle";
+    return GetLastError();
+  }
+  *attributes = information.dwFileAttributes;
+  *links = information.nNumberOfLinks;
+  *id = ((unsigned long long)information.nFileIndexHigh << 32) |
+        information.nFileIndexLow;
+  return ERROR_SUCCESS;
+}
+
+/* Whether the NTSTATUS says the buffer was too small for the answer. */
+static int buffer_too_small(NTSTATUS status) {
+  return status == NN_STATUS_BUFFER_OVERFLOW ||
+         status == NN_STATUS_INFO_LENGTH_MISMATCH ||
+         status == NN_STATUS_BUFFER_TOO_SMALL;
+}
+
+/* Ask for the node's links in a buffer of SIZE bytes, in *BUFFER for the
+ * caller to release with LocalFree, doubling SIZE and asking again until
+ * the answer fits.  *USED is the bytes of the answer. */
+static unsigned long query_links(void *node,
+                                 nn_nt_query_information_file query,
+                                 BYTE **buffer, size_t *used,
+                                 const char **failed) {
+  size_t size = LINKS_INITIAL_BYTES;
+
+  *buffer = NULL;
+  *used = 0;
+  while (1) {
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS status;
+
+    *buffer = LocalAlloc(LMEM_FIXED, size);
+    if (*buffer == NULL) {
+      *failed = "LocalAlloc";
+      return GetLastError();
+    }
+    memset(&iosb, 0, sizeof iosb);
+    status = query(node, &iosb, *buffer, (ULONG)size,
+                   NN_FILE_HARD_LINK_INFORMATION);
+    if (status >= 0) {
+      *used = (size_t)iosb.Information;
+      return ERROR_SUCCESS;
+    }
+    LocalFree(*buffer);
+    *buffer = NULL;
+    if (!buffer_too_small(status)) {
+      *failed = "NtQueryInformationFile";
+      return dos_error(status);
+    }
+    if (size >= LINKS_MAXIMUM_BYTES) {
+      *failed = "NtQueryInformationFile";
+      return ERROR_INSUFFICIENT_BUFFER;
+    }
+    size *= 2;
+  }
+}
+
+unsigned long nn_node_link_parents(void *node, unsigned long long **parents,
+                                   unsigned long *count,
+                                   const char **failed) {
+  nn_nt_query_information_file query =
+      (nn_nt_query_information_file)ntdll_export("NtQueryInformationFile");
+  BYTE *buffer = NULL;
+  size_t used = 0;
+  size_t offset = LINKS_FIRST_ENTRY_OFFSET;
+  ULONG entries = 0;
+  ULONG next = 0;
+  ULONG at;
+  unsigned long long *ids;
+  unsigned long error;
+
+  *parents = NULL;
+  *count = 0;
+  *failed = NULL;
+  if (query == NULL) {
+    *failed = "NtQueryInformationFile";
+    return ERROR_PROC_NOT_FOUND;
+  }
+  error = query_links(node, query, &buffer, &used, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  if (used < LINKS_FIRST_ENTRY_OFFSET) {
+    LocalFree(buffer);
+    *failed = "NtQueryInformationFile";
+    return ERROR_INVALID_DATA;
+  }
+  memcpy(&entries, buffer + LINKS_ENTRY_COUNT_OFFSET, sizeof entries);
+  ids = LocalAlloc(LMEM_FIXED, (entries == 0 ? 1 : entries) * sizeof *ids);
+  if (ids == NULL) {
+    *failed = "LocalAlloc";
+    error = GetLastError();
+    LocalFree(buffer);
+    return error;
+  }
+  for (at = 0; at < entries; at++) {
+    if (offset + LINK_MINIMUM_BYTES > used) {
+      LocalFree(ids);
+      LocalFree(buffer);
+      *failed = "NtQueryInformationFile";
+      return ERROR_INVALID_DATA;
+    }
+    memcpy(&ids[at], buffer + offset + LINK_PARENT_OFFSET, sizeof ids[at]);
+    memcpy(&next, buffer + offset + LINK_NEXT_OFFSET, sizeof next);
+    if (next == 0 && at + 1 < entries) {
+      LocalFree(ids);
+      LocalFree(buffer);
+      *failed = "NtQueryInformationFile";
+      return ERROR_INVALID_DATA;
+    }
+    offset += next;
+  }
+  LocalFree(buffer);
+  *parents = ids;
+  *count = entries;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_volume(void *node, int *kind, const char **failed) {
+  /* A volume's file system name is at most MAX_PATH characters. */
+  WCHAR name[MAX_PATH + 1];
+
+  *kind = NN_VOLUME_OTHER;
+  *failed = NULL;
+  if (!GetVolumeInformationByHandleW(node, NULL, 0, NULL, NULL, NULL, name,
+                                     sizeof name / sizeof name[0])) {
+    *failed = "GetVolumeInformationByHandleW";
+    return GetLastError();
+  }
+  if (lstrcmpiW(name, L"NTFS") == 0) {
+    *kind = NN_VOLUME_NTFS;
+  } else if (lstrcmpiW(name, L"ReFS") == 0) {
+    *kind = NN_VOLUME_REFS;
+  }
+  return ERROR_SUCCESS;
+}
+
+/* Whether a listed name is the directory's own or its parent's entry. */
+static int dot_entry(const WCHAR *name, size_t chars) {
+  return (chars == 1 && name[0] == L'.') ||
+         (chars == 2 && name[0] == L'.' && name[1] == L'.');
+}
+
+/* Add the listed entry, given the length of its name in characters, to the
+ * records at *RECORDS, which hold *USED of *CAPACITY bytes, growing them
+ * when they are full. */
+static unsigned long append_child(BYTE **records, size_t *used,
+                                  size_t *capacity,
+                                  const FILE_ID_BOTH_DIR_INFO *entry,
+                                  size_t chars) {
+  size_t size = CHILD_RECORD_HEADER_BYTES + chars * sizeof(WCHAR);
+  BYTE *at;
+  ULONGLONG id = (ULONGLONG)entry->FileId.QuadPart;
+  DWORD attributes = entry->FileAttributes;
+  DWORD length = (DWORD)chars;
+
+  size = (size + CHILD_RECORD_ALIGN - 1) / CHILD_RECORD_ALIGN *
+         CHILD_RECORD_ALIGN;
+  if (*used + size > *capacity) {
+    size_t grown = *capacity == 0 ? CHILD_LIST_BUFFER_BYTES : *capacity * 2;
+    BYTE *bigger;
+
+    while (grown < *used + size) {
+      grown *= 2;
+    }
+    bigger = LocalAlloc(LMEM_FIXED, grown);
+    if (bigger == NULL) {
+      return GetLastError();
+    }
+    if (*records != NULL) {
+      memcpy(bigger, *records, *used);
+      LocalFree(*records);
+    }
+    *records = bigger;
+    *capacity = grown;
+  }
+  at = *records + *used;
+  memset(at, 0, size);
+  memcpy(at, &id, sizeof id);
+  memcpy(at + sizeof id, &attributes, sizeof attributes);
+  memcpy(at + sizeof id + sizeof attributes, &length, sizeof length);
+  memcpy(at + CHILD_RECORD_HEADER_BYTES, entry->FileName,
+         chars * sizeof(WCHAR));
+  *used += size;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_children(void *directory, void **list,
+                               unsigned long *bytes, const char **failed) {
+  BYTE *buffer;
+  BYTE *records = NULL;
+  size_t used = 0;
+  size_t capacity = 0;
+  FILE_INFO_BY_HANDLE_CLASS request = FileIdBothDirectoryRestartInfo;
+  unsigned long error = ERROR_SUCCESS;
+  int more = 1;
+
+  *list = NULL;
+  *bytes = 0;
+  *failed = NULL;
+  buffer = LocalAlloc(LMEM_FIXED, CHILD_LIST_BUFFER_BYTES);
+  if (buffer == NULL) {
+    *failed = "LocalAlloc";
+    return GetLastError();
+  }
+  while (more && error == ERROR_SUCCESS) {
+    const FILE_ID_BOTH_DIR_INFO *entry;
+    int last = 0;
+
+    if (!GetFileInformationByHandleEx(directory, request, buffer,
+                                      CHILD_LIST_BUFFER_BYTES)) {
+      error = GetLastError();
+      more = 0;
+      if (error == ERROR_NO_MORE_FILES) {
+        error = ERROR_SUCCESS;
+      } else {
+        *failed = "GetFileInformationByHandleEx";
+      }
+      continue;
+    }
+    request = FileIdBothDirectoryInfo;
+    entry = (const FILE_ID_BOTH_DIR_INFO *)buffer;
+    while (!last && error == ERROR_SUCCESS) {
+      size_t chars = entry->FileNameLength / sizeof(WCHAR);
+
+      if (!dot_entry(entry->FileName, chars)) {
+        error = append_child(&records, &used, &capacity, entry, chars);
+        if (error != ERROR_SUCCESS) {
+          *failed = "LocalAlloc";
+        }
+      }
+      last = entry->NextEntryOffset == 0;
+      if (!last) {
+        entry = (const FILE_ID_BOTH_DIR_INFO *)((const BYTE *)entry +
+                                                entry->NextEntryOffset);
+      }
+    }
+  }
+  LocalFree(buffer);
+  if (error != ERROR_SUCCESS) {
+    if (records != NULL) {
+      LocalFree(records);
+    }
+    return error;
+  }
+  *list = records;
+  *bytes = (unsigned long)used;
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_node_security(void *node, void **descriptor,
+                               unsigned long *length, const char **failed) {
+  *descriptor = NULL;
+  *length = 0;
+  *failed = NULL;
+  return read_owner_dacl(node, descriptor, length, failed);
+}
+
+unsigned long nn_node_set_security(void *node, void *descriptor,
+                                   const char **failed) {
+  PSID owner = NULL;
+  PACL dacl = NULL;
+  unsigned long error;
+
+  *failed = NULL;
+  error = descriptor_parts(descriptor, &owner, &dacl, failed);
+  if (error != ERROR_SUCCESS) {
+    return error;
+  }
+  /* The kernel call sets the node the handle is open to and nothing more,
+   * where SetSecurityInfo passes the inheritable entries of a DACL on to
+   * the node's existing children by walking them itself: the entries of a
+   * directory are handed over through handles of their own, so the walk
+   * must be the only thing that writes them.  Microsoft advises against
+   * this call for file system objects because it skips that inheritance
+   * handling: merging the parent's inheritable entries, passing them down
+   * and marking the DACL as inherited.  Each DACL written here is
+   * protected and holds no inherited entry, and nothing is to be passed
+   * down, so none of that applies. */
+  if (!SetKernelObjectSecurity(node,
+                               (owner ? OWNER_SECURITY_INFORMATION : 0) |
+                                   DACL_SECURITY_INFORMATION |
+                                   PROTECTED_DACL_SECURITY_INFORMATION,
+                               descriptor)) {
+    *failed = "SetKernelObjectSecurity";
+    return GetLastError();
+  }
+  return ERROR_SUCCESS;
+}
+
+unsigned long nn_final_path(const wchar_t *path, wchar_t **final,
+                            const char **failed) {
+  HANDLE file;
+  DWORD chars;
+  WCHAR *name;
+  unsigned long error = ERROR_SUCCESS;
+
+  *final = NULL;
+  *failed = NULL;
+  /* The open follows every link on the way and the last, and takes the one
+   * right a handle needs to be asked its name. */
+  file = CreateFileW(path, FILE_READ_ATTRIBUTES, NODE_SHARE, NULL,
+                     OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (file == INVALID_HANDLE_VALUE) {
+    *failed = "CreateFileW";
+    return GetLastError();
+  }
+  chars = GetFinalPathNameByHandleW(file, NULL, 0,
+                                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (chars == 0) {
+    *failed = "GetFinalPathNameByHandleW";
+    error = GetLastError();
+  } else {
+    name = LocalAlloc(LMEM_FIXED, chars * sizeof(WCHAR));
+    if (name == NULL) {
+      *failed = "LocalAlloc";
+      error = GetLastError();
+    } else if (GetFinalPathNameByHandleW(
+                   file, name, chars,
+                   FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) >= chars) {
+      /* The name grew between the two calls. */
+      *failed = "GetFinalPathNameByHandleW";
+      error = ERROR_INSUFFICIENT_BUFFER;
+      LocalFree(name);
+    } else {
+      *final = name;
+    }
+  }
+  CloseHandle(file);
+  return error;
 }
 
 #else /* !_WIN32 */

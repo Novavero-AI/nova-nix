@@ -268,11 +268,95 @@ Started by the Service Control Manager, the daemon runs as a Windows
 service: it reports its state, stops when it is asked to stop or the
 machine shuts down, and writes what it says to the Application event log
 under the source `nova-nix`. Started any other way, it runs in the
-console as whoever starts it. It is designed to run as a service under
-the virtual account `NT SERVICE\nova-nix`, which would keep the store in
-place of the installing user, so that a user who cannot write the store,
-and whom `trusted-users` names, builds into it through the service. The
-install that registers the service, and that account, are not built.
+console as whoever starts it. `nova-nix daemon install`, from an elevated
+session, registers it as the service `nova-nix`, which starts at boot
+and runs as the virtual account `NT SERVICE\nova-nix`, and
+`nova-nix daemon uninstall` removes it.
+
+The service keeps the store in place of the user who installed. The
+store's root is the directory that holds the store directory, `C:\nix` for
+the default store, or the store directory itself where it sits directly in a
+drive's root. The install replaces that user with the service in the owner
+and the access list of the root and of every node under it, and gives a
+node the user owned to Administrators, which an elevated administrator may
+assign where the service's SID is one only a process with the restore
+privilege may. A node another account owns keeps its owner. Every other
+entry of a node it changes stays, in a protected list of the node's own,
+and the service is then the one account that writes the store: a user who
+cannot write it reads it and has paths added to it through the service,
+and builds through it if `trusted-users` names them.
+Nothing above the root is changed. Each directory above it, the drive's
+root apart, must already be changeable by no account but the service,
+SYSTEM and Administrators, since an account that could change one could
+replace the root. The root holds the store directory alone, so that
+handing over everything in it hands over nothing else; any other entry is
+refused by name. The store must exist, which the install does not make: use
+the store once with nova-nix first. The root, the store directory and its
+state directory must pass the service's own check of a store as the install
+leaves them, so that an install cannot leave a store the service refuses.
+
+Each node is opened once, for reading its attributes and its owner and
+access list, for changing the last two, and for listing a directory, and
+for nothing else: no right to its data or to delete it, which a process that
+holds the file open could refuse to share, as the daemon holds a store's
+database. Its security is read, listed and written through that handle, by
+the call that changes the node alone, since the usual one passes the
+inheritable entries of an access list on to the node's existing children,
+which the walk writes itself. A directory's entries are opened by the file
+IDs it lists them with, so no path is resolved twice and a link swapped in
+during the walk is not followed; an entry listed and gone when it is opened
+is passed over, and one it is refused is a refusal. A link is handed over as
+itself and never followed. The install refuses a node it cannot open for
+that, naming it, a node with an entry that is not a plain allow entry, a
+file with a name in a directory outside the root, since its access is one
+for every name (a file whose every name is under the root is handed over), a
+store on a volume that is not NTFS, a Dev Drive among them, whose file IDs
+are 128 bits wide, and a run as SYSTEM, Administrators or the service
+itself. Every node is read and every refusal found before the first node is
+written, and the pass that writes holds to the directories the first pass
+found, so a name made outside the root in between is refused too. The
+service is registered last, so a refusal changes nothing. A run that fails
+while writing leaves nodes handed over, and running it again finishes them,
+since a node already handed over is left as it is. A service already
+installed is stopped before the first node is written.
+
+The service runs the executable that `daemon install` is run from, found
+through any link to its final path, which is the path registered. The
+install refuses it unless it and each directory above it, the drive's root
+apart, are owned by SYSTEM, Administrators or TrustedInstaller, changeable
+by no other account, and readable and runnable by the service or a group its
+token holds (Users, Everyone, Authenticated Users or SERVICE), since an
+account that could replace it could replace the program that holds the
+store. nova-nix installed under Program Files meets that. A folder an
+elevated administrator makes can be owned by that administrator's own
+account, one under Program Files included, which is refused as any owner
+but those three is; the refusal says who owns it, or which account may
+change it and how, and a directory must be owned by Administrators or SYSTEM.
+The service makes the same check of its own executable each time it starts,
+and when it fails writes the refusal to the event log and stops with the
+service-specific exit code 3. A path with a percent sign in it is refused,
+since the Service Control Manager expands environment variable references in
+a service's command line.
+
+The uninstall checks the store as the install does, stops the service,
+waiting up to 30 seconds, hands the store to the user who runs it, not
+whoever installed, because nothing records who that was, deletes the
+service and removes its Event Log source. A node the service owns becomes
+that user's, and a node another account owns keeps its owner. It hands back
+the store the service's command line names, or the one `--store` names,
+which is how a store is handed back once its service is gone. A store whose
+root does not exist has nothing to hand back, and the service is deleted all
+the same.
+
+The service's token keeps SeChangeNotifyPrivilege and no other privilege;
+the daemon reads a client's identity from the pipe and acts as no client. A
+service that fails is started again after 5 seconds, then 30, then 60, also
+when it stopped with an error. The install registers the Event Log source with `EventCreate.exe`
+as its message file, which gives each event the text of its one string, so
+the event viewer shows the daemon's messages as written. An install over a
+service installed for the same store updates it, so that moving or
+upgrading nova-nix is one more install; one installed for another store is
+refused until it is uninstalled.
 
 A build through the daemon runs as the daemon's own account, since
 Windows has no build users yet. So a client `trusted-users` does not name
@@ -306,7 +390,9 @@ itself: CI builds nova-nix there and runs its test suite, checks
 that a new store and its build directories are closed to other users and
 that a store under a directory another account could change is refused,
 runs the sandbox helper as build accounts under a test service, runs the
-daemon as a service that `sc start` and `sc stop` control, and with each
+daemon as a service that `sc start` and `sc stop` control, installs it as
+the service `daemon install` registers, has a standard user read and add
+to the store through it and uninstalls it, and with each
 change that lands builds the start of nova-pkgs' bootstrap chain,
 from its seed to `kaem`, on x64 and Arm, and GNU Hello on x64. A pull
 request that changes only light paths, such as documentation and the

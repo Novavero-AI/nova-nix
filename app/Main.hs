@@ -56,6 +56,7 @@ import Nix.Daemon.LocalStore (newServedStore, serveLocal)
 import Nix.Daemon.Ops (ClientSettings (..), builderAccountFor)
 import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWithPath, latestVersionNumber)
 import Nix.Daemon.Service (ServiceHost (..), hostLogger, reportRunning, serviceName, withServiceHost)
+import Nix.Daemon.ServiceInstall (Installation (..), Registration (..), Removal (..), installService, serviceAccount, uninstallService)
 import Nix.Daemon.StoreChoice (StoreChoice (..), StoreProbe (..), StoreTarget (..), chooseStore, parseStoreTarget, storeOverride, storeReference)
 import Nix.DependencyGraph (DepNode (..), buildDepGraphFrom)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, drvFileATerm, drvFileDerivation, drvFilePath, toATerm)
@@ -99,7 +100,7 @@ import Nix.Realise (BuildMode (..), ordinaryFailureStatus, statusExitCode)
 import Nix.SearchPath (LookupPathSources (..), NixPathFlag (..), lookupPathEntries, readDefaultNixPath)
 import Nix.Signals (interruptOnTermination)
 import Nix.Store (DeleteOutcome (..), GcRoot (..), Store (..), UpstreamHazard (..), canonicalStoreDir, closeStore, collectGarbage, deleteStorePaths, findRoots, gcSummaryLine, isValid, openStore, resolveDeleteTarget, storeEntryNameText, upstreamManagedRefusal, useStoreFileMask)
-import Nix.Store.Access (probeStoreWriting)
+import Nix.Store.Access (checkServiceBinary, probeStoreWriting)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathToFilePath, storePathToText)
@@ -295,6 +296,8 @@ main = withUtf8Console $ \console -> do
     CmdKeyGenerateSecret keyName -> keyGenerateSecretCommand keyName
     CmdKeyConvertSecretToPublic -> keyConvertSecretToPublicCommand
     CmdDaemon trust socketPath -> daemonCommand config opts trust socketPath
+    CmdDaemonInstall -> daemonInstallCommand opts
+    CmdDaemonUninstall -> daemonUninstallCommand opts
     CmdUsage -> mapM_ (TIO.hPutStrLn stderr) helpLines >> exitFailure
     CmdHelp -> toStdout (mapM_ TIO.putStrLn helpLines)
     CmdVersion -> toStdout (putStrLn versionLine)
@@ -1343,16 +1346,17 @@ directoryStore spelling = do
 -- | The store the daemon command serves, from @--store@ alone: it serves
 -- a store it opens itself, so neither the @store@ setting nor
 -- @NIX_REMOTE@ is read, and a store reached through a daemon is refused.
--- A refusal goes to the function given, which says it where the daemon
--- says what it says.
-daemonStoreDir :: (T.Text -> IO StoreDir) -> CliOpts -> IO StoreDir
-daemonStoreDir refuse opts = case optStore opts of
+-- A refusal goes to the function given, which says it where the command
+-- says what it says, and the one for a store reached through a daemon
+-- leads with the command's name, given.
+daemonStoreDir :: T.Text -> (T.Text -> IO StoreDir) -> CliOpts -> IO StoreDir
+daemonStoreDir command refuse opts = case optStore opts of
   Nothing -> resolve Nothing
   Just arg -> argumentBytes arg >>= maybe (refuse (unspellableArgument "--store")) (resolve . Just)
   where
     resolve flag = case parseStoreTarget (storeReference flag Nothing Nothing) of
       Left message -> refuse ("error: " <> message)
-      Right (DaemonSocket _) -> refuse "daemon: --store names a store reached through a daemon; the daemon serves a store it opens itself"
+      Right (DaemonSocket _) -> refuse (command <> ": --store names a store reached through a daemon; the daemon serves a store it opens itself")
       Right (LocalStore (Just directory)) -> directoryStore directory
       Right (LocalStore Nothing) -> canonicalStoreDir platformStoreDir
       Right AutoStore -> canonicalStoreDir platformStoreDir
@@ -1948,9 +1952,11 @@ storeGcCommand storeDir printRoots = do
 --
 -- The command runs in the host 'withServiceHost' gives it, from choosing
 -- its store on.  On Windows, started by the Service Control Manager, the
--- daemon is a service: it is reported as running once it listens, stops
--- when it is asked to, and says what it says, its refusals included, in
--- the Application event log.  Started any other way, here and on every
+-- daemon is a service: it first checks that its own executable is where
+-- only administrators can change it, as install checked, and stops with
+-- 'untrustedExecutableStatus' if it is not ('verifyOwnExecutable'); it is
+-- reported as running once it listens, stops when it is asked to, and
+-- says what it says, its refusals included, in the Application event log.  Started any other way, here and on every
 -- other system, it says it on stderr.  What comes before the command, the
 -- arguments and the settings read, fails on stderr in either case, which a
 -- service has none of, so a service whose command line or @nix.conf@ is
@@ -1961,7 +1967,10 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
   logger <- hostLogger host <$> cliLogger
   let refuse :: T.Text -> IO a
       refuse = refuseDaemon host logger
-  storeDir <- daemonStoreDir refuse opts
+  case host of
+    InConsole -> pure ()
+    AsService -> verifyOwnExecutable logger
+  storeDir <- daemonStoreDir "daemon" refuse opts
   upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (refuse . ("daemon: " <>))
   socketPath <- maybe (daemonSocketPath >>= either (refuse . ("daemon: " <>)) pure) (socketPathBytes refuse) socketPathArg
   auth <- authSettingsFor config
@@ -2003,6 +2012,54 @@ servingUntilInterrupted = handleJust userInterrupt (const (BS.hPut stderr shutti
 shuttingDownLine :: BS.ByteString
 shuttingDownLine = "\rshutting down\ESC[K"
 
+-- | Register the daemon as a Windows service for the store @--store@ names,
+-- as 'daemonStoreDir' resolves it, and hand the store to the service.  A
+-- store directory upstream Nix's database also manages is refused, as the
+-- daemon would refuse it when the service starts.
+daemonInstallCommand :: CliOpts -> IO ()
+daemonInstallCommand opts = do
+  storeDir <- daemonStoreDir "daemon install" failWith opts
+  upstreamManagedRefusal ReplacesUpstreamPaths storeDir >>= mapM_ (failWith . ("daemon install: " <>))
+  self <- getExecutablePath
+  installation <- serviceOutcome "daemon install" (installService self (unStoreDir storeDir))
+  toStdout . mapM_ TIO.putStrLn $
+    [ registered (insRegistration installation) <> " the service " <> serviceName <> ", which runs the daemon for the store " <> T.pack (unStoreDir storeDir) <> " as " <> serviceAccount <> ".",
+      T.pack (show (insNodes installation)) <> " entries of the store were handed to the service.",
+      "It starts at boot; start it now with: sc start " <> serviceName
+    ]
+  where
+    registered = \case
+      Registered -> "Registered"
+      Updated -> "Updated"
+
+-- | Remove the service 'daemonInstallCommand' registers, handing its store
+-- back to the user who runs this.  The store is the one the service is
+-- installed for, or the one @--store@ names, which is the only way to hand
+-- back a store whose service is already gone.
+daemonUninstallCommand :: CliOpts -> IO ()
+daemonUninstallCommand opts = do
+  given <- case optStore opts of
+    Nothing -> pure Nothing
+    Just _ -> Just . unStoreDir <$> daemonStoreDir "daemon uninstall" failWith opts
+  removal <- serviceOutcome "daemon uninstall" (uninstallService given)
+  toStdout . mapM_ TIO.putStrLn $ case removal of
+    NotInstalled 0 -> [notInstalled]
+    NotInstalled nodes -> [notInstalled, handedBack nodes]
+    Removed nodes -> ["Removed the service " <> serviceName <> ".", handedBack nodes]
+  where
+    notInstalled = "The service " <> serviceName <> " is not installed."
+    handedBack nodes = T.pack (show nodes) <> " entries of the store were handed back to you."
+
+-- | The result of a command that changes the machine's services, which
+-- refuses with a message or fails with an I\/O error: either is the
+-- command's failure, said after the command's name.
+serviceOutcome :: T.Text -> IO (Either T.Text a) -> IO a
+serviceOutcome command action =
+  try action >>= \case
+    Left failure -> failWith (command <> ": " <> T.pack (ioFailureMessage failure))
+    Right (Left refusal) -> failWith (command <> ": " <> refusal)
+    Right (Right result) -> pure result
+
 -- | Refuse to run the daemon, as 'failWith' does in a console: the message
 -- on stderr and exit status 1.  A service has no stderr, so the message
 -- goes to its logger, the event log, before the exit that ends the
@@ -2011,6 +2068,31 @@ refuseDaemon :: ServiceHost -> Logger -> T.Text -> IO a
 refuseDaemon host logger message = case host of
   InConsole -> failWith message
   AsService -> logTextAt logger LevelError message >> exitWithStatus ordinaryFailureStatus
+
+-- | Stop a daemon that runs as the service when its own executable, or a
+-- directory on the way to it, is one an account other than administrators
+-- could change, which is the check 'daemonInstallCommand' made when it
+-- registered the service: a path changed since, a service registered by
+-- other means, or a copy of nova-nix elsewhere is not what the service is
+-- trusted to run.  The refusal goes to the event log and the service stops
+-- with 'untrustedExecutableStatus'.  A check that cannot be made is a
+-- refusal too.
+verifyOwnExecutable :: Logger -> IO ()
+verifyOwnExecutable logger =
+  try (getExecutablePath >>= checkServiceBinary) >>= \case
+    Right (Right _) -> pure ()
+    Right (Left refusal) -> stop (T.pack refusal)
+    Left failure -> stop ("its own executable could not be checked: " <> T.pack (ioFailureMessage failure))
+  where
+    stop :: T.Text -> IO a
+    stop message = logTextAt logger LevelError ("daemon: " <> message) >> exitWithStatus untrustedExecutableStatus
+
+-- | The status a service ends with when its executable cannot be trusted:
+-- the service-specific code the Service Control Manager shows.  It is
+-- none of the statuses a build reports (1 and 100 to 104), so the code
+-- says which refusal ended the service.
+untrustedExecutableStatus :: Int
+untrustedExecutableStatus = 3
 
 -- | How much the daemon tells a client that has not set its own
 -- verbosity: upstream's default, the info level.

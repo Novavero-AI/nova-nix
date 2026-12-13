@@ -2536,7 +2536,8 @@ testStoreAccessIO = do
         sid <- sidBytes sidText
         named <- sidFromText sidText
         let meaning
-              | kind `elem` allowKinds = AllowEntry flags mask named
+              | kind == 0x0 = AllowEntry flags mask named
+              | kind `elem` allowKinds = SpecialAllowEntry kind flags mask named
               | kind `elem` (0x4 : commonKinds <> objectKinds) = OtherEntry
               | otherwise = UnknownEntry kind
             bytes
@@ -2859,14 +2860,26 @@ testStoreAccessIO = do
             assertEqual "a null DACL" (Just NoDacl) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf (Just userBytes) (Just Nothing)))
               `andThen` assertEqual "no DACL" (Just NoDacl) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf (Just userBytes) Nothing))
               `andThen` assertEqual "no owner" (Just (OwnedBy Nothing)) (descriptorDistrust (singleUser user) ParentAccess (descriptorOf Nothing (Just (Just (aclOf []))))),
-      runTest "an allow entry of every kind is read, past a callback's data and an object entry's GUIDs" $
+      runTest "an allow entry of every kind is read with its kind, past a callback's data and an object entry's GUIDs" $
         fromMaybe (Fail "not a SID") $ do
           user <- sidFromText someUser
           grantee <- sidFromText authenticatedUsers
           pure $
             assertEqual
               "the entries"
-              (Just (DirSecurity (Just user) (Just (replicate 5 (AllowEntry 0x0 0x2 grantee)))))
+              ( Just
+                  ( DirSecurity
+                      (Just user)
+                      ( Just
+                          [ AllowEntry 0x0 0x2 grantee,
+                            SpecialAllowEntry 0x9 0x0 0x2 grantee,
+                            SpecialAllowEntry 0x4 0x0 0x2 grantee,
+                            SpecialAllowEntry 0x5 0x0 0x2 grantee,
+                            SpecialAllowEntry 0xB 0x0 0x2 grantee
+                          ]
+                      )
+                  )
+              )
               ( parseSecurityDescriptor
                   ( ownedByUser
                       [ common 0x0 0x0 0x2 authenticatedBytes BS.empty,

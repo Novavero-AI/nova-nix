@@ -1,0 +1,96 @@
+/* Administering the daemon's Windows service (Nix.Daemon.ServiceInstall):
+ * registering and removing the service with the Service Control Manager,
+ * and the Event Log source its messages are written under.  The process
+ * that calls these is an administrator's, elevated, and each call is one
+ * step of an install or an uninstall that the Haskell side orders, so that
+ * a step that fails leaves a state the next run of either carries on
+ * from.
+ *
+ * The cabal c-sources entry is unconditional and the C99 strict job lints
+ * every C file under cbits on Linux, so every other platform compiles a
+ * stub of nn_service_admin_elevated that answers
+ * NN_SERVICE_ADMIN_NOT_ON_WINDOWS; the Haskell side picks the platform's
+ * behaviour at compile time and never calls it.  The other calls are
+ * declared and defined on Windows alone, the only platform that calls
+ * them.  Each answers 0, or the Win32 error code of the call that failed,
+ * with *failed naming that call (a static string). */
+#ifndef NN_SERVICE_ADMIN_H
+#define NN_SERVICE_ADMIN_H
+
+#include <wchar.h>
+
+/* What nn_service_admin_elevated answers where there are no Windows
+ * services: the value of Windows' ERROR_CALL_NOT_IMPLEMENTED. */
+#define NN_SERVICE_ADMIN_NOT_ON_WINDOWS 120UL
+
+/* Whether this process runs with an administrator's full rights, written
+ * to *elevated as 1 or 0: the Administrators group is enabled in its token,
+ * as it is in an elevated token and not in the filtered one an
+ * administrator's process runs with until it is approved. */
+unsigned long nn_service_admin_elevated(int *elevated, const char **failed);
+
+#ifdef _WIN32
+
+/* The service's name in a registry key, as the Event Log source's is, and
+ * in the Service Control Manager's database, is at most this many UTF-16
+ * units; a name with a path separator in it names no such key. */
+#define NN_SERVICE_ADMIN_NAME_CHARS 256
+
+/* Register the service NAME, or where one of that name exists, change it
+ * to what this registers.  It is a service of a process of its own that
+ * starts at boot, delayed until the system has settled, runs COMMAND as
+ * the account ACCOUNT, which has no password because it is a virtual
+ * account, and has the display name DISPLAY_NAME and the description
+ * DESCRIPTION.  Its security identifier is in its token whatever the
+ * account, its token keeps SeChangeNotifyPrivilege and no other privilege
+ * (SERVICE_PRIVILEGES in nn_service_admin.c), and a service that fails, or
+ * stops with an error, is started
+ * again after a delay that grows over its first failures, the last of
+ * which the Service Control Manager repeats for each failure after them,
+ * counting from none again after a day with none (the delays and the
+ * period are the RESTART_*_DELAY_MS and FAILURE_RESET_SECONDS in
+ * nn_service_admin.c).  *created is 1 where the service was made and 0
+ * where it existed.  The service is not started.  A change to a service
+ * that runs takes effect when it next starts. */
+unsigned long nn_service_install(const wchar_t *name,
+                                 const wchar_t *display_name,
+                                 const wchar_t *description,
+                                 const wchar_t *command,
+                                 const wchar_t *account, int *created,
+                                 const char **failed);
+
+/* The command line the service NAME is registered with, written to
+ * *command for the caller to release with LocalFree.
+ * ERROR_SERVICE_DOES_NOT_EXIST where there is no such service. */
+unsigned long nn_service_command(const wchar_t *name, wchar_t **command,
+                                 const char **failed);
+
+/* Stop the service NAME and wait, for at most TIMEOUT_MS milliseconds,
+ * until it has.  A service that is starting accepts no stop until it
+ * reports that it does, so it is asked once it accepts one, within the
+ * same time.  0 for a service that is stopped, as one that was asked to is,
+ * and ERROR_TIMEOUT for one that is not within the time: *failed is NULL
+ * for it.  ERROR_SERVICE_DOES_NOT_EXIST where there is no such service. */
+unsigned long nn_service_stop(const wchar_t *name, unsigned long timeout_ms,
+                              const char **failed);
+
+/* Delete the service NAME from the Service Control Manager's database,
+ * which Windows does once the service has stopped and every handle to it is
+ * closed.  A service already marked for deletion is deleted.
+ * ERROR_SERVICE_DOES_NOT_EXIST where there is no such service. */
+unsigned long nn_service_delete(const wchar_t *name, const char **failed);
+
+/* Register the Event Log source NAME in the Application log, with the
+ * message file that gives event 1, the one id nn_service_log writes, its
+ * insertion string alone as its message, so that the event viewer shows
+ * what the service wrote and no note that the source has no description.
+ * A source already registered is registered again. */
+unsigned long nn_event_source_add(const wchar_t *name, const char **failed);
+
+/* Remove the Event Log source NAME.  A source that is not registered is
+ * removed. */
+unsigned long nn_event_source_remove(const wchar_t *name, const char **failed);
+
+#endif
+
+#endif
