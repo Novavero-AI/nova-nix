@@ -72,7 +72,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
-import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEach, checkStored, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
+import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEach, checkRequests, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
 import qualified Nix.Builder as Builder
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
@@ -416,24 +416,23 @@ pathOutcome (Working config store) path =
 
 -- | Realise derived paths as upstream's daemon builds them: each store
 -- path as it is made valid ('ensurePath'), and the outputs of each
--- derivation asked for built, or under 'Proto.BuildCheck' checked.  The
--- first failure stops the call with the status the build gives, and a
--- derivation that cannot be obtained stops it before anything is done.
+-- derivation asked for built, or under 'Proto.BuildCheck' checked, each
+-- derivation once for every output the targets ask of it
+-- ('checkRequests').  The first failure stops the call with the status
+-- the build gives, and a derivation that cannot be obtained stops it
+-- before anything is done.
 buildPaths :: Working -> [Proto.DerivedPath] -> Proto.BuildMode -> IO (Either DaemonError ())
 buildPaths working@(Working config store) targets = \case
   Proto.BuildRepair -> pure (Left repairingRefusal)
-  Proto.BuildNormal -> realised (\requests -> (>>= stopped) <$> reading (buildRequests config store requests))
-  Proto.BuildCheck -> realised (foldlM (\done (drvPath, outputs) -> either (pure . Left) (const ((>>= stopped) <$> reading (checkStored config store drvPath outputs))) done) (Right ()))
+  Proto.BuildNormal -> realised (buildRequests config store)
+  Proto.BuildCheck -> realised (checkRequests config store)
   where
     realised build =
       requestsFor working targets >>= \case
         Left err -> pure (Left err)
         Right (Requested _ _ _ (unobtained : _)) -> pure (Left (daemonError (unobtainedMessage unobtained)))
         Right (Requested opaque requests _ []) ->
-          foldlM (\done path -> either (pure . Left) (const (ensurePath working path)) done) (Right ()) opaque >>= either (pure . Left) (const (build requests))
-    stopped = \case
-      Left stop -> Left (stoppedWith stop)
-      Right () -> Right ()
+          foldlM (\done path -> either (pure . Left) (const (ensurePath working path)) done) (Right ()) opaque >>= either (pure . Left) (const ((>>= first stoppedWith) <$> reading (build requests)))
 
 -- | Realise derived paths as 'buildPaths' does, and say how each ended,
 -- in the order asked, leaving out one left unrealised when another failed

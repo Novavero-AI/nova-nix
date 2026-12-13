@@ -110,7 +110,7 @@ import qualified System.Info as SI
 import System.Timeout (timeout)
 import Test.Daemon (socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
-import Test.Harness (TestResult (..), andThen, assertEqual, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawayKey)
+import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawayKey)
 import Test.Push (cacheListing)
 import qualified Test.QuickCheck as QC
 
@@ -1631,7 +1631,40 @@ servedTests =
               assertEqual "built" (Right ()) built
                 `andThen` assertEqual "deleted" (Right ()) deleted
                 `andThen` assertEqual "out checked" (Right ()) checkedOut
-                `andThen` assertEqual "dev refused" (Left (RealisationStopped (TE.encodeUtf8 ("some outputs of '" <> storePathToText defaultStoreDir drvPath <> "' are not valid, so checking is not possible")) 1)) checkedDev,
+                `andThen` assertEqual "dev refused" (Left (RealisationStopped (TE.encodeUtf8 (cannotCheckMessage drvPath)) 1)) checkedDev,
+      -- Upstream's worker keeps one goal to build a derivation whichever
+      -- of its outputs the targets ask, so the targets of one call that
+      -- name outputs of one derivation are one check of it.  dev is
+      -- deleted from the daemon's store once both have been checked.
+      runTestM "targets for two outputs of one derivation are one check through the daemon, which rebuilds once for both and not at all when one of them is not valid" $ do
+        shell <- findTestShell
+        withServedDaemonConfigured unsandboxed $ \served -> case pairRecipe shell of
+          Left failure -> pure (Fail failure)
+          Right (pair@(drvPath, _, _), devPath) -> do
+            let config = servedConfig served
+                targets = [Proto.DerivedBuilt drvPath (Proto.someOutputs (Proto.OutputName name :| [])) | name <- ["out", "dev"]]
+                isMessage = \case LoggedMessage _ _ -> True; _ -> False
+                -- One call for both targets: its answer, and the
+                -- activities the daemon reported meanwhile.
+                checkedBoth = do
+                  (logger, events) <- eventLogger
+                  relay <- Client.newRelay defaultStoreDir logger
+                  answer <-
+                    withDaemonSession (servedConnector served) (dscAddress config) (dscSettings config) (Client.relayMessage relay) $ \session ->
+                      daemonOperation session (pure ()) (Client.buildPaths targets Proto.BuildCheck)
+                  activity <- filter (not . isMessage) <$> events
+                  pure (first opFailureText answer, activity)
+                checking = Checking drvPath
+            built <- withDaemonStore config (servedConnector served) $ \ops ->
+              soAddEvalObjects ops noObjects {eoDerivations = derivationMap [pair]} *> soBuild ops [(drvPath, Set.singleton "out")]
+            bothValid <- checkedBoth
+            deleted <- either (pure . Left) (\name -> deleteStorePaths (servedStore served) [name] (\_ _ -> pure ())) (storeEntryName (spHash devPath <> "-" <> spName devPath))
+            devNotValid <- checkedBoth
+            pure $
+              assertEqual "built" (Right ()) built
+                `andThen` assertEqual "both valid" (Right (), [LoggedStart checking, LoggedStop checking]) bothValid
+                `andThen` assertEqual "deleted" (Right ()) deleted
+                `andThen` assertEqual "dev not valid" (Left (cannotCheckMessage drvPath), []) devNotValid,
       runTestM "a push through the daemon writes to a cache byte for byte what a push of the store opened directly writes, the signatures and the content address the daemon answers in its narinfos" $
         withServedDaemon $ \served -> case throwawayKey (BS.replicate ed25519SeedBytes 5) >>= Signing.parseSecretKey . fst of
           Left failure -> pure (Fail (T.pack failure))

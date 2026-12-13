@@ -129,7 +129,7 @@ import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderInvocation, checkDerivation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderEnding (..), BuilderInvocation (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderInvocation, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
@@ -191,7 +191,7 @@ import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, canonicalAs, deleteNamed, evalDerivationIO, evalNixIO, exitedMessage, exitedReason, failedText, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hashMismatchMessage, hostToolsEnv, inputClosureOf, inputClosureWith, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, quotedAsCxx, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, textLogger, withEnvVar, withStalledFifo, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, cannotCheckMessage, canonicalAs, checkNamed, deleteNamed, evalDerivationIO, evalNixIO, exitedMessage, exitedReason, failedText, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hashMismatchMessage, hostToolsEnv, inputClosureOf, inputClosureWith, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, quotedAsCxx, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, textLogger, withEnvVar, withStalledFifo, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
 import UserResources (continueProcess, newSession, processSession, withCoreDumpsAllowed, withHangupIgnored, withPseudoTerminal, withUnixListener)
@@ -2857,7 +2857,7 @@ testLinuxSandboxBody helper busybox = do
                   checking = sandbox {Sandbox.scPaths = Sandbox.scPaths sandbox ++ [Sandbox.SandboxPath "/marker" markerBytes Sandbox.RequiredPath]}
                   chrootRoot = Spawn.chrootDirFor (buildDirFor (stDir store) (outputAt 'r')) </> "root"
               built <- buildDerivation (configFor store) store drv testDrvPath
-              checked <- checkDerivation (configFor store) {bcSandbox = checking} store drv testDrvPath (Set.singleton "out")
+              checked <- checkNamed (configFor store) {bcSandbox = checking} store drv testDrvPath ("out" :| [])
               let reason = either failedReport (const "the check passed") checked
               pure $
                 assertEqual "build" (BuildSuccess (outputAt 'r')) built
@@ -2882,7 +2882,7 @@ testLinuxSandboxBody helper busybox = do
               let writing word = drvFor 'o' ("/bin/busybox mkdir $out; echo " <> word <> " > $out/value")
                   kept = outputFile store 'o' <> ".check"
               built <- buildDerivation (configFor store) store (writing "first") testDrvPath
-              checked <- checkDerivation (configFor store) {bcFailedBuilds = KeepFailed} store (writing "second") testDrvPath (Set.singleton "out")
+              checked <- checkNamed (configFor store) {bcFailedBuilds = KeepFailed} store (writing "second") testDrvPath ("out" :| [])
               keptValue <- BS.readFile (kept </> "value")
               ownerWrite <- fmap ((.&. 0o200) . nsPermissions) <$> nodeStatus kept
               pure $
@@ -7412,6 +7412,9 @@ testBuildCheckIO = do
         entries <- sort <$> Dir.listDirectory (unStoreDir (stDir store))
         infos <- mapM (queryPathInfo (stDB store)) outputs
         pure (entries, infos)
+      -- A snapshot but for the lock files, which a check asked for
+      -- directly leaves in the store: it asks under the outputs' locks.
+      withoutLocks (entries, infos) = (filter (not . T.isSuffixOf ".lock" . T.pack) entries, infos)
       fixture tag suffix = StorePath (T.replicate 31 tag <> suffix)
       -- A derivation with two outputs, each under its name.
       twoOutputs :: BS.ByteString -> (Text, StorePath) -> (Text, StorePath) -> BS.ByteString -> Derivation
@@ -7554,7 +7557,7 @@ testBuildCheckIO = do
           pure $
             assertEqual
               "check"
-              (failedText ("some outputs of '" <> storePathToText defaultStoreDir drvSP <> "' are not valid, so checking is not possible") 1)
+              (failedText (cannotCheckMessage drvSP) 1)
               checked
               `andThen` assertEqual "store" before after
               `andThen` assertEqual "log" "" logged,
@@ -7718,19 +7721,17 @@ testBuildCheckIO = do
       -- 'buildWithDeps' reaches the rebuild only once the outputs are
       -- valid, so the rebuild's own answer for one that is not shows only
       -- when it is asked directly: upstream's assertPathValidity message,
-      -- with no builder run for it.  It asks under the output's lock, so
-      -- the lock's file is the one thing it leaves in the store.
+      -- with no builder run for it.
       runTestM "checkDerivation fails for an output that is not valid as upstream's does, and runs no builder" $
         inStore "direct" $ \store config -> do
           let outSP = fixture "k" "m" "check-direct"
               drvSP = fixture "k" "n" "check-direct.drv"
               drv = mkTestBuildDrv shell outSP "echo ran && mkdir -p $out"
               logPath = unStoreDir (stDir store) <> "-log"
-              withoutLocks (entries, infos) = (filter (not . T.isSuffixOf ".lock" . T.pack) entries, infos)
           before <- snapshot store [outSP]
           checked <-
             withBinaryFile logPath WriteMode $ \logHandle ->
-              checkDerivation config (buildLogTo logHandle store) drv drvSP (Set.singleton "out")
+              checkNamed config (buildLogTo logHandle store) drv drvSP ("out" :| [])
           after <- snapshot store [outSP]
           logged <- BS.readFile logPath
           pure $
@@ -7743,9 +7744,9 @@ testBuildCheckIO = do
               drvSP = fixture "k" "q" "check-direct-valid.drv"
               writing word = mkTestBuildDrv shell outSP ("echo " <> word <> " > $out")
           built <- buildDerivation config store (writing "first") drvSP
-          same <- checkDerivation config store (writing "first") drvSP (Set.singleton "out")
-          other <- checkDerivation config store (writing "second") drvSP (Set.singleton "out")
-          kept <- checkDerivation (keeping config) store (writing "second") drvSP (Set.singleton "out")
+          same <- checkNamed config store (writing "first") drvSP ("out" :| [])
+          other <- checkNamed config store (writing "second") drvSP ("out" :| [])
+          kept <- checkNamed (keeping config) store (writing "second") drvSP ("out" :| [])
           pure $
             assertEqual "build" (BuildSuccess outSP) built
               `andThen` assertEqual "same" (Right Realise.OutputsMatch) same
@@ -7762,14 +7763,13 @@ testBuildCheckIO = do
               devSP = fixture "k" "y" "check-partial-dev"
               drvSP = fixture "k" "z" "check-partial.drv"
               writing word = twoOutputs "check-partial" ("out", outSP) ("dev", devSP) ("echo first > $out && echo " <> word <> " > $dev")
-              withoutLocks (entries, infos) = (filter (not . T.isSuffixOf ".lock" . T.pack) entries, infos)
           lone <- buildDerivation config store (mkTestBuildDrv shell outSP "echo first > $out") (fixture "k" "w" "check-partial-out.drv")
           before <- snapshot store [outSP, devSP]
-          partial <- checkDerivation config store (writing "first") drvSP (Set.singleton "out")
+          partial <- checkNamed config store (writing "first") drvSP ("out" :| [])
           after <- snapshot store [outSP, devSP]
-          refused <- checkDerivation config store (writing "first") drvSP (Set.fromList ["out", "dev"])
+          refused <- checkNamed config store (writing "first") drvSP ("out" :| ["dev"])
           both <- buildDerivation config store (writing "first") drvSP
-          differing <- checkDerivation config store (writing "second") drvSP (Set.singleton "out")
+          differing <- checkNamed config store (writing "second") drvSP ("out" :| [])
           pure $
             assertEqual "out alone" (BuildSuccess outSP) lone
               `andThen` assertEqual "partial" (Right Realise.OutputsMatch) partial
@@ -7798,7 +7798,7 @@ testBuildCheckIO = do
           deleted <- either (pure . Left) (\name -> deleteStorePaths store [name] (\_ _ -> pure ())) (storeEntryName (spHash devSP <> "-" <> spName devSP))
           Dir.createDirectoryIfMissing True devPath
           BS.writeFile (devPath </> "left") "by an earlier run"
-          checked <- checkDerivation config store drv drvSP (Set.singleton "out")
+          checked <- checkNamed config store drv drvSP ("out" :| [])
           left <- Dir.doesPathExist devPath
           devValid <- isValid store devSP
           pure $
@@ -7807,14 +7807,63 @@ testBuildCheckIO = do
               `andThen` assertEqual "checked" (Right Realise.OutputsMatch) checked
               `andThen` assertEqual "left at dev's path" False left
               `andThen` assertEqual "dev valid" False devValid,
-      -- A derivation with no output has nothing to compare, and a check
-      -- that compared nothing has not passed.
-      runTestM "checkDerivation fails for a derivation with no outputs" $
+      -- What a check's builder writes at the path of an output that is
+      -- not valid is an unregistered tree at a real store path, which a
+      -- check that fails takes back out as one that passes does.  The
+      -- derivation of out alone makes out valid without dev.
+      runTestM "a check whose builder writes an output that is not valid and fails leaves nothing at its path, and the valid output as it was" $
+        inStore "own-path-fails" $ \store config -> do
+          let outSP = fixture "m" "d" "check-own-fails"
+              devSP = fixture "m" "f" "check-own-fails-dev"
+              drvSP = fixture "m" "g" "check-own-fails.drv"
+              drv = twoOutputs "check-own-fails" ("out", outSP) ("dev", devSP) "echo first > $out && echo dev > $dev; exit 1"
+          lone <- buildDerivation config store (mkTestBuildDrv shell outSP "echo first > $out") (fixture "m" "h" "check-own-fails-out.drv")
+          before <- snapshot store [outSP, devSP]
+          checked <- checkNamed config store drv drvSP ("out" :| [])
+          after <- snapshot store [outSP, devSP]
+          left <- Dir.doesPathExist (storePathToFilePath (stDir store) devSP)
+          pure $
+            assertEqual "out alone" (BuildSuccess outSP) lone
+              `andThen` assertEqual "checked" (Left (Realise.BuilderStopped Realise.PermanentFault (TE.encodeUtf8 (exitedMessage drvSP 1 [outSP, devSP])))) checked
+              `andThen` assertEqual "left at dev's path" False left
+              `andThen` assertEqual "store" (withoutLocks before) (withoutLocks after),
+      -- A rebuild is refused once its builder has succeeded for an output
+      -- the builder did not write, before any is compared, and for
+      -- outputs that reference each other in a cycle, which is found as
+      -- the rebuilt outputs are put in order to be compared.
+      runTestM "a check whose rebuild is refused after its builder succeeds leaves nothing at the path of an output that is not valid, and the valid output as it was" $
+        inStore "own-path-refused" $ \store config -> do
+          let outSP = fixture "m" "i" "check-own-refused"
+              devSP = fixture "m" "j" "check-own-refused-dev"
+              drvSP = fixture "m" "l" "check-own-refused.drv"
+              running = twoOutputs "check-own-refused" ("out", outSP) ("dev", devSP)
+              devPath = storePathToFilePath (stDir store) devSP
+              refused message = Left (Realise.BuilderStopped Realise.OutputRejectedFault (TE.encodeUtf8 message))
+          lone <- buildDerivation config store (mkTestBuildDrv shell outSP "echo first > $out") (fixture "m" "n" "check-own-refused-out.drv")
+          before <- snapshot store [outSP, devSP]
+          unwritten <- checkNamed config store (running "echo dev > $dev") drvSP ("out" :| [])
+          leftUnwritten <- Dir.doesPathExist devPath
+          entwined <- checkNamed config store (running "echo $dev > $out && echo $out > $dev") drvSP ("out" :| [])
+          leftEntwined <- Dir.doesPathExist devPath
+          after <- snapshot store [outSP, devSP]
+          pure $
+            assertEqual "out alone" (BuildSuccess outSP) lone
+              `andThen` assertEqual "out not written" (refused "builder succeeded but outputs missing: out") unwritten
+              `andThen` assertEqual
+                "a cycle"
+                (refused ("cycle detected in build of '" <> storePathToText defaultStoreDir drvSP <> "' in the references of output 'dev' from output 'out'"))
+                entwined
+              `andThen` assertEqual "left at dev's path" (False, False) (leftUnwritten, leftEntwined)
+              `andThen` assertEqual "store" (withoutLocks before) (withoutLocks after),
+      -- Upstream's goal types its derivation before it looks at an
+      -- output (haveDerivation in derivation-goal.cc at 2.36.0), so a
+      -- derivation with no outputs is refused before anything is checked.
+      runTestM "a check of a derivation with no outputs is refused in upstream's words before anything is checked" $
         inStore "no-outputs" $ \store config -> do
-          let drvSP = fixture "k" "r" "check-empty.drv"
-              drv = (mkTestBuildDrv shell (fixture "k" "s" "unused") "exit 0") {drvOutputs = []}
-          checked <- checkDerivation config store drv drvSP Set.empty
-          pure (assertEqual "check" (Left (Realise.BuildThrew "no outputs defined")) checked),
+          let drvSP = fixture "m" "p" "check-empty.drv"
+              drv = (mkTestBuildDrv shell (fixture "m" "q" "unused") "exit 0") {drvOutputs = []}
+          checked <- buildWithDeps (checking config) store drv drvSP
+          pure (assertEqual "check" (failedText "must have at least one output" 1) checked),
       -- A check hashes the rebuilt tree as a stream, and registration
       -- hashed the valid one from its whole archive.  The two have to
       -- agree on everything a NAR holds, or a tree that builds the same
@@ -8192,17 +8241,17 @@ testSignedBuildIO = do
       mismatchValid <- isValid store mismatchSP
       checkedAdded <- addedUnbuilt (printing checkedSP) [checkedSP]
       checkedBefore <- fmap piUltimate <$> queryPathInfo (stDB store) checkedSP
-      checked <- checkDerivation (signingWith files) store (printing checkedSP) testDrvPath (Set.singleton "out")
+      checked <- checkNamed (signingWith files) store (printing checkedSP) testDrvPath ("out" :| [])
       checkedAfter <- fmap piUltimate <$> queryPathInfo (stDB store) checkedSP
       checkedSigned <- signatures checkedSP []
       trustedBuilt <- buildDerivation (defaultBuildConfig sd) store (printing trustedSP) testDrvPath
-      trustedChecked <- checkDerivation (signingWith [corrupt]) store (printing trustedSP) testDrvPath (Set.singleton "out")
+      trustedChecked <- checkNamed (signingWith [corrupt]) store (printing trustedSP) testDrvPath ("out" :| [])
       trustedSigned <- signatures trustedSP []
       untrustedAdded <- addedUnbuilt (printing untrustedSP) [untrustedSP]
-      untrustedChecked <- checkDerivation (signingWith [corrupt]) store (printing untrustedSP) testDrvPath (Set.singleton "out")
+      untrustedChecked <- checkNamed (signingWith [corrupt]) store (printing untrustedSP) testDrvPath ("out" :| [])
       untrustedRow <- trustOf untrustedSP
       keylessAdded <- addedUnbuilt (printing keylessSP) [keylessSP]
-      keylessChecked <- checkDerivation (defaultBuildConfig sd) store (printing keylessSP) testDrvPath (Set.singleton "out")
+      keylessChecked <- checkNamed (defaultBuildConfig sd) store (printing keylessSP) testDrvPath ("out" :| [])
       keylessRow <- trustOf keylessSP
       pairAdded <- addedUnbuilt (twoOutputs "one") [firstSP, secondSP]
       pairChecked <- buildWithDeps ((signingWith files) {bcMode = Realise.BuildCheck}) store (twoOutputs "two") testDrvPath

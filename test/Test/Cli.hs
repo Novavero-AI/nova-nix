@@ -1841,10 +1841,20 @@ testCheckCLI = do
                 (Just path, ExitSuccess)
                   | printed sameCheckedOut == Just path && "[check]" `T.isInfixOf` T.pack sameErr -> Pass
                 _ -> Fail ("build: " <> outcome sameBuilt <> "; check: " <> outcome sameChecked),
-            runTest "a check with no valid output exits 1 with upstream's message" $
-              if unbuiltCode == ExitFailure 1 && "are not valid, so checking is not possible" `T.isInfixOf` T.pack unbuiltErr
-                then Pass
-                else Fail (outcome unbuilt),
+            -- Upstream lays the hint's lines under its first line,
+            -- indented as wide as @error: @, and the hint's second line
+            -- under the first's text.
+            runTest "a check with no valid output exits 1 with upstream's message and the hint under it" $
+              case break ("error: some outputs of '" `isPrefixOf`) (stderrLines unbuiltErr) of
+                (_, failure : under)
+                  | unbuiltCode == ExitFailure 1
+                      && "-check-same.drv' are not valid, so checking is not possible" `isSuffixOf` failure
+                      && under
+                        == [ "       Hint: --rebuild and --check error if the derivation was not previously built and cannot be substituted.",
+                             "             Remove it to perform a fresh build, or use --repair to rewrite missing or corrupted builds in the store."
+                           ] ->
+                      Pass
+                _ -> Fail (outcome unbuilt),
             runTest "a check that finds a difference exits 104 with upstream's message" $
               case printed differingOut of
                 Just path

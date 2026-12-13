@@ -57,7 +57,6 @@ import Data.Bifunctor (bimap)
 import Data.ByteString (ByteString)
 import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty)
-import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
@@ -278,7 +277,7 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
                 heldIn (localQueries dir) path <&> \case
                   True -> Right ()
                   False -> Left (BuildStop reason ordinaryFailureStatus),
-          soCheck = \drvPath outputs -> building (\store -> checkStored config store drvPath (Set.fromList (NE.toList outputs))),
+          soCheck = \drvPath outputs -> building (\store -> checkStored config store drvPath outputs),
           soAddOutLinkRoot = \link path -> useStore >>= \store -> addOutLinkRoot store link path,
           soEvalWrites = WrittenInDirectory
         }
