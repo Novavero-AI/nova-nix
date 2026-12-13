@@ -48,9 +48,10 @@ compressionOf bytes
   | startsBzip2 bytes = Bzip2
   | otherwise = Uncompressed
 
--- | The most bytes 'compressionOf' reads: an xz stream's magic.
+-- | The most bytes 'compressionOf' reads: the smallest bzip2 stream's,
+-- which is longer than any other magic.
 compressionMagicBytes :: Int
-compressionMagicBytes = BS.length xzMagic
+compressionMagicBytes = max (BS.length xzMagic) smallestBzip2Bytes
 
 -- | A gzip member's first bytes: the magic and the deflate method, the
 -- only one gzip defines.
@@ -77,19 +78,36 @@ startsSkippableFrame bytes = case BS.uncons bytes of
 xzMagic :: ByteString
 xzMagic = BS.pack [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]
 
--- | Whether bytes start a bzip2 stream: its magic, then the block size in
--- hundreds of kilobytes, a digit from one to nine.
+-- | Whether bytes start a bzip2 stream, as libarchive's bzip2 bidder takes
+-- one: the smallest stream's bytes at least, the magic, the block size in
+-- hundreds of kilobytes, a digit from one to nine, and then a block's magic
+-- or, for a stream of no blocks, the end-of-stream magic.  Bytes that only
+-- begin as a stream does, such as a tar archive whose first name starts
+-- @BZh9@, are not one.
 startsBzip2 :: ByteString -> Bool
-startsBzip2 bytes = case BS.stripPrefix bzip2Magic bytes >>= BS.uncons of
-  Just (size, _) -> size >= smallestBlockSize && size <= largestBlockSize
-  Nothing -> False
+startsBzip2 bytes
+  | BS.length bytes < smallestBzip2Bytes = False
+  | Just (size, rest) <- BS.stripPrefix bzip2Magic bytes >>= BS.uncons =
+      size >= smallestBlockSize && size <= largestBlockSize && any (`BS.isPrefixOf` rest) [bzip2BlockMagic, bzip2EndMagic]
+  | otherwise = False
   where
     smallestBlockSize = 0x31
     largestBlockSize = 0x39
 
+-- | The bytes of the smallest bzip2 stream, one of no blocks: the magic and
+-- block size, the end-of-stream magic and a checksum of four bytes.
+smallestBzip2Bytes :: Int
+smallestBzip2Bytes = 14
+
 -- | A bzip2 stream's magic, which a block size digit follows.
 bzip2Magic :: ByteString
 bzip2Magic = "BZh"
+
+-- | What follows the block size: the magic that starts a block, and the
+-- magic that ends a stream.
+bzip2BlockMagic, bzip2EndMagic :: ByteString
+bzip2BlockMagic = BS.pack [0x31, 0x41, 0x59, 0x26, 0x53, 0x59]
+bzip2EndMagic = BS.pack [0x17, 0x72, 0x45, 0x38, 0x50, 0x90]
 
 -- ---------------------------------------------------------------------------
 -- Streaming
