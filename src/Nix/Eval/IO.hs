@@ -116,7 +116,7 @@ import Nix.Eval.Policy (AllowedPaths, EvalPolicy (..), ExprPath (..), LinkRead (
 import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, firstInvalidPath, planRealisation, readableIn, referenceClosure)
 import Nix.Eval.SourceError (Reach (..), SourceAccess (..), absentPath, hostAncestorOpen, hostTraversal, notRegularFileMessage, openingFileMessage, prefixStatMessage, refusedSearch, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.SourceFile (readRegularFile)
-import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, compileSource, evaluated, marshalLambda, mkThunkBc, pathCell, primopCell, raiseKeptFailure, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, pattern PendingApply1Form, pattern PendingNoneForm, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkFailed, pattern ThunkPending)
+import Nix.Eval.Types (AttrSet (..), Env (..), MonadEval (..), NixValue (..), PathExistence (..), Pending (..), PrimopCell (..), StringCell (..), Thunk (..), attrSetKeys, bytesToTextLossy, compileSource, evaluated, marshalLambda, mkThunkBc, pathCell, primopCell, raiseKeptFailure, readComputed, readPending, storePathOrThrow, stringCell, warnMessage, warnMessageBytes, pattern PendingApply1Form, pattern PendingNoneForm, pattern ThunkBlackhole, pattern ThunkComputed, pattern ThunkFailed, pattern ThunkPending)
 import Nix.ExperimentalFeature (noFeatures)
 import Nix.Expr.Types (Expr)
 import Nix.Fetch.Archive (FetchFailure (..), unpackArchive, unpackArchiveFile)
@@ -132,7 +132,7 @@ import Nix.Flake.Registry (RegistryEntry, RegistrySource (..), lookupInRegistrie
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeTextPath, parseNarHash, sha256Digest)
 import Nix.HostPath (absolutePath, hostPathBytes, hostPathFromBytes, hostPathText)
 import Nix.Http (Delivery (..), ETag, FetchRetryPolicy, Provenance (..), attemptFailureMessage, defaultFetchRetryPolicy, fileUrlFailure)
-import Nix.Logger (Logger, logMessage)
+import Nix.Logger (Logger (logAt))
 import Nix.Parser (Parse (..), ParsedSource, SourceError, SourceOrigin (..), parseNixInScope, parseNixWithScope, renderParseWarning, renderSourceError)
 import Nix.Realise (ordinaryFailureStatus)
 import Nix.Refusal (refusalText)
@@ -1508,9 +1508,9 @@ instance MonadEval EvalIO where
   fetchFileToStore url name pin =
     fetchFile url name pin >>= either (pure . Left) (\storePath -> Right storePath <$ allowPath storePath)
 
-  traceMessage msg = do
+  logMessageAt level msg = do
     logger <- EvalIO (asks esLogger)
-    EvalIO (liftIO (logMessage logger msg))
+    EvalIO (liftIO (logAt logger level msg))
 
   evalPolicy = EvalIO (asks esPolicy)
 
@@ -2559,7 +2559,7 @@ canonicalStorePathText = SP.storePathToText SP.defaultStoreDir
 -- no position of its own.
 importParsed :: Parse -> EvalIO ParsedSource
 importParsed (Parse warnings result) = do
-  mapM_ (warnMessage . renderParseWarning) warnings
+  mapM_ (warnMessageBytes . renderParseWarning) warnings
   parsedOrRefused result
 
 -- | 'importParsed' for a parse whose warnings are already reported: the

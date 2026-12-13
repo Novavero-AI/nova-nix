@@ -68,6 +68,7 @@ import Nix.Eval.SourcePos (printPos)
 import Nix.Eval.Symbol (symbolText)
 import Nix.Eval.Types (AttrSet (..), CAttrSet, CList (..), NixValue (..), Thunk (..), attrSetNull, attrSetToAscList, clistLen, clistThunks, readThunkValue, thunkUnderEvaluation)
 import Nix.Expr.Print (builderText, formatXmlFloat, printIdentifier, printSymbol, quotedBytes)
+import Nix.Logger (EscapeFilter (..), filterLogLine)
 
 -- | Which of upstream's option sets a print follows.
 data PrintOptions
@@ -183,15 +184,21 @@ printAt options depth cell val = case val of
 
 -- | Upstream's @printFunction@ for a lambda (print.cc): the name its code
 -- holds, if a binding gave it one ('lambdaCodeName'), as a symbol prints,
--- then where it is written.
+-- then where it is written, filtered for the terminal as upstream filters
+-- it there, colour kept (@filterANSIEscapes@, 'filterLogLine'): an escape
+-- sequence other than a colour one, a carriage return and a bell are
+-- dropped, and a tab becomes spaces up to a multiple of eight columns of
+-- the position's own text.  The filter drops and adds only ASCII, so
+-- what it gives is UTF-8 as the position's text is.
 printLambda :: (MonadCData m) => LambdaCode -> m Text
 printLambda code = do
   name <- lambdaCodeName code
   written <- lambdaCodePos code >>= printPos
-  pure (marker ("lambda" <> namePart name <> " @ " <> written))
+  pure (marker ("lambda" <> namePart name <> " @ " <> filtered written))
   where
     namePart AnonymousLambda = ""
     namePart (NamedLambda sym) = " " <> printSymbol (symbolText sym)
+    filtered = TE.decodeUtf8Lenient . filterLogLine KeepColour . TE.encodeUtf8
 
 -- | Upstream's @printAttrs@.  A set's attributes count toward the bound
 -- after the attributes of any set inside them, as upstream counts one
