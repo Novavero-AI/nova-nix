@@ -37,7 +37,7 @@ import Data.Word (Word64)
 import Foreign.C.Error (Errno (..), ePIPE)
 import GHC.IO.Exception (IOException (..))
 import GHC.Profiling (requestHeapCensus)
-import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), BuilderSpawn (..), SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, execWrapperFor, stopReported, substituteFromCaches)
+import Nix.Builder (BuildConfig (..), BuildResult (..), BuildStop (..), BuilderSpawn (..), SubstitutionAccess (..), buildWithDeps, defaultBuildConfig, execWrapperConfig, execWrapperFor, stopContext, stopReported, substituteFromCaches)
 import Nix.Builder.Buildenv (Activity (..))
 import Nix.Builder.Sandbox (renderSandboxMode)
 import Nix.Builder.Sandbox.Spawn (filePathBytes)
@@ -64,7 +64,7 @@ import Nix.Develop.Capture (CaptureFailure, OutputObject (..), captureDerivation
 import Nix.Develop.Environment (BuildEnvironment, EnvironmentScript (..), Prompt (..), ScriptDirectories (..), ScriptFile (..), Shell (..), buildEnvironmentJson, environmentScript, parseBuildEnvironment, renderRcfile)
 import Nix.Develop.Shell (DevelopHost (..), EnvironmentChanges (..), developHost, nameMatchingFor, rcfileRemovalFor, shellArguments, shellEnvironment, shellModeFor, shellProgramFor)
 import Nix.Environment (EnvLookup (..), argumentBytes, lookupEnvBytes, readOnce)
-import Nix.ErrorText (errorPrefix)
+import Nix.ErrorText (errorPrefix, errorReport, reportUnder)
 import Nix.Eval (AttrSet, Env, EvalPolicy (..), MonadEval (..), NixValue (..), Thunk (..), XmlOutput (..), attrSetElems, attrSetLookup, closureDerivations, compileSource, deepForce, derivationAt, derivationRead, evalBytecode, evalParsed, evaluated, findInSearchPath, force, inputModuloHashes, readThunkValue, resultAsJson, resultAsString, resultAsXml, sessionNames, typeName)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
@@ -87,7 +87,7 @@ import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
 import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
-import Nix.Logger (Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logTextAt, logWarning)
+import Nix.Logger (Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, logTextAt, logWarning)
 import Nix.Parser (Parse (..), ParsedSource, SourceError, SourceOrigin (..), parseNixWithScope, renderParseWarning, renderSourceError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readHome, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
 import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
@@ -103,6 +103,7 @@ import Nix.Store.Access (probeStoreWriting)
 import Nix.Store.DB (metaDirName)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, storePathToFilePath, storePathToText)
+import Nix.Store.Refusal (StoreRefusal (..), refusalReport)
 import Nix.Substituter (OpeningScope (..), newCacheOpenings)
 import Nix.Trust (fixedOutputInputs, renderTrustReport, trustReport, trustReportJson)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
@@ -603,7 +604,7 @@ evalCommand config opts valueOutput store openings dataDir target = do
     let finished write = do
           case session of
             ReadOnlySession _ _ -> pure ()
-            ReadWriteSession ops -> sessionObjects st >>= soAddEvalObjects ops >>= either (failWith . ("error: " <>)) pure
+            ReadWriteSession ops -> sessionObjects st >>= soAddEvalObjects ops >>= either (failWith . refusalReport) pure
           write >> writeCensus env result >> writeRegionCensus
     case output of
       PrintedValue val -> finished (printResult val)
@@ -877,7 +878,7 @@ instantiateCommand config opts store openings dataDir target attrPath addRoot = 
         objects <- sessionObjects st
         pure (found, failure, objects)
     soAddEvalObjects ops evalObjects >>= \case
-      Left refusal -> pure ([], Just (InstantiateRefused ("error: " <> refusal)))
+      Left refusal -> pure ([], Just (InstantiateRefused (refusalReport refusal)))
       Right _ -> do
         (printed, rootStop) <- rootedLines ops found
         -- A refused root comes before every derivation not yet rooted,
@@ -1018,14 +1019,16 @@ builtOutput package = do
 -- | Report why a build command stopped once evaluation was done, and exit.
 reportStop :: BuildCommandStop -> IO a
 reportStop stop = case stop of
-  -- Reported as a refusal an add throws is ('reportIOFailure').
-  AddRefused reason -> failWith ("error: " <> reason)
-  -- Reported as upstream reports an error, its lines after the first
-  -- indented under it, and exited with upstream's status for what failed
+  -- Reported as upstream reports an error, under the lines of context
+  -- the store gave its refusal.
+  AddRefused refusal -> failWith (refusalReport refusal)
+  -- Reported as upstream reports an error, under any lines of context
+  -- the stop carries, its lines after the first indented under it, and
+  -- exited with upstream's status for what failed
   -- ('Nix.Realise.realiseFailureStatus'), which is not printed.
   BuildStopped stopped -> do
     let (msg, code) = stopReported stopped
-    printError (indentedUnder (TE.encodeUtf8 errorPrefix) msg)
+    printError (reportUnder (TE.encodeUtf8 errorPrefix) (stopContext stopped) msg)
     exitWithStatus code
   LinkRefused err -> failWith ("build: " <> err)
 
@@ -1072,7 +1075,7 @@ withReadOnlySession config opts store openings action =
 -- | Why a build command stopped once evaluation was done.
 data BuildCommandStop
   = -- | The store refused evaluation's objects.
-    AddRefused !T.Text
+    AddRefused !StoreRefusal
   | -- | The build stopped.
     BuildStopped !BuildStop
   | -- | The out-link could not be made or rooted.
@@ -1112,13 +1115,21 @@ trustCommand config opts store openings dataDir target attrPath format layout = 
         LocalCommandStore dir -> bracket (openStore logger dir) closeStore ((`fetchAndScan` inputs) . localFixedOutputs config opts openings)
         DaemonCommandStore address dir assigned storeSetting ->
           withDaemonFixedOutputs (daemonStoreConfig address dir assigned storeSetting config opts logger) (dialDaemon address) (recordedAterm drvClosure) (`fetchAndScan` inputs)
-      either (failStopped . stopReported) pure scanned
+      either failStopped pure scanned
   let report = trustReport facts graph drvSPs
   case format of
     TrustLines -> toStdout (mapM_ TIO.putStrLn (renderTrustReport report))
     TrustJson -> printJson layout (trustReportJson report)
   where
-    failStopped (message, status) = failWithBytes status ("trust: " <> message)
+    -- A stop is worded after the command's name.  One that carries lines
+    -- of context, as the refusal of a derivation a daemon's store checked
+    -- does, is laid out under that name as upstream lays out an error
+    -- with traces under the prefix of its level.
+    failStopped stop = failWithBytes status $ case stopContext stop of
+      [] -> "trust: " <> message
+      context -> reportUnder "trust: " context message
+      where
+        (message, status) = stopReported stop
 
 -- | Print a derivation as JSON, or with @--recursive@ every derivation in
 -- its closure too, as upstream's @nix derivation show@ does
@@ -2026,8 +2037,8 @@ profileAddCommand config opts store openings dataDir target attrPath selection p
   -- (CmdProfileAdd::run in profile.cc), so another store's profile,
   -- nix-env's, or a manifest that cannot be read is refused before a build.
   -- Each attempt at the change checks them again.
-  checkProfileStore storeDir profile >>= either (failError . profileFailureText storeDir) pure
-  readManifest profile >>= either (failError . profileFailureText storeDir) (const (pure ()))
+  checkProfileStore storeDir profile >>= either (failProfile storeDir) pure
+  readManifest profile >>= either (failProfile storeDir) (const (pure ()))
   logger <- cliLogger
   outcome <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
     paths <- addedPaths config opts storeDir dataDir ops target attrPath
@@ -2038,7 +2049,7 @@ profileAddCommand config opts store openings dataDir target attrPath selection p
           | Set.null paths = Unchanged
           | otherwise = Changed (addElement (elementIdentifier element) element manifest)
     updateProfile logger ops storeDir profile (pure . adding)
-  either (failError . profileFailureText storeDir) (const (pure ())) outcome
+  either (failProfile storeDir) (const (pure ())) outcome
   where
     storeDir = commandStoreDir store
 
@@ -2234,7 +2245,7 @@ profileRemoveCommand config opts store selection removals = do
   -- A removal asks no cache, so its configuration names none and the
   -- scope its runs would open them in is moot.
   outcome <- withCommandStore store config opts (pure . defaultBuildConfig) $ \ops -> updateProfile logger ops storeDir profile (removing selector)
-  either (failError . profileFailureText storeDir) (const (pure ())) outcome
+  either (failProfile storeDir) (const (pure ())) outcome
   where
     storeDir = commandStoreDir store
     warn = TIO.hPutStrLn stderr . ("warning: " <>)
@@ -2319,8 +2330,8 @@ profileListCommand config storeDir selection format = do
   profile <- chosenProfile config selection
   -- Upstream lists a profile of any store; here its paths would be
   -- printed under this store's spelling, naming paths it does not hold.
-  checkProfileStore storeDir profile >>= either (failError . profileFailureText storeDir) pure
-  manifest <- readManifest profile >>= either (failError . profileFailureText storeDir) pure
+  checkProfileStore storeDir profile >>= either (failProfile storeDir) pure
+  manifest <- readManifest profile >>= either (failProfile storeDir) pure
   case format of
     ListJson layout -> printJson layout (manifestJson manifest)
     ListText -> do
@@ -2336,12 +2347,12 @@ profileHistoryCommand config storeDir selection = do
   profile <- chosenProfile config selection
   -- Upstream reads the generations of a profile of any store; here they
   -- would be read against a store that does not hold them, as for list.
-  checkProfileStore storeDir profile >>= either (failError . profileFailureText storeDir) pure
-  (dated, current) <- findGenerations profile >>= either (failError . profileFailureText storeDir) pure
+  checkProfileStore storeDir profile >>= either (failProfile storeDir) pure
+  (dated, current) <- findGenerations profile >>= either (failProfile storeDir) pure
   styling <- stdoutStyling
   let printGeneration previous entry = do
         let generation = datedGeneration entry
-        manifest <- readManifest (generationPath generation) >>= either (failError . profileFailureText storeDir) pure
+        manifest <- readManifest (generationPath generation) >>= either (failProfile storeDir) pure
         toStdout (mapM_ TIO.putStrLn (historyLines styling current previous entry manifest))
         pure (Just (generationNumber generation, manifest))
   foldM_ printGeneration Nothing dated
@@ -2378,9 +2389,9 @@ profileRollbackCommand config storeDir selection toArgs changes = do
   profile <- chosenProfile config selection
   numbers <- either failError pure (traverse readGenerationNumber toArgs)
   let target = maybe PreviousGeneration GenerationAt (listToMaybe (reverse numbers))
-  checkProfileStore storeDir profile >>= either (failError . profileFailureText storeDir) pure
+  checkProfileStore storeDir profile >>= either (failProfile storeDir) pure
   logger <- cliLogger
-  switchGeneration logger profile target changes >>= either (failError . profileFailureText storeDir) pure
+  switchGeneration logger profile target changes >>= either (failProfile storeDir) pure
 
 -- | Delete a profile's generations but the current one, or with
 -- @--older-than@ those made before its cutoff but the newest of them, as
@@ -2396,9 +2407,9 @@ profileWipeHistoryCommand config storeDir selection olderThan changes = do
       days <- either failError pure (parseOlderThan age)
       now <- currentEpochSeconds
       pure (WipeOlderThan (cutoffBefore now days))
-  checkProfileStore storeDir profile >>= either (failError . profileFailureText storeDir) pure
+  checkProfileStore storeDir profile >>= either (failProfile storeDir) pure
   logger <- cliLogger
-  wipeHistory logger profile scope changes >>= either (failError . profileFailureText storeDir) pure
+  wipeHistory logger profile scope changes >>= either (failProfile storeDir) pure
 
 -- | Whether a line printed on stdout keeps the escapes that style it.
 data Styling = Styled | Plain
@@ -2501,11 +2512,30 @@ profileFailureText storeDir failure = case failure of
         T.pack (show (priority + 1)),
         "\n"
       ]
-  StoreRefused reason -> reason
+  StoreRefused refusal -> srMessage refusal
   NoSuchGeneration number -> "profile version " <> generationText number <> " does not exist"
   NoOlderGeneration current -> "no profile version older than the current (" <> generationText (fromMaybe (GenerationNumber 0) current) <> ") exists"
   where
     quotedPath path = "\"" <> hostPathText path <> "\""
+
+-- | Fail with a profile's failure as upstream prints an error, under the
+-- lines of context it carries ('profileFailureContext').
+failProfile :: StoreDir -> ProfileFailure -> IO a
+failProfile storeDir failure = failWith (errorReport (profileFailureContext failure) (profileFailureText storeDir failure))
+
+-- | The lines of context a profile's failure is reported under: those a
+-- store gave its refusal, and none for any other failure.
+profileFailureContext :: ProfileFailure -> [T.Text]
+profileFailureContext = \case
+  ProfileIOFailed _ -> []
+  ManifestFailed _ _ -> []
+  NixEnvProfile _ -> []
+  ForeignGeneration _ _ -> []
+  TreeFailed _ -> []
+  TreeConflict _ -> []
+  StoreRefused refusal -> srTraces refusal
+  NoSuchGeneration _ -> []
+  NoOlderGeneration _ -> []
 
 -- | Fail with an error as upstream prints one: @error: @ and the message,
 -- its later lines indented under the first.

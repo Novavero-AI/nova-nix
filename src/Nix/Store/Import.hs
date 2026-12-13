@@ -16,10 +16,12 @@
 -- which holds a fixed output to the path its content address makes, and is
 -- taken only when its outputs make a kind of derivation, each
 -- input-addressed output is the path its inputs make, and each output's
--- environment variable names its path ('checkDerivationOutputs').  The
--- other routes that register a derivation, such as 'Nix.Store.writeDrv',
--- reach the database's registration, which reads it the same way and makes
--- none of those checks.
+-- environment variable names its path ('checkDerivationOutputs'); one
+-- that reads but is not is refused under the line of context that names
+-- it, which a refusal carries ("Nix.Store.Refusal").  The other routes
+-- that register a derivation, such as 'Nix.Store.writeDrv', reach the
+-- database's registration, which reads it the same way and makes none of
+-- those checks.
 --
 -- A NAR and a dump arrive a chunk at a time, each step taking the next
 -- chunk, so a daemon can feed them as its client sends them.  What they
@@ -88,6 +90,7 @@ import Nix.Store.Access (NamePrefix (..), createPrivateDirectory)
 import Nix.Store.Exclusive (openNewBinaryFile)
 import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText)
+import Nix.Store.Refusal (StoreRefusal, refusedWhile, untracedRefusal)
 import Nix.Substituter (checkContentAddress)
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -119,8 +122,8 @@ data AdmittedNar = AdmittedNar !Store !PathRegistration !Hash.NixHash
 -- of the keys is refused.  A store
 -- upstream Nix's database may also manage is refused
 -- ("Nix.Store.Upstream").
-admitNar :: Store -> SignatureRequirement -> PathRegistration -> IO (Either Text AdmittedNar)
-admitNar store requirement claim = runExceptT $ do
+admitNar :: Store -> SignatureRequirement -> PathRegistration -> IO (Either StoreRefusal AdmittedNar)
+admitNar store requirement claim = runExceptT . untraced $ do
   narHash <- liftEither (claimedNarHash claim)
   case requirement of
     SignaturesNotRequired -> pure ()
@@ -182,26 +185,26 @@ data NarImportStep
 -- the rest of a frame or skips to the claimed size.  Once the archive
 -- ends ('settleNar'), or is refused, the staging directory is gone; an
 -- exception removes it too.
-feedNarImport :: NarImport -> BS.ByteString -> IO (Either Text NarImportStep)
+feedNarImport :: NarImport -> BS.ByteString -> IO (Either StoreRefusal NarImportStep)
 feedNarImport begun@(NarImport admitted staging sink feed) chunk =
   stepped `onException` abandonNarImport begun
   where
     stepped =
       feedNar sink feed chunk >>= \case
-        Left failure -> Left (streamFailure failure) <$ removeStaging staging
+        Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging staging
         Right (NarGoesOn next) -> pure (Right (NarImportGoesOn (NarImport admitted staging sink next)))
         Right (NarEnded digest size _) -> (NarImported <$) <$> (settleNar admitted staging sink digest size `finally` removeStaging staging)
 
 -- | Tell an import that its NAR's bytes ended: an archive that had not
 -- ended by then is refused as the truncated archive it is.  The staging
 -- directory is gone after, however it ends.
-endNarImport :: NarImport -> IO (Either Text ())
+endNarImport :: NarImport -> IO (Either StoreRefusal ())
 endNarImport begun@(NarImport admitted staging sink feed) =
   ended `onException` abandonNarImport begun
   where
     ended =
       endNar sink feed >>= \case
-        Left failure -> Left (streamFailure failure) <$ removeStaging staging
+        Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging staging
         Right (digest, size) -> settleNar admitted staging sink digest size `finally` removeStaging staging
 
 -- | Give up an import, removing what it unpacked.  It releases what the
@@ -219,21 +222,21 @@ abandonNarImport (NarImport _ staging sink _) = abortNarUnpack sink >> removeSta
 -- as it lies there held to the hash, the tree to the address it states,
 -- the address to the path, and a derivation to its outputs.  A refusal
 -- removes the tree.  What passes is registered as the claim states it.
-settleNar :: AdmittedNar -> Staging -> NarUnpackSink -> Hash.NixHash -> Int -> IO (Either Text ())
+settleNar :: AdmittedNar -> Staging -> NarUnpackSink -> Hash.NixHash -> Int -> IO (Either StoreRefusal ())
 settleNar (AdmittedNar store claim narHash) staging sink digest size = runExceptT $ do
-  liftEither (heldToClaim digest)
-  links <- ExceptT (closeNarUnpack sink)
+  heldToClaim digest
+  links <- untraced (ExceptT (closeNarUnpack sink))
   ExceptT $ placeStaged store sp staging (Just links) $ \dest -> do
     liftIO (canonicalizeMetadata dest)
     onDisk <- liftIO (ExecBit.narHashOfPath caseHack dest)
-    liftEither (heldToClaim onDisk)
-    for_ (prContentAddress claim) (ExceptT . checkContentAddress caseHack defaultStoreDir sp dest)
+    heldToClaim onDisk
+    for_ (prContentAddress claim) (untraced . ExceptT . checkContentAddress caseHack defaultStoreDir sp dest)
     ExceptT (registrable store claim)
-    ExceptT (registered store claim)
+    untraced (ExceptT (registered store claim))
   where
     sp = prPath claim
     caseHack = volumeCaseHack (stCaseSensitivity store)
-    heldToClaim got = checkNarClaim (storePathToText defaultStoreDir sp) narHash (toInteger (prNarSize claim)) got (toInteger size)
+    heldToClaim got = untraced (liftEither (checkNarClaim (storePathToText defaultStoreDir sp) narHash (toInteger (prNarSize claim)) got (toInteger size)))
 
 -- | Import a path from its NAR, pulled from a chunk source, as upstream's
 -- local store adds a path it is handed a NAR for: the path is admitted
@@ -243,7 +246,7 @@ settleNar (AdmittedNar store claim narHash) staging sink digest size = runExcept
 -- chunk is pulled after that close, so a caller that needs the bytes of
 -- the last chunk past it gives a source that ends where they begin.  The
 -- import is given up on an exception from its beginning on.
-importNar :: Store -> SignatureRequirement -> PathRegistration -> IO BS.ByteString -> IO (Either Text ())
+importNar :: Store -> SignatureRequirement -> PathRegistration -> IO BS.ByteString -> IO (Either StoreRefusal ())
 importNar store requirement claim source = runExceptT $ do
   admitted <- ExceptT (admitNar store requirement claim)
   ExceptT $ mask $ \restore ->
@@ -262,6 +265,10 @@ streamFailure :: NarStreamFailure -> Text
 streamFailure failure = case failure of
   NarStreamRefused reason -> reason
   NarStreamMalformed reason -> reason
+
+-- | A step whose refusal carries no line of context.
+untraced :: (Functor m) => ExceptT Text m a -> ExceptT StoreRefusal m a
+untraced = withExceptT untracedRefusal
 
 -- ---------------------------------------------------------------------------
 -- Adding a dump
@@ -305,8 +312,8 @@ data DumpReading
 -- exceptions masked.  The store holds no configuration, so an algorithm
 -- that needs an experimental feature is refused as it is with every
 -- feature off.
-beginDumpAdd :: Store -> Text -> ContentAddressMethod -> Text -> Set StorePath -> IO (Either Text DumpAdd)
-beginDumpAdd store name method algo refs = runExceptT $ do
+beginDumpAdd :: Store -> Text -> ContentAddressMethod -> Text -> Set StorePath -> IO (Either StoreRefusal DumpAdd)
+beginDumpAdd store name method algo refs = runExceptT . untraced $ do
   hashing <- maybe (throwError (refusalText noFeatures (hashAlgoRefusal algo))) pure (hashInitWithAlgo algo)
   liftEither (addressAdmits name method algo refs)
   refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
@@ -340,7 +347,7 @@ addressAdmits name method algo refs = case method of
 -- close, and a byte after that close is refused, as a dump is all
 -- archive.  Once a chunk is refused the staging directory is gone; an
 -- exception removes it too.
-feedDumpAdd :: DumpAdd -> BS.ByteString -> IO (Either Text DumpAdd)
+feedDumpAdd :: DumpAdd -> BS.ByteString -> IO (Either StoreRefusal DumpAdd)
 feedDumpAdd add chunk
   | BS.null chunk = pure (Right add)
   | otherwise = (fmap (\reading -> add {daReading = reading, daHash = hashUpdateChunk (daHash add) chunk}) <$> taken) `onException` abandonDumpAdd add
@@ -348,14 +355,14 @@ feedDumpAdd add chunk
     taken = case daReading add of
       ReadingArchive sink feed ->
         feedNar sink feed chunk >>= \case
-          Left failure -> Left (streamFailure failure) <$ removeStaging (daStaging add)
+          Left failure -> Left (untracedRefusal (streamFailure failure)) <$ removeStaging (daStaging add)
           Right (NarGoesOn next) -> pure (Right (ReadingArchive sink next))
           Right (NarEnded digest _ after)
             | BS.null after -> pure (Right (ArchiveRead sink digest))
             | otherwise -> trailing
       ArchiveRead {} -> trailing
       ReadingFile handle -> Right (ReadingFile handle) <$ BS.hPut handle chunk
-    trailing = Left trailingBytesRefusal <$ abandonDumpAdd add
+    trailing = Left (untracedRefusal trailingBytesRefusal) <$ abandonDumpAdd add
 
 -- | The refusal of a dump that goes on past its archive's end, in the
 -- words nova-cache's parser refuses an archive's trailing bytes with.
@@ -378,8 +385,8 @@ endedDumpPath (EndedDump _ sp _ _) = sp
 -- closed, and a file is closed.  The path its address makes is worked
 -- out from its hash, a name the store cannot hold refused in upstream's
 -- words.  A refusal or an exception removes the staging directory.
-endDumpAdd :: DumpAdd -> IO (Either Text EndedDump)
-endDumpAdd add = (runExceptT ending >>= either (\reason -> Left reason <$ abandonDumpAdd add) (pure . Right)) `onException` abandonDumpAdd add
+endDumpAdd :: DumpAdd -> IO (Either StoreRefusal EndedDump)
+endDumpAdd add = (runExceptT (untraced ending) >>= either (\refusal -> Left refusal <$ abandonDumpAdd add) (pure . Right)) `onException` abandonDumpAdd add
   where
     ending = do
       archive <- case daReading add of
@@ -412,7 +419,7 @@ dumpPath add digest = case daMethod add of
 -- volume decides the final spelling of every name, and a derivation to
 -- its outputs; a refusal removes it.  The staging directory is gone
 -- after, however it ends.
-placeDump :: EndedDump -> IO (Either Text ())
+placeDump :: EndedDump -> IO (Either StoreRefusal ())
 placeDump (EndedDump add sp address archive) =
   placeStaged store sp (daStaging add) ((\(ReadArchive _ links) -> links) <$> archive) settle `finally` removeStaging (daStaging add)
   where
@@ -422,10 +429,10 @@ placeDump (EndedDump add sp address archive) =
       (narHash, narSize) <- liftIO (narOfPath (volumeCaseHack (stCaseSensitivity store)) dest)
       for_ archive $ \(ReadArchive digest _) ->
         unless (narHash == digest) $
-          throwError (storePathToText defaultStoreDir sp <> ": the unpacked tree does not serialise to the NAR it was unpacked from")
+          throwError (untracedRefusal (storePathToText defaultStoreDir sp <> ": the unpacked tree does not serialise to the NAR it was unpacked from"))
       let registration = PathRegistration sp (Hash.formatNixHash narHash) narSize Nothing (Set.toAscList (daReferences add)) NotUltimate Set.empty (Just address) RegisteredNow
       ExceptT (registrable store registration)
-      ExceptT (registered store registration)
+      untraced (ExceptT (registered store registration))
 
 -- | Give up adding a dump, removing what was written of it.  It releases
 -- what the add held from its beginning, the same at every step, so it may
@@ -485,7 +492,7 @@ removeStaging (Staging dir) = Dir.removePathForcibly dir
 -- contents are moved to the path, with the links an archive they were
 -- unpacked from records made there ('moveNarUnpack'), and the path given
 -- to the registration ('replacePath').
-placeStaged :: Store -> StorePath -> Staging -> Maybe NarLinks -> (FilePath -> ExceptT Text IO ()) -> IO (Either Text ())
+placeStaged :: Store -> StorePath -> Staging -> Maybe NarLinks -> (FilePath -> ExceptT StoreRefusal IO ()) -> IO (Either StoreRefusal ())
 placeStaged store sp staging archived register =
   withPathLock (stLogger store) (stDir store) sp $ \_ -> do
     valid <- isValid store sp
@@ -494,7 +501,7 @@ placeStaged store sp staging archived register =
     dest = storePathToFilePath (stDir store) sp
     moved = case archived of
       Nothing -> liftIO (moveOutput (stagedTree staging) dest)
-      Just links -> ExceptT (moveNarUnpack (stagedTree staging) dest links)
+      Just links -> untraced (ExceptT (moveNarUnpack (stagedTree staging) dest links))
 
 -- | Run a write of a path that registers it, the caller holding the
 -- path's lock, leaving what it wrote only where the path ends valid: what
@@ -506,7 +513,7 @@ placeStaged store sp staging archived register =
 -- the tree stays too: a tree at a path that is not valid is garbage a
 -- collection removes, and one removed from a valid path is a store that
 -- no longer holds what its database says.
-replacePath :: Store -> StorePath -> ExceptT Text IO () -> IO (Either Text ())
+replacePath :: Store -> StorePath -> ExceptT refusal IO () -> IO (Either refusal ())
 replacePath store sp write = do
   Dir.removePathForcibly dest
   outcome <- runExceptT write `onException` clearUnlessValid
@@ -546,14 +553,11 @@ signedByOneOf keys claim narHash =
 -- | Whether a claim may be registered as it lies on disk: its content
 -- address, if it states one, makes its path ('addressRegistrable'), and a
 -- derivation's outputs are the paths its inputs make.
-registrable :: Store -> PathRegistration -> IO (Either Text ())
-registrable store claim = do
-  addressed <- maybe (pure (Right ())) (addressRegistrable (stLogger store) sp (prReferences claim)) (prContentAddress claim)
-  case addressed of
-    Left refusal -> pure (Left refusal)
-    Right ()
-      | isDerivation sp -> either (pure . Left) (checkDerivationOutputs (stDir store) sp) =<< readDerivationFile (stDir store) sp
-      | otherwise -> pure (Right ())
+registrable :: Store -> PathRegistration -> IO (Either StoreRefusal ())
+registrable store claim = runExceptT $ do
+  for_ (prContentAddress claim) (untraced . ExceptT . addressRegistrable (stLogger store) sp (prReferences claim))
+  when (isDerivation sp) $
+    untraced (ExceptT (readDerivationFile (stDir store) sp)) >>= ExceptT . checkDerivationOutputs (stDir store) sp
   where
     sp = prPath claim
 
@@ -570,11 +574,11 @@ registrable store claim = do
 -- refusal removes it.  The references must be valid.  A store upstream
 -- Nix's database may also manage is refused before anything is written
 -- ("Nix.Store.Upstream").
-addTextToStore :: Store -> Text -> BS.ByteString -> [StorePath] -> IO (Either Text StorePath)
+addTextToStore :: Store -> Text -> BS.ByteString -> [StorePath] -> IO (Either StoreRefusal StorePath)
 addTextToStore store name contents refs = runExceptT $ do
-  sp <- liftEither (either (Left . badStorePathText) Right (makeTextPath name digest refs))
+  sp <- untraced (liftEither (first badStorePathText (makeTextPath name digest refs)))
   refusal <- liftIO (upstreamManagedRefusal ReplacesUpstreamPaths (stDir store))
-  traverse_ throwError refusal
+  traverse_ (throwError . untracedRefusal) refusal
   let dest = storePathToFilePath (stDir store) sp
   ExceptT $ withPathLock (stLogger store) (stDir store) sp $ \_ -> do
     valid <- isValid store sp
@@ -608,31 +612,41 @@ addTextToStore store name contents refs = runExceptT $ do
 -- input-addressed output's hash works it out sooner.  The refusals are
 -- upstream's.  A derivation whose outputs are floating content-addressed
 -- or impure is refused: nova-nix builds neither.
-checkDerivationOutputs :: StoreDir -> StorePath -> BS.ByteString -> IO (Either Text ())
+--
+-- Every refusal of a derivation that reads, one that reading an input
+-- raises among them, is under the line of context that names the
+-- derivation, @while checking derivation \'...\'@, as upstream's is from
+-- 2.33.0 on (@checkInvariants@ in derivations.cc), whose messages leave
+-- the derivation to that line; 2.24.9 adds no line, and names the
+-- derivation in the messages about a path.  Bytes that do not read are
+-- refused under no line, as upstream reads a derivation before that check.
+checkDerivationOutputs :: StoreDir -> StorePath -> BS.ByteString -> IO (Either StoreRefusal ())
 checkDerivationOutputs dir sp bytes = runExceptT $ do
-  drv <- liftEither (readStoredDerivation noFeatures sp bytes)
-  expected <-
-    liftEither (derivationType drv) >>= \case
-      FixedOutput _ -> pure Map.empty
-      InputAddressed -> do
-        inputs <- evalStateT (inputModuloHashes dir drv) Map.empty
-        made <- liftEither (either (Left . badStorePathText) Right (inputAddressed drvName inputs drv))
-        pure (Map.fromList [(doName out, doPath out) | out <- drvOutputs (drvFileDerivation made)])
-      FloatingContentAddressed -> throwError unchecked
-      Impure -> throwError unchecked
-  for_ (drvOutputs drv) $ \out -> do
-    let stated = doPath out
-    for_ (Map.lookup (doName out) expected) $ \path ->
-      unless (path == stated) $
-        throwError ("derivation has incorrect output '" <> storePathToText defaultStoreDir stated <> "', should be '" <> storePathToText defaultStoreDir path <> "'")
-    let pathText = storePathToText defaultStoreDir stated
-    case Map.lookup (doName out) (drvEnv drv) of
-      Nothing -> throwError ("derivation has missing environment variable '" <> doName out <> "', should be '" <> pathText <> "' but is not present")
-      Just value
-        | value /= TE.encodeUtf8 pathText ->
-            throwError ("derivation has incorrect environment variable '" <> doName out <> "', should be '" <> pathText <> "' but is actually '" <> TE.decodeUtf8Lenient value <> "'")
-        | otherwise -> pure ()
+  drv <- untraced (liftEither (readStoredDerivation noFeatures sp bytes))
+  withExceptT (refusedWhile checking . untracedRefusal) $ do
+    expected <-
+      liftEither (derivationType drv) >>= \case
+        FixedOutput _ -> pure Map.empty
+        InputAddressed -> do
+          inputs <- evalStateT (inputModuloHashes dir drv) Map.empty
+          made <- liftEither (either (Left . badStorePathText) Right (inputAddressed drvName inputs drv))
+          pure (Map.fromList [(doName out, doPath out) | out <- drvOutputs (drvFileDerivation made)])
+        FloatingContentAddressed -> throwError unchecked
+        Impure -> throwError unchecked
+    for_ (drvOutputs drv) $ \out -> do
+      let stated = doPath out
+      for_ (Map.lookup (doName out) expected) $ \path ->
+        unless (path == stated) $
+          throwError ("derivation has incorrect output '" <> storePathToText defaultStoreDir stated <> "', should be '" <> storePathToText defaultStoreDir path <> "'")
+      let pathText = storePathToText defaultStoreDir stated
+      case Map.lookup (doName out) (drvEnv drv) of
+        Nothing -> throwError ("derivation has missing environment variable '" <> doName out <> "', should be '" <> pathText <> "' but is not present")
+        Just value
+          | value /= TE.encodeUtf8 pathText ->
+              throwError ("derivation has incorrect environment variable '" <> doName out <> "', should be '" <> pathText <> "' but is actually '" <> TE.decodeUtf8Lenient value <> "'")
+          | otherwise -> pure ()
   where
+    checking = "while checking derivation '" <> storePathToText defaultStoreDir sp <> "'"
     drvName = fromMaybe (spName sp) (T.stripSuffix drvExtension (spName sp))
     unchecked = "derivation '" <> storePathToText defaultStoreDir sp <> "' has outputs with content addresses nova-nix does not check"
 

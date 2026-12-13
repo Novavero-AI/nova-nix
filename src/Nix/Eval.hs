@@ -80,6 +80,9 @@ module Nix.Eval
     readThunkValue,
     deferApply,
 
+    -- * Failing with a refusal
+    throwRefusal,
+
     -- * Fetcher transport validation (pure, exported for tests)
     checkGitUrl,
     checkGitRef,
@@ -171,7 +174,7 @@ import Nix.Eval.Operator (ValueOp (..), addToFloat, addToInteger, assertEqual, e
 import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (PathRules, hostPathRules, isAbsolutePath)
 import Nix.Eval.Print (Forcing (..), PrintOptions (..), XmlLocations (..), formatXmlFloat, printCell, printSymbol, printValue, printValueFrom)
-import Nix.Eval.RealiseContext (ContextRefusal (..), PendingOrigin (..), contextRefusalMessage, findFileRefusalMessage)
+import Nix.Eval.RealiseContext (ContextRefusal (..), PendingOrigin (..), contextRefusalMessage, contextRefusalTraces, findFileRefusalMessage)
 import Nix.Eval.SourcePos (PosIdx (..), RecordedPos (..), lookupPos, noPos, printPos)
 import Nix.Eval.StringInterp (CoercePath, Coercion (..), PeelRoute (..), ToStringResult (..), coerceToString, coerceToStringIn, peelToStringOutPath)
 import Nix.Eval.Symbol (Symbol (..), symbolIntern, symbolText, symbolsInterned)
@@ -3840,12 +3843,15 @@ addingPath path ctx copy =
 realisedOrRefused :: (MonadEval m) => StringContext -> m ()
 realisedOrRefused ctx = realiseContext ctx >>= either (throwRefusal contextRefusalMessage) pure
 
--- | Fail with a refusal as the function words it.  The refusal of a build
+-- | Fail with a refusal as the function words it, under the lines of
+-- context it carries ('contextRefusalTraces').  The refusal of a build
 -- that failed ends the command with the status the build reports.
 throwRefusal :: (MonadEval m) => (ContextRefusal -> Text) -> ContextRefusal -> m a
-throwRefusal word refusal = case refusal of
-  RealisationBuildFailed _ status -> throwEvalErrorWithStatus status (word refusal)
-  _ -> throwEvalError (word refusal)
+throwRefusal word refusal = foldr addErrorTrace thrown (contextRefusalTraces refusal)
+  where
+    thrown = case refusal of
+      RealisationBuildFailed _ status -> throwEvalErrorWithStatus status (word refusal)
+      _ -> throwEvalError (word refusal)
 
 -- | Upstream @coerceToPath@'s rule for a string operand: it must spell an
 -- absolute path, which is then canonicalized like any path value

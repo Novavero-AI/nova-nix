@@ -12,17 +12,19 @@
 module Test.DaemonStore
   ( testDaemonStore,
     testDaemonStoreIO,
+    withRefusingDaemon,
   )
 where
 
-import Control.Concurrent (yield)
+import Control.Concurrent (forkFinally, killThread, yield)
 import Control.Concurrent.Async (async, asyncThreadId, poll, wait, withAsync)
 import Control.Concurrent.Chan (newChan, writeChan)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (AsyncException (UserInterrupt), ErrorCall (..), IOException, bracket, displayException, finally, throwIO, try)
 import Control.Monad (void, when)
-import Control.Monad.Except (ExceptT (..), runExceptT)
+import Control.Monad.Except (ExceptT (..), runExceptT, withExceptT)
 import Control.Monad.IO.Class (liftIO)
+import DaemonLink (daemonAddress)
 import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -33,7 +35,7 @@ import Data.Either (isRight)
 import Data.Foldable (traverse_)
 import Data.Functor (($>))
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
-import Data.List (find, nub, sort)
+import Data.List (find, isSuffixOf, nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
@@ -90,6 +92,8 @@ import Nix.Eval (NixValue (..), unrestrictedPolicy)
 import Nix.Eval.IO (EvalState (..), SessionStore (..), newEvalStateWith, sourceCopies)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import Nix.Logger (ActivityStart (..), Logger, plainLogger)
+import qualified Nix.Profile.Generation as Gen
+import qualified Nix.Profile.Manifest as Manifest
 import Nix.Push (PushCompression (..), PushSummary (..))
 import Nix.Push.Directory (DirectoryPush (..), ed25519SeedBytes, pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
@@ -98,6 +102,7 @@ import Nix.Store (GcRoot (..), PathRegistration (..), Store (..), addToStore, cl
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StoreWriteMode (..), badStorePathText, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import Nix.Trust.Fetch (FixedOutputStore (..), fetchAndScan)
 import Nix.Trust.Scan (scanFetched)
 import qualified NovaCache.Hash as CHash
@@ -107,6 +112,7 @@ import qualified System.Directory as Dir
 import System.FilePath (takeFileName, (</>))
 import System.IO.Error (ioeGetErrorString, ioeSetErrorString, mkIOError, resourceVanishedErrorType)
 import qualified System.Info as SI
+import qualified System.OsPath as OP
 import System.Timeout (timeout)
 import Test.Daemon (socketTestMicros, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
@@ -427,6 +433,30 @@ memoryConnector dials serve = do
   running <- async (serve daemonTransport `finally` writeChan toClient Nothing)
   pure (Right (clientTransport, modifyIORef' (dialsClosed dials) (+ 1) *> writeChan toDaemon Nothing *> void (wait running)))
 
+-- | Run an action against a daemon in memory that holds nothing and
+-- refuses every upload with the error given, served on a socket in the
+-- directory, or on Windows a pipe of its own ("DaemonLink"), as a command
+-- the suite runs reaches a daemon; the action is given its address.  The
+-- daemon answers what comes before an upload as 'fakeDaemonStore' does,
+-- trusts every client, and stops once the action is done.
+withRefusingDaemon :: FilePath -> Proto.DaemonError -> (String -> IO a) -> IO (Either Text a)
+withRefusingDaemon dir refusal action = case Proto.narHashFromDigest (sha256Digest "") of
+  Nothing -> pure (Left "a SHA-256 digest made no NAR hash")
+  Just narHash -> do
+    Dir.createDirectoryIfMissing True dir
+    state <- newIORef (Held Map.empty [] [] [] [] [] [] Nothing Map.empty Map.empty)
+    auth <- Listen.authSettingsFor defaultNixConfig
+    let serve trust = Conn.serveConnection (serverConfigAt daemonVersion) trust (fakeDaemonStore narHash (\_ _ -> Left refusal) state)
+    daemonAddress dir >>= \case
+      Nothing -> pure (Left "the daemon's address has no spelling as bytes")
+      Just address ->
+        Listen.openListener address >>= \case
+          Left failure -> pure (Left (Listen.listenFailureText failure))
+          Right listener -> do
+            stopped <- newEmptyMVar
+            thread <- forkFinally (Listen.serveListener quietLogger (Listen.DaemonOptions Listen.ForceTrusted auth serve) listener) (\_ -> putMVar stopped ())
+            (Right <$> action (BS8.unpack address)) `finally` (killThread thread *> takeMVar stopped *> Listen.closeListener listener)
+
 -- | The daemon in memory, and a connector to it.
 data FakeDaemon = FakeDaemon
   { fakeHeld :: !(IORef Held),
@@ -578,7 +608,7 @@ socketTests = do
               validAfter <- traverse (sqValidPaths (soQueries ops) . Set.singleton) (either (const []) pure added)
               pure $
                 assertEqual "valid" (Set.singleton fooPath) valid
-                  `andThen` assertEqual "added" (first badStorePathText (makeSourcePath "tree" (sha256Digest (NAR.serialise entry)) Set.empty)) added
+                  `andThen` assertEqual "added" (first (untracedRefusal . badStorePathText) (makeSourcePath "tree" (sha256Digest (NAR.serialise entry)) Set.empty)) added
                   `andThen` assertEqual "valid after" (either (const []) (pure . Set.singleton) added) validAfter
       ]
   pure (raw <> rest)
@@ -792,8 +822,8 @@ memoryTests narHash =
         pure $ case queried of
           Left (err :: IOException) ->
             assertEqual "query" expected (T.pack (ioeGetErrorString err))
-              `andThen` assertEqual "add" (Left (previouslyFailedText (dscAddress config))) added
-              `andThen` assertEqual "add again" (Left (previouslyFailedText (dscAddress config))) addedAgain
+              `andThen` assertEqual "add" (Left (untracedRefusal (previouslyFailedText (dscAddress config)))) added
+              `andThen` assertEqual "add again" (Left (untracedRefusal (previouslyFailedText (dscAddress config)))) addedAgain
               `andThen` assertEqual "connections tried" 1 tried
           Right found -> Fail ("expected the query to fail, got: " <> T.pack (show found)),
       runTestM "a daemon that fails the handshake fails the operation that tried in upstream's words and every one after in its words for a failed connection, is closed at once, and is not tried again" $ do
@@ -810,7 +840,7 @@ memoryTests narHash =
         pure $ case queried of
           Left (err :: IOException) ->
             assertEqual "query" expected (T.pack (ioeGetErrorString err))
-              `andThen` assertEqual "add" (Left (previouslyFailedText (dscAddress config))) added
+              `andThen` assertEqual "add" (Left (untracedRefusal (previouslyFailedText (dscAddress config)))) added
               `andThen` assertEqual "connections made and closed" (1, 1) counts
           Right found -> Fail ("expected the query to fail, got: " <> T.pack (show found)),
       runTestM "a connection that is lost while the settings are sent fails the operation that opened it with the reason, closes it, and fails every one after as a failed connection" $ do
@@ -824,7 +854,7 @@ memoryTests narHash =
         pure $ case queried of
           Left (err :: IOException) ->
             assertEqual "query" Client.disconnectedMessage (T.pack (ioeGetErrorString err))
-              `andThen` assertEqual "add" (Left (previouslyFailedText (dscAddress config))) added
+              `andThen` assertEqual "add" (Left (untracedRefusal (previouslyFailedText (dscAddress config)))) added
               `andThen` assertEqual "connections made and closed" (1, 1) dials
           Right found -> Fail ("expected the query to fail, got: " <> T.pack (show found)),
       runTestM "an exception thrown while the settings are sent is reported as it is, not as a failed handshake, and closes the connection and fails every operation after as a failed connection" $ do
@@ -838,7 +868,7 @@ memoryTests narHash =
         dials <- dialCounts (fakeDials daemon)
         pure $
           assertEqual "query" "the settings failed" (reason queried)
-            `andThen` assertEqual "add" (Left (previouslyFailedText (dscAddress config))) added
+            `andThen` assertEqual "add" (Left (untracedRefusal (previouslyFailedText (dscAddress config)))) added
             `andThen` assertEqual "connections made and closed" (1, 1) dials,
       runTestM "an exception thrown while the handshake is made is worded as a failed handshake, closes the connection, and fails every operation after as a failed connection" $ do
         made <- newIORef (0 :: Int)
@@ -853,7 +883,7 @@ memoryTests narHash =
         counts <- (,) <$> readIORef made <*> readIORef closed
         pure $
           assertEqual "query" (openFailureText (dscAddress config) (Client.ConnectionLost "the transport failed")) (reason queried)
-            `andThen` assertEqual "add" (Left (previouslyFailedText (dscAddress config))) added
+            `andThen` assertEqual "add" (Left (untracedRefusal (previouslyFailedText (dscAddress config)))) added
             `andThen` assertEqual "connections made and closed" (1, 1) counts,
       runTestM "a connector that throws is a failed connection, reported as the exception reads and not as a failed handshake, while an interrupt goes up and leaves the next operation to connect" $ do
         daemon <- newFakeDaemon narHash contentPath [(fooPath, Set.empty)]
@@ -975,19 +1005,19 @@ memoryTests narHash =
         added <- withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) (\ops -> soAddSourceTree ops "tree" refs entry)
         held <- readIORef (fakeHeld daemon)
         pure $
-          assertEqual "path" (first badStorePathText (makeSourcePath "tree" (sha256Digest nar) refs)) added
+          assertEqual "path" (first (untracedRefusal . badStorePathText) (makeSourcePath "tree" (sha256Digest nar) refs)) added
             `andThen` assertEqual "uploads" [Upload "tree" (Proto.FixedMethod NarIngestion) "sha256" refs nar] (heldUploads held),
       runTestM "a daemon that makes another path than the one computed is refused, for a tree and for a derivation" $ do
         daemon <- newFakeDaemon narHash (\_ _ -> Right barPath) []
         let entry = NAR.NarRegular False "x"
             wrong = StorePath (T.replicate 32 "d") "wrong.drv"
             spelled = storePathToText defaultStoreDir
-            refusal computed = Left ("the store added '" <> spelled barPath <> "' where '" <> spelled computed <> "' was computed")
+            refusal computed = "the store added '" <> spelled barPath <> "' where '" <> spelled computed <> "' was computed"
         (tree, derivation) <-
           withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops ->
             (,) <$> soAddSourceTree ops "tree" Set.empty entry <*> soAddEvalObjects ops noObjects {eoDerivations = recorded [(wrong, recipe "wrong" [] [])]}
         pure $ case makeSourcePath "tree" (sha256Digest (NAR.serialise entry)) Set.empty of
-          Right computed -> assertEqual "tree" (refusal computed) tree `andThen` assertEqual "derivation" (refusal wrong) derivation
+          Right computed -> assertEqual "tree" (Left (untracedRefusal (refusal computed))) tree `andThen` assertEqual "derivation" (Left (untracedRefusal (refusal wrong))) derivation
           Left bad -> Fail (badStorePathText bad),
       runTestM "an evaluation's copies, then its derivations inputs first, are added, a copy or derivation the daemon holds passed over and its writes not sent" $
         withScratch "nn-store-objects" $ \root -> do
@@ -1040,25 +1070,45 @@ memoryTests narHash =
               added <- withDaemonStore (storeConfig (StoreDir root)) (fakeConnector daemon) (`soAddEvalObjects` objects)
               state <- readIORef (fakeHeld daemon)
               pure $
-                assertEqual "refused" (Left ("refusing to register " <> storePathToText defaultStoreDir copyPath <> ": " <> T.pack sourceDir <> " changed after evaluation hashed it, so it no longer reproduces its store path; re-evaluate")) added
+                assertEqual "refused" (Left (untracedRefusal ("refusing to register " <> storePathToText defaultStoreDir copyPath <> ": " <> T.pack sourceDir <> " changed after evaluation hashed it, so it no longer reproduces its store path; re-evaluate"))) added
                   `andThen` assertEqual "sent" 1 (length (heldUploads state))
             (copy, derivation) -> pure (Fail ("expected a copy path and a derivation, got: " <> T.pack (show (copy, fst3 <$> derivation)))),
-      runTestM "an add the daemon refuses fails with the daemon's message, and the connection goes on" $ do
-        daemon <- newFakeDaemon narHash (\_ _ -> Left (Ops.daemonError "the daemon refuses this")) [(fooPath, Set.empty)]
-        (tree, written, valid) <-
+      -- Upstream's client throws the error it reads with the traces the
+      -- daemon sent, so what it prints has each above the message.
+      runTestM "an add the daemon refuses fails with the daemon's message under the lines of context the daemon sent, a tree given as its NAR, a tree evaluation makes and a derivation it names alike, and the connection goes on" $ do
+        let traces = ["while checking derivation 'the one refused'", "while reading its input"]
+            refused = StoreRefusal traces "the daemon refuses this"
+            named = StorePath (T.replicate 32 "d") "named.drv"
+        daemon <- newFakeDaemon narHash (\_ _ -> Left ((Ops.daemonError "the daemon refuses this") {Proto.errTraces = map TE.encodeUtf8 traces})) [(fooPath, Set.empty)]
+        (tree, written, derivation, valid) <-
           withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops -> do
             tree <- soAddSourceTree ops "tree" Set.empty (NAR.NarRegular False "x")
             written <- case soEvalWrites ops of
               AddedAsMade made -> moAdd made (TextWrite "note" Set.empty "text")
-              WrittenInDirectory -> pure (Left "the store did not take writes as they are made")
+              WrittenInDirectory -> pure (Left (untracedRefusal "the store did not take writes as they are made"))
+            derivation <- soAddEvalObjects ops noObjects {eoDerivations = recorded [(named, recipe "named" [] [])]}
             valid <- sqValidPaths (soQueries ops) (Set.singleton fooPath)
-            pure (tree, written, valid)
+            pure (tree, written, derivation, valid)
         dials <- dialCounts (fakeDials daemon)
         pure $
-          assertEqual "tree" (Left "the daemon refuses this") tree
-            `andThen` assertEqual "write" (Left "the daemon refuses this") written
+          assertEqual "tree" (Left refused) tree
+            `andThen` assertEqual "write" (Left refused) written
+            `andThen` assertEqual "derivation" (Left refused) derivation
             `andThen` assertEqual "query" (Set.singleton fooPath) valid
             `andThen` assertEqual "connections made and closed" (1, 1) dials,
+      -- A profile's generation is the tree a daemon is given as its NAR
+      -- ('soAddSourceTree'), and a change of the profile the daemon
+      -- refuses fails with the refusal the command reports.
+      runTestM "a profile's next generation the daemon refuses fails the change under the lines of context the daemon sent" $
+        withScratch "nn-store-profile" $ \root -> do
+          let traces = ["while adding the profile's tree", "while reading its manifest"]
+              storeDir = StoreDir (root </> "store")
+          Dir.createDirectoryIfMissing True (root </> "store")
+          daemon <- newFakeDaemon narHash (\_ _ -> Left ((Ops.daemonError "the daemon refuses this") {Proto.errTraces = map TE.encodeUtf8 traces})) []
+          profile <- OP.encodeFS (root </> "profile")
+          changed <- withDaemonStore (storeConfig storeDir) (fakeConnector daemon) $ \ops ->
+            Gen.updateProfile quietLogger ops storeDir profile (\_ -> pure (Gen.Changed Manifest.emptyManifest))
+          pure (assertEqual "refused" (Left (Gen.StoreRefused (StoreRefusal traces "the daemon refuses this"))) changed),
       runTestM "a tree evaluation makes is sent in its kind's spelling, and the path the daemon makes is the answer" $ do
         daemon <- newFakeDaemon narHash contentPath []
         let nar = NAR.serialise (NAR.NarRegular False "x")
@@ -1070,14 +1120,14 @@ memoryTests narHash =
         answered <-
           withDaemonStore (storeConfig unusedDir) (fakeConnector daemon) $ \ops -> case soEvalWrites ops of
             AddedAsMade made -> traverse (moAdd made) writes
-            WrittenInDirectory -> pure [Left "the store did not take writes as they are made"]
+            WrittenInDirectory -> pure [Left (untracedRefusal "the store did not take writes as they are made")]
         state <- readIORef (fakeHeld daemon)
         pure $
           assertEqual
             "paths"
-            [ first badStorePathText (makeTextPath "note" (sha256Digest "text") [fooPath]),
-              first badStorePathText (makeSourcePath "tree" (sha256Digest nar) Set.empty),
-              first badStorePathText (makeFixedOutputPath "file" "sha256" FlatIngestion (sha256Digest "bytes"))
+            [ first (untracedRefusal . badStorePathText) (makeTextPath "note" (sha256Digest "text") [fooPath]),
+              first (untracedRefusal . badStorePathText) (makeSourcePath "tree" (sha256Digest nar) Set.empty),
+              first (untracedRefusal . badStorePathText) (makeFixedOutputPath "file" "sha256" FlatIngestion (sha256Digest "bytes"))
             ]
             answered
             `andThen` assertEqual
@@ -1270,7 +1320,7 @@ pushTrustTests narHash =
           assertEqual "info" (Left (refusedAt (dscAddress config))) info
             `andThen` assertEqual "listing" (Left (previouslyFailedText (dscAddress config))) listed
             `andThen` assertEqual "no connection for a source asked nothing" (0, 0) dials,
-      runTestM "a fetch through the daemon adds the fetch's derivation as a text with no references, unless the daemon holds it, and builds all its outputs, and a build it fails stops as a build does" $
+      runTestM "a fetch through the daemon adds the fetch's derivation as a text with no references, unless the daemon holds it, and builds all its outputs, an add it refuses stopping it under the lines of context the daemon sent and a build it fails as a build stops" $
         case recordedDerivation "fetched" [] [] of
           Left bad -> pure (Fail bad)
           Right (drvPath, drv, aterm) -> do
@@ -1285,11 +1335,14 @@ pushTrustTests narHash =
             modifyIORef' (fakeHeld failing) (\held -> held {heldBuildFailure = Just (Ops.daemonError "the builder failed")})
             sendingStatus <- newFakeDaemonServing narHash (Proto.Version (Proto.VersionNumber 1 25) Set.empty) contentPath []
             modifyIORef' (fakeHeld sendingStatus) (\held -> held {heldBuildFailure = Just (Ops.daemonError "the builder failed") {Proto.errExitStatus = 102}})
+            let traces = ["while checking derivation 'the one refused'", "while reading its input"]
+            refusing <- newFakeDaemon narHash (\_ _ -> Left ((Ops.daemonError "the daemon refuses this") {Proto.errTraces = map TE.encodeUtf8 traces})) []
             added <- fetchWith empty
             skipped <- fetchWith holding
             refused <- fetchWith failing
             refusedWithStatus <- fetchWith sendingStatus
-            [addedState, skippedState] <- traverse (readIORef . fakeHeld) [empty, holding]
+            refusedAdd <- fetchWith refusing
+            [addedState, skippedState, refusingState] <- traverse (readIORef . fakeHeld) [empty, holding, refusing]
             pure $
               assertEqual "added" (Right ()) added
                 `andThen` assertEqual "uploaded" [upload] (heldUploads addedState)
@@ -1299,7 +1352,9 @@ pushTrustTests narHash =
                 `andThen` assertEqual "not uploaded again" [] (heldUploads skippedState)
                 `andThen` assertEqual "built when held" buildsAll (heldBuilds skippedState)
                 `andThen` assertEqual "a build the daemon fails" (Left (RealisationStopped "the builder failed" 1)) refused
-                `andThen` assertEqual "a build a daemon older than protocol 1.26 fails, with the status it sends" (Left (RealisationStopped "the builder failed" 102)) refusedWithStatus,
+                `andThen` assertEqual "a build a daemon older than protocol 1.26 fails, with the status it sends" (Left (RealisationStopped "the builder failed" 102)) refusedWithStatus
+                `andThen` assertEqual "an add the daemon refuses" (Left (DerivationRefused (StoreRefusal traces "the daemon refuses this"))) refusedAdd
+                `andThen` assertEqual "nothing built after a refused add" [] (heldBuilds refusingState),
       -- A derivation that evaluation did not make is one the store holds,
       -- whose recipe the evaluation read, so none was recorded.
       runTestM "a fetch through the daemon of a derivation evaluation did not make builds it where the daemon holds it, sends it as nova-nix writes it otherwise, and stops where the daemon adds another path than its own" $
@@ -1327,7 +1382,7 @@ pushTrustTests narHash =
                 `andThen` assertEqual "sent" (Right ()) sent
                 `andThen` assertEqual "uploaded as written" [Upload (TE.encodeUtf8 (spName drvPath)) Proto.TextMethod "sha256" Set.empty aterm] (heldUploads sentState)
                 `andThen` assertEqual "built" buildsAll (heldBuilds sentState)
-                `andThen` assertEqual "another path" (Left (BuildStop (madeAnotherPath drvPath wrong) 1)) refused
+                `andThen` assertEqual "another path" (Left (DerivationRefused (untracedRefusal (madeAnotherPath drvPath wrong)))) refused
                 `andThen` assertEqual "nothing built" [] (heldBuilds anotherState),
       runTestM "a substitution through the daemon roots the path first, asks nothing more for one the daemon holds, and ends as the daemon's result for any other says, never asking which substituters offer a path" $ do
         let succeeded = lettered '3' "succeeded"
@@ -1393,7 +1448,7 @@ unreadableTests narHash
           let file = fileDir </> unreadableName
               storeRoot = StoreDir (root </> "store")
               sourcesOf path dir = noObjects {eoSources = Map.singleton path (T.pack dir)}
-              walkWords path access = Left (T.pack path <> ": " <> access <> ": permission denied (Permission denied)")
+              walkWords path access = Left (untracedRefusal (T.pack path <> ": " <> access <> ": permission denied (Permission denied)"))
           readable <- denied file (isRight <$> (try (BS.readFile file) :: IO (Either IOException BS.ByteString)))
           if readable
             then [] <$ putStrLn "  SKIP  this process reads a file whose permissions are all removed, as the superuser does"
@@ -1533,13 +1588,13 @@ servedTests =
                 store = servedStore served
             dependency <- soAddSourceTree ops "dependency" Set.empty (NAR.NarRegular False "dependency")
             case dependency of
-              Left refusal -> pure (Fail refusal)
+              Left refusal -> pure (Fail (srMessage refusal))
               Right dependencyPath -> do
                 tree <- soAddSourceTree ops "tree" (Set.singleton dependencyPath) entry
                 held <- traverse (isValid store) (either (const []) (\path -> [dependencyPath, path]) tree)
                 references <- either (const (pure Set.empty)) (referencesIn store) tree
                 pure $
-                  assertEqual "path" (first badStorePathText (makeSourcePath "tree" (sha256Digest (NAR.serialise entry)) (Set.singleton dependencyPath))) tree
+                  assertEqual "path" (first (untracedRefusal . badStorePathText) (makeSourcePath "tree" (sha256Digest (NAR.serialise entry)) (Set.singleton dependencyPath))) tree
                     `andThen` assertEqual "valid" [True, True] held
                     `andThen` assertEqual "references" (Set.singleton dependencyPath) references,
       runTestM "derivations the daemon only takes with their inputs valid are all added, whichever order their keys give" $
@@ -1555,7 +1610,7 @@ servedTests =
                   assertEqual "derivations" (dependentCount + 1) (Map.size (eoDerivations objects))
                     `andThen` assertEqual "added" (Right ()) added
                     `andThen` assertEqual "all valid" True (and held && not (null held)),
-      runTestM "a derivation whose input the daemon does not hold is refused in the daemon's words, and is not added" $
+      runTestM "a derivation whose input the daemon does not hold is refused in the daemon's words under the line that names it, and is not added" $
         withServedDaemon $ \served ->
           withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
             evaluated <- evaluateRecording served ops "(let input = derivation { name = \"input\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }; in derivation { name = \"dependent\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; args = [ \"${input}\" ]; }).drvPath"
@@ -1566,7 +1621,10 @@ servedTests =
                   added <- soAddEvalObjects ops objects {eoDerivations = Map.filterWithKey (\key _ -> key == named) (eoDerivations objects)}
                   held <- isValid (servedStore served) dependentPath
                   pure $ case added of
-                    Left message -> assertEqual "the daemon's words" True (("cannot read derivation '" <> inputKey <> "': ") `T.isPrefixOf` message) `andThen` assertEqual "valid" False held
+                    Left (StoreRefusal traces message) ->
+                      assertEqual "the daemon's words" True (("cannot read derivation '" <> inputKey <> "': ") `T.isPrefixOf` message)
+                        `andThen` assertEqual "the line" ["while checking derivation '" <> named <> "'"] traces
+                        `andThen` assertEqual "valid" False held
                     Right () -> Fail "expected the add to be refused"
                 other -> pure (Fail ("expected the named derivation and its input, got: " <> T.pack (show other))),
       -- The same recipes, and the same words, as the local store's test of
@@ -1582,8 +1640,28 @@ servedTests =
                 added <- soAddEvalObjects ops recipes
                 held <- isValid (servedStore served) readablePath
                 pure $
-                  assertEqual "added" (Left ("error parsing derivation '" <> storePathToText defaultStoreDir broken <> "': ATerm parse error: expected 'D' but got 'n'")) added
+                  assertEqual "added" (Left (untracedRefusal ("error parsing derivation '" <> storePathToText defaultStoreDir broken <> "': ATerm parse error: expected 'D' but got 'n'"))) added
                     `andThen` assertEqual "held" False held,
+      -- The daemon's store checks the derivation as it registers it, and
+      -- the client hands the line of context it sends to the evaluation
+      -- (checkInvariants in derivations.cc, 2.33.0 and later).  A text
+      -- that does not parse is refused outside the check, under no line.
+      runTestM "a .drv builtins.toFile hands the daemon that its store refuses is refused under the line that names it, and one that does not parse under none" $
+        withServedDaemon $ \served ->
+          withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
+            let noOutputs = "Derive([],[],[],\"x86_64-linux\",\"/bin/sh\",[],[])"
+                handed name contents = case soEvalWrites ops of
+                  AddedAsMade made -> moAdd made (TextWrite name Set.empty contents)
+                  WrittenInDirectory -> pure (Left (untracedRefusal "the store did not take writes as they are made"))
+            checked <- handed "none.drv" noOutputs
+            unparsed <- handed "unparsed.drv" "hello"
+            left <- filter (".drv" `isSuffixOf`) <$> Dir.listDirectory (servedRoot served </> "store")
+            pure $ case (makeTextPath "none.drv" (sha256Digest noOutputs) [], makeTextPath "unparsed.drv" (sha256Digest "hello") []) of
+              (Right nonePath, Right unparsedPath) ->
+                assertEqual "checked" (Left (StoreRefusal ["while checking derivation '" <> storePathToText defaultStoreDir nonePath <> "'"] "must have at least one output")) checked
+                  `andThen` assertEqual "unparsed" (Left (untracedRefusal ("error parsing derivation '" <> storePathToText defaultStoreDir unparsedPath <> "': ATerm parse error: expected 'D' but got 'h'"))) unparsed
+                  `andThen` assertEqual "derivations left" [] left
+              _ -> Fail "no path for a text",
       runTestM "a build through the daemon realises the output, gives its builder's lines to the logger and roots ./result" $ do
         shell <- findTestShell
         linked <- symlinksAvailable
@@ -1728,7 +1806,7 @@ pushedBothWays served secretKey = fmap (either Fail id) . runExceptT $ do
       pushTo cache = pushToDirectory (DirectoryPush cache secretKey PushNone)
       entry = NAR.NarDirectory [("link", NAR.NarSymlink "somewhere"), ("data", NAR.NarRegular False "data")]
       address = Proto.contentAddressFromParts (Proto.FixedMethod NarIngestion) "sha256" (sha256Digest (NAR.serialise entry))
-  tree <- ExceptT . withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> runExceptT $ do
+  tree <- ExceptT . withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> runExceptT . withExceptT srMessage $ do
     dependency <- ExceptT (soAddSourceTree ops "dependency" Set.empty (NAR.NarRegular False "dependency"))
     ExceptT (soAddSourceTree ops "tree" (Set.singleton dependency) entry)
   -- The writer records a deriver, which a tree added through the daemon

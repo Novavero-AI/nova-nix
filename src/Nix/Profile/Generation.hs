@@ -137,6 +137,7 @@ import Nix.Store.Lock (LockMode (..), acquireLockFileWith, lockFileSuffix, relea
 import Nix.Store.Metadata (nodeModificationTime)
 import Nix.Store.Ops (StoreOps (..))
 import Nix.Store.Path (StoreDir (..), StorePath, parseStorePathPrefix, storePathToFilePath)
+import Nix.Store.Refusal (StoreRefusal, untracedRefusal)
 import qualified NovaCache.NAR as NAR
 import qualified System.Directory.OsPath as OsDir
 import System.IO.Error (catchIOError, isAlreadyExistsError, isDoesNotExistError, tryIOError)
@@ -534,8 +535,9 @@ data ProfileFailure
     TreeFailed !BuildEnvFailure
   | -- | Two files of one priority conflict, by the elements they came from.
     TreeConflict !Conflict
-  | -- | The store refused the generation's path or its root.
-    StoreRefused !Text
+  | -- | The store refused the generation's path or its root, with its
+    -- refusal.
+    StoreRefused !StoreRefusal
   | -- | A rollback to a generation the profile does not have.
     NoSuchGeneration !GenerationNumber
   | -- | A rollback to the generation before the current one, which the
@@ -695,7 +697,7 @@ createGeneration ops storeDir profile path = do
       let link = generationName profile number
       linkText <- liftIO (OP.decodeFS link)
       rooted <- liftIO (soAddOutLinkRoot ops linkText path)
-      either (throwError . StoreRefused) (const (pure (Generation number link))) rooted
+      either (throwError . StoreRefused . untracedRefusal) (const (pure (Generation number link))) rooted
   where
     withTarget :: Generation -> ExceptT ProfileFailure IO (Generation, OsPath)
     withTarget generation = do

@@ -53,6 +53,7 @@ import Nix.Eval.Symbol (Symbol (..))
 import Nix.Logger (EscapeFilter (DropEscapes), handleLogger)
 import Nix.Store.Ops (Derivers (..), EvalWrites (..), StoreOps (..), StoreQueries (..))
 import Nix.Store.Path (defaultStoreDir)
+import Nix.Store.Refusal (untracedRefusal)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (hPutStrLn, stderr)
@@ -116,8 +117,8 @@ inSession action = withEvalSession settings (const action)
     ops =
       StoreOps
         { soQueries = queries,
-          soAddEvalObjects = const (pure (Left refusal)),
-          soAddSourceTree = \_ _ _ -> pure (Left refusal),
+          soAddEvalObjects = const (pure (Left (untracedRefusal refusal))),
+          soAddSourceTree = \_ _ _ -> pure (Left (untracedRefusal refusal)),
           soBuild = const (pure (Left (BuildStop refusal 1))),
           soEnsurePath = const (pure (Left (BuildStop refusal 1))),
           soCheck = \_ _ -> pure (Left (BuildStop refusal 1)),

@@ -26,7 +26,13 @@
 -- command adds what evaluation made ('soAddEvalObjects'): each copy of a
 -- path, then each derivation after every derivation and source it refers
 -- to ('derivationAddOrder'), a daemon needing each reference valid first.
--- A path the daemon answers is held to the path evaluation computed.
+-- A path the daemon answers is held to the path evaluation computed.  An
+-- add the daemon refuses, a tree given as its NAR ('soAddSourceTree')
+-- and the derivation of an input trust has the daemon fetch among them,
+-- is refused with the lines of context its error carries as traces
+-- ("Nix.Store.Refusal"), which upstream's client prints above the
+-- message: the line that names a derivation the daemon's store checked
+-- and refused is one.
 --
 -- == Temporary roots
 --
@@ -123,6 +129,7 @@ module Nix.Daemon.ClientStore
     withDaemonSession,
     daemonOperation,
     DaemonOpFailure (..),
+    opFailureRefusal,
     opFailureText,
 
     -- * The store
@@ -211,7 +218,8 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (LinkRooting (..), makeOutLinkRoot)
 import Nix.Store.Ops (BuildStop (..), Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, madeAnotherPath, nothingToAdd)
 import Nix.Store.Path (StoreDir (..), StorePath (spName), badStorePathText, defaultStoreDir, storePathToFilePath, storePathToText, storeTextToFilePath)
-import Nix.Trust.Fetch (FixedOutputStore (..), otherStop)
+import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
+import Nix.Trust.Fetch (FixedOutputStore (..))
 import Nix.Trust.Scan (scanFetched)
 import NovaCache.Hash (NixHash (..), formatNixHash)
 import qualified NovaCache.NAR as NAR
@@ -306,12 +314,18 @@ data DaemonOpFailure
     LinkFailed !Text
   deriving (Eq, Show)
 
--- | The words a failure is reported in: the daemon's message, as
--- upstream's client throws it, or the reason a connection failed.
+-- | A failed operation as a store's refusal: the daemon's message under
+-- the lines of context its error carries as traces, as upstream's client
+-- throws the error it reads, or the reason a connection failed.
+opFailureRefusal :: DaemonOpFailure -> StoreRefusal
+opFailureRefusal = \case
+  DaemonRefused refusal -> StoreRefusal (map shown (errTraces refusal)) (daemonErrorText refusal)
+  LinkFailed reason -> untracedRefusal reason
+
+-- | The words a failure is reported in where its lines of context are
+-- not: the message of its refusal ('opFailureRefusal').
 opFailureText :: DaemonOpFailure -> Text
-opFailureText = \case
-  DaemonRefused refusal -> daemonErrorText refusal
-  LinkFailed reason -> reason
+opFailureText = srMessage . opFailureRefusal
 
 -- | A daemon's error as text: its message, with any byte that is not
 -- UTF-8 replaced.  The traces it carries are not shown.
@@ -592,11 +606,13 @@ withDaemonFixedOutputs config connector recordedAterm action = withStoreSession 
 -- as the bytes evaluation recorded for it, which its path hashes, and for
 -- one evaluation did not make, as nova-nix writes it, which the fetch stops
 -- on if the daemon adds another path than the derivation's
--- ('madeAnotherPath').  A build the daemon fails stops it as it stops a
+-- ('madeAnotherPath'), and on an add the daemon refuses, with the
+-- refusal and the lines of context the daemon's error carries
+-- ('DerivationRefused').  A build the daemon fails stops it as it stops a
 -- build ('buildStop').
 fetchThrough :: DaemonStoreConfig -> StoreSession -> (StorePath -> Maybe ByteString) -> DepNode -> IO (Either BuildStop ())
 fetchThrough config session recordedAterm node = runExceptT $ do
-  withExceptT otherStop (ExceptT (addEvalObjects config session EvalObjects {eoSources = Map.empty, eoStoreWrites = Map.empty, eoDerivations = Map.singleton (storePathToText defaultStoreDir path) aterm}))
+  withExceptT DerivationRefused (ExceptT (addEvalObjects config session EvalObjects {eoSources = Map.empty, eoStoreWrites = Map.empty, eoDerivations = Map.singleton (storePathToText defaultStoreDir path) aterm}))
   withExceptT buildStop (ExceptT (operate session (buildPaths [DerivedBuilt path AllOutputs] Proto.BuildNormal)))
   where
     path = dnDrvPath node
@@ -713,9 +729,10 @@ validDeriversOf session path = bimap opFailureText Derivers <$> operate session 
 holdPath :: StoreSession -> StorePath -> IO (Either Text ())
 holdPath session path = first opFailureText <$> operate session (addTempRoot path)
 
--- | An operation's answer, or the text of why it failed.
-viaDaemon :: StoreSession -> ClientT IO a -> ExceptT Text IO a
-viaDaemon session = withExceptT opFailureText . ExceptT . operate session
+-- | An operation's answer, or the refusal its failure is
+-- ('opFailureRefusal').
+viaDaemon :: StoreSession -> ClientT IO a -> ExceptT StoreRefusal IO a
+viaDaemon session = withExceptT opFailureRefusal . ExceptT . operate session
 
 -- | Add what evaluation made and named, as 'soAddEvalObjects' says:
 -- nothing at all asks nothing of the daemon, and neither do the trees
@@ -723,12 +740,13 @@ viaDaemon session = withExceptT opFailureText . ExceptT . operate session
 -- and derivation is held before the daemon is asked which it has, since
 -- those it has are not sent.  The sources are sent, then the derivations
 -- in 'derivationAddOrder', each one the daemon does not hold, until the
--- first fails.
-addEvalObjects :: DaemonStoreConfig -> StoreSession -> EvalObjects -> IO (Either Text ())
+-- first fails.  What the daemon refuses is refused with the lines of
+-- context its error carries.
+addEvalObjects :: DaemonStoreConfig -> StoreSession -> EvalObjects -> IO (Either StoreRefusal ())
 addEvalObjects config session objects
   | nothingToAdd objects = pure (Right ())
   | otherwise = runExceptT $ do
-      derivations <- liftEither (derivationAddOrder (eoDerivations objects))
+      derivations <- liftEither (first untracedRefusal (derivationAddOrder (eoDerivations objects)))
       let sources = Map.toAscList (eoSources objects)
           candidates = map fst sources <> [path | (path, _, _) <- derivations]
       unless (null candidates) $ do
@@ -741,40 +759,41 @@ addEvalObjects config session objects
 -- text names, under the case-hack evaluation read it with.  A tree that
 -- cannot be read fails the add with the failed access's words, whether
 -- it fails as the walk plans the archive or as the upload pulls a file.
-addSource :: DaemonStoreConfig -> StoreSession -> CaseSensitivity -> StorePath -> Text -> ExceptT Text IO ()
+addSource :: DaemonStoreConfig -> StoreSession -> CaseSensitivity -> StorePath -> Text -> ExceptT StoreRefusal IO ()
 addSource config session sensitivity path srcText = do
   let request = AddToStoreRequest (TE.encodeUtf8 (spName path)) narMethod Set.empty NoRepair
       source = storeTextToFilePath (dscFileDir config) srcText
   added <- liftIO (try (ExecBit.withNarSource (pathCaseHack sensitivity srcText) source (operate session . addToStore request)))
-  info <- liftEither (either (Left . walkFailureText) (first opFailureText) added)
+  info <- liftEither (either (Left . untracedRefusal . walkFailureText) (first opFailureRefusal) added)
   when (vpiPath info /= path) $
-    throwError ("refusing to register " <> storePathToText defaultStoreDir path <> ": " <> srcText <> " changed after evaluation hashed it, so it no longer reproduces its store path; re-evaluate")
+    throwError (untracedRefusal ("refusing to register " <> storePathToText defaultStoreDir path <> ": " <> srcText <> " changed after evaluation hashed it, so it no longer reproduces its store path; re-evaluate"))
 
 -- | Send a derivation's ATerm as a text that refers to what the
 -- derivation refers to.
-addDerivation :: StoreSession -> StorePath -> Derivation -> ByteString -> ExceptT Text IO ()
+addDerivation :: StoreSession -> StorePath -> Derivation -> ByteString -> ExceptT StoreRefusal IO ()
 addDerivation session path drv aterm = do
   let request = AddToStoreRequest (TE.encodeUtf8 (spName path)) textMethod (Set.fromList (drvReferences drv)) NoRepair
   source <- liftIO (chunkSource [aterm])
   info <- viaDaemon session (addToStore request source)
-  when (vpiPath info /= path) $ throwError (madeAnotherPath (vpiPath info) path)
+  when (vpiPath info /= path) $ throwError (untracedRefusal (madeAnotherPath (vpiPath info) path))
 
 -- | Add a tree, given as its NAR, as the path its SHA-256, the name and
--- the references make.
-addSourceTree :: StoreSession -> Text -> Set StorePath -> NAR.NarEntry -> IO (Either Text StorePath)
+-- the references make, or the daemon's refusal with the lines of context
+-- its error carries.
+addSourceTree :: StoreSession -> Text -> Set StorePath -> NAR.NarEntry -> IO (Either StoreRefusal StorePath)
 addSourceTree session name refs entry = runExceptT $ do
   let nar = NAR.serialise entry
-  expected <- liftEither (first badStorePathText (makeSourcePath name (sha256Digest nar) refs))
+  expected <- liftEither (first (untracedRefusal . badStorePathText) (makeSourcePath name (sha256Digest nar) refs))
   source <- liftIO (chunkSource [nar])
   info <- viaDaemon session (addToStore (AddToStoreRequest (TE.encodeUtf8 name) narMethod refs NoRepair) source)
-  expected <$ when (vpiPath info /= expected) (throwError (madeAnotherPath (vpiPath info) expected))
+  expected <$ when (vpiPath info /= expected) (throwError (untracedRefusal (madeAnotherPath (vpiPath info) expected)))
 
 -- | Add a tree as evaluation makes it, answering the path the daemon
--- made.
-addEvalWrite :: StoreSession -> EvalWrite -> IO (Either Text StorePath)
+-- made, or its refusal with the lines of context its error carries.
+addEvalWrite :: StoreSession -> EvalWrite -> IO (Either StoreRefusal StorePath)
 addEvalWrite session write = do
   source <- chunkSource [evalWriteContents write]
-  bimap opFailureText vpiPath <$> operate session (addToStore (evalWriteRequest write) source)
+  bimap opFailureRefusal vpiPath <$> operate session (addToStore (evalWriteRequest write) source)
 
 -- | A chunk source over chunks, as an upload is given: each call answers
 -- the next chunk, and then an empty one, for ever.

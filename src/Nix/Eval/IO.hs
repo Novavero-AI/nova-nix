@@ -96,8 +96,8 @@ import GHC.IO.Exception (IOErrorType (InappropriateType), ioe_errno, ioe_type)
 import Nix.Builtins (builtinEnv, builtinEnvWithScope, importedDrvToDerivation, isNixPathDownload, nixPathFlakeRef, parseNixPath, rootScopeNames, searchPathRoots)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), readStoredDerivation)
 import Nix.Environment (EnvLookup (..), lookupEnvBytes)
-import Nix.ErrorText (errorPrefix, traceMarker)
-import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue, parseFlakeEntry, sessionNames)
+import Nix.ErrorText (errorReport)
+import Nix.Eval (deepForce, eval, evalBytecode, evalParsed, findInSearchPath, importedDerivationValue, parseFlakeEntry, sessionNames, throwRefusal)
 import Nix.Eval.Arena (arenaDestroy, arenaInit)
 import Nix.Eval.AttrPath (selectAttrPath)
 import Nix.Eval.AutoCall (AutoArgs, autoCallFunction)
@@ -141,6 +141,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Metadata (isRegularNode)
 import Nix.Store.Ops (EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), madeAnotherPath, nothingToAdd, stopReported)
 import qualified Nix.Store.Path as SP
+import Nix.Store.Refusal (StoreRefusal)
 import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as Hash
 import qualified NovaCache.NAR as NAR
@@ -192,25 +193,10 @@ newtype NixAbortError = NixAbortError EvalFailure
 
 instance Exception NixAbortError
 
--- | A failure as upstream's @showErrorInfo@ prints it (error.cc at
--- 2.24.9) when no line has a position: each line of context after an
--- ellipsis and a blank line, then the message after an @error:@ of its
--- own.  An empty line of context prints nothing, as upstream passes over a
--- trace whose text is empty, and the message still follows an @error:@ of
--- its own, as upstream's follows one whenever the failure has a trace.  The
--- report is upstream's @indent@: the first line follows @error: @, every
--- later line is indented to align with it, and each line loses its trailing
--- whitespace.
+-- | A failure as upstream's @showErrorInfo@ prints it when no line has a
+-- position: its message under its lines of context ('errorReport').
 renderEvalFailure :: EvalFailure -> Text
-renderEvalFailure (EvalFailure trace msg _) =
-  T.intercalate "\n" (zipWith indentLine (errorPrefix : repeat continuation) (T.splitOn "\n" (chomp report)))
-  where
-    shown = filter (not . T.null) trace
-    report = foldMap traceLine shown <> (if null trace then "" else "\n" <> errorPrefix) <> msg
-    traceLine line = "\n" <> traceMarker <> line <> "\n"
-    indentLine prefix line = chomp (prefix <> line)
-    continuation = T.replicate (T.length errorPrefix) " "
-    chomp = T.dropWhileEnd (`elem` [' ', '\n', '\r', '\t'])
+renderEvalFailure (EvalFailure trace msg _) = errorReport trace msg
 
 -- ---------------------------------------------------------------------------
 -- State
@@ -1733,8 +1719,8 @@ realisePlan store queries plan = runExceptT $ do
 
 -- | Add to a read-write session's store what evaluation has made and not
 -- yet added there, references first ('soAddEvalObjects').  A store that
--- refuses the add, or a write that fails, is a failed realisation, worded
--- as the build command reports it.
+-- refuses the add is the store's refusal, and a write that fails is a
+-- failed realisation, worded as the build command reports it.
 addMade :: StoreOps IO -> EvalIO (Either ContextRefusal ())
 addMade ops = do
   st <- EvalIO ask
@@ -1751,7 +1737,7 @@ addMade ops = do
       recordAdded st objects outcome
     recordAdded st objects outcome = case outcome of
       Left (failure :: IOException) -> pure (Left (RealisationFailed (exceptionText (toException failure))))
-      Right (Left reason) -> pure (Left (RealisationFailed reason))
+      Right (Left refusal) -> pure (Left (EvalObjectsRefused refusal))
       Right (Right ()) -> do
         let paths = map canonicalStorePathText (Map.keys (eoSources objects)) <> Map.keys (eoStoreWrites objects) <> Map.keys (eoDerivations objects)
         Right () <$ EvalIO (liftIO (modifyIORef' (esAdded st) (<> Set.fromList paths)))
@@ -2150,12 +2136,18 @@ writtenFor origin sp makeWrite inDirectory = do
       AddedAsMade made -> do
         write <- makeWrite
         beforeAdding write
-        stored <- wrapIO (moAdd made write) >>= either throwEvalError pure
+        stored <- wrapIO (moAdd made write) >>= either throwStoreRefusal pure
         when (stored /= sp) $ throwEvalError (madeAnotherPath stored sp)
         EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert (canonicalStorePathText sp))))
     addReferencedFirst ops write = case write of
-      TextWrite _ refs _ | not (Set.null refs) -> addMade ops >>= either (throwEvalError . contextRefusalMessage) pure
+      TextWrite _ refs _ | not (Set.null refs) -> addMade ops >>= either (throwRefusal contextRefusalMessage) pure
       _ -> pure ()
+
+-- | Fail with a store's refusal: its message under the lines of context
+-- it carries ('throwRefusal'), as upstream's error leaves its store with
+-- its traces and gathers the evaluator's above them.
+throwStoreRefusal :: StoreRefusal -> EvalIO a
+throwStoreRefusal = throwRefusal contextRefusalMessage . EvalObjectsRefused
 
 -- | Record a store object evaluation just made, written or only named,
 -- so the build driver registers it before a derivation naming it is
@@ -2181,7 +2173,7 @@ recordStoreWrite origin storePath refs mode = do
     when (origin == Fetched) (modifyIORef' (esFetched st) (Set.insert storePath))
   case (esStore st, origin) of
     (ReadOnlySession _ ops, Fetched) -> do
-      wrapIO (soAddEvalObjects ops (EvalObjects Map.empty (Map.singleton storePath (refs, mode)) Map.empty)) >>= either throwEvalError pure
+      wrapIO (soAddEvalObjects ops (EvalObjects Map.empty (Map.singleton storePath (refs, mode)) Map.empty)) >>= either throwStoreRefusal pure
       EvalIO (liftIO (modifyIORef' (esAdded st) (Set.insert storePath)))
     _ -> pure ()
 

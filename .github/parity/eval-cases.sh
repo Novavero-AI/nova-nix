@@ -29,10 +29,12 @@ fi
 # nova-nix's store under it holds read-only trees, so the cleanup makes it
 # writable before removing it, and a directory a section left unsearchable
 # searchable first.  What checkValue's evaluators print on stderr is kept
-# apart, outside the tree.
+# apart, outside the tree.  A section that runs a nova-nix daemon names its
+# process in daemonPid while it runs, so the daemon stops with the script.
 fixture=$(mktemp -d)
 streams=$(mktemp -d)
-trap 'chmod u+x "$fixture/locked" 2>/dev/null; chmod -R u+w "$fixture" 2>/dev/null; rm -rf "$fixture" "$streams"' EXIT
+daemonPid=""
+trap '[ -z "$daemonPid" ] || kill "$daemonPid" 2>/dev/null; chmod u+x "$fixture/locked" 2>/dev/null; chmod -R u+w "$fixture" 2>/dev/null; rm -rf "$fixture" "$streams"' EXIT
 mkdir -p "$fixture/sub"
 printf 'outer\n' >"$fixture/data.txt"
 printf 'inner\n' >"$fixture/sub/data.txt"
@@ -2107,6 +2109,102 @@ refusedInput "a fixed output beside an input-addressed one" "(\"dev\",\"/nix/sto
 refusedInput "two fixed outputs" "(\"out\",\"/nix/store/9zicq1m4wy4bv50xa4l1jk4kpyy41kih-x\",\"sha256\",\"$untypedHash\"),(\"z\",\"/nix/store/8ca4k5mg6j3294zycgf7acl4vm1zn769-x-z\",\"sha256\",\"$untypedHash\")"
 refusedInput "one fixed output not named out" "(\"dev\",\"/nix/store/pk1cnwg5nak36775nf7nn4iy32gj8qdh-x-dev\",\"sha256\",\"$untypedHash\")"
 refusedInput "no output" ""
+echo
+
+echo "== a derivation a store refuses as it registers it =="
+# A store checks a derivation it registers, and from 2.33.0 upstream puts a
+# line that names the derivation above each refusal the check makes
+# (checkInvariants in derivations.cc); a release before it adds no line and
+# names the derivation in some of the messages.  A read-write
+# builtins.toFile registers the text it writes, and a daemon's client prints
+# the line its daemon sent as the error's trace.  nova-nix checks a
+# derivation its daemon is handed, so its side of each row is a daemon of
+# its own over a scratch store: its evaluation against upstream's on a local
+# store, by the message and the line, and upstream's own client through that
+# daemon against the same client on the local store, by the whole report.
+# The line names the path the text makes, which a read-only evaluation
+# computes without writing it.  The stores are under the fixture's resolved
+# path, as the section above says why.  The daemon's socket is there from
+# its bind, before it listens, so the daemon is taken as up once an add
+# through it succeeds, and the wait ends early if it exits; what it logged
+# is shown when it does not come up or a row differs.
+checkedRoot="$(cd "$fixture" && pwd -P)/checked"
+checkedSocket="$checkedRoot/socket"
+mkdir -p "$checkedRoot/upstream" "$checkedRoot/files"
+"$novaBin" daemon --store "$checkedRoot/nova" --socket-path "$checkedSocket" >"$streams/daemon.log" 2>&1 &
+daemonPid=$!
+checkedUp=false
+waited=0
+while [ "$waited" -lt 100 ] && kill -0 "$daemonPid" 2>/dev/null; do
+  if "$novaBin" eval --read-write-mode --store "unix://$checkedSocket" --expr 'builtins.toFile "ready" ""' >/dev/null 2>&1; then
+    checkedUp=true
+    break
+  fi
+  sleep 0.1
+  waited=$((waited + 1))
+done
+checkedFailures=$failures
+# The .drv of a derivation named x with the outputs and the environment
+# given.
+checkedAterm() {
+  printf 'Derive([%s],[],[],"x86_64-linux","/bin/sh",[],[%s])' "$1" "$2"
+}
+# refused, for a read-write builtins.toFile of such a .drv: nova-nix through
+# its daemon and upstream on its local store, under the line that names the
+# file where upstream adds one.
+refusedRegistering() {
+  local upstreamStore="$checkedRoot/upstream" novaStore="unix://$checkedSocket"
+  local written line=""
+  written="builtins.toFile \"x.drv\" ''$(checkedAterm "$2" "$3")''"
+  if upstreamAtLeast 2.33.0; then
+    line="while checking derivation '$(nix-instantiate --eval --store "$upstreamStore" -E "$written" 2>/dev/null | tr -d '"')'"
+  fi
+  withFlags "--read-write-mode" refused "$1" "$written" "$line"
+}
+# The whole report, and the status, of upstream's nix-store adding such a
+# .drv as a file to nova-nix's daemon and to upstream's local store.
+refusedOfUpstreamClient() {
+  label=$1
+  expr="nix-store --add $checkedRoot/files/x.drv"
+  checkedAterm "$2" "$3" >"$checkedRoot/files/x.drv"
+  nix-store --store "$checkedRoot/upstream" --add "$checkedRoot/files/x.drv" >"$streams/upstream.out" 2>"$streams/upstream.err"
+  upstreamStatus=$?
+  nix-store --store "unix://$checkedSocket" --add "$checkedRoot/files/x.drv" >"$streams/nova.out" 2>"$streams/nova.err"
+  novaStatus=$?
+  reportVerdict
+}
+# Each fixed output is at the path its hash makes and each output is named
+# in the environment, so every release comes to the check of the kind.
+checkedDev='("dev","/nix/store/00000000000000000000000000000000-x-dev","","")'
+checkedOut="(\"out\",\"/nix/store/9zicq1m4wy4bv50xa4l1jk4kpyy41kih-x\",\"sha256\",\"$untypedHash\")"
+checkedMixed="$checkedDev,$checkedOut"
+checkedMixedEnv='("dev","/nix/store/00000000000000000000000000000000-x-dev"),("out","/nix/store/9zicq1m4wy4bv50xa4l1jk4kpyy41kih-x")'
+checkedWrong='("out","/nix/store/00000000000000000000000000000000-x","","")'
+checkedWrongEnv='("out","/nix/store/00000000000000000000000000000000-x")'
+if [ "$checkedUp" = true ]; then
+  # Before 2.33.0 these two compare the message alone, as they would
+  # without the line: they keep the older release's shape.
+  refusedRegistering "a fixed output beside an input-addressed one" "$checkedMixed" "$checkedMixedEnv"
+  refusedRegistering "no output" "" ""
+  # The message names the derivation before 2.33.0, and leaves it to the
+  # line from then on.
+  if upstreamAtLeast 2.33.0; then
+    refusedRegistering "an output that is not the path its inputs make" "$checkedWrong" "$checkedWrongEnv"
+    refusedOfUpstreamClient "upstream's client is sent the line: a fixed output beside an input-addressed one" "$checkedMixed" "$checkedMixedEnv"
+    refusedOfUpstreamClient "upstream's client is sent the line: no output" "" ""
+    refusedOfUpstreamClient "upstream's client is sent the line: an output that is not the path its inputs make" "$checkedWrong" "$checkedWrongEnv"
+  fi
+else
+  checked=$((checked + 1))
+  failures=$((failures + 1))
+  printf '  DIFF  %s\n' "nova-nix's daemon over a scratch store did not come up"
+fi
+if [ "$failures" -ne "$checkedFailures" ]; then
+  printf '          daemon.log  %s<end>\n' "$(cat -v "$streams/daemon.log")"
+fi
+kill "$daemonPid" 2>/dev/null
+wait "$daemonPid" 2>/dev/null
+daemonPid=""
 echo
 
 echo "== what makes a derivation fixed-output, and what its hash reads as =="

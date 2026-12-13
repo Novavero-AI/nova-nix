@@ -171,6 +171,7 @@ import Nix.Store.Inputs (Entry (..), Resolution (..), failAbsent, hopLimit, inpu
 import Nix.Store.Ops (StoreOps (..), StoreQueries (..), withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base64 as B64
@@ -7202,7 +7203,7 @@ testProfileUpdateIO = do
         firstManifest <- Gen.readManifest (Gen.generationName profile (Gen.GenerationNumber 1))
         lastManifest <- Gen.readManifest profile
         sourceAdds <- replicateM 2 (soAddSourceTree ops Gen.generationStoreName (Set.fromList [hello, world]) sourceNar)
-        sourceRefs <- either (pure . Left) (sqReferences (soQueries ops)) (fromMaybe (Left "no add") (listToMaybe sourceAdds))
+        sourceRefs <- either (pure . Left . srMessage) (sqReferences (soQueries ops)) (fromMaybe (Left (untracedRefusal "no add")) (listToMaybe sourceAdds))
         pure (added, restarted, reused, firstManifest, lastManifest, sourceAdds, sourceRefs)
       createDirectoryIfMissing True (root </> "other")
       refusedOther <- withLocalStore testLogger (defaultBuildConfig (StoreDir (root </> "other-store"))) $ \otherOps -> do
