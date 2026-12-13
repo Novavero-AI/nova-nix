@@ -194,6 +194,7 @@ import System.OsPath (OsPath)
 import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
+import Test.CharacterWidth (headerColumns, readWidthTables)
 import Test.Harness (TestResult (..), andThen, assertEqual, assertLeft, assertRight, buildRecording, builderFailedMessage, bytesText, cannotCheckMessage, canonicalAs, checkNamed, deleteNamed, evalDerivationIO, evalNixIO, exitedMessage, exitedReason, failedText, findTestShell, forceRemoveIfExists, genFixturePath, genTextOf, hashMismatchMessage, hostToolsEnv, inputClosureOf, inputClosureWith, mkTestBuildDrv, narInfoRequest, narRequest, narSpecFileVector, narSpecStr, narSpecVector, offeredSubstitute, profileFixture, pureDepGraph, quotedAsCxx, runTest, runTestM, servedPaths, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, tarPathOrDie, testDrvPath, testLogger, textLogger, withEnvVar, withStalledFifo, withTempStore)
 import qualified Test.QuickCheck as QC
 import Text.Read (readMaybe)
@@ -3790,20 +3791,54 @@ testBuildLogIO = do
         assertEqual "line" ("a" <> BS8.replicate 7 ' ' <> "b") (filterLogLine DropEscapes "a\ESC]0;\tt\xe6\xbc\xa2\a\tb"),
       runTest "an escape sequence cut short is dropped as far as it goes" $
         assertEqual "lines" ["a", "a", "a\SOHb", "acb", "ab"] (map (filterLogLine KeepColour) ["a\ESC", "a\ESC[31", "a\ESC[31\SOHb", "a\ESCcb", "a\ESCMb"]),
-      runTest "a tab in a build-log line expands to the next tab stop, a UTF-8 character one column" $
+      runTest "a tab stops where the columns of the characters before it put it: none for a control character or a combining mark, two for a wide character" $
+        assertEqual
+          "lines"
+          [ "a\SOH" <> BS8.replicate 7 ' ' <> "b",
+            "\DEL" <> BS8.replicate 8 ' ' <> "b",
+            "e\xcc\x81" <> BS8.replicate 7 ' ' <> "b",
+            "\xe2\x80\x8d" <> BS8.replicate 8 ' ' <> "b",
+            "\xe6\xbc\xa2" <> BS8.replicate 6 ' ' <> "b",
+            "\xf0\x9f\x91\xa9" <> BS8.replicate 6 ' ' <> "b",
+            "\xc2\xa7" <> BS8.replicate 7 ' ' <> "b",
+            "\xee\x80\x80" <> BS8.replicate 8 ' ' <> "b"
+          ]
+          ( map
+              (filterLogLine DropEscapes . (<> "\tb"))
+              ["a\SOH", "\DEL", "e\xcc\x81", "\xe2\x80\x8d", "\xe6\xbc\xa2", "\xf0\x9f\x91\xa9", "\xc2\xa7", "\xee\x80\x80"]
+          ),
+      runTest "bytes that are not a character's UTF-8 take the columns upstream gives them: as many as bytes for a sequence cut short or past U+10FFFF, one for a byte that starts none, an overlong sequence its character's" $
+        assertEqual
+          "lines"
+          [ "\xe2\x82" <> BS8.replicate 6 ' ' <> "b",
+            "\xe2" <> BS8.replicate 7 ' ' <> "b",
+            "\xf4\x90\x80\x80" <> BS8.replicate 4 ' ' <> "b",
+            "\x80" <> BS8.replicate 7 ' ' <> "b",
+            "\xff" <> BS8.replicate 7 ' ' <> "b",
+            "\xc0\x80" <> BS8.replicate 8 ' ' <> "b",
+            "\xc1\x81" <> BS8.replicate 7 ' ' <> "b"
+          ]
+          ( map
+              (filterLogLine DropEscapes . (<> "\tb"))
+              ["\xe2\x82", "\xe2", "\xf4\x90\x80\x80", "\x80", "\xff", "\xc0\x80", "\xc1\x81"]
+          ),
+      runTest "a tab in a build-log line expands to the next tab stop, after an accented letter of one column" $
         assertEqual
           "line"
           ("a" <> BS8.replicate 7 ' ' <> "b" <> BS8.replicate 15 ' ' <> "c\xc3\xa9" <> BS8.replicate 6 ' ' <> "d")
           (filterLogLine DropEscapes "a\tb\t\tc\xc3\xa9\td"),
       runTest "a message's line feed takes no column, so a tab after it stops where it would after the line's own bytes" $
         assertEqual "message" ("ab\n" <> BS8.replicate 6 ' ' <> "c") (filterLogLine DropEscapes "ab\n\tc"),
-      runTestM "build-log lines are filtered as upstream's logger filters them" $ do
-        result <-
-          QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
-            QC.forAll genEscapeFilter $ \escapes ->
-              QC.forAll (QC.listOf genEscapeByte) $ \bytes ->
-                BS.unpack (filterLogLine escapes (BS.pack bytes)) QC.=== upstreamFilterEscapes escapes bytes
-        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      runTestM "build-log lines are filtered as upstream's logger filters them" $
+        readWidthTables >>= \case
+          Left unread -> pure (Fail unread)
+          Right tables -> do
+            result <-
+              QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
+                QC.forAll genEscapeFilter $ \escapes ->
+                  QC.forAll (concat <$> QC.listOf genEscapeBytes) $ \bytes ->
+                    BS.unpack (filterLogLine escapes (BS.pack bytes)) QC.=== upstreamFilterEscapes (headerColumns tables) escapes bytes
+            pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
       runTestM "a builder's escapes reach a build log that is not a terminal filtered" $ do
         (result, logged) <- buildLogged WriteMode escapesDrv
         pure $ case result of
@@ -4052,14 +4087,17 @@ testBuildLogIO = do
     -- Weighted to the bytes an error's formatting reads: line ends and the
     -- whitespace it trims.
     genErrorMessage = BS.pack . filter (/= 0) <$> QC.listOf (QC.frequency [(3, QC.elements [logLineFeed, 0x20, logCarriageReturn, logTab]), (5, QC.elements [0x61, 0x62]), (1, QC.arbitrary)])
-    -- Weighted to the bytes escape sequences, tabs and UTF-8 are read by.
-    genEscapeByte =
+    -- Weighted to the bytes escape sequences, tabs and UTF-8 are read by,
+    -- and to whole characters of each width: a combining mark, a wide
+    -- character, one in private use, and one past U+10FFFF.
+    genEscapeBytes =
       QC.frequency
-        [ (4, QC.elements [logEscape, logCsi, logSgrFinal, 0x3B, 0x31, 0x4A, logOsc, logBackslash, 0x20, 0x2F]),
-          (2, QC.elements [logTab, logBell, logCarriageReturn, logLineFeed]),
-          (2, QC.elements [0xC3, 0xE2, 0xF0, 0x80, 0xA9, 0xFF]),
-          (3, QC.elements [0x61, 0x62]),
-          (1, QC.arbitrary)
+        [ (4, pure <$> QC.elements [logEscape, logCsi, logSgrFinal, 0x3B, 0x31, 0x4A, logOsc, logBackslash, 0x20, 0x2F]),
+          (2, pure <$> QC.elements [logTab, logBell, logCarriageReturn, logLineFeed, 0x01, 0x7F]),
+          (2, pure <$> QC.elements [0xC3, 0xE2, 0xF0, 0x80, 0xA9, 0xFF]),
+          (2, QC.elements [[0xCC, 0x81], [0xE6, 0xBC, 0xA2], [0xEE, 0x80, 0x80], [0xF4, 0x90, 0x80, 0x80]]),
+          (3, pure <$> QC.elements [0x61, 0x62]),
+          (1, pure <$> QC.arbitrary)
         ]
 
 -- | The lines of a message that an error's output holds: the output less
@@ -4342,17 +4380,20 @@ upstreamLogLines = go False [] 0
           | otherwise = pos
 
 -- | Upstream's terminal filter at the unlimited width its logger passes
--- (@filterANSIEscapes@ and @eatEscape@ in terminal.cc at 2.36.0), with
--- each character taking one column, as the build log's filter counts
--- them, and a line feed none, as no control character does: the oracle
--- the build log's filter is held to.
-upstreamFilterEscapes :: EscapeFilter -> [Word8] -> [Word8]
-upstreamFilterEscapes escapes = go 0
+-- (@filterANSIEscapes@, @eatEscape@ and @charWidthUTF8Helper@ in
+-- terminal.cc at 2.36.0), given the columns a code point takes: the
+-- oracle the build log's filter is held to.  Handed the columns
+-- widecharwidth's header gives ('headerColumns') rather than the
+-- library's table, it holds the filter's reading of escapes, tabs and
+-- UTF-8 to upstream's on its own; a test of its own holds the table to
+-- the header for every code point.
+upstreamFilterEscapes :: (Int -> Int) -> EscapeFilter -> [Word8] -> [Word8]
+upstreamFilterEscapes columnsOf escapes = go 0
   where
     filterAll = escapes == DropEscapes
     go :: Int -> [Word8] -> [Word8]
     go _ [] = []
-    go w (byte : rest)
+    go w bytes@(byte : rest)
       | byte == logEscape =
           let (escapeBytes, final, after) = escape rest
            in (if not filterAll && final == Just logSgrFinal then byte : escapeBytes else []) <> go w after
@@ -4360,10 +4401,9 @@ upstreamFilterEscapes escapes = go 0
           let spaces = 1 + (8 - (w + 1) `mod` 8) `mod` 8
            in replicate spaces 0x20 <> go (w + spaces) rest
       | byte == logCarriageReturn || byte == logBell = go w rest
-      | byte == logLineFeed = byte : go w rest
       | otherwise =
-          let (character, after) = utf8Character byte rest
-           in character <> go (w + 1) after
+          let (width, size) = charWidth byte rest
+           in take size bytes <> go (w + width) (drop size bytes)
     escape (next : rest)
       | next == logCsi =
           let (parameters, afterParameters) = span (\b -> b >= 0x30 && b <= 0x3F) rest
@@ -4381,15 +4421,18 @@ upstreamFilterEscapes escapes = go 0
                 [] -> (next : command, Nothing, [])
       | next >= 0x40 && next <= 0x5F = ([next], Nothing, rest)
     escape rest = ([], Nothing, rest)
-    utf8Character lead rest
-      | lead .&. 0xE0 == 0xC0 = continued 1
-      | lead .&. 0xF0 == 0xE0 = continued 2
-      | lead .&. 0xF8 == 0xF0 = continued 3
-      | otherwise = ([lead], rest)
-      where
-        continued count =
-          let taken = takeWhile (\b -> b .&. 0xC0 == 0x80) (take count rest)
-           in (lead : taken, drop (length taken) rest)
+    charWidth :: Word8 -> [Word8] -> (Int, Int)
+    charWidth lead rest
+      | lead .&. 0x80 == 0 = (columnsOf (fromIntegral lead), 1)
+      | lead .&. 0xE0 == 0xC0 = decode 2 0x800 1 (fromIntegral (lead .&. 0x1F)) rest
+      | lead .&. 0xF0 == 0xE0 = decode 3 0x10000 1 (fromIntegral (lead .&. 0x0F)) rest
+      | lead .&. 0xF8 == 0xF0 = decode 4 0x110000 1 (fromIntegral (lead .&. 0x07)) rest
+      | otherwise = (1, 1)
+    decode :: Int -> Int -> Int -> Int -> [Word8] -> (Int, Int)
+    decode size limit index codePoint following
+      | index == size = (if codePoint < limit then columnsOf codePoint else size, size)
+      | next : more <- following, next .&. 0xC0 == 0x80 = decode size limit (index + 1) (codePoint `shiftL` 6 .|. fromIntegral (next .&. 0x3F)) more
+      | otherwise = (index, index)
 
 -- | The control bytes the build-log tests write and read: line feed,
 -- carriage return, escape, tab, bell, the @[@ and @m@ a colour sequence

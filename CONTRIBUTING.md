@@ -17,6 +17,10 @@ welcome.
   `cli/Nix/Cli/Reference.hs`. After changing them, regenerate
   `docs/cli.json` with
   `cabal run --enable-tests -v0 nova-nix-test -- --write-cli-json`.
+- `src/Nix/Logger/CharacterWidth.hs` is generated from
+  `test/data/widecharwidth/widechar_width.h`, widecharwidth's header as
+  Nix keeps it. After replacing the header, regenerate the module with
+  `cabal run --enable-tests -v0 nova-nix-test -- --write-character-widths`.
 
 ## The locked nova-pkgs
 
