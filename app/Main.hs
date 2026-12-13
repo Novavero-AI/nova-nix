@@ -72,11 +72,14 @@ import Nix.Eval.CRegion (Regions (..), regionFigures, renderRegionFigures)
 import Nix.Eval.CRoots (crootsAddThunk)
 import Nix.Eval.CStats (CRoot (..), countSites, renderCensus, takeCensus, valueRoots)
 import Nix.Eval.CallDepth (topLevelCallDepth)
+import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.DerivedPath (DerivedTarget (..), singleDerivedTarget)
 import Nix.Eval.GetDrvs (PackageInfo, getDerivations, packageAttrs, queryDrvPath, queryOutputName, requireDrvPath)
 import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), ImportTarget (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sessionQueries, sourceCopies, untracedFailure, withEvalSession)
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (Forcing (..), printAmbiguous)
+import Nix.Eval.SourceError (notRegularFileMessage)
+import Nix.Eval.SourceFile (readRegularFile)
 import Nix.Eval.SourcePos (stringOrigin)
 import Nix.Eval.Symbol (symbolIntern)
 import Nix.Eval.Types (clistThunks, mkStrBytes, mkThunkBc)
@@ -379,18 +382,21 @@ versionLine = "nova-nix " <> showVersion version
 -- directory with no @default.nix@, no permission) is a clean CLI error, never
 -- an uncaught exception.  Only 'IOException' is caught: an interrupt or any
 -- other async exception must abort the run, not print as a read failure.
+-- The file is read as an import reads one ('readRegularFile'), so what
+-- opens there and is no regular file, a device or a pipe such as
+-- @\<(...)@ gives, is refused in upstream's words.
 readSourceFile :: FilePath -> IO (FilePath, BS.ByteString)
 readSourceFile rawPath = do
   attempt <- try $ do
     canonical <- canonicalizePath rawPath
     isDirectory <- doesDirectoryExist canonical
     let path = if isDirectory then canonical </> directoryExprFile else canonical
-    source <- BS.readFile path
-    pure (path, source)
+    (,) path <$> readRegularFile path
   case attempt of
     Left (e :: IOException) ->
       failWith ("cannot read " <> T.pack rawPath <> ": " <> T.pack (displayException e))
-    Right ok -> pure ok
+    Right (path, Nothing) -> failError (notRegularFileMessage (canonPathValue (T.pack path)))
+    Right (path, Just source) -> pure (path, source)
 
 -- | The file a directory target stands for.
 directoryExprFile :: FilePath

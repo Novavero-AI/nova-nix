@@ -6923,16 +6923,13 @@ readPathArgument args name entry = case key of
 -- path, its symlinks resolved, at their flat fixed-output path.
 -- Upstream's addPath hands fetchToStore the resolved path
 -- (primops.cc), and a flat dump reads the file and calls no filter
--- (@dumpPath@ in file-content-address.cc).  That read refuses a directory
+-- (@dumpPath@ in file-content-address.cc), which refuses what is no
+-- regular file, a directory among them, as 'readFileBytes' does
 -- (@PosixDirectorySourceAccessor::readFile@ in posix-source-accessor.cc
--- at 2.36.0), and this copy refuses one with the message that read gives.
+-- at 2.36.0).
 flatFileCopy :: (MonadEval m) => Text -> Text -> Maybe BS.ByteString -> Text -> m Text
 flatFileCopy rawPath name pin mismatch = do
-  resolved <- resolveSymlinks rawPath
-  fileType <- getFileType resolved
-  when (fileType == "directory") $
-    throwEvalError ("file '" <> resolved <> "' is not a regular file")
-  bytes <- readFileBytes resolved
+  bytes <- readFileBytes =<< resolveSymlinks rawPath
   case pin of
     Just expected | expected /= sha256Digest bytes -> throwEvalError mismatch
     _ -> pure ()
@@ -6990,7 +6987,9 @@ filteredSourceNar filterFn rawRoot = do
             children <- sortOn (TE.encodeUtf8 . fst) <$> listDirectory path
             kept <- mapM (keepChild (depth + 1) path) children
             pure (NAR.NarDirectory (catMaybes kept))
-          other -> throwEvalError ("builtins.path: unsupported file type '" <> other <> "' at " <> path)
+          -- A device, a pipe or a socket, which a NAR cannot hold, refused
+          -- as upstream's dump refuses it (@dumpPath@ in archive.cc).
+          _ -> throwEvalError ("file '" <> path <> "' has an unsupported type")
     keepChild childDepth parent (name, listedType) = do
       let childPath = parent <> "/" <> name
       childType <- entryFileType childPath listedType

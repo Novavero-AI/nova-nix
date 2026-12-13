@@ -51,7 +51,6 @@ module Nix.Store.Metadata
 
     -- * Reading a node
     isPlainFile,
-    isRegularNode,
     writableByOthers,
     OutputOwner (..),
     foreignOwnedNode,
@@ -244,14 +243,6 @@ canonicalizeMetadata :: FilePath -> IO ()
 -- 'Control.Exception.IOException' raised.
 isPlainFile :: FilePath -> IO Bool
 
--- | Whether a node is a regular file, read without following a symlink,
--- as an @lstat@ with @S_ISREG@ reads it: a directory, a symlink, a
--- device, a FIFO and a socket are not.  On Windows, where no path names
--- a device, a node that is neither a directory nor a symlink is.  A node
--- that is not there fails with the 'Control.Exception.IOException'
--- raised.
-isRegularNode :: FilePath -> IO Bool
-
 -- | Whether a node lets its group or anyone else write it, read without
 -- following a symlink, which is never writable: upstream's test of a
 -- build's output before it makes the output canonical, since such a node
@@ -314,14 +305,6 @@ isPlainFile path = do
     WalkDirectory -> pure False
     WalkSymlink -> pure False
     WalkAbsent -> ioError (mkIOError doesNotExistErrorType "isPlainFile" Nothing (Just path))
-
-isRegularNode path = do
-  node <- classifyWalkNode path
-  case node of
-    WalkRegular -> pure True
-    WalkDirectory -> pure False
-    WalkSymlink -> pure False
-    WalkAbsent -> ioError (mkIOError doesNotExistErrorType "isRegularNode" Nothing (Just path))
 
 canonicalizeMetadata path = withValidPathAccess (`canonicalizeNode` path)
 
@@ -426,8 +409,6 @@ ticksPerSecond = 10000000
 isPlainFile path = do
   status <- getSymbolicLinkStatus path
   pure (isRegularFile status && not (testBit (fileMode status) ExecBit.ownerExecuteBit))
-
-isRegularNode path = isRegularFile <$> getSymbolicLinkStatus path
 
 writableByOthers path = do
   status <- getSymbolicLinkStatus path
