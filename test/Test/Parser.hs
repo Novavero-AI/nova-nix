@@ -976,6 +976,21 @@ testParserExprs = do
           "assert"
           "assert true; 1"
           (assertion (ELit (NixBool True)) (ELit (NixInt 1))),
+      -- Each is a whole expression (expr_function and expr_if in
+      -- parser.y): what a parenthesis, an interpolation, a binding's value,
+      -- a formal's default, an inherit's source, a dynamic name, a
+      -- function's body and each part of the four read.
+      runTest "let, if, with and assert are read wherever a whole expression goes" $
+        assertEval
+          "places"
+          "[ ((if true then 1 else 2) + 1) ((x: x) (let x = 2; in x)) [ (with { x = 3; }; x) ] \"${assert true; \"4\"}\" { a = let x = 5; in x; }.a (({ a ? with { x = 6; }; x }: a) { }) (let inherit (if true then { a = 7; } else { }) a; in a) { ${if true then \"a\" else \"b\"} = 8; }.a ((x: assert x; 9) true) (if let a = true; in a then with { }; 10 else 0) (let a = let b = 11; in b; in a) (with with { }; { x = 12; }; x) (assert assert true; true; 13) ] == [ 2 2 [ 3 ] \"4\" 5 6 7 8 9 10 11 12 13 ]"
+          (VBool True),
+      -- A brace after let opens the legacy let, a simple expression, so a
+      -- whole expression that starts with one goes on to the operators
+      -- after it.
+      runTest "a whole expression that starts with a legacy let goes on to its operators" $
+        assertEval "top" "let { body = 1; } + 1" (VInt 2)
+          `andThen` assertEval "inside" "[ (let { body = 1; } * 3) (let { body = { a = 4; }; }.a) (!let { body = false; }) ] == [ 3 4 true ]" (VBool True),
       -- Lists
       runTest "parse empty list" $
         assertParse "empty list" "[ ]" (EList []),
@@ -1196,6 +1211,50 @@ testParserErrors = do
                 ("x@{ or }: 1", (1, 5)),
                 ("{ }@1: 1", (1, 5)),
                 ("x@{ 1 }: 1", (1, 5))
+              ]
+         in assertEqual "positions" [(source, Right at) | (source, at) <- sources] [(source, placeRefused source) | (source, _) <- sources],
+      -- Upstream's grammar reads a let ... in, an if, a with and an assert
+      -- only as a whole expression (expr_function and expr_if in
+      -- parser.y), above its operators, calls and lists, so each is
+      -- refused as an operand, an argument, an element of a list and the
+      -- default of a select: an if, a with and an assert where it stands,
+      -- and a let at the token after it, where only the brace of a legacy
+      -- let goes.  Each position is upstream's.
+      runTest "let, if, with and assert are refused where a simple expression goes" $
+        let sources =
+              [ ("1 + if true then 1 else 2", (1, 5)),
+                ("true -> with { }; true", (1, 9)),
+                ("[ ] ++ assert true; [ ]", (1, 8)),
+                ("2 * let x = 1; in x", (1, 9)),
+                ("f if true then 1 else 2", (1, 3)),
+                ("f with { }; 1", (1, 3)),
+                ("f assert true; 1", (1, 3)),
+                ("f let x = 1; in x", (1, 7)),
+                ("[ if true then 1 else 2 ]", (1, 3)),
+                ("[ with { }; 1 ]", (1, 3)),
+                ("[ assert true; 1 ]", (1, 3)),
+                ("[ let x = 1; in x ]", (1, 7)),
+                ("!if true then true else false", (1, 2)),
+                ("-let x = 1; in x", (1, 6)),
+                ("{ }.a or with { }; 1", (1, 10)),
+                ("{ }.a or let in 1", (1, 14)),
+                ("[ let ]", (1, 7)),
+                ("if true then 1 + if true then 1 else 2 else 3", (1, 18))
+              ]
+         in assertEqual "positions" [(source, Right at) | (source, at) <- sources] [(source, placeRefused source) | (source, _) <- sources],
+      runTest "an if in an operand's place is unexpected, and a let there wants a brace" $
+        assertEqual "if" (Right (1, 5, "unexpected 'if'")) (errorAt <$> syntaxErrorOf "1 + if true then 1 else 2")
+          `andThen` assertEqual "let" (Right (1, 9, "expected '{' but got identifier 'x'")) (errorAt <$> syntaxErrorOf "1 + let x = 1; in x"),
+      -- Each of the four runs to the end of the expression it is, so what
+      -- follows its body is read by what encloses it: a second or after a
+      -- call with or that ends the body, or a select from one, is refused
+      -- there as it is anywhere.
+      runTest "what follows the body of let, if, with and assert is read by what encloses it" $
+        let sources =
+              [ ("let f = x: x; or = 2; in f or.x", (1, 30)),
+                ("let f = x: x; or = 1; in if true then f else f or or", (1, 51)),
+                ("f: with { }; f or or", (1, 19)),
+                ("f: assert true; f or.x", (1, 21))
               ]
          in assertEqual "positions" [(source, Right at) | (source, at) <- sources] [(source, placeRefused source) | (source, _) <- sources],
       runTest "a keyword written as a string is an attribute name" $
