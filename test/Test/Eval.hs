@@ -6098,12 +6098,27 @@ testPathFilterBody = do
         BS.writeFile (srcDir </> "drop.log") "drop"
         BS.writeFile (srcDir </> "sub" </> "inner.txt") "inner"
         BS.writeFile (srcDir </> "dropdir" </> "x.txt") "gone"
+        -- Entries made out of the order of their names, a directory among
+        -- them, so the order the filter is called in is the walk's and
+        -- not the order the directory lists them in.
+        removeIfExists orderDir
+        createDirectoryIfMissing True orderDir
+        forM_ ["r", "f", "zz"] $ \name -> BS.writeFile (orderDir </> name) "x"
+        createDirectoryIfMissing True (orderDir </> "mm.d")
+        forM_ ["b", "a"] $ \name -> BS.writeFile (orderDir </> "mm.d" </> name) "x"
+        forM_ ["aa", "mm"] $ \name -> BS.writeFile (orderDir </> name) "x"
+      cleanup = removeIfExists srcDir >> removeIfExists orderDir
       quoted = nixQuotedPath srcDir
       filterExpr = "(p: t: builtins.match \".*[.]log\" p == null && baseNameOf p != \"dropdir\")"
       filteredPath = "(builtins.path { path = " <> quoted <> "; name = \"src\"; filter = " <> filterExpr <> "; })"
       unfilteredPath = "(builtins.path { path = " <> quoted <> "; name = \"src\"; })"
+      orderDir = tmpBase </> "nova-nix-test-path-filter-order"
+      orderQuoted = nixQuotedPath orderDir
+      orderedBy filterBody = "builtins.path { path = " <> orderQuoted <> "; filter = p: t: " <> filterBody <> "; }"
+      -- The names in byte order, mm.d's own entries walked before r.
+      walkOrder = map ("trace: " <>) ["aa", "f", "mm", "mm.d", "a", "b", "r", "zz"]
   -- bracket_: cleanup runs even if tests throw
-  bracket_ setup (removeIfExists srcDir) $
+  bracket_ setup cleanup $
     sequence
       [ runTestIO
           "kept file survives with its content"
@@ -6145,6 +6160,26 @@ testPathFilterBody = do
               <> "; filter = (p: t: true); }"
           )
           (VBool True),
+        -- The dump walks a directory's entries in the byte order of their
+        -- names and a kept directory before the entry after it (dumpPath
+        -- in archive.cc), calling the filter as it goes.
+        emits "the filter is called on the entries in name order, a kept directory walked before the next" (orderedBy "builtins.trace (baseNameOf p) true") walkOrder,
+        emits "filterSource calls its filter in the same order" ("builtins.filterSource (p: t: builtins.trace (baseNameOf p) true) " <> orderQuoted) walkOrder,
+        emits
+          "a directory the filter refuses is not walked, and the walk goes on after it"
+          (orderedBy "builtins.trace (baseNameOf p) (baseNameOf p != \"mm.d\")")
+          (map ("trace: " <>) ["aa", "f", "mm", "mm.d", "r", "zz"]),
+        runTestM "of two entries the filter fails on, the first in name order fails" $
+          assertEvalErrorIO "." "first-failure" (orderedBy "if baseNameOf p == \"zz\" || baseNameOf p == \"aa\" then throw (baseNameOf p) else true") "aa",
+        -- callPathFilter forces the answer as a Boolean under its own line
+        -- of context (primops.cc).
+        runTestM "a filter answer that is no Boolean is refused under upstream's line of context" $ do
+          result <- evalNixIOTraced "." (orderedBy "1")
+          pure $ case result of
+            Left failure ->
+              assertEqual "message" "expected a Boolean but found an integer: 1" (failureMessage failure)
+                `andThen` assertEqual "innermost line" ["while evaluating the return value of the path filter function"] (drop 1 (failureTrace failure))
+            Right val -> Fail ("expected a failure, got " <> T.pack (show val)),
         -- A filtered tree reaches the store as the NAR the filter walk
         -- built, so an archive the parser refuses is refused in the
         -- parser's words alone, as upstream's restore of its own dump

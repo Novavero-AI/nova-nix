@@ -885,6 +885,25 @@ echo "== what + makes of a path it coerces =="
 check "an outPath left of + is its own text, not a store copy" 'let s = { outPath = ./data.txt; } + "x"; in builtins.toJSON [ s (builtins.getContext s) ]'
 echo
 
+echo "== the order builtins.path calls its filter in =="
+# A copy's dump walks a directory's entries in the byte order of their
+# names, calling the filter on each, and walks a kept directory before the
+# entry after it (dumpPath in archive.cc), so the filter is called in that
+# order whatever order the directory lists them in, and of two entries it
+# fails on, the first in that order fails.  The entries are made out of
+# that order.  The filter's answer must be a Boolean (callPathFilter in
+# primops.cc).
+mkdir -p "$fixture/ord/mm.d"
+for entry in r f zz mm.d/b mm.d/a aa mm; do
+  printf '%s\n' "$entry" >"$fixture/ord/$entry"
+done
+check "builtins.path" 'builtins.path { path = ./ord; filter = p: t: builtins.trace (baseNameOf p) true; }'
+check "filterSource" 'builtins.filterSource (p: t: builtins.trace (baseNameOf p) true) ./ord'
+check "a directory the filter refuses is not walked" 'builtins.path { path = ./ord; filter = p: t: builtins.trace (baseNameOf p) (baseNameOf p != "mm.d"); }'
+refused "of two entries the filter fails on, the first in name order" 'builtins.path { path = ./ord; filter = p: t: if baseNameOf p == "zz" || baseNameOf p == "aa" then throw (baseNameOf p) else true; }'
+refused "an answer that is no Boolean" 'builtins.path { path = ./ord; filter = p: t: 1; }' "while evaluating the return value of the path filter function"
+echo
+
 echo "== what builtins.path copies =="
 # nix-instantiate --eval runs read-only (main_nix_instantiate in
 # nix-instantiate.cc), so it computes a copy's path without writing it
