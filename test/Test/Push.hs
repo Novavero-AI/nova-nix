@@ -16,6 +16,7 @@ import CacheFixture (CacheSetup (..), Fault (..), Logged (..), Multipart (..), R
 import Control.Exception (IOException, bracket, bracket_, try)
 import Control.Monad (filterM, forM_, guard, (>=>))
 import Control.Monad.Except (runExceptT)
+import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (isDigit)
@@ -49,6 +50,7 @@ import Nix.Store.DB (PathInfo (..), PathRegistration (..), RegistrationTime (..)
 import Nix.Store.Import (importNar)
 import Nix.Store.Path (StoreDir (..), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Store.Refusal (StoreRefusal (..))
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base64 as B64
@@ -1377,11 +1379,12 @@ signaturesOf = fmap Set.fromList . traverse (Proto.parseSignature . TE.encodeUtf
 
 -- | Import a tree into the store as the path given, with the signatures
 -- and the content address given, as a path reaches a store with what
--- another store or a cache recorded of it.
+-- another store or a cache recorded of it, or the message of the store's
+-- refusal.
 importTree :: Store -> StorePath -> NAR.NarEntry -> Set.Set Proto.Signature -> Maybe Proto.ContentAddress -> IO (Either Text ())
 importTree store sp tree signatures address = do
   source <- chunkReader [nar]
-  importNar store SignaturesNotRequired (PathRegistration sp (CHash.formatNixHash (CHash.hashBytes nar)) (BS.length nar) Nothing [] NotUltimate signatures address RegisteredNow) source
+  first srMessage <$> importNar store SignaturesNotRequired (PathRegistration sp (CHash.formatNixHash (CHash.hashBytes nar)) (BS.length nar) Nothing [] NotUltimate signatures address RegisteredNow) source
   where
     nar = NAR.serialise tree
 

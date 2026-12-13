@@ -67,7 +67,7 @@ import qualified Nix.Daemon.Wire as Wire
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DrvFile, Platform (..), drvFileATerm, drvFileDerivation, drvFilePath, inputAddressed, toATerm)
 import Nix.Environment (argumentBytes)
 import Nix.ExperimentalFeature (noFeatures, parseFeatures)
-import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), Jitter (..), defaultDownloadAttempts, defaultFetchRetryPolicy)
 import Nix.Key (generateSecretKey, renderSecretKey, signDetached)
@@ -1091,7 +1091,14 @@ msgLast :: BS.ByteString
 msgLast = le64 lastWord
 
 msgError :: BS.ByteString -> BS.ByteString
-msgError message = le64 errorWord <> wstr "Error" <> le64 0 <> wstr "Error" <> wstr message <> le64 0 <> le64 0
+msgError = msgErrorUnder []
+
+-- | An error under lines of context, each a trace with no position, as
+-- upstream's daemon writes one from protocol 1.26 on (the sink's
+-- operator for an error in serialise.cc).
+msgErrorUnder :: [BS.ByteString] -> BS.ByteString -> BS.ByteString
+msgErrorUnder traces message =
+  le64 errorWord <> wstr "Error" <> le64 0 <> wstr "Error" <> wstr message <> le64 0 <> le64 (fromIntegral (length traces)) <> foldMap (\trace -> le64 0 <> wstr trace) traces
 
 msgErrorBefore126 :: BS.ByteString -> BS.ByteString
 msgErrorBefore126 message = le64 errorWord <> wstr message <> le64 1
@@ -3304,7 +3311,10 @@ testDaemonAdds = do
                   `andThen` assertEqual "written, valid" ([False, False], [False, False]) (written, valid)
                   `andThen` assertEqual "staging left" [] staged
             other -> pure (Fail ("no info to send: " <> T.pack (show other))),
-      runTestM "a derivation sent as a text whose output is not the path its inputs make is refused in upstream's words, and nothing of it is kept" $
+      -- The line that names the derivation is the error's one trace, as
+      -- upstream's daemon sends the line its checkInvariants adds
+      -- (derivations.cc, 2.33.0 and later).
+      runTestM "a derivation whose output is not the path its inputs make is refused in upstream's words under the line that names it, sent as a text or as a NAR, and nothing of it is kept" $
         withServedStore $ \_ store served _ _ -> case upstreamMade of
           Left err -> pure (Fail err)
           Right made -> case drvOutputs (drvFileDerivation made) of
@@ -3313,12 +3323,19 @@ testDaemonAdds = do
                   wrongOut = StorePath (T.replicate 32 "1") "d"
                   wrongDrv = (drvFileDerivation made) {drvOutputs = [out {doPath = wrongOut}], drvEnv = Map.insert "out" (pathOnWire wrongOut) (drvEnv (drvFileDerivation made))}
                   aterm = toATerm wrongDrv
-              (_, reply) <- serveAdding served defaultNixConfig Proto.NotTrusted [dumpRequest "d.drv" "text:sha256" [] <> framedIn 7 aterm]
-              left <- filter (".drv" `isSuffixOf`) <$> Dir.listDirectory (unStoreDir dir)
-              staged <- stagingLeft store
-              pure $
-                assertEqual "refused" (msgError ("derivation has incorrect output '" <> pathOnWire wrongOut <> "', should be '" <> pathOnWire (doPath out) <> "'")) reply
-                  `andThen` assertEqual "derivations, staging left" ([], []) (left, staged)
+                  nar = regularNar aterm
+                  refused path = msgErrorUnder ["while checking derivation '" <> pathOnWire path <> "'"] ("derivation has incorrect output '" <> pathOnWire wrongOut <> "', should be '" <> pathOnWire (doPath out) <> "'")
+              case (makeTextPath "d.drv" (sha256Digest aterm) [], narInfoOf nar [] Nothing) of
+                (Right wrongPath, Just info) -> do
+                  (_, dumped) <- serveAdding served defaultNixConfig Proto.NotTrusted [dumpRequest "d.drv" "text:sha256" [] <> framedIn 7 aterm]
+                  (_, imported) <- serveAdding served defaultNixConfig Proto.Trusted [narRequest wrongPath info NoCheck <> framedIn 16 nar]
+                  left <- filter (".drv" `isSuffixOf`) <$> Dir.listDirectory (unStoreDir dir)
+                  staged <- stagingLeft store
+                  pure $
+                    assertEqual "a text" (refused wrongPath) dumped
+                      `andThen` assertEqual "a NAR" (refused wrongPath) imported
+                      `andThen` assertEqual "derivations, staging left" ([], []) (left, staged)
+                _ -> pure (Fail "no path or info for the derivation")
             outputs -> pure (Fail ("expected one output, got: " <> T.pack (show outputs)))
     ]
   where

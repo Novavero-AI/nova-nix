@@ -233,7 +233,7 @@ import Nix.Eval.OrderedKeys (OrderedKeys, insertKey, keysInOrder, noKeys)
 import Nix.Eval.Policy (ExprPath (..), ImportFromDerivation (..), LinkRead (..), LinkTarget (..), PathRules (..), SymlinkResolution (..), WalkStop (..), allowPathIn, fileUrlPath, followExprLinks, forbiddenPathMessage, hostPathRules, isAllowedPath, isAllowedUri, joinComponents, noAllowedPaths, pathComponents, storeRootPrefix, symlinkedAncestor, uriAccess, walkPath, windowsLinkTargetJoins)
 import qualified Nix.Eval.Policy as Policy
 import Nix.Eval.Print (PrintOptions (..), printAmbiguous, printSymbol, printValue)
-import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, findFileRefusalMessage, planRealisation, referenceClosure)
+import Nix.Eval.RealiseContext (ContextRefusal (..), ContextRequest (..), PendingOrigin (..), Plan (..), SessionMode (..), contextRefusalMessage, contextRefusalTraces, findFileRefusalMessage, planRealisation, referenceClosure)
 import Nix.Eval.SourceError (AncestorOpen (..), Reach (..), SourceAccess (..), Traversal (..), absentPath, ancestorOpen, hostTraversal, openingFileMessage, prefixStatMessage, sourceErrorMessage, symlinkedAncestorMessage, unsearchedMessage)
 import Nix.Eval.SourcePos (noPos)
 import Nix.Eval.StartupSymbols (startupSymbols)
@@ -267,6 +267,7 @@ import Nix.Store.Metadata (executablePermissions, readOnlyPermissions, storeModi
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), EvalWrite (..), EvalWrites (..), MadeOps (..), StoreOps (..), StoreQueries (..), evalWriteContents, localQueries)
 import Nix.Store.Path (StoreDir (..), StorePath, badStorePathText, defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, isInStoreText, parseStorePath, platformStoreDir, qualifyPathText, storePathToFilePath, storePathToText, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Store.Refusal (StoreRefusal (..), untracedRefusal)
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base32 as Nix32
 import qualified NovaCache.Base64 as B64
@@ -10542,7 +10543,7 @@ fakeStore writes holds stop = do
       takeWrite write = do
         record (FakeWritten write)
         case madePath write of
-          Left bad -> pure (Left (badStorePathText bad))
+          Left bad -> pure (Left (untracedRefusal (badStorePathText bad)))
           Right path -> Right path <$ modifyIORef' added (Set.insert path)
       ops =
         StoreOps
@@ -10553,7 +10554,7 @@ fakeStore writes holds stop = do
                   sqValidDerivers = \_ -> pure (Right (Derivers Set.empty))
                 },
             soAddEvalObjects = \objects -> Right () <$ (record FakeAdded >> modifyIORef' added (<> objectPaths objects)),
-            soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
+            soAddSourceTree = \_ _ _ -> pure (Left (untracedRefusal "a tree no test asked for")),
             soBuild = \requests -> maybe (Right ()) Left stop <$ record (FakeBuilt requests),
             soEnsurePath = \path -> record (FakeEnsured path) >> held path <&> bool (Left (fakeEnsureRefusal path)) (Right ()),
             soCheck = \_ _ -> pure (Right ()),
@@ -10680,14 +10681,25 @@ testRealiseContext = do
           [ "path '" <> logical drv <> "' is not valid",
             "cannot find '/somewhere', since path '" <> T.replicate 32 "d" <> "-drv.drv' is not valid",
             "the build's own words",
+            "the store's own words",
             "cannot build '" <> logical drv <> "^out' during evaluation because the option 'allow-import-from-derivation' is disabled",
             "cannot build '" <> logical drv <> "^out' during evaluation because the option 'allow-import-from-derivation' is disabled"
           ]
           [ contextRefusalMessage (PathNotValid drv),
             findFileRefusalMessage "/somewhere" (PathNotValid drv),
             findFileRefusalMessage "/somewhere" (RealisationFailed "the build's own words"),
+            findFileRefusalMessage "/somewhere" (EvalObjectsRefused (StoreRefusal ["while the store checks it"] "the store's own words")),
             contextRefusalMessage (ImportFromDerivationOff drv "out"),
             findFileRefusalMessage "/somewhere" (ImportFromDerivationOff drv "out")
+          ],
+      runTest "a refusal carries the lines of context the store gave its refusal of what evaluation made, and no other carries any" $
+        assertEqual
+          "traces"
+          [["while the store checks it", "while it reads an input"], [], [], []]
+          [ contextRefusalTraces (EvalObjectsRefused (StoreRefusal ["while the store checks it", "while it reads an input"] "the store's own words")),
+            contextRefusalTraces (PathNotValid drv),
+            contextRefusalTraces (RealisationFailed "the build's own words"),
+            contextRefusalTraces (RealisationBuildFailed "the build's own words" 100)
           ],
       runTest "a read-only substitution is refused in upstream's words" $
         assertEqual "message" ("cannot substitute path '" <> logical dev <> "' - no write access to the Nix store") (Realise.noWriteAccessMessage dev),
@@ -11050,6 +11062,19 @@ testRealiseContextIO = do
                 "statuses"
                 [("pathExists", Just (100, reason, True)), ("tryEval", Just (100, reason, True)), ("findFile", Just (100, reason, False))]
                 answers,
+          -- Upstream's error leaves its store with the store's traces,
+          -- and the evaluator's go above them.
+          runTestM "a store that refuses what evaluation made fails the realisation with its message, the lines of context the store gave it under the evaluation's" $ do
+            (ops, _) <- fakeRealiseStore (const False) Nothing
+            let checking = "while checking derivation 'two.drv'"
+                refusing = ops {soAddEvalObjects = \_ -> pure (Left (StoreRefusal [checking] "the store refuses this derivation"))}
+            answer <- evalWith (ReadWriteSession refusing) ("builtins.pathExists " <> outOfTwo)
+            pure $ case answer of
+              Left failure ->
+                let (above, from) = break (== checking) (failureTrace failure)
+                 in assertEqual "the message and the status" ("the store refuses this derivation", 1) (failureMessage failure, failureStatus failure)
+                      `andThen` assertEqual "the realisation's line, then the store's, innermost" (True, [checking]) (any ("while realising the context of path '" `T.isPrefixOf`) above, from)
+              Right value -> Fail ("expected the store's refusal, got: " <> T.pack (show value)),
           runTestM "builtins.findFile names the entry and the path's base name when the entry's context names a path that is not valid" $
             failsWith
               ( \message ->
@@ -11149,22 +11174,23 @@ testRealiseContextIO = do
               (Right _, [FakeAdded, FakeWritten (TextWrite "names-a-copy" refs _)])
                 | Set.size refs == 1 -> Pass
               other -> Fail ("expected the add and then a write naming the copy, got: " <> T.pack (show other)),
-          runTestM "a store that answers another path than evaluation computed, or refuses a write, fails the evaluation in its own words" $ do
+          runTestM "a store that answers another path than evaluation computed, or refuses a write, fails the evaluation in its own words, a refusal under the lines of context the store gave it" $ do
             (ops, _) <- fakeMakingStore (const False)
             let other = StorePath (T.replicate 32 "b") "other"
                 answering reply = ReadWriteSession ops {soEvalWrites = AddedAsMade (MadeOps {moAdd = \_ -> pure reply, moHold = \_ -> pure (Right ())})}
                 source = "builtins.toFile \"named\" \"text\""
                 dir = root </> "refusing-store"
+                reported = either (\failure -> Left (failureTrace failure, failureMessage failure)) Right
             differing <- evalAt dir (answering (Right other)) source
-            refusing <- evalAt dir (answering (Left "the store refuses this tree")) source
+            refusing <- evalAt dir (answering (Left (StoreRefusal ["while checking derivation 'named'", "while reading its input"] "the store refuses this tree"))) source
             pure $ case Hash.makeTextPath "named" (sha256Digest "text") [] of
               Left bad -> Fail (badStorePathText bad)
               Right computed ->
                 assertEqual
                   "differing"
-                  (Left ("the store added '" <> storePathToText defaultStoreDir other <> "' where '" <> storePathToText defaultStoreDir computed <> "' was computed"))
-                  (either (Left . failureMessage) Right differing)
-                  `andThen` assertEqual "refusing" (Left "the store refuses this tree") (either (Left . failureMessage) Right refusing),
+                  (Left ([], "the store added '" <> storePathToText defaultStoreDir other <> "' where '" <> storePathToText defaultStoreDir computed <> "' was computed"))
+                  (reported differing)
+                  `andThen` assertEqual "refusing" (Left (["while checking derivation 'named'", "while reading its input"], "the store refuses this tree")) (reported refusing),
           runTestM "a read-only session over a store that adds as made hands a fetcher's result to it as a file, and writes nothing in the store directory" $ do
             let dir = root </> "fetching-made-store"
             forceRemoveIfExists dir

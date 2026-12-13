@@ -41,7 +41,7 @@ import Control.Monad.IO.Class (liftIO)
 import Data.Bits (complement, popCount, shiftR, xor, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import Data.Char (isDigit)
-import Data.Either (fromLeft, isLeft, isRight)
+import Data.Either (isLeft, isRight)
 import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (isPrefixOf, nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
@@ -84,6 +84,7 @@ import Nix.Store.Metadata (MetadataChange (..), NodeKind (..), NodeMetadata (..)
 import Nix.Store.Ops (Derivers (..), EvalObjects (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore, withOpenedOnFirstUse)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode (..), defaultStoreDir, defaultStoreDirText, isCanonicalStoreText, parseStorePath, parseStorePathBaseName, parseStorePathPrefix, platformStoreDir, qualifyPathText, storePathHashLen, storePathToFilePath, storePathToText, storeTextToFilePath, windowsStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Store.Refusal (StoreRefusal (..), refusalReport, refusedWhile, untracedRefusal)
 import Nix.Store.Upstream (UpstreamHazard (..), upstreamManagedRefusal)
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
@@ -1697,13 +1698,11 @@ testStoreImports = do
       -- What importing a .drv's file and adding its text answer, and
       -- whether its path is valid after, given the file 'shapeFile' made
       -- of the derivation named so.
-      registrationOutcome store name file = case file of
-        Left err -> pure (Left err, Left "", True)
-        Right (sp, aterm) -> do
-          imported <- importWith store SignaturesNotRequired (textClaim sp aterm []) (narOf aterm)
-          added <- addTextToStore store (name <> ".drv") aterm []
-          valid <- isValid store sp
-          pure (imported, void added, valid)
+      registrationOutcome store name (sp, aterm) = do
+        imported <- importWith store SignaturesNotRequired (textClaim sp aterm []) (narOf aterm)
+        added <- addTextToStore store (name <> ".drv") aterm []
+        valid <- isValid store sp
+        pure (imported, void added, valid)
       -- An input-addressed output of a name, and a fixed one at the path
       -- its flat SHA-256, all zeros, makes, given the derivation's name.
       addressedOutput output name = Right (DerivationOutput output (at "0" (Hash.outputPathName name output)) "" "")
@@ -1722,6 +1721,9 @@ testStoreImports = do
           ("fixed-dev", [fixedShapeOutput "dev"], "single fixed output must be named \"out\""),
           ("no-output", [], "must have at least one output")
         ]
+      -- A refusal under the line upstream puts above each refusal of a
+      -- derivation it checks as it registers it, from 2.33.0 on.
+      whileChecking sp = StoreRefusal ["while checking derivation '" <> storePathToText defaultStoreDir sp <> "'"]
       registration sp refs = PathRegistration sp "sha256:x" 1 Nothing refs NotUltimate Set.empty Nothing RegisteredNow
       plant store sp = do
         createDirectoryIfMissing True (storePathToFilePath dir sp)
@@ -1754,7 +1756,7 @@ testStoreImports = do
           outcome <- importWith store (RequireSignature keys) (claimFor sp nar) nar
           written <- onDisk sp
           valid <- isValid store sp
-          pure (assertEqual "outcome" (Left ("cannot add path '" <> storePathToText defaultStoreDir sp <> "' because it lacks a signature by a trusted key")) outcome `andThen` assertEqual "written, valid" (False, False) (written, valid)),
+          pure (assertEqual "outcome" (Left (untracedRefusal ("cannot add path '" <> storePathToText defaultStoreDir sp <> "' because it lacks a signature by a trusted key"))) outcome `andThen` assertEqual "written, valid" (False, False) (written, valid)),
       runTestM "a NAR signed by a trusted key is imported and registered with its signature" $
         inStore $ \store -> do
           let sp = at "b" "signed"
@@ -1789,7 +1791,7 @@ testStoreImports = do
                   `andThen` assertEqual "address recorded" (Just address) (piContentAddress <$> info)
                   `andThen` assertEqual "lying written" False lyingWritten
                   `andThen` case refused of
-                    Left reason | ("ca hash mismatch importing path '" <> storePathToText defaultStoreDir lying <> "'") `T.isPrefixOf` reason -> Pass
+                    Left (StoreRefusal [] reason) | ("ca hash mismatch importing path '" <> storePathToText defaultStoreDir lying <> "'") `T.isPrefixOf` reason -> Pass
                     unexpected -> Fail ("expected the address mismatch, got: " <> T.pack (show unexpected)),
       runTestM "a content address that does not make its path is warned of at the error level each time upstream tests it, and refused" $
         inStore $ \store -> do
@@ -1802,9 +1804,9 @@ testStoreImports = do
           (signed, signedLines) <- withLeveled store (\logging -> importWith logging (RequireSignature keys) (signedBy claim) nar)
           (unchecked, uncheckedLines) <- withLeveled store (\logging -> importWith logging SignaturesNotRequired claim nar)
           written <- onDisk sp
-          let refusal = Left ("cannot add path '" <> logical <> "' to the Nix store because it claims to be content-addressed but isn't")
+          let refusal = Left (untracedRefusal ("cannot add path '" <> logical <> "' to the Nix store because it claims to be content-addressed but isn't"))
           pure $
-            assertEqual "unsigned" (Left ("cannot add path '" <> logical <> "' because it lacks a signature by a trusted key")) unsigned
+            assertEqual "unsigned" (Left (untracedRefusal ("cannot add path '" <> logical <> "' because it lacks a signature by a trusted key"))) unsigned
               `andThen` assertEqual "signed" refusal signed
               `andThen` assertEqual "unchecked" refusal unchecked
               `andThen` assertEqual "warnings of each" (1, 2, 1) (warnings unsignedLines, warnings signedLines, warnings uncheckedLines)
@@ -1823,11 +1825,11 @@ testStoreImports = do
           pure $
             assertEqual
               "hash"
-              (Left ("hash mismatch importing path '" <> storePathToText defaultStoreDir sp <> "';\n  specified: " <> sri "not the nar" <> "\n  got:       " <> sri nar))
+              (Left (untracedRefusal ("hash mismatch importing path '" <> storePathToText defaultStoreDir sp <> "';\n  specified: " <> sri "not the nar" <> "\n  got:       " <> sri nar)))
               hashed
-              `andThen` assertEqual "size" (Left ("size mismatch importing path '" <> storePathToText defaultStoreDir sp <> "';\n  specified: " <> T.pack (show (BS.length nar + 1)) <> "\n  got:       " <> T.pack (show (BS.length nar)))) sized
+              `andThen` assertEqual "size" (Left (untracedRefusal ("size mismatch importing path '" <> storePathToText defaultStoreDir sp <> "';\n  specified: " <> T.pack (show (BS.length nar + 1)) <> "\n  got:       " <> T.pack (show (BS.length nar))))) sized
               `andThen` assertEqual "written, valid" (False, False) (written, valid),
-      runTestM "a .drv with a wrong output path is refused, imported or added, and the one its name makes is taken" $
+      runTestM "a .drv with a wrong output path is refused under the line that names it, imported or added, and the one its name makes is taken" $
         inStore $ \store ->
           case derivationNamed "checked" of
             Left err -> pure (Fail (T.pack (show err)))
@@ -1838,7 +1840,7 @@ testStoreImports = do
                   rightOut = case drvOutputs drv of
                     out : _ -> doPath out
                     [] -> wrongOut
-                  expected = Left ("derivation has incorrect output '" <> storePathToText defaultStoreDir wrongOut <> "', should be '" <> storePathToText defaultStoreDir rightOut <> "'")
+                  incorrect = "derivation has incorrect output '" <> storePathToText defaultStoreDir wrongOut <> "', should be '" <> storePathToText defaultStoreDir rightOut <> "'"
               case makeTextPath "checked.drv" (sha256Digest wrongAterm) [] of
                 Left err -> pure (Fail (T.pack (show err)))
                 Right wrongPath -> do
@@ -1847,8 +1849,8 @@ testStoreImports = do
                   wrongValid <- isValid store wrongPath
                   taken <- addTextToStore store "checked.drv" aterm []
                   pure $
-                    assertEqual "imported" expected imported
-                      `andThen` assertEqual "added" (Left (fromLeft "" expected)) added
+                    assertEqual "imported" (Left (whileChecking wrongPath incorrect)) imported
+                      `andThen` assertEqual "added" (Left (whileChecking wrongPath incorrect)) added
                       `andThen` assertEqual "the wrong one, valid" False wrongValid
                       `andThen` assertEqual "the right one" (Right drvPath) taken,
       -- Each fixed output is at the path its hash makes and each output
@@ -1857,18 +1859,23 @@ testStoreImports = do
       -- words: 2.36.0 and 2.24 work out the kind before they check a path
       -- (checkInvariants in derivations.cc), 2.34.9 once it has checked
       -- the fixed outputs' variables.
-      runTestM "a .drv whose outputs make no kind of derivation is refused, imported or added, in upstream's words" $
+      runTestM "a .drv whose outputs make no kind of derivation is refused, imported or added, in upstream's words under the line that names it" $
         inStore $ \store -> do
-          outcomes <- forM untyped $ \(name, outputs, _) -> registrationOutcome store name (shapeFile name outputs)
-          pure (assertEqual "imported, added, valid" [(Left refusal, Left refusal, False) | (_, _, refusal) <- untyped] outcomes),
+          outcomes <- forM untyped $ \(name, outputs, refusal) -> case shapeFile name outputs of
+            Left err -> pure (Fail err)
+            Right file@(sp, _) -> assertEqual ("imported, added, valid: " <> name) (Left (whileChecking sp refusal), Left (whileChecking sp refusal), False) <$> registrationOutcome store name file
+          pure (foldr andThen Pass outcomes),
       -- 2.34.9 checks a fixed output's variable before it works out the
       -- kind, and the kind is refused first by 2.36.0 and 2.24: no output
       -- is named in the environment here.
       runTestM "a .drv whose outputs make no kind of derivation is refused for its kind before the variable of any output is looked at" $
-        inStore $ \store -> do
-          outcome <- registrationOutcome store "unnamed" (shapeFileWith (const Map.empty) "unnamed" [fixedShapeOutput "out", fixedShapeOutput "z"])
-          let refusal = Left "only one fixed output is allowed for now"
-          pure (assertEqual "imported, added, valid" (refusal, refusal, False) outcome),
+        inStore $ \store ->
+          case shapeFileWith (const Map.empty) "unnamed" [fixedShapeOutput "out", fixedShapeOutput "z"] of
+            Left err -> pure (Fail err)
+            Right file@(sp, _) -> do
+              outcome <- registrationOutcome store "unnamed" file
+              let refusal = Left (whileChecking sp "only one fixed output is allowed for now")
+              pure (assertEqual "imported, added, valid" (refusal, refusal, False) outcome),
       -- 2.36.0's reader refuses a fixed output at another path than its
       -- content address makes, as it reads the file, in the words of a
       -- file that breaks the format.
@@ -1877,15 +1884,15 @@ testStoreImports = do
           case shapeFile "misplaced" [misplacedFixed] of
             Left err -> pure (Fail err)
             Right file@(sp, _) -> do
-              outcome <- registrationOutcome store "misplaced" (Right file)
-              let refusal = Left ("error parsing derivation '" <> storePathToText defaultStoreDir sp <> "': derivation output 'out' has path '" <> storePathToText defaultStoreDir (at "0" "misplaced") <> "', which does not match its content address")
+              outcome <- registrationOutcome store "misplaced" file
+              let refusal = Left (untracedRefusal ("error parsing derivation '" <> storePathToText defaultStoreDir sp <> "': derivation output 'out' has path '" <> storePathToText defaultStoreDir (at "0" "misplaced") <> "', which does not match its content address"))
               pure (assertEqual "imported, added, valid" (refusal, refusal, False) outcome),
       -- A hash is read in each spelling a hash takes, and hashed as base 16.
       runTestM "a .drv whose fixed output's hash is spelled in nix32 or base64 is taken" $
         inStore $ \store -> do
           outcomes <- forM [("nix32", T.replicate 52 "0"), ("base64", T.replicate 43 "A" <> "=")] $ \(name, spelling) ->
             case shapeFile name [spelledFixed spelling] of
-              Left err -> pure (Left err, Left "", False)
+              Left err -> pure (Left (untracedRefusal err), Left (untracedRefusal ""), False)
               Right (sp, aterm) -> do
                 added <- addTextToStore store (name <> ".drv") aterm []
                 valid <- isValid store sp
@@ -1894,15 +1901,25 @@ testStoreImports = do
       -- Upstream reads an input it hashes from its file, valid or not
       -- (readInvalidDerivation), and types it first (hashInput in
       -- derivation/masked.cc at 2.36.0).
-      runTestM "a .drv whose input's outputs make no kind of derivation is refused in upstream's words" $
+      --
+      -- The line names the derivation being registered, not the input:
+      -- upstream's checkInvariants adds it around the whole check, the
+      -- reading of an input included, and a derivation that does not
+      -- parse is refused outside it (addValidPath in local-store.cc).
+      runTestM "a .drv whose input's outputs make no kind of derivation is refused in upstream's words under the line that names the .drv, and one that does not parse under no line" $
         inStore $ \store -> do
           case shapeFile "input" [addressedOutput "dev", fixedShapeOutput "out"] of
             Left err -> pure (Fail err)
             Right (inputPath, inputAterm) -> do
               BS.writeFile (storePathToFilePath dir inputPath) inputAterm
-              let outer = Derivation [DerivationOutput "out" (at "0" "outer") "" ""] (Map.singleton inputPath ["out"]) [] X86_64_Linux "/bin/sh" [] Map.empty
-              added <- addTextToStore store "outer.drv" (toATerm outer) []
-              pure (assertEqual "added" (Left "can't mix derivation output types") added),
+              let outer = toATerm (Derivation [DerivationOutput "out" (at "0" "outer") "" ""] (Map.singleton inputPath ["out"]) [] X86_64_Linux "/bin/sh" [] Map.empty)
+              added <- addTextToStore store "outer.drv" outer []
+              unparsed <- addTextToStore store "unparsed.drv" "hello" []
+              pure $ case (makeTextPath "outer.drv" (sha256Digest outer) [], makeTextPath "unparsed.drv" (sha256Digest "hello") []) of
+                (Right outerPath, Right unparsedPath) ->
+                  assertEqual "added" (Left (whileChecking outerPath "can't mix derivation output types")) added
+                    `andThen` assertEqual "unparsed" (Left (untracedRefusal ("error parsing derivation '" <> storePathToText defaultStoreDir unparsedPath <> "': ATerm parse error: expected 'D' but got 'h'"))) unparsed
+                other -> Fail (T.pack (show other)),
       -- Upstream hashes a fixed-output derivation from its output alone,
       -- before it reads any input.
       runTestM "a fixed-output .drv is taken whatever the outputs of its input make" $
@@ -1915,6 +1932,19 @@ testStoreImports = do
               pure (assertEqual "added" (Right ()) (void added))
             (Left err, _) -> pure (Fail err)
             (_, Left err) -> pure (Fail (T.pack (show err))),
+      -- showErrorInfo in error.cc: each trace after an ellipsis and a
+      -- blank line, then the message after an error: of its own.
+      runTest "a refusal is reported as upstream prints an error, each line of context it carries above its message, the outermost first" $
+        assertEqual
+          "reports"
+          [ "error: the store refuses this",
+            "error:\n       \x2026 while checking derivation 'd.drv'\n\n       error: the store refuses this",
+            "error:\n       \x2026 while adding path 'd'\n\n       \x2026 while checking derivation 'd.drv'\n\n       error: the store refuses this\n       in two lines"
+          ]
+          [ refusalReport (untracedRefusal "the store refuses this"),
+            refusalReport (refusedWhile "while checking derivation 'd.drv'" (untracedRefusal "the store refuses this")),
+            refusalReport (refusedWhile "while adding path 'd'" (StoreRefusal ["while checking derivation 'd.drv'"] "the store refuses this\nin two lines"))
+          ],
       -- The store hashes the input as the evaluator did, so a derivation
       -- the evaluator made is taken by its outputs.
       runTestM "a .drv the evaluator made, with an input derivation, is taken once its input is" $ do
@@ -3132,7 +3162,7 @@ testStoreOpsIO = do
           added <- withLocalStore testLogger config (`soAddEvalObjects` recipes)
           written <- traverse (Dir.doesPathExist . storePathToFilePath storeDir) [readable, broken]
           pure $
-            assertEqual "added" (Left ("error parsing derivation '" <> storePathToText defaultStoreDir broken <> "': ATerm parse error: expected 'D' but got 'n'")) added
+            assertEqual "added" (Left (untracedRefusal ("error parsing derivation '" <> storePathToText defaultStoreDir broken <> "': ATerm parse error: expected 'D' but got 'n'"))) added
               `andThen` assertEqual "written" [False, False] written,
         -- Worker::ensurePath (build/entry-points.cc at 2.36.0): a valid
         -- path is done, and one no substituter has fails with the goal's
@@ -3177,7 +3207,7 @@ testStoreOpsIO = do
           pure $ case refusal of
             Just reason ->
               assertEqual "nothing to add" (Right ()) nothingAdded
-                `andThen` assertEqual "add" (Left reason) added
+                `andThen` assertEqual "add" (Left (untracedRefusal reason)) added
                 `andThen` assertEqual "build" (Left (BuildStop reason 1)) built
                 `andThen` assertEqual "check" (Left (BuildStop reason 1)) checked
                 `andThen` assertEqual "ensure of a path whose tree is there" (Right ()) heldEnsured
@@ -4554,7 +4584,7 @@ testStoreWritesUpstreamManaged = do
               added <- withLocalStore testLogger (defaultBuildConfig freshDir) $ \ops -> soAddSourceTree ops "tree" Set.empty (NAR.NarRegular False "x")
               madeDatabase <- Dir.doesPathExist (unStoreDir freshDir </> metaDirName)
               pure $ case added of
-                Left reason | "upstream Nix's database" `T.isInfixOf` reason, not madeDatabase -> Pass
+                Left (StoreRefusal [] reason) | "upstream Nix's database" `T.isInfixOf` reason, not madeDatabase -> Pass
                 other -> Fail ("expected the refusal and no database, got: " <> T.pack (show (other, madeDatabase))),
             runTestM "a sibling store under the same directory takes an evaluation's store writes" $
               withPlantedStore "nova-store" $ \store _ -> do

@@ -2,15 +2,17 @@
 --
 -- An error prints after an @error: @ prefix.  A failure that carries lines
 -- of context prints each of them after an ellipsis and a space, above its
--- message.  A position prints under the message it is the position of,
--- with the lines of source around it, and a message that quotes an
--- expression quotes the source between two positions.
+-- message ('errorReport').  A position prints under the message it is the
+-- position of, with the lines of source around it, and a message that
+-- quotes an expression quotes the source between two positions.
 module Nix.ErrorText
   ( -- * The error line
     errorPrefix,
 
     -- * Lines of context
     traceMarker,
+    errorReport,
+    reportUnder,
 
     -- * Positions
     codeLines,
@@ -34,6 +36,37 @@ errorPrefix = "error: "
 -- the space upstream follows it with.
 traceMarker :: Text
 traceMarker = "\x2026 "
+
+-- | A failure as upstream's @showErrorInfo@ prints it (error.cc at
+-- 2.24.9) when no line has a position, given its lines of context,
+-- outermost first, and its message: each line of context after an
+-- ellipsis and a blank line, then the message after an @error:@ of its
+-- own.  An empty line of context prints nothing, as upstream passes over a
+-- trace whose text is empty, and the message still follows an @error:@ of
+-- its own, as upstream's follows one whenever the failure has a trace.  The
+-- report is upstream's @indent@: the first line follows @error: @, every
+-- later line is indented to align with it, and each line loses its trailing
+-- whitespace.
+errorReport :: [Text] -> Text -> Text
+errorReport trace msg = TE.decodeUtf8Lenient (reportUnder (TE.encodeUtf8 errorPrefix) (map TE.encodeUtf8 trace) (TE.encodeUtf8 msg))
+
+-- | 'errorReport' under a prefix given, in bytes, as upstream lays out an
+-- error under the prefix of its level (@showErrorInfo@), which starts the
+-- report and the message after its lines of context alike.  A report of a
+-- build is bytes, as it may hold lines a builder wrote.
+reportUnder :: ByteString -> [ByteString] -> ByteString -> ByteString
+reportUnder prefix trace msg =
+  BS.intercalate "\n" (zipWith indentLine (prefix : repeat continuation) (linesOf (chomp report)))
+  where
+    shown = filter (not . BS.null) trace
+    report = foldMap traceLine shown <> (if null trace then "" else "\n" <> prefix) <> msg
+    traceLine line = "\n" <> TE.encodeUtf8 traceMarker <> line <> "\n"
+    indentLine start line = chomp (start <> line)
+    continuation = BS.replicate (BS.length prefix) space
+    chomp = BS.dropWhileEnd (`elem` [space, 0x0A, 0x0D, 0x09])
+    -- A report of no byte is one empty line, which the prefix starts.
+    linesOf bytes = if BS.null bytes then [bytes] else BS.split 0x0A bytes
+    space = 0x20
 
 -- | The lines of source upstream prints under a position in the source
 -- given (@printCodeLines@ in error.cc at 2.36.0): the line before the

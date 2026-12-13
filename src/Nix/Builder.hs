@@ -77,6 +77,7 @@ module Nix.Builder
     BuildStop (..),
     OutputRefusal (..),
     stopReported,
+    stopContext,
     BuilderEnding (..),
     StatusReading (..),
     hostStatusReading,
@@ -190,6 +191,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.Inputs (newInputClosure)
 import Nix.Store.Metadata (OutputOwner (..), foreignOwnedNode, isPlainFile, ownedByAnother, writableByOthers)
 import Nix.Store.Path (BadStorePath, StoreDir (..), StorePath (spHash, spName), defaultStoreDir, defaultStoreDirText, parseStorePath, parseStorePathPrefix, storePathToFilePath, storePathToText, unStoreDir)
+import Nix.Store.Refusal (StoreRefusal (..))
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import Nix.Substituter (CacheConfig (ccUrl), CacheMemo, OpeningScope (..), SubstResult (..), Substitute, fetchSubstituteWith, narStreamFailure, queryMassQueryWith, queryNextOfferWith, queryReferencesWith, runQueries, substituteCache, substitutePath, substituteSizes, withXzAttempt)
 import qualified NovaCache.Base32 as Nix32
@@ -636,6 +638,11 @@ data BuildStop
     -- the setting spells it ('Nix.Key.signingKeys').  It exits as a build
     -- that stops otherwise does ('stopReported').
     SigningRefused !ByteString
+  | -- | The derivation that was to be built was not added: the store's
+    -- refusal, or why the store could not be asked, under the lines of
+    -- context it carries ('stopContext').  It exits as a build that stops
+    -- otherwise does ('stopReported').
+    DerivationRefused !StoreRefusal
   deriving (Eq, Show)
 
 -- | Why a fixed output was refused ('verifyFixedOutput').
@@ -663,6 +670,20 @@ stopReported = \case
   FixedOutputRefused refusal -> (TE.encodeUtf8 (refusalMessage refusal), ordinaryFailureStatus)
   RealisationStopped message code -> (message, code)
   SigningRefused report -> (report, ordinaryFailureStatus)
+  DerivationRefused refusal -> (TE.encodeUtf8 (srMessage refusal), ordinaryFailureStatus)
+
+-- | The lines of context a stop's message is reported under, outermost
+-- first, as bytes as the message is ('stopReported'): those of the
+-- refusal of a derivation the store refused, and none for any other stop.
+stopContext :: BuildStop -> [ByteString]
+stopContext = \case
+  BuildStop {} -> []
+  BuilderFailed {} -> []
+  OutputsRejected {} -> []
+  FixedOutputRefused {} -> []
+  RealisationStopped {} -> []
+  SigningRefused {} -> []
+  DerivationRefused refusal -> map TE.encodeUtf8 (srTraces refusal)
 
 -- | The build result a stopped build reports: the message, and the code
 -- the builder ended with where it ran and failed, otherwise the status the
@@ -675,6 +696,7 @@ stoppedResult stop = case stop of
   FixedOutputRefused {} -> reported
   RealisationStopped {} -> reported
   SigningRefused {} -> reported
+  DerivationRefused {} -> reported
   where
     reported = uncurry BuildFailure (stopReported stop)
 
@@ -3808,6 +3830,9 @@ failedBuild stop = case stop of
   -- ended the call, as any other.
   RealisationStopped report _ -> BuildThrew report
   SigningRefused report -> BuildThrew report
+  -- A derivation the store refused was not built: the refusal is an
+  -- error that ended the call too.
+  DerivationRefused refusal -> BuildThrew (TE.encodeUtf8 (srMessage refusal))
 
 -- | Format a status tag for display.
 statusTag :: Realised -> Text

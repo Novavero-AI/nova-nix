@@ -41,6 +41,7 @@ module Nix.Eval.RealiseContext
     -- * Refusals
     ContextRefusal (..),
     contextRefusalMessage,
+    contextRefusalTraces,
     findFileRefusalMessage,
   )
 where
@@ -54,6 +55,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import Nix.Eval.Policy (ImportFromDerivation (..))
 import Nix.Store.Path (StorePath, defaultStoreDir, storePathBasename, storePathToText)
+import Nix.Store.Refusal (StoreRefusal (..))
 
 -- ---------------------------------------------------------------------------
 -- Sessions
@@ -210,6 +212,8 @@ data ContextRefusal
   | -- | This output of this derivation is the first the context names,
     -- and @allow-import-from-derivation@ is off.
     ImportFromDerivationOff !StorePath !Text
+  | -- | The store refused what evaluation made, as its refusal says.
+    EvalObjectsRefused !StoreRefusal
   | -- | Adding what evaluation made, or reading the closures of the
     -- outputs, failed, with the message the failure reports.
     RealisationFailed !Text
@@ -226,8 +230,20 @@ contextRefusalMessage :: ContextRefusal -> Text
 contextRefusalMessage = \case
   PathNotValid path -> "path '" <> storePathToText defaultStoreDir path <> "' is not valid"
   ImportFromDerivationOff drv output -> "cannot build '" <> builtText drv output <> "' during evaluation because the option 'allow-import-from-derivation' is disabled"
+  EvalObjectsRefused refusal -> srMessage refusal
   RealisationFailed message -> message
   RealisationBuildFailed message _ -> message
+
+-- | The lines of context a refusal carries, outermost first: those the
+-- store gave its refusal of what evaluation made, and none for any
+-- other.
+contextRefusalTraces :: ContextRefusal -> [Text]
+contextRefusalTraces = \case
+  PathNotValid _ -> []
+  ImportFromDerivationOff _ _ -> []
+  EvalObjectsRefused refusal -> srTraces refusal
+  RealisationFailed _ -> []
+  RealisationBuildFailed _ _ -> []
 
 -- | The warning @trace-import-from-derivation@ gives, naming the first
 -- output a context names (@EvalState::realiseContext@ in primops.cc at

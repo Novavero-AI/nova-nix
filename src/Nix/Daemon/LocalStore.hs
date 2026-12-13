@@ -30,11 +30,13 @@
 -- dump made into the path its content address makes, and a NAR with what
 -- its path claims of itself, held to the signatures of the keys the
 -- connection trusts where the client's trust and @require-sigs@ say so
--- ("Nix.Store.Import").  An upload is written to a staging directory as
--- it arrives and moved to its path once it has been checked; what one
--- holds between two of its chunks is released when it ends, or when the
--- connection does.  Each path added, or found valid, is a temporary root
--- of the connection, as upstream's store roots the paths it adds.
+-- ("Nix.Store.Import").  The lines of context a refusal carries go to
+-- the client as its error's traces ("Nix.Store.Refusal").  An upload is
+-- written to a staging directory as it arrives and moved to its path
+-- once it has been checked; what one holds between two of its chunks is
+-- released when it ends, or when the connection does.  Each path added,
+-- or found valid, is a temporary root of the connection, as upstream's
+-- store roots the paths it adds.
 --
 -- What the store does not do through a daemon yet is refused, with the
 -- client told so: adding signatures, collecting garbage and repairing,
@@ -102,6 +104,7 @@ import qualified Nix.Store.ExecBit as ExecBit
 import Nix.Store.GC (GcRoot (..), addIndirectRoot, findRoots)
 import Nix.Store.Import (NarImportStart (..), NarImportStep (..), abandonDumpAdd, abandonNarImport, admitNar, beginDumpAdd, beginNarImport, endDumpAdd, endNarImport, endedDumpPath, feedDumpAdd, feedNarImport, placeDump)
 import Nix.Store.Path (StorePath (spName), defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
+import Nix.Store.Refusal (StoreRefusal (..), refusedWhile, untracedRefusal)
 import Nix.Substituter (CacheOpenings, OpeningScope (..), newCacheOpenings)
 import NovaCache.Hash (NixHash (..), formatNixHash, parseNixHash)
 import qualified System.OsPath as OP
@@ -275,7 +278,7 @@ connectionStore served daemonConfig store number hold openings =
     feedImport begun chunk =
       reading (feedNarImport begun chunk) >>= \case
         Left err -> settled (Left err)
-        Right (Left refusal) -> settled (Left (daemonError refusal))
+        Right (Left refusal) -> settled (Left (refusalError refusal))
         Right (Right (NarImportGoesOn next)) -> pure (importing next)
         Right (Right NarImported) -> settled (Right ())
     -- A dump made into the path its content address makes, as upstream's
@@ -287,13 +290,13 @@ connectionStore served daemonConfig store number hold openings =
       NoRepair ->
         beginHeld (beginDumpAdd opStore (grammarText (duName upload)) (duMethod upload) (duAlgo upload) (duReferences upload)) (traverse_ (holdUpload hold . abandonDumpAdd)) >>= \case
           Left err -> pure (Taken (Left err))
-          Right (Left refusal) -> pure (Taken (Left (daemonError refusal)))
+          Right (Left refusal) -> pure (Taken (Left (refusalError refusal)))
           Right (Right add) -> pure (dumping add)
     dumping add = Taking (feedDump add) (ending (endDump add)) (abandoning (abandonDumpAdd add))
     feedDump add chunk =
       reading (feedDumpAdd add chunk) >>= \case
         Left err -> settled (Left err)
-        Right (Left refusal) -> settled (Left (daemonError refusal))
+        Right (Left refusal) -> settled (Left (refusalError refusal))
         Right (Right next) -> pure (dumping next)
     endDump add =
       refusedValue (endDumpAdd add) $ \ended ->
@@ -307,12 +310,12 @@ connectionStore served daemonConfig store number hold openings =
     refusedOr call continue =
       reading call >>= \case
         Left err -> pure (Taken (Left err))
-        Right (Left refusal) -> pure (Taken (Left (daemonError refusal)))
+        Right (Left refusal) -> pure (Taken (Left (refusalError refusal)))
         Right (Right value) -> continue value
     refusedValue call continue =
       reading call >>= \case
         Left err -> pure (Left err)
-        Right (Left refusal) -> pure (Left (daemonError refusal))
+        Right (Left refusal) -> pure (Left (refusalError refusal))
         Right (Right value) -> continue value
     -- Begin an upload with what it then holds held, no exception coming
     -- between the two.
@@ -644,14 +647,21 @@ data KeySource = TrustedKeySpelled !Text | SecretKeyFile
 -- empty, and shows a public key's spelling but never a secret one's; and
 -- one of the wrong size on its own.
 keyRefusal :: KeySource -> KeyRefusal -> DaemonError
-keyRefusal source refusal = case refusal of
-  KeyUnreadable _ -> (daemonError (keyRefusalReason refusal)) {Proto.errTraces = ["while decoding key named ''" <> rawValue]}
-  SecretKeyNotValid -> daemonError (keyRefusalReason refusal)
-  PublicKeyNotValid -> daemonError (keyRefusalReason refusal)
+keyRefusal source refusal = refusalError $ case refusal of
+  KeyUnreadable _ -> refusedWhile ("while decoding key named ''" <> rawValue) unread
+  SecretKeyNotValid -> unread
+  PublicKeyNotValid -> unread
   where
+    unread = untracedRefusal (keyRefusalReason refusal)
     rawValue = case source of
-      TrustedKeySpelled spelled -> " with raw value '" <> TE.encodeUtf8 spelled <> "'"
+      TrustedKeySpelled spelled -> " with raw value '" <> spelled <> "'"
       SecretKeyFile -> ""
+
+-- | A store's refusal as the error a client is sent: its message, with
+-- its lines of context as the error's traces, outermost first, as
+-- upstream's daemon sends an error's.
+refusalError :: StoreRefusal -> DaemonError
+refusalError refusal = (daemonError (srMessage refusal)) {Proto.errTraces = map TE.encodeUtf8 (srTraces refusal)}
 
 -- | What a path an upload names claims of itself, as the store registers
 -- it: its deriver spelled as the database spells a path.  A NAR size this

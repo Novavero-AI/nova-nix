@@ -65,6 +65,7 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Text.IO as TIO
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Format (defaultTimeLocale, formatTime)
+import Data.Traversable (for)
 import Data.Word (Word32)
 import GHC.IO.Exception (IOException (ioe_description))
 import HttpFixture (FixtureRequest (..), Reply (..), cacheInfoRequest, httpResponse, httpResponseWith, withBinaryCache, withHttpServer, withKeepAliveDirectoryServer, withOpenedBinaryCache, withRequestServer)
@@ -77,6 +78,8 @@ import qualified Nix.Cli.Reference as Ref
 import Nix.Config (NixConfig (..))
 import qualified Nix.Config as Config
 import Nix.Daemon.Dial (AddressPresence (..), addressPresence)
+import qualified Nix.Daemon.Ops as Ops
+import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Platform (..), currentPlatform, platformToText)
 import Nix.Develop.Environment (BuildEnvironment (..), Variable (..), parseBuildEnvironment)
 import Nix.Eval.CanonPath (canonPathValue)
@@ -110,6 +113,7 @@ import qualified System.OsPath as OP
 import qualified System.Process as Proc
 import System.Timeout (timeout)
 import Test.Builder (startWaitMicros, waitUntil, waitUntilWithin)
+import Test.DaemonStore (withRefusingDaemon)
 import Test.Harness (TestResult (..), allFailures, andThen, assertEqual, assertLeft, assertRight, bytesText, canonicalAs, envSpelling, evalAndBuild, evalNixIOStore, exitedReason, fetchedStorePath, findTestShell, forceRemoveIfExists, genJson, hostToolsAttrs, makeGitFixture, nixQuotedPath, profileFixture, runTest, runTestM, selfHoldingDerivation, selfHoldingPrinted, selfHoldingPrintedStrict, signedTestNarInfo, symlinksAvailable, tarDir, tarFile, testLogger, throwawayKey, trustPe)
 import qualified Test.QuickCheck as QC
 import Test.SearchPath (hostEntries)
@@ -6016,6 +6020,43 @@ testStoreChoiceCLI = do
                          `andThen` assertEqual "build" ExitSuccess builtCode
                          `andThen` assertEqual "both paths are valid in the daemon's store" (Just [True, True]) valid
                          `andThen` assertEqual "the build's output" (Just "built\n") (BS8.filter (/= '\r') <$> built),
+               -- The daemon's store checks a derivation it registers, and
+               -- its refusal reaches the client under the line that names
+               -- the derivation, as upstream's does from 2.33.0 on
+               -- (checkInvariants in derivations.cc).  The report is read
+               -- as bytes: its ellipsis is not ASCII.
+               runTestM "a .drv builtins.toFile writes that the daemon's store refuses is reported under the line that names it" $ do
+                 outcome <- withDaemonProcess exe (environment quiet []) (root </> "k") "--force-trusted" $ \address ->
+                   runWithBytes exe (environment quiet []) ["eval", "--read-write-mode", "--store", "unix://" <> address, "--expr", "builtins.toFile \"none.drv\" \"Derive([],[],[],\\\"x86_64-linux\\\",\\\"/bin/sh\\\",[],[])\""] ""
+                 pure $ case outcome of
+                   Left problem -> Fail problem
+                   Right (code, out, err) ->
+                     assertEqual
+                       "status, stdout and stderr"
+                       (ExitFailure 1, "", "error:\n       " <> TE.encodeUtf8 (T.singleton '\x2026') <> " while checking derivation '/nix/store/6jsrwlqii951y1vjjrcvnxcg1plwwnfw-none.drv'\n\n       error: must have at least one output\n")
+                       (code, out, BS8.filter (/= '\r') err),
+               -- A daemon's refusal of an add reaches the command with the
+               -- lines of context its error carries, which upstream's
+               -- client prints above the message: eval, instantiate and a
+               -- build print an error's report, and trust its own words
+               -- for a stop under its name.  The daemon is scripted, as no
+               -- daemon refuses the derivations these evaluations make.
+               runTestM "a daemon's refusal of the derivation a command added is printed under the lines of context it carries, by eval, instantiate, build and trust" $ do
+                 let refusal = (Ops.daemonError "the daemon refuses this") {Proto.errTraces = ["while checking derivation 'the one refused'", "while reading its input"]}
+                     ellipsis = TE.encodeUtf8 (T.singleton '\x2026')
+                     report prefix = prefix <> ":\n       " <> ellipsis <> " while checking derivation 'the one refused'\n\n       " <> ellipsis <> " while reading its input\n\n       " <> prefix <> ": the daemon refuses this\n"
+                     refusedDerivation = "derivation { name = \"refused\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; }"
+                     commands =
+                       [ ("eval", ["eval", "--read-write-mode"], "(" <> refusedDerivation <> ").drvPath", report "error"),
+                         ("instantiate", ["instantiate"], refusedDerivation, report "error"),
+                         ("build", ["build", "--no-out-link"], refusedDerivation, report "error"),
+                         ("trust", ["trust"], fixedOutputExpression, report "trust")
+                       ]
+                 outcome <- withRefusingDaemon (root </> "refusing") refusal $ \address ->
+                   for commands $ \(label, command, expression, expected) -> do
+                     (code, out, err) <- runWithBytes exe (environment quiet []) (command ++ ["--store", "unix://" <> address, "--expr", expression]) ""
+                     pure (assertEqual label (ExitFailure 1, "", expected) (code, out, BS8.filter (/= '\r') err))
+                 pure (either Fail allFailures outcome),
                -- This daemon keeps the host's default caches, which the
                -- assertion about the client's default cache needs.  It
                -- reaches none of them: every command here only evaluates

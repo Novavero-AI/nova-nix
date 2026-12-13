@@ -186,6 +186,7 @@ import Nix.Store.Metadata (storeModificationTime)
 import Nix.Store.Ops (Derivers (..), EvalWrites (..), StoreOps (..), StoreQueries (..), localQueries, withLocalStore)
 import Nix.Store.Path (StoreDir (..), StorePath, defaultStoreDir, parseStorePath, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
+import Nix.Store.Refusal (untracedRefusal)
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
 import qualified NovaCache.Base64 as B64
@@ -1280,8 +1281,8 @@ unexpectedOps :: StoreOps IO
 unexpectedOps =
   StoreOps
     { soQueries = StoreQueries {sqValidPaths = \_ -> pure Set.empty, sqReferences = \_ -> pure (Right Set.empty), sqValidDerivers = \_ -> pure (Right (Derivers Set.empty))},
-      soAddEvalObjects = \_ -> pure (Left "an add no test asked for"),
-      soAddSourceTree = \_ _ _ -> pure (Left "a tree no test asked for"),
+      soAddEvalObjects = \_ -> pure (Left (untracedRefusal "an add no test asked for")),
+      soAddSourceTree = \_ _ _ -> pure (Left (untracedRefusal "a tree no test asked for")),
       soBuild = \requests -> pure (Left (BuildStop ("a build no test asked for: " <> T.pack (show requests)) 1)),
       soEnsurePath = \path -> pure (Left (BuildStop ("an ensure no test asked for: " <> T.pack (show path)) 1)),
       soCheck = \_ _ -> pure (Left (BuildStop "a check no test asked for" 1)),

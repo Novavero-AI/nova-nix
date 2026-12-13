@@ -53,7 +53,7 @@ where
 import Control.Concurrent.MVar (modifyMVarMasked, newMVar, swapMVar)
 import Control.Exception (bracket, catch, displayException)
 import Control.Monad (filterM)
-import Data.Bifunctor (bimap)
+import Data.Bifunctor (bimap, first)
 import Data.ByteString (ByteString)
 import Data.Functor ((<&>))
 import Data.List.NonEmpty (NonEmpty)
@@ -71,6 +71,7 @@ import Nix.Realise (ensureFailureMessage, ordinaryFailureStatus)
 import Nix.Store (Store (..), StoreDB, UpstreamHazard (..), addOutLinkRoot, addSourceTree, canonicalStoreDir, closeStore, closeStoreDB, dbFileName, isValidPath, materializeEvalSources, materializeEvalStoreWrites, metaDirName, openStore, openStoreDBReadOnly, queryReferences, queryValidDerivers, readRecordedDerivations, storeTablesExist, upstreamManagedRefusal, writeDrvClosure)
 import Nix.Store.Access (checkStateDirectory)
 import Nix.Store.Path (StoreDir (..), StorePath, StoreWriteMode, defaultStoreDir, parseStorePath, storePathToFilePath, storePathToText)
+import Nix.Store.Refusal (StoreRefusal, untracedRefusal)
 import Nix.Store.Symlink (WalkNode (..), classifyWalkNode)
 import qualified NovaCache.NAR as NAR
 import System.Directory (doesFileExist)
@@ -112,7 +113,9 @@ data StoreOps m = StoreOps
     -- first question.
     soQueries :: !(StoreQueries m),
     -- | Add what an evaluation wrote or named, references first.  An add
-    -- of nothing asks nothing of the store and so refuses nothing.
+    -- of nothing asks nothing of the store and so refuses nothing.  A
+    -- refusal carries the lines of context the store gave it
+    -- ("Nix.Store.Refusal").
     --
     -- The local store ('withLocalStore') adds the sources, then the trees
     -- evaluation wrote, each passed over when it is valid, then every
@@ -131,11 +134,12 @@ data StoreOps m = StoreOps
     -- first the daemon refuses or whose tree cannot be read, so what was
     -- sent before stays added.  A derivation the daemon holds is not sent
     -- again.
-    soAddEvalObjects :: !(EvalObjects -> m (Either Text ())),
+    soAddEvalObjects :: !(EvalObjects -> m (Either StoreRefusal ())),
     -- | Add a tree, given as its NAR, as the path the NAR's SHA-256, a
     -- name and the store paths it references make, answering the path,
-    -- or why it was refused ('Nix.Store.addSourceTree').
-    soAddSourceTree :: !(Text -> Set StorePath -> NAR.NarEntry -> m (Either Text StorePath)),
+    -- or why it was refused ('Nix.Store.addSourceTree'), under the lines
+    -- of context a daemon's error carries.
+    soAddSourceTree :: !(Text -> Set StorePath -> NAR.NarEntry -> m (Either StoreRefusal StorePath)),
     -- | Realise each derivation for the outputs a request names, with the
     -- message and status of a build that stops.
     soBuild :: !([(StorePath, Set Text)] -> m (Either BuildStop ())),
@@ -191,8 +195,9 @@ data EvalWrites m
 -- | What a store that takes each tree as it is made gives evaluation.
 data MadeOps m = MadeOps
   { -- | Add a tree and answer the path it made, which must be the one
-    -- evaluation computed for it, or why the store refused.
-    moAdd :: !(EvalWrite -> m (Either Text StorePath)),
+    -- evaluation computed for it, or why the store refused, with the
+    -- lines of context the store gave its refusal.
+    moAdd :: !(EvalWrite -> m (Either StoreRefusal StorePath)),
     -- | Keep a path from collection, or say why it cannot.  Evaluation
     -- holds a path before it asks whether the store has it and relies on
     -- the answer without adding the path itself.  A store reached through
@@ -262,8 +267,8 @@ withLocalStore logger config action = withOpenedOnFirstUse (openStore logger dir
           soAddEvalObjects = \objects ->
             if nothingToAdd objects
               then pure (Right ())
-              else refusing >>= maybe (unreadableRefused (useStore >>= (`addEvalObjects` objects))) (pure . Left),
-          soAddSourceTree = \name refs entry -> refusing >>= maybe (useStore >>= \store -> addSourceTree store name refs entry) (pure . Left),
+              else first untracedRefusal <$> (refusing >>= maybe (unreadableRefused (useStore >>= (`addEvalObjects` objects))) (pure . Left)),
+          soAddSourceTree = \name refs entry -> first untracedRefusal <$> (refusing >>= maybe (useStore >>= \store -> addSourceTree store name refs entry) (pure . Left)),
           soBuild = \requests ->
             refusing >>= \case
               Nothing -> useStore >>= \store -> buildRequests config store requests

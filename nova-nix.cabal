@@ -124,6 +124,7 @@ library
     Nix.Store.ExecBit
     Nix.Store.Metadata
     Nix.Store.Ops
+    Nix.Store.Refusal
     Nix.Store.Upstream
     Nix.DependencyGraph
     Nix.Derivation
