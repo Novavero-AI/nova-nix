@@ -97,7 +97,7 @@ import Nix.Eval.StartupSymbols (startupSymbols)
 import Nix.Expr.ClosureTrim (trimClosures)
 import Nix.Expr.Print (printSrcPos)
 import Nix.Expr.Resolve (SymbolOrder (..), UnboundVariable (..), resolveRelativePaths, resolveVars, resolveVarsIn, staticGlobalNames, undefinedVariableMessage)
-import Nix.Expr.Types (Expr, SourceOrigin (..), sourceName)
+import Nix.Expr.Types (Expr, SourceOrigin (..), SrcPos (..), sourceName)
 import Nix.Parser.Expr (parseTopLevel)
 import Nix.Parser.Internal (InternedNames (..), ParseState (..), runParser, statePlace)
 import Nix.Parser.Lexer (positionAfter, tokenize)
@@ -143,8 +143,10 @@ parsedNames (ParsedSource names _) = names
 
 -- | Why source text did not become an expression to evaluate.
 data SourceError
-  = -- | The text is not a Nix expression.
-    SyntaxError !ParseError
+  = -- | The text is not a Nix expression: where it came from, the error,
+    -- and the source as the lexer read it, which the error's position is
+    -- in.
+    SyntaxError !SourceOrigin !ParseError !ByteString
   | -- | A variable that no enclosing scope binds and no enclosing @with@
     -- could supply, and the source as the lexer read it, which its
     -- position is in.  Upstream raises this while binding variables,
@@ -153,15 +155,15 @@ data SourceError
     UndefinedVariable !UnboundVariable !ByteString
   deriving (Eq, Show)
 
--- | A source error as it is reported under its @error: @ lead.  An
--- undefined variable is reported as upstream's error printer reports it:
--- its message, then its position and the lines of source around it
--- (@printPosMaybe@ in error.cc at 2.36.0, 'codeLines'), or nothing more
--- where it has no position.  A syntax error is laid out as
--- 'renderParseError' lays it out, its message and its position, without
--- the lines of source upstream prints under the position.
+-- | A source error as it is reported under its @error: @ lead, as
+-- upstream's error printer reports one: its message, then its position
+-- and the lines of source around it (@printPosMaybe@ in error.cc at
+-- 2.36.0, 'codeLines').  A syntax error's message and position are laid
+-- out as 'renderParseError' lays them out, and an undefined variable with
+-- no position is its message alone.
 renderSourceError :: SourceError -> Text
-renderSourceError (SyntaxError err) = renderParseError err
+renderSourceError (SyntaxError origin err source) =
+  T.intercalate "\n" (renderParseError err : codeLines (SrcPos origin (peLine err) (peCol err)) source)
 renderSourceError (UndefinedVariable (UnboundVariable at name) source) =
   T.intercalate "\n" (undefinedVariableMessage name : maybe [] placed at)
   where
@@ -218,18 +220,19 @@ parseNixInScope interned scope globals = parsedWith interned (\order -> resolveV
 -- the parse has interned its own.
 parsedWith :: InternedNames -> (SymbolOrder -> Expr -> Either UnboundVariable Expr) -> FilePath -> SourceOrigin -> ByteString -> Parse
 parsedWith interned resolve baseDir origin source = case lexed of
-  Left err -> Parse [] (Left (SyntaxError err))
+  Left err -> Parse [] (Left err)
   Right (utf8, tokens) ->
     let st = ParseState {psTokens = tokens, psOrigin = origin, psSource = utf8, psInterned = interned, psNames = [], psWarnings = [], psFirstNoted = Map.empty}
         (warnings, parsed) = runParser parseTopLevel st
      in Parse warnings $ do
-          (expr, final) <- first SyntaxError parsed
+          (expr, final) <- first (syntaxError utf8) parsed
           resolved <- first (`UndefinedVariable` utf8) (resolve (SymbolOrder (compare `on` statePlace final)) expr)
           pure (ParsedSource (reverse (psNames final)) (resolveRelativePaths baseDir (trimClosures resolved)))
   where
+    syntaxError utf8 err = SyntaxError origin err utf8
     lexed = do
-      utf8 <- sourceUtf8 (sourceName origin) source
-      tokens <- tokenize (sourceName origin) utf8
+      utf8 <- sourceUtf8 origin source
+      tokens <- first (syntaxError utf8) (tokenize (sourceName origin) utf8)
       pure (utf8, tokens)
 
 -- | The names a new evaluator's symbol table holds under a policy before
@@ -256,10 +259,10 @@ startupNames policy = InternedNames (`Map.lookup` places)
 -- (@EvalState::parseExprFromFile@, eval.cc at 2.24.9), so a file opening
 -- with one fails to parse there.  Reading them is for the Windows tools
 -- that write them.
-sourceUtf8 :: Text -> ByteString -> Either ParseError ByteString
-sourceUtf8 name bytes
-  | Just body <- BS.stripPrefix utf16LeMark bytes = utf16ToUtf8 LittleEndian name body
-  | Just body <- BS.stripPrefix utf16BeMark bytes = utf16ToUtf8 BigEndian name body
+sourceUtf8 :: SourceOrigin -> ByteString -> Either SourceError ByteString
+sourceUtf8 origin bytes
+  | Just body <- BS.stripPrefix utf16LeMark bytes = utf16ToUtf8 LittleEndian origin body
+  | Just body <- BS.stripPrefix utf16BeMark bytes = utf16ToUtf8 BigEndian origin body
   | Just body <- BS.stripPrefix utf8Mark bytes = Right body
   | otherwise = Right bytes
 
@@ -274,10 +277,11 @@ data ByteOrder = LittleEndian | BigEndian
 
 -- | A UTF-16 body as UTF-8.  An unpaired surrogate and an odd final byte
 -- have no UTF-8 spelling, and replacing either would change the source, so
--- each is a parse error at the character it stands at: the end of the
--- UTF-8 before it, positioned by the lexer ('positionAfter').
-utf16ToUtf8 :: ByteOrder -> Text -> ByteString -> Either ParseError ByteString
-utf16ToUtf8 order name = go mempty
+-- each is a syntax error at the character it stands at: the end of the
+-- UTF-8 before it, positioned by the lexer ('positionAfter'), which is
+-- the source the error holds.
+utf16ToUtf8 :: ByteOrder -> SourceOrigin -> ByteString -> Either SourceError ByteString
+utf16ToUtf8 order origin = go mempty
   where
     go !built units = case codeUnit units of
       Nothing
@@ -300,8 +304,9 @@ utf16ToUtf8 order name = go mempty
     widen = fromIntegral
     utf8Of = BL.toStrict . BB.toLazyByteString
     malformed built message =
-      let (line, col) = positionAfter (utf8Of built)
-       in Left ParseError {peFile = name, peLine = line, peCol = col, peMessage = message}
+      let before = utf8Of built
+          (line, col) = positionAfter before
+       in Left (SyntaxError origin ParseError {peFile = sourceName origin, peLine = line, peCol = col, peMessage = message} before)
 
 -- | UTF-16 surrogates: a high one (D800-DBFF) followed by a low one
 -- (DC00-DFFF) spells one code point past U+FFFF.

@@ -617,20 +617,26 @@ testEvalComparison = do
       runTest "< forces a list element both sides share" $
         assertEvalError "lt-shared-elem" "let x = throw \"x\"; in [ x ] < [ x ]" "x",
       -- A file that does not parse is refused with the parser's message,
-      -- then its position on a line of its own naming the file, as
-      -- upstream lays a syntax error out (error.cc).
-      runTestM "an imported file that does not parse is refused with its message, then its position" $ do
+      -- then its position on a line of its own naming the file, then the
+      -- lines of the file around it, as upstream lays a syntax error out
+      -- (printPosMaybe in error.cc at 2.36.0).
+      runTestM "a file that does not parse is refused with its message, its position and the lines around it, imported or imported in a scope" $ do
         tmpBase <- getTemporaryDirectory
         let dir = tmpBase </> "nova-nix-test-import-syntax"
+            refusal result = case result of
+              Left err
+                | message : position : excerpt <- T.lines err,
+                  "at " `T.isPrefixOf` position,
+                  "bad.nix:2:11:" `T.isSuffixOf` position ->
+                    assertEqual "report" ("expected ';' but got 'in'" : ["     1| # a", "     2| let x = 1 in x", "      |           ^", "     3| "]) (message : excerpt)
+              other -> Fail ("expected the syntax error, its position and the lines around it, got " <> T.pack (show other))
         forceRemoveIfExists dir
         createDirectoryIfMissing True dir
-        BS.writeFile (dir </> "bad.nix") "let x = 1 in x\n"
-        result <- evalNixIO dir "import ./bad.nix"
+        BS.writeFile (dir </> "bad.nix") "# a\nlet x = 1 in x\n"
+        imported <- evalNixIO dir "import ./bad.nix"
+        scoped <- evalNixIO dir "builtins.scopedImport { } ./bad.nix"
         forceRemoveIfExists dir
-        pure $ case result of
-          Left err
-            | "expected ';' but got 'in'\nat " `T.isPrefixOf` err && "bad.nix:1:11:" `T.isSuffixOf` err -> Pass
-          other -> Fail ("expected the syntax error and its position, got " <> T.pack (show other)),
+        pure (refusal imported `andThen` refusal scoped),
       -- A file is parsed into the session's symbol table as it stands, as
       -- upstream parses into its evaluator's, so a merge in it meets a
       -- name the session interned before the import, by parsing or by

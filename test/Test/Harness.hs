@@ -344,7 +344,7 @@ parseErrorTag = "parse error: "
 -- 'parseErrorTag'; an unbound variable reads as the evaluation error
 -- upstream raises for it, before evaluating anything.
 sourceFailure :: SourceError -> Text
-sourceFailure (SyntaxError err) = parseErrorTag <> T.pack (show err)
+sourceFailure (SyntaxError _ err _) = parseErrorTag <> T.pack (show err)
 sourceFailure (UndefinedVariable (UnboundVariable _ name) _) = undefinedVariableMessage name
 
 -- | Assert that a Nix expression evaluates to the expected value.

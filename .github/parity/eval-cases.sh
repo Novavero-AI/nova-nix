@@ -344,10 +344,10 @@ refused() {
 
 # An expression both evaluators must refuse with the same message, where
 # upstream reports the error at a position: it follows the message with the
-# source there and any suggestion, which nova-nix prints only under an
-# undefined variable (refusedReport), and some reports carry lines of
-# context nova-nix does not print.  A marker is checked as refused checks
-# it.
+# source there and any suggestion, of which nova-nix prints the source
+# only under an undefined variable and an error raised while parsing
+# (refusedReport, unparsedLines), and some reports carry lines of context
+# nova-nix does not print.  A marker is checked as refused checks it.
 refusedAtPosition() {
   refusedOn messageLine "$@"
 }
@@ -446,6 +446,59 @@ unparsed() {
 withNovaStore() {
   local novaStore="$fixture/nova-store"
   "$@"
+}
+
+# An expression both evaluators must refuse to parse, with the same lines
+# after the message, byte for byte: the position and the lines of source
+# under it (printPosMaybe in error.cc).  The two word a syntax error
+# differently, so the message is not compared; a refusal both word the same
+# is compared whole (refusedReport).
+unparsedLines() {
+  label=$1
+  expr=$2
+  (cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" -E "$expr" >"$streams/upstream.out" 2>"$streams/upstream.whole")
+  upstreamStatus=$?
+  (cd "$fixture" && "$novaBin" eval -I "nix=$repoRoot/data/nix" --expr "$expr" >"$streams/nova.out" 2>"$streams/nova.whole")
+  novaStatus=$?
+  linesVerdict
+}
+
+# unparsedLines for a file in the fixture, which the position names.
+unparsedFileLines() {
+  label=$1
+  expr=$2
+  (cd "$fixture" && nix-instantiate --eval -I "nix=$repoRoot/data/nix" "$expr" >"$streams/upstream.out" 2>"$streams/upstream.whole")
+  upstreamStatus=$?
+  (cd "$fixture" && "$novaBin" eval -I "nix=$repoRoot/data/nix" "$expr" >"$streams/nova.out" 2>"$streams/nova.whole")
+  novaStatus=$?
+  linesVerdict
+}
+
+# The lines of a report after the line that states its error: the last
+# that starts with `error: ` once unindented.  Above that line upstream
+# prints a line of context for each builtin call the failure passes
+# through, an import's among them, which nova-nix does not print.
+linesAfterMessage() {
+  awk '/^ *error: / { message = NR } { line[NR] = $0 } END { for (i = message + 1; i <= NR; i++) print line[i] }' "$1"
+}
+
+# Count a row of unparsedLines and print its verdict: ok when both failed
+# with the same status and upstream's lines after its message, of which it
+# has some, are nova-nix's.  Each side's whole report is shown, its control
+# characters spelled out and its end marked, when the two differ.
+linesVerdict() {
+  linesAfterMessage "$streams/upstream.whole" >"$streams/upstream.err"
+  linesAfterMessage "$streams/nova.whole" >"$streams/nova.err"
+  checked=$((checked + 1))
+  if [ "$upstreamStatus" -ne 0 ] && [ "$novaStatus" -eq "$upstreamStatus" ] && [ -s "$streams/upstream.err" ] && cmp -s "$streams/upstream.err" "$streams/nova.err"; then
+    printf '  ok    %s\n' "$label"
+  else
+    failures=$((failures + 1))
+    printf '  DIFF  %s\n' "$label"
+    printf '          expression  %s\n' "$expr"
+    printf '          upstream    (exit %s) %s<end>\n' "$upstreamStatus" "$(cat -v "$streams/upstream.whole")"
+    printf '          nova-nix    (exit %s) %s<end>\n' "$novaStatus" "$(cat -v "$streams/nova.whole")"
+  fi
 }
 
 # A setting added to whatever NIX_CONFIG already holds, for one call.
@@ -1457,6 +1510,49 @@ refusedFileReport "an undefined variable in a file whose lines end three ways" u
 printf '{\n\ta = 1;\tb = y;\n}\n' >"$fixture/undefined-after-tabs.nix"
 if upstreamAtLeast 2.26.0; then
   refusedFileReport "an undefined variable on a line with tabs" undefined-after-tabs.nix
+fi
+echo
+
+echo "== the lines of source under a syntax error =="
+# The error printer follows a syntax error's position with the lines of
+# source around it and a caret under its column, as it follows any
+# position (printPosMaybe and printCodeLines in error.cc): the line before,
+# the position's own and the line after, of those the source has.  An end
+# of input is placed past the last character, on the empty line after a
+# final line ending where the source has one, and an empty source has no
+# line to print.
+printf '{\n  a = 1;\n  b = ;\n  c = 3;\n}\n' >"$fixture/syntax-later.nix"
+printf '1 +' >"$fixture/syntax-end.nix"
+printf '1 +\n' >"$fixture/syntax-end-newline.nix"
+printf '{\r\n  a = 1;\r\n  b = ;\r\n}\r\n' >"$fixture/syntax-crlf.nix"
+printf '\n\n' >"$fixture/syntax-blank.nix"
+: >"$fixture/syntax-empty.nix"
+unparsedLines "a syntax error at the end of an expression" '1 +'
+unparsedLines "a syntax error on the first line of an expression of two" '{ a = ;
+  b = 1; }'
+unparsedLines "a syntax error on the last line of an expression of two" '{ a = 1;
+  b = ; }'
+unparsedFileLines "a syntax error in a file, a line before it and a line after" syntax-later.nix
+unparsedFileLines "a syntax error at the end of a file" syntax-end.nix
+unparsedFileLines "a syntax error after a file's final line ending" syntax-end-newline.nix
+unparsedFileLines "a syntax error in a file whose lines end in CRLF" syntax-crlf.nix
+unparsedFileLines "a syntax error in a file of blank lines" syntax-blank.nix
+unparsedFileLines "a syntax error in an empty file, which has no line" syntax-empty.nix
+unparsedLines "a syntax error in an imported file" 'import ./syntax-later.nix'
+unparsedLines "a syntax error in a file imported in a scope" 'builtins.scopedImport { } ./syntax-later.nix'
+# A duplicate attribute and a duplicate formal are refused while parsing,
+# in words both evaluators share, so the whole report is compared.
+printf '{\n  a = 1;\n  a = 2;\n}\n' >"$fixture/duplicate-attribute.nix"
+refusedReport "a duplicate attribute, above its line" '{ a = 1; a = 2; }'
+refusedReport "a duplicate formal, above its line" '{ a, a }: 1'
+refusedFileReport "a duplicate attribute in a file, above the lines around it" duplicate-attribute.nix
+# The logger runs a tab to the next multiple of eight columns, counting
+# the columns of the whole report from 2.26.0 (filterANSIEscapes in
+# terminal.cc), the message's among them, so a line with tabs is compared
+# under a message both word the same.
+printf '{\n\ta = 1;\ta = 2;\n}\n' >"$fixture/duplicate-after-tabs.nix"
+if upstreamAtLeast 2.26.0; then
+  refusedFileReport "a duplicate attribute on a line with tabs" duplicate-after-tabs.nix
 fi
 echo
 

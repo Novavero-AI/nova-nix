@@ -2350,9 +2350,9 @@ canonicalStorePathText = SP.storePathToText SP.defaultStoreDir
 -- A file that does not parse or bind fails the import.  Both are
 -- uncatchable, as upstream's ParseError and UndefinedVarError are to
 -- @builtins.tryEval@.  Each is laid out as 'renderSourceError' lays it out,
--- its position naming the file.  The position, and an undefined variable's
--- lines of source under it, are part of the message, since an evaluation's
--- failure carries no position of its own.
+-- its position naming the file.  The position and the lines of source
+-- under it are part of the message, since an evaluation's failure carries
+-- no position of its own.
 importParsed :: Parse -> EvalIO ParsedSource
 importParsed (Parse warnings result) = do
   mapM_ (warnMessage . renderParseWarning) warnings
