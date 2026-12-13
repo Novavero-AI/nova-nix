@@ -6783,7 +6783,12 @@ storePathString storePathText =
 -- filtered), and rejecting a directory prunes its whole subtree.  Child
 -- paths hand the filter @parent/name@ with a forward slash; both path
 -- styles reach Nix code only through separator-agnostic helpers like
--- @baseNameOf@.
+-- @baseNameOf@.  A directory's entries are judged in the byte order of
+-- their names, and a kept directory is walked before the entry after it,
+-- as upstream's dump walks a tree (@dumpPath@ in archive.cc), so the
+-- filter is called in upstream's order whatever order the directory
+-- lists its entries in, and of two entries that would fail, the one
+-- upstream reaches first is the one that does.
 filteredSourceNar :: (MonadEval m) => NixValue -> Text -> m BS.ByteString
 filteredSourceNar filterFn rawRoot = do
   -- The root is resolved through its symlinks before the walk, as
@@ -6811,7 +6816,7 @@ filteredSourceNar filterFn rawRoot = do
           -- that serialisation spells one.
           "symlink" -> NAR.NarSymlink . narLinkTarget hostNarTargets <$> readSymlinkTarget path
           "directory" -> do
-            children <- listDirectory path
+            children <- sortOn (TE.encodeUtf8 . fst) <$> listDirectory path
             kept <- mapM (keepChild (depth + 1) path) children
             pure (NAR.NarDirectory (catMaybes kept))
           other -> throwEvalError ("builtins.path: unsupported file type '" <> other <> "' at " <> path)
@@ -6822,12 +6827,12 @@ filteredSourceNar filterFn rawRoot = do
       if keep
         then Just . (,) (TE.encodeUtf8 name) <$> buildEntry childDepth childPath childType
         else pure Nothing
+    -- The filter's answer must be a Boolean, refused otherwise under
+    -- upstream's line of context for it (@callPathFilter@ in primops.cc).
     filterAccepts path fileType = do
       partial <- applyValue filterFn (mkStr path)
       result <- applyValue partial (mkStr fileType)
-      case result of
-        VBool b -> pure b
-        other -> throwEvalError ("builtins.path: the filter function must return a Boolean, got " <> typeName other)
+      addErrorTrace "while evaluating the return value of the path filter function" (expectBool result)
 
 -- ---------------------------------------------------------------------------
 -- Builtin implementations - filterSource
