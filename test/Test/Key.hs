@@ -17,7 +17,7 @@ import Nix.Daemon.Protocol (renderSignature)
 import Nix.Environment (argumentBytes)
 import Nix.Hash (hexToBytes)
 import Nix.Key (ColonBase64Refusal (..), KeyRefusal (..), generateSecretKey, keyRefusalMessage, parseColonBase64, parseSecretKey, parseSignature, renderColonBase64, renderPublicKey, renderSecretKey, sigBytes, sigKeyName, signDetached, signingKeys)
-import Nix.Push.Directory (loadSecretKeyFile, signNarInfo)
+import Nix.Push.Directory (narInfoFingerprint)
 import qualified NovaCache.NarInfo as NarInfo
 import qualified NovaCache.Signing as Signing
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
@@ -57,18 +57,18 @@ testKeys = do
           pure $
             assertEqual "shape" (Just 88) (BS.length <$> BS.stripPrefix "cache.example.org-1:" first)
               `andThen` assertEqual "different" True (first /= second),
-        -- Push refuses a key whose second half is not its seed's public
-        -- key, so loading it checks the halves of the generated key.
-        runTestM "a generated key loads as push's secret key file, signs a narinfo, and the signature verifies under its converted public key" $ do
+        -- The converted key is the generated key's second half, so the
+        -- signature verifies under it only if that half is the public key
+        -- of the seed the signature is made with.
+        runTestM "a generated key read from its file, as a push and a build read one, signs a narinfo, and the signature verifies under its converted public key" $ do
           secretKey <- generateSecretKey "cache.example.org-1"
-          let keyFile = root </> "secret-key"
-          BS.writeFile keyFile (renderSecretKey secretKey)
-          loaded <- loadSecretKeyFile keyFile
-          pure $
-            assertRight "loaded" loaded $ \pushKey ->
-              assertRight "signed" (signNarInfo pushKey narInfo) $ \signature ->
-                assertRight "public key" (Signing.parsePublicKey (TE.decodeLatin1 (renderPublicKey secretKey))) $ \publicKey ->
-                  assertEqual "verified" True (Signing.verify publicKey narInfo (TE.decodeLatin1 (renderSignature signature))),
+          keyFile <- keyFileWith "secret-key" (renderSecretKey secretKey)
+          loaded <- signingKeys [keyFile]
+          pure $ case loaded of
+            Right [pushKey] ->
+              assertRight "public key" (Signing.parsePublicKey (TE.decodeLatin1 (renderPublicKey secretKey))) $ \publicKey ->
+                assertEqual "verified" True (Signing.verify publicKey narInfo (TE.decodeLatin1 (renderSignature (signDetached pushKey (narInfoFingerprint narInfo)))))
+            other -> Fail ("expected the one key, got: " <> T.pack (show (map renderSecretKey <$> other))),
         holds "a key's spelling reads back as itself, its public key its name and its last 32 bytes" $
           QC.forAll ((,) <$> keyName <*> QC.vectorOf 64 QC.arbitrary) $ \(name, bytes) ->
             let spelled = renderColonBase64 name (BS.pack bytes)

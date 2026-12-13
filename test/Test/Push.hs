@@ -40,9 +40,10 @@ import qualified Nix.Daemon.Protocol as Proto
 import Nix.Derivation (Derivation (..), DerivationOutput (..), currentPlatform)
 import qualified Nix.Hash as Hash
 import Nix.Http (FetchRetryPolicy (..), RetryEffects (..), defaultFetchRetryPolicy)
+import Nix.Key (ed25519SeedBytes, parseSecretKey, signDetached)
 import Nix.Logger (Level (..), Logger)
 import Nix.Push (PushArtifact (..), PushCompression (..), PushConfig (..), PushSummary (..), checkRecordedNarHash, computeClosure, defaultPartSize, isDerivationPath, loadKeyFile, logLeftOut, mkNarInfo, mkPartSize, mkPushArtifact, narFileName, narHashMatches, outputPathsOnly, parsePushCompression, partSizeBytes, planMissing, preparePath, pushPaths, signatureLines, splitParts, storePathBasename, stripHashPrefix)
-import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), ed25519SeedBytes, loadSecretKeyFile, pushTarget, pushToDirectory, signNarInfo)
+import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), narInfoFingerprint, pushTarget, pushToDirectory)
 import Nix.Push.Source (PushSource (..), PushedPath (..), localPushSource)
 import qualified Nix.Realise as Realise
 import Nix.Store (SignatureRequirement (..), Store (..), addToStore, closeStore, openStore, writeDrv)
@@ -53,7 +54,6 @@ import Nix.Store.Path.Internal (StorePath (..))
 import Nix.Store.Refusal (StoreRefusal (..))
 import qualified Nix.Substituter as Subst
 import NodeStatus (NodeStatus (..), nodeStatus)
-import qualified NovaCache.Base64 as B64
 import qualified NovaCache.Hash as CHash
 import qualified NovaCache.NAR as NAR
 import qualified NovaCache.NarInfo as NarInfo
@@ -62,7 +62,7 @@ import System.Directory (createDirectoryIfMissing, doesDirectoryExist, getTempor
 import qualified System.Directory as Dir
 import System.FilePath (equalFilePath, (</>))
 import qualified System.Info as SI
-import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, chunkReader, findTestShell, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, withTempStore)
+import Test.Harness (TestResult (..), andThen, assertEqual, assertRight, chunkReader, findTestShell, forceRemoveIfExists, offeredThenFetched, runTest, runTestM, testLogger, textLogger, throwawayKey, throwawaySecretKey, withTempStore)
 import qualified Test.QuickCheck as QC
 
 -- ---------------------------------------------------------------------------
@@ -328,9 +328,9 @@ testPushSource = do
       let tree = storePathToFilePath (storeDirIn root) sp
       createDirectoryIfMissing True tree
       BS.writeFile (tree </> "data") (contentsOf sp)
-    case throwawayKey (BS.replicate ed25519SeedBytes 9) >>= Signing.parseSecretKey . fst of
+    case throwawaySecretKey (BS.replicate ed25519SeedBytes 9) of
       Left err -> sequence [runTest "push/source key" (Fail (T.pack err))]
-      Right secretKey -> sourceCases root secretKey
+      Right (secretKey, _) -> sourceCases root secretKey
   where
     leaf = StorePath (T.replicate 32 "p") "leaf"
     top = StorePath (T.replicate 32 "q") "top"
@@ -350,7 +350,7 @@ testPushSource = do
           psAllValid = pure (Right (Map.keys records))
         }
     narInfoOf cache sp = NarInfo.parseNarInfo . TE.decodeUtf8 <$> BS.readFile (cache </> T.unpack (spHash sp) <> ".narinfo")
-    pushWith root secretKey label = pushToDirectory (DirectoryPush (root </> label) secretKey PushNone)
+    pushWith root secretKey label = pushToDirectory (DirectoryPush (root </> label) [secretKey] PushNone)
     sourceCases root secretKey =
       let records = Map.fromList [(leaf, record leaf [] Nothing), (top, record top [leaf] (Just topDrv))]
           source = sourceWith root records
@@ -688,11 +688,12 @@ testPushServer = do
 -- | push to a directory: the binary cache it writes, read back file by
 -- file and substituted from by nova-nix's own substituter, as a static web
 -- server serves it and through its @file:\/\/@ URL; what a second push
--- skips; the refusal of a cache for another store directory and of a key
--- file that holds no secret key; how @--cache@ and the key files select
--- where a push writes; and how a substitution opens and reads a
--- @file:\/\/@ cache.  The key is generated for the run, and each case that
--- pushes pushes top, which references leaf, from a store of its own.
+-- skips; the refusal of a cache for another store directory; the
+-- narinfos upstream's copy writes, under keys it reads as a push reads
+-- them; how @--cache@ and the key files select where a push writes; and
+-- how a substitution opens and reads a @file:\/\/@ cache.  The key is
+-- generated for the run, and each case that pushes pushes top, which
+-- references leaf, from a store of its own.
 testPushDirectory :: IO [Bool]
 testPushDirectory = do
   putStrLn "push/directory"
@@ -701,14 +702,8 @@ testPushDirectory = do
   let root = tmpBase </> "nova-nix-test-push-directory"
   bracket_ (forceRemoveIfExists root) (forceRemoveIfExists root) $ do
     createDirectoryIfMissing True root
-    let keyFile = root </> "secret-key"
-    key <- case throwawayKey seed of
-      Left err -> pure (Left (T.pack err))
-      Right (keyText, publicKey) -> do
-        BS.writeFile keyFile (TE.encodeUtf8 keyText)
-        fmap (,publicKey) <$> loadSecretKeyFile keyFile
-    case key of
-      Left err -> sequence [runTest "push/directory key" (Fail err)]
+    case throwawaySecretKey seed of
+      Left err -> sequence [runTest "push/directory key" (Fail (T.pack err))]
       Right (secretKey, publicKey) -> concat <$> sequence [directoryCases root secretKey publicKey, substitutionCases root secretKey publicKey, targetCases root, cacheInfoCases]
   where
     leaf = StorePath (T.replicate 32 "p") "leaf"
@@ -772,19 +767,20 @@ testPushDirectory = do
       pure (result, held, references)
     -- Push a path upstream copied, from a store that holds it as
     -- upstream's did, to a directory signed by the key upstream's cache
-    -- signed with: the narinfo written, held to the one upstream wrote.
-    writesUpstreamNarInfo root label copied = case Signing.parseSecretKey (cpCacheKey copied) of
-      Left err -> pure (Fail (T.pack err))
+    -- signed with, read from the bytes of its file as a push reads them:
+    -- the narinfo written, held to the one upstream wrote.
+    writesUpstreamNarInfo root label copied = case parseSecretKey (TE.encodeUtf8 (cpCacheKey copied)) of
+      Left refusal -> pure (Fail (T.pack (show refusal)))
       Right cacheKey -> withSourceStore root label $ \store cache -> do
         imported <- importCopied store copied
-        pushed <- pushToDirectory (DirectoryPush cache cacheKey PushNone) (localPushSource store) [cpPath copied]
+        pushed <- pushToDirectory (DirectoryPush cache [cacheKey] PushNone) (localPushSource store) [cpPath copied]
         written <- readMaybeFile (narInfoFile cache (cpPath copied))
         pure $
           assertEqual "imported" (Right ()) imported
             `andThen` assertEqual "push" (Right (PushSummary 1 0)) pushed
             `andThen` assertEqual "narinfo" (Just (cpNarInfo copied)) written
     directoryCases root secretKey publicKey = do
-      let pushTo cache compression = pushToDirectory (DirectoryPush cache secretKey compression) . localPushSource
+      let pushTo cache compression = pushToDirectory (DirectoryPush cache [secretKey] compression) . localPushSource
           nar = narOf top
           narHash = CHash.formatNixHash (CHash.hashBytes nar)
           narUrl = "nar/" <> stripHashPrefix narHash <> ".nar"
@@ -942,15 +938,30 @@ testPushDirectory = do
             withSourceStore root "unspellable" $ \store cache -> do
               (logger, said) <- recordingLogger
               imported <- importTree store unspellablySigned (NAR.NarRegular False "signed under a name that is not text") unspellablyNamed Nothing
-              unspellablePushed <- pushToDirectory (DirectoryPush cache secretKey PushNone) ((localPushSource store) {psLogger = logger}) [unspellablySigned]
+              unspellablePushed <- pushToDirectory (DirectoryPush cache [secretKey] PushNone) ((localPushSource store) {psLogger = logger}) [unspellablySigned]
               written <- readMaybeFile (narInfoFile cache unspellablySigned)
               warnings <- filter ((== LevelWarn) . fst) <$> said
               let signers = maybe [] (mapMaybe (fmap (BS8.takeWhile (/= ':')) . BS.stripPrefix "Sig: ") . BS8.lines) written
               pure $
                 assertEqual "imported" (Right ()) imported
                   `andThen` assertEqual "push" (Right (PushSummary 1 0)) unspellablePushed
-                  `andThen` assertEqual "the keys of the Sig lines" ["k", TE.encodeUtf8 (Signing.skName secretKey)] signers
+                  `andThen` assertEqual "the keys of the Sig lines" ["k", TE.encodeUtf8 (Signing.pkName publicKey)] signers
                   `andThen` assertEqual "warnings" [(LevelWarn, leftOutWarning unspellablySigned)] warnings,
+          -- Upstream takes the key and writes its name's bytes in the Sig
+          -- line, which a narinfo here, being text, cannot hold.
+          runTestM "a key whose name is not UTF-8 signs, and its signature is left out of the narinfo a directory gets, with the warning, where upstream writes the name's bytes" $
+            withSourceStore root "unspellable-key" $ \store cache ->
+              case parseSecretKey "\xff\&name:nwxSIKDVzm+hB4TxpRUvpCFhBZxuk5DumrYYveDQ0+xQNiMmNgT2cJO/FRosTgwy9B+0m0AA6uyri2aTfQNt6w==" of
+                Left refusal -> pure (Fail (T.pack (show refusal)))
+                Right unspellableKey -> do
+                  (logger, said) <- recordingLogger
+                  keyPushed <- pushToDirectory (DirectoryPush cache [unspellableKey] PushNone) ((localPushSource store) {psLogger = logger}) [leaf]
+                  written <- readMaybeFile (narInfoFile cache leaf)
+                  warnings <- filter ((== LevelWarn) . fst) <$> said
+                  pure $
+                    assertEqual "push" (Right (PushSummary 1 0)) keyPushed
+                      `andThen` assertEqual "the Sig lines of the narinfo" (Just []) (filter (BS.isPrefixOf "Sig: ") . BS8.lines <$> written)
+                      `andThen` assertEqual "warnings" [(LevelWarn, leftOutWarning leaf)] warnings,
           runTestM "the key's signature of a narinfo is the same whatever signatures the narinfo holds, and the public key verifies it" $ do
             let unsigned =
                   NarInfo.NarInfo
@@ -969,35 +980,17 @@ testPushDirectory = do
             result <-
               QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} $
                 QC.forAll (QC.shuffle =<< QC.sublistOf (cpSignatures copiedFile)) $ \existing ->
-                  case (signNarInfo secretKey unsigned, signNarInfo secretKey unsigned {NarInfo.niSigs = existing}) of
-                    (Right alone, Right among) ->
-                      alone QC.=== among
+                  let alone = signDetached secretKey (narInfoFingerprint unsigned)
+                   in alone QC.=== signDetached secretKey (narInfoFingerprint unsigned {NarInfo.niSigs = existing})
                         QC..&&. Signing.verify publicKey unsigned (TE.decodeUtf8Lenient (Proto.renderSignature alone))
-                    other -> QC.counterexample (show other) False
             pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
           -- Upstream's signer takes a key's second half as its public key,
-          -- so a key whose second half is not its seed's signs for no key.
-          runTestM "a key file that holds no secret key, or one whose second half is not its seed's public key, is refused without its contents, and one with a byte-order mark and CRLF loads" $ do
-            let refusedFile = root </> "refused-key"
-                markedFile = root </> "marked-key"
-                mismatchedKey = B64.encode (BS.take ed25519SeedBytes (Signing.skBytes secretKey) <> BS.replicate ed25519SeedBytes 0)
-            BS.writeFile refusedFile "test-cache-1:not!base64"
-            refused <- loadSecretKeyFile refusedFile
-            BS.writeFile refusedFile (TE.encodeUtf8 (Signing.renderPublicKey publicKey))
-            public <- loadSecretKeyFile refusedFile
-            BS.writeFile refusedFile (TE.encodeUtf8 ("test-cache-1:" <> mismatchedKey))
-            halves <- loadSecretKeyFile refusedFile
-            keyText <- BS.readFile (root </> "secret-key")
-            BS.writeFile markedFile (BS.pack [0xEF, 0xBB, 0xBF] <> keyText <> "\r\n")
-            marked <- loadSecretKeyFile markedFile
-            pure $ case (refused, public, halves, marked) of
-              (Left refusedErr, Left publicErr, Left halvesErr, Right loaded)
-                | not ("not!base64" `T.isInfixOf` refusedErr),
-                  "expected 64-byte secret key, got 32" `T.isInfixOf` publicErr,
-                  "not the public key of its seed" `T.isInfixOf` halvesErr,
-                  not (mismatchedKey `T.isInfixOf` halvesErr) ->
-                    assertEqual "loaded" secretKey loaded
-              other -> Fail ("unexpected loads: " <> T.pack (show other))
+          -- so a key whose second half is not its seed's signs for no key,
+          -- and a key file's bytes before the colon are the key's name.
+          runTestM "a key whose second half is not its seed's public key signs as upstream's signer does, and the narinfo is, byte for byte, the one upstream 2.36.0's copy writes with it" $
+            writesUpstreamNarInfo root "copied-mismatched" copiedMismatched,
+          runTestM "a key file with a byte-order mark before the key and CRLF after it signs under a name that holds the mark, and the narinfo is, byte for byte, the one upstream 2.36.0's copy writes with it" $
+            writesUpstreamNarInfo root "copied-marked" copiedMarked
         ]
     -- What one run's queries for the paths find among the caches under the
     -- fallback: each offer's cache and the priority it was asked at, or
@@ -1023,7 +1016,7 @@ testPushDirectory = do
       bracket (openStore testLogger (StoreDir (root </> label </> "dest"))) closeStore $ \store -> do
         offeredThenFetched defaultFetchRetryPolicy quietEffects store caches top
     substitutionCases root secretKey publicKey = do
-      let pushTo cache = pushToDirectory (DirectoryPush cache secretKey PushNone) . localPushSource
+      let pushTo cache = pushToDirectory (DirectoryPush cache [secretKey] PushNone) . localPushSource
           missing = StorePath (T.replicate 32 "m") "missing"
           offeredAt cache priority = Right (Just (directoryUrl cache, priority))
           otherKey = snd <$> throwawayKey (BS.replicate ed25519SeedBytes 7)
@@ -1308,8 +1301,9 @@ data Copied = Copied
     -- | The signatures @nix store sign@ added to the path, in the order
     -- upstream writes them.
     cpSignatures :: ![Text],
-    -- | The secret key, made for this, of the cache the path was copied
-    -- to with @nix copy --to file:\/\/DIR?compression=none&secret-key=FILE@.
+    -- | What the file holds of the secret key, made for this, of the cache
+    -- the path was copied to with
+    -- @nix copy --to file:\/\/DIR?compression=none&secret-key=FILE@.
     cpCacheKey :: !Text,
     -- | The narinfo the copy wrote.
     cpNarInfo :: !BS.ByteString
@@ -1381,6 +1375,53 @@ copiedTree =
     }
   where
     tree = NAR.NarDirectory [("data", NAR.NarRegular False "data\n")]
+
+-- | 'copiedFile' with no signature, copied to a cache whose key is the seed
+-- of one key that @nix key generate-secret@ made, named @cache-2@, and the
+-- public key of another.  2.34.9 and 2.24.14 write the same narinfo.
+copiedMismatched :: Copied
+copiedMismatched =
+  copiedFile
+    { cpSignatures = [],
+      cpCacheKey = "cache-2:iUOq1HGNZhNK5HlPZyfiEl6y3FCfDJ5USmPXr57s7D7tWaHd+zXrHhRfC+tEhZe79yaWdH6s+S/oqA91Ydm0lw==",
+      cpNarInfo =
+        BS8.unlines
+          [ "StorePath: /nix/store/gy454w1cxaq731grqwylhzf4pp9r5izh-hello.txt",
+            "URL: nar/04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw.nar",
+            "Compression: none",
+            "FileHash: sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw",
+            "FileSize: 120",
+            "NarHash: sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw",
+            "NarSize: 120",
+            "References: ",
+            "Sig: cache-2:iKAY0fl/tuI8oxMPtWjooURRtuFMe+QcPNp6zudjl+DDThJ+YvEC+wGC6dIzyFT8nl5Q0XbhMzjC8GVcAfOKDQ==",
+            "CA: fixed:sha256:00xyyr3fi8l6hb839bv3f7yb86yjv7xi1cgh1xnhipym4asvb4aq"
+          ]
+    }
+
+-- | 'copiedFile' with no signature, copied to a cache whose key is one
+-- @nix key generate-secret@ made, named @cache-3@, in a file with a UTF-8
+-- byte-order mark before it and CRLF after it.  2.34.9 and 2.24.14 write
+-- the same narinfo.
+copiedMarked :: Copied
+copiedMarked =
+  copiedFile
+    { cpSignatures = [],
+      cpCacheKey = "\xFEFF\&cache-3:nwxSIKDVzm+hB4TxpRUvpCFhBZxuk5DumrYYveDQ0+xQNiMmNgT2cJO/FRosTgwy9B+0m0AA6uyri2aTfQNt6w==\r\n",
+      cpNarInfo =
+        BS8.unlines
+          [ "StorePath: /nix/store/gy454w1cxaq731grqwylhzf4pp9r5izh-hello.txt",
+            "URL: nar/04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw.nar",
+            "Compression: none",
+            "FileHash: sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw",
+            "FileSize: 120",
+            "NarHash: sha256:04zwf782yjwnh3q6hz5izfd6jyip8kgw6g6yj43fiqhbyhdd0dqw",
+            "NarSize: 120",
+            "References: ",
+            "Sig: \xEF\xBB\xBF\&cache-3:gYdTtLleuWSpOejovoHyw94UOUOWARbpHAYF9SH14ZMfgmUnrZlXP7izdGtsSvKvu/EA7DC3/pCzztDcNQioAw==",
+            "CA: fixed:sha256:00xyyr3fi8l6hb839bv3f7yb86yjv7xi1cgh1xnhipym4asvb4aq"
+          ]
+    }
 
 -- | The signatures the spellings name.
 signaturesOf :: [Text] -> Either Text (Set.Set Proto.Signature)

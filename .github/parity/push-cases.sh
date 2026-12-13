@@ -2,7 +2,10 @@
 # Check that upstream Nix substitutes what `nova-nix push` writes to a
 # file:// binary cache under the key that signed it, and refuses it under
 # another, and that a path pushed on from another store keeps the
-# signatures and the content address it carries there.
+# signatures and the content address it carries there, and that a key
+# whose second half is not its seed's public key signs the narinfos
+# upstream's copy writes with it, while a key file upstream's copy refuses
+# is refused in its words.
 #
 # nova-nix builds a derivation whose output references another's and pushes
 # the two-path closure to a directory, once uncompressed and once with zstd,
@@ -33,7 +36,7 @@ novaBin=${NOVA_NIX_BIN:?set NOVA_NIX_BIN to the nova-nix executable}
 repoRoot=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 for tool in nix-store nix; do
   command -v "$tool" >/dev/null 2>&1 || {
-    echo "$tool is not on PATH; this script needs a real Nix to compare with and substitute with" >&2
+    echo "$tool is not on PATH; this script needs a real Nix to compare with, substitute with and copy with" >&2
     exit 1
   }
 done
@@ -213,3 +216,67 @@ for path in "$dep" "$top" "$note"; do
     fail "$path substituted from the cache pushed on differs from what nova-nix pushed"
 done
 printf '  ok    pushed on: substituted by the signatures and the content address the paths carried\n'
+
+# The key a push signs with, read and used as upstream's binary cache store
+# reads and uses the one its secret-key setting names (the BinaryCacheStore
+# constructor in binary-cache-store.cc, LocalSigner in signer.cc and
+# SecretKey::signDetached in local-keys.cc, at 2.36.0): the file read
+# whole, its 64 bytes taken whatever the second half holds, and that half
+# signed with as the public key, as libsodium signs.  A key whose seed is
+# the other key's and whose second half is the signing key's public key
+# signs the closure substituted into nova-nix's second store, pushed by
+# nova-nix, and the closure upstream substituted from the uncompressed
+# cache, copied by upstream's nix copy.  Each path carries the signing
+# key's signature in both stores, so the narinfos written must be the
+# same, byte for byte.  The key has a name of its own, which orders the
+# two Sig lines alike in every release: 2.24.9 sorts them as text, and
+# later releases by key name and then by the signature's bytes.  A file
+# that holds no key, or a key of the wrong size, is refused with
+# upstream's report and status before the cache is made.  (A file that
+# cannot be read is refused in the words of 2.34.9 and 2.36.0, which
+# 2.24.9 words otherwise, so it has no row here.)
+printf '' >"$scratch/keys/empty-secret"
+printf 'k:AAAA' >"$scratch/keys/short-secret"
+for key in empty short; do
+  keyFile=$scratch/keys/$key-secret
+  "$novaBin" push --store "$secondStore" --cache "file://$scratch/cache-$key-nova" \
+    --secret-key-file "$keyFile" "$top" >"$scratch/push.out" 2>"$scratch/push-$key.log"
+  novaStatus=$?
+  nix --extra-experimental-features nix-command copy --from "$scratch/upstream-none" \
+    --to "file://$scratch/cache-$key-upstream?compression=none&secret-key=$keyFile" "/nix/store/$top" \
+    >"$scratch/copy-$key.log" 2>&1
+  upstreamStatus=$?
+  [ "$novaStatus" -eq "$upstreamStatus" ] && [ "$novaStatus" -ne 0 ] ||
+    fail "nova-nix push exited $novaStatus with the $key key file, and upstream's copy $upstreamStatus" "$scratch/push-$key.log"
+  diff -u "$scratch/push-$key.log" "$scratch/copy-$key.log" >"$scratch/refusal.diff" 2>&1 ||
+    fail "nova-nix refused the $key key file otherwise than upstream" "$scratch/refusal.diff"
+  [ ! -e "$scratch/cache-$key-nova" ] ||
+    fail "nova-nix made the cache before refusing the $key key file"
+done
+printf '  ok    key files: refused as upstream refuses them\n'
+
+spliced=$scratch/keys/spliced-secret
+{
+  printf 'nova-nix-spliced-1:'
+  {
+    cut -d: -f2- "$scratch/keys/other-secret" | base64 -d | head -c 32
+    cut -d: -f2- "$scratch/keys/signing-secret" | base64 -d | tail -c 32
+  } | base64 | tr -d '\n'
+} >"$spliced"
+
+novaCache=$scratch/cache-spliced-nova
+"$novaBin" push --store "$secondStore" --cache "file://$novaCache" \
+  --secret-key-file "$spliced" "$top" \
+  >"$scratch/push.out" 2>"$scratch/push.log" ||
+  fail "nova-nix push signed with the spliced key" "$scratch/push.log"
+upstreamCache=$scratch/cache-spliced-upstream
+nix --extra-experimental-features nix-command copy --from "$scratch/upstream-none" \
+  --to "file://$upstreamCache?compression=none&secret-key=$spliced" "/nix/store/$top" \
+  >"$scratch/copy.log" 2>&1 ||
+  fail "upstream copying $top to a cache signed with the spliced key" "$scratch/copy.log"
+for path in "$dep" "$top"; do
+  narInfo=${path%%-*}.narinfo
+  diff -u "$novaCache/$narInfo" "$upstreamCache/$narInfo" >"$scratch/narinfo.diff" 2>&1 ||
+    fail "the narinfo nova-nix wrote of $path with the spliced key differs from upstream's" "$scratch/narinfo.diff"
+done
+printf '  ok    spliced key: the narinfos upstream writes, byte for byte\n'

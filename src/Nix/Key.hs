@@ -4,7 +4,7 @@
 -- @key generate-secret@ and @key convert-secret-to-public@, the
 -- signatures a secret key makes ('signDetached'), the public keys a store
 -- trusts ('trustedKeys'), and the secret keys it signs the paths it builds
--- with ('signingKeys').
+-- with, and a push to a directory the narinfos it writes ('signingKeys').
 --
 -- A key, like a signature, is spelled as a name, a colon and the base64 of
 -- its bytes ('parseColonBase64').  An Ed25519 secret key is 64 bytes: the
@@ -26,6 +26,7 @@ module Nix.Key
 
     -- * Secret keys
     SecretKey,
+    ed25519SeedBytes,
     KeyRefusal (..),
     keyRefusalReason,
     keyRefusalMessage,
@@ -43,6 +44,7 @@ module Nix.Key
     parseSignature,
     renderSignature,
     signDetached,
+    addSignatures,
 
     -- * The keys a store trusts
     trustedKeys,
@@ -298,6 +300,14 @@ renderSignature (Signature name bytes) = renderColonBase64 name bytes
 signDetached :: SecretKey -> ByteString -> Signature
 signDetached (SecretKey name seed public) message = Signature name (BA.convert (Ed25519.unsafeSign seed public message))
 
+-- | Signatures with each key's signature of the bytes given added, as
+-- upstream signs a path with each of its signers, inserting each
+-- signature into the set the path keeps (@ValidPathInfo::sign@ in
+-- path-info.cc at 2.36.0): a key whose signature is there already adds
+-- none.
+addSignatures :: [SecretKey] -> ByteString -> Set.Set Signature -> Set.Set Signature
+addSignatures keys message signatures = foldr (Set.insert . (`signDetached` message)) signatures keys
+
 -- ---------------------------------------------------------------------------
 -- The keys a store trusts
 -- ---------------------------------------------------------------------------
@@ -343,7 +353,9 @@ firstOfEachName = go Set.empty
 
 -- | The secret keys in the files named, upstream's @secret-key-files@, in
 -- order, as upstream reads them to sign a path it built
--- (@Store::signPathInfo@ in store-api.cc at 2.36.0): each file whole, as
+-- (@Store::signPathInfo@ in store-api.cc at 2.36.0), and as its binary
+-- cache store reads those its @secret-key@ and @secret-keys@ settings
+-- name (@BinaryCacheStore@ in binary-cache-store.cc): each file whole, as
 -- one key ('parseSecretKey').  Where 'trustedKeys' passes over a file it
 -- cannot read, here the first file that cannot be read, or that holds no
 -- key, refuses them all, with upstream's error as the bytes below its

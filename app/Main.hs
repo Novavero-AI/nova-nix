@@ -86,14 +86,14 @@ import Nix.Flake.Registry (RegistrySource (..), globalRegistrySource)
 import Nix.Host (Host (..), currentHost)
 import Nix.HostPath (hostPathFromBytes, hostPathText)
 import Nix.Json (Json, renderJson)
-import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey)
-import Nix.Logger (EscapeFilter (..), Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, logTextAt, logWarning)
+import Nix.Key (generateSecretKey, keyRefusalMessage, parseSecretKey, renderPublicKey, renderSecretKey, signingKeys)
+import Nix.Logger (EscapeFilter (..), Level (..), Logger, ansiBold, ansiGreen, ansiNormal, ansiRed, escapeFilterFor, filterLogLine, handleLogger, indentedUnder, logTextAt, logWarning)
 import Nix.Parser (Parse (..), ParsedSource, SourceError, SourceOrigin (..), parseNixWithScope, renderParseWarning, renderSourceError)
 import Nix.Profile.Generation (Change (..), Changes (..), DatedGeneration (..), Generation (..), GenerationNumber (..), ProfileFailure (..), ProfileLinkPlace (..), RollbackTarget (..), WipeScope (..), absolutePath, checkProfileStore, currentEpochSeconds, cutoffBefore, findGenerations, generationDate, parseOlderThan, readGenerationNumber, readHome, readManifest, readProfileEnvironment, resolveDefaultProfile, switchGeneration, updateProfile, wipeHistory)
 import Nix.Profile.Manifest (Conflict (..), ConflictSide (..), Element (..), FlakeSource (..), Manifest (..), Matcher (..), Selection (..), Selector (..), addElement, changeLine, defaultPriority, elementIdentifier, emptyManifest, flakeAttribute, manifestChanges, manifestErrorText, manifestJson, regexMatcher, selectElements)
 import Nix.Profile.Tree (buildEnvFailureText)
 import Nix.Push (PushCompression (..), PushConfig (..), PushSummary (..), defaultPartSize, isDerivationPath, loadKeyFile, outputPathsOnly, parsePushCompression, pushPaths, storePathBasename)
-import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), loadSecretKeyFile, pushTarget, pushToDirectory)
+import Nix.Push.Directory (DirectoryPush (..), PushTarget (..), pushTarget, pushToDirectory)
 import Nix.Push.Source (PushSource (..), localPushSource)
 import Nix.Realise (BuildMode (..), ordinaryFailureStatus, statusExitCode)
 import Nix.SearchPath (LookupPathSources (..), NixPathFlag (..), lookupPathEntries, readDefaultNixPath)
@@ -1862,8 +1862,12 @@ pushCommand config opts store pushArgs = do
               pcRetry = settingsFetchRetry config
             }
     DirectoryTarget dir secretKeyFile -> do
-      secretKey <- loadSecretKeyFile secretKeyFile >>= either failWith pure
-      pure (pushToDirectory (DirectoryPush dir secretKey compression))
+      -- Read as upstream's binary cache store reads its secret-key file
+      -- when it is opened, before anything is written, and refused in its
+      -- words.
+      keyFile <- commandLineBytes "--secret-key-file" secretKeyFile
+      secretKeys <- signingKeys [keyFile] >>= either (failWithBytes ordinaryFailureStatus . indentedUnder (TE.encodeUtf8 errorPrefix)) pure
+      pure (pushToDirectory (DirectoryPush dir secretKeys compression))
   logger <- cliLogger
   case store of
     LocalCommandStore dir -> bracket (openStore logger dir) closeStore (pushFromSource push pushArgs . localPushSource)

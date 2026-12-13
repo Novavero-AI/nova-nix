@@ -1,8 +1,8 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Push store paths to a binary cache in a local directory, as upstream's
--- @nix copy --to file:\/\/\/DIR@ writes one, signing each narinfo with a
--- secret key read here rather than leaving the signing to a server.
+-- @nix copy --to file:\/\/\/DIR@ writes one, signing each narinfo with
+-- secret keys given here rather than leaving the signing to a server.
 --
 -- == Layout
 --
@@ -19,16 +19,17 @@
 --   compressed with zstd, named by the nix-base32 hash of the file, as
 --   upstream names it.
 --
--- Each narinfo carries an Ed25519 signature by the secret key, as
--- upstream's binary cache store signs every narinfo it writes with the key
--- its @secret-key@ setting names: over upstream's fingerprint of the path,
--- as @name:base64@.  nova-cache computes both.  Its verification of that
--- fingerprint accepts cache.nixos.org's signatures, and Ed25519 signing is
--- deterministic, so with a key whose second half is the public key of its
--- seed, the only keys 'loadSecretKeyFile' accepts, a signature here is the
--- one upstream's signer makes.  It is added to the signatures the path
--- carries in the store, which the narinfo keeps with the path's content
--- address ("Nix.Push"), as the narinfo upstream's copy writes keeps both.
+-- Each narinfo carries an Ed25519 signature by each of the push's secret
+-- keys, as upstream's binary cache store signs every narinfo it writes
+-- with the key its @secret-key@ setting names and each key its
+-- @secret-keys@ setting lists (@BinaryCacheStore@ in binary-cache-store.cc
+-- at 2.36.0): over upstream's fingerprint of the path, which nova-cache
+-- computes ('narInfoFingerprint'), by the signer a build signs its outputs
+-- with ('addSignatures'), which signs as upstream's does whatever the
+-- key's second half holds.  Each signature is added to the signatures the
+-- path carries in the store, which the narinfo keeps with the path's
+-- content address ("Nix.Push"), as the narinfo upstream's copy writes
+-- keeps both.
 --
 -- == Writes
 --
@@ -47,31 +48,26 @@ module Nix.Push.Directory
     -- * Pushing to a directory
     DirectoryPush (..),
     pushToDirectory,
-    loadSecretKeyFile,
-    ed25519SeedBytes,
 
     -- * Pure pieces (exported for tests)
-    signNarInfo,
+    narInfoFingerprint,
   )
 where
 
 import Control.Monad (filterM, forM, forM_, unless)
-import Control.Monad.Except (ExceptT (..), liftEither, withExceptT)
+import Control.Monad.Except (ExceptT (..), withExceptT)
 import Control.Monad.IO.Class (liftIO)
-import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.List (isPrefixOf)
-import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Nix.CacheDirectory (cacheOpenFailureMessage, directoryUrl, fileUrlDirectory, openCacheDirectory, realisationsDirName, writeCacheFile)
-import Nix.Daemon.Protocol (Signature, parseSignature)
-import Nix.Push (PushArtifact (..), PushCompression, PushSummary (..), computeClosure, loadKeyFile, logLeftOut, logNar, logPushed, logSkipped, mkNarInfo, narInfoFileName, preparePath, runPush)
+import Nix.Key (SecretKey, addSignatures)
+import Nix.Push (PushArtifact (..), PushCompression, PushSummary (..), computeClosure, logLeftOut, logNar, logPushed, logSkipped, mkNarInfo, narInfoFileName, preparePath, runPush)
 import Nix.Push.Source (PushSource (..), PushedPath (..))
 import Nix.Store.Path (StorePath)
 import NovaCache.NarInfo (NarInfo (..), renderNarInfo)
-import NovaCache.Signing (SecretKey)
 import qualified NovaCache.Signing as Signing
 import System.Directory (createDirectoryIfMissing, doesFileExist)
 import System.FilePath ((</>))
@@ -123,12 +119,15 @@ pushTarget url apiKeyFile secretKeyFile
 data DirectoryPush = DirectoryPush
   { -- | The cache's directory, created if it is not there.
     dpDirectory :: !FilePath,
-    -- | The key that signs every narinfo the push writes.
-    dpSecretKey :: !SecretKey,
+    -- | The keys that sign every narinfo the push writes, as upstream's
+    -- binary cache store signs with the key its @secret-key@ setting names
+    -- and each key its @secret-keys@ setting lists, read from their files
+    -- as a build reads @secret-key-files@ ('Nix.Key.signingKeys').  With
+    -- none, a narinfo carries only the signatures its path carries.
+    dpSecretKeys :: ![SecretKey],
     -- | How each NAR is packaged, as for a server.
     dpCompression :: !PushCompression
   }
-  deriving (Eq, Show)
 
 -- | Write the closure of the given paths to the directory cache.  A path
 -- the cache holds is skipped.
@@ -160,14 +159,13 @@ pushToDirectory cfg source roots =
         let (recorded, _) = mkNarInfo artifact sp info
         logNar (psLogger source) sp artifact
         liftIO (writeUnlessPresent (inCache (niUrl recorded)) (paBytes artifact))
-        -- The key signs the narinfo of the path as recorded, and its
-        -- signature joins those the path carries, as upstream's signer
-        -- inserts one into the set a path's info keeps
-        -- (@ValidPathInfo::sign@ in path-info.cc): a key that signed the
-        -- path already adds no line.  A key's name is text, so the
-        -- narinfo of that set leaves out what the first left out.
-        made <- liftEither (signNarInfo (dpSecretKey cfg) recorded)
-        let (signed, leftOut) = mkNarInfo artifact sp info {ppSignatures = Set.insert made (ppSignatures info)}
+        -- Each key signs the narinfo of the path as recorded, and its
+        -- signature joins those the path carries: a key that signed the
+        -- path already adds no line.  The narinfo of that set leaves out
+        -- what the first left out, and the signature of a key whose name
+        -- is not UTF-8.
+        let signatures = addSignatures (dpSecretKeys cfg) (narInfoFingerprint recorded) (ppSignatures info)
+            (signed, leftOut) = mkNarInfo artifact sp info {ppSignatures = signatures}
         logLeftOut (psLogger source) sp leftOut
         let !rendered = TE.encodeUtf8 (renderNarInfo signed)
         pure (sp, rendered)
@@ -177,38 +175,11 @@ pushToDirectory cfg source roots =
         logPushed (psLogger source) sp
       pure PushSummary {psPushed = length written, psSkipped = skipped}
 
--- | Read a secret signing key from a file, in the form
--- @nix-store --generate-binary-cache-key@ writes: @name:base64@, the
--- base64 of the 64-byte Ed25519 secret key, its seed and then the seed's
--- public key.  A key whose second half is not its seed's public key is
--- refused, before anything is written: upstream's signer, libsodium's,
--- signs with that half as the public key, so its signatures verify under
--- no key, where nova-cache's, which derives the public key from the
--- seed, would verify under one the key file does not hold.  No message
--- carries the key's bytes.
-loadSecretKeyFile :: FilePath -> IO (Either Text SecretKey)
-loadSecretKeyFile path = (>>= parse) <$> loadKeyFile path
-  where
-    parse text = do
-      key <- first refused (Signing.parseSecretKey text)
-      derived <- first refused (Signing.toPublicKey key)
-      key <$ unless (Signing.pkBytes derived == BS.drop ed25519SeedBytes (Signing.skBytes key)) (Left (refused "its second half is not the public key of its seed"))
-    refused err = "secret key file " <> T.pack path <> ": " <> T.pack err
-
--- | The bytes of an Ed25519 seed, the first half of a secret key: the
--- @ed25519SeedSize@ of nova-cache 0.13.0.0's @NovaCache.Signing@, which it
--- does not export.
-ed25519SeedBytes :: Int
-ed25519SeedBytes = 32
-
--- | The key's signature of a narinfo: of upstream's fingerprint of the
--- path, which the store path, the NAR hash and size and the references
--- make, and none of the signatures the narinfo holds.  nova-cache's
--- signer spells the signature, and it is read as one a store holds is.
-signNarInfo :: SecretKey -> NarInfo -> Either Text Signature
-signNarInfo key narInfo = first refused (first T.pack (Signing.sign key narInfo) >>= parseSignature . TE.encodeUtf8)
-  where
-    refused err = "cannot sign the narinfo of " <> niStorePath narInfo <> ": " <> err
+-- | What a key signs of a narinfo: upstream's fingerprint of the path,
+-- which the store path, the NAR hash and size and the references make,
+-- and none of the signatures the narinfo holds.
+narInfoFingerprint :: NarInfo -> BS.ByteString
+narInfoFingerprint = TE.encodeUtf8 . Signing.fingerprint
 
 -- ---------------------------------------------------------------------------
 -- Writing files
