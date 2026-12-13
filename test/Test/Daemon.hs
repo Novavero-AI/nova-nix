@@ -2456,23 +2456,23 @@ testDaemonBuilds = do
                 (snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) withResults)
                 `andThen` assertEqual "built" (msgError message) built,
         runTestM "a fixed output with other contents than its derivation fixes is rejected, as upstream reports a hash mismatch" $
-          withServedStore $ \_ store served _ _ -> do
-            let dir = stDir store
-                fixed = (mkTestBuildDrv shell builtPath "printf other > $out") {drvOutputs = [DerivationOutput "out" builtPath "sha256" (T.replicate 64 "0")]}
-            holdDerivation (stDB store) dir builtDrvPath fixed
-            (transport, written) <- memoryTransport [clientHello 38, le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
-            _ <- serveLocal served (servedConfig buildableConfig) Proto.Trusted transport
-            reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
-            pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
-              Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.OutputRejected message _)) _ _ _ _ _)]
-                | message == TE.encodeUtf8 (hashMismatchMessage builtDrvPath "sha256" (BS.replicate 32 0) (sha256Digest "other")) -> Pass
-              other -> Fail ("expected the output rejected for its hash, got " <> T.pack (show other)),
+          withServedStore $ \_ store served _ _ -> case fixedBuilt (mkTestBuildDrv shell builtPath "printf other > $out") of
+            Left err -> pure (Fail err)
+            Right fixed -> do
+              holdDerivation (stDB store) (stDir store) builtDrvPath fixed
+              (transport, written) <- memoryTransport [clientHello 38, le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
+              _ <- serveLocal served (servedConfig buildableConfig) Proto.Trusted transport
+              reply <- BS.drop (BS.length (serverHello 38 Proto.Trusted)) <$> written
+              pure $ case snd <$> decodeWhole (workThenReply (Proto.getKeyedBuildResults defaultStoreDir builtVersion)) reply of
+                Right [Proto.KeyedBuildResult _ (Proto.BuildResult (Proto.Failed (Proto.Failure Proto.OutputRejected message _)) _ _ _ _ _)]
+                  | message == TE.encodeUtf8 (hashMismatchMessage builtDrvPath "sha256" (BS.replicate 32 0) (sha256Digest "other")) -> Pass
+                other -> Fail ("expected the output rejected for its hash, got " <> T.pack (show other)),
         -- Upstream sandboxes every derivation but a fixed-output one, whose
         -- failed builder is a failure that may pass.
         runTestM "a builder that fails is reported as a permanent failure, as upstream reports one it sandboxes" $
           withBuildableDrv (mkTestBuildDrv shell builtPath "exit 1") (failureKindIs Proto.PermanentFailure),
         runTestM "a fixed output's builder that fails is reported as a transient failure, as upstream reports one it does not sandbox" $
-          withBuildableDrv (mkTestBuildDrv shell builtPath "exit 1") {drvOutputs = [DerivationOutput "out" builtPath "sha256" (T.replicate 64 "0")]} (failureKindIs Proto.TransientFailure),
+          either (pure . Fail) (`withBuildableDrv` failureKindIs Proto.TransientFailure) (fixedBuilt (mkTestBuildDrv shell builtPath "exit 1")),
         -- Upstream's goal for an input logs the input's failure whatever
         -- asked for the build, which its daemon sends as an error with no
         -- line feed after it, and the request ends as not built for it.
@@ -2766,6 +2766,16 @@ withBuildableUnder config drv body =
 builtDrvPath, builtPath :: StorePath
 builtDrvPath = StorePath "0000000000000000000000000000000b" "built.drv"
 builtPath = StorePath "0000000000000000000000000000000c" "built"
+
+-- | A derivation made fixed-output, its one output fixed to the SHA-256 of
+-- 32 zero bytes at the path that hash makes for the name of
+-- 'builtDrvPath': a store reads a fixed output at no other path.
+fixedBuilt :: Derivation -> Either Text Derivation
+fixedBuilt drv =
+  Bifunctor.bimap
+    (T.pack . show)
+    (\path -> drv {drvOutputs = [DerivationOutput "out" path "sha256" (T.replicate 64 "0")]})
+    (makeFixedOutputPath "built" "sha256" FlatIngestion (BS.replicate 32 0))
 
 -- | The path a daemon test substitutes from a file:// cache.
 cachedPath :: StorePath

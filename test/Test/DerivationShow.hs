@@ -24,8 +24,12 @@ import Nix.Cli.Reference (renderIndentedJson)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), fromATerm, readStoredDerivation)
 import Nix.Derivation.Json (derivationsJson)
 import Nix.ExperimentalFeature (noFeatures, parseFeatures)
+import Nix.Hash (FileIngestionMethod (..), bytesToHexText, fileIngestionPrefix, hexToBytes, makeFixedOutputPath)
 import Nix.Json (Json (..), parseJson, renderJson)
+import Nix.Store.Path (defaultStoreDir, storePathToText)
 import Nix.Store.Path.Internal (StorePath (..))
+import qualified NovaCache.Base32 as Nix32
+import qualified NovaCache.Base64 as B64
 import Numeric (showHex)
 import System.FilePath (takeFileName, (</>))
 import System.Info (os)
@@ -554,6 +558,19 @@ testDerivationFormat = do
 -- Outputs the reader refuses
 -- ---------------------------------------------------------------------------
 
+-- | A fixed output as a derivation file states it: the algorithm of its
+-- hash, the method, a digest of the algorithm's size, and the name of the
+-- derivation.
+data FixedFile = FixedFile !Text !FileIngestionMethod !ByteString !Text
+  deriving (Show)
+
+-- | A 'FixedFile' of each algorithm the reader takes and each method, with
+-- any digest and any name a store accepts.
+genFixedFile :: QC.Gen FixedFile
+genFixedFile = do
+  (algo, size) <- QC.elements [("md5", 16), ("sha1", 20), ("sha256", 32), ("sha512", 64)]
+  FixedFile algo <$> QC.elements [FlatIngestion, NarIngestion] <*> (BS.pack <$> QC.vectorOf size QC.arbitrary) <*> genDrvName
+
 -- | What reading a @.drv@ refuses of an output, in upstream's words and
 -- order: an output addressed by its content with no fixed hash (the ca
 -- goldens), an impure one, one hashed as text or by Git, a name that is no
@@ -637,11 +654,64 @@ testDerivationRefusals = do
       runTest "a fixed output, and an input-addressed one, are read" $
         assertEqual "fixed" (Right [DerivationOutput "out" fixedStorePath "r:sha256" digestHex]) (drvOutputs <$> fromATerm (derivation (quoted fixedPath <> ",\"r:sha256\",\"" <> digestHex <> "\"")))
           `andThen` assertEqual "input-addressed" (Right [DerivationOutput "out" fixedStorePath "" ""]) (drvOutputs <$> fromATerm (derivation (quoted fixedPath <> ",\"\",\"\"")))
+          `andThen` assertEqual "spellings" [Right [DerivationOutput "out" fixedStorePath "r:sha256" digestHex] | _ <- spellings] [drvOutputs <$> fromATerm (derivation (quoted fixedPath <> ",\"r:sha256\",\"" <> spelling <> "\"")) | spelling <- spellings],
+      -- The reader holds a fixed output to the path its content address
+      -- makes for the derivation's name, when the name is known.
+      runTest "a fixed output read from a store path is at the path its content address makes for the derivation's name, and is refused anywhere else" $
+        case (madePath NarIngestion, madePath FlatIngestion) of
+          (Right recursivePath, Right flatPath) ->
+            let readAt method path hash = storedRead (derivation (quoted (pathText path) <> ",\"" <> method <> "\",\"" <> hash <> "\""))
+                misplaced path = Left (atPath ("derivation output 'out' has path '" <> pathText path <> "', which does not match its content address"))
+             in assertEqual "recursive" (Right [DerivationOutput "out" recursivePath "r:sha256" digestHex]) (drvOutputs <$> readAt "r:sha256" recursivePath digestHex)
+                  `andThen` assertEqual "flat" (Right [DerivationOutput "out" flatPath "sha256" digestHex]) (drvOutputs <$> readAt "sha256" flatPath digestHex)
+                  `andThen` assertEqual "the other method's" (misplaced flatPath) (void (readAt "r:sha256" flatPath digestHex))
+                  `andThen` assertEqual "another name's" (misplaced fixedStorePath) (void (readAt "r:sha256" fixedStorePath digestHex))
+                  `andThen` assertEqual "another hash's" (misplaced recursivePath) (void (readAt "r:sha256" recursivePath (T.replicate 64 "0")))
+                  `andThen` assertEqual "unnamed" (Right ()) (void (fromATerm (derivation (quoted (pathText fixedStorePath) <> ",\"r:sha256\",\"" <> digestHex <> "\""))))
+          (Left err, _) -> Fail err
+          (_, Left err) -> Fail err,
+      -- Upstream reads a hash without a prefix by its length, and hashes
+      -- and writes it in base 16.
+      runTestM "a fixed output's hash reads as the same output in base 16, nix32 and base64, whatever its algorithm and method" $ do
+        result <- QC.quickCheckWithResult QC.stdArgs {QC.chatty = False} (QC.forAll genFixedFile readsInAnySpelling)
+        pure (if QC.isSuccess result then Pass else Fail (T.pack (QC.output result))),
+      -- The path is made from the digest, in whatever spelling it is read.
+      runTest "a fixed output's hash is read in each spelling a hash takes and held in base 16, and the path is checked against it" $
+        case madePath FlatIngestion of
+          Right flatPath ->
+            foldr
+              (\spelling rest -> assertEqual ("spelling " <> spelling) (Right [DerivationOutput "out" flatPath "sha256" digestHex]) (drvOutputs <$> storedRead (derivation (quoted (pathText flatPath) <> ",\"sha256\",\"" <> spelling <> "\""))) `andThen` rest)
+              Pass
+              spellings
+          Left err -> Fail err
     ]
   where
     outputRead fields = fromATerm (derivation fields)
     pathRead path = outputRead (quoted path <> ",\"r:sha256\",\"" <> digestHex <> "\"")
     storedRead = readStoredDerivation noFeatures storedPath
+    spellings = [digestHex, digestNix32, digestBase64]
+    -- A fixed output at the path its content address makes reads as the
+    -- same output holding the digest in base 16, whichever spelling of the
+    -- digest the file uses, whether or not the read knows the derivation's
+    -- name to hold the path to.
+    readsInAnySpelling (FixedFile algo method digest name) = case makeFixedOutputPath name algo method digest of
+      Left err -> QC.counterexample (show err) False
+      Right path ->
+        let field = fileIngestionPrefix method <> algo
+            expected = Right [DerivationOutput "out" path field (bytesToHexText digest)]
+            file spelling = derivation (quoted (pathText path) <> ",\"" <> field <> "\",\"" <> spelling <> "\"")
+            stored = StorePath (T.replicate 32 "0") (name <> ".drv")
+            readUnder spelling =
+              QC.counterexample (T.unpack spelling) $
+                (drvOutputs <$> readStoredDerivation noFeatures stored (file spelling)) QC.=== expected
+                  QC..&&. (drvOutputs <$> fromATerm (file spelling)) QC.=== expected
+         in QC.conjoin (map readUnder [bytesToHexText digest, Nix32.encode digest, B64.encode digest])
+    pathText = storePathToText defaultStoreDir
+    -- The path a fixed output of the derivation named m, fixed to
+    -- 'digestHex' by the method given, is at.
+    madePath method = do
+      digest <- maybe (Left "the digest is not base 16") Right (hexToBytes digestHex)
+      either (Left . T.pack . show) Right (makeFixedOutputPath "m" "sha256" method digest)
     storedPath = StorePath "3zjkafzyrkj5v2ipdaryfpsmsrgp5s1y" "m.drv"
     versioned = "DrvWithVersion(\"xp-dyn-drv\"," <> BS.drop (BS.length "Derive(") (derivation (quoted fixedPath <> ",\"\",\"\""))
     atPath err = "error parsing derivation '/nix/store/3zjkafzyrkj5v2ipdaryfpsmsrgp5s1y-m.drv': " <> err

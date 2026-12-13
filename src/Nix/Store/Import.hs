@@ -11,9 +11,15 @@
 -- A NAR is taken when one of the caller's keys signed its path's info, or
 -- when its content address and references make exactly its path, which
 -- its bytes then have to reproduce.  Its hash and size are held to the
--- bytes that arrive.  A derivation, by any route, is taken only when its
--- outputs make a kind of derivation and each is the path its inputs make
--- ('checkDerivationOutputs').
+-- bytes that arrive.  A derivation that any of these routes takes is
+-- read as a store reads one ('Nix.Derivation.readStoredDerivation'),
+-- which holds a fixed output to the path its content address makes, and is
+-- taken only when its outputs make a kind of derivation, each
+-- input-addressed output is the path its inputs make, and each output's
+-- environment variable names its path ('checkDerivationOutputs').  The
+-- other routes that register a derivation, such as 'Nix.Store.writeDrv',
+-- reach the database's registration, which reads it the same way and makes
+-- none of those checks.
 --
 -- A NAR and a dump arrive a chunk at a time, each step taking the next
 -- chunk, so a daemon can feed them as its client sends them.  What they
@@ -74,7 +80,7 @@ import Database.SQLite.Simple (SQLError)
 import Nix.Daemon.Protocol (ContentAddress, ContentAddressMethod (..), contentAddressFromParts, renderSignature)
 import Nix.Derivation (Derivation (..), DerivationOutput (..), DerivationType (..), derivationType, drvExtension, drvFileDerivation, fixedOutputModulo, inputAddressed, inputAddressedModulo, readStoredDerivation)
 import Nix.ExperimentalFeature (noFeatures)
-import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, hexToBytes, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
+import Nix.Hash (FileIngestionMethod (..), IncrementalHash, bytesToHexText, hashAlgoRefusal, hashFinalizeBytes, hashInitWithAlgo, hashUpdateChunk, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
 import Nix.Logger (Level (..), logTextAt)
 import Nix.Refusal (refusalText)
 import Nix.Store (AddressedPath (..), ArchiveEnd (..), NarFed (..), NarFeed, NarLinks, NarStreamFailure (..), NarUnpackSink, PathRegistration (..), RegistrationTime (..), SignatureRequirement (..), Store (..), Ultimate (..), UpstreamHazard (..), abortNarUnpack, addressMakesPath, addressRegistrable, canonicalizeMetadata, checkNarClaim, closeNarUnpack, endNar, feedNar, fixedReferencesRefusal, isValid, moveNarUnpack, moveOutput, newNarUnpackSink, notContentAddressed, registerPath, registrationFor, startNarFeed, upstreamManagedRefusal, volumeCaseHack, withPathLock)
@@ -563,7 +569,7 @@ registrable store claim = do
   case addressed of
     Left refusal -> pure (Left refusal)
     Right ()
-      | isDerivation sp -> either (pure . Left) (checkDerivationOutputs (stDir store) sp) =<< readDerivationAt (stDir store) sp
+      | isDerivation sp -> either (pure . Left) (checkDerivationOutputs (stDir store) sp) =<< readDerivationFile (stDir store) sp
       | otherwise -> pure (Right ())
   where
     sp = prPath claim
@@ -594,9 +600,7 @@ addTextToStore store name contents refs = runExceptT $ do
       else replacePath store sp $ do
         liftIO (BS.writeFile dest contents)
         liftIO (canonicalizeMetadata dest)
-        when (isDerivation sp) $ do
-          drv <- liftEither (readStoredDerivation noFeatures sp contents)
-          ExceptT (checkDerivationOutputs (stDir store) sp drv)
+        when (isDerivation sp) (ExceptT (checkDerivationOutputs (stDir store) sp contents))
         reg <- liftIO (registrationFor store sp Nothing refs)
         liftIO (registerPath (stDB store) reg {prContentAddress = contentAddressFromParts TextMethod sha256Algo digest})
   pure sp
@@ -607,21 +611,26 @@ addTextToStore store name contents refs = runExceptT $ do
 -- Derivations
 -- ---------------------------------------------------------------------------
 
--- | Whether a derivation's outputs are the paths its inputs make, as
--- upstream checks a derivation it registers: its outputs must make a kind
--- of derivation ('derivationType'), a fixed output's path is the one its
--- hash makes, each output of an input-addressed derivation the one the
--- derivation's masked modulo hash makes, its inputs' modulo hashes read
--- from their @.drv@ files in the store, and each output's environment
--- variable names its path.  The kind is checked first, as 2.36.0 and
--- 2.24.9 check it; 2.34.9 checks it after each fixed output's variable.
--- The refusals are upstream's.  A derivation whose outputs are floating
--- content-addressed or impure is refused: nova-nix builds neither.
-checkDerivationOutputs :: StoreDir -> StorePath -> Derivation -> IO (Either Text ())
-checkDerivationOutputs dir sp drv = runExceptT $ do
+-- | Whether the bytes of the @.drv@ file at a store path are a derivation
+-- a store registers, as upstream checks one: they read as a derivation
+-- ('readStoredDerivation', which holds a fixed output to the path its
+-- content address makes), its outputs make a kind of derivation
+-- ('derivationType'), each output of an input-addressed derivation is the
+-- path the derivation's masked modulo hash makes, its inputs' modulo
+-- hashes read from their @.drv@ files in the store, and each output's
+-- environment variable names its path.  The kind is checked before any
+-- path or variable: 2.24.9 does the same, and 2.36.0 does once it has read
+-- the derivation's options, which nova-nix does not read when it registers
+-- a derivation; 2.34.9 checks it after a fixed output's variable, unless an
+-- input-addressed output's hash works it out sooner.  The refusals are
+-- upstream's.  A derivation whose outputs are floating content-addressed
+-- or impure is refused: nova-nix builds neither.
+checkDerivationOutputs :: StoreDir -> StorePath -> BS.ByteString -> IO (Either Text ())
+checkDerivationOutputs dir sp bytes = runExceptT $ do
+  drv <- liftEither (readStoredDerivation noFeatures sp bytes)
   expected <-
     liftEither (derivationType drv) >>= \case
-      FixedOutput out -> liftEither (fixedOutputPaths out)
+      FixedOutput _ -> pure Map.empty
       InputAddressed -> do
         inputs <- evalStateT (inputModuloHashes dir drv) Map.empty
         made <- liftEither (either (Left . badStorePathText) Right (inputAddressed drvName inputs drv))
@@ -643,19 +652,13 @@ checkDerivationOutputs dir sp drv = runExceptT $ do
   where
     drvName = fromMaybe (spName sp) (T.stripSuffix drvExtension (spName sp))
     unchecked = "derivation '" <> storePathToText defaultStoreDir sp <> "' has outputs with content addresses nova-nix does not check"
-    fixedOutputPaths out = case hexToBytes (doHash out) of
-      Nothing -> Left ("derivation '" <> storePathToText defaultStoreDir sp <> "' has a malformed hash for output '" <> doName out <> "'")
-      Just digest ->
-        let (method, algo) = case T.stripPrefix "r:" (doHashAlgo out) of
-              Just rest -> (NarIngestion, rest)
-              Nothing -> (FlatIngestion, doHashAlgo out)
-         in either (Left . badStorePathText) (Right . Map.singleton (doName out)) (makeFixedOutputPath drvName algo method digest)
 
 -- | The modulo hash (hex) of each input derivation with the outputs taken
 -- from it, in path order, as 'Nix.Derivation.inputAddressed' takes them,
 -- each read from its @.drv@ file in the store, and each derivation hashed
 -- once however many paths reach it.  An input whose outputs make no kind
--- of derivation is refused ('Nix.Derivation.fixedOutputModulo').
+-- of derivation, or are floating content-addressed or impure, is refused
+-- ('Nix.Derivation.fixedOutputModulo').
 inputModuloHashes :: StoreDir -> Derivation -> StateT (Map StorePath Text) (ExceptT Text IO) [(Text, [Text])]
 inputModuloHashes dir drv = traverse (\(input, outs) -> (,outs) <$> moduloHashOf input) (Map.toList (drvInputDrvs drv))
   where
@@ -675,11 +678,15 @@ inputModuloHashes dir drv = traverse (\(input, outs) -> (,outs) <$> moduloHashOf
 -- | The derivation a @.drv@ file in the store holds, or why it cannot be
 -- read.
 readDerivationAt :: StoreDir -> StorePath -> IO (Either Text Derivation)
-readDerivationAt dir sp = do
+readDerivationAt dir sp = (>>= readStoredDerivation noFeatures sp) <$> readDerivationFile dir sp
+
+-- | The bytes of a @.drv@ file in the store, or why they cannot be read.
+readDerivationFile :: StoreDir -> StorePath -> IO (Either Text BS.ByteString)
+readDerivationFile dir sp = do
   contents <- try (BS.readFile (storePathToFilePath dir sp))
   pure $ case contents of
     Left (failure :: IOException) -> Left ("cannot read derivation '" <> storePathToText defaultStoreDir sp <> "': " <> T.pack (displayException failure))
-    Right bytes -> readStoredDerivation noFeatures sp bytes
+    Right bytes -> Right bytes
 
 -- | Whether a store path names a derivation, by its name, as upstream
 -- tells one.

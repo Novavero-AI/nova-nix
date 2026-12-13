@@ -75,6 +75,7 @@ module Nix.Hash
     makeFixedOutputPath,
     makeSourcePath,
     makeOutputPath,
+    outputPathName,
     compressHash,
     sha256Digest,
     sha256LazyHex,
@@ -619,5 +620,12 @@ makeSourcePath name narDigest refs =
 -- 'Left' as 'makeStorePath'.
 makeOutputPath :: Text -> BS.ByteString -> Text -> Either BadStorePath StorePath
 makeOutputPath outName moduloDigest drvName =
-  let pathName = if outName == "out" then drvName else drvName <> "-" <> outName
-   in makeStorePath defaultStoreDir ("output:" <> outName) moduloDigest pathName
+  makeStorePath defaultStoreDir ("output:" <> outName) moduloDigest (outputPathName drvName outName)
+
+-- | The name of the store path of an output of a derivation: the
+-- derivation's name, and for an output other than @out@ a dash and the
+-- output's name after it.
+outputPathName :: Text -> Text -> Text
+outputPathName drvName outName
+  | outName == "out" = drvName
+  | otherwise = drvName <> "-" <> outName

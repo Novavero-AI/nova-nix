@@ -1174,39 +1174,65 @@ testRealise = do
               [(label, heeding env) | (label, env, _) <- cases],
       runTest "structured attributes that are not JSON are an error naming the derivation" $
         assertEqual "not-json" (Left True) (either (Left . T.isPrefixOf unreadable) Right (heeding (structured "{")))
-          `andThen` assertEqual "not-utf8" (Left (unreadable <> "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '\65533'")) (heeding (structured "\xff")),
+          `andThen` assertEqual "not-utf8" (Left notUtf8) (heeding (structured "\xff")),
       -- Upstream's ParsedDerivation constructor runs for every derivation
       -- it has a goal for, before the outputs are looked at and whatever
       -- always-allow-substitutes says.
       runTest "they stop the build though the outputs are valid, and under always-allow-substitutes" $
         let nodes = [fakeNodeWith (structured "\xff") "hello" ["hello-out"] []]
-            stopped (result, events, _) = (either (Left . failureText defaultStoreDir) Right result, events)
-            refused = (Left (unreadable <> "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '\65533'"), [])
-         in assertEqual "valid" refused (stopped (runRealise Set.empty nodes [] ["hello-out"] "hello"))
+            refused = (Left notUtf8, [])
+         in assertEqual "valid" refused (endedWith (runRealise Set.empty nodes [] ["hello-out"] "hello"))
               `andThen` assertEqual
                 "always"
                 refused
-                (stopped (runRealiseUnder alwaysAllowing Realise.BuildNormal (fakeWorld [("hello-out", [])] []) Set.empty nodes "hello")),
+                (endedWith (runRealiseUnder alwaysAllowing Realise.BuildNormal (fakeWorld [("hello-out", [])] []) Set.empty nodes "hello")),
       -- Upstream's goal types its derivation once it has read the
       -- attributes, before it looks at an output (haveDerivation in
       -- derivation-goal.cc at 2.36.0), and nothing catches the error, so
-      -- the call ends.  2.36.0 makes a goal for an input, and so types
-      -- it, only once its dependent has to be built.  2.24.9 and 2.34.9
-      -- hash a goal's inputs as the goal starts, which types them
-      -- (staticOutputHashes, in haveDerivation and in the DerivationGoal
-      -- constructor), so they refuse a valid derivation with such an
-      -- input too.  Only a store changed behind its back holds one.
-      runTest "outputs that make no kind of derivation stop the call as its goal starts, though they are valid" $
-        let stopped (result, events, _) = (either (Left . failureText defaultStoreDir) Right result, events)
-            refused = (Left "can't mix derivation output types", [])
-            mixedApp = [fakeNode "app" ["app-out"] [("hello", ["hello-out"])], mixedHello]
-         in assertEqual "valid" refused (stopped (runRealise Set.empty [mixedHello] [] ["hello-out", "hello-src"] "hello"))
-              `andThen` assertEqual "checked" refused (stopped (runCheck Set.empty [mixedHello] [] ["hello-out", "hello-src"] "hello"))
-              `andThen` assertEqual "an input of a valid derivation" (Right (), [EvReported Realise.AlreadyValid "app-out"]) (stopped (runRealise Set.empty mixedApp [] ["app-out"] "app"))
-              `andThen` assertEqual
-                "an input of one to build"
-                (Left "can't mix derivation output types", [EvQueried (fakePath "app-out")])
-                (stopped (runRealise Set.empty mixedApp [] [] "app")),
+      -- the call ends.  A derivation with no output has none asked of it in
+      -- a realisation, which stops before the goal reads the derivation.
+      runTest "outputs that make no kind of derivation stop the call as its goal starts, whatever shape they are, though they are valid" $
+        foldr
+          ( \(label, outputs, refusal) rest ->
+              let nodes = [untypedHello Map.empty outputs]
+                  valid = map doName outputs
+                  refused = (Left refusal, [])
+               in assertEqual (label <> ", valid") (if null outputs then (Right (), []) else refused) (endedWith (runRealise Set.empty nodes [] valid "hello"))
+                    `andThen` assertEqual (label <> ", checked") refused (endedWith (runCheck Set.empty nodes [] valid "hello"))
+                    `andThen` rest
+          )
+          Pass
+          untypedShapes,
+      -- 2.36.0 makes a goal for an input, and so types it, only once its
+      -- dependent has to be built.  2.24.9 and 2.34.9 hash a goal's inputs
+      -- as the goal starts, which types them (staticOutputHashes, in
+      -- haveDerivation and in the DerivationGoal constructor), so they
+      -- refuse a valid derivation with such an input too.  Only a store
+      -- changed behind its back holds one.
+      runTest "an input whose outputs make no kind of derivation is typed once its dependent has to be built" $
+        foldr
+          ( \(label, outputs, refusal) rest ->
+              let nodes = [fakeNode "app" ["app-out"] [("hello", map doName outputs)], untypedHello Map.empty outputs]
+               in assertEqual (label <> ", of a valid derivation") (Right (), [EvReported Realise.AlreadyValid "app-out"]) (endedWith (runRealise Set.empty nodes [] ["app-out"] "app"))
+                    `andThen` assertEqual (label <> ", of one to build") (Left refusal, [EvQueried (fakePath "app-out")]) (endedWith (runRealise Set.empty nodes [] [] "app"))
+                    `andThen` rest
+          )
+          Pass
+          [shape | shape@(_, outputs, _) <- untypedShapes, not (null outputs)],
+      -- The goal reads the attributes, and then types the outputs, and
+      -- only then looks at which outputs are asked of the derivation.
+      runTest "a derivation whose attributes cannot be read is refused for them, though its outputs make no kind of derivation" $
+        let nodes = [untypedHello (structured "\xff") [addressedOutput "hello-out", fixedOutput "hello-src"]]
+            badAttributes = (Left notUtf8, [])
+         in assertEqual "realise" badAttributes (endedWith (runRealise Set.empty nodes [] ["hello-out", "hello-src"] "hello"))
+              `andThen` assertEqual "check" badAttributes (endedWith (runCheck Set.empty nodes [] ["hello-out", "hello-src"] "hello")),
+      runTest "an output the derivation lacks is asked for after its outputs are typed, so a derivation that makes no kind is refused for that" $
+        let nodes = [untypedHello Map.empty [addressedOutput "hello-out", fixedOutput "hello-src"]]
+            refusal = Realise.InvalidDerivation "can't mix derivation output types"
+            (requested, events, _) = runRequests (fakeWorld [] []) Set.empty nodes [("hello", ["hello-man"])]
+            (checked, _) = checkingNodes nodes (fakeWorld [] []) [(helloDrv, Set.singleton "hello-man")]
+         in assertEqual "requests" (Left (Realise.FailedWith refusal), []) (requested, realiseWork events)
+              `andThen` assertEqual "check" (Left refusal) checked,
       runTestM "in the environment only 1 allows substitutes" $
         property $
           QC.forAll (QC.oneof [pure "1", BS.pack <$> QC.listOf QC.arbitrary]) $ \value ->
@@ -1783,19 +1809,33 @@ testRealise = do
     helloDrv = fakePath "hello.drv"
     helloOut = fakePath "hello-out"
     helloAndGcc = [fakeNode "hello" ["hello-out"] [("gcc", ["gcc-out"])], fakeNode "gcc" ["gcc-out"] []]
-    -- hello with an input-addressed output and a fixed one, which make no
-    -- kind of derivation together.
-    mixedHello = fmap (\node -> node {DepGraph.dnDerivation = withFixedSrc (DepGraph.dnDerivation node)}) (fakeNode "hello" ["hello-out", "hello-src"] [])
-    withFixedSrc drv = drv {drvOutputs = [if doName out == "hello-src" then out {doHashAlgo = "sha256", doHash = T.replicate 64 "0"} else out | out <- drvOutputs drv]}
+    -- hello with the outputs given and an environment, each at the path its
+    -- name makes.
+    untypedHello env outputs = fmap (\node -> node {DepGraph.dnDerivation = (DepGraph.dnDerivation node) {drvOutputs = outputs}}) (fakeNodeWith env "hello" [] [])
+    addressedOutput name = DerivationOutput name (fakePath name) "" ""
+    fixedOutput name = DerivationOutput name (fakePath name) "sha256" (T.replicate 64 "0")
+    -- Outputs that make no kind of derivation, and upstream's refusal of
+    -- each: a fixed output beside an input-addressed one, beside another
+    -- fixed one, and named other than out, and none.
+    untypedShapes =
+      [ ("mixed", [addressedOutput "hello-out", fixedOutput "hello-src"], "can't mix derivation output types"),
+        ("two fixed", [fixedOutput "out", fixedOutput "z"], "only one fixed output is allowed for now"),
+        ("one fixed not named out", [fixedOutput "hello-out"], "single fixed output must be named \"out\""),
+        ("none", [], "must have at least one output")
+      ]
+    -- A call's result, as the text of its failure, and the events it left.
+    endedWith (result, events, _) = (either (Left . failureText defaultStoreDir) Right result, events)
     pkgDrv = fakePath "pkg.drv"
-    -- Check requests of a derivation with two outputs, in the world given.
-    checkingEach world =
+    -- Check requests of the derivations in a graph, in the world given.
+    checkingNodes nodes world =
       (`runState` world)
         . Realise.realiseEach
           (Realise.RealiseSettings Realise.NoFallback Realise.HeedAllowSubstitutes)
           Realise.BuildCheck
           (fakeRealiseEffects Set.empty)
-          (DepGraph.DepGraph (Map.fromList [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []]))
+          (DepGraph.DepGraph (Map.fromList nodes))
+    -- 'checkingNodes' of a derivation with two outputs.
+    checkingEach = checkingNodes [fakeNode "pkg" ["pkg-bin", "pkg-lib"] []]
     threeOutputLib = fakeNode "lib" ["lib-out", "lib-dev", "lib-doc"] []
     -- app asks lib for lib-dev, and mid, which app also asks for, asks it
     -- for lib-out.
@@ -1812,6 +1852,8 @@ testRealise = do
     elsewhere = StoreDir "elsewhere"
     helloDrvName = T.replicate 32 "h" <> "-hello.drv"
     unreadable = "cannot process __json attribute of '" <> helloDrvName <> "': "
+    -- What 'unreadable' says of an attribute that is no UTF-8.
+    notUtf8 = unreadable <> "[json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '\65533'"
     drvWith env = DepGraph.dnDerivation (snd (fakeNodeWith env "hello" ["hello-out"] []))
     heeding env =
       Realise.derivationAttrs helloDrv (drvWith env) >>= Realise.substitutesAllowed Realise.HeedAllowSubstitutes helloDrv

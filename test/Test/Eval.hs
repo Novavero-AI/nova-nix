@@ -13373,8 +13373,10 @@ testClassIFollowups = do
       -- parity rows "an input whose outputs make no kind of derivation",
       -- each fixed output at the path its hash makes, which upstream's
       -- reader checks, and each oracle refuses a dependent of each in
-      -- these words.
-      runTest "an input read from the store whose outputs make no kind of derivation is refused in upstream's words" $
+      -- these words, unless the dependent is a fixed-output derivation,
+      -- which upstream hashes from its output alone, before it reads an
+      -- input.
+      runTest "an input read from the store whose outputs make no kind of derivation is refused in upstream's words, unless the dependent is fixed-output" $
         let output name base = DerivationOutput name (StorePath (T.take 32 base) (T.drop 33 base))
             fixedHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             input outputs = Derivation outputs Map.empty [] X86_64_Linux "/bin/sh" [] Map.empty
@@ -13383,9 +13385,16 @@ testClassIFollowups = do
               "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; dep = builtins.appendContext \"x\" { \""
                 <> inputPath
                 <> "\" = { outputs = [ \"out\" ]; }; }; }).drvPath"
+            fixedDependent =
+              "(derivation { name = \"t\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputHashMode = \"flat\"; outputHashAlgo = \"sha256\"; outputHash = \""
+                <> fixedHash
+                <> "\"; dep = builtins.appendContext \"x\" { \""
+                <> inputPath
+                <> "\" = { outputs = [ \"out\" ]; }; }; }).drvPath"
             out = output "out" "9zicq1m4wy4bv50xa4l1jk4kpyy41kih-x" "sha256" fixedHash
+            mixedOutputs = [output "dev" "00000000000000000000000000000000-x-dev" "" "", out]
             cases =
-              [ ([output "dev" "00000000000000000000000000000000-x-dev" "" "", out], "can't mix derivation output types"),
+              [ (mixedOutputs, "can't mix derivation output types"),
                 ([out, output "z" "8ca4k5mg6j3294zycgf7acl4vm1zn769-x-z" "sha256" fixedHash], "only one fixed output is allowed for now"),
                 ([output "dev" "pk1cnwg5nak36775nf7nn4iy32gj8qdh-x-dev" "sha256" fixedHash], "single fixed output must be named \"out\""),
                 ([], "must have at least one output")
@@ -13394,6 +13403,7 @@ testClassIFollowups = do
               "refusals"
               [Left refusal | (_, refusal) <- cases]
               [void (evalNixStub (Map.singleton inputPath (input outputs)) dependent) | (outputs, _) <- cases]
+              `andThen` assertEqual "a fixed-output dependent" (Right ()) (void (evalNixStub (Map.singleton inputPath (input mixedOutputs)) fixedDependent))
     ]
 
 -- | Filesystem-touching upstream conformance cases.
