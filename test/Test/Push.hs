@@ -416,7 +416,7 @@ testPushMultipart = do
   createDirectoryIfMissing True topSource
   createDirectoryIfMissing True goneSource
   BS.writeFile (goneSource </> "payload") "gone"
-  BS.writeFile (source </> "payload") (BS.pack (take payloadBytes (cycle [0 .. 250])))
+  BS.writeFile (source </> "payload") payload
   BS.writeFile (topSource </> "payload") "small"
   results <- withTempStore $ \store -> do
     addToStore store source sp Nothing []
@@ -436,7 +436,11 @@ testPushMultipart = do
     -- Large enough for a NAR of at least three parts, so a part has parts
     -- before and after it.
     payloadBytes = 3000
+    payload = BS.pack (take payloadBytes (cycle [0 .. 250]))
     testPartBytes = 1024
+    -- A path of that size signed under a key name that is not UTF-8, a
+    -- signature its narinfo leaves out.
+    spSigned = StorePath (T.replicate 32 "k") "large-unspellably-signed"
     multipartCases store sp spTop spGone partSize nar narObject =
       sequence
         [ runTest "the test NAR is at least three parts" $
@@ -489,6 +493,17 @@ testPushMultipart = do
             pure $
               delivered testPartBytes outcome
                 `andThen` assertEqual "requests" ([HashList] ++ inParts ++ [NarInfoPut] ++ inParts ++ published) (kinds outcome),
+          -- The second upload prepares the path again, as the first did.
+          runTestM "a NAR uploaded again warns once, by the path, of a signature its narinfo leaves out" $ do
+            (logger, said) <- recordingLogger
+            imported <- importTree store spSigned (NAR.NarRegular False payload) unspellablyNamed Nothing
+            outcome@(result, _) <- withModelCache (once Complete (Refuse "502 Bad Gateway")) (\base -> pushPaths (config base partSize) ((localPushSource store) {psLogger = logger}) [spSigned])
+            warnings <- filter ((== LevelWarn) . fst) <$> said
+            pure $
+              assertEqual "imported" (Right ()) imported
+                `andThen` assertEqual "push" (Right (PushSummary 1 0)) result
+                `andThen` assertEqual "uploads begun" 2 (countOf Begin outcome)
+                `andThen` assertEqual "warnings" [(LevelWarn, leftOutWarning spSigned)] warnings,
           runTestM "a cache that keeps losing parts fails the push after three uploads, naming the request and the server's message" $ do
             outcome@(result, _) <- pushTo (always (Part 2) LoseParts) partSize
             pure $

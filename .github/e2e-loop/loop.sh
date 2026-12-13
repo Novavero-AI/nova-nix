@@ -229,7 +229,20 @@ echo "store B path: $OUT_B"
 # executable bit and symlinks included), so comparing the two cache
 # objects byte for byte is the tree-identity assert.
 push_from "$STORE_A" "$DUMP_A_URL" none "$OUT_A"
+# Store B's path came from the loop cache, so it carries the loop key's
+# signature and is pushed with that Sig line, and dump B signs with the
+# same key.  The push passes its round-trip check, which asks for a Sig
+# line beyond those it sent, because nova-cache writes its own signature
+# again: it appends it when it signs a narinfo, without looking for it
+# among the lines it was sent.
 push_from "$STORE_B" "$DUMP_B_URL" none "$OUT_B"
+# The narinfo dump B stores therefore holds that line twice.  This holds
+# the server to writing it again, whatever rule the push's round-trip
+# check applies.
+DUMP_B_CACHE_SIG=$(grep -h -m 1 "^Sig: $KEY_NAME:" "$DUMP_B_STORE/narinfo/$PATH_HASH"*) \
+  || fail "the narinfo dump B stores holds no Sig line of the $KEY_NAME key"
+[ "$(grep -Fxc "$DUMP_B_CACHE_SIG" "$DUMP_B_STORE/narinfo/$PATH_HASH"*)" -eq 2 ] \
+  || fail "the narinfo dump B stores does not hold the $KEY_NAME signature twice: nova-cache no longer writes its signature again for a path that carries it, which the push's round-trip check relies on"
 NAR_A=$(sole_nar "$DUMP_A_STORE")
 NAR_B=$(sole_nar "$DUMP_B_STORE")
 [ "$(basename "$NAR_A")" = "$(basename "$NAR_B")" ] \

@@ -547,9 +547,12 @@ pushPaths cfg source roots =
       -- Phase 1: NARs, one at a time.  What is kept for phase 2 is each
       -- path's narinfo and how its upload ended, and neither holds the
       -- NAR's bytes ('mkNarInfo' forces what it takes from the artifact),
-      -- so each NAR is dropped once uploaded.
+      -- so each NAR is dropped once uploaded.  The signatures a narinfo
+      -- leaves out are warned of here, once for the path: a NAR uploaded
+      -- again prepares the path again, and that upload does not warn.
       uploaded <- forM missing $ \sp -> do
-        (narInfo, upload) <- uploadNar logger manager cfg source 0 sp
+        (narInfo, leftOut, upload) <- uploadNar logger manager cfg source 0 sp
+        logLeftOut logger sp leftOut
         pure (sp, narInfo, upload)
       -- Phase 2: narinfos, only after every NAR is in place, in the
       -- closure's deps-first order: a freshly announced path's references
@@ -580,16 +583,18 @@ fetchRemoteHashes manager cfg = do
 
 -- | Serialize a store path to a NAR, cross-check the source's NAR hash,
 -- and upload the bytes, given how many uploads of the NAR this push has
--- begun before.  Returns the narinfo to publish in phase 2, and whether
--- the cache confirmed the NAR.
-uploadNar :: Logger -> HTTP.Manager -> PushConfig -> PushSource -> Int -> StorePath -> ExceptT Text IO (NarInfo, NarUpload)
+-- begun before.  Returns the narinfo to publish in phase 2, the
+-- signatures of the path that narinfo leaves out ('mkNarInfo'), and
+-- whether the cache confirmed the NAR.  The caller warns of the
+-- signatures left out, since a NAR uploaded again re-enters here for the
+-- same path.
+uploadNar :: Logger -> HTTP.Manager -> PushConfig -> PushSource -> Int -> StorePath -> ExceptT Text IO (NarInfo, [Signature], NarUpload)
 uploadNar logger manager cfg source begun sp = do
   (artifact, info) <- preparePath (pcCompression cfg) source sp
   let (narInfo, leftOut) = mkNarInfo artifact sp info
   logNar logger sp artifact
-  logLeftOut logger sp leftOut
   upload <- sendNar logger manager cfg begun (niUrl narInfo) (paBytes artifact)
-  pure (narInfo, upload)
+  pure (narInfo, leftOut, upload)
 
 -- | What a push reads of one store path before it sends it: its NAR,
 -- packaged as the compression asks, and the record the source holds of
@@ -661,7 +666,9 @@ publishNarInfo logger manager cfg source sp narInfo upload = do
       NarUnconfirmed begun completion
         | status == HTTP.status400 && begun < maxNarUploads -> do
             logLine logger (retryTag <> refused <> "; uploading the NAR again")
-            (resent, reupload) <- uploadNar logger manager cfg source begun sp
+            -- The signatures the narinfo leaves out are the first upload's,
+            -- and were warned of then.
+            (resent, _, reupload) <- uploadNar logger manager cfg source begun sp
             publishNarInfo logger manager cfg source sp resent reupload
         | otherwise ->
             throwError (refused <> "; the NAR's last completion: " <> completion <> " (" <> countedUploads begun <> " begun)")
@@ -672,17 +679,18 @@ publishNarInfo logger manager cfg source sp narInfo upload = do
 
 -- | Fetch a just-pushed narinfo back and require the cache's signature on
 -- it, given the narinfo as it was sent: a @Sig@ line beyond those sent,
--- which the path carried.  nova-cache writes its signature after the
--- lines it was sent, again when one of them is that signature already,
--- so what is left of the lines that come back, once each line sent is
--- taken from them once, is what the cache signed.
+-- the lines sent counted as a multiset, each taken once from the lines
+-- that come back.  nova-cache appends its signature to the @Sig@ lines it
+-- was sent when it signs a narinfo, whether or not one of them is that
+-- signature already.  So a path that the cache's key signed already,
+-- which carries that signature, passes because the cache writes it
+-- again, and the narinfo the cache stores holds the line twice.
 --
 -- The check is exact for a server that writes its signature so, and for
--- no other: one that kept each signature once would answer, for a path
--- that carries its signature already, the lines it was sent, and the
--- check would fail a push that the server signed.  A push has no way to
--- tell the cache's signature from one the path carried, since it does not
--- know the cache's public key.
+-- no other: one that kept each signature once would answer such a path
+-- with the lines it was sent, and the check would fail a push that the
+-- server signed.  A push has no way to tell the cache's signature from
+-- one the path carried, since it does not know the cache's public key.
 verifySignedRoundTrip :: Logger -> HTTP.Manager -> PushConfig -> StorePath -> NarInfo -> ExceptT Text IO ()
 verifySignedRoundTrip logger manager cfg sp sent = do
   let object = narInfoFileName sp
