@@ -325,6 +325,7 @@ library
     cbits/nn_unixsock.c
     cbits/nn_pipe.c
     cbits/nn_service.c
+    cbits/nn_peer.c
   include-dirs:     cbits
   -- -Werror deliberately NOT baked in: a future gcc/clang adding a new
   -- -Wall diagnostic must not retroactively break installing published
