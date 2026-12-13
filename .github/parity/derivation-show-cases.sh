@@ -8,10 +8,13 @@
 # x86_64-linux with no user config or overlays.  Both commands evaluate
 # purely unless a case gives --impure, which is what reading the search path
 # takes.  Both print the JSON of the derivation twice: alone, in the layout a
-# pipe gets, and with --recursive and --pretty.  Their stdout must match byte
-# for byte, and both must exit 0.
+# pipe gets, and with --recursive and --pretty.  Both evaluate read-write, so
+# each writes the derivation and its closure to its store, and both then
+# print the derivation a third time, read back from the store by its path,
+# with --recursive and --pretty.  Their stdout must match byte for byte, and
+# both must exit 0.
 #
-# A case that takes --refused is run once, with no other flag, and both
+# A case that takes --refused is run once, with its other flags, and both
 # commands must fail with the same final line of stderr, the message the
 # error ends in, whatever trace comes before it.
 #
@@ -48,6 +51,10 @@ scratch=$(mktemp -d) || exit 1
 trap 'rm -rf "$scratch"' EXIT
 export XDG_CACHE_HOME="$scratch/cache"
 mkdir -p "$scratch/store"
+# No case substitutes anything, so neither command is given a cache, and a
+# path a case needs valid that no cache has is refused without the network.
+NIX_CONFIG="${NIX_CONFIG:+$NIX_CONFIG$'\n'}substituters ="
+export NIX_CONFIG
 
 pkgsBinding='pkgs = import <nixpkgs> { system = "x86_64-linux"; config = { }; overlays = [ ]; };'
 
@@ -136,6 +143,40 @@ compare() {
   fi
 }
 
+# One comparison of a derivation read back from the store by its path: the
+# case's label and the derivation's base name, which both evaluating runs
+# wrote to their stores with its closure.  Upstream's store is the one its
+# nix opens, whose store directory is /nix/store, and nova-nix's is its own,
+# as in compare.
+compareStored() {
+  local label=$1
+  local name=$2
+  local upSecs upStatus novaSecs novaStatus
+  checked=$((checked + 1))
+
+  upSecs=$(timed "$scratch/up.out" "$scratch/up.err" \
+    nix derivation show --extra-experimental-features nix-command \
+    --recursive --pretty "/nix/store/$name")
+  upStatus=$?
+  novaSecs=$(timed "$scratch/nova.out" "$scratch/nova.err" \
+    "$novaBin" derivation show --store "$scratch/store" \
+    --recursive --pretty "$scratch/store/$name")
+  novaStatus=$?
+
+  if [ "$upStatus" -eq 0 ] && [ "$novaStatus" -eq 0 ] && [ -s "$scratch/up.out" ] && cmp -s "$scratch/up.out" "$scratch/nova.out"; then
+    # shellcheck disable=SC2059
+    printf "$rowFormat" "$label" stored "${upSecs}s" "${novaSecs}s" ok "$(wc -c <"$scratch/up.out" | tr -d ' ')"
+  else
+    failures=$((failures + 1))
+    # shellcheck disable=SC2059
+    printf "$rowFormat" "$label" stored "${upSecs}s" "${novaSecs}s" DIFF "$name"
+    explain "$upStatus" "$novaStatus"
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+      echo "::error title=derivation show mismatch::nova-nix and upstream Nix disagree on case '$label' (stored)"
+    fi
+  fi
+}
+
 # The message an error ends in: the last non-empty line of a stderr file,
 # without its indentation.
 lastLine() {
@@ -143,21 +184,22 @@ lastLine() {
 }
 
 # One refusal: the case's label and expression, which both commands must
-# fail on, ending in the same message.
+# fail on, ending in the same message, and the flags both take.
 compareRefusal() {
   local label=$1
   local expr=$2
   local wrapped="let $pkgsBinding in ($expr)"
   local upSecs upStatus upMessage novaSecs novaStatus novaMessage
+  shift 2
   checked=$((checked + 1))
 
   upSecs=$(timed "$scratch/up.out" "$scratch/up.err" \
     nix derivation show --extra-experimental-features nix-command \
-    -I "nixpkgs=$nixpkgs" --expr "$wrapped")
+    -I "nixpkgs=$nixpkgs" "$@" --expr "$wrapped")
   upStatus=$?
   novaSecs=$(timed "$scratch/nova.out" "$scratch/nova.err" \
     "$novaBin" derivation show --store "$scratch/store" \
-    -I "nixpkgs=$nixpkgs" -I "nix=$repoRoot/data/nix" --expr "$wrapped")
+    -I "nixpkgs=$nixpkgs" -I "nix=$repoRoot/data/nix" "$@" --expr "$wrapped")
   novaStatus=$?
   upMessage=$(lastLine "$scratch/up.err")
   novaMessage=$(lastLine "$scratch/nova.err")
@@ -211,10 +253,16 @@ while read -r label rest <&3 || [ -n "$label" ]; do
     exit 2
   fi
   if [ -n "$refused" ]; then
-    compareRefusal "$label" "$expr"
+    compareRefusal "$label" "$expr" ${flags[@]+"${flags[@]}"}
   else
     compare "$label" alone "$expr" ${flags[@]+"${flags[@]}"}
+    # The one derivation upstream printed alone, by its base name, which is
+    # the first member of the document's derivations.
+    stored=$(sed -n 's/^{"derivations":{"\([^"]*\.drv\)".*/\1/p' "$scratch/up.out")
     compare "$label" closure "$expr" --recursive --pretty ${flags[@]+"${flags[@]}"}
+    if [ -n "$stored" ]; then
+      compareStored "$label" "$stored"
+    fi
   fi
 done 3<"$caseFile"
 

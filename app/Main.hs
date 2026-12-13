@@ -76,7 +76,7 @@ import Nix.Eval.CallDepth (topLevelCallDepth)
 import Nix.Eval.CanonPath (canonPathValue)
 import Nix.Eval.DerivedPath (DerivedTarget (..), singleDerivedTarget)
 import Nix.Eval.GetDrvs (PackageInfo, getDerivations, packageAttrs, queryDrvPath, queryOutputName, requireDrvPath)
-import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), ImportTarget (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sessionQueries, sourceCopies, untracedFailure, withEvalSession)
+import Nix.Eval.IO (EvalFailure (..), EvalIO, EvalState (..), ImportTarget (..), SessionSettings (..), SessionStore (..), evalBaseEnv, evalSearchPath, nixPathValue, readImportTarget, renderEvalFailure, resolveImportTarget, resolveSearchPathRoots, runEvalIOTraced, sourceCopies, untracedFailure, withEvalSession)
 import Nix.Eval.Policy (ImportFromDerivation (..), hostPathRules)
 import Nix.Eval.Print (Forcing (..), printAmbiguous)
 import Nix.Eval.SourceError (notRegularFileMessage)
@@ -820,12 +820,35 @@ evalTargetFound findIn config opts storeDir store dataDir target attrPath action
 -- derivations found more than once counted once, in path order.  An
 -- output of a derivation stands for its derivation, and a store path that
 -- is not a derivation's is read as 'derivationOfPath' says.  The target is
--- named as @-A@ names it, none for the target itself.
+-- named as @-A@ names it, none for the target itself.  The two steps are
+-- 'installedTargets', which evaluates, and 'targetDrvPaths', which asks
+-- the store.
 installableDrvPaths :: EvalState -> DeriverUse -> Maybe T.Text -> Installed -> IO (Set.Set StorePath)
-installableDrvPaths st deriverUse attrPath = \case
-  InstalledPackages packages -> Map.keysSet <$> packageOutputs st attrPath packages
-  InstalledPath (BuiltTarget drvSP _) -> pure (Set.singleton drvSP)
-  InstalledPath (OpaqueTarget path) -> Set.singleton <$> derivationOfPath deriverUse (fromMaybe "" attrPath) path
+installableDrvPaths st deriverUse attrPath installed = installedTargets st attrPath installed >>= targetDrvPaths deriverUse attrPath
+
+-- | What an installable names, as upstream's @toDerivedPaths@ gives it:
+-- each output a derivation found installs ('packageOutputs'), which
+-- evaluates its @drvPath@, and the store path or output a path or a string
+-- names.  The target is named as @-A@ names it, none for the target
+-- itself.
+installedTargets :: EvalState -> Maybe T.Text -> Installed -> IO [DerivedTarget]
+installedTargets st attrPath = \case
+  InstalledPackages packages -> builtTargets <$> packageOutputs st attrPath packages
+  InstalledPath derived -> pure [derived]
+  where
+    builtTargets grouped = [BuiltTarget drvSP output | (drvSP, outputs) <- Map.toAscList grouped, output <- Set.toAscList outputs]
+
+-- | The @.drv@ path each target stands for, those of one derivation
+-- counted once, in path order, as upstream's @toDerivations@ reads them:
+-- an output stands for its derivation, and a store path for the one
+-- 'derivationOfPath' finds, which asks the store.  The target is named as
+-- @-A@ names it, none for the target itself.
+targetDrvPaths :: DeriverUse -> Maybe T.Text -> [DerivedTarget] -> IO (Set.Set StorePath)
+targetDrvPaths deriverUse attrPath = fmap Set.fromList . traverse drvPathOf
+  where
+    drvPathOf = \case
+      BuiltTarget drvSP _ -> pure drvSP
+      OpaqueTarget path -> derivationOfPath deriverUse (fromMaybe "" attrPath) path
 
 -- | The outputs each derivation found installs, grouped by its @.drv@
 -- path, those of a derivation found more than once together, as upstream's
@@ -1154,22 +1177,44 @@ trustCommand config opts store openings dataDir target attrPath format layout = 
 -- for a path value or a string of a store path that is not a derivation's
 -- the one that made it ('derivationOfPath').  A target that is a store
 -- path is not evaluated: a derivation is read from the store once the
--- store says it is valid, and any other path stands for its deriver.  The
--- session is read-only ('withReadOnlySession'), as @trust@'s is.
+-- store says it is valid, and any other path stands for its deriver.
+--
+-- The session is read-write, as @build@'s is, since upstream's command
+-- never sets @readOnlyMode@ (@CmdShowDerivation@ in derivation-show.cc,
+-- an @InstallablesCommand@ that calls @toDerivations@): what an import
+-- from derivation names is added and built, @builtins.storePath@ and
+-- @builtins.appendContext@ make the path they name valid, and what
+-- evaluation made, each derivation's @.drv@ with the derivations and
+-- sources it refers to, is added to the store once evaluation succeeds,
+-- where upstream writes each object as it makes it.  The add comes before
+-- anything that can fail after evaluation, as upstream's writes do: the
+-- lookup of a deriver for a store path the target names, the read of each
+-- derivation and the JSON.  The document prints after the store has
+-- closed.  A store directory upstream Nix's database also manages is
+-- refused before a target is evaluated, when the store is opened
+-- directly, as @build@ refuses it, since a session there writes each tree
+-- evaluation makes into the store's directory as it makes it; a target
+-- that is a store path is not evaluated, writes nothing and is read there
+-- as anywhere.
 derivationShowCommand :: NixConfig -> CliOpts -> CommandStore -> OpeningScope -> FilePath -> Target -> Maybe T.Text -> ShownDerivations -> JsonLayout -> IO ()
 derivationShowCommand config opts store openings dataDir target attrPath shown layout = do
   let storeDir = commandStoreDir store
   named <- storedTargetNamed storeDir target attrPath
-  derivations <- withReadOnlySession config opts store openings $ \session -> do
-    let queries = snd (sessionQueries session)
-        deriverUse = FindDeriver (sqValidDerivers queries)
+  case named of
+    NotInStore -> refuseUpstreamManaged "derivation show" store
+    StoredPath _ -> pure ()
+  derivations <- withCommandStore store config opts (buildConfigFor config opts openings) $ \ops -> do
+    let session = ReadWriteSession ops
+        deriverUse = FindDeriver (sqValidDerivers (soQueries ops))
     case named of
       StoredPath path -> do
         drvSP <- derivationOfPath deriverUse (T.pack (storePathToFilePath storeDir path)) path
         cwd <- getCurrentDirectory
         withCliSession opts config storeDir session dataDir cwd RegionsCollect $ \st -> shownDerivations storeDir st shown [drvSP]
-      NotInStore -> evalTargetInstallable config opts storeDir session dataDir target attrPath $ \st installed ->
-        installableDrvPaths st deriverUse attrPath installed >>= shownDerivations storeDir st shown . Set.toAscList
+      NotInStore -> evalTargetInstallable config opts storeDir session dataDir target attrPath $ \st installed -> do
+        targets <- installedTargets st attrPath installed
+        sessionObjects st >>= soAddEvalObjects ops >>= either (failWith . refusalReport) pure
+        targetDrvPaths deriverUse attrPath targets >>= shownDerivations storeDir st shown . Set.toAscList
   document <- either (failWith . ("error: " <>)) pure (derivationsJson derivations)
   printJson layout document
 

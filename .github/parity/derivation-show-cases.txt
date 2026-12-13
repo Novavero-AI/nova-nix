@@ -1,13 +1,14 @@
 # Cases for derivation-show-cases.sh: a label, any flags the case takes
-# (--impure for both evaluators, or --refused, which expects both to fail in
+# (--impure for both evaluators, and --refused, which expects both to fail in
 # the same words), then an expression for a derivation.  `pkgs` is the pinned
 # nixpkgs for x86_64-linux with no user config or overlays, and a relative
 # path resolves against this directory.
 #
 # Each case is printed twice by each evaluator, once as the derivation alone
 # on one line and once with --recursive and --pretty, so that between them
-# every scope and layout is compared.  A case earns its place by reaching
-# JSON that no other does.
+# every scope and layout is compared, and a third time read back by its path
+# from the store the evaluation wrote it to.  A case earns its place by
+# reaching JSON that no other does.
 
 # Two outputs, an argument and an environment value that needs escaping, and
 # an environment value in UTF-8 beyond ASCII and in the control range.
@@ -38,6 +39,13 @@ drv-deep       let inner = derivation { name = "inner"; system = "x86_64-linux";
 # has no input derivation for it, and --recursive follows the source's
 # references to it.
 source-text    let dep = derivation { name = "dep"; system = "x86_64-linux"; builder = "/bin/sh"; }; note = builtins.toFile "note" (builtins.unsafeDiscardOutputDependency dep.drvPath); in derivation { name = "top"; system = "x86_64-linux"; builder = "/bin/sh"; args = [ note ]; }
+
+# Evaluation is read-write, as upstream's is, so storePath and appendContext
+# make the store path they name valid, and fail for one no cache has
+# (prim_storePath in primops.cc, prim_appendContext in context.cc).
+# storePath is refused in pure evaluation, and appendContext is not.
+unheld-path    --refused --impure  derivation { name = "unheld"; system = "x86_64-linux"; builder = "/bin/sh"; src = builtins.storePath "/nix/store/00000000000000000000000000000000-parity-show-unheld"; }
+unheld-context --refused  derivation { name = "unheld"; system = "x86_64-linux"; builder = "/bin/sh"; src = builtins.appendContext "/nix/store/00000000000000000000000000000000-parity-show-unheld" { "/nix/store/00000000000000000000000000000000-parity-show-unheld" = { path = true; }; }; }
 
 # A real package and its whole bootstrap.  Importing nixpkgs reads the search
 # path, which evaluation refuses unless it is impure.

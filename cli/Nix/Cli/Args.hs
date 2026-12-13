@@ -583,7 +583,7 @@ buildsTarget kind = case kind of
 -- | Whether a target command runs builders whose directories
 -- @keep-failed@ can keep.  @trust@ builds only with builtins, which keep
 -- nothing, so it takes no flag for the setting.  @derivation show@
--- evaluates as @eval@ does, whose import from derivation can run one.
+-- evaluates read-write, and an import from derivation there can run one.
 runsBuilders :: TargetCommand -> Bool
 runsBuilders kind = case kind of
   BuildsTarget -> True
