@@ -418,6 +418,8 @@ testEvalArithmetic = do
         assertEval "applied-sub" "let __sub = a: b: c: a + b + c; in (1 - 2) 3" (VInt 6),
       runTest "a with binding __sub is not what - calls" $
         assertEval "with-sub" "with { __sub = a: b: 9; }; 5 - 1" (VInt 4),
+      runTest "a let binding __sub is what - calls inside a with that binds it too" $
+        assertEval "let-over-with-sub" "let __sub = a: b: 7; in with { __sub = a: b: 9; }; 1 - 2" (VInt 7),
       runTest "a binding of __sub that is no function is refused as a call" $
         assertEvalError "sub-not-function" "let __sub = 1; in 1 - 2" "attempt to call something which is not a function but an integer: 1",
       runTest "a binding of __sub that takes one argument is refused as a call of what it gives" $

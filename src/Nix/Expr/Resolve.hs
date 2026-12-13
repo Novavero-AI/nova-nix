@@ -281,7 +281,7 @@ data OperatorFunction
     BaseBuiltin
   | -- | The variable some other binding of the name makes, which the
     -- operator calls.
-    BoundFunction Expr
+    BoundFunction !Expr
 
 -- | The function the call of a builtin an operator is made of calls: its
 -- variable resolved as any other, with no position, as upstream's parser
