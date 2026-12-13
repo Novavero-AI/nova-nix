@@ -53,7 +53,7 @@ import Nix.Daemon.Connection (ServerConfig (..))
 import Nix.Daemon.Dial (addressPresence)
 import Nix.Daemon.Listen (DaemonOptions (..), ListenFailure (..), TrustOverride, authSettingsFor, closeListener, daemonSocketPath, openListener, serveListener)
 import Nix.Daemon.LocalStore (newServedStore, serveLocal)
-import Nix.Daemon.Ops (ClientSettings (..), currentBuilderAccount)
+import Nix.Daemon.Ops (ClientSettings (..), builderAccountFor)
 import Nix.Daemon.Protocol (Verbosity (..), Version (..), featureRealisationWithPath, latestVersionNumber)
 import Nix.Daemon.Service (ServiceHost (..), hostLogger, reportRunning, serviceName, withServiceHost)
 import Nix.Daemon.StoreChoice (StoreChoice (..), StoreProbe (..), StoreTarget (..), chooseStore, parseStoreTarget, storeOverride, storeReference)
@@ -1969,7 +1969,7 @@ daemonCommand config opts trust socketPathArg = void . withServiceHost serviceNa
               scNixVersion = BC.pack versionLine,
               scVerbosity = daemonVerbosity,
               scConfig = config,
-              scBuilderAccount = currentBuilderAccount
+              scBuilderAccount = builderAccountFor currentHost
             }
     listener <- openListener socketPath >>= either (refuse . listenRefusal) pure
     (reportRunning host >> serveListener logger (DaemonOptions trust auth (serveLocal served server)) listener) `finally` closeListener listener

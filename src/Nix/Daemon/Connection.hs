@@ -136,8 +136,8 @@ data ServerConfig = ServerConfig
     scVerbosity :: !Verbosity,
     -- | The daemon's settings, which each connection starts from.
     scConfig :: !NixConfig,
-    -- | What the daemon's builds run as, which decides whether a client it
-    -- does not trust may build ('authorize').
+    -- | Which clients the daemon lets have a build made, a client it does
+    -- not trust included or not ('authorize').
     scBuilderAccount :: !BuilderAccount
   }
 

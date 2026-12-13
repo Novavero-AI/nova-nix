@@ -91,6 +91,7 @@ import Nix.Derivation (Derivation (..), DerivationOutput (..), Platform (..), cu
 import Nix.Eval (NixValue (..), unrestrictedPolicy)
 import Nix.Eval.IO (EvalState (..), SessionStore (..), newEvalStateWith, sourceCopies)
 import Nix.Hash (FileIngestionMethod (..), bytesToHexText, makeFixedOutputPath, makeSourcePath, makeTextPath, sha256Digest)
+import Nix.Host (currentHost)
 import Nix.Logger (ActivityStart (..), Logger, plainLogger)
 import qualified Nix.Profile.Generation as Gen
 import qualified Nix.Profile.Manifest as Manifest
@@ -114,7 +115,7 @@ import System.IO.Error (ioeGetErrorString, ioeSetErrorString, mkIOError, resourc
 import qualified System.Info as SI
 import qualified System.OsPath as OP
 import System.Timeout (timeout)
-import Test.Daemon (buildsAsDaemonRefusal, socketTestMicros, withSocketDaemon)
+import Test.Daemon (socketTestMicros, untrustedBuildRefusal, withSocketDaemon)
 import Test.DaemonClient (Logged (..), Standing (..), barPath, channelTransport, eventLogger, fooPath, missingPath, sampleInfo, serverConfigAt, standing, withNarHash)
 import Test.Harness (TestResult (..), andThen, assertEqual, cannotCheckMessage, evalNixIOIn, findTestShell, forceRemoveIfExists, mkTestBuildDrv, runTest, runTestM, symlinksAvailable, throwawayKey)
 import Test.Push (cacheListing)
@@ -1692,20 +1693,20 @@ servedTests =
                   `andThen` assertEqual "the build an activity of the logger, its builder's line the activity's" [LoggedStart building, LoggedActivityLine building "hi", LoggedStop building] activity
                   `andThen` rooted,
       -- A build runs as the daemon's own account where the daemon has no
-      -- build users, which a client it does not trust may not ask for.
-      runTestM "a build through a daemon that builds as its own account stops with the daemon's refusal for a client it does not trust, and is made for one it trusts" $ do
+      -- build users, and only a client it trusts may then ask for one.
+      runTestM "a build through a daemon that lets only a client it trusts build stops with the daemon's refusal for a client it does not trust, and is made for one it trusts" $ do
         shell <- findTestShell
         case builtRecipe shell of
           Left failure -> pure (Fail failure)
           Right (built@(drvPath, _, _), builtOutput) -> do
             let building trust expectedBuild expectedValid =
-                  withServedDaemonFor trust Ops.BuildsAsDaemon unsandboxed $ \served ->
+                  withServedDaemonFor trust Ops.OnlyTrustedMayBuild unsandboxed $ \served ->
                     withDaemonStore (servedConfig served) (servedConnector served) $ \ops -> do
                       added <- soAddEvalObjects ops noObjects {eoDerivations = derivationMap [built]}
                       realised <- soBuild ops [(drvPath, Set.singleton "out")]
                       valid <- isValid (servedStore served) builtOutput
                       pure (assertEqual "added" (Right ()) added `andThen` assertEqual "built" expectedBuild realised `andThen` assertEqual "valid" expectedValid valid)
-            refused <- building Proto.NotTrusted (Left (RealisationStopped (TE.encodeUtf8 buildsAsDaemonRefusal) 1)) False
+            refused <- building Proto.NotTrusted (Left (RealisationStopped (TE.encodeUtf8 untrustedBuildRefusal) 1)) False
             made <- building Proto.Trusted (Right ()) True
             pure (refused `andThen` made),
       -- Upstream's daemon checks the outputs a client names, each of
@@ -2004,7 +2005,7 @@ withServedDaemon = withServedDaemonConfigured defaultNixConfig
 
 -- | 'withServedDaemon', the daemon's own settings given.
 withServedDaemonConfigured :: NixConfig -> (Served -> IO TestResult) -> IO TestResult
-withServedDaemonConfigured = withServedDaemonFor Proto.Trusted Ops.currentBuilderAccount
+withServedDaemonConfigured = withServedDaemonFor Proto.Trusted (Ops.builderAccountFor currentHost)
 
 -- | 'withServedDaemonConfigured' for a client the daemon trusts or not,
 -- served by a daemon whose builds run as the account given.
