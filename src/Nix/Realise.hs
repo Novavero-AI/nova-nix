@@ -617,9 +617,10 @@ data RealiseSettings = RealiseSettings
 
 -- | Why realising a graph stopped.
 data RealiseFailure
-  = -- | A derivation failed to build, with what upstream records of that
-    -- and the builder's report, as bytes, since it may end in lines a
-    -- builder wrote ('buildLogTailMessage').
+  = -- | A derivation failed to build, or was refused a build before any
+    -- builder ran, with what upstream records of that and the report, as
+    -- bytes, since a builder's report may end in lines it wrote
+    -- ('buildLogTailMessage').
     BuildFailed !BuildFault !ByteString
   | -- | A cache could not be asked about a path ('QueryFailed').
     CacheQueryFailed !Text
@@ -655,9 +656,9 @@ data RealiseFailure
 
 -- | How a derivation's build failed ('reBuild', 'reCheck').
 data FailedBuild
-  = -- | The builder failed, or what it left was refused, with what
-    -- upstream records of that and the report, as bytes
-    -- ('BuildFailed').
+  = -- | The builder failed, what it left was refused, or the build was
+    -- refused before any builder ran ('InputRejectedFault'), with what
+    -- upstream records of that and the report, as bytes ('BuildFailed').
     BuilderStopped !BuildFault !ByteString
   | -- | A fixed output had other contents than the derivation fixes, or
     -- referenced a store path, with what upstream records of that and the
@@ -790,12 +791,13 @@ cannotBuildMessage drvPath drv reason =
       [] -> ""
       paths -> "\nOutput paths:" <> foldMap (("\n  " <>) . spelled) paths
 
--- | Upstream's report of a build it refuses to run, given the derivation, why
--- it is refused and what to do about it: the derivation named under the
--- logical store directory as 'cannotBuildMessage' names one, then a
--- @Reason:@ line and a @Hint:@ line, as upstream words a build it refuses
--- for local builds being disabled.  It lists no output paths and ends
--- without a full stop.  The message is plain, as 'cannotBuildMessage' is.
+-- | The report of a build refused before any builder runs, given the
+-- derivation, why it is refused and what to do about it: the derivation
+-- named under the logical store directory as 'cannotBuildMessage' names one,
+-- then a @Reason:@ line and a @Hint:@ line, which is the layout of
+-- upstream's refusal of a build because local builds are disabled
+-- (@max-jobs = 0@).  It lists no output paths and ends without a full
+-- stop.  The message is plain, as 'cannotBuildMessage' is.
 refusedBuildMessage :: StorePath -> Text -> Text -> Text
 refusedBuildMessage drvPath reason hint =
   "Cannot build '" <> storePathToText defaultStoreDir drvPath <> "'.\nReason: " <> reason <> "\nHint: " <> hint

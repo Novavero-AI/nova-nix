@@ -52,6 +52,7 @@ module Test.Builder
     testBuiltinRaisesIO,
     testBuiltinSandboxIO,
     testUnknownBuiltinIO,
+    testBuilderAdmissionIO,
     testBuildenvInputs,
     testProfileManifest,
     testProfileGenerations,
@@ -129,7 +130,7 @@ import GHC.IO.Exception (IOException (ioe_description, ioe_errno))
 import HttpFixture (Reply (..), cacheInfoRequest, cacheInfoStating, httpResponse, withBinaryCache, withFetchurlServer, withHttpServer)
 import qualified Network.HTTP.Client as HTTP
 import qualified Network.HTTP.Types.Status as HTTP
-import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderAdmission (..), BuilderEnding (..), BuilderInvocation (..), BuilderRefusal (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderInvocation, builderKindOf, builderRefusalFor, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, rewriteEnv, rewritePlaceholders, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
+import Nix.Builder (AttrsDelivery (..), BuildConfig (..), BuildLayout (..), BuildPlace (..), BuildResult (..), BuildStop (..), BuilderAction (..), BuilderAdmission (..), BuilderEnding (..), BuilderInvocation (..), BuilderRefusal (..), BuilderSpawn (..), DerivationKind (..), EnvironmentShape (..), Placement (..), ReferenceCycle (..), StatusReading (..), attrsDelivery, buildDerivation, buildEnvironment, buildPath, buildWithDeps, builderActionOf, builderInvocation, builderRefusalFor, closureUnder, defaultBuildConfig, endingOfStatus, endingText, execWrapperConfig, execWrapperFor, fetchUrlsFromEnv, homeDirectoryMessage, homeRefusal, homelessShelter, hostEnvironment, hostStatusReading, orderByReferences, readDrvFromStore, realiseEffects, rewriteEnv, rewritePlaceholders, runRealising, scrubAmbient, spawnFor, stopReported, substitutablePaths, substituteFromCaches, substituteOffered, tryFetchUrlsWith, unionEnvs)
 import Nix.Builder.BuildDir (BuildEnding (..), FailedBuilds (..), WorkDir (..), buildDirFor, createBuildDir, withBuildDir)
 import Nix.Builder.BuildUser (signalDescription)
 import Nix.Builder.Buildenv (Activity (..), DerivationsError (..), Element (..), builtinBuildenvBuilder, elementPackages, parseDerivations, runBuiltinBuildenv)
@@ -6461,6 +6462,137 @@ testUnknownBuiltinIO = do
         assertEqual "build and log" (refused, [lead <> "nonesuch" <> trail]) <$> build (OtherPlatform "builtin") "builtin:nonesuch"
     pure (named <> [platformFree])
 
+-- | What a build does with the builder a derivation names
+-- ('builderActionOf'), and what a configuration that refuses builders does
+-- about it ('builderRefusalFor', 'realiseEffects').  A builder is a program
+-- unless its name starts with @builtin:@ in exactly that case, as upstream
+-- tells them apart; of the builtins, those that decode an archive or a NAR
+-- a client supplies are told from those that decode none, by the builtin's
+-- name and the attribute that turns unpacking on.  A refused build is made
+-- under the outputs' locks, and succeeds where they are valid once the
+-- locks are held; a refused check takes no lock.
+testBuilderAdmissionIO :: IO [Bool]
+testBuilderAdmissionIO = do
+  putStrLn "builder/admission"
+  classified <-
+    sequence
+      [ runTest "a builder is classified by what a build does with it, from its name and, for builtin:fetchurl, its unpack attribute" $
+          assertEqual
+            "actions"
+            [(builder, attrs, action) | (builder, attrs, action, _) <- cases]
+            [(builder, attrs, builderActionOf (derivationWith builder attrs)) | (builder, attrs, _, _) <- cases],
+        runTest "a configuration that refuses builders refuses those that spawn a program or decode data a client supplies, and no other, and a configuration that admits them refuses none" $
+          assertEqual
+            "refusals"
+            [(builder, attrs, if refused then Just refusal else Nothing) | (builder, attrs, _, refused) <- cases]
+            [(builder, attrs, builderRefusalFor (under (BuildersRefused refusal)) (derivationWith builder attrs)) | (builder, attrs, _, _) <- cases]
+            `andThen` assertEqual
+              "admitted"
+              [(builder, attrs, Nothing) | (builder, attrs, _, _) <- cases]
+              [(builder, attrs, builderRefusalFor (under BuildersAdmitted) (derivationWith builder attrs)) | (builder, attrs, _, _) <- cases]
+            `andThen` assertEqual "by default" Nothing (builderRefusalFor (defaultBuildConfig (StoreDir "/nix/store")) (derivationWith "/bin/sh" []))
+      ]
+  refusedBuilds <-
+    traverse
+      ( \(builder, attrs) ->
+          inFreshStore ("a build of " <> TE.decodeLatin1 builder <> " with " <> T.pack (show attrs) <> " that is refused where its outputs are not valid is the refusal, with no activity started and the outputs not made") $ \store -> do
+            reports <- newIORef []
+            result <- building (recording store reports (const (pure ()))) (derivationWith builder attrs)
+            reported <- readIORef reports
+            valid <- isValid store outSP
+            pure (assertEqual "result" refusedAs result `andThen` assertEqual "activities" [] (activities reported) `andThen` assertEqual "valid" False valid)
+      )
+      [("/bin/sh", []), ("builtin:unpack", []), ("builtin:fetchzip", []), ("builtin:fetchurl", [("unpack", "1")])]
+  -- The output is not valid when the build asks, and the test makes it so
+  -- once the build is waiting for the lock the test holds.
+  adopted <-
+    inFreshStore "a refused build whose outputs became valid while it waited for their locks succeeds, with no activity started" $ \store -> do
+      reports <- newIORef []
+      waiting <- newEmptyMVar
+      held <- acquirePathLock testLogger (stDir store) outSP
+      (announced, result) <- withAsync (building (recording store reports (\_ -> void (tryPutMVar waiting ()))) (derivationWith "/bin/sh" [])) $ \build -> do
+        announced <- timeout processWaitMicros (takeMVar waiting)
+        makeValid store
+        releasePathLock held
+        (,) announced <$> wait build
+      reported <- readIORef reports
+      pure (assertEqual "the build waited for the lock" (Just ()) announced `andThen` assertEqual "result" (Right ()) result `andThen` assertEqual "activities" [] (activities reported))
+  alreadyValid <-
+    inFreshStore "a refused build whose outputs are valid succeeds, with no activity started" $ \store -> do
+      reports <- newIORef []
+      makeValid store
+      result <- building (recording store reports (const (pure ()))) (derivationWith "/bin/sh" [])
+      reported <- readIORef reports
+      pure (assertEqual "result" (Right ()) result `andThen` assertEqual "activities" [] (activities reported))
+  -- A check that took the output's lock would wait for the test's, which
+  -- it holds until the check is answered or the wait ends.
+  refusedCheck <-
+    inFreshStore "a refused check is the refusal where the outputs are valid, and takes no lock" $ \store -> do
+      reports <- newIORef []
+      makeValid store
+      held <- acquirePathLock testLogger (stDir store) outSP
+      outcome <- timeout processWaitMicros (checking (recording store reports (const (pure ()))) (derivationWith "/bin/sh" [])) `finally` releasePathLock held
+      reported <- readIORef reports
+      pure (assertEqual "answered while the output's lock was held" (Just refusedAs) outcome `andThen` assertEqual "activities" [] (activities reported))
+  pure (classified <> concat refusedBuilds <> adopted <> alreadyValid <> refusedCheck)
+  where
+    outSP = StorePath (T.replicate 31 "b" <> "f") "admission"
+    refusal = BuilderRefusal "why" "what to do"
+    under = underAt (StoreDir "/nix/store")
+    underAt storeDir admission = (defaultBuildConfig storeDir) {bcBuilderAdmission = admission}
+    derivationWith builder attrs = (mkTestBuildDrv "sh" outSP "") {drvBuilder = builder, drvEnv = Map.fromList attrs}
+    -- The realisation's effects over a store, whose locks a build takes in
+    -- its own directory.
+    refusing store = underAt (stDir store) (BuildersRefused refusal)
+    building store drv = let config = refusing store in runRealising config (Realise.reBuild (realiseEffects config store) drv testDrvPath Set.empty)
+    checking store drv = let config = refusing store in runRealising config (Realise.reCheck (realiseEffects config store) drv testDrvPath (Set.singleton "out"))
+    refusedAs = Left (Realise.BuilderStopped Realise.InputRejectedFault (TE.encodeUtf8 (Realise.refusedBuildMessage testDrvPath "why" "what to do")))
+    -- A test over a store of its own, as one test.
+    inFreshStore name body = withTempStore (\store -> pure <$> runTestM name (body store))
+    -- The store with a logger that keeps each activity it is told of and
+    -- reports each message to the function given.
+    recording store reports onMessage =
+      store
+        { stLogger =
+            (textLogger (\_ message -> onMessage message) (const (pure ())))
+              { logActivity = \start -> (const (pure ()), keep ReportedStop) <$ keep (ReportedStart start)
+              }
+        }
+      where
+        keep report = atomicModifyIORef' reports (\earlier -> (report : earlier, ()))
+    activities = filter (not . isMessage)
+    makeValid store = registerPaths (stDB store) [PathRegistration outSP ("sha256:" <> T.replicate 52 "0") 1 Nothing [] NotUltimate Set.empty Nothing RegisteredNow]
+    -- Each builder, the attributes it is given, what a build does with it,
+    -- and whether a configuration that refuses builders refuses it.  The
+    -- prefix is compared in exactly its case, as upstream compares it, so
+    -- another spelling names a program to spawn; a name nova-nix has no
+    -- builtin of only fails; and @unpack@ is the one @builtin:fetchurl@
+    -- reads, true when it is exactly @1@, as upstream reads it.
+    cases :: [(BS.ByteString, [(Text, BS.ByteString)], BuilderAction, Bool)]
+    cases =
+      [ ("/bin/sh", [], SpawnsProgram, True),
+        ("", [], SpawnsProgram, True),
+        ("builtinx", [], SpawnsProgram, True),
+        ("Builtin:fetchurl", [], SpawnsProgram, True),
+        ("BUILTIN:unpack", [], SpawnsProgram, True),
+        ("builtin:fetchurl", [], RunsInProcess, False),
+        ("builtin:fetchurl", [("executable", "1")], RunsInProcess, False),
+        ("builtin:fetchurl", [("unpack", "1")], DecodesInProcess, True),
+        ("builtin:fetchurl", [("unpack", "1"), ("executable", "1")], DecodesInProcess, True),
+        ("builtin:fetchurl", [("unpack", "")], RunsInProcess, False),
+        ("builtin:fetchurl", [("unpack", "0")], RunsInProcess, False),
+        ("builtin:fetchurl", [("unpack", "true")], RunsInProcess, False),
+        ("builtin:fetchzip", [], DecodesInProcess, True),
+        ("builtin:fetchzip", [("unpack", "0")], DecodesInProcess, True),
+        ("builtin:unpack", [], DecodesInProcess, True),
+        ("builtin:buildenv", [], RunsInProcess, False),
+        ("builtin:buildenv", [("unpack", "1")], RunsInProcess, False),
+        ("builtin:nonesuch", [], RunsInProcess, False),
+        ("builtin:Fetchurl", [("unpack", "1")], RunsInProcess, False),
+        ("builtin:fetchurls", [], RunsInProcess, False),
+        ("builtin:", [], RunsInProcess, False)
+      ]
+
 -- | @builtin:buildenv@ through the builder, over packages in the store: a
 -- package the derivation takes as an input, and what a link inside it
 -- leads to when that is an input too, are linked as they always were.  A
@@ -8393,23 +8525,6 @@ testExecWrapper = do
           "duplicate"
           (Left "--exec-wrapper names x86_64-windows twice")
           (execWrapperConfig ["x86_64-windows=/usr/bin/wine", "x86_64-windows=/usr/bin/wine64"]),
-      -- A builtin runs in this process, so a build spawns a program only for
-      -- a builder that is not named as one.
-      runTest "a builder named with the builtin prefix is a builtin, which spawns no program, and any other is a program" $
-        assertEqual
-          "kinds"
-          [Sandbox.BuiltinBuilder, Sandbox.BuiltinBuilder, Sandbox.BuiltinBuilder, Sandbox.ProgramBuilder, Sandbox.ProgramBuilder, Sandbox.ProgramBuilder]
-          [builderKindOf (drvFor currentPlatform) {drvBuilder = builder} | builder <- ["builtin:fetchurl", "builtin:nonesuch", "builtin:", "/bin/sh", "builtinx", ""]],
-      runTest "builds are refused for a derivation whose builder is a program where the configuration refuses them, never for a builtin, and never where they are admitted" $
-        let refusal = BuilderRefusal "why" "what to do"
-            under admission = (defaultBuildConfig (StoreDir "/nix/store")) {bcBuilderAdmission = admission}
-            program = (drvFor currentPlatform) {drvBuilder = "/bin/sh"}
-            builtin = (drvFor currentPlatform) {drvBuilder = "builtin:fetchurl"}
-         in assertEqual
-              "refusals"
-              [Just refusal, Nothing, Nothing, Nothing]
-              [builderRefusalFor (under (BuildersRefused refusal)) program, builderRefusalFor (under (BuildersRefused refusal)) builtin, builderRefusalFor (under BuildersAdmitted) program, builderRefusalFor (under BuildersAdmitted) builtin]
-              `andThen` assertEqual "by default" Nothing (builderRefusalFor (defaultBuildConfig (StoreDir "/nix/store")) program),
       runTest "a launcher keyed on any other spelling does not match" $
         assertEqual
           "near-miss keys"

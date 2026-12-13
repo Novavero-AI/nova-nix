@@ -104,6 +104,7 @@ module Nix.Builder
     SubstitutionAccess (..),
     BuilderAdmission (..),
     BuilderRefusal (..),
+    BuilderAction (..),
     defaultBuildConfig,
 
     -- * Pure pieces (exported for tests)
@@ -128,7 +129,7 @@ module Nix.Builder
     execWrapperConfig,
     execWrapperFor,
     spawnFor,
-    builderKindOf,
+    builderActionOf,
     builderRefusalFor,
     ReferenceCycle (..),
     orderByReferences,
@@ -138,6 +139,11 @@ module Nix.Builder
     unionEnvs,
     fetchUrlsFromEnv,
     tryFetchUrlsWith,
+
+    -- * The realisation's effects (exported for tests)
+    Realising,
+    runRealising,
+    realiseEffects,
   )
 where
 
@@ -504,22 +510,26 @@ data BuildConfig = BuildConfig
     -- once and hands to each run it makes, as upstream opens its
     -- substituters once in a process ('OpeningScope').
     bcCacheOpenings :: !OpeningScope,
-    -- | Whether a derivation whose builder is a program may be built, or
-    -- checked, under this configuration, where "Nix.Realise" finds its
-    -- outputs neither valid nor substitutable ('builderRefusalFor').
+    -- | Whether a build, or a check, under this configuration may run the
+    -- builder of a derivation whose outputs "Nix.Realise" finds neither
+    -- valid nor substitutable ('builderRefusalFor').
     bcBuilderAdmission :: !BuilderAdmission
   }
   deriving (Eq, Show)
 
--- | Whether a build under a configuration may run a program, which is what
--- the builder of a derivation is unless it is a builtin.  A builtin runs in
--- this process and no program is run for it, so it is never refused.
+-- | Whether a build under a configuration may run the builder of a
+-- derivation, which 'builderActionOf' classifies.  A builtin runs in this
+-- process, as the account this process runs as, where upstream runs one in
+-- a sandboxed child as a build user, so a builtin that decodes data a
+-- client supplies would run that decoding at this process's privilege.
 data BuilderAdmission
-  = -- | Every build is made, as upstream makes one for each client it
+  = -- | Every builder is run, as upstream runs the builder of each client it
     -- admits.
     BuildersAdmitted
-  | -- | A build or a check of a derivation whose builder is a program is
-    -- refused, for this reason, before anything is made for it.
+  | -- | A builder that spawns a program, or that decodes data a client
+    -- supplies in this process, is refused, for this reason, before
+    -- anything is made for it.  A builtin that decodes nothing a client
+    -- supplies still runs.
     BuildersRefused !BuilderRefusal
   deriving (Eq, Show)
 
@@ -1094,32 +1104,85 @@ builderRunFor config context drv = case inProcessBuiltin config context drv of
         Left reason -> pure (Left reason)
         Right found -> maybe (Right (runs found)) Left <$> homeRefusal hostEnvironment homelessShelter found
 
--- | The name a derivation's builder gives a builtin, which is what follows
--- 'builtinPrefix', or nothing for a builder that is a program.  Every
--- builder named with the prefix is a builtin that runs in this process
--- ('inProcessBuiltin'), so this decides whether a build spawns a program
--- ('builderKindOf').
-builtinNameOf :: Derivation -> Maybe BS.ByteString
-builtinNameOf = BS.stripPrefix builtinPrefix . drvBuilder
+-- | The builtin a derivation's builder names, which runs in this process
+-- ('inProcessBuiltin').  A builder is a builtin when it starts with
+-- 'builtinPrefix', spelled in exactly that case, whether nova-nix has the
+-- builtin or not, and a program otherwise; so this decides whether a build
+-- spawns a program, and what a build that does not does with its builtin
+-- ('builderActionOf').
+data Builtin
+  = -- | @builtin:fetchurl@, which makes its output of the download as it is
+    -- or of the NAR it holds, as the derivation says ('unpackingOf').
+    FetchurlBuiltin !Unpacking
+  | -- | @builtin:fetchzip@, which unpacks the archive it downloads.
+    FetchzipBuiltin
+  | -- | @builtin:unpack@, which unpacks the archives its inputs hold.
+    UnpackBuiltin
+  | -- | @builtin:buildenv@, which links what the closure of its inputs holds.
+    BuildenvBuiltin
+  | -- | A name nova-nix has no builtin of, which is what follows
+    -- 'builtinPrefix'; the build fails as upstream's builder fails it
+    -- ('unsupportedBuiltin').
+    UnsupportedBuiltin !BS.ByteString
 
--- | What a derivation's builder is: a builtin, which runs in this process, or
--- a program, which a build spawns.
-builderKindOf :: Derivation -> BuilderKind
-builderKindOf = maybe ProgramBuilder (const BuiltinBuilder) . builtinNameOf
+-- | The builtin a derivation's builder names, or nothing for a program.
+builtinOf :: Derivation -> Maybe Builtin
+builtinOf drv = named <$> BS.stripPrefix builtinPrefix builder
+  where
+    builder = drvBuilder drv
+    named name
+      | builder == builtinFetchurlBuilder = FetchurlBuiltin (unpackingOf drv)
+      | builder == builtinFetchzipBuilder = FetchzipBuiltin
+      | builder == builtinUnpackBuilder = UnpackBuiltin
+      | builder == builtinBuildenvBuilder = BuildenvBuiltin
+      | otherwise = UnsupportedBuiltin name
+
+-- | What a build of a derivation does with its builder.
+data BuilderAction
+  = -- | It spawns a program, which runs as the account a spawned builder
+    -- runs as.
+    SpawnsProgram
+  | -- | It runs a builtin in this process that decodes data a client
+    -- supplies: an archive its inputs hold, or an archive or a NAR a URL
+    -- the derivation names serves.
+    DecodesInProcess
+  | -- | It runs a builtin in this process that decodes no archive or NAR: a
+    -- download held to the hash its derivation fixes and written as it was
+    -- served, a tree of links to what its inputs hold, or a name nova-nix
+    -- has no builtin of, which only fails.
+    RunsInProcess
+  deriving (Eq, Show)
+
+-- | What a build of a derivation does with its builder, decided from the
+-- derivation alone, from the builtin it names ('builtinOf') and what the
+-- derivation says of it, which 'inProcessBuiltin' runs the builtin from as
+-- well, so what a builtin does and what it is taken to do are one decision.
+-- A builtin runs in this process as the account this process runs as, where
+-- upstream runs one in a sandboxed child as a build user, which is why one
+-- that decodes data a client supplies is told apart ('BuilderAdmission').
+builderActionOf :: Derivation -> BuilderAction
+builderActionOf drv = maybe SpawnsProgram actionOf (builtinOf drv)
+  where
+    actionOf = \case
+      FetchurlBuiltin KeepDownload -> RunsInProcess
+      FetchurlBuiltin RestoreNar -> DecodesInProcess
+      FetchzipBuiltin -> DecodesInProcess
+      UnpackBuiltin -> DecodesInProcess
+      BuildenvBuiltin -> RunsInProcess
+      UnsupportedBuiltin _ -> RunsInProcess
 
 -- | A derivation's builtin, which runs in this process: one nova-nix has,
 -- or the refusal of a name it has none of.
 inProcessBuiltin :: BuildConfig -> BuildContext -> Derivation -> Maybe (FilePath -> [(Text, FilePath)] -> IO (Either BuilderFailure ()))
 inProcessBuiltin config context drv =
-  builtinRun (buildLogger context) . runnerFor <$> builtinNameOf drv
+  builtinRun (buildLogger context) . runnerFor <$> builtinOf drv
   where
-    runnerFor name
-      | b == builtinFetchurlBuilder = const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv)
-      | b == builtinFetchzipBuilder = runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv
-      | b == builtinUnpackBuilder = withInputs unpackLabel (\inputs -> runBuiltinUnpack inputs (bcUnpackLimits config) drv)
-      | b == builtinBuildenvBuilder = withInputs buildenvLabel (\inputs -> runBuiltinBuildenv (buildLogger context) inputs drv)
-      | otherwise = \_ _ -> pure (Left (unsupportedBuiltin name))
-    b = drvBuilder drv
+    runnerFor = \case
+      FetchurlBuiltin unpacking -> const (runBuiltinFetchurl (buildLogger context) (bcFetchRetry config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) unpacking drv)
+      FetchzipBuiltin -> runBuiltinFetchzip (buildLogger context) (bcFetchRetry config) (bcUnpackLimits config) (stCaseSensitivity (bxStore context)) (bxDrvPath context) drv
+      UnpackBuiltin -> withInputs unpackLabel (\inputs -> runBuiltinUnpack inputs (bcUnpackLimits config) drv)
+      BuildenvBuiltin -> withInputs buildenvLabel (\inputs -> runBuiltinBuildenv (buildLogger context) inputs drv)
+      UnsupportedBuiltin name -> \_ _ -> pure (Left (unsupportedBuiltin name))
     -- A builtin of nova-nix's that fails with a message in its own words.
     thrown inProcess outputDirs = first (BuiltinThrew . TE.encodeUtf8) <$> inProcess outputDirs
     -- A builtin that reads the build's inputs, given its name as its
@@ -2569,18 +2632,18 @@ isWindows = System.Info.os == "mingw32"
 -- shared output-registration path whenever the builtin finds it first.
 --
 -- The output is made as upstream's builtin makes it: the download is the
--- output file, or, when @unpack@ is true, a NAR restored as the output
--- ('Unpacking'); then, when @executable@ is true, the output is made
--- executable ('Marking').  The hash it is held to is the one the
--- derivation declares, in the mode it declares whatever made the output,
--- as upstream holds any fixed output when it registers it
--- ('fixedOutputDigest'): a flat hash needs a regular file its owner may
--- not execute and is of its bytes, and a recursive one is of the output's
--- NAR.  @\<nix\/fetchurl.nix\>@ declares a recursive hash for either
--- attribute.  The store's volume decides how a NAR's names are written
--- and read back.
-runBuiltinFetchurl :: Logger -> FetchRetryPolicy -> CaseSensitivity -> StorePath -> Derivation -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
-runBuiltinFetchurl logger policy sensitivity drvPath drv outputDirs =
+-- output file, or, when the derivation's @unpack@ is true, a NAR restored
+-- as the output, which the 'Unpacking' given says ('unpackingOf'); then,
+-- when @executable@ is true, the output is made executable ('Marking').
+-- The hash it is held to is the one the derivation declares, in the mode it
+-- declares whatever made the output, as upstream holds any fixed output
+-- when it registers it ('fixedOutputDigest'): a flat hash needs a regular
+-- file its owner may not execute and is of its bytes, and a recursive one
+-- is of the output's NAR.  @\<nix\/fetchurl.nix\>@ declares a recursive
+-- hash for either attribute.  The store's volume decides how a NAR's names
+-- are written and read back.
+runBuiltinFetchurl :: Logger -> FetchRetryPolicy -> CaseSensitivity -> StorePath -> Unpacking -> Derivation -> [(Text, FilePath)] -> IO (Either BuiltinFailure ())
+runBuiltinFetchurl logger policy sensitivity drvPath unpacking drv outputDirs =
   case fetcherPlan fetchurlLabel drv outputDirs of
     Left refusal -> pure (threw refusal)
     Right (urls@(firstUrl :| _), outPath, out)
@@ -2594,12 +2657,8 @@ runBuiltinFetchurl logger policy sensitivity drvPath drv outputDirs =
       where
         algo = snd (splitHashMode (doHashAlgo out))
   where
-    env = drvEnv drv
-    unpacking
-      | attrIsTrue envUnpack env = RestoreNar
-      | otherwise = KeepDownload
     marking
-      | attrIsTrue envExecutable env = MarkExecutable
+      | attrIsTrue envExecutable (drvEnv drv) = MarkExecutable
       | otherwise = LeaveMode
     -- Each URL is fetched under the retry policy, and the output it made
     -- is held to the derivation's hash once, after the retries: a
@@ -2792,6 +2851,14 @@ urlsFailed failures = case NE.last failures of
 -- is, or the NAR the download holds, restored.  Upstream restores when
 -- the derivation's @unpack@ is true (@builtinFetchurl@ in fetchurl.cc).
 data Unpacking = KeepDownload | RestoreNar
+
+-- | What a derivation says @builtin:fetchurl@ makes its output of: the NAR
+-- the download holds when its @unpack@ is true, as upstream reads it, and
+-- otherwise the download as it is.
+unpackingOf :: Derivation -> Unpacking
+unpackingOf drv
+  | attrIsTrue envUnpack (drvEnv drv) = RestoreNar
+  | otherwise = KeepDownload
 
 -- | Whether @builtin:fetchurl@ makes its output executable once it is
 -- made: upstream does when the derivation's @executable@ is true, with a
@@ -3754,38 +3821,54 @@ runRealising :: BuildConfig -> Realising a -> IO a
 runRealising config = runQueries (bcCacheOpenings config)
 
 -- | The store, caches and builder that "Nix.Realise" drives, each build
--- and check an activity of the store's logger.
+-- and check an activity of the store's logger.  A build or a check refused
+-- under 'bcBuilderAdmission' starts none, as no builder runs.
 realiseEffects :: BuildConfig -> Store -> RealiseEffects Substitute Realising
 realiseEffects config store =
   RealiseEffects
     { reSubst = substEffects config store,
-      reBuild = \drv drvPath _ -> refusedOr drv drvPath (liftIO (asActivity (Building drvPath) (\reporting -> buildReporting config reporting drv drvPath))),
-      reCheck = \drv drvPath asked -> refusedOr drv drvPath (liftIO (asActivity (Checking drvPath) (\reporting -> checkDerivation config reporting drv drvPath asked))),
+      reBuild = \drv drvPath _ -> liftIO (maybe (asActivity (Building drvPath) (\reporting -> buildReporting config reporting drv drvPath)) (refusedUnlessFinished config store drv drvPath) (builderRefusalFor config drv)),
+      reCheck = \drv drvPath asked -> liftIO (maybe (asActivity (Checking drvPath) (\reporting -> checkDerivation config reporting drv drvPath asked)) (pure . Left . refusedBuild drvPath) (builderRefusalFor config drv)),
       reReport = \status drv -> liftIO (logRealised (stLogger store) status drv)
     }
   where
     asActivity start action = withActivity (stLogger store) start (\logger -> action store {stLogger = logger})
-    refusedOr drv drvPath run = maybe run (pure . Left . refusedBuild drvPath) (builderRefusalFor config drv)
 
 -- | The refusal of a build or a check under 'bcBuilderAdmission', or nothing
 -- where it is made.  "Nix.Realise" builds a derivation only once its outputs
 -- are found neither valid nor substitutable, and checks one on request, so a
--- client is refused no output that is there or that a cache holds.  Only a
--- derivation whose builder is a program is refused: a builtin runs no
--- program of the client's choosing.  A fetching builtin makes an output
--- held to the hash its derivation fixes, and the others read only the
--- closure of their inputs and make what this program makes of it.  Nothing
--- is locked, read or made for a refused build.
+-- client is refused no output that is there or that a cache holds.  A
+-- builder is refused where it spawns a program, which a client chooses, and
+-- where it is a builtin that decodes data a client supplies, which runs in
+-- this process as the account this process runs as ('BuilderAdmission').
+-- A builtin that decodes nothing a client supplies is run: a fetch makes an
+-- output held to the hash its derivation fixes, and a tree of links to what
+-- the closure of the inputs holds is made of what this process reads there.
+-- A refused check takes no lock and reads nothing, as upstream refuses a
+-- check or a repair, which it only makes locally; a refused build takes the
+-- outputs' locks first ('refusedUnlessFinished'), as upstream's does before
+-- it finds it has no builder to run.
 builderRefusalFor :: BuildConfig -> Derivation -> Maybe BuilderRefusal
-builderRefusalFor config drv = case (bcBuilderAdmission config, builderKindOf drv) of
-  (BuildersRefused refusal, ProgramBuilder) -> Just refusal
-  (BuildersRefused _, BuiltinBuilder) -> Nothing
+builderRefusalFor config drv = case (bcBuilderAdmission config, builderActionOf drv) of
+  (BuildersRefused refusal, SpawnsProgram) -> Just refusal
+  (BuildersRefused refusal, DecodesInProcess) -> Just refusal
+  (BuildersRefused _, RunsInProcess) -> Nothing
   (BuildersAdmitted, _) -> Nothing
 
 -- | A build refused before any builder was run, as the failure of the
 -- build that "Nix.Realise" reports it as.
 refusedBuild :: StorePath -> BuilderRefusal -> FailedBuild
 refusedBuild drvPath refusal = BuilderStopped InputRejectedFault (TE.encodeUtf8 (refusedBuildMessage drvPath (brReason refusal) (brHint refusal)))
+
+-- | A build refused under 'bcBuilderAdmission', made as upstream makes one
+-- it will not run: under the outputs' locks, which are taken and the
+-- outputs asked about again first, since another process may have made
+-- them while this one waited for the locks.  A build that finds them valid
+-- has nothing to refuse and succeeds, as 'buildOutputs' does for one it
+-- adopts.  Nothing is read of the inputs, and nothing is made.
+refusedUnlessFinished :: BuildConfig -> Store -> Derivation -> StorePath -> BuilderRefusal -> IO (Either FailedBuild ())
+refusedUnlessFinished config store drv drvPath refusal =
+  either (Left . failedBuild) id <$> stoppingOnException (withOutputLocks config store drv (pure . Right . maybe (Left (refusedBuild drvPath refusal)) (const (Right ()))))
 
 -- | The store and caches a substitution uses: 'bcCaches' asked under
 -- 'bcFallback' and 'bcFetchRetry', and each path that arrives registered

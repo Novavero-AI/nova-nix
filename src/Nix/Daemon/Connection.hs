@@ -136,8 +136,8 @@ data ServerConfig = ServerConfig
     scVerbosity :: !Verbosity,
     -- | The daemon's settings, which each connection starts from.
     scConfig :: !NixConfig,
-    -- | Which clients the daemon lets have a program run for a build, a
-    -- client it does not trust included or not ('BuilderAccount').
+    -- | Which clients the daemon lets have their builders run, a client it
+    -- does not trust included or not ('BuilderAccount').
     scBuilderAccount :: !BuilderAccount
   }
 
@@ -350,7 +350,7 @@ heard (Verbosity level) (Verbosity verbosity) = level <= verbosity
 
 -- | The store's view of an operation's work: its report goes to the
 -- client, it runs under the connection's settings, and it knows whether the
--- daemon trusts the client and which clients may have a program run.
+-- daemon trusts the client and which clients may have their builders run.
 work :: (Monad m) => Env m -> Conn m (Work m)
 work env = do
   settings <- gets sessSettings
