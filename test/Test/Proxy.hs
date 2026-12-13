@@ -2,17 +2,23 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | The proxy a transfer goes through, as upstream's curl picks it from
--- the environment ('Nix.Http.Proxy'), and the routes the transfer
--- manager takes through an HTTP and a SOCKS proxy on loopback
--- ('Nix.Http.Manager').
+-- the environment ('Nix.Http.Proxy'), the routes the transfer manager
+-- takes through an HTTP and a SOCKS proxy on loopback
+-- ('Nix.Http.Manager'), and the socket of each route's connection, which
+-- no program started during the transfer holds.
 module Test.Proxy
   ( testProxyRules,
     testProxyRoutingIO,
+    testInheritedSocketsIO,
+    idleProgramFlag,
+    idleProgram,
   )
 where
 
-import Control.Exception (bracket, bracketOnError, toException)
-import Control.Monad (when)
+import Control.Concurrent.Async (race, waitCatch, withAsync)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar, tryPutMVar)
+import Control.Exception (IOException, bracket, bracketOnError, toException, try)
+import Control.Monad (unless, void, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -60,10 +66,13 @@ import Nix.Store.Path.Internal (StorePath (..))
 import qualified Nix.Substituter as Subst
 import Numeric (showHex)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
-import System.Environment (lookupEnv, unsetEnv)
+import System.Environment (getExecutablePath, lookupEnv, unsetEnv)
 import qualified System.Environment.Blank as Blank
 import System.FilePath ((</>))
+import System.IO (hClose)
 import System.Info (os)
+import qualified System.Process as Proc
+import System.Timeout (timeout)
 import Test.Harness (TestResult (..), andThen, assertEqual, forceRemoveIfExists, runTest, runTestM, testLogger, withTempStore)
 import qualified Test.QuickCheck as QC
 #if !defined(mingw32_HOST_OS)
@@ -594,19 +603,9 @@ data BoundAddress = BoundIPv4 | BoundName | BoundIPv6
 withSocksServer :: SocksStub -> (Int -> IO [SocksSeen] -> IO a) -> IO a
 withSocksServer (SocksStub listening code bound) action = do
   exchanges <- newIORef []
-  bracket listen Socket.close $ \listener -> do
-    listenerPort <- case listening of
-      TcpSocks -> fromIntegral <$> Socket.socketPort listener
-      UnixSocks _ -> pure 0
+  withListener listening $ \listener listenerPort ->
     serveListener OneAtATime listener (serve exchanges) (action listenerPort (readIORef exchanges))
   where
-    listen = case listening of
-      TcpSocks -> listenOn Socket.AF_INET (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
-      UnixSocks path -> listenOn Socket.AF_UNIX (Socket.SockAddrUnix path)
-    listenOn family address = bracketOnError (Socket.socket family Socket.Stream Socket.defaultProtocol) Socket.close $ \sock -> do
-      Socket.bind sock address
-      Socket.listen sock 8
-      pure sock
     serve :: IORef [SocksSeen] -> Socket.Socket -> IO ()
     serve exchanges client = do
       version <- BS.unpack <$> receive client 1
@@ -675,3 +674,135 @@ withSocksServer (SocksStub listening code bound) action = do
           | otherwise = do
               more <- SocketBS.recv sock (count - BS.length got)
               if BS.null more then pure got else go (got <> more)
+
+-- | A socket listening where a stub does, on a loopback port the system
+-- picks or at a Unix socket's path, and its TCP port, 0 on a Unix socket.
+withListener :: SocksListen -> (Socket.Socket -> Int -> IO a) -> IO a
+withListener listening action = bracket listen Socket.close $ \listener -> do
+  listenerPort <- case listening of
+    TcpSocks -> fromIntegral <$> Socket.socketPort listener
+    UnixSocks _ -> pure 0
+  action listener listenerPort
+  where
+    listen = case listening of
+      TcpSocks -> listenOn Socket.AF_INET (Socket.SockAddrInet 0 (Socket.tupleToHostAddress (127, 0, 0, 1)))
+      UnixSocks path -> listenOn Socket.AF_UNIX (Socket.SockAddrUnix path)
+    listenOn family address = bracketOnError (Socket.socket family Socket.Stream Socket.defaultProtocol) Socket.close $ \sock -> do
+      Socket.bind sock address
+      Socket.listen sock 8
+      pure sock
+
+-- ---------------------------------------------------------------------------
+-- A connection's socket
+-- ---------------------------------------------------------------------------
+
+-- | No program started while a transfer's connection is open holds the
+-- connection's socket, for each way the transfer manager opens one: the
+-- listener the transfer connects to, an origin or a proxy, holds its
+-- answer until a program has started, and must see the connection end
+-- while the program still runs ('endingBesideProgram').  The answer is
+-- one the transfer ends its connection at: a whole response, bytes that
+-- are no TLS, a tunnel refused, and a SOCKS5 greeting refused.
+testInheritedSocketsIO :: IO [Bool]
+testInheritedSocketsIO = do
+  putStrLn "http/inherited-sockets"
+  sequence
+    [ runTestM "a program started while an http URL's connection is open does not hold it" $
+        beside TcpSocks (httpResponse "200 OK" "origin") (const []) (\port -> "http://127.0.0.1:" <> port <> "/x"),
+      runTestM "a program started while an https URL's connection is open does not hold it" $
+        beside TcpSocks (httpResponse "400 Bad Request" "") (const []) (\port -> "https://127.0.0.1:" <> port <> "/x"),
+      runTestM "a program started while an https URL's tunnel through an HTTP proxy is open does not hold it" $
+        beside TcpSocks (httpResponse "502 Bad Gateway" "") (\port -> [("https_proxy", "http://127.0.0.1:" <> port)]) (const "https://origin.invalid/x"),
+      runTestM "a program started while a connection to a SOCKS proxy is open does not hold it" $
+        beside TcpSocks noSocksMethod (\port -> [("http_proxy", "socks5h://127.0.0.1:" <> port)]) (const "http://origin.invalid/x"),
+      runTestM "a program started while a connection to a SOCKS proxy's Unix socket is open does not hold it" $
+        if os == "mingw32"
+          then skipping "a Unix socket in a proxy URL is a path from the root, which cannot name a drive"
+          else do
+            path <- (</> "held") <$> getTemporaryDirectory
+            forceRemoveIfExists path
+            result <- beside (UnixSocks path) noSocksMethod (const [("http_proxy", "socks5h://localhost" <> path)]) (const "http://origin.invalid/x")
+            forceRemoveIfExists path
+            pure result
+    ]
+  where
+    beside listening answer variables url = withListener listening $ \listener port ->
+      assertEqual "the connection" EndedBesideProgram
+        <$> withProxyVariables (variables (show port)) (endingBesideProgram listener answer (download (T.pack (url (show port)))))
+    -- A SOCKS5 proxy's answer to a greeting none of whose methods it
+    -- takes.
+    noSocksMethod = BS.pack [5, 255]
+
+-- | How the connection a transfer made ended, for a program started while
+-- it was open.
+data Ending
+  = -- | The listener saw the connection end while the program ran.
+    EndedBesideProgram
+  | -- | The listener did not, for as long as 'endingWindowMicros': the
+    -- program held the connection's socket too, or the transfer never
+    -- closed it.
+    OpenBesideProgram
+  | -- | The transfer ended without a connection to the listener.
+    NeverConnected
+  deriving (Eq, Show)
+
+-- | How the connection a transfer makes to a listener ends, for a program
+-- started while it is open.  The listener reads the connection's first
+-- bytes, a program that runs until its standard input ends is started as
+-- the evaluator starts @git@, with pipes for its standard streams and
+-- every other descriptor left as it is, the listener then sends the
+-- answer, at which the transfer must close the connection, and reads to
+-- the connection's end.  The end reaches the listener once every process
+-- that holds the transfer's socket has closed it, so it comes while the
+-- program runs only if the program does not hold the socket.
+endingBesideProgram :: Socket.Socket -> BS.ByteString -> IO a -> IO Ending
+endingBesideProgram listener answer transfer = do
+  self <- getExecutablePath
+  connected <- newEmptyMVar
+  started <- newEmptyMVar
+  ended <- newEmptyMVar
+  let serve client = do
+        _ <- SocketBS.recv client firstBytes
+        _ <- tryPutMVar connected ()
+        readMVar started
+        SocketBS.sendAll client answer
+        untilEnd client
+        void (tryPutMVar ended ())
+      -- A connection closed with bytes unread ends in a reset.
+      untilEnd client = do
+        received <- try (SocketBS.recv client firstBytes) :: IO (Either IOException BS.ByteString)
+        case received of
+          Right bytes -> unless (BS.null bytes) (untilEnd client)
+          Left _ -> pure ()
+      program = (Proc.proc self [idleProgramFlag]) {Proc.std_in = Proc.CreatePipe, Proc.std_out = Proc.CreatePipe, Proc.std_err = Proc.CreatePipe}
+  serveListener OneAtATime listener serve $
+    withAsync transfer $ \running -> do
+      reached <- race (waitCatch running) (readMVar connected)
+      case reached of
+        Left _ -> pure NeverConnected
+        Right () -> Proc.withCreateProcess program $ \stdinEnd _ _ process -> do
+          putMVar started ()
+          seen <- timeout endingWindowMicros (readMVar ended)
+          mapM_ hClose stdinEnd
+          _ <- Proc.waitForProcess process
+          case seen of
+            Just () -> EndedBesideProgram <$ waitCatch running
+            Nothing -> pure OpenBesideProgram
+  where
+    firstBytes = 4096
+
+-- | How long a connection has to end at its listener once the program
+-- beside it has started, in microseconds.  The end comes at once when the
+-- program does not hold the socket; when it does, the wait is this long
+-- and the test fails.
+endingWindowMicros :: Int
+endingWindowMicros = 10 * 1000 * 1000
+
+-- | The flag that makes the test binary a program that runs until its
+-- standard input ends.
+idleProgramFlag :: String
+idleProgramFlag = "--idle-program"
+
+-- | Run until standard input ends.
+idleProgram :: IO ()
+idleProgram = void BS.getContents

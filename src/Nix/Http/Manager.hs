@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
@@ -27,22 +28,38 @@
 -- through the manager made for them, which is made once and kept for the
 -- process, so the connections of transfers that share their variables
 -- are pooled, as those of http-client-tls's global manager are.  A
--- manager holds one TLS context, which http-client-tls's connections and
--- the ones through a SOCKS proxy share.
+-- manager holds one TLS context, which its TLS connections share.
+--
+-- Each socket a connection is made on is marked so that no program this
+-- process starts inherits it ('closeOnExec'), as upstream marks each of
+-- curl's (@cloexecCallback@ in filetransfer.cc at 2.36.0), before it
+-- connects: the one http-client opens for a plain connection, which it
+-- hands over then, and every other, which is opened here.  The connection
+-- package, which http-client-tls makes a TLS connection by, hands over no
+-- socket it opens, so a TLS connection is made here, as http-client-tls
+-- makes one (@getTlsConnection@ and @getTlsProxyConnection@), on a socket
+-- connected as that package connects one ('hostSocket').  The setting a
+-- TLS connection through an HTTP proxy is made by is named by
+-- http-client's internal module alone, which http-client-tls sets it
+-- through.  A socket that cannot be marked fails its connection, and the
+-- transfer is not retried ('unmarkedSocket').
 module Nix.Http.Manager
   ( transferManager,
     routeRequest,
+    UnmarkedSocket (..),
   )
 where
 
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
-import Control.Exception (IOException, bracketOnError, catch, throwIO, toException, try)
+import Control.Exception (Exception (..), IOException, bracketOnError, catch, throwIO, toException, try)
 import Control.Monad (unless, when)
 import Data.Bits (shiftR, (.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Default.Class (def)
+import Data.Foldable (traverse_)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -50,8 +67,10 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
 import Foreign.C.Types (CSize (..))
+import GHC.IO.Exception (IOException (ioe_description))
 import qualified Network.Connection as NC
 import qualified Network.HTTP.Client as HTTP
+import qualified Network.HTTP.Client.Internal as HTTP (Connection (connectionClose), managerTlsProxyConnection, throwHttp)
 import qualified Network.HTTP.Client.TLS as HTTPS
 import Network.HTTP.Types.Header (hProxyAuthorization)
 import qualified Network.Socket as Socket
@@ -71,6 +90,10 @@ import Nix.Http.Proxy
     readProxyEnvironment,
   )
 import System.IO.Unsafe (unsafePerformIO)
+#if defined(mingw32_HOST_OS)
+import Foreign.Ptr (intPtrToPtr)
+import System.Win32.Types (BOOL, DWORD, HANDLE, failIfFalse_)
+#endif
 
 -- | The manager for the proxy variables the environment holds now: the
 -- one made for them before, or a new one.
@@ -96,9 +119,9 @@ transferManagers = unsafePerformIO (newMVar Map.empty)
 -- the proxy variables given: http-client-tls's settings over one TLS
 -- context, each request given the proxy its URL's route names
 -- ('routeRequest'), and each connection made through the SOCKS proxy the
--- route to its host names, or as http-client and http-client-tls make it.
--- A connection to an HTTP proxy is one to a host whose route is that
--- proxy, so it goes straight there.
+-- route to its host names, or straight to the host.  A connection to an
+-- HTTP proxy is one to a host whose route is that proxy, so it goes
+-- straight there.
 newTransferManager :: ProxyEnvironment -> IO HTTP.Manager
 newTransferManager env = do
   context <- NC.initConnectionContext
@@ -106,41 +129,78 @@ newTransferManager env = do
   HTTP.newManager
     (HTTP.managerSetProxy HTTP.proxyFromRequest settings)
       { HTTP.managerModifyRequest = routeRequest env,
-        HTTP.managerRawConnection = rawConnection <$> HTTP.managerRawConnection settings,
-        HTTP.managerTlsConnection = tlsConnection context <$> HTTP.managerTlsConnection settings
+        HTTP.managerRawConnection = pure rawConnection,
+        HTTP.managerTlsConnection = pure (tlsConnection context),
+        HTTP.managerTlsProxyConnection = pure (tunnelConnection context)
       }
   where
     -- The plain connection of an @http@ URL's route.  http-client hands
     -- the host over as the request's bytes, one character a byte.
-    rawConnection direct address host port = case proxyRoute env PlainScheme (BS8.pack host) of
+    rawConnection address host port = case proxyRoute env PlainScheme (BS8.pack host) of
       Right (SocksRoute socks) ->
         bracketOnError (socksSocket socks host port) Socket.close (`HTTP.socketConnection` chunkSize)
-      _ -> direct address host port
-    -- The TLS connection of an @https@ URL's route, TLS made on a proxied
-    -- socket as http-client-tls makes its own connections
-    -- (@getTlsConnection@ and @convertConnection@).
-    tlsConnection context direct address host port = case proxyRoute env SecureScheme (BS8.pack host) of
-      Right (SocksRoute socks) ->
-        bracketOnError (socksSocket socks host port) Socket.close $ \sock ->
-          bracketOnError (NC.connectFromSocket context sock (tlsParams host port)) NC.connectionClose $ \connection ->
-            HTTP.makeConnection
-              (NC.connectionGetChunk connection)
-              (NC.connectionPut connection)
-              -- Closing TLS writes to the socket, which may be gone by then.
-              (NC.connectionClose connection `catch` \(_ :: IOException) -> pure ())
-      _ -> direct address host port
-    tlsParams host port =
+      _ -> plainConnection address host port
+    -- The TLS connection of an @https@ URL's route: TLS on a socket the
+    -- route's SOCKS proxy has connected to the host, or on one connected
+    -- to it.
+    tlsConnection context _ host port =
+      bracketOnError reached Socket.close $ \sock ->
+        bracketOnError (NC.connectFromSocket context sock (connectionParams host port (Just tlsSettings))) NC.connectionClose clientConnection
+      where
+        reached = case proxyRoute env SecureScheme (BS8.pack host) of
+          Right (SocksRoute socks) -> socksSocket socks host port
+          _ -> hostSocket (HTTP.strippedHostName host) port
+    -- The TLS connection of an @https@ URL through an HTTP proxy: the
+    -- @CONNECT@ http-client wrote, sent on a socket connected to the
+    -- proxy, the proxy's answer, which http-client checks, and then TLS
+    -- with the origin.  http-client gives the proxy's port and not the
+    -- origin's, so the connection is named by the origin's host and the
+    -- proxy's port, as http-client-tls names it.
+    tunnelConnection context connect checkAnswer origin _ proxyHost proxyPort =
+      bracketOnError (hostSocket (HTTP.strippedHostName proxyHost) proxyPort) Socket.close $ \sock ->
+        bracketOnError (NC.connectFromSocket context sock (connectionParams origin proxyPort Nothing)) NC.connectionClose $ \connection -> do
+          NC.connectionPut connection connect
+          tunnel <- clientConnection connection
+          checkAnswer tunnel *> NC.connectionSetSecure context connection tlsSettings
+          pure tunnel
+    connectionParams host port secure =
       NC.ConnectionParams
         { NC.connectionHostname = HTTP.strippedHostName host,
           NC.connectionPort = fromIntegral (port :: Int),
-          NC.connectionUseSecure = Just tlsSettings,
+          NC.connectionUseSecure = secure,
           NC.connectionUseSocks = Nothing
         }
+    -- A connection of the connection package as one of http-client's, as
+    -- http-client-tls's @convertConnection@ makes it.
+    clientConnection connection =
+      HTTP.makeConnection
+        (NC.connectionGetChunk connection)
+        (NC.connectionPut connection)
+        -- Closing TLS writes to the socket, which may be gone by then.
+        (NC.connectionClose connection `catch` \(_ :: IOException) -> pure ())
     chunkSize = 8192
 
 -- | http-client-tls's default TLS settings, its @tlsManagerSettings@'s.
 tlsSettings :: NC.TLSSettings
 tlsSettings = def
+
+-- | http-client's plain connection to a host, each socket it opens
+-- marked ('closeOnExec') as it hands the socket over, between its
+-- opening and its connect ('HTTP.rawConnectionModifySocket').  http-client
+-- takes a failure there as that address's and goes on to the next, as
+-- curl goes on past a socket its callback refused, but only an
+-- 'IOException': on any other its connect waits for an answer no
+-- attempt gives.  So a socket that cannot be marked fails its address
+-- with the system's failure, and the connection then fails as
+-- 'unmarkedSocket' fails it, whatever the other addresses did.
+plainConnection :: Maybe Socket.HostAddress -> String -> Int -> IO HTTP.Connection
+plainConnection address host port = do
+  unmarked <- newIORef Nothing
+  open <- HTTP.rawConnectionModifySocket $ \sock ->
+    closeOnExec sock `catch` \failure -> writeIORef unmarked (Just failure) *> throwIO failure
+  connection <- open address host port `catch` \(failure :: IOException) -> readIORef unmarked >>= maybe (throwIO failure) unmarkedSocket
+  readIORef unmarked >>= traverse_ (\failure -> HTTP.connectionClose connection *> unmarkedSocket failure)
+  pure connection
 
 -- | A request with the HTTP proxy its URL's route names, and its
 -- credentials, and with none when the route names none; a refused proxy
@@ -356,9 +416,7 @@ proxySocket :: SocksPlace -> IO Socket.Socket
 proxySocket place = case place of
   SocksUnixSocket path -> do
     when (BS.length path + 1 > fromIntegral c_nn_unix_path_size) (socksFailure place "Unix socket path too long")
-    bracketOnError (Socket.socket Socket.AF_UNIX Socket.Stream Socket.defaultProtocol) Socket.close $ \sock -> do
-      Socket.connect sock (Socket.SockAddrUnix (BS8.unpack path))
-      pure sock
+    streamSocket Socket.AF_UNIX Socket.defaultProtocol (Socket.SockAddrUnix (BS8.unpack path))
   SocksAt (ProxyEndpoint host port) ->
     bracketOnError (connectedSocket (BS8.unpack host) port) Socket.close $ \sock -> do
       Socket.setSocketOption sock Socket.NoDelay 1
@@ -393,12 +451,97 @@ connectedSocket host port = Socket.getAddrInfo (Just streamHints) (Just host) (J
   where
     tryEach infos = case infos of
       [] -> ioError (userError ("the proxy " <> shownName host <> " resolves to no address"))
-      [info] -> connectTo info
-      info : rest -> try (connectTo info) >>= either (\(_ :: IOException) -> tryEach rest) pure
-    connectTo info =
-      bracketOnError (Socket.socket (Socket.addrFamily info) Socket.Stream (Socket.addrProtocol info)) Socket.close $ \sock -> do
-        Socket.connect sock (Socket.addrAddress info)
-        pure sock
+      [info] -> addressSocket info
+      info : rest -> try (addressSocket info) >>= either (\(_ :: IOException) -> tryEach rest) pure
+
+-- | A stream socket connected to the host and port as the connection
+-- package's @connectTo@ connects one, so a TLS connection is made, and
+-- fails, as one of http-client-tls's: to each address the name resolves
+-- to, of the families this machine has an address of, in turn until one
+-- connects.  A name that resolves to no address fails with that
+-- package's 'NC.HostNotResolved', and one none of whose addresses
+-- connects with its 'NC.HostCannotConnect', which holds each address's
+-- failure, the last first.
+hostSocket :: String -> Int -> IO Socket.Socket
+hostSocket host port = Socket.getAddrInfo (Just hints) (Just host) (Just (show port)) >>= tryEach []
+  where
+    hints = streamHints {Socket.addrFlags = [Socket.AI_ADDRCONFIG]}
+    tryEach failures infos = case infos of
+      info : rest -> try (addressSocket info) >>= either (\failure -> tryEach (failure : failures) rest) pure
+      []
+        | null failures -> throwIO (NC.HostNotResolved host)
+        | otherwise -> throwIO (NC.HostCannotConnect host failures)
+
+-- | A stream socket connected to an address a name resolved to.
+addressSocket :: Socket.AddrInfo -> IO Socket.Socket
+addressSocket info = streamSocket (Socket.addrFamily info) (Socket.addrProtocol info) (Socket.addrAddress info)
+
+-- | A stream socket of a family and protocol connected to an address,
+-- which no program this process starts inherits ('closeOnExec').  One
+-- that cannot be marked fails the connection at once ('unmarkedSocket'),
+-- whatever addresses are left to try.
+streamSocket :: Socket.Family -> Socket.ProtocolNumber -> Socket.SockAddr -> IO Socket.Socket
+streamSocket family protocol address =
+  bracketOnError (Socket.socket family Socket.Stream protocol) Socket.close $ \sock -> do
+    closeOnExec sock `catch` unmarkedSocket
+    Socket.connect sock address
+    pure sock
+
+-- | A socket that could not be marked so that no program this process
+-- starts inherits it ('closeOnExec'), with the system's failure, shown in
+-- upstream's words.  The connection fails with it ('unmarkedSocket'), and
+-- the transfer is not retried: upstream keeps its socket callback's
+-- failure while curl goes on to the host's next address (@cf_socket_open@
+-- in lib\/cf-socket.c and @cf_ip_ballers_run@ in lib\/cf-ip-happy.c at
+-- curl 8.23.0), then fails the transfer with it, whatever curl made of
+-- the connection, and never retries it (@cloexecCallback@ and @finish@ in
+-- filetransfer.cc at 2.36.0).
+newtype UnmarkedSocket = UnmarkedSocket IOException
+  deriving (Show)
+
+instance Exception UnmarkedSocket where
+  displayException (UnmarkedSocket failure) = closeOnExecFailure <> ": " <> ioe_description failure
+
+-- | Fail a connection with a socket that could not be marked: as the
+-- t'UnmarkedSocket' inside an 'HTTP.ConnectionFailure', which http-client
+-- gives the request when it raises it, as it raises a failure to connect.
+unmarkedSocket :: IOException -> IO a
+unmarkedSocket = HTTP.throwHttp . HTTP.ConnectionFailure . toException . UnmarkedSocket
+
+-- | Have no program this process starts inherit a socket, as upstream's
+-- @closeOnExec@ has none inherit one of curl's (libutil's
+-- file-descriptor.cc for each system at 2.36.0): on POSIX the socket is
+-- closed on exec, and on Windows, where a program started with its
+-- handles inherited has every socket network opens, its handle is no
+-- longer one to inherit.  network opens a socket unmarked and takes no
+-- flag for it, so the mark is a call of its own once the socket is open,
+-- as curl's is where the system has no @SOCK_CLOEXEC@ (lib\/cf-socket.c
+-- at curl 8.23.0), and a program another thread starts between the two
+-- calls inherits the socket.
+closeOnExec :: Socket.Socket -> IO ()
+
+-- | Upstream's words for a failure of its @closeOnExec@, before the
+-- system's.
+closeOnExecFailure :: String
+#if defined(mingw32_HOST_OS)
+closeOnExec sock = Socket.withFdSocket sock $ \handle ->
+  failIfFalse_ "SetHandleInformation" (c_SetHandleInformation (intPtrToPtr (fromIntegral handle)) handleFlagInherit 0)
+
+closeOnExecFailure = "changing handle inheritability"
+
+-- | @HANDLE_FLAG_INHERIT@, the flag of a handle a program started with
+-- its handles inherited has.
+handleFlagInherit :: DWORD
+handleFlagInherit = 1
+
+-- | Set the flags of a handle that the mask names to the values given.
+foreign import ccall unsafe "windows.h SetHandleInformation"
+  c_SetHandleInformation :: HANDLE -> DWORD -> DWORD -> IO BOOL
+#else
+closeOnExec sock = Socket.withFdSocket sock Socket.setCloseOnExecIfNeeded
+
+closeOnExecFailure = "setting close-on-exec flag"
+#endif
 
 -- | Hints for a name a stream connects to.
 streamHints :: Socket.AddrInfo

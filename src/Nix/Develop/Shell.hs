@@ -599,14 +599,14 @@ posixReplace program arguments variables = do
   executeFile program True arguments Nothing
 
 -- | Mark every descriptor from 3 up close-on-exec, so that none the
--- process holds reaches the shell: the HTTP client's pool keeps a
--- connection a substitution used open, without the flag.  The descriptors
--- are those the process's descriptor directory lists, @\/proc\/self\/fd@
--- on Linux and @\/dev\/fd@ on macOS, or where neither can be read, every
--- number below the soft limit on open files, or below @OPEN_MAX@ when
--- that limit is infinite, and never past the largest a descriptor can
--- be.  One closed since it was listed, as the listing's own is, is passed
--- over.
+-- process holds reaches the shell: base opens a file without the flag
+-- (@openFile@ at GHC 9.14.1), and so does unix's @openFd@ unless asked
+-- for it.  The descriptors are those the process's descriptor directory
+-- lists, @\/proc\/self\/fd@ on Linux and @\/dev\/fd@ on macOS, or where
+-- neither can be read, every number below the soft limit on open files,
+-- or below @OPEN_MAX@ when that limit is infinite, and never past the
+-- largest a descriptor can be.  One closed since it was listed, as the
+-- listing's own is, is passed over.
 closeOnExec :: IO ()
 closeOnExec = do
   listed <- firstListing descriptorDirectories
