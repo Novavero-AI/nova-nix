@@ -25,7 +25,7 @@ module Test.Daemon
     buildableConfig,
     builtDrvPath,
     builtPath,
-    buildsAsDaemonRefusal,
+    untrustedBuildRefusal,
   )
 where
 
@@ -74,6 +74,7 @@ import Nix.Environment (argumentBytes)
 import Nix.ExperimentalFeature (noFeatures, parseFeatures)
 import Nix.Hash (FileIngestionMethod (..), makeFixedOutputPath, makeSourcePath, sha256Digest)
 import qualified Nix.Hash as Hash
+import Nix.Host (Host (..), currentHost)
 import Nix.Http (FetchRetryPolicy (..), Jitter (..), defaultDownloadAttempts, defaultFetchRetryPolicy)
 import Nix.Logger (ActivityStart (..), Logger)
 import Nix.Push (storePathBasename)
@@ -480,10 +481,10 @@ genRequest version =
     repair = QC.elements [Ops.NoRepair, Ops.Repair]
     mode = QC.elements [Proto.BuildNormal, Proto.BuildRepair, Proto.BuildCheck]
 
--- | Whether a request realises the outputs of a derivation, as a build or
--- a check of them does and a store path as it is does not.
-realisesDerivation :: Ops.Request -> Bool
-realisesDerivation = \case
+-- | Whether a request names the outputs of a derivation, as a build or a
+-- check of them does and a store path as it is does not.
+namesOutputs :: Ops.Request -> Bool
+namesOutputs = \case
   Ops.BuildPaths targets _ -> any derivationOutputs targets
   Ops.BuildPathsWithResults targets _ -> any derivationOutputs targets
   _ -> False
@@ -1149,10 +1150,10 @@ daemonSubstituter, trustedSubstituter :: Text
 daemonSubstituter = "https://cache.example.org/"
 trustedSubstituter = "https://trusted.example.org/"
 
--- | What a daemon that builds as its own account tells a client it does
+-- | What a daemon that lets only a client it trusts build tells one it does
 -- not trust that asks for a build.
-buildsAsDaemonRefusal :: Text
-buildsAsDaemonRefusal = "this daemon runs builds as its own account, so only a user in 'trusted-users' may build through it; ask the daemon's administrator to add you"
+untrustedBuildRefusal :: Text
+untrustedBuildRefusal = "this daemon runs builds as its own account, so only a user in 'trusted-users' may build through it; ask the daemon's administrator to add you"
 
 serverConfigAt :: Proto.Version -> Conn.ServerConfig
 serverConfigAt version =
@@ -1162,7 +1163,7 @@ serverConfigAt version =
       Conn.scNixVersion = serverNixVersion,
       Conn.scVerbosity = Proto.Verbosity 3,
       Conn.scConfig = defaultNixConfig {ncSubstituters = [daemonSubstituter], ncTrustedSubstituters = [trustedSubstituter]},
-      Conn.scBuilderAccount = Ops.currentBuilderAccount
+      Conn.scBuilderAccount = Ops.builderAccountFor currentHost
     }
 
 serverConfig :: Conn.ServerConfig
@@ -1671,7 +1672,7 @@ testDaemonServer = do
                 msgLast
                 ["AddToStoreNar new NoRepair CheckSigs ultimate False"]
               `andThen` served Proto.NotTrusted (le64 14) (msgLast <> le64 1 <> wstr "{censored}" <> wstr (pathOnWire fooPath)) ["FindRoots CensorRoots"],
-      scriptTest "a daemon that builds as its own account refuses a client it does not trust every request that realises a derivation's outputs, and judges each other request as a daemon that builds as build users does" $ \fx ->
+      scriptTest "a daemon that lets only a client it trusts build refuses one it does not trust every request that names a derivation's outputs, and judges each other request as a daemon that lets every admitted client build does" $ \fx ->
         let built = Proto.DerivedBuilt drvPath Proto.AllOutputs
             opaque = Proto.DerivedOpaque fooPath
             settings = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True Map.empty
@@ -1680,18 +1681,18 @@ testDaemonServer = do
             nar repair = Ops.AddToStoreNar (Proto.ValidPathInfo newPath ultimate) repair Ops.NoCheckSigs
             collect = Ops.CollectGarbage (Ops.GCRequest Proto.ReturnLive Proto.WholeStore 0)
             -- Each request with what it is made of for a trusted client,
-            -- for one that is not where builds run as build users, and for
-            -- one that is not where they run as the daemon's account.
+            -- for one that is not where every admitted client may build,
+            -- and for one that is not where only a trusted client may.
             alike request = (request, Ops.Permitted request, Ops.Permitted request, Ops.Permitted request)
             refusedAlike refusal request = (request, Ops.Permitted request, refusal, refusal)
             repairPaths = Ops.RefusedBeforeWork "you are not privileged to repair paths"
             repairStorePaths = Ops.RefusedBeforeWork "you are not privileged to repair store paths"
             repairBuild = Ops.RefusedBeforeWork "repairing is not allowed because you are not in 'trusted-users'"
-            realising request = (request, Ops.Permitted request, Ops.Permitted request, Ops.RefusedBeforeWork buildsAsDaemonRefusal)
+            refusedToUntrusted request = (request, Ops.Permitted request, Ops.Permitted request, Ops.RefusedBeforeWork untrustedBuildRefusal)
             buildRows build =
-              [ realising (build [built] Proto.BuildNormal),
-                realising (build [built] Proto.BuildCheck),
-                realising (build [opaque, built] Proto.BuildNormal),
+              [ refusedToUntrusted (build [built] Proto.BuildNormal),
+                refusedToUntrusted (build [built] Proto.BuildCheck),
+                refusedToUntrusted (build [opaque, built] Proto.BuildNormal),
                 refusedAlike repairBuild (build [built] Proto.BuildRepair),
                 refusedAlike repairBuild (build [opaque] Proto.BuildRepair),
                 alike (build [opaque] Proto.BuildNormal),
@@ -1737,24 +1738,26 @@ testDaemonServer = do
             checkedImports = Ops.Permitted (Ops.AddMultipleToStore Ops.NoRepair Ops.CheckSigs)
          in allFailures
               [ assertEqual (T.pack (show account <> ", " <> show trust <> ": " <> show request)) expected (Ops.authorize account trust request)
-              | (request, trusted, upstream, daemon) <- rows,
+              | (request, trusted, admitted, onlyTrusted) <- rows,
                 (account, trust, expected) <-
-                  [ (Ops.BuildsAsBuildUsers, Proto.Trusted, trusted),
-                    (Ops.BuildsAsDaemon, Proto.Trusted, trusted),
-                    (Ops.BuildsAsBuildUsers, Proto.NotTrusted, upstream),
-                    (Ops.BuildsAsDaemon, Proto.NotTrusted, daemon)
+                  [ (Ops.AdmittedMayBuild, Proto.Trusted, trusted),
+                    (Ops.OnlyTrustedMayBuild, Proto.Trusted, trusted),
+                    (Ops.AdmittedMayBuild, Proto.NotTrusted, admitted),
+                    (Ops.OnlyTrustedMayBuild, Proto.NotTrusted, onlyTrusted)
                   ]
               ],
-      runTestM "whatever a client asks, builds that run as the daemon's account change only the answer to one it does not trust that has a derivation's outputs realised, and make it the refusal where upstream's rules did not refuse it already" $
+      runTestM "whatever a client asks, letting only a trusted client build changes only the answer to one it does not trust that names a derivation's outputs, and makes it the refusal where upstream's rules did not refuse it already" $
         codecProperty $
           QC.forAll (genRequest (protoVersion 38)) $ \request ->
             QC.forAll (QC.elements [Proto.Trusted, Proto.NotTrusted]) $ \trust ->
-              let underBuildUsers = Ops.authorize Ops.BuildsAsBuildUsers trust request
-                  refused = trust == Proto.NotTrusted && realisesDerivation request && underBuildUsers == Ops.Permitted request
+              let underAdmitted = Ops.authorize Ops.AdmittedMayBuild trust request
+                  refused = trust == Proto.NotTrusted && namesOutputs request && underAdmitted == Ops.Permitted request
                in QC.counterexample (show (trust, request)) $
-                    Ops.authorize Ops.BuildsAsDaemon trust request QC.=== if refused then Ops.RefusedBeforeWork buildsAsDaemonRefusal else underBuildUsers,
-      runTest "a daemon's builds run as its own account on Windows, which has no build users, and as upstream's daemon runs them elsewhere" $
-        assertEqual "account" (if SI.os == "mingw32" then Ops.BuildsAsDaemon else Ops.BuildsAsBuildUsers) Ops.currentBuilderAccount,
+                    Ops.authorize Ops.OnlyTrustedMayBuild trust request QC.=== if refused then Ops.RefusedBeforeWork untrustedBuildRefusal else underAdmitted,
+      -- Windows has no build users, so a build there runs as the daemon's
+      -- own account.
+      runTest "a daemon lets every client it admits build on a POSIX host, as upstream's does, and only a client it trusts on Windows" $
+        assertEqual "accounts" [(PosixHost, Ops.AdmittedMayBuild), (WindowsHost, Ops.OnlyTrustedMayBuild)] [(host, Ops.builderAccountFor host) | host <- [minBound .. maxBound]],
       scriptTest "no client may have a collection ignore liveness, and the refusal leaves the connection open" $ \fx ->
         let ignoring = le64 20 <> le64 2 <> le64 1 <> le64 1 <> le64 0 <> le64 0 <> le64 0 <> le64 0
             refused trust =
@@ -2643,10 +2646,10 @@ testDaemonBuilds = do
         -- A build runs as the account the daemon runs as, so where that
         -- is no build user's, a client the daemon does not trust may not
         -- have one run, and is told so before anything is done.
-        runTestM "where the daemon builds as its own account a client it does not trust is refused a build, and the same for a build with results, before its builder runs, as upstream's daemon refuses a request before its work" $ do
-          let message = buildsAsDaemonRefusal
+        runTestM "where only a client the daemon trusts may build, one it does not trust is refused a build, a build with results and a check of a derivation's outputs, before its builder runs, as upstream's daemon refuses a request before its work" $ do
+          let message = untrustedBuildRefusal
               refused request =
-                withBuildableFor Proto.NotTrusted Ops.BuildsAsDaemon buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \store serve -> do
+                withBuildableFor Proto.NotTrusted Ops.OnlyTrustedMayBuild buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \store serve -> do
                   (ended, reply) <- serve [request, reqPath 1 fooPath]
                   valid <- isValid store builtPath
                   pure $
@@ -2657,20 +2660,20 @@ testDaemonBuilds = do
           withResults <- refused (le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0)
           checked <- refused (le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 2)
           pure (built `andThen` withResults `andThen` checked),
-        runTestM "a client the daemon trusts has a build made whatever its builds run as, and one it does not trust has it made where its builds run as build users" $ do
+        runTestM "a client the daemon trusts has a build made whichever clients may build, and one it does not trust has it made where every admitted client may" $ do
           let madeFor trust account =
                 withBuildableFor trust account buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \store serve -> do
                   (ended, _) <- serve [le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0]
                   valid <- isValid store builtPath
                   pure (assertEqual "ended" Conn.ClientClosed ended `andThen` assertEqual "valid" True valid)
-          trustedAsDaemon <- madeFor Proto.Trusted Ops.BuildsAsDaemon
-          trustedAsUsers <- madeFor Proto.Trusted Ops.BuildsAsBuildUsers
-          untrustedAsUsers <- madeFor Proto.NotTrusted Ops.BuildsAsBuildUsers
-          pure (trustedAsDaemon `andThen` trustedAsUsers `andThen` untrustedAsUsers),
+          trustedWhereOnlyTrusted <- madeFor Proto.Trusted Ops.OnlyTrustedMayBuild
+          trustedWhereAdmitted <- madeFor Proto.Trusted Ops.AdmittedMayBuild
+          untrustedWhereAdmitted <- madeFor Proto.NotTrusted Ops.AdmittedMayBuild
+          pure (trustedWhereOnlyTrusted `andThen` trustedWhereAdmitted `andThen` untrustedWhereAdmitted),
         -- A store path as it is is substituted and never built, so a client
         -- the daemon does not trust has it as any other has.
-        runTestM "where the daemon builds as its own account a client it does not trust is still served a path as it is, ensured or realised, and is told no cache holds one none does, the connection going on" $
-          withBuildableFor Proto.NotTrusted Ops.BuildsAsDaemon buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \_ serve -> do
+        runTestM "where only a client the daemon trusts may build, one it does not trust is still served a path as it is, ensured or realised, and is told no cache holds one none does, the connection going on" $
+          withBuildableFor Proto.NotTrusted Ops.OnlyTrustedMayBuild buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \_ serve -> do
             let message = "path '" <> pathOnWire missingPath <> "' is required, but there is no substituter that can build it"
             (ensuredEnd, ensured) <- serve [reqPath 10 missingPath, reqPath 1 missingPath]
             (realisedEnd, realised) <- serve [le64 46 <> wstrs [pathOnWire missingPath] <> le64 0, reqPath 1 missingPath]
@@ -2891,7 +2894,7 @@ withBuildableDrv = withBuildableUnder buildableConfig
 
 -- | 'withBuildableDrv' under the settings given.
 withBuildableUnder :: NixConfig -> Derivation -> (Store -> ([BS.ByteString] -> IO (Conn.ConnectionEnd, BS.ByteString)) -> IO TestResult) -> IO TestResult
-withBuildableUnder = withBuildableFor Proto.Trusted Ops.currentBuilderAccount
+withBuildableUnder = withBuildableFor Proto.Trusted (Ops.builderAccountFor currentHost)
 
 -- | 'withBuildableUnder' for a client the daemon trusts or not, served by
 -- a daemon whose builds run as the account given.

@@ -67,7 +67,7 @@ import System.Exit (ExitCode (..), exitWith)
 import System.IO (BufferMode (..), hSetBuffering, stdout)
 import qualified System.Process as Proc
 import System.Timeout (timeout)
-import Test.Daemon (buildableConfig, buildsAsDaemonRefusal, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, socketTestMicros, withSocketDaemon)
+import Test.Daemon (buildableConfig, builtDrvPath, builtPath, fooPath, helloOver, holdDerivation, socketTestMicros, untrustedBuildRefusal, withSocketDaemon)
 import Test.Harness (TestResult (..), andThen, assertEqual, findTestShell, mkTestBuildDrv, runTest, runTestM)
 import Test.WindowsSandbox (SlotAccount (..), accountPrefix, makeAccount, removeAccount, withAccount, withBuildersGroup, withLogon)
 #else
@@ -244,7 +244,7 @@ pipeTests user name =
                 built <- withClient address (Client.buildPaths [Proto.DerivedBuilt builtDrvPath Proto.AllOutputs] Proto.BuildNormal)
                 valid <- withClient address (Client.isValidPath builtPath)
                 pure (assertEqual "built" expectedBuild built `andThen` assertEqual "valid" expectedValid valid)
-        refused <- building [] (Left (Client.DaemonFailed (daemonError buildsAsDaemonRefusal))) (Right False)
+        refused <- building [] (Left (Client.DaemonFailed (daemonError untrustedBuildRefusal))) (Right False)
         made <- building [TE.encodeUtf8 user] (Right ()) (Right True)
         pure (refused `andThen` made),
       runTestM "a second daemon on the pipe is refused while the first listens" $

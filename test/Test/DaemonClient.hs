@@ -42,6 +42,7 @@ import qualified Nix.Daemon.Connection as Conn
 import qualified Nix.Daemon.Ops as Ops
 import qualified Nix.Daemon.Protocol as Proto
 import Nix.Hash (sha256Digest)
+import Nix.Host (currentHost)
 import Nix.Logger (ActivityStart (..), BuildLogDisplay (..), EscapeFilter (..), Level (..), Logger (..), handleLogger, plainLogger)
 import Nix.Store.Path (StoreDir, defaultStoreDir)
 import Nix.Store.Path.Internal (StorePath (..))
@@ -406,7 +407,7 @@ serverConfigAt version =
       Conn.scNixVersion = nixVersion,
       Conn.scVerbosity = Proto.Verbosity 3,
       Conn.scConfig = defaultNixConfig,
-      Conn.scBuilderAccount = Ops.currentBuilderAccount
+      Conn.scBuilderAccount = Ops.builderAccountFor currentHost
     }
 
 -- | One side of a connection in memory: it reads what the other side
