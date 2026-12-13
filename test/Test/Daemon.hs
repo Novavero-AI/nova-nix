@@ -1674,6 +1674,7 @@ testDaemonServer = do
               `andThen` served Proto.NotTrusted (le64 14) (msgLast <> le64 1 <> wstr "{censored}" <> wstr (pathOnWire fooPath)) ["FindRoots CensorRoots"],
       scriptTest "a daemon that lets only a client it trusts build refuses one it does not trust every request that names a derivation's outputs, and judges each other request as a daemon that lets every admitted client build does" $ \fx ->
         let built = Proto.DerivedBuilt drvPath Proto.AllOutputs
+            builtNamed = Proto.DerivedBuilt drvPath (Proto.someOutputs (Proto.OutputName "out" :| []))
             opaque = Proto.DerivedOpaque fooPath
             settings = Ops.ClientSettings False False False (Proto.Verbosity 3) 1 0 True Ops.unsetCores True Map.empty
             dump = Ops.AddToStore . Ops.AddToStoreRequest "dump" "text:sha256" Set.empty
@@ -1691,6 +1692,7 @@ testDaemonServer = do
             refusedToUntrusted request = (request, Ops.Permitted request, Ops.Permitted request, Ops.RefusedBeforeWork untrustedBuildRefusal)
             buildRows build =
               [ refusedToUntrusted (build [built] Proto.BuildNormal),
+                refusedToUntrusted (build [builtNamed] Proto.BuildNormal),
                 refusedToUntrusted (build [built] Proto.BuildCheck),
                 refusedToUntrusted (build [opaque, built] Proto.BuildNormal),
                 refusedAlike repairBuild (build [built] Proto.BuildRepair),
@@ -2643,23 +2645,26 @@ testDaemonBuilds = do
           withBuildable shell $ \_ serve -> do
             (_, reply) <- serve [le64 9 <> wstrs [pathOnWire missingPath] <> le64 1]
             pure (assertEqual "refused" (msgError "repairing is not available in nova-nix") reply),
-        -- A build runs as the account the daemon runs as, so where that
-        -- is no build user's, a client the daemon does not trust may not
-        -- have one run, and is told so before anything is done.
-        runTestM "where only a client the daemon trusts may build, one it does not trust is refused a build, a build with results and a check of a derivation's outputs, before its builder runs, as upstream's daemon refuses a request before its work" $ do
+        -- A request is judged by what it names, so a client the daemon
+        -- does not trust is refused one for a derivation's outputs that
+        -- are already valid as it is one for outputs not yet made, before
+        -- anything is done.
+        runTestM "where only a client the daemon trusts may build, one it does not trust is refused a build, a build with results and a check of a derivation's outputs, valid already or not, before its builder runs, as upstream's daemon refuses a request before its work" $ do
           let message = untrustedBuildRefusal
-              refused request =
+              refused validBefore request =
                 withBuildableFor Proto.NotTrusted Ops.OnlyTrustedMayBuild buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \store serve -> do
+                  when validBefore (registerPath (stDB store) (PathRegistration builtPath (Hash.formatNixHash (Hash.hashBytes "")) 0 Nothing [] NotUltimate Set.empty Nothing RegisteredNow))
                   (ended, reply) <- serve [request, reqPath 1 fooPath]
                   valid <- isValid store builtPath
                   pure $
                     assertEqual "ended" (Conn.ClosedOnError (Ops.daemonError message)) ended
                       `andThen` assertEqual "refused" (msgError (TE.encodeUtf8 message) <> msgError (TE.encodeUtf8 message)) reply
-                      `andThen` assertEqual "valid" False valid
-          built <- refused (le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0)
-          withResults <- refused (le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0)
-          checked <- refused (le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 2)
-          pure (built `andThen` withResults `andThen` checked),
+                      `andThen` assertEqual "valid" validBefore valid
+              built = le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0
+              withResults = le64 46 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 0
+              checked = le64 9 <> wstrs [pathOnWire builtDrvPath <> "!*"] <> le64 2
+          results <- traverse (uncurry refused) [(validBefore, request) | validBefore <- [False, True], request <- [built, withResults, checked]]
+          pure (allFailures results),
         runTestM "a client the daemon trusts has a build made whichever clients may build, and one it does not trust has it made where every admitted client may" $ do
           let madeFor trust account =
                 withBuildableFor trust account buildableConfig (mkTestBuildDrv shell builtPath "echo built > $out") $ \store serve -> do
