@@ -1316,11 +1316,13 @@ testRealise = do
       -- compares them, is the check effect's to say ("builder/check" pins
       -- the real one); the failure only passes its answer on.
       -- Upstream composes the status from what its worker recorded of the
-      -- failure: a permanent failure 100, a hash mismatch 102, anything it
-      -- records nothing of 1 (build-result.cc at 2.36.0).
+      -- failure: a permanent failure 100, a hash mismatch 102, a build it
+      -- refused to run 100 as a permanent failure, anything it records
+      -- nothing of 1 (build-result.cc at 2.36.0).
       runTest "a failed build exits with the status upstream composes from what its worker records" $
         assertEqual "permanent" 100 (Realise.realiseFailureStatus (Realise.BuildFailed Realise.PermanentFault ""))
           `andThen` assertEqual "hash mismatch" 102 (Realise.realiseFailureStatus (Realise.FixedOutputRejected Realise.HashMismatchFault ""))
+          `andThen` assertEqual "refused to run" 100 (Realise.realiseFailureStatus (Realise.BuildFailed Realise.InputRejectedFault ""))
           `andThen` assertEqual "transient" 1 (Realise.realiseFailureStatus (Realise.BuildFailed Realise.TransientFault ""))
           `andThen` assertEqual "rejected outputs" 1 (Realise.realiseFailureStatus (Realise.BuildFailed Realise.OutputRejectedFault ""))
           `andThen` assertEqual "another refusal of a fixed output" 1 (Realise.realiseFailureStatus (Realise.FixedOutputRejected Realise.OutputRejectedFault ""))

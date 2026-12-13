@@ -98,7 +98,7 @@ import Nix.Daemon.Protocol
     BuildMode (..),
     ContentAddressMethod,
     DaemonError (..),
-    DerivedPath (..),
+    DerivedPath,
     Field (..),
     GCAction (..),
     GCPaths (..),
@@ -584,26 +584,33 @@ absoluteLink link = Right (BS.cons slash (BS.intercalate (BS.singleton slash) (r
 -- Trust
 -- ---------------------------------------------------------------------------
 
--- | Which clients a daemon lets have a build made, which follows from the
--- account its builds run as.
+-- | Which clients a daemon lets have a build run a program, which follows
+-- from the account its builds run as.  A derivation's builder is a program
+-- unless it is a builtin, which runs in the daemon's own process, so a
+-- client the daemon does not let have a program run is still served every
+-- output that is valid or that a cache holds, and every build that only
+-- runs builtins; the daemon refuses it a build that would run a program
+-- ("Nix.Daemon.LocalStore"), once the outputs are found neither valid nor
+-- substitutable.
 data BuilderAccount
-  = -- | Every client the daemon admits may build, as upstream's daemon
-    -- builds for each whatever its builds run as: a build user where the
-    -- daemon is root on Linux or macOS, and its own account where it is
+  = -- | Every client the daemon admits may have a program run, as upstream's
+    -- daemon builds for each whatever its builds run as: a build user where
+    -- the daemon is root on Linux or macOS, and its own account where it is
     -- not.
     AdmittedMayBuild
-  | -- | Only a client the daemon trusts may build.  A build runs as the
-    -- account the daemon runs as, so a client that could ask for one could
-    -- run any builder as that account and write the store paths other
-    -- clients run.
+  | -- | Only a client the daemon trusts may have a program run.  A build
+    -- runs as the account the daemon runs as, so a client that could ask
+    -- for one could run any builder as that account and write the store
+    -- paths other clients run.
     OnlyTrustedMayBuild
   deriving (Eq, Show)
 
 -- | The rule of a daemon on a host.  Windows has no build users yet, so a
 -- build there runs as the account the daemon runs as, and only a client
--- the daemon trusts may build.  Windows takes 'AdmittedMayBuild' once a
--- build through the daemon runs as the account of a build slot, one of the
--- accounts the Windows sandbox makes for builds, in place of the daemon's.
+-- the daemon trusts may have a program run.  Windows takes
+-- 'AdmittedMayBuild' once a build through the daemon runs as the account of
+-- a build slot, one of the accounts the Windows sandbox makes for builds,
+-- in place of the daemon's.
 builderAccountFor :: Host -> BuilderAccount
 builderAccountFor PosixHost = AdmittedMayBuild
 builderAccountFor WindowsHost = OnlyTrustedMayBuild
@@ -620,26 +627,15 @@ data Authorization
     RefusedInWork !Text
   deriving (Eq, Show)
 
--- | What a client may ask, given who may have the daemon build and how far
--- the daemon trusts the client.  Upstream's rules: a client the
--- daemon does not trust may not repair (an import's or a build's repair is
--- not atomic), its imports are always held to the signatures the store
+-- | Upstream's rules for what a client may ask.  A client the daemon
+-- does not trust may not repair (an import's or a build's repair is not
+-- atomic), its imports are always held to the signatures the store
 -- trusts and are never ultimate, and the roots it is shown are censored
 -- ('rootCensoring').  No client may have a collection ignore liveness.
 -- A refusal before work and one in work differ only in that the second
 -- leaves the connection open, which is where upstream checks each.
---
--- Upstream builds for every client it admits, whatever its builds run as.
--- Where only a client the daemon trusts may build ('OnlyTrustedMayBuild'),
--- any other is refused every request that names a derivation's outputs, as
--- a build, a check or a build with results, whether or not the outputs are
--- already valid or a cache holds them: a request is judged by what it
--- names, before any work, and not by whether a builder would run.  Such a
--- client may still ask for a store path as it is, which is substituted and
--- never built, and every other request is judged as it is where every
--- admitted client may build.
-authorize :: BuilderAccount -> Trust -> Request -> Authorization
-authorize account trust request = case request of
+authorize :: Trust -> Request -> Authorization
+authorize trust request = case request of
   AddToStore upload
     | untrusted && atsRepair upload == Repair -> RefusedBeforeWork repairPathsRefusal
   AddToStoreNar (ValidPathInfo path info) repair _
@@ -652,24 +648,12 @@ authorize account trust request = case request of
     | untrusted -> RefusedBeforeWork repairBuildRefusal
   BuildPathsWithResults _ BuildRepair
     | untrusted -> RefusedBeforeWork repairBuildRefusal
-  BuildPaths targets _
-    | refusedBuild targets -> RefusedBeforeWork untrustedBuildRefusal
-  BuildPathsWithResults targets _
-    | refusedBuild targets -> RefusedBeforeWork untrustedBuildRefusal
   VerifyStore _ Repair
     | untrusted -> RefusedInWork repairPathsRefusal
   CollectGarbage _ IgnoreLiveness -> RefusedInWork "you are not allowed to ignore liveness"
   _ -> Permitted request
   where
     untrusted = trust == NotTrusted
-    refusedBuild targets = untrusted && account == OnlyTrustedMayBuild && any namesOutputs targets
-
--- | Whether a derived path names the outputs of a derivation, as opposed
--- to a store path as it is, which is substituted and never built.
-namesOutputs :: DerivedPath -> Bool
-namesOutputs = \case
-  DerivedOpaque _ -> False
-  DerivedBuilt _ _ -> True
 
 -- | Upstream's refusals of a repair to a client it does not trust, each
 -- worded as the operations that raise it word it.
@@ -677,12 +661,6 @@ repairPathsRefusal, repairStorePathsRefusal, repairBuildRefusal :: Text
 repairPathsRefusal = "you are not privileged to repair paths"
 repairStorePathsRefusal = "you are not privileged to repair store paths"
 repairBuildRefusal = "repairing is not allowed because you are not in 'trusted-users'"
-
--- | The refusal of a build to a client the daemon does not trust, where
--- only a client it trusts may build ('OnlyTrustedMayBuild'), which
--- nova-nix words itself, as upstream's daemon has no such rule.
-untrustedBuildRefusal :: Text
-untrustedBuildRefusal = "this daemon runs builds as its own account, so only a user in 'trusted-users' may build through it; ask the daemon's administrator to add you"
 
 -- | Whether a client is shown what holds each root.
 rootCensoring :: Trust -> RootCensoring
@@ -995,12 +973,17 @@ activityStart storeDir activity = case actFields activity of
       | checkingVerb `BS.isPrefixOf` actText activity = Checking
       | otherwise = Building
 
--- | What the store is given for an operation's work: where it reports,
--- and the connection's settings.  The report is the operation's for as
--- long as the call runs.
+-- | What the store is given for an operation's work: where it reports, the
+-- connection's settings, and who the client is to the daemon.  The report
+-- is the operation's for as long as the call runs.
 data Work m = Work
   { workReport :: !(LogEvent -> m ()),
-    workSettings :: !ConnectionSettings
+    workSettings :: !ConnectionSettings,
+    -- | Whether the daemon trusts the client.
+    workTrust :: !Trust,
+    -- | Which clients the daemon lets have a program run for a build, which
+    -- with 'workTrust' decides whether a build for this client may.
+    workBuilderAccount :: !BuilderAccount
   }
 
 -- | The store taking in the bytes of an upload as the daemon receives

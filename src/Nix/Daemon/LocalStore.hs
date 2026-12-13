@@ -20,6 +20,12 @@
 -- substitution goals start theirs ('storeActivity'), each line its
 -- builder writes a result of it.
 --
+-- Where the daemon lets only a client it trusts have a program run, a
+-- client it does not trust is refused a build or a check only where it
+-- would run one: the configuration an operation builds under says so
+-- ('builderAdmission'), and "Nix.Builder" refuses at the point it would
+-- build, once the outputs are found neither valid nor substitutable.
+--
 -- A connection opens each cache its operations substitute from once,
 -- however many operations ask, as upstream's forking daemon opens its
 -- substituters once in the process that serves each connection
@@ -74,16 +80,16 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word64)
 import Database.SQLite.Simple (SQLError)
-import Nix.Builder (BuildConfig (..), BuildStop, buildRequests, buildRequestsEach, checkRequests, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
+import Nix.Builder (BuildConfig (..), BuildStop, BuilderAdmission (..), BuilderRefusal (..), buildRequests, buildRequestsEach, checkRequests, planMissingPaths, readDrvFromStore, stopReported, substitutablePaths, substituteFromCaches)
 import qualified Nix.Builder as Builder
 import Nix.Builder.Settings (MachineDefaults, settingsBuildConfig)
 import Nix.Config (NixConfig (..))
 import Nix.Daemon.Connection (ConnectionEnd, ServerConfig (..), Transport, serveConnection)
-import Nix.Daemon.Ops (CheckSigs (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, daemonErrorBytes, logVerbosity, storeActivity)
+import Nix.Daemon.Ops (BuilderAccount (..), CheckSigs (..), ConnectionSettings (..), DaemonStore (..), DumpUpload (..), Intake (..), LogEvent (..), Repair (..), RootCensoring (..), Substitute (..), Work (..), daemonError, daemonErrorBytes, logVerbosity, storeActivity)
 import Nix.Daemon.Protocol
   ( DaemonError,
     OutputName (..),
-    Trust,
+    Trust (..),
     UnkeyedValidPathInfo (..),
     ValidPathInfo (..),
     grammarText,
@@ -337,11 +343,36 @@ data Working = Working !BuildConfig !Store
 -- building under the configuration the connection's settings give
 -- ('storeSettings'), which has no cache when the client said not to
 -- substitute, as upstream's worker has none then, and finds the openings
--- the connection's other operations made.
+-- the connection's other operations made.  A build for a client the daemon
+-- does not let have a program run is refused where it would run one
+-- ('builderAdmission').
 operationStore :: ServedStore -> NixConfig -> Store -> CacheOpenings -> Work IO -> Working
 operationStore served daemonConfig store openings w = Working config store {stLogger = tunnelLogger served (workReport w)}
   where
-    config = settingsBuildConfig (ssDefaults served) (OpeningsShared openings) (storeSettings daemonConfig (workSettings w)) (stDir store)
+    config = (settingsBuildConfig (ssDefaults served) (OpeningsShared openings) (storeSettings daemonConfig (workSettings w)) (stDir store)) {bcBuilderAdmission = builderAdmission (workBuilderAccount w) (workTrust w)}
+
+-- | Whether a build for a client may run a program: it may unless the
+-- daemon lets only a client it trusts have one run and does not trust this
+-- client.  The refusal is made where a build would run the program, once
+-- the outputs are found neither valid nor substitutable, not by what a
+-- request names, which would refuse an output that is already there or
+-- that a cache holds, and not by a plan made first, which a substitute that
+-- fails and falls back to a build would outrun.
+builderAdmission :: BuilderAccount -> Trust -> BuilderAdmission
+builderAdmission account trust = case (account, trust) of
+  (OnlyTrustedMayBuild, NotTrusted) -> BuildersRefused untrustedBuilderRefusal
+  (OnlyTrustedMayBuild, Trusted) -> BuildersAdmitted
+  (AdmittedMayBuild, _) -> BuildersAdmitted
+
+-- | What a client the daemon does not trust is told where only a client it
+-- trusts may have a program run.  Upstream's daemon has no such rule, so
+-- the words are nova-nix's, under upstream's lines of a refused build.
+untrustedBuilderRefusal :: BuilderRefusal
+untrustedBuilderRefusal =
+  BuilderRefusal
+    { brReason = "this daemon runs builders as its own account, so only a user in 'trusted-users' may have it run one",
+      brHint = "ask the daemon's administrator to add you to 'trusted-users'"
+    }
 
 -- | The settings a connection's store works under, given the daemon's:
 -- the connection's, with the daemon's own @require-sigs@.  Upstream's
@@ -516,6 +547,7 @@ faultKind = \case
   Realise.TransientFault -> Proto.TransientFailure
   Realise.HashMismatchFault -> Proto.OutputRejected
   Realise.OutputRejectedFault -> Proto.OutputRejected
+  Realise.InputRejectedFault -> Proto.InputRejected
 
 -- | What realising some derived paths asks for: the store paths to make
 -- valid, each derivation with the outputs asked of it, each derivation as
