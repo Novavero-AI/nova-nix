@@ -135,11 +135,15 @@ everywhere else, with one exception noted below.
 - `nix.conf` is `%ProgramData%\nix\nix.conf` and `%APPDATA%\nix\nix.conf`, and
   the daemon listens on the named pipe `\\.\pipe\nova-nix-daemon`.
 - A builder runs as you, in a Win32 job object, with no sandbox.
-- The daemon runs no builder for a client `trusted-users` does not name, and
-  fails a build that would run one, because a build through it runs as the
-  daemon's own account; it serves such a client outputs already valid or
-  substitutable and builds whose builder is a builtin. Upstream's daemon builds
-  for every client it admits, whatever its builds run as.
+- The daemon runs no program, and no builtin that decodes data the client
+  supplies (`builtin:unpack`, `builtin:fetchzip`, `builtin:fetchurl` with
+  `unpack`), for a client `trusted-users` does not name, and fails a build that
+  would, because a build through it runs as the daemon's own account, and a
+  builtin runs in the daemon's process as that account, where upstream's runs
+  in a sandboxed child as a build user. It serves such a client outputs already
+  valid or substitutable and the builds of `builtin:fetchurl` without `unpack`
+  and `builtin:buildenv`. Upstream's daemon builds for every client it admits,
+  whatever its builds run as.
 
 The evaluator and the hashing of store paths are the same code on every
 platform, so the Linux checks cover what they compute. The exception is a

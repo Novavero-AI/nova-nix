@@ -276,19 +276,26 @@ install that registers the service, and that account, are not built.
 
 A build through the daemon runs as the daemon's own account, since
 Windows has no build users yet. So a client `trusted-users` does not name
-has no builder run for it. The daemon refuses it a build, a check or a
-build with results of a derivation at the point the build would run its
-builder, once the outputs are found neither valid nor substitutable, as
-upstream refuses a build it will not run: the build fails with `Cannot
-build` and the derivation, a reason that only a user in `trusted-users` may
-have the daemon run a builder, and a hint, and the connection goes on. A
-check builds again, so it is refused. Such a client is served every output
-that is valid already or that a cache holds, a build whose builder is a
-builtin, which runs no program, the queries, the paths it adds, and a store
-path named as a path, which is substituted. Upstream's daemon builds for
-every client it admits, whatever its builds run as. Once builds run as the
-build accounts of [the Windows sandbox](windows-sandbox.md), an untrusted
-client's build is served here too.
+has no program run for it. A builtin runs in the daemon's own process as
+that account, where upstream runs one in a sandboxed child as a build user,
+so a builtin that decodes data the client supplies is refused to such a
+client as a program is, until builds run as build accounts: `builtin:unpack`,
+`builtin:fetchzip`, and `builtin:fetchurl` with `unpack` set. The daemon
+refuses a build or a build with results of a derivation whose builder is a
+program or one of those builtins at the point the build would run it, once
+the outputs are found neither valid nor substitutable, as upstream refuses a
+build it will not run: the build fails with `Cannot build` and the
+derivation, a reason that only a user in `trusted-users` may have the daemon
+run a builder, and a hint, and the connection goes on. A derivation that
+needs an input so refused fails as a derivation with a failed dependency
+does upstream. A check builds again, so it is refused. Such a client is
+served every output that is valid already or that a cache holds, a build
+whose builder is `builtin:fetchurl` without `unpack` or `builtin:buildenv`,
+the queries, the paths it adds, and a store path named as a path, which is
+substituted. Upstream's daemon builds for every client it admits, whatever
+its builds run as. Once builds run as the build accounts of
+[the Windows sandbox](windows-sandbox.md), an untrusted client's build is
+served here too.
 
 ## How Windows is checked
 
