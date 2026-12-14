@@ -25,11 +25,6 @@ import GHC.IO.Device (IODeviceType (RegularFile))
 import GHC.IO.IOMode (IOMode (ReadMode))
 import System.IO (Handle, hClose)
 import System.IO.Error (eofErrorType, ioeSetFileName, mkIOError, modifyIOError)
--- 'mkIOError' leaves 'ioe_description' empty and puts its argument in
--- 'ioe_location'; the evaluator reads 'ioe_description' for a read's reason
--- ('Nix.Eval.SourceError.failureReason'), so the location names the
--- Haskell call site and the end-of-file text is given by the type, which
--- 'Nix.Eval.SourceError.sourceErrorMessage' turns into upstream's line.
 
 #if defined(mingw32_HOST_OS)
 import Data.Bits ((.&.), (.|.))
